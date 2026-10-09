@@ -12,9 +12,10 @@ from __future__ import annotations
 import json
 import logging
 import struct
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from enum import IntEnum
+from itertools import chain
 from typing import Any, NamedTuple
 
 import torch
@@ -31,6 +32,21 @@ from rtp_llm.utils.base_model_datatypes import GenerateOutputs
 _INT32_MIN = -2_147_483_648
 _INT32_MAX = 2_147_483_647
 _DEFAULT_MAX_NEW_TOKENS = 32000
+
+_LOGGING_CONSENT_HEADERS = {
+    "x-dashscope-loggingconsent",
+    "x-dashscope-inner-loggingconsent",
+}
+
+
+def is_logging_consent_allowed(headers: Iterable[tuple[object, object]]) -> bool:
+    """Allow absent consent or 'all', ignoring case without trimming values."""
+    for key, value in headers:
+        if value is None or str(key).lower() not in _LOGGING_CONSENT_HEADERS:
+            continue
+        if not isinstance(value, str) or value.lower() != "all":
+            return False
+    return True
 
 
 class LLMFinishReason(IntEnum):
@@ -689,6 +705,7 @@ class OtherParams:
     traffic_reject_priority: int | None = None
     reasoning_effort: str | None = None
     request_headers: dict[str, str] = field(default_factory=dict)
+    log_input_output: bool = True
 
 
 @dataclass(frozen=True)
@@ -922,7 +939,12 @@ def parse_sampling_params(
     )
 
 
-def parse_other_params(request, ds_attrs: dict[str, Any] | None = None) -> OtherParams:
+def parse_other_params(
+    request,
+    ds_attrs: dict[str, Any] | None = None,
+    *,
+    invocation_metadata: Iterable[tuple[object, object]] = (),
+) -> OtherParams:
     """Parse non-sampling request controls.
 
     ``ds_header_attributes`` carries DashScope request-scoped controls that need
@@ -1005,13 +1027,22 @@ def parse_other_params(request, ds_attrs: dict[str, Any] | None = None) -> Other
         traffic_reject_priority=traffic_reject_priority,
         reasoning_effort=reasoning_effort,
         request_headers=request_headers,
+        log_input_output=is_logging_consent_allowed(
+            chain(ds_attrs.items(), invocation_metadata)
+        ),
     )
 
 
 def parse_dash_sc_grpc_request(
-    request,
+    request: predict_v2_pb2.ModelInferRequest,
+    *,
+    invocation_metadata: Iterable[tuple[object, object]] = (),
 ) -> tuple[ParsedInputIds | None, SamplingParams | None, OtherParams | None]:
-    """Parse one ``ModelInferRequest``: ``input_ids``, sampling tensors, ``other`` params."""
+    """Parse one ``ModelInferRequest`` into ids, sampling, and request controls.
+
+    ``input_ids`` are returned as a :class:`ParsedInputIds` so the engine can take the
+    zero-copy INT32 tensor directly instead of re-materializing it from the list.
+    """
     ids = _parse_input_ids_for_inference(request)
     if ids is None:
         return None, None, None
@@ -1019,7 +1050,9 @@ def parse_dash_sc_grpc_request(
     return (
         ids,
         parse_sampling_params(request, ds_attrs),
-        parse_other_params(request, ds_attrs),
+        parse_other_params(
+            request, ds_attrs, invocation_metadata=invocation_metadata
+        ),
     )
 
 
@@ -1248,6 +1281,7 @@ class StreamResponseBuilder:
         "_template_prompt_tokens",
         "_template_cached_tokens",
         "_template_think_token_num",
+        "_log_input_output",
     )
 
     def __init__(
@@ -1262,6 +1296,7 @@ class StreamResponseBuilder:
         generate_config: Any = None,
         eos_token_id: int | None = None,
         max_token_id: int | None = None,
+        log_input_output: bool = True,
     ) -> None:
         self._dash_sc_request_id = dash_sc_request_id
         self._model_name = model_name
@@ -1272,6 +1307,7 @@ class StreamResponseBuilder:
         self._generate_config = generate_config
         self._eos_token_id = eos_token_id
         self._max_token_id = max_token_id
+        self._log_input_output = log_input_output
         self._template: predict_v2_pb2.ModelStreamInferResponse | None = None
         self._generated_index = -1
         self._finish_index = -1
@@ -1359,7 +1395,7 @@ class StreamResponseBuilder:
             logging.debug(
                 "[DashScGrpc] [%s] generated_ids: %s",
                 self._request_log_tag,
-                generated_ids,
+                generated_ids if self._log_input_output else None,
             )
             logging.debug(
                 "[DashScGrpc] [%s] return_input_ids=%s prompt_len=%s is_streaming=%s",
@@ -1413,7 +1449,7 @@ class StreamResponseBuilder:
         logging.debug(
             "[DashScGrpc] [%s] generated_ids: %s",
             self._request_log_tag,
-            generated_ids,
+            generated_ids if self._log_input_output else None,
         )
         logging.debug(
             "[DashScGrpc] [%s] return_input_ids=%s prompt_len=%s is_streaming=%s",

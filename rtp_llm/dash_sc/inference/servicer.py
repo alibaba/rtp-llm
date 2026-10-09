@@ -673,6 +673,7 @@ async def iter_real_model_stream_infer(
     trace_str = str(request.id)
     tag = stream_log_tag(request_id_numeric=rtp_llm_request_id, trace_id=trace_str)
     runtime = think_runtime if think_runtime is not None else _ThinkRuntime()
+    log_input_output = other.log_input_output
     logging.debug(
         "[DashScGrpc] [%s] real infer start: model_name=%s input_len=%s sampling=%s",
         tag,
@@ -752,11 +753,16 @@ async def iter_real_model_stream_infer(
             request_headers=other.request_headers,
         )
         is_streaming = bool(getattr(generate_config, "is_streaming", True))
-        logging.debug("[DashScGrpc] [%s] generate_input: %s", tag, generate_input)
+        logging.debug(
+            "[DashScGrpc] [%s] generate_input: %s",
+            tag,
+            generate_input if log_input_output else None,
+        )
         response_builder = StreamResponseBuilder(
             dash_sc_request_id=request.id,
             model_name=request.model_name,
             request_log_tag=tag,
+            log_input_output=log_input_output,
             request_input_ids=input_ids_list,
             return_input_ids=other.return_input_ids,
             is_streaming=is_streaming,
@@ -1034,12 +1040,13 @@ async def iter_real_model_stream_infer(
             logging.debug(
                 "[DashScGrpc] [%s] phase-2 generate_input: %s",
                 phase2_tag,
-                phase2_generate_input,
+                phase2_generate_input if log_input_output else None,
             )
             phase2_response_builder = StreamResponseBuilder(
                 dash_sc_request_id=f"{request.id}{_PHASE2_SUFFIX}",
                 model_name=request.model_name,
                 request_log_tag=phase2_tag,
+                log_input_output=log_input_output,
                 request_input_ids=phase2_input_ids,
                 return_input_ids=other.return_input_ids,
                 is_streaming=is_streaming,
@@ -1384,7 +1391,9 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     request.model_name,
                 )
                 try:
-                    input_ids, sampling, other = parse_dash_sc_grpc_request(request)
+                    input_ids, sampling, other = parse_dash_sc_grpc_request(
+                        request, invocation_metadata=invocation_metadata or ()
+                    )
                 except (DashScParameterError, DashScInputIdsError) as e:
                     if first_request:
                         record.record_request_frame(request)
@@ -1432,6 +1441,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     yield resp
                     return
                 input_ids_list = input_ids.values
+                record.log_input_output = other.log_input_output
                 if first_request:
                     # Hand the record the payload we just parsed so it does not
                     # decode the same request proto again.
