@@ -32,8 +32,6 @@ constexpr int64_t kInitialLogprobsHistoryCapacity = 64;
 
 namespace {
 
-constexpr size_t kSmallBeamSearchV1MaxBeamWidth = 8;  // Keep in sync with trt_beam_search kMaxBeamWidthForV1.
-
 std::optional<std::string> validateOutputVocabRequest(GenerateConfig& config, size_t output_vocab_size) {
     if (config.repetition_penalty != 1.0f || config.presence_penalty != 0.0f || config.frequency_penalty != 0.0f) {
         return "output vocabulary pruning does not support active repetition, presence, or frequency penalties";
@@ -53,10 +51,7 @@ std::optional<std::string> validateOutputVocabRequest(GenerateConfig& config, si
         if (output_vocab_size < max_num_beams) {
             return "output vocabulary size must be at least the maximum beam width";
         }
-        if (config.variable_num_beams.empty() && max_num_beams <= kSmallBeamSearchV1MaxBeamWidth
-            && output_vocab_size <= 2 * max_num_beams) {
-            return "output vocabulary size must be greater than twice the maximum beam width for small-beam search";
-        }
+        // Small vocabularies automatically use V2; K >= max beams guarantees enough candidates.
     }
     return std::nullopt;
 }
