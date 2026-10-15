@@ -962,6 +962,20 @@ class FinalizeOutputVocabConfigTest(unittest.TestCase):
                 ):
                     BaseModel._finalize_output_vocab_config(fake)
 
+    def test_missing_manifest_disables_pruning_and_clears_stale_config(self):
+        for has_lm_head in (True, False):
+            with self.subTest(has_lm_head=has_lm_head):
+                fake = self._make_fake(tp=2, dp=1, ep=1, has_lm_head=has_lm_head)
+                with tempfile.TemporaryDirectory() as checkpoint_path:
+                    fake.model_config.ckpt_path = checkpoint_path
+                    with self.assertLogs(level="WARNING"):
+                        BaseModel._finalize_output_vocab_config(fake)
+                self.assertFalse(fake.model_config.enable_output_vocab_pruning)
+                self.assertEqual(fake.model_config.output_vocab_ids, [])
+                self.assertEqual(fake.model_config.output_vocab_groups, [])
+                self.assertEqual(fake.model_config.output_vocab_padded_size, 0)
+
+
 class MegaMoeCompositeDelegationTest(unittest.TestCase):
     def wrapper(self, wrapper_type):
         wrapper = wrapper_type.__new__(wrapper_type)

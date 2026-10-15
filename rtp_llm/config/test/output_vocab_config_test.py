@@ -266,10 +266,23 @@ class OutputVocabConfigTest(unittest.TestCase):
                 [0, 2, 7],
             )
 
-    def test_missing_manifest_is_rejected(self):
+    def test_missing_manifest_disables_pruning_and_logs_path(self):
         with tempfile.TemporaryDirectory() as checkpoint_path:
-            with self.assertRaisesRegex(ValueError, OUTPUT_TOKENS_FILENAME):
-                load_output_vocab_ids(checkpoint_path, model_vocab_size=10)
+            with self.assertLogs(level="WARNING") as logs:
+                self.assertEqual(
+                    load_output_vocab_config(
+                        checkpoint_path, model_vocab_size=10, extra_token_ids=(0,)
+                    ),
+                    ([], []),
+                )
+            self.assertIn(
+                os.path.join(checkpoint_path, OUTPUT_TOKENS_FILENAME), logs.output[0]
+            )
+            self.assertIn("skipping output vocabulary pruning", logs.output[0])
+            self.assertIn("full vocabulary", logs.output[0])
+            self.assertEqual(
+                load_output_vocab_ids(checkpoint_path, model_vocab_size=10), []
+            )
 
     def test_reports_invalid_manifest(self):
         with tempfile.TemporaryDirectory() as checkpoint_path:

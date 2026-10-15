@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from collections.abc import Iterable, Mapping
 from typing import Any, Optional
@@ -181,7 +182,8 @@ def load_output_vocab_config(
     By default all groups form a static union. With enable_codebook_levels,
     multiple nested groups enable per-level masking in compact IDs; flat and
     single-group manifests remain static. Extra tokens stay in the union but
-    are forbidden in generation levels. A missing manifest is rejected.
+    are forbidden in generation levels. A missing manifest disables pruning
+    unless codebook levels were explicitly requested.
     """
     config_path = os.path.join(checkpoint_path, OUTPUT_TOKENS_FILENAME)
     try:
@@ -192,7 +194,12 @@ def load_output_vocab_config(
             raise ValueError(
                 f"enable_codebook_levels requires output token manifest {config_path}"
             ) from None
-        raise ValueError(f"failed to read output token manifest {config_path}: file not found") from None
+        logging.warning(
+            "output token manifest %s not found; skipping output vocabulary pruning; "
+            "generation will use the full vocabulary",
+            config_path,
+        )
+        return [], []
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(
             f"failed to read output token manifest {config_path}: {error}"
