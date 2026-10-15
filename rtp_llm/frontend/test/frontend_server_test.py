@@ -1,24 +1,30 @@
 import asyncio
 import json
+import os
+import tempfile
 from types import SimpleNamespace
 from typing import Any
 from unittest import TestCase, main
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import anyio
+import numpy as np
 import torch
 from fastapi.responses import ORJSONResponse
 from pydantic import BaseModel
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.generate_config import GenerateConfig, RoleAddr
+from rtp_llm.config.output_vocab_config import OUTPUT_TOKENS_FILENAME
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
     ModelRpcClient,
     _selected_pd_separation,
 )
 from rtp_llm.frontend.frontend_server import FrontendServer
+from rtp_llm.frontend.frontend_worker import FrontendWorker
 from rtp_llm.metrics import AccMetrics, GaugeMetrics
+from rtp_llm.models.base_model import BaseModel as EngineBaseModel
 from rtp_llm.openai.api_datatype import ChatCompletionRequest, FinisheReason
 from rtp_llm.ops import RoleType
 from rtp_llm.server.misc import format_client_exception, format_exception
@@ -85,6 +91,100 @@ class FakeRawRequest(object):
     async def receive(self):
         await self.disconnected.wait()
         return {"type": "http.disconnect"}
+
+
+class FrontendOutputVocabTest(TestCase):
+    def test_frontend_and_model_accept_the_same_primary_eos(self):
+        # NumPy scalar EOS values must be converted before the strict manifest parser.
+        for eos in (
+            np.int64(0),
+            [np.int64(0), np.int64(9)],
+            (np.int64(0),),
+            None,
+            [],
+            (),
+        ):
+            for manifest, levels, codebook in (
+                ([[1, 2], [3, 4]], False, False),
+                ([[0, 1, 2], [3, 4]], False, False),
+                ([[1, 2], [3, 4]], True, True),
+                ([1, 2, 3, 4], True, False),
+                ([[0, 1, 2, 3, 4]], True, False),
+            ):
+                with self.subTest(
+                    eos=eos, manifest=manifest, levels=levels
+                ), tempfile.TemporaryDirectory() as ckpt:
+                    with open(
+                        os.path.join(ckpt, OUTPUT_TOKENS_FILENAME), "w"
+                    ) as writer:
+                        json.dump(manifest, writer)
+                    model_config = SimpleNamespace(
+                        ckpt_path=ckpt,
+                        tokenizer_path=ckpt,
+                        model_type="test",
+                        enable_output_vocab_pruning=True,
+                        enable_codebook_levels=levels,
+                        has_lm_head=True,
+                        vocab_size=100,
+                        input_vocab_size=0,
+                        max_seq_len=32,
+                        special_tokens=SimpleNamespace(eos_token_id=np.int64(0)),
+                        attn_config=SimpleNamespace(tokens_per_block=2),
+                    )
+                    tokenizer = MagicMock(eos_token_id=eos)
+                    with patch(
+                        "rtp_llm.frontend.frontend_worker.TokenizerFactory.create",
+                        return_value=tokenizer,
+                    ), patch(
+                        "rtp_llm.frontend.frontend_worker.EngineConfig.create"
+                    ), patch(
+                        "rtp_llm.frontend.frontend_worker.get_dp_rpc_addresses",
+                        return_value=[],
+                    ), patch(
+                        "rtp_llm.frontend.frontend_worker.Pipeline"
+                    ) as pipeline:
+                        worker = FrontendWorker(
+                            MagicMock(), model_config, model_config.special_tokens
+                        )
+                    self.assertEqual(worker.codebook_mode, codebook)
+                    self.assertEqual(
+                        pipeline.call_args.kwargs["codebook_mode"], codebook
+                    )
+                    model = SimpleNamespace(
+                        model_config=model_config,
+                        tokenizer=tokenizer,
+                        parallelism_config=SimpleNamespace(
+                            tp_size=1, dp_size=1, ep_size=1
+                        ),
+                    )
+                    EngineBaseModel._fill_tokenizer_special_tokens(model)
+                    EngineBaseModel._finalize_output_vocab_config(model)
+                    self.assertIs(type(model_config.special_tokens.eos_token_id), int)
+                    self.assertEqual(model_config.output_vocab_ids, [0, 1, 2, 3, 4])
+                    self.assertEqual(bool(model_config.output_vocab_groups), codebook)
+
+    def test_explicit_levels_require_pruning_and_manifest(self):
+        for pruning in (False, True):
+            with self.subTest(pruning=pruning), tempfile.TemporaryDirectory() as ckpt:
+                model_config = SimpleNamespace(
+                    ckpt_path=ckpt,
+                    tokenizer_path=ckpt,
+                    model_type="test",
+                    enable_output_vocab_pruning=pruning,
+                    enable_codebook_levels=True,
+                    vocab_size=100,
+                    input_vocab_size=0,
+                    special_tokens=SimpleNamespace(eos_token_id=0),
+                )
+                with patch(
+                    "rtp_llm.frontend.frontend_worker.TokenizerFactory.create",
+                    return_value=MagicMock(eos_token_id=0),
+                ), self.assertRaisesRegex(
+                    ValueError, "enable_codebook_levels requires"
+                ):
+                    FrontendWorker(
+                        MagicMock(), model_config, model_config.special_tokens
+                    )
 
 
 class FrontendServerTest(TestCase):

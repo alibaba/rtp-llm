@@ -87,6 +87,23 @@ def init_model_group_args(parser, model_args):
         default=False,
         help=(
             "Use output_tokens.json from the checkpoint directory to prune the "
-            "LM head. Flat or grouped token strings/IDs form one static set."
+            "LM head. All groups form one static union by default."
+        ),
+    )
+    model_group.add_argument(
+        "--enable_codebook_levels",
+        env_name="ENABLE_CODEBOOK_LEVELS",
+        bind_to=(model_args, "enable_codebook_levels"),
+        type=str2bool,
+        nargs="?",
+        const=True,
+        default=False,
+        help=(
+            "Opt in to per-level codebook constraints for manifests with two or "
+            "more groups. Requires output vocabulary pruning and an existing "
+            "output_tokens.json. Each group restricts one generated position; "
+            "max_new_tokens must equal the number of groups. EOS is forbidden "
+            "in levels and engine EOS/stop-word early stopping is disabled. "
+            "Flat and single-group manifests retain static-union behavior."
         ),
     )

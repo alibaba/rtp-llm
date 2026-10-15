@@ -6,6 +6,13 @@ from typing import Any, Optional
 OUTPUT_TOKENS_FILENAME = "output_tokens.json"
 
 
+def resolve_primary_eos_token_id(tokenizer_eos: Any, fallback: int) -> int:
+    """Use the same primary EOS and Python int type in frontend and model setup."""
+    if isinstance(tokenizer_eos, (list, tuple)):
+        tokenizer_eos = tokenizer_eos[0] if tokenizer_eos else None
+    return int(fallback if tokenizer_eos is None else tokenizer_eos)
+
+
 def _require_int(value: Any, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field_name} must be an integer, got {value!r}")
@@ -149,10 +156,43 @@ def load_output_vocab_ids(
     tokenizer: Optional[Any] = None,
     extra_token_ids: Iterable[int] = (),
 ) -> list[int]:
+    """Load the canonical union, preserving the legacy flat return API."""
+    output_vocab_ids, _ = load_output_vocab_config(
+        checkpoint_path,
+        model_vocab_size,
+        input_vocab_size,
+        tokenizer,
+        extra_token_ids,
+    )
+    return output_vocab_ids
+
+
+def load_output_vocab_config(
+    checkpoint_path: str,
+    model_vocab_size: int,
+    input_vocab_size: Optional[int] = None,
+    tokenizer: Optional[Any] = None,
+    extra_token_ids: Iterable[int] = (),
+    *,
+    enable_codebook_levels: bool = False,
+) -> tuple[list[int], list[list[int]]]:
+    """Load the canonical union and nested groups expressed in compact IDs.
+
+    By default all groups form a static union. With enable_codebook_levels,
+    multiple nested groups enable per-level masking in compact IDs; flat and
+    single-group manifests remain static. Extra tokens stay in the union but
+    are forbidden in generation levels. A missing manifest is rejected.
+    """
     config_path = os.path.join(checkpoint_path, OUTPUT_TOKENS_FILENAME)
     try:
         with open(config_path, "r", encoding="utf-8") as reader:
             raw_tokens = json.load(reader)
+    except FileNotFoundError:
+        if enable_codebook_levels:
+            raise ValueError(
+                f"enable_codebook_levels requires output token manifest {config_path}"
+            ) from None
+        raise ValueError(f"failed to read output token manifest {config_path}: file not found") from None
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(
             f"failed to read output token manifest {config_path}: {error}"
@@ -180,9 +220,41 @@ def load_output_vocab_ids(
         if source_kind == "text"
         else values
     )
-    return _normalize_output_vocab_ids(
+    extra_ids = [
+        _require_int(value, f"extra token ID at index {index}")
+        for index, value in enumerate(extra_token_ids)
+    ]
+    output_vocab_ids = _normalize_output_vocab_ids(
         token_ids,
-        extra_token_ids,
+        extra_ids,
         model_vocab_size,
         input_vocab_size,
     )
+
+    is_nested = all(isinstance(item, list) for item in raw_tokens)
+    if not enable_codebook_levels or not is_nested or len(raw_tokens) == 1:
+        return output_vocab_ids, []
+
+    canonical_groups: list[list[int]] = []
+    offset = 0
+    for group in raw_tokens:
+        group_size = len(group)
+        canonical_group = token_ids[offset : offset + group_size]
+        offset += group_size
+        forbidden_ids = sorted(set(canonical_group).intersection(extra_ids))
+        if forbidden_ids:
+            raise ValueError(
+                "output_tokens.json groups must not contain EOS/extra token IDs: "
+                f"{forbidden_ids}"
+            )
+        canonical_groups.append(sorted(set(canonical_group)))
+
+    compact_id_by_canonical_id = {
+        canonical_id: compact_id
+        for compact_id, canonical_id in enumerate(output_vocab_ids)
+    }
+    output_vocab_groups = [
+        [compact_id_by_canonical_id[token_id] for token_id in group]
+        for group in canonical_groups
+    ]
+    return output_vocab_ids, output_vocab_groups

@@ -19,6 +19,32 @@ from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
 
 
+class CodebookLevelsArgumentsTest(TestCase):
+    def test_levels_default_off_and_cli_overrides_env(self):
+        from rtp_llm.config.model_config import ModelConfig
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        self.assertFalse(ModelConfig().enable_codebook_levels)
+        for env, argv, expected in (
+            ({}, [], False),
+            ({"ENABLE_CODEBOOK_LEVELS": "1"}, [], True),
+            ({"ENABLE_CODEBOOK_LEVELS": "0"}, [], False),
+            ({}, ["--enable_codebook_levels"], True),
+            ({"ENABLE_CODEBOOK_LEVELS": "1"}, ["--enable_codebook_levels", "0"], False),
+            ({"ENABLE_CODEBOOK_LEVELS": "0"}, ["--enable_codebook_levels", "1"], True),
+        ):
+            with (
+                self.subTest(env=env, argv=argv),
+                patch.dict(os.environ, env, clear=True),
+            ):
+                args = setup_args(["--enable_output_vocab_pruning", *argv]).model_args
+                self.assertTrue(args.enable_output_vocab_pruning)
+                self.assertEqual(args.enable_codebook_levels, expected)
+                self.assertEqual(
+                    pickle.loads(pickle.dumps(args)).enable_codebook_levels, expected
+                )
+
+
 class Glm5EnvironmentArgumentsTest(TestCase):
     def test_registered_flags_cli_override_env_and_survive_pickle(self):
         from rtp_llm.server.server_args.server_args import setup_args
