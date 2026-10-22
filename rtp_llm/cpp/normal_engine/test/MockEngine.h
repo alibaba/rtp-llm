@@ -174,11 +174,10 @@ rtp_llm::EngineInitParams createEngineInitParams(const CustomConfig&     config,
     rtp_llm::ParallelismConfig parallelism_config;
     model_config.output_vocab_ids    = config.output_vocab_ids;
     model_config.output_vocab_groups = config.output_vocab_groups;
-    if (!config.output_vocab_groups.empty()) {
-        model_config.special_tokens.eos_token_id = 0;
-    }
     if (!config.output_vocab_ids.empty()) {
-        model_config.output_vocab_padded_size = static_cast<int64_t>(config.output_vocab_ids.size());
+        // Both static and codebook pruning require the primary EOS in the compact vocabulary.
+        model_config.special_tokens.eos_token_id = 0;
+        model_config.output_vocab_padded_size    = static_cast<int64_t>(config.output_vocab_ids.size());
     }
     if (config.prefill_cp_enabled) {
         parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;

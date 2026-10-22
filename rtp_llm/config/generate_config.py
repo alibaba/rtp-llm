@@ -886,13 +886,21 @@ class GenerateConfig(BaseModel):
                 f"max_new_tokens {self.max_new_tokens} is wrong data type",
             )
             check_with_info(
-                is_positive_integer(self.num_beams),
-                f"num_beams {self.num_beams} is wrong data type",
+                is_list_positive_integer(self.variable_num_beams)
+                and all(0 < width <= 4096 for width in self.variable_num_beams),
+                f"variable_num_beams {self.variable_num_beams} entries must be between 1 and 4096",
             )
             check_with_info(
-                is_list_positive_integer(self.variable_num_beams),
-                f"variable_num_beams {self.variable_num_beams} is wrong data type",
+                is_positive_integer(self.num_beams)
+                and (
+                    0 < self.num_beams <= 4096
+                    or (self.num_beams == 0 and bool(self.variable_num_beams))
+                ),
+                f"num_beams {self.num_beams} must be between 1 and 4096, or zero with a valid variable schedule",
             )
+            # Keep in sync with GenerateStream admission and beamSearchLimits.h.
+            if self.num_beams == 0:
+                self.num_beams = 1
             check_with_info(
                 is_positive_integer(self.num_return_sequences),
                 f"num_return_sequences {self.num_return_sequences} is wrong data type",

@@ -52,6 +52,7 @@ cc_library(
     deps = [
         "//rtp_llm/cpp/observability:execution_recorder",
         "//rtp_llm/cpp/telemetry:telemetry",
+        "//3rdparty/trt_beam_search:beam_search_limits",
         ":generate_types",
         ":generate_config",
         ":complete_token_ids",

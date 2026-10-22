@@ -12,6 +12,7 @@
 #endif
 #include "autil/EnvUtil.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorMetrics.h"
+#include "3rdparty/trt_beam_search/beamSearchLimits.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -120,7 +121,27 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     hidden_size_(model_config.hidden_size) {
     RTP_LLM_PROFILE_FUNCTION();
     request_profile_.begin(input->request_id, input->begin_time_us, input->generate_config->global_request_id);
-    stream_async_reserve_ = useStreamAsyncReserveTokens();
+    stream_async_reserve_      = useStreamAsyncReserveTokens();
+    const auto& request_config = *generate_input_->generate_config;
+    const bool  invalid_variable_beams =
+        std::any_of(request_config.variable_num_beams.begin(), request_config.variable_num_beams.end(), [](int width) {
+            return !tensorrt_llm::kernels::isSupportedBeamWidth(width);
+        });
+    // A valid variable schedule overrides the proto3 default fixed width (zero).
+    const bool normalize_fixed_beam =
+        request_config.num_beams == 0 && !request_config.variable_num_beams.empty() && !invalid_variable_beams;
+    const bool invalid_beams =
+        (!tensorrt_llm::kernels::isSupportedBeamWidth(request_config.num_beams) && !normalize_fixed_beam)
+        || invalid_variable_beams;
+    if (invalid_beams || normalize_fixed_beam) {
+        // Do not mutate the caller's config; invalid dimensions must never reach allocation.
+        generate_input_                             = std::make_shared<GenerateInput>(*input);
+        generate_input_->generate_config            = std::make_shared<GenerateConfig>(request_config);
+        generate_input_->generate_config->num_beams = 1;
+        if (invalid_beams) {
+            generate_input_->generate_config->variable_num_beams.clear();
+        }
+    }
     generate_input_->generate_config->validateLogprobs();
     logprobs_content_started_->store(!generate_input_->generate_config->in_think_mode, std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();
@@ -148,7 +169,7 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     }
     complete_token_ids_ = std::make_shared<CompleteTokenIds>(
         init_batch_size, maxBatchSize(), max_seq_len_, model_config.attn_config.tokens_per_block);
-    complete_token_ids_->init(input, extra_reserve_token_num);
+    complete_token_ids_->init(generate_input_, extra_reserve_token_num);
 
     last_output_pos_                 = seqLength();
     last_frontend_metric_output_pos_ = last_output_pos_;
@@ -164,6 +185,13 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     stream_cache_resource_->init(init_batch_size);
 
     setReturnAllProbs(generate_input_->generate_config->return_all_probs);
+
+    if (invalid_beams) {
+        reportError(ErrorCode::INVALID_PARAMS,
+                    "num_beams and every variable_num_beams entry must be between 1 and "
+                        + std::to_string(tensorrt_llm::kernels::kMaxSupportedBeamWidth));
+        return;
+    }
 
     // TorchSpec target hidden-state capture publishes one result per request and cannot be split across chunks.
     const auto chunk_size = runtime_config.fifo_scheduler_config.prefill_chunk_size;

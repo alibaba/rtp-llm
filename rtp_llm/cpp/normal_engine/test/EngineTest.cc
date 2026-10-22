@@ -2296,6 +2296,68 @@ TEST_F(NormalEngineTest, testCodebookDynamicBeamEndToEndAndFakeStream) {
     EXPECT_TRUE(torch::equal(initial_masks, engine->resource_context_.codebook_masks));
 }
 
+TEST_F(NormalEngineTest, testRejectsInvalidBeamWidths) {
+    CustomConfig config;
+    config.output_vocab_ids = {0, 10, 11, 12};
+    auto engine             = createMockEngine(config);
+    for (const auto& widths : std::vector<std::vector<int>>{{0}, {2, 0}, {0, 2}, {2, -1}}) {
+        auto input                                 = std::make_shared<GenerateInput>();
+        input->input_ids                           = torch::tensor({8, 9}, torch::kInt32);
+        input->generate_config                     = std::make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens     = 2;
+        input->generate_config->variable_num_beams = widths;
+        auto rejected                              = engine->enqueue(input);
+        ASSERT_TRUE(rejected->hasError());
+        EXPECT_EQ(rejected->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        EXPECT_EQ(input->generate_config->variable_num_beams, widths);
+    }
+}
+
+TEST_F(NormalEngineTest, testFlatSmallVocabularyBeamSearchEndToEnd) {
+    for (const int vocab_size : {4, 8, 16}) {
+        CustomConfig config;
+        for (int i = 0; i < vocab_size; ++i) {
+            config.output_vocab_ids.push_back(i == 0 ? 0 : 9 + i);
+        }
+        auto                                engine    = createMockEngine(config);
+        const int                           width     = vocab_size / 2;
+        const std::vector<std::vector<int>> schedules = {{}, {width}, {width, width}, {vocab_size, width}};
+        for (const auto& schedule : schedules) {
+            for (const int fixed_width : {0, width}) {
+                if (schedule.empty() && fixed_width == 0) {
+                    continue;
+                }
+                SCOPED_TRACE(vocab_size);
+                SCOPED_TRACE(fixed_width);
+                auto input                                 = std::make_shared<GenerateInput>();
+                input->input_ids                           = torch::tensor({8, 9}, torch::kInt32);
+                input->generate_config                     = std::make_shared<GenerateConfig>();
+                input->generate_config->num_beams          = fixed_width;
+                input->generate_config->variable_num_beams = schedule;
+                input->generate_config->max_new_tokens     = 3;
+                input->generate_config->ignore_eos         = true;  // Exercise all three beam transitions.
+                input->generate_config->is_streaming       = false;
+                auto stream                                = engine->enqueue(input);
+                ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+                auto result = stream->nextOutput();
+                ASSERT_TRUE(result.ok()) << result.status().ToString();
+                ASSERT_EQ(result.value().generate_outputs.size(), static_cast<size_t>(width));
+                for (const auto& output : result.value().generate_outputs) {
+                    auto ids = output.output_ids.reshape({-1});
+                    ASSERT_EQ(ids.numel(), 3);
+                    for (int i = 0; i < 3; ++i) {
+                        EXPECT_NE(std::find(config.output_vocab_ids.begin(),
+                                            config.output_vocab_ids.end(),
+                                            ids[i].item<int>()),
+                                  config.output_vocab_ids.end());
+                    }
+                }
+                EXPECT_EQ(input->generate_config->num_beams, fixed_width);
+            }
+        }
+    }
+}
+
 TEST_F(NormalEngineTest, testCodebookEqualSmallBeamsUseV2) {
     CustomConfig config;
     config.output_vocab_ids    = {0, 10, 20};

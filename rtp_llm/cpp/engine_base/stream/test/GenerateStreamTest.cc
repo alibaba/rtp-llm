@@ -1,6 +1,7 @@
 
 #include "gtest/gtest.h"
 #include "autil/EnvUtil.h"
+#include "3rdparty/trt_beam_search/beamSearchLimits.h"
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
@@ -3031,6 +3032,133 @@ TEST_F(GenerateStreamTest, codebookChecksCandidatesAndVariableBeamSchedule) {
     small_union.output_vocab_groups = {{1, 2}, {1, 2}};
     config.variable_num_beams       = {2, 2};
     EXPECT_FALSE(codebookStream(small_union, config)->hasError());
+}
+
+TEST_F(GenerateStreamTest, zeroFixedBeamWithValidVariableSchedulePreservesCallerConfig) {
+    for (const int mode : {0, 1, 2}) {
+        auto model = codebookModelConfig();
+        if (mode < 2) {
+            model.output_vocab_groups.clear();
+        }
+        if (mode == 0) {
+            model.output_vocab_ids.clear();
+        }
+        auto input                                 = std::make_shared<GenerateInput>();
+        input->input_ids                           = torch::tensor({8, 9}, torch::kInt32);
+        input->generate_config                     = std::make_shared<GenerateConfig>(codebookGenerateConfig());
+        input->generate_config->num_beams          = 0;
+        input->generate_config->variable_num_beams = {2, 4};
+        auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, ResourceContext{}, nullptr);
+        ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+        EXPECT_EQ(stream->generateConfig()->num_beams, 1);
+        EXPECT_EQ(stream->generateConfig()->variable_num_beams, (std::vector<int>{2, 4}));
+        EXPECT_EQ(stream->nextNumBeams(), 2);
+        EXPECT_EQ(stream->maxBatchSize(), 4);
+        EXPECT_EQ(input->generate_config->num_beams, 0);
+        for (const auto& widths : std::vector<std::vector<int>>{{}, {2, 0}, {2, -1}, {2, 4097}}) {
+            auto invalid               = *input->generate_config;
+            invalid.variable_num_beams = widths;
+            auto rejected              = codebookStream(model, invalid);
+            ASSERT_TRUE(rejected->hasError());
+            EXPECT_EQ(rejected->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+}
+
+TEST_F(GenerateStreamTest, normalizedVariableBeamsPreserveSystemPrefix) {
+    for (const int mode : {0, 1, 2}) {
+        auto model = codebookModelConfig();
+        if (mode < 2) {
+            model.output_vocab_groups.clear();
+        }
+        if (mode == 0) {
+            model.output_vocab_ids.clear();
+        }
+        auto input                                 = std::make_shared<GenerateInput>();
+        input->input_ids                           = torch::tensor({8, 9}, torch::kInt32);
+        input->generate_config                     = std::make_shared<GenerateConfig>(codebookGenerateConfig());
+        input->generate_config->num_beams          = 0;
+        input->generate_config->variable_num_beams = {2, 4};
+        input->generate_config->task_id            = "prefix";
+        ResourceContext resource;
+        resource.system_prompt = std::make_shared<SystemPrompt>(
+            std::unordered_map<std::string, SystemPromptParams>{{"prefix", SystemPromptParams{{5, 6}, {}}}});
+        auto stream = std::make_shared<NormalGenerateStream>(input, model, RuntimeConfig{}, resource, nullptr);
+        ASSERT_FALSE(stream->hasError()) << stream->statusInfo().ToString();
+        ASSERT_EQ(stream->inputLength(), 4);
+        ASSERT_EQ(stream->seqLength(), 4);
+        ASSERT_EQ(stream->outputTokenLen(), 0);
+        EXPECT_EQ(stream->completeTokenIdsVec(), (std::vector<int>{5, 6, 8, 9}));
+        EXPECT_EQ(stream->currentNumBeams(), 1);
+        EXPECT_EQ(stream->nextNumBeams(), 2);
+        EXPECT_EQ(input->generate_config->num_beams, 0);
+        EXPECT_TRUE(torch::equal(input->input_ids, torch::tensor({8, 9}, torch::kInt32)));
+    }
+}
+
+TEST_F(GenerateStreamTest, rejectsNonPositiveBeamWidthsBeforeAllocation) {
+    for (const int mode : {0, 1, 2}) {
+        auto model = codebookModelConfig();
+        if (mode < 2) {
+            model.output_vocab_groups.clear();
+        }
+        if (mode == 0) {
+            model.output_vocab_ids.clear();
+        }
+        for (const auto& widths : std::vector<std::vector<int>>{{0}, {2, 0}, {0, 2}, {-1}, {2, -1}, {2, 2, 0}}) {
+            auto config               = codebookGenerateConfig();
+            config.variable_num_beams = widths;
+            auto stream               = codebookStream(model, config);
+            ASSERT_TRUE(stream->hasError());
+            EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+            EXPECT_EQ(config.variable_num_beams, widths);
+        }
+        for (const int width : {0, -1}) {
+            auto config      = codebookGenerateConfig();
+            config.num_beams = width;
+            auto stream      = codebookStream(model, config);
+            ASSERT_TRUE(stream->hasError());
+            EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+        }
+    }
+}
+
+TEST_F(GenerateStreamTest, rejectsUnsupportedBeamWidthsBeforeAllocation) {
+    for (const int mode : {0, 1, 2}) {
+        auto model = codebookModelConfig();
+        if (mode < 2) {
+            model.output_vocab_groups.clear();
+        }
+        if (mode == 0) {
+            model.output_vocab_ids.clear();
+        }
+        for (const int width : {tensorrt_llm::kernels::kMaxSupportedBeamWidth + 1, std::numeric_limits<int>::max()}) {
+            for (const bool variable : {false, true}) {
+                auto config = codebookGenerateConfig();
+                if (variable) {
+                    config.variable_num_beams = {2, width};
+                } else {
+                    config.num_beams = width;
+                }
+                auto stream = codebookStream(model, config);
+                ASSERT_TRUE(stream->hasError());
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_NE(stream->statusInfo().ToString().find("must be between 1 and"), std::string::npos);
+                EXPECT_EQ(config.num_beams, variable ? 1 : width);
+                EXPECT_EQ(config.variable_num_beams, variable ? std::vector<int>({2, width}) : std::vector<int>());
+            }
+        }
+    }
+}
+
+TEST_F(GenerateStreamTest, acceptsMaximumSupportedBeamWidth) {
+    auto model = codebookModelConfig();
+    model.output_vocab_groups.clear();
+    model.output_vocab_ids.clear();
+    model.vocab_size = tensorrt_llm::kernels::kMaxSupportedBeamWidth + 2;
+    auto config      = codebookGenerateConfig();
+    config.num_beams = tensorrt_llm::kernels::kMaxSupportedBeamWidth;
+    EXPECT_FALSE(codebookStream(model, config)->hasError());
 }
 
 TEST_F(GenerateStreamTest, codebookRejectsMalformedGroups) {
