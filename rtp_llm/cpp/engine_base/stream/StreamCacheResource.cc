@@ -195,11 +195,16 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
 
     torch::Tensor probs;
     torch::Tensor hidden;
+#if USING_CUDA
+    constexpr bool pin_proposal = true;
+#else
+    constexpr bool pin_proposal = false;
+#endif
     try {
         // A shape such as [0] describes an empty tensor, not a proposal.
         // Decode before checking numel so malformed shapes/bytes still fail.
-        probs  = TensorPbConvert::pbToTorch(payload.propose_probs);
-        hidden = TensorPbConvert::pbToTorch(payload.propose_hidden);
+        probs  = TensorPbConvert::pbToTorch(payload.propose_probs, pin_proposal);
+        hidden = TensorPbConvert::pbToTorch(payload.propose_hidden, pin_proposal);
     } catch (const std::exception& error) {
         stream->reportErrorWithoutLock(ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,
                                        std::string("invalid P2P speculative tensor: ") + error.what());
@@ -231,12 +236,17 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
             memcpy(output->tokens.data_ptr<int>(),
                    payload.propose_tokens.data(),
                    payload.propose_tokens.size() * sizeof(int));
-            // Wire snapshots are CPU-owned; speculative execution consumes device tensors.
+#if USING_CUDA
+            // MTP uploads the proposal on its execution stream when this request enters a batch.
+            output->all_probs     = std::move(probs);
+            output->hidden_states = std::move(hidden);
+#else
             output->all_probs     = probs.to(torch::kCUDA);
             output->hidden_states = hidden.to(torch::kCUDA);
             output->tensors_holder.emplace_back(std::move(probs));
             output->tensors_holder.emplace_back(std::move(hidden));
-            stream->setSPOutputBuffer(output);
+#endif
+            stream->setSPOutputBuffer(std::move(output));
         }
     }
 

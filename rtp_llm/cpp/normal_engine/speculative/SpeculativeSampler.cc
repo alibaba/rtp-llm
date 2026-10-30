@@ -23,7 +23,9 @@ FastTopKSamplerOutput FastTopKSampler::forward(const torch::Tensor& logits, int 
     }
 
     int batch_size = output.token_ids.size(0);
-    execMappingDraft2Target({output.token_ids, d2t_map_, batch_size, 0, 1});
+    if (batch_size > 0) {
+        execMappingDraft2Target({output.token_ids, d2t_map_, batch_size, 0, 1});
+    }
     output.token_ids = output.token_ids.to(torch::kInt32);
 
     return output;
@@ -236,7 +238,6 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
     const int batch_size = params.do_sample.size(0);
 
     auto draft_token_ids  = draft_sampler_output.token_ids;
-    auto target_token_ids = target_sampler_output.token_ids;
 
     auto       draft_token_probs      = draft_sampler_output.all_probs;
     auto       target_token_probs     = target_sampler_output.all_probs;

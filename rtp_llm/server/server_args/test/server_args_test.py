@@ -468,6 +468,33 @@ class EnvArgumentParserTest(TestCase):
             self.assertEqual(second_parser.parse_args([]).value, 4)
 
 
+class PrefillArgumentsTest(TestCase):
+    def test_prefill_config_flags_use_cli_over_environment(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        env = {
+            "PREFILL_KV_WORKSPACE_BUDGET_BYTES": "1024",
+            "SHARED_EXPERT_WEIGHT_SHARD": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            args = setup_args([])
+            self.assertEqual(args.fmha_config.prefill_kv_workspace_budget_bytes, 1024)
+            self.assertIs(args.moe_config.shared_expert_weight_shard, True)
+            restored = pickle.loads(pickle.dumps(args.fmha_config))
+            self.assertEqual(restored.prefill_kv_workspace_budget_bytes, 1024)
+
+            args = setup_args(
+                [
+                    "--prefill_kv_workspace_budget_bytes",
+                    "2048",
+                    "--shared_expert_weight_shard",
+                    "0",
+                ]
+            )
+            self.assertEqual(args.fmha_config.prefill_kv_workspace_budget_bytes, 2048)
+            self.assertIs(args.moe_config.shared_expert_weight_shard, False)
+
+
 class LinearReplayArgumentsTest(TestCase):
     def test_default_is_enabled(self):
         from rtp_llm.server.server_args import server_args

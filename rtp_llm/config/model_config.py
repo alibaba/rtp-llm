@@ -2,9 +2,10 @@ import json
 import logging
 import math
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import torch
+
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.config.quant_config import (
     CompressedW4A8Int4PerChannelQuantConfig,
@@ -164,6 +165,8 @@ class ModelConfig(CppModelConfig):
 
     # Python-only fields that are allowed to be set
     _python_fields = {
+        "default_moe_strategy",
+        "validate_return_sequences",
         "is_mtp",
         "is_deepseek_v41",
         "deepseek_v41_config",
@@ -772,6 +775,8 @@ class ModelConfig(CppModelConfig):
         """Initialize ModelConfig with quant_algo member and default values."""
         super().__init__(*args, **kwargs)
         # Additional Python-only fields
+        self.default_moe_strategy: str = "auto"
+        self.validate_return_sequences: Optional[Callable[[int], None]] = None
         self.is_mtp: bool = False
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None

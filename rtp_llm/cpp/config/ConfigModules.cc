@@ -106,7 +106,8 @@ std::string FMHAConfig::to_string() const {
         << "use_asm_pa: " << use_asm_pa << "\n"
         << "use_triton_pa: " << use_triton_pa << "\n"
         << "absorb_opt_len: " << absorb_opt_len << "\n"
-        << "deterministic_gemm: " << deterministic_gemm << "\n";
+        << "deterministic_gemm: " << deterministic_gemm << "\n"
+        << "prefill_kv_workspace_budget_bytes: " << prefill_kv_workspace_budget_bytes << "\n";
     return oss.str();
 }
 
@@ -264,7 +265,8 @@ std::string MoeConfig::to_string() const {
         << "use_all_gather: " << use_all_gather << "\n"
         << "ll_num_max_token: " << ll_num_max_token << "\n"
         << "moe_strategy: " << moe_strategy << "\n"
-        << "fp4_moe_op: " << fp4_moe_op;
+        << "fp4_moe_op: " << fp4_moe_op << "\n"
+        << "shared_expert_weight_shard: " << shared_expert_weight_shard;
     return oss.str();
 }
 

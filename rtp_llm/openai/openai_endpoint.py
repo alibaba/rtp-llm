@@ -40,6 +40,7 @@ from rtp_llm.openai.api_datatype import (
     RoleEnum,
     ToolCall,
     UsageInfo,
+    get_tool_choice_function_name,
 )
 from rtp_llm.openai.renderer_factory import ChatRendererFactory
 from rtp_llm.openai.renderers.basic_renderer import BasicRenderer
@@ -269,6 +270,20 @@ class OpenaiEndpoint(object):
                 )
         return stop_words, stop_token_ids
 
+    @staticmethod
+    def _validate_renderer_tool_choice(
+        request: ChatCompletionRequest,
+        renderer: CustomChatRenderer,
+    ) -> None:
+        tool_name = get_tool_choice_function_name(request.tool_choice)
+        if request.tool_choice == "required" or tool_name is not None:
+            names = renderer.get_chat_completion_tool_names(request)
+            if not names or (tool_name is not None and tool_name not in names):
+                raise FtRuntimeException(
+                    ExceptionType.INVALID_PARAMS,
+                    "tool_choice requires a tool supported by the selected renderer",
+                )
+
     def _extract_generation_config(
         self,
         request: ChatCompletionRequest,
@@ -407,19 +422,23 @@ class OpenaiEndpoint(object):
             config.max_new_tokens = max_completion_tokens
         elif request.max_tokens != None:
             config.max_new_tokens = request.max_tokens
-        self._apply_renderer_chat_constraints(renderer, request, config)
-        config.add_thinking_params(
-            self.tokenizer,
-            self.generate_env_config,
-            enable_thinking=(
-                None
-                if config.thinking_mode == ThinkingMode.ADAPTIVE
-                else config.thinking_mode == ThinkingMode.ENABLED
-            ),
-            reasoning_format=self._reasoning_format_for_prompt(
-                config, renderer, input_ids
-            ),
+        enable_thinking = (
+            None
+            if config.thinking_mode == ThinkingMode.ADAPTIVE
+            else config.thinking_mode == ThinkingMode.ENABLED
         )
+        if not renderer.try_finalize_chat_completion_response_format(
+            request, config, enable_thinking, input_ids
+        ):
+            self._apply_renderer_chat_constraints(renderer, request, config)
+            config.add_thinking_params(
+                self.tokenizer,
+                self.generate_env_config,
+                enable_thinking=enable_thinking,
+                reasoning_format=self._reasoning_format_for_prompt(
+                    config, renderer, input_ids
+                ),
+            )
         if request.debug_info:
             config.return_output_ids = True
         return config
@@ -518,7 +537,10 @@ class OpenaiEndpoint(object):
         aux_info = None
         extra_outputs = None
         async for response in choice_generator:
-            if len(response.choices) != len(all_choices):
+            if not response.choices and response.usage is not None:
+                # The final usage-only stream frame does not replace choices.
+                pass
+            elif len(response.choices) != len(all_choices):
                 if all_choices == []:
                     all_choices = [
                         ChatCompletionResponseChoice(
@@ -705,8 +727,14 @@ class OpenaiEndpoint(object):
         renderer = (
             self.template_renderer if chat_request.user_template else self.chat_renderer
         )
+        self._validate_renderer_tool_choice(chat_request, renderer)
+        prefix_validated = self.chat_renderer.validate_chat_completion_prefix(
+            chat_request
+        )
         is_partial = bool(chat_request.partial) or (
-            len(chat_request.messages) > 0 and bool(chat_request.messages[-1].partial)
+            not prefix_validated
+            and bool(chat_request.messages)
+            and bool(chat_request.messages[-1].partial)
         )
         if is_partial and renderer.in_think_mode(chat_request):
             raise FtRuntimeException(
@@ -950,8 +978,7 @@ class OpenaiEndpoint(object):
                 )
             chat_request.stream = False
             gen_input, generate_config = self._prepare_chat_input(
-                request_ids[i] if request_ids is not None else base_request_id + i,
-                chat_request,
+                request_ids[i] if request_ids is not None else base_request_id + i, chat_request
             )
             generate_config.is_streaming = False
             if frontend_metric_observer is not None:

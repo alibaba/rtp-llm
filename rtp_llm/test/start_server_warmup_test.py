@@ -114,7 +114,7 @@ class StartupRealWarmupTest(unittest.TestCase):
 
     def test_warmup_uses_resolved_model_length(self):
         config = SimpleNamespace(
-            model_args=SimpleNamespace(max_seq_len=None),
+            model_args=SimpleNamespace(model_type="deepseek_v4", max_seq_len=None),
             sp_config=SimpleNamespace(type=SpeculativeType.MTP, gen_num_per_cycle=3),
             kv_cache_config=SimpleNamespace(
                 seq_size_per_block=128, reserve_block_ratio=5
@@ -182,6 +182,7 @@ class StartupRealWarmupTest(unittest.TestCase):
 
     def test_warmup_fits_smallest_backend_with_speculative_margin(self):
         config = SimpleNamespace(
+            model_args=SimpleNamespace(model_type="deepseek_v4"),
             sp_config=SimpleNamespace(type=SpeculativeType.MTP, gen_num_per_cycle=3),
             kv_cache_config=SimpleNamespace(
                 seq_size_per_block=128, reserve_block_ratio=5
@@ -254,6 +255,7 @@ class StartupRealWarmupTest(unittest.TestCase):
 
     def test_warmup_rejects_missing_or_unusable_backend_capacity(self):
         config = SimpleNamespace(
+            model_args=SimpleNamespace(model_type="deepseek_v4"),
             sp_config=SimpleNamespace(type=SpeculativeType.NONE, gen_num_per_cycle=0),
             kv_cache_config=SimpleNamespace(
                 seq_size_per_block=128, reserve_block_ratio=5
@@ -410,6 +412,60 @@ class StartupRealWarmupTest(unittest.TestCase):
                 start_server._get_startup_real_warmup_speculative_reserve_step(dflash),
                 9,
             )
+
+    def test_k3_prefill_entry_only_and_both_switches_required(self):
+        config = SimpleNamespace(
+            runtime_config=SimpleNamespace(warm_up=True, model_warm_up=True),
+            role_config=SimpleNamespace(role_type=RoleType.PREFILL),
+            parallelism_config=SimpleNamespace(
+                world_rank=0, world_size=8, pp_size=1, dp_size=2, tp_size=4
+            ),
+            model_args=SimpleNamespace(model_type="kimi_k3"),
+        )
+        self.assertTrue(start_server._should_run_startup_real_warmup(config))
+        config.parallelism_config.world_rank = 1
+        self.assertFalse(start_server._should_run_startup_real_warmup(config))
+        config.parallelism_config.world_rank = 0
+        config.role_config.role_type = RoleType.DECODE
+        self.assertFalse(start_server._should_run_startup_real_warmup(config))
+        config.role_config.role_type = RoleType.PREFILL
+        config.runtime_config.model_warm_up = False
+        self.assertFalse(start_server._should_run_startup_real_warmup(config))
+
+    def test_legacy_timeout_only_applies_to_dsv4(self):
+        with patch.dict("os.environ", DSV4_STARTUP_REAL_WARMUP_TIMEOUT_S="12.5"):
+            self.assertEqual(
+                start_server._get_startup_real_warmup_timeout_s("deepseek_v4"), 12.5
+            )
+            for model_type in ("kimi_k3", "kimi_k31"):
+                with self.subTest(model_type=model_type):
+                    self.assertEqual(
+                        start_server._get_startup_real_warmup_timeout_s(model_type),
+                        start_server.STARTUP_REAL_WARMUP_TIMEOUT_S,
+                    )
+
+    def test_real_warmup_only_enables_dsv4_and_k3_family_targets(self):
+        config = SimpleNamespace(
+            runtime_config=SimpleNamespace(warm_up=True, model_warm_up=True),
+            role_config=SimpleNamespace(role_type=RoleType.PREFILL),
+            parallelism_config=SimpleNamespace(world_rank=0, world_size=1, tp_size=1),
+            model_args=SimpleNamespace(model_type="deepseek_v4"),
+        )
+        for model_type, expected in (
+            ("deepseek_v4", True),
+            ("kimi_k3", True),
+            ("kimi_k31", True),
+            ("deepseek_v4_mtp", False),
+            ("kimi_k3_mtp", False),
+            ("kimi_k31_mtp", False),
+            ("custom_model", False),
+            ("", False),
+        ):
+            with self.subTest(model_type=model_type):
+                config.model_args.model_type = model_type
+                self.assertEqual(
+                    start_server._should_run_startup_real_warmup(config), expected
+                )
 
 
 if __name__ == "__main__":

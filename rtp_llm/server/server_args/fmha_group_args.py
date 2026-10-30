@@ -7,6 +7,14 @@ def init_fmha_group_args(parser, fmha_config):
     ##############################################################################################################
     fmha_group = parser.add_argument_group("FMHA")
     fmha_group.add_argument(
+        "--prefill_kv_workspace_budget_bytes",
+        env_name="PREFILL_KV_WORKSPACE_BUDGET_BYTES",
+        bind_to=(fmha_config, "prefill_kv_workspace_budget_bytes"),
+        type=int,
+        default=6 * 1024**3,
+        help="Prefill 展开 KV 工作区预算（字节），默认 %(default)s。SM10x BF16 MLA 可按需扩大默认预算。",
+    )
+    fmha_group.add_argument(
         "--deterministic_gemm",
         env_name="DETERMINISTIC_GEMM",
         bind_to=(fmha_config, "deterministic_gemm"),

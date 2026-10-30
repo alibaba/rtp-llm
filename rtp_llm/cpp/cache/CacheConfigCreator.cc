@@ -471,9 +471,7 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
                                              const ParallelismConfig&                         parallelism_config,
                                              const KVCacheConfig&                             kv_cache_config,
                                              const std::optional<SpeculativeExecutionConfig>& sp_config,
-                                             const ModelConfig*                               draft_model_config,
-                                             bool                                             is_mtp,
-                                             bool                                             is_eagle) {
+                                             const ModelConfig*                               draft_model_config) {
     RTP_LLM_CHECK_WITH_INFO(draft_model_config == nullptr || sp_config.has_value(),
                             "draft cache configuration requires speculative execution configuration");
     RTP_LLM_CHECK_WITH_INFO(
@@ -488,14 +486,8 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
         const StageLayerRange draft_range{0, static_cast<uint32_t>(draft_model_config->num_layers)};
         auto                  draft =
             createBasicConfig(*draft_model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, draft_range);
-        // DSpARK/DFlash are single multi-layer block-draft models; gamma is
-        // the proposal width, not a count of independent one-layer modules.
-        int num_mtp_modules = is_mtp && !is_eagle && !isBlockDraftType(sp_config->type) ? gen_num_per_cycle : 1;
-        RTP_LLM_CHECK_WITH_INFO(num_mtp_modules > 0, "draft cache configuration requires at least one module");
-        config.mtp_sub_configs.reserve(static_cast<size_t>(num_mtp_modules));
-        for (int module = 0; module < num_mtp_modules; ++module) {
-            config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, module, config.layer_num));
-        }
+        // Proposal depth does not change the single draft module reused by the executor.
+        config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, /*module_index=*/0, config.layer_num));
     }
     resolvePoolBlockWeights(config, kv_cache_config.kv_cache_pool_block_weights, parallelism_config.pp_size);
     return config;

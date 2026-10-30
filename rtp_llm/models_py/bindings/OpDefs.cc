@@ -114,6 +114,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readonly("kv_cache", &PyModelInitResources::kv_cache, "KV cache for all layers")
         .def_readonly("is_speculative", &PyModelInitResources::is_speculative)
         .def_readonly("is_decode_role", &PyModelInitResources::is_decode_role)
+        .def_readonly("mtp_draft_update_fixed_width", &PyModelInitResources::mtp_draft_update_fixed_width)
         .def_readonly("max_context_batch_size", &PyModelInitResources::max_context_batch_size);
 
     pybind11::class_<caffe2::TypeMeta>(m, "TypeMeta").def(pybind11::init<>());
@@ -179,6 +180,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("is_cuda_graph", &PyAttentionInputs::is_cuda_graph)
         .def_readwrite("is_target_verify", &PyAttentionInputs::is_target_verify)
         .def_readwrite("is_draft_extend", &PyAttentionInputs::is_draft_extend)
+        .def_readwrite("valid_token_mask", &PyAttentionInputs::valid_token_mask)
         .def_readwrite("linear_replay", &PyAttentionInputs::linear_replay)
         .def_readwrite("prefix_lengths", &PyAttentionInputs::prefix_lengths)
         .def_readwrite("sequence_lengths", &PyAttentionInputs::sequence_lengths)
@@ -196,6 +198,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("total_tokens", &PyAttentionInputs::total_tokens)
         .def_readwrite("padding_offset", &PyAttentionInputs::padding_offset)
         .def_readwrite("is_s_padded", &PyAttentionInputs::is_s_padded)
+        .def_readwrite("is_warmup", &PyAttentionInputs::is_warmup)
         .def_readonly("prefix_lengths_device", &PyAttentionInputs::prefix_lengths_device)
         .def_readwrite("sequence_lengths_plus_1_device", &PyAttentionInputs::sequence_lengths_plus_1_device)
         .def_readonly("input_lengths_device", &PyAttentionInputs::input_lengths_device)
@@ -278,6 +281,7 @@ void registerPyOpDefs(pybind11::module& m) {
              pybind11::arg("multimodal_inputs")     = PyMultimodalInputs(),
              pybind11::arg("attention_inputs")      = PyAttentionInputs(),
              pybind11::arg("bert_embedding_inputs") = BertEmbeddingInputs())
+        .def_readwrite("prefill_padding_tokens", &PyModelInputs::prefill_padding_tokens)
         .def_readwrite("need_all_logits", &PyModelInputs::need_all_logits)
         .def_readwrite("need_all_hidden_states", &PyModelInputs::need_all_hidden_states)
         .def_readwrite("engram_token_windows", &PyModelInputs::engram_token_windows)

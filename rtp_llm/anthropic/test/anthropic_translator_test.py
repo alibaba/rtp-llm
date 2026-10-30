@@ -556,6 +556,7 @@ class AnthropicTranslatorTest(TestCase):
         )
         oai = translate_anthropic_request(count_req)
         self.assertEqual((oai.max_tokens, oai.parallel_tool_calls), (None, False))
+        self.assertIsNone(oai.top_p)
         self.assertEqual(
             [m.role for m in oai.messages],
             [
@@ -937,6 +938,27 @@ class AnthropicTranslatorTest(TestCase):
             asyncio.run(
                 self._collect_stream(AnthropicStreamTranslator(model="m"), cancel_gen())
             )
+
+    def test_streaming_reports_prompt_usage_when_it_arrives_after_content(self):
+        events = self._run_stream(
+            [
+                _stream_chunk(DeltaMessage(reasoning_content="think")),
+                _stream_chunk(
+                    DeltaMessage(content="answer"),
+                    usage=UsageInfo(
+                        prompt_tokens=10,
+                        completion_tokens=3,
+                        prompt_tokens_details=PromptTokensDetails(cached_tokens=2),
+                    ),
+                ),
+            ],
+            model="m",
+        )
+        self.assertEqual(events[-2][0], "message_delta")
+        self.assertEqual(
+            events[-2][1]["usage"],
+            {"input_tokens": 8, "cache_read_input_tokens": 2, "output_tokens": 3},
+        )
 
     def test_usage_and_tool_arg_helpers(self):
         self.assertEqual(

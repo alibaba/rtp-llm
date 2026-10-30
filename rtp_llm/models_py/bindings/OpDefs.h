@@ -262,9 +262,10 @@ private:
 
 struct PyModelInitResources {
     std::optional<KVCache> kv_cache;
-    bool                   is_speculative         = false;
-    bool                   is_decode_role         = false;
-    int64_t                max_context_batch_size = 1;
+    bool                   is_speculative               = false;
+    bool                   is_decode_role               = false;
+    int64_t                max_context_batch_size       = 1;
+    bool                   mtp_draft_update_fixed_width = true;
 };
 
 struct PyCacheStoreInputs {
@@ -343,6 +344,8 @@ struct PyAttentionInputs {
 
     std::optional<PyPrefillCudaGaphCopyParams> prefill_cuda_graph_copy_params;
     bool                                       is_s_padded = false;
+    // Warmup/fake inputs may alias reserved block zero; graph padding alone may not.
+    bool is_warmup = false;
     // Device-side mirrors of host tensors, managed by C++ for fused D2D copy in CUDA graph.
     torch::Tensor prefix_lengths_device;
     torch::Tensor sequence_lengths_plus_1_device;
@@ -350,6 +353,7 @@ struct PyAttentionInputs {
     torch::Tensor decode_cu_seqlens_device;
 
     // CUDA Graph mode flags
+    torch::Tensor valid_token_mask;
     bool is_cuda_graph = false;  // True when running in CUDA graph mode (capture or replay)
 
     std::optional<PyContextParallelParams> context_parallel_info;
@@ -400,6 +404,9 @@ struct PyModelInputs {
 
     // Internal homogeneous-batch signal; not part of the Generate RPC/config surface.
     bool capture_hidden_states = false;
+
+    // Eager SP prompt prefill appends one dummy request for these token rows.
+    int64_t prefill_padding_tokens = 0;
 
     /** PP boundary tensors received from the upstream stage; empty under pp_size=1. */
     PPIntermediates pp_intermediates;

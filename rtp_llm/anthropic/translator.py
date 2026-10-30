@@ -356,7 +356,7 @@ def translate_anthropic_request(request: AnthropicRequestType) -> ChatCompletion
         chat_template_kwargs=chat_template_kwargs,
         extra_configs=extra_configs,
         temperature=request.temperature,
-        top_p=request.top_p if request.top_p is not None else 1.0,
+        top_p=request.top_p,
         top_k=request.top_k,
         max_tokens=request.max_tokens,
         stop=list(request.stop_sequences) if request.stop_sequences else [],
@@ -732,7 +732,7 @@ class AnthropicStreamTranslator:
         events: List[str] = []
         if chunk.usage is not None:
             self._latest_usage = chunk.usage
-            if self._initial_usage is None:
+            if not self._started and self._initial_usage is None:
                 self._initial_usage = chunk.usage
 
         choice = chunk.choices[0] if chunk.choices else None
@@ -869,11 +869,10 @@ class AnthropicStreamTranslator:
         stop_reason, stop_sequence = _map_stop_reason(
             self._finish_reason, self._emitted_tool_use, self._matched_stop_sequence
         )
-        output_tokens = (
-            max(0, int(self._latest_usage.completion_tokens or 0))
-            if self._latest_usage is not None
-            else 0
-        )
+        final_usage = build_anthropic_usage(self._latest_usage)
+        usage = {"output_tokens": final_usage.output_tokens}
+        if self._initial_usage is None and self._latest_usage is not None:
+            usage = final_usage.model_dump(exclude_none=True)
         events.append(
             format_anthropic_sse(
                 "message_delta",
@@ -883,9 +882,7 @@ class AnthropicStreamTranslator:
                         "stop_reason": stop_reason,
                         "stop_sequence": stop_sequence,
                     },
-                    "usage": {
-                        "output_tokens": output_tokens,
-                    },
+                    "usage": usage,
                 },
             )
         )

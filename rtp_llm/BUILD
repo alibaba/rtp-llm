@@ -305,6 +305,7 @@ py_library(
         "models/**/*.py",
     ], exclude=["models/test/*.py"]),
     deps = [
+        ":xgrammar",
         ":sentencepiece",
         ":sentence-transformers",
         ":transformers",
@@ -827,6 +828,8 @@ whl_reqs_frontend = [
     # The PPU vendor lock pins the transformers 4.57.1 family and carries no
     # xgrammar; mirror it so the frontend wheel metadata matches its lock.
     "@//:using_ppu": ["transformers==4.57.1"],
+    "@//:using_cuda13_x86": ["transformers==5.2.0", "xgrammar==0.2.8"],
+    "@//:using_cuda13_arm": ["transformers==5.2.0", "xgrammar==0.2.8"],
     "//conditions:default": ["transformers==5.2.0", "xgrammar==0.2.5"],
 })
 
@@ -870,8 +873,11 @@ whl_reqs_dash_sc_grpc = [
     "grpcio>=1.57.0",
     "jsonschema==4.26.0",
     "protobuf>=4.25",
-    "xgrammar==0.2.5",
-]
+] + select({
+    "@//:using_cuda13_x86": ["xgrammar==0.2.8"],
+    "@//:using_cuda13_arm": ["xgrammar==0.2.8"],
+    "//conditions:default": ["xgrammar==0.2.5"],
+})
 
 py_wheel(
     name = "rtp_llm_dash_sc_grpc_whl",

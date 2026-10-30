@@ -150,8 +150,9 @@ struct FMHAConfig {
     // Default off: Triton PA on ROCm regressed vs ASM PA after the rocm_impl
     // refactor. Set to true to select Triton for decode and no-prefix prefill;
     // the latter is the ROCm generation-prefill graph-capable backend.
-    bool        use_triton_pa  = false;
-    int64_t     absorb_opt_len = 1024;
+    bool        use_triton_pa                     = false;
+    int64_t     absorb_opt_len                    = 1024;
+    int64_t     prefill_kv_workspace_budget_bytes = int64_t{6} << 30;
     std::string to_string() const;
 };
 
@@ -371,6 +372,7 @@ struct MoeConfig {
     int         ll_num_max_token           = 0;
     std::string moe_strategy               = "auto";
     std::string fp4_moe_op                 = "auto";
+    bool        shared_expert_weight_shard = false;
     std::string to_string() const;
 };
 
