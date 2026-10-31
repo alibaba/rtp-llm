@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include "rtp_llm/models_py/bindings/cuda/CudaBatchCopy.h"
 #include <stdexcept>
 #include <unordered_map>
 #include <cuda_runtime.h>
@@ -435,6 +436,7 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
     bool buffer_safe = true;
     try {
 #if CUDART_VERSION >= 13000
+        std::unique_lock<std::mutex> submit_lock(cudaBatchSubmitMutex(params.device_index));
         buffer_safe = false;
         auto submit_error =
             cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, stream);
@@ -445,10 +447,12 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
             mutable_srcs.push_back(const_cast<void*>(src));
         }
         size_t     fail_idx     = 0;
+        std::unique_lock<std::mutex> submit_lock(cudaBatchSubmitMutex(params.device_index));
         buffer_safe = false;
         auto submit_error = cudaMemcpyBatchAsync(
             dsts.data(), mutable_srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, stream);
 #endif
+        submit_lock.unlock();
         submit_error = copyCudaResult("batch_submit", submit_error);
         if (submit_error != cudaSuccess) {
             RTP_LLM_LOG_WARNING("execBatchedMemoryCopy failed phase=submit device=%d stream=%p tiles=%zu error_code=%d "

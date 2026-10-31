@@ -108,6 +108,7 @@ cc_library(
 
 cc_library(
     name = "no_block_copy",
+    hdrs = ["CudaBatchCopy.h"],
     srcs = ["NoBlockCopy.cc"],
     copts = copts(),
     deps = [
@@ -252,6 +253,7 @@ cc_library(
 
 cc_library(
     name = "crc_block_copy",
+    hdrs = ["CudaBatchCopy.h"],
     srcs = ["CrcBlockCopy.cu"],
     copts = cuda_copts(),
     deps = [
