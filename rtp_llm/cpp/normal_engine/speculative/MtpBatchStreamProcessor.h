@@ -42,7 +42,8 @@ public:
 
     absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                                const MergedOutput&                          draft_prefill_output) const;
+                                const MergedOutput&                          draft_prefill_output,
+                                bool                                         draft_probs_owned = false) const;
 
     absl::Status dispatchPrefill(const StreamGroups&      stream_groups,
                                  const MergedOutput&      prefill_output,
@@ -53,7 +54,7 @@ public:
     absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                 const MergedOutput&                          draft_prefill_output,
-                                MtpTargetLogprobs                            target_logprobs) const;
+                                MtpTargetLogprobs                            target_logprobs, bool draft_probs_owned = false) const;
 
     void finalizeDecodeTargetLogprobs(const StreamGroups&                          stream_groups,
                                       const speculative::SpeculativeSamplerOutput& spec_decode_output,
@@ -184,7 +185,7 @@ protected:
                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                      const MergedOutput&                          draft_prefill_output,
                                      MtpTargetLogprobs&                           target_logprobs,
-                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const;
+                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos, bool draft_probs_owned) const;
 
     void gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const;
 
