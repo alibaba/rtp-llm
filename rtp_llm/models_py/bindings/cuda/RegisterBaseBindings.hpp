@@ -250,6 +250,13 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("workspace"),
                   py::arg("k"),
                   py::arg("max_seq_len"));
+    rtp_ops_m.def("topk_v3_k128",
+                  &topk_v3_k128,
+                  "MiniMax-M3Pro unordered Top128 with values",
+                  py::arg("scores"),
+                  py::arg("output_indices"),
+                  py::arg("output_values"),
+                  py::arg("max_seq_len"));
 #endif  // !USE_PPU
 
     // Vendored from vLLM (csrc/sampler.cu::top_k_per_row_prefill).

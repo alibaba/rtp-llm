@@ -217,6 +217,13 @@ class QuantizationConfig(ABC):
 
         if quant_config is None:
             return None
+        if quant_method == "mxfp8":
+            block_size = quant_config.get("weight_block_size")
+            if block_size != [1, 32]:
+                raise ValueError(
+                    f"MXFP8 weight_block_size must be [1, 32], got {block_size!r}"
+                )
+            return Fp8MxBlockWiseQuantConfig(is_quanted=True)
         group_size = quant_config["group_size"] if "group_size" in quant_config else 0
         bits = quant_config["bits"] if "bits" in quant_config else 0
         if quant_method == "fp8":
@@ -562,6 +569,33 @@ class Fp8BlockWiseQuantConfig(QuantizationConfig):
     @classmethod
     def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
         return Fp8BlockWiseQuantConfig(**config)
+
+
+class Fp8MxBlockWiseQuantConfig(QuantizationConfig):
+    """MXFP8 E4M3 weights with UE8M0 scales per 32 elements."""
+
+    def __init__(self, is_quanted: bool = True):
+        super().__init__(bits=8, group_size=128, is_quanted=is_quanted)
+        self.mx_block_size = 32
+        self.weight_block_size = [1, 32]
+
+    @classmethod
+    def get_method(cls) -> str:
+        return "MXFP8"
+
+    @classmethod
+    def get_algo(cls) -> str:
+        return "fp8"
+
+    def get_supported_compute_dtypes(self) -> List[torch.dtype]:
+        return [torch.bfloat16]
+
+    def get_supported_kv_cache_dtypes(self) -> List[torch.dtype]:
+        return [torch.float8_e4m3fn]
+
+    @classmethod
+    def _from_config(cls, config: Dict[str, Any]) -> "QuantizationConfig":
+        return cls(is_quanted=config.get("is_quanted", True))
 
 
 class CompressedTensorsQuantConfig(QuantizationConfig):

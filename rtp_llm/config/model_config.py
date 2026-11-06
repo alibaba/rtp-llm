@@ -10,6 +10,7 @@ from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.config.quant_config import (
     CompressedW4A8Int4PerChannelQuantConfig,
     Fp8BlockWiseQuantConfig,
+    Fp8MxBlockWiseQuantConfig,
     ModelOptFp4Config,
     MXFp4QuarkQuantConfig,
     QuantizationConfig,
@@ -162,6 +163,9 @@ class ModelConfig(CppModelConfig):
         "phy2log_path",
         "lora_infos",
         "headwise_config",
+        "m3pro_sparse_config",
+        "prepacked_nvfp4_moe",
+        "swiglu_alpha",
     }
 
     # Known C++ ModelConfig members (from ModelConfig.h)
@@ -872,7 +876,9 @@ class ModelConfig(CppModelConfig):
                 )
 
         # Apply quantization-specific overrides
-        if quant_config and isinstance(quant_config, Fp8BlockWiseQuantConfig):
+        if quant_config and isinstance(
+            quant_config, (Fp8BlockWiseQuantConfig, Fp8MxBlockWiseQuantConfig)
+        ):
             original_data_type = data_type
             data_type = WEIGHT_TYPE.BF16
             logging.info(
@@ -912,10 +918,10 @@ class ModelConfig(CppModelConfig):
                     "Setting attn_config.kv_cache_dtype to BASE (default, no fp8 kv_cache specified)"
                 )
 
-        if quant_config and quant_config.get_method().lower() == "fp8":
+        if quant_config and quant_config.get_method().lower() in ("fp8", "mxfp8"):
             self.attn_config.kv_cache_dtype = KvCacheDataType.FP8
             logging.info(
-                "Setting attn_config.kv_cache_dtype to FP8 based on quant_config.get_method().lower() == 'fp8'"
+                "Setting attn_config.kv_cache_dtype to FP8 based on FP8 quantization"
             )
 
         # Validate configuration with quant_config

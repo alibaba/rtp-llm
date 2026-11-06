@@ -1,9 +1,11 @@
 #include "topk_v3.h"
 #include "topk_v3.cuh"
 
+#include <ATen/MemoryOverlap.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 #include <torch/all.h>
 
 #include <algorithm>
@@ -73,7 +75,8 @@ struct Params {
     uint32_t max_seq_len;
 
     __device__ __forceinline__ TopKProblem problem(uint32_t row) const {
-        const int32_t requested_seq_len = lengths[row];
+        const int32_t requested_seq_len =
+            lengths == nullptr ? static_cast<int32_t>(max_seq_len) : lengths[row];
         const uint32_t seq_len = requested_seq_len <= 0
                                      ? 0u
                                      : min(static_cast<uint32_t>(requested_seq_len),
@@ -312,6 +315,26 @@ cudaError_t launch_topk(const Params& params,
     return error == cudaSuccess ? cudaGetLastError() : error;
 }
 
+__global__ void gather_topk128_values(const float* __restrict__ scores,
+                                      int32_t* __restrict__ indices,
+                                      float* __restrict__ values,
+                                      int64_t score_stride,
+                                      int64_t max_seq_len) {
+    const int64_t row = blockIdx.x;
+    const int64_t column = threadIdx.x;
+    if (column >= 128) {
+        return;
+    }
+    const int64_t offset = row * 128 + column;
+    const int32_t index = indices[offset];
+    const float value = index >= 0 && index < max_seq_len
+                            ? scores[row * score_stride + index]
+                            : -CUDART_INF_F;
+    const bool finite = value > -CUDART_INF_F && value < CUDART_INF_F;
+    indices[offset] = finite ? index : -1;
+    values[offset] = finite ? value : -CUDART_INF_F;
+}
+
 }  // namespace
 
 void topk_v3(const torch::Tensor& scores,
@@ -377,6 +400,74 @@ void topk_v3(const torch::Tensor& scores,
                                         params, k, max_seq_len, stream);
     TORCH_CHECK(error == cudaSuccess,
                 "DeepSeek V4 TopK launch failed: ", cudaGetErrorString(error));
+}
+
+void topk_v3_k128(const torch::Tensor& scores,
+                  torch::Tensor& output_indices,
+                  torch::Tensor& output_values,
+                  int64_t max_seq_len) {
+    constexpr int64_t k = 128;
+    TORCH_CHECK(scores.is_cuda() && output_indices.is_cuda() &&
+                    output_values.is_cuda(),
+                "scores and outputs must be CUDA tensors");
+    TORCH_CHECK(output_indices.device() == scores.device() &&
+                    output_values.device() == scores.device(),
+                "scores and outputs must share one CUDA device");
+    TORCH_CHECK(scores.dtype() == torch::kFloat32 &&
+                    output_indices.dtype() == torch::kInt32 &&
+                    output_values.dtype() == torch::kFloat32,
+                "expected FP32 scores/values and INT32 indices");
+    TORCH_CHECK(scores.dim() == 2 && scores.stride(1) == 1,
+                "scores must be a dense-last-dimension 2D tensor");
+    TORCH_CHECK(output_indices.dim() == 2 && output_indices.is_contiguous() &&
+                    output_indices.size(0) == scores.size(0) &&
+                    output_indices.size(1) == k,
+                "output_indices must have shape [rows,128]");
+    TORCH_CHECK(output_values.dim() == 2 && output_values.is_contiguous() &&
+                    output_values.sizes() == output_indices.sizes(),
+                "output_values must have shape [rows,128]");
+    at::assert_no_overlap(output_indices, scores);
+    at::assert_no_overlap(output_values, scores);
+    at::assert_no_overlap(output_values, output_indices);
+    TORCH_CHECK(max_seq_len >= k && max_seq_len <= scores.size(1),
+                "max_seq_len must be in [128,scores.size(1)]");
+    TORCH_CHECK(max_seq_len <= std::numeric_limits<int32_t>::max(),
+                "max_seq_len exceeds INT32 output-index range");
+    TORCH_CHECK(scores.size(0) <= std::numeric_limits<uint32_t>::max(),
+                "too many score rows for the CUDA dispatcher");
+    if (scores.size(0) == 0) {
+        return;
+    }
+
+    const c10::cuda::CUDAGuard device_guard(scores.device());
+    const Params params{
+        .scores = scores.data_ptr<float>(),
+        .lengths = nullptr,
+        .output = output_indices.data_ptr<int32_t>(),
+        .stride = scores.stride(0),
+        .batch = static_cast<uint32_t>(scores.size(0)),
+        .topk = static_cast<uint32_t>(k),
+        .max_seq_len = static_cast<uint32_t>(max_seq_len),
+    };
+    const auto stream = at::cuda::getCurrentCUDAStream(scores.get_device());
+    constexpr uintptr_t kVectorAlignment = 16;
+    const bool aligned_input =
+        (reinterpret_cast<uintptr_t>(params.scores) % kVectorAlignment == 0) &&
+        ((params.stride * sizeof(float)) % kVectorAlignment == 0);
+    cudaError_t error = aligned_input
+                            ? launch_topk<true>(params, k, max_seq_len, stream)
+                            : launch_topk<false>(params, k, max_seq_len, stream);
+    if (error == cudaSuccess) {
+        gather_topk128_values<<<params.batch, k, 0, stream>>>(
+            params.scores,
+            params.output,
+            output_values.data_ptr<float>(),
+            params.stride,
+            max_seq_len);
+        error = cudaGetLastError();
+    }
+    TORCH_CHECK(error == cudaSuccess,
+                "M3Pro TopK128 launch failed: ", cudaGetErrorString(error));
 }
 
 }  // namespace torch_ext

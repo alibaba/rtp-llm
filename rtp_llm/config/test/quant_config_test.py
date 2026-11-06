@@ -3,7 +3,12 @@ import os
 import tempfile
 import unittest
 
-from rtp_llm.config.quant_config import ModelOptFp4Config, QuantizationConfig
+from rtp_llm.config.quant_config import (
+    Fp8BlockWiseQuantConfig,
+    Fp8MxBlockWiseQuantConfig,
+    ModelOptFp4Config,
+    QuantizationConfig,
+)
 
 
 class QuantConfigTest(unittest.TestCase):
@@ -14,6 +19,29 @@ class QuantConfigTest(unittest.TestCase):
             ) as writer:
                 json.dump(config_json, writer)
             return QuantizationConfig.load_from_ckpt(checkpoint_path)
+
+    def test_mxfp8_checkpoint_block_geometry(self):
+        config = self._load_config(
+            {
+                "quantization_config": {
+                    "quant_method": "mxfp8",
+                    "weight_block_size": [1, 32],
+                }
+            }
+        )
+        self.assertIsInstance(config, Fp8MxBlockWiseQuantConfig)
+        self.assertNotIsInstance(config, Fp8BlockWiseQuantConfig)
+        self.assertEqual(config.weight_block_size, [1, 32])
+        self.assertEqual(config.get_algo(), "fp8")
+        with self.assertRaisesRegex(ValueError, "weight_block_size"):
+            self._load_config(
+                {
+                    "quantization_config": {
+                        "quant_method": "mxfp8",
+                        "weight_block_size": [128, 128],
+                    }
+                }
+            )
 
     @staticmethod
     def _grouped_modelopt_config():

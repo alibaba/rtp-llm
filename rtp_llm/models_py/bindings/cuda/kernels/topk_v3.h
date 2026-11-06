@@ -33,4 +33,11 @@ void topk_v3(const torch::Tensor& logits,
              int64_t k,
              int64_t max_seq_len);
 
+// Allocation-free unordered Top128 for M3Pro block scores. Scores must be
+// finite or -Inf padding; invalid selected entries are returned as -1/-Inf.
+void topk_v3_k128(const torch::Tensor& scores,
+                  torch::Tensor& output_indices,
+                  torch::Tensor& output_values,
+                  int64_t max_seq_len);
+
 }  // namespace torch_ext
