@@ -191,6 +191,41 @@ ShardLayout layoutFromSpec(const KVCacheSpecPtr& spec, const ParallelismConfig& 
 
 }  // namespace
 
+TEST(PlannerPipeline, OpaqueIndexerUsesNativeSpecAndWireLayout) {
+    auto             pc = makePc(1, CPRotateMethod::DISABLED, false);
+    SpecBuildContext ctx;
+    ctx.seq_size_per_block      = 128;
+    ctx.kernel_tokens_per_block = 128;
+    ctx.parallelism_config      = &pc;
+    KVCacheSpecDesc desc;
+    desc.tag              = kFullTag;
+    desc.cache_type       = KVCacheSpecType::OpaqueKV;
+    desc.entry_dtype      = DataType::TYPE_UINT8;
+    desc.entry_elems      = 132;
+    desc.entry_count_mode = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    auto spec             = SpecBuilder::build(desc, ctx);
+    EXPECT_EQ(spec->k_block_payload_bytes(), 128u * 132);
+    auto             layout = layoutFromSpec(spec, pc, CacheGroupType::FULL);
+    P2PShardLayoutPB wire;
+    encodeP2PShardLayout(layout, &wire);
+    ShardLayout received;
+    ASSERT_TRUE(decodeP2PShardLayout(wire, RoleType::PREFILL, received));
+    EXPECT_EQ(received.group(kFullTag).k_block_payload_bytes, 128u * 132);
+    EXPECT_EQ(received.group(kFullTag).kv_block_stride_bytes, layout.group(kFullTag).kv_block_stride_bytes);
+    auto src = pipeline({3, 5}, layout);
+    auto dst = pipeline({2, 6}, received);
+    for (auto* side : {&src, &dst}) {
+        side->stages.back().draft_shards = layout;
+        side->stages.back().layer_tags.push_back({kFullTag});
+    }
+    for (const auto& result : {KVCacheTransferPlanner::planStages(src, dst, "request"),
+                               KVCacheTransferPlanner::planStages(dst, src, "request")}) {
+        ASSERT_TRUE(result.ok()) << result.error.ToString();
+        ASSERT_FALSE(result.plan.routes.empty());
+        expectAllRouteBytesMatch(result.plan);
+    }
+}
+
 TEST(PlannerPipeline, CoversDifferentStageCutsInBothDirections) {
     const std::vector<std::pair<std::vector<int>, std::vector<int>>> cuts = {
         {{8}, {3, 5}}, {{3, 5}, {8}}, {{3, 5}, {2, 6}}, {{3, 5}, {2, 4, 2}}};

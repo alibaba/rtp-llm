@@ -9,8 +9,12 @@ mysql-connector-python
 flashinfer-python[cu13]==0.7.5+57f949b8.cu132
 flashinfer-cubin==0.7.5+57f949b8.cu132
 
+# MiniMax M3.1 CP Prefill FMHA; universal Python/JIT source wheel.
+https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/rtp-kernel/rtp_kernel_260722/fmha_sm100-0.1.1-py3-none-any.whl
+quack-kernels==0.4.1
+
 # Self-built wheels against torch 2.11+cu130; SHAs encoded in filename.
-deep-gemm==2.8.1+057ca59
+deep-gemm==2.8.2+522942a.cu132
 flash-mla==1.0.0+2e5429f
 # Preserve existing model KV formats through a separate namespace.
 flash-mla-legacy==1.0.0+92fd68b.rtp1
