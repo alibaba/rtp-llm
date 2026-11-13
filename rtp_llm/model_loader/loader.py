@@ -9,6 +9,7 @@ from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence
 import safetensors
 import torch
 import torch.nn.functional as F
+
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import Fp8PerChannelCompressedQuantConfig
 from rtp_llm.lora.lora_weights import LoRAWeights
@@ -60,7 +61,9 @@ class ModelLoader:
         # Some callers construct partial configs (and unit-test loaders bypass
         # __init__ entirely); a missing quant_config simply disables the
         # load-time W8A8 path.
-        self._load_time_w8a8 = is_load_time_w8a8(getattr(model_config, "quant_config", None))
+        self._load_time_w8a8 = is_load_time_w8a8(
+            getattr(model_config, "quant_config", None)
+        )
         if self._load_time_w8a8:
             if load_method not in (LoadMethod.AUTO, LoadMethod.SCRATCH):
                 raise ValueError(
@@ -944,7 +947,12 @@ class ModelLoader:
     def _apply_loaded_shapes(self, weight: ModelWeights):
         embedding_weight = weight.global_weights.get(W.embedding, None)
         if embedding_weight != None:
-            self._weights_info.model_config.embedding_size = embedding_weight.shape[0]
+            # Descriptor metadata also survives resident attach: tensor Python
+            # attributes do not survive the out-of-process storage round trip.
+            self._weights_info.model_config.embedding_size = (
+                getattr(self._weights_info, "embedding_vocab_size", None)
+                or embedding_weight.shape[0]
+            )
             logging.info(
                 f"embedding_size is {self._weights_info.model_config.embedding_size}, vocab size is {self._weights_info.model_config.vocab_size}"
             )
