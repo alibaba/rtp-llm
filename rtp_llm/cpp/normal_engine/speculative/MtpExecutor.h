@@ -109,6 +109,11 @@ public:
                                                             int64_t                             kernel_width,
                                                             int64_t                             max_accept_length);
 
+    bool supportsCoordinatedSchedule() const {
+        return !is_block_draft_ && propose_step_ >= 1 && propose_step_ <= 4 && !useStreamAsync() && !useDropBroadSync()
+               && !useAsyncDeviceState() && !useDeviceInput();
+    }
+
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
     static bool v41AsyncCacheReservationAllowed(const std::string& model_type,
