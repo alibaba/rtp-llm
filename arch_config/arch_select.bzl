@@ -168,9 +168,9 @@ def whl_deps():
             "deep-ep==2.1.0+a56d615",
             "fast-hadamard-transform@https://rtp-maga.oss-cn-zhangjiakou.aliyuncs.com/whls/fast_hadamard/fast_hadamard_transform-1.1.0-cp310-cp310-linux_x86_64.whl",
             "flash_attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1",
-            # Unified rtp_kernel from cuda_extension feat/port-nvfp4-xqa@94fd20eb;
-            # NVFP4 mm only (no XQA wrappers).
-            "rtp-kernel==0.1.0+94fd20eb.cu132",
+            # Unified rtp_kernel from cuda_extension opt/gr-mixer-sm120-20261112@70c18067;
+            # NVFP4 mm and SM120 fused GR mixer.
+            "rtp-kernel==0.1.0+70c18067.cu132",
             # fastsafetensors / fast_safetensors rebuilt against torch 2.11+cu130
             # Project name `fast-safetensors`; import name
             # `fast_safetensors`.  Required by --load_method fastsafetensors smokes.
@@ -187,7 +187,7 @@ def whl_deps():
             "flash-mla==1.0.0+2e5429f",
             "flash-mla-legacy==1.0.0+92fd68b.rtp1",
             "deep-ep==2.1.0+a56d615",
-            "rtp-kernel==0.1.0+94fd20eb.cu132",
+            "rtp-kernel==0.1.0+70c18067.cu132",
             "fast-safetensors==0.7.4.dev0+torch2.11.0.cu130.aone67401633",
             "fastsafetensors==0.3.4.dev20260908+ali.fuseshm.gfb2c381b.aone70048596",
             "tilelang==0.1.15+cuda.gita35f8ddf",
