@@ -532,6 +532,9 @@ void StreamCacheResource::publishReuseLengths(int total, int host, int disk, int
 
 // TODO(xinfei.sxf) 保证这个函数的原子性
 absl::Status StreamCacheResource::initKVBlock() {
+    if (stream_->hasPendingMultimodal()) {
+        return absl::UnavailableError("multimodal identities are not ready for KV lookup");
+    }
     configureWritebackRetention();
     RTP_LLM_PROFILE_FUNCTION();
     // Decode side: first malloc should NOT use device cache, regardless of runtime config.
