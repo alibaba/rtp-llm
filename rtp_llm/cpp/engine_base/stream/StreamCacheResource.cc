@@ -198,16 +198,18 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
     try {
         // A shape such as [0] describes an empty tensor, not a proposal.
         // Decode before checking numel so malformed shapes/bytes still fail.
-        probs  = TensorPbConvert::pbToTorch(payload.propose_probs);
+        if (!payload.propose_token_ids_are_point_mass) {
+            probs = TensorPbConvert::pbToTorch(payload.propose_probs);
+        }
         hidden = TensorPbConvert::pbToTorch(payload.propose_hidden);
     } catch (const std::exception& error) {
         stream->reportErrorWithoutLock(ErrorCode::P2P_CONNECTOR_LOAD_FROM_PREFILL_FAILED,
                                        std::string("invalid P2P speculative tensor: ") + error.what());
         return;
     }
-    const bool has_probs  = probs.numel() > 0;
+    const bool has_probs  = probs.defined() && probs.numel() > 0;
     const bool has_hidden = hidden.numel() > 0;
-    if (!payload.propose_tokens.empty() || has_probs || has_hidden) {
+    if (!payload.propose_tokens.empty() || has_probs || has_hidden || payload.propose_token_ids_are_point_mass) {
         if (payload.propose_tokens.size() < 2) {
             stream->setContainProposeToken(false);
             stream->setProposeToken({});
@@ -232,7 +234,10 @@ void applyP2PSideChannel(const P2PSideChannelPayload& payload, GenerateStream* s
                    payload.propose_tokens.data(),
                    payload.propose_tokens.size() * sizeof(int));
             // Wire snapshots are CPU-owned; speculative execution consumes device tensors.
-            output->all_probs     = probs.to(torch::kCUDA);
+            output->token_ids_are_point_mass = payload.propose_token_ids_are_point_mass;
+            if (!payload.propose_token_ids_are_point_mass) {
+                output->all_probs = probs.to(torch::kCUDA);
+            }
             output->hidden_states = hidden.to(torch::kCUDA);
             output->tensors_holder.emplace_back(std::move(probs));
             output->tensors_holder.emplace_back(std::move(hidden));

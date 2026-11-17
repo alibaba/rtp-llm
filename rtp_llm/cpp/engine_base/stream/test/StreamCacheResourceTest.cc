@@ -3780,6 +3780,28 @@ TEST_F(StreamCacheResourceTest, testP2PHandoffRestoresNonemptyMtpProposal) {
     EXPECT_TRUE(torch::equal(output->hidden_states.cpu(), data.propose_hidden));
 }
 
+TEST_F(StreamCacheResourceTest, testP2PHandoffRestoresPointMassMtpProposal) {
+    prepareResource(/*reuse_cache=*/true, RoleType::DECODE);
+    stream_->generateConfig()->pd_separation = true;
+    PrefillResultStore::SideChannelData data;
+    data.has_first_token                  = true;
+    data.first_token_id                   = 7;
+    data.propose_tokens                   = {7, 8};
+    data.propose_token_ids_are_point_mass = true;
+    data.propose_hidden                   = torch::ones({1, 4}, torch::kFloat16);
+    P2PConnectorStartLoadResponsePB response;
+    ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
+    ASSERT_EQ(response.payload().tensors().count("propose_probs"), 0u);
+    completeP2PSideChannel(std::move(response));
+    ASSERT_FALSE(stream_->hasError());
+    ASSERT_NE(stream_->getSPOutputBuffer(), nullptr);
+    const auto output = stream_->getSPOutputBuffer();
+    EXPECT_TRUE(output->token_ids_are_point_mass);
+    EXPECT_FALSE(output->all_probs.defined());
+    EXPECT_TRUE(torch::equal(output->tokens, torch::tensor({{7, 8}}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(output->hidden_states.cpu(), data.propose_hidden));
+}
+
 TEST_F(StreamCacheResourceTest, testP2PRngHandoffContinuesPrefillRandomSequence) {
     for (bool advance : {false, true}) {
         prepareResource(/*reuse_cache=*/true, RoleType::DECODE);

@@ -650,8 +650,9 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
             }
             auto sp_output_buffer = getSPOutputBuffer();
             if (sp_output_buffer) {
+                side_data.propose_token_ids_are_point_mass = sp_output_buffer->token_ids_are_point_mass;
                 auto propose_probs_cpu =
-                    sp_output_buffer->all_probs.defined() ?
+                    sp_output_buffer->all_probs.defined() && !sp_output_buffer->token_ids_are_point_mass ?
                         (sp_output_buffer->all_probs.is_cuda() ? sp_output_buffer->all_probs.cpu() :
                                                                  sp_output_buffer->all_probs) :
                         torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat32));

@@ -260,6 +260,7 @@ void DecodeLoadHelper::Result::parseSideChannelPayload(P2PSideChannelPayload& si
         side_channel_payload.remote_reuse_len = payload.remote_reuse_len();
         side_channel_payload.memory_reuse_len = payload.memory_reuse_len();
         side_channel_payload.disk_reuse_len   = payload.disk_reuse_len();
+        side_channel_payload.propose_token_ids_are_point_mass     = payload.propose_token_ids_are_point_mass();
         side_channel_payload.multimodal_lengths =
             std::map<int, int>(payload.multimodal_lengths().begin(), payload.multimodal_lengths().end());
         side_channel_payload.has_data         = true;

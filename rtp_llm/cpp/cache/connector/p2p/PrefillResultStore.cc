@@ -143,6 +143,7 @@ grpc::Status PrefillResultStore::fillStartLoadResponsePayload(const SideChannelD
         payload->set_remote_reuse_len(data.remote_reuse_len);
         payload->set_memory_reuse_len(data.memory_reuse_len);
         payload->set_disk_reuse_len(data.disk_reuse_len);
+        payload->set_propose_token_ids_are_point_mass(data.propose_token_ids_are_point_mass);
         for (const auto& [type, length] : data.multimodal_lengths) {
             (*payload->mutable_multimodal_lengths())[type] = length;
         }
@@ -178,7 +179,9 @@ grpc::Status PrefillResultStore::fillStartLoadResponsePayload(const SideChannelD
             }
             TensorPbConvert::torchToPb((*payload->mutable_tensors())[name].mutable_tensor(), tensor);
         };
-        fill_tensor("propose_probs", data.propose_probs);
+        if (!data.propose_token_ids_are_point_mass) {
+            fill_tensor("propose_probs", data.propose_probs);
+        }
         fill_tensor("propose_hidden", data.propose_hidden);
         for (const auto& [name, tensor] : data.first_token_tensors) {
             if (!tensor.defined() || !tensor.device().is_cpu()) {

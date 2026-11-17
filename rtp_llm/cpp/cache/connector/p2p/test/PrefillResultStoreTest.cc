@@ -216,6 +216,25 @@ TEST_F(PrefillResultStoreTest, FillsTokenReuseMtpAndFirstTokenTensors) {
     EXPECT_EQ(payload.tensors().at("first_token_logits").tensor().shape_size(), 2);
 }
 
+TEST_F(PrefillResultStoreTest, PointMassProposalOmitsDenseProbabilitiesAndResetsOnReuse) {
+    EXPECT_EQ(SideChannelPayloadPB::kProposeTokenIdsArePointMassFieldNumber, 21);
+    auto result           = data();
+    result.propose_tokens = {7, 8};
+    result.propose_probs  = torch::ones({1, 4}, torch::kFloat32);
+    result.propose_hidden = torch::ones({1, 4}, torch::kFloat16);
+    P2PConnectorStartLoadResponsePB response;
+    for (bool point_mass : {true, false, true}) {
+        result.propose_token_ids_are_point_mass = point_mass;
+        ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(result, response).ok());
+        P2PConnectorStartLoadResponsePB received;
+        ASSERT_TRUE(received.ParseFromString(response.SerializeAsString()));
+        EXPECT_EQ(received.payload().propose_token_ids_are_point_mass(), point_mass);
+        EXPECT_EQ(received.payload().tensors().count("propose_probs"), point_mass ? 0u : 1u);
+        EXPECT_EQ(received.payload().tensors().count("propose_hidden"), 1u);
+        EXPECT_EQ(received.payload().tensors().count("propose_tokens"), 1u);
+    }
+}
+
 TEST_F(PrefillResultStoreTest, RngOffsetPreservesPresenceAndFullWidth) {
     P2PConnectorStartLoadResponsePB response;
     auto                            result = data();
