@@ -1,5 +1,6 @@
 #pragma once
 #include "rtp_llm/models_py/bindings/OpDefs.h"
+#include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -61,6 +62,7 @@ struct GraphParams {
     std::vector<std::string> kv_cache_group_tags;
     // Physical cache-group count for target LINEAR replay metadata.
     int linear_replay_group_count = 0;
+    std::vector<LinearStateLayout> kv_cache_state_layouts;
     // Final kernel block-table width, in kernel block IDs per row. Callers
     // compute it from model topology and actual reserve/fake bounds before
     // constructing the graph; this struct never re-derives page geometry.

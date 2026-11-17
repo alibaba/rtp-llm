@@ -762,6 +762,8 @@ class KVCacheConfig:
     draft_initialize_gpu_growth_bytes: int
     reuse_cache_tail_blocks: int
     linear_pool_blocks: int
+    linear_ssm_double_buffer: bool
+    linear_ssm_replay: bool
     swa_pool_blocks: int
     enable_linear_cache_reclaim: bool
     kv_cache_pool_block_weights: str
@@ -988,6 +990,7 @@ class KVCacheSpecType:
     def value(self) -> int: ...
 
 class CacheGroupType:
+    REQUEST_STATE: typing.ClassVar[CacheGroupType]
     LINEAR: typing.ClassVar[CacheGroupType]
     FULL: typing.ClassVar[CacheGroupType]
     SWA: typing.ClassVar[CacheGroupType]
@@ -1050,7 +1053,19 @@ class CacheCpPolicyDesc:
     prefill_slice_layout: typing.Any
     def __init__(self) -> None: ...
 
+class LinearStateLayout:
+    LEGACY: typing.ClassVar[LinearStateLayout]
+    SPLIT_EXPORT: typing.ClassVar[LinearStateLayout]
+    DOUBLE_BUFFER_CONV: typing.ClassVar[LinearStateLayout]
+    DOUBLE_BUFFER_SSM: typing.ClassVar[LinearStateLayout]
+    DOUBLE_BUFFER_REPLAY: typing.ClassVar[LinearStateLayout]
+    SINGLE_SSM: typing.ClassVar[LinearStateLayout]
+    SPLIT_CONV: typing.ClassVar[LinearStateLayout]
+    SPLIT_REPLAY: typing.ClassVar[LinearStateLayout]
+
 class KVCacheSpecDesc:
+    linear_state_layout: LinearStateLayout
+    request_state_slots: int
     tp_transfer_mode: TpCacheTransferMode
     tag: str
     cache_type: KVCacheSpecType
