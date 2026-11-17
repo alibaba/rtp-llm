@@ -15,6 +15,7 @@
 #include <list>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 
 namespace rtp_llm {
 
@@ -42,9 +43,10 @@ public:
         allocation_wait_timeout_(allocation_wait_timeout), now_(std::move(now)) {
         cache_manager_    = cache_manager;
         metrics_reporter_ = metrics_reporter;
-        batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
-        scheduler_type_   = SchedulerType::kBatchDecode;
-        dp_rank_          = dp_rank;
+        validateRequestStateBatchSize(runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size);
+        batch_size_     = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
+        scheduler_type_ = SchedulerType::kBatchDecode;
+        dp_rank_        = dp_rank;
     }
     virtual ~BatchDecodeScheduler() = default;
 
@@ -137,6 +139,7 @@ public:
         BatchDecodeSchedulerConfigLocal config;
         try {
             autil::legacy::FromJsonString(config, scheduler_info);
+            validateRequestStateBatchSize(config.batch_size_);
         } catch (const std::exception& e) {
             return absl::InvalidArgumentError(e.what());
         }
@@ -418,6 +421,30 @@ private:
             }
         }
         return nullptr;
+    }
+
+    void validateRequestStateBatchSize(int64_t batch_size) const {
+        if (!cache_manager_) {
+            return;
+        }
+        for (const auto& group : cache_manager_->cacheConfig().groups()) {
+            if (group.policy.group_type != CacheGroupType::REQUEST_STATE) {
+                continue;
+            }
+            const auto slots = group.policy.request_state_slots;
+            if (slots == 0 || group.block_num == 0) {
+                throw std::invalid_argument("fixed batch scheduler requires a finalized request-state pool: "
+                                            + group.tag);
+            }
+            // Physical block 0 is reserved. Checking every pool is equivalent
+            // to the minimum request capacity across SSM and replay groups.
+            const uint32_t capacity = (group.block_num - 1) / slots;
+            if (batch_size <= 0 || static_cast<uint64_t>(batch_size) > capacity) {
+                throw std::invalid_argument("fixed batch size " + std::to_string(batch_size)
+                                            + " exceeds request-state capacity " + std::to_string(capacity)
+                                            + " for cache group " + group.tag + "; expected a positive batch size");
+            }
+        }
     }
 
     std::atomic<bool>            stop_requested_{false};

@@ -72,16 +72,18 @@ public:
     // linear-cache permutation used by GenerateStream::specUpdate.  FULL/SWA
     // groups are copied unchanged.  Keeping this operation tensor-native lets
     // proposal/verify overlap host bookkeeping without a per-round D2H join.
+    static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&                  current_table,
+                                                      const torch::Tensor&                  previous_seq_lengths,
+                                                      const torch::Tensor&                  accept_lengths,
+                                                      const std::vector<CacheGroupType>&    group_types,
+                                                      int64_t                               seq_size_per_block,
+                                                      const std::vector<LinearStateLayout>& state_layouts = {});
     static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&               current_table,
                                                       const torch::Tensor&               previous_seq_lengths,
                                                       const torch::Tensor&               accept_lengths,
                                                       const std::vector<CacheGroupType>& group_types,
-                                                      int64_t                            seq_size_per_block);
-    static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&               current_table,
-                                                      const torch::Tensor&               previous_seq_lengths,
-                                                      const torch::Tensor&               accept_lengths,
-                                                      const std::vector<CacheGroupType>& group_types,
-                                                      const std::vector<int64_t>&        group_spans);
+                                                      const std::vector<int64_t>&        group_spans,
+                                                      const std::vector<LinearStateLayout>& state_layouts = {});
 
     absl::StatusOr<SamplerInputs> gatherSpecSamplerInput(const StreamGroups&                         stream_groups,
                                                          const GptModelOutputs&                      model_output,

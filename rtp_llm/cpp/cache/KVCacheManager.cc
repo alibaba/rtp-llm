@@ -1213,6 +1213,18 @@ std::shared_ptr<AsyncContext> KVCacheManager::asyncLoadCache(const KVCacheResour
     return p2p_connector_->asyncRead(resource, meta, p2p_start_block, matched_blocks - p2p_start_block);
 }
 
+void KVCacheManager::quarantineCacheLoad(const KVCacheResource& resource,
+                                         const std::string&     request_key,
+                                         const std::string&     reason) {
+    RTP_LLM_CHECK_WITH_INFO(initialized() && isAllocatorOwner(),
+                            "cache load quarantine requires the initialized allocator owner");
+    coordinator_manager_->quarantineCacheLoad(resource, request_key, reason);
+}
+
+bool KVCacheManager::hasQuarantinedCacheLoads() const {
+    return initialized() && coordinator_manager_->quarantinedCacheLoadCount() != 0;
+}
+
 bool KVCacheManager::executeFunction(const FunctionRequestPB& request, FunctionResponsePB& response) {
     if (request.has_p2p_request()) {
         return p2p_connector_ && p2p_connector_->executeFunction(request, response);
