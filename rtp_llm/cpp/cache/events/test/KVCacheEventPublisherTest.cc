@@ -407,6 +407,7 @@ TEST(KVCacheEventPublisherTest, ControlOnlyKeepsHeartbeatsAndControlWithoutCache
             EXPECT_STREQ(body["location_spec_groups"][0]["name"].GetString(), "remote_group");
             EXPECT_STREQ(body["model_deployment"]["model_name"].GetString(), "remote_model");
             EXPECT_TRUE(body.HasMember("trace_id"));
+            EXPECT_FALSE(body.HasMember("disable_write_session"));
         } else if (request.body.find("EVENT_NODE_REGISTER") != std::string::npos) {
             EXPECT_TRUE(body["events"][0]["node_register"]["mediums"].Empty());
         }
@@ -781,6 +782,7 @@ TEST(KVCacheEventPublisherTest, KVCMPublisherRegistersSnapshotsAndReportsDeltas)
     registration.Parse(requests.front().body.c_str());
     ASSERT_FALSE(registration.HasParseError());
     ASSERT_EQ(registration["location_spec_infos"].Size(), 2u);
+    EXPECT_FALSE(registration.HasMember("disable_write_session"));
     EXPECT_STREQ(registration["location_spec_infos"][0]["name"].GetString(), "rtp_llm_hbm_64_full");
     EXPECT_FALSE(registration["location_spec_infos"][0].HasMember("size"));
     EXPECT_STREQ(registration["location_spec_infos"][1]["name"].GetString(), "rtp_llm_hbm_64_tail");
@@ -845,19 +847,24 @@ TEST(KVCacheEventPublisherTest, KVCMPublisherRecoversFromRegistrationFailure) {
 
     auto reporter = std::make_shared<RecordingReporter>();
     reporter->failNextBodyContaining("\"instance_group\"");
-    KVCMPublisher publisher(
-        config,
-        makeContext(),
-        [] {
-            return KVCacheSnapshot{1, {{10, {0}}}};
-        },
-        reporter);
+    KVCacheEventPublisherContext context = makeContext();
+    context.specs.resize(1);
+    KVCMPublisher publisher(config, context, [] { return KVCacheSnapshot{1, {{10, {0}}}}; }, reporter);
 
     ASSERT_TRUE(publisher.start());
     ASSERT_TRUE(reporter->waitForBodyCount("\"instance_group\"", 2, kAsyncTestTimeout));
     ASSERT_TRUE(reporter->waitForBody("EVENT_BLOCK_SNAPSHOT", kAsyncTestTimeout));
     EXPECT_TRUE(waitForState(publisher, PublisherState::READY, kAsyncTestTimeout));
     publisher.stop();
+
+    size_t register_count = 0;
+    for (const RecordingReporter::Request& request : reporter->requests()) {
+        if (request.route == "/api/registerInstance") {
+            ++register_count;
+            EXPECT_NE(std::string::npos, request.body.find("\"disable_write_session\":true"));
+        }
+    }
+    EXPECT_GE(register_count, 2);
 }
 
 TEST(KVCacheEventPublisherTest, KVCMPublisherRecoversFromSnapshotProviderFailure) {

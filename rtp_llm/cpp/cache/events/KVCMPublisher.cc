@@ -412,6 +412,11 @@ std::string buildRegisterInstanceRequest(const KVCacheEventPublisherContext& con
     writeString(writer, "instance_id", context.instance_id);
     writer.Key("block_size");
     writer.Int(context.block_size_tokens);
+    // Simple metadata requires a single location spec.
+    if (context.specs.size() == 1) {
+        writer.Key("disable_write_session");
+        writer.Bool(true);
+    }
     writeString(writer, "default_query_type", "QT_PREFIX_MATCH");
 
     writer.Key("model_deployment");
