@@ -335,3 +335,22 @@ custom_smoke_test(
     tags = ["dsv41_cuda13", "model_contract", "no_dspark_control"],
     data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
 )
+
+# Norm-predictor top-p pruning over P/D separation on SM103 x86: prefill is
+# TP4/EP4 on four cards (prefill CP follows TP = 4) and decode is TP1/DP4/EP4
+# on the other four, both with DSV4_NORM_TOPP=0.75 and the full contract's
+# feature switches (bounded CED, SWA replay). DSpARK runs with
+# gen_num_per_cycle=3 out of the release checkpoint, passed through the shared
+# role args so both sides agree on the cache block layout. Decode captures CUDA
+# graphs with the predictor on a side stream plus the fused prune(+EPLB map)
+# kernel; keep audit covers eager prefill and decode's graph warmup.
+# Twenty-one short / long / batched queries assert token determinism, the full
+# contract's prefix-cache reuse sequence, and the keep audit on both roles.
+custom_smoke_test(
+    name = "deepseek_v41_flash_predictor",
+    main = "deepseek_v41_predictor_contract_test.py",
+    smoke_args = "--tp_size 4 --ep_size 4 --dp_size 1 --world_size 8 --act_type BF16 --fp8_kv_cache 1 --seq_size_per_block 256 --kernel_seq_size_per_block 128 --max_seq_len 4096 --max_context_batch_size 8 --concurrency_limit 8 --reuse_cache 1 --load_method fastsafetensors --reserver_runtime_mem_mb 32768 --use_local 1 --cache_store_rdma_mode 0 --load_cache_timeout_ms 120000 --prefill_cp_kv_cache_sharded 1 --prefill_cp_size 4 --sp_type dspark --sp_model_type deepseek_v41_dspark --sp_act_type BF16 --gen_num_per_cycle 3",
+    gpu_type = [cuda13_x86_test_gpu()],
+    tags = ["dsv41_cuda13", "model_contract", "norm_pruning"],
+    data = ["//rtp_llm:sdk"],
+)

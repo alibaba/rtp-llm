@@ -508,6 +508,7 @@ class MegaMoEStrategySE(MegaMoEStrategy):
         inputs: MegaMoEInputs,
         expert_load=None,
         eplb_layer=None,
+        norm_pruning=None,
     ):
         """Route BF16 and consume the FP8/SF already written by MegaMHC."""
         from ..mega_gate import mega_gate
@@ -519,8 +520,10 @@ class MegaMoEStrategySE(MegaMoEStrategy):
             or x.dtype != torch.bfloat16
         ):
             raise ValueError("MegaMHC inputs must belong to this MoE invocation")
+        if norm_pruning is not None:
+            norm_pruning.start(self.cfg.layer_id, x)
         physical_map, logical_count = None, None
-        if eplb_layer is not None:
+        if eplb_layer is not None and norm_pruning is None:
             physical_map = eplb_layer.logical_to_physical
             logical_count = eplb_layer.logical_count
         with record_function_range("dsv4.moe.deepgemm_mega_gate"):
@@ -532,16 +535,24 @@ class MegaMoEStrategySE(MegaMoEStrategy):
                 to_physical_map=physical_map,
                 logical_count=logical_count,
             )
+        if norm_pruning is not None:
+            with record_function_range("dsv4.moe.norm_pruning"):
+                norm_pruning.finish_and_prune(
+                    self.cfg.layer_id,
+                    inputs.topk_weights,
+                    inputs.topk_idx,
+                    eplb_layer,
+                )
         # Fake balance overwrites the native IDs with logical IDs; preserve its
         # existing override-then-map order.
-        if self.fake_balance_expert is not None:
+        elif self.fake_balance_expert is not None:
             self.finalize_routing(inputs.topk_idx, inputs.topk_weights, eplb_layer)
         y = self._mega_y[: x.shape[0]]
         self._launch(y, x.shape[0], x.device, expert_load=expert_load)
         return y
 
     def forward_with_gate_pack(
-        self, x, gate, input_ids, expert_load=None, eplb_layer=None
+        self, x, gate, input_ids, expert_load=None, eplb_layer=None, norm_pruning=None
     ):
         kernels = _get_mega_se_gate_pack_kernels()
         pack_nonhash, pack_hash, _ = kernels
@@ -550,9 +561,11 @@ class MegaMoEStrategySE(MegaMoEStrategy):
         buf = self._mega_buf
         y = self._mega_y[:tokens]
         physical_map, logical_count = None, None
-        if eplb_layer is not None:
+        if eplb_layer is not None and norm_pruning is None:
             physical_map = eplb_layer.logical_to_physical
             logical_count = eplb_layer.logical_count
+        if norm_pruning is not None:
+            norm_pruning.start(self.cfg.layer_id, x)
         with record_function_range("dsv4.moe.gate_linear_bf16"):
             scores_bf16 = gate._project_scores(x, gate._weight_bf16())
         with record_function_range("dsv4.moe.mega_se_gate_pack"):
@@ -591,7 +604,15 @@ class MegaMoEStrategySE(MegaMoEStrategy):
                     logical_count=logical_count,
                     ep_rank=self.cfg.ep_rank,
                 )
-        if self.fake_balance_expert is not None:
+        if norm_pruning is not None:
+            with record_function_range("dsv4.moe.norm_pruning"):
+                norm_pruning.finish_and_prune(
+                    self.cfg.layer_id,
+                    buf.topk_weights[:tokens],
+                    buf.topk_idx[:tokens],
+                    eplb_layer,
+                )
+        elif self.fake_balance_expert is not None:
             self.finalize_routing(
                 buf.topk_idx[:tokens], buf.topk_weights[:tokens], eplb_layer
             )

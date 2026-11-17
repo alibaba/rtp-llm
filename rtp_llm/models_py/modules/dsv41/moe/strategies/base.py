@@ -201,6 +201,7 @@ class RoutedExpertsStrategy(nn.Module):
         input_ids: torch.Tensor | None,
         expert_load: Optional[ExpertLoadContext] = None,
         eplb_layer=None,
+        norm_pruning=None,
     ) -> torch.Tensor:
         """Optional fast path that fuses router gate + MegaMoE input packing."""
         raise NotImplementedError(

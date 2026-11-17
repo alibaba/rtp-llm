@@ -87,6 +87,7 @@ class Block(nn.Module):
         dp_rank: int = 0,
         fake_balance_expert: bool = False,
         n_physical_experts: Optional[int] = None,
+        norm_pruning_enabled: bool = True,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -174,6 +175,7 @@ class Block(nn.Module):
             dp_size=dp_size,
             dp_rank=dp_rank,
             fake_balance_expert=fake_balance_expert,
+            norm_pruning_enabled=norm_pruning_enabled,
         )
         if v41_config is not None and not is_decode_role:
             self.ffn.gate._prefill_gate_chunk_rows = 32768

@@ -600,6 +600,7 @@ class MegaMoEStrategy(RoutedExpertsStrategy):
         input_ids: torch.Tensor | None,
         expert_load=None,
         eplb_layer=None,
+        norm_pruning=None,
     ) -> torch.Tensor:
         """Run MegaMoE with router gate + input pack fused together."""
         kernels = _get_gate_pack_kernels()
@@ -612,9 +613,11 @@ class MegaMoEStrategy(RoutedExpertsStrategy):
         import deep_gemm
 
         physical_map, logical_count = None, None
-        if eplb_layer is not None:
+        if eplb_layer is not None and norm_pruning is None:
             physical_map = eplb_layer.logical_to_physical
             logical_count = eplb_layer.logical_count
+        if norm_pruning is not None:
+            norm_pruning.start(self.cfg.layer_id, x)
         with record_function_range("dsv4.moe.gate_linear_bf16"):
             scores_bf16 = gate._project_scores(x, gate._weight_bf16())
         with record_function_range("dsv4.moe.mega_gate_pack"):
@@ -649,7 +652,15 @@ class MegaMoEStrategy(RoutedExpertsStrategy):
                     logical_count=logical_count,
                     ep_rank=self.cfg.ep_rank,
                 )
-        if self.fake_balance_expert is not None:
+        if norm_pruning is not None:
+            with record_function_range("dsv4.moe.norm_pruning"):
+                norm_pruning.finish_and_prune(
+                    self.cfg.layer_id,
+                    buf.topk_weights[:T],
+                    buf.topk_idx[:T],
+                    eplb_layer,
+                )
+        elif self.fake_balance_expert is not None:
             self.finalize_routing(buf.topk_idx[:T], buf.topk_weights[:T], eplb_layer)
         self._maybe_pre_kernel_barrier(T)
         sync_cuda_graph_warmup_ranks(

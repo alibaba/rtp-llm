@@ -112,6 +112,9 @@ class V4Args:
     v41_config: Optional[Dict] = None
     # Routed storage and dispatch capacity; gate scores retain the logical count.
     n_physical_experts: Optional[int] = None
+    # Norm-predictor top-p pruning scope. DSpARK draft models disable it so
+    # draft layers keep full top-k routing while the target model prunes.
+    norm_pruning_enabled: bool = True
 
 
 def _block_kwargs(
@@ -173,6 +176,7 @@ def _block_kwargs(
         is_decode_role=args.is_decode_role,
         fp8_kv_cache=args.fp8_kv_cache,
         commit_only=commit_only,
+        norm_pruning_enabled=args.norm_pruning_enabled,
     )
 
 

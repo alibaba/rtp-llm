@@ -339,6 +339,9 @@ class LocalLoopStrategy(RoutedExpertsStrategy):
         swiglu_limit = cfg.swiglu_limit
         device = x.device
         K = indices.size(1)
+        # Pruned top-p slots carry id -1; read expert 0 for them - their
+        # router weight is exactly 0, so the slot's contribution stays zero.
+        safe_ids = indices.clamp_min(0)
         x_2d = x.reshape(-1, D).contiguous()
         if x_2d.dtype != torch.bfloat16:
             x_2d = x_2d.to(torch.bfloat16)
@@ -360,7 +363,7 @@ class LocalLoopStrategy(RoutedExpertsStrategy):
             silu_mul_split = None
             _have_silu_mul_split = False
         for k in range(K):
-            eid_t = indices[0, k : k + 1]
+            eid_t = safe_ids[0, k : k + 1]
             router_w = weights[0, k : k + 1, None]
             w1_w = torch.index_select(self._W1_w, 0, eid_t).squeeze(0)
             w1_s = _select_mn_major_scale_for_index(self._W1_s_gemm_t, eid_t)
@@ -461,6 +464,9 @@ class LocalLoopStrategy(RoutedExpertsStrategy):
         device = x.device
         N = x.size(0)
         K = indices.size(1)
+        # Pruned top-p slots carry id -1; read expert 0 for them - their
+        # router weight is exactly 0, so the slot's contribution stays zero.
+        safe_ids = indices.clamp_min(0)
         x_2d = x.reshape(N, D).contiguous()
         if x_2d.dtype != torch.bfloat16:
             x_2d = x_2d.to(torch.bfloat16)
@@ -484,7 +490,7 @@ class LocalLoopStrategy(RoutedExpertsStrategy):
                 scale_ue8m0=True,
             )
             for k in range(K):
-                eid_t = indices[n, k : k + 1]
+                eid_t = safe_ids[n, k : k + 1]
                 router_w = weights[n, k : k + 1, None]
                 w1_w = torch.index_select(self._W1_w, 0, eid_t).squeeze(0)
                 w1_s = _select_mn_major_scale_for_index(self._W1_s_gemm_t, eid_t)

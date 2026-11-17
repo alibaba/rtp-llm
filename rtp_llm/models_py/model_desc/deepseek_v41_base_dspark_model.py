@@ -170,6 +170,8 @@ class DeepSeekV4DSparkModel(DSparkProposerMixin, DeepSeekV4Model):
             or str(role_type).upper().rsplit(".", 1)[-1] == "PREFILL"
         )
         self._v4_args.commit_only = self._commit_only_prefill
+        # Draft layers keep full top-k routing; only the target model prunes.
+        self._v4_args.norm_pruning_enabled = False
         self._dspark_confidence_enabled = (
             bool(getattr(model_config, "dspark_confidence_enabled", False))
             and not self._commit_only_prefill

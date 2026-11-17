@@ -201,6 +201,27 @@ py_test(
 ]
 
 dsv4_sm100_py_test(
+    name = "test_norm_pruning",
+    gpu_count = 0,
+    tags = ["dsv41_cuda13"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+)
+
+dsv4_sm100_py_test(
+    name = "test_norm_pruning_cuda",
+    src = "test_norm_pruning.py",
+    gpu_count = 1,
+    tags = ["dsv41_cuda13"],
+    deps = [
+        "//rtp_llm:testlib",
+        "//rtp_llm/models_py:modules",
+    ],
+)
+
+dsv4_sm100_py_test(
     name = "test_eplb_contract",
     gpu_count = 0,
     tags = ["dsv41_cuda13"],

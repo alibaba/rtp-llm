@@ -34,6 +34,7 @@ from rtp_llm.models_py.modules.dsv41.chunk_env import (
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext
 
 from .gate import Gate
+from .norm_pruning import get_norm_pruning_manager
 from .routing_metadata import GateRoutingMetadata
 from .shared_expert import (
     W13SharedExpert,
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
 
 _FINAL_OUT_CACHE: dict[tuple, torch.Tensor] = {}
 _CHUNKED_MOE_LOGGED = False
+_NORM_PRUNING_UNCOVERED_LOGGED = False
 DEFAULT_MOE_CHUNK_TOKENS = DEFAULT_DSV4_CHUNK_TOKENS
 
 
@@ -172,6 +174,7 @@ class MoE(nn.Module):
         dp_rank: int = 0,
         fake_balance_expert: bool = False,
         n_physical_experts: Optional[int] = None,
+        norm_pruning_enabled: bool = True,
     ):
         """``layer_weights`` is the framework's per-layer dict
         (``ModelWeights.weights[layer_id]``) keyed by ``W.v4_*`` enum.
@@ -212,6 +215,8 @@ class MoE(nn.Module):
         self.eplb_layer = None
         shared_weight = resolved_layer_weights[W.v4_shared_w13_w]
         shared_scale = resolved_layer_weights[W.v4_shared_w13_s]
+        # setup_weights() pops the shared w13 entry; capture its device first.
+        shared_weight_device = shared_weight.device
         shared_fp8_block_size = (
             32
             if tuple(shared_scale.shape)
@@ -300,6 +305,44 @@ class MoE(nn.Module):
                 replica_offset=ep_rank,
             )
         self._strategy.setup_runtime()
+        self._norm_pruning = None
+        norm_pruning = get_norm_pruning_manager() if norm_pruning_enabled else None
+        if norm_pruning is not None:
+            if norm_pruning.applies(layer_id, dim, n_routed_experts):
+                norm_pruning.validate_runtime(strategy_cls.name, fake_balance_expert)
+                self._norm_pruning = norm_pruning
+                weight_device = shared_weight_device
+                if weight_device.type == "cuda":
+                    norm_pruning.preload(weight_device)
+                else:
+                    logging.warning(
+                        "[DSV4 norm-pruning] layer %d: shared weight is on %s, "
+                        "not cuda; predictor preload deferred to the first batch",
+                        layer_id,
+                        weight_device,
+                    )
+            else:
+                global _NORM_PRUNING_UNCOVERED_LOGGED
+                if not _NORM_PRUNING_UNCOVERED_LOGGED:
+                    _NORM_PRUNING_UNCOVERED_LOGGED = True
+                    logging.warning(
+                        "[DSV4 norm-pruning] layer %d (dim=%d, experts=%d) is not "
+                        "covered by %s; pruning stays off for this MoE block "
+                        "(remaining uncovered blocks are logged at debug level)",
+                        layer_id,
+                        dim,
+                        n_routed_experts,
+                        norm_pruning.config.predictor_dir,
+                    )
+                else:
+                    logging.debug(
+                        "[DSV4 norm-pruning] layer %d (dim=%d, experts=%d) is not "
+                        "covered by %s; pruning stays off for this MoE block",
+                        layer_id,
+                        dim,
+                        n_routed_experts,
+                        norm_pruning.config.predictor_dir,
+                    )
 
     def _should_chunk(self, tokens: int) -> bool:
         max_tokens = int(self.max_tokens_per_rank)
@@ -339,18 +382,31 @@ class MoE(nn.Module):
     def _forward_gate_pack(self, x: torch.Tensor, input_ids: torch.Tensor, expert_load):
         from .mega_gate import can_use_mega_gate, mega_gate
 
+        pruning = self._norm_pruning
         if can_use_mega_gate(x, self.gate):
             layer = self.eplb_layer
+            if pruning is not None:
+                pruning.start(self.layer_id, x)
             with record_function_range("dsv4.moe.deepgemm_mega_gate"):
                 weights, indices = mega_gate(
                     x,
                     self.gate,
                     self._strategy.cfg.ep_rank,
+                    # Pruning maps ids itself, so the gate must emit logical ids.
                     to_physical_map=(
-                        layer.logical_to_physical if layer is not None else None
+                        None
+                        if pruning is not None or layer is None
+                        else layer.logical_to_physical
                     ),
-                    logical_count=layer.logical_count if layer is not None else None,
+                    logical_count=(
+                        None
+                        if pruning is not None or layer is None
+                        else layer.logical_count
+                    ),
                 )
+            if pruning is not None:
+                with record_function_range("dsv4.moe.norm_pruning"):
+                    pruning.finish_and_prune(self.layer_id, weights, indices, layer)
             # Native routing already emits physical IDs. Fake balance replaces
             # them with logical IDs and still needs its override-then-map step.
             return self._strategy(
@@ -359,11 +415,19 @@ class MoE(nn.Module):
                 indices,
                 expert_load=expert_load,
                 eplb_layer=(
-                    layer if self._strategy.fake_balance_expert is not None else None
+                    layer
+                    if pruning is None
+                    and self._strategy.fake_balance_expert is not None
+                    else None
                 ),
             )
         return self._strategy.forward_with_gate_pack(
-            x, self.gate, input_ids, expert_load=expert_load, eplb_layer=self.eplb_layer
+            x,
+            self.gate,
+            input_ids,
+            expert_load=expert_load,
+            eplb_layer=self.eplb_layer,
+            norm_pruning=pruning,
         )
 
     def _run_chunk(
@@ -396,12 +460,18 @@ class MoE(nn.Module):
                 if combined.data_ptr() != out.data_ptr():
                     out.copy_(combined)
             return
+        pruning = self._norm_pruning
+        if pruning is not None:
+            pruning.start(self.layer_id, x)
         with record_function_range("dsv4.moe.gate"):
             weights, indices = (
                 self.gate(x, input_ids)
                 if routing_metadata is None
                 else self.gate(x, input_ids, routing_metadata=routing_metadata)
             )
+        if pruning is not None:
+            with record_function_range("dsv4.moe.norm_pruning"):
+                pruning.finish_and_prune(self.layer_id, weights, indices)
 
         if self._routed_includes_shared:
             with record_function_range("dsv4.moe.routed_experts"):
@@ -501,6 +571,7 @@ class MoE(nn.Module):
                     mhc_inputs,
                     expert_load=expert_load,
                     eplb_layer=self.eplb_layer,
+                    norm_pruning=self._norm_pruning,
                 )
             return y.view(shape)
         input_ids_flat = (
@@ -525,9 +596,14 @@ class MoE(nn.Module):
                     f"L{self.layer_id:02d}_moe_x_in_{dbg_pos_name}",
                     x[dbg_pos_mask].contiguous(),
                 )
+        pruning = self._norm_pruning
         if self._should_chunk(x.size(0)):
             return self._forward_chunked(
-                x, input_ids_flat, shape, routing_metadata, expert_load=expert_load
+                x,
+                input_ids_flat,
+                shape,
+                routing_metadata,
+                expert_load=expert_load,
             )
 
         if self._use_gate_pack():
@@ -553,6 +629,8 @@ class MoE(nn.Module):
                 )
                 y = combine_routed_and_shared(y, shared_y, x.dtype, out=out[:T])
                 return y.view(shape)
+        if pruning is not None:
+            pruning.start(self.layer_id, x)
         with record_function_range("dsv4.moe.gate"):
             if _dbg:
                 self.gate._dbg_prefix = f"L{self.layer_id:02d}_moe_gate"
@@ -565,6 +643,9 @@ class MoE(nn.Module):
             finally:
                 if _dbg:
                     self.gate._dbg_prefix = None
+        if pruning is not None:
+            with record_function_range("dsv4.moe.norm_pruning"):
+                pruning.finish_and_prune(self.layer_id, weights, indices)
         if _dbg:
             _rt.record_if_level(2, f"L{self.layer_id:02d}_moe_topk_weights", weights)
             _rt.record_if_level(2, f"L{self.layer_id:02d}_moe_topk_indices", indices)
