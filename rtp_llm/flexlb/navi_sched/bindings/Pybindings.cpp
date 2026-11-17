@@ -1196,10 +1196,12 @@ public:
         const std::vector<int64_t> &coveredNativeBatchIds,
         const std::optional<std::vector<uint64_t>> &waitingRequestIds,
         bool recordTiming, int32_t admissionRunningRequests,
-        int32_t admissionWaitingRequests) const
+        int32_t admissionWaitingRequests, int32_t runningElapsedRequestCount) const
     {
         const WorkloadReportTimer timer(recordTiming);
-        if (!_agent) {
+        if (runningElapsedRequestCount < -1 ||
+            (_pdSeparated && _prefillCapacitySplit && runningElapsedRequestCount < 0) ||
+            !_agent) {
             return false;
         }
         NaviSchedWorkloadSnapshot snapshot;
@@ -1211,6 +1213,7 @@ public:
         snapshot.remainingPrefillRequestCount = remainingPrefillRequestCount;
         snapshot.runningRequestCount = runningRequestCount;
         snapshot.runningElapsedTimeMs = runningElapsedTimeMs;
+        snapshot.runningElapsedRequestCount = runningElapsedRequestCount;
         snapshot.runningDecodeRequestCount = runningDecodeRequestCount;
         snapshot.runningDecodeGeneratedTokenCount = runningDecodeGeneratedTokenCount;
         snapshot.runningDecodeRemainingTokenBudget = runningDecodeRemainingTokenBudget;
@@ -1623,7 +1626,8 @@ void bindNaviSchedData(py::module_ &m)
              py::arg("waiting_request_ids") = py::none(),
              py::arg("record_timing") = false,
              py::arg("admission_running_requests") = -1,
-             py::arg("admission_waiting_requests") = -1,
+             py::arg("admission_waiting_requests") = -1, py::kw_only(),
+             py::arg("running_elapsed_request_count") = -1,
              py::call_guard<py::gil_scoped_release>())
         .def("last_workload_report_duration_ns",
              [](const VLLMAgentBridge &) { return lastWorkloadReportDurationNs; })
