@@ -339,6 +339,8 @@ class PyModelInputs:
     need_all_logits: bool
     engram_token_windows: torch.Tensor
     expert_token_counts: torch.Tensor | None
+    input_ids_host: torch.Tensor | None
+    text_tokens_mask_host: torch.Tensor | None
     @typing.overload
     def __init__(self) -> None: ...
     @typing.overload
