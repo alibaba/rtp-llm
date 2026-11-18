@@ -1150,6 +1150,7 @@ public final class RequestSlot {
                 diagnostics = item.prefillEp().queueWaitDiagnostics();
                 exhaustedRole = pendingItem == null ? null : pendingItem.capacityWaitRole();
             } else if (globalQueue != null) {
+                globalQueue.recordPlacementTimeout(future);
                 diagnostics = globalQueue.waitDiagnostics();
                 // The queue-wide snapshot can belong to an unrelated request.
                 exhaustedRole = placementBlocker;
