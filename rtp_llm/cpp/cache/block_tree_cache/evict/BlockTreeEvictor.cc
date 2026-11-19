@@ -245,8 +245,7 @@ void BlockTreeEvictor::logZeroDeviceEvictLocked(size_t group_set_id,
                         }
                     }
                     return true;
-                },
-                nullptr)
+                })
             .has_value();
     // A candidate covers at most one block in the requested member pool. The
     // difference is only a lower bound, since candidates may share blocks or hold other references.
@@ -300,16 +299,24 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
     EvictionBatchContext context;
     context.watermark_drop = watermark_strategy != nullptr;
     context.drop_pool      = initial_free && !device_request ? pool : nullptr;
+    std::optional<EvictionHeap::RejectedPrefixScope> prefix;
+    if (device_request) {
+        prefix.emplace(*heapFor(group_set_id, source_tier), context.rejected_candidates);
+        context.expect_rejected_prefix = true;
+    }
     EvictionBatchResult result{required_block_count};
     auto                scope = DropScope::CASCADE;
     for (size_t drops = 0; result.freed < batch_limit && (device_request || drops < batch_limit);) {
-        auto victim = chooseVictim(group_set_id, source_tier, /*force_drop=*/true, &context, scope);
+        auto victim = chooseDropVictim(group_set_id, source_tier, &context, scope);
         if (!victim) {
             const auto group_type = group_set.groupType();
             if (device_request && scope == DropScope::CASCADE
                 && (group_type == CacheGroupType::SWA || group_type == CacheGroupType::LINEAR)) {
-                scope   = DropScope::PRIMARY_ONLY;
-                context = {};
+                scope = DropScope::PRIMARY_ONLY;
+                prefix.reset();
+                context.rejected_candidates.clear();
+                context.endpoint_matchable.clear();
+                prefix.emplace(*heapFor(group_set_id, source_tier), context.rejected_candidates);
                 continue;
             }
             break;
@@ -327,6 +334,7 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
             result.freed              = current_free - std::min(current_free, *initial_free);
         }
     }
+    prefix.reset();
     if (watermark_strategy) {
         result.needs_next_batch = watermark_strategy->finishBatchDrop(group_set, result);
     } else {
@@ -612,8 +620,8 @@ BlockTreeEvictor::watermarkEvictionSkipReason(TreeNode* node, size_t group_set_i
     return std::nullopt;
 }
 
-std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(
-    size_t group_set_id, Tier tier, bool force_drop, EvictionBatchContext* eviction_batch_context, DropScope scope) {
+std::optional<TransferDescriptor> BlockTreeEvictor::chooseDropVictim(
+    size_t group_set_id, Tier tier, EvictionBatchContext* eviction_batch_context, DropScope scope) {
     EvictionHeap* heap = heapFor(group_set_id, tier);
     if (heap == nullptr) {
         return std::nullopt;
@@ -625,12 +633,12 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(
     }
     // Instrumentation adds no allocation, atomics, extra locks, or reporting in the selection loop.
     auto* counters = metrics_reporter_->enabled() ?
-                         &eviction_victim_metrics_.at((force_drop && !eviction_batch_context->watermark_drop) ?
-                                                          EvictionVictimTrigger::FORCE_DROP :
-                                                          EvictionVictimTrigger::WATERMARK,
+                         &eviction_victim_metrics_.at(eviction_batch_context->watermark_drop ?
+                                                          EvictionVictimTrigger::WATERMARK :
+                                                          EvictionVictimTrigger::FORCE_DROP,
                                                       tier,
                                                       tree_->groupSets()[group_set_id]->groupType(),
-                                                      force_drop) :
+                                                      /*force_drop=*/true) :
                          nullptr;
     if (counters != nullptr) {
         counters->candidates_sum += heap->size();
@@ -657,8 +665,8 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(
             return false;
         }
     } context{counters, eviction_batch_context};
-    const auto can_evict_uncached = [this, group_set_id, tier, force_drop, scope, &context](TreeNode* node) {
-        if (force_drop && tier == Tier::DEVICE && isEvictable(node, group_set_id, tier)) {
+    const auto can_evict_uncached = [this, group_set_id, tier, scope, &context](TreeNode* node) {
+        if (tier == Tier::DEVICE && isEvictable(node, group_set_id, tier)) {
             const TransferDescriptor desc(node,
                                           group_set_id,
                                           /*path_index=*/0,
@@ -675,11 +683,6 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(
             const auto  block    = tier == Tier::HOST ? resource.host_block : resource.disk_block;
             if (!context.eviction_batch_context->drop_pool->canReclaimCacheBlock(block)) {
                 return context.skip(EvictionVictimSkipReason::NOT_RECLAIMABLE);
-            }
-        }
-        if (!force_drop) {
-            if (const auto reason = watermarkEvictionSkipReason(node, group_set_id, tier)) {
-                return context.skip(*reason);
             }
         }
         return true;
@@ -700,8 +703,14 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(
         }
         return true;
     };
+    auto* prefix = heap->rejectedPrefixFor(eviction_batch_context->rejected_candidates,
+                                           eviction_batch_context->expect_rejected_prefix);
     std::optional<EvictionEntry> entry;
-    while ((entry = heap->best(can_evict, eviction_batch_context->previous_candidate)).has_value()) {
+    while (true) {
+        entry = prefix != nullptr ? prefix->best(can_evict) : heap->best(can_evict);
+        if (!entry.has_value()) {
+            break;
+        }
         if (isEvictable(entry->node, group_set_id, tier)) {
             break;
         }
@@ -721,13 +730,12 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseVictim(
         return std::nullopt;
     }
 
-    GroupSetResource&  resource           = entry->node->group_set_resources[group_set_id];
-    const auto*        watermark_strategy = force_drop ? nullptr : watermarkStrategy(tier);
+    const GroupSetResource& resource = entry->node->group_set_resources[group_set_id];
     TransferDescriptor victim(entry->node,
                               group_set_id,
                               /*path_index=*/0,
                               tier,
-                              watermark_strategy ? watermark_strategy->targetTier() : Tier::NONE,
+                              Tier::NONE,
                               resource.getBlocks(tier),
                               /*initial_owner=*/true);
     selected = true;

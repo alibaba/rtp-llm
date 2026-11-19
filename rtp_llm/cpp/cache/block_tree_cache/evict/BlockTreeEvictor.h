@@ -104,9 +104,9 @@ private:
     // while holding the cache mutex, with only synchronous drops mutating the tree.
     // A new pass must recheck released references and matchability.
     struct EvictionBatchContext {
-        TreeNode*                           previous_candidate{nullptr};
         const IBlockPool*                   drop_pool{nullptr};
         bool                                watermark_drop{false};
+        bool                                expect_rejected_prefix{false};
         std::unordered_set<TreeNode*>       rejected_candidates;
         std::unordered_map<TreeNode*, bool> endpoint_matchable;
     };
@@ -128,11 +128,10 @@ private:
     bool          isEvictable(TreeNode* node, size_t group_set_id, Tier source_tier) const;
     std::optional<EvictionVictimSkipReason>
                                       watermarkEvictionSkipReason(TreeNode* node, size_t group_set_id, Tier tier) const;
-    std::optional<TransferDescriptor> chooseVictim(size_t                group_set_id,
-                                                   Tier                  tier,
-                                                   bool                  force_drop             = false,
-                                                   EvictionBatchContext* eviction_batch_context = nullptr,
-                                                   DropScope             scope                  = DropScope::CASCADE);
+    std::optional<TransferDescriptor> chooseDropVictim(size_t                group_set_id,
+                                                       Tier                  tier,
+                                                       EvictionBatchContext* eviction_batch_context = nullptr,
+                                                       DropScope             scope                  = DropScope::CASCADE);
     // Caller holds the cache mutex. Select and reserve transfers in one ordered pass.
     PreparedVictims
     chooseAndReserveVictims(size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count);
