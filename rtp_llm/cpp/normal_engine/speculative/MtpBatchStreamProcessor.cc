@@ -11,11 +11,15 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <string>
 #include <vector>
 #include <cstring>
+#if USING_CUDA
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
+#endif
 
 namespace rtp_llm {
 namespace {
@@ -305,6 +309,38 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
         || std::find(group_types.begin(), group_types.end(), CacheGroupType::LINEAR) == group_types.end()) {
         return current_table.clone();
     }
+
+#if USING_CUDA
+    if (group_count <= 64 && group_count * batch_size <= std::numeric_limits<int32_t>::max()
+        && current_table.is_contiguous() && previous_seq_lengths.is_contiguous() && accept_lengths.is_contiguous()) {
+        uint64_t linear_groups        = 0;
+        int64_t  linear_span          = 0;
+        bool     uniform_linear_spans = true;
+        for (int64_t group = 0; group < group_count; ++group) {
+            if (group_types[group] == CacheGroupType::LINEAR) {
+                linear_groups |= uint64_t{1} << group;
+                const auto span = group_spans[static_cast<size_t>(group)];
+                if (linear_span == 0) {
+                    linear_span = span;
+                } else if (linear_span != span) {
+                    uniform_linear_spans = false;
+                }
+            }
+        }
+        // The fused kernel uses one span; heterogeneous groups use the per-group fallback.
+        if (uniform_linear_spans) {
+            auto next_table = torch::empty_like(current_table);
+            invokeMtpAdvanceLinearCacheBlockTable(current_table,
+                                                  previous_seq_lengths,
+                                                  accept_lengths,
+                                                  next_table,
+                                                  linear_groups,
+                                                  linear_span,
+                                                  cuda_graph::graphGetCurrentStream().stream());
+            return next_table;
+        }
+    }
+#endif
 
     // Vectorize LinearBlocksUtil.h's two sequential swaps over requests, in
     // each group's own block-table coordinates. The caller checks effective
@@ -1080,6 +1116,20 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
 
     if (buckets.empty()) {
         return;
+    }
+    if (buckets.size() == 1) {
+        const auto& [widths, bucket] = *buckets.begin();
+        if (static_cast<int64_t>(bucket.rows.size()) == row && model_input.kv_cache_block_id.dim() == 3
+            && model_input.kv_cache_kernel_block_id.dim() == 3
+            && bucket.physical_tables.front().size(0) == model_input.kv_cache_block_id.size(0)
+            && bucket.kernel_tables.front().size(0) == model_input.kv_cache_kernel_block_id.size(0)
+            && widths.first == model_input.kv_cache_block_id.size(2)
+            && widths.second == model_input.kv_cache_kernel_block_id.size(2)) {
+            // Every row is already an authoritative snapshot in batch order.
+            model_input.kv_cache_block_id        = torch::cat(bucket.physical_tables, 1);
+            model_input.kv_cache_kernel_block_id = torch::cat(bucket.kernel_tables, 1);
+            return;
+        }
     }
     // Generic gathering produces pinned host tables. Move the complete mixed
     // batch once, preserving freshly admitted host rows, then replace only the
