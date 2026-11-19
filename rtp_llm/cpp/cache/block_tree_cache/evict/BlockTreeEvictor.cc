@@ -307,6 +307,10 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
     EvictionBatchResult result{required_block_count};
     auto                scope = DropScope::CASCADE;
     for (size_t drops = 0; result.freed < batch_limit && (device_request || drops < batch_limit);) {
+        if (!prefix && !context.rejected_candidates.empty()) {
+            prefix.emplace(*heapFor(group_set_id, source_tier), context.rejected_candidates);
+            context.expect_rejected_prefix = true;
+        }
         auto victim = chooseDropVictim(group_set_id, source_tier, &context, scope);
         if (!victim) {
             const auto group_type = group_set.groupType();
