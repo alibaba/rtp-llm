@@ -28,7 +28,15 @@ struct EvictionEntry {
 // At most one entry per node; physical size equals the current ready-candidate
 // count. upsert/erase/contains are all O(log N) with no stale entries.
 class EvictionHeap {
+private:
+    struct EntryLess {
+        bool operator()(const EvictionEntry& a, const EvictionEntry& b) const;
+    };
+    using OrderedSet = std::set<EvictionEntry, EntryLess>;
+
 public:
+    using const_iterator = OrderedSet::const_iterator;
+
     explicit EvictionHeap(EvictionPolicy policy);
 
     // Insert or replace a node's ordered entry from its candidate meta.
@@ -39,6 +47,14 @@ public:
     void erase(TreeNode* node);
     // A non-null after must still be in the heap.
     std::optional<EvictionEntry> best(const std::function<bool(TreeNode*)>& can_evict, TreeNode* after) const;
+
+    // Ordered traversal under the cache mutex. Advance before erasing the current entry.
+    const_iterator begin() const {
+        return ordered_.cbegin();
+    }
+    const_iterator end() const {
+        return ordered_.cend();
+    }
 
     // Collect all current nodes. Used for read-only capacity queries.
     std::vector<TreeNode*> nodes() const {
@@ -54,11 +70,6 @@ public:
     size_t size() const;
 
 private:
-    struct EntryLess {
-        bool operator()(const EvictionEntry& a, const EvictionEntry& b) const;
-    };
-    using OrderedSet = std::set<EvictionEntry, EntryLess>;
-
     // Build the ordered entry (primary/secondary keys) from meta per policy.
     EvictionEntry makeEntry(TreeNode* node, const CandidateMeta& meta) const;
 

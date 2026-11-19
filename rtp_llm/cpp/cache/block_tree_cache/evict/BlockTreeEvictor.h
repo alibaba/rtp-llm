@@ -111,6 +111,11 @@ private:
         std::unordered_map<TreeNode*, bool> endpoint_matchable;
     };
 
+    struct PreparedVictims {
+        std::vector<TransferDescriptor>    descriptors;
+        std::vector<EvictionTimingMetrics> timings;
+    };
+
     struct GroupSetTierHeaps {
         std::unique_ptr<EvictionHeap>                         device;
         std::unique_ptr<EvictionHeap>                         host;
@@ -128,6 +133,9 @@ private:
                                                    bool                  force_drop             = false,
                                                    EvictionBatchContext* eviction_batch_context = nullptr,
                                                    DropScope             scope                  = DropScope::CASCADE);
+    // Caller holds the cache mutex. Select and reserve transfers in one ordered pass.
+    PreparedVictims
+    chooseAndReserveVictims(size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count);
     bool                              canDropDeviceBlocks(const TransferDescriptor& desc,
                                                           EvictionBatchContext*     eviction_batch_context,
                                                           DropScope                 scope) const;
