@@ -299,31 +299,27 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
     EvictionBatchContext context;
     context.watermark_drop = watermark_strategy != nullptr;
     context.drop_pool      = initial_free && !device_request ? pool : nullptr;
-    std::optional<EvictionHeap::RejectedPrefixScope> prefix;
-    if (device_request) {
-        prefix.emplace(*heapFor(group_set_id, source_tier), context.rejected_candidates);
-        context.expect_rejected_prefix = true;
-    }
     EvictionBatchResult result{required_block_count};
     auto                scope = DropScope::CASCADE;
     for (size_t drops = 0; result.freed < batch_limit && (device_request || drops < batch_limit);) {
-        if (!prefix && !context.rejected_candidates.empty()) {
-            prefix.emplace(*heapFor(group_set_id, source_tier), context.rejected_candidates);
-            context.expect_rejected_prefix = true;
-        }
         auto victim = chooseDropVictim(group_set_id, source_tier, &context, scope);
         if (!victim) {
             const auto group_type = group_set.groupType();
             if (device_request && scope == DropScope::CASCADE
                 && (group_type == CacheGroupType::SWA || group_type == CacheGroupType::LINEAR)) {
                 scope = DropScope::PRIMARY_ONLY;
-                prefix.reset();
+                context.rejected_prefix.reset();
                 context.rejected_candidates.clear();
                 context.endpoint_matchable.clear();
-                prefix.emplace(*heapFor(group_set_id, source_tier), context.rejected_candidates);
                 continue;
             }
             break;
+        }
+        const bool may_drop_again = device_request || drops + 1 < batch_limit;
+        if (may_drop_again && !context.rejected_prefix && !context.rejected_candidates.empty()) {
+            // Save the proved prefix before the drop can remove entries or admit a parent.
+            heapFor(group_set_id, source_tier)
+                ->rememberRejectedPrefixBefore(victim->node, context.rejected_candidates, context.rejected_prefix);
         }
         runDropTask(std::move(*victim), &context, scope);
         ++drops;
@@ -338,7 +334,7 @@ EvictionBatchResult BlockTreeEvictor::batchDropLocked(size_t                grou
             result.freed              = current_free - std::min(current_free, *initial_free);
         }
     }
-    prefix.reset();
+    context.rejected_prefix.reset();
     if (watermark_strategy) {
         result.needs_next_batch = watermark_strategy->finishBatchDrop(group_set, result);
     } else {
@@ -708,7 +704,7 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseDropVictim(
         return true;
     };
     auto* prefix = heap->rejectedPrefixFor(eviction_batch_context->rejected_candidates,
-                                           eviction_batch_context->expect_rejected_prefix);
+                                           eviction_batch_context->rejected_prefix.has_value());
     std::optional<EvictionEntry> entry;
     while (true) {
         entry = prefix != nullptr ? prefix->best(can_evict) : heap->best(can_evict);

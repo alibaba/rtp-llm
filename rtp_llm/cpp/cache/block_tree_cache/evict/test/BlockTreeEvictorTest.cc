@@ -4316,7 +4316,7 @@ TEST_F(BlockTreeEvictorTest, EvictOnDemandRetriesReleasedCandidateOnNextBatch) {
 
     size_t settled_count = 0;
     ScopedDeviceDropObserver observer(*tree_, *group_, [&](CacheKeyType) {
-        EXPECT_TRUE(evictor_->heapFor(0, Tier::DEVICE)->isSkippingRejectedPrefix());
+        EXPECT_EQ(evictor_->heapFor(0, Tier::DEVICE)->isSkippingRejectedPrefix(), settled_count < 2);
         if (++settled_count == 1) {
             device_pool_->decRef(held_block);
         }
@@ -4390,18 +4390,17 @@ TEST_F(BlockTreeEvictorTest, PrefixReclaimClearsCertificateOnExceptionAfterCompl
     }
     unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
     device_pool_->incRef(blocks[0][0]);
+    auto*      heap            = evictor_->heapFor(0, Tier::DEVICE);
     const auto drop_then_throw = [&] {
         BlockTreeEvictor::EvictionBatchContext context;
-        context.expect_rejected_prefix = true;
-        EvictionHeap::RejectedPrefixScope prefix(*evictor_->heapFor(0, Tier::DEVICE), context.rejected_candidates);
         auto victim = evictor_->chooseDropVictim(0, Tier::DEVICE, &context);
         ASSERT_TRUE(victim.has_value());
+        heap->rememberRejectedPrefixBefore(victim->node, context.rejected_candidates, context.rejected_prefix);
         evictor_->runDropTask(std::move(*victim), &context);
-        EXPECT_TRUE(evictor_->heapFor(0, Tier::DEVICE)->isSkippingRejectedPrefix());
+        EXPECT_TRUE(heap->isSkippingRejectedPrefix());
         throw std::runtime_error("stop after one completed prefix drop");
     };
     EXPECT_THROW(drop_then_throw(), std::runtime_error);
-    auto* heap = evictor_->heapFor(0, Tier::DEVICE);
     EXPECT_FALSE(heap->isSkippingRejectedPrefix());
 
     EXPECT_EQ(heap->size(), 2u);
@@ -4421,12 +4420,11 @@ TEST_F(BlockTreeEvictorTest, PrefixTerminalSelectionsPreserveLogicalMetricsWitho
         nodes.push_back(insertedNode(result));
     }
     unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
-    BlockTreeEvictor::EvictionBatchContext context;
-    context.rejected_candidates.insert(nodes.begin(), nodes.end());
     auto* heap = evictor_->heapFor(0, Tier::DEVICE);
     {
-        EvictionHeap::RejectedPrefixScope prefix(*heap, context.rejected_candidates);
-        context.expect_rejected_prefix = true;
+        BlockTreeEvictor::EvictionBatchContext context;
+        context.rejected_candidates.insert(nodes.begin(), nodes.end());
+        context.rejected_prefix.emplace(*heap, context.rejected_candidates);
         for (size_t i = 0; i < 2; ++i) {
             EXPECT_FALSE(evictor_->chooseDropVictim(0, Tier::DEVICE, &context).has_value());
         }
@@ -4448,12 +4446,11 @@ TEST_F(BlockTreeEvictorTest, PrefixSelectionRejectsDifferentBatchOnSameHeap) {
     unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
     device_pool_->incRef(blocks[0][0]);
 
-    BlockTreeEvictor::EvictionBatchContext owning_batch;
-    owning_batch.expect_rejected_prefix = true;
-    BlockTreeEvictor::EvictionBatchContext other_batch;
-    other_batch.expect_rejected_prefix = true;
     {
-        EvictionHeap::RejectedPrefixScope prefix(*evictor_->heapFor(0, Tier::DEVICE), owning_batch.rejected_candidates);
+        EvictionHeap                          other_heap(EvictionPolicy::LRU);
+        BlockTreeEvictor::EvictionBatchContext owning_batch;
+        BlockTreeEvictor::EvictionBatchContext other_batch;
+        owning_batch.rejected_prefix.emplace(*evictor_->heapFor(0, Tier::DEVICE), owning_batch.rejected_candidates);
         const auto victim = evictor_->chooseDropVictim(0, Tier::DEVICE, &owning_batch);
         ASSERT_TRUE(victim.has_value());
         EXPECT_EQ(victim->node, insertedNode(second));
@@ -4462,6 +4459,7 @@ TEST_F(BlockTreeEvictorTest, PrefixSelectionRejectsDifferentBatchOnSameHeap) {
 
         // A different rejection set must not inherit the outer batch's boundary.
         other_batch.rejected_candidates = owning_batch.rejected_candidates;
+        other_batch.rejected_prefix.emplace(other_heap, other_batch.rejected_candidates);
         EXPECT_THROW(evictor_->chooseDropVictim(0, Tier::DEVICE, &other_batch), std::exception);
         EXPECT_THROW(evictor_->chooseDropVictim(0, Tier::DEVICE), std::exception);
         EXPECT_THROW(evictor_->chooseDropVictim(0, Tier::HOST, &owning_batch), std::exception);
@@ -5341,9 +5339,130 @@ void expectDeviceWatermarkDropTo(BlockTreeEvictor& evictor,
     EXPECT_EQ(pool.usedBlocksNum(), remaining);
 }
 
+TEST_F(BlockTreeEvictorTest, DirectDropPromotesParentDuringFirstDrop) {
+    for (const auto trigger : {EvictionVictimTrigger::FORCE_DROP, EvictionVictimTrigger::WATERMARK}) {
+        SCOPED_TRACE(static_cast<int>(trigger));
+        for (const auto& [parent_rank, cached_rejections] : {std::pair<uint64_t, size_t>{5, 2}, {20, 1}, {50, 0}}) {
+            SCOPED_TRACE(parent_rank);
+            resetGroup();
+            evictor_          = evictor_runtime_.make(tree_.get(), makeDeviceOnlyWatermarkConfig(8), nullptr);
+            const auto blocks = allocateDeviceBlocksForTest(*group_, 5, BlockTreeRefType::CACHE);
+            ASSERT_EQ(blocks.size(), 5u);
+            const auto rank = [&](TreeNode* node, uint64_t value) {
+                node->group_set_resources[0].candidate_meta.last_access_seq = value;
+                evictor_->onMatched(node, 0);
+            };
+            const auto held_a = insert({100}, {{makeResource(Tier::DEVICE, blocks[0][0])}});
+            const auto held_b = insert({200}, {{makeResource(Tier::DEVICE, blocks[1][0])}});
+            const auto path   = insert(
+                {300, 301}, {{makeResource(Tier::DEVICE, blocks[2][0])}, {makeResource(Tier::DEVICE, blocks[3][0])}});
+            const auto rival = insert({400}, {{makeResource(Tier::DEVICE, blocks[4][0])}});
+            ASSERT_EQ(path.inserted_nodes.size(), 2u);
+            rank(insertedNode(held_a), 10);
+            rank(insertedNode(held_b), 30);
+            rank(path.inserted_nodes[0], parent_rank);
+            rank(path.inserted_nodes[1], 40);
+            rank(insertedNode(rival), 60);
+            unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
+            device_pool_->incRef(blocks[0][0]);
+            device_pool_->incRef(blocks[1][0]);
+
+            std::lock_guard<std::mutex> lock(evictor_runtime_.mutex_);
+            const auto&                 heap = *evictor_->heapFor(0, Tier::DEVICE);
+            ASSERT_EQ(heap.size(), 4u);
+            ASSERT_FALSE(heap.contains(path.inserted_nodes[0]));
+            auto recorder = std::make_shared<WatermarkDropRecorder>(heap, blocks.size());
+            tree_->setEventPublisher(recorder, group_->groupTags());
+            if (trigger == EvictionVictimTrigger::FORCE_DROP) {
+                EXPECT_EQ(evictor_->batchDropLocked(0, Tier::DEVICE, 3, device_pool_->freeBlocksNum(), 0).freed, 3u);
+            } else {
+                expectDeviceWatermarkDropTo(*evictor_, 0, *device_pool_, 2);
+            }
+            EXPECT_EQ(recorder->drops,
+                      (std::vector<WatermarkDropRecorder::Drop>{{301, true}, {300, true}, {400, true}}));
+            EXPECT_FALSE(heap.isSkippingRejectedPrefix());
+            EXPECT_EQ(device_pool_->usedBlocksNum(), 2u);
+            const auto metrics = evictor_->getAndResetEvictionVictimMetrics();
+            expectEvictionVictimCounters(metrics.at(trigger, Tier::DEVICE, CacheGroupType::FULL, true),
+                                         3,
+                                         3,
+                                         5 + cached_rejections,
+                                         {{EvictionVictimSkipReason::NOT_RECLAIMABLE, 2},
+                                          {EvictionVictimSkipReason::CACHED_REJECTION, cached_rejections}});
+
+            tree_->setEventPublisher(nullptr, {});
+            device_pool_->decRef(blocks[0][0]);
+            device_pool_->decRef(blocks[1][0]);
+            EXPECT_EQ(evictor_->batchDropLocked(0, Tier::DEVICE, 2, device_pool_->freeBlocksNum(), 0).freed, 2u);
+            EXPECT_EQ(device_pool_->usedBlocksNum(), 0u);
+        }
+    }
+}
+
+TEST_F(BlockTreeEvictorTest, DirectDropClearsBoundaryPrunedByFirstVictim) {
+    for (const auto trigger : {EvictionVictimTrigger::FORCE_DROP, EvictionVictimTrigger::WATERMARK}) {
+        SCOPED_TRACE(static_cast<int>(trigger));
+        resetGroup();
+        evictor_          = evictor_runtime_.make(tree_.get(), makeDeviceOnlyWatermarkConfig(8), nullptr);
+        const auto blocks = allocateDeviceBlocksForTest(*group_, 4, BlockTreeRefType::CACHE);
+        ASSERT_EQ(blocks.size(), 4u);
+        const auto rank = [&](TreeNode* node, uint64_t value) {
+            node->group_set_resources[0].candidate_meta.last_access_seq = value;
+            evictor_->onMatched(node, 0);
+        };
+        const auto held_a = insert({100}, {{makeResource(Tier::DEVICE, blocks[0][0])}});
+        // The tier gap lets both the FULL victim and its descendant be DEVICE candidates.
+        // Dropping the victim prunes the held descendant that was just saved as the boundary.
+        const auto path  = insert({200, 201, 202},
+                                  {{makeResource(Tier::DEVICE, blocks[2][0])},
+                                   {GroupSetResource{}},
+                                   {makeResource(Tier::DEVICE, blocks[1][0])}});
+        const auto rival = insert({300}, {{makeResource(Tier::DEVICE, blocks[3][0])}});
+        ASSERT_EQ(path.inserted_nodes.size(), 3u);
+        rank(insertedNode(held_a), 10);
+        rank(path.inserted_nodes[2], 20);
+        rank(path.inserted_nodes[0], 30);
+        rank(insertedNode(rival), 40);
+        unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
+        device_pool_->incRef(blocks[0][0]);
+        device_pool_->incRef(blocks[1][0]);
+
+        std::lock_guard<std::mutex> lock(evictor_runtime_.mutex_);
+        const auto&                 heap = *evictor_->heapFor(0, Tier::DEVICE);
+        ASSERT_EQ(heap.size(), 4u);
+        auto recorder = std::make_shared<WatermarkDropRecorder>(heap, blocks.size());
+        tree_->setEventPublisher(recorder, group_->groupTags());
+        if (trigger == EvictionVictimTrigger::FORCE_DROP) {
+            EXPECT_EQ(evictor_->batchDropLocked(0, Tier::DEVICE, 2, device_pool_->freeBlocksNum(), 0).freed, 2u);
+        } else {
+            expectDeviceWatermarkDropTo(*evictor_, 0, *device_pool_, 2);
+        }
+        EXPECT_EQ(recorder->drops, (std::vector<WatermarkDropRecorder::Drop>{{202, true}, {200, true}, {300, true}}));
+        EXPECT_FALSE(heap.isSkippingRejectedPrefix());
+        EXPECT_EQ(heap.size(), 1u);
+        EXPECT_TRUE(tree_->findNode({200}).empty());
+        EXPECT_TRUE(device_pool_->hasRequestRef(blocks[1][0]));
+        EXPECT_EQ(device_pool_->usedBlocksNum(), 2u);
+        const auto metrics = evictor_->getAndResetEvictionVictimMetrics();
+        // Revisiting the surviving held head proves the erased boundary was cleared.
+        expectEvictionVictimCounters(
+            metrics.at(trigger, Tier::DEVICE, CacheGroupType::FULL, true),
+            2,
+            2,
+            5,
+            {{EvictionVictimSkipReason::NOT_RECLAIMABLE, 2}, {EvictionVictimSkipReason::CACHED_REJECTION, 1}});
+
+        tree_->setEventPublisher(nullptr, {});
+        device_pool_->decRef(blocks[0][0]);
+        device_pool_->decRef(blocks[1][0]);
+        EXPECT_EQ(evictor_->batchDropLocked(0, Tier::DEVICE, 1, device_pool_->freeBlocksNum(), 0).freed, 1u);
+        EXPECT_EQ(device_pool_->usedBlocksNum(), 0u);
+    }
+}
+
 TEST_F(BlockTreeEvictorTest, WatermarkDirectDropResumesAtPromotedParent) {
     // The parent is ordered before, inside, or after the rejected prefix.
-    for (const auto& [parent_rank, cached_rejections] : {std::pair<uint64_t, size_t>{5, 4}, {20, 3}, {55, 2}}) {
+    for (const auto& [parent_rank, cached_rejections] : {std::pair<uint64_t, size_t>{5, 2}, {20, 1}, {55, 0}}) {
         SCOPED_TRACE(parent_rank);
         resetGroup();
         evictor_          = evictor_runtime_.make(tree_.get(), makeDeviceOnlyWatermarkConfig(8), nullptr);
@@ -5376,7 +5495,7 @@ TEST_F(BlockTreeEvictorTest, WatermarkDirectDropResumesAtPromotedParent) {
         tree_->setEventPublisher(recorder, group_->groupTags());
         expectDeviceWatermarkDropTo(*evictor_, 0, *device_pool_, 2);
         EXPECT_EQ(recorder->drops,
-                  (std::vector<WatermarkDropRecorder::Drop>{{300, false}, {401, true}, {400, true}, {500, true}}));
+                  (std::vector<WatermarkDropRecorder::Drop>{{300, true}, {401, true}, {400, true}, {500, true}}));
         EXPECT_FALSE(heap.isSkippingRejectedPrefix());
         EXPECT_EQ(device_pool_->usedBlocksNum(), 2u);
         const auto metrics = evictor_->getAndResetEvictionVictimMetrics();
@@ -5449,14 +5568,14 @@ TEST(BlockTreeEvictorCascadeTest, WatermarkDirectDropAccountsForCascadeAndErases
     // drops the child and cascades to its unmatchable parent, the saved boundary.
     expectDeviceWatermarkDropTo(*evictor, linear_id, *pool, 0);
     EXPECT_EQ(recorder->drops,
-              (std::vector<WatermarkDropRecorder::Drop>{{200, false}, {101, true}, {100, true}, {300, true}}));
+              (std::vector<WatermarkDropRecorder::Drop>{{200, true}, {101, true}, {100, true}, {300, true}}));
     const auto metrics = evictor->getAndResetEvictionVictimMetrics();
     expectEvictionVictimCounters(
         metrics.at(EvictionVictimTrigger::WATERMARK, Tier::DEVICE, CacheGroupType::LINEAR, true),
         3,
         3,
-        5,
-        {{EvictionVictimSkipReason::NOT_RECLAIMABLE, 1}, {EvictionVictimSkipReason::CACHED_REJECTION, 1}});
+        4,
+        {{EvictionVictimSkipReason::NOT_RECLAIMABLE, 1}});
     EXPECT_FALSE(heap.isSkippingRejectedPrefix());
     EXPECT_EQ(tree.size(), 0u);
     EXPECT_EQ(pool->usedBlocksNum(), 0u);
@@ -5495,16 +5614,15 @@ TEST_F(BlockTreeEvictorTest, WatermarkDirectDropRetriesReleasedCandidateAfterYie
 
     EXPECT_EQ(
         recorder->drops,
-        (std::vector<WatermarkDropRecorder::Drop>{{200, false}, {300, true}, {400, true}, {100, false}, {500, false}}));
+        (std::vector<WatermarkDropRecorder::Drop>{{200, true}, {300, true}, {400, true}, {100, false}, {500, false}}));
     EXPECT_EQ(device_pool_->usedBlocksNum(), 3u);
     EXPECT_FALSE(heap.isSkippingRejectedPrefix());
     const auto metrics = evictor_->getAndResetEvictionVictimMetrics();
-    expectEvictionVictimCounters(
-        metrics.at(EvictionVictimTrigger::WATERMARK, Tier::DEVICE, CacheGroupType::FULL, true),
-        5,
-        5,
-        7,
-        {{EvictionVictimSkipReason::NOT_RECLAIMABLE, 1}, {EvictionVictimSkipReason::CACHED_REJECTION, 1}});
+    expectEvictionVictimCounters(metrics.at(EvictionVictimTrigger::WATERMARK, Tier::DEVICE, CacheGroupType::FULL, true),
+                                 5,
+                                 5,
+                                 6,
+                                 {{EvictionVictimSkipReason::NOT_RECLAIMABLE, 1}});
     {
         std::lock_guard<std::mutex> lock(evictor_runtime_.mutex_);
         tree_->setEventPublisher(nullptr, {});
@@ -5512,6 +5630,7 @@ TEST_F(BlockTreeEvictorTest, WatermarkDirectDropRetriesReleasedCandidateAfterYie
         EXPECT_EQ(device_pool_->usedBlocksNum(), 0u);
     }
 }
+
 class ReleaseRequestOnDeletePublisher final: public KVCacheEventPublisher {
 public:
     ReleaseRequestOnDeletePublisher(DeviceBlockPoolPtr pool, BlockIdxType held_block, CacheKeyType trigger_key):

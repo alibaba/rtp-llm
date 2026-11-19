@@ -104,11 +104,11 @@ private:
     // while holding the cache mutex, with only synchronous drops mutating the tree.
     // A new pass must recheck released references and matchability.
     struct EvictionBatchContext {
-        const IBlockPool*                   drop_pool{nullptr};
-        bool                                watermark_drop{false};
-        bool                                expect_rejected_prefix{false};
-        std::unordered_set<TreeNode*>       rejected_candidates;
-        std::unordered_map<TreeNode*, bool> endpoint_matchable;
+        const IBlockPool*                               drop_pool{nullptr};
+        bool                                            watermark_drop{false};
+        std::unordered_set<TreeNode*>                    rejected_candidates;
+        std::unordered_map<TreeNode*, bool>              endpoint_matchable;
+        std::optional<EvictionHeap::RejectedPrefixScope> rejected_prefix;
     };
 
     struct PreparedVictims {
