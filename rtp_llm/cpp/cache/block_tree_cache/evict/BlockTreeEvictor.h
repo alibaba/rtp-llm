@@ -135,9 +135,10 @@ private:
     // Caller holds the cache mutex. Select and reserve transfers in one ordered pass.
     PreparedVictims
     chooseAndReserveVictims(size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count);
-    bool                              canDropDeviceBlocks(const TransferDescriptor& desc,
-                                                          EvictionBatchContext*     eviction_batch_context,
-                                                          DropScope                 scope) const;
+    bool canDropDeviceBlocks(TreeNode*             node,
+                             size_t                group_set_id,
+                             EvictionBatchContext* eviction_batch_context,
+                             DropScope             scope) const;
     void                              logZeroDeviceEvictLocked(size_t group_set_id,
                                                                size_t member_group_id,
                                                                size_t required_blocks,
