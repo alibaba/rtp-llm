@@ -528,6 +528,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("multi_task_prompt_tokens", &KVCacheConfig::multi_task_prompt_tokens)
         .def_readwrite("reserve_block_ratio", &KVCacheConfig::reserve_block_ratio)
         .def_readwrite("memory_cache_size_mb", &KVCacheConfig::memory_cache_size_mb)
+        .def_readwrite("dsa_prefill_layout", &KVCacheConfig::dsa_prefill_layout)
+        .def_readwrite("dsa_prefill_staging_layers", &KVCacheConfig::dsa_prefill_staging_layers)
+        .def_readwrite("dsa_mla_host_cache_mb", &KVCacheConfig::dsa_mla_host_cache_mb)
+        .def_readwrite("dsa_mla_resident_tokens", &KVCacheConfig::dsa_mla_resident_tokens)
+        .def_readwrite("dsa_mla_hbm_share_denominator", &KVCacheConfig::dsa_mla_hbm_share_denominator)
         .def_readwrite("memory_cache_swa_block_ratio", &KVCacheConfig::memory_cache_swa_block_ratio)
         .def_readwrite("dsv41_decoder_swa_pool_blocks", &KVCacheConfig::dsv41_decoder_swa_pool_blocks)
         .def_readwrite("device_host_timeout_ms", &KVCacheConfig::device_host_timeout_ms)
@@ -638,7 +643,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      29,
+                                      30,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -725,7 +730,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.device_cache_evict_max_pending_bytes,
                                       self.disk_cache_full_staging_block_count,
                                       self.disk_cache_swa_staging_block_count,
-                                      self.disk_cache_linear_staging_block_count);
+                                      self.disk_cache_linear_staging_block_count,
+                                      self.dsa_prefill_layout,
+                                      self.dsa_prefill_staging_layers,
+                                      self.dsa_mla_host_cache_mb,
+                                      self.dsa_mla_resident_tokens,
+                                      self.dsa_mla_hbm_share_denominator);
             },
             [](py::tuple t) {
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
@@ -740,14 +750,21 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 // Each step strips its tail fields and steps the version down so
                 // both families' older states keep decoding through main's ladder.
                 const py::tuple extended_state = t;
-                const auto extended_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
-                // v29 appends staging counts to v28. The earlier staging branch appended them to v25.
-                const bool has_v29_staging = extended_version == 29 && t.size() == 86;
-                const bool has_v26_staging = extended_version == 26 && t.size() == 84;
-                const bool has_eviction_fields = has_v29_staging || (extended_version == 28 && t.size() == 83)
-                                                 || (extended_version == 27 && t.size() == 86)
-                                                 || (extended_version == 26 && t.size() == 85);
-                if (has_eviction_fields || has_v26_staging) {
+                const auto      stored_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                // v30 keeps main's eviction and staging fields, then appends GLM host options.
+                // Version and length distinguish the older staging and GLM layouts.
+                const bool   has_v30                   = stored_version == 30 && t.size() == 91;
+                const bool   has_v29_staging           = stored_version == 29 && t.size() == 86;
+                const bool   has_v29_glm               = stored_version == 29 && t.size() == 88;
+                const bool   has_v26_staging           = stored_version == 26 && t.size() == 84;
+                const bool   has_v26_glm               = stored_version == 26 && t.size() == 86;
+                const bool   has_mla_host_cache_fields = has_v30 || has_v29_glm || has_v26_glm;
+                const size_t mla_host_cache_start      = has_v30 ? 86 : has_v29_glm ? 83 : 81;
+                const bool   has_staging_fields        = has_v30 || has_v29_staging || has_v26_staging;
+                const bool   has_eviction_fields =
+                    has_v30 || has_v29_staging || has_v29_glm || (stored_version == 28 && t.size() == 83)
+                    || (stored_version == 27 && t.size() == 86) || (stored_version == 26 && t.size() == 85);
+                if (has_eviction_fields || has_staging_fields || has_mla_host_cache_fields) {
                     t    = t[py::slice(0, 81, 1)].cast<py::tuple>();
                     t[1] = py::int_(25);
                 }
@@ -956,6 +973,13 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     // v24 appended the reclaim flag at index 79 after main's v23 fields.
                     c.enable_linear_cache_reclaim = reclaim_v24_state[79].cast<bool>();
                 }
+                if (has_mla_host_cache_fields) {
+                    c.dsa_prefill_layout            = extended_state[mla_host_cache_start].cast<int32_t>();
+                    c.dsa_prefill_staging_layers    = extended_state[mla_host_cache_start + 1].cast<uint32_t>();
+                    c.dsa_mla_host_cache_mb         = extended_state[mla_host_cache_start + 2].cast<int64_t>();
+                    c.dsa_mla_resident_tokens       = extended_state[mla_host_cache_start + 3].cast<uint32_t>();
+                    c.dsa_mla_hbm_share_denominator = extended_state[mla_host_cache_start + 4].cast<uint32_t>();
+                }
                 if (has_v25_pool_weights_field) {
                     // v25 appended the per-pool weights at index 80 after v24.
                     c.kv_cache_pool_block_weights = pool_weights_v25_state[80].cast<std::string>();
@@ -964,8 +988,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.block_tree_last_tier_evict_strategy  = extended_state[81].cast<std::string>();
                     c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
                 }
-                if (has_v29_staging || has_v26_staging) {
-                    const size_t offset = has_v29_staging ? 83 : 81;
+                if (has_staging_fields) {
+                    const size_t offset                     = has_v26_staging ? 81 : 83;
                     c.disk_cache_full_staging_block_count   = extended_state[offset].cast<std::optional<int64_t>>();
                     c.disk_cache_swa_staging_block_count    = extended_state[offset + 1].cast<std::optional<int64_t>>();
                     c.disk_cache_linear_staging_block_count = extended_state[offset + 2].cast<std::optional<int64_t>>();
