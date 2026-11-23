@@ -39,12 +39,21 @@ class BackendScrIntegrationTest(unittest.TestCase):
         ), mock.patch.object(
             backend, "ProcessManager"
         ):
-            backend.multi_rank_start(None, config, scr_manifest=manifest)
+            backend.multi_rank_start(
+                None,
+                config,
+                scr_manifest=manifest,
+                service_draining=mock.sentinel.service_draining,
+            )
         self.assertEqual(
             [call[0] for call in order.mock_calls[:4]],
             ["spawn", "arrive", "wait", "status"],
         )
         order.arrive.assert_called_once_with(manifest)
+        self.assertIs(
+            order.spawn.call_args.kwargs["service_draining"],
+            mock.sentinel.service_draining,
+        )
 
     def test_rank_starts_services_only_after_template_release(self):
         from rtp_llm.utils.scr import template_utils as scr
@@ -76,7 +85,7 @@ class BackendScrIntegrationTest(unittest.TestCase):
                 manager.start_service.side_effect = lambda: order.append(
                     "start-services"
                 )
-                manager.serve_forever.side_effect = lambda: order.append("serve")
+                manager.serve_forever.side_effect = lambda flag: order.append("serve")
                 pipe = mock.Mock()
                 pipe.send.side_effect = lambda status: order.append(status["status"])
 
@@ -197,6 +206,10 @@ class BackendScrIntegrationTest(unittest.TestCase):
                         config,
                         pipe_writer=pipe,
                         scr_manifest=self._manifest() if phase != "normal" else None,
+                        service_draining=mock.sentinel.service_draining,
+                    )
+                    manager.serve_forever.assert_called_once_with(
+                        mock.sentinel.service_draining
                     )
                     expected = ["prepare-engine"]
                     if phase != "normal":
