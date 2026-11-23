@@ -43,6 +43,12 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("output_q"),
                   py::arg("output_s"));
 
+    rtp_ops_m.def("try_fused_multimodal_copy_",
+                  &tryFusedMultimodalCopy,
+                  "Copy one batch of ordered, disjoint GPU features, returning false before writing on a miss.",
+                  py::arg("dst"),
+                  py::arg("srcs"),
+                  py::arg("row_offsets"));
     rtp_ops_m.def("fused_multimodal_copy_",
                   &fusedMultimodalCopy,
                   "Fuse multimodal embedding D2D copies",
