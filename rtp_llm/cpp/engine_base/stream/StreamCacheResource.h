@@ -205,6 +205,7 @@ public:
 private:
     void         trackReleasedP2PLoad();
     LinearCachePolicy linearCachePolicy(int target_batch_size) const;
+    int               linearPrefillPromptTokens(bool reuse_cache) const;
     // P peer metadata is set after stream construction; refresh before estimation or first allocation.
     void         configureWritebackRetention() const;
     void         clearCacheReuseState();

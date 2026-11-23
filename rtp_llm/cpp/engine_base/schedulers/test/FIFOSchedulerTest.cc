@@ -340,6 +340,48 @@ private:
     std::unique_ptr<SchedulerType> scheduler_;
 };
 
+static CacheConfig makeChunkedCpHybridCache(const std::vector<int>& linear_spans = {2048}) {
+    CacheConfig config;
+    config.dtype                             = DataType::TYPE_FP16;
+    config.seq_size_per_block                = 2048;
+    config.layer_num                         = linear_spans.size() + 1;
+    config.local_kv_cache_sharded = true;
+    std::vector<KVCacheSpecPtr>   specs      = {test::makeMhaSpec("full", 2048, config.dtype, 1, 1)};
+    std::vector<std::vector<int>> layers     = {{0}};
+    std::vector<CacheGroupType>   types      = {CacheGroupType::FULL};
+    std::vector<std::string>      tags       = {"full"};
+    for (size_t i = 0; i < linear_spans.size(); ++i) {
+        tags.push_back("linear" + std::to_string(i));
+        specs.push_back(test::makeLinearSpec(tags.back(), linear_spans[i], config.dtype, 1, 1));
+        layers.push_back({static_cast<int>(i + 1)});
+        types.push_back(CacheGroupType::LINEAR);
+    }
+    config.fromGroupedSpecs(specs, layers, types, tags);
+    config.finalizeBlockNums(256, RuntimeConfig{});
+    return config;
+}
+
+static testing::AssertionResult expectChunkPrefixState(const GenerateStreamPtr& stream, const CacheConfig& config) {
+    if (stream->prefixLength() <= 0) {
+        return testing::AssertionSuccess();
+    }
+    for (const auto& group : config.groups()) {
+        if (group.policy.group_type != CacheGroupType::LINEAR) {
+            continue;
+        }
+        const size_t position = static_cast<size_t>(stream->prefixLength() - 1) / group.seqSizePerBlock();
+        for (int row = 0; row < stream->currentBatchSize(); ++row) {
+            auto table = stream->kvCachePtr()->kernelBlocks(row, group.tag);
+            stream->streamCacheResource().copyChunkKernelBlocks(row, group.tag, table.data());
+            if (position >= table.size() || table[position] <= 0) {
+                return testing::AssertionFailure() << "missing prefix " << stream->prefixLength() << " in group "
+                                                   << group.tag << ", row " << row << ", position " << position;
+            }
+        }
+    }
+    return testing::AssertionSuccess();
+}
+
 static ParallelismConfig makeChunkedCpParallelism() {
     ParallelismConfig parallelism;
     parallelism.tp_size                           = 8;
@@ -6918,6 +6960,153 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillBorrowedLastNAdmissionIsLimitedToSup
             }
         }
     }
+}
+
+template<typename SchedulerType>
+static void verifyChunkedPrefillWithoutCrossRequestReuse(RoleType role_type) {
+    for (bool global_reuse : {false, true}) {
+        for (bool request_reuse : {false, true}) {
+            if (global_reuse && request_reuse) {
+                continue;
+            }
+            SCOPED_TRACE(testing::Message() << "global_reuse=" << global_reuse
+                                           << ", request_reuse=" << request_reuse);
+            ChunkSchedulerTestConfig config;
+            config.role_type            = role_type;
+            config.max_batch_tokens_size = 1 << 20;
+            config.prefill_chunk_size    = 49152;
+            auto cache_config = makeChunkedCpHybridCache();
+            auto groups       = cache_config.groups();
+            for (auto& group : groups) {
+                group.policy.prefill_borrow_tail = group.policy.group_type == CacheGroupType::LINEAR;
+            }
+            cache_config.setTopology(std::move(groups), cache_config.topology().layers());
+            ChunkSchedulerTestEnv<SchedulerType> env(config, &cache_config, makeChunkedCpParallelism());
+            env.model_config.max_seq_len     = 1 << 20;
+            env.resource_context.reuse_cache = true;
+            // Keep a real cache tier enabled so disabling reuse must suppress both matching and publication.
+            env.resource_context.enable_device_cache = true;
+            ASSERT_TRUE(env.init());
+            ASSERT_NE(env.cache_manager->block_tree_cache_, nullptr);
+
+            auto run_without_cache_hit = [&](const GenerateStreamPtr& stream) {
+                ASSERT_TRUE(env.scheduler().enqueue(stream).ok());
+                BlockIndicesType previous_tails(cache_config.groupNums(), NULL_BLOCK_IDX);
+                int prefix = 0;
+                for (const int chunk_len : {49152, 49152, 32768}) {
+                    ASSERT_TRUE(expectPrefillBatch(env.scheduler().schedule(), {stream}, {chunk_len}));
+                    EXPECT_EQ(stream->initialReuseLength(), 0);
+                    EXPECT_EQ(stream->prefixLength(), prefix);
+                    ASSERT_TRUE(expectChunkPrefixState(stream, cache_config));
+                    if (!stream->streamCacheResource().reuseCache()) {
+                        ASSERT_EQ(stream->currentBatchSize(), 1);
+                        for (size_t group_id = 0; group_id < cache_config.groups().size(); ++group_id) {
+                            const auto& group = cache_config.groups()[group_id];
+                            if (group.policy.group_type != CacheGroupType::LINEAR) {
+                                continue;
+                            }
+                            SCOPED_TRACE(testing::Message() << "group=" << group.tag << ", prefix=" << prefix);
+                            auto table = stream->kvCachePtr()->kernelBlocks(0, group.tag);
+                            ASSERT_TRUE(stream->streamCacheResource().copyChunkKernelBlocks(0, group.tag, table.data()));
+                            const auto& owned = stream->kvCachePtr()->cacheResource(0).blocks(group.tag);
+                            const auto& pool = env.cache_manager->coordinator_manager_->groupBlockPools()[group_id];
+                            const size_t begin = prefix / group.seqSizePerBlock();
+                            const size_t tail = (prefix + chunk_len - 1) / group.seqSizePerBlock();
+                            ASSERT_LT(tail, table.size());
+                            if (prefix > 0) {
+                                EXPECT_EQ(table[begin - 1], previous_tails[group_id]);
+                                ASSERT_GT(table[begin - 1], 0);
+                                EXPECT_GT(pool->refCount(table[begin - 1]), 0u);
+                                EXPECT_NE(std::find(owned.begin(), owned.end(), table[begin - 1]), owned.end());
+                            }
+                            ASSERT_EQ(std::count_if(owned.begin(), owned.end(), [](auto id) { return id > 0; }), 1);
+                            ASSERT_GT(owned.back(), 0);
+                            EXPECT_EQ(table[tail], owned.back());
+                            EXPECT_GT(pool->refCount(table[tail]), 0u);
+                            for (size_t pos = begin; pos < tail; ++pos) {
+                                EXPECT_TRUE(isNullBlockIdx(table[pos]));
+                            }
+                            previous_tails[group_id] = table[tail];
+                        }
+                    }
+                    stream->update(makeSingleTokenUpdate(3));
+                    ASSERT_FALSE(stream->hasError());
+                    prefix += chunk_len;
+                }
+                if (role_type == RoleType::PDFUSION && !stream->streamCacheResource().reuseCache()) {
+                    // The aligned prompt forces the first Decode token onto a new page.
+                    for (int step = 0; step < 2; ++step) {
+                        auto decode = env.scheduler().schedule();
+                        ASSERT_TRUE(decode.ok()) << decode.status();
+                        ASSERT_EQ(decode->streams.size(), 1u);
+                        ASSERT_EQ(decode->streams.front().get(), stream.get());
+                        ASSERT_FALSE(stream->isContextStream());
+                        ASSERT_EQ(stream->seqLength(), prefix + step + 1);
+                        for (size_t group_id = 0; group_id < cache_config.groups().size(); ++group_id) {
+                            const auto& group = cache_config.groups()[group_id];
+                            if (group.policy.group_type != CacheGroupType::LINEAR) {
+                                continue;
+                            }
+                            const auto& table = stream->kvCachePtr()->kernelBlocks(0, group.tag);
+                            const size_t input_page = (stream->seqLength() - 2) / group.seqSizePerBlock();
+                            const size_t output_page = (stream->seqLength() - 1) / group.seqSizePerBlock();
+                            ASSERT_LT(output_page, table.size());
+                            EXPECT_EQ(table[input_page], previous_tails[group_id]);
+                            ASSERT_GT(table[output_page], 0);
+                            if (step == 0) {
+                                EXPECT_NE(table[input_page], table[output_page]);
+                            }
+                            previous_tails[group_id] = table[output_page];
+                        }
+                        stream->update(makeSingleTokenUpdate(4 + step));
+                        ASSERT_FALSE(stream->hasError());
+                    }
+                }
+                ASSERT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
+                auto reaped = env.scheduler().schedule();
+                ASSERT_TRUE(reaped.ok());
+                EXPECT_TRUE(reaped->streams.empty());
+                EXPECT_EQ(stream->getStatus(), StreamState::FINISHED);
+                EXPECT_EQ(stream->curBlocksNum(), 0);
+                EXPECT_EQ(env.scheduler().onflightStreams(), 0);
+            };
+
+            const std::vector<int> cached_prompt(131072, 1);
+            auto                   seed = env.makeStream(cached_prompt, 1);
+            ASSERT_NO_FATAL_FAILURE(run_without_cache_hit(seed));
+            const auto cached_keys = env.cache_manager->block_tree_cache_->getKeySnapshot().keys;
+            ASSERT_FALSE(cached_keys.empty());
+            // Verify the seeded prefix can actually be reused before checking the
+            // disabled requests. A tree with unmatched keys would make that check vacuous.
+            auto probe = env.makeStream(cached_prompt, 1);
+            ASSERT_TRUE(probe->initKVBlock().ok());
+            ASSERT_GT(probe->initialReuseLength(), 0);
+            probe->reportError(ErrorCode::CANCELLED, "cache reuse probe complete");
+            EXPECT_EQ(probe->moveToNext(), StreamState::FINISHED);
+            const auto free_before = env.cache_manager->freeBlocksNum();
+
+            env.resource_context.reuse_cache = global_reuse;
+            for (const int prompt_token : {1, 2}) {
+                SCOPED_TRACE(testing::Message() << "prompt_token=" << prompt_token);
+                auto stream = env.makeStream(std::vector<int>(131072, prompt_token),
+                                             role_type == RoleType::PDFUSION ? 3 : 1);
+                stream->generateConfig()->reuse_cache = request_reuse;
+                // Token 1 has a reusable prefix; token 2 has none. Both must run
+                // every chunk, retain LINEAR states, and leave the shared cache unchanged.
+                ASSERT_NO_FATAL_FAILURE(run_without_cache_hit(stream));
+                EXPECT_EQ(env.cache_manager->freeBlocksNum(), free_before);
+                EXPECT_EQ(env.cache_manager->block_tree_cache_->getKeySnapshot().keys, cached_keys);
+            }
+        }
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testChunkedPrefillPreservesStateWithoutCrossRequestReuse) {
+    verifyChunkedPrefillWithoutCrossRequestReuse<FIFOScheduler>(RoleType::PREFILL);
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionChunkedPrefillPreservesStateWithoutCrossRequestReuse) {
+    verifyChunkedPrefillWithoutCrossRequestReuse<PDFusionRatioScheduler>(RoleType::PDFUSION);
 }
 
 TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetDefersFanoutProgressCheckUntilReuseIsKnown) {
