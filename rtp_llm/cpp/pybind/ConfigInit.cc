@@ -521,6 +521,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                        &KVCacheConfig::block_tree_disk_evict_high_watermark_ratio)
         .def_readwrite("reuse_cache_tail_blocks", &KVCacheConfig::reuse_cache_tail_blocks)
         .def_readwrite("linear_pool_blocks", &KVCacheConfig::linear_pool_blocks)
+        .def_readwrite("lower_tier_linear_pool_avg_prompt_tokens", &KVCacheConfig::lower_tier_linear_pool_avg_prompt_tokens)
         .def_readwrite("swa_pool_blocks", &KVCacheConfig::swa_pool_blocks)
         .def_readwrite("enable_linear_cache_reclaim", &KVCacheConfig::enable_linear_cache_reclaim)
         .def_readwrite("kv_cache_pool_block_weights", &KVCacheConfig::kv_cache_pool_block_weights)
@@ -594,7 +595,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      28,
+                                      29,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -678,7 +679,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.enable_linear_cache_reclaim,
                                       self.kv_cache_pool_block_weights,
                                       self.block_tree_last_tier_evict_strategy,
-                                      self.device_cache_evict_max_pending_bytes);
+                                      self.device_cache_evict_max_pending_bytes,
+                                      self.lower_tier_linear_pool_avg_prompt_tokens);
             },
             [](py::tuple t) {
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
@@ -690,14 +692,20 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 //       at the tail (size 80), keeping main's indices untouched;
                 // v25 = v24 + kv_cache_pool_block_weights appended at the tail
                 //       (size 81).
+                // v28 = v25 + last-tier eviction strategy and pending bytes (size 83).
+                // v29 = v28 + lower-tier LINEAR prompt size (size 84).
                 // Each step strips its tail fields and steps the version down so
                 // both families' older states keep decoding through main's ladder.
-                const py::tuple eviction_state = t;
-                const auto eviction_version    = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
-                const bool has_eviction_fields = (eviction_version == 28 && t.size() == 83)
-                                                 || (eviction_version == 27 && t.size() == 86)
-                                                 || (eviction_version == 26 && t.size() == 85);
-                if (has_eviction_fields) {
+                const py::tuple extended_state = t;
+                const int input_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const bool has_v29_lower_tier_linear_field = input_version == 29 && t.size() == 84;
+                // The earlier LINEAR-only stack used v26 with 82 fields.
+                const bool has_v26_lower_tier_linear_field = input_version == 26 && t.size() == 82;
+                const bool has_eviction_fields = has_v29_lower_tier_linear_field
+                                                 || (input_version == 28 && t.size() == 83)
+                                                 || (input_version == 27 && t.size() == 86)
+                                                 || (input_version == 26 && t.size() == 85);
+                if (has_eviction_fields || has_v26_lower_tier_linear_field) {
                     t    = t[py::slice(0, 81, 1)].cast<py::tuple>();
                     t[1] = py::int_(25);
                 }
@@ -811,6 +819,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                 }
 
+                if (has_v29_lower_tier_linear_field || has_v26_lower_tier_linear_field) {
+                    c.lower_tier_linear_pool_avg_prompt_tokens =
+                        extended_state[has_v29_lower_tier_linear_field ? 83 : 81].cast<int>();
+                }
+
                 // Legacy indices include host pinning (removed in v4) and the absolute reserve (removed in v5).
                 const auto value = [&](size_t index) {
                     return field(index + 2 - (version >= 4 && index > 18 ? 1 : 0)
@@ -911,8 +924,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.kv_cache_pool_block_weights = pool_weights_v25_state[80].cast<std::string>();
                 }
                 if (has_eviction_fields) {
-                    c.block_tree_last_tier_evict_strategy  = eviction_state[81].cast<std::string>();
-                    c.device_cache_evict_max_pending_bytes = eviction_state[82].cast<int64_t>();
+                    c.block_tree_last_tier_evict_strategy  = extended_state[81].cast<std::string>();
+                    c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
                 }
                 if (has_pool_weights_field) {
                     c.kv_cache_pool_block_weights = pool_weights_state[71].cast<std::string>();

@@ -744,8 +744,8 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 83)
-        self.assertEqual(state[:2], ("KVCacheConfig", 28))
+        self.assertEqual(len(state), 84)
+        self.assertEqual(state[:2], ("KVCacheConfig", 29))
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.disk_cache_staging_block_count, 8)
@@ -779,8 +779,7 @@ class GenerateConfigTest(TestCase):
             value.__setstate__(pickle_state)
             return value
 
-        # The v25 tail flags (linear reclaim, pool weights) also fall back to
-        # their defaults after a legacy v6 state round-trips.
+        # Fields added after v6 fall back to the current defaults.
         event_state = (*state[:63], *KVCacheConfig().__getstate__()[63:])
         # Version 6 carried the retired host-placement flag at index 53.
         state = (state[0], 6, *state[2:53], True, *state[53:63])

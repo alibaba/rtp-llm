@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -114,6 +115,13 @@ std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeC
     if ((sizing.host_budget_bytes > 0) != (expected.host_budget_bytes > 0)
         || (sizing.disk_budget_bytes > 0) != (expected.disk_budget_bytes > 0)) {
         return "HOST/DISK cache enablement differs across PP stages";
+    }
+    if (sizing.linear_ratio.full_pages != expected.linear_ratio.full_pages
+        || sizing.linear_ratio.linear_states != expected.linear_ratio.linear_states) {
+        return "lower-tier LINEAR pool ratio differs across PP stages";
+    }
+    if ((sizing.linear_ratio.full_pages == 0) != (sizing.linear_ratio.linear_states == 0)) {
+        return "invalid lower-tier LINEAR pool ratio";
     }
     if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
         return {};
@@ -282,12 +290,18 @@ std::string StageCacheSnapshot::serialize() const {
         << kFieldSep << joinGroupNums(groups, [](const auto& group) { return group.has_local_backing; }) << kFieldSep
         << block_tree.host_budget_bytes << kFieldSep << block_tree.disk_budget_bytes << kFieldSep
         << std::setprecision(std::numeric_limits<double>::max_digits10) << block_tree.host_swa_block_ratio;
+    const auto& ratio = block_tree.linear_ratio;
+    RTP_LLM_CHECK_WITH_INFO((ratio.full_pages == 0) == (ratio.linear_states == 0),
+                            "PP snapshot lower-tier LINEAR pool ratio must contain two positive counts");
+    if (ratio.full_pages > 0) {
+        oss << kFieldSep << ratio.full_pages << kFieldSep << ratio.linear_states;
+    }
     return oss.str();
 }
 
 StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
     const auto fields = splitFields(payload, kFieldSep);
-    RTP_LLM_CHECK_WITH_INFO(fields.size() == 15, "PP snapshot payload is malformed (field count)");
+    RTP_LLM_CHECK_WITH_INFO(fields.size() == 15 || fields.size() == 17, "PP snapshot payload is malformed (field count)");
     auto group_tags = splitFields(fields[0], kTagSep);
     if (fields[0].empty()) {
         group_tags.clear();
@@ -341,6 +355,17 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
     RTP_LLM_CHECK_WITH_INFO(ratio_chars == fields[14].size() && std::isfinite(snapshot.block_tree.host_swa_block_ratio)
                                 && snapshot.block_tree.host_swa_block_ratio > 0.0,
                             "PP snapshot HOST SWA block ratio must be finite and positive");
+    if (fields.size() == 17) {
+        const auto read_positive_count = [](const std::string& field) {
+            uint32_t value = 0;
+            const auto* end = field.data() + field.size();
+            const auto result = std::from_chars(field.data(), end, value);
+            RTP_LLM_CHECK_WITH_INFO(result.ec == std::errc{} && result.ptr == end && value > 0,
+                                    "PP snapshot lower-tier LINEAR pool ratio must contain two positive counts");
+            return value;
+        };
+        snapshot.block_tree.linear_ratio = {read_positive_count(fields[15]), read_positive_count(fields[16])};
+    }
     return snapshot;
 }
 
@@ -418,7 +443,7 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
             }
             const auto counts = computeHostDiskBlockCounts(pools, sizing);
             if (!counts) {
-                return fail("HOST budget cannot hold a usable block per group set on stage " + std::to_string(s));
+                return fail("HOST/DISK budget cannot hold a usable block per group set on stage " + std::to_string(s));
             }
             mergeMinBlockNums(result.agreed.block_tree.host, counts->host);
             mergeMinBlockNums(result.agreed.block_tree.disk, counts->disk);
