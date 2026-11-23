@@ -385,6 +385,8 @@ def _dict_get_case_insensitive(value: Any, key: str) -> Any:
     if not isinstance(value, dict):
         return None
     lower_key = key.lower()
+    if lower_key in _ESTIMATED_USAGE_HEADERS and lower_key in value:
+        return value[lower_key]
     for k, v in value.items():
         if str(k).lower() == lower_key:
             return v
