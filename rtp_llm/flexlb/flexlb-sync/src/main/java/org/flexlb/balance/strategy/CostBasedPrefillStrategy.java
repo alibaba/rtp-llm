@@ -610,7 +610,6 @@ public class CostBasedPrefillStrategy {
             enqueueSeq = Long.MAX_VALUE;
         }
         RouteProjection.Session projectionSession = RouteProjection.session();
-        GroupPlanner.Item admissionProbe = null;
 
         // Use one endpoint snapshot for both service prediction and decision-group planning.
         for (int i = 0; i < discovery.candidates().size(); i++) {
@@ -654,12 +653,9 @@ public class CostBasedPrefillStrategy {
             PrefillCandidateSet.AdmissionBlock admissionBlock = null;
             var observedBlock = projectionInputs.queue().admissionBlock();
             if (observedBlock != null) {
-                // Ordering is cache-independent. Reuse one probe across blocked endpoints.
-                if (admissionProbe == null) {
-                    admissionProbe = new GroupPlanner.Item(request.getRequestId(),
-                            balanceContext.getPriority(), enqueueSeq, enqueuedAtMs,
-                            Long.MAX_VALUE, request.getSeqLen(), 0L);
-                }
+                GroupPlanner.Item admissionProbe = new GroupPlanner.Item(request.getRequestId(),
+                        balanceContext.getPriority(), enqueueSeq, enqueuedAtMs,
+                        Long.MAX_VALUE, request.getSeqLen(), cacheHit);
                 String reason = RouteProjection.admissionBlockReason(
                         projectionInputs.queue(), projection, admissionProbe, planningAtMs);
                 if (reason != null) {
