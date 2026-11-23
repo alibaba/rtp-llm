@@ -767,6 +767,11 @@ class KVCacheConfig:
     kv_cache_pool_block_weights: str
     max_block_size_per_item: int
     memory_cache_size_mb: int
+    dsa_prefill_layout: int
+    dsa_prefill_staging_layers: int
+    dsa_mla_host_cache_mb: int
+    dsa_mla_resident_tokens: int
+    dsa_mla_hbm_share_denominator: int
     memory_cache_swa_block_ratio: float
     dsv41_decoder_swa_pool_blocks: int
     device_host_timeout_ms: int
