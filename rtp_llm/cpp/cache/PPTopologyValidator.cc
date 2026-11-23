@@ -116,12 +116,9 @@ std::string validateTierSizing(const StageCacheSnapshot& stage, const BlockTreeC
         || (sizing.disk_budget_bytes > 0) != (expected.disk_budget_bytes > 0)) {
         return "HOST/DISK cache enablement differs across PP stages";
     }
-    if (sizing.linear_ratio.full_pages != expected.linear_ratio.full_pages
-        || sizing.linear_ratio.linear_states != expected.linear_ratio.linear_states) {
-        return "lower-tier LINEAR pool ratio differs across PP stages";
-    }
-    if ((sizing.linear_ratio.full_pages == 0) != (sizing.linear_ratio.linear_states == 0)) {
-        return "invalid lower-tier LINEAR pool ratio";
+    if (sizing.linear_request.prompt_tokens != expected.linear_request.prompt_tokens
+        || sizing.linear_request.reuse_tail_blocks != expected.linear_request.reuse_tail_blocks) {
+        return "lower-tier LINEAR pool ratio settings differ across PP stages";
     }
     if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
         return {};
@@ -152,6 +149,26 @@ void mergeMinBlockNums(TierBlockNumOverrides& counts, const TierBlockNumOverride
             it->second = std::min(it->second, count);
         }
     }
+}
+
+bool constrainAgreedLinearQuota(TierBlockNumOverrides& counts, LowerTierLinearPoolRatio ratio) {
+    if (counts.empty() || ratio.full_pages == 0) {
+        return true;
+    }
+    const auto full   = counts.find(CacheGroupType::FULL);
+    const auto linear = counts.find(CacheGroupType::LINEAR);
+    if (full == counts.end() || linear == counts.end()) {
+        return false;
+    }
+    // Different owner stages may limit each pool. Use the tightest usable FULL count for both.
+    const uint64_t full_from_linear = static_cast<uint64_t>(linear->second - 1) * ratio.full_pages / ratio.linear_states;
+    const uint64_t full_usable      = std::min<uint64_t>(full->second - 1, full_from_linear);
+    if (full_usable == 0) {
+        return false;
+    }
+    full->second   = full_usable + 1;
+    linear->second = ratio.linearUsableBlocks(full_usable) + 1;
+    return true;
 }
 
 }  // namespace
@@ -290,18 +307,18 @@ std::string StageCacheSnapshot::serialize() const {
         << kFieldSep << joinGroupNums(groups, [](const auto& group) { return group.has_local_backing; }) << kFieldSep
         << block_tree.host_budget_bytes << kFieldSep << block_tree.disk_budget_bytes << kFieldSep
         << std::setprecision(std::numeric_limits<double>::max_digits10) << block_tree.host_swa_block_ratio;
-    const auto& ratio = block_tree.linear_ratio;
-    RTP_LLM_CHECK_WITH_INFO((ratio.full_pages == 0) == (ratio.linear_states == 0),
-                            "PP snapshot lower-tier LINEAR pool ratio must contain two positive counts");
-    if (ratio.full_pages > 0) {
-        oss << kFieldSep << ratio.full_pages << kFieldSep << ratio.linear_states;
+    const auto& request = block_tree.linear_request;
+    if (request.prompt_tokens != -1) {
+        // Exchange invalid settings too so that every rank receives the same validation result.
+        oss << kFieldSep << request.prompt_tokens << kFieldSep << request.reuse_tail_blocks
+            << kFieldSep << request.full_page_tokens;
     }
     return oss.str();
 }
 
 StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
     const auto fields = splitFields(payload, kFieldSep);
-    RTP_LLM_CHECK_WITH_INFO(fields.size() == 15 || fields.size() == 17, "PP snapshot payload is malformed (field count)");
+    RTP_LLM_CHECK_WITH_INFO(fields.size() == 15 || fields.size() == 18, "PP snapshot payload is malformed (field count)");
     auto group_tags = splitFields(fields[0], kTagSep);
     if (fields[0].empty()) {
         group_tags.clear();
@@ -355,16 +372,17 @@ StageCacheSnapshot StageCacheSnapshot::deserialize(const std::string& payload) {
     RTP_LLM_CHECK_WITH_INFO(ratio_chars == fields[14].size() && std::isfinite(snapshot.block_tree.host_swa_block_ratio)
                                 && snapshot.block_tree.host_swa_block_ratio > 0.0,
                             "PP snapshot HOST SWA block ratio must be finite and positive");
-    if (fields.size() == 17) {
-        const auto read_positive_count = [](const std::string& field) {
-            uint32_t value = 0;
+    if (fields.size() == 18) {
+        const auto read_setting = [](const std::string& field, auto& value) {
             const auto* end = field.data() + field.size();
             const auto result = std::from_chars(field.data(), end, value);
-            RTP_LLM_CHECK_WITH_INFO(result.ec == std::errc{} && result.ptr == end && value > 0,
-                                    "PP snapshot lower-tier LINEAR pool ratio must contain two positive counts");
-            return value;
+            RTP_LLM_CHECK_WITH_INFO(result.ec == std::errc{} && result.ptr == end,
+                                    "invalid PP snapshot lower-tier LINEAR pool ratio setting");
         };
-        snapshot.block_tree.linear_ratio = {read_positive_count(fields[15]), read_positive_count(fields[16])};
+        auto& request = snapshot.block_tree.linear_request;
+        read_setting(fields[15], request.prompt_tokens);
+        read_setting(fields[16], request.reuse_tail_blocks);
+        read_setting(fields[17], request.full_page_tokens);
     }
     return snapshot;
 }
@@ -426,9 +444,30 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
         }
     }
     deriveConstructionInputs(result);
+    LowerTierLinearPoolRatio linear_ratio;
+    size_t                   reference_full_device_blocks = 0;
+    try {
+        linear_ratio = resolveLowerTierLinearPoolRatio(stages.front().block_tree.linear_request);
+    } catch (const std::exception& e) {
+        return fail("stage 0 lower-tier LINEAR pool ratio: " + std::string(e.what()));
+    }
+    if (linear_ratio.full_pages > 0) {
+        const auto& leading_groups = stages.front().groups;
+        const auto find_reusable_group = [&](CacheGroupType type) {
+            return std::find_if(leading_groups.begin(), leading_groups.end(), [&](const auto& group) {
+                return group.block_tree_group_member && group.type == type;
+            });
+        };
+        const auto full = find_reusable_group(CacheGroupType::FULL);
+        if (full == leading_groups.end() || find_reusable_group(CacheGroupType::LINEAR) == leading_groups.end()) {
+            return fail("stage 0 lower-tier LINEAR pool ratio requires reusable FULL and LINEAR pools");
+        }
+        reference_full_device_blocks = result.canonical_groups[canonical_index.at(full->tag)].logical_block_num;
+    }
     std::unordered_map<CacheGroupType, std::pair<unsigned __int128, size_t>> pool_strides;
     for (size_t s = 0; s < stages.size(); ++s) {
-        const auto& sizing = stages[s].block_tree;
+        auto sizing = stages[s].block_tree;
+        sizing.linear_ratio = linear_ratio;
         if (sizing.host_budget_bytes == 0 && sizing.disk_budget_bytes == 0) {
             continue;
         }
@@ -441,7 +480,7 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
                 stride_sum += group_set.pool_stride;
                 ++owner_count;
             }
-            const auto counts = computeHostDiskBlockCounts(pools, sizing);
+            const auto counts = computeHostDiskBlockCounts(pools, sizing, reference_full_device_blocks);
             if (!counts) {
                 return fail("HOST/DISK budget cannot hold a usable block per group set on stage " + std::to_string(s));
             }
@@ -450,6 +489,10 @@ PPValidationResult validatePPTopology(const std::vector<StageCacheSnapshot>& sta
         } catch (const std::exception& e) {
             return fail("BlockTreeCache capacity on stage " + std::to_string(s) + ": " + e.what());
         }
+    }
+    if (!constrainAgreedLinearQuota(result.agreed.block_tree.host, linear_ratio)
+        || !constrainAgreedLinearQuota(result.agreed.block_tree.disk, linear_ratio)) {
+        return fail("negotiated lower-tier LINEAR pool ratio cannot hold usable FULL and LINEAR blocks");
     }
     for (const auto& [type, strides] : pool_strides) {
         const auto& [stride_sum, owner_count] = strides;
