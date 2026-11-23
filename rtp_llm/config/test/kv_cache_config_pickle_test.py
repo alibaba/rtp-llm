@@ -77,17 +77,17 @@ class KVCacheConfigPickleTest(TestCase):
         config.device_cache_evict_max_pending_bytes = 456
         config.memory_cache_max_descriptors_per_transfer_batch = 3
         state = config.__getstate__()
-        self.assertEqual(state[81:], ("watermark", 456))
+        self.assertEqual(state[81:83], ("watermark", 456))
         self.assertEqual(pickle.loads(pickle.dumps(config)).__getstate__(), state)
         previous = KVCacheConfig.__new__(KVCacheConfig)
         previous.__setstate__((state[0], 25, *state[2:81]))
         self.assertEqual(previous.host_cache_evict_max_pending_bytes, 123)
-        self.assertEqual(previous.__getstate__()[81:], ("on_demand", 0))
+        self.assertEqual(previous.__getstate__()[81:83], ("on_demand", 0))
         self.assertEqual(previous.memory_cache_max_descriptors_per_transfer_batch, 3)
-        for version, limits in ((26, (0, 5)), (27, (3, 5, 7))):
+        for version, limits in ((26, (0, 5)), (27, (3, 5, 7)), (28, ())):
             with self.subTest(version=version):
                 previous = KVCacheConfig.__new__(KVCacheConfig)
-                previous.__setstate__((state[0], version, *state[2:], *limits))
+                previous.__setstate__((state[0], version, *state[2:83], *limits))
                 self.assertEqual(previous.__getstate__(), state)
 
     def test_pool_block_weights_binding_defaults_empty_and_preserves_raw_json(self):
@@ -105,8 +105,8 @@ class KVCacheConfigPickleTest(TestCase):
         config.reserve_block_ratio = 9
         config.kv_cache_event_instance_group = "weighted-pools"
         state = config.__getstate__()
-        self.assertEqual(state[:2], ("KVCacheConfig", 28))
-        self.assertEqual(len(state), 83)
+        self.assertEqual(state[:2], ("KVCacheConfig", 29))
+        self.assertEqual(len(state), 88)
         self.assertEqual(state[80], config.kv_cache_pool_block_weights)
         self.assertTrue(state[79])
 
@@ -118,6 +118,28 @@ class KVCacheConfigPickleTest(TestCase):
         self.assertTrue(restored.enable_linear_cache_reclaim)
         self.assertEqual(restored.reserve_block_ratio, 9)
         self.assertEqual(restored.kv_cache_event_instance_group, "weighted-pools")
+
+    def test_glm_host_cache_options_round_trip_and_v25_keeps_defaults(self):
+        config = KVCacheConfig()
+        config.dsa_prefill_layout = 1
+        config.dsa_prefill_staging_layers = 3
+        config.dsa_mla_host_cache_mb = 16384
+        config.dsa_mla_resident_tokens = 8192
+        config.dsa_mla_hbm_share_denominator = 6
+        state = config.__getstate__()
+        self.assertEqual(state[83:], (1, 3, 16384, 8192, 6))
+        self.assertEqual(pickle.loads(pickle.dumps(config)).__getstate__(), state)
+
+        # The original GLM v26 appended the five GLM fields directly after v25.
+        legacy_glm = KVCacheConfig.__new__(KVCacheConfig)
+        legacy_glm.__setstate__((state[0], 26, *state[2:81], *state[83:]))
+        self.assertEqual(legacy_glm.__getstate__(), state)
+
+        v25 = (state[0], 25, *state[2:81])
+        old = KVCacheConfig.__new__(KVCacheConfig)
+        old.__setstate__(v25)
+        self.assertEqual(old.__getstate__()[83:], (-1, 4, 0, 0, 3))
+        self.assertEqual(old.__getstate__()[2:81], v25[2:])
 
     def test_version_nine_state_keeps_reclaim_and_defaults_pool_weights_empty(self):
         config = KVCacheConfig()
@@ -169,8 +191,8 @@ class KVCacheConfigPickleTest(TestCase):
                 config.kv_cache_pool_block_weights = '{"full":7,"linear":2}'
                 state = config.__getstate__()
                 v22_state = _version_twenty_two_state(config)
-                self.assertEqual(len(state), 83)
-                self.assertEqual(state[:2], ("KVCacheConfig", 28))
+                self.assertEqual(len(state), 88)
+                self.assertEqual(state[:2], ("KVCacheConfig", 29))
                 self.assertEqual(state[63:68], tuple(BASE_EVENT_FIELD_VALUES.values()))
                 self.assertIs(state[68], enable_crc)
                 self.assertEqual(state[77], 6)
@@ -188,7 +210,9 @@ class KVCacheConfigPickleTest(TestCase):
                 self.assertIs(restored.enable_crc, enable_crc)
                 self.assertEqual(restored.block_tree_task_pool_size, 6)
                 self.assertTrue(restored.enable_linear_cache_reclaim)
-                self.assertEqual(restored.kv_cache_pool_block_weights, '{"full":7,"linear":2}')
+                self.assertEqual(
+                    restored.kv_cache_pool_block_weights, '{"full":7,"linear":2}'
+                )
                 self.assertEqual(restored.block_tree_transfer_worker_count, 7)
                 self.assertEqual(
                     restored.host_cache_evict_max_pending_bytes, 80 * 1024 * 1024
