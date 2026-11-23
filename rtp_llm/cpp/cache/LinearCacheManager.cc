@@ -295,13 +295,13 @@ NeedBlocksInfo LinearCacheManager::getNeedBlocks(int                      common
     };
 
     for (int pos = 0; pos < common_slots; ++pos) {
-        if ((reclaimed(pos) && pos >= reuse_slots && shouldMaterializeBlock(pos, common_seq_len, 0, reuse_enabled))
+        if ((!required_positions.exact && reclaimed(pos) && pos >= reuse_slots && shouldMaterializeBlock(pos, common_seq_len, 0, reuse_enabled))
             || required_positions.count(static_cast<size_t>(pos)) != 0) {
             ++info.common_blocks;
         }
     }
     for (int pos = common_slots; pos < total_slots; ++pos) {
-        if ((reclaimed(pos) && pos >= reuse_slots && shouldMaterializeBlock(pos, seq_len, 0, reuse_enabled))
+        if ((!required_positions.exact && reclaimed(pos) && pos >= reuse_slots && shouldMaterializeBlock(pos, seq_len, 0, reuse_enabled))
             || required_positions.count(static_cast<size_t>(pos)) != 0) {
             ++info.extra_blocks;
         }
@@ -360,6 +360,9 @@ bool LinearCacheManager::mallocImpl(BlockIds&                block_ids,
         }
         if (required_positions.count(static_cast<size_t>(pos)) != 0) {
             return true;
+        }
+        if (is_prefill && required_positions.exact) {
+            return false;
         }
         if (is_prefill) {
             return pos >= current_blocks_len && shouldMaterializeBlock(pos, seq_len, 0, enable_reuse_cache);
@@ -438,6 +441,7 @@ void LinearCacheManager::removeSkippedBlocks(BlockIds& block_ids,
                                              bool      enable_reuse_cache,
                                              int       reserve_step,
                                              int       extra_tail_blocks) {
+    const auto& prefill_plan = block_ids.linearPrefillPlan();
     const auto& block_indices = block_ids.blocks();
     if (block_indices.empty()) {
         return;
@@ -449,6 +453,13 @@ void LinearCacheManager::removeSkippedBlocks(BlockIds& block_ids,
     std::vector<size_t> pos_to_remove;
     for (int i = block_size - std::min(retainedDecodeBlocks(reserve_step, extra_tail_blocks), block_size) - 1; i >= 0;
          i--) {
+        // Preserve the original prompt checkpoints until completion-time
+        // publication. A P-side local Decode fallback still rolls its other
+        // states normally instead of retaining every generated page.
+        if (prefill_plan && std::binary_search(prefill_plan->checkpointPositions().begin(),
+                                               prefill_plan->checkpointPositions().end(), i)) {
+            continue;
+        }
         if (isNullBlockIdx(block_indices[static_cast<size_t>(i)])) {
             continue;
         }

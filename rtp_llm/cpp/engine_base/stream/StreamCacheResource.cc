@@ -6,11 +6,14 @@
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
+#include "rtp_llm/cpp/cache/LinearPrefillTrace.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
+#include "rtp_llm/cpp/cache/Types.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorAsyncContext.h"
-#include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
@@ -19,6 +22,7 @@
 #include <limits>
 #include <cstring>
 #include <thread>
+#include <unordered_set>
 #include <torch/extension.h>
 
 using namespace std;
@@ -267,8 +271,16 @@ bool hasLinearCheckpointHole(const BatchKVCacheResource& resource, const CacheCo
         // The prefix's last page is read by the first recompute chunk.
         const size_t first = std::min(end, static_cast<size_t>(std::max(prefix - 1, 0)) / span);
         for (int row = 0; row < resource.batchSize(); ++row) {
-            const auto& blocks = resource.blocks(row, group.tag);
-            if (blocks.size() < end || std::any_of(blocks.begin() + first, blocks.begin() + end, isNullBlockIdx)) {
+            const auto& ids = resource.cacheResource(row).blockIds(group.tag);
+            const auto& blocks = ids.blocks();
+            if (ids.linearPrefillPlan()) {
+                // Other sparse slots are intentional. The replan allocates any
+                // missing destination states, while the prefix must already exist.
+                if (prefix > 0 && (first >= blocks.size() || isNullBlockIdx(blocks[first]))) {
+                    return true;
+                }
+            } else if (blocks.size() < end
+                       || std::any_of(blocks.begin() + first, blocks.begin() + end, isNullBlockIdx)) {
                 return true;
             }
         }
@@ -293,6 +305,70 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
     return topology;
 }
 
+void traceLinearPrefillAllocation(const BatchKVCacheResource& resource, int64_t request_id, int configured_n) {
+    if (!linear_prefill_trace::enabled()) {
+        return;
+    }
+    for (int batch = 0; batch < resource.batchSize(); ++batch) {
+        for (const auto& tag : resource.cacheResource(batch).groupTags()) {
+            const auto& ids = resource.cacheResource(batch).blockIds(tag);
+            const auto& plan = ids.linearPrefillPlan();
+            if (!plan) {
+                continue;
+            }
+            std::unordered_set<BlockIdxType> owned;
+            for (const auto block : ids.blocks()) {
+                if (block > 0) {
+                    owned.insert(block);
+                }
+            }
+            std::ostringstream fields;
+            fields << "\"request_id\":" << request_id << ",\"batch\":" << batch
+                   << ",\"group_tag\":" << linear_prefill_trace::quote(tag)
+                   << ",\"configured_tail_blocks\":" << configured_n
+                   << ",\"prompt_tokens\":" << plan->promptTokens()
+                   << ",\"initial_reuse_tokens\":" << plan->reusedTokens()
+                   << ",\"page_tokens\":" << plan->pageTokens()
+                   << ",\"checkpoint_tokens\":" << plan->checkpointTokens()
+                   << ",\"planned_new_blocks\":" << plan->newPositions().size()
+                   << ",\"owned_state_blocks\":" << owned.size()
+                   << ",\"borrowed_block\":" << ids.blocks()[plan->borrowedPosition()]
+                   << ",\"has_separate_tail\":" << (plan->hasSeparateTail() ? "true" : "false");
+            linear_prefill_trace::emit("linear_prefill_allocated", fields.str());
+        }
+    }
+}
+
+void traceLinearCacheLoaded(const LoadAsyncContext& context, const KVCacheManager& manager,
+                            int64_t request_id, int reuse_tokens) {
+    if (!linear_prefill_trace::enabled() || !manager.blockTreeCache()) {
+        return;
+    }
+    const auto& mapper = manager.cpSlotMapper();
+    const int interval = mapper ? mapper->reuseBlockTokens(manager.cacheConfig()) : manager.cacheConfig().seq_size_per_block;
+    const auto& sets = manager.blockTreeCache()->groupSets();
+    for (const auto& desc : context.loadDescs()) {
+        const auto tokens = (desc.path_index + 1) * static_cast<size_t>(interval);
+        if (tokens > static_cast<size_t>(reuse_tokens) || desc.group_set_id >= sets.size()) {
+            continue;
+        }
+        const auto& tags = sets[desc.group_set_id]->groupTags();
+        for (size_t member = 0; member < tags.size(); ++member) {
+            if (!manager.cacheConfig().group(tags[member]).policy.prefill_borrow_tail
+                || member >= desc.target_blocks.size()) {
+                continue;
+            }
+            std::ostringstream fields;
+            fields << "\"request_id\":" << request_id
+                   << ",\"group_tag\":" << linear_prefill_trace::quote(tags[member])
+                   << ",\"checkpoint_tokens\":" << tokens
+                   << ",\"source_tier\":" << linear_prefill_trace::quote(tierName(desc.source_tier))
+                   << ",\"device_block\":" << desc.target_blocks[member];
+            linear_prefill_trace::emit("linear_cache_loaded", fields.str());
+        }
+    }
+}
+
 }  // namespace
 
 void StreamCacheResource::init(int batch_size) {
@@ -315,6 +391,9 @@ bool StreamCacheResource::copyChunkKernelBlocks(int batch, const std::string& ta
     const auto& group   = config.group(tag);
     const auto  tail    = static_cast<size_t>(stream_->seqLength() - 1) / group.seqSizePerBlock();
     const auto& ids     = batch_kv_cache_resource_->cacheResource(batch).blockIds(tag);
+    if (ids.linearPrefillPlan()) {
+        return ids.copyLinearPrefillKernelBlocks(stream_->prefixLength(), stream_->currentChunkLen(), dst);
+    }
     if (group.policy.shared_chunk_state) {
         // HCA has no overlap. Aligned chunks start a new 128-token compression interval.
         RTP_LLM_CHECK_WITH_INFO(stream_->seqSizePerBlock() % 128 == 0 && stream_->prefixLength() % 128 == 0
@@ -369,6 +448,38 @@ void StreamCacheResource::failPrefillPublication(const ErrorInfo& error) {
     if (resource_context_.role_type == RoleType::PREFILL && stream_->queryPdSep() && resource_context_.cache_manager) {
         resource_context_.cache_manager->failP2PPublication(
             stream_->streamId(), stream_->uniqueKey(), stream_->deadlineMs(), error);
+    }
+}
+
+void StreamCacheResource::completeLinearPrefillChunk(int completed_tokens) {
+    if (resource_context_.role_type != RoleType::PREFILL || !reuseCache()
+        || resource_context_.cache_manager->cacheConfig().reuse_cache_tail_blocks == std::numeric_limits<int>::max()) {
+        return;
+    }
+    for (int batch = 0; batch < batch_kv_cache_resource_->batchSize(); ++batch) {
+        for (const auto& tag : batch_kv_cache_resource_->cacheResource(batch).groupTags()) {
+            auto& ids = batch_kv_cache_resource_->mutableBlockIds(batch, tag);
+            if (linear_prefill_trace::enabled() && ids.linearPrefillPlan()) {
+                const auto round = ids.linearPrefillPlan()->round(stream_->prefixLength(), stream_->currentChunkLen());
+                std::ostringstream fields;
+                fields << "\"request_id\":" << stream_->streamId() << ",\"batch\":" << batch
+                       << ",\"group_tag\":" << linear_prefill_trace::quote(tag)
+                       << ",\"prefix_tokens\":" << stream_->prefixLength()
+                       << ",\"end_tokens\":" << completed_tokens
+                       << ",\"input_block\":" << (round.input_owner_position ? ids.blocks()[*round.input_owner_position] : 0)
+                       << ",\"output_block\":" << ids.blocks()[round.output_owner_position]
+                       << ",\"writes\":[";
+                for (size_t i = 0; i < round.writes.size(); ++i) {
+                    const auto& write = round.writes[i];
+                    fields << (i ? "," : "") << "{\"block\":" << ids.blocks()[write.owner_position]
+                           << ",\"tokens\":" << write.tokens
+                           << ",\"retained\":" << (write.retained ? "true" : "false") << "}";
+                }
+                fields << ']';
+                linear_prefill_trace::emit("linear_prefill_round_completed", fields.str());
+            }
+            ids.completeLinearPrefillChunk(completed_tokens);
+        }
     }
 }
 
@@ -516,7 +627,12 @@ int StreamCacheResource::estimatePeakNeedBlocks(int                seq_len,
                                                                    reuseCache(),
                                                                    target_batch_size,
                                                                    linearCachePolicy(target_batch_size),
-                                                                   pool_tag);
+                                                                   pool_tag,
+                                                                   resource_context_.role_type == RoleType::PREFILL
+                                                                        && stream_->isContextStream()
+                                                                        && stream_->chunkedPrefillEnabled()
+                                                                        && !stream_->isFakeStream() ?
+                                                                        stream_->inputLength() : 0);
 }
 
 LinearCachePolicy StreamCacheResource::linearCachePolicy(int target_batch_size) const {
@@ -585,6 +701,10 @@ absl::Status StreamCacheResource::initKVBlock() {
     malloc_info.pd_decode_linear_tail_only  = pd_decode_linear_tail_only_;
     malloc_info.max_chunk_tokens =
         stream_->chunkedPrefillEnabled() && stream_->isContextStream() ? stream_->maxChunkSize() : 0;
+    if (resource_context_.role_type == RoleType::PREFILL && stream_->isContextStream()
+        && stream_->chunkedPrefillEnabled() && !stream_->isFakeStream()) {
+        malloc_info.linear_prefill_prompt_tokens = stream_->inputLength();
+    }
 
     MallocResult result = resource_context_.cache_manager->malloc(malloc_info);
     recordCacheReuseMallocResult(result);
@@ -617,6 +737,9 @@ absl::Status StreamCacheResource::initKVBlock() {
     if (allocator_load_context_) {
         return absl::OkStatus();
     }
+    traceLinearPrefillAllocation(*batch_kv_cache_resource_,
+                                 stream_->streamId(),
+                                 resource_context_.cache_manager->cacheConfig().reuse_cache_tail_blocks);
     const auto status = prepareLinearReplayResources();
     if (status.ok()) {
         finalizeReuseAccounting();
@@ -765,6 +888,14 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
 
     if (timed_out) {
         return absl::DeadlineExceededError("match-to-ready deadline exceeded");
+    }
+    if (malloc_status == MallocStatus::NONE) {
+        traceLinearPrefillAllocation(*batch_kv_cache_resource_, stream_->streamId(),
+                                      resource_context_.cache_manager->cacheConfig().reuse_cache_tail_blocks);
+        if (load_context && (load_success || load_context->localLoadSucceeded())) {
+            traceLinearCacheLoaded(*load_context, *resource_context_.cache_manager,
+                                    stream_->streamId(), stream_->initialReuseLength());
+        }
     }
     if (load_success) {
         const auto status = prepareLinearReplayResources();
