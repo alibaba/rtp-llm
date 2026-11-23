@@ -466,17 +466,6 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     const auto&              group_members   = layout->group_members;
     const auto&              backing_layouts = layout->backing_layouts;
     std::vector<GroupSetPtr> group_sets;
-    if (disk_enabled) {
-        for (const std::vector<std::string>& members : group_members) {
-            RTP_LLM_CHECK_WITH_INFO(!members.empty(), "BlockTreeCache aggregation plan contains an empty group set");
-            if (cache_config.topology().group(members.front()).policy.group_type == CacheGroupType::LINEAR) {
-                RTP_LLM_LOG_ERROR("disk cache does not support reusable LINEAR group sets, tag=%s",
-                                  members.front().c_str());
-                return nullptr;
-            }
-        }
-    }
-
     const auto& sizing = layout->sizing;
     auto        counts = layout->block_nums;
     if (!counts && (host_enabled || disk_enabled)) {
