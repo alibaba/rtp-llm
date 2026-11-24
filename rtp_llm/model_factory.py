@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import math
 import os
 import sys
 from typing import Any, Dict, Optional, Type, Union
@@ -562,12 +563,12 @@ class ModelFactory:
     def _setup_dspark_configs(
         sp_config, model_config: ModelConfig, propose_model_config: ModelConfig
     ) -> None:
-        """Validate fixed-width DSpARK and wire target aux-state capture.
+        """Validate DSpARK proposal/verification and wire target aux-state capture.
 
         DeepSeek-V4 DSpARK uses a draft query block of exactly ``gamma`` rows
-        (one anchor plus ``gamma - 1`` noise tokens). The target verifies
-        ``gamma + 1`` rows. ``gen_num_per_cycle`` therefore remains the single
-        source of truth for the fixed proposal width in the engine.
+        (one anchor plus ``gamma - 1`` noise tokens). Dense target verification
+        computes ``gamma + 1`` rows; packed verification uses its selected prefix
+        plus the anchor. ``gen_num_per_cycle`` remains the fixed proposal width.
         """
         required = {
             "dspark_noise_token_id": propose_model_config.dspark_noise_token_id,
@@ -586,6 +587,79 @@ class ModelFactory:
             raise ValueError(
                 f"dspark requires a positive gen_num_per_cycle, got {gamma}"
             )
+
+        try:
+            confidence_mode = sp_config.sp_dspark_confidence_mode
+        except AttributeError:
+            confidence_mode = "off"
+        if confidence_mode not in ("off", "observe", "bounded"):
+            raise ValueError(f"invalid DSpark confidence mode: {confidence_mode}")
+        try:
+            verify_mode = sp_config.sp_dspark_verify_mode
+        except AttributeError:
+            verify_mode = "dense"
+        if verify_mode not in ("dense", "packed"):
+            raise ValueError(f"invalid DSpark verify mode: {verify_mode}")
+        try:
+            verify_budget_mode = sp_config.sp_dspark_verify_budget_mode
+        except AttributeError:
+            verify_budget_mode = "fixed"
+        if verify_budget_mode not in ("fixed", "adaptive"):
+            raise ValueError(f"invalid DSpark verify budget mode: {verify_budget_mode}")
+        try:
+            sample_from_anchor = propose_model_config.dspark_sample_from_anchor
+        except AttributeError:
+            sample_from_anchor = True
+        confidence_enabled = confidence_mode != "off"
+        if confidence_enabled:
+            try:
+                v41_pair = (
+                    model_config.is_deepseek_v41
+                    and propose_model_config.is_deepseek_v41
+                )
+            except AttributeError:
+                v41_pair = False
+            if not v41_pair:
+                raise ValueError(
+                    "DSpark confidence is supported only for DeepSeek V4.1"
+                )
+            if not sample_from_anchor:
+                raise ValueError(
+                    "DeepSeek V4.1 confidence requires sampling from anchor"
+                )
+        try:
+            temperature = sp_config.sp_dspark_confidence_temperature
+        except AttributeError:
+            temperature = 1.0
+        confidence_temperature = float(temperature)
+        if not math.isfinite(confidence_temperature) or confidence_temperature <= 0:
+            raise ValueError(
+                "DSpark confidence temperature must be positive and finite"
+            )
+        try:
+            budget = sp_config.sp_dspark_verify_budget
+        except AttributeError:
+            budget = -1
+        verify_budget = int(budget)
+        if verify_budget < -1 or verify_budget > gamma:
+            raise ValueError("DSpark verify budget must be -1 or between 0 and gamma")
+        if confidence_mode != "bounded" and verify_budget != -1:
+            raise ValueError("DSpark verify budget requires bounded confidence mode")
+        if verify_budget_mode == "adaptive" and (
+            confidence_mode != "bounded" or verify_mode != "packed" or verify_budget < 0
+        ):
+            raise ValueError(
+                "Adaptive DSpark verification requires bounded confidence mode, "
+                "packed verification and an explicit nonnegative cold-start budget"
+            )
+        if verify_mode == "packed" and (
+            confidence_mode != "bounded" or verify_budget < 0
+        ):
+            raise ValueError(
+                "Packed DSpark verification requires bounded confidence mode "
+                "and an explicit nonnegative verification budget"
+            )
+        propose_model_config.dspark_confidence_enabled = confidence_enabled
 
         noise_token_id = int(propose_model_config.dspark_noise_token_id)
         # The noise token is consumed by the draft backbone embedding, not by
@@ -632,9 +706,7 @@ class ModelFactory:
             raise ValueError(f"invalid dspark_markov_rank: {markov_rank}")
 
         sp_config.sp_dspark_mask_token_id = noise_token_id
-        sp_config.sp_dspark_sample_from_anchor = bool(
-            getattr(propose_model_config, "dspark_sample_from_anchor", True)
-        )
+        sp_config.sp_dspark_sample_from_anchor = bool(sample_from_anchor)
         # Both models carry the capture ids: the target uses them to capture
         # and to size the shared MTP hidden buffer rows; the draft only needs
         # them for the same row-width derivation (it never captures).

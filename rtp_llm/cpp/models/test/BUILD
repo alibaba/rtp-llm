@@ -110,6 +110,7 @@ pywrapped_model_test_data = [
 
 pywrapped_model_test_deps = [
     "//rtp_llm:config",
+    "//rtp_llm:eplb",
     "//rtp_llm:torch",
 ]
 
