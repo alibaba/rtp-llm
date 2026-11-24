@@ -1,27 +1,33 @@
 """V4.1 ViT/aligner adapter with row-major image spans and three delimiters."""
 
+import hashlib
 import json
 import logging
 import os
 import sys
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 
 import torch
 from PIL import Image
 from torch import nn
 
-from rtp_llm.metrics import GaugeMetrics
-from rtp_llm.models_py.modules.dsv41.mm_preprocess_result import (
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.metrics import AccMetrics, GaugeMetrics
+from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import (
+    ResizeTables,
+    is_supported_shape,
+    prepare_resize_tables,
+)
+from rtp_llm.multimodal.media_network import accepts_source_bytes
+from rtp_llm.multimodal.mm_error_messages import MMErr, media_error_detail
+from rtp_llm.multimodal.mm_preprocess_result import (
     ImageSourceIdentity,
     MMPreprocessResult,
     is_single_image_input,
-)
-from rtp_llm.models_py.modules.dsv41.vision_preprocess_tables import (
-    ResizeTables,
-    prepare_resize_tables,
 )
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
     _METRIC_TAGS,
@@ -29,7 +35,6 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor im
     _preprocess_rgb_on_device,
     _rgb_tensor,
     image_download_deadline,
-    image_token_types,
     load_image_source,
     num_image_tokens,
     plan_image_grid,
@@ -50,7 +55,17 @@ from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
     MMWorkEstimate,
     MultiModalEmbeddingInterface,
 )
-from rtp_llm.multimodal.vit_metrics import vit_preprocess_timer
+from rtp_llm.multimodal.preprocess_ipc import (
+    pack_preprocess_tensors,
+    packed_preprocess_enabled,
+)
+from rtp_llm.multimodal.vit_metrics import (
+    VIT_PHASE_METRICS,
+    record_vit_preprocess_value,
+    report_vit_phase,
+    vit_preprocess_timer,
+)
+from rtp_llm.telemetry import vit_media
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 
@@ -60,6 +75,42 @@ class _DecodedImage:
 
     rgb: torch.Tensor
     resize_tables: ResizeTables | None = None
+
+
+def _pack_decoded_images(images):
+    # Flatten only this worker result. The views keep the ordinary model types
+    # and the original RGB and coefficient layouts consumed by the GPU stage.
+    tensors = []
+    for image in images:
+        tables = image.resize_tables
+        tensors.append(image.rgb)
+        if tables.horizontal is not None:
+            tensors.extend(tables.horizontal)
+        if tables.vertical is not None:
+            tensors.extend(tables.vertical)
+        tensors.append(tables.normalization)
+
+    packed = iter(pack_preprocess_tensors(tensors))
+    results = []
+    for image in images:
+        tables = image.resize_tables
+        rgb = next(packed)
+        horizontal = (
+            (next(packed), next(packed)) if tables.horizontal is not None else None
+        )
+        vertical = (next(packed), next(packed)) if tables.vertical is not None else None
+        results.append(
+            _DecodedImage(
+                rgb,
+                replace(
+                    tables,
+                    horizontal=horizontal,
+                    vertical=vertical,
+                    normalization=next(packed),
+                ),
+            )
+        )
+    return results
 
 
 @dataclass(frozen=True)
@@ -107,7 +158,6 @@ class V41VisionAttention(Attention):
 
 
 class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
-    _packed_graph = None
     strict_work_budget = True
     supports_inspection_sources = True
 
@@ -124,6 +174,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
     ):
         super().__init__()
         self.processor_config = V41ImageProcessorConfig.from_model_config(config)
+        self._model_config = config
         # CPU workers decode RGB; the GPU owner transforms and packs images.
         # Existing MMScheduler owns cross-request admission and cancellation.
         self._rgb_uploader = None
@@ -173,7 +224,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         self.to(device=device, dtype=torch.bfloat16)
 
     def _apply(self, fn, recurse=True):
-        graph = self._packed_graph
+        graph = getattr(self, "_packed_graph", None)
         if graph is not None:
             graph.clear()
         self._resource_budget = None
@@ -279,13 +330,10 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             return self._resource_budget
 
     def _graph_context(self):
-        from .packed_vision import attention_backend
-
-        return tuple(attention_backend(block.attn) for block in self.vision.blocks) + (
-            self.training,
-            "residual_rmsnorm_r4_bf16",
-            "quack_concat",
-        )
+        return tuple(
+            getattr(block.attn, "_attention_backend", "sdpa")
+            for block in self.vision.blocks
+        ) + (self.training, "residual_rmsnorm_r4_bf16", "quack_concat")
 
     def _forward_packed(self, patches, grids, *, rotary=None, cu_seqlens=None):
         from .packed_vision import forward_packed
@@ -318,14 +366,12 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             cu_seqlens = prepare_fa4_cu_seqlens(grids, self._device)
         forward = partial(self._forward_packed, rotary=rotary, cu_seqlens=cu_seqlens)
         # Conservative per-entry charge even for tables shared with other keys.
-        owned_bytes = sum(
+        forward.graph_owned_bytes = sum(
             tensor.numel() * tensor.element_size() for pair in rotary for tensor in pair
         )
         if cu_seqlens is not None:
-            owned_bytes += cu_seqlens.numel() * cu_seqlens.element_size()
-        from .packed_graph import PreparedForward
-
-        return PreparedForward(forward, owned_bytes)
+            forward.graph_owned_bytes += cu_seqlens.numel() * cu_seqlens.element_size()
+        return forward
 
     def run_embedding_idle_work(self):
         if self._packed_graph is None or self.training or self._device.type != "cuda":
@@ -416,7 +462,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         return result
 
     def estimate_work(self, data, mm_type=None):
-        data = self._image_group(data.data if isinstance(data, MMPreprocessResult) else data)
+        data = self._image_group(data)
         grids = [self._vit_grid(image) for image in data]
         sizes = [height * width for height, width in grids]
         ratio = self.processor_config.vision_downsample_ratio
@@ -465,6 +511,62 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             return {"batches": 0, "bytes": 0, "budget_fallbacks": 0}
         return self._rgb_uploader.stats()
 
+    def validate_prepared_images(self, records):
+        """Validate legacy frontend patches before any GPU work is admitted."""
+        processor = self.processor_config
+        config = self._model_config
+        # Schema v1 hashes all fields of the original frontend processor config.
+        legacy_config = {
+            **asdict(processor),
+            "vision_max_wh_ratio": config.vision.get("max_wh_ratio"),
+            "image_token_id": config.image_token_id,
+            "vocab_size": config.text["vocab_size"],
+            "max_seq_len": config.text["max_position_embeddings"],
+        }
+        identity = hashlib.sha256(
+            json.dumps(legacy_config, sort_keys=True).encode()
+        ).hexdigest()
+        images = []
+        previous_end = 0
+        for record in records:
+            height, width = record["n_vit_h"], record["n_vit_w"]
+            if (
+                type(height) is not int
+                or type(width) is not int
+                or min(height, width) <= 0
+            ):
+                raise ValueError("V4.1 image grid must contain positive integers")
+            ratio = processor.vision_downsample_ratio
+            rows, columns = (height + ratio - 1) // ratio, (width + ratio - 1) // ratio
+            if num_image_tokens(rows, columns) > processor.vision_max_n_token:
+                raise ValueError("V4.1 image exceeds the configured token limit")
+            patch_size = processor.vision_patch_size
+            patches = record["patches"]
+            if (
+                record["processor_identity"] != identity
+                or not isinstance(patches, torch.Tensor)
+                or patches.dtype != torch.bfloat16
+                or tuple(patches.shape) != (height * width, 3, patch_size, patch_size)
+            ):
+                raise ValueError("Invalid V4.1 prepared patches or processor identity")
+            # Wire types are START, PATCH, NEW_LINE, END (0 through 3).
+            expected_types = [0] + ([1] * columns + [2]) * rows + [3]
+            types = record["types"]
+            start = record["start"]
+            if (
+                not isinstance(types, torch.Tensor)
+                or types.device.type != "cpu"
+                or types.ndim != 1
+                or types.dtype not in (torch.int32, torch.int64)
+                or types.tolist() != expected_types
+                or type(start) is not int
+                or start < previous_end
+            ):
+                raise ValueError("Invalid V4.1 prepared image token types or span")
+            previous_end = start + len(expected_types)
+            images.append(_RuntimeImage(patches, height, width))
+        return images
+
     def prepare_embedding_batch(self, data_list, mm_types):
         if self._device.type != "cuda":
             return None
@@ -472,7 +574,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             t != MMUrlType.IMAGE for t in mm_types
         ):
             raise ValueError("V4.1 staging requires matching IMAGE inputs")
-        groups = [self._image_group(data.data if isinstance(data, MMPreprocessResult) else data) for data in data_list]
+        groups = [self._image_group(data) for data in data_list]
         if not all(
             isinstance(image, _DecodedImage) for group in groups for image in group
         ):
@@ -556,10 +658,22 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                 self._packed_batch_histogram[count] = (
                     self._packed_batch_histogram.get(count, 0) + 1
                 )
+            if VIT_PHASE_METRICS:
+                for unit, value in (
+                    ("batch", 1),
+                    ("image", count),
+                    ("patch", work.input_patches),
+                ):
+                    report_vit_phase(
+                        AccMetrics.VIT_PACKED_FORWARD_WORK_QPS_METRIC,
+                        value,
+                        {"unit": unit},
+                    )
             offset = end
         return outputs
 
     @staticmethod
+    @accepts_source_bytes
     def preprocess_input(
         mm_inputs,
         vit_config,
@@ -568,6 +682,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         gpu_preprocess=True,
         capture_inspection_sources=False,
         deadline=None,
+        prepared_sources=None,
     ):
         """Decode one bounded work item in MMProcessEngine's CPU executor.
 
@@ -580,56 +695,95 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             media.mm_type != MMUrlType.IMAGE for media in mm_inputs
         ):
             raise ValueError("V4.1 preprocessing requires non-empty IMAGE inputs")
-        # Legacy image hints are ignored; the model config owns preprocessing.
         results = []
         inspection_sources = []
+        result_bytes = 0
         source_identity = None
         capture_identity = os.environ.get(
             "MM_EMB_BENCHMARK_TIMING"
         ) == "1" and is_single_image_input(mm_inputs)
         deadline = image_download_deadline(deadline)
-        for media in mm_inputs:
-            with vit_preprocess_timer(
-                GaugeMetrics.VIT_IMAGE_FETCH_RT_US_METRIC, _METRIC_TAGS
-            ):
-                payload = load_image_source(
-                    media.url,
-                    vit_config.download_headers,
-                    max_file_size_kb=vit_config.mm_image_max_file_size_kb,
-                    deadline=deadline,
-                )
-            if capture_inspection_sources or capture_identity:
-                # Hash the same owned buffer passed to Image.open below. Never
-                # re-download a URL to derive identity or approve cached pixels.
-                source = payload.getvalue()
-                if capture_inspection_sources:
-                    inspection_sources.append(source)
-                if capture_identity:
-                    source_identity = ImageSourceIdentity.from_bytes(source)
-            try:
-                with Image.open(payload) as image:
-                    if gpu_preprocess:
-                        rgb = _rgb_tensor(image)
-                        _, _, target_h, target_w = plan_image_grid(
-                            rgb.shape[1], rgb.shape[0], processor_config
-                        )
-                        tables = prepare_resize_tables(
-                            tuple(rgb.shape[:2]),
-                            (target_h, target_w),
-                            patch_size=processor_config.vision_patch_size,
-                        )
-                        results.append(_DecodedImage(rgb, tables))
+        for media_index, media in enumerate(mm_inputs):
+            with vit_media.input_scope(media_index):
+                with vit_preprocess_timer(
+                    GaugeMetrics.VIT_IMAGE_FETCH_RT_US_METRIC, _METRIC_TAGS
+                ):
+                    if (
+                        prepared_sources is not None
+                        and prepared_sources[media_index] is not None
+                    ):
+                        payload = BytesIO(prepared_sources[media_index])
                     else:
-                        patches, vit_h, vit_w, _, _ = preprocess_image(
-                            image, processor_config
+                        payload = load_image_source(
+                            media.url,
+                            vit_config.download_headers,
+                            max_file_size_kb=vit_config.mm_image_max_file_size_kb,
+                            deadline=deadline,
                         )
-                        results.append(_RuntimeImage(patches, vit_h, vit_w))
-            except OSError as error:
-                from rtp_llm.multimodal.mm_error_messages import MMErr
-
-                raise ValueError(MMErr.IMG_OPEN) from error
+                if capture_inspection_sources or capture_identity:
+                    # Hash the same owned buffer passed to Image.open below. Never
+                    # re-download a URL to derive identity or approve cached pixels.
+                    source = payload.getvalue()
+                    if capture_inspection_sources:
+                        # Supplied bytes are already owned by the parent. Only
+                        # locally loaded sources need to cross the return pipe.
+                        inspection_sources.append(
+                            None
+                            if prepared_sources is not None
+                            and prepared_sources[media_index] is not None
+                            else source
+                        )
+                    if capture_identity:
+                        source_identity = ImageSourceIdentity.from_bytes(source)
+                try:
+                    with Image.open(payload) as image:
+                        config = media.mm_preprocess_config
+                        grid_size = (
+                            (config.width, config.height)
+                            if config.width > 0 and config.height > 0
+                            else image.size
+                        )
+                        grid = plan_image_grid(*grid_size, processor_config)
+                        target_hw = grid[2:]
+                        patch_size = processor_config.vision_patch_size
+                        # An explicit small grid can exceed the GPU filter's downsampling limit.
+                        if gpu_preprocess and (
+                            grid_size == image.size
+                            or is_supported_shape(
+                                (image.height, image.width),
+                                target_hw,
+                                patch_size=patch_size,
+                            )
+                        ):
+                            rgb = _rgb_tensor(image)
+                            tables = prepare_resize_tables(
+                                tuple(rgb.shape[:2]), target_hw, patch_size=patch_size
+                            )
+                            results.append(_DecodedImage(rgb, tables))
+                            if VIT_PHASE_METRICS:
+                                result_bytes += rgb.numel() * rgb.element_size()
+                        else:
+                            patches, vit_h, vit_w, _, _ = preprocess_image(
+                                image, processor_config, grid=grid
+                            )
+                            results.append(_RuntimeImage(patches, vit_h, vit_w))
+                            if VIT_PHASE_METRICS:
+                                result_bytes += patches.numel() * patches.element_size()
+                except OSError as error:
+                    raise FtRuntimeException(
+                        ExceptionType.MM_WRONG_FORMAT_ERROR,
+                        f"{MMErr.IMG_OPEN}: {media_error_detail(error)}",
+                    ) from error
         # Preserve the original scalar contract; existing embedding interfaces
         # already accept ordered image groups for multi-media work items.
+        if VIT_PHASE_METRICS:
+            record_vit_preprocess_value(
+                GaugeMetrics.VIT_PREPROCESS_RESULT_BYTES_METRIC,
+                result_bytes,
+                {"representation": "rgb" if gpu_preprocess else "patches"},
+            )
+        if gpu_preprocess and packed_preprocess_enabled():
+            results = _pack_decoded_images(results)
         data = results[0] if len(results) == 1 else results
         return (
             MMPreprocessResult(data, inspection_sources, source_identity)
@@ -637,55 +791,17 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             else data
         )
 
-    def validate_prepared_images(self, images) -> list[_RuntimeImage]:
-        validated = []
-        previous_end = 0
-        processor = self.processor_config
-        for record in images:
-            height, width = record["n_vit_h"], record["n_vit_w"]
-            if (
-                type(height) is not int
-                or type(width) is not int
-                or min(height, width) <= 0
-            ):
-                raise ValueError("V4.1 image grid must contain positive integers")
-            ratio = processor.vision_downsample_ratio
-            llm_h, llm_w = (height + ratio - 1) // ratio, (width + ratio - 1) // ratio
-            if num_image_tokens(llm_h, llm_w) > processor.vision_max_n_token:
-                raise ValueError("V4.1 image exceeds the configured token limit")
-            patches = record["patches"]
-            patch_size = processor.vision_patch_size
-            if (
-                not isinstance(patches, torch.Tensor)
-                or patches.dtype != torch.bfloat16
-                or tuple(patches.shape) != (height * width, 3, patch_size, patch_size)
-                or record["processor_identity"] != processor.identity
-            ):
-                raise ValueError("Invalid V4.1 prepared patches or processor identity")
-            types = record["types"]
-            expected_types = image_token_types(llm_h, llm_w)
-            if (
-                not isinstance(types, torch.Tensor)
-                or types.device.type != "cpu"
-                or types.dtype not in (torch.int32, torch.int64)
-                or not torch.equal(types, expected_types)
-            ):
-                raise ValueError("Invalid V4.1 prepared image token types")
-            start = record["start"]
-            if type(start) is not int or start < previous_end:
-                raise ValueError(
-                    "V4.1 image spans must be nonnegative and non-overlapping"
-                )
-            previous_end = start + expected_types.numel()
-            image = _RuntimeImage(patches, height, width)
-            validated.append(image)
-        # Validate the whole request before any image is copied to the GPU.
-        return validated
+    def get_preprocess_params(self):
+        # Picklable CPU-only values: do not pass self or CUDA state to workers.
+        return {
+            "processor_config": self.processor_config,
+            "gpu_preprocess": self._device.type == "cuda",
+        }
 
-    def encode_prepared_images(self, images) -> list[torch.Tensor]:
-        return [
-            self.encode_image(image) for image in self.validate_prepared_images(images)
-        ]
+    def validate_inputs(self, mm_inputs):
+        for media in mm_inputs:
+            if media.mm_type != MMUrlType.IMAGE:
+                raise ValueError("V4.1 supports IMAGE inputs only")
 
     def get_preprocess_params(self):
         # Picklable CPU-only values: do not pass self or CUDA state to workers.
@@ -708,8 +824,13 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
     def _vit_grid(self, image):
         if not isinstance(image, (_DecodedImage, UploadedImage)):
             return image.n_vit_h, image.n_vit_w
-        height, width = image.rgb.shape[:2]
-        _, _, target_h, target_w = plan_image_grid(width, height, self.processor_config)
+        if image.resize_tables is not None:
+            target_h, target_w = image.resize_tables.target_hw
+        else:
+            height, width = image.rgb.shape[:2]
+            _, _, target_h, target_w = plan_image_grid(
+                width, height, self.processor_config
+            )
         patch = self.processor_config.vision_patch_size
         return target_h // patch, target_w // patch
 
@@ -736,8 +857,6 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
 
     @torch.inference_mode()
     def embedding(self, data, **kwargs):
-        if isinstance(data, MMPreprocessResult):
-            data = data.data
         images = self._image_group(data)
         images = [self._materialize_image(image) for image in images]
         outputs = self.encode_images_packed(images)
@@ -757,7 +876,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             raise ValueError("V4.1 batch data/type counts differ")
         if any(mm_type != MMUrlType.IMAGE for mm_type in mm_types):
             raise ValueError("V4.1 supports IMAGE inputs only")
-        groups = [self._image_group(data.data if isinstance(data, MMPreprocessResult) else data) for data in data_list]
+        groups = [self._image_group(data) for data in data_list]
         groups = [
             [self._materialize_image(image) for image in group] for group in groups
         ]

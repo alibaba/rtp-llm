@@ -46,10 +46,7 @@ class GraphCacheGPUExactTest(unittest.TestCase):
 
             for name, module in tuple(sys.modules.items()):
                 if name.startswith("flash_attn.cute"):
-                    try:
-                        origin = module.__file__
-                    except AttributeError:
-                        continue
+                    origin = getattr(module, "__file__", None)
                     if origin:
                         self.assertTrue(
                             Path(origin).resolve().is_relative_to(plugin / "flash_attn")
@@ -147,9 +144,7 @@ class GraphCacheGPUExactTest(unittest.TestCase):
                 )
             )
             cosine.append(
-                torch.nn.functional.cosine_similarity(
-                    fused_fp32, unfused_fp32, dim=0
-                )
+                torch.nn.functional.cosine_similarity(fused_fp32, unfused_fp32, dim=0)
             )
         relative_l2_values = torch.stack(relative_l2)
         cosine_values = torch.stack(cosine)
@@ -233,7 +228,8 @@ class GraphCacheGPUExactTest(unittest.TestCase):
             ):
                 expected = [value.cpu() for value in model.encode_images_packed(batch)]
             with patch.object(
-                deepseek_vision, "apply_vision_residual_rmsnorm",
+                deepseek_vision,
+                "apply_vision_residual_rmsnorm",
                 side_effect=checked_fused_helper,
             ) as real_helper:
                 actual = model.encode_images_packed(batch)
@@ -250,12 +246,18 @@ class GraphCacheGPUExactTest(unittest.TestCase):
                 error2 = delta.double().square().sum()
                 reference2 = b.double().square().sum()
                 actual2 = a.double().square().sum()
-                metrics.append({
-                    "relative_l2": float((error2 / reference2.clamp_min(1e-300)).sqrt()),
-                    "cosine": float((a.double() * b.double()).sum() /
-                                    (actual2 * reference2).sqrt().clamp_min(1e-300)),
-                    "max_abs": float(delta.abs().max()),
-                })
+                metrics.append(
+                    {
+                        "relative_l2": float(
+                            (error2 / reference2.clamp_min(1e-300)).sqrt()
+                        ),
+                        "cosine": float(
+                            (a.double() * b.double()).sum()
+                            / (actual2 * reference2).sqrt().clamp_min(1e-300)
+                        ),
+                        "max_abs": float(delta.abs().max()),
+                    }
+                )
             result = {
                 "batch_images": count,
                 "grids": [(image.n_vit_h, image.n_vit_w) for image in batch],

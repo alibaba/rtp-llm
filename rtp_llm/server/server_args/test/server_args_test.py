@@ -19,60 +19,34 @@ from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
 
 
-class ScrArgumentsTest(TestCase):
-    def test_scr_cli_env_binding_and_effective_switch(self):
-        from rtp_llm.server.server_args.server_args import setup_args
-        from rtp_llm.utils.scr.lifecycle import is_scr_enabled, template_phase_active
+class MMRdmaProviderArgumentsTest(TestCase):
+    def parse_config(self, args, env):
+        from rtp_llm.config.py_config_modules import PyEnvConfigs
+        from rtp_llm.server.server_args.server_args import EnvArgumentParser
+        from rtp_llm.server.server_args.vit_group_args import init_vit_group_args
 
-        for env, args, expected in (
-            ({}, [], False),
-            ({}, ["--enable_scr", "true"], True),
-            ({"RTPLLM_ENABLE_SCR": "on"}, [], True),
-            ({"RTPLLM_ENABLE_SCR": "t"}, [], True),
-            ({"RTPLLM_ENABLE_SCR": "0"}, [], False),
-            ({"RTPLLM_ENABLE_SCR": "0"}, ["--enable_scr", "1"], True),
-            ({"RTPLLM_ENABLE_SCR": "1"}, ["--enable_scr", "false"], False),
-        ):
-            with self.subTest(env=env, args=args), patch.dict(
-                os.environ, {**env, "SCR_PHASE": "checkpoint"}, clear=True
-            ):
-                config = setup_args(args)
-                self.assertIs(config.server_config.enable_scr, expected)
-                self.assertIs(
-                    pickle.loads(pickle.dumps(config.server_config)).enable_scr,
-                    expected,
-                )
-                # Native metrics and spawn imports use the same resolved value.
-                self.assertEqual(
-                    os.environ["RTPLLM_ENABLE_SCR"], "1" if expected else "0"
-                )
-                self.assertIs(is_scr_enabled(), expected)
-                self.assertIs(template_phase_active(), expected)
+        configs = PyEnvConfigs()
+        parser = EnvArgumentParser()
+        parser.set_root_config(configs)
+        init_vit_group_args(parser, configs.vit_config)
+        with patch.dict(os.environ, env, clear=True):
+            parser.parse_args(args)
+        return configs.vit_config.output_transport.rdma
 
-    def test_original_gang_path_cli_and_env_binding(self):
-        from rtp_llm.server.server_args.server_args import setup_args
-        from rtp_llm.utils.gang_info import GangInfoReader
+    def test_default_environment_and_cli_provider_count(self):
+        self.assertEqual(self.parse_config([], {}).read_provider_count, 4)
+        env = {"MM_RDMA_READ_PROVIDER_COUNT": "2"}
+        self.assertEqual(self.parse_config([], env).read_provider_count, 2)
+        config = self.parse_config(["--mm_rdma_read_provider_count", "1"], env)
+        self.assertEqual(pickle.loads(pickle.dumps(config)).read_provider_count, 1)
 
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "annotations"
-            rows = {"model_part0": {"ip": "192.0.2.10", "port": 1234}}
-            path.write_text(
-                "app.c2.io/biz-detail-ganginfo=" + json.dumps(json.dumps(rows))
-            )
-            for args in ([], ["--gang_annocation_path", str(path)]):
-                with self.subTest(args=args), patch.dict(
-                    os.environ,
-                    {"GANG_ANNOCATION_PATH": str(path) if not args else "/ignored"},
-                    clear=True,
-                ):
-                    config = setup_args(args)
-                    self.assertEqual(
-                        config.distribute_config.gang_annocation_path, str(path)
-                    )
-                    self.assertEqual(
-                        GangInfoReader.from_config(config.distribute_config).read(),
-                        rows,
-                    )
+    def test_provider_count_must_be_positive(self):
+        for value in ("0", "-1", "invalid"):
+            with self.subTest(value=value):
+                with self.assertRaises(SystemExit):
+                    self.parse_config(["--mm_rdma_read_provider_count", value], {})
+                with self.assertRaises(SystemExit):
+                    self.parse_config([], {"MM_RDMA_READ_PROVIDER_COUNT": value})
 
 
 class Glm5EnvironmentArgumentsTest(TestCase):
@@ -1186,6 +1160,27 @@ class ServerArgsPyEnvConfigsTest(TestCase):
             ):
                 with self.assertRaises(SystemExit):
                     server_args.setup_args([])
+
+    def test_vit_source_download_concurrency_from_env_and_cli(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                server_args.setup_args([]).vit_config.vit_source_download_concurrency, 0
+            )
+        with patch.dict(
+            os.environ, {"VIT_SOURCE_DOWNLOAD_CONCURRENCY": "32"}, clear=True
+        ):
+            self.assertEqual(
+                server_args.setup_args([]).vit_config.vit_source_download_concurrency,
+                32,
+            )
+            self.assertEqual(
+                server_args.setup_args(
+                    ["--vit_source_download_concurrency", "8"]
+                ).vit_config.vit_source_download_concurrency,
+                8,
+            )
 
     def test_dsv4_mega_moe_public_choices(self):
         from rtp_llm.server.server_args import server_args

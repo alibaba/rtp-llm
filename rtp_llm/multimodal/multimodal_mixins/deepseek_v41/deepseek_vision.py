@@ -78,9 +78,7 @@ class RMSNorm(nn.Module):
     def forward_with_residual(self, x, residual):
         """Preserve both outputs needed by the pre-norm residual block."""
         if self._uses_flashinfer(x):
-            fused = apply_vision_residual_rmsnorm(
-                x, residual, self.weight, self.eps
-            )
+            fused = apply_vision_residual_rmsnorm(x, residual, self.weight, self.eps)
             if fused is not None:
                 return fused
         summed = x + residual

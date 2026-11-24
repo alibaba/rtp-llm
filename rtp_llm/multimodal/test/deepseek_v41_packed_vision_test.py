@@ -229,6 +229,7 @@ class PackedVisionTest(unittest.TestCase):
             [tuple(output.shape) for output in outputs], [(6, 16), (6, 16)]
         )
 
+
 class PackedRotaryLaunchTest(unittest.TestCase):
     """CPU/meta mocks validate launch partitioning, never substitute GPU parity."""
 

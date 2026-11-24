@@ -16,17 +16,14 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import requests
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from urllib3.exceptions import ReadTimeoutError
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.metrics.kmonitor_metric_reporter import GaugeMetrics
 from rtp_llm.multimodal.mm_error_messages import MMErr
-from rtp_llm.multimodal.mm_process_engine import (
-    _report_preprocess_timing,
-    _run_preprocess_task,
-    _unpack_preprocess_result,
-)
+from rtp_llm.multimodal.mm_preprocess import LocalPreprocessExecutor
+from rtp_llm.multimodal.mm_work_item import MMWorkItem
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
     deepseek_v41_vision as vision_module,
 )
@@ -34,7 +31,6 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor im
     V41ImageProcessorConfig,
     num_image_tokens,
     plan_image_grid,
-    prepare_vl_inputs_from_token_ids,
     preprocess_image,
 )
 from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
@@ -140,7 +136,7 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
     def setUp(self):
         from rtp_llm.multimodal import multimodal_util
 
-        self.cache = multimodal_util.MMDataCache(cache_size=2)
+        self.cache = multimodal_util.URLDataCache(cache_size=2)
         cache_patch = patch.object(multimodal_util, "url_data_cache_", self.cache)
         cache_patch.start()
         self.addCleanup(cache_patch.stop)
@@ -160,10 +156,12 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
                     clock[0] += seconds
 
                 def stalled_get(url, headers, timeout):
+                    connect, read = timeout
                     timeouts.append(timeout)
-                    advance(timeout)
                     if len(timeouts) == 1:
+                        advance(connect)
                         raise requests.ConnectTimeout()
+                    advance(read)
                     raise requests.ReadTimeout()
 
                 fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=advance)
@@ -180,13 +178,14 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
                 )
                 self.assertAlmostEqual(clock[0] - 100.0, budget)
                 if budget == 2:
-                    self.assertEqual(timeouts, [2])
+                    self.assertEqual(timeouts, [(2, 2)])
                 else:
                     # The first connect retry and the next outer GET both spend
                     # the original budget (including 0.2 s of retry backoff).
-                    self.assertEqual(timeouts[:2], [10, 10])
+                    self.assertEqual(timeouts[:2], [(3, 20), (3, 20)])
                     self.assertEqual(len(timeouts), 3)
-                    self.assertAlmostEqual(timeouts[2], 9.8)
+                    self.assertEqual(timeouts[2][0], 3)
+                    self.assertAlmostEqual(timeouts[2][1], 6.8)
 
     def run_loader(
         self,
@@ -255,6 +254,56 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
         self.assertEqual(requests, 2)
         self.assertEqual(elapsed_ms, 250.0)
 
+    def test_http_phase_metrics_cover_v41_retry_and_cache_hit(self):
+        from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics
+        from rtp_llm.multimodal import vit_metrics
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
+            deepseek_v41_processor as processor,
+        )
+
+        with patch.object(processor, "VIT_PHASE_METRICS", True), patch.object(
+            vit_metrics, "VIT_PHASE_METRICS", True
+        ), vit_metrics.collect_vit_preprocess_metrics() as metrics:
+            result, elapsed_ms, requests = self.run_loader([503, 200], repeats=2)
+
+        self.assertEqual(result, [b"image"] * 2)
+        self.assertEqual((elapsed_ms, requests), (250.0, 2))
+        phases = [
+            sample.tags["phase"]
+            for sample in metrics.samples
+            if sample.metric == GaugeMetrics.VIT_HTTP_PHASE_RT_US_METRIC
+        ]
+        self.assertEqual(phases, ["headers", "backoff", "headers", "body"])
+        values = [
+            (sample.metric, sample.value, sample.tags)
+            for sample in metrics.samples
+            if sample.metric != GaugeMetrics.VIT_HTTP_PHASE_RT_US_METRIC
+        ]
+        self.assertEqual(
+            values,
+            [
+                (AccMetrics.VIT_HTTP_SOURCE_RETRY_QPS_METRIC, 1, {}),
+                (GaugeMetrics.VIT_HTTP_BODY_BYTES_METRIC, 5, {}),
+                (AccMetrics.VIT_URL_SOURCE_QPS_METRIC, 1, {"source": "load"}),
+                (AccMetrics.VIT_URL_SOURCE_QPS_METRIC, 1, {"source": "cache"}),
+            ],
+        )
+
+    def test_http_phase_metrics_off_preserves_download(self):
+        from rtp_llm.multimodal import vit_metrics
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
+            deepseek_v41_processor as processor,
+        )
+
+        with patch.object(processor, "VIT_PHASE_METRICS", False), patch.object(
+            vit_metrics, "VIT_PHASE_METRICS", False
+        ), vit_metrics.collect_vit_preprocess_metrics() as metrics:
+            result, elapsed_ms, requests = self.run_loader([503, 200], repeats=2)
+
+        self.assertEqual(result, [b"image"] * 2)
+        self.assertEqual((elapsed_ms, requests), (250.0, 2))
+        self.assertFalse(metrics.samples)
+
     def test_disabled_url_cache_downloads_each_time(self):
         self.cache.resize_cache(0)
         result, elapsed_ms, requests = self.run_loader([200, 200], repeats=2)
@@ -268,7 +317,7 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
         )
 
         url = "https://example.invalid/image.png"
-        self.cache.insert_cache(url, io.BytesIO(b"x" * 1025))
+        self.cache.get_or_load(url, "", lambda: io.BytesIO(b"x" * 1025))
         cancelled = threading.Event()
         cancelled.set()
         with patch("rtp_llm.multimodal.multimodal_util.request_get") as get:
@@ -290,7 +339,9 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
         result, elapsed_ms, requests = self.run_loader([503, 503, 503])
         self.assertIsInstance(result, FtRuntimeException)
         self.assertEqual(result.exception_type, ExceptionType.MM_DOWNLOAD_FAILED)
-        self.assertEqual(result.message, "Temporary multimodal download failure")
+        self.assertEqual(
+            result.message, "Temporary multimodal download failure: HTTP 503"
+        )
         self.assertEqual(requests, 3)
         self.assertEqual(elapsed_ms, 375.0)
 
@@ -298,9 +349,29 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
         result, elapsed_ms, requests = self.run_loader([404])
         self.assertIsInstance(result, FtRuntimeException)
         self.assertEqual(result.exception_type, ExceptionType.INVALID_PARAMS)
-        self.assertEqual(result.message, "Failed to download multimodal content")
+        self.assertEqual(
+            result.message, "Failed to download multimodal content: HTTP 404"
+        )
         self.assertEqual(requests, 1)
         self.assertEqual(elapsed_ms, 125.0)
+
+    def test_denied_url_rejects_before_source_cache_lookup(self):
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
+            load_image_source,
+        )
+        from rtp_llm.multimodal.multimodal_util import url_data_cache_
+
+        with patch.dict(
+            os.environ, {"MM_DOWNLOAD_DOMAIN_DENYLIST": '["web.archive.org"]'}
+        ), patch.object(
+            url_data_cache_, "check_cache", return_value=io.BytesIO(b"cached source")
+        ) as lookup:
+            with self.assertRaises(FtRuntimeException) as error:
+                load_image_source("https://web.archive.org/cached.png")
+        self.assertEqual(
+            error.exception.exception_type, ExceptionType.MM_WRONG_FORMAT_ERROR
+        )
+        lookup.assert_not_called()
 
     def test_ssrf_client_error_is_preserved_without_retry(self):
         error = FtRuntimeException(
@@ -325,7 +396,8 @@ class V41ImageDownloadTimingTest(unittest.TestCase):
                     result.exception_type, ExceptionType.MM_DOWNLOAD_FAILED
                 )
                 self.assertEqual(
-                    result.message, "Temporary multimodal download failure"
+                    result.message,
+                    f"Temporary multimodal download failure: {type(error).__name__}",
                 )
                 self.assertIs(result.__cause__, error)
                 self.assertEqual(attempts, 3)
@@ -386,15 +458,27 @@ class V41BackendPreprocessContractTest(unittest.TestCase):
         )
 
     def prepare_through_executor_boundary(self, data):
-        payload = _run_preprocess_task(
+        executor = LocalPreprocessExecutor(
             vision_module.DeepSeekV41VisionEmbedding.preprocess_input,
-            [self.media(data)],
             self.vit_config,
             {"processor_config": self.config, "gpu_preprocess": False},
         )
-        result, total_ms, download_ms = _unpack_preprocess_result(payload)
-        _report_preprocess_timing(total_ms, download_ms)
-        return result
+        work_item = MMWorkItem([self.media(data)])
+        executor.submit(work_item)
+        executor.get_result(work_item)
+        return work_item.preprocess_result
+
+    def test_oversized_image_is_a_typed_input_error_before_resize(self):
+        data = image_data(8, 8)
+        with patch.object(Image, "MAX_IMAGE_PIXELS", 16), self.assertRaises(
+            FtRuntimeException
+        ) as raised:
+            self.prepare_through_executor_boundary(data)
+        self.assertEqual(
+            raised.exception.exception_type, ExceptionType.MM_IMAGE_PIXEL_LIMIT_EXCEEDED
+        )
+        self.assertIn("64 pixels", raised.exception.message)
+        self.assertIn("32 pixels", raised.exception.message)
 
     def test_cpu_pixels_and_rgb_decode_keep_order_and_owned_storage(self):
         sources = [
@@ -450,7 +534,7 @@ class V41BackendPreprocessContractTest(unittest.TestCase):
         ):
             with self.assertLogs(level="ERROR"):
                 actual = self.prepare_through_executor_boundary(data)
-            with self.assertRaisesRegex(ValueError, MMErr.IMG_OPEN):
+            with self.assertRaisesRegex(FtRuntimeException, MMErr.IMG_OPEN):
                 self.prepare_through_executor_boundary(b"not an image")
         torch.testing.assert_close(actual.patches, expected.patches, rtol=0, atol=0)
 
@@ -459,8 +543,13 @@ class V41BackendPreprocessContractTest(unittest.TestCase):
             with self.subTest(length=len(data)), patch(
                 "rtp_llm.metrics.kmonitor.report"
             ) as report:
-                with self.assertRaisesRegex(ValueError, MMErr.IMG_OPEN) as raised:
+                with self.assertRaisesRegex(
+                    FtRuntimeException, MMErr.IMG_OPEN
+                ) as raised:
                     self.prepare(data)
+                self.assertEqual(
+                    raised.exception.exception_type, ExceptionType.MM_WRONG_FORMAT_ERROR
+                )
                 self.assertIsInstance(raised.exception.__cause__, OSError)
                 self.assertNotIn(
                     GaugeMetrics.VIT_IMAGE_RESIZE_RT_US_METRIC,
@@ -473,8 +562,13 @@ class V41BackendPreprocessContractTest(unittest.TestCase):
             with self.subTest(gpu_preprocess=gpu_preprocess), patch.object(
                 Image.Image, "load", side_effect=OSError("image decode failed")
             ):
-                with self.assertRaisesRegex(ValueError, MMErr.IMG_OPEN) as raised:
+                with self.assertRaisesRegex(
+                    FtRuntimeException, MMErr.IMG_OPEN
+                ) as raised:
                     self.prepare(data, gpu_preprocess=gpu_preprocess)
+                self.assertEqual(
+                    raised.exception.exception_type, ExceptionType.MM_WRONG_FORMAT_ERROR
+                )
                 self.assertIsInstance(raised.exception.__cause__, OSError)
 
     def test_byte_limit_rejects_before_image_decode(self):
@@ -514,8 +608,58 @@ class V41BackendPreprocessContractTest(unittest.TestCase):
         original = self.prepare(data)
         for item in inspected.data:
             torch.testing.assert_close(item.patches, original.patches, rtol=0, atol=0)
-        with self.assertRaises(AttributeError):
-            _ = original.inspection_sources
+        self.assertFalse(hasattr(original, "inspection_sources"))
+
+    def test_low_detail_uses_the_model_resize_grid_for_each_image(self):
+        self.config = V41ImageProcessorConfig()
+        source = image_data(900, 630)
+        media = [self.media(source), self.media(source)]
+        media[1].mm_preprocess_config.width = media[1].mm_preprocess_config.height = 512
+        adapter = object.__new__(vision_module.DeepSeekV41VisionEmbedding)
+        adapter.processor_config = self.config
+        for gpu in (False, True):
+            result = adapter.preprocess_input(
+                media,
+                self.vit_config,
+                processor_config=self.config,
+                gpu_preprocess=gpu,
+                capture_inspection_sources=True,
+            )
+            self.assertEqual(result.inspection_sources, [source, source])
+            for item, grid_size in zip(result.data, [(900, 630), (512, 512)]):
+                _, _, height, width = plan_image_grid(*grid_size, self.config)
+                with Image.open(io.BytesIO(source)) as image:
+                    if gpu:
+                        self.assertTrue(
+                            torch.equal(item.rgb, torch.from_numpy(np.array(image)))
+                        )
+                        self.assertEqual(item.resize_tables.target_hw, (height, width))
+                    else:
+                        expected = ImageOps.pad(
+                            image, (width, height), color=(127, 127, 127)
+                        )
+                        reference = preprocess_image(expected, self.config)[0]
+                        self.assertTrue(torch.equal(item.patches, reference))
+                self.assertEqual(adapter._vit_grid(item), (height // 14, width // 14))
+
+    def test_low_detail_keeps_a_one_pixel_strip_and_handles_gpu_size_limit(self):
+        for width in (8192, 65537):
+            with self.subTest(width=width):
+                payload = io.BytesIO()
+                Image.new("RGB", (width, 1), "white").save(payload, "PNG")
+                media = self.media(payload.getvalue())
+                media.mm_preprocess_config.width = media.mm_preprocess_config.height = (
+                    512
+                )
+                options = dict(processor_config=V41ImageProcessorConfig())
+                prepare = vision_module.DeepSeekV41VisionEmbedding.preprocess_input
+                cpu = prepare([media], self.vit_config, gpu_preprocess=False, **options)
+                self.assertEqual((cpu.patches[:, 0] == 1).sum().item(), 546)
+                item = prepare([media], self.vit_config, gpu_preprocess=True, **options)
+                if width == 8192:
+                    self.assertEqual(item.resize_tables.target_hw, (546, 546))
+                else:
+                    self.assertTrue(torch.equal(item.patches, cpu.patches))
 
     def test_media_hints_leave_model_preprocessing_unchanged(self):
         data = [image_data(3, 5), image_data(5, 3)]
@@ -538,39 +682,23 @@ class V41BackendPreprocessContractTest(unittest.TestCase):
                 ]
                 self.assertEqual(len(actual), len(expected))
                 for result, reference in zip(actual, expected):
+                    field = "rgb" if gpu_preprocess else "patches"
                     torch.testing.assert_close(
-                        result.rgb if gpu_preprocess else result.patches,
-                        reference.rgb if gpu_preprocess else reference.patches,
+                        getattr(result, field),
+                        getattr(reference, field),
                         rtol=0,
                         atol=0,
                     )
 
-        # The typed recipe owns API detail; legacy MM hints above stay unchanged.
-        details = (None, "auto", "high", "original", "low")
-        prepared = prepare_vl_inputs_from_token_ids(
-            [self.config.image_token_id] * len(details),
-            [{"data": data[0], "detail": detail} for detail in details],
-            self.config,
-        )
-        for image in prepared.images[:4]:
-            torch.testing.assert_close(
-                image.patches, prepared.images[0].patches, rtol=0, atol=0
-            )
-        low = prepared.images[-1]
-        llm_h, llm_w, height, width = plan_image_grid(512, 512, self.config)
-        patch = self.config.vision_patch_size
-        self.assertEqual((low.n_vit_h, low.n_vit_w), (height // patch, width // patch))
-        self.assertEqual(low.types.numel(), num_image_tokens(llm_h, llm_w))
-        self.assertEqual(low.content_sha256, prepared.images[0].content_sha256)
-        loader = MagicMock()
-        with self.assertRaisesRegex(ValueError, "image detail"):
-            prepare_vl_inputs_from_token_ids(
-                [self.config.image_token_id],
-                [{"url": "https://example.com/image.png", "detail": "invalid"}],
-                self.config,
-                url_loader=loader,
-            )
-        loader.assert_not_called()
+    def test_invalid_later_media_type_rejects_whole_group_before_io(self):
+        media = [self.media(image_data(3, 5)), self.media(image_data(5, 3))]
+        media[1].mm_type = MMUrlType.VIDEO
+        with patch.object(vision_module, "load_image_source") as loader:
+            with self.assertRaisesRegex(ValueError, "non-empty IMAGE inputs"):
+                vision_module.DeepSeekV41VisionEmbedding.preprocess_input(
+                    media, self.vit_config, processor_config=self.config
+                )
+            loader.assert_not_called()
 
     def test_invalid_later_media_type_rejects_whole_group_before_io(self):
         media = [self.media(image_data(3, 5)), self.media(image_data(5, 3))]

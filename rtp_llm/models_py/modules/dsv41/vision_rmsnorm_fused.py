@@ -33,8 +33,8 @@ _BLOCK_ELEMENTS = 1024
 
 def _supported(x: torch.Tensor, weight: torch.Tensor, eps: float) -> bool:
     return (
-        torch.is_tensor(x)
-        and torch.is_tensor(weight)
+        isinstance(x, torch.Tensor)
+        and isinstance(weight, torch.Tensor)
         and not torch.is_grad_enabled()
         and x.layout == torch.strided
         and weight.layout == torch.strided
