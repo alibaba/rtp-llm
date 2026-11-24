@@ -4,6 +4,12 @@
 
 ---
 
+## Expert load balancing
+
+**Summary.** Expert rearrangement now defaults to off (`--eplb_update_time=0`). To enable it, select `EPLB` or `ALL` at startup and set a positive update interval. The statistics window defaults to 100 steps and must fit within the interval. For example, use `--eplb_mode EPLB --eplb_update_time 20 --eplb_stats_window_size 10`.
+
+Remove `--balance_method`, `--eplb_balance_layer_per_step`, `--eplb_force_repack`, `--eplb_control_step` and `--eplb_test_mode` from launch commands. The runtime reads EPLB configuration at startup. Replace calls to `/update_eplb_config` with an updated launch configuration and restart.
+
 ## JIT cache unified local root and remote snapshot boundary
 
 **Introduced in:** [PR #1112](https://github.com/alibaba/rtp-llm/pull/1112) (JIT remote cache).

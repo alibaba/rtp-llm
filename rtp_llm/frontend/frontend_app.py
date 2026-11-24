@@ -41,7 +41,6 @@ from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.uvicorn_config import get_uvicorn_logging_config
 from rtp_llm.distribute.distributed_server import (
     get_dp_addrs_from_world_info,
-    get_eplb_stage_root_addresses,
     get_frontend_world_info,
 )
 from rtp_llm.embedding.embedding_type import TYPE_STR, EmbeddingType
@@ -70,6 +69,7 @@ from rtp_llm.utils.version_info import VersionInfo
 MAX_INCOMPLETE_EVENT_SIZE = 1024 * 1024
 
 STARTUP_WARMUP_HEALTH_GATE_FILE_ENV = "RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE"
+
 
 
 def _pre_stop_drain_seconds(
@@ -437,12 +437,6 @@ class FrontendApp(object):
         self.shutdown_manager = FrontendShutdownManager()
         self.separated_frontend = separated_frontend
         self.client_config = self.py_env_configs.grpc_config.get_client_config()
-        # Resolve stage roots only on PP EPLB updates, after backend bootstrap.
-        self.eplb_address_resolver = None
-        if py_env_configs.parallelism_config.pp_size > 1:
-            self.eplb_address_resolver = lambda: get_eplb_stage_root_addresses(
-                py_env_configs
-            )
         # Built after the SCR prebind barrier: the restored pod must resolve
         # backend addresses from the refreshed config, not from the snapshot.
         self._grpc_client: Optional[GrpcClientWrapper] = None
@@ -512,7 +506,6 @@ class FrontendApp(object):
             self.server_config.rpc_server_port,
             dp_addresses=dp_addresses,
             client_config=self.client_config,
-            eplb_address_resolver=self.eplb_address_resolver,
         )
 
     def start(
@@ -983,13 +976,6 @@ class FrontendApp(object):
                 )
             finally:
                 allocator_dump_guard.finish()
-
-        # request format: {"mode": "NONE", "update_time": 5000}
-        @app.post("/update_eplb_config")
-        async def update_eplb_config(req: Union[str, Dict[Any, Any]], request: Request):
-            check_not_draining(request)
-            result = await self.grpc_client.post_request("update_eplb_config", req)
-            return result
 
         @app.post("/")
         async def inference(req: Union[str, Dict[Any, Any]], raw_request: RawRequest):
