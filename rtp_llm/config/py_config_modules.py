@@ -443,6 +443,10 @@ class MMTransportConfig:
 
 
 class VitConfig:
+    gpu_batch_max_bytes: int = 0
+    gpu_graph_cache_max_entries: int = 0
+    gpu_graph_cache_max_bytes: int = 0
+
     # Single source of truth for the multimodal embedding timeout default,
     # shared by the --mm_timeout_ms / MM_TIMEOUT_MS server arg and the
     # MMScheduler fallback so the three never drift.
