@@ -1711,19 +1711,17 @@ class ModelRpcClientTest(TestCase):
 
     def test_prefill_only_rejects_raw_output_ids_before_stream_delivery(self):
         scalar = TensorPB(data_type=TensorPB.INT32, int32_data=struct.pack("<i", 123456789))
-        for admitted, tensor, message in (
-            (False, scalar, "output_ids contains 1 tokens"),
-            (True, TensorPB(int32_data=bytes(1)), "unexpected non-empty int32_data for data_type=0"),
+        for tensor, message in (
+            (scalar, "output_ids contains 1 tokens"),
+            (TensorPB(int32_data=bytes(1)), "unexpected non-empty int32_data for data_type=0"),
         ):
-            with self.subTest(admitted=admitted):
+            with self.subTest(message=message):
                 response = GenerateOutputsPB()
                 response.flatten_output.output_ids.CopyFrom(tensor)
                 wire = GenerateOutputsPB.FromString(response.SerializeToString())
                 stub = _RoutingStub(generate_responses=[wire])
                 client = self._make_batch_client()
                 input_py = self._make_generate_input(GenerateConfig(max_new_tokens=0, aux_info=False))
-                input_py.enqueued_by_master = admitted
-                input_py.generate_config.role_addrs = [_decode_role_addr() if admitted else _prefill_role_addr()]
                 delivered = []
 
                 async def consume():
@@ -1800,7 +1798,19 @@ class ModelRpcClientTest(TestCase):
             stub.GenerateStreamCall.assert_not_called()
             stub.FetchResponse.assert_not_called()
 
-    def test_master_enqueued_decode_stream_accepts_raw_empty_output_ids(self):
+    def test_master_enqueued_decode_rejects_prefill_only_before_rpc(self):
+        client = self._make_batch_client()
+        input_py = self._make_generate_input(
+            GenerateConfig(max_new_tokens=0, role_addrs=[_decode_role_addr()])
+        )
+        input_py.enqueued_by_master = True
+        with self.assertRaises(FtRuntimeException) as caught:
+            asyncio.run(self._run(client, input_py))
+        self.assertEqual(caught.exception.exception_type, ExceptionType.INVALID_PARAMS)
+        self.assertIn("max_new_tokens > 1", caught.exception.message)
+        client._channel_pool.get.assert_not_awaited()
+
+    def test_fusion_prefill_only_stream_accepts_raw_empty_output_ids(self):
         tensors = (
             None,
             TensorPB(),
@@ -1818,8 +1828,6 @@ class ModelRpcClientTest(TestCase):
                 response.flatten_output.output_ids.CopyFrom(tensor)
             responses.append(GenerateOutputsPB.FromString(response.SerializeToString()))
         input_py = self._make_generate_input(GenerateConfig(max_new_tokens=0, aux_info=True))
-        input_py.enqueued_by_master = True
-        input_py.generate_config.role_addrs = [_decode_role_addr()]
         client = self._make_batch_client()
         stub = _RoutingStub(generate_responses=responses)
         with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub):
@@ -2235,19 +2243,19 @@ class ModelRpcClientTest(TestCase):
         async def collect(client, inp):
             return [frame async for frame in client.enqueue(inp)]
 
-        for admitted in (False, True):
+        fusion = RoleAddr(role=RoleType.PDFUSION, ip="fusion", http_port=8000, grpc_port=9000)
+        for route in ([], [fusion]):
             for opted_in in (False, True):
-                with self.subTest(admitted=admitted, opted_in=opted_in):
+                with self.subTest(route=route, opted_in=opted_in):
                     marker = _make_response(finished=True, output_len=1)
                     marker.frontend_metric_only = True
                     frames = [marker, _make_response(finished=True, output_len=0)]
                     stub = _RoutingStub(generate_responses=frames)
                     client = self._make_batch_client()
                     config = GenerateConfig(
-                        max_new_tokens=0, role_addrs=[_decode_role_addr() if admitted else _prefill_role_addr()]
+                        max_new_tokens=0, role_addrs=route
                     )
                     inp = self._make_generate_input(config.model_copy(update={"frontend_metric_streaming": opted_in}))
-                    inp.enqueued_by_master = admitted
                     with patch("rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub", return_value=stub):
                         result = asyncio.run(collect(client, inp))
                     self.assertEqual([o.frontend_metric_only for o in result], [True, False] if opted_in else [False])

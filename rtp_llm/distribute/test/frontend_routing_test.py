@@ -101,21 +101,16 @@ class FrontendRoutingTest(unittest.TestCase):
                 )
                 store.assert_not_called()
 
-    def test_warmup_without_local_serving_rank_keeps_resolution_error(self):
-        from rtp_llm.start_server import (
-            StartupRealWarmupAddressResolutionError,
-            _get_startup_real_warmup_grpc_addresses,
-        )
+    def test_node_without_serving_rank_keeps_heartbeat_frontend(self):
+        from rtp_llm.start_server import _iter_serving_world_ranks
 
-        with (
-            patch(
-                "rtp_llm.distribute.distributed_server.socket.gethostbyname",
-                return_value="127.0.0.1",
-            ),
-            patch("rtp_llm.distribute.distributed_server.TCPStore") as store,
-            self.assertRaises(StartupRealWarmupAddressResolutionError),
-        ):
-            _get_startup_real_warmup_grpc_addresses(self.config())
+        config = self.config()
+        with patch(
+            "rtp_llm.distribute.distributed_server.socket.gethostbyname",
+            return_value="127.0.0.1",
+        ), patch("rtp_llm.distribute.distributed_server.TCPStore") as store:
+            self.assertEqual(get_dp_rpc_addresses(config), [])
+            self.assertEqual(list(_iter_serving_world_ranks(config)), [2])
         store.assert_not_called()
 
     def test_routes_only_local_tp_groups_and_preserves_local_members(self):
