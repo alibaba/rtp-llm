@@ -620,8 +620,10 @@ BlockTreeEvictor::watermarkEvictionSkipReason(TreeNode* node, size_t group_set_i
     return std::nullopt;
 }
 
-std::optional<TransferDescriptor> BlockTreeEvictor::chooseDropVictim(
-    size_t group_set_id, Tier tier, EvictionBatchContext* eviction_batch_context, DropScope scope) {
+std::optional<TransferDescriptor> BlockTreeEvictor::chooseDropVictim(size_t                group_set_id,
+                                                                     Tier                  tier,
+                                                                     EvictionBatchContext* eviction_batch_context,
+                                                                     DropScope             scope) {
     EvictionHeap* heap = heapFor(group_set_id, tier);
     if (heap == nullptr) {
         return std::nullopt;
@@ -632,13 +634,11 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseDropVictim(
         eviction_batch_context = &local_eviction_batch_context;
     }
     // Instrumentation adds no allocation, atomics, extra locks, or reporting in the selection loop.
+    const auto trigger =
+        eviction_batch_context->watermark_drop ? EvictionVictimTrigger::WATERMARK : EvictionVictimTrigger::FORCE_DROP;
     auto* counters = metrics_reporter_->enabled() ?
-                         &eviction_victim_metrics_.at(eviction_batch_context->watermark_drop ?
-                                                          EvictionVictimTrigger::WATERMARK :
-                                                          EvictionVictimTrigger::FORCE_DROP,
-                                                      tier,
-                                                      tree_->groupSets()[group_set_id]->groupType(),
-                                                      /*force_drop=*/true) :
+                         &eviction_victim_metrics_.at(
+                             trigger, tier, tree_->groupSets()[group_set_id]->groupType(), /*force_drop=*/true) :
                          nullptr;
     if (counters != nullptr) {
         counters->candidates_sum += heap->size();
@@ -695,11 +695,10 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseDropVictim(
         }
         return true;
     };
-    auto* prefix = heap->rejectedPrefixFor(eviction_batch_context->rejected_candidates,
-                                           eviction_batch_context->rejected_prefix.has_value());
     std::optional<EvictionEntry> entry;
     while (true) {
-        entry = prefix != nullptr ? prefix->best(can_evict) : heap->best(can_evict);
+        entry = heap->bestForDrop(
+            can_evict, eviction_batch_context->rejected_candidates, eviction_batch_context->rejected_prefix);
         if (!entry.has_value()) {
             break;
         }
@@ -723,7 +722,7 @@ std::optional<TransferDescriptor> BlockTreeEvictor::chooseDropVictim(
     }
 
     const GroupSetResource& resource = entry->node->group_set_resources[group_set_id];
-    TransferDescriptor victim(entry->node,
+    TransferDescriptor      victim(entry->node,
                               group_set_id,
                               /*path_index=*/0,
                               tier,
@@ -1203,9 +1202,9 @@ void BlockTreeEvictor::eraseNodeFromAllHeaps(TreeNode* node) {
 }
 
 bool BlockTreeEvictor::canDropDeviceBlocks(TreeNode*             node,
-                                            size_t                group_set_id,
-                                            EvictionBatchContext* eviction_batch_context,
-                                            DropScope             scope) const {
+                                           size_t                group_set_id,
+                                           EvictionBatchContext* eviction_batch_context,
+                                           DropScope             scope) const {
     const auto can_reclaim = [this](size_t candidate_group_set_id, const BlockIdList& blocks) {
         const auto& pools = tree_->groupSets()[candidate_group_set_id]->devicePools();
         for (size_t i = 0; i < blocks.size(); ++i) {

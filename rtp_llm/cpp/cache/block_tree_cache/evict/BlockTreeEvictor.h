@@ -104,8 +104,8 @@ private:
     // while holding the cache mutex, with only synchronous drops mutating the tree.
     // A new pass must recheck released references and matchability.
     struct EvictionBatchContext {
-        const IBlockPool*                               drop_pool{nullptr};
-        bool                                            watermark_drop{false};
+        const IBlockPool*                                drop_pool{nullptr};
+        bool                                             watermark_drop{false};
         std::unordered_set<TreeNode*>                    rejected_candidates;
         std::unordered_map<TreeNode*, bool>              endpoint_matchable;
         std::optional<EvictionHeap::RejectedPrefixScope> rejected_prefix;
@@ -131,18 +131,20 @@ private:
     std::optional<TransferDescriptor> chooseDropVictim(size_t                group_set_id,
                                                        Tier                  tier,
                                                        EvictionBatchContext* eviction_batch_context = nullptr,
-                                                       DropScope             scope                  = DropScope::CASCADE);
-    // Caller holds the cache mutex. Select and reserve transfers in one ordered pass.
+                                                       DropScope             scope = DropScope::CASCADE);
+    // Caller holds the cache mutex. Select and reserve a batch for eviction to a
+    // lower tier in one ordered pass. Return descriptors and timings in the same order.
+    // Target allocation, submission and rollback happen after this call returns.
     PreparedVictims
-    chooseAndReserveVictims(size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count);
+         chooseAndReserveVictims(size_t group_set_id, Tier source_tier, Tier target_tier, size_t max_victim_count);
     bool canDropDeviceBlocks(TreeNode*             node,
                              size_t                group_set_id,
                              EvictionBatchContext* eviction_batch_context,
                              DropScope             scope) const;
-    void                              logZeroDeviceEvictLocked(size_t group_set_id,
-                                                               size_t member_group_id,
-                                                               size_t required_blocks,
-                                                               size_t rejected_candidates);
+    void logZeroDeviceEvictLocked(size_t group_set_id,
+                                  size_t member_group_id,
+                                  size_t required_blocks,
+                                  size_t rejected_candidates);
 
     // Builds the drop closure without reserving or detaching its resources.
     EvictionDropTask planDropTask(TransferDescriptor                         eviction_desc,
