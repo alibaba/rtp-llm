@@ -1307,6 +1307,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("p2p_transfer_not_done_resource_hold_ms",
                        &CacheStoreConfig::p2p_transfer_not_done_resource_hold_ms)
         .def_readwrite("p2p_lease_query_timeout_ms", &CacheStoreConfig::p2p_lease_query_timeout_ms)
+        .def_readwrite("p2p_kv_force_release_timeout_ms", &CacheStoreConfig::p2p_kv_force_release_timeout_ms)
         .def_readwrite("p2p_cancel_broadcast_timeout_ms", &CacheStoreConfig::p2p_cancel_broadcast_timeout_ms)
         .def_readwrite("p2p_cancelled_keys_ttl_ms", &CacheStoreConfig::p2p_cancelled_keys_ttl_ms)
         .def_readwrite("cache_store_tcp_anet_rpc_thread_num", &CacheStoreConfig::cache_store_tcp_anet_rpc_thread_num)
@@ -1348,7 +1349,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.p2p_prefill_sender_queue_size,
                                       self.p2p_writeback_enable,
                                       self.p2p_writeback_max_kv_ratio,
-                                      self.p2p_writeback_require_device_prefix);
+                                      self.p2p_writeback_require_device_prefix,
+                                      self.p2p_kv_force_release_timeout_ms);
             },
             [](py::tuple t) {
                 if (t.size() == 18) {
@@ -1373,7 +1375,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     return c;
                 }
                 // The 27-, 28-, and 29-field layouts append retired values.
-                if (t.size() != 22 && t.size() != 25 && t.size() != 27 && t.size() != 28 && t.size() != 29) {
+                if (t.size() != 22 && t.size() != 23 && t.size() != 25 && t.size() != 26 && t.size() != 27
+                    && t.size() != 28 && t.size() != 29) {
                     throw std::runtime_error("Invalid CacheStoreConfig state");
                 }
                 CacheStoreConfig c;
@@ -1399,10 +1402,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.p2p_rdma_staging_total_bytes = t[19].cast<int64_t>();
                 c.p2p_prefill_sender_thread_count = t[20].cast<int>();
                 c.p2p_prefill_sender_queue_size = t[21].cast<int>();
-                if (t.size() == 25) {
+                if (t.size() == 23) {
+                    c.p2p_kv_force_release_timeout_ms = t[22].cast<int>();
+                } else if (t.size() == 25 || t.size() == 26) {
                     c.p2p_writeback_enable                = t[22].cast<bool>();
                     c.p2p_writeback_max_kv_ratio          = t[23].cast<double>();
                     c.p2p_writeback_require_device_prefix = t[24].cast<bool>();
+                    if (t.size() == 26) {
+                        c.p2p_kv_force_release_timeout_ms = t[25].cast<int>();
+                    }
                 }
                 return c;
             }));
