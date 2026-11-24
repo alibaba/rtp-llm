@@ -12,7 +12,7 @@ template<typename Alloc, typename Shrink, typename Reclaim>
     using ::accl::barex::BAREX_ERR_OOM;
     using ::accl::barex::BAREX_ERR_GPU_OOM;
     const auto is_oom = [](auto result) { return result == BAREX_ERR_OOM || result == BAREX_ERR_GPU_OOM; };
-    auto result = alloc();
+    auto       result = alloc();
     if (!is_oom(result)) {
         return result;
     }
