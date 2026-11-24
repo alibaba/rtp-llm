@@ -703,11 +703,6 @@ class DeepSeekV4Model(GptModelBase):
             self.v4._dsv41_cp_collectives = self._dsv41_cp_collectives
         except AttributeError:
             self.v4._dsv41_cp_collectives = None
-        try:
-            admission_group = self._dsv41_ced_admission_group
-        except AttributeError:
-            admission_group = None
-        self.v4._dsv41_ced_admission_group = admission_group
         if self._captures_aux_hidden:
             self.v4.set_aux_hidden_capture_layer_ids(self._capture_aux_hidden_layer_ids)
         for layer in self.v4.layers:
