@@ -12,6 +12,7 @@ from rtp_llm.distribute.distributed_server import (
     get_dp_addrs_from_world_info,
 )
 from rtp_llm.distribute.worker_info import WorkerInfo
+from rtp_llm.distribute.worker_topology import WorkerTopology
 
 
 class ScrTransportBoundaryTest(unittest.TestCase):
@@ -45,24 +46,30 @@ class ScrTransportBoundaryTest(unittest.TestCase):
                     "rtp_llm.utils.scr.network.topology",
                     return_value={0: "192.0.2.20", 1: "192.0.2.20"},
                 ), patch("rtp_llm.distribute.distributed_server.TCPStore") as store:
-                    server = DistributedServer(configs, wait_for_workers=False)
-                    server.regist()
+                    host_index = rank // local_size
+                    pc.world_rank, pc.local_rank = host_index * local_size, 0
+                    with patch.object(DistributedServer, "bootstrap"):
+                        server = DistributedServer(configs)
+                        server.start()
+                    server.hosts = (server.local_host,) * (2 // local_size)
+                    configs.distribute_config.world_info = server.world_info
+                    pc.world_rank, pc.local_rank = rank, rank % local_size
+                    worker = WorkerTopology(configs)
                     master_ip = "127.0.0.1" if active else "192.0.2.10"
                     rank_ip = "127.0.0.1" if active else "192.0.2.20"
                     self.assertEqual(server.master_ip, master_ip)
-                    nccl = server.get_nccl_comm_config()
+                    nccl = worker.get_nccl_comm_config()
                     self.assertEqual(nccl.nccl_ip, master_ip)
                     self.assertEqual(nccl.tp_nccl_port, 18998)
                     self.assertEqual(nccl.dp_tp_nccl_port, 18990)
                     self.assertEqual(nccl.ffn_tp_nccl_port, 18995)
-                    self.assertEqual(store.call_args.kwargs["host_name"], master_ip)
-                    self.assertEqual(store.call_args.kwargs["port"], 18999)
-                    self.assertEqual(store.call_args.kwargs["is_master"], rank == 0)
-                    store.return_value.set.assert_called_once_with(
-                        f"registry_rank_address_{rank}",
-                        f"{rank_ip}:{server.worker_info.server_port}",
-                    )
-                    self.assertEqual(server.worker_info.ip, "192.0.2.20")
+                    if local_size == 1:
+                        self.assertEqual(store.call_args.args[:2], (master_ip, 18999))
+                        self.assertEqual(store.call_args.kwargs["is_master"], rank == 0)
+                    else:
+                        store.assert_not_called()
+                    self.assertEqual(worker.get_world_info().self.ip, rank_ip)
+                    self.assertEqual(server.local_host.address.split(":")[0], "192.0.2.20")
                     expected_env = env.copy()
                     if "RANK_SIZE" in env:
                         expected_env.update(
