@@ -15,6 +15,8 @@
 #include "rtp_llm/cpp/models/models_weight/W.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionCoordinatedScheduler.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
 #include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
@@ -38,6 +40,140 @@ namespace rtp_llm {
 class NormalEngineTest: public DeviceTestBase {
 public:
 };
+
+namespace {
+class AdaptiveEnvScope {
+public:
+    AdaptiveEnvScope():
+        present_(std::getenv("PDFUSION_CADENCE_ADAPTIVE") != nullptr),
+        value_(present_ ? std::getenv("PDFUSION_CADENCE_ADAPTIVE") : "") {
+        ::setenv("PDFUSION_CADENCE_ADAPTIVE", "0", 1);
+    }
+    ~AdaptiveEnvScope() {
+        if (present_)
+            ::setenv("PDFUSION_CADENCE_ADAPTIVE", value_.c_str(), 1);
+        else
+            ::unsetenv("PDFUSION_CADENCE_ADAPTIVE");
+    }
+
+private:
+    bool        present_;
+    std::string value_;
+};
+}  // namespace
+
+TEST_F(NormalEngineTest, testAdaptiveAutomaticallySelectsCoordinatorWithoutLegacyConfiguration) {
+    AdaptiveEnvScope scope;
+    auto             engine = createMockEngine(CustomConfig{}, /*start_loop=*/false);
+    ::setenv("PDFUSION_CADENCE_ADAPTIVE", "1", 1);
+    engine->pd_sep_config.role_type = RoleType::PDFUSION;
+    auto& parallel                  = engine->parallelism_config;
+    parallel.tp_size                = 1;
+    parallel.pp_size                = 1;
+    auto& fifo                      = engine->runtime_config.fifo_scheduler_config;
+    fifo.max_context_batch_size     = 1;
+    fifo.pdfusion_schedule_trace    = false;
+    fifo.pdfusion_coord_group_id    = "adaptive-selection-unit-test";
+    fifo.pdfusion_coord_mode        = "off";
+    fifo.pdfusion_scheduler_mode    = "";
+    for (int ranks : {2, 4}) {
+        parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = ranks;
+        for (const auto& ratio : {"", "0", "7", "1/7", "invalid"}) {
+            fifo.decode_prefill_ratio = ratio;
+            engine->initScheduler();
+            auto* coordinated = dynamic_cast<PDFusionCoordinatedScheduler*>(engine->scheduler_.get());
+            ASSERT_NE(coordinated, nullptr);
+            EXPECT_EQ(coordinated->cadenceConfig().adaptive, 1);
+            EXPECT_EQ(coordinated->decode_steps_, 1);
+            EXPECT_EQ(fifo.pdfusion_coord_mode, "off");
+            EXPECT_EQ(fifo.pdfusion_scheduler_mode, "");
+            EXPECT_EQ(fifo.decode_prefill_ratio, ratio);
+        }
+    }
+}
+
+TEST_F(NormalEngineTest, testDisabledAdaptivePreservesFifoRatioAndExplicitCadenceSelection) {
+    AdaptiveEnvScope scope;
+    auto             engine = createMockEngine(CustomConfig{}, /*start_loop=*/false);
+    engine->pd_sep_config.role_type = RoleType::PDFUSION;
+    auto& fifo                      = engine->runtime_config.fifo_scheduler_config;
+    fifo.pdfusion_coord_mode        = "off";
+    fifo.pdfusion_scheduler_mode    = "";
+    engine->initScheduler();
+    EXPECT_NE(dynamic_cast<FIFOScheduler*>(engine->scheduler_.get()), nullptr);
+    fifo.pdfusion_scheduler_mode = "ratio";
+    fifo.decode_prefill_ratio    = "7";
+    engine->initScheduler();
+    auto* ratio = dynamic_cast<PDFusionRatioScheduler*>(engine->scheduler_.get());
+    ASSERT_NE(ratio, nullptr);
+    EXPECT_EQ(dynamic_cast<PDFusionCoordinatedScheduler*>(ratio), nullptr);
+    EXPECT_EQ(ratio->decode_prefill_step_, 7);
+    auto& parallel   = engine->parallelism_config;
+    parallel.tp_size = parallel.pp_size = 1;
+    parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = 4;
+    fifo.max_context_batch_size                                                           = 1;
+    fifo.pdfusion_schedule_trace                                                          = false;
+    fifo.pdfusion_coord_group_id = "legacy-selection-unit-test";
+    fifo.pdfusion_coord_mode     = "cadence";
+    engine->initScheduler();
+    auto* coordinated = dynamic_cast<PDFusionCoordinatedScheduler*>(engine->scheduler_.get());
+    ASSERT_NE(coordinated, nullptr);
+    EXPECT_EQ(coordinated->cadenceConfig().adaptive, 0);
+    EXPECT_EQ(coordinated->decode_steps_, 7);
+}
+
+TEST_F(NormalEngineTest, testFakePrefillParticipatesAsContextWhileDecodeRemainsDecode) {
+    auto engine = createMockEngine(CustomConfig{}, /*start_loop=*/false);
+    engine->pd_sep_config.role_type = RoleType::PDFUSION;
+
+    std::list<GenerateStreamPtr> prefill;
+    engine->mayAddFakeStream(prefill, /*global_prefill=*/true, /*coordinated=*/true);
+    ASSERT_EQ(prefill.size(), 1u);
+    EXPECT_TRUE(prefill.front()->isFakeStream());
+    EXPECT_TRUE(prefill.front()->isContextStream());
+    EXPECT_EQ(prefill.front()->currentExecuteTokenSize(), 1u);
+    StreamGroups prefill_groups(prefill);
+    EXPECT_EQ(prefill_groups.totalContextBatchSize(), 1u);
+    EXPECT_EQ(prefill_groups.totalDecodeBatchSize(), 0u);
+
+    std::list<GenerateStreamPtr> decode;
+    engine->mayAddFakeStream(decode, /*global_prefill=*/false, /*coordinated=*/true);
+    ASSERT_EQ(decode.size(), 1u);
+    EXPECT_TRUE(decode.front()->isFakeStream());
+    EXPECT_FALSE(decode.front()->isContextStream());
+    StreamGroups decode_groups(decode);
+    EXPECT_EQ(decode_groups.totalContextBatchSize(), 0u);
+    EXPECT_EQ(decode_groups.totalDecodeBatchSize(), 1u);
+
+    auto existing = prefill.front();
+    engine->mayAddFakeStream(prefill, /*global_prefill=*/true, /*coordinated=*/true);
+    ASSERT_EQ(prefill.size(), 1u);
+    EXPECT_EQ(prefill.front(), existing);
+}
+
+TEST_F(NormalEngineTest, testMtpFakeStreamsFollowOnlyTheCoordinatedPhase) {
+    auto engine = createMockEngine(CustomConfig{}, /*start_loop=*/false);
+    auto draft = std::make_unique<EngineInitParams>();
+    draft->model_config_.vocab_size = engine->model_config_.vocab_size;
+    auto drafts = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+    drafts->push_back(std::move(draft));
+    engine->propose_params_ = std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_MTP, 2, std::move(drafts));
+    engine->sp_config.gen_num_per_cycle = 2;
+
+    std::list<GenerateStreamPtr> prefill;
+    engine->mayAddFakeStream(prefill, /*global_prefill=*/true, /*coordinated=*/true);
+    ASSERT_EQ(prefill.size(), 1u);
+    EXPECT_TRUE(prefill.front()->isFakeStream());
+    EXPECT_TRUE(prefill.front()->isContextStream());
+    EXPECT_ANY_THROW(engine->mayAddFakeStream(prefill, /*global_prefill=*/false, /*coordinated=*/true));
+
+    std::list<GenerateStreamPtr> decode;
+    engine->mayAddFakeStream(decode, /*global_prefill=*/false, /*coordinated=*/true);
+    ASSERT_EQ(decode.size(), 1u);
+    EXPECT_TRUE(decode.front()->isFakeStream());
+    EXPECT_FALSE(decode.front()->isContextStream());
+    EXPECT_ANY_THROW(engine->mayAddFakeStream(decode, /*global_prefill=*/true, /*coordinated=*/true));
+}
 
 TEST_F(NormalEngineTest, testExecuteStepPersistsAcrossProfilerWindows) {
     class NoopExecutor: public Executor {

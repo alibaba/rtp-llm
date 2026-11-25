@@ -572,6 +572,23 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
 
     # 解析参数（会自动应用所有配置绑定）
     parsed_args = parser.parse_args(args)
+    fifo = py_env_configs.runtime_config.fifo_scheduler_config
+    if (
+        os.environ.get("PDFUSION_CADENCE_ADAPTIVE", "0") == "1"
+        and fifo.max_batch_tokens_size > 0
+    ):
+        # Adaptive selects the coordinator even when coord_mode is omitted.
+        # MAX_CONTEXT_BATCH_SIZE is sizing metadata here, never an admission cap.
+        # Normalize explicit legacy values as well as the default before spawn.
+        fifo.max_context_batch_size = max(
+            1, py_env_configs.concurrency_config.concurrency_limit
+        )
+        logging.info(
+            "Adaptive prefill uses packed token budget %s and total concurrency %s; "
+            "MAX_CONTEXT_BATCH_SIZE does not limit admission",
+            fifo.max_batch_tokens_size,
+            fifo.max_context_batch_size,
+        )
     try:
         apply_embedding_cache_config(
             py_env_configs.vit_config, parsed_args.mm_embedding_cache_config

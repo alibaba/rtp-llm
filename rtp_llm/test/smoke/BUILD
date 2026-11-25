@@ -156,9 +156,9 @@ py_test(
     legacy_create_init = 0,
 )
 
-# ============================================================================
+# =====================================================================
 # Open-source smoke test suites (platform-grouped)
-# ============================================================================
+# =====================================================================
 
 load("//rtp_llm/test/smoke:suites_h20_oss.bzl", "h20_oss_suites")
 load("//rtp_llm/test/smoke:suites_cuda13.bzl", "cuda13_suites")
@@ -176,10 +176,10 @@ sm120_suites()
 rocm_oss_suites()
 remote_cache_suites()
 
-# ============================================================================
+# =====================================================================
 # Top-level CI suites (OSS tests only)
 # Internal-only tests live in //internal_source/rtp_llm/test/smoke:maga_model_smoke_internal{_light}
-# ============================================================================
+# =====================================================================
 
 test_suite(
     name = "maga_model_smoke_light",
@@ -443,4 +443,9 @@ py_test(
     name = "deepseek_v41_sm90_pd_role_test",
     srcs = ["deepseek_v41_sm90_pd_role.py", "deepseek_v41_sm90_pd_role_test.py"],
     env = {"GPU_COUNT": "0", "WORLD_SIZE": "1"},
+
+py_test(
+    name = "pdfusion_schedule_trace_test",
+    srcs = ["pdfusion_schedule_trace.py", "pdfusion_schedule_trace_test.py"],
+    main = "pdfusion_schedule_trace_test.py",
 )

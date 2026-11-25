@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <memory>
 #include <numeric>
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+#include <unistd.h>
 #include "torch/all.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
@@ -17,6 +21,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionCoordinatedScheduler.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/test/mock/MockCoordinatorCacheManager.h"
@@ -990,6 +995,261 @@ static std::shared_ptr<GenerateStream> makeStream(const std::vector<int>& ids,
     query->generate_config->num_return_sequences = num_return_sequences;
     query->generate_config->variable_num_beams   = variable_num_beams;
     return std::make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+}
+
+namespace {
+class KVAdmissionEnvScope {
+public:
+    explicit KVAdmissionEnvScope(const char* mode):
+        had_value_(std::getenv("PDFUSION_KV_ADMISSION_MODE") != nullptr),
+        value_(had_value_ ? std::getenv("PDFUSION_KV_ADMISSION_MODE") : "") {
+        if (mode) {
+            ::setenv("PDFUSION_KV_ADMISSION_MODE", mode, 1);
+        } else {
+            ::unsetenv("PDFUSION_KV_ADMISSION_MODE");
+        }
+    }
+    ~KVAdmissionEnvScope() {
+        if (had_value_) {
+            ::setenv("PDFUSION_KV_ADMISSION_MODE", value_.c_str(), 1);
+        } else {
+            ::unsetenv("PDFUSION_KV_ADMISSION_MODE");
+        }
+    }
+
+private:
+    bool        had_value_;
+    std::string value_;
+};
+}  // namespace
+
+TEST_F(FIFOSchedulerTest, testCurrentKVAdmissionBatchesLongOutputsAndPreservesInFlightCap) {
+    for (const char* mode : {"lifetime", "current"}) {
+        KVAdmissionEnvScope env(mode);
+        auto cache = std::make_shared<KVCacheManager>(makeMhaCacheConfig(1, 9, 1, 4, 2, DataType::TYPE_FP16));
+        ASSERT_TRUE(cache->init());
+        ResourceContext resource;
+        resource.cache_manager = cache;
+        ModelConfig model;
+        model.max_seq_len = 8192;
+        RuntimeConfig runtime;
+        runtime.max_generate_batch_size                       = 3;
+        runtime.fifo_scheduler_config.max_batch_tokens_size   = 8192;
+        runtime.fifo_scheduler_config.decode_prefill_ratio    = "0";
+        runtime.fifo_scheduler_config.pdfusion_schedule_trace = true;
+        PDFusionRatioScheduler         scheduler(runtime, model, makePDFusionPDSepConfig(), {}, {}, cache);
+        std::vector<GenerateStreamPtr> streams;
+        for (int i = 0; i < 4; ++i) {
+            streams.push_back(makeStream({1, 2, 3, 4}, model, runtime, resource, 64));
+            ASSERT_TRUE(scheduler.enqueue(streams.back()).ok());
+        }
+        auto batch = scheduler.schedule();
+        ASSERT_TRUE(batch.ok());
+        const bool current = std::string(mode) == "current";
+        EXPECT_EQ(batch.value().size(), current ? 3 : 1);
+        EXPECT_EQ(scheduler.waitingStreamsSize(), current ? 1 : 3);
+        for (const auto& stream : streams) {
+            EXPECT_EQ(stream->maxTokenNum(), 68);
+            EXPECT_FALSE(stream->hasError());
+        }
+        if (current) {
+            // The next round must count the three pending streams, not just running_.
+            auto next = scheduler.schedule();
+            ASSERT_TRUE(next.ok());
+            EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
+            EXPECT_GT(scheduler.lastScheduleObservation().rejected_batch, 0);
+        } else {
+            EXPECT_GT(scheduler.lastScheduleObservation().rejected_kv, 0);
+        }
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testCurrentKVAdmissionPreservesInitialReserveAcrossCandidates) {
+    KVAdmissionEnvScope env("current");
+    KVCacheConfig       kv_config;
+    kv_config.reserve_block_ratio = 20;
+    auto cache                    = std::make_shared<KVCacheManager>(
+        makeMhaCacheConfig(1, 11, 1, 4, 1, DataType::TYPE_FP16), false, nullptr, kv_config);
+    ASSERT_TRUE(cache->init());
+    ASSERT_EQ(cache->availableBlocksNum(), 10);
+    ASSERT_EQ(cache->reserveBlocksNum(), 2);
+    ResourceContext resource;
+    resource.cache_manager = cache;
+    ModelConfig model;
+    model.max_seq_len = 8192;
+    RuntimeConfig runtime;
+    runtime.max_generate_batch_size                     = 100;
+    runtime.fifo_scheduler_config.max_batch_tokens_size = 8192;
+    runtime.fifo_scheduler_config.decode_prefill_ratio  = "0";
+    PDFusionRatioScheduler scheduler(runtime, model, makePDFusionPDSepConfig(), {}, {}, cache);
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(scheduler.enqueue(makeStream({1, 2, 3, 4}, model, runtime, resource, 64)).ok());
+    }
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    EXPECT_EQ(batch.value().size(), 2);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
+    EXPECT_EQ(cache->availableBlocksNum(), 2);
+}
+
+TEST_F(FIFOSchedulerTest, testCurrentKVAdmissionKeepsIncrementalFailureSemantics) {
+    KVAdmissionEnvScope env("current");
+    auto cache = std::make_shared<KVCacheManager>(makeMhaCacheConfig(1, 4, 1, 4, 2, DataType::TYPE_FP16));
+    ASSERT_TRUE(cache->init());
+    ResourceContext resource;
+    resource.cache_manager = cache;
+    ModelConfig model;
+    model.max_seq_len = 8192;
+    RuntimeConfig runtime;
+    runtime.max_generate_batch_size                     = 100;
+    runtime.fifo_scheduler_config.max_batch_tokens_size = 8192;
+    runtime.fifo_scheduler_config.decode_prefill_ratio  = "0";
+    PDFusionRatioScheduler scheduler(runtime, model, makePDFusionPDSepConfig(), {}, {}, cache);
+    auto                   stream = makeStream({1, 2}, model, runtime, resource, 64);
+    ASSERT_TRUE(scheduler.enqueue(stream).ok());
+    ASSERT_TRUE(scheduler.schedule().ok());
+    stream->setSeqLength(16);
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    EXPECT_TRUE(batch.value().empty());
+    EXPECT_TRUE(stream->hasError());
+    EXPECT_EQ(stream->statusInfo().code(), ErrorCode::MALLOC_FAILED);
+    EXPECT_EQ(cache->availableBlocksNum(), 3);
+}
+
+TEST_F(FIFOSchedulerTest, testCurrentKVAdmissionInCoordinatedScheduler) {
+    for (const char* mode : {"lifetime", "current"}) {
+        KVAdmissionEnvScope env(mode);
+        auto cache = std::make_shared<KVCacheManager>(makeMhaCacheConfig(1, 9, 1, 4, 2, DataType::TYPE_FP16));
+        ASSERT_TRUE(cache->init());
+        ResourceContext resource;
+        resource.cache_manager = cache;
+        ModelConfig model;
+        model.max_seq_len = 8192;
+        RuntimeConfig runtime;
+        runtime.max_generate_batch_size                       = 3;
+        runtime.fifo_scheduler_config.max_batch_tokens_size   = 8192;
+        runtime.fifo_scheduler_config.max_context_batch_size  = 1;
+        runtime.fifo_scheduler_config.pdfusion_schedule_trace = false;
+        runtime.fifo_scheduler_config.pdfusion_coord_group_id = "kv-admission-unit-test";
+        PDFusionCoordinatedScheduler scheduler(runtime, model, makePDFusionPDSepConfig(), {}, {}, cache);
+        auto                         first = makeStream({1, 2, 3, 4}, model, runtime, resource, 64);
+        ASSERT_TRUE(scheduler.enqueue(first).ok());
+        EXPECT_EQ(scheduler.prepareLocal(1).ready_prefill, 1);
+        EXPECT_EQ(scheduler.commitLocal(1, PDFusionPlan::PREFILL).size(), 1);
+        first->setSeqLength(5);
+        first->setIsContextStream(false);
+        scheduler.completeModelStep();
+        auto second = makeStream({1, 2, 3, 4}, model, runtime, resource, 64);
+        ASSERT_TRUE(scheduler.enqueue(second).ok());
+        const auto state   = scheduler.prepareLocal(2);
+        const bool current = std::string(mode) == "current";
+        EXPECT_EQ(state.ready_decode, 1);
+        EXPECT_EQ(state.ready_prefill, current ? 1 : 0);
+        EXPECT_EQ(scheduler.commitLocal(2, current ? PDFusionPlan::PREFILL : PDFusionPlan::DECODE).size(), 1);
+        scheduler.completeModelStep();
+        EXPECT_FALSE(first->hasError());
+        EXPECT_FALSE(second->hasError());
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testCurrentKVAdmissionPreservesPrefillTokenLimit) {
+    KVAdmissionEnvScope env("current");
+    auto cache = std::make_shared<KVCacheManager>(makeMhaCacheConfig(1, 64, 1, 4, 2, DataType::TYPE_FP16));
+    ASSERT_TRUE(cache->init());
+    ResourceContext resource;
+    resource.cache_manager = cache;
+    ModelConfig model;
+    model.max_seq_len = 8192;
+    RuntimeConfig runtime;
+    runtime.max_generate_batch_size                       = 100;
+    runtime.fifo_scheduler_config.max_batch_tokens_size   = 8;
+    runtime.fifo_scheduler_config.decode_prefill_ratio    = "0";
+    runtime.fifo_scheduler_config.pdfusion_schedule_trace = true;
+    PDFusionRatioScheduler scheduler(runtime, model, makePDFusionPDSepConfig(), {}, {}, cache);
+    ASSERT_TRUE(scheduler.enqueue(makeStream({1, 2, 3, 4}, model, runtime, resource, 64)).ok());
+    ASSERT_TRUE(scheduler.enqueue(makeStream({1, 2, 3, 4}, model, runtime, resource, 64)).ok());
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    EXPECT_EQ(batch.value().size(), 1);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
+    EXPECT_EQ(scheduler.lastScheduleObservation().rejected_tokens, 1);
+}
+
+TEST_F(FIFOSchedulerTest, testKVAdmissionEnvironmentDefaultsAndRejectsUnknownMode) {
+    KVAdmissionEnvScope env(nullptr);
+    auto cache = std::make_shared<KVCacheManager>(makeMhaCacheConfig(1, 9, 1, 4, 2, DataType::TYPE_FP16));
+    ASSERT_TRUE(cache->init());
+    RuntimeConfig          runtime;
+    ModelConfig            model;
+    PDFusionRatioScheduler scheduler(runtime, model, makePDFusionPDSepConfig(), {}, {}, cache);
+    EXPECT_FALSE(scheduler.current_kv_admission_);
+    ::setenv("PDFUSION_KV_ADMISSION_MODE", "curent", 1);
+    EXPECT_THROW((PDFusionRatioScheduler(runtime, model, makePDFusionPDSepConfig(), {}, {}, cache)),
+                 std::invalid_argument);
+}
+
+TEST_F(FIFOSchedulerTest, testObservationPreservesPrefillAndCapacityFallback) {
+    for (bool trace : {false, true}) {
+        CacheConfig cache_config  = makeMhaCacheConfig(1, 64, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);
+        auto        cache_manager = std::make_shared<KVCacheManager>(cache_config);
+        ASSERT_TRUE(cache_manager->init());
+        ResourceContext resource_context;
+        resource_context.cache_manager = cache_manager;
+        ModelConfig model_config;
+        model_config.max_seq_len = 8192;
+        RuntimeConfig runtime_config;
+        runtime_config.max_generate_batch_size                       = 1;
+        runtime_config.fifo_scheduler_config.max_batch_tokens_size   = 8192;
+        runtime_config.fifo_scheduler_config.decode_prefill_ratio    = "0";
+        runtime_config.fifo_scheduler_config.pdfusion_schedule_trace = trace;
+        PDSepConfig            pd_sep_config                         = makePDFusionPDSepConfig();
+        ParallelismConfig      parallelism_config;
+        ModelSpecificConfig    model_specific_config;
+        PDFusionRatioScheduler scheduler(
+            runtime_config, model_config, pd_sep_config, parallelism_config, model_specific_config, cache_manager);
+        auto s1 = makeStream({1, 2}, model_config, runtime_config, resource_context);
+        auto s2 = makeStream({3, 4}, model_config, runtime_config, resource_context);
+        ASSERT_TRUE(scheduler.enqueue(s1).ok());
+        ASSERT_TRUE(scheduler.enqueue(s2).ok());
+        auto first = scheduler.schedule();
+        ASSERT_TRUE(first.ok());
+        ASSERT_EQ(first->size(), 1);
+        ASSERT_EQ(first->front(), s1);
+        auto obs = scheduler.lastScheduleObservation();
+        ASSERT_EQ(obs.valid, trace);
+        if (trace) {
+            EXPECT_TRUE(obs.intent_prefill);
+            EXPECT_EQ(obs.waiting, 2);
+            EXPECT_EQ(obs.committed_prefill, 1);
+            EXPECT_EQ(obs.committed_input_tokens, 2);
+            EXPECT_EQ(obs.rejected_batch, 1);
+            EXPECT_EQ(obs.waiting_after, 1);
+        }
+        s1->setSeqLength(s1->seqLength() + 1);
+        auto second = scheduler.schedule();
+        ASSERT_TRUE(second.ok());
+        ASSERT_EQ(second->size(), 1);
+        ASSERT_EQ(second->front(), s1);
+        obs = scheduler.lastScheduleObservation();
+        if (trace) {
+            EXPECT_TRUE(obs.intent_prefill);
+            EXPECT_EQ(obs.pending, 1);
+            EXPECT_EQ(obs.committed_prefill, 0);
+            EXPECT_EQ(obs.committed_decode, 1);
+            EXPECT_EQ(obs.rejected_batch, 1);
+        }
+        s1->reportEvent(StreamEvents::GenerateDone);
+        auto third = scheduler.schedule();
+        ASSERT_TRUE(third.ok());
+        ASSERT_EQ(third->size(), 1);
+        ASSERT_EQ(third->front(), s2);
+        if (trace) {
+            obs = scheduler.lastScheduleObservation();
+            EXPECT_EQ(obs.rejected_batch, 0);
+            EXPECT_EQ(obs.committed_prefill, 1);
+        }
+    }
 }
 
 static std::shared_ptr<GenerateStream> makeForceBatchStream(const std::vector<int>& ids,
@@ -5703,6 +5963,775 @@ TEST_F(FIFOSchedulerTest, testDifferentGroupMetadataDoesNotIsolateWaitingStreams
     ASSERT_EQ(result.value().size(), 4);
     ASSERT_EQ(scheduler.waitingStreamsSize(), 0);
     ASSERT_EQ(scheduler.runningStreamsSize(), 4);
+}
+
+namespace {
+struct CoordTestState {
+    ModelConfig                                   model;
+    RuntimeConfig                                 runtime;
+    ResourceContext                               resource;
+    std::shared_ptr<KVCacheManager>               cache;
+    std::unique_ptr<PDFusionCoordinatedScheduler> scheduler;
+    explicit CoordTestState(
+        int capacity = 4, int context_batch = 1, bool adaptive = false, int token_budget = 8192, bool trace = false) {
+        cache = std::make_shared<KVCacheManager>(test::makeSimpleMhaCacheConfig(1, 64, 8, DataType::TYPE_FP16, 1, 4));
+        if (!cache->init()) {
+            throw std::runtime_error("test cache initialization failed");
+        }
+        resource.cache_manager                                = cache;
+        model.max_seq_len                                     = 8192;
+        runtime.max_generate_batch_size                       = capacity;
+        runtime.fifo_scheduler_config.max_batch_tokens_size   = token_budget;
+        runtime.fifo_scheduler_config.max_context_batch_size  = context_batch;
+        runtime.fifo_scheduler_config.decode_prefill_ratio    = "2";
+        runtime.fifo_scheduler_config.pdfusion_schedule_trace = trace;
+        runtime.fifo_scheduler_config.pdfusion_coord_group_id = "unit-test";
+        PDFusionCadenceConfig cadence;
+        cadence.adaptive = adaptive;
+        scheduler        = std::make_unique<PDFusionCoordinatedScheduler>(runtime,
+                                                                   model,
+                                                                   makePDFusionPDSepConfig(),
+                                                                   ParallelismConfig{},
+                                                                   ModelSpecificConfig{},
+                                                                   cache,
+                                                                   nullptr,
+                                                                   0,
+                                                                   cadence);
+    }
+    GenerateStreamPtr stream() {
+        return makeStream({1, 2}, model, runtime, resource, 16);
+    }
+};
+}  // namespace
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveContextBatchConfiguration) {
+    EXPECT_THROW(CoordTestState(4, 0, true), std::invalid_argument);
+    EXPECT_THROW(CoordTestState(4, -1, true), std::invalid_argument);
+    EXPECT_THROW(CoordTestState(4, 2, false), std::invalid_argument);
+    EXPECT_NO_THROW(CoordTestState(4, 2, true));
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveTokenBudgetAndPartialBatch) {
+    for (int limit : {1, 2, 4}) {
+        SCOPED_TRACE(limit);
+        // Leave the legacy count setting at one; only the token budget varies.
+        CoordTestState f(8, 1, true, 2 * limit + 1);
+        for (int i = 0; i < limit + 1; ++i) {
+            ASSERT_TRUE(f.scheduler->enqueue(f.stream()).ok());
+        }
+        auto state = f.scheduler->prepareLocal(1);
+        EXPECT_EQ(state.ready_prefill, limit);
+        EXPECT_EQ(state.input_tokens, 2 * limit);
+        EXPECT_EQ(state.waiting, 1);
+        auto batch = f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+        ASSERT_EQ(batch.size(), limit);
+        for (const auto& stream : batch) {
+            stream->setSeqLength(stream->seqLength() + 1);
+            stream->setIsContextStream(false);
+        }
+        f.scheduler->completeModelStep();
+        state = f.scheduler->prepareLocal(2);
+        EXPECT_EQ(state.ready_decode, limit);
+        EXPECT_EQ(state.ready_prefill, 1);  // Never wait for a full batch.
+        EXPECT_EQ(f.scheduler->commitLocal(2, PDFusionPlan::PREFILL).size(), 1);
+        f.scheduler->completeModelStep();
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveTopUpCountsReadyAndDecodeAgainstConcurrency) {
+    CoordTestState f(3, 4, true);
+    auto           active = f.stream(), reserved = f.stream(), next = f.stream(), excess = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->completeModelStep();
+    ASSERT_TRUE(f.scheduler->enqueue(reserved).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(2).ready_prefill, 1);
+    ASSERT_EQ(f.scheduler->commitLocal(2, PDFusionPlan::DECODE).size(), 1);
+    f.scheduler->completeModelStep();
+    const auto reserved_blocks = reserved->curBlocksNum();
+    ASSERT_TRUE(f.scheduler->enqueue(next).ok());
+    ASSERT_TRUE(f.scheduler->enqueue(excess).ok());
+    auto state = f.scheduler->prepareLocal(3);
+    EXPECT_EQ(state.ready_prefill, 2);
+    EXPECT_EQ(state.ready_decode, 1);
+    EXPECT_EQ(state.waiting, 1);
+    EXPECT_EQ(reserved->curBlocksNum(), reserved_blocks);
+    EXPECT_EQ(excess->curBlocksNum(), 0);
+    EXPECT_EQ(f.scheduler->onflightStreams(), 4);
+    auto batch = f.scheduler->commitLocal(3, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch.size(), 2);
+    EXPECT_EQ(batch.front(), reserved);
+    EXPECT_EQ(batch.back(), next);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveTopUpPreservesTokenBudgetAndSingleRequestException) {
+    CoordTestState f(8, 4, true, 6, true);
+    ASSERT_TRUE(f.scheduler->enqueue(f.stream()).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    f.scheduler->commitLocal(1, PDFusionPlan::DECODE);
+    f.scheduler->completeModelStep();
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(f.scheduler->enqueue(f.stream()).ok());
+    }
+    auto state = f.scheduler->prepareLocal(2);
+    EXPECT_EQ(state.ready_prefill, 2);  // 2 * 2 < 6; a third reaches the existing exclusive token limit.
+    EXPECT_EQ(state.waiting, 2);
+    EXPECT_GT(f.scheduler->lastScheduleObservation().rejected_tokens, 0);
+    EXPECT_EQ(f.scheduler->commitLocal(2, PDFusionPlan::PREFILL).size(), 2);
+    f.scheduler->completeModelStep();
+
+    CoordTestState single(4, 4, true, 1);
+    ASSERT_TRUE(single.scheduler->enqueue(single.stream()).ok());
+    EXPECT_EQ(single.scheduler->prepareLocal(1).ready_prefill, 1);
+    EXPECT_EQ(single.scheduler->commitLocal(1, PDFusionPlan::PREFILL).size(), 1);
+    single.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveTokenOnlyUsesPackedLengthsAcrossReservations) {
+    for (int token_budget : {9, 10}) {
+        SCOPED_TRACE(token_budget);
+        // Even an explicit legacy count of one must not cap the packed batch.
+        CoordTestState f(8, 1, true, token_budget, true);
+        auto           first = f.stream();
+        ASSERT_TRUE(f.scheduler->enqueue(first).ok());
+        ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+        f.scheduler->commitLocal(1, PDFusionPlan::DECODE);
+        f.scheduler->completeModelStep();
+        const auto first_blocks = first->curBlocksNum();
+        for (int length : {3, 3, 1}) {
+            auto stream = makeStream(std::vector<int>(length, 1), f.model, f.runtime, f.resource, 16);
+            ASSERT_TRUE(f.scheduler->enqueue(stream).ok());
+        }
+        auto      state    = f.scheduler->prepareLocal(2);
+        const int expected = token_budget == 9 ? 3 : 4;
+        EXPECT_EQ(state.ready_prefill, expected);
+        EXPECT_EQ(state.waiting, 4 - expected);
+        EXPECT_EQ(first->curBlocksNum(), first_blocks);
+        // [2,3,3,1] costs 9 packed tokens. Equality retains the legacy strict boundary.
+        EXPECT_EQ(f.scheduler->lastScheduleObservation().rejected_tokens > 0, token_budget == 9);
+        EXPECT_EQ(f.scheduler->lastScheduleObservation().rejected_batch, 0);
+        auto batch = f.scheduler->commitLocal(2, PDFusionPlan::PREFILL);
+        ASSERT_EQ(batch.size(), expected);
+        EXPECT_EQ(batch.front(), first);
+        f.scheduler->completeModelStep();
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptivePackedBudgetSkipsUnfitRequest) {
+    CoordTestState f(8, 1, true, 8);
+    auto           long_request  = makeStream(std::vector<int>(6, 1), f.model, f.runtime, f.resource, 16);
+    auto           unfit         = makeStream(std::vector<int>(3, 1), f.model, f.runtime, f.resource, 16);
+    auto           short_request = makeStream({1}, f.model, f.runtime, f.resource, 16);
+    for (const auto& stream : {long_request, unfit, short_request}) {
+        ASSERT_TRUE(f.scheduler->enqueue(stream).ok());
+    }
+    auto state = f.scheduler->prepareLocal(1);
+    EXPECT_EQ(state.ready_prefill, 2);
+    EXPECT_EQ(state.input_tokens, 7);
+    EXPECT_EQ(state.waiting, 1);
+    EXPECT_EQ(unfit->curBlocksNum(), 0);
+    auto batch = f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch.size(), 2);
+    EXPECT_EQ(batch.front(), long_request);
+    EXPECT_EQ(batch.back(), short_request);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptivePackedBudgetIncludesExpandedSequences) {
+    CoordTestState                 f(8, 1, true, 7, true);
+    std::vector<GenerateStreamPtr> streams;
+    for (int i = 0; i < 2; ++i) {
+        auto stream = makeStream({1, 2}, f.model, f.runtime, f.resource, 16, 2);
+        ASSERT_EQ(stream->currentBatchSize(), 2);
+        streams.push_back(stream);
+        ASSERT_TRUE(f.scheduler->enqueue(stream).ok());
+    }
+    auto state = f.scheduler->prepareLocal(1);
+    EXPECT_EQ(state.ready_prefill, 1);  // 2 * 2 rows each: the second would cost 8 >= 7.
+    EXPECT_EQ(state.waiting, 1);
+    EXPECT_EQ(streams.back()->curBlocksNum(), 0);
+    EXPECT_GT(f.scheduler->lastScheduleObservation().rejected_tokens, 0);
+    EXPECT_EQ(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).size(), 1);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveTopUpIncludesReadyReservationInKVPeak) {
+    CoordTestState f(8, 4, true, 8192, true);
+    // Each request fits the 63 usable eight-token blocks, but their combined peak does not.
+    auto first  = makeStream({1, 2}, f.model, f.runtime, f.resource, 400);
+    auto second = makeStream({1, 2}, f.model, f.runtime, f.resource, 400);
+    ASSERT_TRUE(f.scheduler->enqueue(first).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    f.scheduler->commitLocal(1, PDFusionPlan::DECODE);
+    f.scheduler->completeModelStep();
+    const auto free = f.cache->freeBlocksNum();
+    ASSERT_TRUE(f.scheduler->enqueue(second).ok());
+    auto state = f.scheduler->prepareLocal(2);
+    EXPECT_EQ(state.ready_prefill, 1);
+    EXPECT_EQ(state.waiting, 1);
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    EXPECT_EQ(second->curBlocksNum(), 0);
+    EXPECT_GT(f.scheduler->lastScheduleObservation().rejected_kv, 0);
+    EXPECT_EQ(f.scheduler->commitLocal(2, PDFusionPlan::PREFILL).front(), first);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveAsyncReservationsOccupySlotsAndFinishWhileThrottled) {
+    // Two loading requests plus one ready request consume 6 of the strict 7-token budget.
+    CoordTestState f(8, 1, true, 7);
+    auto           active = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    f.scheduler->prepareLocal(1);
+    f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->completeModelStep();
+    auto first = f.stream(), second = f.stream(), ready = f.stream(), excess = f.stream();
+    std::vector<std::shared_ptr<LoadAsyncContext>> load_contexts;
+    for (const auto& loading : {first, second}) {
+        load_contexts.push_back(setupPendingCacheLoad(f.cache));
+        loading->reportEvent(StreamEvents::CanRun);
+        ASSERT_EQ(loading->moveToNext(), StreamState::LOADING_CACHE);
+        f.scheduler->loading_cache_streams_.push_back(loading);
+    }
+    ASSERT_TRUE(f.scheduler->enqueue(ready).ok());
+    ASSERT_TRUE(f.scheduler->enqueue(excess).ok());
+    auto state = f.scheduler->prepareLocal(2);
+    EXPECT_EQ(state.ready_prefill, 1);
+    EXPECT_EQ(state.loading, 2);
+    EXPECT_EQ(state.waiting, 1);
+    f.scheduler->commitLocal(2, PDFusionPlan::DECODE);
+    f.scheduler->completeModelStep();
+    // A completed prefill closes new admission, but must not stall existing loads.
+    f.scheduler->cadence_.finish(PDFusionPlan::PREFILL, 1);
+    const auto free = f.cache->freeBlocksNum();
+    ASSERT_TRUE(load_contexts[0]->settle(true));
+    state = f.scheduler->prepareLocal(3);
+    EXPECT_FALSE(f.scheduler->prefillAdmissionAllowed());
+    EXPECT_EQ(state.ready_prefill, 2);
+    EXPECT_EQ(state.loading, 1);
+    EXPECT_EQ(state.waiting, 1);
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    f.scheduler->commitLocal(3, PDFusionPlan::DECODE);
+    f.scheduler->completeModelStep();
+    ASSERT_TRUE(load_contexts[1]->settle(true));
+    state = f.scheduler->prepareLocal(4);
+    EXPECT_EQ(state.ready_prefill, 3);
+    EXPECT_EQ(state.loading, 0);
+    EXPECT_EQ(state.waiting, 1);
+    EXPECT_EQ(excess->curBlocksNum(), 0);
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    EXPECT_EQ(f.scheduler->commitLocal(4, PDFusionPlan::PREFILL).size(), 3);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptivePartialCancellationKeepsPerRequestReadyAgeAndSnapshot) {
+    CoordTestState f(8, 4, true);
+    auto           first = f.stream(), second = f.stream(), third = f.stream(), late = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(first).ok());
+    ASSERT_TRUE(f.scheduler->enqueue(second).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 2);
+    f.scheduler->commitLocal(1, PDFusionPlan::DECODE);
+    f.scheduler->completeModelStep();
+    f.scheduler->prefill_ready_since_us_[first.get()] = 1;
+    f.scheduler->prefill_ready_since_us_[second.get()] -= 100000;
+    const auto second_since = f.scheduler->prefill_ready_since_us_[second.get()];
+    first->reportError(ErrorCode::CANCELLED, "cancel oldest reservation");
+    ASSERT_TRUE(f.scheduler->enqueue(third).ok());
+    auto state = f.scheduler->prepareLocal(2);
+    EXPECT_EQ(state.ready_prefill, 2);
+    EXPECT_EQ(f.scheduler->prefill_ready_since_us_.count(first.get()), 0);
+    EXPECT_EQ(f.scheduler->prefill_ready_since_us_.at(second.get()), second_since);
+    EXPECT_GE(state.oldest_ready_us, 100000);
+    EXPECT_EQ(state.oldest_ready_us, f.scheduler->prefill_ready_since_us_.at(third.get()) - second_since);
+    ASSERT_TRUE(f.scheduler->enqueue(late).ok());
+    second->reportError(ErrorCode::CANCELLED, "cancel after prepare");
+    auto batch = f.scheduler->commitLocal(2, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch.size(), 1);
+    EXPECT_EQ(batch.front(), third);
+    EXPECT_EQ(f.scheduler->waitingStreamsSize(), 1);
+    EXPECT_EQ(late->curBlocksNum(), 0);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveStopReleasesMultipleReservationsAfterJoin) {
+    CoordTestState f(8, 4, true);
+    const auto     free = f.cache->freeBlocksNum();
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(f.scheduler->enqueue(f.stream()).ok());
+    }
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 4);
+    ASSERT_EQ(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).size(), 4);
+    const auto reserved = f.cache->freeBlocksNum();
+    ASSERT_LT(reserved, free);
+    ASSERT_TRUE(f.scheduler->stop().ok());
+    EXPECT_EQ(f.cache->freeBlocksNum(), reserved);
+    f.scheduler->completeModelStep();
+    f.scheduler->releaseStoppedStreams();
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    EXPECT_TRUE(f.scheduler->empty());
+}
+
+TEST_F(FIFOSchedulerTest, testCoordReservationCancellationAndLateArrival) {
+    CoordTestState f;
+    auto           first = f.stream(), late = f.stream();
+    const auto     free = f.cache->freeBlocksNum();
+    ASSERT_TRUE(f.scheduler->enqueue(first).ok());
+    auto state = f.scheduler->prepareLocal(1);
+    EXPECT_EQ(state.ready_prefill, 1);
+    EXPECT_LT(f.cache->freeBlocksNum(), free);
+    EXPECT_EQ(f.scheduler->onflightStreams(), 1);
+    ASSERT_TRUE(f.scheduler->enqueue(late).ok());
+    first->reportError(ErrorCode::CANCELLED, "cancel after prepare");
+    EXPECT_TRUE(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).empty());
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    EXPECT_EQ(f.scheduler->waitingStreamsSize(), 1);
+    EXPECT_THROW(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL), std::logic_error);
+    EXPECT_THROW(f.scheduler->prepareLocal(2), std::logic_error);
+    f.scheduler->completeModelStep();
+    EXPECT_EQ(f.scheduler->prepareLocal(2).ready_prefill, 1);
+    auto next = f.scheduler->commitLocal(2, PDFusionPlan::PREFILL);
+    ASSERT_EQ(next.size(), 1);
+    EXPECT_EQ(next.front(), late);
+    f.scheduler->completeModelStep();
+}
+TEST_F(FIFOSchedulerTest, testCoordCapacityFullStillPreparesDecode) {
+    CoordTestState f(1);
+    auto           active = f.stream(), waiting = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    EXPECT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    EXPECT_EQ(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).size(), 1);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->completeModelStep();
+    ASSERT_TRUE(f.scheduler->enqueue(waiting).ok());
+    auto state = f.scheduler->prepareLocal(2);
+    EXPECT_EQ(state.ready_prefill, 0);
+    EXPECT_EQ(state.ready_decode, 1);
+    auto batch = f.scheduler->commitLocal(2, PDFusionPlan::DECODE);
+    ASSERT_EQ(batch.size(), 1);
+    EXPECT_EQ(batch.front(), active);
+    f.scheduler->completeModelStep();
+    active->reportEvent(StreamEvents::GenerateDone);
+    EXPECT_EQ(f.scheduler->prepareLocal(3).ready_prefill, 1);
+    EXPECT_EQ(f.scheduler->commitLocal(3, PDFusionPlan::PREFILL).front(), waiting);
+    f.scheduler->completeModelStep();
+}
+TEST_F(FIFOSchedulerTest, testCoordPendingLoadIsNotReadyOrReAdmitted) {
+    CoordTestState f(1);
+    auto           loading = f.stream();
+    auto load_context = setupPendingCacheLoad(f.cache);
+    loading->reportEvent(StreamEvents::CanRun);
+    ASSERT_EQ(loading->moveToNext(), StreamState::LOADING_CACHE);
+    f.scheduler->loading_cache_streams_.push_back(loading);
+    const auto free  = f.cache->freeBlocksNum();
+    auto       state = f.scheduler->prepareLocal(1);
+    EXPECT_EQ(state.ready_prefill, 0);
+    EXPECT_EQ(state.loading, 1);
+    EXPECT_TRUE(f.scheduler->commitLocal(1, PDFusionPlan::IDLE).empty());
+    f.scheduler->completeModelStep();
+    ASSERT_TRUE(load_context->settle(true));
+    EXPECT_EQ(f.scheduler->prepareLocal(2).ready_prefill, 1);
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    EXPECT_EQ(f.scheduler->commitLocal(2, PDFusionPlan::PREFILL).size(), 1);
+    f.scheduler->completeModelStep();
+}
+TEST_F(FIFOSchedulerTest, testCoordIdleAndPreparedReservationSurvivesDecodePlan) {
+    CoordTestState f;
+    EXPECT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 0);
+    EXPECT_TRUE(f.scheduler->commitLocal(1, PDFusionPlan::IDLE).empty());
+    f.scheduler->completeModelStep();
+    auto stream = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(stream).ok());
+    EXPECT_EQ(f.scheduler->prepareLocal(2).ready_prefill, 1);
+    const auto free = f.cache->freeBlocksNum();
+    EXPECT_TRUE(f.scheduler->commitLocal(2, PDFusionPlan::DECODE).empty());
+    f.scheduler->completeModelStep();
+    EXPECT_EQ(f.scheduler->prepareLocal(3).ready_prefill, 1);
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    auto batch = f.scheduler->commitLocal(3, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch.size(), 1);
+    EXPECT_EQ(batch.front(), stream);
+    f.scheduler->completeModelStep();
+}
+TEST_F(FIFOSchedulerTest, testCoordStopDefersResourceReleaseUntilLoopJoined) {
+    CoordTestState f;
+    auto           stream = f.stream();
+    const auto     free   = f.cache->freeBlocksNum();
+    ASSERT_TRUE(f.scheduler->enqueue(stream).ok());
+    EXPECT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    const auto reserved = f.cache->freeBlocksNum();
+    EXPECT_LT(reserved, free);
+    ASSERT_TRUE(f.scheduler->stop().ok());
+    EXPECT_TRUE(stream->hasError());
+    EXPECT_EQ(f.cache->freeBlocksNum(), reserved);
+    EXPECT_THROW(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL), std::logic_error);
+    f.scheduler->releaseStoppedStreams();
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    EXPECT_TRUE(f.scheduler->empty());
+}
+TEST_F(FIFOSchedulerTest, testCoordCancelledPreparedDecodeIsNotReplaced) {
+    CoordTestState f;
+    auto           active = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    ASSERT_EQ(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).size(), 1);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->completeModelStep();
+    ASSERT_EQ(f.scheduler->prepareLocal(2).ready_decode, 1);
+    auto late = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(late).ok());
+    active->reportError(ErrorCode::CANCELLED, "cancel prepared decode");
+    EXPECT_TRUE(f.scheduler->commitLocal(2, PDFusionPlan::DECODE).empty());
+    EXPECT_EQ(f.scheduler->waitingStreamsSize(), 1);
+    f.scheduler->completeModelStep();
+    EXPECT_EQ(f.scheduler->prepareLocal(3).ready_prefill, 1);
+    auto batch = f.scheduler->commitLocal(3, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch.size(), 1);
+    EXPECT_EQ(batch.front(), late);
+    f.scheduler->completeModelStep();
+}
+TEST_F(FIFOSchedulerTest, testCoordStopAfterCommitRetainsInFlightKV) {
+    CoordTestState f;
+    auto           stream = f.stream();
+    const auto     free   = f.cache->freeBlocksNum();
+    ASSERT_TRUE(f.scheduler->enqueue(stream).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    auto batch = f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+    ASSERT_EQ(batch.size(), 1);
+    const auto reserved = f.cache->freeBlocksNum();
+    EXPECT_LT(reserved, free);
+    ASSERT_TRUE(f.scheduler->stop().ok());
+    EXPECT_EQ(f.cache->freeBlocksNum(), reserved);
+    f.scheduler->completeModelStep();
+    EXPECT_EQ(f.cache->freeBlocksNum(), reserved);
+    f.scheduler->releaseStoppedStreams();
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+}
+
+TEST_F(FIFOSchedulerTest, testCoordCancelledReservationDoesNotLeakReadyAge) {
+    CoordTestState f;
+    auto           cancelled = f.stream(), next = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(cancelled).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    EXPECT_TRUE(f.scheduler->commitLocal(1, PDFusionPlan::DECODE).empty());
+    f.scheduler->completeModelStep();
+    f.scheduler->prefill_ready_since_us_[cancelled.get()] = 1;
+    cancelled->reportError(ErrorCode::CANCELLED, "replace only at next prepare");
+    ASSERT_TRUE(f.scheduler->enqueue(next).ok());
+    auto state = f.scheduler->prepareLocal(2);
+    EXPECT_EQ(state.ready_prefill, 1);
+    EXPECT_EQ(state.oldest_ready_us, 0);
+    EXPECT_EQ(f.scheduler->commitLocal(2, PDFusionPlan::PREFILL).front(), next);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordReservationSurvivesRepeatedRealDecodeWithoutReallocation) {
+    CoordTestState f;
+    auto           active = f.stream(), reserved = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    ASSERT_EQ(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).size(), 1);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->completeModelStep();
+    ASSERT_TRUE(f.scheduler->enqueue(reserved).ok());
+    auto state = f.scheduler->prepareLocal(2);
+    ASSERT_EQ(state.ready_prefill, 1);
+    const auto free         = f.cache->freeBlocksNum();
+    int64_t    previous_age = state.oldest_ready_us;
+    for (int64_t epoch = 2; epoch < 34; ++epoch) {
+        if (epoch > 2)
+            state = f.scheduler->prepareLocal(epoch);
+        ASSERT_EQ(state.ready_prefill, 1);
+        EXPECT_GE(state.oldest_ready_us, previous_age);
+        previous_age = state.oldest_ready_us;
+        EXPECT_EQ(f.cache->freeBlocksNum(), free);
+        auto batch = f.scheduler->commitLocal(epoch, PDFusionPlan::DECODE);
+        ASSERT_EQ(batch.size(), 1);
+        EXPECT_EQ(batch.front(), active);
+        f.scheduler->completeModelStep();
+    }
+    EXPECT_EQ(f.scheduler->prepareLocal(34).ready_prefill, 1);
+    EXPECT_EQ(f.scheduler->commitLocal(34, PDFusionPlan::PREFILL).front(), reserved);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveBudgetDelaysNewAdmissionAndPaysActualDecodeTime) {
+    CoordTestState f;
+    f.scheduler->cadence_config_ = {1, 64, 50, 1000, 25};
+    f.scheduler->cadence_        = PDFusionGlobalCadence(2, 4, f.scheduler->cadence_config_);
+    auto active = f.stream(), waiting = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    ASSERT_EQ(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).size(), 1);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->final_commits_[0].ready_prefill = 1;
+    f.scheduler->completeModelStep(700000);
+    ASSERT_TRUE(f.scheduler->enqueue(waiting).ok());
+    const auto free  = f.cache->freeBlocksNum();
+    int64_t    epoch = 2;
+    for (; epoch < 12; ++epoch) {
+        const auto state = f.scheduler->prepareLocal(epoch);
+        if (state.ready_prefill)
+            break;
+        EXPECT_EQ(state.ready_decode, 1);
+        EXPECT_FALSE(f.scheduler->prefillAdmissionAllowed());
+        EXPECT_EQ(f.cache->freeBlocksNum(), free);
+        EXPECT_EQ(waiting->curBlocksNum(), 0);
+        std::array<PDFusionPreparedState, 4> states;
+        states.fill(state);
+        EXPECT_EQ(f.scheduler->cadence_.choose(states), PDFusionPlan::DECODE);
+        ASSERT_EQ(f.scheduler->commitLocal(epoch, PDFusionPlan::DECODE).size(), 1);
+        f.scheduler->final_commits_                 = {};
+        f.scheduler->final_commits_[0].ready_decode = 1;
+        f.scheduler->completeModelStep(40000);
+    }
+    EXPECT_EQ(epoch, 8);  // Six actual 40ms Decode rounds repay the 233ms debt.
+    ASSERT_LT(epoch, 12);
+    EXPECT_TRUE(f.scheduler->prefillAdmissionAllowed());
+    EXPECT_LT(f.cache->freeBlocksNum(), free);
+    EXPECT_EQ(f.scheduler->commitLocal(epoch, PDFusionPlan::PREFILL).front(), waiting);
+    f.scheduler->final_commits_                  = {};
+    f.scheduler->final_commits_[0].ready_prefill = 1;
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveBudgetKeepsAsyncLoadAndReadyReservationExecutable) {
+    CoordTestState f;
+    f.scheduler->cadence_config_ = {1, 64, 50, 1000, 25};
+    f.scheduler->cadence_        = PDFusionGlobalCadence(2, 4, f.scheduler->cadence_config_);
+    auto active = f.stream(), loading = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+    f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->final_commits_[0].ready_prefill = 1;
+    f.scheduler->completeModelStep(700000);
+    auto load_context = setupPendingCacheLoad(f.cache);
+    loading->reportEvent(StreamEvents::CanRun);
+    ASSERT_EQ(loading->moveToNext(), StreamState::LOADING_CACHE);
+    f.scheduler->loading_cache_streams_.push_back(loading);
+    const auto free  = f.cache->freeBlocksNum();
+    auto       state = f.scheduler->prepareLocal(2);
+    EXPECT_FALSE(f.scheduler->prefillAdmissionAllowed());
+    EXPECT_EQ(state.loading, 1);
+    EXPECT_EQ(state.ready_prefill, 0);
+    std::array<PDFusionPreparedState, 4> states;
+    states.fill(state);
+    f.scheduler->cadence_.choose(states);
+    f.scheduler->commitLocal(2, PDFusionPlan::DECODE);
+    f.scheduler->final_commits_                 = {};
+    f.scheduler->final_commits_[0].ready_decode = 1;
+    f.scheduler->completeModelStep(40000);
+    ASSERT_TRUE(load_context->settle(true));
+    state = f.scheduler->prepareLocal(3);
+    EXPECT_FALSE(f.scheduler->prefillAdmissionAllowed());
+    EXPECT_EQ(state.ready_prefill, 1);
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    states.fill(state);
+    EXPECT_EQ(f.scheduler->cadence_.choose(states), PDFusionPlan::PREFILL);
+    EXPECT_STREQ(f.scheduler->cadenceDecision().reason, "all_ready");
+    EXPECT_EQ(f.scheduler->commitLocal(3, PDFusionPlan::PREFILL).front(), loading);
+    f.scheduler->final_commits_                  = {};
+    f.scheduler->final_commits_[0].ready_prefill = 1;
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveBudgetCannotBlockEmptyDecodeAfterCancellation) {
+    CoordTestState f;
+    f.scheduler->cadence_config_ = {1, 64, 50, 1000, 25};
+    f.scheduler->cadence_        = PDFusionGlobalCadence(2, 4, f.scheduler->cadence_config_);
+    auto active = f.stream(), waiting = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    f.scheduler->prepareLocal(1);
+    f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->final_commits_[0].ready_prefill = 1;
+    f.scheduler->completeModelStep(700000);
+    active->reportError(ErrorCode::CANCELLED, "cancel before budget repayment");
+    ASSERT_TRUE(f.scheduler->enqueue(waiting).ok());
+    const auto state = f.scheduler->prepareLocal(2);
+    EXPECT_EQ(state.ready_decode, 0);
+    EXPECT_EQ(state.ready_prefill, 1);
+    EXPECT_TRUE(f.scheduler->prefillAdmissionAllowed());
+    EXPECT_EQ(f.scheduler->commitLocal(2, PDFusionPlan::PREFILL).front(), waiting);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordUntimedReservationFlushesOnlyAfterRunBoundDrainMarker) {
+    CoordTestState f;
+    f.scheduler->cadence_config_ = {1, 64, 50, 0, 25};
+    f.scheduler->cadence_        = PDFusionGlobalCadence(2, 4, f.scheduler->cadence_config_);
+    std::string path =
+        std::string(std::getenv("TEST_TMPDIR") ? std::getenv("TEST_TMPDIR") : "/tmp") + "/cadence-drain-XXXXXX";
+    const auto fd = ::mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    ::unlink(path.c_str());
+    f.scheduler->drain_file_ = path;
+    auto active = f.stream(), reserved = f.stream();
+    ASSERT_TRUE(f.scheduler->enqueue(active).ok());
+    f.scheduler->prepareLocal(1);
+    f.scheduler->commitLocal(1, PDFusionPlan::PREFILL);
+    active->setSeqLength(active->seqLength() + 1);
+    active->setIsContextStream(false);
+    f.scheduler->completeModelStep();
+    ASSERT_TRUE(f.scheduler->enqueue(reserved).ok());
+    auto state = f.scheduler->prepareLocal(2);
+    ASSERT_EQ(state.ready_prefill, 1);
+    EXPECT_EQ(state.draining, 0);
+    const auto                           free = f.cache->freeBlocksNum();
+    std::array<PDFusionPreparedState, 4> peers{};
+    for (auto& peer : peers)
+        peer.ready_decode = 1;
+    peers[0]                 = state;
+    peers[0].oldest_ready_us = 600000000;
+    EXPECT_EQ(f.scheduler->cadence_.choose(peers), PDFusionPlan::DECODE);
+    f.scheduler->commitLocal(2, PDFusionPlan::DECODE);
+    f.scheduler->completeModelStep();
+    {
+        std::ofstream marker(path);
+        marker << f.scheduler->group_id_ << '\n';
+    }
+    state = f.scheduler->prepareLocal(3);
+    EXPECT_EQ(state.draining, 1);
+    EXPECT_EQ(state.ready_prefill, 1);
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
+    peers[0] = state;
+    EXPECT_EQ(f.scheduler->cadence_.choose(peers), PDFusionPlan::PREFILL);
+    EXPECT_STREQ(f.scheduler->cadenceDecision().reason, "drain");
+    EXPECT_EQ(f.scheduler->commitLocal(3, PDFusionPlan::PREFILL).front(), reserved);
+    reserved->setSeqLength(reserved->seqLength() + 1);
+    reserved->setIsContextStream(false);
+    f.scheduler->completeModelStep();
+    ::unlink(path.c_str());
+    EXPECT_EQ(f.scheduler->prepareLocal(4).draining, 1);  // latched for this group
+    f.scheduler->commitLocal(4, PDFusionPlan::DECODE);
+    f.scheduler->completeModelStep();
+}
+
+TEST_F(FIFOSchedulerTest, testCoordDrainMarkerRejectsForeignRunIdentity) {
+    CoordTestState f;
+    std::string    path =
+        std::string(std::getenv("TEST_TMPDIR") ? std::getenv("TEST_TMPDIR") : "/tmp") + "/cadence-foreign-XXXXXX";
+    const auto fd = ::mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    f.scheduler->drain_file_ = path;
+    {
+        std::ofstream marker(path);
+        marker << "another-control-group\n";
+    }
+    EXPECT_THROW(f.scheduler->prepareLocal(1), std::runtime_error);
+    ::unlink(path.c_str());
+}
+
+TEST_F(FIFOSchedulerTest, testAdaptiveConstructorAndReservationIgnoreLegacyRatio) {
+    CoordTestState        f;
+    PDFusionCadenceConfig config;
+    config.adaptive = 1;
+    for (const auto& ratio : {"", "0", "1/7", "invalid"}) {
+        f.runtime.fifo_scheduler_config.pdfusion_scheduler_mode = "";
+        f.runtime.fifo_scheduler_config.decode_prefill_ratio    = ratio;
+        f.scheduler = std::make_unique<PDFusionCoordinatedScheduler>(f.runtime,
+                                                                     f.model,
+                                                                     makePDFusionPDSepConfig(),
+                                                                     ParallelismConfig{},
+                                                                     ModelSpecificConfig{},
+                                                                     f.cache,
+                                                                     nullptr,
+                                                                     0,
+                                                                     config);
+        EXPECT_EQ(f.scheduler->decode_steps_, 1);
+        EXPECT_EQ(f.scheduler->decode_prefill_step_, 1);
+        EXPECT_EQ(f.runtime.fifo_scheduler_config.decode_prefill_ratio, ratio);
+        auto stream = f.stream();
+        ASSERT_TRUE(f.scheduler->enqueue(stream).ok());
+        EXPECT_EQ(f.scheduler->prepareLocal(1).ready_prefill, 1);
+        stream->reportError(ErrorCode::CANCELLED, "cancel after adaptive prepare");
+        EXPECT_TRUE(f.scheduler->commitLocal(1, PDFusionPlan::PREFILL).empty());
+        f.scheduler->completeModelStep();
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testCoordControlIdentityIsIndependentOfTrace) {
+    CoordTestState f;
+    EXPECT_FALSE(f.runtime.fifo_scheduler_config.pdfusion_schedule_trace);
+    EXPECT_EQ(f.runtime.fifo_scheduler_config.pdfusion_trace_run_id, "unset");
+    EXPECT_EQ(f.scheduler->group_id_, "unit-test");
+    auto& fifo                   = f.runtime.fifo_scheduler_config;
+    fifo.pdfusion_schedule_trace = true;
+    fifo.pdfusion_trace_run_id   = "human readable trace label";
+    auto create                  = [&]() {
+        return std::make_unique<PDFusionCoordinatedScheduler>(
+            f.runtime, f.model, makePDFusionPDSepConfig(), ParallelismConfig{}, ModelSpecificConfig{}, f.cache);
+    };
+    EXPECT_EQ(create()->group_id_, "unit-test");
+    fifo.pdfusion_coord_group_id.clear();
+    EXPECT_THROW(create(), std::invalid_argument);
+}
+
+TEST_F(FIFOSchedulerTest, testDisabledCoordinatedConstructorRetainsLegacyRatioValidation) {
+    CoordTestState f;
+    f.runtime.fifo_scheduler_config.decode_prefill_ratio = "7";
+    f.scheduler                                          = std::make_unique<PDFusionCoordinatedScheduler>(f.runtime,
+                                                                 f.model,
+                                                                 makePDFusionPDSepConfig(),
+                                                                 ParallelismConfig{},
+                                                                 ModelSpecificConfig{},
+                                                                 f.cache,
+                                                                 nullptr,
+                                                                 0,
+                                                                 PDFusionCadenceConfig{});
+    EXPECT_EQ(f.scheduler->decode_steps_, 7);
+    EXPECT_EQ(f.scheduler->decode_prefill_step_, 7);
+    for (const auto& ratio : {"", "0", "1/7", "invalid"}) {
+        f.runtime.fifo_scheduler_config.decode_prefill_ratio = ratio;
+        EXPECT_THROW(std::make_unique<PDFusionCoordinatedScheduler>(f.runtime,
+                                                                    f.model,
+                                                                    makePDFusionPDSepConfig(),
+                                                                    ParallelismConfig{},
+                                                                    ModelSpecificConfig{},
+                                                                    f.cache,
+                                                                    nullptr,
+                                                                    0,
+                                                                    PDFusionCadenceConfig{}),
+                     std::invalid_argument);
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testCoordStopReleasesCacheReadyReservationAfterJoin) {
+    CoordTestState f;
+    auto load_context = setupPendingCacheLoad(f.cache);
+    auto loading = f.stream();
+    const auto free = f.cache->freeBlocksNum();
+    ASSERT_TRUE(f.scheduler->enqueue(loading).ok());
+    ASSERT_EQ(f.scheduler->prepareLocal(1).loading, 1);
+    ASSERT_TRUE(f.scheduler->commitLocal(1, PDFusionPlan::IDLE).empty());
+    f.scheduler->completeModelStep();
+
+    ASSERT_TRUE(load_context->settle(true));
+    ASSERT_EQ(f.scheduler->evaluateAndUpdateStreams(f.scheduler->loading_cache_streams_), 1);
+    ASSERT_EQ(f.scheduler->cache_ready_streams_.size(), 1);
+    ASSERT_FALSE(loading->hasEvent(StreamEvents::CanRun));
+    ASSERT_TRUE(loading->hasEvent(StreamEvents::LoadInitiated));
+    const auto reserved = f.cache->freeBlocksNum();
+    ASSERT_LT(reserved, free);
+
+    ASSERT_TRUE(f.scheduler->stop().ok());
+    EXPECT_TRUE(loading->hasError());
+    EXPECT_EQ(f.cache->freeBlocksNum(), reserved);
+    ASSERT_TRUE(f.scheduler->finalizeStop().ok());
+    EXPECT_TRUE(f.scheduler->empty());
+    EXPECT_EQ(f.cache->freeBlocksNum(), free);
 }
 
 }  // namespace rtp_llm

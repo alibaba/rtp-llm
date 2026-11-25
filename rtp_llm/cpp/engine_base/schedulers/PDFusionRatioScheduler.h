@@ -28,13 +28,15 @@ public:
 
     absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override;
 
+    ScheduleObservation lastScheduleObservation() override;
+
     // for test
     using FIFOSchedulerBase::runningStreamsSize;
     using FIFOSchedulerBase::waitingStreamsSize;
     int64_t pendingDecodeStreamsSize();
     int64_t decodeSincePrefillForTest();
 
-private:
+protected:
     enum class RoundType {
         PREFILL,
         DECODE
@@ -45,6 +47,9 @@ private:
     }
     bool      evaluateRunningMemory(const std::list<GenerateStreamPtr>& streams,
                                     const GenerateStreamPtr&            new_stream) override;
+    bool      evaluatePrefillMemory(const std::list<GenerateStreamPtr>& streams,
+                                    const GenerateStreamPtr&            new_stream,
+                                    bool                                packed_tokens);
     bool      waitPredicate() override;
     void      cancelExtraStreams() override;
     bool      hasExtraStreams() const override;
@@ -56,13 +61,19 @@ private:
     RoundType chooseRound();
     bool      tryAdmitKVForPrefill(const GenerateStreamPtr& new_stream);
 
+    void                admitWaitingForCoordination(const std::list<GenerateStreamPtr>& ready_reservations = {});
+    void                observeCommitted(const std::list<GenerateStreamPtr>& streams, bool prefill);
+    const bool          current_kv_admission_;
+    const bool          trace_enabled_;
+    ScheduleObservation observation_;
+
     struct AdmissionPeakState;
-    void buildAdmissionPeakState();
+    void buildAdmissionPeakState(const std::list<GenerateStreamPtr>& ready_reservations = {});
     bool tryAddToAdmissionPeakState(const GenerateStreamPtr& new_stream,
                                     int64_t                  initial_capacity,
                                     int64_t                  lifecycle_capacity);
 
-private:
+protected:
     std::list<GenerateStreamPtr> pending_decode_streams_;
     // Per-prefill-round scratch state, guarded by the scheduler lock.
     std::unique_ptr<AdmissionPeakState> admission_peak_state_;

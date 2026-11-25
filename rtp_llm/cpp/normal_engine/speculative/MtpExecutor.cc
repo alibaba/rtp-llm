@@ -9,6 +9,7 @@
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionScheduleCoordinator.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
@@ -963,6 +964,9 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     vocab_size_                    = params.model_config_.vocab_size;
     draft_vocab_size_              = propose_params->getEngineInitParams().model_config_.vocab_size;
     is_dspark_                     = propose_params->sp_type == SP_TYPE_DSPARK;
+    const auto& fifo = params.runtime_config.fifo_scheduler_config;
+    coordinated_schedule_ =
+        PDFusionCadenceConfig::fromEnv().usesCoordinator(fifo.pdfusion_coord_mode, fifo.pdfusion_scheduler_mode);
     dspark_prefill_commit_only_    = is_dspark_ && role_type_ == RoleType::PREFILL;
     dspark_confidence_mode_        = params.sp_config.sp_dspark_confidence_mode;
     dspark_confidence_temperature_ = params.sp_config.sp_dspark_confidence_temperature;
@@ -3452,14 +3456,21 @@ absl::Status MtpExecutor::process(const std::list<GenerateStreamPtr>& streams, i
     GenerateStream::flushMtpCacheSnapshotUploads(streams, upload_stream);
     prepareStreams(streams, prefill_streams, decode_streams);
 
+    if (coordinated_schedule_) {
+        RTP_LLM_CHECK_WITH_INFO(prefill_streams.empty() != decode_streams.empty(),
+                                "coordinated MTP requires exactly one globally selected phase");
+    }
+
     // step forward
     int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
-    if (role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION) {
+    if ((role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION)
+        && (!coordinated_schedule_ || !prefill_streams.empty())) {
         THROW_IF_STATUS_ERROR(prefillStep(prefill_streams, metrics_collector, schedule_time_us));
     }
 
-    if (role_type_ == RoleType::DECODE || role_type_ == RoleType::PDFUSION) {
+    if ((role_type_ == RoleType::DECODE || role_type_ == RoleType::PDFUSION)
+        && (!coordinated_schedule_ || !decode_streams.empty())) {
         THROW_IF_STATUS_ERROR(decodeStep(decode_streams, metrics_collector));
     }
 
