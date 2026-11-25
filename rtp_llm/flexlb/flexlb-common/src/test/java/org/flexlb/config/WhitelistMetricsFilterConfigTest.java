@@ -104,6 +104,7 @@ class WhitelistMetricsFilterConfigTest {
                 "app.grpc.server.process.ms",
                 "app.flexlb.route.submit.time.ms",
                 "app.routing.queue.wait.time.ms",
+                "app.flexlb.route.dispatch.stage.ms",
                 "app.flexlb.dispatch.ack.time.ms",
                 "app.engine.balancing.master.dispatch.reason",
                 "app.vit.cache.affinity.images",
