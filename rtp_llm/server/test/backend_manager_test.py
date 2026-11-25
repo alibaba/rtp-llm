@@ -1,17 +1,13 @@
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.server_config_setup import set_parallelism_config
-from rtp_llm.ops import (
-    NcclCommConfig,
-    RoleType,
-    SpeculativeType,
-    TaskType,
-)
+from rtp_llm.distribute.worker_info import HostInfo, WorldInfo
+from rtp_llm.ops import RoleType, SpeculativeType, TaskType
 from rtp_llm.server import backend_manager
 from rtp_llm.server.backend_manager import BackendManager
 
@@ -52,10 +48,12 @@ class BackendManagerStartupTest(unittest.TestCase):
         configs.py_hw_kernel_config.glm5_cp_opt = True
         configs.all_reduce_backend = "nccl"
         configs.all_reduce_large_prefill = False
-        server = MagicMock()
-        comm_config = NcclCommConfig()
-        server.get_nccl_comm_config.return_value = comm_config
-        server.get_nccl_init_port.return_value = 29501
+        configs.distribute_config.world_info = WorldInfo(
+            hosts=(
+                HostInfo("127.0.0.1:31000", configs.server_config.worker_info_port_num),
+            ),
+            collective_master=("127.0.0.2", 29512),
+        )
         from rtp_llm.models_py.distributed import pynccl_cp
 
         def check_cp_configuration(*args, **kwargs):
@@ -64,7 +62,6 @@ class BackendManagerStartupTest(unittest.TestCase):
         with (
             patch.object(pynccl_cp, "_OPT_ENABLED", False),
             patch.object(backend_manager, "AccessLogger"),
-            patch.object(backend_manager, "DistributedServer", return_value=server),
             patch.object(backend_manager.kmonitor, "init"),
             patch.object(
                 backend_manager,
@@ -73,7 +70,12 @@ class BackendManagerStartupTest(unittest.TestCase):
             ) as initialize,
             patch.object(
                 backend_manager,
-                "get_world_info",
+                "update_worker_addrs",
+                wraps=backend_manager.update_worker_addrs,
+            ) as update,
+            patch.object(
+                backend_manager.ModelFactory,
+                "create_model_config",
                 side_effect=RuntimeError("stop before model loading"),
             ),
         ):
@@ -82,11 +84,23 @@ class BackendManagerStartupTest(unittest.TestCase):
                 manager.start()
         initialize.assert_called_once_with(
             configs.parallelism_config,
-            nccl_comm_config=comm_config,
+            nccl_comm_config=manager._topology.get_nccl_comm_config(),
             nccl_init_port=29501,
             backend="nccl",
             collective_config=CollectiveConfig("nccl", False),
             timeout=configs.distribute_config.dist_comm_timeout,
+        )
+        self.assertIs(
+            manager._topology.world_info, configs.distribute_config.world_info
+        )
+        self.assertEqual(manager._topology.world_info.master, ("127.0.0.1", 31000))
+        self.assertEqual(
+            initialize.call_args.kwargs["nccl_comm_config"].nccl_ip, "127.0.0.2"
+        )
+        stride = configs.server_config.worker_info_port_num
+        self.assertEqual(
+            update.call_args.args[0].worker_grpc_addrs,
+            ["127.0.0.1:31001", f"127.0.0.1:{31001 + stride}"],
         )
 
 
@@ -214,7 +228,7 @@ class BackendManagerDeepEPTest(unittest.TestCase):
             with self.subTest(strategy=strategy):
                 manager = BackendManager.__new__(BackendManager)
                 manager.py_env_configs = Mock()
-                manager._distributed_server = Mock()
+                manager._topology = Mock()
                 config = Mock()
                 config.parallelism_config.world_size = 4
                 config.moe_config.use_all_gather = False
@@ -230,7 +244,6 @@ class BackendManagerDeepEPTest(unittest.TestCase):
                         EngineConfig=Mock(create=Mock(return_value=config)),
                         ModelFactory=factory,
                         init_distributed_environment=Mock(),
-                        get_world_info=Mock(),
                         update_worker_addrs=Mock(),
                         validate_hw_kernel_group_args=Mock(),
                         get_template_lifecycle=Mock(),
@@ -259,8 +272,9 @@ class BackendManagerServiceStartTest(unittest.TestCase):
 
     def _manager_and_config(self):
         manager = BackendManager.__new__(BackendManager)
-        manager._distributed_server = Mock()
-        manager._distributed_server.get_nccl_comm_config.return_value = None
+        manager._topology = Mock()
+        manager._topology.get_nccl_comm_config.return_value = None
+        manager._topology.get_world_info.return_value = None
         manager._shutdown_requested = threading.Event()
         manager._service_draining = None
         manager._metrics_state_lock = threading.RLock()
@@ -323,8 +337,6 @@ class BackendManagerServiceStartTest(unittest.TestCase):
         ), patch(
             "rtp_llm.server.backend_manager.get_template_lifecycle"
         ), patch(
-            "rtp_llm.server.backend_manager.get_world_info", return_value=None
-        ), patch(
             "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
             return_value=model_config,
         ), patch(
@@ -365,8 +377,6 @@ class BackendManagerServiceStartTest(unittest.TestCase):
         with patch(
             "rtp_llm.server.backend_manager.EngineConfig.create",
             return_value=engine_config,
-        ), patch(
-            "rtp_llm.server.backend_manager.get_world_info", return_value=None
         ), patch(
             "rtp_llm.server.backend_manager.ModelFactory.create_model_config",
             return_value=model_config,

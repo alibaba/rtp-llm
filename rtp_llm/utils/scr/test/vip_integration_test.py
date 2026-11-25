@@ -14,6 +14,8 @@ from rtp_llm.distribute.distributed_server import (
     get_local_world_info,
     get_master,
 )
+from rtp_llm.distribute.worker_info import HostInfo
+from rtp_llm.distribute.worker_topology import WorkerTopology
 from rtp_llm.utils.gang_info import GangInfoReader
 from rtp_llm.utils.scr import network
 
@@ -159,15 +161,25 @@ class ScrVipIntegrationTest(unittest.TestCase):
                 ), patch(
                     "rtp_llm.distribute.distributed_server.TCPStore"
                 ) as store:
-                    server = DistributedServer(configs, wait_for_workers=False)
-                    server.regist()
-                    self.assertEqual(store.call_args.kwargs["host_name"], "22.0.1.2")
-                    self.assertEqual(store.call_args.kwargs["port"], 22289)
-                    self.assertEqual(server.get_nccl_init_port(), 22279)
-                    store.return_value.set.assert_called_with(
-                        f"registry_rank_address_{rank}",
-                        f"22.0.1.{2 + rank // 2}:{22290 + rank % 2 * 10}",
-                    )
+                    pc.world_rank, pc.local_rank = rank // 2 * 2, 0
+                    with patch.object(DistributedServer, "bootstrap"):
+                        server = DistributedServer(configs)
+                        server.start()
+                    self.assertEqual(store.call_args.args[:2], ("22.0.1.2", 22289))
+                    hosts = (HostInfo("22.0.1.2:22290", 10), HostInfo("22.0.1.3:22290", 10))
+                    self.assertEqual(server.local_host, hosts[rank // 2])
+                    server.hosts = hosts
+                    configs.distribute_config.world_info = server.world_info
+                    pc.world_rank, pc.local_rank = rank, rank % 2
+                    with patch("rtp_llm.distribute.worker_topology.TCPStore") as registry:
+                        worker = WorkerTopology(configs)
+                        if rank == 0:
+                            registry.return_value.set.assert_called_once_with(
+                                "registry_rank_address_0", "22.0.1.2:22290"
+                            )
+                        else:
+                            registry.assert_not_called()
+                    self.assertEqual(worker.get_nccl_init_port(), 22279)
                     world = get_local_world_info(
                         configs.server_config, configs.distribute_config, pc
                     )
