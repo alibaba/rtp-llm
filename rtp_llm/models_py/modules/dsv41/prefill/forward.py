@@ -558,13 +558,9 @@ def forward_layers(
         allow_ced and _env_flag('DSV41_CED') and (shared_prefill is not None) and (len(v4.layers) > 20)
     )
     if ced_requested and v4.swa_bounded_replay:
-        try:
-            lengths_host = cp_ctx.input_lengths_global_host
-        except AttributeError:
-            lengths_host = None
-        # Bounded replay keeps min(n, 128) rows per request; a full window
-        # cannot compact, so skip the CED plan and build both SWA regions up front.
-        if lengths_host and max(lengths_host) <= 128:
+        lengths_host = cp_ctx.input_lengths_global_host if cp_ctx is not None else None
+        # Build both SWA regions up front if every request is already short.
+        if lengths_host and max(lengths_host) <= v4.args.swa_replay_tokens:
             ced_requested = False
     host_swa_tables = (
         {
@@ -712,6 +708,7 @@ def forward_layers(
                             workspace=ws,
                             first_layer=21,
                             reuse_write_by_region=prefill_write_by_region,
+                            fill_missing=True,
                             host_swa_tables=host_swa_tables,
                         )
                 if engram_prefetch is not None:

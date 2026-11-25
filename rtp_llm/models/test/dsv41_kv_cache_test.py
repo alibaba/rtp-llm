@@ -20,6 +20,7 @@ def model_config(draft=False):
     config.is_deepseek_v41 = True
     config.attn_config.head_num = 1
     config.attn_config.size_per_head = 512
+    config.attn_config.sliding_window = 128
     config.attn_config.tokens_per_block = 128
     config.attn_config.kernel_tokens_per_block = 128
     config.attn_config.layer_compress_ratios = [0] if draft else [0, 2, 0, 1, 0]
@@ -68,7 +69,9 @@ class Dsv41KvCacheConfigTest(TestCase):
                         lora_config=configs.lora_config,
                         kv_cache_config=configs.kv_cache_config,
                         profiling_debug_logging_config=configs.profiling_debug_logging_config,
+                        gen_num_per_cycle=5,
                     )
+                self.assertEqual(config.cache_min_replay_tokens, 134)
                 by_tag = descriptors(config)
                 self.assertEqual(capacity(by_tag["swa_kv"]), 768)
                 self.assertEqual(capacity(by_tag["csa_state"]), 768)
