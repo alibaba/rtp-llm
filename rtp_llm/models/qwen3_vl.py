@@ -126,4 +126,6 @@ class QWen3_VL(QwenV3):
         config.mm_model_config.is_multimodal = True
 
 
-register_model("qwen3_vl", QWen3_VL, ["Qwen3VLForConditionalGeneration"])
+register_model(
+    "qwen3_vl", QWen3_VL, ["Qwen3VLForConditionalGeneration"], supports_input_embeddings=True
+)

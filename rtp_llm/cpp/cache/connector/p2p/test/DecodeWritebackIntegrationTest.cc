@@ -444,10 +444,15 @@ protected:
                  bool                reuse_cache         = true,
                  bool                request_reuse_cache = true,
                  bool                enable_device_cache = true,
-                 std::optional<bool> request_writeback   = std::nullopt) {
+                 std::optional<bool> request_writeback   = std::nullopt,
+                 bool                input_embeddings    = false) {
         auto input = std::make_shared<GenerateInput>();
         input->input_ids =
             torch::tensor(std::vector<int>(tokens_.begin(), tokens_.begin() + input_length), torch::kInt32);
+        if (input_embeddings) {
+            input->input_embeddings      = std::vector<torch::Tensor>{torch::ones({1, 4})};
+            input->input_embeddings_locs = std::vector<int32_t>{4};
+        }
         auto gc                  = std::make_shared<GenerateConfig>();
         gc->max_new_tokens       = 32;
         gc->num_return_sequences = 0;
@@ -1499,6 +1504,12 @@ TEST_P(DecodeWritebackNoSubmitIntegrationTest, IneligibleOrDisabledRequestDoesNo
     } else if (kind == "cancelled") {
         prepare();
         stream_->reportError(ErrorCode::CANCELLED, "test cancellation");
+    } else if (kind == "input_embeddings") {
+        prepare(13, 12, 5, true, true, true, /*request_writeback=*/true, /*input_embeddings=*/true);
+        const auto& cache = stream_->streamCacheResource();
+        EXPECT_TRUE(cache.reuseCache());
+        EXPECT_FALSE(cache.writebackEligible());
+        EXPECT_EQ(cache.kvCache().writebackAlignmentTokens(), 0);
     } else if (kind == "multi_return") {
         prepare();
         auto& cache = stream_->streamCacheResource();
@@ -1540,6 +1551,7 @@ INSTANTIATE_TEST_SUITE_P(NoSubmitCases,
                                            "missing_kv_range",
                                            "incomplete_response",
                                            "cancelled",
+                                           "input_embeddings",
                                            "multi_return",
                                            "unfinished_no_reuse",
                                            "failed_finished_no_reuse",

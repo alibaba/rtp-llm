@@ -347,6 +347,12 @@ class Qwen35Dense(Qwen35Moe):
         config.inter_size = config_json["intermediate_size"]
 
 
-register_model("qwen3_next", Qwen3Next, ["Qwen3NextForCausalLM"])
-register_model("qwen35_moe", Qwen35Moe, ["Qwen3_5MoeForConditionalGeneration"])
-register_model("qwen35_dense", Qwen35Dense, ["Qwen3_5ForConditionalGeneration"])
+register_model(
+    "qwen3_next", Qwen3Next, ["Qwen3NextForCausalLM"], supports_input_embeddings=True
+)
+register_model(
+    "qwen35_moe", Qwen35Moe, ["Qwen3_5MoeForConditionalGeneration"], supports_input_embeddings=True
+)
+register_model(
+    "qwen35_dense", Qwen35Dense, ["Qwen3_5ForConditionalGeneration"], supports_input_embeddings=True
+)

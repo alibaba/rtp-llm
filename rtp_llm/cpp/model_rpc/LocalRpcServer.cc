@@ -566,6 +566,52 @@ grpc::Status LocalRpcServer::pollBatchStreamOutput(grpc::ServerContext*         
     }
 }
 
+ErrorInfo LocalRpcServer::validateInputRuntimeSupport(const GenerateInput& input) const {
+    const bool has_input_embeddings = input.input_embeddings.has_value() && !input.input_embeddings->empty();
+    if (!has_input_embeddings) {
+        return ErrorInfo::OkStatus();
+    }
+
+    const auto& model = maga_init_params_.model_config_;
+    if (!model.supports_input_embeddings) {
+        return ErrorInfo(ErrorCode::INVALID_PARAMS,
+                         "model [" + model.model_type + "] does not support input_embeddings");
+    }
+
+    // Draft prefill/decode rewrite token positions without carrying the external
+    // embedding segments. A per-request flag is not a supported bypass in all
+    // speculative executors, so reject before enqueueing rather than corrupting inputs.
+    if (maga_init_params_.sp_config.type != SP_TYPE_NONE) {
+        return ErrorInfo(ErrorCode::INVALID_PARAMS,
+                         "input_embeddings is not supported with speculative decoding; "
+                         "use a deployment with speculative decoding disabled.");
+    }
+
+    const auto& parallelism_config = maga_init_params_.parallelism_config;
+    if (parallelism_config.tp_size > 1) {
+        return ErrorInfo(ErrorCode::INVALID_PARAMS,
+                         "input_embeddings is not supported with tp_size > 1 (got tp_size="
+                             + std::to_string(parallelism_config.tp_size)
+                             + "); send the request to a TP=1 deployment or omit input_embeddings.");
+    }
+    if (parallelism_config.prefill_cp_config.is_enabled()) {
+        return ErrorInfo(ErrorCode::INVALID_PARAMS,
+                         "input_embeddings is not supported with context parallel (enable_prefill_cp). "
+                         "CP rewrites combo_tokens layout, making input_embeddings_locs invalid.");
+    }
+    const auto  hidden_size = maga_init_params_.model_config_.hidden_size;
+    const auto& embeddings  = *input.input_embeddings;
+    for (size_t i = 0; i < embeddings.size(); ++i) {
+        const auto width = embeddings[i].size(-1);
+        if (width != hidden_size) {
+            return ErrorInfo(ErrorCode::INVALID_PARAMS,
+                             "input_embeddings[" + std::to_string(i) + "] width " + std::to_string(width)
+                                 + " does not match model hidden size " + std::to_string(hidden_size));
+        }
+    }
+    return ErrorInfo::OkStatus();
+}
+
 ErrorInfo LocalRpcServer::prepareInput(const GenerateInputPB&                                              input_pb,
                                        std::shared_ptr<GenerateInput>&                                     output,
                                        const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& parent_span,
@@ -578,6 +624,8 @@ ErrorInfo LocalRpcServer::prepareInput(const GenerateInputPB&                   
             return ErrorInfo(ErrorCode::MM_WRONG_FORMAT_ERROR,
                              "Qwen3.8-Flash-Next requires ordinary image/video media inputs");
         }
+        auto support = validateInputRuntimeSupport(*output);
+        if (!support.ok()) { return support; }
         if (mm_processor_ != nullptr && (output->multimodal_inputs || output->v41_inputs)) {
             RTP_LLM_PROFILE_SCOPE("rpc.mm_update_features");
             auto mm_res = updateMultimodalFeaturesWithTrace(*mm_processor_, output, parent_span, server_context);
@@ -863,13 +911,23 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         }
         response->clear_results();
 
-        std::vector<std::shared_ptr<GenerateInput>> inputs;
-        inputs.reserve(batch_size);
+        const bool grouped = std::any_of(request->inputs().begin(), request->inputs().end(),
+                                         [](const auto& item) { return item.group_size() > 1; });
+        std::vector<std::shared_ptr<GenerateInput>> inputs(batch_size);
         for (int i = 0; i < batch_size; i++) {
-            std::shared_ptr<GenerateInput> input;
-            auto err = prepareInput(request->inputs(i), input, item_guard(i).sharedSpan(), context);
+            auto* result = response->add_results();
+            const auto& item = request->inputs(i);
+            auto err = prepareInput(item, inputs[i], item_guard(i).sharedSpan(), context);
             if (!err.ok()) {
+                if (!grouped && item.has_input_embeddings()
+                    && (err.code() == ErrorCode::INVALID_PARAMS || err.code() == ErrorCode::MM_WRONG_FORMAT_ERROR)) {
+                    mark_item_error(i, err.code(), "Batch item preparation failed", "BusinessError");
+                    result->mutable_error_info()->set_error_code(transErrorCodeToRPC(err.code()));
+                    result->mutable_error_info()->set_error_message(err.ToString());
+                    continue;
+                }
                 // Fill error results for all requests (0..batch_size-1) to maintain 1:1 mapping.
+                response->clear_results();
                 const bool invalid_params = err.code() == ErrorCode::INVALID_PARAMS;
                 for (int j = 0; j < batch_size; j++) {
                     mark_item_error(
@@ -891,13 +949,15 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
                 }
                 return grpc::Status::OK;
             }
-            inputs.push_back(input);
         }
 
         if (!engine_) {
             for (int i = 0; i < batch_size; ++i) {
+                if (response->results(i).has_error_info()) {
+                    continue;
+                }
                 mark_item_error(i, ErrorCode::EXECUTION_EXCEPTION, "Batch engine is unavailable", "BusinessError");
-                auto* error_info = response->add_results()->mutable_error_info();
+                auto* error_info = response->mutable_results(i)->mutable_error_info();
                 error_info->set_error_code(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION));
                 error_info->set_error_message("LocalRpcServer engine is not initialized");
             }
@@ -913,6 +973,9 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         streams.resize(batch_size);
         std::vector<bool> enqueue_successes(batch_size, false);
         for (int i = 0; i < batch_size; ++i) {
+            if (response->results(i).has_error_info()) {
+                continue;
+            }
             if (cancel_registry) {
                 const auto timeout = normalizeRpcTimeoutMs(request->inputs(i).generate_config().timeout_ms(),
                                                            maga_init_params_.pd_sep_config.max_rpc_timeout_ms);
@@ -950,10 +1013,13 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         // For batch decode this is bounded (all streams advance together), but TODO: parallelize for
         // mixed-length batches.
         for (int i = 0; i < (int)streams.size(); i++) {
+            auto* result = response->mutable_results(i);
+            if (result->has_error_info()) {
+                continue;
+            }
             if (!streams[i]) {
                 throw std::runtime_error("enqueueMultiple returned a null stream at index " + std::to_string(i));
             }
-            auto* result = response->add_results();
             if (!enqueue_successes[i]) {
                 const auto code =
                     streams[i]->hasError() ? streams[i]->statusInfo().code() : ErrorCode::EXECUTION_EXCEPTION;

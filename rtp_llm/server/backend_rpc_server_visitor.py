@@ -84,6 +84,11 @@ _TERMINAL_ROUTE_EXCEPTION_TYPES = frozenset(
 )
 
 
+def has_input_embeddings(input: GenerateInput) -> bool:
+    input_embeddings = getattr(input, "input_embeddings", None)
+    return input_embeddings is not None and len(input_embeddings.embeddings) > 0
+
+
 class BackendRPCServerVisitor:
     def __init__(
         self,
@@ -450,20 +455,14 @@ class BackendRPCServerVisitor:
         # Keep hash generation at the physical KV block granularity. Page-RR
         # routing samples canonical keys from this full logical-block key list;
         # it must not recompute request hashes with the virtual block size.
-        full_block_cache_keys = get_block_cache_keys(
-            token_ids,
-            self.seq_size_per_block,
-            v41_inputs=input.v41_inputs,
-            cache_key_seed=self.cache_key_seed,
-        )
-        block_cache_keys = self._route_cache_keys(full_block_cache_keys)
+        block_cache_keys = self._input_route_cache_keys(input, token_ids)
         self._report_recent_cache_key_metrics(block_cache_keys)
         if getattr(input, "_frontend_batch_cache_probe", False):
             # Native batch metrics reuse the actual routing hashes, including
             # resolved MM metadata, without repeating hashing or route RPCs.
             input._frontend_batch_cache_probe = False
             self._report_frontend_cache_key_metrics(input, [block_cache_keys])
-        del token_ids, full_block_cache_keys
+        del token_ids
 
         try:
             retry_vit_route = False
@@ -544,8 +543,12 @@ class BackendRPCServerVisitor:
                         ExceptionType.MM_PROCESS_ERROR,
                         "Incomplete replacement ViT routing hashes",
                     )
-                block_cache_keys = self._route_cache_keys(
-                    get_block_cache_keys(token_ids, self.seq_size_per_block)
+                block_cache_keys = (
+                    []
+                    if has_input_embeddings(input)
+                    else self._route_cache_keys(
+                        get_block_cache_keys(token_ids, self.seq_size_per_block)
+                    )
                 )
                 if full_length is None:
                     selected_vit = None
@@ -676,17 +679,23 @@ class BackendRPCServerVisitor:
                 )[0]
                 for prompt in prompts
             ]
-        return [
-            self._route_cache_keys(
-                get_block_cache_keys(
-                    prompt_token_ids,
-                    self.seq_size_per_block,
-                    v41_inputs=getattr(input, "v41_inputs", None),
-                    cache_key_seed=self.cache_key_seed,
-                )
+        return [self._input_route_cache_keys(input, prompt) for prompt in prompts]
+
+    def _input_route_cache_keys(self, input: GenerateInput, token_ids) -> List[int]:
+        if has_input_embeddings(input):
+            locs = input.input_embeddings.embedding_locs
+            # Mixed media offsets are adjusted by the backend after ViT expansion.
+            if input.mm_inputs or not locs:
+                return []
+            token_ids = token_ids[: max(0, min(locs))]
+        return self._route_cache_keys(
+            get_block_cache_keys(
+                token_ids,
+                self.seq_size_per_block,
+                v41_inputs=getattr(input, "v41_inputs", None),
+                cache_key_seed=self.cache_key_seed,
             )
-            for prompt_token_ids in prompts
-        ]
+        )
 
     def _report_frontend_cache_key_metrics(
         self, input: GenerateInput, prompt_cache_keys: List[List[int]]
@@ -999,7 +1008,7 @@ class BackendRPCServerVisitor:
                 elif isinstance(e, FtRuntimeException):
                     route_span.set_attribute(
                         trace_attrs.RTP_LLM_ERROR_CODE,
-                        int(getattr(e, "rtp_error_code", e.exception_type)),
+                        int(e.rtp_error_code if e.rtp_error_code is not None else e.exception_type),
                     )
                     if not route_error_type:
                         route_error_type = "RouteError"
@@ -1012,6 +1021,12 @@ class BackendRPCServerVisitor:
     def check_sp_supported(self, input: GenerateInput):
         if not self.sp_config or not self.sp_config.model_type:
             return
+        if has_input_embeddings(input):
+            raise FtRuntimeException(
+                ExceptionType.ERROR_INPUT_FORMAT_ERROR,
+                "input_embeddings is not supported with speculative decoding; "
+                "use a deployment with speculative decoding disabled.",
+            )
         if input.generate_config.force_disable_sp_run:
             return
 

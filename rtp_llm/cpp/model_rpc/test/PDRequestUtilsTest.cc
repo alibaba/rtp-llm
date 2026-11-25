@@ -160,20 +160,33 @@ TEST(PDRequestUtilsTest, TextPreprocessingPreservesRequestAndAppliesSameSpPolicy
 }
 
 TEST(PDRequestUtilsTest, DecodeAndPrefillLocalExpansionAgreeAcrossWireRoundTrip) {
-    const auto              request = makeMMRequest();
-    auto                    decode  = QueryConverter::transQuery(&request);
+    auto  request = makeMMRequest();
+    auto* inputs  = request.mutable_input_embeddings();
+    inputs->add_embedding_locs(2);
+    auto* segment = inputs->add_embeddings();
+    segment->add_shape(2);
+    segment->set_data_type(TensorPB::FP32);
+    segment->set_fp32_data(std::string(2 * sizeof(float), '\0'));
+    auto decode = QueryConverter::transQuery(&request);
     TestMultimodalProcessor decode_processor;
     TestMultimodalProcessor prefill_processor;
     ASSERT_TRUE(preprocessForPD(decode, &decode_processor, false, RoleType::DECODE, nullptr, {}).ok());
     GenerateInputPB handoff;
-    ASSERT_TRUE(handoff.ParseFromString(request.SerializeAsString()));
+    GenerateInputPB forwarded = request;
+    writeExpandedPDLayout(*decode, forwarded);
+    ASSERT_TRUE(handoff.ParseFromString(forwarded.SerializeAsString()));
+    ASSERT_EQ(handoff.input_embeddings().embedding_locs_size(), 1);
+    EXPECT_EQ(handoff.input_embeddings().embedding_locs(0), 4);
+    ASSERT_EQ(handoff.multimodal_token_layout().spans_size(), 1);
     auto prefill = QueryConverter::transQuery(&handoff);
     ASSERT_TRUE(preprocessForPD(prefill, &prefill_processor, false, RoleType::PREFILL, nullptr, {}).ok());
     EXPECT_EQ(decode_processor.calls, 1);
     EXPECT_EQ(prefill_processor.calls, 1);
     EXPECT_EQ(decode->input_ids.numel(), 5);
     EXPECT_EQ(request.token_ids_size(), 3);
-    EXPECT_EQ(handoff.token_ids_size(), 3);
+    EXPECT_EQ(handoff.token_ids_size(), 5);
+    ASSERT_TRUE(prefill->input_embeddings_locs);
+    EXPECT_EQ(*prefill->input_embeddings_locs, (std::vector<int32_t>{4}));
 
     // Keep expansion consistency assertions in tests instead of the request path.
     const auto expect_equal = [](const torch::Tensor& a, const torch::Tensor& b) {

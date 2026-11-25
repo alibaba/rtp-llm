@@ -59,8 +59,19 @@ public:
         return pollStreamOutput(nullptr, "request", writer, stream, check_remote);
     }
 
-    void setModelType(const std::string& model_type) {
+    void setModelType(const std::string& model_type, bool supports_input_embeddings = false) {
+        maga_init_params_.model_config_.supports_input_embeddings = supports_input_embeddings;
         maga_init_params_.model_config_.model_type = model_type;
+    }
+
+    void setHiddenSize(int hidden_size) {
+        maga_init_params_.model_config_.hidden_size = hidden_size;
+    }
+
+    ErrorInfo validateEmbeddings(const GenerateInput& input, SpeculativeType type) {
+        maga_init_params_.parallelism_config.tp_size = 1;
+        maga_init_params_.sp_config.type = type;
+        return validateInputRuntimeSupport(input);
     }
 
     ErrorInfo prepare(const GenerateInputPB& input, std::shared_ptr<GenerateInput>& output) {
@@ -403,7 +414,7 @@ public:
         for (const auto& input : inputs) {
             request_ids.push_back(input->request_id);
         }
-        return {{true, true}, streams};
+        return {std::vector<bool>(inputs.size(), true), streams};
     }
     absl::Status stop() override {
         return absl::OkStatus();
@@ -970,6 +981,67 @@ TEST(LocalRpcServerTest, AllocatorDumpAggregationRejectsMismatchedIds) {
     EXPECT_EQ(response.results_size(), 0);
 }
 
+TEST(LocalRpcServerTest, ExternalEmbeddingsRejectSpeculativeLayoutsEvenWithRequestBypass) {
+    TestLocalRpcServer server;
+    server.setModelType("qwen_3", true);
+    server.setHiddenSize(4);
+    GenerateInput input;
+    input.input_embeddings = std::vector<torch::Tensor>{torch::ones({2, 4})};
+    input.input_embeddings_locs = std::vector<int32_t>{2};
+    input.generate_config = std::make_shared<GenerateConfig>();
+    EXPECT_TRUE(server.validateEmbeddings(input, SP_TYPE_NONE).ok());
+    for (auto type : {SP_TYPE_VANILLA, SP_TYPE_MTP, SP_TYPE_EAGLE, SP_TYPE_EAGLE3,
+                      SP_TYPE_DETERMINISTIC, SP_TYPE_DSPARK, SP_TYPE_DFLASH}) {
+        for (bool bypass : {false, true}) {
+            input.generate_config->force_disable_sp_run = bypass;
+            const auto result = server.validateEmbeddings(input, type);
+            EXPECT_EQ(result.code(), ErrorCode::INVALID_PARAMS);
+            EXPECT_THAT(result.ToString(), HasSubstr("speculative decoding"));
+        }
+    }
+    input.input_embeddings.reset();
+    EXPECT_TRUE(server.validateEmbeddings(input, SP_TYPE_MTP).ok());
+}
+
+TEST(LocalRpcServerTest, PrepareChecksEveryExternalEmbeddingWidthAgainstModel) {
+    TestLocalRpcServer server;
+    server.setModelType("qwen_3", true);
+    server.setHiddenSize(4);
+    GenerateInputPB request;
+    for (int id : {1, 2, 3}) {
+        request.add_token_ids(id);
+    }
+    auto* segments = request.mutable_input_embeddings();
+    auto* first    = segments->add_embeddings();
+    first->set_data_type(TensorPB::FP32);
+    first->add_shape(4);
+    first->set_fp32_data(std::string(4 * sizeof(float), '\0'));
+    segments->add_embedding_locs(0);
+    auto* second = segments->add_embeddings();
+    second->set_data_type(TensorPB::FP32);
+    second->add_shape(2);
+    second->add_shape(3);
+    second->set_fp32_data(std::string(6 * sizeof(float), '\0'));
+    segments->add_embedding_locs(1);
+
+    std::shared_ptr<GenerateInput> output;
+    const auto error = server.prepare(request, output);
+    EXPECT_EQ(error.code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_THAT(error.ToString(), HasSubstr("input_embeddings[1] width 3 does not match model hidden size 4"));
+
+    second->set_shape(1, 4);
+    second->set_fp32_data(std::string(8 * sizeof(float), '\0'));
+    const auto valid = server.prepare(request, output);
+    EXPECT_TRUE(valid.ok()) << valid.ToString();
+
+    server.setModelType("glm_5");
+    const auto unsupported = server.prepare(request, output);
+    EXPECT_EQ(unsupported.code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_THAT(unsupported.ToString(), HasSubstr("glm_5"));
+    request.clear_input_embeddings();
+    EXPECT_TRUE(server.prepare(request, output).ok());
+}
+
 TEST(LocalRpcServerTest, AllowsQwen4MediaPastAdmission) {
     for (const auto& model_type : {"qwen4_exp", "qwen4_exp_mtp"}) {
         TestLocalRpcServer server;
@@ -1121,6 +1193,72 @@ TEST(LocalRpcServerTest, UninitializedServerRejectsValidBatchRequests) {
         ASSERT_TRUE(result.has_error_info());
         EXPECT_EQ(result.error_info().error_code(), ErrorCodePB::EXECUTION_EXCEPTION);
         EXPECT_THAT(result.error_info().error_message(), HasSubstr("engine is not initialized"));
+    }
+}
+
+TEST(LocalRpcServerTest, InvalidMultimodalEmbeddingOnlyRejectsItsBatchItem) {
+    TestLocalRpcServer server;
+    server.setModelType("qwen_3", true);
+    server.setHiddenSize(4);
+    auto engine = std::make_shared<BatchTraceEngine>();
+    server.setEngineForTest(engine);
+    BatchGenerateInputPB request;
+    auto* good = request.add_inputs();
+    good->set_request_id(81);
+    good->add_token_ids(1);
+    good->add_token_ids(2);
+    good->mutable_generate_config()->set_max_new_tokens(1);
+    auto* segments = good->mutable_input_embeddings();
+    segments->add_embedding_locs(0);
+    auto* tensor = segments->add_embeddings();
+    tensor->add_shape(2);
+    tensor->add_shape(4);
+    tensor->set_data_type(TensorPB::FP32);
+    tensor->set_fp32_data(std::string(8 * sizeof(float), '\0'));
+    auto* bad = request.add_inputs();
+    bad->CopyFrom(*good);
+    bad->set_request_id(82);
+    bad->add_multimodal_inputs()->set_multimodal_url("image");
+    bad->mutable_input_embeddings()->set_embedding_locs(0, 1);
+    auto* overlap = request.add_inputs();
+    overlap->CopyFrom(request.inputs(1));
+    overlap->set_request_id(83);
+    overlap->mutable_input_embeddings()->set_embedding_locs(0, 0);
+    auto* span = overlap->mutable_multimodal_token_layout()->add_spans();
+    span->set_offset(1);
+    span->set_length(1);
+    request.mutable_inputs()->SwapElements(0, 2);
+
+    std::string expected;
+    for (bool mixed : {true, false}) {
+        auto stream = createMockStream();
+        GenerateOutputs output;
+        auto& beam      = output.generate_outputs.emplace_back();
+        beam.output_ids = torch::tensor({{7}}, torch::kInt32);
+        beam.finished   = true;
+        EXPECT_CALL(*stream, nextOutput(_))
+            .WillOnce(Return(ErrorResult<GenerateOutputs>(std::move(output))))
+            .WillOnce(Return(wakeResult(WakeReason::FINISHED)));
+        engine->streams = {stream};
+        grpc::ServerContext context;
+        BatchGenerateOutputsPB response;
+        ASSERT_TRUE(server.BatchGenerateCall(&context, &request, &response).ok());
+        ASSERT_EQ(response.results_size(), request.inputs_size());
+        EXPECT_EQ(engine->request_ids, (std::vector<int64_t>{81}));
+        const auto& valid = response.results(mixed ? 2 : 0);
+        ASSERT_TRUE(valid.has_final_output());
+        ASSERT_TRUE(valid.final_output().flatten_output().has_output_ids());
+        if (mixed) {
+            EXPECT_EQ(response.results(0).error_info().error_code(), ErrorCodePB::INVALID_PARAMS);
+            EXPECT_THAT(response.results(0).error_info().error_message(),
+                        HasSubstr("[0, 2) overlaps multimodal layout interval [1, 2)"));
+            EXPECT_EQ(response.results(1).error_info().error_code(), ErrorCodePB::INVALID_PARAMS);
+            EXPECT_THAT(response.results(1).error_info().error_message(), HasSubstr("out of range"));
+            expected = valid.final_output().SerializeAsString();
+            request.mutable_inputs()->DeleteSubrange(0, 2);
+        } else {
+            EXPECT_EQ(valid.final_output().SerializeAsString(), expected);
+        }
     }
 }
 

@@ -18,6 +18,8 @@ struct PDSupportDecision {
     const char* reason;
 };
 
+void writeExpandedPDLayout(const GenerateInput& input, GenerateInputPB& prefill_request);
+
 PDSupportDecision checkPDSupport(const GenerateInputPB& request);
 ErrorInfo         validatePDHandoff(const GenerateInputPB& request);
 std::string       masterEnqueuedHandoffUniqueKey(int64_t request_id);

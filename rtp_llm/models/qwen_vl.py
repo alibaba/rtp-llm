@@ -60,4 +60,4 @@ class QWen_VL(QWen):
         return QWenWeight
 
 
-register_model("qwen_vl", QWen_VL, ["QWenMLMHeadModel"])
+register_model("qwen_vl", QWen_VL, ["QWenMLMHeadModel"], supports_input_embeddings=True)

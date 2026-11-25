@@ -341,7 +341,7 @@ class QWen_1B8(QWenBase):
         return config
 
 
-register_model("qwen", QWen, ["QWenLMHeadModel"])
-register_model("qwen_7b", QWen_7B)
-register_model("qwen_13b", QWen_13B)
-register_model("qwen_1b8", QWen_1B8)
+register_model("qwen", QWen, ["QWenLMHeadModel"], supports_input_embeddings=True)
+register_model("qwen_7b", QWen_7B, supports_input_embeddings=True)
+register_model("qwen_13b", QWen_13B, supports_input_embeddings=True)
+register_model("qwen_1b8", QWen_1B8, supports_input_embeddings=True)

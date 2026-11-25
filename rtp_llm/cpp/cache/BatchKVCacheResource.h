@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -174,7 +176,17 @@ public:
         batch_resource[batch_idx] = std::move(resource);
     }
 
+    // Cross-request matches and publications use this prefix. Request-local P2P
+    // handoff still needs the keys for the entire sequence.
+    size_t shared_prefix_block_limit = std::numeric_limits<size_t>::max();
+
+    CacheKeysType sharedPrefixKeys(int batch_id) const {
+        const auto& keys = cacheKeys(batch_id);
+        return {keys.begin(), keys.begin() + std::min(keys.size(), shared_prefix_block_limit)};
+    }
+
     void swap(BatchKVCacheResource& other) noexcept {
+        std::swap(shared_prefix_block_limit, other.shared_prefix_block_limit);
         std::swap(writeback_alignment_tokens_, other.writeback_alignment_tokens_);
         batch_resource.swap(other.batch_resource);
         std::swap(cache_keys_initialized_, other.cache_keys_initialized_);

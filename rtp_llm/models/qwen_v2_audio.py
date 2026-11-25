@@ -53,4 +53,4 @@ class QWenV2Audio(QWenV2):
         config.mm_related_params.config["ckpt_path"] = config.ckpt_path
 
 
-register_model("qwen_v2_audio", QWenV2Audio)
+register_model("qwen_v2_audio", QWenV2Audio, supports_input_embeddings=True)
