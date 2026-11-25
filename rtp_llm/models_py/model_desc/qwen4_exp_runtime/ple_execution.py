@@ -278,7 +278,9 @@ class PLEExecution:
             )
         )
         # Eager fallback must never reuse rows prepared for a captured graph.
-        with ple.ple_embedding.lookup_context(graph_capture):
+        with ple.ple_embedding.lookup_context(
+            graph_capture, target_verify=is_target_verify
+        ):
             local_rows = (
                 [
                     (
