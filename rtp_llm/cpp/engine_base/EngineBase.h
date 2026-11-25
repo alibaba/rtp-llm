@@ -107,7 +107,6 @@ public:
 
 protected:
     ResourceContext                resource_context_;
-    int32_t                        kv_cache_group_num_ = 1;
     std::unique_ptr<SchedulerBase> scheduler_          = nullptr;
     std::atomic<bool>              pause_{false};
 };

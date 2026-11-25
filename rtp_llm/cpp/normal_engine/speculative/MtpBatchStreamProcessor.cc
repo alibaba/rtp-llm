@@ -254,6 +254,47 @@ torch::Tensor cloneHiddenSlice(const torch::Tensor& hidden_states, int64_t start
 
 }  // namespace
 
+MtpBatchStreamProcessor::MtpBatchStreamProcessor(const ModelConfig&                 model_config,
+                                                 const PDSepConfig&                 pd_sep_config,
+                                                 const ProfilingDebugLoggingConfig& profiling_debug_logging_config,
+                                                 const CacheConfig&                 cache_config,
+                                                 size_t                             module_id,
+                                                 const SpeculativeExecutionConfig&  sp_config,
+                                                 bool                               warm_up,
+                                                 kmonitor::MetricsReporterPtr       capture_metrics_reporter):
+    NormalBatchStreamProcessor(model_config,
+                               pd_sep_config,
+                               profiling_debug_logging_config,
+                               cache_config,
+                               module_id,
+                               warm_up,
+                               0,
+                               capture_metrics_reporter),
+    propose_step_(sp_config.gen_num_per_cycle),
+    vocab_size_(model_config.vocab_size),
+    is_dspark_(sp_config.type == SP_TYPE_DSPARK),
+    is_block_draft_(isBlockDraftType(sp_config.type)),
+    dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
+    dspark_sample_from_anchor_(sp_config.sp_dspark_sample_from_anchor) {
+    const auto& tags = model_input_gatherer_config_.kv_cache_group_tags;
+    for (size_t row = 0; row < tags.size(); ++row) {
+        const auto& group = cache_config.group(tags[row]);
+        if (cache_config.isLegacyLinearGroup(group)) {
+            linear_cache_swap_rows_.push_back({static_cast<int64_t>(row),
+                                               group.tag,
+                                               static_cast<int64_t>(group.seqSizePerBlock()),
+                                               static_cast<int64_t>(group.kernelSeqSizePerBlock())});
+        }
+    }
+}
+
+const std::vector<LinearCacheSwapRow>&
+MtpBatchStreamProcessor::linearCacheSwapRows(const std::vector<std::string>& tags) const {
+    RTP_LLM_CHECK_WITH_INFO(tags == model_input_gatherer_config_.kv_cache_group_tags,
+                            "MTP snapshot requires configured cache group order");
+    return linear_cache_swap_rows_;
+}
+
 torch::Tensor MtpBatchStreamProcessor::advanceEngramTokenWindows(const torch::Tensor& anchor,
                                                                  const torch::Tensor& tokens,
                                                                  const torch::Tensor& lengths) {
@@ -272,20 +313,8 @@ torch::Tensor MtpBatchStreamProcessor::advanceEngramTokenWindows(const torch::Te
 torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch::Tensor& current_table,
                                                                     const torch::Tensor& previous_seq_lengths,
                                                                     const torch::Tensor& accept_lengths,
-                                                                    const std::vector<bool>& state_block_groups,
-                                                                    int64_t seq_size_per_block) {
-    return advanceLinearCacheBlockTable(current_table,
-                                        previous_seq_lengths,
-                                        accept_lengths,
-                                        state_block_groups,
-                                        std::vector<int64_t>(state_block_groups.size(), seq_size_per_block));
-}
-
-torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch::Tensor& current_table,
-                                                                    const torch::Tensor& previous_seq_lengths,
-                                                                    const torch::Tensor& accept_lengths,
-                                                                    const std::vector<bool>&          state_block_groups,
-                                                                    const std::vector<int64_t>&        group_spans) {
+                                                                    const std::vector<LinearCacheSwapRow>& rows,
+                                                                    CacheBlockTableKind                    kind) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.advance_linear_cache_block_table");
     RTP_LLM_CHECK_WITH_INFO(current_table.defined() && current_table.is_cuda()
                                 && current_table.scalar_type() == torch::kInt32 && current_table.dim() == 3,
@@ -300,54 +329,43 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
     const int64_t group_count = current_table.size(0);
     const int64_t batch_size  = current_table.size(1);
     const int64_t block_count = current_table.size(2);
-    RTP_LLM_CHECK_WITH_INFO(static_cast<int64_t>(state_block_groups.size()) == group_count,
-                            "MTP cache snapshot group count mismatch: table=%ld config=%zu",
-                            group_count,
-                            state_block_groups.size());
-    RTP_LLM_CHECK_WITH_INFO(static_cast<int64_t>(group_spans.size()) == group_count,
-                            "MTP cache snapshot span count mismatch: table=%ld spans=%zu",
-                            group_count,
-                            group_spans.size());
-    for (int64_t group_id = 0; group_id < group_count; ++group_id) {
-        if (state_block_groups[static_cast<size_t>(group_id)]) {
-            RTP_LLM_CHECK_WITH_INFO(group_spans[static_cast<size_t>(group_id)] > 0,
-                                    "MTP state cache snapshot span must be positive: group=%ld span=%ld",
-                                    group_id,
-                                    group_spans[static_cast<size_t>(group_id)]);
-        }
-    }
     RTP_LLM_CHECK_WITH_INFO(previous_seq_lengths.numel() == batch_size && accept_lengths.numel() == batch_size,
                             "MTP cache snapshot batch mismatch: table=%ld previous=%ld accept=%ld",
                             batch_size,
                             previous_seq_lengths.numel(),
                             accept_lengths.numel());
-    // Clone so later input-buffer reuse cannot overwrite the snapshot.
-    if (batch_size == 0 || block_count == 0
-        || std::find(state_block_groups.begin(), state_block_groups.end(), true) == state_block_groups.end()) {
+    // FULL/SWA groups are unchanged by specUpdate. Publish independent
+    // storage so later input-buffer reuse cannot overwrite a pending round's
+    // snapshot; no sequence-dependent permutation is needed for these groups.
+    if (batch_size == 0 || block_count == 0 || rows.empty()) {
         return current_table.clone();
     }
 
 #if USING_CUDA
     if (group_count > 0 && group_count <= 64 && current_table.is_contiguous()
         && previous_seq_lengths.is_contiguous() && accept_lengths.is_contiguous()) {
-        uint64_t linear_group_mask  = 0;
-        int64_t  common_linear_span = -1;
+        uint64_t linear_group_mask   = 0;
+        int64_t  common_linear_span  = -1;
         bool     uniform_linear_span = true;
-        for (int64_t g = 0; g < group_count; ++g) {
-            if (state_block_groups[static_cast<size_t>(g)]) {
-                linear_group_mask |= (1ULL << g);
-                const int64_t span = group_spans[static_cast<size_t>(g)];
-                if (common_linear_span < 0) {
-                    common_linear_span = span;
-                } else if (common_linear_span != span) {
-                    uniform_linear_span = false;
-                }
+        bool     rows_in_range       = true;
+        for (const auto& row : rows) {
+            if (row.row < 0 || row.row >= group_count) {
+                // Leave out-of-range rows to the generic path below, which reports them.
+                rows_in_range = false;
+                break;
+            }
+            linear_group_mask |= (1ULL << row.row);
+            const int64_t span = kind == CacheBlockTableKind::Physical ? row.physical_span : row.kernel_span;
+            if (common_linear_span < 0) {
+                common_linear_span = span;
+            } else if (common_linear_span != span) {
+                uniform_linear_span = false;
             }
         }
-        if (linear_group_mask == 0) {
+        if (rows_in_range && linear_group_mask == 0) {
             return current_table.clone();
         }
-        if (uniform_linear_span && common_linear_span > 0) {
+        if (rows_in_range && uniform_linear_span && common_linear_span > 0) {
             auto next_table = torch::empty_like(current_table);
             invokeAdvanceLinearCacheBlockTable(current_table,
                                                next_table,
@@ -404,11 +422,14 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
     auto          next_table = current_table.clone();
     int64_t       last_span  = 0;
     torch::Tensor permutation;
-    for (int64_t group_id = 0; group_id < group_count; ++group_id) {
-        if (!state_block_groups[static_cast<size_t>(group_id)]) {
-            continue;
-        }
-        const auto span = group_spans[static_cast<size_t>(group_id)];
+    for (const auto& row : rows) {
+        const auto group_id = row.row;
+        const auto span = kind == CacheBlockTableKind::Physical ? row.physical_span : row.kernel_span;
+        RTP_LLM_CHECK_WITH_INFO(group_id >= 0 && group_id < group_count && span > 0,
+                                "invalid LINEAR snapshot row=%ld span=%ld groups=%ld",
+                                group_id,
+                                span,
+                                group_count);
         if (span != last_span) {
             permutation = build_permutation(span);
             last_span   = span;
@@ -1235,7 +1256,8 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
         return absl::OkStatus();
     }
     const int64_t        batch  = static_cast<int64_t>(streams.size());
-    const int64_t        groups = cache_config.groupNums();
+    const auto&                cache_groups = cache_config.mainTopology().groups();
+    const int64_t              groups       = cache_groups.size();
     auto                 host   = LinearReplayInputs::allocateInactive(batch, groups, torch::kCPU, /*pin_memory=*/true);
     std::vector<int64_t> history_rows;
     std::vector<torch::Tensor> accepts;
@@ -1275,9 +1297,9 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
             host.anchor_processed_lengths.data_ptr<int32_t>()[row] = processed;
             host.init_kinds.data_ptr<int32_t>()[row]               = processed == 0 ? 2 : 1;
             if (processed > 0) {
-                for (const int group_id : cache_config.linear_replay.group_ids) {
-                    host.state_read_block_ids.data_ptr<int32_t>()[group_id * batch + row] =
-                        round.initial_block_ids.at(static_cast<size_t>(group_id));
+                for (int64_t group_row = 0; group_row < groups; ++group_row) {
+                    host.state_read_block_ids.data_ptr<int32_t>()[group_row * batch + row] =
+                        round.initial_block_ids.at(group_row);
                 }
             }
         }
@@ -1304,19 +1326,28 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
     if (block_ids.dim() == 2) {
         block_ids = block_ids.unsqueeze(0);
     }
-    RTP_LLM_CHECK_WITH_INFO(block_ids.dim() == 3 && block_ids.size(0) == groups && block_ids.size(1) == batch,
+    RTP_LLM_CHECK_WITH_INFO(block_ids.dim() == 3
+                                && block_ids.size(0) == static_cast<int64_t>(model_input.kv_cache_group_tags.size())
+                                && block_ids.size(1) == batch,
                             "LINEAR replay requires a grouped [group,batch,block] table");
     const auto active_rows = replay.slot_ids >= 0;
-    for (const int group_id : cache_config.linear_replay.group_ids) {
-        const auto& group = cache_config.groups().at(static_cast<size_t>(group_id));
+    for (size_t group_row = 0; group_row < cache_groups.size(); ++group_row) {
+        const auto& group = cache_groups[group_row];
+        if (!cache_config.isLinearReplayGroup(group.tag)) {
+            continue;
+        }
         RTP_LLM_CHECK_WITH_INFO(group.policy.group_type == CacheGroupType::LINEAR && group.seqSizePerBlock() > 0,
                                 "LINEAR replay tag=%s has invalid geometry",
                                 group.tag.c_str());
         const auto tail =
             torch::floor_divide(replay.anchor_processed_lengths, static_cast<int64_t>(group.seqSizePerBlock()))
                 .to(torch::kInt64);
-        const auto destination = block_ids.select(0, group_id).gather(1, tail.reshape({batch, 1})).squeeze(1);
-        replay.active_block_ids.select(0, group_id)
+        const auto& tags   = model_input.kv_cache_group_tags;
+        const auto  source = std::find(tags.begin(), tags.end(), group.tag);
+        RTP_LLM_CHECK_WITH_INFO(source != tags.end(), "LINEAR replay missing block-table tag=%s", group.tag.c_str());
+        const auto destination =
+            block_ids.select(0, std::distance(tags.begin(), source)).gather(1, tail.reshape({batch, 1})).squeeze(1);
+        replay.active_block_ids.select(0, group_row)
             .copy_(torch::where(active_rows, destination, torch::full_like(destination, -1)));
     }
     model_input.linear_replay = std::move(replay);
@@ -1353,6 +1384,8 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
             // overlay copies below, without reading their mutable host rows.
             host_holder.hold(physical);
             host_holder.hold(kernel);
+            RTP_LLM_CHECK_WITH_INFO(physical.size(0) == static_cast<int64_t>(model_input.kv_cache_group_tags.size()),
+                                    "MTP cache snapshot group count differs from gather tags");
             bucket.physical_tables.push_back(physical);
             bucket.kernel_tables.push_back(kernel);
             bucket.rows.push_back(row);
@@ -1367,6 +1400,8 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
         }
         return;
     }
+    RTP_LLM_CHECK_WITH_INFO(model_input.kv_cache_group_tags == model_input_gatherer_config_.kv_cache_group_tags,
+                            "MTP snapshot overlay requires configured cache group order");
 #if USING_CUDA
     const auto& physical_host = model_input.kv_cache_block_id;
     const auto& kernel_host   = model_input.kv_cache_kernel_block_id;

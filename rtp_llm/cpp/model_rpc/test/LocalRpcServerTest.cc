@@ -20,6 +20,8 @@
 #include "opentelemetry/sdk/trace/span_data.h"
 #include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
 
+#include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
@@ -303,6 +305,29 @@ TEST_F(WorkerStatusRpcTest, ReportsBothFifoBudgetsWithoutClampingPhysicalKv) {
         EXPECT_EQ(response.available_kv_cache(), 80000);
         EXPECT_EQ(response.total_kv_cache(), 100000);
     }
+}
+
+TEST_F(WorkerStatusRpcTest, ReportsHbmEligibleGroupsAcrossMainAndDraft) {
+    const auto main  = test::makeSimpleMhaCacheConfig(1, 4, 4, DataType::TYPE_FP16);
+    const auto draft = test::makeSimpleLinearCacheConfig(1, 4, 4, DataType::TYPE_FP16);
+    auto       config = test::createCacheConfigWithModules(
+        main, {main.topologyPtr(kMainCacheModuleId), test::declareModuleScopedTags(draft.mainTopology())});
+
+    const auto reported_mode = [&]() {
+        engine_->resource_context_.cache_manager = std::make_shared<KVCacheManager>(config);
+        return workerStatus().kv_cache_group_mode();
+    };
+    EXPECT_EQ(reported_mode(), KV_CACHE_GROUP_MODE_WITH_MAMBA);
+
+    auto draft_groups                              = config.topology(1).groups();
+    draft_groups.front().policy.publish_hbm_events = false;
+    config.setTopology(1, std::move(draft_groups), config.topology(1).layers());
+    EXPECT_EQ(reported_mode(), KV_CACHE_GROUP_MODE_FULL_ATTENTION_ONLY);
+
+    auto main_groups                              = config.mainTopology().groups();
+    main_groups.front().policy.publish_hbm_events = false;
+    config.setTopology(0, std::move(main_groups), config.mainTopology().layers());
+    EXPECT_EQ(reported_mode(), KV_CACHE_GROUP_MODE_UNSPECIFIED);
 }
 
 TEST_F(WorkerStatusRpcTest, AppliesKvBudgetOnlyToSelectedFifoScheduler) {

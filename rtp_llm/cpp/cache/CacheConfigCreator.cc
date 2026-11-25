@@ -4,7 +4,10 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <set>
+#include <string_view>
 #include <utility>
+#include <vector>
 #include <cstring>
 #include <rapidjson/document.h>
 
@@ -59,35 +62,9 @@ KVCacheBlockBudget blockBudgetForConfig(const CacheConfig& config) {
     KVCacheBlockBudget budget;
     budget.max_baseline_block_num = config.maxBaselineBlockNum();
     addBudgetBytes(budget.explicit_pool_reserve_bytes, config.linear_replay.reserve_bytes);
-    for (size_t gid = 0; gid < config.topology().groups().size(); ++gid) {
-        const auto& group          = config.topology().groups()[gid];
-        size_t      group_bytes    = 0;
-        const auto  append_segment = [&](const CacheConfig& source, const GroupBase& segment, bool main) {
-            const auto   layer_ids = source.layerIdsForGroup(segment.tag);
-            const size_t layer_count =
-                main ? std::count_if(
-                           layer_ids.begin(),
-                           layer_ids.end(),
-                           [&source](int id) { return id >= 0 && static_cast<uint32_t>(id) < source.layer_num; }) :
-                        layer_ids.size();
-            addBudgetBytes(group_bytes, segment.kvBlockStrideBytes(), layer_count);
-            addBudgetBytes(group_bytes, segment.kvScaleStrideBytes(), layer_count);
-        };
-        // Exactly the physical segments assembled by BlockPoolConfigHelper:
-        // target layers use the target Spec, draft layers use their own Specs.
-        append_segment(config, group, true);
-        for (const auto& sub : config.mtp_sub_configs) {
-            RTP_LLM_CHECK_WITH_INFO(sub != nullptr, "MTP cache configuration is null for tag=%s", group.tag.c_str());
-            RTP_LLM_CHECK_WITH_INFO(gid < sub->topology().groups().size(),
-                                    "MTP cache configuration is missing group index=%zu for tag=%s",
-                                    gid,
-                                    group.tag.c_str());
-            RTP_LLM_CHECK_WITH_INFO(sub->topology().groups()[gid].tag == group.tag,
-                                    "MTP group order is inconsistent for tag=%s",
-                                    group.tag.c_str());
-            append_segment(*sub, sub->topology().groups()[gid], false);
-        }
-        const auto& policy = group.policy;
+    for (const GroupBase& group : config.allGroups()) {
+        const size_t group_bytes = config.blockSizeBytesForGroup(group.tag);
+        const auto&  policy      = group.policy;
         if (policy.explicit_block_num > 0) {
             if (policy.charge_to_paged_budget) {
                 addBudgetBytes(budget.explicit_pool_reserve_bytes, group_bytes, policy.explicit_block_num);
@@ -107,9 +84,9 @@ KVCacheBlockBudget blockBudgetForConfig(const CacheConfig& config) {
     return budget;
 }
 
-void resolvePoolBlockWeights(CacheConfig& config, const std::string& json, int64_t pp_size) {
+std::map<std::string, uint32_t> resolvePoolBlockWeights(const CacheConfig& config, const std::string& json) {
     if (json.empty()) {
-        return;
+        return {};
     }
     rapidjson::Document document;
     document.Parse<rapidjson::kParseValidateEncodingFlag>(json.data(), json.size());
@@ -125,31 +102,35 @@ void resolvePoolBlockWeights(CacheConfig& config, const std::string& json, int64
         RTP_LLM_CHECK_WITH_INFO(weights.emplace(tag, static_cast<uint32_t>(it->value.GetUint64())).second,
                                 "KV_CACHE_POOL_BLOCK_WEIGHTS has duplicate pool '%s'",
                                 tag.c_str());
-        const auto group = std::find_if(config.groups().begin(),
-                                        config.groups().end(),
-                                        [&](const GroupBase& candidate) { return candidate.tag == tag; });
-        if (group == config.groups().end()) {
-            /** PP accepts weight entries for pools outside the configured model. */
-            RTP_LLM_CHECK_WITH_INFO(pp_size > 1,
-                                    "KV_CACHE_POOL_BLOCK_WEIGHTS has unknown pool '%s' in merged target/draft topology",
-                                    tag.c_str());
-            continue;
-        }
-        RTP_LLM_CHECK_WITH_INFO(group->policy.memory_placement == CacheMemoryPlacement::DEVICE,
+        RTP_LLM_CHECK_WITH_INFO(
+            config.hasGroup(tag), "KV_CACHE_POOL_BLOCK_WEIGHTS has unknown pool '%s' in cache topology", tag.c_str());
+        const auto& group = config.group(tag);
+        RTP_LLM_CHECK_WITH_INFO(group.policy.memory_placement == CacheMemoryPlacement::DEVICE,
                                 "KV_CACHE_POOL_BLOCK_WEIGHTS pool '%s' must be DEVICE resident",
                                 tag.c_str());
-        RTP_LLM_CHECK_WITH_INFO(group->policy.explicit_block_num == 0,
+        RTP_LLM_CHECK_WITH_INFO(group.policy.explicit_block_num == 0,
                                 "KV_CACHE_POOL_BLOCK_WEIGHTS pool '%s' conflicts with explicit_block_num=%u",
                                 tag.c_str(),
-                                group->policy.explicit_block_num);
+                                group.policy.explicit_block_num);
     }
-    config.pool_block_weights = std::move(weights);
-    // Children have the merged logical topology, including empty target-only
-    // groups. Their physical views must publish the same pool capacities.
-    for (auto& sub : config.mtp_sub_configs) {
-        RTP_LLM_CHECK_WITH_INFO(sub != nullptr, "MTP cache configuration is null while resolving pool weights");
-        sub->pool_block_weights = config.pool_block_weights;
+    if (config.moduleCount() > 1) {
+        constexpr std::string_view draft_prefix = "mtp_";
+        for (const auto& group : config.topology(1).groups()) {
+            if (group.policy.memory_placement != CacheMemoryPlacement::DEVICE || group.policy.explicit_block_num > 0
+                || group.tag.compare(0, draft_prefix.size(), draft_prefix) != 0 || weights.count(group.tag) != 0) {
+                continue;
+            }
+            const auto target_tag = group.tag.substr(draft_prefix.size());
+            const auto target     = weights.find(target_tag);
+            RTP_LLM_CHECK_WITH_INFO(
+                target == weights.end() || target->second == 1 || config.moduleOfTag(target_tag) != kMainCacheModuleId,
+                "KV_CACHE_POOL_BLOCK_WEIGHTS requires an explicit weight for draft pool '%s' when target pool '%s' "
+                "has a non-default weight",
+                group.tag.c_str(),
+                target_tag.c_str());
+        }
     }
+    return weights;
 }
 
 std::pair<uint32_t, uint32_t> resolveSeqSizes(const ModelConfig& model_config, const KVCacheConfig& kv_cache_config) {
@@ -209,11 +190,11 @@ void validateAttentionMetadata(const ModelConfig& model_config) {
 
 SpecBuildContext makeSpecBuildContext(const ModelConfig&       model_config,
                                       const ParallelismConfig& parallelism_config,
-                                      uint32_t                 seq_size_per_block,
-                                      uint32_t                 kernel_tokens_per_block,
+                                      const KVCacheConfig&     kv_cache_config,
                                       int                      gen_num_per_cycle) {
     RTP_LLM_CHECK_WITH_INFO(
         gen_num_per_cycle >= 0, "cache config requires non-negative gen_num_per_cycle, got %d", gen_num_per_cycle);
+    const auto [seq_size_per_block, kernel_tokens_per_block] = resolveSeqSizes(model_config, kv_cache_config);
     SpecBuildContext ctx;
     ctx.dtype                   = MemoryEvaluationHelper::getDataTypeForCache(model_config);
     ctx.seq_size_per_block      = seq_size_per_block;
@@ -276,20 +257,37 @@ CacheGroupPolicy makeGroupPolicy(const KVCacheSpecDesc& desc, int sliding_window
     return policy;
 }
 
-void populateGroups(CacheConfig&                 config,
-                    const ModelConfig&           model_config,
-                    const SpecBuildContext&      ctx,
-                    const StageLayerRange&       range) {
+bool resolveLocalKvCacheSharding(const ModelConfig& model_config, const ParallelismConfig& parallelism_config) {
+    const auto& cp                     = parallelism_config.prefill_cp_config;
+    const bool  local_kv_cache_sharded = parallelism_config.tp_size > 1
+                                        && (model_config.use_page_rr_kv_cache
+                                            || (cp.kv_cache_sharded && (cp.is_enabled() || cp.is_prefill_enabled())
+                                                && parallelism_config.role_type != RoleType::DECODE));
+    RTP_LLM_CHECK_WITH_INFO(!local_kv_cache_sharded || cp.kv_cache_sharded,
+                            "local PageRR allocation requires kv_cache_sharded transport metadata");
+
+    return local_kv_cache_sharded;
+}
+
+}  // namespace
+
+std::shared_ptr<CacheTopology> CacheConfigCreator::createBasicConfig(const ModelConfig&      model_config,
+                                                                     const KVCacheConfig&    kv_cache_config,
+                                                                     const SpecBuildContext& ctx,
+                                                                     const LayerRange&       range) {
+    validateDescs(model_config, ctx.kernel_tokens_per_block);
+    validateAttentionMetadata(model_config);
+
     const auto& layer_descs = model_config.kv_cache_spec_descs;
     std::map<std::string, size_t> group_ids;
-    std::vector<GroupBase> groups;
-    std::vector<LayerBase> layers;
-    layers.reserve(range.size);
+    std::vector<GroupBase>        groups;
+    std::vector<LayerBase>        layers;
+    layers.reserve(layer_descs.size());
+    bool is_sparse                   = model_config.attn_config.is_sparse;
+    bool use_opaque_kv_cache_store   = false;
+    bool enable_linear_cache_reclaim = false;
     for (size_t layer_id = 0; layer_id < layer_descs.size(); ++layer_id) {
-        const bool is_local = layer_id >= range.begin && layer_id < range.end();
-        if (is_local) {
-            layers.push_back({static_cast<int>(layer_id - range.begin), {}});
-        }
+        layers.push_back({static_cast<int>(layer_id), {}});
         for (const auto& desc : layer_descs[layer_id]) {
             const auto spec     = SpecBuilder::build(desc, ctx);
             const auto policy   = makeGroupPolicy(desc, model_config.attn_config.sliding_window);
@@ -301,61 +299,146 @@ void populateGroups(CacheConfig&                 config,
                 RTP_LLM_CHECK_WITH_INFO(group.spec->fingerprint() == spec->fingerprint(),
                                         "cache tag=%s has multiple physical prototypes",
                                         desc.tag.c_str());
-                RTP_LLM_CHECK_WITH_INFO(CacheConfig::samePolicy(group.policy, policy),
+                RTP_LLM_CHECK_WITH_INFO(CacheConfig::samePolicy(group.policy, policy)
+                                            && group.policy.publish_hbm_events == policy.publish_hbm_events,
                                         "cache tag=%s has inconsistent policy",
                                         desc.tag.c_str());
             }
-            if (is_local) {
-                layers.back().group_tags.push_back(desc.tag);
+            layers.back().group_tags.push_back(desc.tag);
+            // A draft without local layers still advertises its cache-store layout.
+            if ((layer_id >= range.begin && layer_id < range.end()) || range.size == 0) {
+                use_opaque_kv_cache_store |=
+                    spec->type == KVCacheSpecType::OpaqueKV || spec->type == KVCacheSpecType::OpaqueState;
+                is_sparse |= spec->type == KVCacheSpecType::OpaqueKV;
             }
         }
     }
-    config.setTopology(std::move(groups), std::move(layers));
+
+    for (auto& group : groups) {
+        const uint32_t override_blocks =
+            group.policy.group_type == CacheGroupType::LINEAR ? kv_cache_config.linear_pool_blocks :
+            group.policy.group_type == CacheGroupType::SWA    ? kv_cache_config.swa_pool_blocks :
+                                                                0;
+        RTP_LLM_CHECK_WITH_INFO(override_blocks != 1
+                                    && override_blocks <= static_cast<uint32_t>(std::numeric_limits<int>::max()),
+                                "pool blocks for tag=%s must be 0 or in [2, INT_MAX]",
+                                group.tag.c_str());
+        if (override_blocks > 0 && group.policy.explicit_block_num == 0) {
+            group.policy.explicit_block_num     = override_blocks;
+            group.policy.charge_to_paged_budget = group.policy.memory_placement == CacheMemoryPlacement::DEVICE;
+        }
+    }
+
+    if (kv_cache_config.enable_linear_cache_reclaim) {
+        const bool has_linear = std::any_of(groups.begin(), groups.end(), [](const GroupBase& group) {
+            return group.policy.group_type == CacheGroupType::LINEAR;
+        });
+        // A FULL-only draft cannot inherit the target's recurrent-state reclaim setting.
+        if (has_linear) {
+            RTP_LLM_CHECK_WITH_INFO(
+                model_config.linear_attention_config.supports_history_state_reclaim,
+                "enable_linear_cache_reclaim requires model supports_history_state_reclaim");
+            for (const auto& group : groups) {
+                if (group.policy.group_type == CacheGroupType::LINEAR) {
+                    RTP_LLM_CHECK_WITH_INFO(
+                        group.cacheKeyTokenStride() == ctx.seq_size_per_block,
+                        "enable_linear_cache_reclaim requires LINEAR cache-key span to match the base span: "
+                        "tag=%s group_span=%zu base_span=%u",
+                        group.tag.c_str(),
+                        group.cacheKeyTokenStride(),
+                        ctx.seq_size_per_block);
+                }
+            }
+            RTP_LLM_CHECK_WITH_INFO(!ctx.parallelism_config->prefill_cp_config.kv_cache_sharded,
+                                    "enable_linear_cache_reclaim does not support CP-sharded KV cache");
+            enable_linear_cache_reclaim = true;
+        }
+    }
+
+    return CacheTopology::create(std::move(groups),
+                                 std::move(layers),
+                                 ctx.dtype,
+                                 model_config.attn_config.use_mla,
+                                 is_sparse,
+                                 enable_linear_cache_reclaim,
+                                 use_opaque_kv_cache_store);
 }
 
-CacheConfig createConfigFromDescs(const ModelConfig&       model_config,
-                                  const ParallelismConfig& parallelism_config,
-                                  const KVCacheConfig&     kv_cache_config,
-                                  int                      gen_num_per_cycle,
-                                  const StageLayerRange&   range) {
-    const auto [seq_size, kernel_seq_size] = resolveSeqSizes(model_config, kv_cache_config);
-    validateDescs(model_config, kernel_seq_size);
-    validateAttentionMetadata(model_config);
-    const auto ctx =
-        makeSpecBuildContext(model_config, parallelism_config, seq_size, kernel_seq_size, gen_num_per_cycle);
-    CacheConfig config;
-    config.dtype                   = ctx.dtype;
-    config.layer_num               = range.size;
-    config.global_layer_begin      = range.begin;
+namespace {
+
+CacheConfig makeCacheConfig(std::vector<std::shared_ptr<CacheTopology>> modules,
+                            std::vector<LayerRange>                     local_module_ranges,
+                            uint32_t                                    seq_size_per_block,
+                            bool                                        local_kv_cache_sharded,
+                            const ModelConfig&                          model_config,
+                            const KVCacheConfig&                        kv_cache_config) {
+    RTP_LLM_CHECK_WITH_INFO(kv_cache_config.reuse_cache_tail_blocks > 0, "reuse_cache_tail_blocks must be positive");
+    CacheConfig config(std::move(modules), std::move(local_module_ranges));
+    config.seq_size_per_block      = seq_size_per_block;
+    config.local_kv_cache_sharded  = local_kv_cache_sharded;
+    config.reuse_cache_tail_blocks = kv_cache_config.reuse_cache_tail_blocks;
     config.cache_min_replay_tokens = std::max(1, model_config.cache_min_replay_tokens);
     config.cache_key_hash_seed     = model_config.cache_key_hash_seed;
+    config.validateCrossModuleInvariants();
+    return config;
+}
 
-    const auto& cp = parallelism_config.prefill_cp_config;
-    config.local_kv_cache_sharded =
-        parallelism_config.tp_size > 1
-        && (model_config.use_page_rr_kv_cache
-            || (cp.kv_cache_sharded && (cp.is_enabled() || cp.is_prefill_enabled())
-                && parallelism_config.role_type != RoleType::DECODE));
-    RTP_LLM_CHECK_WITH_INFO(!config.local_kv_cache_sharded || cp.kv_cache_sharded,
-                            "local PageRR allocation requires kv_cache_sharded transport metadata");
-
-    config.seq_size_per_block = seq_size;
-    config.use_mla            = model_config.attn_config.use_mla;
-    config.is_sparse          = model_config.attn_config.is_sparse;
-    populateGroups(config, model_config, ctx, range);
-    for (const auto& group : config.topology().groups()) {
-        const bool opaque =
-            group.spec->type == KVCacheSpecType::OpaqueKV || group.spec->type == KVCacheSpecType::OpaqueState;
-        /** The first decode allocation decides reuse for all cache groups in the request. */
-        config.disable_decode_first_malloc_device_reuse |= opaque;
-        if (config.layerIdsForGroup(group.tag).empty()) {
+LinearReplayPlan linearReplayPlan(const CacheTopology&                             main_topology,
+                                  const ModelConfig&                               model_config,
+                                  const ParallelismConfig&                         parallelism_config,
+                                  const RuntimeConfig&                             runtime_config,
+                                  const std::optional<SpeculativeExecutionConfig>& sp_config,
+                                  bool                                             is_mtp) {
+    LinearReplayPlan plan;
+    if (!runtime_config.enable_linear_replay || !is_mtp || parallelism_config.pp_size > 1
+        || parallelism_config.role_type == RoleType::PREFILL || !sp_config || sp_config->gen_num_per_cycle <= 0
+        || (sp_config->type != SP_TYPE_MTP && sp_config->type != SP_TYPE_EAGLE && sp_config->type != SP_TYPE_EAGLE3)) {
+        return plan;
+    }
+    std::vector<std::string> group_tags;
+    size_t           layer_count = 0;
+    for (const auto& group : main_topology.groups()) {
+        if (group.policy.group_type != CacheGroupType::LINEAR || group.spec->type != KVCacheSpecType::LinearAttention
+            || group.policy.memory_placement != CacheMemoryPlacement::DEVICE) {
             continue;
         }
-        config.use_typed_cache_regions |= opaque;
-        config.use_opaque_kv_cache_store |= opaque;
-        config.is_sparse |= group.spec->type == KVCacheSpecType::OpaqueKV;
+        const auto target_layers = main_topology.layerIdsForGroup(group.tag).size();
+        if (target_layers > 0) {
+            group_tags.push_back(group.tag);
+            layer_count += target_layers;
+        }
     }
-    return config;
+    if (group_tags.empty()) {
+        return plan;
+    }
+#if !USING_CUDA || USE_PPU
+    // Replay kernels are CUDA-only; retain the normal LINEAR cache path elsewhere.
+    return plan;
+#endif
+    const int64_t slot_count =
+        runtime_config.use_batch_decode_scheduler ?
+            std::max(runtime_config.max_generate_batch_size,
+                     runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size) :
+            runtime_config.max_generate_batch_size;
+    RTP_LLM_CHECK_WITH_INFO(slot_count > 0 && slot_count <= std::numeric_limits<int>::max(),
+                            "LINEAR replay requires a positive slot count fitting int");
+    RTP_LLM_CHECK_WITH_INFO(sp_config->gen_num_per_cycle < std::numeric_limits<int>::max(),
+                            "LINEAR replay verify width overflows int");
+    const auto& linear = model_config.linear_attention_config;
+    const auto  tp     = std::max<int64_t>(1, parallelism_config.get_attn_tp_size());
+    RTP_LLM_CHECK_WITH_INFO(linear.linear_num_key_heads > 0 && linear.linear_num_value_heads > 0
+                                && linear.linear_num_key_heads % tp == 0 && linear.linear_num_value_heads % tp == 0,
+                            "LINEAR replay requires head counts divisible by attention TP");
+    RTP_LLM_CHECK_WITH_INFO(linear.linear_conv_kernel_dim > 1, "LINEAR replay requires convolution history");
+    return LinearReplayPlan::create(std::move(group_tags),
+                                    slot_count,
+                                    sp_config->gen_num_per_cycle + 1,
+                                    {linear.linear_num_key_heads / tp, linear.linear_key_head_dim},
+                                    {linear.linear_num_value_heads / tp, linear.linear_value_head_dim},
+                                    linear.replay_vector_gate,
+                                    linear.conv_state_dtype,
+                                    layer_count);
+    return plan;
 }
 
 }  // namespace
@@ -378,92 +461,20 @@ uint32_t maxKVCacheBlockNumForBudget(size_t total_budget_bytes, const KVCacheBlo
     return low;
 }
 
-CacheConfig CacheConfigCreator::createBasicConfig(const ModelConfig&       model_config,
-                                                  const ParallelismConfig& parallelism_config,
-                                                  const KVCacheConfig&     kv_cache_config,
-                                                  int                      gen_num_per_cycle,
-                                                  const StageLayerRange&   range) {
-    auto config =
-        createConfigFromDescs(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, range);
-    RTP_LLM_CHECK_WITH_INFO(kv_cache_config.reuse_cache_tail_blocks > 0, "reuse_cache_tail_blocks must be positive");
-    config.reuse_cache_tail_blocks = kv_cache_config.reuse_cache_tail_blocks;
-    {
-        auto groups = config.topology().groups();
-        for (auto& group : groups) {
-            const uint32_t override_blocks =
-                group.policy.group_type == CacheGroupType::LINEAR ? kv_cache_config.linear_pool_blocks :
-                group.policy.group_type == CacheGroupType::SWA    ? kv_cache_config.swa_pool_blocks :
-                                                                    0;
-            RTP_LLM_CHECK_WITH_INFO(override_blocks != 1
-                                        && override_blocks <= static_cast<uint32_t>(std::numeric_limits<int>::max()),
-                                    "pool blocks for tag=%s must be 0 or in [2, INT_MAX]",
-                                    group.tag.c_str());
-            if (override_blocks > 0 && group.policy.explicit_block_num == 0) {
-                group.policy.explicit_block_num     = override_blocks;
-                group.policy.charge_to_paged_budget = group.policy.memory_placement == CacheMemoryPlacement::DEVICE;
-            }
-        }
-        config.setTopology(std::move(groups), config.topology().layers());
-    }
-    if (!kv_cache_config.enable_linear_cache_reclaim) {
-        return config;
-    }
-    const auto& groups     = config.topology().groups();
-    const bool  has_linear = std::any_of(groups.begin(), groups.end(), [](const GroupBase& group) {
-        return group.policy.group_type == CacheGroupType::LINEAR;
-    });
-    // Target and draft models share KVCacheConfig. A FULL-only draft has no
-    // recurrent state to reclaim and must not inherit the target capability.
-    if (!has_linear) {
-        return config;
-    }
-    RTP_LLM_CHECK_WITH_INFO(model_config.linear_attention_config.supports_history_state_reclaim,
-                            "enable_linear_cache_reclaim requires model supports_history_state_reclaim");
-    for (const auto& group : groups) {
-        if (group.policy.group_type == CacheGroupType::LINEAR) {
-            RTP_LLM_CHECK_WITH_INFO(
-                group.cacheKeyTokenStride() == config.seq_size_per_block,
-                "enable_linear_cache_reclaim requires LINEAR cache-key span to match the base span: "
-                "tag=%s group_span=%zu base_span=%zu",
-                group.tag.c_str(),
-                group.cacheKeyTokenStride(),
-                config.seq_size_per_block);
-        }
-    }
-    RTP_LLM_CHECK_WITH_INFO(!parallelism_config.prefill_cp_config.kv_cache_sharded,
-                            "enable_linear_cache_reclaim does not support CP-sharded KV cache");
-    config.enable_linear_cache_reclaim = true;
-    return config;
-}
-
-CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       model_config,
-                                                   const ParallelismConfig& parallelism_config,
-                                                   int                      gen_num_per_cycle) {
-    KVCacheConfig options;
-    options.seq_size_per_block        = 0;
-    options.kernel_seq_size_per_block = 0;
-    return createWarmupConfig(model_config, parallelism_config, options, gen_num_per_cycle);
-}
-
-CacheConfig CacheConfigCreator::createMainModelCacheConfig(const ModelConfig&       model_config,
-                                                           const ParallelismConfig& parallelism_config,
-                                                           const KVCacheConfig&     kv_cache_config,
-                                                           int                      gen_num_per_cycle) {
-    const auto range = stageLayerRange(parallelism_config, parallelism_config.pp_rank, model_config.num_layers);
-    return createBasicConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, range);
-}
-
 CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       model_config,
                                                    const ParallelismConfig& parallelism_config,
                                                    const KVCacheConfig&     kv_cache_config,
                                                    int                      gen_num_per_cycle) {
-    auto config = createMainModelCacheConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
-    config.finalizeBlockNums(2, RuntimeConfig{});
-    auto groups = config.topology().groups();
-    for (auto& group : groups) {
-        group.block_num = 2;
-    }
-    config.setTopology(std::move(groups), config.topology().layers());
+    auto       ranges   = ppStageModuleLayerRanges(parallelism_config, model_config.num_layers);
+    const auto ctx      = makeSpecBuildContext(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
+    const auto topology = createBasicConfig(model_config, kv_cache_config, ctx, ranges.front());
+    auto       config   = makeCacheConfig({topology},
+                                  std::move(ranges),
+                                  ctx.seq_size_per_block,
+                                  resolveLocalKvCacheSharding(model_config, parallelism_config),
+                                  model_config,
+                                  kv_cache_config);
+    config.setBlockNums([](const GroupBase&) { return 2u; });
     return config;
 }
 
@@ -473,31 +484,50 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
                                              const std::optional<SpeculativeExecutionConfig>& sp_config,
                                              const ModelConfig*                               draft_model_config,
                                              bool                                             is_mtp,
-                                             bool                                             is_eagle) {
+                                             const RuntimeConfig*                             runtime_config) {
     RTP_LLM_CHECK_WITH_INFO(draft_model_config == nullptr || sp_config.has_value(),
                             "draft cache configuration requires speculative execution configuration");
+    // Main state-ring geometry must agree even on PP stages without a local draft.
+    const bool has_speculative_round =
+        draft_model_config != nullptr
+        || (parallelism_config.pp_size > 1 && sp_config && sp_config->type != SP_TYPE_NONE);
     RTP_LLM_CHECK_WITH_INFO(
-        draft_model_config == nullptr
+        !has_speculative_round
             || (sp_config->gen_num_per_cycle >= 0 && sp_config->gen_num_per_cycle <= std::numeric_limits<int>::max()),
         "draft proposal token count must fit a non-negative int");
-    const int  gen_num_per_cycle  = draft_model_config != nullptr ? sp_config->gen_num_per_cycle : 0;
-    auto config = createMainModelCacheConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
+    const int gen_num_per_cycle = has_speculative_round ? sp_config->gen_num_per_cycle : 0;
+
+    const auto draft_layers =
+        draft_model_config ? std::optional<int64_t>{draft_model_config->num_layers} : std::nullopt;
+    auto       ranges   = ppStageModuleLayerRanges(parallelism_config, model_config.num_layers, draft_layers);
+    const auto main_ctx = makeSpecBuildContext(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
+    const auto local_kv_cache_sharded = resolveLocalKvCacheSharding(model_config, parallelism_config);
+
+    std::vector<std::shared_ptr<CacheTopology>> modules;
+    modules.push_back(createBasicConfig(model_config, kv_cache_config, main_ctx, ranges[0]));
     if (draft_model_config != nullptr) {
-        const auto layout = RankLayout::fromParallelismConfig(parallelism_config);
-        RTP_LLM_CHECK_WITH_INFO(layout.isLastStage(), "draft cache configuration is only valid on the last PP stage");
-        const StageLayerRange draft_range{0, static_cast<uint32_t>(draft_model_config->num_layers)};
-        auto                  draft =
-            createBasicConfig(*draft_model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, draft_range);
-        // DSpARK/DFlash are single multi-layer block-draft models; gamma is
-        // the proposal width, not a count of independent one-layer modules.
-        int num_mtp_modules = is_mtp && !is_eagle && !isBlockDraftType(sp_config->type) ? gen_num_per_cycle : 1;
-        RTP_LLM_CHECK_WITH_INFO(num_mtp_modules > 0, "draft cache configuration requires at least one module");
-        config.mtp_sub_configs.reserve(static_cast<size_t>(num_mtp_modules));
-        for (int module = 0; module < num_mtp_modules; ++module) {
-            config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, module, config.layer_num));
-        }
+        const auto draft_ctx =
+            makeSpecBuildContext(*draft_model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
+        const auto draft_sharded = resolveLocalKvCacheSharding(*draft_model_config, parallelism_config);
+        RTP_LLM_CHECK_WITH_INFO(local_kv_cache_sharded == draft_sharded,
+                                "target and MTP must use the same local KV cache layout");
+        RTP_LLM_CHECK_WITH_INFO(main_ctx.seq_size_per_block == draft_ctx.seq_size_per_block,
+                                "target cache-key block span %zu differs from the independently parsed MTP span %zu",
+                                static_cast<size_t>(main_ctx.seq_size_per_block),
+                                static_cast<size_t>(draft_ctx.seq_size_per_block));
+        modules.push_back(createBasicConfig(*draft_model_config, kv_cache_config, draft_ctx, ranges[1]));
     }
-    resolvePoolBlockWeights(config, kv_cache_config.kv_cache_pool_block_weights, parallelism_config.pp_size);
+
+    auto config = makeCacheConfig(std::move(modules),
+                                  std::move(ranges),
+                                  main_ctx.seq_size_per_block,
+                                  local_kv_cache_sharded,
+                                  model_config,
+                                  kv_cache_config);
+    config.pool_block_weights = resolvePoolBlockWeights(config, kv_cache_config.kv_cache_pool_block_weights);
+    if (runtime_config != nullptr) {
+        configureLinearReplay(config, model_config, parallelism_config, *runtime_config, sp_config, is_mtp);
+    }
     return config;
 }
 
@@ -507,58 +537,8 @@ void CacheConfigCreator::configureLinearReplay(CacheConfig&                     
                                                const RuntimeConfig&                             runtime_config,
                                                const std::optional<SpeculativeExecutionConfig>& sp_config,
                                                bool                                             is_mtp) {
-    if (!runtime_config.enable_linear_replay || !is_mtp || parallelism_config.pp_size > 1
-        || parallelism_config.role_type == RoleType::PREFILL || !sp_config || sp_config->gen_num_per_cycle <= 0
-        || (sp_config->type != SP_TYPE_MTP && sp_config->type != SP_TYPE_EAGLE && sp_config->type != SP_TYPE_EAGLE3)) {
-        return;
-    }
-    std::vector<int> group_ids;
-    size_t           layer_count = 0;
-    for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
-        const auto& group = config.groups()[group_id];
-        if (group.policy.group_type != CacheGroupType::LINEAR || group.spec->type != KVCacheSpecType::LinearAttention
-            || group.policy.memory_placement != CacheMemoryPlacement::DEVICE) {
-            continue;
-        }
-        const auto layers        = config.layerIdsForGroup(group.tag);
-        const auto target_layers = std::count_if(layers.begin(), layers.end(), [&](int layer) {
-            return layer >= 0 && static_cast<uint32_t>(layer) < config.layer_num;
-        });
-        if (target_layers > 0) {
-            group_ids.push_back(static_cast<int>(group_id));
-            layer_count += static_cast<size_t>(target_layers);
-        }
-    }
-    if (group_ids.empty()) {
-        return;
-    }
-#if !USING_CUDA || USE_PPU
-    // Replay kernels are CUDA-only; retain the normal LINEAR cache path elsewhere.
-    return;
-#endif
-    const int64_t slot_count =
-        runtime_config.use_batch_decode_scheduler ?
-            std::max(runtime_config.max_generate_batch_size,
-                     runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size) :
-            runtime_config.max_generate_batch_size;
-    RTP_LLM_CHECK_WITH_INFO(slot_count > 0 && slot_count <= std::numeric_limits<int>::max(),
-                            "LINEAR replay requires a positive slot count fitting int");
-    RTP_LLM_CHECK_WITH_INFO(sp_config->gen_num_per_cycle < std::numeric_limits<int>::max(),
-                            "LINEAR replay verify width overflows int");
-    const auto& linear = model_config.linear_attention_config;
-    const auto  tp     = std::max<int64_t>(1, parallelism_config.get_attn_tp_size());
-    RTP_LLM_CHECK_WITH_INFO(linear.linear_num_key_heads > 0 && linear.linear_num_value_heads > 0
-                                && linear.linear_num_key_heads % tp == 0 && linear.linear_num_value_heads % tp == 0,
-                            "LINEAR replay requires head counts divisible by attention TP");
-    RTP_LLM_CHECK_WITH_INFO(linear.linear_conv_kernel_dim > 1, "LINEAR replay requires convolution history");
-    config.linear_replay = LinearReplayPlan::create(std::move(group_ids),
-                                                    slot_count,
-                                                    sp_config->gen_num_per_cycle + 1,
-                                                    {linear.linear_num_key_heads / tp, linear.linear_key_head_dim},
-                                                    {linear.linear_num_value_heads / tp, linear.linear_value_head_dim},
-                                                    linear.replay_vector_gate,
-                                                    linear.conv_state_dtype,
-                                                    layer_count);
+    config.linear_replay = linearReplayPlan(
+        config.mainTopology(), model_config, parallelism_config, runtime_config, sp_config, is_mtp);
 }
 
 uint32_t CacheConfigCreator::computeLocalBlockNum(const CacheConfig&                               config,
@@ -569,8 +549,10 @@ uint32_t CacheConfigCreator::computeLocalBlockNum(const CacheConfig&            
                                                   const std::optional<WarmUpResult>&               warm_up_result,
                                                   const std::optional<SpeculativeExecutionConfig>& sp_config,
                                                   BlockTreeCrcWorkspacePlan*                       crc_plan) {
-    if (crc_plan)
+    config.validateCrossModuleInvariants();
+    if (crc_plan) {
         *crc_plan = {};
+    }
     uint32_t block_num = 0;
     if (kv_cache_config.test_block_num > 0) {
         RTP_LLM_LOG_INFO("KVCacheConfig explicitly specified baseline kv cache block num %d",
@@ -644,7 +626,7 @@ uint32_t CacheConfigCreator::computeLocalBlockNum(const CacheConfig&            
     RTP_LLM_LOG_INFO("cache layout created: baseline_blocks=%u, baseline_token_span=%lu, draft_modules=%zu",
                      block_num,
                      kv_cache_seq_len,
-                     config.mtp_sub_configs.size());
+                     config.moduleCount() - 1);
     if (kv_cache_seq_len < static_cast<uint64_t>(model_config.max_seq_len)) {
         RTP_LLM_LOG_WARNING("cache baseline token span %lu is below max_seq_len %ld (before per-pool block weights)",
                             kv_cache_seq_len,
@@ -695,31 +677,36 @@ CacheConfigCreator::sizingSignature(const CacheConfig& config, uint32_t baseline
             value >>= 8;
         }
     };
-    number(1);  // Signature format version.
-    // Main #1574's tail-retention knob replaces the old linear_step sizing
-    // input in the cross-rank sizing signature.
-    number(static_cast<uint64_t>(config.reuse_cache_tail_blocks));
-    number(config.groups().size());
-    for (const auto& group : config.groups()) {
-        number(group.tag.size());
-        for (unsigned char character : group.tag) {
-            byte(character);
-        }
-        const auto& policy = group.policy;
-        number(static_cast<uint64_t>(policy.group_type));
-        number(policy.explicit_block_num);
-        number(policy.charge_to_paged_budget);
-        number(static_cast<uint64_t>(policy.memory_placement));
-        number(policy.enable_prefix_reuse);
-        number(policy.reservable);
-        number(policy.active_tail_blocks);
-        number(policy.validate_tail_blocks);
-        number(static_cast<uint64_t>(policy.cp_mapping));
-        number(static_cast<uint64_t>(policy.cp_slice));
-        number(policy.sliding_window_size);
-        number(config.blockWeight(group.tag));
-        if (baseline > 0) {
-            number(config.layerIdsForGroup(group.tag).empty() ? 0 : config.blockNumForGroup(group, baseline));
+    number(3);  // Signature v3 includes tags with no local backing at zero baseline capacity.
+    number(config.moduleCount());
+    for (size_t module_id = 0; module_id < config.moduleCount(); ++module_id) {
+        const auto& module_topology = config.topology(module_id);
+        // Encode the shared reuse-tail policy in each slot for signature compatibility.
+        number(static_cast<uint64_t>(config.reuse_cache_tail_blocks));
+        number(module_topology.enable_linear_cache_reclaim);
+        number(config.backedModuleLayerRange(module_id).size == 0);
+        number(module_topology.groups().size());
+        for (const auto& group : module_topology.groups()) {
+            number(group.tag.size());
+            for (unsigned char character : group.tag) {
+                byte(character);
+            }
+            const auto& policy = group.policy;
+            number(static_cast<uint64_t>(policy.group_type));
+            number(policy.explicit_block_num);
+            number(policy.charge_to_paged_budget);
+            number(static_cast<uint64_t>(policy.memory_placement));
+            number(policy.enable_prefix_reuse);
+            number(policy.reservable);
+            number(policy.active_tail_blocks);
+            number(policy.validate_tail_blocks);
+            number(static_cast<uint64_t>(policy.cp_mapping));
+            number(static_cast<uint64_t>(policy.cp_slice));
+            number(policy.sliding_window_size);
+            number(config.blockWeight(group.tag));
+            if (baseline > 0) {
+                number(config.backedLayerIdsForGroup(group.tag).empty() ? 0 : config.blockNumForGroup(group, baseline));
+            }
         }
     }
     SizingSignature result{};

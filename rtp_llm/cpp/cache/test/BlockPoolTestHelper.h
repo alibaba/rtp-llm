@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include <cstdint>
 #include <numeric>
 #include "rtp_llm/cpp/cache/CacheConfig.h"
@@ -83,18 +84,19 @@ inline DeviceBlockPoolConfig createTestConfig(size_t   k_block_stride_bytes = 51
     auto               spec      = createTestKvCacheSpec(
         kLayerNum, dtype, local_head_num_kv, seq_size_per_block, k_block_stride_bytes, v_block_stride_bytes);
     CacheConfig cache_config;
-    cache_config.layer_num          = kLayerNum;
-    cache_config.dtype              = dtype;
-    cache_config.seq_size_per_block = seq_size_per_block;
+    cache_config.seq_size_per_block    = seq_size_per_block;
     std::vector<int> layer_ids(kLayerNum);
     std::iota(layer_ids.begin(), layer_ids.end(), 0);
-    cache_config.fromGroupedSpecs({spec}, {layer_ids}, {CacheGroupType::FULL}, {"default"});
+    test::setGroupedSpecs(
+        cache_config, {spec}, static_cast<uint32_t>(kLayerNum), {layer_ids}, {CacheGroupType::FULL}, {"default"});
+    ::rtp_llm::test::setTestModuleAttributes(cache_config, dtype);
     test::setGroupBlockLayout(cache_config,
                               {"default"},
                               {kBlockNum},
                               {k_block_stride_bytes + v_block_stride_bytes},
                               {k_scale_stride_bytes + v_scale_stride_bytes});
-    return DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+    return DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config,
+                                                             cache_config.mainTopology().groups().front());
 }
 
 inline void createDevice() {

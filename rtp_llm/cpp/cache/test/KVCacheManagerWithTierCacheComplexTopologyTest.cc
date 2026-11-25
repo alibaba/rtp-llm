@@ -48,7 +48,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
     for (const auto& group_set : cache->groupSets()) {
         ASSERT_NE(group_set, nullptr);
         for (const auto& tag : group_set->groupTags()) {
-            const auto type = cache_config_.topology().group(tag).policy.group_type;
+            const auto type = cache_config_.group(tag).policy.group_type;
             if (type == CacheGroupType::FULL) {
                 saw_full = true;
                 EXPECT_TRUE(cp_mapper->blockRoundRobinGroup(cache_config_, tag));

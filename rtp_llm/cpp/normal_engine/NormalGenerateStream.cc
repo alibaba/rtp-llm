@@ -614,7 +614,7 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
             // Match the established PD aux contract: top-level reuse follows
             // Prefill for single-group caches; multi-group caches may expose
             // the longer proven Decode reuse phase.
-            side_data.prefill_use_independent_block_pools = rc.cache_manager->cacheConfig().groupNums() > 1;
+            side_data.prefill_use_independent_block_pools = rc.cache_manager->cacheConfig().allGroupNums() > 1;
             // Chunk advancement changes the execution cursor, not the cache hit.
             side_data.total_reuse_len  = initialReuseLength();
             side_data.writeback_first_use_len = writebackFirstUseLength();

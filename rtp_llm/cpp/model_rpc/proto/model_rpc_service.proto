@@ -855,7 +855,7 @@ message TransferRoutePB {
     int32 partition_count = 4;
     int32 partition_id = 5;
 
-    // This side's CP byte slice, fed to CPSlotMapper::sliceBlockForPeer.
+    // This side's CP byte slice, fed to LayerCacheBufferUtil::buildKeyBlockInfosSliced.
     // slice_mode mirrors CpBlockSliceMode: 0=NONE, 1=EQUAL_BYTES, 2=PAYLOAD_BYTES.
     int32 slice_mode = 6;
     int32 slice_count = 7;

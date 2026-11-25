@@ -66,6 +66,8 @@ struct CacheGroupPolicy {
     int sliding_window_size = 0;
     // Share one state bank across logical blocks during chunked prefill.
     bool shared_chunk_state = false;
+    // HBM visibility is independent of the fingerprint used for cache reuse.
+    bool publish_hbm_events = true;
 
     std::string policyFingerprint() const {
         std::ostringstream oss;
@@ -190,10 +192,9 @@ inline bool cacheGroupPublishesPrefixChain(const CacheGroupPolicy& policy) {
     return cacheGroupParticipatesInBlockTree(policy) && policy.active_tail_blocks == 0;
 }
 
-// Reusable groups report their own resident components. Tag exclusions and
-// memory placement are validated before attaching to the cache tree.
 inline bool cacheGroupPublishesEvents(const CacheGroupPolicy& policy) {
-    return policy.enable_prefix_reuse;
+    return policy.enable_prefix_reuse && policy.memory_placement == CacheMemoryPlacement::DEVICE
+           && policy.publish_hbm_events;
 }
 
 }  // namespace rtp_llm

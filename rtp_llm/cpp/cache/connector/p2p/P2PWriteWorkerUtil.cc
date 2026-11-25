@@ -9,6 +9,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <set>
 
 namespace rtp_llm {
@@ -156,7 +157,7 @@ ErrorInfo buildWriteUnits(const std::string&                          unique_key
     const auto reject = [](const std::string& message) {
         return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, message);
     };
-    if (!config.topology || !converter || unique_key.empty() || deadline_ms <= currentTimeMs()) {
+    if (!config.cache_config || !converter || unique_key.empty() || deadline_ms <= currentTimeMs()) {
         return reject("write request has no topology, key, converter, or live deadline");
     }
     std::set<int>                  route_ids;
@@ -171,16 +172,20 @@ ErrorInfo buildWriteUnits(const std::string&                          unique_key
         }
         for (const auto& buffer : route.layer_buffers) {
             if (!buffer || buffer->getLayerId() < 0
-                || static_cast<size_t>(buffer->getLayerId()) >= config.topology->layers().size()
                 || buffer->cacheTag() != route.cache_tag || buffer->blockIdMap().empty()) {
                 return reject("write route has invalid layer, tag, or key/block pairs");
             }
-            const auto& tags = config.topology->layer(buffer->getLayerId()).group_tags;
-            if (std::find(tags.begin(), tags.end(), buffer->cacheTag()) == tags.end()) {
+            const auto& config_cache = *config.cache_config;
+            if (!config_cache.hasGroup(buffer->cacheTag())) {
+                return reject("write tag does not belong to layer");
+            }
+            const auto global =
+                p2pWireLayerId(config_cache, config_cache.moduleOfTag(buffer->cacheTag()), buffer->getLayerId());
+            if (!global || !p2pModuleLayerId(&config_cache, buffer->cacheTag(), *global, P2PLayerIdSpace::Wire)) {
                 return reject("write tag does not belong to layer");
             }
             const auto key = P2PKeyUtil::makeWriteBackRouteLayerKey(unique_key,
-                                                                    config.global_layer_begin + buffer->getLayerId(),
+                                                                    *global,
                                                                     buffer->cacheTag(),
                                                                     route.route_id,
                                                                     worker_plan.plan_digest);
@@ -195,7 +200,7 @@ ErrorInfo buildWriteUnits(const std::string&                          unique_key
             WriteTransferUnit unit;
             unit.key = key;
             try {
-                const auto& spec = config.topology->group(buffer->cacheTag()).spec;
+                const auto& spec = config.cache_config->group(buffer->cacheTag()).spec;
                 if (spec && spec->type == KVCacheSpecType::LinearAttention && route.partition.count != 1) {
                     return reject("LINEAR asymmetric TP requires a state-aware partition layout");
                 }

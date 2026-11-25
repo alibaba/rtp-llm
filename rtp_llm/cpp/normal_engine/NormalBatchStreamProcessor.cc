@@ -1,6 +1,8 @@
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/HiddenStateCapturePolicy.h"
 
+#include <algorithm>
+
 namespace rtp_llm {
 
 NormalBatchStreamProcessor::NormalBatchStreamProcessor(
@@ -8,6 +10,7 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     const PDSepConfig&                 pd_sep_config,
     const ProfilingDebugLoggingConfig& profiling_debug_logging_config,
     const CacheConfig&                 cache_config,
+    size_t                             module_id,
     bool                               warm_up,
     int                                async_worker_count,
     kmonitor::MetricsReporterPtr        capture_metrics_reporter) {
@@ -19,34 +22,8 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     model_input_gatherer_config_.has_engram              = !model_config.attn_config.v41_kv_source_layer_ids.empty();
     model_input_gatherer_config_.mm_position_ids_style =
         static_cast<PositionIdsStyle>(model_config.mm_model_config.mm_position_ids_style);
-    model_input_gatherer_config_.position_id_len_factor     = model_config.attn_config.rope_config.index_factor;
-    model_input_gatherer_config_.role_type                  = pd_sep_config.role_type;
-    model_input_gatherer_config_.block_stride_bytes         = 0;
-    model_input_gatherer_config_.scale_stride_bytes         = 0;
-    model_input_gatherer_config_.seq_size_per_block         = cache_config.seq_size_per_block;
-    model_input_gatherer_config_.kernel_seq_size_per_block  = cache_config.seq_size_per_block;
-    model_input_gatherer_config_.kernel_blocks_per_kv_block = 1;
-    model_input_gatherer_config_.kv_cache_group_nums        = cache_config.groupNums();
-    model_input_gatherer_config_.use_opaque_kv_cache_store  = cache_config.use_opaque_kv_cache_store;
-    if (model_input_gatherer_config_.kv_cache_group_nums > 0) {
-        // Scalar layout metadata is meaningful only for a single group.
-        // Multi-group consumers read their tagged specs and block tables.
-        model_input_gatherer_config_.kernel_seq_size_per_block = 0;
-        if (cache_config.groupNums() == 1) {
-            const auto& group                                      = cache_config.topology().groups().front();
-            model_input_gatherer_config_.block_stride_bytes        = group.kvBlockStrideBytes();
-            model_input_gatherer_config_.scale_stride_bytes        = group.kvScaleStrideBytes();
-            model_input_gatherer_config_.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
-        }
-        model_input_gatherer_config_.kernel_blocks_per_kv_block = cache_config.topology().maxKernelBlocksPerKvBlock();
-        const auto& topology_groups                             = cache_config.topology().groups();
-        model_input_gatherer_config_.kv_cache_group_types.reserve(topology_groups.size());
-        model_input_gatherer_config_.kv_cache_group_tags = cache_config.groupTags();
-        for (const auto& group : topology_groups) {
-            model_input_gatherer_config_.kv_cache_group_types.push_back(group.policy.group_type);
-        }
-    }
-    model_input_gatherer_config_.warm_up                 = warm_up;
+    model_input_gatherer_config_.position_id_len_factor = model_config.attn_config.rope_config.index_factor;
+    model_input_gatherer_config_.role_type              = pd_sep_config.role_type;
     model_input_gatherer_config_.enable_hidden_state_capture =
         !selectHiddenStateCaptureLayerIds(HiddenStateCaptureModelRole::TARGET,
                                           pd_sep_config.role_type,
@@ -55,6 +32,32 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
              .empty();
     model_input_gatherer_config_.capture_metrics_reporter =
         model_input_gatherer_config_.enable_hidden_state_capture ? capture_metrics_reporter : nullptr;
+
+    const auto& topology                                   = cache_config.topologyPtr(module_id);
+    model_input_gatherer_config_.use_opaque_kv_cache_store = topology && topology->use_opaque_kv_cache_store;
+
+    const auto groups                               = cache_config.allGroups();
+    model_input_gatherer_config_.seq_size_per_block  = cache_config.seq_size_per_block;
+    model_input_gatherer_config_.kv_cache_group_nums = groups.size();
+    model_input_gatherer_config_.kv_cache_group_tags.reserve(groups.size());
+    model_input_gatherer_config_.kv_cache_group_types.reserve(groups.size());
+    for (const GroupBase& group : groups) {
+        model_input_gatherer_config_.kv_cache_group_tags.push_back(group.tag);
+        model_input_gatherer_config_.kv_cache_group_types.push_back(group.policy.group_type);
+        model_input_gatherer_config_.kernel_blocks_per_kv_block =
+            std::max(model_input_gatherer_config_.kernel_blocks_per_kv_block, group.kernelBlocksPerKvBlock());
+    }
+
+    // Multi-group models take layout metadata from tagged specs and block tables.
+    if (groups.empty()) {
+        model_input_gatherer_config_.kernel_seq_size_per_block = cache_config.seq_size_per_block;
+    } else if (groups.size() == 1) {
+        const auto& group                                      = groups.front().get();
+        model_input_gatherer_config_.block_stride_bytes        = group.kvBlockStrideBytes();
+        model_input_gatherer_config_.scale_stride_bytes        = group.kvScaleStrideBytes();
+        model_input_gatherer_config_.kernel_seq_size_per_block = group.kernelSeqSizePerBlock();
+    }
+    model_input_gatherer_config_.warm_up                 = warm_up;
     model_input_gatherer_config_.enable_detail_log       = profiling_debug_logging_config.enable_detail_log;
     model_input_gatherer_config_.enable_model_inputs_log = profiling_debug_logging_config.enable_model_inputs_log;
 

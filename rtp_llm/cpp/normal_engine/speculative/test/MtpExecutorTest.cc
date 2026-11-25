@@ -1074,6 +1074,7 @@ public:
         };
         configure_cache_model(score_cache_model_config);
         configure_cache_model(propose_cache_model_config);
+        test::declareModuleScopedTags(propose_cache_model_config);
 
         auto cache_sp_config              = sp_config;
         cache_sp_config.gen_num_per_cycle = 1;
@@ -1082,8 +1083,7 @@ public:
                                                              test_kv_cache_config,
                                                              cache_sp_config,
                                                              &propose_cache_model_config,
-                                                             /*is_mtp=*/true,
-                                                             /*is_eagle=*/false);
+                                                             /*is_mtp=*/true);
         const uint32_t local_block_num    = CacheConfigCreator::computeLocalBlockNum(cache_config,
                                                                                   score_cache_model_config,
                                                                                   params.runtime_config,
@@ -1411,17 +1411,20 @@ public:
 
 #if USING_CUDA
 TEST_F(MtpExecutorTest, LinearReplayGatherPreservesCancelledBatchRows) {
-    auto linear      = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
-    auto full        = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
-    auto config      = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
-    config.layer_num = 2;
-    config.fromGroupedSpecs(
-        {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+    auto linear                  = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
+    auto full                    = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
+    auto config                  = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
+    test::setGroupedSpecs(config,
+                          {linear, full},
+                          /*layer_num=*/2,
+                          {{0}, {1}},
+                          {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                          {"linear", "full"});
     auto draft = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 16);
-    config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
+    config     = ::rtp_llm::test::createCacheConfigWithModules(
+        config, {config.topologyPtr(0), test::declareModuleScopedTags(draft.topology(0))});
     config.finalizeBlockNums(16, RuntimeConfig{});
-    const auto linear_group_id = static_cast<int>(config.topology().groupIdForTag("linear"));
-    config.linear_replay       = LinearReplayPlan::create({linear_group_id}, 2, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
+    config.linear_replay = LinearReplayPlan::create({"linear"}, 2, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
 
     MtpExecutorTestConfig test_config;
     test_config.num_layers                    = 2;
@@ -1448,16 +1451,16 @@ TEST_F(MtpExecutorTest, LinearReplayGatherPreservesCancelledBatchRows) {
     cancelled->reportError(ErrorCode::CANCELLED, "cancel after batch rows are fixed");
 
     std::vector<int32_t> ids;
-    for (const auto& group : config.groups()) {
+    for (const auto& tag : config.allGroupTags()) {
         for (const auto& stream : batch) {
-            ids.push_back(stream->streamCacheResource().kvCache().blocks(0, group.tag).at(0));
+            ids.push_back(stream->streamCacheResource().kvCache().blocks(0, tag).at(0));
         }
     }
     const auto     cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     TensorHolder   holder;
     GptModelInputs input;
-    input.kv_cache_group_tags      = config.groupTags();
-    input.kv_cache_kernel_block_id = torch::tensor(ids, cuda_i32).reshape({2, 2, 1});
+    input.kv_cache_group_tags      = config.allGroupTags();
+    input.kv_cache_kernel_block_id = torch::tensor(ids, cuda_i32).reshape({3, 2, 1});
     std::vector<GenerateStream::LinearReplayRound> rounds;
     const auto                                     status =
         executor->batch_stream_processor_->gatherLinearReplayInputs(streams, config, input, holder, rounds);
@@ -1486,17 +1489,21 @@ TEST_F(MtpExecutorTest, LinearReplayGatherPreservesCancelledBatchRows) {
 }
 
 TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageTable) {
-    auto linear      = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
-    auto full        = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
-    auto config      = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
-    config.layer_num = 2;
-    config.fromGroupedSpecs(
-        {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+    auto linear                  = test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1);
+    auto full                    = test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1);
+    auto config                  = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
+    test::setGroupedSpecs(config,
+                          {linear, full},
+                          /*layer_num=*/2,
+                          {{0}, {1}},
+                          {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                          {"linear", "full"});
     auto draft = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 16);
-    config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
+    config     = ::rtp_llm::test::createCacheConfigWithModules(
+        config, {config.topologyPtr(0), test::declareModuleScopedTags(draft.topology(0))});
     config.finalizeBlockNums(16, RuntimeConfig{});
-    const auto linear_group_id = static_cast<int>(config.topology().groupIdForTag("linear"));
-    config.linear_replay       = LinearReplayPlan::create({linear_group_id}, 1, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
+    const auto linear_group_id = static_cast<int>(::rtp_llm::test::groupRowForTest(config.mainTopology(), "linear"));
+    config.linear_replay       = LinearReplayPlan::create({"linear"}, 1, 4, {1, 1}, {1, 1}, false, TYPE_FP16, 1);
 
     MtpExecutorTestConfig test_config;
     test_config.num_layers                    = 2;
@@ -1518,14 +1525,14 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
 
     const auto           cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     std::vector<int32_t> ids;
-    for (const auto& group : config.groups()) {
-        ids.push_back(stream->streamCacheResource().kvCache().blocks(0, group.tag).at(0));
+    for (const auto& tag : config.allGroupTags()) {
+        ids.push_back(stream->streamCacheResource().kvCache().blocks(0, tag).at(0));
     }
-    auto           table = torch::tensor(ids, cuda_i32).reshape({2, 1, 1});
+    auto           table = torch::tensor(ids, cuda_i32).reshape({3, 1, 1});
     StreamGroups   streams({stream});
     TensorHolder   holder;
     GptModelInputs input;
-    input.kv_cache_group_tags      = config.groupTags();
+    input.kv_cache_group_tags      = config.allGroupTags();
     input.kv_cache_kernel_block_id = table;
     std::vector<GenerateStream::LinearReplayRound> rounds;
     ASSERT_TRUE(
@@ -1546,6 +1553,25 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
     torch::Tensor engram_output;
     const auto    verify_positions = torch::arange(2, 6, cuda_i32);
     const char*   stream_async     = std::getenv("RTP_LLM_STREAM_ASYNC");
+    if (executor->useDeviceInput()) {
+        const auto& tags = input.kv_cache_group_tags;
+        const std::vector<std::string> reversed_tags(tags.rbegin(), tags.rend());
+        EXPECT_ANY_THROW((void)executor->dispatchDecodeAsync(streams,
+                                                             accepted,
+                                                             {},
+                                                             verify_positions,
+                                                             table,
+                                                             table,
+                                                             reversed_tags,
+                                                             draft_output,
+                                                             input.linear_replay,
+                                                             rounds,
+                                                             ready,
+                                                             ready,
+                                                             {},
+                                                             engram_output));
+        EXPECT_FALSE(stream->hasMtpCacheSnapshot());
+    }
     if (stream_async && std::string(stream_async) == "1") {
         ASSERT_TRUE(executor->useStreamAsync());
         ASSERT_TRUE(executor
@@ -1556,6 +1582,7 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
                                                verify_positions,
                                                table,
                                                table,
+                                               input.kv_cache_group_tags,
                                                draft_output.model_output,
                                                draft_output.sampler_output,
                                                input.linear_replay,
@@ -1574,6 +1601,7 @@ TEST_F(MtpExecutorTest, LinearReplayAsyncDispatchPreservesAcceptedWindowAndPageT
                                               verify_positions,
                                               table,
                                               table,
+                                              input.kv_cache_group_tags,
                                               draft_output,
                                               input.linear_replay,
                                               rounds,
@@ -1706,6 +1734,45 @@ TEST_F(MtpExecutorTest, LinearReplayTargetAnchorUsesDeviceStateOrHostFallback) {
 }
 #endif
 
+TEST_F(MtpExecutorTest, DraftOnlyLinearNeedsRequestSnapshotButNoTargetRefresh) {
+    auto target =
+        test::makeSingleLayerCacheConfig(test::makeMhaSpec("full", 16, TYPE_FP16, 1, 1), CacheGroupType::FULL, 16);
+    auto draft = test::makeSingleLayerCacheConfig(
+        test::makeLinearSpec("mtp_linear", 16, TYPE_FP16, 1, 1), CacheGroupType::LINEAR, 16);
+    auto config = test::createCacheConfigWithModules(target, {target.topologyPtr(0), draft.topologyPtr(0)});
+    config.finalizeBlockNums(16, RuntimeConfig{});
+    auto  components = createMtpExecutorComponents(MtpExecutorTestConfig{}, &config);
+    auto& executor   = *components.executor;
+    EXPECT_TRUE(executor.has_linear_cache_groups_);
+    EXPECT_FALSE(executor.target_has_linear_cache_groups_);
+
+    const auto& rows     = executor.batch_stream_processor_->linearCacheSwapRows(config.allGroupTags());
+    const auto  cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto        table    = torch::arange(8, cuda_i32).reshape({2, 1, 4});
+    auto        next     = MtpBatchStreamProcessor::advanceLinearCacheBlockTable(
+        table, torch::tensor({2}, cuda_i32), torch::tensor({3}, cuda_i32), rows, CacheBlockTableKind::Physical);
+    EXPECT_TRUE(torch::equal(next.cpu(), torch::tensor({0, 1, 2, 3, 6, 5, 4, 7}, torch::kInt32).reshape({2, 1, 4})));
+}
+
+TEST_F(MtpExecutorTest, TargetLinearCheckUsesTaggedKernelRowAndGroupSpan) {
+    auto target = test::makeSingleLayerCacheConfig(
+        test::makeLinearSpec("linear", 16, TYPE_FP16, 1, 1), CacheGroupType::LINEAR, 16);
+    auto draft =
+        test::makeSingleLayerCacheConfig(test::makeMhaSpec("mtp_full", 8, TYPE_FP16, 1, 1), CacheGroupType::FULL, 16);
+    target.seq_size_per_block = 8;
+    auto config = test::createCacheConfigWithModules(target, {target.topologyPtr(0), draft.topologyPtr(0)});
+    config.finalizeBlockNums(16, RuntimeConfig{});
+    auto components = createMtpExecutorComponents(MtpExecutorTestConfig{}, &config);
+
+    GptModelInputs input;
+    input.kv_cache_group_tags      = {"mtp_full", "linear"};
+    input.sequence_lengths         = torch::tensor({18}, torch::kInt32);
+    input.kv_cache_kernel_block_id = torch::tensor({-1, -1, -1, 7}, torch::kInt32).reshape({2, 1, 2});
+    EXPECT_NO_THROW(components.executor->debugCheckLinearBlockMapAtKernelRead(input, StreamGroups{}));
+    input.kv_cache_kernel_block_id.fill_(-1);
+    EXPECT_ANY_THROW(components.executor->debugCheckLinearBlockMapAtKernelRead(input, StreamGroups{}));
+}
+
 class MtpCacheStrideTest: public MtpExecutorTest, public ::testing::WithParamInterface<int> {};
 
 TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
@@ -1715,36 +1782,38 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
         auto full   = test::makeMhaSpec("full", 4, TYPE_FP16, 1, head_size);
         auto config = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 8);
         if (with_linear) {
-            config.layer_num = single_layer ? 1 : 2;
-            config.fromGroupedSpecs({test::makeLinearSpec("linear", 4, TYPE_FP16, 1, 1), full},
-                                               {{0}, {single_layer ? 0 : 1}},
-                                               {CacheGroupType::LINEAR, CacheGroupType::FULL},
-                                               {"linear", "full"});
+            test::setGroupedSpecs(config,
+                                  {test::makeLinearSpec("linear", 4, TYPE_FP16, 1, 1), full},
+                                  static_cast<uint32_t>(single_layer ? 1 : 2),
+                                  {{0}, {single_layer ? 0 : 1}},
+                                  {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                                  {"linear", "full"});
         }
-        auto groups = config.topology().groups();
+        auto groups = config.mainTopology().groups();
         for (auto& group : groups) {
             if (group.tag == "full") {
                 test::setGroupLayout(group, head_size * 16, head_size * 4);  // bytes/physical block/layer
             }
         }
-        config.setTopology(std::move(groups), config.topology().layers());
+        config.setTopology(0, std::move(groups), config.mainTopology().layers());
         return config;
     };
     auto target = make_config(multiple_groups, 3);
     auto draft  = make_config(draft_has_linear, 1, true);
-    target.mtp_sub_configs.push_back(target.mergeMTPModule(draft, 0, target.layer_num));
+    target      = ::rtp_llm::test::createCacheConfigWithModules(
+        target, {target.topologyPtr(0), test::declareModuleScopedTags(draft.topology(0))});
     target.finalizeBlockNums(8, RuntimeConfig{});
     if (multiple_groups && !draft_has_linear) {
-        EXPECT_TRUE(target.mtp_sub_configs[0]->layerIdsForGroup("linear").empty());
-        EXPECT_EQ(target.mtp_sub_configs[0]->groupNums(), 2);  // groups, including placeholder
+        EXPECT_EQ(target.topology(1).groups().size(), 1u);
+        EXPECT_EQ(target.topology(1).groupTags(), (std::vector<std::string>{"mtp_full"}));
     }
 
     auto         components         = createMtpExecutorComponents(MtpExecutorTestConfig{}, &target);
     auto*        executor           = components.executor.get();
     const size_t target_stride      = multiple_groups ? 0 : 48;
     const size_t target_scale       = multiple_groups ? 0 : 12;
-    const size_t draft_stride       = multiple_groups ? 0 : 16;
-    const size_t draft_scale        = multiple_groups ? 0 : 4;
+    const size_t draft_stride       = draft_has_linear ? 0 : 16;
+    const size_t draft_scale        = draft_has_linear ? 0 : 4;
     bool         saw_target_prepare = false;
     bool         saw_draft_prepare  = false;
     components.fake_target_model->setInputObserver([&](const GptModelInputs& inputs) {
@@ -1839,7 +1908,7 @@ TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWitho
         const auto&                         cache = components.executor->cache_manager_->cacheConfig();
         GenerateStream::MtpAsyncDeviceState state;
         state.next_kv_cache_block_id_gpu =
-            torch::ones({cache.groupNums(), 1, 2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+            torch::ones({cache.allGroupNums(), 1, 2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
         state.next_kv_cache_kernel_block_id_gpu = state.next_kv_cache_block_id_gpu.clone();
         state.accept_tokens_gpu                 = torch::tensor({{1, 3}}, torch::kInt32).cuda();
         state.accept_len_gpu                    = torch::tensor({2}, torch::kInt32).cuda();
@@ -1859,7 +1928,7 @@ TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWitho
         SpeculativeExecutionConfig speculative;
         speculative.gen_num_per_cycle = width;
         MtpBatchStreamProcessor processor(
-            model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, speculative, false);
+            model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache, 0, speculative, false);
         TensorHolder holder;
         // There is no worker to finish this counter: an added fallback wait
         // would deadlock instead of consuming the immutable snapshot.
@@ -1900,7 +1969,7 @@ TEST_F(MtpExecutorTest, testMtpConstructorRejectsMissingProposal) {
                 SCOPED_TRACE(::testing::Message() << "role=" << static_cast<int>(role)
                                                   << " type=" << static_cast<int>(type) << " warm_up=" << warm_up);
                 try {
-                    MtpExecutor executor(params, proposal, nullptr, 1, warm_up);
+                    MtpExecutor executor(params, proposal, nullptr, warm_up);
                     FAIL() << "MtpExecutor without a proposer must fail construction";
                 } catch (const std::exception& error) {
                     EXPECT_NE(std::string(error.what()).find("MtpExecutor requires local proposal parameters"),
@@ -2019,6 +2088,7 @@ void MtpExecutorTest::runSnapshotFaultScenario(const char* directory) {
                                                  PDSepConfig{},
                                                  ProfilingDebugLoggingConfig{},
                                                  components.resource_context.cache_manager->cacheConfig(),
+                                                 0,
                                                  SpeculativeExecutionConfig{},
                                                  false));
     bool step_ok = false;
@@ -2259,12 +2329,15 @@ TEST_F(MtpExecutorTest, DISABLED_BlockDraftTpReceiver) {
             input.prefix_lengths           = torch::tensor({4}, torch::kInt32);
             input.sequence_lengths         = torch::empty({0}, torch::kInt32);
             input.lm_output_indexes        = torch::arange(sp_type == SP_TYPE_DFLASH ? 1 : 0, width, torch::kInt32);
-            input.kv_cache_group_tags      = {"full", "linear"};
-            input.kv_cache_block_id        = torch::tensor({1, 2, 3, 4}, torch::kInt32).reshape({2, 1, 2});
-            input.kv_cache_kernel_block_id = torch::tensor({5, 6, 7, 8, 9, 10}, torch::kInt32).reshape({2, 1, 3});
-            input.kv_cache_group_types     = torch::tensor(
-                {static_cast<int>(CacheGroupType::FULL), static_cast<int>(CacheGroupType::LINEAR)}, torch::kInt32);
-            input.kv_cache_update_mapping = torch::tensor({1, 5, 6}, torch::kInt32).reshape({1, 3});
+            input.kv_cache_group_tags      = {"full", "mtp_full", "linear"};
+            input.kv_cache_block_id        = torch::tensor({1, 2, 11, 12, 3, 4}, torch::kInt32).reshape({3, 1, 2});
+            input.kv_cache_kernel_block_id =
+                torch::tensor({5, 6, 7, 13, 14, 15, 8, 9, 10}, torch::kInt32).reshape({3, 1, 3});
+            input.kv_cache_group_types    = torch::tensor({static_cast<int>(CacheGroupType::FULL),
+                                                           static_cast<int>(CacheGroupType::FULL),
+                                                           static_cast<int>(CacheGroupType::LINEAR)},
+                                                       torch::kInt32);
+            input.kv_cache_update_mapping = torch::tensor({2, 5, 6}, torch::kInt32).reshape({1, 3});
             input.is_target_verify        = true;
             ParallelismConfig parallelism;
             parallelism.tp_size = 2;
@@ -2275,13 +2348,15 @@ TEST_F(MtpExecutorTest, DISABLED_BlockDraftTpReceiver) {
 
         auto full        = test::makeMhaSpec("full", 4, TYPE_FP16, 1, 2);
         auto target      = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 8);
-        target.layer_num = 2;
-        target.fromGroupedSpecs({test::makeLinearSpec("linear", 4, TYPE_FP16, 1, 1), full},
-                                {{0}, {1}},
-                                {CacheGroupType::LINEAR, CacheGroupType::FULL},
-                                {"linear", "full"});
+        test::setGroupedSpecs(target,
+                              {test::makeLinearSpec("linear", 4, TYPE_FP16, 1, 1), full},
+                              /*layer_num=*/2,
+                              {{0}, {1}},
+                              {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                              {"linear", "full"});
         auto draft = test::makeSingleLayerCacheConfig(full, CacheGroupType::FULL, 8);
-        target.mtp_sub_configs.push_back(target.mergeMTPModule(draft, 0, target.layer_num));
+        target     = ::rtp_llm::test::createCacheConfigWithModules(
+            target, {target.topologyPtr(0), test::declareModuleScopedTags(draft.topology(0))});
         target.finalizeBlockNums(8, RuntimeConfig{});
 
         MtpExecutorTestConfig config;
@@ -2298,14 +2373,16 @@ TEST_F(MtpExecutorTest, DISABLED_BlockDraftTpReceiver) {
         bool reached_proposal                 = false;
         components.fake_draft_model->setInputObserver([&](const GptModelInputs& input) {
             reached_proposal = true;
-            EXPECT_EQ(input.kv_cache_group_tags, (std::vector<std::string>{"full", "linear"}));
-            checkTensorEqual(input.kv_cache_block_id, torch::tensor({1, 2, 3, 4}, torch::kInt32).reshape({2, 1, 2}));
+            EXPECT_EQ(input.kv_cache_group_tags, (std::vector<std::string>{"full", "linear", "mtp_full"}));
+            checkTensorEqual(input.kv_cache_block_id,
+                             torch::tensor({1, 2, 3, 4, 11, 12}, torch::kInt32).reshape({3, 1, 2}));
             checkTensorEqual(input.kv_cache_kernel_block_id,
-                             torch::tensor({5, 6, 7, 8, 9, 10}, torch::kInt32).reshape({2, 1, 3}));
-            checkTensorEqual(
-                input.kv_cache_group_types,
-                torch::tensor({static_cast<int>(CacheGroupType::FULL), static_cast<int>(CacheGroupType::LINEAR)},
-                              torch::kInt32));
+                             torch::tensor({5, 6, 7, 8, 9, 10, 13, 14, 15}, torch::kInt32).reshape({3, 1, 3}));
+            checkTensorEqual(input.kv_cache_group_types,
+                             torch::tensor({static_cast<int>(CacheGroupType::FULL),
+                                            static_cast<int>(CacheGroupType::LINEAR),
+                                            static_cast<int>(CacheGroupType::FULL)},
+                                           torch::kInt32));
             checkTensorEqual(input.kv_cache_update_mapping, torch::tensor({1, 5, 6}, torch::kInt32).reshape({1, 3}));
             throw TpProposalReached{};
         });
@@ -5684,21 +5761,35 @@ TEST_F(MtpExecutorTest, testErroredSpecLogitsStreamDoesNotAbortExecutor) {
 
 class MtpCacheSnapshotCapacityTest: public MtpExecutorTest {
 protected:
+    static MtpBatchStreamProcessor makeProcessor(const CacheConfig& config) {
+        return MtpBatchStreamProcessor(ModelConfig{},
+                                       PDSepConfig{},
+                                       ProfilingDebugLoggingConfig{},
+                                       config,
+                                       kMainCacheModuleId,
+                                       SpeculativeExecutionConfig{},
+                                       false);
+    }
+
     CacheConfig makeCapacityConfig(bool second_linear = false) {
         auto linear = test::makeLinearSpec("linear", 32768, TYPE_FP16, 1, 1);
         auto full   = test::makeMhaSpec("full", 2048, TYPE_FP16, 1, 1);
         auto config = test::makeSingleLayerCacheConfig(linear, CacheGroupType::LINEAR, 16);
         if (second_linear) {
-            auto other       = test::makeLinearSpec("other_linear", 65536, TYPE_FP16, 1, 1);
-            config.layer_num = 3;
-            config.fromGroupedSpecs({linear, other, full},
-                                    {{0}, {1}, {2}},
-                                    {CacheGroupType::LINEAR, CacheGroupType::LINEAR, CacheGroupType::FULL},
-                                    {"linear", "other_linear", "full"});
+            auto other                   = test::makeLinearSpec("other_linear", 65536, TYPE_FP16, 1, 1);
+            test::setGroupedSpecs(config,
+                                  {linear, other, full},
+                                  /*layer_num=*/3,
+                                  {{0}, {1}, {2}},
+                                  {CacheGroupType::LINEAR, CacheGroupType::LINEAR, CacheGroupType::FULL},
+                                  {"linear", "other_linear", "full"});
         } else {
-            config.layer_num = 2;
-            config.fromGroupedSpecs(
-                {linear, full}, {{0}, {1}}, {CacheGroupType::LINEAR, CacheGroupType::FULL}, {"linear", "full"});
+            test::setGroupedSpecs(config,
+                                  {linear, full},
+                                  /*layer_num=*/2,
+                                  {{0}, {1}},
+                                  {CacheGroupType::LINEAR, CacheGroupType::FULL},
+                                  {"linear", "full"});
         }
         config.seq_size_per_block = 2048;
         config.finalizeBlockNums(16, RuntimeConfig{});
@@ -5710,7 +5801,7 @@ protected:
         ModelConfig model_config;
         model_config.max_seq_len                  = 131080;
         model_config.vocab_size                   = 4;
-        model_config.num_layers                   = config.layer_num;
+        model_config.num_layers = config.backedModuleLayerRange(kMainCacheModuleId).size;
         model_config.attn_config.tokens_per_block = config.seq_size_per_block;
         // No pool allocation is needed to exercise the production guard.
         // An empty manager also keeps these synthetic logical rows from
@@ -5718,10 +5809,10 @@ protected:
         auto stream = createContextStream(model_config, RuntimeConfig{}, ResourceContext{}, {0});
         stream->getCompleteTokenIds()->setSeqLength(seq_length);
         auto& resource = stream->kvCacheMutable();
-        resource.initGroups(config.topologyPtr());
-        for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
-            resource.setBatchBlocks(
-                0, config.groups()[group_id].tag, BlockIndicesType(capacities.at(group_id), NULL_BLOCK_IDX));
+        resource.initGroups(config);
+        const auto tags = config.allGroupTags();
+        for (size_t row = 0; row < tags.size(); ++row) {
+            resource.setBatchBlocks(0, tags[row], BlockIndicesType(capacities.at(row), NULL_BLOCK_IDX));
         }
         return stream;
     }
@@ -5729,54 +5820,67 @@ protected:
 
 TEST_F(MtpCacheSnapshotCapacityTest, UsesGroupSpanAndAcceptsExactEffectiveCapacity) {
     auto config = makeCapacityConfig();
+    const auto  processor = makeProcessor(config);
+    const auto& rows      = processor.linearCacheSwapRows(config.allGroupTags());
     auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6});
     ASSERT_EQ(config.seq_size_per_block, 2048);
     ASSERT_EQ(config.group("linear").seqSizePerBlock(), 32768);
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 6, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4));
 
     stream->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(5, NULL_BLOCK_IDX));
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 6, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4));
 }
 
 TEST_F(MtpCacheSnapshotCapacityTest, UsesCanonicalTopologyOrderForCapacityChecks) {
     auto config = makeCapacityConfig();
+    const auto  processor = makeProcessor(config);
+    const auto& rows      = processor.linearCacheSwapRows(config.allGroupTags());
     auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6});
-    EXPECT_EQ(config.groupTags(), (std::vector<std::string>{"full", "linear"}));
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 6, 4));
+    EXPECT_ANY_THROW(processor.linearCacheSwapRows({"linear", "full"}));
+    EXPECT_ANY_THROW(processor.linearCacheSwapRows({"full"}));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4));
     stream->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(5, NULL_BLOCK_IDX));
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 6, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4));
 }
 
 TEST_F(MtpCacheSnapshotCapacityTest, ChecksBothTableWidthsIndependently) {
     auto config = makeCapacityConfig();
+    const auto  processor = makeProcessor(config);
+    const auto& rows      = processor.linearCacheSwapRows(config.allGroupTags());
     auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6});
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 5, 6, 4));
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 5, 4));
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 6, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 5, 6, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 5, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4));
 }
 
 TEST_F(MtpCacheSnapshotCapacityTest, BatchPaddingDoesNotExtendShortRequestsRow) {
     auto config    = makeCapacityConfig();
+    const auto  processor = makeProcessor(config);
+    const auto& rows      = processor.linearCacheSwapRows(config.allGroupTags());
     auto short_row = makeCapacityStream(config, /*seq_length=*/65537, {1, 5});
     auto long_row  = makeCapacityStream(config, /*seq_length=*/65537, {1, 64});
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({long_row}, config, 64, 64, 4));
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({short_row, long_row}, config, 64, 64, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({long_row}, rows, 64, 64, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({short_row, long_row}, rows, 64, 64, 4));
     short_row->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(6, NULL_BLOCK_IDX));
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({short_row, long_row}, config, 64, 64, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({short_row, long_row}, rows, 64, 64, 4));
 }
 
 TEST_F(MtpCacheSnapshotCapacityTest, ChecksEachLinearGroupsOwnSpanAndRow) {
     auto config = makeCapacityConfig(/*second_linear=*/true);
+    const auto  processor = makeProcessor(config);
+    const auto& rows      = processor.linearCacheSwapRows(config.allGroupTags());
     auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 6, 5});
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 6, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4));
     stream->kvCacheMutable().setBatchBlocks(0, "other_linear", BlockIndicesType(4, NULL_BLOCK_IDX));
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 6, 6, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4));
 }
 
 TEST_F(MtpCacheSnapshotCapacityTest, PendingCommitUsesPublishedBoundAndRequiresIt) {
     auto config = makeCapacityConfig();
+    const auto  processor = makeProcessor(config);
+    const auto& rows      = processor.linearCacheSwapRows(config.allGroupTags());
     auto stream = makeCapacityStream(config, /*seq_length=*/32768, {1, 4});
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 5, 5, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 5, 5, 4));
 
     GenerateStream::MtpAsyncDeviceState state;
     state.next_seq_len_upper_bound = 32769;
@@ -5786,35 +5890,53 @@ TEST_F(MtpCacheSnapshotCapacityTest, PendingCommitUsesPublishedBoundAndRequiresI
         std::shared_ptr<void>(nullptr, [stream](void*) { stream->decPendingAsyncBookkeepingAndMaybeRelease(); });
     // Host length still fits four slots, but the device-side sequence may
     // already have crossed the checkpoint boundary and needs a fifth.
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 5, 5, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 5, 5, 4));
     stream->kvCacheMutable().setBatchBlocks(0, "linear", BlockIndicesType(5, NULL_BLOCK_IDX));
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 5, 5, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 5, 5, 4));
     state.next_seq_len_upper_bound = -1;
     stream->setMtpAsyncDeviceState(state);
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 5, 5, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 5, 5, 4));
 }
 
 TEST_F(MtpCacheSnapshotCapacityTest, OnlyStateBlockGroupsNeedProposalReserve) {
     auto config = makeCapacityConfig();
     auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 1});
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 1, 1, 4));
-    // Replay keeps canonical state without reserving proposal slots.
-    const auto linear_group_id     = static_cast<int>(config.topology().groupIdForTag("linear"));
-    config.linear_replay.group_ids = {linear_group_id};
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 1, 1, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity(
+        {stream}, makeProcessor(config).linearCacheSwapRows(config.allGroupTags()), 1, 1, 4));
+    config.linear_replay.group_tags = {"linear"};
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity(
+        {stream}, makeProcessor(config).linearCacheSwapRows(config.allGroupTags()), 1, 1, 4));
 
     // An opaque PLE state group still needs candidate slots alongside replay.
-    auto groups = config.groups();
-    auto& group = groups[config.topology().groupIdForTag("full")];
+    auto groups = config.mainTopology().groups();
+    auto& group = groups[config.mainTopology().groupIdForTag("full")];
     auto state = test::makeTestFixedStateSpec(group.seqSizePerBlock());
     state->tag = group.tag;
     group.spec = std::move(state);
     group.policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
-    config.setTopology(std::move(groups), config.topology().layers());
+    config.setTopology(kMainCacheModuleId, std::move(groups), config.mainTopology().layers());
+    const auto processor = makeProcessor(config);
+    const auto& rows = processor.linearCacheSwapRows(config.allGroupTags());
     stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 1});
-    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 36, 36, 4));
+    EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 36, 36, 4));
     stream->kvCacheMutable().setBatchBlocks(0, "full", BlockIndicesType(36, NULL_BLOCK_IDX));
-    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 36, 36, 4));
+    EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 36, 36, 4));
+}
+
+TEST_F(MtpCacheSnapshotCapacityTest, DraftLinearRowNeedsProposalReserveWhenTargetReplays) {
+    auto config = makeCapacityConfig();
+    auto draft  = test::makeSingleLayerCacheConfig(
+        test::makeLinearSpec("mtp_linear", 32768, TYPE_FP16, 1, 1), CacheGroupType::LINEAR, 16);
+    config = ::rtp_llm::test::createCacheConfigWithModules(config, {config.topologyPtr(0), draft.topologyPtr(0)});
+    config.linear_replay.group_tags = {"linear"};
+    const auto  processor           = makeProcessor(config);
+    const auto& rows                = processor.linearCacheSwapRows(config.allGroupTags());
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows.front().row, 2);
+    for (const size_t draft_slots : {5, 6}) {
+        const auto stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 1, draft_slots});
+        EXPECT_EQ(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, rows, 6, 6, 4), draft_slots == 6);
+    }
 }
 
 TEST_F(MtpExecutorTest, testRawTargetLogprobsSelectAcceptedReplacementAndBonusRows) {

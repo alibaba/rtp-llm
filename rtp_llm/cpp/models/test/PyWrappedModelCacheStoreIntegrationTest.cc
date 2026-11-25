@@ -24,6 +24,7 @@
 #include <torch/library.h>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "kmonitor/client/MetricType.h"
 #include "kmonitor/client/core/MetricsRecord.h"
@@ -443,10 +444,7 @@ struct GroupSpec {
 
 CacheConfig makeCacheConfig(const std::vector<GroupSpec>& groups) {
     CacheConfig config;
-    config.dtype                     = DataType::TYPE_INT8;
-    config.layer_num                 = 1;
-    config.seq_size_per_block        = groups.front().tokens_per_block;
-    config.use_opaque_kv_cache_store = true;
+    config.seq_size_per_block = groups.front().tokens_per_block;
 
     std::vector<GroupBase>   topology_groups;
     std::vector<std::string> layer_tags;
@@ -466,7 +464,8 @@ CacheConfig makeCacheConfig(const std::vector<GroupSpec>& groups) {
     LayerBase layer;
     layer.layer_id   = kLayerId;
     layer.group_tags = std::move(layer_tags);
-    config.setTopology(std::move(topology_groups), {std::move(layer)});
+    config.setTopology(0, std::move(topology_groups), {std::move(layer)});
+    ::rtp_llm::test::setTestModuleAttributes(config, DataType::TYPE_INT8, false, false, false, true);
     return config;
 }
 
@@ -542,9 +541,11 @@ struct LayoutAndBases {
 LayoutAndBases makeLayout(const CacheConfig& config) {
     GroupedCacheLayerLayout::GroupLayouts layouts;
     std::map<std::string, uintptr_t>      bases;
-    for (const auto& group : config.topology().groups()) {
-        if (config.topology().layerIdsForGroup(group.tag).empty()) {
-            layouts.emplace(group.tag, CacheLayerLayout(std::vector<BlockBufferPtrInfo>(config.layer_num)));
+    for (const auto& group : config.mainTopology().groups()) {
+        if (config.mainTopology().layerIdsForGroup(group.tag).empty()) {
+            layouts.emplace(group.tag,
+                            CacheLayerLayout(std::vector<BlockBufferPtrInfo>(
+                                config.backedModuleLayerRange(kMainCacheModuleId).size)));
             continue;
         }
         auto storage =
@@ -554,7 +555,7 @@ LayoutAndBases makeLayout(const CacheConfig& config) {
         layouts.emplace(group.tag,
                         CacheLayerLayout(std::vector<BlockBufferPtrInfo>{{std::move(storage), torch::Tensor()}}));
     }
-    return {GroupedCacheLayerLayout(config.topologyPtr(), std::move(layouts)), std::move(bases)};
+    return {GroupedCacheLayerLayout(config.topologyPtr(kMainCacheModuleId), std::move(layouts)), std::move(bases)};
 }
 
 class RecordingCacheStore: public CacheStore {
@@ -931,10 +932,13 @@ Scenario makeFinalNormParityScenario(bool capture_hidden_states) {
 }
 
 Scenario makeMtpScenario() {
-    auto main_config  = makeCacheConfig({{"main", 4, 16}});
-    auto draft_config = std::make_shared<CacheConfig>(makeCacheConfig({{"draft", 2, 32}}));
-    auto layout       = makeLayout(*draft_config);
-    main_config.mtp_sub_configs.push_back(draft_config);
+    auto main_config = ::rtp_llm::test::makeSingleLayerCacheConfig(
+        ::rtp_llm::test::makeMhaSpec("main", 4, DataType::TYPE_FP16, 1, 1), CacheGroupType::FULL, kPhysicalBlocks);
+    auto draft_config = makeCacheConfig({{"draft", 2, 32}});
+    main_config.seq_size_per_block = draft_config.seq_size_per_block;
+    auto layout = makeLayout(draft_config);
+    main_config                    = ::rtp_llm::test::createCacheConfigWithModules(
+        main_config, {main_config.topologyPtr(0), draft_config.topologyPtr(0)});
     auto     inputs = makeInputs(/*input_lengths=*/{4},
                              /*request_ids=*/{401},
                              /*cache_keys=*/{4101, 4102},
@@ -954,14 +958,14 @@ Scenario makeMtpScenario() {
 Scenario makeScenario(const std::string& name) {
     if (name == "cyclic_chunk_views") {
         auto config      = makeCacheConfig({{"swa", 2, 24}, {"full", 2, 16}});
-        auto groups      = config.topology().groups();
-        auto& swa_group                      = groups.at(config.topology().groupIdForTag("swa"));
-        auto& full_group                     = groups.at(config.topology().groupIdForTag("full"));
+        auto  groups      = config.mainTopology().groups();
+        auto& swa_group   = groups.at(::rtp_llm::test::groupRowForTest(config.mainTopology(), "swa"));
+        auto& full_group  = groups.at(::rtp_llm::test::groupRowForTest(config.mainTopology(), "full"));
         swa_group.policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
         auto full_spec                      = full_group.spec->clone();
         full_spec->kernel_seq_size_per_block = 1;
         full_group.spec                      = std::move(full_spec);
-        config.setTopology(std::move(groups), {LayerBase{kLayerId, {"swa", "full"}}});
+        config.setTopology(0, std::move(groups), {LayerBase{kLayerId, {"swa", "full"}}});
         auto layout = makeLayout(config);
         // Both chunk rows use cyclic execution banks, but only the final
         // SWA row exposes its owned tail blocks to cache-store publication.
@@ -1003,13 +1007,15 @@ Scenario makeScenario(const std::string& name) {
     if (name == "mtp_placeholders" || name == "mtp_placeholders_extra_payload" || name == "mtp_missing_placeholder"
         || name == "single_model_extra_payload") {
         const bool single_group = name == "single_model_extra_payload";
-        auto       main_config  = makeCacheConfig({{"unused", 2, 16}, {"draft", 2, 32}, {"other", 2, 24}});
-        auto       draft_config = std::make_shared<CacheConfig>(makeCacheConfig({{"draft", 2, 32}}));
+        auto       main_config  = makeCacheConfig({{"target_only", 2, 16}});
+        auto       draft_config = makeCacheConfig({{"draft", 2, 32}});
         if (!single_group) {
-            draft_config->setTopology(main_config.topology().groups(), {LayerBase{kLayerId, {"draft"}}});
+            const auto model_groups = makeCacheConfig({{"unused", 2, 16}, {"draft", 2, 32}, {"other", 2, 24}});
+            draft_config.setTopology(0, model_groups.mainTopology().groups(), {LayerBase{kLayerId, {"draft"}}});
         }
-        auto layout = makeLayout(*draft_config);
-        main_config.mtp_sub_configs.push_back(draft_config);
+        auto layout = makeLayout(draft_config);
+        main_config = ::rtp_llm::test::createCacheConfigWithModules(
+            main_config, {main_config.topologyPtr(0), draft_config.topologyPtr(0)});
         auto inputs = makeInputs(/*input_lengths=*/{4},
                                  /*request_ids=*/{401},
                                  /*cache_keys=*/{4101, 4102},
@@ -1084,10 +1090,11 @@ Scenario makeScenario(const std::string& name) {
         return scenario;
     }
     if (name == "pp_boundary") {
-        auto scenario                = makeMultiTagScenario();
-        scenario.parallelism.pp_size = 3;
-        scenario.parallelism.pp_rank = 1;
-        const auto rows              = scenario.inputs.combo_tokens.numel();
+        auto scenario                              = makeMultiTagScenario();
+        scenario.parallelism.pp_size               = 3;
+        scenario.parallelism.pp_rank               = 1;
+        scenario.parallelism.pp_stage_layer_counts = {1, 1, 1};
+        const auto rows                            = scenario.inputs.combo_tokens.numel();
         const auto hidden =
             torch::arange(rows, torch::TensorOptions().dtype(torch::kFloat16).device(torch::kCUDA)).reshape({rows, 1});
         scenario.inputs.pp_intermediates = {{"hidden_states", hidden},

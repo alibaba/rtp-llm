@@ -1,11 +1,16 @@
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBuffer.h"
 
+#include <map>
 #include <utility>
+
+#include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
 
-LayerCacheBuffer::LayerCacheBuffer(int layer_id, std::string cache_tag, int chunk_id):
-    layer_id_(layer_id), cache_tag_(std::move(cache_tag)), chunk_id_(chunk_id) {}
+LayerCacheBuffer::LayerCacheBuffer(int layer_id, std::string cache_tag, int chunk_id, std::map<int64_t, int> block_ids):
+    layer_id_(layer_id), cache_tag_(std::move(cache_tag)), chunk_id_(chunk_id), block_id_map_(std::move(block_ids)) {
+    RTP_LLM_CHECK_WITH_INFO(!cache_tag_.empty(), "LayerCacheBuffer requires a non-empty cache tag");
+}
 
 void LayerCacheBuffer::addBlockId(int64_t key, int block_id) {
     block_id_map_[key] = block_id;

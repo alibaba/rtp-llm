@@ -25,8 +25,7 @@
 // Per-layer P2P publication hook carried with the model write inputs.
 namespace rtp_llm {
 
-using P2PLayerWriteCallback = std::function<bool(size_t,
-                                                 int,
+using P2PLayerWriteCallback = std::function<bool(int,
                                                  const std::string&,
                                                  const std::vector<int64_t>&,
                                                  const std::vector<int32_t>&,
@@ -65,31 +64,35 @@ struct LayerKVCache {
         tag(std::move(tag)) {}
 };
 
-/* Layer ids are model-local (0..layerCount()-1): under PP each rank's layout
-   is projected to its own stage layers, so local ids may differ from global. */
+// Python uses stage-local ordinals. Cache lookup requires module-local IDs.
 class KVCache {
 public:
     explicit KVCache(rtp_llm::GroupedCacheLayerLayout grouped_layout): grouped_layout_(std::move(grouped_layout)) {}
 
-    LayerKVCache getLayerCache(int layer_id) const {
-        validateLayer(layer_id);
-        const auto& group = grouped_layout_.topology().soleGroupForLayer(layer_id);
-        return getLayerCache(layer_id, group.tag);
+    LayerKVCache getLayerCache(int stage_layer_id) const {
+        validateLayer(stage_layer_id);
+        const auto& tags = grouped_layout_.topology().layer(moduleLayerId(stage_layer_id)).group_tags;
+        RTP_LLM_CHECK_WITH_INFO(
+            tags.size() == 1, "Stage layer %d requires exactly one cache group, got %zu", stage_layer_id, tags.size());
+        return getLayerCache(stage_layer_id, tags.front());
     }
 
     LayerKVCache getLayerCache(int layer_id, const std::string& tag) const {
         validateLayer(layer_id);
-        const auto& group        = grouped_layout_.topology().groupForLayer(layer_id, tag);
+        const auto  layer        = moduleLayerId(layer_id);
+        const auto& group        = grouped_layout_.topology().groupForLayer(layer, tag);
         const auto& group_layout = grouped_layout_.group(tag);
-        const auto  layer        = static_cast<size_t>(layer_id);
         if (group_layout.empty() || !group_layout.hasLayer(layer)) {
             throw std::runtime_error("Layer " + std::to_string(layer_id) + " has no KV cache tensor for tag " + tag);
         }
         auto result = makeLayerCache(layer_id, group, group_layout.at(layer));
-        result.group_id = static_cast<int>(grouped_layout_.topology().groupIdForTag(tag));
+        const auto& group_tags  = grouped_layout_.topology().groupTags();
+        const auto  group_row   = std::lower_bound(group_tags.begin(), group_tags.end(), tag);
+        result.group_id         = static_cast<int>(group_row - group_tags.begin());
         const auto replay_group = linear_replay_by_tag_.find(tag);
-        if (replay_group != linear_replay_by_tag_.end() && layer < replay_group->second.size()) {
-            result.linear_replay = replay_group->second[layer];
+        const auto stage_layer  = static_cast<size_t>(layer_id);
+        if (replay_group != linear_replay_by_tag_.end() && stage_layer < replay_group->second.size()) {
+            result.linear_replay = replay_group->second[stage_layer];
         }
         return result;
     }
@@ -100,8 +103,8 @@ public:
 
     std::vector<LayerKVCache> getLayerCacheGroups(int layer_id) const {
         validateLayer(layer_id);
-        const auto  layer = static_cast<size_t>(layer_id);
-        const auto& tags  = grouped_layout_.topology().layer(layer_id).group_tags;
+        const auto  layer = moduleLayerId(layer_id);
+        const auto& tags  = grouped_layout_.topology().layer(layer).group_tags;
 
         std::vector<LayerKVCache> layer_caches;
         layer_caches.reserve(tags.size());
@@ -120,7 +123,7 @@ public:
     }
 
     size_t layerCount() const {
-        return grouped_layout_.topology().layers().size();
+        return grouped_layout_.backedModuleLayers().size;
     }
 
     int getSeqSizePerBlock(const std::string& tag) const {
@@ -136,6 +139,10 @@ public:
 
 private:
     std::map<std::string, std::vector<std::optional<LinearReplayLayerCache>>> linear_replay_by_tag_;
+    size_t                                                                    moduleLayerId(int stage_layer_id) const {
+        return grouped_layout_.backedModuleLayers().begin + static_cast<size_t>(stage_layer_id);
+    }
+
     void validateLayer(int layer_id) const {
         if (layer_id < 0 || static_cast<size_t>(layer_id) >= layerCount()) {
             throw std::runtime_error("Invalid layer index: " + std::to_string(layer_id));

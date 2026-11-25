@@ -32,7 +32,7 @@ CacheConfig createSingleTypeTestConfig(int layer_num, int block_num, int seq_siz
 BatchKVCacheResourcePtr createBatchKVCacheResource(int batch_size, const CacheConfig& config) {
     auto resource = std::make_shared<BatchKVCacheResource>();
     resource->resetBatchSize(batch_size);
-    resource->initGroups(config.topologyPtr());
+    resource->initGroups(config);
     return resource;
 }
 
@@ -45,14 +45,15 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, BatchFreePreservesOtherRequestAn
     auto config = createSingleTypeTestConfig(2, 5, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto       pool   = allocator_->groupBlockPools().front();
+    auto       pool   = allocator_->allGroupBlockPools().front();
     const auto blocks = allocateRequestBlocks(pool, 3);
     ASSERT_EQ(blocks.size(), 3u);
     auto resource = createBatchKVCacheResource(2000, config);
-    resource->setBatchBlocks(0, config.groupTags().front(), blocks);
+    resource->setBatchBlocks(0, config.mainTopology().groupTags().front(), blocks);
     for (int beam = 1; beam < 2000; ++beam) {
         pool->incRef({blocks[0], blocks[1]});
-        resource->setBatchBlocks(beam, config.groupTags().front(), {blocks[0], blocks[1], NULL_BLOCK_IDX});
+        resource->setBatchBlocks(
+            beam, config.mainTopology().groupTags().front(), {blocks[0], blocks[1], NULL_BLOCK_IDX});
     }
     pool->incRef(blocks[0]);  // another request
     pool->incTreeRef(blocks[1], BlockTreeRefType::EVICT);
@@ -78,7 +79,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, InvalidExchangeLeavesEarlierRefe
     auto config = createSingleTypeTestConfig(1, 4, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto       pool   = allocator_->groupBlockPools().front();
+    auto       pool   = allocator_->allGroupBlockPools().front();
     const auto blocks = allocateRequestBlocks(pool, 2);
     ASSERT_EQ(blocks.size(), 2u);
     BlockIndicesType replacements;
@@ -96,7 +97,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, ExchangeNotifiesCapacityOutsideP
     auto config = createSingleTypeTestConfig(1, 3, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto       pool   = allocator_->groupBlockPools().front();
+    auto       pool   = allocator_->allGroupBlockPools().front();
     const auto blocks = allocateRequestBlocks(pool, 2);
     ASSERT_EQ(blocks.size(), 2u);
     int notifications = 0;
@@ -120,7 +121,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockReservationFailureL
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/6, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 4);
     ASSERT_EQ(blocks.size(), 4u);
 
@@ -171,7 +172,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockReusesDroppedTailAt
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/4, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 3);
     ASSERT_EQ(blocks.size(), 3u);
     auto resource = createBatchKVCacheResource(/*batch_size=*/2, config);
@@ -185,7 +186,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockReusesDroppedTailAt
     std::vector<TaggedBlockIdPair> mapping;
     ASSERT_TRUE(allocator_->updateKVBlock(resource, {1, 1}, /*copy_last_block=*/true, mapping));
     ASSERT_EQ(mapping.size(), 1u);
-    EXPECT_EQ(mapping[0].tag, config.topology().soleGroupForLayer(0).tag);
+    EXPECT_EQ(mapping[0].tag, config.mainTopology().layer(0).group_tags.at(0));
     EXPECT_EQ(mapping[0].src, blocks[2]);
     EXPECT_EQ(mapping[0].dst, blocks[1]);
     EXPECT_EQ(resource->blocks(0, "default"), (BlockIndicesType{blocks[0], blocks[1]}));
@@ -201,7 +202,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockDoesNotTransferReta
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/3, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 2);
     ASSERT_EQ(blocks.size(), 2u);
     auto resource = createBatchKVCacheResource(/*batch_size=*/2, config);
@@ -223,7 +224,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockEmptyResourcesNeedN
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/2, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 1);
     ASSERT_EQ(blocks.size(), 1u);
     auto resource = createBatchKVCacheResource(/*batch_size=*/1, config);
@@ -242,7 +243,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockDoesNotTransferExte
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/3, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 2);
     ASSERT_EQ(blocks.size(), 2u);
     auto resource = createBatchKVCacheResource(/*batch_size=*/2, config);
@@ -284,7 +285,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, UpdateKVBlockDoesNotTransferFroz
     // This ownership test freezes one of only two usable blocks.
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 2);
     ASSERT_EQ(blocks.size(), 2u);
     auto resource = createBatchKVCacheResource(/*batch_size=*/2, config);
@@ -310,7 +311,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, TransfersTailSharedOnlyByDropped
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/3, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 2);
     ASSERT_EQ(blocks.size(), 2u);
     auto resource = createBatchKVCacheResource(3, config);
@@ -338,7 +339,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, ReusesDroppedPrivatePrefixAndTai
     auto config = createSingleTypeTestConfig(1, 5, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 4);
     ASSERT_EQ(blocks.size(), 4u);
     auto resource = createBatchKVCacheResource(2, config);
@@ -373,7 +374,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, ReusesPrefixSharedOnlyByDroppedB
     auto config = createSingleTypeTestConfig(1, 5, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 4);
     ASSERT_EQ(blocks.size(), 4u);
     auto resource = createBatchKVCacheResource(3, config);
@@ -401,14 +402,14 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, EvictsCachedBlocksBeforeRetrying
     auto config = createSingleTypeTestConfig(1, 4, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool = allocator_->groupBlockPools().front();
+    auto pool = allocator_->allGroupBlockPools().front();
     // Seed below the automatic eviction watermark, then fill the remaining
     // capacity so this test exercises the allocation-triggered eviction retry.
     const auto seeded = seedCompleteBlockTreePath(allocator_, CacheKeysType{100, 101});
     ASSERT_TRUE(seeded.success);
     auto blocks = allocateRequestBlocks(pool, 1);
     ASSERT_EQ(blocks.size(), 1u);
-    const auto& cached = seeded.blocks_by_tag.at(config.topology().soleGroupForLayer(0).tag);
+    const auto& cached = seeded.blocks_by_tag.at(config.mainTopology().layer(0).group_tags.at(0));
     blocks.insert(blocks.end(), cached.begin(), cached.end());
     auto resource = createBatchKVCacheResource(1, config);
     resource->setBatchBlocks(0, "default", {blocks[0]});
@@ -429,7 +430,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, ConcurrentUpdatesReclaimOwnBlock
     auto config = createSingleTypeTestConfig(1, 9, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool = allocator_->groupBlockPools().front();
+    auto pool = allocator_->allGroupBlockPools().front();
     for (int iteration = 0; iteration < 32; ++iteration) {
         SCOPED_TRACE(iteration);
         auto blocks = allocateRequestBlocks(pool, 8);
@@ -475,7 +476,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, ConcurrentUpdatesReserveMultiple
     auto config = createSingleTypeTestConfig(1, 5, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool = allocator_->groupBlockPools().front();
+    auto pool = allocator_->allGroupBlockPools().front();
     for (int iteration = 0; iteration < 32; ++iteration) {
         SCOPED_TRACE(iteration);
         auto blocks = allocateRequestBlocks(pool, 2);
@@ -523,7 +524,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, RetainedBeamsMoveBlockViewsAndMe
     auto config = createSingleTypeTestConfig(2, 5, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto       pool   = allocator_->groupBlockPools().front();
+    auto       pool   = allocator_->allGroupBlockPools().front();
     const auto blocks = allocateRequestBlocks(pool, 4);
     ASSERT_EQ(blocks.size(), 4u);
     auto resource = createBatchKVCacheResource(2, config);
@@ -542,8 +543,6 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, RetainedBeamsMoveBlockViewsAndMe
     for (int i = 0; i < 2; ++i) {
         EXPECT_EQ(&resource->mutableBlockIds(i, "default"), before[1 - i]);
         EXPECT_EQ(resource->cacheResource(i).deviceReuseBlockNum(), static_cast<size_t>(2 - i));
-        EXPECT_EQ(resource->cacheResource(i).layerBlocks()[0].get(), before[1 - i]);
-        EXPECT_EQ(resource->cacheResource(i).layerBlocks()[1].get(), before[1 - i]);
     }
     EXPECT_EQ(resource->cacheKeys(0), (CacheKeysType{102, 103}));
     EXPECT_EQ(resource->cacheKeys(1), (CacheKeysType{100, 101}));
@@ -556,7 +555,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, WeightedExchangePreservesOwnersA
     auto config = createSingleTypeTestConfig(1, 6, 4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto       pool   = allocator_->groupBlockPools().front();
+    auto       pool   = allocator_->allGroupBlockPools().front();
     const auto blocks = allocateRequestBlocks(pool, 5);
     ASSERT_EQ(blocks.size(), 5u);
     pool->incRef(blocks[0]);  // Another request retains this block.
@@ -593,7 +592,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, SharesAlignedTailAndFreesDropped
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/4, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool   = allocator_->groupBlockPools().front();
+    auto pool   = allocator_->allGroupBlockPools().front();
     auto blocks = allocateRequestBlocks(pool, 3);
     ASSERT_EQ(blocks.size(), 3u);
     auto resource = createBatchKVCacheResource(3, config);
@@ -618,7 +617,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, ConcurrentUpdatesCompeteForLastF
     auto config = createSingleTypeTestConfig(/*layer_num=*/1, /*block_num=*/4, /*seq_size_per_block=*/4);
     allocator_  = std::make_shared<TestAllocator>(config, AllocationType::HOST);
     ASSERT_TRUE(allocator_->init());
-    auto pool = allocator_->groupBlockPools().front();
+    auto pool = allocator_->allGroupBlockPools().front();
 
     for (int iteration = 0; iteration < 32; ++iteration) {
         SCOPED_TRACE(iteration);
@@ -675,7 +674,7 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, Expands128To1200BeamsWithSharedO
         auto      config         = createSingleTypeTestConfig(1, initial_blocks + new_beams - old_beams + 1, 4);
         allocator_               = std::make_shared<TestAllocator>(config, AllocationType::HOST);
         ASSERT_TRUE(allocator_->init());
-        auto       pool     = allocator_->groupBlockPools().front();
+        auto       pool     = allocator_->allGroupBlockPools().front();
         const auto original = allocateRequestBlocks(pool, initial_blocks);
         ASSERT_EQ(original.size(), static_cast<size_t>(initial_blocks));
         auto resource = createBatchKVCacheResource(old_beams, config);

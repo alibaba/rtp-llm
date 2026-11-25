@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <stdexcept>
 
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -17,9 +18,7 @@ size_t checkedProduct(size_t a, size_t b) {
     return a * b;
 }
 
-bool compatible(const CacheConfig& config, const std::string& lhs_tag, const std::string& rhs_tag) {
-    const auto& lhs = config.topology().group(lhs_tag);
-    const auto& rhs = config.topology().group(rhs_tag);
+bool compatible(const GroupBase& lhs, const GroupBase& rhs) {
     return lhs.policy.group_type == rhs.policy.group_type && lhs.seqSizePerBlock() == rhs.seqSizePerBlock()
            && lhs.policy.cp_mapping == rhs.policy.cp_mapping
            && (lhs.policy.group_type != CacheGroupType::SWA
@@ -39,7 +38,8 @@ size_t positive(int64_t value, const char* name) {
 
 bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vector<std::string>>& members) {
     members.clear();
-    for (const auto& group : config.topology().groups()) {
+    std::map<CacheGroupType, std::pair<size_t, const GroupBase*>> first_group_by_type;
+    for (const GroupBase& group : config.allGroups()) {
         if (!group.policy.enable_prefix_reuse)
             continue;
         const auto type = group.policy.group_type;
@@ -47,20 +47,19 @@ bool buildBlockTreeGroupMembers(const CacheConfig& config, std::vector<std::vect
             RTP_LLM_LOG_ERROR("unsupported reusable cache group type for tag=%s", group.tag.c_str());
             return false;
         }
-        auto it = std::find_if(members.begin(), members.end(), [&](const auto& tags) {
-            return config.topology().group(tags.front()).policy.group_type == type;
-        });
-        if (it == members.end()) {
+        const auto [it, inserted] = first_group_by_type.try_emplace(type, members.size(), &group);
+        if (inserted) {
             members.push_back({group.tag});
-        } else {
-            if (!compatible(config, it->front(), group.tag)) {
-                RTP_LLM_LOG_ERROR("incompatible BlockTree reuse coordinates for tags=%s and %s",
-                                  it->front().c_str(),
-                                  group.tag.c_str());
-                return false;
-            }
-            it->push_back(group.tag);
+            continue;
         }
+        const auto& [set_index, first_group] = it->second;
+        if (!compatible(*first_group, group)) {
+            RTP_LLM_LOG_ERROR("incompatible BlockTree reuse coordinates for tags=%s and %s",
+                              first_group->tag.c_str(),
+                              group.tag.c_str());
+            return false;
+        }
+        members[set_index].push_back(group.tag);
     }
     return true;
 }
@@ -71,17 +70,17 @@ BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              conf
                                             size_t                          alignment) {
     BackingLayout layout;
     for (const auto& tag : members) {
-        const auto bytes = config.blockSizeBytesForGroup(tag);
-        if (bytes == 0 && config.layerIdsForGroup(tag).empty())
+        if (config.backedLayerIdsForGroup(tag).empty())
             continue;
+        const auto bytes = config.blockSizeBytesForGroup(tag);
         RTP_LLM_CHECK_WITH_INFO(bytes > 0 && bytes <= std::numeric_limits<size_t>::max() - layout.payload_bytes,
                                 "invalid group set payload for tag=%s",
                                 tag.c_str());
         layout.payload_bytes += bytes;
-        if (enable_crc && config.topology().group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
+        if (enable_crc && config.group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
             throw std::invalid_argument("CRC transfer requires GPU-resident device pool: " + tag);
     }
-    if (layout.payload_bytes == 0)
+    if (!layout.payload_bytes)
         return layout;
     layout.crc_enabled   = enable_crc;
     layout.storage_bytes = enable_crc ? CrcCopyWorkspace::encodedBytes(layout.payload_bytes) : layout.payload_bytes;
@@ -109,11 +108,11 @@ planBlockTreeCrcWorkspaces(const CacheConfig& config, const KVCacheConfig& optio
     for (const auto& tags : members) {
         const auto layout = computeBlockTreeBackingLayout(config, tags, true, 16);
         size_t tiles = 0;
-        for (const auto& tag : tags)
-            for (const auto layer : config.layerIdsForGroup(tag)) {
-                const auto& physical = config.physicalGroupForLayer(layer, tag);
-                tiles += (physical.kvBlockStrideBytes() > 0) + (physical.kvScaleStrideBytes() > 0);
-            }
+        for (const auto& tag : tags) {
+            const auto& group = config.group(tag);
+            const auto layers = config.backedLayerIdsForGroup(tag);
+            tiles += layers.size() * ((group.kvBlockStrideBytes() > 0) + (group.kvScaleStrideBytes() > 0));
+        }
         max_payload = std::max(max_payload, layout.payload_bytes);
         max_tiles   = std::max(max_tiles, tiles);
     }

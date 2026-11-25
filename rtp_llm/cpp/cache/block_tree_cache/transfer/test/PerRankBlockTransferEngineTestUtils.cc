@@ -76,7 +76,7 @@ TestGroupConfig makeTestGroupBase(CacheGroupPolicy policy,
     return {std::move(group), std::move(layer_ids)};
 }
 
-std::shared_ptr<const CacheTopology> makeTestTopology(std::vector<TestGroupConfig> group_configs) {
+std::shared_ptr<CacheTopology> makeTestTopology(std::vector<TestGroupConfig> group_configs) {
     std::vector<GroupBase>        groups;
     std::vector<std::vector<int>> layers_by_group;
     groups.reserve(group_configs.size());
@@ -110,19 +110,26 @@ void encodeTestRecord(void* data, size_t payload_bytes) {
     std::memcpy(bytes + encoded - sizeof(crc), &crc, sizeof(crc));
 }
 
+std::shared_ptr<const CacheConfig> makeTestCacheConfig(const CacheTopology& topology) {
+    auto cache_config                            = std::make_shared<CacheConfig>();
+    cache_config->seq_size_per_block             = topology.groups().front().seqSizePerBlock();
+    cache_config->setTopology(0, topology.groups(), topology.layers());
+    return cache_config;
+}
+
 BackingLayout makeTestBackingLayout(size_t payload_bytes, bool enable_crc, bool physical_geometry) {
     const size_t storage_bytes = enable_crc ? CrcCopyWorkspace::encodedBytes(payload_bytes) : payload_bytes;
     return {physical_geometry ? payload_bytes : 0, storage_bytes, ((storage_bytes + 4095) / 4096) * 4096, enable_crc};
 }
 
-GroupSetPtr makeTestGroupSet(size_t                               group_set_id,
-                             std::shared_ptr<const CacheTopology> topology,
-                             std::vector<std::string>             group_tags,
-                             std::vector<DeviceBlockPoolPtr>      device_pools,
-                             std::shared_ptr<HostBlockPool>       host_pool,
-                             DiskBlockPoolPtr                     disk_pool,
-                             bool                                 enable_crc,
-                             size_t                               physical_payload_bytes) {
+GroupSetPtr makeTestGroupSet(size_t                          group_set_id,
+                             std::shared_ptr<CacheTopology>  topology,
+                             std::vector<std::string>        group_tags,
+                             std::vector<DeviceBlockPoolPtr> device_pools,
+                             std::shared_ptr<HostBlockPool>  host_pool,
+                             DiskBlockPoolPtr                disk_pool,
+                             bool                            enable_crc,
+                             size_t                          physical_payload_bytes) {
     RTP_LLM_CHECK(topology != nullptr);
     RTP_LLM_CHECK(!group_tags.empty());
     const auto& first = topology->group(group_tags.front());
@@ -144,14 +151,15 @@ GroupSetPtr makeTestGroupSet(size_t                               group_set_id,
             break;
     }
     RTP_LLM_CHECK(group_set != nullptr);
+    const auto cache_config  = makeTestCacheConfig(*topology);
     size_t payload_bytes = physical_payload_bytes;
     if (payload_bytes == 0) {
         for (const auto& tag : group_tags) {
-            payload_bytes += topology->blockSizeBytesForGroup(tag);
+            payload_bytes += cache_config->blockSizeBytesForGroup(tag);
         }
     }
     group_set->initialize(group_set_id,
-                          std::move(topology),
+                          cache_config,
                           std::move(group_tags),
                           makeTestBackingLayout(payload_bytes, enable_crc, physical_payload_bytes > 0),
                           0);

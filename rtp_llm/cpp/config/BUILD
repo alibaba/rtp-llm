@@ -46,6 +46,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":config_modules",
+        ":rank_layout",
     ],
 )
 
@@ -85,7 +86,6 @@ cc_library(
 cc_library(
     name = "model_config",
     hdrs = [
-        "MTPModelConfigHelper.h",
         "ModelConfig.h",
     ],
     srcs = ["ModelConfig.cc"],

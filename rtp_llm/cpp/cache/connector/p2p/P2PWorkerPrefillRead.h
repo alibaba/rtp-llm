@@ -37,7 +37,7 @@ public:
 
     bool init();
 
-    bool writeByLayerTag(int                                  layer_id,
+    bool writeByLayerTag(int                                  module_layer_id,
                          const std::string&                   tag,
                          const KVCacheResourcePtr&            resource,
                          int64_t                              request_id,

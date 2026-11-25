@@ -986,6 +986,8 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
 
     auto fill_one_stream = [&](const GenerateStreamPtr& stream, int& batch_idx, bool decode) {
         if (decode && stream->hasMtpCacheSnapshot()) {
+            RTP_LLM_CHECK_WITH_INFO(group_tags == config_.kv_cache_group_tags,
+                                    "MTP kernel snapshot requires configured cache group order");
             ++batch_idx;
             return;
         }
@@ -1035,15 +1037,9 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
                                     "MTP kernel snapshot group count differs from gathered table");
             RTP_LLM_CHECK_WITH_INFO(source.size(2) <= device_tensor.size(2),
                                     "MTP kernel snapshot exceeds gathered table width");
-            for (size_t row = 0; row < group_tags.size(); ++row) {
-                const auto position =
-                    std::find(config_.kv_cache_group_tags.begin(), config_.kv_cache_group_tags.end(), group_tags[row]);
-                const auto source_row = std::distance(config_.kv_cache_group_tags.begin(), position);
-                device_tensor.select(0, row)
-                    .select(0, batch_idx)
-                    .narrow(0, 0, source.size(2))
-                    .copy_(source.select(0, source_row).select(0, 0), /*non_blocking=*/true);
-            }
+            device_tensor.select(1, batch_idx)
+                .narrow(1, 0, source.size(2))
+                .copy_(source.select(1, 0), /*non_blocking=*/true);
             ++batch_idx;
         } else {
             batch_idx += stream->currentBatchSize();

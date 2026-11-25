@@ -19,6 +19,7 @@ from rtp_llm.ops import (
     KVCacheSpecDesc,
     KVCacheSpecType,
     OpaqueBlockEntryCountMode,
+    TpCacheTransferMode,
 )
 
 
@@ -44,7 +45,7 @@ class HybridKVCacheSpecTest(TestCase):
 
         self.assertEqual(len(config.kv_cache_spec_descs), config.num_layers)
         for layer_descs in config.kv_cache_spec_descs:
-            self.assertEqual(layer_descs[0].tag, "default")
+            self.assertEqual(layer_descs[0].tag, "mtp_default")
             self.assertEqual(layer_descs[0].cache_type, KVCacheSpecType.MHA)
 
     def test_qwen_v2_mtp_inherits_single_group_for_sparse_flags(self):
@@ -60,7 +61,7 @@ class HybridKVCacheSpecTest(TestCase):
 
         self.assertEqual(len(config.kv_cache_spec_descs), 1)
         self.assertEqual(
-            [desc.tag for desc in config.kv_cache_spec_descs[0]], ["default"]
+            [desc.tag for desc in config.kv_cache_spec_descs[0]], ["mtp_default"]
         )
 
     def test_model_hooks_preserve_preset_descriptors(self):
@@ -76,9 +77,14 @@ class HybridKVCacheSpecTest(TestCase):
 
                 model_cls._post_build_model_config(config)
 
+                expected = (
+                    "mtp_preset"
+                    if model_cls in (QwenV2MTP, DeepSeekV3Mtp)
+                    else "preset"
+                )
                 self.assertEqual(
                     [desc.tag for desc in config.kv_cache_spec_descs[0]],
-                    ["preset"],
+                    [expected],
                 )
 
     def test_deepseek_v3_mtp_default_desc_matches_model_layers(self):
@@ -91,7 +97,7 @@ class HybridKVCacheSpecTest(TestCase):
 
         self.assertEqual(len(config.kv_cache_spec_descs), config.num_layers)
         for layer_descs in config.kv_cache_spec_descs:
-            self.assertEqual(layer_descs[0].tag, "default")
+            self.assertEqual(layer_descs[0].tag, "mtp_default")
             self.assertEqual(layer_descs[0].cache_type, KVCacheSpecType.MLA)
 
     def test_base_model_sparse_mla_still_declares_only_default_descriptor(self):
@@ -156,7 +162,7 @@ class HybridKVCacheSpecTest(TestCase):
 
         self.assertEqual(
             [desc.tag for desc in propose.kv_cache_spec_descs[0]],
-            ["default", "indexer_kv"],
+            ["mtp_default", "mtp_indexer_kv"],
         )
         self.assertEqual(
             propose.kv_cache_spec_descs[0][1].entry_elems,
@@ -180,7 +186,7 @@ class HybridKVCacheSpecTest(TestCase):
         Qwen3NextMTP._post_build_model_config(config)
 
         self.assertEqual(len(config.kv_cache_spec_descs), 1)
-        self.assertEqual(config.kv_cache_spec_descs[0][0].tag, "full")
+        self.assertEqual(config.kv_cache_spec_descs[0][0].tag, "mtp_full")
         self.assertEqual(
             config.kv_cache_spec_descs[0][0].cache_type, KVCacheSpecType.MHA
         )
@@ -483,14 +489,38 @@ class HybridKVCacheSpecTest(TestCase):
         desc = KVCacheSpecDesc()
         desc.tag = "pickle_round_trip"
         desc.reuse = reuse
+        desc.tp_transfer_mode = TpCacheTransferMode.MHA_HEADS
+        desc.publish_hbm_events = False
+        config = ops.ModelConfig()
+        config.kv_cache_spec_descs = [[desc]]
 
-        restored = pickle.loads(pickle.dumps(desc))
+        restored = pickle.loads(pickle.dumps(config.kv_cache_spec_descs[0][0]))
+
+        self.assertEqual(len(restored.__getstate__()), 22)
+        self.assertEqual(restored.tp_transfer_mode, TpCacheTransferMode.MHA_HEADS)
+        self.assertFalse(restored.publish_hbm_events)
 
         self.assertEqual(restored.tag, desc.tag)
         self.assertIsNotNone(restored.reuse)
         self.assertFalse(restored.reuse.enable_prefix_reuse)
         self.assertFalse(hasattr(ops, "CacheReusePolicy"))
         self.assertFalse(hasattr(ops, "CacheEvictPolicy"))
+
+    def test_kv_cache_spec_desc_restores_legacy_pickle_states(self):
+        desc = KVCacheSpecDesc()
+        desc.tag = "legacy_pool"
+        desc.tp_transfer_mode = TpCacheTransferMode.MHA_HEADS
+        state = desc.__getstate__()
+        for length, mode in (
+            (20, TpCacheTransferMode.LEGACY),
+            (21, TpCacheTransferMode.MHA_HEADS),
+        ):
+            with self.subTest(length=length):
+                restored = KVCacheSpecDesc.__new__(KVCacheSpecDesc)
+                restored.__setstate__(state[:length])
+                self.assertEqual(restored.tag, "legacy_pool")
+                self.assertEqual(restored.tp_transfer_mode, mode)
+                self.assertTrue(restored.publish_hbm_events)
 
 
 if __name__ == "__main__":

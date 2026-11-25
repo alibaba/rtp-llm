@@ -70,7 +70,7 @@ GroupSetPtr makeTaskRunnerTestGroupSet(size_t group_set_id       = 0,
     const auto                                 group_config = makeTestGroupBase(policy);
     const auto                                 kv_bytes     = group_config.group.kvBlockStrideBytes();
     const auto                                 scale_bytes  = group_config.group.kvScaleStrideBytes();
-    const std::shared_ptr<const CacheTopology> topology     = makeTestTopology({group_config});
+    const std::shared_ptr<CacheTopology>       topology     = makeTestTopology({group_config});
     DeviceBlockPoolPtr                         pool         = makeTestDevicePool({{kv_bytes, scale_bytes}},
                                                  device_block_count,
                                                  "load_task_runner_" + std::to_string(group_set_id));

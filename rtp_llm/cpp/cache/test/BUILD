@@ -85,6 +85,7 @@ cc_test(
     srcs = ["CacheTopologyTest.cc"],
     copts = test_copts,
     deps = [
+        ":cache_config_test_utils",
         "//rtp_llm/cpp/cache:cache_config",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
@@ -97,6 +98,7 @@ cc_test(
     srcs = ["PPTopologyValidatorTest.cc"],
     copts = test_copts,
     deps = [
+        ":cache_config_test_utils",
         "//rtp_llm/cpp/cache:cache_config",
         "//rtp_llm/cpp/cache:kv_cache_specs",
         "//rtp_llm/cpp/cache:pp_topology_validator",
@@ -159,10 +161,12 @@ cc_test(
 
 cc_test(
     name = "kv_cache_layout_view_test",
-    srcs = ["KVCacheLayoutViewTest.cc"],
+    srcs = [
+        "AlignedSwaTestSpecs.h",
+        "KVCacheLayoutViewTest.cc",
+    ],
     copts = test_copts,
     deps = [
-        "//rtp_llm/cpp/cache:cp_slot_mapper",
         "//rtp_llm/cpp/cache:cache_types",
         "//rtp_llm/cpp/cache:kv_cache_specs",
         "//rtp_llm/models_py/bindings:op_defs",
@@ -180,6 +184,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = [
+        ":cache_config_test_utils",
         "//rtp_llm/cpp/cache:cp_slot_mapper",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
@@ -453,6 +458,7 @@ cc_test(
 cc_test(
     name = "dsv4_cache_test",
     srcs = [
+        "AlignedSwaTestSpecs.h",
         "DSV4CacheTest.cc",
     ],
     data = [],
@@ -461,6 +467,7 @@ cc_test(
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
         "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache/connector/p2p:layer_cache_buffer",
         "//rtp_llm/cpp/cache:kv_cache_transfer_planner",
         "//rtp_llm/cpp/cache/block_tree_cache",
     ],

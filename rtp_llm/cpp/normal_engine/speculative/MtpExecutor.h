@@ -46,8 +46,7 @@ public:
     explicit MtpExecutor(const EngineInitParams&                        params,
                          std::unique_ptr<ProposeModelEngineInitParams>& propose_params,
                          const std::shared_ptr<KVCacheManager>&         cache_manager,
-                         int32_t                                        kv_cache_group_num = 1,
-                         bool                                           warm_up            = false);
+                         bool                                           warm_up = false);
 
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
@@ -103,11 +102,11 @@ public:
                                                              bool cache_snapshot_ready = false);
     static int               selectMtpPreviousSeqLenUpperBound(bool pending, int previous_next_bound, int host_seq_len);
 
-    static bool              hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>& streams,
-                                                            const CacheConfig&                  cache_config,
-                                                            int64_t                             physical_width,
-                                                            int64_t                             kernel_width,
-                                                            int64_t                             max_accept_length);
+    static bool              hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamPtr>&    streams,
+                                                            const std::vector<LinearCacheSwapRow>& rows,
+                                                            int64_t                                physical_width,
+                                                            int64_t                                kernel_width,
+                                                            int64_t                                max_accept_length);
 
 protected:
     static bool speculativePrefillCPRoleIsValid(const PrefillCPConfig& prefill_cp_config, RoleType role_type);
@@ -212,6 +211,7 @@ protected:
                                       const torch::Tensor&                         verify_position_ids,
                                       const torch::Tensor&                         kv_cache_block_id,
                                       const torch::Tensor&                         kv_cache_kernel_block_id,
+                                      const std::vector<std::string>&              kv_cache_group_tags,
                                       GptModelOutputs                              draft_prefill_model_output,
                                       SamplerOutput                                draft_prefill_sampler_output,
                                       const std::optional<LinearReplayInputs>&     linear_replay,
@@ -293,6 +293,7 @@ protected:
                                      const torch::Tensor&                                  verify_position_ids,
                                      const torch::Tensor&                                  kv_cache_block_id,
                                      const torch::Tensor&                                  kv_cache_kernel_block_id,
+                                     const std::vector<std::string>&                      kv_cache_group_tags,
                                      MergedOutput                                          draft_prefill_output,
                                      const std::optional<LinearReplayInputs>&              linear_replay,
                                      const std::vector<GenerateStream::LinearReplayRound>& replay_rounds,
@@ -405,6 +406,8 @@ private:
     // table must be re-gathered between draft propose and target verify.
     bool is_linear_attention_model_   = false;
     bool v41_async_cache_reservation_ = false;
+    bool     has_linear_cache_groups_        = false;
+    bool     target_has_linear_cache_groups_ = false;
 
     torch::Tensor d2t_map_;
 

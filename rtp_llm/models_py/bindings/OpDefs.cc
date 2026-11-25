@@ -84,7 +84,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("linear_replay", &LayerKVCache::linear_replay)
         .def_readonly("seq_size_per_block", &LayerKVCache::seq_size_per_block, "Sequence size per block")
         .def_readonly("layer_id", &LayerKVCache::layer_id, "Model-local (stage-local) layer id")
-        .def_readonly("group_id", &LayerKVCache::group_id, "Physical cache group index")
+        .def_readonly("group_id", &LayerKVCache::group_id, "Row in the module cache tables")
         .def_readonly("tag", &LayerKVCache::tag, "Cache group tag");
 
     pybind11::class_<KVCache>(m, "KVCache")

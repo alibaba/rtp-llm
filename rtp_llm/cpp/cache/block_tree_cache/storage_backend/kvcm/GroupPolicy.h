@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -61,12 +62,14 @@ public:
     using SpecNames          = std::vector<std::string>;
     using LocationSpecGroups = std::map<std::string, std::vector<std::string>>;
 
-    GroupPolicy(const CacheTopology&                    topology,
+    // Protocol IDs follow topology tag order; mask bits follow layer encounter order.
+    // The resolver takes the layer ordinal within the tag's pool.
+    GroupPolicy(std::shared_ptr<const CacheConfig>      cache_config,
                 StorageBackend::BufferResolver          buffer_resolver,
                 const std::vector<std::string>&         full_group_tags,
                 const std::vector<std::string>&         other_group_tags,
                 std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        topology_(topology),
+        cache_config_(std::move(cache_config)),
         buffer_resolver_(std::move(buffer_resolver)),
         full_group_tags_(full_group_tags.begin(), full_group_tags.end()),
         other_group_tags_(other_group_tags.begin(), other_group_tags.end()),
@@ -120,8 +123,13 @@ protected:
                                  const SpecNames&                  selected_specs,
                                  const char*                       kind,
                                  LocationView&                     location_view) const;
+    // Reusable groups with local layers, in topology tag order.
+    std::vector<std::string> protocolGroupTags() const;
+    // Mask bits follow these pairs in main-then-draft layer encounter order.
+    std::vector<std::pair<int, std::string>> layerEncounterOrder() const;
+    size_t                                   blockSizeBytesForTag(const std::string& tag) const;
 
-    const CacheTopology&                    topology_;
+    std::shared_ptr<const CacheConfig>      cache_config_;
     StorageBackend::BufferResolver          buffer_resolver_;
     std::set<std::string>                   full_group_tags_;
     std::set<std::string>                   other_group_tags_;
@@ -141,12 +149,12 @@ protected:
 
 class DefaultLayerGroupPolicy: public GroupPolicy {
 public:
-    DefaultLayerGroupPolicy(const CacheTopology&                    topology,
+    DefaultLayerGroupPolicy(std::shared_ptr<const CacheConfig>      cache_config,
                             StorageBackend::BufferResolver          buffer_resolver,
                             const std::vector<std::string>&         full_group_tags,
                             const std::vector<std::string>&         other_group_tags,
                             std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        GroupPolicy(topology,
+        GroupPolicy(std::move(cache_config),
                     std::move(buffer_resolver),
                     full_group_tags,
                     other_group_tags,
@@ -174,17 +182,17 @@ protected:
         return "G";
     }
 
-    std::map<int32_t, std::vector<int>> group_to_layer_ids_;
+    std::map<int32_t, std::vector<int>> group_layer_ordinals_;
 };
 
 class FullLayerGroupPolicy: public DefaultLayerGroupPolicy {
 public:
-    FullLayerGroupPolicy(const CacheTopology&                    topology,
+    FullLayerGroupPolicy(std::shared_ptr<const CacheConfig>      cache_config,
                          StorageBackend::BufferResolver          buffer_resolver,
                          const std::vector<std::string>&         full_group_tags,
                          const std::vector<std::string>&         other_group_tags,
                          std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        DefaultLayerGroupPolicy(topology,
+        DefaultLayerGroupPolicy(std::move(cache_config),
                                 std::move(buffer_resolver),
                                 full_group_tags,
                                 other_group_tags,
@@ -213,12 +221,12 @@ public:
 protected:
     void rebuildDerivedSpecInfo() override;
 
-    FullOtherGroupPolicy(const CacheTopology&                    topology,
+    FullOtherGroupPolicy(std::shared_ptr<const CacheConfig>      cache_config,
                          StorageBackend::BufferResolver          buffer_resolver,
                          const std::vector<std::string>&         full_group_tags,
                          const std::vector<std::string>&         other_group_tags,
                          std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        DefaultLayerGroupPolicy(topology,
+        DefaultLayerGroupPolicy(std::move(cache_config),
                                 std::move(buffer_resolver),
                                 full_group_tags,
                                 other_group_tags,
@@ -231,12 +239,12 @@ protected:
 
 class FullLinearLayerGroupPolicy: public FullOtherGroupPolicy {
 public:
-    FullLinearLayerGroupPolicy(const CacheTopology&                    topology,
+    FullLinearLayerGroupPolicy(std::shared_ptr<const CacheConfig>      cache_config,
                                StorageBackend::BufferResolver          buffer_resolver,
                                const std::vector<std::string>&         full_group_tags,
                                const std::vector<std::string>&         other_group_tags,
                                std::unordered_map<std::string, size_t> group_block_size_bytes = {}):
-        FullOtherGroupPolicy(topology,
+        FullOtherGroupPolicy(std::move(cache_config),
                              std::move(buffer_resolver),
                              full_group_tags,
                              other_group_tags,

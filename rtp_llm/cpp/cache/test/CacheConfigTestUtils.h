@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +23,62 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm::test {
+
+inline size_t groupRowForTest(const CacheTopology& topology, std::string_view tag) {
+    const auto& tags = topology.groupTags();
+    const auto  row  = std::find(tags.begin(), tags.end(), tag);
+    RTP_LLM_CHECK_WITH_INFO(
+        row != tags.end(), "Test cache layout is missing tag %.*s", static_cast<int>(tag.size()), tag.data());
+    return static_cast<size_t>(row - tags.begin());
+}
+
+inline std::shared_ptr<const CacheConfig> shareTestCacheConfig(std::shared_ptr<CacheTopology> topology) {
+    return std::make_shared<const CacheConfig>(CacheConfig({std::move(topology)}));
+}
+
+inline CacheConfig
+createCacheConfigWithModules(const CacheConfig&                          shared,
+                             std::vector<std::shared_ptr<CacheTopology>> modules,
+                             std::optional<std::vector<LayerRange>>      local_module_ranges = std::nullopt) {
+    CacheConfig config =
+        local_module_ranges ? CacheConfig(std::move(modules), std::move(*local_module_ranges)) :
+                              CacheConfig(std::move(modules));
+    config.cache_min_replay_tokens = shared.cache_min_replay_tokens;
+    config.cache_key_hash_seed     = shared.cache_key_hash_seed;
+    config.seq_size_per_block      = shared.seq_size_per_block;
+    config.local_kv_cache_sharded  = shared.local_kv_cache_sharded;
+    config.reuse_cache_tail_blocks = shared.reuse_cache_tail_blocks;
+    config.pool_block_weights      = shared.pool_block_weights;
+    config.linear_replay           = shared.linear_replay;
+    return config;
+}
+
+inline void setTestModuleAttributes(CacheConfig& config,
+                                    DataType     dtype,
+                                    bool         use_mla                     = false,
+                                    bool         is_sparse                   = false,
+                                    bool         enable_linear_cache_reclaim = false,
+                                    bool         use_opaque_kv_cache_store   = false) {
+    std::vector<std::shared_ptr<CacheTopology>> modules;
+    modules.reserve(config.moduleCount());
+    const auto& topology = config.mainTopology();
+    modules.push_back(CacheTopology::create(topology.groups(),
+                                            topology.layers(),
+                                            dtype,
+                                            use_mla,
+                                            is_sparse,
+                                            enable_linear_cache_reclaim,
+                                            use_opaque_kv_cache_store));
+    for (size_t module_id = 1; module_id < config.moduleCount(); ++module_id) {
+        modules.push_back(config.topologyPtr(module_id));
+    }
+    std::vector<LayerRange> local_module_ranges;
+    local_module_ranges.reserve(config.moduleCount());
+    for (size_t module_id = 0; module_id < config.moduleCount(); ++module_id) {
+        local_module_ranges.push_back(config.backedModuleLayerRange(module_id));
+    }
+    config = createCacheConfigWithModules(config, std::move(modules), std::move(local_module_ranges));
+}
 
 // Used when canonical topology publication order is itself the assertion.
 inline std::vector<std::string> publishedGroupTags(const CacheTopology& topology) {
@@ -80,11 +139,11 @@ inline std::shared_ptr<MHAKVCacheSpec> makeResolvedMhaSpec(rtp_llm::DataType  dt
     return std::dynamic_pointer_cast<MHAKVCacheSpec>(SpecBuilder::build(desc, ctx));
 }
 
-inline std::shared_ptr<const CacheTopology> makeTestCacheTopology(int                                  group_num,
-                                                                  int                                  layer_num,
-                                                                  const std::vector<std::vector<int>>& layer_group_ids,
-                                                                  size_t kernel_blocks_per_kv_block              = 1,
-                                                                  const std::vector<CacheGroupType>& group_types = {}) {
+inline std::shared_ptr<CacheTopology> makeTestCacheTopology(int                                  group_num,
+                                                            int                                  layer_num,
+                                                            const std::vector<std::vector<int>>& layer_group_ids,
+                                                            size_t kernel_blocks_per_kv_block              = 1,
+                                                            const std::vector<CacheGroupType>& group_types = {}) {
     RTP_LLM_CHECK_WITH_INFO(group_num > 0, "test topology requires at least one group");
     RTP_LLM_CHECK_WITH_INFO(layer_num > 0, "test topology requires at least one layer");
     RTP_LLM_CHECK_WITH_INFO(layer_group_ids.size() == static_cast<size_t>(layer_num),
@@ -130,8 +189,8 @@ inline std::shared_ptr<const CacheTopology> makeTestCacheTopology(int           
     return CacheTopology::create(std::move(groups), std::move(layers));
 }
 
-inline std::shared_ptr<const CacheTopology>
-makeIndexedTestTopology(std::vector<GroupBase> groups, const std::vector<std::vector<int>>& layers_by_group) {
+inline std::shared_ptr<CacheTopology> makeIndexedTestTopology(std::vector<GroupBase>               groups,
+                                                              const std::vector<std::vector<int>>& layers_by_group) {
     RTP_LLM_CHECK_WITH_INFO(!groups.empty(), "indexed test topology requires at least one group");
     RTP_LLM_CHECK_WITH_INFO(groups.size() == layers_by_group.size(), "indexed test topology membership size mismatch");
 
@@ -165,7 +224,51 @@ makeIndexedTestTopology(std::vector<GroupBase> groups, const std::vector<std::ve
     return CacheTopology::create(std::move(groups), std::move(layers));
 }
 
+inline void setTestBlockNums(CacheConfig& config, const PPBlockNumOverrides& counts) {
+    config.finalizeBlockNums(1, RuntimeConfig{}, &counts);
+}
+
+inline void setGroupedSpecs(CacheConfig&                         config,
+                            const std::vector<KVCacheSpecPtr>&   specs,
+                            uint32_t                             layer_num,
+                            const std::vector<std::vector<int>>& layers_by_group,
+                            const std::vector<CacheGroupType>&   types,
+                            const std::vector<std::string>&      tags     = {},
+                            const std::vector<CacheGroupPolicy>& policies = {}) {
+    RTP_LLM_CHECK(!specs.empty() && layer_num > 0);
+    RTP_LLM_CHECK(layers_by_group.size() == specs.size() && types.size() == specs.size());
+    RTP_LLM_CHECK(tags.empty() || tags.size() == specs.size());
+    RTP_LLM_CHECK(policies.empty() || policies.size() == specs.size());
+
+    std::vector<GroupBase> groups;
+    std::vector<LayerBase> layers(layer_num);
+    for (uint32_t i = 0; i < layer_num; ++i) {
+        layers[i].layer_id = static_cast<int>(i);
+    }
+    for (size_t i = 0; i < specs.size(); ++i) {
+        RTP_LLM_CHECK(specs[i] != nullptr);
+        auto spec = specs[i];
+        auto tag  = tags.empty() ? spec->tag : tags[i];
+        if (tag.empty() && specs.size() == 1) {
+            tag = "default";
+        }
+        if (tag != spec->tag) {
+            spec      = spec->clone();
+            spec->tag = tag;
+        }
+        const auto policy = policies.empty() ? defaultCacheGroupPolicy(types[i]) : policies[i];
+        RTP_LLM_CHECK(policy.group_type == types[i]);
+        groups.push_back({tag, std::move(spec), policy});
+        for (int layer_id : layers_by_group[i]) {
+            RTP_LLM_CHECK(layer_id >= 0 && static_cast<uint32_t>(layer_id) < layer_num);
+            layers[layer_id].group_tags.push_back(tag);
+        }
+    }
+    config.setTopology(kMainCacheModuleId, std::move(groups), std::move(layers));
+}
+
 inline void configureIndexedTestGroups(CacheConfig&                         config,
+                                       uint32_t                             layer_num,
                                        const std::vector<KVCacheSpecPtr>&   specs,
                                        const std::vector<std::vector<int>>& layers_by_group,
                                        const std::vector<CacheGroupType>&   types,
@@ -175,24 +278,65 @@ inline void configureIndexedTestGroups(CacheConfig&                         conf
     for (size_t group_id = 0; group_id < specs.size(); ++group_id) {
         identities.push_back("group" + std::to_string(group_id));
     }
-    config.fromGroupedSpecs(specs, layers_by_group, types, identities, policies);
+    setGroupedSpecs(config, specs, layer_num, layers_by_group, types, identities, policies);
 }
 
 inline void setTestGroupPolicies(CacheConfig& config, const std::vector<CacheGroupPolicy>& policies) {
-    RTP_LLM_CHECK_WITH_INFO(policies.size() == config.topology().groups().size(), "test policy size mismatch");
-    auto groups = config.topology().groups();
+    RTP_LLM_CHECK_WITH_INFO(policies.size() == config.mainTopology().groups().size(), "test policy size mismatch");
+    auto groups = config.mainTopology().groups();
     for (size_t gid = 0; gid < policies.size(); ++gid) {
         groups[gid].policy = policies[gid];
     }
-    config.setTopology(std::move(groups), config.topology().layers());
+    config.setTopology(0, std::move(groups), config.mainTopology().layers());
+}
+
+inline constexpr const char* kDraftCacheTagPrefix = "mtp_";
+
+inline void declareModuleScopedTags(ModelConfig& draft_model_config, const std::string& prefix = kDraftCacheTagPrefix) {
+    for (auto& layer_descs : draft_model_config.kv_cache_spec_descs) {
+        for (auto& desc : layer_descs) {
+            if (desc.tag.rfind(prefix, 0) != 0) {
+                desc.tag = prefix + desc.tag;
+            }
+        }
+    }
+}
+
+inline std::shared_ptr<CacheTopology> declareModuleScopedTags(const CacheTopology& topology,
+                                                              const std::string&   prefix = kDraftCacheTagPrefix) {
+    auto groups = topology.groups();
+    auto layers = topology.layers();
+    for (auto& group : groups) {
+        if (group.tag.rfind(prefix, 0) == 0) {
+            continue;
+        }
+        const std::string new_tag = prefix + group.tag;
+        if (group.spec != nullptr) {
+            auto spec  = group.spec->clone();
+            spec->tag  = new_tag;
+            group.spec = std::move(spec);
+        }
+        group.tag = new_tag;
+    }
+    for (auto& layer : layers) {
+        for (auto& tag : layer.group_tags) {
+            if (tag.rfind(prefix, 0) != 0) {
+                tag = prefix + tag;
+            }
+        }
+    }
+    return CacheTopology::create(std::move(groups),
+                                 std::move(layers),
+                                 topology.dtype,
+                                 topology.use_mla,
+                                 topology.is_sparse,
+                                 topology.enable_linear_cache_reclaim,
+                                 topology.use_opaque_kv_cache_store);
 }
 
 inline size_t explicitPoolReserveBytes(const CacheConfig& config) {
     size_t reserve = 0;
-    if (config.groupNums() == 0) {
-        return reserve;
-    }
-    for (const auto& group : config.groups()) {
+    for (const GroupBase& group : config.allGroups()) {
         const auto& policy = group.policy;
         if (policy.explicit_block_num > 0 && policy.charge_to_paged_budget) {
             reserve += static_cast<size_t>(group.block_num) * config.blockSizeBytesForGroup(group.tag);
@@ -442,6 +586,8 @@ inline void setDsv4KvCacheSpecs(ModelConfig& model_config, const std::vector<int
     auto csa_state     = makeDsv4Desc("csa_state", "fixed_state", 4 * head_dim, DataType::TYPE_FP32);
     auto hca_state     = makeDsv4Desc("hca_state", "fixed_state", 2 * head_dim, DataType::TYPE_FP32);
     auto swa_kv        = makeDsv4Desc("swa_kv", "sliding_window_kv", kv_entry_elems, DataType::TYPE_UINT8);
+    csa_state.publish_hbm_events = false;
+    swa_kv.publish_hbm_events    = false;
 
     model_config.kv_cache_spec_descs.clear();
     model_config.kv_cache_spec_descs.resize(static_cast<size_t>(layer_num));
@@ -530,14 +676,12 @@ inline KVCacheSpecPtr makeLinearSpec(const std::string& tag,
 inline CacheConfig
 makeSingleGroupCacheConfig(KVCacheSpecPtr spec, CacheGroupType group_type, int layer_num, int block_num) {
     CacheConfig config;
-    config.dtype     = spec->memoryLayoutDType();
-    config.layer_num = static_cast<uint32_t>(layer_num);
-
     config.seq_size_per_block = spec->seq_size_per_block;
 
     std::vector<int> layer_ids(static_cast<size_t>(layer_num));
     std::iota(layer_ids.begin(), layer_ids.end(), 0);
-    config.fromGroupedSpecs({spec}, {layer_ids}, {group_type}, {spec->tag});
+    setGroupedSpecs(config, {spec}, static_cast<uint32_t>(layer_num), {layer_ids}, {group_type}, {spec->tag});
+    ::rtp_llm::test::setTestModuleAttributes(config, spec->memoryLayoutDType());
     config.finalizeBlockNums(static_cast<uint32_t>(block_num), RuntimeConfig{});
 
     return config;
@@ -575,9 +719,6 @@ inline CacheConfig makeSimpleHybridMhaCacheConfig(int               layer_num,
                                                   uint32_t          local_head_num_kv = 1,
                                                   uint32_t          size_per_head     = 1) {
     CacheConfig config;
-    config.dtype     = dtype;
-    config.layer_num = static_cast<uint32_t>(layer_num);
-
     config.seq_size_per_block            = tokens_per_block;
     config.reuse_cache_tail_blocks       = 2;
     const int normalized_group_layer_num = std::max(group_layer_num, 1);
@@ -619,7 +760,8 @@ inline CacheConfig makeSimpleHybridMhaCacheConfig(int               layer_num,
         }
         layers_by_group.push_back(std::move(group_layers));
     }
-    config.fromGroupedSpecs(specs, layers_by_group, types, tags);
+    setGroupedSpecs(config, specs, static_cast<uint32_t>(layer_num), layers_by_group, types, tags);
+    ::rtp_llm::test::setTestModuleAttributes(config, dtype);
     config.finalizeBlockNums(static_cast<uint32_t>(block_num), RuntimeConfig{});
 
     return config;
@@ -633,8 +775,10 @@ inline CacheConfig makeFullSwaLinearCacheConfig(bool reuse_swa = true) {
     auto       swa_policy          = defaultCacheGroupPolicy(CacheGroupType::SWA);
     swa_policy.enable_prefix_reuse = reuse_swa;
     swa_policy.sliding_window_size = 8;
-    config.fromGroupedSpecs(
+    setGroupedSpecs(
+        config,
         {full, swa, linear},
+        3,
         {{0}, {1}, {2}},
         {CacheGroupType::FULL, CacheGroupType::SWA, CacheGroupType::LINEAR},
         {"full", "swa", "linear"},

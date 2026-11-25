@@ -104,7 +104,7 @@ TEST_F(CrcDumpWriterTest, SavesCheckedGpuBytesAndLaterCpuMutationSeparately) {
                            observed,
                            {{"kind", "SWA"},
                             {"member_0_tag", "state\"swa\n"},
-                            {"layout_tile_0_layer_id", "21"},
+                            {"layout_tile_0_module_layer_id", "0:21"},
                             {"direction", "DISK->DEVICE"}});
     ASSERT_FALSE(path.empty());
     EXPECT_EQ(readBytes(fs::path(path) / "cpu.bin"), observed.cpu_snapshot);
@@ -117,7 +117,7 @@ TEST_F(CrcDumpWriterTest, SavesCheckedGpuBytesAndLaterCpuMutationSeparately) {
     const auto manifest = readText(fs::path(path) / "manifest.json");
     for (const auto* field : {"\"rank\": \"7\"",
                               "\"kind\": \"SWA\"",
-                              "\"layout_tile_0_layer_id\": \"21\"",
+                              "\"layout_tile_0_module_layer_id\": \"0:21\"",
                               "\"member_0_tag\": \"state\\\"swa\\u000a\"",
                               "\"gpu_snapshot_cpu_crc32c\": \"3808858755\"",
                               "\"cpu_gpu_payload_differing_bytes\": \"1\"",
@@ -255,5 +255,35 @@ TEST_F(CrcDumpWriterTest, WorkersShareWriterPerRank) {
     EXPECT_EQ(CrcDumpWriter::forRank(9181), CrcDumpWriter::forRank(9181));
     EXPECT_NE(CrcDumpWriter::forRank(9181), CrcDumpWriter::forRank(9182));
 }
+TEST_F(CrcDumpWriterTest, ModuleIdDistinguishesOverlappingLayerZero) {
+    CrcDumpWriter writer(3, root_.string());
+    const auto    path = dump(writer,
+                           failure(),
+                              {
+                               {"kind", "FULL"},
+                               {"layout_tile_count", "2"},
+                               {"layout_tile_0_member", "0"},
+                               {"layout_tile_0_module_id", "0"},
+                               {"layout_tile_0_module_layer_id", "0:0"},
+                               {"layout_tile_0_offset", "0"},
+                               {"layout_tile_0_bytes", "4"},
+                               {"layout_tile_1_member", "0"},
+                               {"layout_tile_1_module_id", "1"},
+                               {"layout_tile_1_module_layer_id", "1:0"},
+                               {"layout_tile_1_offset", "4"},
+                               {"layout_tile_1_bytes", "8"},
+                           });
+    ASSERT_FALSE(path.empty());
+    const auto manifest = readText(fs::path(path) / "manifest.json");
+    EXPECT_NE(manifest.find("\"layout_tile_0_module_id\": \"0\""), std::string::npos);
+    EXPECT_NE(manifest.find("\"layout_tile_0_module_layer_id\": \"0:0\""), std::string::npos);
+    EXPECT_NE(manifest.find("\"layout_tile_1_module_id\": \"1\""), std::string::npos);
+    EXPECT_NE(manifest.find("\"layout_tile_1_module_layer_id\": \"1:0\""), std::string::npos);
+    EXPECT_NE(manifest.find("\"layout_tile_0_offset\": \"0\""), std::string::npos);
+    EXPECT_NE(manifest.find("\"layout_tile_0_bytes\": \"4\""), std::string::npos);
+    EXPECT_NE(manifest.find("\"layout_tile_1_offset\": \"4\""), std::string::npos);
+    EXPECT_NE(manifest.find("\"layout_tile_1_bytes\": \"8\""), std::string::npos);
+}
+
 }  // namespace
 }  // namespace rtp_llm

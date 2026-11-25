@@ -88,7 +88,6 @@ private:
     void                            normalizeSystemPromptCacheConfig();
     void                            initCacheManager(std::optional<WarmUpResult> warm_up_result);
     static void                     initializeAndPublishCacheManager(ResourceContext&                            resource_context,
-                                                                     int&                                        kv_cache_group_num,
                                                                      RoleType                                    role_type,
                                                                      std::shared_ptr<KVCacheManager>             cache_manager,
                                                                      const std::function<bool(KVCacheManager&)>& initializer);
@@ -130,6 +129,7 @@ private:
     SpeculativeExecutionConfig                    sp_config;
     kmonitor::MetricsReporterPtr                  metrics_reporter_;
     std::unique_ptr<ProposeModelEngineInitParams> propose_params_;
+    std::optional<ModelConfig>                    draft_topology_config_;
     StepWindowProfiler                            step_profiler_;
     int                                           reserve_step_ = 0;
 };

@@ -22,10 +22,9 @@ public:
         cache_keys_initialized_ = false;
     }
 
-    void initGroups(std::shared_ptr<const CacheTopology> topology) {
-        RTP_LLM_CHECK_WITH_INFO(topology != nullptr, "BatchKVCacheResource::initGroups requires a topology");
+    void initGroups(const CacheConfig& config) {
         for (auto& batch : batch_resource) {
-            batch.initGroups(topology);
+            batch.initGroups(config);
         }
     }
 
@@ -56,24 +55,12 @@ public:
         return cacheResource(batch_id).blocks(tag);
     }
 
-    const BlockIndicesType& blocksForLayer(int batch_id, int layer_id, std::string_view tag) const {
-        return cacheResource(batch_id).blocksForLayer(layer_id, tag);
-    }
-
     const BlockIndicesType& kernelBlocks(int batch_id, std::string_view tag) const {
         return cacheResource(batch_id).kernelBlocks(tag);
     }
 
-    const BlockIndicesType& kernelBlocksForLayer(int batch_id, int layer_id, std::string_view tag) const {
-        return cacheResource(batch_id).kernelBlocksForLayer(layer_id, tag);
-    }
-
     BlockIds& mutableBlockIds(int batch_id, std::string_view tag) {
         return cacheResource(batch_id).mutableBlockIds(tag);
-    }
-
-    BlockIds& mutableBlockIdsForLayer(int batch_id, int layer_id, std::string_view tag) {
-        return cacheResource(batch_id).mutableBlockIdsForLayer(layer_id, tag);
     }
 
     std::shared_ptr<BlockIds> groupBlockIds(int batch_id, std::string_view tag) const {

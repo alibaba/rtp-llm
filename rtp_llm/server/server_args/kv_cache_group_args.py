@@ -272,9 +272,11 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         default="",
         help=(
             "按 cache group tag 设置 pool block 数量权重的 JSON 对象，权重为正整数；"
-            "例如 {\"full\":8,\"linear\":1}。权重表示 block 数量比例而非显存比例，"
-            "PP>1 时各 stage 只需包含本 stage 拥有的 tag，其余 tag 自动忽略；"
-            "空字符串保持默认分配策略。"
+            '例如 {"full":8,"linear":1}。权重表示 block 数量比例而非显存比例，'
+            "所有 PP stage 都按完整模型拓扑校验，未知 tag 会报错。"
+            "权重仅应用于完整 tag 匹配的自动定容 DEVICE 池，草稿池可用其完整 tag（如 mtp_full）单独配置。"
+            "未配置的池权重为 1。若主池权重大于 1，对应的自动定容 DEVICE 草稿池必须显式配置权重，否则初始化报错。"
+            '从旧版 MTP 共享池升级时，若主池 full 和草稿池 mtp_full 都需要权重 4，请配置 {"full":4,"mtp_full":4}。'
         ),
     )
     kv_cache_group.add_argument(

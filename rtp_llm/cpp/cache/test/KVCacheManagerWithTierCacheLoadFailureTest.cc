@@ -140,7 +140,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4LowerHitPermanentCapacityRejectsBefo
     EXPECT_EQ(failed_result.reuse_len, 0);
 
     for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
-        for (const auto& tag : cache_config_.groupTags()) {
+        for (const auto& tag : cache_config_.allGroupTags()) {
             EXPECT_EQ(failed_resource->blocksNum(batch_id, tag), 0u) << "batch=" << batch_id << " group=" << tag;
         }
     }

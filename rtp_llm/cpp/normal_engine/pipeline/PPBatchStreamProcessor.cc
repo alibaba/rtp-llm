@@ -99,7 +99,7 @@ PPBatchStreamProcessor::PPBatchStreamProcessor(const ModelConfig&               
                                                const CacheConfig&                 cache_config,
                                                const SpeculativeExecutionConfig&  sp_config,
                                                bool                               warm_up):
-    NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, warm_up),
+    NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, warm_up),
     sp_enabled_(sp_config.type != SP_TYPE_NONE),
     is_dspark_(sp_config.type == SP_TYPE_DSPARK),
     propose_step_(sp_config.gen_num_per_cycle),

@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <sstream>
@@ -138,13 +139,12 @@ protected:
                                           /*v_block_stride_bytes=*/v_block_bytes);
 
         rtp_llm::CacheConfig cache_config;
-        cache_config.layer_num          = layer_num;
-        cache_config.dtype              = rtp_llm::DataType::TYPE_INT8;
-        cache_config.seq_size_per_block = 1;
-        initializeSingleGroup(cache_config, spec, block_num);
+        cache_config.seq_size_per_block    = 1;
+        initializeSingleGroup(cache_config, layer_num, spec, block_num);
+        ::rtp_llm::test::setTestModuleAttributes(cache_config, rtp_llm::DataType::TYPE_INT8);
 
-        auto pool_cfg =
-            DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        auto pool_cfg   = DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config,
+                                                                          cache_config.mainTopology().groups().front());
         auto layout_cfg = pool_cfg.memory_layouts[0];
 
         layout_cfg.enable_kv_scale          = false;
@@ -158,12 +158,13 @@ protected:
     }
 
     static void initializeSingleGroup(rtp_llm::CacheConfig& cache_config,
+                                      uint32_t              layer_num,
                                       const KVCacheSpecPtr& spec,
                                       uint32_t              candidate_block_num,
                                       CacheGroupType        group_type = CacheGroupType::FULL) {
-        std::vector<int> layer_ids(cache_config.layer_num);
+        std::vector<int> layer_ids(layer_num);
         std::iota(layer_ids.begin(), layer_ids.end(), 0);
-        cache_config.fromGroupedSpecs({spec}, {layer_ids}, {group_type}, {"default"});
+        setGroupedSpecs(cache_config, {spec}, layer_num, {layer_ids}, {group_type}, {"default"});
         cache_config.finalizeBlockNums(candidate_block_num, rtp_llm::RuntimeConfig{});
     }
 
@@ -256,13 +257,12 @@ TEST_F(MemoryLayoutStrategyTest, InitializationWithScaleTensor) {
     test_spec->k_scale_bytes = 2 * 4 * sizeof(float);
     test_spec->v_scale_bytes = 2 * 4 * sizeof(float);
     rtp_llm::CacheConfig cache_config;
-    cache_config.layer_num          = 4;
-    cache_config.dtype              = rtp_llm::DataType::TYPE_INT8;
-    cache_config.seq_size_per_block = 4;
-    initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/8);
+    cache_config.seq_size_per_block    = 4;
+    initializeSingleGroup(cache_config, 4, spec, /*candidate_block_num=*/8);
+    ::rtp_llm::test::setTestModuleAttributes(cache_config, rtp_llm::DataType::TYPE_INT8);
 
     auto pool_cfg =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.mainTopology().groups().front());
     auto config = pool_cfg.memory_layouts[0];  // keep enable_kv_scale=true
 
     auto  kv_cache_tensor = torch::zeros({static_cast<int64_t>(config.kv_block_pool_size_bytes)}, torch::kInt8);
@@ -307,14 +307,11 @@ TEST_F(MemoryLayoutStrategyTest, MhaStorageAndHeadPartitionsIgnoreModelAttention
             context.parallelism_config      = &parallelism;
             const auto           spec       = MHAKVCacheSpec::build(desc, context);
             rtp_llm::CacheConfig cache_config;
-            cache_config.layer_num          = 1;
-            cache_config.dtype              = DataType::TYPE_FP8_E4M3;
-            cache_config.seq_size_per_block = tokens;
-            cache_config.is_sparse          = sparse;
-            cache_config.use_mla            = use_mla;
-            initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3);
-            auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config,
-                                                                              cache_config.topology().groups().front());
+            cache_config.seq_size_per_block    = tokens;
+            initializeSingleGroup(cache_config, 1, spec, /*candidate_block_num=*/3);
+            ::rtp_llm::test::setTestModuleAttributes(cache_config, DataType::TYPE_FP8_E4M3, use_mla, sparse);
+            auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(
+                cache_config, cache_config.mainTopology().groups().front());
             auto cfg      = pool_cfg.memory_layouts[0];
             EXPECT_EQ(cfg.cache_type, KVCacheSpecType::MultiHeadAttention);
             EXPECT_TRUE(cfg.hasScale());
@@ -359,14 +356,11 @@ TEST_F(MemoryLayoutStrategyTest, MlaAndOpaqueByteScalesIgnoreModelAttentionFlags
                 spec->k_scale_bytes = 1024;
                 spec->v_scale_bytes = 0;
                 rtp_llm::CacheConfig cache_config;
-                cache_config.layer_num          = 1;
-                cache_config.dtype              = DataType::TYPE_FP8_E4M3;
-                cache_config.seq_size_per_block = 128;
-                cache_config.use_mla            = use_mla;
-                cache_config.is_sparse          = sparse;
-                initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3);
+                cache_config.seq_size_per_block    = 128;
+                initializeSingleGroup(cache_config, 1, spec, /*candidate_block_num=*/3);
+                ::rtp_llm::test::setTestModuleAttributes(cache_config, DataType::TYPE_FP8_E4M3, use_mla, sparse);
                 auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(
-                    cache_config, cache_config.topology().groups().front());
+                    cache_config, cache_config.mainTopology().groups().front());
                 auto cfg = pool_cfg.memory_layouts[0];
                 EXPECT_EQ(cfg.cache_type, type);
                 auto                 kv    = torch::empty({static_cast<int64_t>(cfg.kv_block_pool_size_bytes)}, torch::kUInt8);
@@ -411,14 +405,11 @@ TEST_F(MemoryLayoutStrategyTest, LinearStateUsesFlatWholeBlocksWithoutTokenDivis
     for (const bool use_mla : {false, true}) {
         for (const bool sparse : {false, true}) {
             CacheConfig cache_config;
-            cache_config.layer_num          = 1;
-            cache_config.dtype              = desc.dtype;
-            cache_config.seq_size_per_block = context.seq_size_per_block;
-            cache_config.use_mla            = use_mla;
-            cache_config.is_sparse          = sparse;
-            initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3, CacheGroupType::LINEAR);
+            cache_config.seq_size_per_block    = context.seq_size_per_block;
+            initializeSingleGroup(cache_config, 1, spec, /*candidate_block_num=*/3, CacheGroupType::LINEAR);
+            ::rtp_llm::test::setTestModuleAttributes(cache_config, desc.dtype, use_mla, sparse);
             const auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(
-                cache_config, cache_config.topology().groups().front());
+                cache_config, cache_config.mainTopology().groups().front());
             const auto& cfg = pool_cfg.memory_layouts.front();
             EXPECT_EQ(cfg.cache_type, KVCacheSpecType::LinearAttention);
             EXPECT_FALSE(cfg.hasScale());
@@ -458,14 +449,11 @@ TEST_F(MemoryLayoutStrategyTest, MlaSpecKeepsTokenMajorWholeBlocksWithoutModelMl
     for (const bool use_mla : {false, true}) {
         for (const bool sparse : {false, true}) {
             CacheConfig cache_config;
-            cache_config.layer_num          = 1;
-            cache_config.dtype              = desc.dtype;
-            cache_config.seq_size_per_block = context.seq_size_per_block;
-            cache_config.use_mla            = use_mla;
-            cache_config.is_sparse          = sparse;
-            initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/3);
+            cache_config.seq_size_per_block    = context.seq_size_per_block;
+            initializeSingleGroup(cache_config, 1, spec, /*candidate_block_num=*/3);
+            ::rtp_llm::test::setTestModuleAttributes(cache_config, desc.dtype, use_mla, sparse);
             const auto pool_cfg = DeviceBlockPoolConfigHelper::createConfigForGroup(
-                cache_config, cache_config.topology().groups().front());
+                cache_config, cache_config.mainTopology().groups().front());
             const auto&          cfg = pool_cfg.memory_layouts.front();
             EXPECT_EQ(cfg.cache_type, KVCacheSpecType::MultiHeadLatentAttention);
             auto                 kv  = createKVCacheBuffer(cfg);
@@ -621,13 +609,12 @@ TEST_F(MemoryLayoutStrategyTest, ConvertIndexToBufferPartitionedByHeadFp16UsesBy
                                       /*k_block_stride_bytes=*/1024,
                                       /*v_block_stride_bytes=*/1024);
     rtp_llm::CacheConfig cache_config;
-    cache_config.layer_num          = 4;
-    cache_config.dtype              = rtp_llm::DataType::TYPE_FP16;
-    cache_config.seq_size_per_block = 64;
-    initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/8);
+    cache_config.seq_size_per_block    = 64;
+    initializeSingleGroup(cache_config, 4, spec, /*candidate_block_num=*/8);
+    ::rtp_llm::test::setTestModuleAttributes(cache_config, rtp_llm::DataType::TYPE_FP16);
 
     auto pool_cfg =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.mainTopology().groups().front());
     auto config = pool_cfg.memory_layouts[0];
 
     auto options = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
@@ -693,13 +680,12 @@ TEST_F(MemoryLayoutStrategyTest, ConvertIndexToBufferPartitionedByHeadWithScale)
     test_spec->k_scale_bytes = 8 * 64 * sizeof(float);
     test_spec->v_scale_bytes = 8 * 64 * sizeof(float);
     rtp_llm::CacheConfig cache_config;
-    cache_config.layer_num          = 4;
-    cache_config.dtype              = rtp_llm::DataType::TYPE_INT8;
-    cache_config.seq_size_per_block = 64;
-    initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/8);
+    cache_config.seq_size_per_block    = 64;
+    initializeSingleGroup(cache_config, 4, spec, /*candidate_block_num=*/8);
+    ::rtp_llm::test::setTestModuleAttributes(cache_config, rtp_llm::DataType::TYPE_INT8);
 
     auto pool_cfg =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.mainTopology().groups().front());
     auto config = pool_cfg.memory_layouts[0];  // keep enable_kv_scale=true
 
     auto options = torch::TensorOptions().dtype(torch::kInt8).device(torch::kCPU);
@@ -859,13 +845,12 @@ TEST_F(MemoryLayoutStrategyTest, DeviceBlockPoolConfigPropagatesKernelBlockSplit
 
     spec->kernel_seq_size_per_block = 2;
     rtp_llm::CacheConfig cache_config;
-    cache_config.layer_num          = 2;
-    cache_config.dtype              = rtp_llm::DataType::TYPE_INT8;
-    cache_config.seq_size_per_block = 4;
-    initializeSingleGroup(cache_config, spec, /*candidate_block_num=*/4);
+    cache_config.seq_size_per_block    = 4;
+    initializeSingleGroup(cache_config, 2, spec, /*candidate_block_num=*/4);
+    ::rtp_llm::test::setTestModuleAttributes(cache_config, rtp_llm::DataType::TYPE_INT8);
 
     auto pool_config =
-        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.topology().groups().front());
+        DeviceBlockPoolConfigHelper::createConfigForGroup(cache_config, cache_config.mainTopology().groups().front());
     ASSERT_EQ(pool_config.memory_layouts.size(), 1u);
     auto layout_config = pool_config.memory_layouts[0];
     EXPECT_EQ(layout_config.kernel_blocks_per_kv_block, 2u);

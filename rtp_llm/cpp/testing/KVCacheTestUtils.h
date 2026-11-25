@@ -12,7 +12,10 @@ inline bool writeKVBlockForTest(KVCacheManager&      manager,
                                 const torch::Tensor& k_buffer,
                                 const torch::Tensor& v_buffer) {
     // Basic size/type validation to prevent out-of-bounds copy
-    const auto& group = manager.cacheConfig().topology().soleGroupForLayer(layer_id);
+    const auto& topology = manager.cacheConfig().mainTopology();
+    const auto& tags     = topology.layer(layer_id).group_tags;
+    RTP_LLM_CHECK_WITH_INFO(tags.size() == 1, "Test block write requires one cache group per layer");
+    const auto& group = topology.group(tags.front());
     if (block_index < 0 || static_cast<uint32_t>(block_index) >= group.block_num) {
         RTP_LLM_LOG_WARNING(
             "Invalid block_index: %d, group=%s valid range: [0, %u)", block_index, group.tag.c_str(), group.block_num);
@@ -32,7 +35,7 @@ inline bool writeKVBlockForTest(KVCacheManager&      manager,
         return false;
     }
 
-    auto dst = manager.convertIndexToBuffer(block_index, layer_id);
+    auto dst = manager.convertIndexToBuffer(layer_id, group.tag, block_index);
     RTP_LLM_CHECK_WITH_INFO(
         !dst.empty(), "convertIndexToBuffer returned empty for layer %d, block %d", layer_id, block_index);
     if (!dst[0].addr) {
@@ -84,7 +87,9 @@ inline bool writeKVBlockForTest(KVCacheManager&      manager,
                                 const torch::Tensor& k_buffer,
                                 const torch::Tensor& v_buffer) {
     bool all_success = true;
-    for (int layer_id = 0; layer_id < manager.cacheConfig().layer_num; ++layer_id) {
+    for (int layer_id = 0;
+         layer_id < manager.cacheConfig().backedModuleLayerRange(kMainCacheModuleId).size;
+         ++layer_id) {
         all_success = writeKVBlockForTest(manager, block_index, layer_id, k_buffer, v_buffer) && all_success;
     }
     return all_success;

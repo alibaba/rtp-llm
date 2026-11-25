@@ -87,35 +87,68 @@ GroupBase::chunkCacheBlockCount(int prompt_tokens, int chunk_tokens, bool reuse_
     return std::min(pages(static_cast<size_t>(prompt_tokens)), banks);
 }
 
-size_t CacheTopology::blockSizeBytesForGroup(std::string_view group_tag) const {
-    const auto& cache_group            = group(group_tag);
-    const auto  kv_block_stride_bytes  = cache_group.kvBlockStrideBytes();
-    const auto  kv_scale_stride_bytes  = cache_group.kvScaleStrideBytes();
-    const auto  layer_count            = layerIdsForGroup(group_tag).size();
+namespace {
+bool layerHasGroup(const LayerBase& layer, std::string_view tag) {
+    return std::find(layer.group_tags.begin(), layer.group_tags.end(), tag) != layer.group_tags.end();
+}
+}  // namespace
+
+size_t CacheTopology::blockSizeBytesForGroup(const GroupBase& cache_group, LayerRange range) const {
+    const auto kv_block_stride_bytes = cache_group.kvBlockStrideBytes();
+    const auto kv_scale_stride_bytes = cache_group.kvScaleStrideBytes();
+    const auto layer_count           = static_cast<size_t>(std::count_if(
+        layers_.begin() + range.begin, layers_.begin() + range.end(), [&cache_group](const LayerBase& layer) {
+            return layerHasGroup(layer, cache_group.tag);
+        }));
+    if (layer_count == 0) {
+        return 0;
+    }
     RTP_LLM_CHECK_WITH_INFO(kv_scale_stride_bytes <= std::numeric_limits<size_t>::max() - kv_block_stride_bytes,
                             "CacheTopology tag=%s stride overflow",
                             cache_group.tag.c_str());
     const auto stride = kv_block_stride_bytes + kv_scale_stride_bytes;
-    RTP_LLM_CHECK_WITH_INFO(layer_count == 0 || stride <= std::numeric_limits<size_t>::max() / layer_count,
+    RTP_LLM_CHECK_WITH_INFO(stride <= std::numeric_limits<size_t>::max() / layer_count,
                             "CacheTopology tag=%s block size overflow",
                             cache_group.tag.c_str());
     return layer_count * stride;
 }
 
-std::shared_ptr<const CacheTopology> CacheTopology::create(std::vector<GroupBase> groups,
-                                                           std::vector<LayerBase> layers) {
-    return std::shared_ptr<const CacheTopology>(new CacheTopology(std::move(groups), std::move(layers)));
+std::shared_ptr<CacheTopology> CacheTopology::create(std::vector<GroupBase> groups,
+                                                     std::vector<LayerBase> layers,
+                                                     DataType               dtype,
+                                                     bool                   use_mla,
+                                                     bool                   is_sparse,
+                                                     bool                   enable_linear_cache_reclaim,
+                                                     bool                   use_opaque_kv_cache_store) {
+    return std::shared_ptr<CacheTopology>(new CacheTopology(std::move(groups),
+                                                            std::move(layers),
+                                                            dtype,
+                                                            use_mla,
+                                                            is_sparse,
+                                                            enable_linear_cache_reclaim,
+                                                            use_opaque_kv_cache_store));
 }
 
-CacheTopology::CacheTopology(std::vector<GroupBase> groups, std::vector<LayerBase> layers):
+CacheTopology::CacheTopology(std::vector<GroupBase> groups,
+                             std::vector<LayerBase> layers,
+                             DataType               dtype,
+                             bool                   use_mla,
+                             bool                   is_sparse,
+                             bool                   enable_linear_cache_reclaim,
+                             bool                   use_opaque_kv_cache_store):
+    dtype(dtype),
+    use_mla(use_mla),
+    is_sparse(is_sparse),
+    enable_linear_cache_reclaim(enable_linear_cache_reclaim),
+    use_opaque_kv_cache_store(use_opaque_kv_cache_store),
     groups_(std::move(groups)), layers_(std::move(layers)) {
+    RTP_LLM_CHECK(layers_.size() <= static_cast<size_t>(std::numeric_limits<int>::max()));
     std::sort(groups_.begin(), groups_.end(), [](const auto& left, const auto& right) { return left.tag < right.tag; });
     validateAndBuildIndex();
 }
 
 void CacheTopology::validateAndBuildIndex() {
     RTP_LLM_CHECK_WITH_INFO(!groups_.empty(), "CacheTopology requires at least one cache group");
-    RTP_LLM_CHECK_WITH_INFO(!layers_.empty(), "CacheTopology requires at least one cache layer");
 
     tag_to_group_id_.reserve(groups_.size());
     group_tags_.reserve(groups_.size());
@@ -191,16 +224,6 @@ const LayerBase& CacheTopology::layer(int layer_id) const {
     return layers_[static_cast<size_t>(layer_id)];
 }
 
-CacheTopology::GroupRefs CacheTopology::groupsForLayer(int layer_id) const {
-    const auto& layer_config = layer(layer_id);
-    GroupRefs   result;
-    result.reserve(layer_config.group_tags.size());
-    for (const auto& tag : layer_config.group_tags) {
-        result.emplace_back(group(tag));
-    }
-    return result;
-}
-
 const GroupBase& CacheTopology::groupForLayer(int layer_id, std::string_view tag) const {
     const auto&       layer_config = layer(layer_id);
     const std::string value(tag);
@@ -210,33 +233,29 @@ const GroupBase& CacheTopology::groupForLayer(int layer_id, std::string_view tag
     return group(tag);
 }
 
-const GroupBase& CacheTopology::soleGroupForLayer(int layer_id) const {
-    const auto& layer_config = layer(layer_id);
-    RTP_LLM_CHECK_WITH_INFO(layer_config.group_tags.size() == 1,
-                            "CacheTopology layer=%d requires exactly one group, got %zu",
-                            layer_id,
-                            layer_config.group_tags.size());
-    return group(layer_config.group_tags.front());
-}
-
 bool CacheTopology::hasSingleGlobalGroup() const {
     return groups_.size() == 1;
 }
 
-bool CacheTopology::hasOneGroupPerLayer() const {
-    return std::all_of(
-        layers_.begin(), layers_.end(), [](const LayerBase& layer) { return layer.group_tags.size() == 1; });
+bool CacheTopology::hasOpaqueGroups() const {
+    return std::any_of(groups_.begin(), groups_.end(), [](const GroupBase& group) {
+        return group.spec->type == KVCacheSpecType::OpaqueKV || group.spec->type == KVCacheSpecType::OpaqueState;
+    });
 }
 
-std::vector<int> CacheTopology::layerIdsForGroup(std::string_view group_tag) const {
-    const auto&      tag = group(group_tag).tag;
+std::vector<int> CacheTopology::layerIdsForGroup(std::string_view tag, LayerRange range) const {
     std::vector<int> ids;
-    for (const auto& layer : layers_) {
-        if (std::find(layer.group_tags.begin(), layer.group_tags.end(), tag) != layer.group_tags.end()) {
+    for (uint32_t i = range.begin; i < range.end(); ++i) {
+        const auto& layer = layers_[i];
+        if (layerHasGroup(layer, tag)) {
             ids.push_back(layer.layer_id);
         }
     }
     return ids;
+}
+
+std::vector<int> CacheTopology::layerIdsForGroup(std::string_view tag) const {
+    return layerIdsForGroup(group(tag).tag, {0, static_cast<uint32_t>(layers_.size())});
 }
 
 }  // namespace rtp_llm

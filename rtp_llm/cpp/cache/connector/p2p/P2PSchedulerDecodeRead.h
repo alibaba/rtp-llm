@@ -71,7 +71,6 @@ private:
                         P2PBroadcastClient::RankRoutes                       rank_routes        = {},
                         std::vector<int>                                     active_route_ids   = {},
                         uint64_t                                             plan_digest        = 0,
-                        bool                                                 pipeline           = false,
                         const std::vector<PrefillRouteKeysPB>&               prefill_route_keys = {});
 
     /// @brief 按两侧布局和有界副本偏移缓存计划，避免跨 Decode DP 固定选中同一源。

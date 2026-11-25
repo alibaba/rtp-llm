@@ -16,7 +16,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerPrefillRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBufferUtil.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
-#include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
+#include "rtp_llm/cpp/cache/connector/p2p/test/P2PLayoutTestUtils.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
@@ -28,6 +28,21 @@
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 
 namespace rtp_llm {
+
+namespace {
+
+std::string readTestLayout(const P2PConnectorSchedulerConfig& config, RoleType role, int tp, int cp = 1) {
+    auto pc    = config.parallelism_config;
+    pc.tp_size = tp;
+    if (role == RoleType::PREFILL) {
+        pc.prefill_cp_config.method           = cp > 1 ? CPRotateMethod::ALL_GATHER : CPRotateMethod::DISABLED;
+        pc.prefill_cp_config.kv_cache_sharded = cp > 1;
+        pc.prefill_cp_config.prefill_cp_size  = cp;
+    }
+    return test::singleStageP2PTestLayout(*config.cache_config, pc, role, config.cache_key_tokens_per_block);
+}
+
+}  // namespace
 
 class P2PConnectorSchedulerTest: public ::testing::Test {
 protected:
@@ -47,12 +62,15 @@ protected:
                             std::function<bool()>                                is_cancelled,
                             int64_t                                              request_deadline_ms) {
         const int  tp_size = static_cast<int>(workers.size());
-        const auto plan    = prefill_scheduler_->planFor(tp_size, unique_key);
+        const auto plan    = prefill_scheduler_->planFor(tp_size, unique_key, layoutForDecode(tp_size));
         if (!plan->ok()) {
             return plan->error;
         }
-        const auto prepared =
-            prefill_scheduler_->preparePlan(tp_size, plan->plan.digest(), unique_key, workers.size(), {});
+        std::set<int> routes;
+        for (const auto& route : plan->plan.routes) {
+            routes.insert(route.route_id);
+        }
+        const auto prepared = prefill_scheduler_->preparePlan(tp_size, plan->plan.digest(), unique_key, workers.size(), std::move(routes), layoutForDecode(tp_size));
         if (!prepared.ok()) {
             return prepared.status();
         }
@@ -84,7 +102,8 @@ protected:
         P2PConnectorSchedulerConfig scheduler_config;
         scheduler_config.worker_grpc_addrs = tp_broadcast_addrs_;
         scheduler_config.worker_addrs.push_back("127.0.0.1:12345:" + std::to_string(prefill_server_->listenPort()));
-        scheduler_config.topology = test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}});
+        scheduler_config.cache_config =
+            test::shareTestCacheConfig(test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}}));
 
         rebuildSchedulers(std::move(scheduler_config));
     }
@@ -105,7 +124,7 @@ protected:
         for (int i = 0; i < num_layers; ++i) {
             layer_group_ids.push_back({i});
         }
-        resource->initGroups(test::makeTestCacheTopology(num_layers, num_layers, layer_group_ids));
+        resource->initGroups(CacheConfig({test::makeTestCacheTopology(num_layers, num_layers, layer_group_ids)}));
 
         for (int layer_id = 0; layer_id < num_layers; ++layer_id) {
             for (int i = 0; i < blocks_per_layer; ++i) {
@@ -128,6 +147,7 @@ protected:
         meta->setPrefillAddr("127.0.0.1", static_cast<uint32_t>(prefill_server_->listenPort()));
         meta->setPrefillTpSize(1);
         meta->setPrefillCpSize(1);
+        meta->setPrefillPipelineLayout(layoutForPrefill(1, 1));
         return meta;
     }
 
@@ -143,7 +163,7 @@ protected:
         result.allocator = std::make_shared<CoordinatorCacheManager>(result.config, AllocationType::HOST);
         EXPECT_TRUE(result.allocator->init());
 
-        auto block_pool = result.allocator->groupBlockPools().front();
+        auto block_pool = result.allocator->allGroupBlockPools().front();
         EXPECT_NE(block_pool, nullptr);
         result.free_blocks_before = result.allocator->freeBlocksNum();
         result.blocks             = block_pool->malloc(2).value();
@@ -151,7 +171,7 @@ protected:
         block_pool->incRef(result.blocks);
 
         KVCacheResource source;
-        source.initGroups(result.config.topologyPtr());
+        source.initGroups(result.config);
         source.cacheKeys() = {101, 102};
         source.mutableBlockIds(source.groupTags().at(0)).assign(result.blocks);
         result.resource = result.allocator->incrKVCacheRef(source, source.cacheKeys(), /*is_connector=*/true);
@@ -165,25 +185,25 @@ protected:
     }
 
     bool allBlocksHeldByLease(const AllocatedConnectorResource& allocated) const {
-        const auto block_pool = allocated.allocator->groupBlockPools().front();
+        const auto block_pool = allocated.allocator->allGroupBlockPools().front();
         return std::all_of(allocated.blocks.begin(), allocated.blocks.end(), [&](BlockIdxType block) {
             return block_pool->isAllocated(block) && block_pool->refCount(block) == 1;
         });
     }
 
     bool allBlocksReclaimed(const AllocatedConnectorResource& allocated) const {
-        const auto block_pool = allocated.allocator->groupBlockPools().front();
+        const auto block_pool = allocated.allocator->allGroupBlockPools().front();
         return std::none_of(allocated.blocks.begin(), allocated.blocks.end(), [&](BlockIdxType block) {
             return block_pool->isAllocated(block);
         });
     }
 
-    void rebuildSchedulerForDeadlineTest(const std::shared_ptr<const CacheTopology>& topology) {
+    void rebuildSchedulerForDeadlineTest(const std::shared_ptr<CacheTopology>& topology) {
         P2PConnectorSchedulerConfig cfg;
         cfg.worker_grpc_addrs                  = tp_broadcast_addrs_;
         cfg.worker_addrs                       = {
             "127.0.0.1:12345:" + std::to_string(prefill_server_->listenPort())};
-        cfg.topology                           = topology;
+        cfg.cache_config                       = test::shareTestCacheConfig(topology);
         cfg.load_cache_timeout_ms              = 80;
         cfg.p2p_cancel_broadcast_timeout_ms    = 50;
         cfg.p2p_lease_query_timeout_ms         = 10000;
@@ -218,12 +238,13 @@ protected:
         P2PConnectorSchedulerConfig cfg;
         cfg.worker_grpc_addrs = tp_broadcast_addrs_;
         cfg.worker_addrs.push_back("127.0.0.1:12345:" + std::to_string(prefill_server_->listenPort()));
-        cfg.topology = test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}});
+        cfg.cache_config =
+            test::shareTestCacheConfig(test::makeTestCacheTopology(/*group_num=*/2, /*layer_num=*/2, {{0}, {1}}));
         cfg.p2p_lease_query_timeout_ms = timeout_ms;
         rebuildSchedulers(std::move(cfg));
     }
 
-    std::shared_ptr<const CacheTopology> makeSingleMlaTopology() const {
+    std::shared_ptr<CacheTopology> makeSingleMlaTopology() const {
         auto spec = test::makeResolvedMlaSpec(DataType::TYPE_FP16,
                                               /*kv_lora_rank=*/1,
                                               /*rope_head_dim=*/1,
@@ -245,13 +266,13 @@ protected:
         for (size_t i = 0; i < layer_attn_types.size(); ++i) {
             layer_group_ids.push_back({static_cast<int>(i)});
         }
-        cfg.topology = cp_size > 1 ?
-                           makeSingleMlaTopology() :
-                           test::makeTestCacheTopology(static_cast<int>(layer_attn_types.size()),
-                                                       static_cast<int>(layer_attn_types.size()),
-                                                       layer_group_ids,
-                                                       /*kernel_blocks_per_kv_block=*/1,
-                                                       layer_attn_types);
+        cfg.cache_config = test::shareTestCacheConfig(
+            cp_size > 1 ? makeSingleMlaTopology() :
+                          test::makeTestCacheTopology(static_cast<int>(layer_attn_types.size()),
+                                                      static_cast<int>(layer_attn_types.size()),
+                                                      layer_group_ids,
+                                                      /*kernel_blocks_per_kv_block=*/1,
+                                                      layer_attn_types));
         cfg.cp_size = cp_size;
         if (cp_size > 1) {
             // Keep the planner-facing ParallelismConfig consistent with the
@@ -265,14 +286,33 @@ protected:
         rebuildSchedulers(std::move(cfg));
     }
 
+    std::string layoutForDecode(int tp) const {
+        return readTestLayout(decode_scheduler_->config_, RoleType::DECODE, tp);
+    }
+
+    std::string layoutForPrefill(int tp, int cp) const {
+        return readTestLayout(decode_scheduler_->config_, RoleType::PREFILL, tp, cp);
+    }
+
     void rebuildSchedulers(P2PConnectorSchedulerConfig scheduler_config) {
         decode_scheduler_.reset();
         prefill_scheduler_.reset();
         tp_broadcast_client_ = std::make_shared<P2PBroadcastClient>(
             scheduler_config.worker_grpc_addrs, scheduler_config.p2p_cancel_broadcast_timeout_ms);
         ASSERT_TRUE(tp_broadcast_client_->init());
+        if (scheduler_config.pipeline_layout.empty()) {
+            scheduler_config.parallelism_config.tp_size = scheduler_config.worker_grpc_addrs.size();
+            if (!scheduler_config.worker_addrs.empty()) {
+                scheduler_config.worker_addrs.resize(scheduler_config.worker_grpc_addrs.size(),
+                                                     scheduler_config.worker_addrs.front());
+            }
+            scheduler_config.pipeline_layout =
+                readTestLayout(scheduler_config, RoleType::DECODE, scheduler_config.parallelism_config.tp_size);
+        }
         auto prefill_config = scheduler_config;
         prefill_config.parallelism_config.tp_size = prefill_config.worker_grpc_addrs.size();
+        prefill_config.pipeline_layout            = readTestLayout(
+            prefill_config, RoleType::PREFILL, prefill_config.parallelism_config.tp_size, prefill_config.cp_size);
         prefill_scheduler_ =
             std::make_unique<P2PSchedulerPrefillRead>(std::move(prefill_config), nullptr, tp_broadcast_client_);
         decode_scheduler_ =
@@ -294,7 +334,7 @@ TEST_F(P2PConnectorSchedulerTest, AsyncReadUsesConfiguredLoadBudgetAndRequestDea
     P2PConnectorSchedulerConfig config;
     config.worker_grpc_addrs = tp_broadcast_addrs_;
     config.worker_addrs.push_back("127.0.0.1:12345:" + std::to_string(prefill_server_->listenPort()));
-    config.topology              = test::makeTestCacheTopology(2, 2, {{0}, {1}});
+    config.cache_config          = test::shareTestCacheConfig(test::makeTestCacheTopology(2, 2, {{0}, {1}}));
     config.load_cache_timeout_ms = 1000;
     rebuildSchedulers(config);
     const int64_t before = currentTimeMs();
@@ -327,20 +367,26 @@ TEST_F(P2PConnectorSchedulerTest, AsyncReadKeepsRequestDeadlineSeparateFromLoadB
 TEST_F(P2PConnectorSchedulerTest, PeerCpPlanUsesAdvertisedSizeInsteadOfDecodeConfiguration) {
     for (bool local_sharded : {false, true}) {
         P2PConnectorSchedulerConfig config;
-        config.topology                   = makeSingleMlaTopology();
+        config.cache_config               = test::shareTestCacheConfig(makeSingleMlaTopology());
         config.parallelism_config.tp_size = 2;
         auto& cp                          = config.parallelism_config.prefill_cp_config;
         cp.method                         = local_sharded ? CPRotateMethod::PREFILL_CP : CPRotateMethod::DISABLED;
         cp.kv_cache_sharded               = local_sharded;
         cp.prefill_cp_size                = 8;  // Deliberately differs from the selected peer.
-        P2PSchedulerDecodeRead scheduler(config, nullptr, nullptr);
         for (int peer_cp_size : {1, 2}) {
             SCOPED_TRACE(::testing::Message() << "local_sharded=" << local_sharded << " peer_cp_size=" << peer_cp_size);
-            const auto plan = scheduler.planFor(2, peer_cp_size, "advertised-cp-layout");
+            config.pipeline_layout = readTestLayout(config, RoleType::DECODE, 2);
+            P2PSchedulerDecodeRead advertised(config, nullptr, nullptr);
+            const auto             plan = advertised.planFor(2, peer_cp_size, "advertised-cp-layout", readTestLayout(config, RoleType::PREFILL, 2, peer_cp_size));
             ASSERT_TRUE(plan->ok()) << plan->error.ToString();
             EXPECT_FALSE(plan->plan.routes.empty());
         }
     }
+}
+
+TEST_F(P2PConnectorSchedulerTest, ReadPlanRequiresPeerLayoutEvenWithOneStage) {
+    EXPECT_FALSE(decode_scheduler_->planFor(1, 1, "missing-prefill-layout", {})->ok());
+    EXPECT_FALSE(prefill_scheduler_->planFor(1, "missing-decode-layout", {})->ok());
 }
 
 TEST_F(P2PConnectorSchedulerTest, SingleStagePlanUsesFullPeerLayoutWithLocalCpDisabled) {
@@ -359,7 +405,7 @@ TEST_F(P2PConnectorSchedulerTest, SingleStagePlanUsesFullPeerLayoutWithLocalCpDi
         return layout.SerializeAsString();
     };
     P2PConnectorSchedulerConfig config;
-    config.topology                   = topology;
+    config.cache_config               = test::shareTestCacheConfig(topology);
     config.parallelism_config.tp_size = 2;
     config.pipeline_layout            = encode_layout(config.parallelism_config, RoleType::DECODE);
     P2PSchedulerDecodeRead scheduler(config, nullptr, nullptr);
@@ -380,7 +426,7 @@ TEST_F(P2PConnectorSchedulerTest, InvalidLoadConfigurationUsesBoundedSharedFallb
         P2PConnectorSchedulerConfig config;
         config.worker_grpc_addrs = tp_broadcast_addrs_;
         config.worker_addrs.push_back("127.0.0.1:12345:" + std::to_string(prefill_server_->listenPort()));
-        config.topology = test::makeTestCacheTopology(2, 2, {{0}, {1}});
+        config.cache_config          = test::shareTestCacheConfig(test::makeTestCacheTopology(2, 2, {{0}, {1}}));
         config.load_cache_timeout_ms = timeout;
         rebuildSchedulers(config);
         const int64_t expected = timeout <= 0 ? PDSepConfig{}.load_cache_timeout_ms : 2147483647LL;
@@ -451,12 +497,13 @@ TEST_F(P2PConnectorSchedulerTest, HandleReadReusesPreparedPlanAndBroadcastsOnlyA
     const std::string                             unique_key              = "test_active_route_filter";
     std::vector<std::pair<std::string, uint32_t>> decode_transfer_servers = {{"127.0.0.1", 12345},
                                                                              {"127.0.0.1", 12346}};
-    auto plan = prefill_scheduler_->planFor(static_cast<int>(decode_transfer_servers.size()), unique_key);
+    auto                                          plan = prefill_scheduler_->planFor(2, unique_key, layoutForDecode(2));
     ASSERT_TRUE(plan->ok()) << plan->error.ToString();
     ASSERT_GT(plan->plan.routes.size(), 1u);
 
     const int  selected_route_id = plan->plan.routes.back().route_id;
-    const auto prepared = prefill_scheduler_->preparePlan(2, plan->plan.digest(), unique_key, 2, {selected_route_id});
+    const auto prepared =
+        prefill_scheduler_->preparePlan(2, plan->plan.digest(), unique_key, 2, {selected_route_id}, layoutForDecode(2));
     ASSERT_TRUE(prepared.ok()) << prepared.status().ToString();
     plan.reset();
     prefill_scheduler_->plan_cache_.clear();
@@ -484,18 +531,29 @@ TEST_F(P2PConnectorSchedulerTest, HandleRead_FiltersLinearLayersByAttentionType)
     auto topology = test::makeTestCacheTopology(
         2, 2, {{0}, {1}}, /*kernel_blocks_per_kv_block=*/1, {CacheGroupType::FULL, CacheGroupType::LINEAR});
     auto resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(topology);
+    resource->initGroups(CacheConfig({topology}));
     resource->mutableBlockIds(resource->groupTags().at(0)).assign({10, 11, 12, 13});
     resource->mutableBlockIds(resource->groupTags().at(1)).assign({NULL_BLOCK_IDX, 21, NULL_BLOCK_IDX, 25});
     resource->cacheKeys() = {1000, 1001, 1002, 1003};
 
-    auto converted = LayerCacheBufferUtil::convert(*resource, *topology);
-    ASSERT_TRUE(converted.ok()) << converted.status().ToString();
-    const auto& layer_buffers = converted.value();
-    ASSERT_EQ(layer_buffers.size(), 2);
-    EXPECT_EQ(layer_buffers[0]->blockIdMap().size(), 4);
-    ASSERT_EQ(layer_buffers[1]->blockIdMap().size(), 1);
-    EXPECT_EQ(layer_buffers[1]->getBlockId(1003), 25);
+    const auto plan = prefill_scheduler_->planFor(1, "test_linear_filter", layoutForDecode(1));
+    ASSERT_TRUE(plan->ok()) << plan->error.ToString();
+    std::vector<PrefillRouteKeysPB> filters;
+    const auto projected = decode_scheduler_->buildDecodeRankRoutes(plan->plan, *resource, {0, -1}, 1, filters);
+    ASSERT_TRUE(projected.ok()) << projected.status().ToString();
+    ASSERT_EQ(projected.value().size(), 1u);
+    const auto& routes = projected.value().front();
+    ASSERT_EQ(routes.size(), 2u);
+    ASSERT_EQ(routes[0].cache_tag(), "group0");
+    ASSERT_EQ(routes[0].layer_blocks_size(), 1);
+    EXPECT_EQ(routes[0].layer_blocks(0).block_ids_size(), 4);
+    ASSERT_EQ(routes[1].cache_tag(), "group1");
+    ASSERT_EQ(routes[1].layer_blocks_size(), 1);
+    const auto& linear = routes[1].layer_blocks(0);
+    ASSERT_EQ(linear.cache_keys_size(), 1);
+    ASSERT_EQ(linear.block_ids_size(), 1);
+    EXPECT_EQ(linear.cache_keys(0), 1003);
+    EXPECT_EQ(linear.block_ids(0), 25);
 
     std::vector<std::pair<std::string, uint32_t>> decode_transfer_servers;
     decode_transfer_servers.push_back({"127.0.0.1", 12345});
@@ -967,12 +1025,13 @@ TEST_F(P2PConnectorSchedulerTest, AsyncReadCpSendsCompletePagesToEachDecodeWorke
     rebuildSchedulerWithLayerAttnTypes({CacheGroupType::FULL}, /*cp_size=*/2);
 
     auto resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(makeSingleMlaTopology());
+    resource->initGroups(CacheConfig({makeSingleMlaTopology()}));
     resource->mutableBlockIds(resource->groupTags().at(0)).assign({10, 11, 12, 13});
     resource->cacheKeys() = {100, 101, 102, 103};
     auto meta = createMockMeta(2012, "test_async_read_cp", currentTimeMs() + 5000);
     meta->setPrefillTpSize(2);
     meta->setPrefillCpSize(2);
+    meta->setPrefillPipelineLayout(layoutForPrefill(2, 2));
 
     auto result = decode_scheduler_->asyncRead(resource, meta, {0, -1});
     ASSERT_TRUE(result.ok());
@@ -1030,7 +1089,7 @@ TEST_F(P2PConnectorSchedulerTest, AsymmetricPipelineProjectsSharedBlocksAndExact
     };
     P2PConnectorSchedulerConfig decode_config;
     decode_config.parallelism_config.pp_size = 2;
-    decode_config.topology                   = test::makeTestCacheTopology(2, 2, {{0}, {1}});
+    decode_config.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(2, 2, {{0}, {1}}));
     decode_config.pipeline_layout            = make_layout({2, 4}, RoleType::DECODE);
     decode_config.worker_grpc_addrs          = tp_broadcast_addrs_;
     for (size_t i = 0; i < tp_broadcast_servers_.size(); ++i) {
@@ -1055,7 +1114,7 @@ TEST_F(P2PConnectorSchedulerTest, AsymmetricPipelineProjectsSharedBlocksAndExact
     P2PConnectorSchedulerConfig prefill_config;
     prefill_config.parallelism_config.pp_size = 2;
     prefill_config.worker_grpc_addrs          = tp_broadcast_addrs_;
-    prefill_config.topology                   = test::makeTestCacheTopology(2, 3, {{0}, {1}, {1}});
+    prefill_config.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(2, 3, {{0}, {1}, {1}}));
     prefill_config.pipeline_layout            = prefill_layout;
     P2PSchedulerPrefillRead prefill(prefill_config, nullptr, nullptr);
     const auto prepared = prefill.preparePlan(1,
@@ -1100,7 +1159,7 @@ TEST_F(P2PConnectorSchedulerTest, AsymmetricPipelineProjectsSharedBlocksAndExact
 
 TEST_F(P2PConnectorSchedulerTest, PageRRFanoutCarriesOnlyDecodeMissingKeysToPrefill) {
     auto cfg                                                  = P2PConnectorSchedulerConfig{};
-    cfg.topology                                              = test::makeTestCacheTopology(1, 2, {{0}, {0}});
+    cfg.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(1, 2, {{0}, {0}}));
     cfg.parallelism_config.tp_size                            = 8;
     cfg.parallelism_config.role_type                          = RoleType::DECODE;
     cfg.parallelism_config.prefill_cp_config.kv_cache_sharded = true;
@@ -1109,8 +1168,8 @@ TEST_F(P2PConnectorSchedulerTest, PageRRFanoutCarriesOnlyDecodeMissingKeysToPref
     P2PSchedulerPrefillRead prefill(cfg, nullptr, nullptr);
 
     KVCacheResource resource;
-    resource.initGroups(cfg.topology);
-    for (int i = 0; i < 17; ++i) {
+    resource.initGroups(*cfg.cache_config);
+    for (int i = 0; i < 18; ++i) {
         resource.cacheKeys().push_back(100 + i);
     }
     resource.mutableBlockIds("group0").assign({10, 11, 12});
@@ -1120,18 +1179,23 @@ TEST_F(P2PConnectorSchedulerTest, PageRRFanoutCarriesOnlyDecodeMissingKeysToPref
     route.route_id            = 42;
     route.cache_tag           = "group0";
     route.src_keys.modulus    = 8;
+    route.src_keys.residue     = 1;
+    route.dst_rank             = 1;
+    route.dst_group_policy     = cfg.cache_config->group(route.cache_tag).policy;
+    route.dst_physical_cp_size = 8;
+    route.dst_physical_cp_rank = 1;
     route.filter_prefill_keys = true;
-    route.layers              = {{0, 0, 0}, {1, 1, 1}};
+    route.layers               = {{0, 0, 0}, {1, 1, 1}};
 
     std::vector<PrefillRouteKeysPB> filters;
-    const auto                      reads = decode.buildDecodeRankRoutes(plan, resource, {1, 16}, 8, filters);
+    const auto                      reads = decode.buildDecodeRankRoutes(plan, resource, {2, 16}, 8, filters);
     ASSERT_TRUE(reads.ok()) << reads.status().ToString();
     ASSERT_EQ(filters.size(), 1u);
     EXPECT_EQ(filters.front().route_id(), 42);
     const std::vector<int64_t> keys{filters.front().cache_keys().begin(), filters.front().cache_keys().end()};
-    EXPECT_EQ(keys, (std::vector<int64_t>{108, 116}));
-    ASSERT_EQ(reads.value().at(0).size(), 1u);
-    ASSERT_EQ(reads.value().at(0).front().layer_blocks_size(), 2);
+    EXPECT_EQ(keys, (std::vector<int64_t>{109, 117}));
+    ASSERT_EQ(reads.value().at(1).size(), 1u);
+    ASSERT_EQ(reads.value().at(1).front().layer_blocks_size(), 2);
     const auto writes = prefill.buildPrefillRankRoutes(plan, 4, {42}, {{42, keys}});
     ASSERT_EQ(writes.at(0).size(), 1u);
     const auto& wire_keys = writes.at(0).front().prefill_cache_keys();
@@ -1140,19 +1204,24 @@ TEST_F(P2PConnectorSchedulerTest, PageRRFanoutCarriesOnlyDecodeMissingKeysToPref
 
 TEST_F(P2PConnectorSchedulerTest, DecodeCompactStateProjectsUsingPrefillCpSize) {
     P2PConnectorSchedulerConfig cfg;
-    cfg.topology                   = test::makeTestCacheTopology(1, 1, {{0}}, 4, {CacheGroupType::SWA});
+    cfg.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(1, 1, {{0}}, 4, {CacheGroupType::SWA}));
     cfg.parallelism_config.tp_size = 1;
     cfg.parallelism_config.prefill_cp_config.kv_cache_sharded = true;
     cfg.parallelism_config.prefill_cp_config.prefill_cp_size = 4;
     cfg.parallelism_config.prefill_cp_config.method = CPRotateMethod::PREFILL_CP;
     P2PSchedulerDecodeRead scheduler(cfg, nullptr, nullptr);
     KVCacheResource resource;
-    resource.initGroups(cfg.topology);
+    resource.initGroups(*cfg.cache_config);
     resource.cacheKeys() = {100, 101, 102, 103, 104, 105, 106, 107, 108};
     resource.mutableBlockIds("group0").assign({10, 11, 12});
     TransferPlan plan;
     TransferRoute route;
     route.cache_tag = "group0";
+    route.layers.push_back({});
+    route.dst_group_policy           = cfg.cache_config->group(route.cache_tag).policy;
+    route.group_tokens_per_block     = 4;
+    route.cache_key_tokens_per_block = 1;
+    route.dst_physical_cp_size       = 4;
     route.src_keys.modulus = 4;
     route.src_keys.residue = 3;
     route.src_keys.include_final_key = true;
@@ -1174,16 +1243,55 @@ TEST_F(P2PConnectorSchedulerTest, DecodeCompactStateProjectsUsingPrefillCpSize) 
     EXPECT_EQ(layer.block_ids(1), 12);
 }
 
+TEST(P2PDecodeRouteProjectionTest, ValidatesAndClipsFullRouteWindow) {
+    P2PConnectorSchedulerConfig config;
+    config.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(1, 1, {{0}}));
+    P2PSchedulerDecodeRead scheduler(config, nullptr, nullptr);
+    KVCacheResource        resource;
+    resource.initGroups(*config.cache_config);
+    resource.cacheKeys() = {100, 101, 102, 103};
+    resource.mutableBlockIds("group0").assign({10, 11, 12, 13});
+    TransferPlan plan;
+    plan.routes.emplace_back().cache_tag = "group0";
+    plan.routes.back().layers.push_back({});
+    plan.routes.back().group_tokens_per_block = 1;
+    std::vector<PrefillRouteKeysPB> filters;
+    for (const auto& window : std::vector<std::pair<int, int>>{{-1, -1}, {5, -1}, {0, -2}, {3, 2}}) {
+        const auto result = scheduler.buildDecodeRankRoutes(plan, resource, window, 1, filters);
+        ASSERT_FALSE(result.ok());
+        EXPECT_NE(result.status().ToString().find("block window is out of range"), std::string::npos);
+    }
+    const auto empty = scheduler.buildDecodeRankRoutes(plan, resource, {4, -1}, 1, filters);
+    ASSERT_TRUE(empty.ok()) << empty.status().ToString();
+    ASSERT_EQ(empty.value().size(), 1u);
+    EXPECT_TRUE(empty.value().front().empty());
+
+    const auto partial = scheduler.buildDecodeRankRoutes(plan, resource, {1, 2}, 1, filters);
+    ASSERT_TRUE(partial.ok()) << partial.status().ToString();
+    ASSERT_EQ(partial.value().size(), 1u);
+    ASSERT_EQ(partial.value().front().size(), 1u);
+    const auto& route = partial.value().front().front();
+    ASSERT_EQ(route.layer_blocks_size(), 1);
+    const auto& layer = route.layer_blocks(0);
+    ASSERT_EQ(layer.cache_keys_size(), 2);
+    ASSERT_EQ(layer.block_ids_size(), 2);
+    EXPECT_EQ(layer.cache_keys(0), 101);
+    EXPECT_EQ(layer.cache_keys(1), 102);
+    EXPECT_EQ(layer.block_ids(0), 11);
+    EXPECT_EQ(layer.block_ids(1), 12);
+}
+
 TEST(P2PDecodeRouteProjectionTest, CompactStateUsesGroupBlockSizeOnCp1Destination) {
     P2PConnectorSchedulerConfig config;
     config.cache_key_tokens_per_block = 1024;
-    config.topology                   = test::makeTestCacheTopology(1, 1, {{0}}, 2048, {CacheGroupType::SWA});
+    config.cache_config =
+        test::shareTestCacheConfig(test::makeTestCacheTopology(1, 1, {{0}}, 2048, {CacheGroupType::SWA}));
     config.parallelism_config.tp_size = 1;
     config.parallelism_config.prefill_cp_config.kv_cache_sharded = true;
     P2PSchedulerDecodeRead scheduler(config, nullptr, nullptr);
 
     KVCacheResource resource;
-    resource.initGroups(config.topology);
+    resource.initGroups(*config.cache_config);
     resource.cacheKeys() = {100, 101, 102};
     resource.mutableBlockIds("group0").assign({10, 11, NULL_BLOCK_IDX});
     TransferPlan plan;
@@ -1194,6 +1302,10 @@ TEST(P2PDecodeRouteProjectionTest, CompactStateUsesGroupBlockSizeOnCp1Destinatio
         route.cache_tag = "group0";
         route.src_keys  = {2, 1, true, 2};
         route.dst_slice = {CpBlockSliceMode::EQUAL_BYTES, 2, source_rank};
+        route.layers.push_back({});
+        route.dst_group_policy           = config.cache_config->group(route.cache_tag).policy;
+        route.group_tokens_per_block     = 2048;
+        route.cache_key_tokens_per_block = 1024;
         plan.routes.push_back(std::move(route));
     }
     std::vector<PrefillRouteKeysPB> filters;
@@ -1221,17 +1333,254 @@ TEST(P2PDecodeRouteProjectionTest, CompactStateUsesGroupBlockSizeOnCp1Destinatio
     EXPECT_FALSE(scheduler.buildDecodeRankRoutes(plan, resource, {2, -1}, 1, filters).ok());
 }
 
+TEST_F(P2PConnectorSchedulerTest, DecodeRouteUsesDraftModuleBlocksFromTagOwnership) {
+    auto cache_config =
+        test::makeSimpleMhaCacheConfig(/*layer_num=*/1, /*block_num=*/16, /*tokens_per_block=*/1, DataType::TYPE_FP16);
+    auto draft_config = test::makeSimpleMhaCacheConfig(
+        /*layer_num=*/1, /*block_num=*/16, /*tokens_per_block=*/1, DataType::TYPE_FP16);
+    auto draft = test::declareModuleScopedTags(draft_config.mainTopology());
+    cache_config =
+        ::rtp_llm::test::createCacheConfigWithModules(cache_config, {cache_config.topologyPtr(0), std::move(draft)});
+    ASSERT_EQ(cache_config.moduleCount(), 2u);
+    const auto main_tag  = cache_config.topology(0).groupTags().front();
+    const auto draft_tag = cache_config.topology(1).groupTags().front();
+    ASSERT_NE(main_tag, draft_tag);
+
+    RuntimeConfig     runtime_config;
+    CacheStoreConfig  cache_store_config;
+    ParallelismConfig parallelism_config;
+    parallelism_config.tp_size = 1;
+    PDSepConfig pd_sep_config;
+    pd_sep_config.role_type = RoleType::DECODE;
+    auto p2p_config =
+        P2PConnectorConfig::create(runtime_config,
+                                   cache_store_config,
+                                   parallelism_config,
+                                   pd_sep_config,
+                                   cache_config.backedModuleLayerRange(kMainCacheModuleId).size,
+                                   /*llm_kv_block_size_bytes=*/0,
+                                   cache_config);
+    auto cfg                       = p2p_config.scheduler_config;
+    cfg.parallelism_config.tp_size = 1;
+    P2PSchedulerDecodeRead scheduler(cfg, nullptr, nullptr);
+
+    KVCacheResource resource;
+    resource.initGroups(cache_config);
+    resource.cacheKeys() = {100};
+    resource.mutableBlockIds(main_tag).assign({10});
+    resource.mutableBlockIds(draft_tag).assign({20});
+
+    const auto plan = planP2PPipelineTransfer(
+        readTestLayout(cfg, RoleType::PREFILL, 1), readTestLayout(cfg, RoleType::DECODE, 1), "draft-read");
+    ASSERT_TRUE(plan.ok()) << plan.error.ToString();
+    std::vector<PrefillRouteKeysPB> filters;
+    auto                            result = scheduler.buildDecodeRankRoutes(plan.plan, resource, {0, -1}, 1, filters);
+    ASSERT_TRUE(result.ok()) << result.status().ToString();
+    const auto& ranks = result.value();
+    ASSERT_EQ(ranks.size(), 1u);
+    ASSERT_EQ(ranks[0].size(), 2u);
+
+    std::map<std::string, int> block_by_tag;
+    for (const auto& route : ranks[0]) {
+        ASSERT_EQ(route.layer_blocks_size(), 1);
+        const auto& layer = route.layer_blocks(0);
+        ASSERT_EQ(layer.cache_keys_size(), 1);
+        ASSERT_EQ(layer.block_ids_size(), 1);
+        block_by_tag.emplace(layer.cache_tag(), layer.block_ids(0));
+    }
+    EXPECT_EQ(block_by_tag, (std::map<std::string, int>{{main_tag, 10}, {draft_tag, 20}}));
+}
+
+TEST(P2PDraftRouteTest, UnpublishedConfigRejectsLayerCoordinates) {
+    const CacheConfig config;
+    EXPECT_FALSE(p2pWireLayerId(config, 0, 0));
+    EXPECT_FALSE(p2pModuleLayerId(&config, "full", 0));
+    EXPECT_FALSE(p2pModuleLayerId(&config, "full", 0, P2PLayerIdSpace::Wire));
+}
+
+TEST(P2PDraftRouteTest, LastStageDraftReadsIndependentRootRowAcrossDifferentStageCuts) {
+    const auto  main         = test::makeSimpleMhaCacheConfig(2, 16, 1, DataType::TYPE_FP16);
+    auto        draft_config = test::makeSimpleMhaCacheConfig(2, 16, 1, DataType::TYPE_FP16);
+    const auto  draft        = test::declareModuleScopedTags(draft_config.mainTopology());
+    const auto& main_tag     = main.mainTopology().groupTags().front();
+    const auto& draft_tag    = draft->groupTags().front();
+
+    const auto layout_for = [&](int first_count, RoleType role) {
+        P2PPipelineLayoutPB pb;
+        pb.set_worker_count(2);
+        for (int i = 0; i < 2; ++i) {
+            auto*     stage = pb.add_stages();
+            const int count = i == 0 ? first_count : 4 - first_count;
+            stage->set_main_layer_count(count);
+            stage->set_main_layer_begin(i == 0 ? 0 : first_count);
+            stage->add_worker_indices(i);
+            encodeP2PShardLayout(ShardLayoutFactory::fromTopology(main.mainTopology(), ParallelismConfig{}, role, 1),
+                                 stage->mutable_main_shards());
+            for (int layer = 0; layer < count; ++layer) {
+                stage->add_layers()->add_tags(main_tag);
+            }
+            if (i == 1) {
+                for (uint32_t layer = 0; layer < draft->layerCount(); ++layer) {
+                    stage->add_layers()->add_tags(draft_tag);
+                }
+                encodeP2PShardLayout(ShardLayoutFactory::fromTopology(*draft, ParallelismConfig{}, role, 1),
+                                     stage->mutable_draft_shards());
+            }
+        }
+        return pb.SerializeAsString();
+    };
+
+    const auto prefill_layout = layout_for(1, RoleType::PREFILL);
+    const auto decode_layout  = layout_for(2, RoleType::DECODE);
+
+    const auto full_main    = test::makeSimpleMhaCacheConfig(4, 16, 1, DataType::TYPE_FP16);
+    const auto stage_config = [&](std::vector<LayerRange> ranges) {
+        return test::createCacheConfigWithModules(
+            full_main, {full_main.topologyPtr(kMainCacheModuleId), draft}, std::move(ranges));
+    };
+    auto       root       = stage_config({{0, 2}, {0, 0}});
+    const auto config_for = [](const CacheConfig& cfg, RoleType role) {
+        PDSepConfig pd;
+        pd.role_type = role;
+        return P2PConnectorConfig::create(RuntimeConfig{},
+                                          CacheStoreConfig{},
+                                          ParallelismConfig{},
+                                          pd,
+                                          cfg.backedModuleLayerRange(kMainCacheModuleId).size,
+                                          0,
+                                          cfg);
+    };
+    const auto root_config = config_for(root, RoleType::DECODE);
+    EXPECT_EQ(root_config.worker_config.cache_config->allGroupTags(), root.allGroupTags());
+    EXPECT_EQ(root_config.worker_config.wireLayerId(draft_tag, 1), 5u);
+    EXPECT_THROW(root_config.worker_config.wireLayerId(draft_tag, 2), std::exception);
+    EXPECT_THROW(root_config.worker_config.wireLayerId(main_tag, 4), std::exception);
+    EXPECT_THROW(root_config.worker_config.wireLayerId("unknown", 0), std::exception);
+    EXPECT_FALSE(p2pModuleLayerId(&root, draft_tag, 2));
+    EXPECT_FALSE(p2pModuleLayerId(&root, draft_tag, 5, P2PLayerIdSpace::Wire));
+    EXPECT_FALSE(p2pWireLayerId(root, 1, 2));
+    EXPECT_FALSE(p2pWireLayerId(root, 2, 0));
+    KVCacheResource resource;
+    resource.initGroups(root);
+    resource.cacheKeys() = {101};
+    resource.mutableBlockIds(main_tag).assign({11});
+    resource.mutableBlockIds(draft_tag).assign({27});
+
+    auto decode_scheduler_config            = root_config.scheduler_config;
+    decode_scheduler_config.pipeline_layout = decode_layout;
+    P2PSchedulerDecodeRead scheduler(decode_scheduler_config, nullptr, nullptr);
+    auto                   prefill_scheduler_config     = decode_scheduler_config;
+    prefill_scheduler_config.parallelism_config.pp_size = 2;
+    prefill_scheduler_config.worker_grpc_addrs.resize(2);
+    prefill_scheduler_config.pipeline_layout = prefill_layout;
+    P2PSchedulerPrefillRead prefill_scheduler(prefill_scheduler_config, nullptr, nullptr);
+    const auto              planned = scheduler.planFor(1, 1, "draft", prefill_layout);
+    ASSERT_TRUE(planned->ok()) << planned->error.ToString();
+    const auto& plan     = *planned;
+    const auto  is_draft = [&](const auto& route) { return route.cache_tag == draft_tag; };
+    const auto& routes   = plan.plan.routes;
+    ASSERT_EQ(std::count_if(routes.begin(), routes.end(), is_draft), 1);
+    const auto& draft_route = *std::find_if(routes.begin(), routes.end(), is_draft);
+    ASSERT_EQ(draft_route.layers.size(), 2u);
+    EXPECT_EQ(draft_route.layers[0].global_id, 4);
+    EXPECT_EQ(draft_route.layers[0].src_local_id, 3);
+    EXPECT_EQ(draft_route.layers[0].dst_local_id, 2);
+    EXPECT_EQ(draft_route.layers[1].global_id, 5);
+    EXPECT_EQ(draft_route.layers[1].src_local_id, 4);
+    EXPECT_EQ(draft_route.layers[1].dst_local_id, 3);
+
+    std::vector<PrefillRouteKeysPB> filters;
+    KVCacheResource main_only_resource;
+    main_only_resource.initGroups(full_main);
+    main_only_resource.cacheKeys() = {101};
+    main_only_resource.mutableBlockIds(main_tag).assign({11});
+    const auto missing_row = scheduler.buildDecodeRankRoutes(plan.plan, main_only_resource, {0, -1}, 2, filters);
+    ASSERT_FALSE(missing_row.ok());
+    EXPECT_NE(missing_row.status().ToString().find("resource group identity does not match topology"), std::string::npos);
+    EXPECT_TRUE(filters.empty());
+
+    const auto projected = scheduler.buildDecodeRankRoutes(plan.plan, resource, {0, -1}, 2, filters);
+    ASSERT_TRUE(projected.ok()) << projected.status().ToString();
+    size_t draft_buffers = 0;
+    for (size_t rank = 0; rank < projected.value().size(); ++rank) {
+        for (const auto& route : projected.value()[rank]) {
+            for (const auto& layer : route.layer_blocks()) {
+                ASSERT_EQ(layer.block_ids_size(), 1);
+                if (route.cache_tag() == draft_tag) {
+                    ++draft_buffers;
+                    EXPECT_EQ(rank, 1u);
+                    EXPECT_EQ(layer.layer_id(), 1u + draft_buffers);
+                    EXPECT_EQ(layer.block_ids(0), 27);
+                } else {
+                    EXPECT_EQ(layer.block_ids(0), 11);
+                }
+            }
+        }
+    }
+    EXPECT_EQ(draft_buffers, 2u);
+
+    std::set<int> active_routes;
+    for (const auto& route : routes) {
+        active_routes.insert(route.route_id);
+    }
+    const auto prepared =
+        prefill_scheduler.preparePlan(1, plan.plan.digest(), "draft", 2, active_routes, decode_layout);
+    ASSERT_TRUE(prepared.ok()) << prepared.status().ToString();
+    const auto sends        = prefill_scheduler.buildPrefillRankRoutes(*prepared.value().plan, 2, active_routes, {});
+    size_t     draft_layers = 0;
+    for (size_t rank = 0; rank < sends.size(); ++rank) {
+        for (const auto& route : sends[rank]) {
+            if (route.cache_tag() == draft_tag) {
+                EXPECT_EQ(rank, 1u);
+                EXPECT_EQ(route.peer_index(), 1);
+                EXPECT_EQ(std::vector<int>(route.prefill_layer_ids().begin(), route.prefill_layer_ids().end()),
+                          (std::vector<int>{3, 4}));
+                draft_layers += route.prefill_layer_ids_size();
+            }
+        }
+    }
+    EXPECT_EQ(draft_layers, 2u);
+
+    auto            prefill = stage_config({{1, 3}, {0, 2}});
+    KVCacheResource source_resource;
+    source_resource.initGroups(prefill);
+    source_resource.cacheKeys() = {101};
+    source_resource.mutableBlockIds(main_tag).assign({15});
+    source_resource.mutableBlockIds(draft_tag).assign({31});
+    const auto source_blocks =
+        LayerCacheBufferUtil::projectGroupRouteBlocks(source_resource, draft->group(draft_tag), {0}, 0, 1, 1);
+    ASSERT_TRUE(source_blocks.ok()) << source_blocks.status().ToString();
+    EXPECT_EQ(source_blocks.value().at(101), 31);
+
+    auto decode   = stage_config({{2, 2}, {0, 2}});
+    auto sender   = config_for(prefill, RoleType::PREFILL).worker_config;
+    auto receiver = config_for(decode, RoleType::DECODE).worker_config;
+    EXPECT_EQ(p2pModuleLayerId(&prefill, draft_tag, 3), 0);
+    EXPECT_EQ(p2pModuleLayerId(&decode, draft_tag, 2), 0);
+    EXPECT_EQ(p2pModuleLayerId(&decode, draft_tag, 3), 1);
+    EXPECT_EQ(p2pModuleLayerId(&decode, draft_tag, 5, P2PLayerIdSpace::Wire), 1);
+    EXPECT_FALSE(p2pModuleLayerId(&decode, main_tag, 3));
+    EXPECT_FALSE(p2pModuleLayerId(&decode, main_tag, 5, P2PLayerIdSpace::Wire));
+    EXPECT_EQ(sender.wireLayerId(draft_tag, 0), 4u);
+    EXPECT_EQ(receiver.wireLayerId(draft_tag, 0), 4u);
+    EXPECT_EQ(sender.wireLayerId(draft_tag, 1), 5u);
+    EXPECT_EQ(receiver.wireLayerId(draft_tag, 1), 5u);
+    EXPECT_EQ(sender.wireLayerId(main_tag, 1), 1u);
+    EXPECT_EQ(receiver.wireLayerId(main_tag, 2), 2u);
+}
+
 TEST_F(P2PConnectorSchedulerTest, AsyncReadCpAcceptsDifferentAdvertisedSourceCpSize) {
     rebuildSchedulerWithLayerAttnTypes({CacheGroupType::FULL}, /*cp_size=*/2);
 
     auto resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(makeSingleMlaTopology());
+    resource->initGroups(CacheConfig({makeSingleMlaTopology()}));
     resource->mutableBlockIds(resource->groupTags().at(0)).assign({10, 11});
     resource->cacheKeys() = {100, 101};
     auto meta = createMockMeta(2013, "test_async_read_cp_mismatch", currentTimeMs() + 5000);
     // TP happens to match Decode, but effective KV-cache CP does not.
     meta->setPrefillTpSize(2);
     meta->setPrefillCpSize(1);
+    meta->setPrefillPipelineLayout(layoutForPrefill(2, 1));
 
     auto result = decode_scheduler_->asyncRead(resource, meta, {0, -1});
     ASSERT_TRUE(result.ok()) << result.error_info.ToString();
@@ -1632,7 +1981,7 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_TransferNotDone_ZeroTimeoutStillReta
 
 TEST_F(P2PConnectorSchedulerTest, AsyncRead_StartLoadTimeout_HoldsTargetUntilAllRanksStop) {
     auto allocated = createAllocatedConnectorResource();
-    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr());
+    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr(kMainCacheModuleId));
     prefill_server_->service()->setStartLoadSleepMillis(500);
     for (auto& server : tp_broadcast_servers_) {
         // Keep READ physically unconfirmed when StartLoad expires; a successful READ already proves completion.
@@ -1671,7 +2020,7 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_StartLoadTimeout_HoldsTargetUntilAll
 
 TEST_F(P2PConnectorSchedulerTest, AsyncRead_ReadPerRankTimeout_WaitsForEveryRankLease) {
     auto allocated = createAllocatedConnectorResource();
-    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr());
+    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr(kMainCacheModuleId));
     for (auto& server : tp_broadcast_servers_) {
         server->service()->setP2PRequestSleepMillis(P2PConnectorBroadcastType::READ, 500);
         server->service()->setLeaseStatus(true, 1, 0, false);
@@ -1707,7 +2056,7 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_ReadPerRankTimeout_WaitsForEveryRank
 
 TEST_F(P2PConnectorSchedulerTest, AsyncRead_CancelTimeout_DoesNotQueryOrReleaseTargetEarly) {
     auto allocated = createAllocatedConnectorResource();
-    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr());
+    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr(kMainCacheModuleId));
     for (auto& server : tp_broadcast_servers_) {
         server->service()->setP2PRequestSleepMillis(P2PConnectorBroadcastType::READ, 500);
         server->service()->setP2PRequestSleepMillis(P2PConnectorBroadcastType::CANCEL_READ, 200);
@@ -1748,7 +2097,7 @@ TEST_F(P2PConnectorSchedulerTest, AsyncRead_CancelTimeout_DoesNotQueryOrReleaseT
 
 TEST_F(P2PConnectorSchedulerTest, AsyncRead_QueryTimeout_RetainsTargetUntilRetryConfirmsStop) {
     auto allocated = createAllocatedConnectorResource();
-    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr());
+    rebuildSchedulerForDeadlineTest(allocated.config.topologyPtr(kMainCacheModuleId));
     for (auto& server : tp_broadcast_servers_) {
         server->service()->setP2PRequestSleepMillis(P2PConnectorBroadcastType::READ, 500);
         server->service()->setP2PRequestSleepMillis(P2PConnectorBroadcastType::QUERY_LEASE_STATUS, 700);
@@ -1827,7 +2176,7 @@ TEST(P2PRetainedKvTest, OldLeaseStillRequiresPhysicalStopConfirmation) {
 
 TEST(P2PRetainedKvTest, CapacityIncludesAllDecodePipelineStages) {
     P2PConnectorSchedulerConfig config;
-    config.topology                               = test::makeTestCacheTopology(2, 2, {{0}, {1}});
+    config.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(2, 2, {{0}, {1}}));
     P2PStageStartupPB stage0;
     (*stage0.mutable_decode_block_bytes())["group0"] = 100;
     (*stage0.mutable_decode_block_bytes())["group1"] = 200;
@@ -1845,7 +2194,7 @@ TEST(P2PRetainedKvTest, CapacityIncludesAllDecodePipelineStages) {
     EXPECT_EQ(checker.total_kv_bytes_, 28800u);
 
     auto resource = std::make_shared<KVCacheResource>();
-    resource->initGroups(config.topology);
+    resource->initGroups(*config.cache_config);
     resource->mutableBlockIds("group1").assign({1, 2, 3, 4, 5});
     const auto deadline = currentTimeMs() - 1;
     auto       context =
@@ -1903,7 +2252,7 @@ TEST(P2PReadNotificationTest, CheckerWakesForBothRegistrationOrderings) {
     ASSERT_TRUE(pool->start());
     auto checker = std::make_shared<P2PConnectorAsyncReadContextChecker>();
     P2PConnectorSchedulerConfig config;
-    config.topology = test::makeTestCacheTopology(1, 1, {{0}});
+    config.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(1, 1, {{0}}));
     ASSERT_TRUE(checker->init(nullptr, nullptr, pool, config));
     for (const bool complete_before_add : {false, true}) {
         const auto deadline = currentTimeMs() + 5000;
@@ -1939,7 +2288,7 @@ TEST(P2PReadNotificationTest, DeadlineWakesWithoutAnyCompletion) {
     ASSERT_TRUE(pool->start());
     auto checker = std::make_shared<P2PConnectorAsyncReadContextChecker>();
     P2PConnectorSchedulerConfig config;
-    config.topology = test::makeTestCacheTopology(1, 1, {{0}});
+    config.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(1, 1, {{0}}));
     ASSERT_TRUE(checker->init(nullptr, nullptr, pool, config));
     const auto deadline = currentTimeMs() + 50;
     auto       context  = std::make_shared<P2PConnectorAsyncReadContext>(
@@ -1962,7 +2311,7 @@ TEST(P2PReadNotificationTest, BusyControlJobDoesNotDelayDeadline) {
     ASSERT_TRUE(pool->start());
     auto checker = std::make_shared<P2PConnectorAsyncReadContextChecker>();
     P2PConnectorSchedulerConfig config;
-    config.topology = test::makeTestCacheTopology(1, 1, {{0}});
+    config.cache_config = test::shareTestCacheConfig(test::makeTestCacheTopology(1, 1, {{0}}));
     ASSERT_TRUE(checker->init(nullptr, nullptr, pool, config));
     auto entered        = std::make_shared<std::promise<void>>();
     auto entered_future = entered->get_future();
@@ -2146,41 +2495,43 @@ TEST(P2PReplicaPlanTest, BothSchedulersRotateMirrorPlansAndBoundCacheBySourceRan
     group.block_num                      = 16;
     auto                        topology = test::makeIndexedTestTopology({group}, {{0}});
     P2PConnectorSchedulerConfig prefill_config;
-    prefill_config.topology                   = topology;
+    prefill_config.cache_config               = test::shareTestCacheConfig(topology);
     prefill_config.parallelism_config.tp_size = 8;
     prefill_config.worker_grpc_addrs.resize(8);
     P2PConnectorSchedulerConfig decode_config;
-    decode_config.topology                   = topology;
+    decode_config.cache_config               = test::shareTestCacheConfig(topology);
     decode_config.parallelism_config.tp_size = 1;
+    prefill_config.pipeline_layout           = readTestLayout(prefill_config, RoleType::PREFILL, 8);
+    decode_config.pipeline_layout            = readTestLayout(decode_config, RoleType::DECODE, 1);
     P2PSchedulerPrefillRead prefill(prefill_config, nullptr, nullptr);
     P2PSchedulerDecodeRead  decode(decode_config, nullptr, nullptr);
     std::set<int>                selected;
     for (int i = 0; i < 64; ++i) {
         const auto key    = "decode-dp-" + std::to_string(i);
-        const auto d_plan = decode.planFor(8, 1, key);
-        const auto p_plan = prefill.planFor(1, key);
+        const auto d_plan = decode.planFor(8, 1, key, prefill_config.pipeline_layout);
+        const auto p_plan = prefill.planFor(1, key, decode_config.pipeline_layout);
         ASSERT_TRUE(d_plan->ok()) << d_plan->error.ToString();
         ASSERT_TRUE(p_plan->ok()) << p_plan->error.ToString();
         ASSERT_EQ(d_plan->plan.routes.size(), 1u);
         selected.insert(d_plan->plan.routes.front().src_rank);
         EXPECT_EQ(d_plan->plan.digest(), p_plan->plan.digest());
-        const auto prepared = prefill.preparePlan(1, d_plan->plan.digest(), key, 1, {});
+        const auto prepared = prefill.preparePlan(1, d_plan->plan.digest(), key, 1, {d_plan->plan.routes.front().route_id}, decode_config.pipeline_layout);
         ASSERT_TRUE(prepared.ok()) << prepared.status().ToString();
         EXPECT_EQ(prepared.value().plan.get(), &p_plan->plan);
-        EXPECT_EQ(decode.planFor(8, 1, key), d_plan);
-        EXPECT_EQ(prefill.planFor(1, key), p_plan);
+        EXPECT_EQ(decode.planFor(8, 1, key, prefill_config.pipeline_layout), d_plan);
+        EXPECT_EQ(prefill.planFor(1, key, decode_config.pipeline_layout), p_plan);
     }
     EXPECT_EQ(selected.size(), 8u);
     EXPECT_EQ(decode.plan_cache_.size(), 8u);
     EXPECT_EQ(prefill.plan_cache_.size(), 8u);
-    const auto first      = decode.planFor(8, 1, "decode-dp-0");
-    const auto mismatched = prefill.preparePlan(1, first->plan.digest(), "decode-dp-1", 1, {});
+    const auto first      = decode.planFor(8, 1, "decode-dp-0", prefill_config.pipeline_layout);
+    const auto mismatched = prefill.preparePlan(1, first->plan.digest(), "decode-dp-1", 1, {first->plan.routes.front().route_id}, decode_config.pipeline_layout);
     ASSERT_FALSE(mismatched.ok());
     EXPECT_EQ(mismatched.status().code(), ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED);
     EXPECT_NE(mismatched.status().ToString().find("plan digest mismatch"), std::string::npos);
     for (int peer_tp = 2; peer_tp <= 16; ++peer_tp) {
-        ASSERT_TRUE(prefill.planFor(peer_tp, "decode-dp-0")->ok());
-        EXPECT_LE(prefill.plan_cache_.size(), 8u);
+        ASSERT_TRUE(prefill.planFor(peer_tp, "decode-dp-0", readTestLayout(decode_config, RoleType::DECODE, peer_tp))->ok());
+        EXPECT_LE(prefill.plan_cache_.size(), 64u);
     }
 }
 }  // namespace rtp_llm

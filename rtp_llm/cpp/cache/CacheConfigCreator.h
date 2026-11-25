@@ -16,7 +16,7 @@
 namespace rtp_llm {
 
 struct BlockTreeCrcWorkspacePlan;
-struct StageLayerRange;
+struct SpecBuildContext;
 
 struct KVCacheBlockBudget {
     size_t explicit_pool_reserve_bytes = 0;
@@ -35,19 +35,17 @@ class CacheConfigCreator {
 public:
     static CacheConfig createWarmupConfig(const ModelConfig&       model_config,
                                           const ParallelismConfig& parallelism_config,
-                                          int                      gen_num_per_cycle = 0);
-    static CacheConfig createWarmupConfig(const ModelConfig&       model_config,
-                                          const ParallelismConfig& parallelism_config,
                                           const KVCacheConfig&     kv_cache_config,
                                           int                      gen_num_per_cycle = 0);
     // Builds main and draft layouts. Capacity is computed and finalized separately.
+    // Without `runtime_config`, no LINEAR replay plan is generated.
     static CacheConfig createConfig(const ModelConfig&                               model_config,
                                     const ParallelismConfig&                         parallelism_config,
                                     const KVCacheConfig&                             kv_cache_config,
                                     const std::optional<SpeculativeExecutionConfig>& sp_config          = std::nullopt,
                                     const ModelConfig*                               draft_model_config = nullptr,
                                     bool                                             is_mtp             = false,
-                                    bool                                             is_eagle           = false);
+                                    const RuntimeConfig*                             runtime_config     = nullptr);
 
     static void configureLinearReplay(CacheConfig&                                      config,
                                       const ModelConfig&                                model_config,
@@ -79,16 +77,10 @@ public:
     static void validateSizingSignatures(const int32_t* signatures, size_t rank_count);
 
 private:
-    static CacheConfig createMainModelCacheConfig(const ModelConfig&       model_config,
-                                                  const ParallelismConfig& parallelism_config,
-                                                  const KVCacheConfig&     kv_cache_config,
-                                                  int                      gen_num_per_cycle);
-
-    static CacheConfig createBasicConfig(const ModelConfig&       model_config,
-                                         const ParallelismConfig& parallelism_config,
-                                         const KVCacheConfig&     kv_cache_config,
-                                         int                      gen_num_per_cycle,
-                                         const StageLayerRange&   range);
+    static std::shared_ptr<CacheTopology> createBasicConfig(const ModelConfig&      model_config,
+                                                            const KVCacheConfig&    kv_cache_config,
+                                                            const SpecBuildContext& ctx,
+                                                            const LayerRange&       range);
 };
 
 }  // namespace rtp_llm

@@ -1,8 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
-#include <algorithm>
-#include <functional>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -11,11 +11,13 @@
 
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/KVCacheSpec.h"
+#include "rtp_llm/cpp/config/StageLayerRange.h"
 
 namespace rtp_llm {
 
-// Immutable cache-group configuration published by CacheConfig. The tag is
-// the semantic identity; numeric group ids are private CacheTopology indices.
+inline constexpr std::size_t kMainCacheModuleId = 0;
+
+// Tags identify groups. Only block_num may change during capacity negotiation.
 struct GroupBase {
     std::string                        tag;
     std::shared_ptr<const KVCacheSpec> spec;
@@ -43,16 +45,30 @@ struct LayerBase {
 
 struct CacheTopology {
 public:
-    using GroupRefs = std::vector<std::reference_wrapper<const GroupBase>>;
+    static std::shared_ptr<CacheTopology> create(std::vector<GroupBase> groups,
+                                                 std::vector<LayerBase> layers,
+                                                 DataType               dtype     = DataType::TYPE_INVALID,
+                                                 bool                   use_mla   = false,
+                                                 bool                   is_sparse = false,
+                                                 bool                   enable_linear_cache_reclaim = false,
+                                                 bool                   use_opaque_kv_cache_store   = false);
 
-    static std::shared_ptr<const CacheTopology> create(std::vector<GroupBase> groups, std::vector<LayerBase> layers);
+    const DataType dtype;
+    const bool     use_mla;
+    const bool     is_sparse;
+    const bool     enable_linear_cache_reclaim;
+    const bool     use_opaque_kv_cache_store;
 
-    // Groups and their numeric IDs follow lexicographic tag order.
+    // Layer IDs always start at the module's first layer.
+    size_t layerCount() const {
+        return layers_.size();
+    }
+
+    // Groups are sorted by tag.
     const std::vector<GroupBase>& groups() const {
         return groups_;
     }
 
-    // References remain valid for the lifetime of this immutable topology.
     const std::vector<std::string>& groupTags() const {
         return group_tags_;
     }
@@ -62,33 +78,40 @@ public:
     }
 
     const GroupBase& group(std::string_view tag) const;
-    size_t groupIdForTag(std::string_view tag) const;
     const LayerBase& layer(int layer_id) const;
-    GroupRefs        groupsForLayer(int layer_id) const;
     const GroupBase& groupForLayer(int layer_id, std::string_view tag) const;
-    const GroupBase& soleGroupForLayer(int layer_id) const;
 
-    bool   hasSingleGlobalGroup() const;
-    bool   hasOneGroupPerLayer() const;
-
-    // Canonical topology geometry. A merged MTP CacheConfig may have child-owned
-    // physical strides; its callers must use CacheConfig::{blockSizeBytesForGroup,
-    // totalGroupBlockSizeBytes} instead.
-    size_t           blockSizeBytesForGroup(std::string_view group_tag) const;
-    std::vector<int> layerIdsForGroup(std::string_view group_tag) const;
-
-    size_t maxKernelBlocksPerKvBlock() const {
-        size_t result = 1;
-        for (const auto& group : groups_) {
-            result = std::max(result, group.kernelBlocksPerKvBlock());
-        }
-        return result;
+    bool usesGroupCacheTransferPolicy() const {
+        return groups_.size() > 1;
     }
 
+    bool   hasSingleGlobalGroup() const;
+    bool   hasOpaqueGroups() const;
+
+    std::vector<int> layerIdsForGroup(std::string_view group_tag) const;
+
 private:
+    friend struct CacheConfig;
+
+    void setBlockNum(size_t group_id, uint32_t block_num) noexcept {
+        groups_[group_id].block_num = block_num;
+    }
+
+    std::atomic<bool> block_nums_frozen_{false};
+
+    size_t           blockSizeBytesForGroup(const GroupBase& group, LayerRange range) const;
+    std::vector<int> layerIdsForGroup(std::string_view tag, LayerRange range) const;
+
+    size_t           groupIdForTag(std::string_view tag) const;
     const GroupBase& groupById(size_t group_id) const;
 
-    CacheTopology(std::vector<GroupBase> groups, std::vector<LayerBase> layers);
+    CacheTopology(std::vector<GroupBase> groups,
+                  std::vector<LayerBase> layers,
+                  DataType               dtype,
+                  bool                   use_mla,
+                  bool                   is_sparse,
+                  bool                   enable_linear_cache_reclaim,
+                  bool                   use_opaque_kv_cache_store);
     void validateAndBuildIndex();
 
     std::vector<GroupBase> groups_;

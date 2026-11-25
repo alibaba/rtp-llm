@@ -22,6 +22,21 @@ TEST(CacheGroupPublicationTest, PublishesReusableFullAndSwaGroups) {
     EXPECT_FALSE(cacheGroupPublishesEvents(policyOf(CacheGroupType::SWA, false)));
 }
 
+TEST(CacheGroupPublicationTest, ReusableGroupsCanOptOutOfHbmVisibility) {
+    auto       policy         = policyOf(CacheGroupType::FULL);
+    const auto fingerprint    = policy.policyFingerprint();
+    policy.publish_hbm_events = false;
+    EXPECT_FALSE(cacheGroupPublishesEvents(policy));
+    EXPECT_TRUE(cacheGroupParticipatesInBlockTree(policy));
+    EXPECT_EQ(policy.policyFingerprint(), fingerprint);
+
+    policy.publish_hbm_events = true;
+    for (const auto placement : {CacheMemoryPlacement::HOST, CacheMemoryPlacement::HOST_PINNED}) {
+        policy.memory_placement = placement;
+        EXPECT_FALSE(cacheGroupPublishesEvents(policy));
+    }
+}
+
 TEST(CacheGroupPublicationTest, SelectsEveryEligibleGroupInOrder) {
     const std::vector<CacheGroupPolicy> policies({
         policyOf(CacheGroupType::FULL),

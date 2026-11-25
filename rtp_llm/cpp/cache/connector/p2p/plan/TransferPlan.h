@@ -23,7 +23,7 @@ struct PartitionSpec {
     }
 };
 
-/// @brief CP 字节切分参数，直接喂给 CPSlotMapper::sliceBlockForPeer。
+/// @brief CP 字节切分参数，直接喂给 LayerCacheBufferUtil::buildKeyBlockInfosSliced。
 /// 只施加在「持整块」的那一侧，且用对端的 CP 几何（设计文档 Step 4）。
 struct SliceSpec {
     CpBlockSliceMode mode  = CpBlockSliceMode::NONE;
@@ -75,7 +75,7 @@ struct KeyShardSpec {
 /// that share this route's key rule and shard geometry.
 struct TransferRoute {
     struct LayerMapping {
-        int global_id;
+        int global_id;  // Wire ID across modules.
         int src_local_id;
         int dst_local_id;
     };
@@ -97,10 +97,15 @@ struct TransferRoute {
     size_t cache_key_tokens_per_block = 0;
     size_t group_tokens_per_block     = 0;
     std::vector<LayerMapping> layers                     = {};
+
     size_t                    src_slice_payload_bytes    = 0;
     size_t                    dst_slice_payload_bytes    = 0;
     bool                      linear_qkv_segments        = false;
     bool                      filter_prefill_keys        = false;
+    // PP routes use destination-stage block geometry.
+    CacheGroupPolicy          dst_group_policy;
+    int                       dst_physical_cp_size = 1;
+    int                       dst_physical_cp_rank = 0;
 };
 
 struct TransferPlan {
@@ -121,26 +126,6 @@ struct TransferPlan {
         std::vector<const TransferRoute*> out;
         for (const auto& r : routes) {
             if (r.src_rank == src_rank) {
-                out.push_back(&r);
-            }
-        }
-        return out;
-    }
-
-    std::vector<const TransferRoute*> forTag(const std::string& tag) const {
-        std::vector<const TransferRoute*> out;
-        for (const auto& r : routes) {
-            if (r.cache_tag == tag) {
-                out.push_back(&r);
-            }
-        }
-        return out;
-    }
-
-    std::vector<const TransferRoute*> forDecodeRankAndTag(int dst_rank, const std::string& tag) const {
-        std::vector<const TransferRoute*> out;
-        for (const auto& r : routes) {
-            if (r.dst_rank == dst_rank && r.cache_tag == tag) {
                 out.push_back(&r);
             }
         }

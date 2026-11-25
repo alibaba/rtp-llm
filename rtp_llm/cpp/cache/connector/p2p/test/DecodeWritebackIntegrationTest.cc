@@ -22,7 +22,7 @@
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
-#include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
+#include "rtp_llm/cpp/cache/connector/p2p/test/P2PLayoutTestUtils.h"
 #include "rtp_llm/cpp/cache/connector/p2p/LayerBlockConverterImpl.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnector.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PWritebackResourceUtil.h"
@@ -222,38 +222,26 @@ protected:
         return {};
     }
 
-    CacheConfig stageConfig(RoleType role, int stage) const {
+    virtual CacheConfig stageConfig(RoleType role, int stage) const {
         const auto counts = stageLayers(role);
         if (counts.empty()) {
             return cacheConfig(role);
         }
-        auto config               = test::makeSimpleMhaCacheConfig(counts.at(stage), 16, 4, DataType::TYPE_FP16, 1, 2);
-        config.global_layer_begin = std::accumulate(counts.begin(), counts.begin() + stage, 0);
-        return config;
+        const auto begin  = std::accumulate(counts.begin(), counts.begin() + stage, 0);
+        const auto total  = std::accumulate(counts.begin(), counts.end(), 0);
+        const auto config = test::makeSimpleMhaCacheConfig(total, 16, 4, DataType::TYPE_FP16, 1, 2);
+        return test::createCacheConfigWithModules(
+            config,
+            {config.topologyPtr(kMainCacheModuleId)},
+            std::vector<LayerRange>{{static_cast<uint32_t>(begin), static_cast<uint32_t>(counts.at(stage))}});
     }
 
     std::string pipelineLayout(RoleType role) const {
-        const auto counts = stageLayers(role);
-        if (counts.empty()) {
-            return {};
-        }
-        auto                pc = parallelismFor(role);
+        const auto          pc = parallelismFor(role);
         P2PPipelineLayoutPB layout;
-        layout.set_worker_count(pc.tp_size * counts.size());
-        for (size_t stage = 0; stage < counts.size(); ++stage) {
-            auto  config = stageConfig(role, stage);
-            auto* part   = layout.add_stages();
-            part->set_main_layer_begin(config.global_layer_begin);
-            part->set_main_layer_count(counts[stage]);
-            for (int tp = 0; tp < pc.tp_size; ++tp) {
-                part->add_worker_indices(stage * pc.tp_size + tp);
-            }
-            for (int layer = 0; layer < counts[stage]; ++layer) {
-                part->add_layers()->add_tags("default");
-            }
-            encodeP2PShardLayout(
-                ShardLayoutFactory::fromTopology(config.topology(), pc, role, config.seq_size_per_block),
-                part->mutable_main_shards());
+        for (int stage = 0; stage < pc.pp_size; ++stage) {
+            const auto config = stageConfig(role, stage);
+            test::appendP2PTestStage(layout, config, pc, role, config.seq_size_per_block);
         }
         return layout.SerializeAsString();
     }
@@ -295,10 +283,11 @@ protected:
         connector_config.tp_rank                                     = tp_rank;
         connector_config.p2p_writeback_enable                        = true;
         auto& worker                                                 = connector_config.worker_config;
-        worker.topology                                              = local_config.topologyPtr();
+        worker.cache_config                                          = std::make_shared<CacheConfig>(local_config);
         worker.cache_key_tokens_per_block                            = config_.seq_size_per_block;
-        worker.layer_all_num                                         = local_config.layer_num;
-        worker.global_layer_begin                                    = local_config.global_layer_begin;
+        for (size_t id = 0; id < local_config.moduleCount(); ++id) {
+            worker.layer_all_num += local_config.backedModuleLayerRange(id).size;
+        }
         worker.tp_rank                                               = tp_rank;
         worker.tp_size                                               = role == RoleType::PREFILL ? prefillCpSize() : decodeTpSize();
         worker.cp_size                                               = role == RoleType::PREFILL ? prefillCpSize() : 1;
@@ -308,7 +297,7 @@ protected:
         const bool is_root                                           = tp_rank == 0 && pp_rank == 0;
         std::shared_ptr<P2PBroadcastClient> client;
         if (is_root) {
-            scheduler.topology                        = local_config.topologyPtr();
+            scheduler.cache_config                    = std::make_shared<CacheConfig>(local_config);
             scheduler.cache_key_tokens_per_block      = config_.seq_size_per_block;
             scheduler.cache_key_hash_seed             = config_.cache_key_hash_seed;
             scheduler.role_type                       = role;
@@ -479,22 +468,23 @@ protected:
         stream_->update(update);
         ASSERT_FALSE(stream_->hasError());
         ASSERT_TRUE(stream_->incrKVBlock().ok());
-        source_blocks_ = stream_->streamCacheResource().kvCache().blocks(0, config_.topology().groups().front().tag);
+        source_blocks_ =
+            stream_->streamCacheResource().kvCache().blocks(0, config_.mainTopology().groups().front().tag);
         fillStreamBlocks();
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         stream_->generate_status_->status = StreamState::FINISHED;
     }
 
     void fillStreamBlocks() {
-        for (const auto& group : config_.topology().groups()) {
+        for (const GroupBase& group : config_.allGroups()) {
             const auto& blocks = stream_->streamCacheResource().kvCache().blocks(0, group.tag);
-            for (int layer : config_.topology().layerIdsForGroup(group.tag)) {
+            for (int layer : config_.backedLayerIdsForGroup(group.tag)) {
                 for (size_t i = 0; i < blocks.size(); ++i) {
                     if (isNullBlockIdx(blocks[i])) {
                         continue;
                     }
                     for (const auto& block : source_->convertIndexToBuffer(layer, group.tag, blocks[i], 1, 0)) {
-                        ASSERT_EQ(cudaMemset(block.addr, 10 * layer + i + 1, block.size_bytes), cudaSuccess);
+                        ASSERT_EQ(cudaMemset(block.addr, 100 * config_.moduleOfTag(group.tag) + 10 * layer + i + 1, block.size_bytes), cudaSuccess);
                     }
                 }
             }
@@ -538,10 +528,10 @@ protected:
         MallocResult                          result;
     };
 
-    PrefillMallocResult mallocPrefill(const std::shared_ptr<const CacheTopology>& topology = nullptr) {
+    PrefillMallocResult mallocPrefill() {
         auto resource = std::make_shared<BatchKVCacheResource>();
         resource->resetBatchSize(1);
-        resource->initGroups(topology ? topology : config_.topologyPtr());
+        resource->initGroups(prefill_config_);
         auto ids               = std::make_shared<CompleteTokenIds>(1, 1, 64, 4);
         auto input             = std::make_shared<GenerateInput>();
         input->input_ids       = torch::tensor(tokens_, torch::kInt32);
@@ -654,6 +644,7 @@ struct WritebackStageCounts {
     std::vector<int> decode;
     int              decode_tp  = 1;
     int              prefill_cp = 1;
+    bool             draft      = false;
 };
 class AsymmetricPpWritebackTest:
     public DecodeWritebackIntegrationTestBase<CoordinatorCacheManager>,
@@ -662,6 +653,19 @@ protected:
     std::vector<int> stageLayers(RoleType role) const override {
         return role == RoleType::PREFILL ? GetParam().prefill : GetParam().decode;
     }
+    CacheConfig stageConfig(RoleType role, int stage) const override {
+        const auto main = DecodeWritebackIntegrationTestBase::stageConfig(role, stage);
+        if (!GetParam().draft) {
+            return main;
+        }
+        const auto draft   = test::declareModuleScopedTags(cacheConfig(role).mainTopology());
+        const bool is_last = stage + 1 == static_cast<int>(stageLayers(role).size());
+        return test::createCacheConfigWithModules(
+            main,
+            {main.topologyPtr(kMainCacheModuleId), draft},
+            std::vector<LayerRange>{main.backedModuleLayerRange(kMainCacheModuleId), {0, is_last ? 2u : 0u}});
+    }
+
     int prefillCpSize() const override {
         return GetParam().prefill_cp;
     }
@@ -675,16 +679,20 @@ TEST_P(AsymmetricPpWritebackTest, PublishesEveryGlobalLayerAndReusesTheSuffix) {
     const size_t     cp              = prefillCpSize();
     const size_t     complete_blocks = ready_blocks / cp * cp;
     prepare();
-    // prepare() fills the root. Give every other worker the same pattern for each global layer.
+    const auto& table = stream_->streamCacheResource().kvCache();
     for (size_t i = 0; i < decode_peer_allocators_.size(); ++i) {
         const auto config = stageConfig(RoleType::DECODE, (i + 1) / decodeTpSize());
-        for (int layer = 0; layer < config.layer_num; ++layer) {
-            for (size_t pos = 0; pos < complete_blocks; ++pos) {
-                for (const auto& block :
-                     decode_peer_allocators_[i]->convertIndexToBuffer(layer, "default", source_blocks_[pos], 1, 0)) {
-                    ASSERT_EQ(
-                        cudaMemset(block.addr, 10 * (config.global_layer_begin + layer) + pos + 1, block.size_bytes),
-                        cudaSuccess);
+        for (const GroupBase& group : config.allGroups()) {
+            const auto& ids = table.blocks(0, group.tag);
+            for (const int layer : config.backedLayerIdsForGroup(group.tag)) {
+                for (size_t pos = 0; pos < complete_blocks; ++pos) {
+                    for (const auto& block :
+                         decode_peer_allocators_[i]->convertIndexToBuffer(layer, group.tag, ids[pos], 1, 0)) {
+                        const int marker = 100 * config.moduleOfTag(group.tag) + 10 * layer + pos + 1;
+                        ASSERT_EQ(
+                            cudaMemset(block.addr, marker, block.size_bytes),
+                            cudaSuccess);
+                    }
                 }
             }
         }
@@ -694,7 +702,7 @@ TEST_P(AsymmetricPpWritebackTest, PublishesEveryGlobalLayerAndReusesTheSuffix) {
     auto write = awaitWriteStart();
     ASSERT_NE(write, nullptr);
     releaseAndExpectSuccess(write);
-    auto [reused, ids, result] = mallocPrefill(prefill_config_.topologyPtr());
+    auto [reused, ids, result] = mallocPrefill();
     ASSERT_TRUE(result.success);
     ASSERT_EQ(result.reuse_len, complete_blocks * config_.seq_size_per_block);
     auto targets = peer_allocators_;
@@ -703,13 +711,18 @@ TEST_P(AsymmetricPpWritebackTest, PublishesEveryGlobalLayerAndReusesTheSuffix) {
         const auto config = stageConfig(RoleType::PREFILL, rank / cp);
         // With CP1 the fixture seeds block zero. With sharded KV every rank receives its own positions.
         const size_t first = cp == 1 ? 1 : rank % cp;
-        for (int layer = 0; layer < config.layer_num; ++layer) {
-            for (size_t pos = first; pos < complete_blocks; pos += cp) {
-                expectBlockFilled(targets[rank],
-                                  layer,
-                                  "default",
-                                  reused->blocks(0, "default")[pos / cp],
-                                  10 * (config.global_layer_begin + layer) + pos + 1);
+        for (const GroupBase& group : config.allGroups()) {
+            const auto& blocks = reused->blocks(0, group.tag);
+            for (const int layer : config.backedLayerIdsForGroup(group.tag)) {
+                for (size_t pos = first; pos < complete_blocks; pos += cp) {
+                    ASSERT_LT(pos / cp, blocks.size());
+                    const int marker = 100 * config.moduleOfTag(group.tag) + 10 * layer + pos + 1;
+                    expectBlockFilled(targets[rank],
+                                      layer,
+                                      group.tag,
+                                      blocks[pos / cp],
+                                      marker);
+                }
             }
         }
     }
@@ -723,7 +736,9 @@ INSTANTIATE_TEST_SUITE_P(StageCuts,
                                            WritebackStageCounts{{2, 1}, {1, 1, 1}},
                                            WritebackStageCounts{{2, 1}, {1, 2}, 2},
                                            WritebackStageCounts{{2, 1}, {3}, 1, 2},
-                                           WritebackStageCounts{{3}, {1, 2}, 1, 2}));
+                                           WritebackStageCounts{{3}, {1, 2}, 1, 2},
+                                           WritebackStageCounts{{3}, {3}, 1, 1, true},
+                                           WritebackStageCounts{{2, 1}, {1, 2}, 1, 1, true}));
 
 class DecodeWritebackCachePolicyIntegrationTest:
     public DecodeWritebackIntegrationTest,
@@ -738,13 +753,14 @@ protected:
         const auto swa             = test::makeMhaSpec("swa", 4, DataType::TYPE_FP16, 1, 2);
         auto       policy          = defaultCacheGroupPolicy(CacheGroupType::SWA);
         policy.sliding_window_size = 8;
-        config.fromGroupedSpecs({full, swa},
-                                {{0}, {1}},
-                                {CacheGroupType::FULL, CacheGroupType::SWA},
-                                {"full", "swa"},
-                                {defaultCacheGroupPolicy(CacheGroupType::FULL), policy});
-        config.setGroupBlockLayout(
-            {"full", "swa"}, {8, 32}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
+        test::setGroupedSpecs(config,
+                              {full, swa},
+                              2,
+                              {{0}, {1}},
+                              {CacheGroupType::FULL, CacheGroupType::SWA},
+                              {"full", "swa"},
+                              {defaultCacheGroupPolicy(CacheGroupType::FULL), policy});
+        test::setTestBlockNums(config, {{"full", 8}, {"swa", 32}});
         return config;
     }
 };
@@ -792,7 +808,7 @@ TEST_F(DecodeWritebackCpIntegrationTest, TcpScatterPublishesCanonicalPrefixAndRe
     ASSERT_EQ(peer_allocators_.size(), 1u);
     EXPECT_EQ(peer_allocators_.front()->devicePrefixBlocksForTest({keys_[1]}), 0u);
     const std::array<std::shared_ptr<Allocator>, 2> ranks{target_, peer_allocators_.front()};
-    const auto&                                     tag = config_.topology().groups().front().tag;
+    const auto&                                     tag = config_.mainTopology().groups().front().tag;
     for (size_t rank = 0; rank < ranks.size(); ++rank) {
         SCOPED_TRACE(rank);
         for (int layer = 0; layer < 2; ++layer) {
@@ -835,8 +851,8 @@ protected:
         build.attn_config        = &attention;
         build.parallelism_config = &parallelism;
         auto spec                = MHAKVCacheSpec::build(desc, build);
-        config.fromGroupedSpecs({spec}, {{0, 1}}, {CacheGroupType::FULL}, {desc.tag});
-        config.setGroupBlockLayout({desc.tag}, {16}, {spec->block_size_bytes()}, {0});
+        test::setGroupedSpecs(config, {spec}, 2, {{0, 1}}, {CacheGroupType::FULL}, {desc.tag});
+        test::setTestBlockNums(config, {{desc.tag, 16}});
         return config;
     }
 };
@@ -872,7 +888,7 @@ TEST_P(DecodeWritebackCpTpIntegrationTest, TcpScatterMergesHeadsAndReusesBothPre
     releaseAndExpectSuccess(write);
     EXPECT_EQ(target_->devicePrefixBlocksForTest({keys_[1]}), 1u);
 
-    auto [reused, ids, result] = mallocPrefill(prefill_config_.topologyPtr());
+    auto [reused, ids, result] = mallocPrefill();
     ASSERT_TRUE(result.success);
     EXPECT_EQ(result.reuse_len, 8);
     ASSERT_EQ(peer_allocators_.size(), 1u);
@@ -904,8 +920,8 @@ protected:
     CacheConfig cacheConfig(RoleType role) const override {
         auto       config = DecodeWritebackCpIntegrationTest::cacheConfig(role);
         const auto spec   = test::makeLinearSpec("default", 4, DataType::TYPE_FP16, 1, 2);
-        config.fromGroupedSpecs({spec}, {{0, 1}}, {CacheGroupType::LINEAR}, {"default"});
-        config.setGroupBlockLayout({"default"}, {16}, {spec->block_size_bytes()}, {0});
+        test::setGroupedSpecs(config, {spec}, 2, {{0, 1}}, {CacheGroupType::LINEAR}, {"default"});
+        test::setTestBlockNums(config, {{"default", 16}});
         return config;
     }
 };
@@ -922,10 +938,9 @@ protected:
         auto config = test::makeSimpleMhaCacheConfig(2, 32, 4, DataType::TYPE_FP16, 1, 2);
         const auto full = test::makeMhaSpec("full", 4, DataType::TYPE_FP16, 1, 2);
         const auto linear = test::makeLinearSpec("linear", 4, DataType::TYPE_FP16, 1, 2);
-        config.fromGroupedSpecs(
-            {full, linear}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::LINEAR}, {"full", "linear"});
-        config.setGroupBlockLayout(
-            {"full", "linear"}, {32, 32}, {full->block_size_bytes(), linear->block_size_bytes()}, {0, 0});
+        test::setGroupedSpecs(
+            config, {full, linear}, 2, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::LINEAR}, {"full", "linear"});
+        test::setTestBlockNums(config, {{"full", 32}, {"linear", 32}});
         return config;
     }
 };
@@ -977,13 +992,14 @@ protected:
         auto       policy          = defaultCacheGroupPolicy(CacheGroupType::SWA);
         policy.enable_prefix_reuse = true;
         policy.sliding_window_size = 8 * prefillCpSize();
-        config.fromGroupedSpecs({full, swa},
-                                {{0}, {1}},
-                                {CacheGroupType::FULL, CacheGroupType::SWA},
-                                {"full", "swa"},
-                                {defaultCacheGroupPolicy(CacheGroupType::FULL), policy});
-        config.setGroupBlockLayout(
-            {"full", "swa"}, {128, 128}, {full->block_size_bytes(), swa->block_size_bytes()}, {0, 0});
+        test::setGroupedSpecs(config,
+                              {full, swa},
+                              2,
+                              {{0}, {1}},
+                              {CacheGroupType::FULL, CacheGroupType::SWA},
+                              {"full", "swa"},
+                              {defaultCacheGroupPolicy(CacheGroupType::FULL), policy});
+        test::setTestBlockNums(config, {{"full", 128}, {"swa", 128}});
         return config;
     }
 };
@@ -1058,11 +1074,11 @@ protected:
     CacheConfig cacheConfig(RoleType) const override {
         auto config = test::makeFullSwaLinearCacheConfig(GetParam() != 1);
         if (GetParam() == 2) {
-            auto  groups = config.topology().groups();
-            auto& swa    = groups.at(config.topology().groupIdForTag("swa")).policy;
+            auto  groups            = config.mainTopology().groups();
+            auto& swa               = groups.at(test::groupRowForTest(config.mainTopology(), "swa")).policy;
             swa.sliding_window_size = 16;
             swa.active_tail_blocks  = 4;
-            config.setTopology(std::move(groups), config.topology().layers());
+            config.setTopology(kMainCacheModuleId, std::move(groups), config.mainTopology().layers());
         } else if (GetParam() == 3 || GetParam() == 4) {
             const bool     linear = GetParam() == 3;
             const auto     group  = config.group(linear ? "linear" : "swa");
@@ -1072,15 +1088,14 @@ protected:
             } else {
                 spec = test::makeMhaSpec(group.tag, 4, DataType::TYPE_FP16, 1, 2);
             }
-            config.fromGroupedSpecs({spec}, {{0, 1, 2}}, {group.policy.group_type}, {group.tag}, {group.policy});
+            test::setGroupedSpecs(
+                config, {spec}, 3, {{0, 1, 2}}, {group.policy.group_type}, {group.tag}, {group.policy});
         }
-        std::vector<uint32_t> blocks(config.groupNums(), 128);
-        std::vector<size_t>   strides, scales;
-        for (const auto& group : config.topology().groups()) {
-            strides.push_back(group.kvBlockStrideBytes());
-            scales.push_back(group.kvScaleStrideBytes());
+        PPBlockNumOverrides counts;
+        for (const auto& tag : config.allGroupTags()) {
+            counts.emplace(tag, 128);
         }
-        config.setGroupBlockLayout(config.groupTags(), blocks, strides, scales);
+        config.finalizeBlockNums(1, RuntimeConfig{}, &counts);
         return config;
     }
 };
@@ -1098,7 +1113,7 @@ TEST_P(DecodeWritebackHybridIntegrationTest, TransfersReusableGroupsAndPreserves
     stream_->update(final_update);
     ASSERT_FALSE(stream_->hasError());
     // Keep only the configured active tail among complete source blocks.
-    for (const auto& group : source_->cacheGroups()) {
+    for (const auto& group : source_->allCacheGroups()) {
         if (group->policy().group_type == CacheGroupType::FULL) {
             continue;
         }
@@ -1135,7 +1150,7 @@ TEST_P(DecodeWritebackHybridIntegrationTest, TransfersReusableGroupsAndPreserves
             ASSERT_EQ(blocks.size(), group_set->groupTags().size());
             for (size_t member = 0; member < blocks.size(); ++member) {
                 const auto& group = config_.group(group_set->groupTags()[member]);
-                for (int layer : config_.topology().layerIdsForGroup(group.tag)) {
+                for (int layer : config_.backedLayerIdsForGroup(group.tag)) {
                     expectBlockFilled(target_, layer, group.tag, blocks[member], 10 * layer + i + 1);
                 }
             }
@@ -1337,7 +1352,7 @@ TEST_F(DecodeWritebackIntegrationTest, FinishedStreamReleasesBeforeTcpCopyAndNex
     EXPECT_EQ(result.reuse_len, 12);
     const auto first_use_tokens = result.reuse_accounting.unaccountedBlocks(result.reuse_len / 4) * 4;
     EXPECT_EQ(first_use_tokens, 8u);
-    const auto& tag = config_.topology().groups().front().tag;
+    const auto& tag = config_.mainTopology().groups().front().tag;
     for (int layer = 0; layer < 2; ++layer) {
         for (size_t i = 1; i < 3; ++i) {
             expectBlockFilled(target_, layer, tag, reused->blocks(0, "default")[i], 10 * layer + i + 1);
@@ -1451,7 +1466,7 @@ TEST_F(DecodeWritebackIntegrationTest, ReceiverPullsOnlyMissingSuffixFromCandida
     auto [resource, ids, result] = mallocPrefill();
     ASSERT_TRUE(result.success);
     ASSERT_EQ(result.reuse_len, 12);
-    const auto& tag = config_.topology().groups().front().tag;
+    const auto& tag = config_.mainTopology().groups().front().tag;
     for (int layer = 0; layer < 2; ++layer) {
         expectBlockFilled(target_, layer, tag, resource->blocks(0, tag)[2], 10 * layer + 3);
     }
@@ -1551,12 +1566,12 @@ INSTANTIATE_TEST_SUITE_P(NoSubmitCases,
 
 TEST_F(DecodeWritebackIntegrationTest, SourceBudgetSkipsWritebackUntilPhysicalReferencesAreReleased) {
     prepare();
-    const auto groups = source_->cacheGroups();
+    const auto groups = source_->allCacheGroups();
     ASSERT_EQ(groups.size(), 1u);
     ASSERT_EQ(groups.front()->blockPool()->totalBlocksNum(), 15u);
     ASSERT_GE(source_blocks_.size(), 4u);
     KVCacheResource selection;
-    selection.initGroups(config_.topologyPtr());
+    selection.initGroups(config_);
     selection.mutableBlockIds(groups.front()->tag()).assign(
         {source_blocks_[0], NULL_BLOCK_IDX, source_blocks_[2], source_blocks_[3]});
 
@@ -1607,7 +1622,7 @@ TEST_F(DecodeWritebackIntegrationTest, DecodeSharedPromptDoesNotGateWriteback) {
     ASSERT_TRUE(test::seedCompleteBlockTreePath(target_, CacheKeysType(keys_.begin(), keys_.begin() + 5)).success);
     prepare(29, 28, 20);
     ASSERT_EQ(source_blocks_.size(), 8u);
-    const auto             pool = source_->cacheGroups().front()->blockPool();
+    const auto             pool = source_->allCacheGroups().front()->blockPool();
     const BlockIndicesType prompt_blocks(source_blocks_.begin(), source_blocks_.begin() + 5);
     pool->incRef(prompt_blocks);
     const auto other_request =
@@ -1640,7 +1655,7 @@ TEST_F(DecodeWritebackIntegrationTest, DecodeReleasesLongPromptWhileHoldingWrite
     ASSERT_TRUE(test::seedCompleteBlockTreePath(target_, CacheKeysType(keys_.begin(), keys_.begin() + 5)).success);
     prepare(29, 28, 20);
     ASSERT_EQ(source_blocks_.size(), 8u);
-    const auto pool = source_->cacheGroups().front()->blockPool();
+    const auto pool = source_->allCacheGroups().front()->blockPool();
     ASSERT_EQ(pool->totalBlocksNum(), 15u);
     ASSERT_EQ(pool->availableBlocksNum(), 7u);
 
@@ -1661,7 +1676,7 @@ TEST_F(DecodeWritebackIndependentPoolsIntegrationTest, DecodePoolCapacityDoesNot
     reserved->p2p_connector_ = decode_->p2p_connector_;
     decode_                  = std::move(reserved);
     prepare();
-    const auto& pools = source_->groupBlockPools();
+    const auto& pools = source_->allGroupBlockPools();
     ASSERT_EQ(pools.size(), 2u);
     ASSERT_EQ(pools[0]->totalBlocksNum(), 7u);
     ASSERT_EQ(pools[1]->totalBlocksNum(), 31u);

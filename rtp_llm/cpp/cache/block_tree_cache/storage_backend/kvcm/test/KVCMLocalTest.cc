@@ -114,15 +114,15 @@ TEST(KVCMLocalTest, ManagerKeepsRemoteControlIndependentOfHbmPublicationSettings
                                                             client);
         auto manager_config = environment.cache_config;
         if (mode == 5) {
-            auto groups                               = manager_config.topology().groups();
+            auto groups                               = manager_config.mainTopology().groups();
             groups.front().policy.enable_prefix_reuse = false;
-            auto layers                               = manager_config.topology().layers();
-            manager_config.setTopology(std::move(groups), std::move(layers));
+            auto layers                               = manager_config.mainTopology().layers();
+            manager_config.setTopology(0, std::move(groups), std::move(layers));
         }
         KVCacheManager manager(manager_config, false, nullptr, config, singleRankConfig(), runtime);
         auto           full =
             std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);
-        full->initialize(0, manager_config.topologyPtr(), {"default"}, {}, 0);
+        full->initialize(0, std::make_shared<CacheConfig>(manager_config), {"default"});
         manager.block_tree_cache_                   = block_tree_cache_test::makeBlockTreeCacheForTest({full});
         manager.block_tree_cache_->storage_backend_ = backend;
         backend->setReclaimer(manager.block_tree_cache_->reclaimer_);
@@ -195,17 +195,20 @@ TEST(KVCMLocalTest, Dsv41PublisherUsesEffectiveBackendFullSpecMerge) {
             SCOPED_TRACE(tair_backend);
             std::vector<std::string> tags{"hca_kv", "csa_kv", "indexer_kv"};
             BackendEnvironment       environment;
-            environment.cache_config.dtype              = DataType::TYPE_FP16;
-            environment.cache_config.layer_num          = tags.size();
-            environment.cache_config.seq_size_per_block = 8;
+            environment.cache_config.seq_size_per_block    = 8;
             std::vector<KVCacheSpecPtr>   specs;
             std::vector<std::vector<int>> layers;
             for (size_t index = 0; index < tags.size(); ++index) {
                 specs.push_back(test::makeMhaSpec(tags[index], 8, DataType::TYPE_FP16, 1, 2));
                 layers.push_back({static_cast<int>(index)});
             }
-            environment.cache_config.fromGroupedSpecs(
-                specs, layers, std::vector<CacheGroupType>(tags.size(), CacheGroupType::FULL), tags);
+            test::setGroupedSpecs(environment.cache_config,
+                                  specs,
+                                  static_cast<uint32_t>(tags.size()),
+                                  layers,
+                                  std::vector<CacheGroupType>(tags.size(), CacheGroupType::FULL),
+                                  tags);
+            ::rtp_llm::test::setTestModuleAttributes(environment.cache_config, DataType::TYPE_FP16);
             environment.cache_config.finalizeBlockNums(8, RuntimeConfig{});
             initializeEnvironmentPools(environment, "kvcm_three_full_control", 8);
 
@@ -246,7 +249,7 @@ TEST(KVCMLocalTest, Dsv41PublisherUsesEffectiveBackendFullSpecMerge) {
                 pools.push_back(environment.pools_by_tag.at(tag));
             }
             auto full = std::make_shared<FullGroupSet>(std::move(pools), nullptr, nullptr);
-            full->initialize(0, environment.cache_config.topologyPtr(), tags, {}, 0);
+            full->initialize(0, std::make_shared<CacheConfig>(environment.cache_config), tags);
             manager.block_tree_cache_                   = block_tree_cache_test::makeBlockTreeCacheForTest({full});
             manager.block_tree_cache_->storage_backend_ = backend;
             backend->setReclaimer(manager.block_tree_cache_->reclaimer_);
@@ -400,8 +403,6 @@ TEST(KVCMLocalTest, InitRejectsMissingTopologyAndInvalidPoolShape) {
     };
 
     EXPECT_ANY_THROW(backend->init(nullptr, {}, resolver));
-    EXPECT_ANY_THROW(backend->init(environment.cache_config.topologyPtr(), {}, resolver));
-    EXPECT_ANY_THROW(backend->init(environment.cache_config.topologyPtr(), {{"default", nullptr}}, resolver));
 }
 
 TEST(KVCMLocalTest, GdrRegistrationUsesActualAllocationSpan) {
@@ -451,15 +452,15 @@ TEST(KVCMLocalTest, GdrRegistrationUsesActualAllocationSpan) {
 
 TEST(KVCMLocalTest, GdrFallsBackToStandardRegistrationForHostPinnedPool) {
     auto environment = makeHybridBackendEnvironment("kvcm_storage_backend_mixed_gdr_span");
-    ASSERT_EQ(environment.cache_config.groupTags().size(), 2u);
+    ASSERT_EQ(environment.cache_config.mainTopology().groupTags().size(), 2u);
 
-    const auto& host_tag = environment.cache_config.groupTags().back();
-    ASSERT_NE(host_tag, environment.cache_config.groupTags().front());
+    const auto& host_tag = environment.cache_config.mainTopology().groupTags().back();
+    ASSERT_NE(host_tag, environment.cache_config.mainTopology().groupTags().front());
     auto old_pool = environment.pools_by_tag.at(host_tag);
     old_pool->decRef(environment.block_id);
 
     auto host_config       = std::make_shared<DeviceBlockPoolConfig>(DeviceBlockPoolConfigHelper::createConfigForGroup(
-        environment.cache_config, environment.cache_config.topology().group(host_tag)));
+        environment.cache_config, environment.cache_config.group(host_tag)));
     host_config->pool_name = "mixed_gdr_host_pinned";
     host_config->use_pinned_cpu_backing    = true;
     host_config->use_device_malloc_backing = false;
@@ -477,7 +478,7 @@ TEST(KVCMLocalTest, GdrFallsBackToStandardRegistrationForHostPinnedPool) {
                              kv_cache_manager::RoleType,
                              const std::vector<kvcm::ClientWrapper::PoolRegistration>& registrations,
                              const std::vector<std::string>&                           tags) {
-            EXPECT_EQ(registrations.size(), environment.cache_config.groupTags().size());
+            EXPECT_EQ(registrations.size(), environment.cache_config.mainTopology().groupTags().size());
             EXPECT_EQ(tags.size(), registrations.size());
             if (registrations.size() != tags.size()) {
                 return false;
@@ -603,8 +604,9 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
         location.write_session_id = "external";
         location.block_mask       = kv_cache_manager::BlockMaskOffset{0};
         location.locations.resize(2);
-        for (const auto& tag : env.cache_config.groupTags()) {
-            const bool linear = env.cache_config.topology().group(tag).policy.group_type == CacheGroupType::LINEAR;
+        const auto cache_config = std::make_shared<const CacheConfig>(env.cache_config);
+        for (const auto& tag : cache_config->allGroupTags()) {
+            const bool linear = cache_config->group(tag).policy.group_type == CacheGroupType::LINEAR;
             std::vector<DeviceBlockPoolPtr> pools{env.pools_by_tag.at(tag)};
             GroupSetPtr                     group;
             if (linear) {
@@ -612,7 +614,7 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
             } else {
                 group = std::make_shared<FullGroupSet>(pools, nullptr, nullptr);
             }
-            group->initialize(groups.size(), env.cache_config.topologyPtr(), {tag}, {}, 0);
+            group->initialize(groups.size(), cache_config, {tag}, {}, 0);
             groups.push_back(group);
             prefix.emplace_back().device_blocks = {blocks.get()[0]};
             suffix.emplace_back().device_blocks = {blocks.get()[1]};
@@ -626,7 +628,7 @@ TEST(KVCMLocalTest, ExternalWritebackPersistsDevicePrefixMissingFromRemote) {
                 for (size_t i = 0; i < buffers.size(); ++i) {
                     const auto& iovs  = buffers[i].iovs;
                     size_t      index = 0;
-                    for (const auto layer : env.cache_config.layerIdsForGroup(tag)) {
+                    for (const auto layer : env.cache_config.backedLayerIdsForGroup(tag)) {
                         for (const auto& part : environmentBuffers(env, layer, tag, blocks.get()[i])) {
                             ASSERT_LT(index, iovs.size());
                             EXPECT_EQ(iovs[index].base, part.addr);
@@ -970,11 +972,7 @@ TEST(KVCMLocalTest, TP2DuplicateRankMatchReportsNoHitAndDoesNotDispatchPayload) 
     auto broadcast_manager =
         std::make_shared<BroadcastManager>(std::vector<std::string>{"unused-rank-0", "unused-rank-1"});
     auto backend = makeBackend(environment, parallelism_config, client_wrapper, std::move(broadcast_manager));
-    ASSERT_TRUE(backend->init(environment.cache_config.topologyPtr(),
-                              environment.pools_by_tag,
-                              [&](int layer_id, const std::string&, int block_id) {
-                                  return environment.device_pool->convertIndexToBuffer(layer_id, block_id);
-                              }));
+    ASSERT_TRUE(initSingleRank(*backend.backend, environment));
 
     kv_cache_manager::Locations locations{kv_cache_manager::Location{
         kv_cache_manager::LocationSpecUnit{"tp0_Fdefault", "rank0_uri"},

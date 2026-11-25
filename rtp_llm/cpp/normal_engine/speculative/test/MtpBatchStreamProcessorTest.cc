@@ -166,7 +166,7 @@ public:
         BatchKVCacheResource addr;
         // New (refactored) BatchKVCacheResource: [batch_id][group_id] -> block_indices
         addr.resetBatchSize(1);
-        addr.initGroups(makeProcessorCacheConfig().topologyPtr());
+        addr.initGroups(makeProcessorCacheConfig());
         addr.setBatchBlocks(0, "default", {block_id});
         stream->setKVCache(addr);
 
@@ -397,8 +397,13 @@ TEST_F(MtpBatchStreamProcessorTest, testGatherSpecSamplerInputBuildsPositionSpec
     stream2->generateConfig()->repetition_penalty = 1.05f;
 
     auto stream_groups = StreamGroups({stream1, stream2});
-    auto processor     = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto processor     = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
 
     GptModelInputs  model_inputs;
     GptModelOutputs model_output;
@@ -975,9 +980,14 @@ TEST_F(MtpBatchStreamProcessorTest, testSpecSamplerInputMasksThinkBoundaryTokens
     auto stream = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 1, {7}, {8, 9});
     stream->setScoreLen(sp_config.gen_num_per_cycle + 1);
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
-    StreamGroups stream_groups({stream});
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
+    StreamGroups            stream_groups({stream});
 
     GptModelInputs  model_input;
     GptModelOutputs model_output;
@@ -1046,8 +1056,13 @@ TEST_F(MtpBatchStreamProcessorTest, testPrefillDispatch) {
     streams.emplace_back(stream1);
     streams.emplace_back(stream2);
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     StreamGroups stream_groups(streams);
 
@@ -1133,8 +1148,13 @@ TEST_F(MtpBatchStreamProcessorTest, testDispatchDecodeStream) {
     draft_prefill_output.sampler_output.all_probs =
         torch::tensor({0.2f, 0.1f, 0.3f, 0.5f, 0.3f, 0.1f, 0.4f, 0.2f}, torch::kFloat32).reshape({2, 4});
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     auto status = processor.dispatchDecode(stream_groups, spec_decode_output, std::move(draft_prefill_output));
     EXPECT_TRUE(status.ok());
@@ -1335,7 +1355,13 @@ TEST_F(MtpBatchStreamProcessorTest, EmptyDSpARKDecodeRoundPreservesEmptyEngramHi
     SpeculativeExecutionConfig sp_config;
     sp_config.type              = SP_TYPE_DSPARK;
     sp_config.gen_num_per_cycle = 3;
-    MtpBatchStreamProcessor processor(model_config, {}, {}, makeProcessorCacheConfig(), sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      {},
+                                      {},
+                                      makeProcessorCacheConfig(),
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
     TensorHolder            holder;
     StreamGroups            empty(std::list<GenerateStreamPtr>{});
     auto                    input = processor.gatherDecodeModelInput(empty, holder);
@@ -1443,12 +1469,17 @@ TEST_F(MtpBatchStreamProcessorTest, testGatherDecodeModelInput) {
 
     auto stream_groups = StreamGroups({stream1, stream2});
 
-    auto processor = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto         processor = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
     TensorHolder holder;
     auto         model_input = processor.gatherDecodeModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input.ok());
-    const std::vector<std::string> expected_tags = {cache_config.topology().groups().front().tag};
+    const std::vector<std::string> expected_tags = {cache_config.mainTopology().groups().front().tag};
     EXPECT_EQ(model_input->kv_cache_group_tags, expected_tags);
     auto async_input = model_input.value();
     model_input->kv_cache_group_tags.clear();
@@ -1529,8 +1560,13 @@ TEST_F(MtpBatchStreamProcessorTest, testPrepareOneStepSpecDecodeModelInput) {
 
     auto stream_groups = StreamGroups({stream1, stream2});
 
-    auto processor = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto         processor = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
     TensorHolder holder;
     auto         model_input_status = processor.gatherDecodeModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input_status.ok());
@@ -1659,8 +1695,13 @@ TEST_F(MtpBatchStreamProcessorTest, testPrepareOneStepSpecDecodeModelInputFromDe
 
     auto stream_groups = StreamGroups({stream1, stream2});
 
-    auto processor = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto         processor = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
     TensorHolder holder;
     auto         model_input_status = processor.gatherDecodeModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input_status.ok());
@@ -1723,7 +1764,7 @@ TEST_F(MtpBatchStreamProcessorTest, testExpandTargetVerifyPositionIdsPreservesMr
     stream->setContextPositionIds(torch::tensor({0, 0, 0, 1, 1, 1, 7, 9, 8, 10, 12, 11}, torch::kInt32));
 
     MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, sp_config, false);
     GptModelInputs model_input;
     model_input.combo_position_ids = torch::zeros({6}, torch::kInt32);
     auto authoritative_prefix      = torch::tensor({20, 40}, torch::kInt32).to(torch::kCUDA);
@@ -1809,8 +1850,13 @@ TEST_F(MtpBatchStreamProcessorTest, testprepareDecodeDraftModelInput) {
 
     auto stream_groups = StreamGroups({stream1, stream2});
 
-    auto processor = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto         processor = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
     TensorHolder holder;
     auto         model_input_status = processor.gatherDecodeModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input_status.ok());
@@ -1894,6 +1940,7 @@ TEST_F(MtpBatchStreamProcessorTest, DraftPreparationPreservesProposalOnlyRowsAnd
             auto idle   = createContextStream(model_config, runtime_config, resource_context, {1, 2, 3}, 1);
             idle->setIsContextStream(false);
             idle->getSPOutputBuffer()->tokens = torch::tensor({{0, 2}}, torch::kInt32);
+            auto       cache_config           = makeProcessorCacheConfig();
             const auto cuda_i32               = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
             GenerateStream::MtpAsyncDeviceState steady_state;
             steady_state.propose_tokens_gpu                = torch::full({1, 1}, 11, cuda_i32);
@@ -1913,14 +1960,10 @@ TEST_F(MtpBatchStreamProcessorTest, DraftPreparationPreservesProposalOnlyRowsAnd
             GenerateStream::MtpAsyncDeviceState idle_state;
             idle_state.propose_tokens_gpu = torch::full({1, 1}, 22, cuda_i32);
             idle->setMtpAsyncDeviceState(std::move(idle_state));
-            MtpBatchStreamProcessor processor(model_config,
-                                              PDSepConfig{},
-                                              ProfilingDebugLoggingConfig{},
-                                              makeProcessorCacheConfig(),
-                                              sp_config,
-                                              false);
-            TensorHolder            holder;
-            GptModelInputs          input;
+            MtpBatchStreamProcessor processor(
+                model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, 0, sp_config, false);
+            TensorHolder   holder;
+            GptModelInputs input;
             input.input_lengths = torch::tensor({1, 3}, torch::kInt32);
             // Snapshot rows have a shape-only zero from the generic gatherer.
             input.sequence_lengths   = torch::tensor({0, 2}, torch::kInt32);
@@ -1974,7 +2017,13 @@ TEST_F(MtpBatchStreamProcessorTest, DraftCacheWritesRemainContiguousAcrossPrepar
     model_config.attn_config.rope_config.index_factor  = 3;
     sp_config.gen_num_per_cycle                        = 4;
     auto                    cache_config               = test::makeSimpleMhaCacheConfig(1, 4, 2048, rtp_llm::TYPE_FP16);
-    MtpBatchStreamProcessor processor(model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     for (int prompt_len : {465, 2048, 2051}) {
         SCOPED_TRACE(prompt_len);
@@ -2090,8 +2139,13 @@ TEST_F(MtpBatchStreamProcessorTest, DSparkPrefillCommitRequiresTargetFeaturesAnd
     sp_config.type              = SP_TYPE_DSPARK;
     sp_config.gen_num_per_cycle = gamma;
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     GptModelInputs model_input;
     model_input.input_lengths  = torch::tensor({3, 2}, torch::kInt32);
@@ -2109,8 +2163,13 @@ TEST_F(MtpBatchStreamProcessorTest, DSparkPrefillCommitRequiresTargetFeaturesAnd
 
     SpeculativeExecutionConfig zero_width_config = sp_config;
     zero_width_config.gen_num_per_cycle          = 0;
-    MtpBatchStreamProcessor zero_width(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, zero_width_config, false);
+    MtpBatchStreamProcessor zero_width(model_config,
+                                       pd_sep_config,
+                                       profiling_debug_logging_config,
+                                       cache_config,
+                                       /*module_id=*/0,
+                                       zero_width_config,
+                                       false);
     EXPECT_THROW(zero_width.validatePrefillDSparkCommitInput(model_input), std::exception);
 }
 
@@ -2131,7 +2190,7 @@ TEST_F(MtpBatchStreamProcessorTest, DSparkProposalSelectsGammaLogitsInBothAnchor
         SCOPED_TRACE(sample_from_anchor);
         sp_config.sp_dspark_sample_from_anchor = sample_from_anchor;
         MtpBatchStreamProcessor processor(
-            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, sp_config, false);
         GptModelInputs model_input;
         model_input.last_hidden_states = torch::ones({2, 12}, torch::kFloat32);
         TensorHolder host_holder;
@@ -2164,7 +2223,8 @@ TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWi
         sp_config.gen_num_per_cycle            = gamma;
         sp_config.sp_dspark_mask_token_id      = 255;
         sp_config.sp_dspark_sample_from_anchor = true;
-        MtpBatchStreamProcessor processor(model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
+        MtpBatchStreamProcessor processor(
+            model_config, pd_sep_config, logging_config, cache_config, 0, sp_config, false);
 
         TensorHolder          holder;
         auto                  anchors   = torch::tensor({101, 202}, torch::kInt32).to(torch::kCUDA);
@@ -2217,7 +2277,7 @@ TEST_F(MtpBatchStreamProcessorTest, DFlashSevenProposalsExcludeAnchorAndPreserve
     sp_config.gen_num_per_cycle            = 7;
     sp_config.sp_dspark_mask_token_id      = 255;
     sp_config.sp_dspark_sample_from_anchor = false;
-    MtpBatchStreamProcessor processor(model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config, pd_sep_config, logging_config, cache_config, 0, sp_config, false);
 
     GptModelInputs        input;
     TensorHolder          holder;
@@ -2289,11 +2349,16 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkPrepareAndVerifyUsePerStreamDevice
     model_input.sequence_lengths     = torch::tensor({1, 2}, torch::kInt32);
     model_input.engram_token_windows = torch::tensor({{102, 101, 11, 10}, {22, 21, 20, -1}}, torch::kInt32);
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
-    TensorHolder host_holder;
-    auto         round_state    = processor.buildDSparkRoundState(stream_groups, model_input, host_holder);
-    auto         proposal_input = model_input;
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
+    TensorHolder            host_holder;
+    auto                    round_state    = processor.buildDSparkRoundState(stream_groups, model_input, host_holder);
+    auto                    proposal_input = model_input;
     processor.prepareDSparkProposeModelInput(round_state, proposal_input, host_holder);
 
     EXPECT_EQ((std::vector<int32_t>{102, 22}), toVec<int32_t>(round_state.anchors));
@@ -2439,8 +2504,13 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkDecodeCommitPreservesDenseVerifyGe
     sp_config.type              = SP_TYPE_DSPARK;
     sp_config.gen_num_per_cycle = gamma;
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     GptModelInputs model_input;
     model_input.combo_tokens      = torch::tensor({11, 12, 13, 14, 21, 22, 23, 24}, torch::kInt32);
@@ -2506,8 +2576,13 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInput) {
     std::list<GenerateStreamPtr> streams{stream1, stream2, stream3, middle_stream};
     auto                         stream_groups = StreamGroups(streams);
 
-    auto processor = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto         processor = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
     TensorHolder holder;
     auto         model_input_status = processor.gatherModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input_status.ok());
@@ -2542,8 +2617,13 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInputShiftsCo
     model_config.mm_model_config.mm_position_ids_style = MROPE;
     model_config.attn_config.rope_config.index_factor  = 3;
     sp_config.gen_num_per_cycle                        = 2;
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
     RuntimeConfig   runtime_config;
     ResourceContext resource_context;
     auto            stream1 = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 1);
@@ -2611,8 +2691,13 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInput) {
 
     auto stream_groups = StreamGroups({stream1, stream2});
 
-    auto processor = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto         processor = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
     TensorHolder holder;
     auto         model_input_status = processor.gatherModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input_status.ok());
@@ -2664,9 +2749,14 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInputKeepsDens
     model_config.num_layers     = 1;
     sp_config.gen_num_per_cycle = 2;
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
-    GptModelInputs model_input;
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
+    GptModelInputs          model_input;
     model_input.is_target_verify = true;
     model_input.input_lengths    = torch::tensor({3, 3}, torch::kInt32).to(torch::kCUDA);
     model_input.prefix_lengths   = torch::tensor({7, 11}, torch::kInt32).to(torch::kCUDA);
@@ -2744,8 +2834,13 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInputCompactsC
 
     auto stream_groups = StreamGroups({stream1, stream2, stream3});
 
-    auto processor = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto         processor = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
     TensorHolder holder;
     auto         model_input_status = processor.gatherModelInput(stream_groups, holder);
     EXPECT_TRUE(model_input_status.ok());
@@ -2817,8 +2912,13 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodeDraftModelInputKeepsCudaLeng
     model_config.attn_config.rope_config.index_factor  = 3;
     sp_config.gen_num_per_cycle                        = 4;
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     for (bool cuda_lengths : {false, true}) {
         for (const std::string positions : {"none", "cpu", "cuda"}) {
@@ -2880,7 +2980,7 @@ TEST_F(MtpBatchStreamProcessorTest, DraftPositionUpdatesStayOnCudaWithoutMutatin
     SpeculativeExecutionConfig sp_config;
     sp_config.gen_num_per_cycle = 4;
     MtpBatchStreamProcessor processor(
-        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), sp_config, false);
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), 0, sp_config, false);
     auto                       cuda_stream = c10::cuda::getStreamFromPool();
     c10::cuda::CUDAStreamGuard stream_guard(cuda_stream);
     GptModelInputs             input;
@@ -2923,8 +3023,13 @@ TEST_F(MtpBatchStreamProcessorTest, testExpandTargetVerifyPositionIdsInitializes
     model_config.attn_config.rope_config.index_factor  = 3;
     sp_config.gen_num_per_cycle                        = 2;
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     GptModelInputs model_input;
     model_input.combo_position_ids = torch::tensor({5, 6, 7, 10, 11, 12}, torch::kInt32);
@@ -2955,7 +3060,7 @@ TEST_F(MtpBatchStreamProcessorTest, testDevicePrefixPositionUploadsSurvivePinned
     auto            stream = createContextStream(model_config, runtime_config, resource_context, {1, 2, 3, 4}, 1);
     stream->setContextPositionIds(torch::tensor({0, 0, 0, 1, 1, 1, 7, 9, 8, 10, 12, 11}, torch::kInt32));
     MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, sp_config, false);
     auto                  cuda_stream = c10::cuda::getStreamFromPool();
     vector<torch::Tensor> outputs;
     {
@@ -2995,7 +3100,7 @@ TEST_F(MtpBatchStreamProcessorTest, testExpandTargetVerifyPositionIdsUsesDeviceR
     model_config.attn_config.rope_config.index_factor  = 3;
     sp_config.gen_num_per_cycle                        = 2;
     MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, sp_config, false);
     auto           empty_stream_groups = StreamGroups(std::list<GenerateStreamPtr>{});
     GptModelInputs input;
     input.combo_position_ids = torch::tensor({5, 6, 7, 10, 11, 12}, torch::kInt32);
@@ -3056,8 +3161,13 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutput) {
     stream2->getSPOutputBuffer()->tokens    = torch::tensor({2, 3}, torch::kInt32).reshape({1, 2});
 
     auto stream_groups = StreamGroups({stream1, stream2});
-    auto processor     = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto processor     = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
 
     torch::Tensor draft_token_probs_d_t;
     SamplerOutput sampler_output;
@@ -3123,8 +3233,13 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateOneStepDraftSamplerOutputFromDevic
     stream2->setMtpAsyncDeviceState(std::move(state2));
 
     auto stream_groups = StreamGroups({stream1, stream2});
-    auto processor     = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto processor     = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
 
     torch::Tensor draft_token_probs_d_t;
     SamplerOutput sampler_output;
@@ -3189,8 +3304,13 @@ TEST_F(MtpBatchStreamProcessorTest, updateMultiStepDraftSamplerOutput) {
     auto draft_token_ids_t = torch::tensor({2, 0, 1, 2, 3, 1, 2, 3}, torch::kInt32).reshape({2, 4});
 
     auto stream_groups = StreamGroups({stream1, stream2});
-    auto processor     = MtpBatchStreamProcessor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    auto processor     = MtpBatchStreamProcessor(model_config,
+                                             pd_sep_config,
+                                             profiling_debug_logging_config,
+                                             cache_config,
+                                             /*module_id=*/0,
+                                             sp_config,
+                                             false);
 
     torch::Tensor              draft_token_probs_d_t;
     torch::Tensor              draft_token_ids_d_t = draft_token_ids_t;
@@ -3238,8 +3358,13 @@ TEST_F(MtpBatchStreamProcessorTest, testPrefillDispatchUsesDraftLastHiddenOverri
     streams.emplace_back(stream1);
     streams.emplace_back(stream2);
 
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     StreamGroups stream_groups(streams);
 
@@ -3279,8 +3404,13 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkCommitOnlyPrefillDispatch) {
     auto            stream = createContextStream(model_config, runtime_config, resource_context, {2}, 1);
     stream->getSPOutputBuffer()->propose_tokens_gpu = torch::tensor({9}, torch::kInt32).to(torch::kCUDA);
     StreamGroups            stream_groups({stream});
-    MtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      pd_sep_config,
+                                      profiling_debug_logging_config,
+                                      cache_config,
+                                      /*module_id=*/0,
+                                      sp_config,
+                                      false);
 
     MergedOutput target_output;
     target_output.sampler_output.token_ids = torch::tensor({3}, torch::kInt32).reshape({1, 1});
@@ -3304,8 +3434,8 @@ TEST_F(MtpBatchStreamProcessorTest, ReplaySnapshotsDoNotRequirePerProposalPages)
         MtpBatchStreamProcessor::advanceLinearCacheBlockTable(table,
                                                               torch::tensor({2}, torch::kInt32).to(torch::kCUDA),
                                                               torch::tensor({8}, torch::kInt32).to(torch::kCUDA),
-                                                              {false, false},
-                                                              /*group_spans=*/{0, 0});
+                                                              {},
+                                                              CacheBlockTableKind::Physical);
     EXPECT_TRUE(torch::equal(actual.cpu(), table.cpu()));
     EXPECT_NE(actual.data_ptr(), table.data_ptr());
 }
@@ -3323,8 +3453,8 @@ TEST_F(MtpBatchStreamProcessorTest, testAdvanceLinearCacheBlockTableMatchesHostC
                       current.to(torch::kCUDA),
                       torch::tensor(previous_lengths, torch::kInt32).to(torch::kCUDA),
                       torch::tensor(accept_lengths, torch::kInt32).to(torch::kCUDA),
-                      {true, false, true},
-                      /*seq_size_per_block=*/64)
+                      {{0, "a", 64, 64}, {2, "b", 64, 64}},
+                      CacheBlockTableKind::Physical)
                       .cpu();
 
     auto expected = current.clone();
@@ -3373,8 +3503,8 @@ TEST_F(MtpBatchStreamProcessorTest, testAdvanceLinearCacheBlockTableMatchesEvery
                       current.to(torch::kCUDA),
                       torch::tensor(previous_lengths, torch::kInt32).to(torch::kCUDA),
                       torch::tensor(accept_lengths, torch::kInt32).to(torch::kCUDA),
-                      {true, false},
-                      block_size)
+                      {{0, "linear", block_size, block_size}},
+                      CacheBlockTableKind::Physical)
                       .cpu();
 
     auto expected = current.clone();
@@ -3449,8 +3579,8 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseLinearSnapshotCommitsAcceptedState
                       device_current,
                       torch::tensor(previous_lengths, torch::kInt32).to(torch::kCUDA),
                       torch::tensor(accept_lengths, torch::kInt32).to(torch::kCUDA),
-                      {true, false, true},
-                      block_size)
+                      {{0, "a", 2 * block_size, block_size}, {2, "b", 2 * block_size, block_size}},
+                      CacheBlockTableKind::Kernel)
                       .cpu();
 
     EXPECT_TRUE(torch::equal(device_current.cpu(), current));
@@ -3522,6 +3652,7 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseSnapshotOverlayDoesNotResurrectHos
     steady->setMtpAsyncDeviceState(std::move(state));
 
     GptModelInputs model_input;
+    model_input.kv_cache_group_tags = cache_config.allGroupTags();
     const auto     pinned_i32 = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
     // The host view intentionally disagrees with the committed device snapshot.
     model_input.kv_cache_block_id        = torch::full({1, 2, block_count}, 71, pinned_i32);
@@ -3530,7 +3661,7 @@ TEST_F(MtpBatchStreamProcessorTest, testSparseSnapshotOverlayDoesNotResurrectHos
     const auto fresh_kernel              = model_input.kv_cache_kernel_block_id.select(1, 1).clone();
 
     TestableMtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, 0, sp_config, false);
     TensorHolder holder;
     processor.overlayMtpCacheSnapshots(StreamGroups({steady, fresh}), model_input, holder);
     // The asynchronous overlay owns its source tensors even after a later
@@ -3556,8 +3687,8 @@ TEST_F(MtpBatchStreamProcessorTest, testNonLinearCacheSnapshotOwnsUnchangedTable
             MtpBatchStreamProcessor::advanceLinearCacheBlockTable(source,
                                                                   torch::tensor({32768, 32771}, cuda_i32),
                                                                   torch::tensor({1, 6}, cuda_i32),
-                                                                  {false, false},
-                                                                  /*seq_size_per_block=*/64);
+                                                                  {},
+                                                                  CacheBlockTableKind::Physical);
         ASSERT_NE(snapshot.data_ptr(), source.data_ptr());
         source.fill_(-1);
         EXPECT_TRUE(torch::equal(snapshot.cpu(), expected));
@@ -3590,6 +3721,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayKeepsPhysicalKernelP
     steady->setMtpAsyncDeviceState(std::move(state));
 
     GptModelInputs model_input;
+    model_input.kv_cache_group_tags = cache_config.allGroupTags();
     auto           pinned_i32            = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
     model_input.kv_cache_block_id        = torch::zeros({1, 2, 5}, pinned_i32);
     model_input.kv_cache_kernel_block_id = torch::zeros({1, 2, 7}, pinned_i32);
@@ -3597,9 +3729,14 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayKeepsPhysicalKernelP
     model_input.kv_cache_kernel_block_id.select(1, 1).copy_(
         torch::tensor({201, 202, 203, 204, 205, 206, 207}, torch::kInt32));
 
-    TestableMtpBatchStreamProcessor processor(
-        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
-    TensorHolder holder;
+    TestableMtpBatchStreamProcessor processor(model_config,
+                                              pd_sep_config,
+                                              profiling_debug_logging_config,
+                                              cache_config,
+                                              /*module_id=*/0,
+                                              sp_config,
+                                              false);
+    TensorHolder                    holder;
     processor.overlayMtpCacheSnapshots(StreamGroups({steady, fresh}), model_input, holder);
 
     ASSERT_TRUE(model_input.kv_cache_block_id.is_cuda());
@@ -3628,14 +3765,15 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayRestoresReplayPagesI
     SpeculativeExecutionConfig sp_config;
     sp_config.gen_num_per_cycle = 3;
     CacheConfig cache_config;
-    cache_config.layer_num = model_config.num_layers;
-    cache_config.fromGroupedSpecs(
+    test::setGroupedSpecs(
+        cache_config,
         {test::makeLinearSpec("linear", 1, TYPE_FP16, 1, 1), test::makeMhaSpec("full", 1, TYPE_FP16, 1, 1)},
+        static_cast<uint32_t>(model_config.num_layers),
         {{0}, {1}},
         {CacheGroupType::LINEAR, CacheGroupType::FULL},
         {"linear", "full"});
-    cache_config.linear_replay.group_ids = {0};
-    TestableMtpBatchStreamProcessor processor(model_config, {}, {}, cache_config, sp_config, false);
+    cache_config.linear_replay.group_tags = {"linear"};
+    TestableMtpBatchStreamProcessor processor(model_config, {}, {}, cache_config, 0, sp_config, false);
 
     auto steady = createContextStream(model_config, runtime_config, {}, {1}, 1);
     auto fresh  = createContextStream(model_config, runtime_config, {}, {2}, 2);
@@ -3662,6 +3800,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotOverlayRestoresReplayPagesI
     for (bool device_tables : {false, true}) {
         SCOPED_TRACE(device_tables);
         GptModelInputs inputs;
+        inputs.kv_cache_group_tags = cache_config.allGroupTags();
         inputs.kv_cache_block_id        = expected_physical.pin_memory();
         inputs.kv_cache_kernel_block_id = expected_kernel.pin_memory();
         // This is the gather contract for snapshot-backed streams: both
@@ -3732,7 +3871,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotFullBatchAndWidthFallbackPr
     ModelConfig model_config;
     model_config.max_seq_len = 2048;
     model_config.vocab_size  = 8;
-    model_config.num_layers  = 1;
+    model_config.num_layers  = 2;
     RuntimeConfig   runtime_config;
     ResourceContext resource_context;
     auto            first  = createContextStream(model_config, runtime_config, resource_context, {1}, 1);
@@ -3741,8 +3880,9 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotFullBatchAndWidthFallbackPr
     second->setIsContextStream(false);
     SpeculativeExecutionConfig speculative;
     speculative.gen_num_per_cycle = 3;
+    const auto cache_config = test::makeSimpleHybridMhaCacheConfig(2, 2, 1, TYPE_FP16, 1);
     TestableMtpBatchStreamProcessor processor(
-        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), speculative, false);
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, speculative, false);
     const auto cuda_i32   = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
     const auto pinned_i32 = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
 
@@ -3750,6 +3890,7 @@ TEST_F(MtpBatchStreamProcessorTest, testCacheSnapshotFullBatchAndWidthFallbackPr
     // destinations and distinct snapshot widths must retain all host padding.
     for (int mode : {0, 1, 2, 3}) {
         GptModelInputs input;
+        input.kv_cache_group_tags                        = cache_config.allGroupTags();
         input.kv_cache_block_id                          = torch::full({2, 2, mode == 0 ? 3 : 5}, -7, pinned_i32);
         input.kv_cache_kernel_block_id                   = torch::full({2, 2, mode == 0 ? 4 : 7}, -9, pinned_i32);
         auto                           expected_physical = input.kv_cache_block_id.clone();
@@ -3785,16 +3926,18 @@ TEST_F(MtpBatchStreamProcessorTest, CacheSnapshotGatherHandlesChunkedMixedRagged
     ModelConfig model;
     model.max_seq_len = 2048;
     model.vocab_size  = 8;
-    model.num_layers  = 1;
+    model.num_layers  = 2;
     RuntimeConfig              runtime;
     ResourceContext            resources;
     SpeculativeExecutionConfig speculative;
     speculative.gen_num_per_cycle = 3;
+    const auto cache_config = test::makeSimpleHybridMhaCacheConfig(2, 2, 1, TYPE_FP16, 1);
     TestableMtpBatchStreamProcessor processor(
-        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), speculative, false);
+        model, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, speculative, false);
     const auto host_options = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
     for (int batch : {7, 65, 129}) {
         GptModelInputs input;
+        input.kv_cache_group_tags                      = cache_config.allGroupTags();
         input.kv_cache_block_id                        = torch::full({2, batch, 5}, -7, host_options);
         input.kv_cache_kernel_block_id                 = torch::full({2, batch, 7}, -9, host_options);
         auto                         expected_physical = input.kv_cache_block_id.clone();
@@ -3835,8 +3978,13 @@ TEST_F(MtpBatchStreamProcessorTest, testPrefillShiftsMultimodalMaskAndPackedLoca
     auto            groups  = StreamGroups({stream1, stream2});
     SpeculativeExecutionConfig speculative;
     speculative.gen_num_per_cycle = 1;
-    MtpBatchStreamProcessor processor(
-        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), speculative, false);
+    MtpBatchStreamProcessor processor(model_config,
+                                      PDSepConfig{},
+                                      ProfilingDebugLoggingConfig{},
+                                      makeProcessorCacheConfig(),
+                                      /*module_id=*/0,
+                                      speculative,
+                                      false);
     for (bool starts_at_boundary : {false, true}) {
         GptModelInputs input;
         input.combo_tokens          = torch::tensor({10, 11, 12, 20, 21}, torch::kInt32);
@@ -3896,7 +4044,7 @@ TEST_F(MtpBatchStreamProcessorTest, WritebackReadinessClampsAfterMidBatchStop) {
     draft_output.sampler_output.token_ids       = torch::zeros({3, 1}, torch::kInt64);
     draft_output.sampler_output.all_probs       = torch::zeros({3, 128}, torch::kFloat32);
     MtpBatchStreamProcessor processor(
-        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, sp_config, false);
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, kMainCacheModuleId, sp_config, false);
     ASSERT_TRUE(processor.dispatchDecode(StreamGroups({stopped, continuing, eos}), accepted, draft_output).ok());
     StreamUpdateInfo normal_update{accepted.accept_tokens_cpu.narrow(0, 0, 1), 5};
     normal_update.kv_ready_token_count = 16;

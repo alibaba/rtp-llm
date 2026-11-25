@@ -334,11 +334,11 @@ TEST_F(PPSerializationTest, PlanPreservesEveryModelInputTensorAndScalar) {
         EXPECT_TRUE(torch::equal(actual, torch::tensor({value, value + 100}, torch::kInt64)));
     }
     EXPECT_EQ(received.model_input.kv_cache_group_tags, (std::vector<std::string>{"linear", "full"}));
-    EXPECT_EQ(received.model_input.p2p_deadline_clock_offset_ms, -1234);
     EXPECT_EQ(received.model_input.kv_block_stride_bytes, 1024u);
     EXPECT_EQ(received.model_input.kv_scale_stride_bytes, 2048u);
     EXPECT_EQ(received.model_input.seq_size_per_block, 128u);
     EXPECT_EQ(received.model_input.kernel_seq_size_per_block, 16u);
+    EXPECT_EQ(received.model_input.p2p_deadline_clock_offset_ms, -1234);
     EXPECT_EQ(received.model_input.trace_ids, (std::vector<std::string>{"trace-a", "trace-b"}));
     const auto& intermediates = received.model_input.pp_intermediates;
     ASSERT_EQ(intermediates.size(), 3u);

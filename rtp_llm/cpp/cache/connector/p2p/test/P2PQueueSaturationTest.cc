@@ -11,6 +11,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerDecodeRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/test/MockGenerateStream.h"
 #include "rtp_llm/cpp/cache/connector/p2p/test/TestRpcServer.h"
+#include "rtp_llm/cpp/cache/connector/p2p/test/P2PLayoutTestUtils.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 
 namespace rtp_llm {
@@ -59,12 +60,15 @@ protected:
         }
         prefill_ = std::make_unique<TestRpcServer>(std::make_unique<TestRpcService>());
         ASSERT_TRUE(prefill_->start());
-        config_.topology = test::makeTestCacheTopology(1, 1, {{0}});
+        config_.cache_config          = test::shareTestCacheConfig(test::makeTestCacheTopology(1, 1, {{0}}));
         config_.load_cache_timeout_ms = 10000;
         for (const auto& worker : workers_) {
             config_.worker_grpc_addrs.push_back("127.0.0.1:" + std::to_string(worker->listenPort()));
             config_.worker_addrs.push_back("127.0.0.1:12345:" + std::to_string(worker->listenPort()));
         }
+        config_.parallelism_config.tp_size = workers_.size();
+        config_.pipeline_layout            = test::singleStageP2PTestLayout(
+            *config_.cache_config, config_.parallelism_config, RoleType::DECODE, config_.cache_key_tokens_per_block);
         client_ = std::make_shared<P2PBroadcastClient>(config_.worker_grpc_addrs);
         ASSERT_TRUE(client_->init());
         scheduler_ = std::make_unique<P2PSchedulerDecodeRead>(config_, nullptr, client_);
@@ -101,7 +105,7 @@ protected:
     }
     KVCacheResourcePtr resource() {
         auto result = std::make_shared<KVCacheResource>();
-        result->initGroups(config_.topology);
+        result->initGroups(*config_.cache_config);
         result->mutableBlockIds(result->groupTags().at(0)).assign({1, 2});
         result->cacheKeys() = {101, 102};
         return result;
@@ -113,6 +117,8 @@ protected:
         result->setDeadlineMs(currentTimeMs() + timeout);
         result->setPrefillAddr("127.0.0.1", prefill_->listenPort());
         result->setPrefillTpSize(1);
+        result->setPrefillPipelineLayout(test::singleStageP2PTestLayout(
+            *config_.cache_config, ParallelismConfig{}, RoleType::PREFILL, config_.cache_key_tokens_per_block));
         return result;
     }
     void expectNoRpc() {

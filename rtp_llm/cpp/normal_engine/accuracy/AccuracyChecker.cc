@@ -196,7 +196,7 @@ absl::StatusOr<GenerateStreamPtr> AccuracyChecker::buildAccuracyStream(torch::Te
 absl::StatusOr<GenerateStreamPtr> AccuracyChecker::makeForkStream(
     torch::Tensor init_tokens, size_t history_len, bool is_decode, int cur_token, const GenerateStreamPtr& golden) {
     const size_t block_size  = resource_context_->cache_manager->cacheConfig().seq_size_per_block;
-    const auto&  cache_tag   = resource_context_->cache_manager->cacheConfig().groupTags().front();
+    const auto&  cache_tag   = resource_context_->cache_manager->cacheConfig().mainTopology().groupTags().front();
     const size_t full_blocks = history_len / block_size;
     const size_t boundary    = history_len % block_size;
 

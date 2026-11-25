@@ -444,7 +444,7 @@ int GenerateStream::estimatePeakNeedBlocks(int remaining_tokens, const std::stri
 
 void GenerateStream::drainLinearHistoryForAdmission() {
     const auto& manager = stream_cache_resource_->resourceContext().cache_manager;
-    if (!manager || !manager->cacheConfig().enable_linear_cache_reclaim) {
+    if (!manager || !manager->cacheConfig().anyLinearCacheReclaim()) {
         return;
     }
     {
@@ -1378,7 +1378,7 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
     if (config.linear_replay.enabled() && !stream_cache_resource_->linearReplayLease()) {
         return false;
     }
-    const auto& tags     = config.groupTags();
+    const auto  tags     = config.allGroupTags();
     const auto& resource = stream_cache_resource_->kvCache();
     RTP_LLM_CHECK_WITH_INFO(state.next_kv_cache_block_id_gpu.size(0) == static_cast<int64_t>(tags.size()),
                             "MTP cache snapshot must match the allocator topology");
@@ -1387,7 +1387,7 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
     std::vector<BlockIndicesType> previous_linear_blocks(tags.size());
     std::vector<size_t>           previous_kernel_sizes(tags.size(), 0);
     for (size_t row = 0; row < tags.size(); ++row) {
-        if (config.isLegacyLinearGroup(static_cast<int>(row))) {
+        if (config.isLegacyLinearGroup(tags[row])) {
             previous_linear_blocks[row] = resource.blocks(0, tags[row]);
             previous_kernel_sizes[row]  = resource.kernelBlocks(0, tags[row]).size();
         }
@@ -1472,7 +1472,7 @@ bool GenerateStream::canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDevi
     if (!manager || (manager->cpSlotMapper() && manager->cpSlotMapper()->isSharded())) {
         return false;
     }
-    for (const auto& group : manager->cacheConfig().topology().groups()) {
+    for (const GroupBase& group : manager->cacheConfig().allGroups()) {
         if (group.policy.group_type == CacheGroupType::LINEAR) {
             return false;
         }
@@ -1520,7 +1520,7 @@ absl::Status GenerateStream::reserveMtpCacheFromUpperBound(const MtpAsyncDeviceS
         return status;
     }
     const auto& resource       = stream_cache_resource_->kvCache();
-    const auto& tags           = stream_cache_resource_->resourceContext().cache_manager->cacheConfig().groupTags();
+    const auto  tags           = stream_cache_resource_->resourceContext().cache_manager->cacheConfig().allGroupTags();
     int64_t     physical_width = 0;
     int64_t     kernel_width   = 0;
     for (const auto& tag : tags) {
@@ -1944,15 +1944,12 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
 
     // for spec-decode linear attention, we need to adjust cache blocks
     if (accept_token_num > 1 && stream_cache_resource_) {
-        const auto& config   = stream_cache_resource_->resourceContext().cache_manager->cacheConfig();
-        const auto& topology = config.topology();
-        for (const auto& group : topology.groups()) {
-            const int group_id = static_cast<int>(topology.groupIdForTag(group.tag));
+        const auto& config = stream_cache_resource_->resourceContext().cache_manager->cacheConfig();
+        for (const GroupBase& group : config.allGroups()) {
             // Replay commits accepted state through its log, without proposal-slot swaps.
-            if (!config.isLegacyLinearGroup(group_id)) {
+            if (!config.isLegacyLinearGroup(group)) {
                 continue;
             }
-            // Calculate the two swaps in this LINEAR group's block-table coordinates.
             const auto span = group.seqSizePerBlock();
             RTP_LLM_CHECK_WITH_INFO(span > 0 && span <= static_cast<size_t>(std::numeric_limits<int>::max()),
                                     "invalid LINEAR group %s token span %zu",

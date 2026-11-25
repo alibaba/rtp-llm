@@ -9,6 +9,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/KVCacheSpecDesc.h"
+#include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 #include "rtp_llm/cpp/config/ModelConfig.h"
 
 namespace rtp_llm::test {
@@ -79,9 +80,9 @@ ParallelismConfig makePpConfig(int64_t num_layers, int64_t pp_size, int64_t pp_r
 
 size_t countLayersOfType(const CacheConfig& config, CacheGroupType type) {
     size_t count = 0;
-    for (const auto& group : config.groups()) {
+    for (const auto& group : config.mainTopology().groups()) {
         if (group.policy.group_type == type) {
-            count += config.layerIdsForGroup(group.tag).size();
+            count += config.backedLayerIdsForGroup(group.tag).size();
         }
     }
     return count;
@@ -102,10 +103,10 @@ KVCacheSpecDesc makeOpaqueStateDesc(const std::string& tag) {
 TEST(PPStageCacheConfigTest, PpOneKeepsWholeModel) {
     const auto model  = makeHybridModelConfig(8);
     const auto config = CacheConfigCreator::createConfig(model, ParallelismConfig{}, KVCacheConfig{});
-    EXPECT_EQ(config.layer_num, 8u);
-    EXPECT_EQ(config.global_layer_begin, 0u);
-    EXPECT_EQ(config.layerIdsForGroup("linear"), (std::vector<int>{0, 1, 2, 4, 5, 6}));
-    EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{3, 7}));
+    EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).size, 8u);
+    EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).begin, 0u);
+    EXPECT_EQ(config.mainTopology().layerIdsForGroup("linear"), (std::vector<int>{0, 1, 2, 4, 5, 6}));
+    EXPECT_EQ(config.mainTopology().layerIdsForGroup("full"), (std::vector<int>{3, 7}));
 }
 
 TEST(PPStageCacheConfigTest, StageScopeUsesConfiguredPartition) {
@@ -114,12 +115,14 @@ TEST(PPStageCacheConfigTest, StageScopeUsesConfiguredPartition) {
     for (int64_t rank = 0; rank < 4; ++rank) {
         const auto config       = CacheConfigCreator::createConfig(model, makePpConfig(65, 4, rank), KVCacheConfig{});
         const auto [begin, end] = expected[static_cast<size_t>(rank)];
-        EXPECT_EQ(config.global_layer_begin, static_cast<uint32_t>(begin));
-        EXPECT_EQ(config.layer_num, static_cast<uint32_t>(end - begin));
-        ASSERT_EQ(config.topology().layers().size(), static_cast<size_t>(end - begin));
-        for (int64_t local = 0; local < end - begin; ++local) {
-            const auto& tag = model.kv_cache_spec_descs[static_cast<size_t>(begin + local)][0].tag;
-            EXPECT_EQ(config.topology().layer(static_cast<int>(local)).group_tags, (std::vector<std::string>{tag}));
+        EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).begin,
+                  static_cast<uint32_t>(begin));
+        EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).size,
+                  static_cast<uint32_t>(end - begin));
+        ASSERT_EQ(config.mainTopology().layerCount(), 65u);
+        for (int64_t layer = 0; layer < model.num_layers; ++layer) {
+            const auto& tag = model.kv_cache_spec_descs[static_cast<size_t>(layer)][0].tag;
+            EXPECT_EQ(config.mainTopology().layer(static_cast<int>(layer)).group_tags, (std::vector<std::string>{tag}));
         }
     }
 }
@@ -128,23 +131,23 @@ TEST(PPStageCacheConfigTest, IndependentPoolsUseStageLocalGeometry) {
     const auto model = makeHybridModelConfig(8);
     for (int64_t rank = 0; rank < 2; ++rank) {
         const auto config = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, rank), KVCacheConfig{});
-        EXPECT_EQ(config.layer_num, 4u);
-        EXPECT_EQ(config.layer_all_num(), 4u);
-        EXPECT_EQ(config.global_layer_begin, static_cast<uint32_t>(rank) * 4u);
-        EXPECT_EQ(config.topology().layers().size(), 4u);
+        EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).size, 4u);
+        EXPECT_EQ(config.mainTopology().layerCount(), 8u);
+        EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).begin,
+                  static_cast<uint32_t>(rank * 4));
         EXPECT_EQ(countLayersOfType(config, CacheGroupType::LINEAR), 3u);
         EXPECT_EQ(countLayersOfType(config, CacheGroupType::FULL), 1u);
     }
 }
 
-TEST(PPStageCacheConfigTest, CreateConfigScopesBeforeBuildingTopology) {
+TEST(PPStageCacheConfigTest, BackingUsesModuleLayerIds) {
     const auto    model = makeSingleModelConfig(8);
     KVCacheConfig options;
     const auto    config = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, 1), options);
-    EXPECT_EQ(config.layer_num, 4u);
-    EXPECT_EQ(config.global_layer_begin, 4u);
-    ASSERT_EQ(config.groupNums(), 1);
-    EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{0, 1, 2, 3}));
+    EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).size, 4u);
+    ASSERT_EQ(config.mainTopology().groups().size(), 1);
+    EXPECT_EQ(config.mainTopology().layerIdsForGroup("full"), (std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(config.backedLayerIdsForGroup("full"), (std::vector<int>{4, 5, 6, 7}));
 }
 
 TEST(PPStageCacheConfigTest, StagePartitionPreservesCacheReplayAndHashPolicy) {
@@ -156,8 +159,7 @@ TEST(PPStageCacheConfigTest, StagePartitionPreservesCacheReplayAndHashPolicy) {
         const auto layout = makePpConfig(8, 2, rank);
         for (const auto& config : {CacheConfigCreator::createConfig(model, layout, KVCacheConfig{}),
                                    CacheConfigCreator::createWarmupConfig(model, layout, KVCacheConfig{}, 0)}) {
-            EXPECT_EQ(config.layer_num, 4u);
-            EXPECT_EQ(config.global_layer_begin, static_cast<uint32_t>(rank) * 4u);
+            EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).size, 4u);
             EXPECT_EQ(config.cache_min_replay_tokens, 4);
             EXPECT_EQ(config.cache_key_hash_seed, 123);
             EXPECT_EQ(config.maxPrefixReuseTokens(16), 12);
@@ -169,12 +171,11 @@ TEST(PPStageCacheConfigTest, WarmupUsesStageLocalTopologyAndSmallFinalizedPools)
     const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.reuse_cache_tail_blocks = 4;
-    kv_cache_config.linear_pool_blocks     = 16;
+    kv_cache_config.linear_pool_blocks      = 16;
     const auto config = CacheConfigCreator::createWarmupConfig(model, makePpConfig(8, 2, 1), kv_cache_config, 0);
-    EXPECT_EQ(config.layer_num, 4u);
-    EXPECT_EQ(config.global_layer_begin, 4u);
+    EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).size, 4u);
     EXPECT_EQ(config.reuse_cache_tail_blocks, 4);
-    for (const auto& group : config.groups()) {
+    for (const auto& group : config.mainTopology().groups()) {
         EXPECT_EQ(group.block_num, 2u);
     }
 }
@@ -185,8 +186,8 @@ TEST(PPStageCacheConfigTest, PpAllowsOpaqueStateAndSwaGroups) {
     model.kv_cache_spec_descs[0]     = {makeOpaqueStateDesc("state")};
 
     const auto config = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, 0), KVCacheConfig{});
-    ASSERT_EQ(config.groupNums(), 2);
-    EXPECT_TRUE(config.use_opaque_kv_cache_store);
+    ASSERT_EQ(config.mainTopology().groups().size(), 2);
+    EXPECT_TRUE(config.mainTopology().use_opaque_kv_cache_store);
     EXPECT_EQ(config.group("state").policy.group_type, CacheGroupType::SWA);
     EXPECT_EQ(config.group("state").policy.sliding_window_size, 32);
 
@@ -215,16 +216,18 @@ TEST(PPStageCacheConfigTest, TransferPolicySurvivesSingletonStagesAndWarmup) {
             layout.pp_stage_layer_counts = {4, 3, 1};
             const auto config            = CacheConfigCreator::createConfig(model, layout, KVCacheConfig{});
             const auto warmup            = CacheConfigCreator::createWarmupConfig(model, layout, KVCacheConfig{}, 0);
-            EXPECT_EQ(config.groupNums(), hybrid ? 2 : 1);
-            EXPECT_EQ(warmup.groupTags(), config.groupTags());
+            EXPECT_EQ(config.mainTopology().groups().size(), hybrid ? 2 : 1);
+            EXPECT_EQ(warmup.mainTopology().groupTags(), config.mainTopology().groupTags());
             if (hybrid) {
-                EXPECT_EQ(config.layerIdsForGroup("linear").empty(), rank == 2);
-                EXPECT_EQ(config.layerIdsForGroup("full").empty(), rank == 1);
-                EXPECT_EQ(warmup.layerIdsForGroup("linear"), config.layerIdsForGroup("linear"));
-                EXPECT_EQ(warmup.layerIdsForGroup("full"), config.layerIdsForGroup("full"));
+                EXPECT_EQ(config.backedLayerIdsForGroup("linear").empty(), rank == 2);
+                EXPECT_EQ(config.backedLayerIdsForGroup("full").empty(), rank == 1);
+                EXPECT_EQ(warmup.mainTopology().layerIdsForGroup("linear"),
+                          config.mainTopology().layerIdsForGroup("linear"));
+                EXPECT_EQ(warmup.mainTopology().layerIdsForGroup("full"),
+                          config.mainTopology().layerIdsForGroup("full"));
             }
-            EXPECT_EQ(config.usesGroupCacheTransferPolicy(), hybrid);
-            EXPECT_EQ(warmup.usesGroupCacheTransferPolicy(), hybrid);
+            EXPECT_EQ(config.mainTopology().usesGroupCacheTransferPolicy(), hybrid);
+            EXPECT_EQ(warmup.mainTopology().usesGroupCacheTransferPolicy(), hybrid);
         }
     }
 }
@@ -250,42 +253,75 @@ TEST(PPStageCacheConfigTest, PoolBlockWeightsAcceptTagsOwnedByOtherStages) {
     }
 }
 
-TEST(PPStageCacheConfigTest, PoolBlockWeightsRejectUnknownTagOnSingleStage) {
-    const auto  model = makeHybridModelConfig(8);
+TEST(PPStageCacheConfigTest, PoolBlockWeightsRejectUnknownTagOnEveryStage) {
+    const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.kv_cache_pool_block_weights = R"({"full":8,"swa":1})";
-    // Without PP slicing the local topology is the whole model, so a tag no
-    // stage owns stays a hard configuration error.
-    EXPECT_THROW(CacheConfigCreator::createConfig(model, ParallelismConfig{}, kv_cache_config), std::exception);
+    for (const auto& layout :
+         {ParallelismConfig{}, makePpConfig(8, 3, 0), makePpConfig(8, 3, 1), makePpConfig(8, 3, 2)}) {
+        SCOPED_TRACE(::testing::Message() << "pp_size=" << layout.pp_size << ", pp_rank=" << layout.pp_rank);
+        try {
+            CacheConfigCreator::createConfig(model, layout, kv_cache_config);
+            FAIL() << "expected an unknown pool error";
+        } catch (const std::exception& error) {
+            EXPECT_NE(std::string(error.what()).find("unknown pool 'swa'"), std::string::npos) << error.what();
+        }
+    }
 }
 
-TEST(PPStageCacheConfigTest, DraftInheritsWholeModelTransferPolicyOnLastStage) {
-    auto layout                      = makePpConfig(8, 2, 1);
-    layout.pp_stage_layer_counts     = {7, 1};
-    const auto                 draft = makeSingleModelConfig(1);
+TEST(PPStageCacheConfigTest, MiddleMainStateRingUsesTheSpeculativeRoundSize) {
+    auto target                               = makeSingleModelConfig(3);
+    auto ring                                 = makeOpaqueStateDesc("main_state");
+    ring.entry_count_mode                     = OpaqueBlockEntryCountMode::STATE_RING;
+    ring.compression_ratio                    = 4;
+    ring.state_ring_include_gen_num_per_cycle = true;
+    for (auto& layer : target.kv_cache_spec_descs) {
+        layer.push_back(ring);
+    }
+
+    auto draft                          = makeSingleModelConfig(1);
+    draft.kv_cache_spec_descs[0][0].tag = "mtp_full";
+    SpeculativeExecutionConfig speculative;
+    speculative.type              = SP_TYPE_MTP;
+    speculative.gen_num_per_cycle = 3;
+    const auto first = CacheConfigCreator::createConfig(
+        target, makePpConfig(3, 3, 0), KVCacheConfig{}, speculative, &draft, true);
+    const auto middle = CacheConfigCreator::createConfig(
+        target, makePpConfig(3, 3, 1), KVCacheConfig{}, speculative, &draft, true);
+    const auto last = CacheConfigCreator::createConfig(
+        target, makePpConfig(3, 3, 2), KVCacheConfig{}, speculative, &draft, true);
+    const auto no_speculation = CacheConfigCreator::createConfig(target, makePpConfig(3, 3, 1), KVCacheConfig{});
+
+    const auto bytes = middle.group("main_state").spec->block_size_bytes();
+    EXPECT_EQ(bytes, first.group("main_state").spec->block_size_bytes());
+    EXPECT_EQ(bytes, last.group("main_state").spec->block_size_bytes());
+    EXPECT_GT(bytes, no_speculation.group("main_state").spec->block_size_bytes());
+}
+
+TEST(PPStageCacheConfigTest, DraftKeepsItsOwnTransferPolicyOnLastStage) {
+    auto layout                         = makePpConfig(8, 2, 1);
+    layout.pp_stage_layer_counts        = {7, 1};
+    auto draft                          = makeSingleModelConfig(1);
+    draft.kv_cache_spec_descs[0][0].tag = "mtp_full";
     SpeculativeExecutionConfig speculative;
     speculative.type              = SP_TYPE_MTP;
     speculative.gen_num_per_cycle = 2;
     for (bool hybrid : {false, true}) {
         const auto target = hybrid ? makeHybridModelConfig(8) : makeSingleModelConfig(8);
         const auto config =
-            CacheConfigCreator::createConfig(target, layout, KVCacheConfig{}, speculative, &draft, true, false);
-        ASSERT_EQ(config.groupNums(), hybrid ? 2 : 1);
-        EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{0, 1, 2}));
-        ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-        for (const auto& sub : config.mtp_sub_configs) {
-            ASSERT_EQ(sub->groupTags(), config.groupTags());
-            EXPECT_EQ(sub->layerIdsForGroup("full"), (std::vector<int>{0}));
-            EXPECT_EQ(sub->usesGroupCacheTransferPolicy(), hybrid);
+            CacheConfigCreator::createConfig(target, layout, KVCacheConfig{}, speculative, &draft, true);
+        ASSERT_EQ(config.mainTopology().groups().size(), hybrid ? 2 : 1);
+        EXPECT_EQ(config.backedLayerIdsForGroup("full"), (std::vector<int>{7}));
+        if (hybrid) {
+            EXPECT_TRUE(config.backedLayerIdsForGroup("linear").empty());
+        }
+        EXPECT_EQ(config.mainTopology().usesGroupCacheTransferPolicy(), hybrid);
+        ASSERT_EQ(config.moduleCount(), 2u);
+        {
+            ASSERT_EQ(config.topology(1).groups().size(), 1u);
+            EXPECT_FALSE(config.topology(1).usesGroupCacheTransferPolicy());
         }
     }
-
-    auto target = CacheConfigCreator::createConfig(makeHybridModelConfig(8), ParallelismConfig{}, KVCacheConfig{});
-    target.model_has_multiple_cache_groups = false;
-    ASSERT_EQ(target.groupNums(), 2);
-    const auto draft_config = CacheConfigCreator::createConfig(draft, ParallelismConfig{}, KVCacheConfig{});
-    const auto sub          = target.mergeMTPModule(draft_config, 0, target.layer_num);
-    EXPECT_TRUE(sub->model_has_multiple_cache_groups);
 }
 
 TEST(PPStageCacheConfigTest, PerTagOverridesReplaceDerivedCounts) {
@@ -298,47 +334,77 @@ TEST(PPStageCacheConfigTest, PerTagOverridesReplaceDerivedCounts) {
     EXPECT_EQ(config.group("linear").block_num, 70u);
 }
 
-TEST(PPStageCacheConfigTest, DraftCacheExistsOnlyOnLastStageAndIsNotSliced) {
-    const auto                 target = makeSingleModelConfig(7);
-    const auto                 draft  = makeSingleModelConfig(2);
+TEST(PPStageCacheConfigTest, AllStagesSeeFullDraftAndOnlyLastStageProvidesBacking) {
+    const auto target = makeSingleModelConfig(7);
+    auto       draft  = makeSingleModelConfig(3);
+    for (auto& layer : draft.kv_cache_spec_descs) {
+        layer[0].tag = "mtp_full";
+    }
     SpeculativeExecutionConfig speculative;
     speculative.type              = SP_TYPE_MTP;
     speculative.gen_num_per_cycle = 2;
 
-    EXPECT_THROW(CacheConfigCreator::createConfig(
-                     target, makePpConfig(7, 3, 1), KVCacheConfig{}, speculative, &draft, true, false),
-                 std::exception);
-
-    auto last_layout                  = makePpConfig(7, 3, 2);
-    last_layout.pp_stage_layer_counts = {2, 3, 2};
-    auto config =
-        CacheConfigCreator::createConfig(target, last_layout, KVCacheConfig{}, speculative, &draft, true, false);
-    EXPECT_EQ(config.layer_num, 2u);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-    for (const auto& sub_config : config.mtp_sub_configs) {
-        ASSERT_TRUE(sub_config);
-        EXPECT_EQ(sub_config->layer_num, 2u);
-        EXPECT_EQ(sub_config->global_layer_begin, 0u);
+    KVCacheConfig options;
+    options.kv_cache_pool_block_weights = R"({"full":4,"mtp_full":3})";
+    const std::vector<uint32_t> stage_begins{0, 2, 5};
+    for (size_t rank = 0; rank < stage_begins.size(); ++rank) {
+        SCOPED_TRACE(rank);
+        auto layout                  = makePpConfig(7, 3, rank);
+        layout.pp_stage_layer_counts = {2, 3, 2};
+        auto incomplete_options                        = options;
+        incomplete_options.kv_cache_pool_block_weights = R"({"full":4})";
+        EXPECT_THROW(
+            CacheConfigCreator::createConfig(target, layout, incomplete_options, speculative, &draft, true),
+            std::exception);
+        const auto config = CacheConfigCreator::createConfig(target, layout, options, speculative, &draft, true);
+        EXPECT_EQ(config.blockWeight("mtp_full"), 3u);
+        EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).begin, stage_begins[rank]);
+        EXPECT_EQ(config.backedModuleLayerRange(kMainCacheModuleId).size,
+                  static_cast<uint32_t>(layout.pp_stage_layer_counts[rank]));
+        ASSERT_EQ(config.moduleCount(), 2u);
+        const auto draft_range = config.backedModuleLayerRange(1);
+        EXPECT_EQ(draft_range.begin, 0u);
+        EXPECT_EQ(draft_range.size, rank == 2 ? 3u : 0u);
+        EXPECT_EQ(config.allGroupNums(), 2);
+        const auto& sub = config.topology(1);
+        ASSERT_EQ(sub.groupTags(), (std::vector<std::string>{"mtp_full"}));
+        const auto snapshot = StageCacheSnapshot::captureLocalStage(config, 42, {});
+        ASSERT_EQ(snapshot.groups.size(), 2u);
+        const auto& draft_group = snapshot.groups.back();
+        EXPECT_EQ(draft_group.tag, "mtp_full");
+        EXPECT_EQ(draft_group.has_local_backing, rank == 2);
+        EXPECT_EQ(draft_group.block_num, rank == 2 ? 126u : 0u);
+        EXPECT_EQ(sub.layerCount(), 3u);
+        EXPECT_EQ(sub.layerIdsForGroup("mtp_full"), (std::vector<int>{0, 1, 2}));
+        if (rank == 2) {
+            EXPECT_EQ(config.backedLayerIdsForGroup("mtp_full"), (std::vector<int>{0, 1, 2}));
+            EXPECT_GT(config.blockSizeBytesForGroup("mtp_full"), 0u);
+        } else {
+            EXPECT_TRUE(config.backedLayerIdsForGroup("mtp_full").empty());
+            EXPECT_EQ(config.blockSizeBytesForGroup("mtp_full"), 0u);
+        }
     }
 }
 
-TEST(PPStageCacheConfigTest, PerTagOverridesReachEveryDraftModule) {
-    const auto                 target = makeSingleModelConfig(4);
-    const auto                 draft  = makeSingleModelConfig(2);
+TEST(PPStageCacheConfigTest, PerTagOverridesApplyToMainAndDraftIndependently) {
+    const auto target = makeSingleModelConfig(4);
+    auto       draft  = makeSingleModelConfig(2);
+    for (auto& layer : draft.kv_cache_spec_descs) {
+        layer[0].tag = "mtp_full";
+    }
     SpeculativeExecutionConfig speculative;
     speculative.type              = SP_TYPE_MTP;
     speculative.gen_num_per_cycle = 2;
 
     auto config = CacheConfigCreator::createConfig(
-        target, makePpConfig(target.num_layers, 2, 1), KVCacheConfig{}, speculative, &draft, true, false);
-    PPBlockNumOverrides overrides{{"full", 32u}};
+        target, makePpConfig(target.num_layers, 2, 1), KVCacheConfig{}, speculative, &draft, true);
+    PPBlockNumOverrides overrides{{"full", 32u}, {"mtp_full", 16u}};
     config.finalizeBlockNums(/*global_block_num=*/24, RuntimeConfig{}, &overrides);
 
     EXPECT_EQ(config.group("full").block_num, 32u);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
-    for (const auto& sub_config : config.mtp_sub_configs) {
-        ASSERT_NE(sub_config, nullptr);
-        EXPECT_EQ(sub_config->group("full").block_num, 32u);
+    ASSERT_EQ(config.moduleCount(), 2u);
+    {
+        EXPECT_EQ(config.topology(1).group("mtp_full").block_num, 16u);
     }
 }
 

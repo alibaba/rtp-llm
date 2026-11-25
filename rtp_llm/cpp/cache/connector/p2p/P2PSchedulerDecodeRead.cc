@@ -3,7 +3,6 @@
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBufferUtil.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/RouteCodec.h"
-#include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
@@ -109,21 +108,8 @@ std::shared_ptr<const PlanResult> P2PSchedulerDecodeRead::planFor(int           
         }
     }
 
-    std::shared_ptr<const PlanResult> result;
-    if (config_.parallelism_config.pp_size > 1 || !prefill_pipeline_layout.empty()) {
-        result = std::make_shared<const PlanResult>(
-            planP2PPipelineTransfer(prefill_pipeline_layout, config_.pipeline_layout, unique_key));
-    } else {
-        auto dst_layout = ShardLayoutFactory::fromTopology(
-            *config_.topology, config_.parallelism_config, RoleType::DECODE, config_.cache_key_tokens_per_block);
-        dst_layout.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;
-        dst_layout.use_mla                         = config_.use_mla;
-        const auto src_layout =
-            ShardLayoutFactory::peerOf(dst_layout, prefill_tp_size, prefill_cp_size > 1, RoleType::PREFILL);
-        result = std::make_shared<const PlanResult>(KVCacheTransferPlanner::plan(
-            src_layout, dst_layout, ShardLayoutFactory::tagsOf(*config_.topology), offset));
-    }
-
+    auto result = std::make_shared<const PlanResult>(
+        planP2PPipelineTransfer(prefill_pipeline_layout, config_.pipeline_layout, unique_key));
     if (!result->ok()) {
         return result;
     }
@@ -153,11 +139,15 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
     try {
         const auto& groups = resource.groupBlockIds();
         groups.validate();
-        if (!config_.topology || groups.size() != config_.topology->groupTags().size()) {
+        if (!config_.cache_config) {
+            return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED, "missing Decode topology");
+        }
+        const auto& tags = config_.cache_config->allGroupTags();
+        if (groups.size() != tags.size()) {
             return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
                              "decode route projection: resource group identity does not match topology");
         }
-        for (const auto& tag : config_.topology->groupTags()) {
+        for (const auto& tag : tags) {
             (void)groups.blockIds(tag);
         }
     } catch (const std::exception& e) {
@@ -180,16 +170,10 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                                      std::min(logical_count, window_begin + static_cast<size_t>(block_range.second)) :
                                      logical_count;
 
-    const auto layout = ShardLayoutFactory::fromTopology(*config_.topology,
-                                                         config_.parallelism_config,
-                                                         RoleType::DECODE,
-                                                         config_.cache_key_tokens_per_block,
-                                                         config_.local_full_page_rr);
     for (const auto& route : plan.routes) {
-        if (route.dst_rank < 0 || static_cast<size_t>(route.dst_rank) >= worker_num
-            || !layout.hasGroup(route.cache_tag)) {
+        if (route.dst_rank < 0 || static_cast<size_t>(route.dst_rank) >= worker_num || route.layers.empty()) {
             return ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
-                             "Decode route has no destination worker or shared cache tag=" + route.cache_tag);
+                             "Decode route has no destination worker or layer mapping for tag=" + route.cache_tag);
         }
     }
     for (size_t worker_rank = 0; worker_rank < worker_num; ++worker_rank) {
@@ -204,55 +188,23 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                 // 该 route 在本请求长度 / 窗口下解析为空是预期行为（两侧规则相同故一致判空）。
                 continue;
             }
-            const int cp_size = layout.physicalCpSize(route->cache_tag);
-            // FULL PageRR resolves the logical key against this worker's local table.
-            // Compact state slots remain identical on all Decode ranks.
-            const int worker_cp_rank =
-                layout.effectiveMapping(route->cache_tag) == CpBlockMappingMode::BLOCK_ROUND_ROBIN ?
-                    layout.routeCpRank(static_cast<int>(worker_rank), route->cache_tag) :
-                    0;
             TransferRoutePB pb;
             RouteCodec::encodeForDecode(*route, &pb);
-            const auto append_buffer = [&](const std::shared_ptr<LayerCacheBuffer>& buffer) {
+            const auto append_blocks = [&](uint32_t stage_layer_id, const auto& blocks) {
                 auto* layer_block = pb.add_layer_blocks();
-                layer_block->set_layer_id(buffer->getLayerId());
-                layer_block->set_cache_tag(buffer->cacheTag());
-                for (const auto& [key, block_id] : buffer->blockIdMap()) {
+                layer_block->set_layer_id(stage_layer_id);
+                layer_block->set_cache_tag(route->cache_tag);
+                for (const auto& [key, block_id] : blocks) {
                     layer_block->add_cache_keys(key);
                     layer_block->add_block_ids(block_id);
                 }
             };
-            if (route->layers.empty()) {
-                auto layer_buffers = LayerCacheBufferUtil::convertTagForRoute(resource,
-                                                                              *config_.topology,
-                                                                              route->cache_tag,
-                                                                              positions,
-                                                                              worker_cp_rank,
-                                                                              cp_size,
-                                                                              config_.cache_key_tokens_per_block,
-                                                                              config_.decode_transfer_layer_end);
-                if (!layer_buffers.ok()) {
-                    return layer_buffers.status();
-                }
-                for (const auto& buffer : layer_buffers.value()) {
-                    append_buffer(buffer);
-                }
-            } else {
-                const auto& group = config_.topology->group(route->cache_tag);
-                for (const auto& layer : route->layers) {
-                    auto buffer = LayerCacheBufferUtil::convertLayerTagForRoute(resource,
-                                                                                group,
-                                                                                layer.dst_local_id,
-                                                                                positions,
-                                                                                worker_cp_rank,
-                                                                                cp_size,
-                                                                                config_.cache_key_tokens_per_block,
-                                                                                /*shared_pp_block_table=*/true);
-                    if (!buffer.ok()) {
-                        return buffer.status();
-                    }
-                    append_buffer(buffer.value());
-                }
+            auto blocks = LayerCacheBufferUtil::projectPipelineRouteBlocks(resource, *route, positions);
+            if (!blocks.ok()) {
+                return blocks.status();
+            }
+            for (const auto& layer : route->layers) {
+                append_blocks(layer.dst_local_id, blocks.value());
             }
             if (!pb.layer_blocks().empty()) {
                 if (route->filter_prefill_keys) {
@@ -326,7 +278,6 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
     const auto& prefill_addr    = routing->prefill_addr;
     const int   prefill_tp_size = routing->prefill_tp_size;
     const int   prefill_cp_size = routing->prefill_cp_size;
-    const bool    pipeline = config_.parallelism_config.pp_size > 1 || !routing->prefill_pipeline_layout.empty();
 
     if (unique_key.empty()) {
         RTP_LLM_LOG_WARNING("asyncRead: unique_key is empty");
@@ -351,7 +302,7 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
         }
         return {nullptr, error};
     };
-    if (!no_transfer && !config_.topology) {
+    if (!no_transfer && !config_.cache_config) {
         return report_early_failure(
             ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED, "cache topology is null"));
     }
@@ -365,10 +316,8 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
     const size_t                   worker_num  = config_.worker_grpc_addrs.size();
     if (!no_transfer) {
         const auto& pc = config_.parallelism_config;
-        if (worker_num == 0
-            || (pipeline
-                && (config_.worker_addrs.size() != worker_num
-                    || worker_num != static_cast<size_t>(pc.pp_size * pc.tp_size)))) {
+        if (worker_num == 0 || config_.worker_addrs.size() != worker_num
+            || worker_num != static_cast<size_t>(pc.pp_size * pc.tp_size)) {
             return report_early_failure(
                 ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED, "invalid Decode worker list"));
         }
@@ -435,7 +384,6 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
          async_context,
          prefill_tp_size,
          no_transfer,
-         pipeline,
          enqueue_time_us]() mutable {
             collector->decode_schedule_kickoff_queue_time_us = currentTimeUs() - enqueue_time_us;
             if (async_context->expireTransferDeadlineIfNeeded() || !async_context->beginKickoff()) {
@@ -456,7 +404,6 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
                                                        std::move(rank_routes),
                                                        std::move(active_route_ids),
                                                        plan_digest,
-                                                       pipeline,
                                                        prefill_route_keys);
                 if (!async_calls) {
                     return;
@@ -522,7 +469,6 @@ P2PSchedulerDecodeRead::startAsyncReadCalls(int64_t                             
                                             P2PBroadcastClient::RankRoutes                       rank_routes,
                                             std::vector<int>                                     active_route_ids,
                                             uint64_t                                             plan_digest,
-                                            bool                                                 pipeline,
                                             const std::vector<PrefillRouteKeysPB>&               prefill_route_keys) {
 
     const int64_t entry_us = currentTimeUs();
@@ -547,7 +493,7 @@ P2PSchedulerDecodeRead::startAsyncReadCalls(int64_t                             
                                                    no_transfer,
                                                    plan_digest,
                                                    active_route_ids,
-                                                   pipeline && !no_transfer ? config_.pipeline_layout : std::string{},
+                                                   !no_transfer ? config_.pipeline_layout : std::string{},
                                                    prefill_route_keys);
     const int64_t server_load_cost_us                = currentTimeUs() - server_load_start_us;
     collector->decode_schedule_server_submit_time_us = server_load_cost_us;

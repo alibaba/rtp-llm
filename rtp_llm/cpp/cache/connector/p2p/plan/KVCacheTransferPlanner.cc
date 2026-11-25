@@ -80,7 +80,7 @@ int subBlockCount(const ShardLayout& side, const std::string& tag) {
 
 // 一侧在一条 route 上实际参与传输的字节数。
 //
-// 注意两种 slice 模式的**分母不同**，必须与 CPSlotMapper::sliceBlockForPeer 一致：
+// 注意两种 slice 模式的切分字节数不同，必须与 LayerCacheBufferUtil::buildKeyBlockInfosSliced 一致：
 //   EQUAL_BYTES   -> block.size_bytes / cp_size （整个 block stride）
 //   PAYLOAD_BYTES -> spec->k_block_payload_bytes() / cp_size （只覆盖 payload 区间，
 //                    stride 的对齐填充尾部不参与传输）
@@ -154,7 +154,7 @@ bool KVCacheTransferPlanner::ownsPosition(
         return pos % span == span - 1 || pos + 1 == count;
     }
     CacheGroupPolicy policy = side.group(tag).policy;
-    // 镜像 CPSlotMapper::layoutForGroup：cpSize() <= 1 时 mapping 退化为 NONE。
+    // cpSize() <= 1 时 mapping 退化为 NONE。
     policy.cp_mapping = side.effectiveMapping(tag);
     return CPSlotMapper::physicalBlockPosition(policy, pos, count, cp_rank, side.physicalCpSize(tag)).has_value();
 }
@@ -225,7 +225,7 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
     }
 
     // (a) 字节维度：还原出的全局尺寸必须一致。**守恒量取决于 slice 模式**：
-    //   PAYLOAD_BYTES -> sliceBlockForPeer 以 k_block_payload_bytes 为分母，守恒量是 payload
+    //   PAYLOAD_BYTES -> 按 k_block_payload_bytes 切分，守恒量是 payload
     //   其它（含 EQUAL_BYTES / NONE） -> 守恒量是 block stride
     const bool payload_sliced = src.effectiveSlice(tag) == CpBlockSliceMode::PAYLOAD_BYTES
                                 || dst.effectiveSlice(tag) == CpBlockSliceMode::PAYLOAD_BYTES;
@@ -283,7 +283,7 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
     // (b) 键维度：单侧自完备性。head 分片与 block RR 分片不能同时作用于同一 group，
     // 否则 rank r 只持有 (head r) x (block ≡ r mod N)，缺 (N-1)/N 的数据。
     // 注意 (a) 抓不到这条 —— 两侧还原出的全局块大小相等，缺失在键维度。
-    // (c) cp_slice 的前置条件。CPSlotMapper::sliceBlockForPeer 要求 parts.size() == 1，
+    // (c) cp_slice 的前置条件。LayerCacheBufferUtil::buildKeyBlockInfosSliced 要求 parts.size() == 1，
     // 即被切的 block 必须是单一 BlockInfo —— 这与 head 维切分（产出 K/V 两个子块）互斥。
     // PAYLOAD_BYTES 的整除检查在生成实际切片的 route 时执行。
     for (bool is_src : {true, false}) {
@@ -296,7 +296,7 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
             std::ostringstream oss;
             oss << "tag '" << tag << "' on " << sideName(is_src) << " side combines cp_slice with head sharding "
                 << "(head_shard_count=" << side.headShardCount(tag)
-                << "); sliceBlockForPeer requires a single block part";
+                << "); CP slicing requires a single block part";
             return planError(oss.str());
         }
     }
@@ -802,9 +802,6 @@ ErrorInfo validatePipeline(const PipelineTransferLayout& side, int& main_layers,
                 if (tag.empty() || !shards.hasGroup(tag)) {
                     return planError("missing layout for PP stage " + std::to_string(s) + " tag=" + tag);
                 }
-                if (!side.stages.front().main_shards.hasGroup(tag)) {
-                    return planError("PP cache tag has no Stage 0 block table: " + tag);
-                }
                 digest.mixString(tag);
             }
         }
@@ -890,11 +887,16 @@ PlanResult KVCacheTransferPlanner::planStages(const PipelineTransferLayout&   so
                     if (result.routes.size() >= static_cast<size_t>(std::numeric_limits<int>::max())) {
                         return planError("PP transfer has too many routes");
                     }
-                    route.route_id                = static_cast<int>(result.routes.size());
-                    route.src_rank                = src.worker_indices[route.src_rank];
+                    route.route_id = static_cast<int>(result.routes.size());
+                    route.src_rank = src.worker_indices[route.src_rank];
+                    if (dst_shards.effectiveMapping(tag) == CpBlockMappingMode::BLOCK_ROUND_ROBIN) {
+                        route.dst_physical_cp_rank = dst_shards.routeCpRank(route.dst_rank, tag);
+                    }
                     route.dst_rank                = dst.worker_indices[route.dst_rank];
                     route.src_slice_payload_bytes = src_shards.group(tag).k_block_payload_bytes;
                     route.dst_slice_payload_bytes = dst_shards.group(tag).k_block_payload_bytes;
+                    route.dst_group_policy        = dst_shards.group(tag).policy;
+                    route.dst_physical_cp_size    = dst_shards.physicalCpSize(tag);
                     for (int layer : layers) {
                         route.layers.push_back({layer, layer - src.main_layer_begin, layer - dst.main_layer_begin});
                     }
@@ -971,58 +973,6 @@ uint64_t TransferPlan::digest() const {
         }
     }
     return digest.hash;
-}
-
-ShardLayout ShardLayout::forPeer(const ShardLayout&       self,
-                                 const ParallelismConfig& peer_pc,
-                                 bool                     peer_is_prefill_role) {
-    ShardLayout peer;
-    peer.pc                              = peer_pc;
-    peer.cache_key_tokens_per_block      = self.cache_key_tokens_per_block;
-    peer.use_group_cache_transfer_policy = self.use_group_cache_transfer_policy;
-    peer.use_mla                         = self.use_mla;
-    peer.groups                          = self.groups;  // same-build: policy / spec 类型 / seq 尺寸两侧相同
-
-    peer.deriveHeadShardCounts();
-
-    for (auto& [tag, g] : peer.groups) {
-        // pre_sliced 是角色属性：仅 PREFILL 角色的 cp_slice group 的 spec 本身被切片。
-        const bool slice_active = peer.cpSize() > 1 && g.policy.group_type != CacheGroupType::FULL
-                                  && g.policy.cp_slice != CpBlockSliceMode::NONE;
-        g.pre_sliced = peer_is_prefill_role && slice_active;
-
-        // 还原全局再除对端因子；等价于以替换后的 pc 调 localKvHeadNumForSpec。
-        const size_t global_kv    = self.effectiveGlobalBlockBytes(tag);
-        size_t       divisor      = static_cast<size_t>(std::max(1, peer.headShardCount(tag)));
-        if (g.pre_sliced) {
-            divisor *= static_cast<size_t>(std::max(1, peer.cpSize()));
-        }
-        g.kv_block_stride_bytes = global_kv / divisor;
-
-        // PAYLOAD_BYTES changes the spec's payload as well as its stride.
-        // EQUAL_BYTES only slices the stride; its spec still describes the full
-        // payload, so it must not use the stride's CP divisor here.
-        size_t global_payload = self.group(tag).k_block_payload_bytes
-                                * static_cast<size_t>(std::max(1, self.headShardCount(tag)));
-        if (self.group(tag).pre_sliced && self.effectiveSlice(tag) == CpBlockSliceMode::PAYLOAD_BYTES) {
-            global_payload *= static_cast<size_t>(self.cpSize());
-        }
-        size_t payload_divisor = static_cast<size_t>(std::max(1, peer.headShardCount(tag)));
-        if (g.pre_sliced && peer.effectiveSlice(tag) == CpBlockSliceMode::PAYLOAD_BYTES) {
-            payload_divisor *= static_cast<size_t>(peer.cpSize());
-        }
-        g.k_block_payload_bytes = global_payload / payload_divisor;
-
-        if (self.group(tag).kv_scale_stride_bytes > 0) {
-            const size_t self_divisor = static_cast<size_t>(std::max(1, self.headShardCount(tag)))
-                                        * (self.group(tag).pre_sliced ?
-                                               static_cast<size_t>(std::max(1, self.cpSize())) :
-                                               1);
-            const size_t global_scale = self.group(tag).kv_scale_stride_bytes * self_divisor;
-            g.kv_scale_stride_bytes    = global_scale / divisor;
-        }
-    }
-    return peer;
 }
 
 }  // namespace rtp_llm

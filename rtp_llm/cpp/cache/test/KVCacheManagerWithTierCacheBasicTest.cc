@@ -34,7 +34,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4DevicePrefixHitKeepsLowerTiersUntouc
 
     EXPECT_EQ(result.async_context, nullptr);
 
-    for (const auto& tag : cache_config_.groupTags()) {
+    for (const auto& tag : cache_config_.allGroupTags()) {
         const auto& blocks = resource->blocks(0, tag);
         ASSERT_EQ(blocks.size(), 3u) << "group=" << tag;
         if (!isReusableGroup(cache_config_, tag)) {
@@ -89,7 +89,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4AllocatorPressureUsesDirectDropWitho
     const auto device_before_pressure = snapshotDevicePools(manager_);
     ASSERT_EQ(device_before_pressure.size(), static_cast<size_t>(kDsv4GroupCount));
     for (int group_id = 0; group_id < kDsv4GroupCount; ++group_id) {
-        if (!isReusableGroup(cache_config_, cache_config_.groupTags()[static_cast<size_t>(group_id)])) {
+        if (!isReusableGroup(cache_config_, cache_config_.mainTopology().groupTags()[static_cast<size_t>(group_id)])) {
             continue;
         }
         EXPECT_EQ(device_before_pressure[static_cast<size_t>(group_id)].request_refs, 0u);
@@ -122,13 +122,14 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4AllocatorPressureUsesDirectDropWitho
     ASSERT_EQ(device_after_pressure.size(), device_before_pressure.size());
     for (int group_id = 0; group_id < kDsv4GroupCount; ++group_id) {
         size_t allocated_for_request = 0;
-        for (const auto block : resource->blocks(0, cache_config_.groupTags()[static_cast<size_t>(group_id)])) {
+        for (const auto block :
+             resource->blocks(0, cache_config_.mainTopology().groupTags()[static_cast<size_t>(group_id)])) {
             allocated_for_request += !isNullBlockIdx(block);
         }
         EXPECT_EQ(device_after_pressure[static_cast<size_t>(group_id)].request_refs, allocated_for_request)
             << "group=" << group_id;
-        if (isReusableGroup(cache_config_, cache_config_.groupTags()[static_cast<size_t>(group_id)])) {
-            const auto& group = cache_config_.groups()[static_cast<size_t>(group_id)];
+        if (isReusableGroup(cache_config_, cache_config_.mainTopology().groupTags()[static_cast<size_t>(group_id)])) {
+            const auto& group = cache_config_.mainTopology().groups()[static_cast<size_t>(group_id)];
             EXPECT_EQ(allocated_for_request,
                       isFullGroup(cache_config_, group.tag) ?
                           3u :
@@ -238,20 +239,20 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4ReuseCacheFalsePressureDoesNotDistur
 
     const auto device_before_second = snapshotDevicePools(manager_);
     const auto lower_before_second  = snapshotLowerPools(*cache, GetParam());
-    for (int group_id = 0; group_id < cache_config_.groupNums(); ++group_id) {
-        const auto& pool = device_before_second[static_cast<size_t>(group_id)];
-        if (isReusableGroup(cache_config_, cache_config_.groupTags()[static_cast<size_t>(group_id)])
-            && isFullGroup(cache_config_, cache_config_.groupTags()[static_cast<size_t>(group_id)])) {
+    const auto tags                 = cache_config_.allGroupTags();
+    for (size_t group_id = 0; group_id < tags.size(); ++group_id) {
+        const auto& pool = device_before_second[group_id];
+        if (isReusableGroup(cache_config_, tags[group_id]) && isFullGroup(cache_config_, tags[group_id])) {
             EXPECT_EQ(pool.free_blocks, 0u) << pool.pool->poolName();
             EXPECT_EQ(pool.used_blocks, 4u) << pool.pool->poolName();
         }
         EXPECT_GT(pool.used_blocks, 0u) << pool.pool->poolName();
     }
     ASSERT_EQ(cache_config_.group("swa_kv").policy.group_type, CacheGroupType::SWA);
-    const auto swa_id = cache_config_.topology().groupIdForTag("swa_kv");
+    const auto swa_id = ::rtp_llm::test::groupRowForTest(cache_config_.mainTopology(), "swa_kv");
     ASSERT_GE(device_before_second[swa_id].free_blocks, 1u);
     ASSERT_EQ(cache_config_.group("csa_kv").policy.group_type, CacheGroupType::FULL);
-    const auto full_id = cache_config_.topology().groupIdForTag("csa_kv");
+    const auto full_id = ::rtp_llm::test::groupRowForTest(cache_config_.mainTopology(), "csa_kv");
     ASSERT_EQ(device_before_second[full_id].free_blocks, 0u);
     const size_t submits_before_second = pausable_engine->submittedDescriptorCount();
 
@@ -265,7 +266,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4ReuseCacheFalsePressureDoesNotDistur
     EXPECT_EQ(second_result.async_context, nullptr);
     EXPECT_EQ(second_result.reuse_len, 0);
 
-    for (const auto& tag : cache_config_.groupTags()) {
+    for (const auto& tag : cache_config_.allGroupTags()) {
         EXPECT_EQ(second_resource->blocksNum(0, tag), 0u) << "group=" << tag;
     }
 
@@ -546,7 +547,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4BatchCommonLowerHitSharesOneLoadedTa
 
     // The non-reusable typed region is not part of a transfer GroupSet, but
     // common-prefix allocation still shares its common block across the batch.
-    for (const auto& tag : cache_config_.groupTags()) {
+    for (const auto& tag : cache_config_.allGroupTags()) {
         const auto& batch0 = resource->blocks(0, tag);
         const auto& batch1 = resource->blocks(1, tag);
         ASSERT_EQ(batch0.size(), 2u);
