@@ -7,6 +7,7 @@
 #include <vector>
 #include <torch/python.h>
 #include "absl/status/statusor.h"
+#include "rtp_llm/cpp/multimodal_processor/CudaPinnedCopy.h"
 #include "rtp_llm/cpp/multimodal_processor/FeatureHashOp.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalTokenUtils.h"
 #include "rtp_llm/cpp/pybind/PyUtils.h"
@@ -29,16 +30,10 @@ ErrorInfo pinMultimodalTensors(std::vector<torch::Tensor>& tensors, const char* 
                 continue;
             }
             if (tensor.is_cuda()) {
-                const auto memory_format = tensor.is_non_overlapping_and_dense() ? torch::MemoryFormat::Preserve :
-                                                                                  torch::MemoryFormat::Contiguous;
-                // ATen's nonblocking CUDA-to-CPU copy selects pinned storage.
-                // Wait before publishing it to host readers, including hashes.
-                auto cpu = tensor.to(torch::TensorOptions().device(torch::kCPU),
-                                     /*non_blocking=*/true,
-                                     /*copy=*/false,
-                                     memory_format);
-                c10::cuda::getCurrentCUDAStream(tensor.get_device()).synchronize();
-                tensor = std::move(cpu);
+                // Keep the existing producer/consumer ordering. Only the D2H
+                // itself moves to a dedicated stream after that dependency.
+                const auto producer = c10::cuda::getCurrentCUDAStream(tensor.get_device());
+                tensor = copyCudaTensorToPinnedHost(tensor, producer);
             } else {
                 tensor = tensor.pin_memory();
             }
