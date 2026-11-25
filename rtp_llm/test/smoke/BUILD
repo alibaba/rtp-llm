@@ -328,3 +328,9 @@ custom_smoke_test(
     tags = ["dsv41_cuda13", "model_contract", "no_dspark_control"],
     data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
 )
+
+py_test(
+    name = "pdfusion_schedule_trace_test",
+    srcs = ["pdfusion_schedule_trace.py", "pdfusion_schedule_trace_test.py"],
+    main = "pdfusion_schedule_trace_test.py",
+)

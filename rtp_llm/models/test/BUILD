@@ -24,6 +24,7 @@ py_test(
 py_test(
     name = "moe_config_propagation_test",
     srcs = ["moe_config_propagation_test.py"],
+    data = ["//:th_transformer_config"],
     deps = ["//rtp_llm:testlib"],
 )
 

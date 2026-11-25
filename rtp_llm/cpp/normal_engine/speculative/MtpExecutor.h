@@ -49,6 +49,11 @@ public:
 
     absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
 
+    bool supportsCoordinatedSchedule() const {
+        return !is_dspark_ && propose_step_ >= 1 && propose_step_ <= 4 && !useStreamAsync() && !useDropBroadSync()
+               && !useAsyncDeviceState() && !useAsyncPrepare() && !useDeviceInput();
+    }
+
     void setTargetModel(std::unique_ptr<ModelBase> model) {
         model_ = std::move(model);
     }
@@ -319,6 +324,7 @@ private:
     DataType data_type_;
     size_t   hidden_size_;
     size_t   propose_step_;
+    bool     coordinated_schedule_ = false;
     // Fixed-width block diffusion: one draft forward emits gamma proposals;
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
     bool is_dspark_ = false;

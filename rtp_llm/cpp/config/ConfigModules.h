@@ -524,6 +524,14 @@ struct FIFOSchedulerConfig {
     bool        prefill_async_scheduling       = false;
     int64_t     max_inited_kv_cache_streams    = 0;
     int64_t     max_batch_tokens_without_cache = 0;
+    // Opt-in CPU scheduling observations; no control collective or policy change.
+    bool        pdfusion_schedule_trace = false;
+    std::string pdfusion_trace_run_id   = "unset";
+    // Internal per-launch control identity, assigned once before backend ranks spawn.
+    // Independent of the optional trace label; never exposed as a CLI/env setting.
+    std::string pdfusion_coord_group_id        = "";
+    std::string pdfusion_coord_mode            = "off";
+    int64_t     pdfusion_coord_timeout_ms      = 30000;
     std::string to_string() const;
 };
 

@@ -1110,6 +1110,24 @@ void PyWrappedModel::updateKVCacheKernelBlockId(const GptModelInputs& inputs) {
     }
 }
 
+void PyWrappedModel::logExecution(bool graph, bool prefill, int batch, int graph_bs) {
+    if (!execution_log_enabled_) {
+        return;
+    }
+    auto& count = execution_counts_[std::make_tuple(graph, prefill, batch, graph_bs)];
+    ++count;
+    const char* measure_steps = std::getenv("RTP_STEP_MEASUREMENT");
+    if ((count & (count - 1)) == 0 || (measure_steps && std::strcmp(measure_steps, "1") == 0)) {
+        RTP_LLM_LOG_INFO("MODEL_EXECUTION rank=%d mode=%s prefill=%d batch=%d graph_bs=%d count=%llu real=1",
+                         execution_log_rank_,
+                         graph ? "graph" : "eager",
+                         static_cast<int>(prefill),
+                         batch,
+                         graph_bs,
+                         static_cast<unsigned long long>(count));
+    }
+}
+
 GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.forward");
 
@@ -1337,6 +1355,12 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             } else {
                 py_model_outputs = forward_graph();
             }
+            if (!inputs.is_fake_stream && !inputs.warmup) {
+                logExecution(true,
+                             py_model_inputs.attention_inputs.is_prefill,
+                             static_cast<int>(inputs.input_lengths.size(0)),
+                             graph_state.current_real_graph_bs);
+            }
 #if USING_CUDA
             pending_attention_metadata_ = {};
 #endif
@@ -1371,6 +1395,10 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             held_attn_pyobj_ = py_model_.attr("prepare_fmha_impl")(py_model_inputs, false);
             auto outputs     = py_forward_method_(py_model_inputs, held_attn_pyobj_);
             py_model_outputs = outputs.cast<PyModelOutputs>();
+            if (!inputs.is_fake_stream && !inputs.warmup) {
+                logExecution(
+                    false, py_model_inputs.attention_inputs.is_prefill, static_cast<int>(inputs.input_lengths.size(0)), 0);
+            }
         }
 
         if (capture_hidden_states || dspark_model_role_ == DSparkModelRole::PROPOSE) {

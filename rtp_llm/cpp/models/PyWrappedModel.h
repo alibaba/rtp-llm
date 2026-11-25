@@ -14,8 +14,11 @@
 #include <string>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -157,6 +160,12 @@ private:
     std::optional<size_t> selectDSparkGraphIndex(const torch_ext::PyAttentionInputs& attention_inputs) const;
     void                  cleanupAfterConstructionFailure() noexcept;
 
+    // Optional sampled execution evidence, outside capture and outside the GPU stream.
+    void logExecution(bool graph, bool prefill, int batch, int graph_bs);
+    int  execution_log_rank_{0};
+    bool execution_log_enabled_{false};
+    std::map<std::tuple<bool, bool, int, int>, uint64_t> execution_counts_;
+
     // Member variables (formerly inherited from GptModel)
     const rtp_llm::ExecProperties                   device_props_;
     const bool                                      enable_prefill_cp_;
@@ -263,6 +272,10 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     check_nan_(params.profile_debug_logging_config.check_nan) {
 
     c10::InferenceMode inference_guard(true);
+
+    execution_log_rank_          = static_cast<int>(params.parallelism_config.world_rank);
+    const char* execution_log_env = std::getenv("RTP_CUDA_GRAPH_EXECUTION_LOG");
+    execution_log_enabled_       = execution_log_env && std::string(execution_log_env) == "1";
 
     const auto& generation_prefill_cuda_graph_buckets =
         params.hw_kernel_config.generation_prefill_capture_token_buckets;
@@ -568,6 +581,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
             } else {
                 graph_runner_.reset(CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(
                     graph_params, py_instance, forward_method, params.metrics_reporter)));
+            }
+            if (execution_log_enabled_) {
+                RTP_LLM_LOG_INFO("GRAPH_CAPTURE_READY rank=%d", execution_log_rank_);
             }
         } catch (const DirtyCudaGraphCaptureError& e) {
             // initializeCapture retains the failed runner. Other candidates

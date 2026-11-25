@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionCoordinatedScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
@@ -35,6 +36,7 @@
 #include <utility>
 #include <random>
 #include <stdexcept>
+#include <vector>
 
 #if USING_CUDA
 #include "c10/cuda/CUDACachingAllocator.h"
@@ -329,6 +331,40 @@ void NormalEngine::initExecutor(const EngineInitParams&                        p
 }
 
 void NormalEngine::initScheduler() {
+    const auto& fifo           = runtime_config.fifo_scheduler_config;
+    const auto  cadence_config = PDFusionCadenceConfig::fromEnv();
+    if (cadence_config.usesCoordinator(fifo.pdfusion_coord_mode, fifo.pdfusion_scheduler_mode)) {
+        RTP_LLM_CHECK_WITH_INFO(
+            pd_sep_config.role_type == RoleType::PDFUSION && parallelism_config.tp_size == 1
+                && (parallelism_config.dp_size == 2 || parallelism_config.dp_size == 4)
+                && parallelism_config.ep_size == parallelism_config.dp_size && parallelism_config.pp_size == 1
+                && parallelism_config.world_size == parallelism_config.dp_size
+                && parallelism_config.local_world_size == parallelism_config.dp_size
+                && !parallelism_config.prefill_cp_config.is_enabled()
+                && (!propose_params_ || propose_params_->sp_type == SP_TYPE_MTP)
+                && !ffn_disaggregate_config.enable_ffn_disaggregate && !runtime_config.use_batch_decode_scheduler
+                && !fifo.prefill_async_scheduling && !deviceInputEnabled(),
+            "global cadence requires single-host synchronous TP1/DP2/EP2 or TP1/DP4/EP4 PDFUSION");
+        auto* normal = dynamic_cast<NormalExecutor*>(executor_.get());
+        auto* mtp    = dynamic_cast<MtpExecutor*>(executor_.get());
+        RTP_LLM_CHECK_WITH_INFO(
+            (normal && normal->supportsCoordinatedSchedule()) || (mtp && mtp->supportsCoordinatedSchedule()),
+            "global cadence requires synchronous host dispatch; MTP supports one through four draft tokens");
+        RTP_LLM_CHECK_WITH_INFO(!fifo.pdfusion_coord_group_id.empty(),
+                                "global cadence requires an internally initialized control group");
+        scheduler_.reset(
+            new PDFusionCoordinatedScheduler(runtime_config,
+                                             model_config_,
+                                             pd_sep_config,
+                                             parallelism_config,
+                                             model_specific_config,
+                                             resource_context_.cache_manager,
+                                             metrics_reporter_,
+                                             propose_params_ ? static_cast<int>(sp_config.gen_num_per_cycle) : 0,
+                                             cadence_config));
+        RTP_LLM_LOG_INFO("create global PDFUSION cadence scheduler, group=%s", fifo.pdfusion_coord_group_id.c_str());
+        return;
+    }
     const auto pdfusion_scheduler_mode =
         parsePDFusionSchedulerMode(runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode);
     if (pdfusion_scheduler_mode == PDFusionSchedulerMode::UNKNOWN) {
@@ -600,7 +636,7 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
 #endif
 }
 
-std::shared_ptr<GenerateStream> NormalEngine::createMinFakeStream(int32_t max_new_tokens) {
+std::shared_ptr<GenerateStream> NormalEngine::createMinFakeStream(int32_t max_new_tokens, bool prefill) {
     RTP_LLM_LOG_DEBUG("create min fake query");
     auto fake_input                             = makeFakeInput(1);
     fake_input->generate_config->max_new_tokens = max_new_tokens;
@@ -609,7 +645,7 @@ std::shared_ptr<GenerateStream> NormalEngine::createMinFakeStream(int32_t max_ne
     stream->setIsFakeStream(true);
     stream->setMetricsReporter(nullptr);
     stream->fakeInitKVBlock();
-    if (pd_sep_config.role_type == RoleType::PDFUSION || pd_sep_config.role_type == RoleType::DECODE) {
+    if (!prefill && (pd_sep_config.role_type == RoleType::PDFUSION || pd_sep_config.role_type == RoleType::DECODE)) {
         auto new_tokens = torch::zeros({1, 1}, torch::kInt32);
 
         StreamUpdateInfo update_info{new_tokens,
@@ -971,6 +1007,14 @@ absl::Status NormalEngine::step() try {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
+    const bool  schedule_trace = runtime_config.fifo_scheduler_config.pdfusion_schedule_trace;
+    auto*       coordinated    = dynamic_cast<PDFusionCoordinatedScheduler*>(scheduler_.get());
+    const auto& fifo           = runtime_config.fifo_scheduler_config;
+    const auto& trace_run_id =
+        coordinated && (fifo.pdfusion_trace_run_id.empty() || fifo.pdfusion_trace_run_id == "unset") ?
+            fifo.pdfusion_coord_group_id :
+            fifo.pdfusion_trace_run_id;
+    int64_t control_epoch = schedule_trace && !coordinated ? ++trace_control_epoch_ : 0;
     // Keep throughput intervals disjoint: background preparation may start during the preceding batch.
     int64_t                 tps_schedule_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     list<GenerateStreamPtr> streams;
@@ -1007,9 +1051,16 @@ absl::Status NormalEngine::step() try {
                 CHECK_AND_ASSIGN(streams, scheduler_->schedule());
             }
         }
+        if (coordinated) {
+            control_epoch = coordinated->controlEpoch();
+            if (coordinated->globalIdle()) {
+                return absl::OkStatus();
+            }
+        }
         if (parallelism_config.dp_size > 1) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
-            mayAddFakeStream(streams);
+            mayAddFakeStream(
+                streams, coordinated && coordinated->plan() == PDFusionPlan::PREFILL, coordinated != nullptr);
         }
         // TP collectives and FFN-disaggregate alignment both require empty batches to enter process().
         if (shouldEarlyReturnEmptyBatch(
@@ -1032,6 +1083,114 @@ absl::Status NormalEngine::step() try {
     const auto   step_begin_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     int64_t      step_idle_us       = -1;
     absl::Status status             = absl::OkStatus();
+    static const bool measure_steps = [] {
+        const char* value = std::getenv("RTP_STEP_MEASUREMENT");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    std::vector<std::pair<GenerateStreamPtr, int>> measurement_lengths;
+    int     measurement_prefill = 0, measurement_decode = 0, measurement_fake = 0;
+    int64_t measurement_input_tokens = 0;
+    int     measurement_seq_min = 0, measurement_seq_max = 0;
+    int64_t measurement_seq_sum = 0;
+    if (measure_steps || schedule_trace) {
+        for (const auto& stream : streams) {
+            if (stream->isFakeStream()) {
+                ++measurement_fake;
+                continue;
+            }
+            measurement_lengths.emplace_back(stream, stream->seqLength());
+            if (stream->isContextStream()) {
+                ++measurement_prefill;
+                measurement_input_tokens += stream->inputLength();
+            } else {
+                const int length = stream->seqLength();
+                if (measurement_decode == 0) {
+                    measurement_seq_min = length;
+                }
+                measurement_seq_min = std::min(measurement_seq_min, length);
+                measurement_seq_max = std::max(measurement_seq_max, length);
+                measurement_seq_sum += length;
+                ++measurement_decode;
+            }
+        }
+    }
+    const int64_t model_step_id      = schedule_trace ? ++trace_model_step_id_ : 0;
+    if (schedule_trace) {
+        const auto observation = scheduler_->lastScheduleObservation();
+        RTP_LLM_LOG_INFO("SCHEDULE_TRACE v=1 event=begin run=%s rank=%ld control_epoch=%ld model_step_id=%ld "
+                         "epoch_scope=%s global_plan=%s start_us=%ld execute_start_us=%ld "
+                         "snapshot_valid=%d intent=%s waiting=%ld loading=%ld running=%ld pending=%ld "
+                         "kv_available=%ld kv_reserved=%ld reject_batch=%ld reject_tokens=%ld reject_kv=%ld "
+                         "committed_prefill=%ld committed_decode=%ld committed_input_tokens=%ld "
+                         "waiting_after=%ld loading_after=%ld oldest_waiting_us=%ld "
+                         "prefill=%d decode=%d fake=%d input_tokens=%ld graph_batch=-1 "
+                         "ready_prefill=%ld ready_decode=%ld oldest_ready_us=%ld decode_unserved_us=%ld "
+                         "ready_mask=%ld commit_mask=%ld prepare_us=%ld control_us=%ld commit_us=%ld "
+                         "cadence_adaptive=%ld cadence_reason=%s decode_peak=%ld low_decode_mask=%ld "
+                         "decode_window=%ld low_water_pct=%ld prefill_max_wait_ms=%ld "
+                         "min_decode_share_pct=%ld prefill_admit_allowed=%d last_model_us=%ld decode_debt_us=%ld "
+                         "debt_before_scaled=%ld debt_after_scaled=%ld charged_plan=%ld admit_before=%ld "
+                         "admit_credit_before_scaled=%ld admit_credit_after_scaled=%ld "
+                         "local_draining=%ld drain_mask=%ld max_context_batch_size=%ld",
+                         trace_run_id.c_str(),
+                         parallelism_config.dp_rank,
+                         control_epoch,
+                         model_step_id,
+                         coordinated ? "global_control" : "local_model_order",
+                         coordinated ? (coordinated->plan() == PDFusionPlan::PREFILL ? "prefill" : "decode") : "local",
+                         tps_schedule_time_us,
+                         step_begin_time_us,
+                         static_cast<int>(observation.valid),
+                         observation.valid ? (observation.intent_prefill ? "prefill" : "decode") : "unknown",
+                         observation.waiting,
+                         observation.loading,
+                         observation.running,
+                         observation.pending,
+                         observation.kv_available,
+                         observation.kv_reserved,
+                         observation.rejected_batch,
+                         observation.rejected_tokens,
+                         observation.rejected_kv,
+                         observation.committed_prefill,
+                         observation.committed_decode,
+                         observation.committed_input_tokens,
+                         observation.waiting_after,
+                         observation.loading_after,
+                         observation.oldest_waiting_us,
+                         measurement_prefill,
+                         measurement_decode,
+                         measurement_fake,
+                         measurement_input_tokens,
+                         coordinated ? coordinated->lastPrepared().ready_prefill : -1L,
+                         coordinated ? coordinated->lastPrepared().ready_decode : -1L,
+                         coordinated ? coordinated->lastPrepared().oldest_ready_us : -1L,
+                         coordinated ? coordinated->lastPrepared().decode_unserved_us : -1L,
+                         coordinated ? coordinated->preparedMask() : 0L,
+                         coordinated ? coordinated->committedMask() : 0L,
+                         coordinated ? coordinated->prepareUs() : 0L,
+                         coordinated ? coordinated->controlUs() : 0L,
+                         coordinated ? coordinated->commitUs() : 0L,
+                         coordinated ? coordinated->cadenceConfig().adaptive : 0L,
+                         coordinated ? coordinated->cadenceDecision().reason : "local",
+                         coordinated ? coordinated->cadenceDecision().decode_peak[parallelism_config.dp_rank] : 0L,
+                         coordinated ? coordinated->cadenceDecision().low_decode_mask : 0L,
+                         coordinated ? coordinated->cadenceConfig().decode_window : 64L,
+                         coordinated ? coordinated->cadenceConfig().low_water_pct : 50L,
+                         coordinated ? coordinated->cadenceConfig().prefill_max_wait_ms : 0L,
+                         coordinated ? coordinated->cadenceConfig().min_decode_share_pct : 25L,
+                         coordinated ? static_cast<int>(coordinated->prefillAdmissionAllowed()) : 1,
+                         coordinated ? coordinated->lastPrepared().last_model_us : 0L,
+                         coordinated ? coordinated->cadenceDecision().decode_debt_us : 0L,
+                         coordinated ? coordinated->cadenceDecision().debt_before_scaled : 0L,
+                         coordinated ? coordinated->cadenceDecision().debt_after_scaled : 0L,
+                         coordinated ? coordinated->cadenceDecision().charged_plan : 0L,
+                         coordinated ? coordinated->cadenceDecision().admit_before : 1L,
+                         coordinated ? coordinated->cadenceDecision().admit_credit_before_scaled : 0L,
+                         coordinated ? coordinated->cadenceDecision().admit_credit_after_scaled : 0L,
+                         coordinated ? coordinated->lastPrepared().draining : 0L,
+                         coordinated ? coordinated->cadenceDecision().drain_mask : 0L,
+                         fifo.max_context_batch_size);
+    }
 
     // Per-request timeline: if any stream requested gen_timeline and no session is
     // active yet, configure the profiler so the executor-driven step window
@@ -1061,6 +1220,9 @@ absl::Status NormalEngine::step() try {
         if (parallelism_config.tp_rank == 0) {
             step_idle_us = recordExecutorTime(begin_us, autil::TimeUtility::monotonicTimeUs(), streams.empty());
         }
+        if (status.ok() && coordinated) {
+            coordinated->completeModelStep();
+        }
         if (propose_params_) {
             step_profiler_.finishStep();
         }
@@ -1074,6 +1236,46 @@ absl::Status NormalEngine::step() try {
         previous_execution_release_us_ = autil::TimeUtility::currentTimeInMicroSeconds();
     }
 
+    if (measure_steps || schedule_trace) {
+        int64_t emitted = 0;
+        for (const auto& item : measurement_lengths) {
+            emitted += std::max(0, item.first->seqLength() - item.second);
+        }
+        const auto completed_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        if (schedule_trace) {
+            RTP_LLM_LOG_INFO("SCHEDULE_TRACE v=1 event=end run=%s rank=%ld control_epoch=%ld model_step_id=%ld "
+                             "end_us=%ld output_tokens=%ld ok=%d timing=host_executor_wall",
+                             trace_run_id.c_str(),
+                             parallelism_config.dp_rank,
+                             control_epoch,
+                             model_step_id,
+                             completed_us,
+                             emitted,
+                             static_cast<int>(status.ok()));
+        }
+        if (measure_steps) {
+            RTP_LLM_LOG_INFO(
+                "MEASURE_STEP rank=%ld start_us=%ld execute_start_us=%ld end_us=%ld prefill=%d decode=%d fake=%d input_tokens=%ld output_tokens=%ld ok=%d seq_min=%d seq_max=%d seq_sum=%ld",
+                parallelism_config.local_rank,
+                tps_schedule_time_us,
+                step_begin_time_us,
+                completed_us,
+                measurement_prefill,
+                measurement_decode,
+                measurement_fake,
+                measurement_input_tokens,
+                emitted,
+                static_cast<int>(status.ok()),
+                measurement_seq_min,
+                measurement_seq_max,
+                measurement_seq_sum);
+        }
+    }
+
+    // report step metrics
+    // loop() is a no-sleep tight loop and with TP>1 every iteration enters
+    // process() to drive the collective tpSync even with empty streams —
+    // without this gate the gauge gets diluted to ~0 by idle iterations.
     if (parallelism_config.tp_rank == 0 && !streams.empty()) {
         RTP_LLM_PROFILE_SCOPE("engine.normal.report_metrics_work");
         const auto step_latency = autil::TimeUtility::currentTimeInMicroSeconds() - step_begin_time_us;
@@ -1126,7 +1328,32 @@ bool NormalEngine::shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_deco
     return !has_prefill && (!use_batch_decode_scheduler || dp_size > 1);
 }
 
-void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {
+void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams, bool global_prefill, bool coordinated) {
+    if (coordinated) {
+        // All EP ranks must execute the same phase and enter its collectives.
+        RTP_LLM_CHECK_WITH_INFO(std::all_of(streams.begin(), streams.end(), [global_prefill](const auto& stream) {
+                                    return stream->isContextStream() == global_prefill;
+                                }),
+                                "real streams violate the coordinated phase");
+        if (!streams.empty()) {
+            return;
+        }
+        if (!isMTPEagle()) {
+            streams.emplace_back(createMinFakeStream(1, global_prefill));
+        } else if (global_prefill) {
+            streams.emplace_back(
+                MtpExecutor::createMinFakePrefillStream(1, model_config_, runtime_config, resource_context_));
+        } else {
+            streams.emplace_back(MtpExecutor::createMinFakeDecodeStream(
+                sp_config.gen_num_per_cycle,
+                model_config_,
+                runtime_config,
+                resource_context_,
+                propose_params_->getEngineInitParams().model_config_.vocab_size));
+        }
+        return;
+    }
+
     if (isMTPEagle()) {
         int        propose_step   = sp_config.gen_num_per_cycle;
         int        mtp_vocab_size = propose_params_->getEngineInitParams().model_config_.vocab_size;

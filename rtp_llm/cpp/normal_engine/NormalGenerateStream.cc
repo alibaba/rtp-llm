@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 
 namespace rtp_llm {
 
@@ -364,6 +366,16 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
     }
 
     last_output_pos_ = seqLength();
+    static const bool measure_completion = [] {
+        const char* value = std::getenv("RTP_STEP_MEASUREMENT");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (measure_completion && finished_ && !isFakeStream()) {
+        RTP_LLM_LOG_INFO("MEASURE_STREAM request_id=%ld done_step_us=%ld output_tokens=%d",
+                         streamId(),
+                         autil::TimeUtility::currentTimeInMicroSeconds(),
+                         seqLength() - inputLength());
+    }
 }
 
 GenerationPrefillCudaGraphStatus NormalGenerateStream::generationPrefillCudaGraphStatus() const {

@@ -1641,6 +1641,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("max_batch_tokens_size", &FIFOSchedulerConfig::max_batch_tokens_size)
         .def_readwrite("pdfusion_scheduler_mode", &FIFOSchedulerConfig::pdfusion_scheduler_mode)
         .def_readwrite("decode_prefill_ratio", &FIFOSchedulerConfig::decode_prefill_ratio)
+        .def_readwrite("pdfusion_schedule_trace", &FIFOSchedulerConfig::pdfusion_schedule_trace)
+        .def_readwrite("pdfusion_trace_run_id", &FIFOSchedulerConfig::pdfusion_trace_run_id)
+        .def_readwrite("pdfusion_coord_group_id", &FIFOSchedulerConfig::pdfusion_coord_group_id)
+        .def_readwrite("pdfusion_coord_mode", &FIFOSchedulerConfig::pdfusion_coord_mode)
+        .def_readwrite("pdfusion_coord_timeout_ms", &FIFOSchedulerConfig::pdfusion_coord_timeout_ms)
         .def_readwrite("cp_force_single_prefill", &FIFOSchedulerConfig::cp_force_single_prefill)
         .def_readwrite("prefill_async_scheduling", &FIFOSchedulerConfig::prefill_async_scheduling)
         .def_readwrite("max_inited_kv_cache_streams", &FIFOSchedulerConfig::max_inited_kv_cache_streams)
@@ -1655,10 +1660,16 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.cp_force_single_prefill,
                                       self.max_inited_kv_cache_streams,
                                       self.max_batch_tokens_without_cache,
-                                      self.prefill_async_scheduling);
+                                      self.prefill_async_scheduling,
+                                      self.pdfusion_schedule_trace,
+                                      self.pdfusion_trace_run_id,
+                                      self.pdfusion_coord_mode,
+                                      self.pdfusion_coord_timeout_ms,
+                                      self.pdfusion_coord_group_id);
             },
             [](py::tuple t) {
-                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8)
+                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8 && t.size() != 10
+                    && t.size() != 12 && t.size() != 13)
                     throw std::runtime_error("Invalid state!");
                 FIFOSchedulerConfig c;
                 try {
@@ -1677,6 +1688,17 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                     if (t.size() >= 8) {
                         c.prefill_async_scheduling = t[7].cast<bool>();
+                    }
+                    if (t.size() >= 10) {
+                        c.pdfusion_schedule_trace = t[8].cast<bool>();
+                        c.pdfusion_trace_run_id   = t[9].cast<std::string>();
+                    }
+                    if (t.size() >= 12) {
+                        c.pdfusion_coord_mode       = t[10].cast<std::string>();
+                        c.pdfusion_coord_timeout_ms = t[11].cast<int64_t>();
+                    }
+                    if (t.size() >= 13) {
+                        c.pdfusion_coord_group_id = t[12].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FIFOSchedulerConfig unpickle error: ") + e.what());

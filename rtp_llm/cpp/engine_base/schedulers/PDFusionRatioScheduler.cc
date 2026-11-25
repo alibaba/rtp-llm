@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
@@ -15,6 +18,17 @@ namespace rtp_llm {
 
 namespace {
 constexpr auto kNoProgressScheduleGap = std::chrono::milliseconds(1);
+
+bool currentKVAdmissionFromEnv() {
+    const auto* mode = std::getenv("PDFUSION_KV_ADMISSION_MODE");
+    if (!mode || std::string(mode) == "lifetime") {
+        return false;
+    }
+    if (std::string(mode) == "current") {
+        return true;
+    }
+    throw std::invalid_argument("PDFUSION_KV_ADMISSION_MODE must be lifetime or current");
+}
 
 int remainingKVAllocationSteps(const GenerateStreamPtr& stream) {
     // The final generated token is never used as input to another forward, so it does not get a KV entry.
@@ -149,9 +163,14 @@ PDFusionRatioScheduler::PDFusionRatioScheduler(const RuntimeConfig&             
                       model_specific_config,
                       cache_manager,
                       metrics_reporter),
+    current_kv_admission_(currentKVAdmissionFromEnv()),
+    trace_enabled_(runtime_config.fifo_scheduler_config.pdfusion_schedule_trace),
     decode_prefill_step_(parseDecodePrefillRatio(runtime_config.fifo_scheduler_config.decode_prefill_ratio)),
     decode_since_prefill_(0),
     prefill_since_decode_(0) {
+    if (std::getenv("PDFUSION_KV_ADMISSION_MODE")) {
+        RTP_LLM_LOG_INFO("PDFUSION_KV_ADMISSION mode=%s", current_kv_admission_ ? "current" : "lifetime");
+    }
     RTP_LLM_LOG_INFO("max_generate_batch_size is [%zu], max_batch_tokens_size is [%zu]",
                      max_generate_batch_size_,
                      max_batch_tokens_size_);
@@ -168,6 +187,12 @@ PDFusionRatioScheduler::~PDFusionRatioScheduler() {
 
 bool PDFusionRatioScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>& streams,
                                                    const GenerateStreamPtr&       new_stream) {
+    return evaluatePrefillMemory(streams, new_stream, false);
+}
+
+bool PDFusionRatioScheduler::evaluatePrefillMemory(const list<GenerateStreamPtr>& streams,
+                                                   const GenerateStreamPtr&       new_stream,
+                                                   bool                           packed_tokens) {
     RTP_LLM_PROFILE_FUNCTION();
     if (!new_stream->isContextStream()) {
         return false;
@@ -182,6 +207,9 @@ bool PDFusionRatioScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>
     const bool already_in_peak   = isAdmittedWaitingStream(new_stream);
     const auto in_flight_streams = admission_peak_state_->streams.size();
     if (!already_in_peak && in_flight_streams + 1 > max_generate_batch_size_) {
+        if (trace_enabled_) {
+            ++observation_.rejected_batch;
+        }
         return false;
     }
 
@@ -189,11 +217,45 @@ bool PDFusionRatioScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>
     if (streams.empty() && max_token_size < max_seq_len_) {
         return already_in_peak || tryAdmitKVForPrefill(new_stream);
     }
+    if (packed_tokens) {
+        // Match StreamGroups::modelExecuteTokenSize without materializing token vectors.
+        // Already loaded/loading reservations are supplied by the coordinated scheduler.
+        // Preserve the legacy exclusive boundary and standalone-request exception.
+        size_t used = 0;
+        auto fits = [&](const GenerateStreamPtr& stream) {
+            const auto tokens = static_cast<size_t>(std::max(stream->contextLength(), 0))
+                                * static_cast<size_t>(std::max(stream->currentBatchSize(), 1));
+            if (used >= max_batch_tokens_size_ || tokens >= max_batch_tokens_size_ - used) {
+                return false;
+            }
+            used += tokens;
+            return true;
+        };
+        bool within_budget = fits(new_stream);
+        for (const auto& stream : streams) {
+            if (!within_budget) {
+                break;
+            }
+            within_budget = fits(stream);
+        }
+        if (!within_budget) {
+            if (trace_enabled_) {
+                ++observation_.rejected_tokens;
+            }
+            return false;
+        }
+        return already_in_peak || tryAdmitKVForPrefill(new_stream);
+    }
     for (auto& stream : streams) {
         max_token_size = std::max(max_token_size, static_cast<size_t>(stream->contextLength()));
     }
-    return max_token_size * (streams.size() + 1) < max_batch_tokens_size_
-           && (already_in_peak || tryAdmitKVForPrefill(new_stream));
+    if (max_token_size * (streams.size() + 1) >= max_batch_tokens_size_) {
+        if (trace_enabled_) {
+            ++observation_.rejected_tokens;
+        }
+        return false;
+    }
+    return already_in_peak || tryAdmitKVForPrefill(new_stream);
 }
 
 bool PDFusionRatioScheduler::waitPredicate() {
@@ -218,6 +280,26 @@ absl::StatusOr<list<GenerateStreamPtr>> PDFusionRatioScheduler::schedule() {
     made_progress |= reapFinished(pending_decode_streams_) > 0;
 
     const RoundType round = chooseRound();
+    if (trace_enabled_) {
+        observation_                = {};
+        observation_.valid          = true;
+        observation_.intent_prefill = round == RoundType::PREFILL;
+        observation_.waiting        = cache_ready_streams_.size() + waiting_streams_.size();
+        observation_.loading        = loading_cache_streams_.size();
+        observation_.running        = running_streams_.size();
+        observation_.pending        = pending_decode_streams_.size();
+        if (cache_manager_) {
+            observation_.kv_available = cache_manager_->availableBlocksNum();
+            observation_.kv_reserved  = cache_manager_->reserveBlocksNum();
+        }
+        const auto now = autil::TimeUtility::currentTimeInMicroSeconds();
+        for (const auto* queue : {&new_streams_, &loading_cache_streams_, &cache_ready_streams_, &waiting_streams_}) {
+            for (const auto& stream : *queue) {
+                observation_.oldest_waiting_us = std::max(
+                    observation_.oldest_waiting_us, std::max<int64_t>(0, now - stream->schedulerEnqueueTimeUs()));
+            }
+        }
+    }
 
     if (round == RoundType::PREFILL) {
         const size_t prev_waiting_size = cache_ready_streams_.size() + waiting_streams_.size();
@@ -238,6 +320,9 @@ absl::StatusOr<list<GenerateStreamPtr>> PDFusionRatioScheduler::schedule() {
             }
             reportMetrics();
             last_schedule_time_ = autil::TimeUtility::currentTimeInMilliSeconds();
+            if (trace_enabled_) {
+                observeCommitted(prefill_batch, true);
+            }
             return prefill_batch;
         }
     }
@@ -261,6 +346,9 @@ absl::StatusOr<list<GenerateStreamPtr>> PDFusionRatioScheduler::schedule() {
 
     reportMetrics();
     last_schedule_time_ = autil::TimeUtility::currentTimeInMilliSeconds();
+    if (trace_enabled_) {
+        observeCommitted(running_streams_, false);
+    }
     return running_streams_;
 }
 
@@ -281,12 +369,16 @@ PDFusionRatioScheduler::RoundType PDFusionRatioScheduler::chooseRound() {
     return prefill_since_decode_ < m ? RoundType::PREFILL : RoundType::DECODE;
 }
 
-void PDFusionRatioScheduler::buildAdmissionPeakState() {
+void PDFusionRatioScheduler::buildAdmissionPeakState(const std::list<GenerateStreamPtr>& ready_reservations) {
     auto state = std::make_unique<AdmissionPeakState>();
     state->streams.reserve(loading_cache_streams_.size() + running_streams_.size() + pending_decode_streams_.size()
-                           + cache_ready_streams_.size() + waiting_streams_.size());
-    auto append_stream = [&](const GenerateStreamPtr& s) {
-        state->streams.push_back({s, remainingKVAllocationSteps(s)});
+                           + cache_ready_streams_.size() + waiting_streams_.size() + ready_reservations.size());
+    std::unordered_set<GenerateStream*> included;
+    auto                                append_stream = [&](const GenerateStreamPtr& s) {
+        if (!ready_reservations.empty() && !included.insert(s.get()).second) {
+            return;
+        }
+        state->streams.push_back({s, current_kv_admission_ ? 0 : remainingKVAllocationSteps(s)});
         state->initial_need_blocks += estimateInitialNeedBlocks(s);
     };
     for (const auto& s : loading_cache_streams_) {
@@ -298,6 +390,9 @@ void PDFusionRatioScheduler::buildAdmissionPeakState() {
     for (const auto& s : pending_decode_streams_) {
         append_stream(s);
     }
+    for (const auto& s : ready_reservations) {
+        append_stream(s);
+    }
     for (const auto* candidates : {&cache_ready_streams_, &waiting_streams_}) {
         for (const auto& stream : *candidates) {
             if (isAdmittedWaitingStream(stream)) {
@@ -305,8 +400,10 @@ void PDFusionRatioScheduler::buildAdmissionPeakState() {
             }
         }
     }
-    std::sort(state->streams.begin(), state->streams.end(), longerLifetimeFirst);
-    state->peak           = estimateApproximatePeak(state->streams);
+    if (!current_kv_admission_) {
+        std::sort(state->streams.begin(), state->streams.end(), longerLifetimeFirst);
+        state->peak = estimateApproximatePeak(state->streams);
+    }
     admission_peak_state_ = std::move(state);
 }
 
@@ -314,7 +411,7 @@ bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr&
                                                         int64_t                  initial_capacity,
                                                         int64_t                  lifecycle_capacity) {
     auto&     state              = *admission_peak_state_;
-    const int remaining_kv_steps = remainingKVAllocationSteps(new_stream);
+    const int remaining_kv_steps = current_kv_admission_ ? 0 : remainingKVAllocationSteps(new_stream);
     // Preserve the idle fast path, where the allocator reports an impossible standalone request.
     const bool enforce_capacity = !state.streams.empty();
     // Device KV-cache matching happens later in the allocator. At scheduler admission time the actual prefix hit is
@@ -323,8 +420,17 @@ bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr&
 
     if (enforce_capacity
         && (state.initial_need_blocks + initial_delta > initial_capacity
-            || state.peak.need_blocks > lifecycle_capacity)) {
+            || (!current_kv_admission_ && state.peak.need_blocks > lifecycle_capacity))) {
         return false;
+    }
+
+    if (current_kv_admission_) {
+        // Retain current allocation/reserve checks and in-flight accounting, but do not
+        // budget to max_new_tokens. Decode grows KV through the existing allocator;
+        // incremental allocation failure retains its existing MALLOC_FAILED behavior.
+        state.streams.push_back({new_stream, 0});
+        state.initial_need_blocks += initial_delta;
+        return true;
     }
 
     const auto insert_it      = std::lower_bound(state.streams.begin(),
@@ -360,8 +466,12 @@ bool PDFusionRatioScheduler::tryAdmitKVForPrefill(const GenerateStreamPtr& new_s
     // Grouped requests are best-effort grouping, not all-or-nothing admission. Members are
     // checked individually against batch-size and prefill-token limits before KV admission;
     // KV gating intentionally preserves that behavior.
-    return tryAddToAdmissionPeakState(
-        new_stream, static_cast<int64_t>(initial_capacity), static_cast<int64_t>(available));
+    const bool admitted =
+        tryAddToAdmissionPeakState(new_stream, static_cast<int64_t>(initial_capacity), static_cast<int64_t>(available));
+    if (trace_enabled_ && !admitted) {
+        ++observation_.rejected_kv;
+    }
+    return admitted;
 }
 
 size_t PDFusionRatioScheduler::reapErroredWaitingStreams() {
@@ -423,6 +533,33 @@ size_t PDFusionRatioScheduler::promotePendingDecodeStreams() {
         ++promoted_count;
     }
     return promoted_count;
+}
+
+void PDFusionRatioScheduler::admitWaitingForCoordination(const std::list<GenerateStreamPtr>& ready_reservations) {
+    admission_peak_state_.reset();
+    if (!ready_reservations.empty()) {
+        buildAdmissionPeakState(ready_reservations);
+    }
+    evaluateWaitingStreams(waiting_streams_, /*include_running_mode=*/false);
+    admission_peak_state_.reset();
+}
+
+void PDFusionRatioScheduler::observeCommitted(const std::list<GenerateStreamPtr>& streams, bool prefill) {
+    // Called under lock after the existing state machine has made the batch executable.
+    observation_.committed_prefill = prefill ? streams.size() : 0;
+    observation_.committed_decode  = prefill ? 0 : streams.size();
+    for (const auto& stream : streams) {
+        if (prefill) {
+            observation_.committed_input_tokens += stream->contextLength();
+        }
+    }
+    observation_.waiting_after = cache_ready_streams_.size() + waiting_streams_.size();
+    observation_.loading_after = loading_cache_streams_.size();
+}
+
+ScheduleObservation PDFusionRatioScheduler::lastScheduleObservation() {
+    std::lock_guard<mutex> lock(lock_);
+    return observation_;
 }
 
 int64_t PDFusionRatioScheduler::pendingDecodeStreamsSize() {
