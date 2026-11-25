@@ -11,6 +11,12 @@ py_test(
 )
 
 py_test(
+    name = "minimax_m3pro_model_test",
+    srcs = ["minimax_m3pro_model_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "dsv4_kv_cache_test",
     srcs = ["dsv4_kv_cache_test.py"],
     deps = ["//rtp_llm:testlib"],

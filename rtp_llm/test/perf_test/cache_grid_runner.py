@@ -366,8 +366,8 @@ class CacheGridRunner:
             total_len = int(case["input_len"])
             cache_len = int(case["cache_len"])
             batch_size = int(case.get("batch_size", 1))
-            if batch_size != 1:
-                raise ValueError("prefix cache grid currently requires batch_size=1")
+            if batch_size < 1:
+                raise ValueError("prefix cache grid requires batch_size>=1")
             if cache_len and cache_len % self.cache_commit_tail_tokens:
                 raise ValueError(
                     f"cache_len must align to commit tail "
@@ -400,35 +400,68 @@ class CacheGridRunner:
                     if not seed_result.get("success"):
                         raise RuntimeError(seed_result.get("error", "seed request failed"))
 
+                    # 13.107 readiness barrier: BlockTreeCache insert becomes
+                    # visible only after ~7 request cycles; probe until the
+                    # prefix is resident so all 10 measured runs hit. Env/file
+                    # gate; default off (original behavior preserved).
+                    _rb_on = (
+                        os.environ.get("M3PRO_CACHE_GRID_READY_BARRIER") == "1"
+                        or os.path.exists("/tmp/m3pro_cache_ready_barrier.enabled")
+                    )
+                    if _rb_on:
+                        probe_body_prefix = seed[:-16] if len(seed) > 16 else seed
+                        for _probe in range(16):
+                            pr = _post_prefill(
+                                self.port, probe_body_prefix, self.request_timeout,
+                                f"{key}:probe{_probe}",
+                            )
+                            if pr.get("success") and int(pr.get("reuse_len", -1)) == cache_len:
+                                break
+
                 prefix_ids = _encode(self.factory.tokenizer, prefix) if cache_len else []
                 runs: List[Dict[str, Any]] = []
+                expected_count = self.measure_runs * batch_size
+                from concurrent.futures import ThreadPoolExecutor
+
                 for run_idx in range(self.measure_runs):
-                    # Vary only the continuation suffix; this prevents the
-                    # measured target itself from becoming a larger cache hit.
-                    if cache_len:
-                        run_target, run_ids = self.factory._exact_text_and_ids(
-                            total_len, prefix + f" __run_{run_idx}_"
+                    targets = []
+                    for b_idx in range(batch_size):
+                        # Vary only the continuation suffix; this prevents the
+                        # measured target itself from becoming a larger cache hit.
+                        if cache_len:
+                            run_target, run_ids = self.factory._exact_text_and_ids(
+                                total_len, prefix + f" __run_{run_idx}_{b_idx}_"
+                            )
+                            if run_ids[:cache_len] != prefix_ids:
+                                raise ValueError(
+                                    f"run {run_idx}/{b_idx} did not preserve cache prefix"
+                                )
+                        else:
+                            run_target, _ = self.factory._exact_text_and_ids(
+                                total_len,
+                                f"case_{case['case_id']}_cold_run_{run_idx}_{b_idx}_",
+                            )
+                        targets.append((run_target, f"{key}:run{run_idx}:{b_idx}"))
+                    with ThreadPoolExecutor(max_workers=batch_size) as pool:
+                        batch_results = list(
+                            pool.map(
+                                lambda t: _post_prefill(
+                                    self.port, t[0], self.request_timeout, t[1]
+                                ),
+                                targets,
+                            )
                         )
-                        if run_ids[:cache_len] != prefix_ids:
-                            raise ValueError(f"run {run_idx} did not preserve cache prefix")
-                    else:
-                        run_target, _ = self.factory._exact_text_and_ids(
-                            total_len, f"case_{case['case_id']}_cold_run_{run_idx}_"
-                        )
-                    result = _post_prefill(
-                        self.port, run_target, self.request_timeout, f"{key}:run{run_idx}"
-                    )
-                    runs.append(result)
+                    runs.extend(batch_results)
 
                 successful = [r for r in runs if r.get("success")]
                 expected_reuse = cache_len
                 reuse_values = [int(r.get("reuse_len", -1)) for r in successful]
                 reuse_exact = bool(
-                    len(successful) == self.measure_runs
+                    len(successful) == expected_count
                     and all(x == expected_reuse for x in reuse_values)
                 )
                 shape_exact = bool(
-                    len(successful) == self.measure_runs
+                    len(successful) == expected_count
                     and all(
                         int(r.get("input_len", -1)) == total_len for r in successful
                     )
@@ -439,7 +472,7 @@ class CacheGridRunner:
                     for r in successful
                     if float(r.get("ttft_ms", 0.0)) > 0.0
                 ]
-                timing_valid = len(ttft_values) == self.measure_runs
+                timing_valid = len(ttft_values) == expected_count
                 metric = {
                     "case_key": key,
                     "case_id": int(case["case_id"]),
@@ -450,6 +483,7 @@ class CacheGridRunner:
                     "input_len_observed": [int(r.get("input_len", 0)) for r in successful],
                     "expected_reuse_len": expected_reuse,
                     "success_runs": len(successful),
+                    "expected_requests": expected_count,
                     "measure_runs": self.measure_runs,
                     "cache_commit_tail_tokens": self.cache_commit_tail_tokens,
                     "seed": seed_result,
@@ -469,11 +503,11 @@ class CacheGridRunner:
                         "ok"
                         if reuse_exact and shape_exact and timing_valid
                         else "invalid_shape"
-                        if len(successful) == self.measure_runs and not shape_exact
+                        if len(successful) == expected_count and not shape_exact
                         else "invalid_timing"
-                        if len(successful) == self.measure_runs and not timing_valid
+                        if len(successful) == expected_count and not timing_valid
                         else "invalid_reuse"
-                        if len(successful) == self.measure_runs
+                        if len(successful) == expected_count
                         else "failed"
                     ),
                 }

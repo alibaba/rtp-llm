@@ -182,8 +182,8 @@ def _load_cache_grid_cases(path: str) -> List[Dict[str, int]]:
             "input_len": int(raw["input_len"]),
             "cache_len": int(raw.get("cache_len", 0)),
         }
-        if case["batch_size"] != 1:
-            raise ValueError("cache grid currently requires batch_size=1")
+        if case["batch_size"] < 1:
+            raise ValueError("cache grid requires batch_size>=1")
         if case["input_len"] <= 0 or not 0 <= case["cache_len"] < case["input_len"]:
             raise ValueError(f"invalid cache grid case: {case}")
         key = (case["batch_size"], case["input_len"], case["cache_len"])
@@ -679,7 +679,7 @@ def main() -> str:
             decode_test_length=args.decode_test_length,
             generate_config=generate_config,
             num_measures=args.num_measures,
-            log_path=server.log_file_path or "",
+
         )
 
         if args.partial == 2:
