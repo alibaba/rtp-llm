@@ -1,9 +1,57 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from contextlib import ExitStack
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from rtp_llm import start_server
+from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.ops import RoleType, SpeculativeType
+from rtp_llm.utils.drain_flag import DrainFlag
+
+
+class ServiceDrainingPropagationTest(unittest.TestCase):
+    def test_each_launch_passes_a_fresh_event_to_manager_and_backend(self):
+        configs = Mock()
+        configs.parallelism_config.dp_size = 1
+        configs.load_config.resident_weights_config.mode = "none"
+        configs.profiling_debug_logging_config.debug_load_server = False
+        # Without in-place restart every process group shares the instance's event.
+        configs.server_config.engine_restart_limit = 0
+        configs.server_config.startup_health_check_timeout = 3600
+        with ExitStack() as stack:
+            for name in (
+                "init_controller",
+                "_sync_server_shutdown_timeout",
+                "_setup_startup_warmup_health_gate",
+                "_maybe_run_startup_real_warmup",
+                "_mark_startup_warmup_health_gate_ready",
+                "start_frontend_server_impl",
+                "start_dash_sc_server_impl",
+                "start_vit_server_impl",
+            ):
+                stack.enter_context(patch.object(start_server, name))
+            manager_class = stack.enter_context(
+                patch.object(start_server, "ProcessManager")
+            )
+            manager_class.return_value.shutdown_requested = False
+            backend_starter = stack.enter_context(
+                patch.object(start_server, "start_backend_server_impl")
+            )
+            previous = None
+            for role in (RoleType.PDFUSION, RoleType.PDFUSION, RoleType.VIT):
+                configs.role_config.role_type = role
+                start_server.start_server(configs)
+                event = manager_class.call_args.kwargs["service_draining"]
+                # multiprocessing.Event.set() hangs once a waiter was killed.
+                self.assertIsInstance(event, DrainFlag)
+                self.assertIsNot(event, previous)
+                self.assertFalse(event.is_set())
+                self.assertFalse(event.value)
+                if role != RoleType.VIT:
+                    self.assertIs(backend_starter.call_args.args[-1], event)
+                event.set()
+                self.assertTrue(event.value)
+                previous = event
 
 
 class StartupRealWarmupTest(unittest.TestCase):
