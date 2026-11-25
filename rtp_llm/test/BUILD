@@ -373,7 +373,7 @@ py_test(
     srcs=[
         "frontend_streaming_utf8_replay_test.py",
     ],
-    data=[],
+    data = ["//:th_transformer_config"],
     deps=["//rtp_llm:testlib"],
     imports=[],
     exec_properties = {"gpu": "L20_CU13"},
