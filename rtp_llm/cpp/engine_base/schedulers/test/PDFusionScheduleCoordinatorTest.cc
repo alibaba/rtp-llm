@@ -85,7 +85,7 @@ uint64_t runRank(int rank, const std::string& id, const std::string& scenario, i
             state.ready_decode = 10;
         }
         if (scenario == "adaptive_multibatch" && epoch % 5 >= 1 && epoch % 5 <= 3) {
-            const std::array<int64_t, 4> batches{{3, 2, 0, 4}};
+            const std::array<int64_t, kMaxCoordinatedRanks> batches{{3, 2, 0, 4, 1, 0, 2, 3}};
             state.ready_prefill = batches[rank];
         }
         if (scenario == "adaptive_drain" && epoch >= 51) {
@@ -108,7 +108,7 @@ uint64_t runRank(int rank, const std::string& id, const std::string& scenario, i
                                        state);
         auto plan = cadence.choose(states);
         if (scenario == "adaptive_drain" && epoch >= 51) {
-            if (cadence.decision().drain_mask != (1 << (rank_count - 1))
+            if (cadence.decision().drain_mask != (int64_t{1} << (rank_count - 1))
                 || (epoch % 5 == 1 && plan != PDFusionPlan::PREFILL)) {
                 throw std::runtime_error("drain signal failed cross-rank propagation");
             }
@@ -211,7 +211,7 @@ TEST(PDFusionScheduleCoordinatorTest, FourRankPlanAndCancellationAgreement) {
     exercise("normal", true);
 }
 TEST(PDFusionScheduleCoordinatorTest, AdaptiveUnevenBatchesAndPartialCancellationAgreement) {
-    for (int ranks : {2, 4}) {
+    for (int ranks : {2, 4, 8}) {
         for (int width = 0; width <= 4; ++width) {
             SCOPED_TRACE(ranks);
             SCOPED_TRACE(width);
@@ -243,7 +243,7 @@ TEST(PDFusionScheduleCoordinatorTest, FailuresCloseTheGroup) {
 }
 TEST(PDFusionScheduleCoordinatorTest, GlobalCadenceDoesNotStarveReadyWhenNoDecode) {
     PDFusionGlobalCadence                cadence(16);
-    std::array<PDFusionPreparedState, 4> states{};
+    PDFusionPreparedStates states{};
     EXPECT_EQ(cadence.choose(states), PDFusionPlan::IDLE);
     states[0].waiting = 1;
     states[0].loading = 1;
@@ -262,6 +262,16 @@ TEST(PDFusionScheduleCoordinatorTest, GlobalCadenceDoesNotStarveReadyWhenNoDecod
     EXPECT_EQ(cadence.choose(states), PDFusionPlan::PREFILL);
 }
 
+TEST(PDFusionScheduleCoordinatorTest, EightRankPlanAndFaultTeardown) {
+    for (const auto& scenario : {"normal", "late", "adaptive", "adaptive_drain"}) {
+        SCOPED_TRACE(scenario);
+        exercise(scenario, true, 8, 1);
+    }
+    for (const auto& scenario : {"peer_exit", "leader_exit", "timeout", "wrong_phase", "duplicate", "missing"}) {
+        SCOPED_TRACE(scenario);
+        exercise(scenario, false, 8, 1);
+    }
+}
 TEST(PDFusionScheduleCoordinatorTest, TwoRankMtpPlanCancellationAndLateArrival) {
     exercise("normal", true, 2, 1);
     exercise("late", true, 2, 1);
@@ -287,7 +297,9 @@ TEST(PDFusionScheduleCoordinatorTest, TwoRankMtpFailuresCloseTheGroup) {
     }
 }
 TEST(PDFusionScheduleCoordinatorTest, InvalidRankCountAndMtpWidthFailBeforeConnect) {
-    EXPECT_THROW(PDFusionScheduleCoordinator("invalid", 0, 7, 150, 600, 3, 1), std::runtime_error);
+    for (int ranks : {1, 3, 5, 6, 7, 9, 16}) {
+        EXPECT_THROW(PDFusionScheduleCoordinator("invalid", 0, 7, 150, 600, ranks, 1), std::runtime_error);
+    }
     EXPECT_THROW(PDFusionScheduleCoordinator("invalid", 2, 7, 150, 600, 2, 1), std::runtime_error);
     EXPECT_THROW(PDFusionScheduleCoordinator("invalid", 0, 7, 150, 600, 2, 5), std::runtime_error);
 }
@@ -295,14 +307,14 @@ TEST(PDFusionScheduleCoordinatorTest, InvalidRankCountAndMtpWidthFailBeforeConne
 PDFusionCadenceConfig adaptiveConfig(int64_t window = 64) {
     return {1, window, 50, 1000};
 }
-std::array<PDFusionPreparedState, 4> decodeStates(int64_t count) {
-    std::array<PDFusionPreparedState, 4> states{};
+PDFusionPreparedStates decodeStates(int64_t count) {
+    PDFusionPreparedStates states{};
     for (auto& state : states)
         state.ready_decode = count;
     return states;
 }
 TEST(PDFusionScheduleCoordinatorTest, AdaptiveAllReadyBypassesRatioAndUsesActiveRanks) {
-    for (int ranks : {2, 4}) {
+    for (int ranks : {2, 4, 8}) {
         PDFusionGlobalCadence cadence(1000000, ranks, adaptiveConfig());
         cadence.finish(PDFusionPlan::PREFILL, 1);
         auto states = decodeStates(128);
@@ -328,7 +340,7 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptivePartialPrefillAccumulatesBeyondRat
     }
 }
 TEST(PDFusionScheduleCoordinatorTest, UntimedPrefillKeepsWaitingDespiteAgeUntilAllActiveRanksReady) {
-    for (int ranks : {2, 4}) {
+    for (int ranks : {2, 4, 8}) {
         auto config                = adaptiveConfig();
         config.prefill_max_wait_ms = 0;
         PDFusionGlobalCadence cadence(7, ranks, config);
@@ -347,7 +359,7 @@ TEST(PDFusionScheduleCoordinatorTest, UntimedPrefillKeepsWaitingDespiteAgeUntilA
     }
 }
 TEST(PDFusionScheduleCoordinatorTest, UntimedPrefillFlushesOnLowDecodeOrExplicitDrainNotEmptyWaitingQueues) {
-    for (int ranks : {2, 4}) {
+    for (int ranks : {2, 4, 8}) {
         PDFusionCadenceConfig config;
         config.adaptive = 1;
         EXPECT_EQ(config.prefill_max_wait_ms, 0);
@@ -360,7 +372,7 @@ TEST(PDFusionScheduleCoordinatorTest, UntimedPrefillFlushesOnLowDecodeOrExplicit
         states[ranks - 1].draining = 1;
         EXPECT_EQ(cadence.choose(states), PDFusionPlan::PREFILL);
         EXPECT_STREQ(cadence.decision().reason, "drain");
-        EXPECT_EQ(cadence.decision().drain_mask, 1 << (ranks - 1));
+        EXPECT_EQ(cadence.decision().drain_mask, int64_t{1} << (ranks - 1));
         EXPECT_EQ(cadence.decision().low_decode_mask, 0);
         states[ranks - 1].draining = 0;
         states[1].ready_decode     = 64;
@@ -422,7 +434,7 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptiveWindowCountsCompletedRealDecodeAnd
     low[0].ready_prefill = 1;
     EXPECT_EQ(cadence.choose(low), PDFusionPlan::PREFILL);
     EXPECT_EQ(cadence.decision().decode_peak[0], 128);
-    std::array<PDFusionPreparedState, 4> cancelled{};
+    PDFusionPreparedStates cancelled{};
     cadence.finish(PDFusionPlan::DECODE, cancelled);
     cancelled[0].ready_prefill = 1;
     cadence.finish(PDFusionPlan::PREFILL, cancelled);
@@ -510,7 +522,7 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptiveRankAgreementMtpAndConfigurationMi
 
 TEST(PDFusionScheduleCoordinatorTest, AdaptiveMultipleRequestsChargeOneGlobalModelDuration) {
     PDFusionGlobalCadence                cadence(1, 4, adaptiveConfig());
-    std::array<PDFusionPreparedState, 4> committed{};
+    PDFusionPreparedStates committed{};
     committed[0].ready_prefill = 3;
     committed[1].ready_prefill = 2;
     committed[3].ready_prefill = 4;
@@ -527,10 +539,10 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptiveMultipleRequestsChargeOneGlobalMod
 }
 
 TEST(PDFusionScheduleCoordinatorTest, AdaptiveAdmissionPacingRepaysActualGlobalCostBeforeNewAdmission) {
-    for (int ranks : {2, 4}) {
+    for (int ranks : {2, 4, 8}) {
         PDFusionGlobalCadence cadence(1000000, ranks, adaptiveConfig());
         auto                  states  = decodeStates(128);
-        auto                  prefill = std::array<PDFusionPreparedState, 4>{};
+        auto                  prefill = PDFusionPreparedStates{};
         for (int i = 0; i < ranks; ++i)
             prefill[i].ready_prefill = 1;
         cadence.finish(PDFusionPlan::PREFILL, prefill);
@@ -563,10 +575,10 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptiveAdmissionPacingRepaysActualGlobalC
 }
 
 TEST(PDFusionScheduleCoordinatorTest, AdmissionLookaheadIsOneGlobalDecodeQuantumAndKeepsActualDebt) {
-    for (int ranks : {2, 4}) {
+    for (int ranks : {2, 4, 8}) {
         PDFusionGlobalCadence                cadence(7, ranks, adaptiveConfig());
         auto                                 states = decodeStates(128);
-        std::array<PDFusionPreparedState, 4> prefill{};
+        PDFusionPreparedStates prefill{};
         for (int i = 0; i < ranks; ++i)
             prefill[i].ready_prefill = 1;
         cadence.finish(PDFusionPlan::PREFILL, prefill);
@@ -615,7 +627,7 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptiveAdmissionBudgetDoesNotBankIdleOrCo
         cadence.finish(PDFusionPlan::DECODE, states);
         cadence.choose(states);
     }
-    auto prefill             = std::array<PDFusionPreparedState, 4>{};
+    auto prefill             = PDFusionPreparedStates{};
     prefill[0].ready_prefill = 1;  // Matching fakes still execute the same global round.
     cadence.finish(PDFusionPlan::PREFILL, prefill);
     for (auto& s : states)

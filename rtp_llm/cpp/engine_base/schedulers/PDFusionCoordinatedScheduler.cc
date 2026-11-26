@@ -341,7 +341,7 @@ absl::StatusOr<ScheduleOutput> PDFusionCoordinatedScheduler::schedule() {
         commit_mask_          = 0;
         for (int rank = 0; rank < rank_count_; ++rank) {
             if (states[rank].ready_prefill) {
-                ready_mask_ |= 1 << rank;
+                ready_mask_ |= int64_t{1} << rank;
             }
             const auto count = commits[rank].ready_prefill + commits[rank].ready_decode;
             if (commits[rank].ready_prefill > states[rank].ready_prefill
@@ -351,7 +351,7 @@ absl::StatusOr<ScheduleOutput> PDFusionCoordinatedScheduler::schedule() {
                 throw std::logic_error("commit exceeds prepared plan");
             }
             if (count) {
-                commit_mask_ |= 1 << rank;
+                commit_mask_ |= int64_t{1} << rank;
             }
             final_real_count_ += count;
         }
