@@ -313,6 +313,7 @@ PDFusionScheduleCoordinator::packet(int64_t epoch, int64_t phase, const PDFusion
     msg.decode_steps   = decode_steps_;
     msg.rank_count     = rank_count_;
     msg.mtp_tokens     = mtp_tokens_;
+    msg.spec_mode      = spec_mode_;
     msg.cadence_config = cadence_config_;
     std::memcpy(msg.group_id, group_id_.c_str(), group_id_.size() + 1);
     msg.state = state;
@@ -321,6 +322,7 @@ PDFusionScheduleCoordinator::packet(int64_t epoch, int64_t phase, const PDFusion
 void PDFusionScheduleCoordinator::validate(const Packet& msg, int rank, int64_t epoch, int64_t phase) const {
     if (msg.magic != Packet{}.magic || msg.rank != rank || msg.epoch != epoch || msg.phase != phase
         || msg.decode_steps != decode_steps_ || msg.rank_count != rank_count_ || msg.mtp_tokens != mtp_tokens_
+        || msg.spec_mode != spec_mode_
         || !(msg.cadence_config == cadence_config_) || std::memcmp(msg.group_id, packet(0, 0, {}).group_id, 64) != 0) {
         fail("group/rank/epoch/phase/config mismatch");
     }
@@ -338,16 +340,21 @@ PDFusionScheduleCoordinator::PDFusionScheduleCoordinator(std::string           g
                                                          int                   startup_timeout_ms,
                                                          int                   rank_count,
                                                          int                   mtp_tokens,
-                                                         PDFusionCadenceConfig cadence_config):
+                                                         PDFusionCadenceConfig cadence_config,
+                                                         std::optional<PDFusionSpecMode> spec_mode):
     group_id_(std::move(group_id)),
     rank_(rank),
     rank_count_(rank_count),
     mtp_tokens_(mtp_tokens),
+    spec_mode_(resolveCoordinatedSpecMode(mtp_tokens, spec_mode)),
     decode_steps_(cadence_config.adaptive ? 1 : decode_steps),
     cadence_config_(cadence_config),
     timeout_ms_(timeout_ms) {
     cadence_config_.validate();
-    if ((rank_count != 2 && rank_count != 4 && rank_count != 8) || rank < 0 || rank >= rank_count || mtp_tokens < 0 || mtp_tokens > 4
+    if ((rank_count != 2 && rank_count != 4 && rank_count != 8) || rank < 0 || rank >= rank_count
+        || !((spec_mode_ == PDFusionSpecMode::NONE && mtp_tokens == 0)
+             || (spec_mode_ == PDFusionSpecMode::MTP && mtp_tokens >= 1 && mtp_tokens <= kMaxCoordinatedMtpTokens)
+             || (spec_mode_ == PDFusionSpecMode::DSPARK && mtp_tokens >= 1 && mtp_tokens <= kMaxCoordinatedDSparkTokens))
         || group_id_.empty() || group_id_.size() > 63
         || group_id_.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")
                != std::string::npos
