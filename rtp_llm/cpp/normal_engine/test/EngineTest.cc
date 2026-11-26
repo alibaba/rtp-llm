@@ -76,7 +76,7 @@ TEST_F(NormalEngineTest, testAdaptiveAutomaticallySelectsCoordinatorWithoutLegac
     fifo.pdfusion_coord_group_id    = "adaptive-selection-unit-test";
     fifo.pdfusion_coord_mode        = "off";
     fifo.pdfusion_scheduler_mode    = "";
-    for (int ranks : {2, 4}) {
+    for (int ranks : {2, 4, 8}) {
         parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = ranks;
         for (const auto& ratio : {"", "0", "7", "1/7", "invalid"}) {
             fifo.decode_prefill_ratio = ratio;
@@ -120,6 +120,13 @@ TEST_F(NormalEngineTest, testDisabledAdaptivePreservesFifoRatioAndExplicitCadenc
     ASSERT_NE(coordinated, nullptr);
     EXPECT_EQ(coordinated->cadenceConfig().adaptive, 0);
     EXPECT_EQ(coordinated->decode_steps_, 7);
+    parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = 8;
+    engine->initScheduler();
+    EXPECT_NE(dynamic_cast<PDFusionCoordinatedScheduler*>(engine->scheduler_.get()), nullptr);
+    for (int ranks : {6, 16}) {
+        parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = ranks;
+        EXPECT_THROW(engine->initScheduler(), std::exception);
+    }
 }
 
 TEST_F(NormalEngineTest, testFakePrefillParticipatesAsContextWhileDecodeRemainsDecode) {

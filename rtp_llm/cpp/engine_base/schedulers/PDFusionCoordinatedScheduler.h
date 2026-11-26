@@ -77,7 +77,7 @@ private:
     PDFusionCadenceConfig                        cadence_config_;
     PDFusionGlobalCadence                        cadence_;
     const int64_t                                max_context_batch_size_;
-    std::array<PDFusionPreparedState, 4>         final_commits_{};
+    PDFusionPreparedStates         final_commits_{};
     int64_t                                      epoch_ = 0, prepared_epoch_ = 0, committed_epoch_ = 0;
     bool                                         model_completed_  = true;
     PDFusionPlan                                 plan_             = PDFusionPlan::IDLE;

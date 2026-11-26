@@ -6484,7 +6484,7 @@ TEST_F(FIFOSchedulerTest, testCoordAdaptiveBudgetDelaysNewAdmissionAndPaysActual
         EXPECT_FALSE(f.scheduler->prefillAdmissionAllowed());
         EXPECT_EQ(f.cache->freeBlocksNum(), free);
         EXPECT_EQ(waiting->curBlocksNum(), 0);
-        std::array<PDFusionPreparedState, 4> states;
+        PDFusionPreparedStates states;
         states.fill(state);
         EXPECT_EQ(f.scheduler->cadence_.choose(states), PDFusionPlan::DECODE);
         ASSERT_EQ(f.scheduler->commitLocal(epoch, PDFusionPlan::DECODE).size(), 1);
@@ -6523,7 +6523,7 @@ TEST_F(FIFOSchedulerTest, testCoordAdaptiveBudgetKeepsAsyncLoadAndReadyReservati
     EXPECT_FALSE(f.scheduler->prefillAdmissionAllowed());
     EXPECT_EQ(state.loading, 1);
     EXPECT_EQ(state.ready_prefill, 0);
-    std::array<PDFusionPreparedState, 4> states;
+    PDFusionPreparedStates states;
     states.fill(state);
     f.scheduler->cadence_.choose(states);
     f.scheduler->commitLocal(2, PDFusionPlan::DECODE);
@@ -6589,7 +6589,7 @@ TEST_F(FIFOSchedulerTest, testCoordUntimedReservationFlushesOnlyAfterRunBoundDra
     ASSERT_EQ(state.ready_prefill, 1);
     EXPECT_EQ(state.draining, 0);
     const auto                           free = f.cache->freeBlocksNum();
-    std::array<PDFusionPreparedState, 4> peers{};
+    PDFusionPreparedStates peers{};
     for (auto& peer : peers)
         peer.ready_decode = 1;
     peers[0]                 = state;
@@ -6732,6 +6732,27 @@ TEST_F(FIFOSchedulerTest, testCoordStopReleasesCacheReadyReservationAfterJoin) {
     ASSERT_TRUE(f.scheduler->finalizeStop().ok());
     EXPECT_TRUE(f.scheduler->empty());
     EXPECT_EQ(f.cache->freeBlocksNum(), free);
+}
+
+TEST_F(FIFOSchedulerTest, testCoordAdaptiveEightRankAllReadyAndDrain) {
+    PDFusionGlobalCadence  cadence(2, 8, {1, 64, 50, 1000});
+    cadence.finish(PDFusionPlan::PREFILL, 1);
+    PDFusionPreparedStates states{};
+    for (int rank = 0; rank < 8; ++rank) {
+        states[rank].ready_decode = 10;
+        if (rank < 7) {
+            states[rank].ready_prefill = 1;
+        }
+    }
+    EXPECT_EQ(cadence.choose(states), PDFusionPlan::DECODE);
+    states[7].ready_prefill = 1;
+    EXPECT_EQ(cadence.choose(states), PDFusionPlan::PREFILL);
+    EXPECT_STREQ(cadence.decision().reason, "all_ready");
+    states[7].ready_prefill = 0;
+    states[7].draining      = 1;
+    EXPECT_EQ(cadence.choose(states), PDFusionPlan::PREFILL);
+    EXPECT_EQ(cadence.decision().drain_mask, 128);
+    EXPECT_STREQ(cadence.decision().reason, "drain");
 }
 
 }  // namespace rtp_llm

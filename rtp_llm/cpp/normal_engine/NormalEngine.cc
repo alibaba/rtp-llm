@@ -336,7 +336,7 @@ void NormalEngine::initScheduler() {
     if (cadence_config.usesCoordinator(fifo.pdfusion_coord_mode, fifo.pdfusion_scheduler_mode)) {
         RTP_LLM_CHECK_WITH_INFO(
             pd_sep_config.role_type == RoleType::PDFUSION && parallelism_config.tp_size == 1
-                && (parallelism_config.dp_size == 2 || parallelism_config.dp_size == 4)
+                && (parallelism_config.dp_size == 2 || parallelism_config.dp_size == 4 || parallelism_config.dp_size == 8)
                 && parallelism_config.ep_size == parallelism_config.dp_size && parallelism_config.pp_size == 1
                 && parallelism_config.world_size == parallelism_config.dp_size
                 && parallelism_config.local_world_size == parallelism_config.dp_size
@@ -344,7 +344,7 @@ void NormalEngine::initScheduler() {
                 && (!propose_params_ || propose_params_->sp_type == SP_TYPE_MTP)
                 && !ffn_disaggregate_config.enable_ffn_disaggregate && !runtime_config.use_batch_decode_scheduler
                 && !fifo.prefill_async_scheduling && !deviceInputEnabled(),
-            "global cadence requires single-host synchronous TP1/DP2/EP2 or TP1/DP4/EP4 PDFUSION");
+            "global cadence requires single-host synchronous TP1/DP2/EP2, TP1/DP4/EP4, or TP1/DP8/EP8 PDFUSION");
         auto* normal = dynamic_cast<NormalExecutor*>(executor_.get());
         auto* mtp    = dynamic_cast<MtpExecutor*>(executor_.get());
         RTP_LLM_CHECK_WITH_INFO(
