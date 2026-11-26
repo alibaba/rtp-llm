@@ -9,6 +9,7 @@
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionScheduleCoordinator.h"
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
@@ -110,8 +111,11 @@ public:
                                                             int64_t                             max_accept_length);
 
     bool supportsCoordinatedSchedule() const {
-        return !is_block_draft_ && propose_step_ >= 1 && propose_step_ <= 4 && !useStreamAsync() && !useDropBroadSync()
-               && !useAsyncDeviceState() && !useDeviceInput();
+        return propose_step_ >= 1
+               && (is_block_draft_ ? (!is_dflash_ && propose_step_ <= kMaxCoordinatedDSparkTokens)
+                                   : propose_step_ <= kMaxCoordinatedMtpTokens)
+               && !useStreamAsync() && !useDropBroadSync() && !useAsyncDeviceState() && !useAsyncPrepare()
+               && !useDeviceInput();
     }
 
 protected:

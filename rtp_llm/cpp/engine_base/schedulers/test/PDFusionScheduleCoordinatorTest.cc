@@ -32,7 +32,8 @@ public:
     }
     std::vector<Child> children;
 };
-uint64_t runRank(int rank, const std::string& id, const std::string& scenario, int rank_count = 4, int mtp_tokens = 0) {
+uint64_t runRank(int rank, const std::string& id, const std::string& scenario, int rank_count = 4, int mtp_tokens = 0,
+                 std::optional<PDFusionSpecMode> spec_mode = std::nullopt) {
     if (scenario == "late" && rank == rank_count - 1) {
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
@@ -62,7 +63,8 @@ uint64_t runRank(int rank, const std::string& id, const std::string& scenario, i
         600,
         scenario == "rank_count_mismatch" && rank == rank_count - 1 ? (rank_count == 2 ? 4 : 2) : rank_count,
         scenario == "mtp_mismatch" && rank == rank_count - 1 ? (mtp_tokens + 1) % 5 : mtp_tokens,
-        peer_config);
+        peer_config,
+        scenario == "spec_mode_mismatch" && rank == rank_count - 1 ? PDFusionSpecMode::DSPARK : spec_mode);
     PDFusionGlobalCadence cadence(2, rank_count, config);
     uint64_t              digest = 0;
     for (int64_t epoch = 1; epoch <= 100; ++epoch) {
@@ -149,7 +151,8 @@ uint64_t runRank(int rank, const std::string& id, const std::string& scenario, i
     }
     return digest;
 }
-void exercise(const std::string& scenario, bool success, int rank_count = 4, int mtp_tokens = 0) {
+void exercise(const std::string& scenario, bool success, int rank_count = 4, int mtp_tokens = 0,
+              std::optional<PDFusionSpecMode> spec_mode = std::nullopt) {
     ProcessGroup group;
     const auto   id =
         "coord-test-" + std::to_string(::getpid()) + "-" + std::to_string(Clock::now().time_since_epoch().count());
@@ -167,7 +170,8 @@ void exercise(const std::string& scenario, bool success, int rank_count = 4, int
                                             id + (scenario == "wrong_run" && i == rank_count - 1 ? "-other" : ""),
                                             scenario,
                                             rank_count,
-                                            mtp_tokens);
+                                            mtp_tokens,
+                                            spec_mode);
                 const auto written = ::write(pipefd[1], &digest, sizeof(digest));
                 _exit(written == static_cast<ssize_t>(sizeof(digest)) ? 0 : 99);
             } catch (...) {
@@ -302,6 +306,12 @@ TEST(PDFusionScheduleCoordinatorTest, InvalidRankCountAndMtpWidthFailBeforeConne
     }
     EXPECT_THROW(PDFusionScheduleCoordinator("invalid", 2, 7, 150, 600, 2, 1), std::runtime_error);
     EXPECT_THROW(PDFusionScheduleCoordinator("invalid", 0, 7, 150, 600, 2, 5), std::runtime_error);
+    for (const auto& entry : {std::pair{PDFusionSpecMode::NONE, 1}, std::pair{PDFusionSpecMode::MTP, 0},
+                              std::pair{PDFusionSpecMode::MTP, 5}, std::pair{PDFusionSpecMode::DSPARK, 0},
+                              std::pair{PDFusionSpecMode::DSPARK, 9}, std::pair{static_cast<PDFusionSpecMode>(99), 1}}) {
+        EXPECT_THROW(PDFusionScheduleCoordinator("invalid", 0, 7, 150, 600, 2, entry.second, {}, entry.first),
+                     std::runtime_error);
+    }
 }
 
 PDFusionCadenceConfig adaptiveConfig(int64_t window = 64) {
@@ -719,3 +729,17 @@ TEST(PDFusionScheduleCoordinatorTest, AdaptivePlanIgnoresLegacyNWhileDisabledCad
     EXPECT_EQ(legacy.choose(states), PDFusionPlan::PREFILL);
     EXPECT_THROW(PDFusionGlobalCadence(0), std::runtime_error);
 }
+
+namespace rtp_llm {
+TEST(PDFusionScheduleCoordinatorDSparkTest, WidthsAndHandshake) {
+    for (int ranks : {4, 8}) {
+        for (int width : {1, 3, 5, 8}) {
+            for (const auto& scenario : {"normal", "late", "adaptive", "adaptive_multibatch", "adaptive_drain"}) {
+                SCOPED_TRACE(::testing::Message() << ranks << " " << width << " " << scenario);
+                exercise(scenario, true, ranks, width, PDFusionSpecMode::DSPARK);
+            }
+        }
+        exercise("spec_mode_mismatch", false, ranks, 3, PDFusionSpecMode::MTP);
+    }
+}
+}  // namespace rtp_llm

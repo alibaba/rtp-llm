@@ -428,7 +428,7 @@ void NormalEngine::initScheduler() {
                 && parallelism_config.world_size == parallelism_config.dp_size
                 && parallelism_config.local_world_size == parallelism_config.dp_size
                 && !parallelism_config.prefill_cp_config.is_enabled()
-                && (!propose_params_ || (isMTPEagle() && !isDSpark()))
+                && (!propose_params_ || isMTPEagle())
                 && !runtime_config.use_batch_decode_scheduler && fifo.prefill_chunk_size == 0
                 && !deviceInputEnabled(),
             "global cadence requires single-host synchronous TP1/DP2/EP2, TP1/DP4/EP4, or TP1/DP8/EP8 PDFUSION without chunked prefill");
@@ -436,7 +436,7 @@ void NormalEngine::initScheduler() {
         auto* mtp    = dynamic_cast<MtpExecutor*>(executor_.get());
         RTP_LLM_CHECK_WITH_INFO(
             (normal && normal->supportsCoordinatedSchedule()) || (mtp && mtp->supportsCoordinatedSchedule()),
-            "global cadence requires synchronous host dispatch; MTP supports one through four draft tokens");
+            "global cadence requires synchronous host dispatch; MTP supports 1..4 and dense DSpARK supports 1..8 draft tokens");
         RTP_LLM_CHECK_WITH_INFO(!fifo.pdfusion_coord_group_id.empty(),
                                 "global cadence requires an internally initialized control group");
         scheduler_.reset(
@@ -447,7 +447,9 @@ void NormalEngine::initScheduler() {
                                              resource_context_.cache_manager,
                                              metrics_reporter_,
                                              propose_params_ ? static_cast<int>(sp_config.gen_num_per_cycle) : 0,
-                                             cadence_config));
+                                             cadence_config,
+                                             !propose_params_ ? PDFusionSpecMode::NONE :
+                                                 (isDSpark() ? PDFusionSpecMode::DSPARK : PDFusionSpecMode::MTP)));
         RTP_LLM_LOG_INFO("create global PDFUSION cadence scheduler, group=%s", fifo.pdfusion_coord_group_id.c_str());
         return;
     }
