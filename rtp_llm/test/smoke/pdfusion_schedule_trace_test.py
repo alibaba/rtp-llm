@@ -347,6 +347,36 @@ class TraceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "configuration mismatch"):
             validate_cadence(steps, 1)
 
+    def test_eight_rank_alignment_and_adaptive_cadence(self):
+        lines = []
+        for line in fixture(1):
+            for offset in (0, 4):
+                rank = int(line.split("rank=")[1].split()[0])
+                line8 = line.replace(f"rank={rank} ", f"rank={rank + offset} ")
+                if "event=begin" in line8:
+                    line8 = line8.replace(
+                        "epoch_scope=local_model_order global_plan=local",
+                        "epoch_scope=global_control global_plan=prefill",
+                    )
+                    line8 += " ready_prefill=1 ready_decode=128 oldest_ready_us=0 decode_unserved_us=0 ready_mask=255 commit_mask=255 prepare_us=1 control_us=1 commit_us=1"
+                lines.append(line8)
+        steps, metadata = align(lines, "test", ranks=8)
+        self.assertEqual(metadata["rank_begin_counts"], [1] * 8)
+        self.assertEqual(summarize(steps)["prefill_present"]["prefill_rank_hist"], {8: 1})
+        with self.assertRaisesRegex(ValueError, "global masks"):
+            align([line.replace("ready_mask=255", "ready_mask=256") for line in lines], "test", ranks=8)
+        rows = [dict(rank=i, epoch_scope="global_control", global_plan="prefill",
+                     ready_prefill=1, ready_decode=128, oldest_ready_us=0, decode=0, prefill=1,
+                     cadence_adaptive=1, decode_window=64, low_water_pct=50,
+                     prefill_max_wait_ms=0, min_decode_share_pct=0, decode_peak=128,
+                     low_decode_mask=0, cadence_reason="all_ready", local_draining=0, drain_mask=0)
+                for i in range(8)]
+        self.assertEqual(validate_cadence([rows], None)["reasons"], {"all_ready": 1})
+        for row in rows:
+            row.update(ready_prefill=int(row["rank"] == 0), prefill=int(row["rank"] == 0),
+                       local_draining=int(row["rank"] == 7), drain_mask=128, cadence_reason="drain")
+        self.assertEqual(validate_cadence([rows], None)["reasons"], {"drain": 1})
+
     def test_two_rank_global_trace_rejects_inactive_mask_bits(self):
         lines = [
             line.replace("ready_mask=15", "ready_mask=3").replace(
