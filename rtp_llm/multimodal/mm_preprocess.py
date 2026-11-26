@@ -9,7 +9,6 @@ import os
 import signal
 import threading
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Set, Tuple
 
@@ -70,15 +69,6 @@ def _reset_download_region(token) -> None:
     from internal_source.rtp_llm.utils.download_proxy import current_download_region
 
     current_download_region.reset(token)
-
-
-@contextmanager
-def download_region(region):
-    token = _set_download_region(region)
-    try:
-        yield
-    finally:
-        _reset_download_region(token)
 
 
 class _PreprocessTaskError(Exception):

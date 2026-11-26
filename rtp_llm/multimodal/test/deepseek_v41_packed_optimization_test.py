@@ -6,7 +6,6 @@ by the operator. No golden is written or adjusted. Run only via Bazel GPU lock.
 
 import hashlib
 import importlib.util
-import json
 import os
 import unittest
 from pathlib import Path
@@ -36,7 +35,6 @@ class PackedOptimizationTest(unittest.TestCase):
         self.assertEqual(os.environ.get("GPU_COUNT"), "1")
         self.assertEqual(os.environ.get("WORLD_SIZE"), "1")
         torch.cuda.set_device(0)
-        os.sched_setaffinity(0, set(range(64, 72)))
         torch.set_num_threads(8)
         snapshot = Path(os.environ["DSV41_PACKED_REFERENCE"])
         digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
@@ -65,7 +63,6 @@ class PackedOptimizationTest(unittest.TestCase):
             Image.fromarray(pixels[:800, :600]), model.processor_config
         )
         images.append(_RuntimeImage(patches.cuda(), h, w))
-        rows = []
 
         def forward(parts, grids):
             return packed_vision.forward_packed(
@@ -80,28 +77,17 @@ class PackedOptimizationTest(unittest.TestCase):
 
         def check(actual, expected, label):
             self.assertEqual(len(actual), len(expected))
-            errors, mismatches = [], []
             for got, want in zip(actual, expected):
                 self.assertEqual(got.shape, want.shape)
                 self.assertEqual(got.dtype, want.dtype)
                 self.assertTrue(torch.isfinite(got).all())
-                errors.append(float((got.float() - want.float()).abs().max()))
-                mismatches.append(
-                    int(
-                        (
-                            got.contiguous().view(torch.uint8)
-                            != want.contiguous().view(torch.uint8)
-                        ).sum()
-                    )
+                self.assertTrue(
+                    torch.equal(
+                        got.contiguous().view(torch.uint8),
+                        want.contiguous().view(torch.uint8),
+                    ),
+                    label,
                 )
-            record = {
-                "case": label,
-                "max_abs_error": max(errors),
-                "different_bytes": sum(mismatches),
-            }
-            rows.append(record)
-            print(json.dumps(record), flush=True)
-            self.assertEqual(sum(mismatches), 0, label)
 
         for order in ([0], [0, 1], [0, 2, 1], [0, 1] * 64):
             batch = [images[i] for i in order]
@@ -153,22 +139,6 @@ class PackedOptimizationTest(unittest.TestCase):
                 self.assertEqual(graph.stats()["replays"], 1)
                 self.assertEqual(graph.stats()["eager"], 2)
                 self.assertEqual(graph.stats()["pending"], 1)
-                print(
-                    json.dumps(
-                        {
-                            "graph": graph.stats(),
-                            "peak_bytes": torch.cuda.max_memory_allocated(),
-                        }
-                    ),
-                    flush=True,
-                )
-        destination = Path(os.environ["DSV41_OPTIMIZATION_GATE_OUTPUT"])
-        with destination.open("x") as stream:
-            json.dump(
-                {"status": "PASS", "reference_sha256": digest, "cases": rows},
-                stream,
-                indent=2,
-            )
 
 
 if __name__ == "__main__":

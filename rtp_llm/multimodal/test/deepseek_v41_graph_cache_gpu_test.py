@@ -31,7 +31,6 @@ class GraphCacheGPUExactTest(unittest.TestCase):
         self.assertEqual(os.environ.get("GPU_COUNT"), "1")
         self.assertEqual(os.environ.get("WORLD_SIZE"), "1")
         torch.cuda.set_device(0)
-        os.sched_setaffinity(0, set(range(64, 72)))
         torch.set_num_threads(8)
         torch.manual_seed(20261021)
         # Match the installed, pinned optional backends used by the existing

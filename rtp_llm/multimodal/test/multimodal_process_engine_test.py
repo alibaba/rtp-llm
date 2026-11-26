@@ -918,6 +918,12 @@ class MMProcessEngineGpuBatchTest(TestCase):
             [list(_DEFAULT_CONFIG) for _ in range(n)],
         )
 
+    def test_prefetch_fill_follows_configured_budget(self):
+        for budget in (0, 1):
+            with self.subTest(budget=budget):
+                engine, _ = self._make_engine(gpu_prefetch_batches=budget)
+                self.assertIs(engine._scheduler._prefetch_fill_batch, bool(budget))
+
     def test_typed_images_receive_cost_estimates_and_split_at_budget(self):
         from rtp_llm.multimodal.multimodal_mixins.multimodal_common import (
             MMWorkEstimate,
@@ -934,7 +940,7 @@ class MMProcessEngineGpuBatchTest(TestCase):
                 return MMWorkEstimate(input_patches=3)
 
             def embedding(self, data, **kwargs):
-                value = torch.tensor([[float(data[0])]])
+                value = torch.tensor([[float(data)]])
                 return value, value.clone(), value.flatten()
 
         engine, part = self._make_engine(part=TypedPart())
@@ -1592,6 +1598,21 @@ class EmptyEmbeddingResultTest(TestCase):
                 hash_op.assert_not_called()
 
 
+class BlockingEmbeddingCompute:
+    def __init__(self):
+        self.started = threading.Event()
+        self.done = threading.Event()
+        self.release = threading.Event()
+        self.started_urls = []
+
+    def __call__(self, mm_inputs, cache_key, entry, *args, **kwargs):
+        self.started_urls.append(mm_inputs[0].url)
+        self.started.set()
+        self.release.wait(timeout=5)
+        entry.complete((torch.tensor(0), None))
+        self.done.set()
+
+
 class AsyncSubmitGetEmbeddingTest(TestCase):
     def test_waiters_cannot_observe_ready_before_hash_publication(self):
         engine = self._make_engine()
@@ -2093,36 +2114,13 @@ class AsyncSubmitGetEmbeddingTest(TestCase):
 
     def test_cancel_request_removes_only_queued_work(self):
         engine = self._make_engine(vit_concurrency=1, vit_max_queue_size=1)
-        release = threading.Event()
-        first_started = threading.Event()
-        first_done = threading.Event()
-        started_urls = []
-
-        def blocked_compute(
-            mm_inputs,
-            cache_key,
-            entry,
-            request_id=0,
-            user_id="",
-            service_name="",
-            external_request_id="",
-            *,
-            deadline,
-            region=None,
-            input_inspection_enabled=None,
-        ):
-            started_urls.append(mm_inputs[0].url)
-            first_started.set()
-            release.wait(timeout=5)
-            entry.complete((torch.tensor(0), None))
-            first_done.set()
-
-        engine._async_compute = blocked_compute
+        compute = BlockingEmbeddingCompute()
+        engine._async_compute = compute
         running = self._make_input("fake://cancel-running")
         queued = self._make_input("fake://cancel-queued")
         try:
             engine.async_submit([running], request_id=101)
-            self.assertTrue(first_started.wait(timeout=2))
+            self.assertTrue(compute.started.wait(timeout=2))
             engine.async_submit([queued], request_id=102)
             self.assertEqual(engine.get_inflight_input_count(), 2)
 
@@ -2133,48 +2131,25 @@ class AsyncSubmitGetEmbeddingTest(TestCase):
             self.assertEqual(engine.cancel_queued_request(101), 0)
             self.assertEqual(engine.get_inflight_input_count(), 1)
 
-            release.set()
-            self.assertTrue(first_done.wait(timeout=5))
-            self.assertEqual(started_urls, [running.url])
+            compute.release.set()
+            self.assertTrue(compute.done.wait(timeout=5))
+            self.assertEqual(compute.started_urls, [running.url])
             running_entry = engine._embedding_cache.peek(running.cache_key())
             self.assertIsNotNone(running_entry)
             self.assertTrue(running_entry.is_done)
         finally:
-            release.set()
+            compute.release.set()
             engine.stop()
 
     def test_cancel_keeps_queued_work_owned_by_another_request(self):
         engine = self._make_engine(vit_concurrency=1, vit_max_queue_size=1)
-        release = threading.Event()
-        first_started = threading.Event()
-        first_done = threading.Event()
-        started_urls = []
-
-        def blocked_compute(
-            mm_inputs,
-            cache_key,
-            entry,
-            request_id=0,
-            user_id="",
-            service_name="",
-            external_request_id="",
-            *,
-            deadline,
-            region=None,
-            input_inspection_enabled=None,
-        ):
-            started_urls.append(mm_inputs[0].url)
-            first_started.set()
-            release.wait(timeout=5)
-            entry.complete((torch.tensor(0), None))
-            first_done.set()
-
-        engine._async_compute = blocked_compute
+        compute = BlockingEmbeddingCompute()
+        engine._async_compute = compute
         running = self._make_input("fake://shared-running")
         shared = self._make_input("fake://shared-queued")
         try:
             engine.async_submit([running], request_id=201)
-            self.assertTrue(first_started.wait(timeout=2))
+            self.assertTrue(compute.started.wait(timeout=2))
             engine.async_submit([shared], request_id=202)
             engine.async_submit([shared], request_id=203)
             self.assertEqual(engine.get_inflight_input_count(), 2)
@@ -2186,11 +2161,11 @@ class AsyncSubmitGetEmbeddingTest(TestCase):
             self.assertEqual(engine.get_inflight_input_count(), 1)
             self.assertIsNone(engine._embedding_cache.peek(shared.cache_key()))
 
-            release.set()
-            self.assertTrue(first_done.wait(timeout=5))
-            self.assertEqual(started_urls, [running.url])
+            compute.release.set()
+            self.assertTrue(compute.done.wait(timeout=5))
+            self.assertEqual(compute.started_urls, [running.url])
         finally:
-            release.set()
+            compute.release.set()
             engine.stop()
 
     def test_already_cancelled_request_is_not_submitted(self):

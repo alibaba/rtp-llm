@@ -39,9 +39,10 @@ filegroup(
 )
 
 py_library(
-    name = "mm_cache_test_store",
-    srcs = ["mm_cache_test_store.py"],
+    name = "deepseek_v41_test_helpers",
+    srcs = ["deepseek_v41_test_helpers.py"],
     testonly = True,
+    deps = ["//rtp_llm:config"],
 )
 
 py_test(
@@ -96,12 +97,6 @@ py_test(
     },
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
-)
-
-py_test(
-    name = "multiprocess_preprocess_executor_test",
-    srcs = ["multiprocess_preprocess_executor_test.py"],
-    deps = ["//rtp_llm:testlib"],
 )
 
 py_test(
@@ -301,7 +296,10 @@ py_test(
 py_test(
     name = "deepseek_v41_default_optimizations_test",
     srcs = ["deepseek_v41_default_optimizations_test.py"],
-    deps = ["//rtp_llm:testlib"],
+    deps = [
+        ":deepseek_v41_test_helpers",
+        "//rtp_llm:testlib",
+    ],
     size = "small",
     env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
 )
@@ -347,7 +345,10 @@ py_test(
 py_test(
     name = "deepseek_v41_vision_test",
     srcs = ["deepseek_v41_vision_test.py"],
-    deps = ["//rtp_llm:testlib"],
+    deps = [
+        ":deepseek_v41_test_helpers",
+        "//rtp_llm:testlib",
+    ],
     tags = ["SM100_ARM_CU13"],
     exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
 )

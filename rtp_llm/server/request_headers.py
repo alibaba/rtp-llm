@@ -180,20 +180,3 @@ def extract_input_inspection_enabled(
     if directive in _INSPECTION_ENABLED_VALUES:
         return True
     return None
-
-
-def extract_qos_priority(input: Any) -> int:
-    """Use the same QoS priority for scheduling and Worker RPCs."""
-    headers = getattr(input, "headers", None)
-    if headers:
-        value = headers.get("x-dashscope-inner-qos-level")
-        if value is not None:
-            try:
-                return int(str(value).strip())
-            except (TypeError, ValueError):
-                pass
-    config = getattr(input, "generate_config", None)
-    priority = getattr(config, "qos_priority", None)
-    if priority is not None and priority > 0:
-        return priority
-    return 50

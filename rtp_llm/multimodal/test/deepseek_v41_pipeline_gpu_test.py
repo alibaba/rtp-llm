@@ -4,7 +4,6 @@ import json
 import os
 import sys
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -21,18 +20,33 @@ from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_vision impor
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.packed_graph import (
     PackedVisionGraph,
 )
+from rtp_llm.ops import MMPreprocessConfig, MultimodalInput
 from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 
 class PipelineGPUExactTest(unittest.TestCase):
+    def check_outputs(self, embeddings, expected, label):
+        self.assertEqual(len(embeddings), len(expected), label)
+        for actual, want in zip(embeddings, expected):
+            actual = actual.cpu()
+            self.assertEqual(actual.shape, want.shape, label)
+            self.assertEqual(actual.dtype, want.dtype, label)
+            self.assertTrue(torch.isfinite(actual).all(), label)
+            self.assertTrue(
+                torch.equal(
+                    actual.contiguous().view(torch.uint8),
+                    want.contiguous().view(torch.uint8),
+                ),
+                label,
+            )
+
     @torch.inference_mode()
     def test_tuning_large_batch_and_grouped_cpu_inputs(self):
-        """192-image eager/graph paths versus the explicit 128-image reference."""
+        """192-image eager/graph paths versus the explicit 126-image reference."""
         self.assertTrue(torch.cuda.is_available(), "GPU gate must not skip")
         self.assertEqual(os.environ.get("GPU_COUNT"), "1")
         self.assertEqual(os.environ.get("WORLD_SIZE"), "1")
         torch.cuda.set_device(0)
-        os.sched_setaffinity(0, set(range(64, 72)))
         torch.set_num_threads(8)
         checkpoint = os.environ["DSV41_VISUAL_CHECKPOINT"]
         model = DeepSeekV41VisionEmbedding(
@@ -52,11 +66,7 @@ class PipelineGPUExactTest(unittest.TestCase):
                 images.append(_DecodedImage(_rgb_tensor(image)))
         self.assertEqual(len(images), 2)
         media = [
-            SimpleNamespace(
-                url=path,
-                mm_type=MMUrlType.IMAGE,
-                mm_preprocess_config=SimpleNamespace(crop_positions=[]),
-            )
+            MultimodalInput(path, MMUrlType.IMAGE, torch.empty(0), MMPreprocessConfig())
             for path in paths
         ]
         decoded_group = model.preprocess_input(
@@ -68,7 +78,6 @@ class PipelineGPUExactTest(unittest.TestCase):
             self.assertTrue(torch.equal(got.rgb, want.rgb))
         count = 192
         sequence = images * (count // 2)
-        rows = []
 
         def baseline(items):
             graph = model._packed_graph
@@ -88,26 +97,11 @@ class PipelineGPUExactTest(unittest.TestCase):
                 model._packed_max_images = cap
                 model._packed_graph = graph
 
-        def check(got, expected, label):
-            flattened = []
-            for item in got:
-                flattened.extend(item[0] if isinstance(item[0], list) else [item[0]])
-            self.assertEqual(len(flattened), len(expected))
-            different = 0
-            for actual, want in zip(flattened, expected):
-                actual = actual.cpu()
-                self.assertEqual(actual.shape, want.shape)
-                self.assertEqual(actual.dtype, want.dtype)
-                self.assertTrue(torch.isfinite(actual).all())
-                different += int(
-                    (
-                        actual.contiguous().view(torch.uint8)
-                        != want.contiguous().view(torch.uint8)
-                    ).sum()
-                )
-            rows.append({"case": label, "different_bytes": different})
-            print(json.dumps(rows[-1]), flush=True)
-            self.assertEqual(different, 0, label)
+        def check_groups(outputs, expected, label):
+            embeddings = []
+            for group, *_ in outputs:
+                embeddings.extend(group if isinstance(group, list) else [group])
+            self.check_outputs(embeddings, expected, label)
 
         expected = baseline(sequence)
         model._packed_max_images = count
@@ -121,7 +115,7 @@ class PipelineGPUExactTest(unittest.TestCase):
             got = model.batched_embedding(
                 staged.data_list, [MMUrlType.IMAGE] * len(grouped)
             )
-            check(got, expected, "CPU_group2_upload_eager192_vs_old126_chunks")
+            check_groups(got, expected, "CPU_group2_upload_eager192_vs_old126_chunks")
         finally:
             staged.close()
         del got, staged
@@ -133,7 +127,7 @@ class PipelineGPUExactTest(unittest.TestCase):
             count,
         )
         got = model.batched_embedding(grouped, [MMUrlType.IMAGE] * len(grouped))
-        check(got, expected, "CPU_group2_graph192_vs_old126_chunks")
+        check_groups(got, expected, "CPU_group2_graph192_vs_old126_chunks")
         self.assertTrue(model.run_embedding_idle_work())
         changed = list(reversed(sequence))
         changed_expected = baseline(changed)
@@ -147,26 +141,15 @@ class PipelineGPUExactTest(unittest.TestCase):
             replay = model.batched_embedding(
                 staged.data_list, [MMUrlType.IMAGE] * len(changed_groups)
             )
-            check(replay, changed_expected, "CPU_group2_upload_graph192_changed_order")
-            check(got, expected, "prior_graph_outputs_owned")
+            check_groups(
+                replay, changed_expected, "CPU_group2_upload_graph192_changed_order"
+            )
+            check_groups(got, expected, "prior_graph_outputs_owned")
         finally:
             staged.close()
         self.assertEqual(model.packed_graph_stats()["captures"], 1)
         self.assertEqual(model.packed_graph_stats()["replays"], 1)
         self.assertEqual(model.input_transfer_stats()["budget_fallbacks"], 0)
-        with Path(os.environ["DSV41_PIPELINE_GATE_OUTPUT"]).open("x") as stream:
-            json.dump(
-                {
-                    "status": "PASS",
-                    "cases": rows,
-                    "graph": model.packed_graph_stats(),
-                    "transfer": model.input_transfer_stats(),
-                    "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
-                    "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
-                },
-                stream,
-                indent=2,
-            )
 
     @torch.inference_mode()
     def test_real_weights_rgb_handoff_and_patch_limited_graph(self):
@@ -174,7 +157,6 @@ class PipelineGPUExactTest(unittest.TestCase):
         self.assertEqual(os.environ.get("GPU_COUNT"), "1")
         self.assertEqual(os.environ.get("WORLD_SIZE"), "1")
         torch.cuda.set_device(0)
-        os.sched_setaffinity(0, set(range(64, 72)))
         torch.set_num_threads(8)
         checkpoint = os.environ["DSV41_VISUAL_CHECKPOINT"]
         model = DeepSeekV41VisionEmbedding(
@@ -193,7 +175,6 @@ class PipelineGPUExactTest(unittest.TestCase):
                 images.append(_DecodedImage(_rgb_tensor(image)))
         self.assertEqual(len(images), 2)
         images.append(_DecodedImage(images[0].rgb[:192, :224].contiguous()))
-        rows = []
 
         def reference(batch):
             return [
@@ -203,23 +184,8 @@ class PipelineGPUExactTest(unittest.TestCase):
                 )
             ]
 
-        def check(got, want, label):
-            self.assertEqual(len(got), len(want))
-            mismatches = 0
-            for actual, expected in zip(got, want):
-                actual = actual[0].cpu()
-                self.assertEqual(actual.shape, expected.shape)
-                self.assertEqual(actual.dtype, expected.dtype)
-                self.assertTrue(torch.isfinite(actual).all())
-                mismatches += int(
-                    (
-                        actual.contiguous().view(torch.uint8)
-                        != expected.contiguous().view(torch.uint8)
-                    ).sum()
-                )
-            rows.append({"case": label, "different_bytes": mismatches})
-            print(json.dumps(rows[-1]), flush=True)
-            self.assertEqual(mismatches, 0, label)
+        def check(outputs, expected, label):
+            self.check_outputs([item[0] for item in outputs], expected, label)
 
         for order in ([0, 1], [0, 2, 1], [0, 1] * 63):
             batch = [images[index] for index in order]
@@ -285,15 +251,6 @@ class PipelineGPUExactTest(unittest.TestCase):
         self.assertEqual(stats["replays"], 1)
         self.assertEqual(stats["eager"], 2)
         self.assertEqual(stats["pending"], 1)
-        report = {
-            "status": "PASS",
-            "cases": rows,
-            "graph": stats,
-            "transfer": model.input_transfer_stats(),
-            "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
-        }
-        with Path(os.environ["DSV41_PIPELINE_GATE_OUTPUT"]).open("x") as stream:
-            json.dump(report, stream, indent=2)
 
 
 if __name__ == "__main__":
