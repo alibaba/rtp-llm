@@ -83,6 +83,94 @@ void FIFOScheduler::fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector)
 
 std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
 FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
+    return std::move(enqueueGroupImpl(streams, std::nullopt, {})).value();
+}
+
+FIFOScheduler::PrefillRefillCapacity
+FIFOScheduler::prefillRefillCapacity(int max_waiting_streams, int max_streams, size_t releasing_streams) {
+    std::lock_guard<std::mutex> lock(lock_);
+    return prefillRefillCapacityUnderLock(max_waiting_streams, max_streams, releasing_streams);
+}
+
+FIFOScheduler::PrefillRefillCapacity
+FIFOScheduler::prefillRefillCapacityUnderLock(int max_waiting_streams, int max_streams, size_t releasing_streams) const {
+    if (stop_) {
+        return {0, 0, 0, 0};
+    }
+
+    const size_t waiting = waiting_streams_.size() + cache_ready_streams_.size() + loading_cache_streams_.size()
+                           + extraOnflightStreams();
+    const size_t batch_limit = cp_force_single_prefill_ ? 1 : max_generate_batch_size_;
+    const size_t waiting_limit =
+        max_waiting_streams > 0 ? std::min(batch_limit, static_cast<size_t>(max_waiting_streams)) : batch_limit;
+    // The refill window has room for at most one running and one queued batch.
+    // HTTP concurrency counts a different lifecycle, including remote Decode.
+    const size_t native_total_limit = batch_limit + waiting_limit;
+    const size_t total_limit =
+        max_streams > 0 ? std::min(native_total_limit, static_cast<size_t>(max_streams)) : native_total_limit;
+    const size_t occupied = waiting + running_streams_.size();
+    const auto headroom = [waiting_limit, total_limit](size_t queued, size_t total) {
+        if (queued >= waiting_limit || total >= total_limit) {
+            return size_t{0};
+        }
+        return std::min(waiting_limit - queued, total_limit - total);
+    };
+
+    const size_t released = std::min(releasing_streams, running_streams_.size());
+    const bool next_can_run = released > 0 && released == running_streams_.size();
+    size_t ready_tokens = 0;
+    size_t next_tokens = 0;
+    size_t next_count = 0;
+    const auto measure_ready = [&](const auto& streams, bool can_dequeue) {
+        for (const auto& stream : streams) {
+            if (!stream->isContextStream() || stream->hasError()) {
+                continue;
+            }
+            const auto tokens = prefillTokenCostWithoutCache(stream);
+            ready_tokens += tokens;
+            if (can_dequeue && next_count < batch_limit &&
+                (max_batch_tokens_without_cache_ == 0 || next_tokens < max_batch_tokens_without_cache_)) {
+                next_tokens += tokens;
+                ++next_count;
+            }
+        }
+    };
+    const bool group_ready = loadingGroupReady();
+    measure_ready(cache_ready_streams_, next_can_run && !group_ready);
+    for (const auto& group : loading_cache_group_queue_) {
+        if (std::all_of(group.begin(), group.end(), [](const auto& stream) {
+                return stream->getStatus() == StreamState::RUNNING;
+            })) {
+            measure_ready(group, next_can_run && &group == &loading_cache_group_queue_.front());
+        }
+    }
+
+    const auto compute_room = [this](size_t ready) {
+        // Zero on the wire means no token target. Keep a filled target out of
+        // the wire protocol so the Worker issues no grant for that window.
+        return max_batch_tokens_without_cache_ == 0
+                   ? int64_t{0}
+                   : ready < max_batch_tokens_without_cache_
+                         ? static_cast<int64_t>(max_batch_tokens_without_cache_ - ready)
+                         : int64_t{-1};
+    };
+    return {headroom(waiting, occupied),
+            headroom(waiting - next_count, occupied - released),
+            compute_room(ready_tokens),
+            compute_room(ready_tokens - next_tokens)};
+}
+
+absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+FIFOScheduler::enqueuePrefillRefill(const vector<GenerateStreamPtr>& streams,
+                                     int max_waiting_streams, int max_streams,
+                                     const std::function<bool()>& can_commit) {
+    return enqueueGroupImpl(streams, std::make_pair(max_waiting_streams, max_streams), can_commit);
+}
+
+absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+FIFOScheduler::enqueueGroupImpl(const vector<GenerateStreamPtr>& streams,
+                               std::optional<std::pair<int, int>> refill_bounds,
+                               const std::function<bool()>& can_commit) {
     RTP_LLM_PROFILE_FUNCTION();
     if (hasMixedExecutionModes(streams)) {
         for (const auto& stream : streams) {
@@ -90,7 +178,7 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
                 stream->reportError(ErrorCode::INVALID_PARAMS, kMixedForceBatchGroupError);
             }
         }
-        return {std::vector<bool>(streams.size(), false), streams};
+        return std::make_pair(std::vector<bool>(streams.size(), false), streams);
     }
 
     std::vector<bool> enqueue_successes;
@@ -106,7 +194,7 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
     }
 
     if (valid_streams.empty()) {
-        return {std::move(enqueue_successes), streams};
+        return std::make_pair(std::move(enqueue_successes), streams);
     }
 
     const bool exceeds_inited_kv_limit =
@@ -122,6 +210,15 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
     }
     {
         std::lock_guard<std::mutex> lock(lock_);
+        if (refill_bounds) {
+            const auto [max_waiting_streams, max_streams] = *refill_bounds;
+            if (valid_streams.size() > prefillRefillCapacityUnderLock(max_waiting_streams, max_streams, 0).available) {
+                return absl::ResourceExhaustedError("Prefill refill capacity changed before scheduler admission");
+            }
+            if (can_commit && !can_commit()) {
+                return absl::CancelledError("Prefill refill expired before scheduler admission");
+            }
+        }
         const auto                  enqueue_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         for (auto& stream : valid_streams) {
             stream->recordSchedulerEnqueueTime(enqueue_time_us);
@@ -135,7 +232,7 @@ FIFOScheduler::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
         schedule_trigger_ = true;
     }
     cond_.notify_all();
-    return {std::move(enqueue_successes), streams};
+    return std::make_pair(std::move(enqueue_successes), streams);
 }
 
 bool FIFOScheduler::evaluateRunningBatch(const ScheduleRuntime&   schedule_runtime,

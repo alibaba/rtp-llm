@@ -4166,6 +4166,38 @@ TEST_F(FIFOSchedulerTest, fullBudgetPrefillOnlyDoesNotMixWithGeneration) {
     }
 }
 
+TEST_F(FIFOSchedulerTest, refillForecastDoesNotReleaseHardCapacity) {
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeReadinessResources(32, 1, RoleType::PREFILL, 2);
+    ASSERT_TRUE(cache_manager->init());
+    PDSepConfig pd_sep_config;
+    pd_sep_config.role_type = RoleType::PREFILL;
+    FIFOScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, ParallelismConfig{}, ModelSpecificConfig{}, cache_manager);
+    auto first = makeStream({1, 2}, model_config, runtime_config, resource_context, 0);
+    auto second = makeStream({3, 4}, model_config, runtime_config, resource_context, 0);
+
+    ASSERT_EQ(scheduler.enqueueGroup({first}).first, std::vector<bool>({true}));
+    ASSERT_NO_FATAL_FAILURE(verifyOnlyScheduledStream(scheduler, first));
+    const auto capacity = scheduler.prefillRefillCapacity(2, 1, /*releasing_streams=*/1);
+    EXPECT_EQ(capacity.available, 0);
+    EXPECT_EQ(capacity.after_forward, 1);
+    const auto early = scheduler.enqueuePrefillRefill({second}, 2, 1);
+    EXPECT_EQ(early.status().code(), absl::StatusCode::kResourceExhausted);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
+
+    first->reportEvent(StreamEvents::GenerateDone);
+    ASSERT_TRUE(scheduler.schedule().ok());
+    ASSERT_EQ(scheduler.runningStreamsSize(), 0);
+    const auto cancelled = scheduler.enqueuePrefillRefill({second}, 1, /*max_streams=*/-1, [] { return false; });
+    EXPECT_EQ(cancelled.status().code(), absl::StatusCode::kCancelled);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
+    const auto admitted = scheduler.enqueuePrefillRefill({second}, 1, /*max_streams=*/-1);
+    ASSERT_TRUE(admitted.ok());
+    EXPECT_EQ(admitted->first, std::vector<bool>({true}));
+    EXPECT_EQ(scheduler.prefillRefillCapacity(1, /*max_streams=*/-1).available, 0);
+}
+
 TEST_F(FIFOSchedulerTest, prefillShapeLimitAppliesToOrdinaryAndGroupAdmission) {
     auto verify_admission = [](bool grouped) {
         CacheConfig cache_config  = makeMhaCacheConfig(1, 21, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);

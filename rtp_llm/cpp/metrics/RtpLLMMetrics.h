@@ -369,6 +369,9 @@ public:
     int64_t step_latency_us = 0;
     // Start-to-start interval between non-empty executor calls; zero skips the first sample.
     int64_t step_interval_us = 0;
+    // End-to-start interval between consecutive non-empty executor calls.
+    int64_t step_gap_us = -1;
+    int64_t prefill_refill_ready_wait_us = -1;
 };
 
 class RtpLLMEngineMetrics: public kmonitor::MetricsGroup {
@@ -379,6 +382,8 @@ public:
 public:
     kmonitor::MutableMetric* step_latency_us_metric  = nullptr;
     kmonitor::MutableMetric* step_interval_us_metric = nullptr;
+    kmonitor::MutableMetric* step_gap_us_metric      = nullptr;
+    kmonitor::MutableMetric* prefill_refill_ready_wait_us_metric = nullptr;
 
 private:
     AUTIL_LOG_DECLARE();

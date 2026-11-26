@@ -15,6 +15,8 @@ import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.testfixture.WorkerStatusResponse;
+import org.flexlb.testfixture.WorkerStatusTestFixtures;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -26,10 +28,12 @@ import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -38,9 +42,14 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /** Concurrency contracts at the final, threaded Prefill scheduling boundary. */
@@ -53,6 +62,80 @@ class WorkerBatcherSchedulingTest {
         for (WorkerBatcher runtime : runtimes) {
             assertNull(runtime.stopAndAwait());
         }
+    }
+
+    @Test
+    @Timeout(10)
+    void prefillGrantCommitsOneBatchAndKeepsTheCollectionWindowWhenUnderfilled() throws Exception {
+        FlexlbConfig config = fixedConfig();
+        config.getScheduler().getDecision().setMaxPredictedExecutionMs(0L);
+        config.getDispatcher().setPredictivePrefillRefill(true);
+        WorkerStatus status = stableStatus();
+        when(status.getRole()).thenReturn(RoleType.PREFILL);
+        PrefillEndpoint endpoint = stableEndpoint(status);
+        DeliveryStrategy delivery = mock(DeliveryStrategy.class);
+        WorkerBatcher runtime = runningRuntime(config, endpoint, delivery);
+        WorkerStatus observer = WorkerStatus.createDiscovered(RoleType.PREFILL, "test", "127.0.0.1", 8080, 8090, null);
+        WorkerStatusResponse report = new WorkerStatusResponse();
+        report.setRole(RoleType.PREFILL);
+        report.setRunningQueryLen(1);
+        runtime.ownedState().reconcileHeartbeat(WorkerStatusTestFixtures.observation(observer, report));
+        record GrantedBatch(long grantId, List<ScheduledRequest> items) { }
+        var sent = new LinkedBlockingQueue<GrantedBatch>();
+        BiFunction<List<ScheduledRequest>, Long, DeliveryStrategy.Transaction> deliveryFor = (group, grantId) -> {
+            var transaction = mock(DeliveryStrategy.Transaction.class);
+            when(transaction.items()).thenReturn(group);
+            when(transaction.commitUnderLock()).thenAnswer(ignored -> {
+                group.forEach(item -> assertTrue(runtime.ownedState().terminalizeActiveUnderLock(item)));
+                return null;
+            });
+            doAnswer(ignored -> {
+                sent.add(new GrantedBatch(grantId, group));
+                return null;
+            }).when(transaction).handoff(any(), org.mockito.ArgumentMatchers.anyInt(), any());
+            return transaction;
+        };
+        when(delivery.prepareWithPrefillRefill(anyList(), any(), any(), anyLong(), anyLong()))
+                .thenAnswer(call -> deliveryFor.apply(call.getArgument(0), call.getArgument(3)));
+        when(delivery.prepare(anyList(), any(), any()))
+                .thenAnswer(call -> deliveryFor.apply(call.getArgument(0), 0L));
+
+        long enqueuedAtMs = System.currentTimeMillis();
+        ScheduledRequest first = item(config, endpoint, 1L, 50, enqueuedAtMs);
+        ScheduledRequest second = item(config, endpoint, 2L, 50, enqueuedAtMs);
+        ScheduledRequest third = item(config, endpoint, 3L, 50, enqueuedAtMs);
+        assertTrue(runtime.offer(first));
+        assertTrue(runtime.offer(second));
+        assertTrue(runtime.offer(third));
+        awaitCondition(() -> "Waiting for Prefill refill grant".equals(runtime.waitDiagnostics().get("cause")));
+        verify(delivery, never()).prepare(anyList(), any(), any());
+        verify(delivery, never()).prepareWithPrefillRefill(anyList(), any(), any(), anyLong(), anyLong());
+
+        runtime.applyPrefillRefillGrant(1L, 2, 1L);
+        assertEquals(new GrantedBatch(1L, List.of(first)), sent.poll(2, TimeUnit.SECONDS));
+        runtime.applyPrefillRefillGrant(1L, 2, 0L);
+        assertNull(sent.poll(100, TimeUnit.MILLISECONDS), "replayed grant must not dispatch");
+        runtime.applyPrefillRefillGrant(2L, 2, 0L);
+        assertEquals(new GrantedBatch(2L, List.of(second, third)), sent.poll(2, TimeUnit.SECONDS));
+        assertTrue(runtime.captureQueueSnapshot().items().isEmpty());
+
+        ScheduledRequest fourth = item(config, endpoint, 4L, 50, System.currentTimeMillis());
+        ScheduledRequest fifth = item(config, endpoint, 5L, 50, System.currentTimeMillis());
+        assertTrue(runtime.offer(fourth));
+        runtime.applyPrefillRefillGrant(3L, 2, 0L);
+        awaitCondition(() -> "Prefill collection window".equals(runtime.waitDiagnostics().get("cause")));
+        assertNull(sent.poll(100, TimeUnit.MILLISECONDS), "a grant with room should collect another request");
+        assertTrue(runtime.offer(fifth));
+        assertEquals(new GrantedBatch(3L, List.of(fourth, fifth)), sent.poll(2, TimeUnit.SECONDS));
+
+        ScheduledRequest sixth = item(config, endpoint, 6L, 50, System.currentTimeMillis());
+        ScheduledRequest seventh = item(config, endpoint, 7L, 50, System.currentTimeMillis());
+        assertTrue(runtime.offer(sixth));
+        assertTrue(runtime.offer(seventh));
+        awaitCondition(() -> "Waiting for Prefill refill grant".equals(runtime.waitDiagnostics().get("cause")));
+        report.setRunningQueryLen(0);
+        runtime.ownedState().reconcileHeartbeat(WorkerStatusTestFixtures.observation(observer, report));
+        assertEquals(new GrantedBatch(0L, List.of(sixth, seventh)), sent.poll(2, TimeUnit.SECONDS));
     }
 
     @Test

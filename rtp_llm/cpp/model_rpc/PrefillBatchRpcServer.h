@@ -3,8 +3,10 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -135,6 +137,10 @@ public:
     grpc::Status
     EnqueueBatch(grpc::ServerContext* context, const EnqueueBatchRequestPB* request, EnqueueBatchResponsePB* response);
 
+    grpc::Status AwaitPrefillRefill(grpc::ServerContext* context,
+                                    const PrefillRefillRequestPB* request,
+                                    PrefillRefillGrantPB* response);
+
     virtual grpc::Status
     EnqueueGroup(grpc::ServerContext* context, const EnqueueGroupRequestPB* request, EnqueueBatchResponsePB* response);
 
@@ -167,13 +173,27 @@ private:
         std::shared_ptr<DeferredPrefillContext> deferred;
     };
 
+    using RefillClock = std::chrono::steady_clock;
+
+    struct RefillGrant {
+        uint64_t                id;
+        size_t                  max_requests;
+        int                     max_waiting_streams;
+        int                     max_streams;
+        RefillClock::time_point issued_at;
+        RefillClock::time_point expires_at;
+    };
+
     // ---- EnqueueGroup phases (mirror GenerateStreamCall's linear structure) ----
     // Validate and copy inputs. Fills `slots`; returns the status to
     // propagate (OK with empty slots means "nothing to run", the caller returns immediately).
     grpc::Status
     admitGroup(const EnqueueGroupRequestPB* request, EnqueueBatchResponsePB* response, std::vector<BatchSlot>& slots);
     // Prepare and enqueue the group synchronously; ACK only streams admitted by the scheduler.
-    grpc::Status acceptGroup(std::vector<BatchSlot> slots, EnqueueBatchResponsePB* response);
+    grpc::Status acceptGroup(std::vector<BatchSlot> slots,
+                             EnqueueBatchResponsePB* response,
+                             grpc::ServerContext* context,
+                             const RefillGrant* grant);
     void         buildSlotContexts(std::vector<BatchSlot>& slots);
     // prepareAllocateResource-with-retry per slot on prepare_resource_worker_pool_.
     std::vector<PrepareResult> prepareGroup(std::vector<BatchSlot>& slots);
@@ -183,10 +203,19 @@ private:
                                                     int64_t                 retry_interval_ms = 1);
     // engine_->enqueueMultiple for the stored slots. Scheduler rejections are removed from the context map and written
     // to response; admitted slots remain for publication.
-    grpc::Status enqueueGroupStreams(std::vector<ReadySlot>& ready_slots, EnqueueBatchResponsePB* response);
+    grpc::Status enqueueGroupStreams(std::vector<ReadySlot>& ready_slots,
+                                     EnqueueBatchResponsePB* response,
+                                     const RefillGrant* grant,
+                                     const std::function<bool()>& can_commit);
     std::shared_ptr<DeferredPrefillContext> storeSlot(BatchSlot& slot, EnqueueBatchResponsePB* response);
     void                                    publishSlot(ReadySlot& ready_slot, EnqueueBatchResponsePB* response);
     void rejectSlot(ReadySlot& ready_slot, const grpc::Status& status, EnqueueBatchResponsePB* response);
+    grpc::Status waitForRefillAdmission(std::vector<ReadySlot>& ready_slots,
+                                        EnqueueBatchResponsePB* response,
+                                        grpc::ServerContext* context,
+                                        const RefillGrant& grant,
+                                        RefillClock::time_point deadline);
+    void observeRefillPreparation(RefillClock::duration duration, bool granted);
 
     // ---- Batch infrastructure ----
     void initThreadPools();
@@ -197,6 +226,13 @@ private:
     std::atomic<bool>                          stopping_{false};
     autil::ThreadPoolBasePtr                   prepare_resource_worker_pool_;
     std::unique_ptr<PriorityCancelExecutor>    priority_cancel_executor_;
+    std::atomic<bool>                         refill_requested_{false};
+    std::mutex                                refill_mutex_;
+    std::optional<RefillGrant>                refill_grant_;
+    uint64_t                                  next_refill_grant_id_;
+    bool                                      refill_waiter_ = false;
+    bool                                      refill_staging_ = false;
+    std::optional<RefillClock::duration>      refill_lead_;
 };
 
 }  // namespace rtp_llm

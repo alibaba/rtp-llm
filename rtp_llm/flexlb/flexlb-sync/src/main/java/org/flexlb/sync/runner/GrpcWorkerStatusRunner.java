@@ -1,6 +1,7 @@
 package org.flexlb.sync.runner;
 
 import org.flexlb.balance.endpoint.EndpointRegistry;
+import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.balance.endpoint.WorkerEndpoint;
 import org.flexlb.cache.service.CacheAwareService;
 import org.flexlb.dao.master.EndpointTrace;
@@ -323,6 +324,9 @@ public class GrpcWorkerStatusRunner implements Runnable {
                 }
             }
 
+            if (ep instanceof PrefillEndpoint prefill) {
+                prefill.watchPrefillRefill(engineGrpcService);
+            }
             reportSuccessfulStatus(
                     observation,
                     startTime,

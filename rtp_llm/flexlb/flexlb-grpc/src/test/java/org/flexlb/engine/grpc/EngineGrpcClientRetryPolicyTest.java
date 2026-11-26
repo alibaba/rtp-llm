@@ -77,6 +77,12 @@ class EngineGrpcClientRetryPolicyTest {
     }
 
     @Test
+    void refillGrantCannotBeReplayedByTransportRetry() {
+        assertFalse(EngineGrpcClient.retriesBrokenConnections(
+                AbstractGrpcClient.ServiceType.PREFILL_REFILL));
+    }
+
+    @Test
     void retryPolicyChangeDoesNotDisableReadOnlyRpcRetries() {
         assertTrue(EngineGrpcClient.retriesBrokenConnections(
                 AbstractGrpcClient.ServiceType.WORKER_STATUS));

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <list>
 #include <optional>
 
@@ -33,6 +34,22 @@ public:
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
     enqueueGroup(const std::vector<GenerateStreamPtr>& streams) override;
 
+    struct PrefillRefillCapacity {
+        size_t  available;
+        size_t  after_forward;
+        int64_t compute_tokens;
+        int64_t compute_tokens_after_forward;
+    };
+
+    PrefillRefillCapacity prefillRefillCapacity(int max_waiting_streams,
+                                                int max_streams,
+                                                size_t releasing_streams = 0);
+    absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+    enqueuePrefillRefill(const std::vector<GenerateStreamPtr>& streams,
+                         int max_waiting_streams,
+                         int max_streams,
+                         const std::function<bool()>& can_commit = {});
+
     absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override;
 
 public:
@@ -43,6 +60,14 @@ public:
     std::vector<EngineScheduleInfo::TaskInfo> waitingTaskList() override;
 
 private:
+    PrefillRefillCapacity prefillRefillCapacityUnderLock(int max_waiting_streams,
+                                                         int max_streams,
+                                                         size_t releasing_streams) const;
+    absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+    enqueueGroupImpl(const std::vector<GenerateStreamPtr>& streams,
+                     std::optional<std::pair<int, int>> refill_bounds,
+                     const std::function<bool()>& can_commit);
+
     using StreamGroup      = std::list<GenerateStreamPtr>;
     using StreamGroupQueue = std::list<StreamGroup>;
 

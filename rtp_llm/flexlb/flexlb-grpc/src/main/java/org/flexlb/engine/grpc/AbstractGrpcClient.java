@@ -76,7 +76,9 @@ public abstract class AbstractGrpcClient implements CustomNameResolver.Listener 
             for (ServiceType serviceType : ServiceType.values()) {
                 String serviceKey = createKey(ip, grpcPort, serviceType);
                 boolean contained = currentKeys.remove(serviceKey);
-                if (!contained) {
+                // Refill is opt-in and Prefill-only. Retain an opened channel,
+                // but let the first actual watch create it.
+                if (!contained && serviceType != ServiceType.PREFILL_REFILL) {
                     addedKeys.add(serviceKey);
                 }
             }
@@ -350,6 +352,7 @@ public abstract class AbstractGrpcClient implements CustomNameResolver.Listener 
         MULTIMODAL_WORKER_STATUS("multimodal_worker", "GetWorkerStatus"),
         MULTIMODAL_CACHE_STATUS("multimodal_cache", "GetCacheStatus"),
         BATCH_ENQUEUE("batch_enqueue", "EnqueueBatch"),
+        PREFILL_REFILL("prefill_refill", "AwaitPrefillRefill"),
         // AutoTPM Cancel: single-shot engine cancel, reuses
         // the pooled channel of the target engine worker.
         ENGINE_CANCEL("engine_cancel", "Cancel");

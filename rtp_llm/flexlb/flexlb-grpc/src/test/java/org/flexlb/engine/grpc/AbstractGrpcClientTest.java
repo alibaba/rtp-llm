@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,19 +26,39 @@ import static org.mockito.Mockito.when;
 class AbstractGrpcClientTest {
 
     @Test
-    void address_update_manages_all_rpc_service_types() {
+    void address_update_prewarms_the_default_rpc_channels() {
         TestGrpcClient client = new TestGrpcClient();
 
         client.onAddressUpdate(List.of("10.0.0.1:8080"));
 
         for (AbstractGrpcClient.ServiceType serviceType : AbstractGrpcClient.ServiceType.values()) {
-            assertTrue(client.hasChannel("10.0.0.1", 8081, serviceType));
+            assertEquals(serviceType != AbstractGrpcClient.ServiceType.PREFILL_REFILL,
+                    client.hasChannel("10.0.0.1", 8081, serviceType));
         }
-        assertEquals(AbstractGrpcClient.ServiceType.values().length, client.channelCount());
+        assertEquals(AbstractGrpcClient.ServiceType.values().length - 1, client.channelCount());
 
         client.onAddressUpdate(List.of("10.0.0.1:8080"));
 
-        assertEquals(AbstractGrpcClient.ServiceType.values().length, client.channelCount());
+        assertEquals(AbstractGrpcClient.ServiceType.values().length - 1, client.channelCount());
+    }
+
+    @Test
+    void discovery_retains_a_lazily_opened_refill_channel_until_the_worker_leaves() {
+        TestGrpcClient client = new TestGrpcClient();
+        var refill = AbstractGrpcClient.ServiceType.PREFILL_REFILL;
+        client.onAddressUpdate(List.of("10.0.0.1:8080"));
+        var channel = mock(ManagedChannel.class);
+        var invoker = client.putInvokerIfAbsent(AbstractGrpcClient.createKey("10.0.0.1", 8081, refill), channel);
+
+        client.onAddressUpdate(List.of("10.0.0.1:8080", "10.0.0.2:8080"));
+        assertTrue(client.hasChannel("10.0.0.1", 8081, refill));
+        assertFalse(client.hasChannel("10.0.0.2", 8081, refill));
+        verify(channel, never()).shutdown();
+
+        client.onAddressUpdate(List.of("10.0.0.2:8080"));
+        assertFalse(client.hasChannel("10.0.0.1", 8081, refill));
+        assertEquals(AbstractGrpcClient.CloseReason.DISCOVERY_REMOVED, invoker.getCloseObservation().reason());
+        verify(channel).shutdown();
     }
 
     @Test

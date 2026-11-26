@@ -1108,6 +1108,7 @@ message EnqueueBatchRequestPB {
     // Lease between successful enqueue and FetchResponse attachment. Zero uses
     // the Prefill server default.
     int64 fetch_attach_timeout_ms = 3;
+    uint64 prefill_refill_grant_id = 4;
 }
 
 message EnqueueGroupInputPB {
@@ -1119,6 +1120,20 @@ message EnqueueGroupRequestPB {
     int32 dp_rank = 2;
     repeated EnqueueGroupInputPB requests = 3;
     int64 fetch_attach_timeout_ms = 4;
+    uint64 prefill_refill_grant_id = 5;
+}
+
+message PrefillRefillRequestPB {
+    // -1 uses the worker's own limit.
+    int32 max_waiting_streams = 1;
+    int32 max_streams = 2;
+}
+
+message PrefillRefillGrantPB {
+    // A grant authorizes one batch to use the worker's staging capacity.
+    uint64 grant_id = 1;
+    int32 max_requests = 2;
+    int64 compute_tokens = 3;
 }
 
 message EnqueueBatchSuccessPB {
@@ -1163,6 +1178,7 @@ message CancelResponsePB {
 
 service RpcService {
     rpc GetWorkerStatus(StatusVersionPB) returns (WorkerStatusPB);
+    rpc AwaitPrefillRefill(PrefillRefillRequestPB) returns (PrefillRefillGrantPB);
     rpc GetCacheStatus(CacheVersionPB) returns (CacheStatusPB);
     rpc GenerateStreamCall(GenerateInputPB) returns (stream GenerateOutputsPB);
     rpc BatchGenerateCall(BatchGenerateInputPB) returns (BatchGenerateOutputsPB);

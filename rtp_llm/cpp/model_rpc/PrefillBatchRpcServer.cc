@@ -2,6 +2,9 @@
 
 #include "autil/Scope.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
 #include "rtp_llm/cpp/utils/AtomicUtil.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
@@ -13,6 +16,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -150,6 +154,21 @@ int64_t batchErrorCode(const grpc::Status& status) {
 // need to cover the rolling dispatch/reconciliation window. Keeping the two
 // registries on the same bounded lifetime also prevents unbounded id history.
 constexpr int64_t kPriorityCancelRegistryTtlMs = 10 * 60 * 1000;
+
+constexpr auto kPrefillRefillPoll      = std::chrono::seconds(4);
+constexpr auto kPrefillRefillWait      = std::chrono::seconds(5);
+constexpr auto kPrefillRefillRecheck   = std::chrono::milliseconds(20);
+
+uint64_t firstRefillGrantId() {
+    // Leave 10 low bits for local grants while keeping restart IDs ordered in wall time.
+    const auto epoch = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return static_cast<uint64_t>(epoch) << 10;
+}
+
+bool rpcCancelled(grpc::ServerContext* context) {
+    return context != nullptr && (context->IsCancelled() || std::chrono::system_clock::now() >= context->deadline());
+}
 
 constexpr size_t kMaxTraceparentLength = 512;
 constexpr size_t kMaxTracestateLength  = 512;
@@ -856,7 +875,7 @@ size_t DeferredPrefillContextMap::size() const {
     return contexts_.size();
 }
 
-PrefillBatchRpcServer::PrefillBatchRpcServer() = default;
+PrefillBatchRpcServer::PrefillBatchRpcServer(): next_refill_grant_id_(firstRefillGrantId()) {}
 
 PrefillBatchRpcServer::~PrefillBatchRpcServer() {
     beginShutdown();
@@ -889,6 +908,8 @@ grpc::Status PrefillBatchRpcServer::init(const EngineInitParams&                
 void PrefillBatchRpcServer::beginShutdown() {
     if (!stopping_.exchange(true)) {
         deferred_contexts_->stopAccepting();
+        std::lock_guard<std::mutex> lock(refill_mutex_);
+        refill_grant_.reset();
     }
 }
 
@@ -922,6 +943,77 @@ void PrefillBatchRpcServer::initThreadPools() {
 // EnqueueBatch — single-DP adapter for EnqueueGroup
 // ---------------------------------------------------------------------------
 
+grpc::Status PrefillBatchRpcServer::AwaitPrefillRefill(grpc::ServerContext* context,
+                                                        const PrefillRefillRequestPB* request,
+                                                        PrefillRefillGrantPB* response) {
+    auto* normal_engine = dynamic_cast<NormalEngine*>(engine_.get());
+    auto* scheduler = normal_engine == nullptr ? nullptr : normal_engine->prefillRefillScheduler();
+    if (scheduler == nullptr || maga_init_params_.parallelism_config.dp_size != 1) {
+        return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Prefill refill requires single-DP Prefill");
+    }
+    const int max_waiting_streams = request->max_waiting_streams();
+    const int max_streams = request->max_streams();
+    if (max_waiting_streams < -1 || max_waiting_streams == 0 || max_streams < -1 || max_streams == 0) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Prefill refill stream limits must be positive or -1");
+    }
+    refill_requested_.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(refill_mutex_);
+        if (refill_waiter_) {
+            return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "Prefill refill already has a waiter");
+        }
+        refill_waiter_ = true;
+    }
+    autil::ScopeGuard release_waiter([this] {
+        std::lock_guard<std::mutex> lock(refill_mutex_);
+        refill_waiter_ = false;
+    });
+    const auto deadline = RefillClock::now() + kPrefillRefillPoll;
+    while (!stopping_.load() && !rpcCancelled(context)) {
+        const auto now = RefillClock::now();
+        if (now >= deadline) {
+            return grpc::Status::OK;
+        }
+        const auto forward = normal_engine->prefillForwardTiming();
+        const auto capacity =
+            scheduler->prefillRefillCapacity(max_waiting_streams, max_streams, forward.releasing_streams);
+        auto wait_time = kPrefillRefillRecheck;
+        {
+            std::lock_guard<std::mutex> lock(refill_mutex_);
+            if (refill_grant_ && refill_grant_->expires_at <= now) {
+                refill_grant_.reset();
+            }
+            if (!refill_staging_ && !refill_grant_ && !stopping_.load() && !rpcCancelled(context)) {
+                size_t available = capacity.available;
+                int64_t compute_tokens = capacity.compute_tokens;
+                if (refill_lead_ && forward.expected_end != RefillClock::time_point{}) {
+                    const auto remaining = forward.expected_end - now;
+                    if (remaining <= *refill_lead_) {
+                        available = capacity.after_forward;
+                        compute_tokens = capacity.compute_tokens_after_forward;
+                    } else {
+                        available = 0;
+                        wait_time = std::min(wait_time, std::max(std::chrono::milliseconds(1),
+                            std::chrono::ceil<std::chrono::milliseconds>(remaining - *refill_lead_)));
+                    }
+                }
+                if (available > 0 && compute_tokens >= 0) {
+                    available = std::min(available, static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+                    refill_grant_ = RefillGrant{
+                        next_refill_grant_id_++, available, max_waiting_streams, max_streams, now, now + kPrefillRefillWait};
+                    response->set_grant_id(refill_grant_->id);
+                    response->set_max_requests(static_cast<int32_t>(available));
+                    response->set_compute_tokens(compute_tokens);
+                    return grpc::Status::OK;
+                }
+            }
+        }
+        normal_engine->waitForPrefillForwardChange(forward.version, wait_time);
+    }
+    return stopping_.load() ? grpc::Status(grpc::StatusCode::UNAVAILABLE, "Prefill batch server is shutting down")
+                            : grpc::Status(grpc::StatusCode::CANCELLED, "Prefill refill wait cancelled");
+}
+
 grpc::Status PrefillBatchRpcServer::EnqueueBatch(grpc::ServerContext*         context,
                                                  const EnqueueBatchRequestPB* request,
                                                  EnqueueBatchResponsePB*      response) {
@@ -936,6 +1028,7 @@ grpc::Status PrefillBatchRpcServer::EnqueueBatch(grpc::ServerContext*         co
     group_request.set_batch_id(request->batch_id());
     group_request.set_dp_rank(local_dp_rank);
     group_request.set_fetch_attach_timeout_ms(request->fetch_attach_timeout_ms());
+    group_request.set_prefill_refill_grant_id(request->prefill_refill_grant_id());
     response->set_batch_id(request->batch_id());
 
     int                         input_count          = 0;
@@ -1000,7 +1093,7 @@ grpc::Status PrefillBatchRpcServer::EnqueueBatch(grpc::ServerContext*         co
 // EnqueueGroup — mirrors GenerateStreamCall: linear top level over named phases
 // ---------------------------------------------------------------------------
 
-grpc::Status PrefillBatchRpcServer::EnqueueGroup(grpc::ServerContext* /*context*/,
+grpc::Status PrefillBatchRpcServer::EnqueueGroup(grpc::ServerContext*         context,
                                                  const EnqueueGroupRequestPB* request,
                                                  EnqueueBatchResponsePB*      response) {
     RTP_LLM_PROFILE_FUNCTION();
@@ -1025,7 +1118,32 @@ grpc::Status PrefillBatchRpcServer::EnqueueGroup(grpc::ServerContext* /*context*
     std::vector<BatchSlot> slots;
     auto                   status = admitGroup(request, response, slots);
     if (status.ok() && !slots.empty()) {
-        status = acceptGroup(std::move(slots), response);
+        std::optional<RefillGrant> grant;
+        autil::ScopeGuard release_stage([this, &grant] {
+            if (grant) {
+                std::lock_guard<std::mutex> lock(refill_mutex_);
+                refill_staging_ = false;
+            }
+        });
+        if (request->prefill_refill_grant_id() != 0) {
+            std::lock_guard<std::mutex> lock(refill_mutex_);
+            if (!stopping_.load() && !rpcCancelled(context) && refill_grant_ &&
+                refill_grant_->id == request->prefill_refill_grant_id() && !refill_staging_) {
+                if (refill_grant_->expires_at > RefillClock::now() && slots.size() <= refill_grant_->max_requests) {
+                    grant = *refill_grant_;
+                    refill_staging_ = true;
+                }
+                refill_grant_.reset();
+            }
+        }
+        if (request->prefill_refill_grant_id() == 0 || grant) {
+            status = acceptGroup(std::move(slots), response, context, grant ? &*grant : nullptr);
+        } else {
+            for (const auto& slot : slots) {
+                addBatchError(response, slot.input->request_id(), grpc::StatusCode::RESOURCE_EXHAUSTED,
+                              "Prefill refill grant expired, unavailable, or too small");
+            }
+        }
     }
     const int response_size = response->successes_size() + response->errors_size();
     RTP_LLM_CHECK_WITH_INFO(response_size == request->requests_size(),
@@ -1094,7 +1212,11 @@ grpc::Status PrefillBatchRpcServer::admitGroup(const EnqueueGroupRequestPB* requ
     return grpc::Status::OK;
 }
 
-grpc::Status PrefillBatchRpcServer::acceptGroup(std::vector<BatchSlot> slots, EnqueueBatchResponsePB* response) {
+grpc::Status PrefillBatchRpcServer::acceptGroup(std::vector<BatchSlot> slots,
+                                                 EnqueueBatchResponsePB* response,
+                                                 grpc::ServerContext* context,
+                                                 const RefillGrant* grant) {
+    const auto preparation_started = RefillClock::now();
     buildSlotContexts(slots);
     auto prepare_results = prepareGroup(slots);
 
@@ -1152,7 +1274,43 @@ grpc::Status PrefillBatchRpcServer::acceptGroup(std::vector<BatchSlot> slots, En
         }
     }
 
-    auto enqueue_status = enqueueGroupStreams(ready_slots, response);
+    const auto preparation_finished = RefillClock::now();
+    if (!ready_slots.empty() && refill_requested_.load(std::memory_order_relaxed)) {
+        observeRefillPreparation(preparation_finished - (grant ? grant->issued_at : preparation_started),
+                                 grant != nullptr);
+    }
+    auto enqueue_status =
+        grant ? waitForRefillAdmission(ready_slots, response, context, *grant, preparation_started + kPrefillRefillWait)
+              : grpc::Status::OK;
+    if (enqueue_status.ok()) {
+        if (grant) {
+            enqueue_status = enqueueGroupStreams(ready_slots, response, grant, [this, context, preparation_started] {
+                return !stopping_.load() && !rpcCancelled(context)
+                       && RefillClock::now() < preparation_started + kPrefillRefillWait;
+            });
+        } else {
+            enqueue_status = enqueueGroupStreams(ready_slots, response, nullptr, {});
+        }
+    }
+    if (grant) {
+        const auto ready_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                      RefillClock::now() - preparation_finished).count();
+        if (metrics_reporter_ && enqueue_status.ok() && !ready_slots.empty()) {
+            try {
+                RtpLLMEngineMetricsCollector collector;
+                collector.prefill_refill_ready_wait_us = ready_wait_us;
+                metrics_reporter_->report<RtpLLMEngineMetrics, RtpLLMEngineMetricsCollector>(nullptr, &collector);
+            } catch (...) {
+                RTP_LLM_LOG_DEBUG("Failed to report Prefill refill ready wait");
+            }
+        }
+        RTP_LLM_LOG_DEBUG("Prefill refill grant=%llu grant_to_ready_us=%lld ready_to_admission_us=%lld admitted=%zu",
+                          static_cast<unsigned long long>(grant->id),
+                          static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                              preparation_finished - grant->issued_at).count()),
+                          static_cast<long long>(ready_wait_us),
+                          enqueue_status.ok() ? ready_slots.size() : size_t{0});
+    }
     if (!enqueue_status.ok()) {
         for (auto& ready_slot : ready_slots) {
             rejectSlot(ready_slot, enqueue_status, response);
@@ -1162,6 +1320,59 @@ grpc::Status PrefillBatchRpcServer::acceptGroup(std::vector<BatchSlot> slots, En
 
     for (auto& ready_slot : ready_slots) {
         publishSlot(ready_slot, response);
+    }
+    return grpc::Status::OK;
+}
+
+void PrefillBatchRpcServer::observeRefillPreparation(RefillClock::duration duration, bool granted) {
+    std::lock_guard<std::mutex> lock(refill_mutex_);
+    if (!refill_lead_) {
+        refill_lead_ = duration;
+    } else if (granted) {
+        // Blend only full grant-to-ready samples after bootstrap, including Master and wire latency.
+        *refill_lead_ += (duration - *refill_lead_) / 4;
+    }
+}
+
+grpc::Status PrefillBatchRpcServer::waitForRefillAdmission(std::vector<ReadySlot>& ready_slots,
+                                                           EnqueueBatchResponsePB* response,
+                                                           grpc::ServerContext* context,
+                                                           const RefillGrant& grant,
+                                                           RefillClock::time_point deadline) {
+    auto& normal_engine = static_cast<NormalEngine&>(*engine_);
+    auto& scheduler = *normal_engine.prefillRefillScheduler();
+    while (!ready_slots.empty()) {
+        if (stopping_.load()) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Prefill batch server is shutting down");
+        }
+        if (rpcCancelled(context)) {
+            return grpc::Status(grpc::StatusCode::CANCELLED, "Prefill refill enqueue cancelled");
+        }
+        if (RefillClock::now() >= deadline) {
+            return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "Prefill refill did not acquire scheduler room");
+        }
+
+        const int64_t now_us = currentTimeUs();
+        ready_slots.erase(std::remove_if(ready_slots.begin(), ready_slots.end(), [&](ReadySlot& slot) {
+            auto& prefill = *slot.deferred->context;
+            if (prefill.isPriorityPreempted()) {
+                rejectSlot(slot, preferPriorityPreemption(prefill, grpc::Status::OK), response);
+                return true;
+            }
+            if (prefill.request_timeout_ms > 0 &&
+                (now_us - prefill.request_begin_time_us) / 1000 >= prefill.request_timeout_ms) {
+                rejectSlot(slot, grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
+                                              "Request expired while waiting for Prefill refill"), response);
+                return true;
+            }
+            return false;
+        }), ready_slots.end());
+        const auto forward = normal_engine.prefillForwardTiming();
+        const auto capacity = scheduler.prefillRefillCapacity(grant.max_waiting_streams, grant.max_streams);
+        if (ready_slots.size() <= capacity.available) {
+            break;
+        }
+        normal_engine.waitForPrefillForwardChange(forward.version, kPrefillRefillRecheck);
     }
     return grpc::Status::OK;
 }
@@ -1335,7 +1546,9 @@ std::vector<PrefillBatchRpcServer::PrepareResult> PrefillBatchRpcServer::prepare
 }
 
 grpc::Status PrefillBatchRpcServer::enqueueGroupStreams(std::vector<ReadySlot>& ready_slots,
-                                                        EnqueueBatchResponsePB* response) {
+                                                        EnqueueBatchResponsePB* response,
+                                                        const RefillGrant* grant,
+                                                        const std::function<bool()>& can_commit) {
     if (ready_slots.empty()) {
         return grpc::Status::OK;
     }
@@ -1374,7 +1587,20 @@ grpc::Status PrefillBatchRpcServer::enqueueGroupStreams(std::vector<ReadySlot>& 
         }
     };
     try {
-        std::tie(enqueue_successes, streams) = engine_->enqueueMultiple(generate_inputs);
+        if (grant) {
+            auto& normal_engine = static_cast<NormalEngine&>(*engine_);
+            auto result = normal_engine.enqueuePrefillRefill(
+                generate_inputs, grant->max_waiting_streams, grant->max_streams, can_commit);
+            if (!result.ok()) {
+                mark_all_other_terminal();
+                const auto code =
+                    absl::IsCancelled(result.status()) ? grpc::StatusCode::CANCELLED : grpc::StatusCode::RESOURCE_EXHAUSTED;
+                return grpc::Status(code, result.status().ToString());
+            }
+            std::tie(enqueue_successes, streams) = std::move(result).value();
+        } else {
+            std::tie(enqueue_successes, streams) = engine_->enqueueMultiple(generate_inputs);
+        }
     } catch (const std::exception& e) {
         mark_all_other_terminal();
         return grpc::Status(grpc::StatusCode::INTERNAL, "enqueueMultiple exception: " + std::string(e.what()));

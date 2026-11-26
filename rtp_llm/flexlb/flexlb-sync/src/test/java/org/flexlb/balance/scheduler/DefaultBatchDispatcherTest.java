@@ -75,6 +75,35 @@ class DefaultBatchDispatcherTest {
     }
 
     @Test
+    void sendsTheExactPrefillRefillGrant() throws Exception {
+        long grantId = Long.MIN_VALUE + 17;
+        ScheduledRequest item = createScheduledRequest(17L, 500, 200, createPrefillEndpoint());
+        when(grpcClient.batchEnqueueAsync(anyString(), anyInt(), any()))
+                .thenReturn(CompletableFuture.completedFuture(ackResponse(91L, List.of(item.requestId()))));
+
+        reservePermit().submitWithPrefillRefill(grantId, System.nanoTime() + TimeUnit.SECONDS.toNanos(5),
+                sender -> sender.sendBatch(List.of(item), 91L, 100L, "refill_grant", callback));
+
+        assertTrue(callback.successLatch.await(2, TimeUnit.SECONDS));
+        var request = ArgumentCaptor.forClass(EngineRpcService.EnqueueBatchRequestPB.class);
+        verify(grpcClient).batchEnqueueAsync(anyString(), anyInt(), request.capture());
+        assertEquals(grantId, request.getValue().getPrefillRefillGrantId());
+    }
+
+    @Test
+    void expiredPrefillRefillGrantFailsBeforeTransport() throws Exception {
+        ScheduledRequest item = createScheduledRequest(17L, 500, 200, createPrefillEndpoint());
+        var completion = new CompletableFuture<DeliveryResult>();
+
+        reservePermit().submitWithPrefillRefill(17L, System.nanoTime(),
+                sender -> sender.sendBatch(List.of(item), 91L, 100L, "refill_grant",
+                        (request, result) -> completion.complete(result)));
+
+        assertEquals(DeliveryResult.Status.NOT_SENT, completion.get(2, TimeUnit.SECONDS).status());
+        verify(grpcClient, never()).batchEnqueueAsync(anyString(), anyInt(), any());
+    }
+
+    @Test
     void dispatchPreservesDistinctPerRequestTraceContextsInOneBatch() throws Exception {
         assertDispatchedTraceContexts(true, false);
     }

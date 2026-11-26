@@ -22,6 +22,15 @@ public interface DeliveryStrategy {
             PrefillTimePredictor.Evaluator evaluator,
             OptionalLong plannedPredictionMs);
 
+    default Transaction prepareWithPrefillRefill(
+            List<ScheduledRequest> candidates,
+            PrefillTimePredictor.Evaluator evaluator,
+            OptionalLong plannedPredictionMs,
+            long grantId,
+            long grantUsableUntilNanos) {
+        throw new IllegalStateException("Prefill refill grants require batch delivery");
+    }
+
     /**
      * Pure planning duration for an exact group. The return value keeps
      * fractional milliseconds so GroupPlanner can compare exact boundaries.

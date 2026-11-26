@@ -129,6 +129,7 @@ public class EngineGrpcClient extends AbstractGrpcClient {
 
     static boolean retriesBrokenConnections(ServiceType serviceType) {
         return serviceType != ServiceType.BATCH_ENQUEUE
+                && serviceType != ServiceType.PREFILL_REFILL
                 && serviceType != ServiceType.ENGINE_CANCEL;
     }
 
@@ -467,6 +468,18 @@ public class EngineGrpcClient extends AbstractGrpcClient {
     public CompletableFuture<EngineRpcService.EnqueueBatchResponsePB> batchEnqueueAsync(
             String ip, int port, EngineRpcService.EnqueueBatchRequestPB request) {
         return batchEnqueueAsync(ip, port, request, enqueueTimeoutMillis);
+    }
+
+    public CompletableFuture<EngineRpcService.PrefillRefillGrantPB> awaitPrefillRefillAsync(
+            String ip, int port, EngineRpcService.PrefillRefillRequestPB request, long timeoutMs) {
+        // The endpoint generation owns this watch, including when a request starts it.
+        Context previous = Context.ROOT.attach();
+        try {
+            return executeGrpcCallAsync(ip, port, stub -> stub.getRpcServiceFutureStub().awaitPrefillRefill(request),
+                    timeoutMs, ServiceType.PREFILL_REFILL);
+        } finally {
+            Context.ROOT.detach(previous);
+        }
     }
 
     public CompletableFuture<EngineRpcService.EnqueueBatchResponsePB> batchEnqueueAsync(String ip, int port, EngineRpcService.EnqueueBatchRequestPB request, long requestTimeoutMs) {

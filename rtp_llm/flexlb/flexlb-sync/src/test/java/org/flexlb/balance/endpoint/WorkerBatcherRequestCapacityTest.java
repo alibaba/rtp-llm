@@ -371,6 +371,35 @@ class WorkerBatcherRequestCapacityTest {
     }
 
     @Test
+    void refillReservationUsesWorkerWaitingPermissionAndKeepsMasterBatchLimit() {
+        FlexlbConfig config = productionConfig();
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(2);
+        try (Fixture fixture = fixture(config)) {
+            PrefillEndpoint endpoint = fixture.endpoint;
+            WorkerStatusResponse report = new WorkerStatusResponse();
+            report.setWaitingQueryLen(2);
+            EndpointTestSupport.applyStatus(endpoint, report).run();
+            ScheduledRequest head = item(config, endpoint, 1);
+            ScheduledRequest tail = item(config, endpoint, 2);
+            assertTrue(EndpointTestSupport.offer(endpoint, head));
+            assertTrue(EndpointTestSupport.offer(endpoint, tail));
+
+            assertFalse(endpoint.batchAdmissionAvailability(1).isAvailable());
+            assertTrue(endpoint.batchAdmissionAvailability(1, 7L).isAvailable());
+            var result = endpoint.reserveBatch(head, 1L, 1, 7L);
+            assertEquals(PrefillState.CapacityStatus.ACQUIRED, result.status());
+            try (var reservation = result.reservation()) {
+                assertTrue(reservation.tryReserveAdditionalWaitingSlot());
+                assertFalse(endpoint.batchAdmissionAvailability(1, 8L).isAvailable());
+                assertEquals(PrefillState.CapacityStatus.CAPACITY_FULL,
+                        endpoint.reserveBatch(tail, 2L, 1, 8L).status());
+            }
+            assertTrue(endpoint.batchAdmissionAvailability(1, 8L).isAvailable());
+            assertFalse(endpoint.batchAdmissionAvailability(1).isAvailable());
+        }
+    }
+
+    @Test
     void defaultBatchLimitAllowsTwoReservationsAndReopensAfterRelease() {
         FlexlbConfig config = productionConfig();
         try (Fixture fixture = fixture(config)) {

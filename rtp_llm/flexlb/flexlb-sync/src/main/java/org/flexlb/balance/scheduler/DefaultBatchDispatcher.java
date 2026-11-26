@@ -1,6 +1,7 @@
 package org.flexlb.balance.scheduler;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
@@ -267,8 +268,13 @@ public class DefaultBatchDispatcher {
      * the batch grouping uses (per-item envelope bound) plus outer framing.
      * Never parses or copies GenerateInput payloads.
      */
-    private static long wireSizeUpperBound(List<ScheduledRequest> items) {
-        long total = 16L; // batch_id + outer framing
+    static long batchFramingBytes(long grantId) {
+        return 16L + (grantId == 0L ? 0L : CodedOutputStream.computeUInt64Size(
+                EngineRpcService.EnqueueBatchRequestPB.PREFILL_REFILL_GRANT_ID_FIELD_NUMBER, grantId));
+    }
+
+    private static long wireSizeUpperBound(List<ScheduledRequest> items, long grantId) {
+        long total = batchFramingBytes(grantId);
         for (ScheduledRequest item : items) {
             total += item.batchPayloadSizeUpperBound();
         }
@@ -322,6 +328,12 @@ public class DefaultBatchDispatcher {
 
         @Override
         public void submit(BatchDeliveryStrategy.Delivery delivery) {
+            submitWithPrefillRefill(0L, 0L, delivery);
+        }
+
+        @Override
+        public void submitWithPrefillRefill(
+                long grantId, long grantUsableUntilNanos, BatchDeliveryStrategy.Delivery delivery) {
             Objects.requireNonNull(delivery, "delivery");
             if (!phase.compareAndSet(
                     PermitPhase.PREPARED, PermitPhase.SUBMITTED)) {
@@ -344,11 +356,15 @@ public class DefaultBatchDispatcher {
                         // handoff) also leaves no completion behind, so the
                         // permit must be settled after delivery.run returns.
                         delivery.run((items, batchId, predictedMs, reason, observer) -> {
+                            if (grantId != 0L && grantUsableUntilNanos - System.nanoTime() <= 0L) {
+                                failItems(items, batchId, "Prefill refill grant expired before send", observer);
+                                return;
+                            }
                             // Byte-budget admission: charge the frozen
                             // wire-size before any serialization. A rejection
                             // here is pre-send by construction: nothing was
                             // serialized, so NOT_SENT is the honest outcome.
-                            long bytes = wireSizeUpperBound(items);
+                            long bytes = wireSizeUpperBound(items, grantId);
                             if (!tryChargeBytes(bytes)) {
                                 Logger.warn(
                                         "EnqueueBatch byte budget exhausted; failing batch {} ({}B > budget {}B, in-flight {}B) as NOT_SENT",
@@ -361,7 +377,7 @@ public class DefaultBatchDispatcher {
                                 settleIfNoRpcRegistered();
                                 return;
                             }
-                            doDispatch(dispatchTask(items, batchId, predictedMs,
+                            doDispatch(dispatchTask(items, batchId, grantId, predictedMs,
                                     reason, observer, PermitReservation.this));
                         });
                     } catch (Throwable deliveryFailure) {
@@ -489,6 +505,7 @@ public class DefaultBatchDispatcher {
     private static DispatchTask dispatchTask(
             List<ScheduledRequest> exactItems,
             long batchId,
+            long grantId,
             long predictedMs,
             String decisionReason,
             BiConsumer<ScheduledRequest, DeliveryResult> observer,
@@ -510,6 +527,7 @@ public class DefaultBatchDispatcher {
                 frozenItems,
                 frozenItems.getFirst().prefillEp(),
                 batchId,
+                grantId,
                 predictedMs,
                 Objects.requireNonNull(decisionReason, "decisionReason"),
                 Objects.requireNonNull(observer, "observer"),
@@ -519,6 +537,7 @@ public class DefaultBatchDispatcher {
     private record DispatchTask(List<ScheduledRequest> items,
                                 PrefillEndpoint prefillEndpoint,
                                 long batchId,
+                                long grantId,
                                 long predictedMs,
                                 String reason,
                                 BiConsumer<ScheduledRequest,
@@ -561,7 +580,7 @@ public class DefaultBatchDispatcher {
         // 1. Build gRPC request
         EngineRpcService.EnqueueBatchRequestPB request;
         try {
-            request = buildBatchRequest(batchId, items);
+            request = buildBatchRequest(batchId, task.grantId(), items);
         } catch (Exception e) {
             Logger.error("Failed to build FlexLB batch request batchId: {}", batchId, e);
             failItems(items, batchId,
@@ -848,11 +867,13 @@ public class DefaultBatchDispatcher {
 
     // ==================== gRPC request building ====================
 
-    private EngineRpcService.EnqueueBatchRequestPB buildBatchRequest(long batchId, List<ScheduledRequest> items)
+    private EngineRpcService.EnqueueBatchRequestPB buildBatchRequest(
+            long batchId, long grantId, List<ScheduledRequest> items)
             throws InvalidProtocolBufferException {
         EngineRpcService.EnqueueBatchRequestPB.Builder builder =
                 EngineRpcService.EnqueueBatchRequestPB.newBuilder()
                         .setBatchId(batchId)
+                        .setPrefillRefillGrantId(grantId)
                         .setFetchAttachTimeoutMs(configService.loadBalanceConfig()
                                 .getDispatcher().getFetchAttachTimeoutMs());
         BatchRoleAddressCache roleAddresses = new BatchRoleAddressCache();

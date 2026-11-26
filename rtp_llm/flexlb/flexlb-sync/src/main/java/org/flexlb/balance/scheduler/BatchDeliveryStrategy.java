@@ -66,13 +66,28 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
             throw new IllegalArgumentException(
                     "batch delivery requires at least one candidate");
         }
-        return admit(candidates, evaluator, plannedPredictionMs);
+        return admit(candidates, evaluator, plannedPredictionMs, 0L, 0L);
+    }
+
+    @Override
+    public Transaction prepareWithPrefillRefill(
+            List<ScheduledRequest> candidates,
+            PrefillTimePredictor.Evaluator evaluator,
+            OptionalLong plannedPredictionMs,
+            long grantId,
+            long grantUsableUntilNanos) {
+        if (grantId == 0L || candidates.isEmpty()) {
+            throw new IllegalArgumentException("refill delivery requires a grant and candidates");
+        }
+        return admit(candidates, evaluator, plannedPredictionMs, grantId, grantUsableUntilNanos);
     }
 
     private BatchTransaction admit(
             List<ScheduledRequest> candidates,
             PrefillTimePredictor.Evaluator evaluator,
-            OptionalLong plannedPredictionMs) {
+            OptionalLong plannedPredictionMs,
+            long grantId,
+            long grantUsableUntilNanos) {
         ScheduledRequest head = candidates.get(0);
 
         CapacityBoundary.Attempt<BatchTransaction> groupAttempt =
@@ -85,10 +100,12 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
         }
 
         BatchTransaction transaction = groupAttempt.value();
+        transaction.prefillRefillGrantId = grantId;
+        transaction.prefillRefillUsableUntilNanos = grantUsableUntilNanos;
         List<ScheduledRequest> admitted = new ArrayList<>(candidates.size());
         ScheduledRequest blockedItem = null;
         CapacityBoundary blockedResult = null;
-        long payloadBytes = 16L; // EnqueueBatch batch_id and outer framing.
+        long payloadBytes = DefaultBatchDispatcher.batchFramingBytes(grantId);
         try {
             for (int index = 0; index < candidates.size(); index++) {
                 ScheduledRequest item = candidates.get(index);
@@ -417,6 +434,8 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
         private final BatchDeliveryStrategy owner;
         private final long batchId;
         private final PrefillEndpoint prefill;
+        private long prefillRefillGrantId;
+        private long prefillRefillUsableUntilNanos;
         private PreparedSubmission submission;
         private PrefillState.BatchReservation reservation;
         private ArrayList<PrefillAdmissionResources.Member> members;
@@ -465,21 +484,19 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
                         accepted(exact);
                 members.ensureCapacity(Math.addExact(members.size(), 1));
                 boolean first = members.isEmpty();
+                int maximum = exact.maxInflightBatchesPerPrefillWorker();
                 if (first) {
                     PrefillState.ReservationResult<
                             PrefillState.BatchReservation> result =
-                            prefill.reserveBatch(
-                                    exact,
-                                    batchId,
-                                    exact.maxInflightBatchesPerPrefillWorker());
+                            prefillRefillGrantId == 0L ? prefill.reserveBatch(exact, batchId, maximum)
+                                    : prefill.reserveBatch(exact, batchId, maximum, prefillRefillGrantId);
                     if (result.status()
                             != PrefillState.CapacityStatus.ACQUIRED) {
                         return rejectedPrefill(
                                 exact,
                                 result.status(),
                                 CapacityBoundary.deliveryUnavailable(
-                                        prefill.batchAdmissionAvailability(
-                                                exact.maxInflightBatchesPerPrefillWorker())));
+                                        batchAvailability(maximum)));
                     }
                     reservation = result.reservation();
                 }
@@ -491,7 +508,7 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
                         Throwable cleanup = PrefillAdmissionResources.rollbackMember(memberAttempt.value(), null);
                         if (cleanup != null) { return failed(cleanup); }
                         return rejected(CapacityBoundary.deliveryUnavailable(
-                                prefill.batchAdmissionAvailability(exact.maxInflightBatchesPerPrefillWorker())));
+                                batchAvailability(maximum)));
                     }
                     members.add(memberAttempt.value());
                     result = acceptedItem;
@@ -508,6 +525,11 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
                 }
                 return failed(failure);
             }
+        }
+
+        private CapacityBoundary.Availability batchAvailability(int maximum) {
+            return prefillRefillGrantId == 0L ? prefill.batchAdmissionAvailability(maximum)
+                    : prefill.batchAdmissionAvailability(maximum, prefillRefillGrantId);
         }
 
         private <T> CapacityBoundary.Attempt<T> abortAdmission(
@@ -593,8 +615,14 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
             try {
                 // The strategy retains admission ownership while waiting for
                 // an executor. Request claims are acquired only when it runs.
-                submission.submit(sender -> deliver(
-                        decisionReason, remainingQueueDepth, precedingWork, sender));
+                Delivery delivery = sender -> deliver(
+                        decisionReason, remainingQueueDepth, precedingWork, sender);
+                if (prefillRefillGrantId == 0L) {
+                    submission.submit(delivery);
+                } else {
+                    submission.submitWithPrefillRefill(
+                            prefillRefillGrantId, prefillRefillUsableUntilNanos, delivery);
+                }
             } catch (Throwable failure) {
                 failUnsentDelivery(failure);
                 throw propagate(failure);
@@ -791,6 +819,10 @@ public final class BatchDeliveryStrategy implements DeliveryStrategy {
      */
     public interface PreparedSubmission extends AutoCloseable {
         void submit(Delivery delivery);
+
+        default void submitWithPrefillRefill(long grantId, long grantUsableUntilNanos, Delivery delivery) {
+            throw new IllegalStateException("batch transport does not support Prefill refill grants");
+        }
 
         @Override
         void close();

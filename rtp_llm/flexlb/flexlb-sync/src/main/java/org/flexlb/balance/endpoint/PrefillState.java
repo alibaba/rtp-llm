@@ -239,15 +239,18 @@ public final class PrefillState {
     public final class BatchReservation extends Reservation {
         private final long headRequestId;
         private final long batchId;
+        private final long prefillRefillGrantId;
         private int reservedRequests = 1;
 
         private BatchReservation(RequestEntry originalOwner,
                                  long headRequestId,
                                  long batchId,
+                                 long prefillRefillGrantId,
                                  EndpointGenerationLifecycle.HandoffPermit generationHandoff) {
             super(originalOwner);
             this.headRequestId = headRequestId;
             this.batchId = batchId;
+            this.prefillRefillGrantId = prefillRefillGrantId;
             this.generationHandoff = Objects.requireNonNull(
                     generationHandoff, "generationHandoff");
         }
@@ -264,7 +267,10 @@ public final class PrefillState {
             if (maxWaitingSizePrefillWorker == -1) { return true; }
             lock.lock();
             try {
-                if (state != LeaseState.OPEN || !waitingCapacityAvailable) { return false; }
+                if (state != LeaseState.OPEN
+                        || prefillRefillGrantId == 0L && !waitingCapacityAvailable) {
+                    return false;
+                }
                 reservedRequests++;
                 unobservedDispatches++;
                 publishWaitingCapacityUnderLock();
@@ -1074,6 +1080,15 @@ public final class PrefillState {
             long batchId,
             int maximum,
             EndpointGenerationLifecycle.HandoffPermit generationHandoff) {
+        return reserveBatch(exactHead, batchId, maximum, 0L, generationHandoff);
+    }
+
+    ReservationResult<BatchReservation> reserveBatch(
+            ScheduledRequest exactHead,
+            long batchId,
+            int maximum,
+            long prefillRefillGrantId,
+            EndpointGenerationLifecycle.HandoffPermit generationHandoff) {
         requirePositiveBatchLimit(maximum);
         ScheduledRequest head = exactHead;
         lock.lock();
@@ -1091,12 +1106,13 @@ public final class PrefillState {
                 return new ReservationResult<>(
                         CapacityStatus.BATCH_ID_ALREADY_RESERVED, null);
             }
-            if (batchLeasesInUse >= maximum || !waitingCapacityAvailable) {
+            if (batchLeasesInUse >= maximum
+                    || prefillRefillGrantId == 0L && !waitingCapacityAvailable) {
                 return new ReservationResult<>(
                         CapacityStatus.CAPACITY_FULL, null);
             }
             BatchReservation lease = new BatchReservation(
-                    entry, head.requestId(), batchId, generationHandoff);
+                    entry, head.requestId(), batchId, prefillRefillGrantId, generationHandoff);
             entry.reservation = lease;
             batchLeasesInUse++;
             if (maxWaitingSizePrefillWorker > 0) { unobservedDispatches++; }
@@ -1112,10 +1128,17 @@ public final class PrefillState {
         return batchLeasesInUse;
     }
 
-    private boolean batchCapacityAvailable(int maximum) {
+    /** Includes locally owned batches and unmatched work observed on the Worker. */
+    public boolean prefillBatchIdleUnderLock() {
+        requireLock();
+        return batchLeasesInUse == 0 && unknownEngineRequestCount == 0L;
+    }
+
+    private boolean batchCapacityAvailable(int maximum, long prefillRefillGrantId) {
         lock.lock();
         try {
-            return batchLeasesInUse < maximum && waitingCapacityAvailable
+            return batchLeasesInUse < maximum
+                    && (prefillRefillGrantId != 0L || waitingCapacityAvailable)
                     && engineQueueAdmissionAvailableUnderLock();
         } finally {
             lock.unlock();
@@ -1123,13 +1146,18 @@ public final class PrefillState {
     }
 
     public CapacityBoundary.Availability batchAvailability(int maximum, WorkerStatus workerStatus) {
+        return batchAvailability(maximum, workerStatus, 0L);
+    }
+
+    public CapacityBoundary.Availability batchAvailability(
+            int maximum, WorkerStatus workerStatus, long prefillRefillGrantId) {
         requirePositiveBatchLimit(maximum);
-        return new CapacityAvailability(maximum, workerStatus, false);
+        return new CapacityAvailability(maximum, workerStatus, false, prefillRefillGrantId);
     }
 
     public CapacityBoundary.Availability routeAvailability(long maximum, WorkerStatus workerStatus) {
         requireNonNegativeRouteLimit(maximum);
-        return new CapacityAvailability(maximum, workerStatus, true);
+        return new CapacityAvailability(maximum, workerStatus, true, 0L);
     }
 
     private static void requireNonNegativeRouteLimit(long maximum) {
@@ -1228,19 +1256,21 @@ public final class PrefillState {
             implements CapacityBoundary.Availability {
         private final long maximum;
         private final boolean route;
+        private final long prefillRefillGrantId;
         private final WorkerStatus workerStatus;
         private Runnable subscribed;
 
-        private CapacityAvailability(long maximum, WorkerStatus workerStatus, boolean route) {
+        private CapacityAvailability(long maximum, WorkerStatus workerStatus, boolean route, long prefillRefillGrantId) {
             this.maximum = maximum;
             this.route = route;
+            this.prefillRefillGrantId = prefillRefillGrantId;
             this.workerStatus = Objects.requireNonNull(workerStatus, "workerStatus");
         }
 
         @Override
         public boolean isAvailable() {
             return workerStatus.isAvailableForScheduling()
-                    && (route ? canDispatchRoute(maximum) : batchCapacityAvailable((int) maximum));
+                    && (route ? canDispatchRoute(maximum) : batchCapacityAvailable((int) maximum, prefillRefillGrantId));
         }
 
         @Override

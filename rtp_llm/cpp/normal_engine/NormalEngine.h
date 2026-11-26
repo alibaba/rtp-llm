@@ -1,10 +1,16 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/engine_base/TorchProfiler.h"
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
@@ -21,6 +27,8 @@
 
 namespace rtp_llm {
 
+class FIFOScheduler;
+
 class NormalEngine: public EngineBase {
 public:
     NormalEngine(const EngineInitParams&                       params,
@@ -32,6 +40,22 @@ public:
     std::shared_ptr<GenerateStream> enqueue(const std::shared_ptr<GenerateInput>& input) override;
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
          enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override;
+    absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+    enqueuePrefillRefill(const std::vector<std::shared_ptr<GenerateInput>>& inputs,
+                         int max_waiting_streams,
+                         int max_streams,
+                         const std::function<bool()>& can_commit);
+
+    struct PrefillForwardTiming {
+        uint64_t                              version = 0;
+        std::chrono::steady_clock::time_point expected_end;
+        size_t                                releasing_streams = 0;
+    };
+
+    FIFOScheduler* prefillRefillScheduler();
+    PrefillForwardTiming prefillForwardTiming();
+    void waitForPrefillForwardChange(uint64_t version, std::chrono::milliseconds timeout);
+
     void enqueue(std::shared_ptr<GenerateStream>& stream) override;
     absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& generate_input,
                                              preRunMode                            mode) override;
@@ -49,6 +73,18 @@ public:
     void startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) override;
 
 private:
+    absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+    enqueueMultipleImpl(const std::vector<std::shared_ptr<GenerateInput>>& inputs,
+                        std::optional<std::pair<int, int>> refill_bounds,
+                        const std::function<bool()>& can_commit);
+    void beginPrefillForward(const std::list<GenerateStreamPtr>& streams);
+    void endPrefillForward(bool succeeded);
+
+    struct PrefillForwardSample {
+        uint64_t                            compute_tokens = 0;
+        std::chrono::steady_clock::duration duration{};
+    };
+
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
@@ -84,6 +120,14 @@ private:
 private:
     int64_t                                       previous_execution_release_us_ = 0;
     int64_t                                       previous_execution_begin_us_   = 0;
+    std::atomic<bool>                             observe_prefill_forward_{false};
+    std::mutex                                    prefill_forward_mutex_;
+    std::condition_variable                       prefill_forward_changed_;
+    PrefillForwardTiming                          prefill_forward_;
+    std::chrono::steady_clock::time_point         prefill_forward_started_at_;
+    uint64_t                                      prefill_forward_compute_tokens_ = 0;
+    bool                                          prefill_forward_cold_ = false;
+    std::array<PrefillForwardSample, 2>            last_prefill_forward_;
     autil::ThreadPtr                              loop_thread_;
     std::atomic<bool>                             running_{false};
     bool                                          cpu_tp_shutdown_ = false;

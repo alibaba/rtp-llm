@@ -18,6 +18,7 @@ import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.config.DecisionPolicyConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.master.WorkerStatus;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.util.Logger;
 import org.flexlb.util.PriorityNormalizer;
 import org.flexlb.util.PriorityOrdering;
@@ -233,6 +234,9 @@ public final class WorkerBatcher {
                 }
             };
     private static final String SINGLE_DECISION_REASON = "single_request";
+    private static final String WAITING_FOR_REFILL = "Waiting for Prefill refill grant";
+    // Leave time for transport before the Worker's five-second reservation expires.
+    private static final long PREFILL_REFILL_USABLE_NANOS = TimeUnit.SECONDS.toNanos(4L);
     /** Initial queue index allocation; unrelated to admission limits. */
     private static final int INITIAL_QUEUE_ALLOCATION = 16;
     private static final Map<String, Object> INITIAL_WAIT_DIAGNOSTICS =
@@ -294,6 +298,10 @@ public final class WorkerBatcher {
     private volatile RuntimeState runtimeState = RuntimeState.NEW;
     private Throwable stopFailure;
     private volatile boolean stopped;
+    private volatile boolean predictivePrefillRefill;
+    /** Guarded by queueLock. Replayed grant callbacks cannot restore a consumed grant. */
+    private PrefillRefillGrant prefillRefillGrant;
+    private long lastPrefillRefillGrantId;
     private final Runnable capacityAvailableSignal =
             this::signalCapacityAvailable;
     /** Exact decision whose capacity, KV or collection-window predicate is being awaited. */
@@ -313,6 +321,8 @@ public final class WorkerBatcher {
         this.config = config;
         this.queueScheduling = config.isQueue();
         this.singleDecision = config.isSingleDecision();
+        this.predictivePrefillRefill = config.getDispatcher().isPredictivePrefillRefill()
+                && prefillEp.getStatus().getRole() == RoleType.PREFILL;
         DecisionPolicyConfig resolvedDecision = queueScheduling
                 ? config.decisionPolicy() : null;
         this.fixedWindowDecision = resolvedDecision != null
@@ -422,6 +432,49 @@ public final class WorkerBatcher {
         queueLock.lock();
         try {
             return new QueueMetrics(prefillState.queuedComputeSnapshot(), activeIndex.size(), queueFlow.drain());
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+    /** Publish a Worker grant only to this exact endpoint generation. */
+    public void applyPrefillRefillGrant(long grantId, int maxRequests, long computeTokens) {
+        if (grantId == 0L || maxRequests <= 0 || computeTokens < 0L) { return; }
+        queueLock.lock();
+        try {
+            if (stopped || !predictivePrefillRefill
+                    || Long.compareUnsigned(grantId, lastPrefillRefillGrantId) <= 0) {
+                return;
+            }
+            lastPrefillRefillGrantId = grantId;
+            prefillRefillGrant = new PrefillRefillGrant(grantId, maxRequests,
+                    computeTokens == 0L ? Long.MAX_VALUE : computeTokens,
+                    System.nanoTime() + PREFILL_REFILL_USABLE_NANOS);
+            schedulingInputsChangedUnderLock();
+            stateChanged.signal();
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+    /** A Worker that lacks the refill RPC keeps using the legacy BATCH gate. */
+    public void disablePrefillRefillForGeneration() {
+        queueLock.lock();
+        try {
+            predictivePrefillRefill = false;
+            prefillRefillGrant = null;
+            schedulingInputsChangedUnderLock();
+            stateChanged.signal();
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+    public boolean needsPrefillRefill() {
+        queueLock.lock();
+        try {
+            return predictivePrefillRefill && !stopped && !activeIndex.isEmpty()
+                    && !prefillState.prefillBatchIdleUnderLock() && activePrefillRefillGrantUnderLock() == null;
         } finally {
             queueLock.unlock();
         }
@@ -909,29 +962,45 @@ public final class WorkerBatcher {
             ScheduledRequest head = dispatchHeadUnderLock();
             return new ActiveQueueSnapshot(
                     queueVersion.get(), schedulingInputVersion,
-                    head == null ? List.of() : List.of(head));
+                    head == null ? List.of() : List.of(head), null);
         } finally {
             queueLock.unlock();
         }
     }
 
     private ActiveQueueSnapshot snapshotActiveQueue() {
+        return snapshotActiveQueue(false);
+    }
+
+    private ActiveQueueSnapshot snapshotActiveQueue(boolean grantRequired) {
         long version;
         long inputVersion;
         List<ScheduledRequest> items;
+        PrefillRefillGrant grant;
         queueLock.lock();
         try {
             version = queueVersion.get();
             inputVersion = schedulingInputVersion;
+            grant = grantRequired ? activePrefillRefillGrantUnderLock() : null;
             if (activeIndex.isEmpty()) {
                 return new ActiveQueueSnapshot(
-                        version, inputVersion, List.of());
+                        version, inputVersion, List.of(), grant);
+            }
+            if (grantRequired && grant == null) {
+                return new ActiveQueueSnapshot(version, inputVersion,
+                        List.of(dispatchHeadUnderLock()), null);
             }
             items = dispatchItemsUnderLock();
         } finally {
             queueLock.unlock();
         }
-        return new ActiveQueueSnapshot(version, inputVersion, items);
+        return new ActiveQueueSnapshot(version, inputVersion, items, grant);
+    }
+
+    /** Caller holds {@link #queueLock}. */
+    private PrefillRefillGrant activePrefillRefillGrantUnderLock() {
+        return prefillRefillGrant != null && !prefillRefillGrant.expired()
+                ? prefillRefillGrant : null;
     }
 
     /**
@@ -1030,9 +1099,29 @@ public final class WorkerBatcher {
     private record ActiveQueueSnapshot(
             long queueVersion,
             long schedulingInputVersion,
-            List<ScheduledRequest> items) {
+            List<ScheduledRequest> items,
+            PrefillRefillGrant grant) {
         ScheduledRequest head() {
             return items.isEmpty() ? null : items.get(0);
+        }
+    }
+
+    private record PrefillRefillGrant(long id, int maxRequests, long computeTokens, long usableUntilNanos) {
+        boolean expired() {
+            return usableUntilNanos - System.nanoTime() <= 0L;
+        }
+
+        int prefixLength(List<ScheduledRequest> candidates, int maxDecisionRequests) {
+            long total = 0L;
+            int limit = Math.min(candidates.size(), Math.min(maxRequests, maxDecisionRequests));
+            for (int index = 0; index < limit; index++) {
+                total = PrefillQueueFlow.addComputeTokens(total, candidates.get(index));
+                if (total > computeTokens) {
+                    // Preserve progress for an indivisible request larger than the soft grant budget.
+                    return Math.max(1, index);
+                }
+            }
+            return limit;
         }
     }
 
@@ -1159,20 +1248,31 @@ public final class WorkerBatcher {
             String decisionReason,
             PrefillTimePredictor.Evaluator evaluator,
             OptionalLong plannedCommittedPredictionMs) {
+        return admitAndDeliverCapacityFeasiblePrefix(
+                candidates, decisionReason, evaluator, plannedCommittedPredictionMs, null);
+    }
+
+    private BatcherCycleResult admitAndDeliverCapacityFeasiblePrefix(
+            List<ScheduledRequest> candidates,
+            String decisionReason,
+            PrefillTimePredictor.Evaluator evaluator,
+            OptionalLong plannedCommittedPredictionMs,
+            PrefillRefillGrant grant) {
         if (candidates.isEmpty() || !selectionStillOwned(candidates)) {
             return BatcherCycleResult.NO_ACTION;
         }
         try (DeliveryStrategy.Transaction transaction =
-                deliveryStrategy.prepare(
-                        candidates, evaluator,
-                        plannedCommittedPredictionMs)) {
+                grant == null ? deliveryStrategy.prepare(candidates, evaluator, plannedCommittedPredictionMs)
+                        : deliveryStrategy.prepareWithPrefillRefill(
+                                candidates, evaluator, plannedCommittedPredictionMs,
+                                grant.id(), grant.usableUntilNanos())) {
             if (transaction.items().isEmpty()) {
                 return commitBoundary(
                         transaction.blockedItem(),
                         transaction.blockedResult());
             }
             BatcherCycleResult admitted = commitPreparedSelection(
-                    transaction, decisionReason);
+                    transaction, decisionReason, grant);
             return admitted == null
                     ? BatcherCycleResult.NO_ACTION : admitted;
         }
@@ -1241,7 +1341,8 @@ public final class WorkerBatcher {
 
     private BatcherCycleResult commitPreparedSelection(
             DeliveryStrategy.Transaction transaction,
-            String decisionReason) {
+            String decisionReason,
+            PrefillRefillGrant grant) {
         List<ScheduledRequest> items = transaction.items();
         if (items.isEmpty()) {
             throw new IllegalStateException(
@@ -1257,6 +1358,13 @@ public final class WorkerBatcher {
             if (stopped || !isDispatchPrefixUnderLock(items)) {
                 return null;
             }
+            if (grant != null && (grant != activePrefillRefillGrantUnderLock()
+                    || grant.prefixLength(items, maxDecisionRequests()) != items.size())) {
+                return null;
+            }
+            if (grant == null && predictivePrefillRefill && activePrefillRefillGrantUnderLock() != null) {
+                return null;
+            }
             long nowMs = now();
             long dispatchedComputeTokens = 0L;
             for (ScheduledRequest item : items) {
@@ -1267,6 +1375,7 @@ public final class WorkerBatcher {
                 dispatchedComputeTokens = PrefillQueueFlow.addComputeTokens(dispatchedComputeTokens, item);
             }
             precedingWork = transaction.commitUnderLock();
+            if (grant != null) { prefillRefillGrant = null; }
             queueFlow.record(PrefillQueueFlow.Event.DISPATCH_COMMITTED, items.size(), dispatchedComputeTokens);
             try {
                 removedTerminalBoundary = removeSelectionBoundaryUnderLock(
@@ -1460,9 +1569,66 @@ public final class WorkerBatcher {
     // ==================== Group decisions ====================
 
     private BatcherCycleResult processQueue() {
+        if (predictivePrefillRefill) {
+            boolean useRefill;
+            queueLock.lock();
+            try {
+                useRefill = activePrefillRefillGrantUnderLock() != null || !prefillState.prefillBatchIdleUnderLock();
+            } finally {
+                queueLock.unlock();
+            }
+            if (useRefill) { return processGrantedBatch(); }
+        }
         return singleDecision
                 ? processSingleRequest()
                 : processFixedWindow();
+    }
+
+    private BatcherCycleResult processGrantedBatch() {
+        ActiveQueueSnapshot snapshot = snapshotActiveQueue(true);
+        ScheduledRequest head = snapshot.head();
+        if (head == null) { return BatcherCycleResult.NO_ACTION; }
+        ScheduledRequest expired = firstExpiredMember(snapshot.items(), maxDecisionRequests(), now());
+        if (expired != null) {
+            dropHead(expired);
+            return BatcherCycleResult.CAPACITY_CHANGED;
+        }
+        PrefillRefillGrant grant = snapshot.grant();
+        int count = grant == null ? 0 : grant.prefixLength(snapshot.items(), maxDecisionRequests());
+        if (count == 0) {
+            if (!predictivePrefillRefill) { return BatcherCycleResult.NO_ACTION; }
+            prefillEndpoint.requestPrefillRefill();
+            return BatcherCycleResult.awaitingSchedulingChange(head, snapshot.queueVersion(),
+                    snapshot.schedulingInputVersion(), head.expiresAtMs(), 0, WAITING_FOR_REFILL);
+        }
+        BatchCapacitySnapshot capacity = batchCapacitySnapshot();
+        if (!GroupPlanner.Shape.empty().add(head.seqLen()).fitsKv(capacity.batchKvCapacity())) {
+            return awaitPrefillKvCapacity(head, snapshot.queueVersion(), snapshot.schedulingInputVersion());
+        }
+        long predictThresholdMs = predictedExecutionBudgetMs();
+        long fixedWaitMs = collectionWindowMs();
+        int grantLimit = Math.min(grant.maxRequests(), maxDecisionRequests());
+        // A short queue alone does not make the grant full. Retain the configured
+        // collection window so a grant received under light load does not split a batch.
+        int groupLimit = count < Math.min(snapshot.items().size(), grantLimit)
+                || PrefillQueueFlow.addComputeTokens(0L, head) >= grant.computeTokens() ? count : grantLimit;
+        return runPredictionBound(head, () -> {
+            PrefillTimePredictor predictor = prefillEndpoint.getPredictor();
+            PrefillTimePredictor.Evaluator evaluator = predictor == null ? null : predictor.evaluator();
+            GroupPlanner.Constraints constraints = new GroupPlanner.Constraints(
+                    groupLimit, capacity.batchTokenCapacity(), capacity.batchKvCapacity(),
+                    predictThresholdMs, fixedWaitMs);
+            GroupPlanner.Selection<ScheduledRequest> selection = GroupPlanner.selectWithPrediction(
+                    snapshot.items().subList(0, count), PLANNER_ITEM_ACCESS, constraints,
+                    predictThresholdMs > 0L && evaluator != null ? deliveryStrategy.newGroupPredictor(evaluator) : null);
+            GroupPlanner.Plan<ScheduledRequest> plan = GroupPlanner.evaluateReadiness(selection, constraints, now());
+            if (!plan.ready()) {
+                return awaitCollectionWindow(head, snapshot.queueVersion(), snapshot.schedulingInputVersion(),
+                        plan.windowOpenedAtMs(), fixedWaitMs, Math.min(snapshot.items().size(), maxDecisionRequests()));
+            }
+            return admitDecisionGroup(
+                    plan.items(), plan.shape(), "refill_grant", evaluator, committedPrediction(plan), grant);
+        });
     }
 
     private BatcherCycleResult processSingleRequest() {
@@ -1659,7 +1825,7 @@ public final class WorkerBatcher {
             if (plan.ready()) {
                 return admitDecisionGroup(
                         plan.items(), plan.shape(), plan.reason(),
-                        evaluator, committedPrediction(plan));
+                        evaluator, committedPrediction(plan), null);
             }
             return awaitCollectionWindow(
                     head, snapshot.queueVersion(),
@@ -1713,7 +1879,8 @@ public final class WorkerBatcher {
             GroupPlanner.Shape shape,
             String reason,
             PrefillTimePredictor.Evaluator evaluator,
-            OptionalLong plannedCommittedPredictionMs) {
+            OptionalLong plannedCommittedPredictionMs,
+            PrefillRefillGrant grant) {
         BatchCapacitySnapshot capacity = batchCapacitySnapshot();
         if ((picked.size() > 1 && !shape.fitsCompute(capacity.batchTokenCapacity()))
                 || !shape.fitsKv(capacity.batchKvCapacity())) {
@@ -1721,7 +1888,7 @@ public final class WorkerBatcher {
         }
         return admitAndDeliverCapacityFeasiblePrefix(
                 picked, reason, evaluator,
-                plannedCommittedPredictionMs);
+                plannedCommittedPredictionMs, grant);
     }
 
     private static OptionalLong committedPrediction(
@@ -1766,6 +1933,7 @@ public final class WorkerBatcher {
             return;
         }
 
+        boolean waitingForRefill = predictivePrefillRefill;
         BatcherCycleResult result = processQueue();
         if (result.waitReason() != null) {
             recordQueueWait(result.request(), result.waitReason());
@@ -1777,7 +1945,7 @@ public final class WorkerBatcher {
             prefillEndpoint.signalPlacementCapacityChanged();
         }
         if (result.capacityBlocked()) {
-            awaitBlockedHeadCapacity(result);
+            awaitBlockedHeadCapacity(result, waitingForRefill);
             var blocked = result.unavailable();
             if (!stopped && blocked.projectionSemantics() == PrefillAdmissionResources.DECODE_BLOCK
                     && result.request().decodeBinding().isDeferred() && blocked.availability().isAvailable()) {
@@ -1808,7 +1976,7 @@ public final class WorkerBatcher {
      * the release-before-await race without polling.
      */
     private void awaitBlockedHeadCapacity(
-            BatcherCycleResult blocked)
+            BatcherCycleResult blocked, boolean waitingForRefill)
             throws InterruptedException {
         ScheduledRequest item = blocked.request();
         if (blocked.unavailable().projectionSemantics() == PrefillAdmissionResources.DECODE_BLOCK
@@ -1827,6 +1995,7 @@ public final class WorkerBatcher {
             }
             setWaitingDecisionUnderLock(blocked);
             while (!stopped
+                    && (!waitingForRefill || predictivePrefillRefill)
                     && !activeIndex.isEmpty()
                     && dispatchHeadUnderLock() == blocked.request()
                     && !blocked.request().requestExpired(System.currentTimeMillis())
@@ -1875,18 +2044,22 @@ public final class WorkerBatcher {
         queueLock.lockInterruptibly();
         try {
             if (stopped) { return; }
+            boolean waitingForRefill = WAITING_FOR_REFILL.equals(waiting.waitReason());
             setWaitingDecisionUnderLock(waiting);
             while (!stopped
-                    && queueVersion.get() == waiting.queueVersion()
-                    && schedulingInputVersion == waiting.schedulingInputVersion()
+                    && (waitingForRefill
+                        ? predictivePrefillRefill && activePrefillRefillGrantUnderLock() == null
+                            && !prefillState.prefillBatchIdleUnderLock()
+                        : queueVersion.get() == waiting.queueVersion()
+                            && schedulingInputVersion == waiting.schedulingInputVersion())
                     && waitingSelectionUnchangedUnderLock(waiting)) {
                 long nowMs = System.currentTimeMillis();
                 if (waiting.wakeAtMs() <= nowMs) {
                     return;
                 }
                 if (waiting.request().dispatchTiming() != null) {
-                    // SINGLE has only one scheduling-policy wait: insufficient Prefill KV.
-                    waiting.request().dispatchTiming().enter(Stage.PREFILL_KV, System.nanoTime());
+                    waiting.request().dispatchTiming().enter(
+                            waitingForRefill ? Stage.PREFILL_OTHER : Stage.PREFILL_KV, System.nanoTime());
                 }
                 if (waiting.wakeAtMs() == Long.MAX_VALUE) {
                     awaitStateChange();
@@ -1957,6 +2130,17 @@ public final class WorkerBatcher {
     /** Publish a real Prefill ownership or batch capacity change to local and global waiters. */
     private void signalCapacityAvailable() {
         signalDeliveryCapacityAvailable();
+        if (predictivePrefillRefill) {
+            queueLock.lock();
+            try {
+                if (waitingDecision != null && WAITING_FOR_REFILL.equals(waitingDecision.waitReason())
+                        && prefillState.prefillBatchIdleUnderLock()) {
+                    stateChanged.signal();
+                }
+            } finally {
+                queueLock.unlock();
+            }
+        }
         prefillEndpoint.signalPlacementCapacityChanged();
     }
 

@@ -1,5 +1,6 @@
 package org.flexlb.balance.endpoint;
 
+import io.grpc.Status;
 import org.flexlb.balance.AdmissionVersion;
 import org.flexlb.balance.delivery.CapacityBoundary;
 import org.flexlb.balance.delivery.DeliveryStrategy;
@@ -22,6 +23,8 @@ import org.flexlb.config.RoutingConfig;
 import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.engine.grpc.EngineRpcService;
+import org.flexlb.service.grpc.EngineGrpcService;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,6 +32,8 @@ import org.slf4j.LoggerFactory;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongPredicate;
 
 public class PrefillEndpoint extends WorkerEndpoint {
@@ -81,6 +86,8 @@ public class PrefillEndpoint extends WorkerEndpoint {
     }
 
     private static final Logger logger = LoggerFactory.getLogger("syncLogger");
+    private static final long REFILL_WATCH_TIMEOUT_MS = 5_000L;
+    private static final long REFILL_RETRY_NANOS = TimeUnit.MILLISECONDS.toNanos(250L);
     private static final PrefillTimePredictor.Evaluator DEFAULT_BATCH_PREDICTOR = new FormulaPredictor(
             new RoutingConfig.ExecutionTimeEstimatorConfig().getExpression());
     private final PrefillTimePredictor predictor;
@@ -94,6 +101,14 @@ public class PrefillEndpoint extends WorkerEndpoint {
     private final EndpointEventProjector endpointEvents;
     private final BatchSchedulerReporter reporter;
     private final PlacementAvailability placementAvailability;
+    private final boolean predictiveRefill;
+    private final int maxWaitingStreams;
+    private final Object refillWatchLock = new Object();
+    private volatile EngineGrpcService refillClient;
+    private volatile CompletableFuture<EngineRpcService.PrefillRefillGrantPB> refillWatch;
+    private volatile boolean refillWatchClosed;
+    private long refillFailureNanos;
+    private boolean refillRetryPending;
 
     PrefillEndpoint(WorkerStatus status,
                     FlexlbConfig config,
@@ -118,6 +133,9 @@ public class PrefillEndpoint extends WorkerEndpoint {
         this.placementAvailability = java.util.Objects.requireNonNull(
                 placementAvailability, "placementAvailability");
         this.predictor = createPredictor(config);
+        this.predictiveRefill = status.getRole() == RoleType.PREFILL
+                && config.getDispatcher().isPredictivePrefillRefill();
+        this.maxWaitingStreams = config.getDispatcher().getMaxWaitingSizePrefillWorker();
         this.inflightRequestLimit = config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH
                 ? config.getDispatcher().getMaxInflightPerPrefillWorker() : 0L;
         this.runtime = new WorkerBatcher(
@@ -177,8 +195,7 @@ public class PrefillEndpoint extends WorkerEndpoint {
     public boolean offerPinned(
             GenerationPin exactPin,
             ScheduledRequest exactItem) {
-        requirePinnedGeneration(exactPin);
-        return runtime.offer(exactItem);
+        return offerPinned(exactPin, exactItem, PrefillQueueFlow.Event.ENQUEUE);
     }
 
     public boolean offerPinned(GenerationPin exactPin, ScheduledRequest exactItem, PrefillQueueFlow.Event event) {
@@ -228,9 +245,106 @@ public class PrefillEndpoint extends WorkerEndpoint {
         return runtime.queueSize();
     }
 
+    /** Start or recover the worker's independent grant stream once discovery knows this generation. */
+    public void watchPrefillRefill(EngineGrpcService client) {
+        if (!predictiveRefill || !getStatus().isActiveGeneration()) {
+            return;
+        }
+        if (getStatus().getDpSize() > 1) {
+            stopRefillWatch();
+            runtime.disablePrefillRefillForGeneration();
+            return;
+        }
+        synchronized (refillWatchLock) {
+            if (refillWatchClosed) {
+                return;
+            }
+            refillClient = client;
+        }
+        ensureRefillWatch(client);
+    }
+
+    public void requestPrefillRefill() {
+        EngineGrpcService client = refillClient;
+        if (client != null) { ensureRefillWatch(client); }
+    }
+
+    private void ensureRefillWatch(EngineGrpcService client) {
+        if (refillWatchClosed || refillWatch != null || !getStatus().isActiveGeneration()
+                || !runtime.needsPrefillRefill()) {
+            return;
+        }
+        CompletableFuture<EngineRpcService.PrefillRefillGrantPB> watch;
+        long startedNanos = System.nanoTime();
+        synchronized (refillWatchLock) {
+            if (refillWatchClosed || refillWatch != null
+                    || refillRetryPending && startedNanos - refillFailureNanos < REFILL_RETRY_NANOS) {
+                return;
+            }
+            refillRetryPending = false;
+            try {
+                watch = java.util.Objects.requireNonNull(client.awaitPrefillRefillAsync(
+                        getIp(), getGrpcPort(), maxWaitingStreams, -1, REFILL_WATCH_TIMEOUT_MS));
+            } catch (RuntimeException failure) {
+                refillRetryPending = true;
+                refillFailureNanos = System.nanoTime();
+                // A control connection failure does not undo an accepted Master queue entry.
+                logger.warn("Failed to start Prefill refill watch for {}", ipPort(), failure);
+                return;
+            }
+            refillWatch = watch;
+        }
+        watch.whenCompleteAsync((grant, failure) -> {
+            boolean transientControlFailure = failure != null || grant == null
+                    || (grant.getGrantId() == 0 && System.nanoTime() - startedNanos < REFILL_RETRY_NANOS);
+            synchronized (refillWatchLock) {
+                if (refillWatchClosed || refillWatch != watch) {
+                    return;
+                }
+                refillWatch = null;
+                if (transientControlFailure) {
+                    refillRetryPending = true;
+                    refillFailureNanos = System.nanoTime();
+                }
+            }
+            if (!getStatus().isActiveGeneration()) {
+                return;
+            }
+            if (failure != null) {
+                if (Status.fromThrowable(failure).getCode() == Status.Code.UNIMPLEMENTED) {
+                    stopRefillWatch();
+                    runtime.disablePrefillRefillForGeneration();
+                }
+                // Discovery/status retries transient control errors at its normal cadence.
+                return;
+            }
+            if (!transientControlFailure && grant.getGrantId() != 0 && grant.getMaxRequests() > 0) {
+                runtime.applyPrefillRefillGrant(
+                        grant.getGrantId(), grant.getMaxRequests(), grant.getComputeTokens());
+            }
+            if (!transientControlFailure) {
+                ensureRefillWatch(client);
+            }
+        });
+    }
+
+    private void stopRefillWatch() {
+        CompletableFuture<EngineRpcService.PrefillRefillGrantPB> cancelled;
+        synchronized (refillWatchLock) {
+            refillWatchClosed = true;
+            refillClient = null;
+            cancelled = refillWatch;
+            refillWatch = null;
+        }
+        if (cancelled != null) {
+            cancelled.cancel(false);
+        }
+    }
+
     /** Runs once, after every accepted generation handoff has released its pin. */
     @Override
     protected void closeEndpoint() {
+        stopRefillWatch();
         // A self-await invariant escapes here before ledger mutation/event
         // publication. Ordinary stop cleanup failures are returned only after
         // the exact worker has exited, and are aggregated below.
@@ -324,6 +438,14 @@ public class PrefillEndpoint extends WorkerEndpoint {
             ScheduledRequest exactHead,
             long batchId,
             int maximumInflightBatches) {
+        return reserveBatch(exactHead, batchId, maximumInflightBatches, 0L);
+    }
+
+    public PrefillState.ReservationResult<PrefillState.BatchReservation> reserveBatch(
+            ScheduledRequest exactHead,
+            long batchId,
+            int maximumInflightBatches,
+            long prefillRefillGrantId) {
         if (!hasAvailableSchedulingStatus()) {
             return new PrefillState.ReservationResult<>(PrefillState.CapacityStatus.CAPACITY_FULL, null);
         }
@@ -339,6 +461,7 @@ public class PrefillEndpoint extends WorkerEndpoint {
                     exactHead,
                     batchId,
                     maximumInflightBatches,
+                    prefillRefillGrantId,
                     handoffPermit);
         } catch (Throwable failure) {
             handoffPermit.close();
@@ -363,6 +486,11 @@ public class PrefillEndpoint extends WorkerEndpoint {
     public CapacityBoundary.Availability batchAdmissionAvailability(
             int maximumInflightBatches) {
         return prefillState.batchAvailability(maximumInflightBatches, getStatus());
+    }
+
+    public CapacityBoundary.Availability batchAdmissionAvailability(
+            int maximumInflightBatches, long prefillRefillGrantId) {
+        return prefillState.batchAvailability(maximumInflightBatches, getStatus(), prefillRefillGrantId);
     }
 
     /** Explain a failed admission using the current owner-priority summary. */

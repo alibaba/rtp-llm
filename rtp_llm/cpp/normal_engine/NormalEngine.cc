@@ -19,6 +19,7 @@
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/utils/RemoteCacheConfig.h"
 #include "rtp_llm/cpp/utils/TorchCudaOom.h"
+#include "autil/Scope.h"
 #include "autil/TimeUtility.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include <c10/core/InferenceMode.h>
@@ -838,6 +839,21 @@ std::shared_ptr<GenerateStream> NormalEngine::enqueue(const std::shared_ptr<Gene
 
 std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
 NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) {
+    return std::move(enqueueMultipleImpl(inputs, std::nullopt, {})).value();
+}
+
+absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+NormalEngine::enqueuePrefillRefill(const std::vector<std::shared_ptr<GenerateInput>>& inputs,
+                                  int max_waiting_streams,
+                                  int max_streams,
+                                  const std::function<bool()>& can_commit) {
+    return enqueueMultipleImpl(inputs, std::make_pair(max_waiting_streams, max_streams), can_commit);
+}
+
+absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
+NormalEngine::enqueueMultipleImpl(const std::vector<std::shared_ptr<GenerateInput>>& inputs,
+                                 std::optional<std::pair<int, int>> refill_bounds,
+                                 const std::function<bool()>& can_commit) {
     std::vector<GenerateStreamPtr> streams;
     std::vector<GenerateStreamPtr> schedulable_streams;
     std::vector<size_t>            schedulable_indexes;
@@ -864,7 +880,8 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
                 stream->reportError(ErrorCode::INVALID_PARAMS, kMixedForceBatchGroupError);
             }
         }
-        return {std::vector<bool>(streams.size(), false), std::move(streams)};
+        auto failures = std::vector<bool>(streams.size(), false);
+        return std::make_pair(std::move(failures), std::move(streams));
     }
 
     for (size_t i = 0; i < streams.size(); ++i) {
@@ -874,12 +891,92 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
         }
     }
 
-    auto              schedulable_result = scheduler_->enqueueGroup(schedulable_streams);
+    std::vector<bool> admitted;
+    if (refill_bounds) {
+        auto* scheduler = prefillRefillScheduler();
+        if (scheduler == nullptr) {
+            return absl::UnimplementedError("Prefill refill requires a Prefill FIFO scheduler");
+        }
+        const auto [max_waiting_streams, max_streams] = *refill_bounds;
+        auto result = scheduler->enqueuePrefillRefill(schedulable_streams, max_waiting_streams, max_streams, can_commit);
+        if (!result.ok()) {
+            return result.status();
+        }
+        admitted = std::move(result->first);
+    } else {
+        admitted = scheduler_->enqueueGroup(schedulable_streams).first;
+    }
     std::vector<bool> enqueue_successes(streams.size(), false);
     for (size_t i = 0; i < schedulable_indexes.size(); ++i) {
-        enqueue_successes[schedulable_indexes[i]] = schedulable_result.first[i];
+        enqueue_successes[schedulable_indexes[i]] = admitted[i];
     }
-    return {std::move(enqueue_successes), std::move(streams)};
+    return std::make_pair(std::move(enqueue_successes), std::move(streams));
+}
+
+FIFOScheduler* NormalEngine::prefillRefillScheduler() {
+    if (pd_sep_config.role_type != RoleType::PREFILL || parallelism_config.tp_rank != 0) {
+        return nullptr;
+    }
+    return dynamic_cast<FIFOScheduler*>(scheduler_.get());
+}
+
+NormalEngine::PrefillForwardTiming NormalEngine::prefillForwardTiming() {
+    observe_prefill_forward_.store(true, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(prefill_forward_mutex_);
+    return prefill_forward_;
+}
+
+void NormalEngine::waitForPrefillForwardChange(uint64_t version, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(prefill_forward_mutex_);
+    prefill_forward_changed_.wait_for(lock, timeout, [this, version] { return prefill_forward_.version != version; });
+}
+
+void NormalEngine::beginPrefillForward(const std::list<GenerateStreamPtr>& streams) {
+    uint64_t compute_tokens = 0;
+    uint64_t cache_tokens = 0;
+    size_t releasing_streams = 0;
+    for (const auto& stream : streams) {
+        if (!stream->isContextStream()) {
+            continue;
+        }
+        const auto batch_size = static_cast<uint64_t>(stream->currentBatchSize());
+        compute_tokens += static_cast<uint64_t>(std::max(0, stream->contextLength())) * batch_size;
+        cache_tokens += static_cast<uint64_t>(std::max(0, stream->prefixLength())) * batch_size;
+        if (stream->generateConfig()->isPrefillOnly() || stream->queryPdSep()) {
+            ++releasing_streams;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(prefill_forward_mutex_);
+        prefill_forward_started_at_ = std::chrono::steady_clock::now();
+        prefill_forward_cold_ = compute_tokens > cache_tokens;
+        prefill_forward_compute_tokens_ = compute_tokens;
+        prefill_forward_.releasing_streams = releasing_streams;
+        const auto& previous = last_prefill_forward_[prefill_forward_cold_];
+        if (previous.compute_tokens > 0 && compute_tokens > 0) {
+            // Approximate execution time from the latest comparable cache regime and
+            // this forward's uncached work. Admission still requires observed room.
+            const double ratio = std::clamp(static_cast<double>(compute_tokens) / previous.compute_tokens, 0.25, 4.0);
+            prefill_forward_.expected_end = prefill_forward_started_at_ +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(previous.duration * ratio);
+        }
+        ++prefill_forward_.version;
+    }
+    prefill_forward_changed_.notify_all();
+}
+
+void NormalEngine::endPrefillForward(bool succeeded) {
+    {
+        std::lock_guard<std::mutex> lock(prefill_forward_mutex_);
+        if (succeeded && prefill_forward_compute_tokens_ > 0) {
+            last_prefill_forward_[prefill_forward_cold_] = {
+                prefill_forward_compute_tokens_, std::chrono::steady_clock::now() - prefill_forward_started_at_};
+        }
+        prefill_forward_.expected_end = {};
+        prefill_forward_.releasing_streams = 0;
+        ++prefill_forward_.version;
+    }
+    prefill_forward_changed_.notify_all();
 }
 
 absl::Status NormalEngine::step() try {
@@ -946,12 +1043,24 @@ absl::Status NormalEngine::step() try {
         RTP_LLM_PROFILE_SCOPE_DYNAMIC(
             "engine.normal.execute(step=%" PRId64 ",stream_size=%zu)", execute_step_, streams.size());
         execution_begin_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        const bool observe_prefill = !streams.empty() && observe_prefill_forward_.load(std::memory_order_relaxed);
+        bool prefill_forward_succeeded = false;
+        if (observe_prefill) {
+            beginPrefillForward(streams);
+        }
+        autil::ScopeGuard refill_timing([this, observe_prefill, &prefill_forward_succeeded] {
+            if (observe_prefill) {
+                endPrefillForward(prefill_forward_succeeded);
+            }
+        });
         status                  = executor_->process(streams, tps_schedule_time_us);
+        prefill_forward_succeeded = status.ok();
         if (propose_params_) {
             step_profiler_.finishStep();
         }
     }
 
+    const auto previous_release_us = previous_execution_release_us_;
     if (!streams.empty()) {
         previous_execution_release_us_ = autil::TimeUtility::currentTimeInMicroSeconds();
     }
@@ -965,7 +1074,10 @@ absl::Status NormalEngine::step() try {
         auto step_latency  = autil::TimeUtility::currentTimeInMicroSeconds() - step_begin_time_us;
         auto step_interval = previous_execution_begin_us_ ? execution_begin_time_us - previous_execution_begin_us_ : 0;
         previous_execution_begin_us_ = execution_begin_time_us;
-        reportMetrics({step_latency, step_interval});
+        auto step_gap = previous_release_us > 0 ?
+                            std::max<int64_t>(0, execution_begin_time_us - previous_release_us) :
+                            -1;
+        reportMetrics({step_latency, step_interval, step_gap});
     }
 
     return status;

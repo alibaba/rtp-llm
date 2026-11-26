@@ -109,6 +109,7 @@ cc_library(
         "//rtp_llm/cpp/cache:cp_slot_mapper",
         "//rtp_llm/cpp/disaggregate/cache_store",
         "//rtp_llm/cpp/engine_base:profiler",
+        "//rtp_llm/cpp/engine_base/schedulers:schedulers",
         "//rtp_llm/cpp/engine_base/stream:generate_types",
         "//rtp_llm/cpp/metrics",
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_cc_proto",

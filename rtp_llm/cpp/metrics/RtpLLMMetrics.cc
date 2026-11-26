@@ -366,12 +366,20 @@ void RtpLLMSchedulerMetrics::report(const kmonitor::MetricsTags*               t
 bool RtpLLMEngineMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_GAUGE_MUTABLE_METRIC(step_latency_us_metric, "rtp_llm_step_latency_us");
     REGISTER_GAUGE_MUTABLE_METRIC(step_interval_us_metric, "rtp_llm_step_interval_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(step_gap_us_metric, "rtp_llm_step_gap_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_refill_ready_wait_us_metric, "rtp_llm_prefill_refill_ready_wait_us");
     return true;
 }
 
 void RtpLLMEngineMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMEngineMetricsCollector* collector) {
     REPORT_GAUGE(step_latency_us);
     REPORT_GAUGE(step_interval_us);
+    if (collector->step_gap_us >= 0) {
+        REPORT_MUTABLE_METRIC(step_gap_us_metric, collector->step_gap_us);
+    }
+    if (collector->prefill_refill_ready_wait_us >= 0) {
+        REPORT_MUTABLE_METRIC(prefill_refill_ready_wait_us_metric, collector->prefill_refill_ready_wait_us);
+    }
 }
 
 bool RtpLLMGrammarMetrics::init(kmonitor::MetricsGroupManager* manager) {

@@ -47,6 +47,15 @@ public:
         return prefill_server_->EnqueueBatch(context, request, response);
     }
 
+    grpc::Status AwaitPrefillRefill(grpc::ServerContext*           context,
+                                    const PrefillRefillRequestPB* request,
+                                    PrefillRefillGrantPB*         response) override {
+        if (!prefill_server_) {
+            return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Prefill refill is only supported on Prefill");
+        }
+        return prefill_server_->AwaitPrefillRefill(context, request, response);
+    }
+
     grpc::Status EnqueueGroup(grpc::ServerContext*         context,
                               const EnqueueGroupRequestPB* request,
                               EnqueueBatchResponsePB*      response) override {

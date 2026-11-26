@@ -17,9 +17,11 @@ import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.ServerStatus;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.engine.grpc.EngineRpcService;
 import org.flexlb.enums.PriorityPreemptionProgress;
 import org.flexlb.enums.TaskPhase;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
+import org.flexlb.service.grpc.EngineGrpcService;
 import org.flexlb.testfixture.TaskInfo;
 import org.flexlb.testfixture.WorkerStatusResponse;
 import org.junit.jupiter.api.AfterEach;
@@ -31,6 +33,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -51,6 +54,8 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class PrefillEndpointTest {
 
@@ -104,6 +109,34 @@ class PrefillEndpointTest {
         } finally {
             routeEndpoint.close();
         }
+    }
+
+    @Test
+    void refillWatchStartsWithBusyWorkerBacklogAndIsCancelledOnRetirement() {
+        FlexlbConfig refillConfig = org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig();
+        refillConfig.getDispatcher().setPredictivePrefillRefill(true);
+        PrefillEndpoint refillEndpoint = routeEndpoint(refillConfig, "127.0.0.4");
+        EngineGrpcService client = mock(EngineGrpcService.class);
+        var watch = new CompletableFuture<EngineRpcService.PrefillRefillGrantPB>();
+        when(client.awaitPrefillRefillAsync("127.0.0.4", 8090, -1, -1, 5_000L)).thenReturn(watch);
+        try {
+            refillEndpoint.watchPrefillRefill(client);
+            verifyNoInteractions(client);
+            ScheduledRequest queued = createScheduledRequest(refillEndpoint, refillConfig, 99L, 500, 200);
+            assertTrue(EndpointTestSupport.offer(refillEndpoint, queued));
+            refillEndpoint.watchPrefillRefill(client);
+            verifyNoInteractions(client);
+            WorkerStatusResponse busy = new WorkerStatusResponse();
+            busy.setRole(RoleType.PREFILL);
+            busy.setAlive(true);
+            busy.setRunningQueryLen(1);
+            EndpointTestSupport.applyStatus(refillEndpoint, busy);
+            refillEndpoint.watchPrefillRefill(client);
+            verify(client).awaitPrefillRefillAsync("127.0.0.4", 8090, -1, -1, 5_000L);
+        } finally {
+            refillEndpoint.close();
+        }
+        assertTrue(watch.isCancelled());
     }
 
     @Test

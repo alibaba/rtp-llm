@@ -22,6 +22,15 @@ public class EngineGrpcService {
         this.engineGrpcClient = engineGrpcClient;
     }
 
+    public CompletableFuture<EngineRpcService.PrefillRefillGrantPB> awaitPrefillRefillAsync(
+            String ip, int grpcPort, int maxWaitingStreams, int maxStreams, long timeoutMs) {
+        return engineGrpcClient.awaitPrefillRefillAsync(ip, grpcPort,
+                EngineRpcService.PrefillRefillRequestPB.newBuilder()
+                        .setMaxWaitingStreams(maxWaitingStreams)
+                        .setMaxStreams(maxStreams)
+                        .build(), timeoutMs);
+    }
+
     public CompletableFuture<EngineRpcService.WorkerStatusPB> getWorkerStatusAsync(
             String ip, int grpcPort, long finishedTaskVersion, long requestTimeoutMs,
             RoleType roleType) {

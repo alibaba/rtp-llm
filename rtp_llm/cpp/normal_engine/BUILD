@@ -46,6 +46,7 @@ cc_library(
         "//rtp_llm/cpp/utils:torch_cuda_oom",
         "//rtp_llm/cpp/multimodal_processor:multimodal_input_utils",
         "@havenask//aios/autil:lock_free",
+        "@havenask//aios/autil:scope",
     ] + select({
         "//:using_cuda": [
             "//rtp_llm/models_py/bindings/cuda:bf16_gemm_op",

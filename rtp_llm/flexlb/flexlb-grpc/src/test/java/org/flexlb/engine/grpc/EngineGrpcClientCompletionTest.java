@@ -3,6 +3,7 @@ package org.flexlb.engine.grpc;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.AppenderBase;
+import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import io.grpc.Server;
 import io.grpc.Status;
@@ -262,6 +263,39 @@ class EngineGrpcClientCompletionTest {
                         .get(5, TimeUnit.SECONDS));
         assertEquals(Status.Code.DEADLINE_EXCEEDED, Status.fromThrowable(failure.getCause()).getCode());
         assertTrue(calls.get() <= 1);
+    }
+
+    @Test
+    void cancellationOfTheCallerDoesNotCancelItsEndpointsRefillWatch() throws Exception {
+        var pending = new CompletableFuture<StreamObserver<EngineRpcService.PrefillRefillGrantPB>>();
+        String name = InProcessServerBuilder.generateName();
+        server = InProcessServerBuilder.forName(name).directExecutor().addService(
+                new RpcServiceGrpc.RpcServiceImplBase() {
+                    @Override
+                    public void awaitPrefillRefill(EngineRpcService.PrefillRefillRequestPB request,
+                                                  StreamObserver<EngineRpcService.PrefillRefillGrantPB> observer) {
+                        pending.complete(observer);
+                    }
+                }).build().start();
+        client = new TestClient(name, executor, reporter);
+        var request = EngineRpcService.PrefillRefillRequestPB.newBuilder()
+                .setMaxWaitingStreams(2).setMaxStreams(-1).build();
+        var grant = EngineRpcService.PrefillRefillGrantPB.newBuilder()
+                .setGrantId(7L).setMaxRequests(2).build();
+
+        try (Context.CancellableContext caller = Context.ROOT.withCancellation()) {
+            var result = caller.call(() -> {
+                Context before = Context.current();
+                var watch = client.awaitPrefillRefillAsync("127.0.0.1", 8081, request, 5000);
+                assertSame(before, Context.current());
+                return watch;
+            });
+            var observer = pending.get(5, TimeUnit.SECONDS);
+            caller.cancel(null);
+            observer.onNext(grant);
+            observer.onCompleted();
+            assertEquals(grant, result.get(5, TimeUnit.SECONDS));
+        }
     }
 
     @Test
