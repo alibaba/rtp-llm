@@ -220,6 +220,7 @@ MultimodalInputsPB selectPrefillImages(GenerateInput& part, size_t first) {
     request.set_region(source.region());
     request.set_timeout_ms(source.timeout_ms());
     request.set_inspection_ticket(source.inspection_ticket());
+    *request.mutable_inspection_headers() = source.inspection_headers();
     if (source.has_input_inspection_enabled())
         *request.mutable_input_inspection_enabled() = source.input_inspection_enabled();
     for (int i = first; i < source.multimodal_inputs_size(); ++i)

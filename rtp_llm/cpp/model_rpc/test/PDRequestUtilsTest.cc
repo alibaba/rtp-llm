@@ -8,6 +8,7 @@
 
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
+#include "rtp_llm/cpp/multimodal_processor/RemoteMultimodalProcessor.h"
 
 namespace rtp_llm {
 namespace {
@@ -86,6 +87,7 @@ public:
         const MultimodalInputsPB& request, const std::string&, int64_t, grpc::ServerContext*, DeferredMMRpc*) override {
         EXPECT_EQ(request.inspection_ticket(), "receipt");
         EXPECT_EQ(request.region(), "test-region");
+        EXPECT_EQ(request.inspection_headers().at("model"), "gateway-model");
         EXPECT_EQ(request.timeout_ms(), 5000);
         MultimodalOutput result;
         result.mm_feature_hashes.emplace();
@@ -107,6 +109,7 @@ std::shared_ptr<GenerateInput> twoImages(bool semantic = false) {
     auto* header = request.mutable_multimodal_request();
     header->set_inspection_ticket("receipt");
     header->set_region("test-region");
+    (*header->mutable_inspection_headers())["model"] = "gateway-model";
     header->set_timeout_ms(5000);
     for (int offset : {1, 4}) {
         auto* item = request.add_multimodal_inputs();
@@ -126,6 +129,43 @@ std::shared_ptr<GenerateInput> twoImages(bool semantic = false) {
 }
 
 }  // namespace
+
+TEST(PDRequestUtilsTest, ForwardsInspectionHeadersToRemoteVit) {
+    class Vit final: public MultimodalRpcService::Service {
+    public:
+        grpc::Status RemoteMultimodalEmbedding(grpc::ServerContext*,
+                                               const MultimodalInputsPB* request,
+                                               MultimodalOutputPB*) override {
+            seen = *request;
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "end of transport test");
+        }
+        MultimodalInputsPB seen;
+    } vit;
+    grpc::ServerBuilder builder;
+    int                 port = 0;
+    builder.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(&vit);
+    auto endpoint = builder.BuildAndStart();
+    ASSERT_NE(endpoint, nullptr);
+
+    auto request = makeMMRequest();
+    auto* media = request.mutable_multimodal_request();
+    (*media->mutable_inspection_headers())["model"]                                    = "gateway-model";
+    (*media->mutable_inspection_headers())["x-dashscope-inner-gateway-datainspection"] = R"({"input":"high"})";
+    media->mutable_input_inspection_enabled()->set_value(true);
+    auto input = QueryConverter::transQuery(&request);
+    input->generate_config->role_addrs.emplace_back(RoleType::VIT, "127.0.0.1", 0, port);
+    RemoteMultimodalProcessor processor(MMModelConfig{true, {{1}}, false}, 100);
+    auto status = preprocessForPD(input, &processor, false, RoleType::PREFILL, nullptr, {});
+    EXPECT_FALSE(status.ok());
+    endpoint->Shutdown();
+    endpoint->Wait();
+    ASSERT_EQ(vit.seen.inspection_headers_size(), media->inspection_headers_size());
+    for (const auto& item : media->inspection_headers()) {
+        EXPECT_EQ(vit.seen.inspection_headers().at(item.first), item.second);
+    }
+    EXPECT_TRUE(vit.seen.input_inspection_enabled().value());
+}
 
 TEST(PDRequestUtilsTest, PrefillFetchesOnlyImagesBeyondActualReuse) {
     for (int covered : {0, 2, 3, 5, 6}) {

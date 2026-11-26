@@ -39,6 +39,7 @@ from rtp_llm.server.request_headers import (
     extract_correlation_request_id,
     extract_input_inspection_enabled,
     extract_trace_id,
+    write_inspection_context,
 )
 from rtp_llm.telemetry import CURRENT_TRACE_STATE
 from rtp_llm.telemetry import attributes as trace_attrs
@@ -1037,9 +1038,7 @@ def trans_multimodal_input(
     region = input_py.headers.get("region")
     if region:
         multimodal.region = region
-    inspection_enabled = extract_input_inspection_enabled(input_py.headers)
-    if inspection_enabled is not None:
-        multimodal.input_inspection_enabled.value = inspection_enabled
+    write_inspection_context(multimodal, input_py.headers)
 
 
 def iter_multimodal_inputs(input_py: GenerateInput, generate_config: GenerateConfig):
