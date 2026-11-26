@@ -22,6 +22,7 @@ INDEX_GROUP_SIZE = 16
 INDEX_PAYLOAD_BYTES = INDEX_DIM // 2
 INDEX_SCALE_BYTES = INDEX_DIM // INDEX_GROUP_SIZE
 INDEX_ENTRY_BYTES = INDEX_PAYLOAD_BYTES + INDEX_SCALE_BYTES
+PACKED_KV_ROW_BYTES = MAIN_ENTRY_BYTES + INDEX_ENTRY_BYTES
 
 _PAGE_SIZE = tl.constexpr(PAGE_SIZE)
 _MAIN_DIM = tl.constexpr(MAIN_DIM)
@@ -31,6 +32,7 @@ _INDEX_GROUP_SIZE = tl.constexpr(INDEX_GROUP_SIZE)
 _INDEX_PAYLOAD_BYTES = tl.constexpr(INDEX_PAYLOAD_BYTES)
 _INDEX_SCALE_BYTES = tl.constexpr(INDEX_SCALE_BYTES)
 _INDEX_ENTRY_BYTES = tl.constexpr(INDEX_ENTRY_BYTES)
+_PACKED_KV_ROW_BYTES = tl.constexpr(PACKED_KV_ROW_BYTES)
 
 
 @triton.jit
@@ -57,6 +59,16 @@ def _e2m1_to_float(code):
 
 
 @triton.jit
+def _quantize_main_row(x):
+    maximum = tl.max(tl.abs(x), axis=0)
+    scale = tl.maximum(maximum / 448.0, 1.0e-12)
+    q = tl.minimum(tl.maximum(x / scale, -448.0), 448.0).to(
+        tl.float8e4nv, fp_downcast_rounding="rtne"
+    )
+    return q, scale
+
+
+@triton.jit
 def _main_insert_kernel(values, slots, cache, rows: tl.constexpr, blocks):
     row = tl.program_id(0).to(tl.int64)
     slot = tl.load(slots + row).to(tl.int64)
@@ -65,11 +77,7 @@ def _main_insert_kernel(values, slots, cache, rows: tl.constexpr, blocks):
     present = (slot >= 0) & (page < blocks)
     channels = tl.arange(0, _MAIN_DIM)
     x = tl.load(values + row * _MAIN_DIM + channels).to(tl.float32)
-    maximum = tl.max(tl.abs(x), axis=0)
-    scale = tl.maximum(maximum / 448.0, 1.0e-12)
-    q = tl.minimum(tl.maximum(x / scale, -448.0), 448.0).to(
-        tl.float8e4nv, fp_downcast_rounding="rtne"
-    )
+    q, scale = _quantize_main_row(x)
     page_base = cache + page * (_PAGE_SIZE * _MAIN_ENTRY_BYTES)
     tl.store(
         page_base + offset * _MAIN_DIM + channels,
@@ -110,14 +118,7 @@ def _main_dequant_kernel(cache, slots, out, rows: tl.constexpr, blocks):
 
 
 @triton.jit
-def _index_insert_kernel(values, slots, cache, rows: tl.constexpr, blocks):
-    row = tl.program_id(0).to(tl.int64)
-    slot = tl.load(slots + row).to(tl.int64)
-    page = slot // _PAGE_SIZE
-    offset = slot % _PAGE_SIZE
-    present = (slot >= 0) & (page < blocks)
-    channels = tl.arange(0, _INDEX_DIM)
-    x = tl.load(values + row * _INDEX_DIM + channels).to(tl.float32)
+def _quantize_index_row(x):
     groups = x.reshape((_INDEX_SCALE_BYTES, _INDEX_GROUP_SIZE))
     maximum = tl.max(tl.abs(groups), axis=1)
     maximum = tl.maximum(maximum, 6.0 * (2.0**-9))
@@ -129,6 +130,19 @@ def _index_insert_kernel(values, slots, cache, rows: tl.constexpr, blocks):
     codes = _round_e2m1(normalized).reshape((_INDEX_PAYLOAD_BYTES, 2))
     even, odd = tl.split(codes)
     payload = even | (odd << 4)
+    return payload, scale_fp8
+
+
+@triton.jit
+def _index_insert_kernel(values, slots, cache, rows: tl.constexpr, blocks):
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + row).to(tl.int64)
+    page = slot // _PAGE_SIZE
+    offset = slot % _PAGE_SIZE
+    present = (slot >= 0) & (page < blocks)
+    channels = tl.arange(0, _INDEX_DIM)
+    x = tl.load(values + row * _INDEX_DIM + channels).to(tl.float32)
+    payload, scale_fp8 = _quantize_index_row(x)
 
     page_base = cache + page * (_PAGE_SIZE * _INDEX_ENTRY_BYTES)
     payload_offsets = tl.arange(0, _INDEX_PAYLOAD_BYTES)
@@ -145,6 +159,68 @@ def _index_insert_kernel(values, slots, cache, rows: tl.constexpr, blocks):
         + scale_offsets,
         scale_fp8.to(tl.uint8, bitcast=True),
         mask=present,
+    )
+
+
+@triton.jit
+def _pack_kv_rows_kernel(main, index, packed):
+    row = tl.program_id(0).to(tl.int64)
+    main_channels = tl.arange(0, _MAIN_DIM)
+    index_channels = tl.arange(0, _INDEX_DIM)
+    main_x = tl.load(main + row * _MAIN_DIM + main_channels).to(tl.float32)
+    index_x = tl.load(index + row * _INDEX_DIM + index_channels).to(tl.float32)
+    main_payload, main_scale = _quantize_main_row(main_x)
+    index_payload, index_scales = _quantize_index_row(index_x)
+
+    row_out = packed + row * _PACKED_KV_ROW_BYTES
+    tl.store(row_out + main_channels, main_payload.to(tl.uint8, bitcast=True))
+    tl.store((row_out + _MAIN_DIM).to(tl.pointer_type(tl.float32)), main_scale)
+    index_base = row_out + _MAIN_ENTRY_BYTES
+    tl.store(index_base + tl.arange(0, _INDEX_PAYLOAD_BYTES), index_payload)
+    tl.store(
+        index_base + _INDEX_PAYLOAD_BYTES + tl.arange(0, _INDEX_SCALE_BYTES),
+        index_scales.to(tl.uint8, bitcast=True),
+    )
+
+
+@triton.jit
+def _write_packed_kv_rows_kernel(
+    packed, main_slots, index_slots, main_cache, index_cache, main_blocks, index_blocks
+):
+    row = tl.program_id(0).to(tl.int64)
+    src = packed + row * _PACKED_KV_ROW_BYTES
+    main_slot = tl.load(main_slots + row).to(tl.int64)
+    main_page = main_slot // _PAGE_SIZE
+    main_offset = main_slot % _PAGE_SIZE
+    main_valid = (main_slot >= 0) & (main_page < main_blocks)
+    main_dest = main_cache + main_page * (_PAGE_SIZE * _MAIN_ENTRY_BYTES)
+    main_channels = tl.arange(0, _MAIN_DIM)
+    main_payload = tl.load(src + main_channels)
+    main_scale = tl.load((src + _MAIN_DIM).to(tl.pointer_type(tl.float32)))
+    tl.store(main_dest + main_offset * _MAIN_DIM + main_channels, main_payload, mask=main_valid)
+    tl.store(
+        (main_dest + _PAGE_SIZE * _MAIN_DIM + main_offset * 4).to(tl.pointer_type(tl.float32)),
+        main_scale,
+        mask=main_valid,
+    )
+
+    index_slot = tl.load(index_slots + row).to(tl.int64)
+    index_page = index_slot // _PAGE_SIZE
+    index_offset = index_slot % _PAGE_SIZE
+    index_valid = (index_slot >= 0) & (index_page < index_blocks)
+    index_dest = index_cache + index_page * (_PAGE_SIZE * _INDEX_ENTRY_BYTES)
+    index_src = src + _MAIN_ENTRY_BYTES
+    index_channels = tl.arange(0, _INDEX_PAYLOAD_BYTES)
+    scale_channels = tl.arange(0, _INDEX_SCALE_BYTES)
+    tl.store(
+        index_dest + index_offset * _INDEX_PAYLOAD_BYTES + index_channels,
+        tl.load(index_src + index_channels),
+        mask=index_valid,
+    )
+    tl.store(
+        index_dest + _PAGE_SIZE * _INDEX_PAYLOAD_BYTES + index_offset * _INDEX_SCALE_BYTES + scale_channels,
+        tl.load(index_src + _INDEX_PAYLOAD_BYTES + scale_channels),
+        mask=index_valid,
     )
 
 
@@ -191,10 +267,16 @@ def _validate(
         raise TypeError("values must be BF16, FP16, or FP32")
     if not values.is_contiguous():
         raise ValueError("values must be contiguous")
+    _validate_slots_and_cache(slots, cache, values.shape[0], entry_bytes, values.device)
+
+
+def _validate_slots_and_cache(
+    slots: torch.Tensor, cache: torch.Tensor, rows: int, entry_bytes: int, device: torch.device
+) -> None:
     if (
         not slots.is_cuda
         or slots.ndim != 1
-        or slots.numel() != values.shape[0]
+        or slots.numel() != rows
         or slots.dtype not in (torch.int32, torch.int64)
         or not slots.is_contiguous()
     ):
@@ -209,8 +291,52 @@ def _validate(
         raise ValueError(
             f"cache must be contiguous CUDA uint8 [blocks, {PAGE_SIZE}, {entry_bytes}]"
         )
-    if values.device != slots.device or values.device != cache.device:
+    if device != slots.device or device != cache.device:
         raise ValueError("values, slots, and cache must be on one device")
+
+
+@torch.no_grad()
+def pack_kv_rows_for_cp(main: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """Encode the two BF16 K rows into the exact cache bytes for a bytewise CP gather."""
+    if (
+        main.ndim != 2 or index.ndim != 2
+        or main.shape != (index.shape[0], MAIN_DIM) or index.shape[1] != INDEX_DIM
+        or not main.is_cuda or main.device != index.device
+        or main.dtype != torch.bfloat16 or index.dtype != torch.bfloat16
+        or not main.is_contiguous() or not index.is_contiguous()
+    ):
+        raise ValueError("expected contiguous CUDA BF16 main and index K with matching rows")
+    rows = main.shape[0]
+    packed = torch.empty((rows, PACKED_KV_ROW_BYTES), dtype=torch.uint8, device=main.device)
+    if rows:
+        _pack_kv_rows_kernel[(rows,)](main, index, packed, num_warps=4)
+    return packed
+
+
+@torch.no_grad()
+def write_packed_kv_rows(
+    packed: torch.Tensor,
+    main_slots: torch.Tensor,
+    index_slots: torch.Tensor,
+    main_cache: torch.Tensor,
+    index_cache: torch.Tensor,
+) -> None:
+    """Scatter gathered logical rows into the two existing planar page layouts."""
+    if (
+        not packed.is_cuda or packed.dtype != torch.uint8
+        or packed.ndim != 2 or packed.shape[1] != PACKED_KV_ROW_BYTES
+        or not packed.is_contiguous() or packed.storage_offset() % 4
+    ):
+        raise ValueError("expected four-byte-aligned contiguous CUDA packed KV rows")
+    rows = packed.shape[0]
+    _validate_slots_and_cache(main_slots, main_cache, rows, MAIN_ENTRY_BYTES, packed.device)
+    _validate_slots_and_cache(index_slots, index_cache, rows, INDEX_ENTRY_BYTES, packed.device)
+    if rows:
+        _write_packed_kv_rows_kernel[(rows,)](
+            packed, main_slots, index_slots, main_cache, index_cache,
+            main_cache.shape[0], index_cache.shape[0], num_warps=4,
+        )
+
 
 
 @torch.no_grad()
