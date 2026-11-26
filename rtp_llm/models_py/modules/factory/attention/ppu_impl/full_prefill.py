@@ -1,6 +1,7 @@
-"""PPU full-prefill graph for one request plus the runner's scratch slot."""
+"""PPU full-prefill graph for fixed request slots and a final scratch slot."""
 
 import logging
+from itertools import accumulate
 from typing import Optional
 
 import torch
@@ -20,12 +21,18 @@ from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha imp
     release_py_flashinfer_workspace_buffer,
 )
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
-from rtp_llm.ops import AttentionConfigs, KvCacheDataType, ParallelismConfig, RopeStyle
+from rtp_llm.ops import (
+    AttentionConfigs,
+    KvCacheDataType,
+    ParallelismConfig,
+    RopeStyle,
+    get_rope_cache,
+)
 from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
 
 
 class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
-    """Fixed token capacity, with [real tokens, scratch tokens] as two segments.
+    """Fixed token and request capacities; the last segment contains padding.
 
     CudaGraphRunner waits for the previous forward before prepare_cuda_graph.
     Standalone callers must do the same: both the FlashInfer planner and the
@@ -45,23 +52,24 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
         ) or not self.support_parallelism_config(parallelism_config):
             raise ValueError(
                 "PPU full prefill graph requires BF16, TP1, no prefix "
-                "and one request plus scratch"
+                "and fixed request slots plus scratch"
             )
         self.config = attn_configs
         lengths, table = self._metadata(attn_inputs)
-        if lengths[0] != 0:
+        if any(lengths[:-1]):
             raise ValueError(
                 "PPU full prefill graph must capture the runner's "
-                "[0, capacity] scratch layout"
+                "scratch-only layout"
             )
         self.token_capacity = sum(lengths)
+        slots = len(lengths)
         self.table_shape = tuple(table.shape)
         self.workspace = get_py_flashinfer_workspace_buffer()
-        self.qo_indptr = torch.empty(3, dtype=torch.int32, device="cuda")
+        self.qo_indptr = torch.empty(slots + 1, dtype=torch.int32, device="cuda")
         self.kv_indptr = torch.empty_like(self.qo_indptr)
-        self.indptr_host = torch.empty(3, dtype=torch.int32, pin_memory=True)
-        self.input_lengths_host = torch.empty(2, dtype=torch.int32, pin_memory=True)
-        self.prefix_lengths_host = torch.zeros(2, dtype=torch.int32, pin_memory=True)
+        self.indptr_host = torch.empty(slots + 1, dtype=torch.int32, pin_memory=True)
+        self.input_lengths_host = torch.zeros(slots, dtype=torch.int32, pin_memory=True)
+        self.prefix_lengths_host = torch.zeros(slots, dtype=torch.int32, pin_memory=True)
         self.empty_sequence_lengths = torch.empty(0, dtype=torch.int32)
         self.output = torch.empty(
             self.token_capacity,
@@ -82,6 +90,13 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
         )
         self.params = rtp_llm_ops.FlashInferMlaAttnParams()
         self.rope = MhaRotaryEmbeddingOp(attn_configs)
+        # Real requests keep their sequence limit. Scratch-only capture can
+        # exceed that limit, so it may need a longer graph-local RoPE table.
+        cache = self.rope.cos_sin_cache
+        if cache is not None and cache.shape[0] < self.token_capacity:
+            self.rope.cos_sin_cache = get_rope_cache(
+                attn_configs.rope_config, self.token_capacity, interleave=False
+            )
         self.rope.set_params(self.params)
         self.cache_writer = KVCacheWriteOp(
             attn_configs.kv_head_num,
@@ -90,10 +105,11 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
         )
         self.cache_writer.set_params(self.params)
 
-        # [0, Tg] capture can need one fewer page than [T, Tg-T] replay.
-        # Reserve the worst split before capture, including all token metadata.
-        self.input_lengths_host[0] = 1
-        self.input_lengths_host[1] = self.token_capacity - 1
+        # Splitting off one token maximizes page rounding for each nonempty
+        # slot. Reserve this split before any buffers become graph inputs.
+        singles = min(slots - 1, self.token_capacity - 1)
+        self.input_lengths_host[:singles].fill_(1)
+        self.input_lengths_host[-1] = self.token_capacity - singles
         self._fill_cache_params(table, forbid_realloc=False)
         # fill_params enqueues H2D from its own pinned staging buffer. Finish
         # that one-time reserve copy before filling the actual capture layout.
@@ -110,8 +126,8 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
         self._plan_info = None
         self.prepare_cuda_graph(attn_inputs)
         logging.info(
-            "PPU full prefill graph: backend=fa2, real_requests=1, "
-            "slots=2, token_capacity=%d",
+            "PPU full prefill graph: backend=fa2, real_requests=%d, token_capacity=%d",
+            slots - 1,
             self.token_capacity,
         )
 
@@ -150,12 +166,23 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
             and config.head_num > 0
             and config.kv_head_num > 0
             and config.head_num % config.kv_head_num == 0
-            and config.kernel_tokens_per_block == 64
             and lengths is not None
             and lengths.device.type == "cpu"
             and lengths.dtype == torch.int32
-            and lengths.shape == (2,)
-            and (prefix is None or (not prefix.is_cuda and not prefix.any().item()))
+            and lengths.ndim == 1
+            and lengths.numel() >= 2
+            and (
+                config.kernel_tokens_per_block == 16
+                or (config.kernel_tokens_per_block == 64 and lengths.numel() == 2)
+            )
+            and (
+                prefix is None
+                or (
+                    not prefix.is_cuda
+                    and prefix.numel() in (0, lengths.numel())
+                    and not prefix.any().item()
+                )
+            )
             and (positions is None or positions.numel() == 0)
             and inputs.cache_store_inputs is None
         )
@@ -183,7 +210,12 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
             )
         lengths = inputs.input_lengths.tolist()
         capacity = sum(lengths)
-        if min(lengths) < 0 or capacity <= 0 or capacity > self.config.max_seq_len:
+        if (
+            min(lengths) < 0
+            or capacity <= 0
+            or max(lengths[:-1]) > self.config.max_seq_len
+            or capacity > self.config.max_seq_len * (len(lengths) - 1)
+        ):
             raise ValueError("PPU full prefill graph has invalid token capacity")
         table = inputs.kv_cache_kernel_block_id
         if (
@@ -191,18 +223,18 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
             or table.device.type != "cpu"
             or table.dtype != torch.int32
             or table.ndim != 2
-            or table.shape[0] != 2
+            or table.shape[0] != len(lengths)
             or not table.is_contiguous()
             or table.shape[1] * self.config.kernel_tokens_per_block < capacity
         ):
             raise ValueError(
                 "PPU full prefill graph requires a fixed CPU int32 page table "
-                "for two slots"
+                "with one row per slot"
             )
         # Host lengths are authoritative, like the full-prefill runner. Check
         # its host cumulative lengths too, without reading device metadata.
         cu = inputs.cu_seqlens
-        expected = [0, lengths[0], capacity]
+        expected = list(accumulate(lengths, initial=0))
         if (
             cu is None
             or cu.is_cuda
@@ -234,9 +266,7 @@ class PpuFlashinferFullPrefillGraphImpl(FMHAImplBase):
                 "PPU full prefill graph cannot change captured token or page-table capacity"
             )
         self.input_lengths_host.copy_(inputs.input_lengths)
-        self.indptr_host[0] = 0
-        self.indptr_host[1] = lengths[0]
-        self.indptr_host[2] = self.token_capacity
+        self.indptr_host.copy_(inputs.cu_seqlens)
         self._fill_cache_params(table, forbid_realloc=True)
         self.wrapper.plan(
             self.indptr_host,
