@@ -320,15 +320,6 @@ class BatchedTerminalOutputTest(TestCase):
         with self.assertRaises(IndexError):
             rows[4]
 
-    def test_first_beam_http_presentation_preserves_all_terminal_rows(self):
-        self.input.generate_config.num_return_sequences = 0
-        self.input.decode_first_beam_only = True
-        rows = trans_output(self.input, self.pb, StreamState()).generate_outputs
-        self.assertIsInstance(rows, BatchedTerminalOutputs)
-        self.assertEqual(len(rows), 4)
-        self.assertEqual(rows[0].output_ids.tolist(), [[0, 1]])
-        self.assertEqual(rows[-1].output_ids.tolist(), [[6, 7]])
-
     def test_terminal_finished_check_keeps_batch_intact(self):
         result = trans_output(self.input, self.pb, StreamState())
         with patch.object(

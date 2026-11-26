@@ -63,30 +63,6 @@ class MockTokenizer(BaseTokenizer):
 
 class PipelineDecodeTest(unittest.TestCase):
 
-    def test_first_beam_http_text_matches_full_terminal_batch(self):
-        from unittest.mock import patch
-
-        ids = torch.tensor([[[1, 2, 0]], [[3, 4, 5]]], dtype=torch.int32)
-        self.pipeline._special_tokens.eos_token_id = 0
-        config = GenerateConfig(num_beams=2, aux_info=False, out_prefix="sid=")
-        legacy = GenerateOutputs(
-            [GenerateOutput(output_ids=row, finished=True) for row in ids]
-        )
-        batch = GenerateOutputs(BatchedTerminalOutputs(ids, torch.tensor([[9]])))
-        for outputs in (legacy, batch):
-            args = (config, outputs, [], [], [], [], [])
-            all_texts, lengths, _ = self.pipeline.decode_non_incremental_tokens(*args)
-            with patch.object(
-                self.pipeline.tokenizer, "batch_decode", wraps=self.pipeline.tokenizer.batch_decode
-            ) as decode:
-                first_text, first_length, _ = self.pipeline.decode_non_incremental_tokens(
-                    *args, decode_first_beam_only=True
-                )
-            self.assertEqual(first_text, all_texts[:1])
-            self.assertEqual(first_length, lengths[:1])
-            self.assertEqual(decode.call_args.args[0], [[1, 2]])
-            self.assertEqual(len(outputs.generate_outputs), 2)
-
     def test_batched_terminal_matches_legacy_without_materializing_rows(self):
         from unittest.mock import patch
 

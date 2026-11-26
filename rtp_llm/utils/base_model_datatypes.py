@@ -107,8 +107,6 @@ class GenerateInput:
         default=None, repr=False, compare=False
     )
     request_info: RequestInfo = field(default_factory=RequestInfo, repr=False)
-    # Frontend presentation choice. Model RPC still returns the complete beam.
-    decode_first_beam_only: bool = field(default=False, repr=False, compare=False)
     # Internal receipt from ViT metadata, bound to the selected worker and media.
     # It is not accepted from request headers/config or sent to the model RPC.
     greennet_verified_vit: Optional[Tuple[str, int, Tuple[str, ...]]] = field(

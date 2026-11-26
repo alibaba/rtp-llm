@@ -1148,7 +1148,7 @@ def trans_output(
         first_output
         and not config.is_streaming
         and config.has_num_beams()
-        and (config.num_return_sequences > 1 or input_py.decode_first_beam_only)
+        and config.num_return_sequences > 1
         and not aux_info_flag
         and not stream_state.cached_logits_dict
         and all(output_pb.finished)
@@ -1157,11 +1157,6 @@ def trans_output(
         and all_output_ids.shape[0] == num_outputs
         and all_output_ids.shape[1] == 1
         and not output_pb.HasField("prompt_logits")
-        and not output_pb.HasField("token_logprobs")
-        and not output_pb.HasField("top_logprob_token_ids")
-        and not output_pb.HasField("top_logprobs")
-        and not output_pb.logprobs_offsets
-        and not output_pb.logprobs_counts
         and not any(
             output_pb.HasField(name)
             and getattr(output_pb, name).shape

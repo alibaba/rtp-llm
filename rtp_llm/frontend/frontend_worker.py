@@ -398,13 +398,6 @@ class FrontendWorker:
         group_id: int = -1,
         **kwargs: Any,
     ) -> AsyncGenerator[Dict[str, Any], None]:
-        # The single-response HTTP formatter only exposes other beam texts in AuxInfo.
-        kwargs["decode_first_beam_only"] = (
-            generate_config.has_num_beams()
-            and not generate_config.is_streaming
-            and generate_config.num_return_sequences == 0
-            and not generate_config.aux_info
-        )
         stream = self.pipeline.pipeline_async(
             prompt=text,
             request_id=request_id,
