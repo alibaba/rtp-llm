@@ -135,8 +135,11 @@ def _expert_gemm_configs(x, x_scale, weights_up, weights_down, top_k):
         )
     ):
         return _GEMM_CONFIG, _GEMM_CONFIG
-    down = dict(_GEMM_CONFIG, BLOCK_SIZE_N=128)
-    return _GEMM_CONFIG, down
+    # Mode 2 uses 32-bit offsets. Every qualified contiguous tensor fits in 2 Gi elements.
+    mode = 2 if tokens == 32 else 1
+    up = dict(_GEMM_CONFIG, FIXED_MODE=mode)
+    down = dict(up, BLOCK_SIZE_N=128)
+    return up, down
 
 
 def _project(
