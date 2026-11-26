@@ -33,13 +33,15 @@ PDFusionCoordinatedScheduler::PDFusionCoordinatedScheduler(const RuntimeConfig& 
                                                            const std::shared_ptr<KVCacheManager>& cache,
                                                            const kmonitor::MetricsReporterPtr     reporter,
                                                            int                                    mtp_tokens,
-                                                           PDFusionCadenceConfig                  cadence_config):
+                                                           PDFusionCadenceConfig                  cadence_config,
+                                                           std::optional<PDFusionSpecMode> spec_mode):
     PDFusionRatioScheduler(schedulerRuntime(runtime, cadence_config), model, pd, parallel, specific, cache, reporter),
     group_id_(runtime.fifo_scheduler_config.pdfusion_coord_group_id),
     rank_(parallel.dp_rank),
     rank_count_(parallel.dp_size),
     mtp_tokens_(mtp_tokens),
     timeout_ms_(runtime.fifo_scheduler_config.pdfusion_coord_timeout_ms),
+    spec_mode_(resolveCoordinatedSpecMode(mtp_tokens, spec_mode)),
     decode_steps_(cadence_config.decodeSteps(runtime.fifo_scheduler_config.decode_prefill_ratio)),
     cadence_config_(cadence_config),
     cadence_(decode_steps_, rank_count_, cadence_config_),
@@ -323,7 +325,7 @@ absl::StatusOr<std::list<GenerateStreamPtr>> PDFusionCoordinatedScheduler::sched
         // First connection happens on the engine loop, after normal warmup/capture.
         if (!coordinator_) {
             coordinator_ = std::make_unique<PDFusionScheduleCoordinator>(
-                group_id_, rank_, decode_steps_, timeout_ms_, 300000, rank_count_, mtp_tokens_, cadence_config_);
+                group_id_, rank_, decode_steps_, timeout_ms_, 300000, rank_count_, mtp_tokens_, cadence_config_, spec_mode_);
         }
         ++epoch_;
         const auto begin    = nowUs();

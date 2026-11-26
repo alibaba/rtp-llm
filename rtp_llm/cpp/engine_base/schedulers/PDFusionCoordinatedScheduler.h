@@ -14,7 +14,8 @@ public:
                                  const std::shared_ptr<KVCacheManager>& cache_manager,
                                  const kmonitor::MetricsReporterPtr     metrics_reporter = nullptr,
                                  int                                    mtp_tokens       = 0,
-                                 PDFusionCadenceConfig cadence_config = PDFusionCadenceConfig::fromEnv());
+                                 PDFusionCadenceConfig cadence_config = PDFusionCadenceConfig::fromEnv(),
+                                 std::optional<PDFusionSpecMode> spec_mode = std::nullopt);
     absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override;
     // No network in these methods. Shared pointers and allocated KV form the reservation.
     PDFusionPreparedState        prepareLocal(int64_t epoch);
@@ -72,6 +73,7 @@ private:
     PDFusionPreparedState                        last_prepared_;
     std::string                                  group_id_;
     int                                          rank_, rank_count_, mtp_tokens_, timeout_ms_;
+    PDFusionSpecMode                             spec_mode_;
     int64_t                                      decode_steps_;
     std::unique_ptr<PDFusionScheduleCoordinator> coordinator_;
     PDFusionCadenceConfig                        cadence_config_;

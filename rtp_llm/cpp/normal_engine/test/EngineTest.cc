@@ -14,6 +14,7 @@
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/models_weight/W.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionCoordinatedScheduler.h"
 #include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
@@ -156,6 +157,69 @@ TEST_F(NormalEngineTest, testFakePrefillParticipatesAsContextWhileDecodeRemainsD
     engine->mayAddFakeStream(prefill, /*global_prefill=*/true, /*coordinated=*/true);
     ASSERT_EQ(prefill.size(), 1u);
     EXPECT_EQ(prefill.front(), existing);
+}
+
+TEST_F(NormalEngineTest, testDSparkCoordinatedSchedulerSelectionAndFakeStreamContract) {
+    AdaptiveEnvScope scope;
+    auto engine = createMockEngine(CustomConfig{}, /*start_loop=*/false);
+    ModelConfig model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.pd_sep_config.role_type = params.parallelism_config.role_type = RoleType::PDFUSION;
+    params.device_resource_config.enable_layer_micro_batch = 0;
+    params.sp_config.type = SP_TYPE_DSPARK;
+    params.sp_config.gen_num_per_cycle = 5;
+    params.sp_config.sp_dspark_mask_token_id = 0;
+    auto draft = std::make_unique<EngineInitParams>(params);
+    auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    draft->gpt_weights.dspark_markov_w1 = torch::zeros({model_config.vocab_size, 1}, options);
+    draft->gpt_weights.dspark_markov_w2 = torch::zeros({model_config.vocab_size, 1}, options);
+    auto drafts = std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
+    drafts->push_back(std::move(draft));
+    engine->propose_params_ = std::make_unique<ProposeModelEngineInitParams>(SP_TYPE_DSPARK, 5, std::move(drafts));
+    auto mtp = std::make_unique<MtpExecutor>(params, engine->propose_params_, nullptr);
+    auto* executor = mtp.get();
+    engine->executor_ = std::move(mtp);
+    engine->sp_config.gen_num_per_cycle = 5;
+    engine->pd_sep_config.role_type = RoleType::PDFUSION;
+    auto& parallel = engine->parallelism_config;
+    parallel.tp_size = parallel.pp_size = 1;
+    parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = 4;
+    auto& fifo = engine->runtime_config.fifo_scheduler_config;
+    fifo.max_context_batch_size = 1;
+    fifo.pdfusion_coord_group_id = "dspark-selection-unit-test";
+    fifo.pdfusion_scheduler_mode = "ratio";
+    fifo.pdfusion_coord_mode = "cadence";
+    engine->initScheduler();
+    ASSERT_NE(dynamic_cast<PDFusionCoordinatedScheduler*>(engine->scheduler_.get()), nullptr);
+    ::setenv("PDFUSION_CADENCE_ADAPTIVE", "1", 1);
+    fifo.pdfusion_coord_mode = "off";
+    engine->initScheduler();
+    ASSERT_NE(dynamic_cast<PDFusionCoordinatedScheduler*>(engine->scheduler_.get()), nullptr);
+    std::list<GenerateStreamPtr> decode, prefill;
+    engine->mayAddFakeStream(decode, false, true);
+    ASSERT_EQ(decode.size(), 1u);
+    ASSERT_TRUE(decode.front()->isFakeStream());
+    EXPECT_FALSE(decode.front()->isContextStream());
+    auto sp_buffer = decode.front()->getSPOutputBuffer();
+    ASSERT_NE(sp_buffer, nullptr);
+    EXPECT_EQ((std::vector<int64_t>{1, 1}), sp_buffer->tokens.sizes().vec());
+    EXPECT_FALSE(sp_buffer->all_probs.defined());
+    EXPECT_FALSE(sp_buffer->hidden_states.defined());
+    EXPECT_FALSE(decode.front()->getProposeTokensGpu().defined());
+    engine->mayAddFakeStream(prefill, true, true);
+    ASSERT_EQ(prefill.size(), 1u);
+    EXPECT_TRUE(prefill.front()->isFakeStream());
+    EXPECT_TRUE(prefill.front()->isContextStream());
+    executor->propose_step_ = 9;
+    EXPECT_THROW(engine->initScheduler(), std::exception);
+    executor->propose_step_ = 5;
+    executor->dspark_packed_verify_ = true;
+    EXPECT_THROW(engine->initScheduler(), std::exception);
+    executor->dspark_packed_verify_ = false;
+    executor->dspark_confidence_mode_ = "bounded";
+    EXPECT_THROW(engine->initScheduler(), std::exception);
 }
 
 TEST_F(NormalEngineTest, testMtpFakeStreamsFollowOnlyTheCoordinatedPhase) {

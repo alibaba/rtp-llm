@@ -9,6 +9,7 @@
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/Executor.h"
+#include "rtp_llm/cpp/engine_base/schedulers/PDFusionScheduleCoordinator.h"
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
@@ -50,7 +51,11 @@ public:
     absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
 
     bool supportsCoordinatedSchedule() const {
-        return !is_dspark_ && propose_step_ >= 1 && propose_step_ <= 4 && !useStreamAsync() && !useDropBroadSync()
+        return propose_step_ >= 1
+               && (is_dspark_ ? (propose_step_ <= kMaxCoordinatedDSparkTokens && !dspark_packed_verify_
+                                  && dspark_confidence_mode_ == "off")
+                              : propose_step_ <= kMaxCoordinatedMtpTokens)
+               && !useStreamAsync() && !useDropBroadSync()
                && !useAsyncDeviceState() && !useAsyncPrepare() && !useDeviceInput();
     }
 

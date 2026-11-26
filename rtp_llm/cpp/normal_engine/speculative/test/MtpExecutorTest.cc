@@ -10,6 +10,8 @@
 #include <mutex>
 #include <pybind11/embed.h>
 #include <thread>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "torch/all.h"
 #include "gtest/gtest.h"
 #include "kmonitor/client/core/MetricsRecord.h"
@@ -5343,6 +5345,109 @@ TEST_F(MtpExecutorTest, testDSparkDraftMasksInvalidTemperatureAndUsesProbability
     auto negative_output = components.executor->sampleDSparkDraft(stream_groups, base_logits, anchors);
     EXPECT_FLOAT_EQ(config->temperature, 1.0f);
     EXPECT_TRUE(torch::allclose(negative_output.all_probs, expected_q));
+}
+
+TEST_F(MtpExecutorTest, testDSparkSupportsCoordinatedScheduleBoundsAndSinglePhaseProcess) {
+    MtpExecutorTestConfig config;
+    config.sp_type = SP_TYPE_DSPARK;
+    config.gen_num_per_cycle = 5;
+    config.vocab_size_override = config.vocab_size;
+    config.dspark_mask_token_id = 0;
+    auto components = createMtpExecutorComponents(config);
+    auto& executor = *components.executor;
+    for (size_t width : {1, 3, 5, 8}) {
+        executor.propose_step_ = width;
+        EXPECT_TRUE(executor.supportsCoordinatedSchedule());
+    }
+    for (size_t width : {0, 9}) {
+        executor.propose_step_ = width;
+        EXPECT_FALSE(executor.supportsCoordinatedSchedule());
+    }
+    executor.propose_step_ = 5;
+    executor.dspark_packed_verify_ = true;
+    EXPECT_FALSE(executor.supportsCoordinatedSchedule());
+    executor.dspark_packed_verify_ = false;
+    for (const auto& mode : {"bounded", "observe"}) {
+        executor.dspark_confidence_mode_ = mode;
+        EXPECT_FALSE(executor.supportsCoordinatedSchedule());
+    }
+    executor.dspark_confidence_mode_ = "off";
+    executor.is_dspark_ = false;
+    EXPECT_FALSE(executor.supportsCoordinatedSchedule());
+    executor.is_dspark_ = true;
+    executor.coordinated_schedule_ = true;
+    components.resource_context.cache_manager = executor.cache_manager_;
+    auto prefill = MtpExecutor::createMinFakePrefillStream(
+        1, components.model_config, components.runtime_config, components.resource_context);
+    auto decode = MtpExecutor::createMinFakeDecodeStream(
+        5, components.model_config, components.runtime_config, components.resource_context, config.vocab_size, true);
+    std::list<GenerateStreamPtr> prefill_streams, decode_streams;
+    executor.prepareStreams({prefill}, prefill_streams, decode_streams);
+    EXPECT_EQ(prefill_streams.size(), 1u);
+    EXPECT_TRUE(decode_streams.empty());
+    prefill_streams.clear();
+    executor.prepareStreams({decode}, prefill_streams, decode_streams);
+    EXPECT_TRUE(prefill_streams.empty());
+    EXPECT_EQ(decode_streams.size(), 1u);
+    EXPECT_THROW(executor.process({prefill, decode}), std::exception);
+    auto cuda_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    GptModelOutputs prefill_output, target_output, proposal_output, commit_output;
+    prefill_output.all_hidden_states = torch::zeros({1, 2}, cuda_f32);
+    target_output.all_hidden_states = torch::zeros({6, 2}, cuda_f32);
+    target_output.logits = torch::zeros({6, 4}, cuda_f32);
+    proposal_output.logits = torch::zeros({5, 4}, cuda_f32);
+    commit_output.hidden_states = torch::zeros({6, 2}, cuda_f32);
+    components.fake_target_model->setSkipInputCheck(true);
+    components.fake_draft_model->setSkipInputCheck(true);
+    components.fake_draft_prefill_model->setSkipInputCheck(true);
+    components.fake_target_model->setOutputs({prefill_output, target_output});
+    components.fake_draft_model->setOutputs({proposal_output});
+    components.fake_draft_prefill_model->setOutputs({GptModelOutputs{}, commit_output});
+    auto* target = components.fake_target_model.get();
+    auto* draft = components.fake_draft_model.get();
+    auto* commit = components.fake_draft_prefill_model.get();
+    setupFakeModels(&executor, std::move(components.fake_target_model), std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler), std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler), std::move(components.fake_draft_prefill_model));
+    ASSERT_TRUE(executor.process({prefill}).ok());
+    EXPECT_EQ(target->forwardCount(), 1u);
+    EXPECT_EQ(draft->forwardCount(), 0u);
+    EXPECT_EQ(commit->forwardCount(), 1u);
+    ASSERT_TRUE(executor.process({decode}).ok());
+    EXPECT_EQ(target->forwardCount(), 2u);
+    EXPECT_EQ(draft->forwardCount(), 1u);
+    EXPECT_EQ(commit->forwardCount(), 2u);
+}
+
+TEST_F(MtpExecutorTest, testDSparkAsyncFlagsRejectCoordinatedSchedule) {
+    if (std::getenv("P3B_ASYNC_FLAG_CHILD")) {
+        MtpExecutorTestConfig config;
+        config.sp_type = SP_TYPE_DSPARK;
+        config.gen_num_per_cycle = 5;
+        config.vocab_size_override = config.vocab_size;
+        config.dspark_mask_token_id = 0;
+        auto components = createMtpExecutorComponents(config);
+        EXPECT_FALSE(components.executor->supportsCoordinatedSchedule());
+        return;
+    }
+    for (const char* flag : {"RTP_LLM_STREAM_ASYNC", "RTP_LLM_DROP_BROAD_SYNC",
+                             "RTP_LLM_MTP_ASYNC_DEVICE_STATE", "RTP_LLM_MTP_ASYNC_PREPARE",
+                             "RTP_LLM_DEVICE_INPUT"}) {
+        SCOPED_TRACE(flag);
+        const auto pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            setenv("P3B_ASYNC_FLAG_CHILD", "1", 1);
+            setenv(flag, "1", 1);
+            execl("/proc/self/exe", "mtp_executor_test_bin",
+                  "--gtest_filter=MtpExecutorTest.testDSparkAsyncFlagsRejectCoordinatedSchedule", nullptr);
+            _exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
 }
 
 TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
