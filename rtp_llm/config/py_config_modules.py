@@ -47,6 +47,8 @@ class ServerConfig:
 
     def __init__(self):
         self.frontend_metrics_enable = False
+        # Runtime-only receipt from the parent that spawned both serving processes.
+        self.local_beam_metric_rpc_address = None
         self.frontend_server_count = 4
         self.vit_server_count = 1
         self.start_port = DEFAULT_START_PORT

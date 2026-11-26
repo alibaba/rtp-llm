@@ -596,6 +596,15 @@ void QueryConverter::transResponse(GenerateOutputsPB*     outputs,
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     outputs->set_request_id(responses->request_id);
     outputs->set_frontend_metric_only(responses->frontend_metric_only);
+    if (responses->frontend_beam_metrics) {
+        const auto& source = *responses->frontend_beam_metrics;
+        auto* target = outputs->mutable_frontend_beam_metrics();
+        target->set_reuse_len(source.reuse_len);
+        target->set_nonempty_beams(source.nonempty_beams);
+        target->set_cost_time_us(source.cost_time_us);
+        target->set_first_token_cost_time_us(source.first_token_cost_time_us);
+        target->set_iter_count(source.iter_count);
+    }
     if (responses->frontend_input_len.has_value()) {
         outputs->mutable_frontend_input_len()->set_value(responses->frontend_input_len.value());
     }

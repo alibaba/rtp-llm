@@ -235,7 +235,35 @@ class FrontendWorker:
             response_generator, complete_response_collect_func
         )
 
+    @property
+    def local_beam_metrics(self) -> bool:
+        pipeline = self.pipeline
+        return (
+            getattr(pipeline, "_shares_beam_metric_backend", False) is True
+            and not pipeline.backend_rpc_server_visitor.host_service.service_available
+        )
+
     def _inference(self, request: Request, **kwargs: Any):
+        # Parse top-level/nested aliases first. Only the ordinary single-prompt
+        # HTTP formatter may keep aux disabled while a metric observer is live.
+        cfg = request.generate_configs[0]
+        compact = (
+            kwargs.get("frontend_metric_observer") is not None
+            and self.local_beam_metrics
+            and not request.batch_infer
+            and len(request.input_texts) == 1
+            and not cfg.role_addrs
+            and not cfg.is_streaming
+            and not cfg.aux_info
+            and cfg.has_num_beams()
+            and cfg.max_new_tokens > 0
+            and not cfg.return_cum_log_probs
+            and not cfg.return_softmax_probs
+        )
+        kwargs["_compact_http_beam_metrics"] = compact
+        if self.local_beam_metrics and kwargs.get("frontend_metric_observer") is not None and not compact:
+            for config in request.generate_configs:
+                config.aux_info = True
         if (
             len(request.input_texts) > 1
             or request.batch_infer

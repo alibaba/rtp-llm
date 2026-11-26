@@ -7,6 +7,7 @@ from rtp_llm.frontend.frontend_request_metrics import FrontendRequestMetrics
 from rtp_llm.metrics import GaugeMetrics
 from rtp_llm.utils.base_model_datatypes import (
     AuxInfo,
+    FrontendBeamMetrics,
     FrontendMetricFrame,
     GenerateOutput,
     GenerateOutputs,
@@ -417,6 +418,29 @@ class FrontendRequestMetricsTest(unittest.TestCase):
         self.assertEqual(
             [100], self.sink.values(GaugeMetrics.FRONTEND_INPUT_LENGTH_METRIC)
         )
+
+    def test_private_beam_summary_preserves_metrics_with_hidden_public_aux(self):
+        state = self.begin(streaming=False)
+        self.metrics._clock = lambda: 1.100
+        state.observe_tps(FrontendMetricFrame.from_output(GenerateOutputs(
+            frontend_input_len=500,
+            frontend_output_len=12,
+            frontend_generate_token_num=7,
+            frontend_context_token_num=420,
+            frontend_context_token_num_with_cache=500,
+            frontend_context_execute_time_us=100_000,
+            frontend_context_execute_time_with_cache_us=100_000,
+            frontend_beam_metrics=FrontendBeamMetrics(80, 4, 90_000, 40_000, 3),
+        ), attempt=0, unit_id=0))
+        state.observe(_response("done"), now_ms=1190)
+        state.finish(now_ms=1200)
+        self.assertEqual(self.sink.values(GaugeMetrics.FRONTEND_TTFT_MS_METRIC), [50.0])
+        self.assertEqual(self.sink.values(GaugeMetrics.FRONTEND_INPUT_LENGTH_METRIC), [500])
+        self.assertEqual(self.sink.values(GaugeMetrics.FRONTEND_OUTPUT_LENGTH_METRIC), [12])
+        self.assertEqual(self.sink.values(GaugeMetrics.FRONTEND_CACHED_TOKEN_LENGTH_METRIC), [80])
+        self.assertEqual(state._first_output_len, 4)
+        self.assertEqual(state._last_tps_counters.output_tokens, 7)
+        self.assertEqual(state._last_tps_counters.input_tokens, 420)
 
     def test_nonstream_final_side_channel_frame_recovers_first_token_time(self):
         for cost_ms, first_token_ms, expected_ttft in (

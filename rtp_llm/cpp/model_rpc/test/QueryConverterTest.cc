@@ -21,6 +21,23 @@ namespace rtp_llm {
 
 class QueryConverterTest: public DeviceTestBase {};
 
+TEST_F(QueryConverterTest, CompactBeamMetricsAreIndependentOfPublicAux) {
+    GenerateOutputs outputs;
+    outputs.frontend_metric_only = true;
+    outputs.frontend_beam_metrics = FrontendBeamMetrics{80, 4, 90000, 40000, 3};
+    outputs.generate_outputs.resize(4);
+    GenerateOutputsPB encoded;
+    QueryConverter::transResponse(&encoded, &outputs, false, "", 0);
+    ASSERT_EQ(encoded.flatten_output().aux_info_size(), 0);
+    ASSERT_TRUE(encoded.has_frontend_beam_metrics());
+    const auto& metric = encoded.frontend_beam_metrics();
+    EXPECT_EQ(metric.reuse_len(), 80);
+    EXPECT_EQ(metric.nonempty_beams(), 4);
+    EXPECT_EQ(metric.cost_time_us(), 90000);
+    EXPECT_EQ(metric.first_token_cost_time_us(), 40000);
+    EXPECT_EQ(metric.iter_count(), 3);
+}
+
 TEST_F(QueryConverterTest, RejectInvalidCompactLogprobsBeforeStreamCreation) {
     for (const int invalid_case : {0, 1, 2, 3}) {
         GenerateInputPB input;

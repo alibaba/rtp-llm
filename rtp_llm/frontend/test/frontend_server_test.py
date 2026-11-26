@@ -777,6 +777,83 @@ class FrontendServerTest(TestCase):
                         0,
                     )
 
+    def test_plain_http_beam_metric_request_reaches_wire(self):
+        import httpx
+        from fastapi import FastAPI, Request
+
+        from rtp_llm.cpp.model_rpc.model_rpc_client import trans_input
+        from rtp_llm.frontend.frontend_worker import FrontendWorker
+        from rtp_llm.ops import SpecialTokens
+        from rtp_llm.pipeline.pipeline import Pipeline
+        from rtp_llm.utils.base_model_datatypes import AuxInfo, FrontendBeamMetrics, GenerateOutput, GenerateOutputs
+
+        server = self.frontend_server
+        worker = FrontendWorker.__new__(FrontendWorker)
+        pipeline = Pipeline.__new__(Pipeline)
+        worker.pipeline = pipeline
+        worker.generate_env_config = None
+        pipeline.tokenizer = MagicMock()
+        pipeline.tokenizer.encode.return_value = [7, 8, 9]
+        pipeline.tokenizer.batch_decode.side_effect = lambda rows, **_: ["beam"] * len(rows)
+        pipeline.tokenizer.decode.return_value = "beam"
+        pipeline._special_tokens = SpecialTokens()
+        pipeline.create_generate_config = lambda config, *_args, **_kwargs: config
+        seen = []
+
+        async def enqueue(inp):
+            wire = trans_input(inp).generate_config
+            seen.append((wire.HasField("aux_info"), wire.aux_info.value, wire.frontend_metric_streaming))
+            async def stream():
+                yield GenerateOutputs(
+                    generate_outputs=[
+                        GenerateOutput(
+                            output_ids=torch.tensor([[9]]), finished=True,
+                            aux_info=AuxInfo(iter_count=3) if wire.aux_info.value else None,
+                        )
+                        for _ in range(4)
+                    ],
+                    frontend_beam_metrics=(
+                        None if wire.aux_info.value else FrontendBeamMetrics(0, 4, 2200, 1000, 3)
+                    ),
+                )
+            return stream()
+
+        routes = SimpleNamespace(service_available=False)
+        pipeline.backend_rpc_server_visitor = SimpleNamespace(host_service=routes, enqueue=enqueue)
+        server._frontend_worker = worker
+        app = FastAPI()
+
+        @app.post("/")
+        async def generate(body: dict, request: Request):
+            return await server.inference(body, request)
+
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                for paired, external, count, aux, expected in (
+                    (True, False, 4, False, False),
+                    (True, False, 0, False, False),
+                    (False, False, 4, False, True),
+                    (True, True, 4, False, True),
+                    (True, False, 4, True, True),
+                ):
+                    pipeline._shares_beam_metric_backend = paired
+                    routes.service_available = external
+                    with patch("rtp_llm.pipeline.pipeline.kmonitor.report") as reporter:
+                        response = await client.post("/", json={
+                            "prompt": "prompt", "generate_config": {
+                                "num_beams": 4, "num_return_sequences": count, "aux_info": aux,
+                                "max_new_tokens": 1, "ignore_eos": True,
+                            }})
+                    values = {call.args[0]: call.args[1] for call in reporter.call_args_list if len(call.args) == 2}
+                    self.assertEqual(values.get(GaugeMetrics.FT_ITERATE_COUNT_METRIC), 3)
+                    self.assertEqual(values.get(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC), 1)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(seen[-1], (True, expected, True))
+                    if not aux:
+                        self.assertFalse(response.json().get("aux_info"))
+
+        asyncio.run(check())
+
     def test_inference_metrics_use_bounded_source(self):
         server = self.frontend_server
         server._metric_sources = {str(index) for index in range(128)}

@@ -205,8 +205,17 @@ struct BatchedGenerateOutput {
     AuxInfo       aux_info;       // common metadata captured at publication
 };
 
+struct FrontendBeamMetrics {
+    int32_t reuse_len;
+    int32_t nonempty_beams;
+    int64_t cost_time_us;
+    int64_t first_token_cost_time_us;
+    size_t  iter_count;
+};
+
 class GenerateOutputs {
 public:
+    std::optional<FrontendBeamMetrics> frontend_beam_metrics;
     std::vector<GenerateOutput> generate_outputs;
     int64_t                     request_id{0};
     // Only nextOutputForRpc() may return the compact representation. nextOutput()

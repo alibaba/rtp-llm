@@ -215,8 +215,20 @@ void NormalGenerateStream::fillFrontendMetricCounters(GenerateOutputs& generate_
     }
     generate_results.frontend_input_len = generate_input_->inputLength();
     int64_t frontend_output_len         = 0;
+    int32_t nonempty_beams              = 0;
     for (size_t i = 0; i < currentBatchSize(); ++i) {
-        frontend_output_len += subGenerateOutputLength(i);
+        const auto output_len = subGenerateOutputLength(i);
+        frontend_output_len += output_len;
+        nonempty_beams += output_len > 0;
+    }
+    const auto& config = generate_input_->generate_config;
+    if (!config->aux_info && !config->is_streaming && config->hasNumBeams()) {
+        generate_results.frontend_beam_metrics = FrontendBeamMetrics{
+            initialReuseLength(),
+            nonempty_beams,
+            autil::TimeUtility::currentTimeInMicroSeconds() - begin_time_us_,
+            complete_token_ids_->firstTokenLatencyUs(),
+            iter_count_};
     }
     generate_results.frontend_output_len = frontend_output_len;
     fillFrontendTimingCounters(generate_results);

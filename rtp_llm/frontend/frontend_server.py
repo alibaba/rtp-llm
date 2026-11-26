@@ -605,6 +605,7 @@ class FrontendServer(object):
             generation_req = (
                 self._copy_for_internal_aux_info(req)
                 if self._request_metrics.enabled
+                and getattr(self._frontend_worker, "local_beam_metrics", False) is not True
                 else req
             )
         except Exception as e:

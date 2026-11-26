@@ -206,6 +206,15 @@ class GenerateOutput:
         arbitrary_types_allowed = True
 
 
+@dataclass(frozen=True)
+class FrontendBeamMetrics:
+    reuse_len: int
+    nonempty_beams: int
+    cost_time_us: int
+    first_token_cost_time_us: int
+    iter_count: int
+
+
 @dataclass
 class GenerateOutputs:
     generate_outputs: Sequence[GenerateOutput] = field(default_factory=list)
@@ -245,6 +254,9 @@ class GenerateOutputs:
     frontend_speculative_proposed_draft_tokens: Optional[int] = field(
         default=None, repr=False, compare=False
     )
+    frontend_beam_metrics: Optional[FrontendBeamMetrics] = field(
+        default=None, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -268,6 +280,7 @@ class FrontendMetricFrame:
     speculative_accepted_token_num: Optional[int]
     speculative_proposed_draft_tokens: Optional[int]
     frontend_sp_tpot_samples: List[Tuple[int, float]]
+    frontend_beam_metrics: Optional[FrontendBeamMetrics] = None
 
     @classmethod
     def from_output(
@@ -287,6 +300,7 @@ class FrontendMetricFrame:
                 else [item.aux_info for item in output.generate_outputs]
             ),
             frontend_sp_tpot_samples=output.frontend_sp_tpot_samples,
+            frontend_beam_metrics=output.frontend_beam_metrics,
             _frontend_metric_attempt=attempt,
             _frontend_context_batch_size=context_batch_size,
             _frontend_output_batch_size=len(output.generate_outputs),
