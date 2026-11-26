@@ -10,7 +10,13 @@ from rtp_llm.models_py.model_desc.deepseek_v4_model import (
     Dsv4MtpHiddenBufferSpec,
     Dsv4SharedRuntimeBufferStore,
 )
+from rtp_llm.models_py.model_desc.deepseek_v41_base_model import (
+    DeepSeekV4Model as DeepSeekV41BaseModel,
+)
 from rtp_llm.models_py.modules.dsv4.transformer import V4Args, V4Transformer
+from rtp_llm.models_py.modules.dsv41.moe.moe_layer import (
+    cp_padded_tokens_per_rank_bound,
+)
 
 
 class _RuntimeModule(torch.nn.Module):
@@ -26,6 +32,72 @@ class _RuntimeModule(torch.nn.Module):
 
 
 class MtpHiddenBufferTest(unittest.TestCase):
+    def test_shared_token_capacity_prefill_budgets(self) -> None:
+        cases = (
+            (128, 16384, 32768),
+            (128, 65536, 65536),
+            (1, 16384, 32768),
+            (2, None, 65536),
+            (2, 0, 65536),
+            (2, -1, 65536),
+        )
+        for model_cls in (DeepSeekV4Model, DeepSeekV41BaseModel):
+            for batch, budget, expected in cases:
+                with self.subTest(model=model_cls.__module__, batch=batch, budget=budget):
+                    model = types.SimpleNamespace(
+                        _is_decode_role=False,
+                        _prefill_cp_size=1,
+                        _v4_args=types.SimpleNamespace(max_seq_len=32768, v41_config=None),
+                        _max_context_batch_size=batch,
+                        config=types.SimpleNamespace(moe_prefill_max_tokens_per_rank=budget),
+                    )
+                    self.assertEqual(model_cls._resolve_shared_token_capacity(model), expected)
+
+    def test_shared_token_capacity_cp_and_v41_scheduler_bound(self) -> None:
+        for model_cls in (DeepSeekV4Model, DeepSeekV41BaseModel):
+            with self.subTest(model=model_cls.__module__, cp_size=4):
+                model = types.SimpleNamespace(
+                    _is_decode_role=False,
+                    _prefill_cp_size=4,
+                    _v4_args=types.SimpleNamespace(max_seq_len=32768, v41_config=None),
+                    _max_context_batch_size=2,
+                    config=types.SimpleNamespace(moe_prefill_max_tokens_per_rank=16384),
+                )
+                self.assertEqual(
+                    model_cls._resolve_shared_token_capacity(model),
+                    cp_padded_tokens_per_rank_bound(32768, 4) * 2,
+                )
+        v41 = types.SimpleNamespace(
+            _is_decode_role=False,
+            _prefill_cp_size=1,
+            _v4_args=types.SimpleNamespace(max_seq_len=32768, v41_config=object()),
+            _max_context_batch_size=128,
+            _max_prefill_batch_tokens=65536,
+            _max_generate_batch_size=128,
+            config=types.SimpleNamespace(moe_prefill_max_tokens_per_rank=16384),
+        )
+        self.assertEqual(DeepSeekV41BaseModel._resolve_shared_token_capacity(v41), 65536)
+
+    def test_target_and_draft_capacity_match_with_propagated_budget(self) -> None:
+        for model_cls in (DeepSeekV4Model, DeepSeekV41BaseModel):
+            with self.subTest(model=model_cls.__module__):
+                target_config = types.SimpleNamespace(moe_prefill_max_tokens_per_rank=16384)
+                draft_config = types.SimpleNamespace(
+                    moe_prefill_max_tokens_per_rank=target_config.moe_prefill_max_tokens_per_rank
+                )
+                def make_model(config):
+                    return types.SimpleNamespace(
+                        _is_decode_role=False,
+                        _prefill_cp_size=1,
+                        _v4_args=types.SimpleNamespace(max_seq_len=32768, v41_config=None),
+                        _max_context_batch_size=128,
+                        config=config,
+                    )
+                target = model_cls._resolve_shared_token_capacity(make_model(target_config))
+                draft = model_cls._resolve_shared_token_capacity(make_model(draft_config))
+                self.assertEqual(target, 32768)
+                self.assertEqual(draft, target)
+
     def test_model_constructs_with_nonempty_hidden_state_capture_layers(self) -> None:
         model_config: Any = types.SimpleNamespace(
             num_layers=2,

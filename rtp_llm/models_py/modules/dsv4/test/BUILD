@@ -57,6 +57,7 @@ _GPU_TESTS = [
 [
     dsv4_py_test(
         name = name,
+        data = ["//:th_transformer_config"] if name == "test_mtp_hidden_buffer" else [],
         deps = _MODEL_TEST_DEPS + ([
             "//rtp_llm/models_py:tile_kernels_mhc",
         ] if name == "test_hc_impl" else []) + ([
