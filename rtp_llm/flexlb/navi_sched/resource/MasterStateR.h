@@ -170,7 +170,16 @@ public:
                                      std::vector<TPUPrefillRequestInput> &inputs,
                                      int64_t *externalSuffixBlockCounts = nullptr,
                                      ::navi_sched::TPUPrefillCacheObservationBatch
-                                         *observation = nullptr) const override;
+                                         *observation = nullptr,
+                                     const NaviSchedExternalCacheReadyBlocks *remoteReady = nullptr, bool resolveExplicitCheckpointBoundary = true) const override;
+        bool getExecutionCacheInputs(
+            const std::vector<NaviSchedScheduleItem> &requests,
+            std::vector<TPUPrefillRequestInput> &inputs,
+            int64_t *externalSuffixBlockCounts,
+            ::navi_sched::TPUPrefillCacheObservationBatch *observation,
+            const NaviSchedExternalCacheReadyBlocks *remoteReady,
+            bool resolveExplicitCheckpointBoundary,
+            const std::vector<size_t> *commonPrefixes) const override;
         void getMatchedBlockCounts(
             const std::vector<NaviSchedScheduleItem> &requests,
             int64_t *matchedBlockCounts,
@@ -335,6 +344,9 @@ public:
                              TPUPrefillCacheObservation *observation = nullptr,
                              int64_t *fullPrefixBlockCounts = nullptr,
                              const std::vector<size_t> *commonPrefixes = nullptr,
+                             int64_t *readyOnlyHbmBlockCounts = nullptr,
+                             const NaviSchedExternalCacheReadyBlocks *remoteReady = nullptr,
+                             int64_t *beforeTairBlockCounts = nullptr,
                              int64_t requiredBlockSize = 0) const;
         int64_t matchExternalSuffix(
             const NaviSchedBlockHashes &blockHashes, int64_t promptTokens,
