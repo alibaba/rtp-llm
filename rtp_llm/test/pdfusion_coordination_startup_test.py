@@ -69,7 +69,7 @@ class PDFusionCoordinationStartupTest(unittest.TestCase):
         previous = set()
         for adaptive in (False, True):
             os.environ["PDFUSION_CADENCE_ADAPTIVE"] = "1" if adaptive else "0"
-            for ranks in (2, 4):
+            for ranks in (2, 4, 8):
                 with self.subTest(adaptive=adaptive, ranks=ranks):
                     config = PyEnvConfigs()
                     fifo = config.runtime_config.fifo_scheduler_config

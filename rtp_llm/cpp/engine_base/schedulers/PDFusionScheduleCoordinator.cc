@@ -91,14 +91,14 @@ PDFusionGlobalCadence::PDFusionGlobalCadence(int64_t decode_steps, int rank_coun
     rank_count_(rank_count),
     config_(config) {
     config_.validate();
-    if (rank_count < 1 || rank_count > 4) {
+    if (rank_count < 1 || rank_count > kMaxCoordinatedRanks) {
         fail("invalid cadence rank count");
     }
     if (decode_steps_ < 1 || decode_steps_ > 1000000) {
         fail("cadence must be in [1,1000000]");
     }
 }
-PDFusionPlan PDFusionGlobalCadence::choose(const std::array<PDFusionPreparedState, 4>& states) {
+PDFusionPlan PDFusionGlobalCadence::choose(const PDFusionPreparedStates& states) {
     decision_                            = {};
     decision_.debt_before_scaled         = decode_debt_scaled_;
     decision_.admit_before               = prefillAdmissionAllowed();
@@ -114,7 +114,7 @@ PDFusionPlan PDFusionGlobalCadence::choose(const std::array<PDFusionPreparedStat
             fail("invalid draining state");
         }
         if (state.draining) {
-            decision_.drain_mask |= 1 << rank;
+            decision_.drain_mask |= int64_t{1} << rank;
         }
         if (state.last_model_us < 0 || state.last_model_us > 600000000) {
             fail("invalid completed model duration");
@@ -123,7 +123,7 @@ PDFusionPlan PDFusionGlobalCadence::choose(const std::array<PDFusionPreparedStat
         prefill |= state.ready_prefill > 0;
         decode |= state.ready_decode > 0;
         if (state.ready_prefill > 0) {
-            ready_mask |= 1 << rank;
+            ready_mask |= int64_t{1} << rank;
             oldest_ready_us = std::max(oldest_ready_us, state.oldest_ready_us);
         }
         if (config_.adaptive) {
@@ -138,7 +138,7 @@ PDFusionPlan PDFusionGlobalCadence::choose(const std::array<PDFusionPreparedStat
             // Exact floor(peak * pct / 100), without overflowing the product.
             const auto low_water = (peak / 100) * config_.low_water_pct + (peak % 100) * config_.low_water_pct / 100;
             if (state.ready_decode == 0 || state.ready_decode <= low_water) {
-                decision_.low_decode_mask |= 1 << rank;
+                decision_.low_decode_mask |= int64_t{1} << rank;
             }
         }
     }
@@ -171,7 +171,7 @@ PDFusionPlan PDFusionGlobalCadence::choose(const std::array<PDFusionPreparedStat
         decision_.debt_after_scaled         = decode_debt_scaled_;
         decision_.admit_credit_after_scaled = admission_credit_scaled_;
         decision_.decode_debt_us = std::max<int64_t>(0, decode_debt_scaled_) / (100 - config_.min_decode_share_pct);
-        if (ready_mask == (1 << rank_count_) - 1) {
+        if (ready_mask == (int64_t{1} << rank_count_) - 1) {
             decision_.reason = "all_ready";
             return PDFusionPlan::PREFILL;
         }
@@ -197,9 +197,9 @@ PDFusionPlan PDFusionGlobalCadence::choose(const std::array<PDFusionPreparedStat
     decision_.reason = decode ? "ratio" : "idle";
     return decode ? PDFusionPlan::DECODE : PDFusionPlan::IDLE;
 }
-void PDFusionGlobalCadence::finish(PDFusionPlan plan, const std::array<PDFusionPreparedState, 4>& committed) {
+void PDFusionGlobalCadence::finish(PDFusionPlan plan, const PDFusionPreparedStates& committed) {
     int64_t                total = 0;
-    std::array<int64_t, 4> sample{};
+    std::array<int64_t, kMaxCoordinatedRanks> sample{};
     for (int rank = 0; rank < rank_count_; ++rank) {
         const auto& state = committed[rank];
         if (state.ready_prefill < 0 || state.ready_decode < 0 || (plan != PDFusionPlan::PREFILL && state.ready_prefill)
@@ -347,7 +347,7 @@ PDFusionScheduleCoordinator::PDFusionScheduleCoordinator(std::string           g
     cadence_config_(cadence_config),
     timeout_ms_(timeout_ms) {
     cadence_config_.validate();
-    if ((rank_count != 2 && rank_count != 4) || rank < 0 || rank >= rank_count || mtp_tokens < 0 || mtp_tokens > 4
+    if ((rank_count != 2 && rank_count != 4 && rank_count != 8) || rank < 0 || rank >= rank_count || mtp_tokens < 0 || mtp_tokens > 4
         || group_id_.empty() || group_id_.size() > 63
         || group_id_.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.")
                != std::string::npos
@@ -392,7 +392,7 @@ void PDFusionScheduleCoordinator::connectGroup(int startup_timeout_ms) {
     if (rank_ == 0) {
         listener_ = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (listener_ < 0 || ::bind(listener_, reinterpret_cast<sockaddr*>(&address), size) != 0
-            || ::listen(listener_, rank_count_) != 0) {
+            || ::listen(listener_, std::max(rank_count_, 16)) != 0) {
             fail("leader bind/listen failed; control group identity must be unique");
         }
         for (int count = 0; count < rank_count_ - 1; ++count) {
@@ -447,7 +447,7 @@ void PDFusionScheduleCoordinator::connectGroup(int startup_timeout_ms) {
         validate(ack, 0, 0, 0);
     }
 }
-std::array<PDFusionPreparedState, 4>
+PDFusionPreparedStates
 PDFusionScheduleCoordinator::exchange(int64_t epoch, Phase phase, const PDFusionPreparedState& state) {
     try {
         const int64_t expected_epoch = next_phase_ == Phase::PREPARE ? last_epoch_ + 1 : last_epoch_;
@@ -470,7 +470,7 @@ PDFusionScheduleCoordinator::exchange(int64_t epoch, Phase phase, const PDFusion
             sendPacket(sockets_[0], &messages[rank_], sizeof(Packet), deadline);
             receivePacket(sockets_[0], &messages, sizeof(messages), deadline);
         }
-        std::array<PDFusionPreparedState, 4> result{};
+        PDFusionPreparedStates result{};
         for (int rank = 0; rank < rank_count_; ++rank) {
             validate(messages[rank], rank, epoch, static_cast<int64_t>(phase));
             if (messages[rank].state.stopped) {

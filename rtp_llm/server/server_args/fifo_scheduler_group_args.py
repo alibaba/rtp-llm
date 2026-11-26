@@ -84,7 +84,7 @@ def init_fifo_scheduler_group_args(parser, fifo_scheduler_config):
         bind_to=[(fifo_scheduler_config, "pdfusion_coord_mode")],
         choices=["off", "cadence"],
         default="off",
-        help="Opt-in single-host TP1/DP2/EP2 or TP1/DP4/EP4 global cadence; unsupported modes are rejected.",
+        help="Opt-in single-host TP1/DP2/EP2, TP1/DP4/EP4, or TP1/DP8/EP8 global cadence; unsupported modes are rejected.",
     )
     fifo_scheduler_group.add_argument(
         "--pdfusion_coord_timeout_ms",
