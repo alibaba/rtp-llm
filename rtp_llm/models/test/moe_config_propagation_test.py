@@ -21,7 +21,13 @@ from rtp_llm.models.qwen_v2_moe import Qwen2Moe
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
-from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
+from rtp_llm.ops import (
+    HWKernelConfig,
+    MoeConfig,
+    ParallelismConfig,
+    RoleType,
+    SpeculativeType,
+)
 from rtp_llm.utils.database import CkptDatabase
 from rtp_llm.utils.model_weight import W
 
@@ -76,6 +82,43 @@ class _RoutedOnlyTensorSource(TensorSource):
 
 
 class MoeConfigPropagationTest(unittest.TestCase):
+    def test_propose_model_config_propagates_prefill_budget(self):
+        for budget in (16384, None):
+            with self.subTest(budget=budget):
+                target = SimpleNamespace(
+                    max_seq_len=32768, moe_prefill_max_tokens_per_rank=budget
+                )
+                draft = SimpleNamespace(
+                    tokenizer_path="", ckpt_path="", moe_prefill_max_tokens_per_rank=42
+                )
+                model_cls = SimpleNamespace(
+                    _create_config=lambda _path: draft,
+                    _apply_kv_cache_config=lambda *_args: None,
+                    _post_build_model_config=lambda *_args: None,
+                )
+                engine = SimpleNamespace(
+                    sp_config=SimpleNamespace(
+                        type=SpeculativeType.MTP,
+                        checkpoint_path="/draft",
+                        model_type="draft",
+                        quantization=None,
+                        gen_num_per_cycle=1,
+                    ),
+                    kv_cache_config=SimpleNamespace(),
+                    profiling_debug_logging_config=SimpleNamespace(),
+                )
+                args = SimpleNamespace(
+                    tokenizer_path="", act_type=None, mla_ops_type=None,
+                    enable_fp32_lm_head=False,
+                )
+                with patch.object(ModelFactory, "get_model_cls", return_value=model_cls), patch(
+                    "rtp_llm.model_factory.build_model_config"
+                ):
+                    result = ModelFactory.create_propose_model_config(engine, target, args)
+                self.assertIs(result, draft)
+                self.assertEqual(result.max_seq_len, target.max_seq_len)
+                self.assertEqual(result.moe_prefill_max_tokens_per_rank, budget)
+
     def test_adaptive_prefill_capacity_ignores_legacy_count(self):
         for count in (1, 4):
             for budget, expected in ((0, 4096), (7000, 7000)):

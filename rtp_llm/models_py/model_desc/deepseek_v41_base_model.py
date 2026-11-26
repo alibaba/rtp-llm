@@ -454,10 +454,24 @@ class DeepSeekV4Model(GptModelBase):
                 gen_num_per_cycle=self._gen_num_per_cycle,
             )
         cp_size = int(self._prefill_cp_size)
-        warmup_capacity = (
-            cp_padded_tokens_per_rank_bound(int(self._v4_args.max_seq_len), cp_size)
-            * self._max_context_batch_size
-        )
+        max_seq_len = int(self._v4_args.max_seq_len)
+        if cp_size > 1:
+            warmup_capacity = (
+                cp_padded_tokens_per_rank_bound(max_seq_len, cp_size)
+                * self._max_context_batch_size
+            )
+        else:
+            warmup_capacity = max_seq_len * int(self._max_context_batch_size)
+            model_config = getattr(self, "config", None)
+            prefill_budget = (
+                getattr(model_config, "moe_prefill_max_tokens_per_rank", None)
+                if model_config is not None
+                else None
+            )
+            if prefill_budget is not None and int(prefill_budget) > 0:
+                warmup_capacity = min(
+                    warmup_capacity, max(int(prefill_budget), max_seq_len)
+                )
         if self._v4_args.v41_config is not None:
             scheduler_capacity = cp_padded_batch_tokens_per_rank_bound(
                 self._max_prefill_batch_tokens, cp_size, self._max_generate_batch_size

@@ -172,6 +172,9 @@ class ModelFactory:
             model_cls = ModelFactory.get_model_cls(propose_model_config.model_type)
             # propose model's max seq len must be equal to score model's max seq len
             propose_model_config.max_seq_len = model_config.max_seq_len
+            propose_model_config.moe_prefill_max_tokens_per_rank = (
+                model_config.moe_prefill_max_tokens_per_rank
+            )
             propose_model_config.gen_num_per_cycle = model_config.gen_num_per_cycle
 
             alias_names = ()
@@ -506,6 +509,9 @@ class ModelFactory:
         )
         # Ensure max_seq_len matches main model
         propose_model_config.max_seq_len = model_config.max_seq_len
+        propose_model_config.moe_prefill_max_tokens_per_rank = (
+            model_config.moe_prefill_max_tokens_per_rank
+        )
         propose_model_config.quantization = sp_config.quantization
         if sp_config.type == SpeculativeType.DSPARK:
             propose_model_config.eplb_config = model_config.eplb_config
