@@ -354,12 +354,18 @@ class Pipeline(object):
         stop_word_ids: List[int],
         stop_word_id_slices: List[int],
         ouput_tokens_list: List[torch.Tensor],
+        decode_first_beam_only: bool = False,
         **kwargs: Any,
     ) -> Tuple[List[str], List[int]]:
         tokens_lists_for_decode_input = []
         output_lens = []
         token_lists_to_decode = []
         outputs = generate_outputs.generate_outputs
+        if decode_first_beam_only and (
+            isinstance(outputs, BatchedTerminalOutputs)
+            or all(output.finished for output in outputs)
+        ):
+            outputs = outputs[:1]
         batched = isinstance(outputs, BatchedTerminalOutputs)
         terminal_output = GenerateOutput(finished=True) if batched else None
         if generate_config.has_num_beams():
@@ -547,6 +553,7 @@ class Pipeline(object):
         token_ids: List[int],
         mm_inputs: List[MultimodalInput],
         generate_config: GenerateConfig,
+        decode_first_beam_only: bool = False,
         **kwargs: Any,
     ) -> AsyncGenerator[GenerateResponse, None]:
         token_type_ids = []
@@ -607,6 +614,7 @@ class Pipeline(object):
             headers=request_headers,
             frontend_metric_tags=dict(kwargs.get("frontend_metric_tags", {})),
             frontend_metric_observer=raw_metric_observer,
+            decode_first_beam_only=decode_first_beam_only,
         )
 
         stop_word_strs = generate_config.stop_words_str
@@ -703,6 +711,7 @@ class Pipeline(object):
                         stop_word_ids,
                         stop_word_id_slices,
                         ouput_tokens_list,
+                        decode_first_beam_only=decode_first_beam_only,
                         **kwargs,
                     )
 
