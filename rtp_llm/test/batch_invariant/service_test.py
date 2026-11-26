@@ -24,22 +24,22 @@ BLOCKER_STEPS = 64
 def read_vocab_size(checkpoint):
     with (checkpoint / "config.json").open(encoding="utf-8") as config_file:
         config = json.load(config_file)
-    vocab_size = config.get("vocab_size")
+    vocab_size = (config.get("text_config") or config).get("vocab_size")
     assert isinstance(vocab_size, int) and vocab_size > 0, (checkpoint, vocab_size)
     return vocab_size
 
 
-def make_prompt(tokenizer, length, lead):
-    instruction = tokenizer.encode(
-        f"\nContinue: {CONTINUATION}\n", add_special_tokens=False
-    ).ids
-    text = tokenizer.encode(lead * (length + 1), add_special_tokens=False).ids
-    prompt = text[: length - len(instruction)] + instruction
+def make_prompt(encode, length, lead, *, instruction=f"\nContinue: {CONTINUATION}\n"):
+    suffix = encode(instruction)
+    text = encode(lead * (length + 1))
+    prompt = text[: length - len(suffix)] + suffix
     assert len(prompt) == length
     return prompt
 
 
-def start_request(stub, ids, steps, *, measure=False):
+def make_request(
+    ids, steps, *, measure=False, streaming=True, continuation=CONTINUATION
+):
     generate = pb.GenerateConfigPB(
         max_new_tokens=steps,
         num_beams=1,
@@ -49,20 +49,24 @@ def start_request(stub, ids, steps, *, measure=False):
         temperature=1.0,
         repetition_penalty=1.0,
         ignore_eos=True,
-        return_incremental=True,
-        is_streaming=True,
+        return_incremental=streaming,
+        is_streaming=streaming,
         timeout_ms=180_000,
         return_logits=measure,
         return_softmax_probs=measure,
     )
     generate.aux_info.value = measure
     if measure:
-        generate.regex.value = CONTINUATION
+        generate.regex.value = continuation
         if "return_logprobs" in generate.DESCRIPTOR.fields_by_name:
             generate.return_logprobs = True
-    request = pb.GenerateInputPB(
+    return pb.GenerateInputPB(
         request_id=time.time_ns(), token_ids=ids, generate_config=generate
     )
+
+
+def start_request(stub, ids, steps, *, measure=False):
+    request = make_request(ids, steps, measure=measure)
     return stub.GenerateStreamCall(request, timeout=180)
 
 
@@ -255,13 +259,32 @@ def verify_execution(
     )
 
 
-def run_mixed(stub, blocker, order, target, steps, vocab_size):
+def run_mixed(
+    stub,
+    blocker,
+    order,
+    target,
+    steps,
+    vocab_size,
+    *,
+    target_request=None,
+    blocker_steps=BLOCKER_STEPS,
+    peer=None,
+):
     # Keep the worker busy so all the measured requests can queue together.
-    hold = start_request(stub, blocker, BLOCKER_STEPS)
+    hold = start_request(stub, blocker, blocker_steps)
     next(hold)
+    if peer:
+        peer_stub, peer_request = peer
+        peer_call = peer_stub.GenerateStreamCall(peer_request, timeout=180)
     calls = []
     for ids in order:
-        calls.append(start_request(stub, ids, steps, measure=ids is target))
+        request = (
+            target_request
+            if ids is target and target_request is not None
+            else make_request(ids, steps, measure=ids is target)
+        )
+        calls.append(stub.GenerateStreamCall(request, timeout=180))
         time.sleep(0.025)
     for _ in hold:
         pass
@@ -271,6 +294,9 @@ def run_mixed(stub, blocker, order, target, steps, vocab_size):
         else:
             for _ in call:
                 pass
+    if peer:
+        for _ in peer_call:
+            pass
     return result
 
 
@@ -304,11 +330,15 @@ def main():
     chunked = args.reference is not None and args.decode_graph != "unchunked"
     tokenizer = Tokenizer.from_file(str(args.checkpoint / "tokenizer.json"))
     vocab_size = read_vocab_size(args.checkpoint)
-    fixed = tokenizer.encode(CONTINUATION, add_special_tokens=False).ids
-    target = make_prompt(tokenizer, target_length, " The ocean is calm.")
-    short = make_prompt(tokenizer, SHORT_LENGTH, " Good.")
-    long = make_prompt(tokenizer, long_length, " An oak grew near the hill.")
-    blocker = make_prompt(tokenizer, 37, " Write a long story.")
+
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    fixed = encode(CONTINUATION)
+    target = make_prompt(encode, target_length, " The ocean is calm.")
+    short = make_prompt(encode, SHORT_LENGTH, " Good.")
+    long = make_prompt(encode, long_length, " An oak grew near the hill.")
+    blocker = make_prompt(encode, 37, " Write a long story.")
     with grpc.insecure_channel(args.address) as channel:
         grpc.channel_ready_future(channel).result(timeout=600)
         stub = RpcServiceStub(channel)
