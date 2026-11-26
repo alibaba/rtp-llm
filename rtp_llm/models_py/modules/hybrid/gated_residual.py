@@ -19,9 +19,6 @@ except ImportError:
     DeferredTp2Sublayer = ()
 
 try:
-    from rtp_llm.models_py.triton_kernels.common import (
-        gated_residual_sm90_up_mix_triton as _hc_sm90_up_mix,
-    )
     from rtp_llm.models_py.triton_kernels.gated_residual import (
         down as _hc_down,
         inject as _hc_inject,
@@ -39,7 +36,6 @@ except ImportError:
     _hc_norm = None
     _hc_prefill_inject_norm = None
     _hc_prefill_up_mix = None
-    _hc_sm90_up_mix = None
     _hc_splitk_inject = None
     _hc_up_mix = None
 
@@ -424,15 +420,6 @@ class GatedResidual(nn.Module):
             and mix.dtype == torch.bfloat16
             and mix.device == bf16_up.device
         )
-        if (
-            _hc_sm90_up_mix is not None
-            and use_bf16_up
-            and mix.is_cuda
-            and torch.version.hip is None
-        ):
-            mixed = _hc_sm90_up_mix.try_sm90_bf16_up_mix(
-                mix, bf16_up, normed, self.hc_mult, allow_unfused=True
-            )
         if (
             mixed is None
             and _hc_up_mix is not None
