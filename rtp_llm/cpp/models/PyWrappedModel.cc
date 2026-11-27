@@ -515,23 +515,19 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
 }
 
 // Helper function to build BertEmbeddingInputs from GptModelInputs
-torch_ext::BertEmbeddingInputs PyWrappedModel::buildBertEmbeddingInputs(const GptModelInputs& inputs) {
+torch_ext::BertEmbeddingInputs PyWrappedModel::buildBertEmbeddingInputs(
+    const GptModelInputs& inputs,
+    const torch::Tensor& device_position_ids,
+    const torch_ext::PyEmbeddingInputs& embedding_inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.buildBertEmbeddingInputs");
     DevicePerfWrapper              wrapper(enable_device_perf_, "py model buildBertEmbeddingInputs");
     torch_ext::BertEmbeddingInputs bert_embedding_inputs;
 
-    // Convert combo_position_ids from Buffer to torch::Tensor
+    // The normal inputs already hold these read-only tensors on device.
     if (inputs.combo_position_ids.defined()) {
-        bert_embedding_inputs.combo_position_ids = inputs.combo_position_ids.cuda();
+        bert_embedding_inputs.combo_position_ids = device_position_ids;
     }
-
-    // Convert combo_tokens_type_ids from Buffer to torch::Tensor
-    if (inputs.combo_tokens_type_ids.defined()) {
-        {
-            DevicePerfWrapper wrapper(enable_device_perf_, "py model combo_tokens.cuda()");
-            bert_embedding_inputs.combo_tokens_type_ids = inputs.combo_tokens_type_ids.cuda();
-        }
-    }
+    bert_embedding_inputs.combo_tokens_type_ids = embedding_inputs.combo_tokens_type_ids;
 
     // Get position_encoding from model weights (no clone needed for weights)
     if (weights_.position_encoding) {
@@ -608,7 +604,8 @@ torch::Tensor PyWrappedModel::runCustomOutput(const torch::Tensor& rows) {
     return output;
 }
 
-std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const GptModelInputs& inputs) {
+std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const GptModelInputs& inputs,
+                                                                         const torch::Tensor& cp_input_lengths_host) {
     RTP_LLM_PROFILE_SCOPE("py_model.prepareWriteCacheParams");
     if (inputs.warmup || inputs.skip_lm_head) {
         return std::nullopt;
@@ -622,7 +619,10 @@ std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const 
     // writer thread; MTP device-state paths hand in CUDA tensors, so lift them
     // to host here (sync copy, prefill-frequency only).
     const auto to_host = [](const torch::Tensor& t) { return (t.defined() && t.is_cuda()) ? t.cpu() : t; };
-    cache_store_inputs.input_lengths_host    = to_host(inputs.input_lengths);
+    // CP publication uses the original global lengths, while attention uses the
+    // rank-local lengths on device.
+    cache_store_inputs.input_lengths_host =
+        cp_input_lengths_host.defined() ? cp_input_lengths_host : to_host(inputs.input_lengths);
     cache_store_inputs.prefix_lengths_host   = to_host(inputs.prefix_lengths);
     cache_store_inputs.publish_start_tokens  = to_host(inputs.cache_store_publish_start_tokens);
     cache_store_inputs.host_kv_cache_offset  = to_host(inputs.kv_cache_block_id);
@@ -689,7 +689,6 @@ GptModelOutputs PyWrappedModel::forwardMicroBatched(const GptModelInputs& inputs
         auto        py_attn_inputs        = buildPyAttentionInputs(micro_inputs);
         auto        embedding_inputs      = buildPyEmbeddingInputs(micro_inputs);
         auto        multimodal_inputs     = buildPyMultimodalInputs(micro_inputs);
-        auto        bert_embedding_inputs = buildBertEmbeddingInputs(micro_inputs);
         if (is_real_micro_input && py_attn_inputs.is_prefill) {
             py_attn_inputs.cache_store_inputs = prepareWriteCacheParams(micro_inputs);
             if (py_attn_inputs.cache_store_inputs.has_value()) {
@@ -699,6 +698,7 @@ GptModelOutputs PyWrappedModel::forwardMicroBatched(const GptModelInputs& inputs
         torch::Tensor combo_position_ids = micro_inputs.combo_position_ids.defined() ?
                                                tensorHoldHostAndToCuda(micro_inputs.combo_position_ids) :
                                                torch::empty({0});
+        auto bert_embedding_inputs = buildBertEmbeddingInputs(micro_inputs, combo_position_ids, embedding_inputs);
         calculatePaddingOffsetDeviceAware(py_attn_inputs);
         py_attn_inputs.padding_offset = tensorHoldHostAndToCuda(py_attn_inputs.padding_offset);
         auto attention_inputs_by_tag  = setupKVCacheForAttentionInputs(py_attn_inputs, micro_inputs);
@@ -889,7 +889,9 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs) {
     prepareAttentionInputs(inputs, false);
 }
 
-void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool skip_forward_event_sync) {
+void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs,
+                                            bool                  skip_forward_event_sync,
+                                            const torch::Tensor&  cp_input_lengths_host) {
     RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs");
     PreparedAttentionInputsGuard prepared_guard(prepared_attention_inputs_);
     d2d_copies_.clear();
@@ -904,7 +906,7 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
         attention_inputs = buildPyAttentionInputs(inputs);
     }
     if (!inputs.warmup && inputs.pd_separation) {
-        attention_inputs.cache_store_inputs = prepareWriteCacheParams(inputs);
+        attention_inputs.cache_store_inputs = prepareWriteCacheParams(inputs, cp_input_lengths_host);
         if (attention_inputs.cache_store_inputs.has_value()) {
             attention_inputs.cache_store_writer = cache_store_async_writer_;
         }
@@ -1061,9 +1063,9 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
 
         auto embedding_inputs      = buildPyEmbeddingInputs(inputs);
         auto multimodal_inputs     = buildPyMultimodalInputs(inputs);
-        auto bert_embedding_inputs = buildBertEmbeddingInputs(inputs);
+        auto bert_embedding_inputs = buildBertEmbeddingInputs(inputs, combo_position_ids, embedding_inputs);
         if (!prepared_attention_inputs_.load(std::memory_order_acquire)) {
-            prepareAttentionInputs(inputs, /*skip_forward_event_sync=*/true);
+            prepareAttentionInputs(inputs, /*skip_forward_event_sync=*/true, cp_params.prefill_actual_input_lengths_cpu);
         }
         if (device_props_.enable_prefill_cp && has_context_request) {
             attention_inputs_.context_parallel_info = cp_params;

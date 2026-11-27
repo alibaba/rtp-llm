@@ -771,6 +771,12 @@ Scenario makeScenario(const std::string& name) {
     if (name == "multi_tag") {
         return makeMultiTagScenario();
     }
+    if (name == "bert_embedding_ids") {
+        auto scenario                          = makeMultiTagScenario();
+        scenario.inputs.combo_position_ids    = pinnedTensor({7, 8, 9, 10}, {4});
+        scenario.inputs.combo_tokens_type_ids = pinnedTensor({0, 0, 1, 1}, {4});
+        return scenario;
+    }
     if (name == "micro_batch") {
         return makeMicroBatchScenario();
     }

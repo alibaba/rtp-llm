@@ -967,6 +967,27 @@ class TpSyncModelInputsIntegrationTest(unittest.TestCase):
 
 
 class PyWrappedModelCacheStoreIntegrationTest(unittest.TestCase):
+    def test_bert_embedding_reuses_materialized_token_metadata(self) -> None:
+        test = self
+
+        class InspectMetadata(CacheStoreForwardModel):
+            def _forward_one(self, inputs: PyModelInputs) -> PyModelOutputs:
+                bert = inputs.bert_embedding_inputs
+                test.assertEqual(bert.combo_position_ids.tolist(), [7, 8, 9, 10])
+                test.assertEqual(bert.combo_tokens_type_ids.tolist(), [0, 0, 1, 1])
+                test.assertEqual(
+                    bert.combo_position_ids.data_ptr(), inputs.combo_position_ids.data_ptr()
+                )
+                test.assertEqual(
+                    bert.combo_tokens_type_ids.data_ptr(),
+                    inputs.embedding_inputs.combo_tokens_type_ids.data_ptr(),
+                )
+                return super()._forward_one(inputs)
+
+        model = InspectMetadata()
+        run_scenario(model, "bert_embedding_ids")
+        self.assertEqual(model.forward_calls, 1)
+
     def test_successful_generation_prefill_capture_does_not_reserve_request_blocks(
         self,
     ) -> None:
