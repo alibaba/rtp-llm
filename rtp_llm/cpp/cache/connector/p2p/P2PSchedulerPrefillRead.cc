@@ -339,7 +339,13 @@ P2PSchedulerPrefillRead::waitForBroadcastCompletion(const std::shared_ptr<P2PBro
         if (cancel_result) {
             break;
         }
+#if defined(USING_ROCM) && USING_ROCM
+        // Wake as soon as the last worker finishes. Keep the bounded timeout
+        // for cancellation and for a failed rank while other ranks are pending.
+        result->waitForCompletion(sleep_ms);
+#else
         std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+#endif
         sleep_ms = std::min(sleep_ms * 2, kBackoffCapMs);
     }
 

@@ -68,6 +68,11 @@ public:
         bool success() const;
         std::optional<int64_t> kvPhysicalCompletionTimeUs() const;
         void checkDone();
+        void waitForCompletion(int timeout_ms) const {
+            if (tp_broadcast_result_) {
+                tp_broadcast_result_->waitDone(timeout_ms, /*fatal_on_error=*/false);
+            }
+        }
         void setDoneCallback(std::function<void()> callback) {
             if (tp_broadcast_result_) {
                 tp_broadcast_result_->setProgressCallback(std::move(callback));
