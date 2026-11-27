@@ -25,6 +25,14 @@ ConnectionInstallResult RdmaHostConnectionPool::installOrGetExistingAt(
     if (idx >= connections_.size()) {
         return {nullptr, false};
     }
+#if defined(USING_ROCM) && USING_ROCM
+    // Share the first pending handshake until the peer is ready.
+    for (const auto& existing : connections_) {
+        if (existing && existing->getState() == RdmaConnectionState::CONNECTING) {
+            return {existing, false};
+        }
+    }
+#endif
     auto& slot = connections_[idx];
     if (slot && slot->getState() != RdmaConnectionState::FAILED) {
         return {slot, false};

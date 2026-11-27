@@ -10,7 +10,7 @@
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 #include <torch/torch.h>
-#include <c10/cuda/CUDAStream.h>
+#include <c10/core/impl/VirtualGuardImpl.h>
 
 #include <atomic>
 #include <chrono>
@@ -244,7 +244,7 @@ protected:
                                         torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
         auto host_tmp = torch::full({static_cast<int64_t>(size)}, static_cast<int64_t>(fill), torch::kUInt8);
         gpu_tensor.copy_(host_tmp);
-        at::cuda::getCurrentCUDAStream().synchronize();
+        c10::impl::VirtualGuardImpl(gpu_tensor.device().type()).getStream(gpu_tensor.device()).synchronize();
         allocated_tensors_.push_back(gpu_tensor);
 
         BlockInfo blk{true, 0, 0, gpu_tensor.data_ptr(), size};
@@ -495,6 +495,20 @@ TEST_F(RdmaInitOnlyTest, F0_ConcurrentSlotInstallHasSingleWinner) {
         EXPECT_EQ(connection, selected.front());
     }
 }
+
+#if defined(USING_ROCM) && USING_ROCM
+TEST_F(RdmaInitOnlyTest, ColdSlotsShareHandshakeAndRecoverAfterFailure) {
+    RdmaHostConnectionPool pool("127.0.0.1", kTestPort, 2);
+    auto first = std::make_shared<RdmaConnection>(nullptr, "127.0.0.1", kTestPort, nullptr);
+    auto next = std::make_shared<RdmaConnection>(nullptr, "127.0.0.1", kTestPort, nullptr);
+    ASSERT_TRUE(pool.installOrGetExistingAt(0, first).installed);
+    auto pending = pool.installOrGetExistingAt(1, next);
+    EXPECT_FALSE(pending.installed);
+    EXPECT_EQ(pending.connection, first);
+    first->onConnectFailed(nullptr);
+    EXPECT_TRUE(pool.installOrGetExistingAt(1, next).installed);
+}
+#endif
 
 TEST_F(RdmaClientServerTest, F1_ConcurrentReads_NoCrash) {
     constexpr int     kNumThreads = 4;
