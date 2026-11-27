@@ -83,9 +83,15 @@ class M3ProDecoderLayer(nn.Module):
         )
 
     def prepare_attention(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        *,
+        capture_residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.input_layernorm(hidden_states, residual)
+        return self.input_layernorm(
+            hidden_states, residual, capture_residual=capture_residual
+        )
 
     def run_attention(
         self,

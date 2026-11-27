@@ -45,6 +45,12 @@ from rtp_llm.ops import DeviceResourceConfig, MoeConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
 
+# Opt-in: a captured DSpARK aux residual is written by the *next* layer's input
+# norm (same BF16 residual sum) instead of a standalone aten::add. Read once per
+# process; enabled only for Prefill with aux capture.
+_DSPARK_AUX_NORM_FUSION = (
+    os.environ.get("RTP_LLM_M3PRO_DSPARK_AUX_FUSION", "0") == "1"
+)
 
 
 class MiniMaxM3ProModel(GptModelBase):
@@ -120,6 +126,7 @@ class MiniMaxM3ProModel(GptModelBase):
         self._cache_epoch = 0
         self._verified_cp_moe_capacity = None
         self._use_cp_local_moe_plan = os.environ.get("M3PRO_CP_PREFILL_LOCAL_MOE_PLAN") == "1"
+        self._mtp_pending_aux_slot = None
         self._init_capture_context(
             self._capture_canonical_layer,
             self._capture_canonical_final,
@@ -145,6 +152,52 @@ class MiniMaxM3ProModel(GptModelBase):
         if residual is None:
             raise ValueError("M3Pro finalization requires a residual tensor")
         return self.norm(hidden_states, residual)[0]
+
+    def _defer_aux_capture(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+    ) -> bool:
+        """Reserve this boundary's aux slot for the next layer's input norm.
+
+        Returns True when the slot is reserved (the caller must not materialise
+        it), False when the boundary keeps the explicit residual add. The last
+        layer of the stack always returns False: its boundary is consumed by the
+        final norm inside ``CaptureContext.finalize``, which runs after
+        ``finish_aux_hidden_capture`` and owns no capture target.
+        """
+        if residual is None or hidden_states.ndim != 2:
+            return False
+        if residual.shape != hidden_states.shape:
+            return False
+        if layer_idx + 1 >= len(self.layers):
+            return False
+        buffer = self._mtp_aux_capture_buffer
+        if buffer is None:
+            return False
+        layer_ids = self._mtp_aux_capture_layer_ids
+        index = self._mtp_aux_capture_index
+        if not 0 <= index < len(layer_ids):
+            return False
+        rows = self._mtp_aux_capture_rows
+        width = int(hidden_states.shape[-1])
+        if rows <= 0 or int(buffer.shape[1]) != len(layer_ids) * width:
+            return False
+        if buffer.dtype != hidden_states.dtype or buffer.device != hidden_states.device:
+            return False
+        slot = buffer[:rows, index * width : (index + 1) * width]
+        self._mtp_pending_aux_slot = (layer_idx, slot)
+        self._mtp_aux_capture_index = index + 1
+        return True
+
+    def _take_aux_capture_slot(self, layer_idx: int):
+        """Slot reserved for the boundary after ``layer_idx - 1`` (or None)."""
+        pending = self._mtp_pending_aux_slot
+        if pending is None or pending[0] + 1 != layer_idx:
+            return None
+        self._mtp_pending_aux_slot = None
+        return pending[1]
 
     def _get_fmha_group_tags(self):
         return [MAIN_KV_TAG, INDEX_K_TAG]
@@ -218,10 +271,19 @@ class MiniMaxM3ProModel(GptModelBase):
             self.kv_cache, inputs.attention_inputs
         )
 
+        capture_aux = bool(self._mtp_aux_capture_layer_ids)
+        self._mtp_pending_aux_slot = None
+
         def after_layer(layer_idx, layer_hidden, layer_residual):
             capture.capture_layer(layer_idx, layer_hidden, layer_residual)
             if capture_aux and layer_idx in self._mtp_aux_capture_layer_id_set:
-                self.capture_aux_hidden(layer_idx, layer_hidden, layer_residual)
+                if not (
+                    aux_fusion
+                    and self._defer_aux_capture(
+                        layer_idx, layer_hidden, layer_residual
+                    )
+                ):
+                    self.capture_aux_hidden(layer_idx, layer_hidden, layer_residual)
             if cache_writer is not None:
                 cache_writer(layer_idx)
 
@@ -290,7 +352,6 @@ class MiniMaxM3ProModel(GptModelBase):
         # DSpARK: capture target layer boundaries into the shared MTP hidden
         # buffer. The factory wires capture ids on this config only when
         # sp_type=dspark; every other path keeps the zero-cost default.
-        capture_aux = bool(self._mtp_aux_capture_layer_ids)
         if capture_aux:
             self.begin_aux_hidden_capture(
                 hidden_states, main_inputs.is_target_verify
@@ -303,6 +364,7 @@ class MiniMaxM3ProModel(GptModelBase):
         is_prefill = bool(main_inputs.is_prefill) and not bool(
             getattr(main_inputs, "is_target_verify", False)
         )
+        aux_fusion = _DSPARK_AUX_NORM_FUSION and capture_aux and is_prefill
         plan = (
             prepare_m3pro_prefill_chunks(
                 self.layers,
@@ -332,10 +394,18 @@ class MiniMaxM3ProModel(GptModelBase):
                 cache_epoch=self._cache_epoch,
                 score_after_cache_write=is_prefill,
                 after_layer=after_layer,
+                input_capture=(
+                    self._take_aux_capture_slot if aux_fusion else None
+                ),
             )
         finally:
             PREFILL_CHUNK_PLAN.reset(plan_token)
         if capture_aux:
+            if self._mtp_pending_aux_slot is not None:
+                raise RuntimeError(
+                    "DSpARK aux capture fusion left a slot unwritten for "
+                    f"boundary layer {self._mtp_pending_aux_slot[0]}"
+                )
             self.finish_aux_hidden_capture()
         outputs = capture.finalize(hidden_states, residual)
         if capture_aux:

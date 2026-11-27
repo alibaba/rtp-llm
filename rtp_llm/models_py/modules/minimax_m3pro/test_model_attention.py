@@ -78,7 +78,9 @@ class _RecordingLayer:
         self.calls = calls
         self.self_attn = _RecordingAttention(layer_idx, calls, shared_freqs)
 
-    def prepare_attention(self, hidden, residual):
+    def prepare_attention(self, hidden, residual, *, capture_residual=None):
+        if capture_residual is not None:
+            torch.add(hidden, residual, out=capture_residual)
         return hidden, residual
 
     def run_attention(self, hidden, metadata, selected, rope_freqs):
@@ -116,6 +118,31 @@ class M3ProLayerStackTest(unittest.TestCase):
         for kind, _, freqs in calls:
             if kind in ("select", "attention"):
                 self.assertIs(freqs, shared_freqs)
+
+    def test_layer_stack_passes_aux_slot_to_input_norm(self):
+        layers = [_RecordingLayer(i, [], object()) for i in range(3)]
+        positions = torch.tensor([3], dtype=torch.int32)
+        metadata = [type("Metadata", (), {"query_positions": positions})()] * 3
+        slot = torch.full((1, 1), -1.0)
+        requested_layers = []
+
+        def input_capture(layer_idx):
+            requested_layers.append(layer_idx)
+            return slot if layer_idx == 1 else None
+
+        run_m3pro_layer_stack(
+            layers,
+            torch.full((1, 1), 2.0),
+            torch.full((1, 1), 3.0),
+            metadata,
+            EagerLookaheadSelectionRing(3),
+            forward_epoch=1,
+            cache_epoch=1,
+            input_capture=input_capture,
+        )
+
+        self.assertEqual(requested_layers, [0, 1, 2])
+        torch.testing.assert_close(slot, torch.full((1, 1), 5.0))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")

@@ -113,10 +113,12 @@ class M3ProGemmaRMSResNorm(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, residual: torch.Tensor,
         *, router_input: torch.Tensor | None = None,
+        capture_residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return gemma_rms_res_norm(
             hidden_states, residual, self.weight, self.variance_epsilon,
             router_input=router_input,
+            capture_residual=capture_residual,
         )
 
 

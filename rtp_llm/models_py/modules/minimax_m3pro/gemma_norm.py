@@ -38,7 +38,9 @@ def _gemma_rms_res_norm_kernel(
     output,
     residual_output,
     router_output,
+    capture_output,
     EMIT_ROUTER_FP32: tl.constexpr,
+    CAPTURE_ROW_STRIDE: tl.constexpr,
     width: tl.constexpr,
     eps: tl.constexpr,
     block_size: tl.constexpr,
@@ -55,6 +57,8 @@ def _gemma_rms_res_norm_kernel(
     # The reference adds BF16 tensors before converting the residual to FP32.
     added = (hidden_fp32 + residual_fp32).to(tl.bfloat16)
     tl.store(residual_output + row * width + offsets, added, mask=mask)
+    if CAPTURE_ROW_STRIDE:
+        tl.store(capture_output + row * CAPTURE_ROW_STRIDE + offsets, added, mask=mask)
     added_fp32 = added.to(tl.float32)
     raw_weight_fp32 = tl.load(raw_weight + offsets, mask=mask, other=0.0).to(
         tl.float32
@@ -121,7 +125,20 @@ def gemma_rms_res_norm(
     eps: float,
     *,
     router_input: torch.Tensor | None = None,
+    capture_residual: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if capture_residual is not None and (
+        capture_residual.shape != hidden_states.shape
+        or capture_residual.ndim != 2
+        or capture_residual.dtype != hidden_states.dtype
+        or capture_residual.device != hidden_states.device
+        or capture_residual.stride(1) != 1
+        or capture_residual.stride(0) < hidden_states.shape[-1]
+    ):
+        raise ValueError(
+            "capture_residual must match the activation and use non-overlapping"
+            " row-major storage"
+        )
     if router_input is not None and (
         router_input.dtype != torch.float32
         or router_input.device != hidden_states.device
@@ -137,6 +154,8 @@ def gemma_rms_res_norm(
         and residual.shape == hidden_states.shape
     ):
         residual_output = (hidden_states + residual).to(hidden_states.dtype)
+        if capture_residual is not None:
+            capture_residual.copy_(residual_output)
         residual_fp32 = residual_output.float()
         inverse_rms = torch.rsqrt(
             residual_fp32.square().mean(dim=-1, keepdim=True) + eps
@@ -160,7 +179,11 @@ def gemma_rms_res_norm(
         output,
         residual_output,
         router_input,
+        capture_residual,
         EMIT_ROUTER_FP32=router_input is not None,
+        CAPTURE_ROW_STRIDE=(
+            capture_residual.stride(0) if capture_residual is not None else 0
+        ),
         width=width,
         eps=eps,
         block_size=block_size,

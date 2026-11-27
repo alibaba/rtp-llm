@@ -33,6 +33,7 @@ def run_m3pro_layer_stack(
     cache_epoch: int,
     score_after_cache_write: bool = False,
     after_layer: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
+    input_capture: Callable[[int], torch.Tensor | None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Project lookahead Index Q from the pre-FFN activations two layers earlier.
 
@@ -50,7 +51,12 @@ def run_m3pro_layer_stack(
     ] * LOOKAHEAD_DISTANCE
     try:
         for layer_idx, layer in enumerate(layers):
-            attn_input, residual = layer.prepare_attention(hidden_states, residual)
+            capture_residual = (
+                input_capture(layer_idx) if input_capture is not None else None
+            )
+            attn_input, residual = layer.prepare_attention(
+                hidden_states, residual, capture_residual=capture_residual
+            )
             if score_after_cache_write:
                 slot = layer_idx % LOOKAHEAD_DISTANCE
                 if layer_idx < LOOKAHEAD_START_LAYER:
