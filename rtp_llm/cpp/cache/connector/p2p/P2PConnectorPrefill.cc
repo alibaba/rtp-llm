@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorPrefill.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PWorkerPrefillWrite.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerPrefillWrite.h"
@@ -487,6 +488,8 @@ bool P2PConnectorPrefill::processReadPerRank(int64_t                            
         P2PWorkerRoute worker_route;
         worker_route.route_id  = local.route_id;
         worker_route.cache_tag = local.cache_tag;
+        worker_route.storage_tag = config_.worker_config.topology ?
+            ShardLayoutFactory::localTag(*config_.worker_config.topology, local.cache_tag) : local.cache_tag;
         worker_route.partition = local.partition;
         worker_route.slice     = local.slice;
         worker_route.slice_payload_bytes = route_pb.slice_payload_bytes();
@@ -503,7 +506,7 @@ bool P2PConnectorPrefill::processReadPerRank(int64_t                            
                 return false;
             }
             const auto& tags = config_.worker_config.topology->layer(layer_id).group_tags;
-            if (std::find(tags.begin(), tags.end(), local.cache_tag) == tags.end()) {
+            if (std::find(tags.begin(), tags.end(), worker_route.storage_tag) == tags.end()) {
                 const ErrorInfo error(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
                                       "HANDLE_READ route cache tag is not owned by its Prefill layer");
                 read_worker_->cancelRequest(request_id, unique_key, deadline_ms, p2p_request.request_deadline_ms());

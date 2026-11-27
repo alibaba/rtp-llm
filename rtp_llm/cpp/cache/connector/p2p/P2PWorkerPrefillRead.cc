@@ -458,7 +458,7 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
         }
         auto route_buffer = layer_cache_buffer;
         if (!route.prefill_cache_keys.empty()) {
-            route_buffer = std::make_shared<LayerCacheBuffer>(layer_id, route.cache_tag, chunk_id);
+            route_buffer = std::make_shared<LayerCacheBuffer>(layer_id, layer_cache_buffer->cacheTag(), chunk_id);
             for (const auto& [key, block_id] : layer_cache_buffer->blockIdMap()) {
                 if (route.prefill_cache_keys.count(key) != 0) {
                     route_buffer->addBlockId(key, block_id);
@@ -469,7 +469,7 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
                 continue;
             }
         }
-        const auto*  spec = config_.topology ? config_.topology->group(route.cache_tag).spec.get() : nullptr;
+        const auto*  spec = config_.topology ? config_.topology->group(layer_cache_buffer->cacheTag()).spec.get() : nullptr;
         const size_t payload_bytes =
             route.slice_payload_bytes != 0 ? route.slice_payload_bytes : (spec ? spec->k_block_payload_bytes() : 0);
 
@@ -487,6 +487,29 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
                                                                                   route.partition.id,
                                                                                   route.slice,
                                                                                   payload_bytes);
+        if (key_block_infos.ok() && route.cache_tag != layer_cache_buffer->cacheTag()) {
+            if (!spec || spec->type != KVCacheSpecType::LinearAttention || route.partition.count != 1
+                || route.slice.count != 1 || (route.cache_tag != "linear.conv" && route.cache_tag != "linear.ssm")) {
+                mark_dispatch_failure(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
+                                      "invalid split LINEAR checkpoint route");
+                return count;
+            }
+            const bool conv = route.cache_tag == "linear.conv";
+            const size_t offset = conv ? spec->k_block_size_bytes() : 0;
+            const size_t bytes = conv ? spec->v_block_size_bytes() : spec->k_block_size_bytes();
+            for (auto& [key, info] : key_block_infos.value()) {
+                if (info->blocks.size() != 1 || !bytes || offset > info->blocks[0].size_bytes
+                    || bytes > info->blocks[0].size_bytes - offset) {
+                    mark_dispatch_failure(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
+                                          "packed LINEAR checkpoint has incompatible byte geometry");
+                    return count;
+                }
+                auto sliced = std::make_shared<transfer::KeyBlockInfo>(*info);
+                sliced->blocks[0].addr = static_cast<char*>(sliced->blocks[0].addr) + offset;
+                sliced->blocks[0].size_bytes = bytes;
+                info = std::move(sliced);
+            }
+        }
         if (!key_block_infos.ok() || key_block_infos.value().empty()
             || key_block_infos.value().size() != route_buffer->blockIdMap().size()) {
             const std::string conversion_message =
@@ -520,7 +543,7 @@ int P2PWorkerPrefillRead::sendLayerToPartitions(const std::shared_ptr<LayerCache
         // and the draft layers on the last stage follow the full model's order.
         const auto wire_layer_id = static_cast<int>(config_.global_layer_begin + layer_id);
         std::string route_layer_key = P2PKeyUtil::makeRouteLayerKey(
-            unique_key, wire_layer_id, layer_cache_buffer->cacheTag(), route.route_id, worker_plan.plan_digest);
+            unique_key, wire_layer_id, route.cache_tag, route.route_id, worker_plan.plan_digest);
 
         transfer::SendRequest send_req;
         send_req.ip          = route.dst_ip;

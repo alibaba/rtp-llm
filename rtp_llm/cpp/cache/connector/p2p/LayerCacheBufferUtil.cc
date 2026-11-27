@@ -25,6 +25,14 @@ std::map<size_t, size_t> stateProjection(const GroupBase& group, size_t key_coun
     if (key_tokens == 0 || group.seqSizePerBlock() == 0 || group.seqSizePerBlock() % key_tokens != 0) {
         throw std::invalid_argument("invalid group/cache-key token stride");
     }
+    const auto state = group.policy.linear_state_layout;
+    if (state == LinearStateLayout::DOUBLE_BUFFER_SSM || state == LinearStateLayout::SINGLE_SSM) {
+        if (key_count == 0) {
+            return {};
+        }
+        // Bank 0 owns the committed handoff state even with a long cached prefix.
+        return {{key_count - 1, 0}};
+    }
     const size_t             span  = group.seqSizePerBlock() / key_tokens;
     const size_t             slots = key_count / span + (key_count % span != 0);
     std::map<size_t, size_t> result;

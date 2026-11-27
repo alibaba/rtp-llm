@@ -211,6 +211,7 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                 layout.effectiveMapping(route->cache_tag) == CpBlockMappingMode::BLOCK_ROUND_ROBIN ?
                     layout.routeCpRank(static_cast<int>(worker_rank), route->cache_tag) :
                     0;
+            const auto local_tag = ShardLayoutFactory::localTag(*config_.topology, route->cache_tag);
             TransferRoutePB pb;
             RouteCodec::encodeForDecode(*route, &pb);
             const auto append_buffer = [&](const std::shared_ptr<LayerCacheBuffer>& buffer) {
@@ -225,7 +226,7 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
             if (route->layers.empty()) {
                 auto layer_buffers = LayerCacheBufferUtil::convertTagForRoute(resource,
                                                                               *config_.topology,
-                                                                              route->cache_tag,
+                                                                              local_tag,
                                                                               positions,
                                                                               worker_cp_rank,
                                                                               cp_size,
@@ -238,7 +239,7 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                     append_buffer(buffer);
                 }
             } else {
-                const auto& group = config_.topology->group(route->cache_tag);
+                const auto& group = config_.topology->group(local_tag);
                 for (const auto& layer : route->layers) {
                     auto buffer = LayerCacheBufferUtil::convertLayerTagForRoute(resource,
                                                                                 group,

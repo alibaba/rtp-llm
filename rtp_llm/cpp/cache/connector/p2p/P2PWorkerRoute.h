@@ -38,8 +38,11 @@ struct P2PWorkerRoute {
     size_t        slice_payload_bytes = 0;
     bool          linear_qkv_segments = false;
 
+    // For split checkpoints, several wire routes originate from a single packed P buffer.
+    std::string storage_tag;
+
     bool sendsLayer(int layer_id, const std::string& tag) const {
-        return cache_tag == tag && (prefill_layer_ids.empty() || prefill_layer_ids.count(layer_id) != 0);
+        return (storage_tag.empty() ? cache_tag : storage_tag) == tag && (prefill_layer_ids.empty() || prefill_layer_ids.count(layer_id) != 0);
     }
 };
 

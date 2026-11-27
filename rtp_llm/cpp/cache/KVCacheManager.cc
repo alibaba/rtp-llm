@@ -1472,6 +1472,19 @@ bool KVCacheManager::initP2PConnector() {
         for (uint32_t i = 0; i < layers; ++i) {
             auto* layer = local_stage.add_layers();
             for (const auto& tag : cfg.topology().layer(i).group_tags) {
+                const auto state = cfg.topology().group(tag).policy.linear_state_layout;
+                if (state == LinearStateLayout::SPLIT_EXPORT) {
+                    layer->add_tags("linear.conv");
+                    layer->add_tags("linear.ssm");
+                } else if (state == LinearStateLayout::SPLIT_CONV) {
+                    layer->add_tags("linear.conv");
+                    continue;
+                } else if (state == LinearStateLayout::SINGLE_SSM || state == LinearStateLayout::DOUBLE_BUFFER_SSM) {
+                    layer->add_tags("linear.ssm");
+                    continue;
+                } else if (state == LinearStateLayout::SPLIT_REPLAY) {
+                    continue;
+                }
                 layer->add_tags(tag);
             }
         }

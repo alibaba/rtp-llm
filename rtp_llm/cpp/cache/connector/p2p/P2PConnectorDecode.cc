@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorDecode.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PWorkerDecodeWrite.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerDecodeWrite.h"
@@ -192,6 +193,8 @@ bool P2PConnectorDecode::readPerRank(int64_t                                 req
         P2PWorkerRoute worker_route;
         worker_route.route_id  = local.route_id;
         worker_route.cache_tag = local.cache_tag;
+        worker_route.storage_tag = config_.worker_config.topology ?
+            ShardLayoutFactory::localTag(*config_.worker_config.topology, local.cache_tag) : local.cache_tag;
         worker_route.partition = local.partition;
         worker_route.slice     = local.slice;
         worker_route.slice_payload_bytes = route_pb.slice_payload_bytes();
@@ -226,7 +229,7 @@ bool P2PConnectorDecode::readPerRank(int64_t                                 req
             }
             // A validated layer tag also establishes route topology membership.
             // Reject the mismatch before worker code performs a group lookup.
-            if (worker_route.cache_tag != layer_block_pb.cache_tag()) {
+            if (worker_route.storage_tag != layer_block_pb.cache_tag()) {
                 return reject_read("READ route cache tag does not match layer block cache tag");
             }
             // route 内的 (layer, tag) 唯一；跨 route 允许重复（同一层不同 route 写不同字节区间）。
