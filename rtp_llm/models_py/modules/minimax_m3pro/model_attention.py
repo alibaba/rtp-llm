@@ -68,6 +68,7 @@ _CP_PREFILL_PAIR_QUERY_ORDER = os.environ.get("M3PRO_CP_PREFILL_PAIR_QUERY_ORDER
 _CP_NATIVE_INDEX_SCORE = os.environ.get("M3PRO_CP_NATIVE_INDEX_SCORE") == "1"
 _CP_PACKED_KV = os.environ.get("M3PRO_CP_PACKED_KV") == "1"
 _FUSED_INDEX_POOL_QUANTIZE = os.environ.get("RTP_LLM_M3PRO_FUSED_INDEX_POOL_Q4") == "1"
+_DECODE_FUSED_MAIN_Q = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_Q") == "1"
 _DECODE_FUSED_MAIN_K = os.environ.get("RTP_LLM_M3PRO_DECODE_FUSED_MAIN_K") == "1"
 _DECODE_HEAD_TILE_16_ENABLED = os.environ.get("RTP_LLM_M3PRO_DECODE_HEAD_TILE_16") == "1"
 _DECODE_PREFETCH_PAGE_IDS = os.environ.get("RTP_LLM_M3PRO_DECODE_PREFETCH_PAGE_IDS") == "1"
@@ -297,11 +298,16 @@ class M3ProModelAttention(nn.Module):
         index_k = self.index_k_proj(attn_input).view(tokens, 1, 128)
         cp = meta.cp_context
         fuse_q = (
-            _CP_FUSED_MAIN_Q
-            and isinstance(selected_blocks, tuple)
-            and cp is not None
-            and cp.cp_size == 8
-            and tokens == 12000
+            (
+                (_DECODE_FUSED_MAIN_Q and meta.is_decode and cp is None and 0 < tokens <= 256)
+                or (
+                    _CP_FUSED_MAIN_Q
+                    and isinstance(selected_blocks, tuple)
+                    and cp is not None
+                    and cp.cp_size == 8
+                    and tokens == 12000
+                )
+            )
             and self.rotary_dim == 64
             and rope_freqs is not None
             and can_fuse_main_q(q, self.q_norm.raw_weight, rope_freqs)
@@ -333,7 +339,8 @@ class M3ProModelAttention(nn.Module):
             k = self._norm_heads(self.k_norm, k)
         index_k = self._norm_heads(self.index_k_norm, index_k)
         if fuse_q:
-            rope_prefix_reorder_inplace(k, rope_freqs, self.rotary_dim)
+            if not fuse_k:
+                rope_prefix_reorder_inplace(k, rope_freqs, self.rotary_dim)
         elif fuse_k:
             rope_prefix_reorder_inplace(q, rope_freqs, self.rotary_dim)
         else:
