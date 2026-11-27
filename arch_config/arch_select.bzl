@@ -69,6 +69,17 @@ _PPU_LOCK_SKIPPED = [
 
 def requirement(names):
     for name in names:
+        if name == "fmha-sm100":
+            native.py_library(
+                name = name,
+                deps = select({
+                    "@rtp_llm//:using_cuda13_x86": [requirement_gpu_cuda13(name)],
+                    "@rtp_llm//:using_cuda13_arm": [requirement_cuda13_arm(name)],
+                    "//conditions:default": [],
+                }),
+                visibility = ["//visibility:public"],
+            )
+            continue
         if name == "flash-mla-legacy":
             native.py_library(
                 name = name,
@@ -127,6 +138,8 @@ def subscribe_deps():
         }),
     )
 
+_M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+40ac2e1.cu132-py3-none-any.whl#sha256=0d64a37f658e541f2b423c512398c568e4fc02cca9d2efd0b214c4e002bf164b"
+
 def whl_deps():
     return select({
         "@rtp_llm//:using_ppu": [
@@ -171,8 +184,9 @@ def whl_deps():
             "fastsafetensors==0.1.20+ali",
             "tilelang==0.1.15",
             "apache-tvm-ffi==0.1.12",
-            # flash_attn_3 / nvidia_cutlass_dsl: deferred rebuild for
-            # torch2.11+cu130, omitted from cuda13 lock.
+            "cuda-python==13.2.0",
+            _M3PRO_FMHA_REQUIREMENT,
+            # flash_attn_3 is deferred for torch2.11+cu130.
         ],
         "@rtp_llm//:using_cuda13_arm": [
             "torch==2.11.0+cu130",
@@ -189,8 +203,8 @@ def whl_deps():
             "fastsafetensors==0.1.20+ali",
             "tilelang==0.1.15+cuda.gita35f8ddf",
             "apache-tvm-ffi==0.1.12",
-            # flash_attn / flash_attn_3 / fast_hadamard / nvidia_cutlass_dsl
-            # remain deferred.
+            _M3PRO_FMHA_REQUIREMENT,
+            # flash_attn / flash_attn_3 / fast_hadamard remain deferred.
         ],
         "@rtp_llm//:using_cuda12_9_x86": [
             # torch 2.8.0+cu129: the upstream wheel (http.bzl torch_2.8_py310_cuda

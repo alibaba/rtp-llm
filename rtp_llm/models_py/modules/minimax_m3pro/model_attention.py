@@ -32,6 +32,7 @@ from rtp_llm.models_py.modules.dsv41._rope_only_triton import (
 )
 from rtp_llm.models_py.modules.dsv41.rope import precompute_freqs_cis
 from rtp_llm.models_py.modules.minimax_m3pro.attention import (
+    _validate_attention_inputs,
     m3pro_sparse_attention,
 )
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
@@ -399,7 +400,7 @@ class M3ProModelAttention(nn.Module):
         else:
             q_fp8, q_scale = quantize_main_q(q)
         main_k, main_scale = main_k_views(meta.main_cache)
-        context = m3pro_sparse_attention(
+        attention_args = (
             q_fp8,
             main_k,
             meta.main_block_table,
@@ -407,18 +408,57 @@ class M3ProModelAttention(nn.Module):
             meta.query_batch_ids,
             meta.query_positions,
             meta.sequence_lengths,
-            page_size=PAGE_SIZE,
-            query_scale=q_scale,
-            key_scale_cache=main_scale,
-            enable_decode_head_tile_16=(
-                meta.is_decode and _DECODE_HEAD_TILE_16_ENABLED
-            ),
-            prefetch_decode_page_ids=_DECODE_PREFETCH_PAGE_IDS,
-            enable_prefill_pair_query_order=(
-                _CP_PREFILL_PAIR_QUERY_ORDER
-                and not meta.is_decode
-                and cp is not None
-                and cp.cp_size == 8
-            ),
         )
+        attention_kwargs = dict(
+            page_size=PAGE_SIZE, query_scale=q_scale, key_scale_cache=main_scale
+        )
+        head_tile_16 = meta.is_decode and _DECODE_HEAD_TILE_16_ENABLED
+        context = None
+        if (
+            tokens > 0
+            and q_fp8.is_cuda
+            and torch.version.cuda is not None
+            and torch.version.cuda.startswith("13.")
+            and torch.cuda.get_device_capability(q_fp8.device) in ((10, 0), (10, 3))
+        ):
+            # The pinned MSA decode API supports up to 256 queries and TopK128.
+            if (
+                meta.is_decode
+                and tokens <= 256
+                and selected_blocks.ndim in (2, 3)
+                and selected_blocks.shape[-1] == 128
+            ):
+                from fmha_sm100 import sparse_main_decode_func
+
+                # The MSA decode kernel expects prevalidated input metadata.
+                _validate_attention_inputs(*attention_args, page_size=PAGE_SIZE)
+                context = sparse_main_decode_func(
+                    *attention_args,
+                    **attention_kwargs,
+                    enable_decode_head_tile_16=head_tile_16,
+                )
+            elif not meta.is_decode:
+                # The checked MSA prefill entry reads its validation status on the host.
+                with torch.cuda.device(q_fp8.device):
+                    capturing = torch.cuda.is_current_stream_capturing()
+                if not capturing:
+                    from fmha_sm100 import sparse_main_prefill_func
+
+                    context = sparse_main_prefill_func(
+                        *attention_args, **attention_kwargs
+                    )
+
+        if context is None:
+            context = m3pro_sparse_attention(
+                *attention_args,
+                **attention_kwargs,
+                enable_decode_head_tile_16=head_tile_16,
+                prefetch_decode_page_ids=_DECODE_PREFETCH_PAGE_IDS,
+                enable_prefill_pair_query_order=(
+                    _CP_PREFILL_PAIR_QUERY_ORDER
+                    and not meta.is_decode
+                    and cp is not None
+                    and cp.cp_size == 8
+                ),
+            )
         return self.o_proj(context.reshape(tokens, 128 * 192).contiguous())

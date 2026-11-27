@@ -1,4 +1,5 @@
 load("@arch_config//:arch_select.bzl", "requirement")
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
 py_library(
     name = "utils",
@@ -48,7 +49,7 @@ flashattn = flashattn2 + ["flash-attn-3"]
 requirement(flashinfer)
 requirement(deep)
 requirement(flashmla)
-requirement(["flash-mla-legacy"])
+requirement(["flash-mla-legacy", "fmha-sm100"])
 requirement(rtp_kernel)
 requirement(flashattn)
 
@@ -138,8 +139,8 @@ py_library(
         "//rtp_llm/models_py/distributed:user_buffers",
     ] + select({
         # cuda13 locks ship flashinfer-python and deep-ep.
-        "@//:using_cuda13_x86": flashinfer + deep,
-        "@//:using_cuda13_arm": flashinfer + deep,
+        "@//:using_cuda13_x86": flashinfer + deep + ["fmha-sm100"],
+        "@//:using_cuda13_arm": flashinfer + deep + ["fmha-sm100"],
         "@//:using_cuda12": flashinfer + deep,
         "@//:using_ppu": deep,
         "@//:using_rocm": [
@@ -167,6 +168,13 @@ py_library(
         "//conditions:default": [],
     }),
     visibility = ["//visibility:public"],
+)
+
+cuda13_sm100_py_test(
+    name = "minimax_m3pro_attention_test",
+    srcs = ["modules/minimax_m3pro/test_model_attention.py"],
+    main = "modules/minimax_m3pro/test_model_attention.py",
+    deps = ["//rtp_llm:testlib"],
 )
 
 py_library(

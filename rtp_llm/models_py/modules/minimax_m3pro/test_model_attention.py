@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import torch
@@ -9,6 +10,7 @@ from rtp_llm.models_py.modules.dsv41._rope_only_triton import (
     rope_prefix_reorder_inplace,
 )
 from rtp_llm.models_py.modules.dsv41.rope import precompute_freqs_cis
+from rtp_llm.models_py.modules.minimax_m3pro.attention import m3pro_sparse_attention
 from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
     INDEX_ENTRY_BYTES,
     MAIN_ENTRY_BYTES,
@@ -278,6 +280,63 @@ class M3ProModelAttentionTest(unittest.TestCase):
         self.assertGreater(float(read_main_k(meta.main_cache, meta.main_slots).abs().sum()), 0)
         self.assertGreater(
             float(read_index_k(meta.index_cache, meta.index_slots).abs().sum()), 0
+        )
+
+    def test_blackwell_msa_prefill_then_decode(self):
+        if (
+            torch.version.cuda is None
+            or not torch.version.cuda.startswith("13.")
+            or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        ):
+            self.skipTest("CUDA 13 on SM100 or SM103 required")
+
+        import fmha_sm100
+
+        meta = self._metadata()
+        selected = torch.full((2, 128), -1, dtype=torch.int32, device="cuda")
+        selected[:, 0] = 0
+        hidden = torch.zeros(2, 7168, dtype=torch.bfloat16, device="cuda")
+        prefill_layer = self._attention()
+        with patch.object(
+            fmha_sm100,
+            "sparse_main_prefill_func",
+            wraps=fmha_sm100.sparse_main_prefill_func,
+        ) as prefill:
+            prefill_layer(hidden, meta, selected)
+        prefill.assert_called_once()
+        prefill_rtp = m3pro_sparse_attention(
+            *prefill.call_args.args, **prefill.call_args.kwargs
+        )
+        torch.testing.assert_close(
+            prefill_layer.o_proj.input, prefill_rtp.flatten(1), rtol=0.01, atol=0.01
+        )
+
+        decode_meta = replace(
+            meta,
+            query_batch_ids=meta.query_batch_ids[:1],
+            query_positions=meta.query_positions[1:] + 1,
+            sequence_lengths=meta.sequence_lengths + 1,
+            main_slots=meta.main_slots[1:] + 1,
+            index_slots=meta.index_slots[1:] + 1,
+            is_decode=True,
+        )
+        decode_layer = self._attention(tokens=1)
+        with patch.object(
+            fmha_sm100,
+            "sparse_main_decode_func",
+            wraps=fmha_sm100.sparse_main_decode_func,
+        ) as decode:
+            decode_layer(hidden[:1], decode_meta, selected[:1])
+            with self.assertRaisesRegex(
+                TypeError, "selected_blocks must be int32 or int64"
+            ):
+                decode_layer(hidden[:1], decode_meta, selected[:1].to(torch.float32))
+        decode.assert_called_once()
+        decode_rtp = m3pro_sparse_attention(
+            *decode.call_args.args, **decode.call_args.kwargs
+        )
+        torch.testing.assert_close(
+            decode_layer.o_proj.input, decode_rtp.flatten(1), rtol=0, atol=0
         )
 
     def test_consumer_selection_uses_index_q_projection(self):
