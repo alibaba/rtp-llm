@@ -371,6 +371,7 @@ struct HWKernelConfig {
     bool glm5_cmp_moe_dual_stream = true;
     bool fused_router_pad = true;
     bool             glm5_cp_defer_padded_scatter    = false;
+    bool             batch_invariant                 = false;
     std::string      to_string() const;
 };
 
