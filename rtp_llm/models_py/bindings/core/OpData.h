@@ -127,7 +127,8 @@ struct GptModelInputs {
     // to extra kv_cache blocks when normal inference only write last token mamba state.
     // So, the model has different inference logic for target verify and normal inference.
     // To select correct inference mode, we need to set this flag manually.
-    bool is_target_verify = false;
+    bool is_target_verify    = false;
+    bool lm_head_argmax_only = false;
 
     /** Upstream stage activations; excluded from TP input synchronization. */
     std::map<std::string, torch::Tensor> pp_intermediates;
@@ -411,7 +412,9 @@ struct RejectionSamplingParams {
      * Normal DSpARK proposals carry sampled tokens and dense q; keep this
      * false so verification uses the actual proposal distribution.
      */
-    bool draft_probs_point_mass = false;
+    bool    draft_probs_point_mass  = false;
+    bool    target_probs_point_mass = false;
+    int32_t rejected_pad_token_id   = -1;
 };
 
 struct RejectionSamplingLaunchConfig {

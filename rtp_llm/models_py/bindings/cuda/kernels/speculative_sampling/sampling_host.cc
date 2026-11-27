@@ -14,15 +14,16 @@ bool canUseSplitRejectionSampling(const RejectionSamplingLaunchConfig& config) {
 cudaError_t dispatchRejectionSampling(const RejectionSamplingParams&       params,
                                       const RejectionSamplingLaunchConfig& config,
                                       cudaStream_t                         stream) {
-    float* draft_probs = params.draft_probs_point_mass ? nullptr : params.draft_probs_d.data_ptr<float>();
-    if (canUseSplitRejectionSampling(config)) {
+    float* draft_probs  = params.draft_probs_point_mass ? nullptr : params.draft_probs_d.data_ptr<float>();
+    float* target_probs = params.target_probs_point_mass ? nullptr : params.target_probs_d.data_ptr<float>();
+    if (!params.target_probs_point_mass && canUseSplitRejectionSampling(config)) {
         const int tiles     = (config.target_vocab_size + 4095) / 4096;
         auto      sums      = torch::empty({config.batch_size, tiles}, params.target_probs_d.options());
         auto      positions = torch::empty({config.batch_size}, params.draft_token_ids_d.options());
         return invokeSplitRejectionSampling(draft_probs,
                                             params.draft_token_ids_d.data_ptr<int32_t>(),
                                             params.uniform_samples_d.data_ptr<float>(),
-                                            params.target_probs_d.data_ptr<float>(),
+                                            target_probs,
                                             params.target_token_ids_d.data_ptr<int32_t>(),
                                             config.target_token_stride,
                                             params.output_token_ids_d.data_ptr<int32_t>(),
@@ -34,12 +35,13 @@ cudaError_t dispatchRejectionSampling(const RejectionSamplingParams&       param
                                             params.draft_probs_point_mass,
                                             sums.data_ptr<float>(),
                                             positions.data_ptr<int32_t>(),
-                                            stream);
+                                            stream,
+                                            params.rejected_pad_token_id);
     }
     return invokeRejectionSampling(draft_probs,
                                    params.draft_token_ids_d.data_ptr<int32_t>(),
                                    params.uniform_samples_d.data_ptr<float>(),
-                                   params.target_probs_d.data_ptr<float>(),
+                                   target_probs,
                                    params.target_token_ids_d.data_ptr<int32_t>(),
                                    config.target_token_stride,
                                    params.output_token_ids_d.data_ptr<int32_t>(),
@@ -49,6 +51,8 @@ cudaError_t dispatchRejectionSampling(const RejectionSamplingParams&       param
                                    config.num_speculative_tokens,
                                    config.target_vocab_size,
                                    stream,
-                                   params.draft_probs_point_mass);
+                                   params.draft_probs_point_mass,
+                                   params.target_probs_point_mass,
+                                   params.rejected_pad_token_id);
 }
 }  // namespace rtp_llm

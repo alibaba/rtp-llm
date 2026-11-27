@@ -415,7 +415,8 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
                                     DraftInputLayout                             layout,
                                     size_t                                       position_id_len_factor,
                                     torch::Tensor&                               hidden_states_d_t,
-                                    TensorHolder&                                host_holder) {
+                                    TensorHolder&                                host_holder,
+                                    torch::Tensor*                               lm_base_cache) {
     model_input.is_target_verify = false;
     if (layout == DraftInputLayout::COMPACT) {
         if (speculative_sampler_output.accept_len_cpu.defined()
@@ -494,11 +495,22 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
     const int64_t total_tokens   = (propose_step + 1) * static_cast<int64_t>(batch_size);
     model_input.combo_tokens =
         toCudaInt32(speculative_sampler_output.accept_tokens.reshape({(int64_t)total_tokens}), host_holder);
-    auto accept_len_d = toCudaInt32(speculative_sampler_output.accept_len, host_holder);
-    model_input.lm_output_indexes =
-        torch::arange(
-            0, total_tokens, propose_step + 1, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA))
-        + (accept_len_d - 1);
+    auto          accept_len_d = toCudaInt32(speculative_sampler_output.accept_len, host_holder);
+    const int64_t batch_i64    = static_cast<int64_t>(batch_size);
+    const int64_t stride       = propose_step + 1;
+    if (lm_base_cache != nullptr) {
+        if (!lm_base_cache->defined() || lm_base_cache->size(0) < batch_i64
+            || lm_base_cache->device() != accept_len_d.device()) {
+            const int64_t cap = std::max<int64_t>(batch_i64, 64);
+            *lm_base_cache    = torch::arange(
+                -1, cap * stride - 1, stride, torch::TensorOptions().dtype(torch::kInt32).device(accept_len_d.device()));
+        }
+        model_input.lm_output_indexes = lm_base_cache->narrow(0, 0, batch_i64) + accept_len_d;
+    } else {
+        model_input.lm_output_indexes =
+            torch::arange(0, total_tokens, stride, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA))
+            + (accept_len_d - 1);
+    }
     model_input.last_hidden_states = target_hidden_states;
     hidden_states_d_t              = model_input.last_hidden_states;
 }

@@ -72,7 +72,8 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
                                     DraftInputLayout                             layout,
                                     size_t                                       position_id_len_factor,
                                     torch::Tensor&                               hidden_states_d_t,
-                                    TensorHolder&                                host_holder);
+                                    TensorHolder&                                host_holder,
+                                    torch::Tensor*                               lm_base_cache = nullptr);
 
 /** Synchronize prepared draft inputs from TP rank 0.
  * COMPACT syncs shapes and data because compaction changes input sizes.

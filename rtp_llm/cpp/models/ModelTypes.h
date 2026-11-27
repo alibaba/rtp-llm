@@ -196,6 +196,7 @@ enum GptModelInputControlFlag : uint32_t {
     // Transport-only decision: every rank continues from its committed local state.
     kControlReuseLocalInputs   = 1u << 13,
     kControlRefreshReusedCache = 1u << 14,
+    kControlLmHeadArgmaxOnly   = 1u << 15,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
