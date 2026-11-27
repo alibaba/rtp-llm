@@ -507,6 +507,12 @@ TEST_F(RdmaInitOnlyTest, ColdSlotsShareHandshakeAndRecoverAfterFailure) {
     EXPECT_EQ(pending.connection, first);
     first->onConnectFailed(nullptr);
     EXPECT_TRUE(pool.installOrGetExistingAt(1, next).installed);
+    next->state_ = RdmaConnectionState::CONNECTED;
+    auto expansion = std::make_shared<RdmaConnection>(nullptr, "127.0.0.1", kTestPort, nullptr);
+    auto growing = pool.installOrGetExistingAt(0, expansion);
+    EXPECT_TRUE(growing.installed);
+    EXPECT_EQ(growing.connection, next);
+    EXPECT_EQ(pool.getNextConnection().connection, next);
 }
 #endif
 

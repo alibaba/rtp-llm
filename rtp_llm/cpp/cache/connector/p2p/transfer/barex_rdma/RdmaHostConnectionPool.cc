@@ -13,6 +13,15 @@ ConnectionSlot RdmaHostConnectionPool::getNextConnection() {
     size_t idx = round_robin_idx_.fetch_add(1, std::memory_order_relaxed) % pool_size_;
     std::lock_guard<std::mutex> lock(mutex_);
     auto& conn = connections_[idx];
+#if defined(USING_ROCM) && USING_ROCM
+    if (conn && conn->getState() == RdmaConnectionState::CONNECTING) {
+        for (const auto& candidate : connections_) {
+            if (candidate && candidate->getState() == RdmaConnectionState::CONNECTED) {
+                return {candidate, idx};
+            }
+        }
+    }
+#endif
     if (conn && conn->getState() != RdmaConnectionState::FAILED) {
         return {conn, idx};
     }
@@ -25,21 +34,35 @@ ConnectionInstallResult RdmaHostConnectionPool::installOrGetExistingAt(
     if (idx >= connections_.size()) {
         return {nullptr, false};
     }
+    auto& slot = connections_[idx];
+    std::shared_ptr<RdmaConnection> selected = new_conn;
 #if defined(USING_ROCM) && USING_ROCM
-    // Share the first pending handshake until the peer is ready.
+    std::shared_ptr<RdmaConnection> ready, pending;
     for (const auto& existing : connections_) {
-        if (existing && existing->getState() == RdmaConnectionState::CONNECTING) {
-            return {existing, false};
+        if (!existing) {
+            continue;
+        }
+        const auto state = existing->getState();
+        if (state == RdmaConnectionState::CONNECTED) {
+            ready = existing;
+        } else if (state == RdmaConnectionState::CONNECTING) {
+            pending = existing;
         }
     }
+    // Expand one slot at a time. Keep reads on a live QP while a new one negotiates.
+    if (pending) {
+        return {ready ? ready : pending, false};
+    }
+    if (ready) {
+        selected = ready;
+    }
 #endif
-    auto& slot = connections_[idx];
     if (slot && slot->getState() != RdmaConnectionState::FAILED) {
         return {slot, false};
     }
     slot = new_conn;
     RTP_LLM_LOG_DEBUG("rdma host connection pool set connection[%zu] to %s:%u", idx, ip_.c_str(), port_);
-    return {new_conn, true};
+    return {selected, true};
 }
 
 void RdmaHostConnectionPool::sweepAllConnections() {
