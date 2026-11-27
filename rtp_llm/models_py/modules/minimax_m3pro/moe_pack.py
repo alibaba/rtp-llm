@@ -1,5 +1,7 @@
 """Fused BF16-to-NVFP4 input packer for M3Pro MegaMoE."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -132,6 +134,133 @@ def _pack_kernel(
         )
 
 
+# Read once per process: A/B is a process restart with the same wheel, so the
+# per-layer path never pays a `getenv`.
+_MOE_PACK_FUSED_ENABLED = os.environ.get("RTP_LLM_M3PRO_MOE_PACK_FUSED", "0") == "1"
+
+# Padded row width used for the group grid (hidden is 7168, 8192 is the next
+# power of two covered by the masked loads).
+FUSED_PACK_GROUPS = 8192 // 16
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _fused_pack_kernel(
+    x,
+    weights,
+    indices,
+    out_fp4,
+    out_scale,
+    out_global_scale,
+    out_indices,
+    out_weights,
+    rows,
+    hidden: tl.constexpr,
+    topk: tl.constexpr,
+    x_stride_row: tl.constexpr,
+    weights_stride_row: tl.constexpr,
+    indices_stride_row: tl.constexpr,
+    fp4_stride_row: tl.constexpr,
+    scale_stride_row: tl.constexpr,
+    out_indices_stride_row: tl.constexpr,
+    out_weights_stride_row: tl.constexpr,
+    groups: tl.constexpr,
+    block_topk: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row < rows:
+        group = tl.arange(0, groups)
+        columns = group[:, None] * 16 + tl.arange(0, 16)[None, :]
+        mask = columns < hidden
+        values = tl.load(
+            x + row * x_stride_row + columns, mask=mask, other=0.0
+        ).to(tl.float32)
+        absolute = tl.abs(values)
+        maximum = tl.maximum(tl.max(absolute), 1.0e-30)
+        global_scale = maximum / (6.0 * 448.0)
+        tl.store(out_global_scale + row, global_scale)
+
+        group_maximum = tl.max(absolute, axis=1)
+        scale_code, scale_value = _cast_e4m3_nearest(
+            tl.div_rn(group_maximum / 6.0, global_scale)
+        )
+        scale_inverse = tl.div_rn(tl.div_rn(1.0, global_scale), scale_value)
+        codes = _e2m1_code(
+            tl.maximum(tl.minimum(values * scale_inverse[:, None], 6.0), -6.0)
+        )
+        even, odd = tl.split(tl.reshape(codes, (groups, 8, 2)))
+        fp4_columns = group[:, None] * 8 + tl.arange(0, 8)[None, :]
+        tl.store(
+            out_fp4 + row * fp4_stride_row + fp4_columns,
+            even | (odd << 4),
+            mask=fp4_columns < hidden // 2,
+        )
+
+        words = tl.reshape(scale_code, (groups // 4, 4))
+        packed_scale = tl.sum(words << (tl.arange(0, 4)[None, :] * 8), axis=1)
+        word_columns = tl.arange(0, groups // 4)
+        tl.store(
+            out_scale + row * scale_stride_row + word_columns,
+            packed_scale,
+            mask=word_columns < hidden // 64,
+        )
+
+        router_column = tl.arange(0, block_topk)
+        router_mask = router_column < topk
+        tl.store(
+            out_weights
+            + row * out_weights_stride_row
+            + router_column,
+            tl.load(
+                weights + row * weights_stride_row + router_column,
+                mask=router_mask,
+                other=0.0,
+            ),
+            mask=router_mask,
+        )
+        tl.store(
+            out_indices
+            + row * out_indices_stride_row
+            + router_column,
+            tl.load(
+                indices + row * indices_stride_row + router_column,
+                mask=router_mask,
+                other=-1,
+            ),
+            mask=router_mask,
+        )
+
+
+def _launch_fused_pack(x, weights, indices, buffer, out_fp4, out_scale,
+                       out_global_scale, out_indices, out_weights) -> None:
+    rows, hidden = x.shape
+    topk = buffer.num_topk
+    _fused_pack_kernel[(rows,)](
+        x,
+        weights,
+        indices,
+        out_fp4,
+        out_scale,
+        out_global_scale,
+        out_indices,
+        out_weights,
+        rows,
+        hidden,
+        topk,
+        x.stride(0),
+        weights.stride(0),
+        indices.stride(0),
+        out_fp4.stride(0),
+        out_scale.stride(0),
+        out_indices.stride(0),
+        out_weights.stride(0),
+        groups=FUSED_PACK_GROUPS,
+        block_topk=triton.next_power_of_2(topk),
+        # Small batches are latency bound (few CTAs), so prefer more warps per
+        # row; prefill is throughput bound and prefers fewer warps per CTA.
+        num_warps=4 if rows >= 1024 else 8,
+    )
+
+
 def pack_m3pro_nvfp4_inputs(
     x: torch.Tensor,
     weights: torch.Tensor,
@@ -197,6 +326,19 @@ def pack_m3pro_nvfp4_inputs(
         for tensor in (out_fp4, out_scale, out_global_scale, out_indices, out_weights)
     ):
         raise ValueError("M3Pro MegaMoE buffer has incompatible geometry")
+    if _MOE_PACK_FUSED_ENABLED:
+        _launch_fused_pack(
+            x,
+            weights,
+            indices,
+            buffer,
+            out_fp4,
+            out_scale,
+            out_global_scale,
+            out_indices,
+            out_weights,
+        )
+        return
     _row_global_scale_kernel[(rows,)](
         x,
         out_global_scale,
