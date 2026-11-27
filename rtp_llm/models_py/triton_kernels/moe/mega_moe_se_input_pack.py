@@ -58,6 +58,85 @@ if triton is not None:
         )
 
 
+    @triton.jit(do_not_specialize=["rows"])
+    def _pack_shared_l1_input_kernel(
+        source, out_payload, out_scales, rows,
+        hidden: tl.constexpr, block_m: tl.constexpr, aligned_m: tl.constexpr,
+        scale_stride_m: tl.constexpr, scale_stride_k: tl.constexpr,
+        tile_rows: tl.constexpr, tile_groups: tl.constexpr,
+    ):
+        tile = tl.program_id(0)
+        within = tile % (aligned_m // tile_rows) * tile_rows + tl.arange(0, tile_rows)
+        block = tile // (aligned_m // tile_rows)
+        row = block.to(tl.int64) * block_m + within
+        valid_row = (within < block_m) & (row < rows)
+
+        groups = tl.program_id(1) * tile_groups + tl.arange(0, tile_groups)
+        column = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+        valid_column = column < hidden
+        values = tl.load(
+            source + row[:, None, None] * hidden + column[None, :, :],
+            mask=valid_row[:, None, None] & valid_column[None, :, :],
+            other=0,
+        ).to(tl.float32)
+        maximum = tl.max(tl.abs(values), axis=2)
+        normalized_max = maximum * (1.0 / 448.0)
+        bits = normalized_max.to(tl.uint32, bitcast=True)
+        exponent = tl.minimum(
+            ((bits >> 23) & 255) + ((bits & 0x7fffff) != 0).to(tl.uint32), 254
+        ).to(tl.int32)
+        inverse_bits = tl.where(exponent == 0, 0, tl.maximum(254 - exponent, 0) << 23)
+        quantized = tl.clamp(
+            values * inverse_bits.to(tl.float32, bitcast=True)[:, :, None],
+            -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL,
+        ).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+        tl.store(
+            out_payload + row[:, None, None] * hidden + column[None, :, :], quantized,
+            mask=valid_row[:, None, None] & valid_column[None, :, :],
+        )
+
+        e8m0 = tl.maximum(exponent, 1)
+        packed = tl.sum(tl.reshape(
+            e8m0 << ((groups % 4) * 8)[None, :], (tile_rows, tile_groups // 4, 4)
+        ), axis=2)
+        storage_row = block.to(tl.int64) * aligned_m + within // 128 * 128 + (within % 32) * 4 + (within % 128) // 32
+        packed_col = tl.program_id(1) * (tile_groups // 4) + tl.arange(0, tile_groups // 4)
+        tl.store(
+            out_scales + storage_row[:, None] * scale_stride_m + packed_col[None, :] * scale_stride_k,
+            tl.where(valid_row[:, None], packed, 0),
+            mask=packed_col[None, :] < hidden // 128,
+        )
+
+def try_pack_mega_moe_se_shared_l1_input(
+    x: torch.Tensor, payload: torch.Tensor, scales: torch.Tensor, block_m: int
+) -> bool:
+    """Quantize the validated Prefill layout directly into the SE buffer."""
+    rows, hidden = x.shape
+    if (
+        triton is None or rows < 4096 or hidden != 7168
+        or x.dtype != torch.bfloat16 or not x.is_cuda or not x.is_contiguous()
+        or x.device != payload.device or x.device != scales.device
+        or payload.dtype != torch.uint8 or not payload.is_contiguous()
+        or payload.ndim != 2 or payload.shape[1] != hidden or payload.shape[0] < rows
+        or scales.dtype != torch.int32 or scales.ndim != 2 or scales.shape[1] != hidden // 128
+        or block_m not in (32, 64, 128, 192)
+    ):
+        return False
+    aligned_m = triton.cdiv(block_m, 128) * 128
+    blocks = triton.cdiv(rows, block_m)
+    if scales.shape[0] < blocks * aligned_m:
+        return False
+    tile_rows = 8
+    tile_groups = 16
+    _pack_shared_l1_input_kernel[
+        (blocks * (aligned_m // tile_rows), triton.cdiv(hidden, tile_groups * 32))
+    ](
+        x, payload, scales, rows, hidden, block_m, aligned_m, *scales.stride(),
+        tile_rows, tile_groups, num_warps=4, enable_fp_fusion=False,
+    )
+    return True
+
+
 def stage_mega_moe_se_shared_l1_scales(
     source: torch.Tensor,
     destination: torch.Tensor,

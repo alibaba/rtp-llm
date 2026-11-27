@@ -550,6 +550,9 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
         return CombineForwardPayload(fused_expert_output=output)
 
 
+_FUSED_MEGA_SE_SHARED_INPUT = os.environ.get("M3PRO_MEGA_SE_FUSED_SHARED_INPUT") == "1"
+
+
 class M3ProNVFP4MegaSEExecutor(M3ProNVFP4MegaExecutor):
     includes_shared_expert = True
 
@@ -596,6 +599,7 @@ class M3ProNVFP4MegaSEExecutor(M3ProNVFP4MegaExecutor):
 
         from rtp_llm.models_py.triton_kernels.moe.mega_moe_se_input_pack import (
             stage_mega_moe_se_shared_l1_scales,
+            try_pack_mega_moe_se_shared_l1_input,
         )
 
         super()._stage_inputs(x, topk_weights, topk_ids)
@@ -603,14 +607,18 @@ class M3ProNVFP4MegaSEExecutor(M3ProNVFP4MegaExecutor):
         if rows == 0:
             return
         buf = self.buffer
+        block_m = deep_gemm.get_block_m_for_mega_moe_nvfp4(
+            self.cfg.ep_size, buf.num_experts, buf.num_max_tokens_per_rank, rows, buf.num_topk
+        )
+        if _FUSED_MEGA_SE_SHARED_INPUT and try_pack_mega_moe_se_shared_l1_input(
+            x, buf.shared_l1_acts.view(torch.uint8), buf.shared_l1_acts_sf, block_m
+        ):
+            return
         q, scale = flashinfer.mxfp8_quantize(
             x, is_sf_swizzled_layout=False, alignment=32,
             backend="cuda" if x.numel() > 2**31 - 1 else "cute-dsl",
         )
         buf.shared_l1_acts[:rows].view(q.dtype).copy_(q)
-        block_m = deep_gemm.get_block_m_for_mega_moe_nvfp4(
-            self.cfg.ep_size, buf.num_experts, buf.num_max_tokens_per_rank, rows, buf.num_topk
-        )
         packed = scale.reshape(rows, hidden // 32).contiguous().clamp_min(1).view(torch.int32)
         stage_mega_moe_se_shared_l1_scales(packed, buf.shared_l1_acts_sf, rows, block_m)
 
