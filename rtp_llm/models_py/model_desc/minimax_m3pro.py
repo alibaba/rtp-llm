@@ -50,6 +50,8 @@ from rtp_llm.utils.model_weight import W
 class MiniMaxM3ProModel(GptModelBase):
     """Model-owned M3Pro attention, lookahead, dense, and MoE composition."""
 
+    requires_host_context_total_kv_length = False
+
     def __init__(
         self,
         model_config: ModelConfig,

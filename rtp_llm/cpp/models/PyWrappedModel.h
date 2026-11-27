@@ -175,6 +175,7 @@ private:
     bool use_spec_decoding_{false};
     bool has_mtp_hidden_buffer_{false};
     bool supports_micro_batch_{false};
+    bool requires_host_context_total_kv_length_{true};
     bool enable_device_perf_{false};
     bool check_nan_{false};
 
@@ -350,6 +351,12 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_                 = py_instance;
     supports_micro_batch_     = py::hasattr(py_model_, "forward_micro_batch");
+#if USING_CUDA
+    if (params.parallelism_config.role_type == RoleType::DECODE && params.sp_config.type == SP_TYPE_DSPARK
+        && py::hasattr(py_model_, "requires_host_context_total_kv_length")) {
+        requires_host_context_total_kv_length_ = py_model_.attr("requires_host_context_total_kv_length").cast<bool>();
+    }
+#endif
     auto py_initialize_method = py_model_.attr("initialize");
     try {
         py_init_result = py_initialize_method(init_resources);

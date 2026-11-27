@@ -457,6 +457,7 @@ def _build_target_verify_inputs(
     query_len: int = 5,
     prefix_len: int = 11,
     is_prefill: bool = True,
+    populate_host_kv_length: bool = True,
 ) -> PyModelInputs:
     token_count = batch_size * query_len
 
@@ -491,7 +492,8 @@ def _build_target_verify_inputs(
         attention_inputs.decode_cu_seqlens.cuda()
     )
 
-    attention_inputs.context_total_kv_length = batch_size * (query_len + prefix_len)
+    if populate_host_kv_length:
+        attention_inputs.context_total_kv_length = batch_size * (query_len + prefix_len)
 
     block_count = (prefix_len + query_len + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
     return _build_common_inputs(
@@ -1385,12 +1387,15 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
 
     def test_target_verify_uses_reserved_block_dummy_rows(self) -> None:
         scenarios = (
-            (4, 5, 11, (4, 3, 2, 1, 4)),
+            (4, 5, 11, (4, 3, 2, 1, 4), True),
             # Production shape: DSpark proposes 7+1 tokens and a live batch of
             # six replays the graph-eight bucket on MI308X.
-            (8, 8, 17, (8, 6, 2, 8)),
+            (8, 8, 17, (8, 6, 2, 8), True),
         )
-        for graph_size, query_len, prefix_len, batch_sizes in scenarios:
+        if torch.version.cuda is not None:
+            # M3 Pro DSpARK leaves the host aggregate at zero.
+            scenarios += ((4, 5, 11, (4, 3, 1, 4), False),)
+        for graph_size, query_len, prefix_len, batch_sizes, populate_host_kv_length in scenarios:
             runner = CudaGraphRunner()
             runner.init_decode(
                 TaggedSequenceLengthModel(),
@@ -1406,13 +1411,18 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
             # Exercise both growth and shrink on the same graph instance. The
             # production failure appeared only after a full bucket lost a request.
             for batch_size in batch_sizes:
-                with self.subTest(graph_size=graph_size, batch_size=batch_size):
+                with self.subTest(
+                    graph_size=graph_size,
+                    batch_size=batch_size,
+                    populate_host_kv_length=populate_host_kv_length,
+                ):
                     inputs = _build_target_verify_inputs(
                         GROUP_TAGS,
                         {"full": 2, "aux": 1},
                         batch_size=batch_size,
                         query_len=query_len,
                         prefix_len=prefix_len,
+                        populate_host_kv_length=populate_host_kv_length,
                     )
                     self.assertTrue(runner.canRun(inputs))
                     self.assertEqual(runner.getCurrentRealGraphSize(), graph_size)

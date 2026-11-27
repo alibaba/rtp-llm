@@ -124,15 +124,21 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
         target_token_ids_d_t = target_token_ids_d_t.to(target_device, true);
     }
 
-    torch::Tensor do_sample =
-        torch::zeros({(long)batch_size}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
+    auto stream_flags =
+        torch::empty({2, batch_size}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
+    auto* do_sample = stream_flags.data_ptr<bool>();
+    auto* force_sp_accept = do_sample + batch_size;
+    bool has_force = false;
     int stream_idx = 0;
     for (const GenerateStreamPtr& stream : streams) {
         do_sample[stream_idx] = stream->generateConfig()->stochastic();
+        force_sp_accept[stream_idx] = stream->forceSpAccept();
+        has_force |= force_sp_accept[stream_idx];
         stream_idx++;
     }
-    buffer_holder_.hold_host(do_sample);
-    auto do_sample_d = do_sample.to(target_device, true);
+    buffer_holder_.hold_host(stream_flags);
+    auto stream_flags_d = stream_flags.to(target_device, /*non_blocking=*/true);
+    auto do_sample_d = stream_flags_d.select(0, 0);
 
     auto          rand_options      = torch::TensorOptions().device(target_device).dtype(torch::kFloat);
     torch::Tensor uniform_samples_d = torch::rand({(long)batch_size, (long)propose_step_ + 1}, rand_options);
@@ -209,35 +215,23 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&           sample_
 
     // forceSpAccept: override rejection sampling results for streams that requested
     // forced acceptance — accept all draft tokens plus the target bonus token.
-    {
-        bool has_force = false;
-        auto force_mask =
-            torch::zeros({(long)batch_size}, torch::TensorOptions().dtype(torch::kBool).device(target_device));
-        int idx = 0;
-        for (const auto& stream : streams) {
-            if (stream->forceSpAccept()) {
-                force_mask[idx] = true;
-                has_force       = true;
-            }
-            idx++;
-        }
-        if (has_force) {
-            RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.post_rejection_sampling.forceSpAccept");
-            // target_token_ids_d_t layout: [batch_size * (propose_step+1), token_stride]
-            // Extract the bonus token at position propose_step for each batch item.
-            int64_t token_stride = target_token_ids_d_t.size(1);
-            auto    target_bonus_t =
-                target_token_ids_d_t.reshape({(long)batch_size, (long)(propose_step_ + 1), token_stride});
-            auto target_bonus = target_bonus_t.select(1, propose_step_).select(1, token_stride - 1).unsqueeze(1);
-            // forced_tokens: draft tokens [0..propose_step-1] + target bonus
-            auto forced_tokens = torch::cat({draft_token_ids_d_t, target_bonus}, 1);
-            auto force_mask_2d = force_mask.unsqueeze(1).expand_as(output_token_ids_d);
-            output_token_ids_d = torch::where(force_mask_2d, forced_tokens, output_token_ids_d);
-            output_accepted_token_num_d =
-                torch::where(force_mask,
-                             torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
-                             output_accepted_token_num_d);
-        }
+    if (has_force) {
+        RTP_LLM_PROFILE_SCOPE("speculative_sampler.batchSample.post_rejection_sampling.forceSpAccept");
+        auto force_mask = stream_flags_d.select(0, 1);
+        // target_token_ids_d_t layout: [batch_size * (propose_step+1), token_stride]
+        // Extract the bonus token at position propose_step for each batch item.
+        int64_t token_stride = target_token_ids_d_t.size(1);
+        auto    target_bonus_t =
+            target_token_ids_d_t.reshape({(long)batch_size, (long)(propose_step_ + 1), token_stride});
+        auto target_bonus = target_bonus_t.select(1, propose_step_).select(1, token_stride - 1).unsqueeze(1);
+        // forced_tokens: draft tokens [0..propose_step-1] + target bonus
+        auto forced_tokens = torch::cat({draft_token_ids_d_t, target_bonus}, 1);
+        auto force_mask_2d = force_mask.unsqueeze(1).expand_as(output_token_ids_d);
+        output_token_ids_d = torch::where(force_mask_2d, forced_tokens, output_token_ids_d);
+        output_accepted_token_num_d =
+            torch::where(force_mask,
+                         torch::full_like(output_accepted_token_num_d, (int32_t)(propose_step_ + 1)),
+                         output_accepted_token_num_d);
     }
 
     // use async sample here, we assume accept all tokens

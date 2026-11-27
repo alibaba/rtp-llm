@@ -14,6 +14,7 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
 #undef private
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/SampleInfos.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorStates.h"
@@ -208,6 +209,35 @@ TEST_F(MtpBatchStreamProcessorTest, DISABLED_benchmarkScoreTokenIdsTorchCopyVsMe
     std::cout << "[mtp-score-token-ids-copy] streams=" << stream_count << " score_len=" << score_len
               << " max_seq_len=" << max_seq_len << " iterations=" << iterations << " memcpy_us=" << memcpy_us
               << " torch_copy_us=" << torch_us << " speedup=" << (memcpy_us / torch_us) << std::endl;
+}
+
+TEST_F(MtpBatchStreamProcessorTest, testRejectionSamplerKeepsForceAcceptancePerStream) {
+    ModelConfig model_config;
+    model_config.max_seq_len = 32;
+    model_config.vocab_size = 4;
+    model_config.num_layers = 1;
+    RuntimeConfig runtime_config;
+    ResourceContext resources;
+    auto first = createContextStream(model_config, runtime_config, resources, {0}, 1);
+    auto second = createContextStream(model_config, runtime_config, resources, {0}, 2);
+    first->generateConfig()->do_sample = false;
+    second->generateConfig()->do_sample = false;
+    first->generateConfig()->force_sp_accept = true;
+    second->generateConfig()->force_sp_accept = false;
+
+    SamplerOutput draft;
+    draft.token_ids = torch::tensor({{2}, {2}}, torch::kInt32).cuda();
+    draft.token_ids_are_point_mass = true;
+    SamplerOutput target;
+    target.token_ids = torch::tensor({{1}, {3}, {1}, {3}}, torch::kInt32).cuda();
+    target.all_probs = torch::tensor({{{0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}},
+                                     {{0.0f, 1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f}}}).cuda();
+    speculative::SpeculativeSampler sampler({}, 1);
+    auto result = sampler.forward({first, second}, draft, target);
+
+    EXPECT_EQ(toVec<int32_t>(result.accept_len), (std::vector<int32_t>{2, 1}));
+    EXPECT_EQ(toVec<int32_t>(result.accept_tokens[0]), (std::vector<int32_t>{2, 3}));
+    EXPECT_EQ(result.accept_tokens[1][0].item<int32_t>(), 1);
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testGatherSpecSamplerInputBuildsPositionSpecificHistories) {
