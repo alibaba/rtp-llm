@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 class GenericMoeLayer(nn.Module):
     """Generic MoE layer supporting both Qwen3 and internal model."""
 
+    # Router input preparation defaults to the eager sigmoid + bias add. Only
+    # M3ProMoeLayer opts in to the fused launch.
+    group_topk_fuse_sigmoid_bias = False
+
     def _create_shared_expert(
         self,
         activation_type,
@@ -233,7 +237,9 @@ class GenericMoeLayer(nn.Module):
         )
 
         if self.correction_bias is not None:
-            self.group_topk = GroupTopK()
+            self.group_topk = GroupTopK(
+                fuse_sigmoid_bias=self.group_topk_fuse_sigmoid_bias
+            )
             self.renormalize = self.config.has_moe_norm
             self.num_expert_group = self.config.moe_n_group
 

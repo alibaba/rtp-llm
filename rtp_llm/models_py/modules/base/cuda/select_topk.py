@@ -3,6 +3,9 @@ from torch import nn
 
 import rtp_llm.ops.compute_ops as compute_ops
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.models_py.triton_kernels.common.router_sigmoid_bias import (
+    fuse_router_sigmoid_bias,
+)
 
 
 class SelectTopk(nn.Module):
@@ -21,9 +24,14 @@ class SelectTopk(nn.Module):
 
 
 class GroupTopK(nn.Module):
-    def __init__(self):
+    def __init__(self, fuse_sigmoid_bias: bool = False):
         super().__init__()
         self.group_topk_op = compute_ops.GroupTopKOp()
+        # Per-module opt-in: only layers that explicitly ask for it (and only
+        # when RTP_LLM_M3PRO_ROUTER_SIGMOID_BIAS_FUSION=1) use the fused input
+        # preparation. Every other GroupTopK caller keeps the eager path even
+        # when the process switch is on.
+        self.fuse_sigmoid_bias = fuse_sigmoid_bias
 
     def forward(
         self,
@@ -37,8 +45,22 @@ class GroupTopK(nn.Module):
         renormalize: bool,
         routed_scaling_factor: float,
     ):
-        scores = scores.float().sigmoid()
-        scores_with_bias = scores + correction_bias.unsqueeze(0)
+        # One launch produces sigmoid(scores) and sigmoid(scores) + bias when the
+        # tensors match the fast-path contract (CUDA FP32 contiguous, 1-D bias
+        # of exactly `scores.shape[1]`), default off behind
+        # RTP_LLM_M3PRO_ROUTER_SIGMOID_BIAS_FUSION=1. Otherwise the two PyTorch
+        # ops below run unchanged; both paths are bit-identical, so the native
+        # GroupTopK call keeps the same ranking, ties and normalization.
+        fused = (
+            fuse_router_sigmoid_bias(scores, correction_bias)
+            if self.fuse_sigmoid_bias
+            else None
+        )
+        if fused is None:
+            scores = scores.float().sigmoid()
+            scores_with_bias = scores + correction_bias.unsqueeze(0)
+        else:
+            scores, scores_with_bias = fused
         self.group_topk_op.forward(
             topk_weights,
             topk_ids,

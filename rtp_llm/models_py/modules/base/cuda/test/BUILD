@@ -65,6 +65,16 @@ py_test (
 )
 
 py_test (
+    name = "router_sigmoid_bias_test",
+    srcs = ["router_sigmoid_bias_test.py"],
+    deps = py_test_deps,
+    # The fused GroupTopK input path is off by default (single-switch A/B).
+    env = {"RTP_LLM_M3PRO_ROUTER_SIGMOID_BIAS_FUSION": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13"},
+)
+
+py_test (
     name = "torch_symm_mem_test",
     srcs = ["torch_symm_mem_test.py"],
     deps = py_test_deps + [

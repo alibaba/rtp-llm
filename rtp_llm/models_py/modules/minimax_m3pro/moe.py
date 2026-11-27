@@ -40,6 +40,9 @@ from rtp_llm.models.minimax_m3pro_weights import (
 )
 from rtp_llm.models_py.modules.minimax_m3pro.dense_mlp import M3ProDenseMLP
 from rtp_llm.models_py.modules.minimax_m3pro.moe_pack import pack_m3pro_nvfp4_inputs
+from rtp_llm.models_py.triton_kernels.common.router_sigmoid_bias import (
+    ENABLED as ROUTER_SIGMOID_BIAS_FUSION_ENABLED,
+)
 from rtp_llm.ops import RoleType
 from rtp_llm.utils.model_weight import W
 from rtp_llm.utils.warmup import model_warm_up_enabled
@@ -624,6 +627,10 @@ class M3ProNVFP4MegaSEExecutor(M3ProNVFP4MegaExecutor):
 
 
 class M3ProMoeLayer(GenericMoeLayer):
+    # Only this layer opts in to the fused router sigmoid + correction-bias
+    # launch, and only when RTP_LLM_M3PRO_ROUTER_SIGMOID_BIAS_FUSION=1.
+    group_topk_fuse_sigmoid_bias = ROUTER_SIGMOID_BIAS_FUSION_ENABLED
+
     def forward_with_router_input(
         self, hidden_states: torch.Tensor, router_input: torch.Tensor
     ) -> torch.Tensor:
