@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadTaskRunner.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/CacheDiagnostics.h"
 
 #include <exception>
 #include <string>
@@ -6,18 +7,17 @@
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/metrics/CacheObserver.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CompletionStage.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferStageState.h"
-#include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
 
 LoadTaskRunner::LoadTaskRunner(const std::vector<GroupSetPtr>& group_sets,
                                const BlockTransferDispatcher*  transfer_dispatcher,
                                BlockTreeTaskPool&              task_pool,
-                               BlockTreeCacheMetricsReporter&  metrics_reporter):
+                               CacheObserver&  metrics_reporter):
     group_sets_(group_sets),
     transfer_dispatcher_(transfer_dispatcher),
     task_pool_(task_pool),
@@ -36,9 +36,9 @@ bool LoadTaskRunner::submit(std::shared_ptr<LoadTask> task) const {
     auto                                   on_timeout = [task, queue_wait]() {
         queue_wait.finish(false);
         const size_t descriptor_count = task->load_descs.size();
-        RTP_LLM_LOG_WARNING("load expired in business queue, descriptor_count=%zu", descriptor_count);
+        BTC_LOG_WARNING("load expired in business queue, descriptor_count=%zu", descriptor_count);
         if (!task->context->completeTransfers(descriptor_count, false)) {
-            RTP_LLM_LOG_WARNING("failed to record expired load, descriptor_count=%zu", descriptor_count);
+            BTC_LOG_WARNING("failed to record expired load, descriptor_count=%zu", descriptor_count);
         }
     };
     const TransferTask& queue_task =
@@ -57,7 +57,7 @@ bool LoadTaskRunner::submit(std::shared_ptr<LoadTask> task) const {
                                const size_t count   = transfer.descriptors().size();
                                const bool   success = result.ok() && !result.block_errors.empty();
                                if (count != 0 && !task->context->completeTransfers(count, success, tier)) {
-                                   RTP_LLM_LOG_WARNING("failed to record load copy completion, descriptor_count=%zu",
+                                   BTC_LOG_WARNING("failed to record load copy completion, descriptor_count=%zu",
                                                        count);
                                }
                            }
@@ -65,10 +65,10 @@ bool LoadTaskRunner::submit(std::shared_ptr<LoadTask> task) const {
                        try {
                            run(task, complete);
                        } catch (const std::exception& error) {
-                           RTP_LLM_LOG_ERROR("load task runner failed with exception: %s", error.what());
+                           BTC_LOG_ERROR("load task runner failed with exception: %s", error.what());
                            complete();
                        } catch (...) {
-                           RTP_LLM_LOG_ERROR("load task runner failed with unknown exception");
+                           BTC_LOG_ERROR("load task runner failed with unknown exception");
                            complete();
                        }
                    },

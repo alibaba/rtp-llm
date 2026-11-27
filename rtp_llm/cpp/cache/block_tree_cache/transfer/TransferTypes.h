@@ -13,9 +13,11 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/TreeNode.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBufferSafety.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSetResource.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
@@ -23,6 +25,9 @@
 namespace rtp_llm {
 
 class IBlockPool;
+struct TransferCrcTiming {
+    int64_t slot_acquired_us{0}, submit_return_us{0}, completed_us{0};
+};
 
 enum class TransferOperation : uint8_t {
     LOAD,
@@ -120,6 +125,54 @@ inline ErrorInfo transferStatusToErrorInfo(TransferStatus status) {
     return ErrorInfo(ErrorCode::UNKNOWN_ERROR, "unknown block transfer status");
 }
 
+enum class TransferRpcDispatchState {
+    NOT_SUBMITTED,
+    POSSIBLY_SUBMITTED,
+    SUBMITTED
+};
+
+// Preserve the existing execution identity and its namespace: ordinary transfer
+// uses a numeric trace, while KVCM READ uses the original string from its request.
+using TransferExecutionTrace = std::variant<uint64_t, std::string>;
+
+inline bool validTransferExecutionTrace(const TransferExecutionTrace& trace) noexcept {
+    if (const auto* numeric = std::get_if<uint64_t>(&trace)) {
+        return *numeric != 0;
+    }
+    const auto* remote = std::get_if<std::string>(&trace);
+    return remote && !remote->empty();
+}
+
+// A snapshot of one participant in one actual execution. A missing status is
+// unknown, never an implicit successful RPC. Local executions have remote=false.
+struct TransferRankSnapshot {
+    size_t                        rank{0};
+    std::string                   server_address;
+    bool                          remote{true};
+    TransferRpcDispatchState      dispatch_state{TransferRpcDispatchState::NOT_SUBMITTED};
+    std::string                   dispatch_error;
+    bool                          cq_received{false};
+    bool                          cq_ok{false};
+    std::optional<int>            grpc_code;
+    std::string                   grpc_message;
+    bool                          response_received{false};
+    bool                          response_valid{false};
+    std::string                   response_error;
+    std::optional<int64_t>        worker_error_code;
+    std::string                   worker_error_message;
+    std::optional<CacheCopyError> worker_copy_error;
+    std::vector<CacheCopyError>   block_errors;
+    std::optional<bool>           buffer_safe;
+    std::optional<int>            worker_transfer_status;
+    std::optional<bool>           sdk_failed;
+};
+
+struct TransferExecutionDiagnostics {
+    TransferExecutionTrace            trace_id{uint64_t{0}};
+    std::string                       failure_reason;
+    std::vector<TransferRankSnapshot> ranks;
+};
+
 struct TransferTargetBlock {
     std::shared_ptr<IBlockPool> pool;
     BlockIdxType                block;
@@ -172,6 +225,13 @@ struct TransferResult {
 
     bool checkNeedFreeze() const noexcept {
         return !buffer_safe;
+    }
+
+    bool confirmedCopy(size_t expected_blocks) const {
+        return ok() && buffer_safe && block_errors.size() == expected_blocks
+               && std::all_of(block_errors.begin(), block_errors.end(), [](auto error) {
+                      return error == CacheCopyError::NONE;
+                  });
     }
 
     // Completion evidence must survive failure to allocate the diagnostic itself.
@@ -232,6 +292,7 @@ struct TransferResult {
     // False means unproven, not necessarily in-flight. Business success, error
     // codes and NOT_EXECUTED diagnostics never implicitly grant this proof.
     bool buffer_safe{false};
+    std::shared_ptr<const TransferExecutionDiagnostics> execution_diagnostics;
     std::vector<size_t> still_io_worker_ids;
 };
 
@@ -275,7 +336,12 @@ struct TransferDescriptor {
         target_tier(target_tier),
         source_blocks(std::move(source_blocks)),
         initial_owner(initial_owner),
-        generation(node ? node->group_set_resources.at(group_set_id).generation : 0) {}
+        generation(node ? node->group_set_resources.at(group_set_id).generation : 0) {
+        if (node && node->key().isOpaque()) {
+            this->path_index = node->depth - 1;
+            logical_key = node->key().bytes();
+        }
+    }
 
     static TransferDescriptor
     deviceToHost(size_t group_set_id, std::vector<BlockIdxType> device_blocks, BlockIdxType host_block) {
@@ -336,7 +402,7 @@ struct TransferDescriptor {
         const bool supported_direction =
             (source_tier == Tier::DEVICE && target_tier == Tier::HOST)
             || (source_tier == Tier::HOST && (target_tier == Tier::DEVICE || target_tier == Tier::DISK))
-            || (source_tier == Tier::DISK && target_tier == Tier::DEVICE);
+            || (source_tier == Tier::DISK && (target_tier == Tier::DEVICE || target_tier == Tier::HOST));
         return supported_direction && endpointResolved(source_tier, source_blocks)
                && endpointResolved(target_tier, target_blocks);
     }
@@ -356,6 +422,8 @@ struct TransferDescriptor {
     std::vector<BlockIdxType> target_blocks;
     bool                      initial_owner{true};
     uint64_t                  generation{0};
+    // Deep-copied under the tree lock for work leaving the coordinator.
+    std::string                logical_key;
 
     bool isCurrentOwner() const {
         return node && initial_owner && generation == node->group_set_resources[group_set_id].generation;
@@ -422,72 +490,6 @@ private:
     size_t                    size_{0};
 };
 
-class TransferBufferSafety {
-public:
-    explicit TransferBufferSafety(std::function<void()> safe_callback): safe_callback_(std::move(safe_callback)) {}
-
-    bool bufferSafe() const noexcept {
-        return reported_.load(std::memory_order_acquire);
-    }
-
-    void report(bool buffer_safe) noexcept {
-        if (!buffer_safe || reported_.exchange(true, std::memory_order_acq_rel)) {
-            return;
-        }
-        auto callback = std::move(safe_callback_);
-        if (callback) {
-            callback();
-        }
-    }
-
-private:
-    std::atomic<bool>     reported_{false};
-    std::function<void()> safe_callback_;
-};
-
-class TransferBufferSafetyTracker {
-public:
-    explicit TransferBufferSafetyTracker(std::function<void()> safe_callback):
-        safe_callback_(std::move(safe_callback)) {}
-
-    void addBatch() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (submitting_finished_) {
-            throw std::logic_error("cannot add a transfer batch after submission finished");
-        }
-        ++remaining_;
-    }
-
-    void finishSubmitting() noexcept {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (submitting_finished_)
-                return;
-            submitting_finished_ = true;
-        }
-        completeBatch();
-    }
-
-    void completeBatch() noexcept {
-        std::function<void()> callback;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (--remaining_ == 0) {
-                callback.swap(safe_callback_);
-            }
-        }
-        if (callback) {
-            callback();
-        }
-    }
-
-private:
-    std::mutex            mutex_;
-    size_t                remaining_{1};
-    bool                  submitting_finished_{false};
-    std::function<void()> safe_callback_;
-};
-
 // Task descriptors are immutable and shared across RPC transport and local batching.
 // Copies share storage; subtasks select a contiguous range without copying it.
 class TransferTask {
@@ -495,11 +497,11 @@ public:
     using Clock = std::chrono::steady_clock;
 
     TransferTask(std::vector<TransferDescriptor> descriptors,
-                 std::chrono::milliseconds       timeout,
+                 std::optional<std::chrono::milliseconds> timeout,
                  std::optional<int64_t>          request_id = {}):
         descriptors_(makeDescriptors(std::move(descriptors))),
         end_(descriptors_ ? descriptors_->size() : 0),
-        deadline_(Clock::now() + timeout),
+        deadline_(timeout ? Clock::now() + *timeout : Clock::time_point::max()),
         request_id_(request_id) {}
 
     TransferTask(const TransferTask&)                = default;
@@ -595,6 +597,24 @@ public:
         task.begin_ += begin;
         task.end_              = begin_ + end;
         task.completion_proof_ = std::move(proof);
+        return task;
+    }
+
+    // Construction gives each independently submitted RPC batch a new trace ID
+    // as its execution identity. Nested worker batches inherit that trace ID
+    // through subtask(), while the workflow links independent RPC batches.
+    TransferTask rpcSubtask(std::vector<TransferDescriptor> descriptors) const {
+        return subtask(std::move(descriptors)).rpcSubtask();
+    }
+
+    // Each independently submitted RPC has its own execution identity while
+    // retaining the descriptor range and the absolute deadline.
+    TransferTask rpcSubtask() const {
+        auto task = *this;
+        task.completion_proof_.reset();
+        task.trace_id_        = next_trace_id_.fetch_add(1, std::memory_order_relaxed);
+        task.workflow_id_     = workflow_id_;
+        task.parent_trace_id_ = trace_id_;
         return task;
     }
 

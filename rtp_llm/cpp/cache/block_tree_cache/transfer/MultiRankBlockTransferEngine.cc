@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/MultiRankBlockTransferEngine.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/metrics/CacheObserver.h"
 
 #include <algorithm>
 #include <exception>
@@ -8,33 +9,27 @@
 #include <vector>
 #include <type_traits>
 
-#include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferRequestConverter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferBatchAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferStageTimer.h"
-#include "rtp_llm/cpp/model_rpc/BroadcastManager.h"
-#include "rtp_llm/cpp/utils/Logger.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/CacheDiagnostics.h"
 
 namespace rtp_llm {
 
 namespace {
 
-using TransferBroadcastResult = BroadcastResult<FunctionRequestPB, FunctionResponsePB>;
-
 class MultiRankTransferAsyncContext final:
     public TransferAsyncContext,
     public std::enable_shared_from_this<MultiRankTransferAsyncContext> {
 public:
-    static std::shared_ptr<MultiRankTransferAsyncContext>
-    create(size_t                                         worker_count,
-           size_t                                         block_count,
-           SharedTransferStageTimer                       wait_timer,
-           std::shared_ptr<BlockTreeCacheMetricsReporter> reporter,
-           int64_t                                        request_id,
-           uint64_t                                       transfer_id,
-           CacheStageContext                              identity,
-           const char*                                    completion_operation) {
-        auto context = std::shared_ptr<MultiRankTransferAsyncContext>(
-            new MultiRankTransferAsyncContext(worker_count, block_count));
+    static std::shared_ptr<MultiRankTransferAsyncContext> create(const std::vector<TransferCompletionPeer>& peers,
+                                                                 size_t                                     block_count,
+                                                                 SharedTransferStageTimer                   wait_timer,
+                                                                 std::shared_ptr<CacheObserver>             reporter,
+                                                                 int64_t                                    request_id,
+                                                                 uint64_t                                   transfer_id,
+                                                                 CacheStageContext                          identity,
+                                                                 const char* completion_operation) {
+        auto context = std::shared_ptr<MultiRankTransferAsyncContext>(new MultiRankTransferAsyncContext(block_count));
         context->wait_timer_          = std::move(wait_timer);
         context->reporter_            = std::move(reporter);
         context->request_id_          = request_id;
@@ -43,16 +38,34 @@ public:
         context->completion_identity_ = identity;
         if (completion_operation)
             context->completion_identity_.operation = completion_operation;
+        auto diagnostics      = std::make_shared<TransferExecutionDiagnostics>();
+        diagnostics->trace_id = transfer_id;
+        diagnostics->ranks.reserve(peers.size());
+        for (const auto& peer : peers) {
+            context->expected_ranks_.push_back(peer.rank);
+            TransferRankSnapshot snapshot;
+            snapshot.rank           = peer.rank;
+            snapshot.server_address = peer.address;
+            snapshot.dispatch_state = TransferRpcDispatchState::POSSIBLY_SUBMITTED;
+            snapshot.dispatch_error = "broadcast dispatch, subscription, or result publication failed";
+            diagnostics->ranks.push_back(std::move(snapshot));
+        }
+        std::sort(context->expected_ranks_.begin(), context->expected_ranks_.end());
+        if (std::adjacent_find(context->expected_ranks_.begin(), context->expected_ranks_.end())
+            != context->expected_ranks_.end()) {
+            throw std::invalid_argument("duplicate multi-rank transfer participant");
+        }
         context->unknown_result_ = TransferResult(
             ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "transfer broadcast completion could not be established"),
             CacheCopyError::RPC_FAILED);
         context->unknown_result_.expandBlockErrors(block_count);
+        context->unknown_result_.execution_diagnostics = std::move(diagnostics);
         context->unknown_publication_                  = context->unknown_result_;
         context->prepareCallback();
         return context;
     }
 
-    void attach(std::shared_ptr<TransferBroadcastResult> result) {
+    void attach(std::shared_ptr<RankTransferBroadcast> result) {
         broadcast_result_ = std::move(result);
         try {
             if (auto probe = block_tree_cache_detail::before_transfer_broadcast_subscription_for_test.load(
@@ -76,6 +89,16 @@ public:
             fallback_started_ = true;
         }
         completion_callback_ = {};
+        if (broadcast_result_) {
+            try {
+                auto diagnostics                           = collectDiagnostics();
+                unknown_result_.execution_diagnostics      = diagnostics;
+                unknown_publication_.execution_diagnostics = std::move(diagnostics);
+            } catch (...) {
+                // The preallocated snapshot conservatively marks every rank
+                // possibly submitted if collecting diagnostics also fails.
+            }
+        }
         publish(std::move(unknown_result_), std::move(unknown_publication_));
     }
 
@@ -88,7 +111,7 @@ public:
             return;
         }
         try {
-            broadcast_result_->waitDone(/*timeout_ms=*/0, /*fatal_on_error=*/false);
+            broadcast_result_->waitDone();
         } catch (...) {
             completeUnknown();
         }
@@ -114,10 +137,14 @@ public:
         return completion_.result();
     }
 
+    std::shared_ptr<const TransferExecutionDiagnostics> executionDiagnostics() const override {
+        if (completion_.done())
+            return completion_.result().execution_diagnostics;
+        return broadcast_result_ ? collectDiagnostics() : unknown_result_.execution_diagnostics;
+    }
 
 private:
-    MultiRankTransferAsyncContext(size_t worker_count, size_t block_count):
-        worker_count_(worker_count), block_count_(block_count), completion_(block_count) {}
+    explicit MultiRankTransferAsyncContext(size_t block_count): block_count_(block_count), completion_(block_count) {}
 
     void prepareCallback() {
         std::shared_ptr<MultiRankTransferAsyncContext> self = shared_from_this();
@@ -156,10 +183,8 @@ private:
             return false;
         }
         auto result = TransferResult::emptyAggregate();
-        if (!broadcast_result_->success()) {
-            result = {ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN,
-                                "multi-rank transfer RPC failed: " + broadcast_result_->failureSummary()),
-                      CacheCopyError::RPC_FAILED};
+        if (auto reason = broadcast_result_->failureSummary(); !reason.empty()) {
+            result = {ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, std::move(reason)), CacheCopyError::RPC_FAILED};
         }
 
         TransferStageTimer merge(reporter_,
@@ -171,7 +196,7 @@ private:
                                  "coordinator_completion",
                                  transfer_id_,
                                  completion_identity_);
-        aggregateRankResults(result);
+        result.execution_diagnostics = collectDiagnostics(&result);
         // Copy before claiming completion: allocation failure must leave the
         // context retryable. Once claimed, publication cannot allocate.
         if (auto probe =
@@ -182,43 +207,35 @@ private:
         return publish(std::move(result), std::move(published_result));
     }
 
-    void aggregateRankResults(TransferResult& result) const {
-        const auto responses = broadcast_result_->responses();
-        if (responses.size() != worker_count_) {
-            result.merge({ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "multi-rank transfer response count mismatch"),
-                          CacheCopyError::RPC_FAILED});
+    std::shared_ptr<const TransferExecutionDiagnostics> collectDiagnostics(TransferResult* aggregate = nullptr) const {
+        auto  ignored         = TransferResult::emptyAggregate();
+        auto& result          = aggregate ? *aggregate : ignored;
+        auto  replies         = broadcast_result_->replies();
+        auto  diagnostics     = std::make_shared<TransferExecutionDiagnostics>();
+        diagnostics->trace_id = transfer_id_;
+        diagnostics->ranks.reserve(replies.size());
+        std::vector<size_t> observed;
+        observed.reserve(replies.size());
+        for (const auto& reply : replies)
+            observed.push_back(reply.snapshot.rank);
+        std::sort(observed.begin(), observed.end());
+        if (observed != expected_ranks_) {
+            result.merge(
+                {ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "multi-rank transfer participants do not match"),
+                 CacheCopyError::RPC_FAILED});
         }
         result.expandBlockErrors(block_count_);
-        for (size_t rank = 0; rank < responses.size(); ++rank) {
-            if (!broadcast_result_->rpcSucceeded(rank)) {
-                result.still_io_worker_ids.push_back(rank);
-                continue;
+        for (auto& reply : replies) {
+            const auto rank = reply.snapshot.rank;
+            if (!reply.result
+                || (!reply.result->block_errors.empty() && reply.result->block_errors.size() != block_count_)) {
+                reply.snapshot.response_valid = false;
+                reply.result.emplace(
+                    ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "missing or malformed rank completion"),
+                    CacheCopyError::RPC_FAILED);
             }
-            const auto& response = responses[rank];
-            TransferResult rank_result{
-                ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "invalid transfer response"),
-                                       CacheCopyError::RPC_FAILED};
-            if (response.has_mem_response()) {
-                const auto& memory_response = response.mem_response();
-                bool valid = MemoryOperationResponsePB::Code_IsValid(memory_response.code())
-                             && static_cast<size_t>(memory_response.block_errors_size()) == block_count_;
-                for (int index = 0; valid && index < memory_response.block_errors_size(); ++index) {
-                    valid = MemoryOperationResponsePB::Code_IsValid(memory_response.block_errors(index));
-                }
-                if (valid) {
-                    try {
-                        rank_result = BlockTransferRequestConverter::decodeTransferResult(memory_response, block_count_);
-                    } catch (const std::exception& error) {
-                        rank_result = {ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN,
-                                                 "transfer response decode failed: " + std::string(error.what())),
-                                       CacheCopyError::RPC_FAILED};
-                    } catch (...) {
-                        rank_result = {
-                            ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "unknown transfer response decode failure"),
-                                                        CacheCopyError::RPC_FAILED};
-                    }
-                }
-            }
+            diagnostics->ranks.push_back(std::move(reply.snapshot));
+            auto& rank_result = *reply.result;
             for (size_t index = 0; index < block_count_; ++index) {
                 result.block_errors[index] = std::max(result.block_errors[index], rank_result.blockError(index));
             }
@@ -227,12 +244,16 @@ private:
                     ErrorInfo(rank_result.status.code(),
                               "rank=" + std::to_string(rank) + " {" + rank_result.status.ToString() + "}");
             }
-            if (rank_result.checkNeedFreeze())
+            if (rank_result.checkNeedFreeze()) {
                 result.still_io_worker_ids.push_back(rank);
+            }
             result.merge(std::move(rank_result));
         }
-        if (responses.size() != worker_count_)
+        if (observed != expected_ranks_) {
+            // A missing or unexpected participant prevents identifying a safe subset.
             result.still_io_worker_ids.clear();
+        }
+        return diagnostics;
     }
 
     bool publish(TransferResult result, TransferResult published_result) {
@@ -297,114 +318,79 @@ private:
         return result.ok();
     }
 
-    std::shared_ptr<TransferBroadcastResult>       broadcast_result_;
-    size_t                                         worker_count_{0};
-    size_t                                         block_count_{0};
-    mutable std::mutex                             mutex_;
-    bool                                           finishing_{false};
-    TransferBatchAsyncContext                      completion_;
-    TransferResult                                 unknown_result_;
-    TransferResult                                 unknown_publication_;
-    TransferBroadcastResult::DoneCallback          completion_callback_;
-    bool                                           fallback_started_{false};
-    SharedTransferStageTimer                       wait_timer_;
-    std::shared_ptr<BlockTreeCacheMetricsReporter> reporter_;
-    int64_t                                        request_id_{-1};
-    uint64_t                                       transfer_id_{0};
-    CacheStageContext                              identity_;
-    CacheStageContext                              completion_identity_;
+    std::shared_ptr<RankTransferBroadcast> broadcast_result_;
+    std::vector<size_t>                    expected_ranks_;
+    size_t                                 block_count_{0};
+    mutable std::mutex                     mutex_;
+    bool                                   finishing_{false};
+    TransferBatchAsyncContext              completion_;
+    TransferResult                         unknown_result_;
+    TransferResult                         unknown_publication_;
+    RankTransferBroadcast::DoneCallback    completion_callback_;
+    bool                                   fallback_started_{false};
+    SharedTransferStageTimer               wait_timer_;
+    std::shared_ptr<CacheObserver>         reporter_;
+    int64_t                                request_id_{-1};
+    uint64_t                               transfer_id_{0};
+    CacheStageContext                      identity_;
+    CacheStageContext                      completion_identity_;
 };
 
 }  // namespace
 
-MultiRankBlockTransferEngine::MultiRankBlockTransferEngine(
-    std::vector<GroupSetPtr>                       group_sets,
-    std::shared_ptr<BroadcastManager>              broadcast_manager,
-    std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter):
-    group_sets_(std::move(group_sets)),
-    broadcast_manager_(std::move(broadcast_manager)),
-    metrics_reporter_(std::move(metrics_reporter)) {}
+MultiRankBlockTransferEngine::MultiRankBlockTransferEngine(std::vector<GroupSetPtr>       groups,
+                                                           RankTransferTransport          transport,
+                                                           std::shared_ptr<CacheObserver> reporter):
+    group_sets_(std::move(groups)), transport_(std::move(transport)), metrics_reporter_(std::move(reporter)) {}
 
 size_t MultiRankBlockTransferEngine::workerCount() const {
-    return broadcast_manager_ ? broadcast_manager_->workerNum() : 0;
+    return transport_.addresses.size();
+}
+
+const std::vector<std::string>& MultiRankBlockTransferEngine::participantAddresses() const {
+    return transport_.addresses;
 }
 
 std::shared_ptr<TransferAsyncContext> MultiRankBlockTransferEngine::execute(TransferTask task,
                                                                             const char*  completion_operation) const {
-    const bool   has_descriptors   = !task.descriptors().empty();
-    const auto   identity          = has_descriptors ? CacheStageContext::local(task.descriptors().front().source_tier,
-                                                                     task.descriptors().front().target_tier) :
-                                                       CacheStageContext{};
-    auto         wait_timer        = has_descriptors ? TransferStageTimer::create(metrics_reporter_,
-                                                                   "multi_rank_wait",
-                                                                   task.requestId().value_or(-1),
-                                                                   0,
-                                                                   task.descriptors().size(),
-                                                                   -1,
-                                                                   "coordinator",
-                                                                   task.traceId(),
-                                                                   identity,
-                                                                   AsyncProfileKind::Wait) :
-                                                       SharedTransferStageTimer{};
-    const size_t block_count       = task.descriptors().size();
-    const auto unsubmitted = [block_count](TransferResult result) {
+    const auto descriptors = task.descriptors();
+    const size_t block_count = descriptors.size();
+    const auto reject = [&](TransferResult result) {
         result.buffer_safe = true;
-        return std::make_shared<CompletedTransferAsyncContext>(std::move(result), block_count);
+        return std::make_shared<CompletedTransferAsyncContext>(std::move(result), block_count, task.completionProof());
     };
-    const auto deadline_exceeded = [&] {
-        return unsubmitted(
-            {ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer deadline exceeded before multi-rank submission"),
-             CacheCopyError::NOT_EXECUTED});
+    const auto expired = [&] {
+        return reject({ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "transfer deadline exceeded before multi-rank submission"),
+                       CacheCopyError::NOT_EXECUTED});
     };
-    FunctionRequestPB function_request;
-    auto&             request = *function_request.mutable_mem_request();
-    if (!BlockTransferRequestConverter::encodeTransfer(request, task, group_sets_)) {
-        if (task.expired()) {
-            return deadline_exceeded();
-        }
-        RTP_LLM_LOG_WARNING("failed to encode transfer batch, item_count=%zu", task.descriptors().size());
-        return unsubmitted(ErrorInfo(ErrorCode::INVALID_PARAMS, "failed to encode transfer batch"));
+    if (task.expired()) return expired();
+    if (!transport_.prepare || descriptors.empty()) {
+        return reject(ErrorInfo(ErrorCode::INVALID_PARAMS, "multi-rank transfer requires a transport and descriptors"));
     }
-    if (!broadcast_manager_) {
-        return unsubmitted(ErrorInfo(ErrorCode::INVALID_PARAMS, "missing transfer broadcast manager"));
+    const auto& first = descriptors.front();
+    const auto identity = CacheStageContext::local(first.source_tier, first.target_tier);
+    auto wait_timer = TransferStageTimer::create(metrics_reporter_, "multi_rank_wait", task.requestId().value_or(-1),
+                                                0, block_count, -1, "coordinator", task.traceId(), identity, AsyncProfileKind::Wait);
+    auto request = transport_.prepare(task);
+    const auto remaining = task.remainingTimeout();
+    if (!remaining) return expired();
+    if (!request || request->peers.empty() || !request->send) {
+        return reject(ErrorInfo(ErrorCode::INVALID_PARAMS, "failed to encode transfer batch"));
     }
-    const auto                     remaining = task.remainingTimeout();
-    if (!remaining) {
-        return deadline_exceeded();
-    }
-    const int broadcast_timeout_ms = static_cast<int>(remaining->count());
-    request.set_timeout_ms(broadcast_timeout_ms);
-    auto context = MultiRankTransferAsyncContext::create(broadcast_manager_->workerNum(),
-                                                         block_count,
-                                                         std::move(wait_timer),
-                                                         metrics_reporter_,
-                                                         task.requestId().value_or(-1),
-                                                         task.traceId(),
-                                                         identity,
-                                                         completion_operation);
-    std::shared_ptr<TransferBroadcastResult> broadcast_result;
+    auto context = MultiRankTransferAsyncContext::create(request->peers, block_count, std::move(wait_timer),
+                                                         metrics_reporter_, task.requestId().value_or(-1),
+                                                         task.traceId(), identity, completion_operation);
+    std::shared_ptr<RankTransferBroadcast> broadcast_result;
     try {
-        broadcast_result = broadcast_manager_->broadcast<FunctionRequestPB, FunctionResponsePB>(
-            function_request,
-            broadcast_timeout_ms,
-            [](const std::shared_ptr<RpcService::Stub>&    stub,
-               const std::shared_ptr<grpc::ClientContext>& context,
-               const FunctionRequestPB&                    rpc_request,
-               grpc::CompletionQueue*                      completion_queue) {
-                return stub->AsyncExecuteFunction(context.get(), rpc_request, completion_queue);
-            },
-            task.requestId(),
-            MemoryOperationRequestPB_CopyDirection_Name(request.copy_direction()),
-            /*fatal_on_error=*/false);
+        broadcast_result = request->send(*remaining);
     } catch (...) {
         context->completeUnknown();
         return context;
     }
     if (broadcast_result == nullptr) {
         context->discardUnsubmittedCallback();
-        RTP_LLM_LOG_WARNING("failed to start broadcast");
-        return unsubmitted({ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "failed to start transfer broadcast"),
-                            CacheCopyError::RPC_FAILED});
+        BTC_LOG_WARNING("failed to start broadcast");
+        return reject({ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "failed to start transfer broadcast"), CacheCopyError::RPC_FAILED});
     }
     context->attach(std::move(broadcast_result));
     return context;

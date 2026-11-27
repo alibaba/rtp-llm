@@ -5,6 +5,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include <torch/torch.h>
+
 #include "gtest/gtest.h"
 
 namespace rtp_llm {

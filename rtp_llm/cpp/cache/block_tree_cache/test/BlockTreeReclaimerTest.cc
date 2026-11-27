@@ -59,6 +59,36 @@ TEST(BlockTreeReclaimerTest, OnlyTheLastPendingWorkerReleasesTheTrace) {
     pool->decTreeRef(block, BlockTreeRefType::CACHE);
 }
 
+TEST(BlockTreeReclaimerTest, LocalExpiryReleasesOrdinaryTransfersAndWaitsForWriteReceipts) {
+    BlockTreeReclaimer owner;
+    auto pool = makePool("local-expiry");
+    const auto ordinary = heldBlock(pool);
+    const auto writing = heldBlock(pool);
+    int write_settlements = 0;
+    ASSERT_TRUE(owner.registerTask(81, {false, 1}, {{pool, ordinary}}));
+    ASSERT_TRUE(owner.registerTask(82, {false, 1}, {{pool, writing}}, "kvcm", [&] { ++write_settlements; }));
+    owner.freezeTargetBlocksWithTraceIDAndStillIOWorkerID(81, {0});
+    owner.freezeTargetBlocksWithTraceIDAndStillIOWorkerID(82, {0});
+    const auto expired = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    owner.frozen_.at("81").frozen_at = expired;
+    owner.frozen_.at("82").frozen_at = expired;
+
+    owner.configureLocal(1000, 1000, 0);
+    owner.releaseExpired();
+    EXPECT_TRUE(pool->isFrozen(ordinary));
+    EXPECT_TRUE(pool->isFrozen(writing));
+    owner.configureLocal(1000, 1000, 1);
+    owner.releaseExpired();
+    EXPECT_FALSE(pool->isFrozen(ordinary));
+    EXPECT_TRUE(pool->isFrozen(writing));
+    EXPECT_EQ(write_settlements, 0);
+    EXPECT_TRUE(owner.markWorkerSafe(82, 0));
+    EXPECT_FALSE(pool->isFrozen(writing));
+    EXPECT_EQ(write_settlements, 1);
+    pool->decTreeRef(ordinary, BlockTreeRefType::CACHE);
+    pool->decTreeRef(writing, BlockTreeRefType::CACHE);
+}
+
 TEST(BlockTreeReclaimerTest, ReleasesEachOwnedTargetOnceBeforeSubmittingForget) {
     BlockTreeReclaimer owner;
     auto primary = makePool("primary");

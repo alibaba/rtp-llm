@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpStorageBackend.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 
 class RemoteOperationRequestPB;
@@ -26,7 +26,7 @@ class ClientWrapper;
 // KVCM adapter for the BlockTree remote tier. Metadata operations are owned by
 // rank 0; payload copies are broadcast to the per-rank adapters so every
 // process transfers its own GPU blocks through its locally registered client.
-class KVCMStorageBackend final: public StorageBackend {
+class KVCMStorageBackend final: public RtpStorageBackend {
 public:
     KVCMStorageBackend(const CacheConfig&                         cache_config,
                        const KVCacheConfig&                       kv_cache_config,
@@ -47,6 +47,7 @@ public:
                        std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter = nullptr);
     ~KVCMStorageBackend() override;
     BlockTreeQueueSizes queueSizes() const override;
+    bool supportsPositionalReplicas() const noexcept override { return true; }
 
     struct ControlConfig {
         std::string              instance_group;

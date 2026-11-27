@@ -12,6 +12,8 @@
 #include "rtp_llm/cpp/cache/BlockInfo.h"
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/CacheTier.h"
+#include "rtp_llm/cpp/cache/ReuseAccounting.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/MallocStatus.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 
@@ -112,29 +114,6 @@ struct MallocInfo {
     bool preserve_inflight = false;
 
     int incrSeqLen() const;
-};
-
-// Separates "the pools are momentarily full, retry later" from "this request can never fit".
-// A RETRYABLE failure keeps the stream WAITING instead of erroring it out under cache pressure.
-enum class MallocStatus : uint8_t {
-    NONE = 0,
-    RETRYABLE_RESOURCE_EXHAUSTED,
-    PERMANENT_RESOURCE_EXHAUSTED,
-    INTERNAL_ERROR,
-};
-
-struct ReuseAccounting {
-    struct Match {
-        size_t  index;
-        int64_t publication_version;
-    };
-    std::vector<Match> unaccounted_blocks;
-
-    size_t unaccountedBlocks(size_t reused_blocks) const {
-        auto end = std::lower_bound(unaccounted_blocks.begin(), unaccounted_blocks.end(), reused_blocks,
-                                    [](const Match& match, size_t limit) { return match.index < limit; });
-        return end - unaccounted_blocks.begin();
-    }
 };
 
 struct MallocResult {

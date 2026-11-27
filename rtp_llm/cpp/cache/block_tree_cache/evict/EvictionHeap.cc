@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/CacheDiagnostics.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionHeap.h"
 
 #include <cassert>
@@ -5,7 +6,6 @@
 #include <iterator>
 #include <utility>
 
-#include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
 
@@ -25,7 +25,7 @@ EvictionHeap::EvictionHeap(EvictionPolicy policy): policy_(policy) {}
 EvictionHeap::RejectedPrefixScope::RejectedPrefixScope(EvictionHeap&                        heap,
                                                        const std::unordered_set<TreeNode*>& rejected):
     heap_(heap), rejected_(rejected) {
-    RTP_LLM_CHECK_WITH_INFO(!heap_.isSkippingRejectedPrefix(), "nested rejected-prefix selection on the same heap");
+    BTC_CHECK_WITH_INFO(!heap_.isSkippingRejectedPrefix(), "nested rejected-prefix selection on the same heap");
     heap_.rejected_prefix_scope_ = this;
 }
 
@@ -76,11 +76,11 @@ void EvictionHeap::upsert(TreeNode* node, const CandidateMeta& meta) {
         return;
     }
     auto [ordered_it, inserted] = ordered_.insert(makeEntry(node, meta));
-    RTP_LLM_CHECK_WITH_INFO(
+    BTC_CHECK_WITH_INFO(
         inserted, "EvictionHeap::upsert failed to insert a unique entry for node=%p", static_cast<void*>(node));
     try {
         auto index_result = index_.emplace(node, ordered_it);
-        RTP_LLM_CHECK_WITH_INFO(
+        BTC_CHECK_WITH_INFO(
             index_result.second, "EvictionHeap::upsert failed to index node=%p", static_cast<void*>(node));
     } catch (...) {
         ordered_.erase(ordered_it);
@@ -134,12 +134,12 @@ std::optional<EvictionEntry> EvictionHeap::best(const std::function<bool(TreeNod
 void EvictionHeap::rememberRejectedPrefixBefore(TreeNode*                            victim,
                                                 const std::unordered_set<TreeNode*>& rejected,
                                                 std::optional<RejectedPrefixScope>&  scope) {
-    RTP_LLM_CHECK_WITH_INFO(!scope.has_value(), "rejected-prefix storage is already active");
+    BTC_CHECK_WITH_INFO(!scope.has_value(), "rejected-prefix storage is already active");
     const auto selected = index_.find(victim);
-    RTP_LLM_CHECK_WITH_INFO(selected != index_.end(), "rejected-prefix victim must be in the heap");
+    BTC_CHECK_WITH_INFO(selected != index_.end(), "rejected-prefix victim must be in the heap");
     if (selected->second != ordered_.begin()) {
         const auto& boundary = *std::prev(selected->second);
-        RTP_LLM_CHECK_WITH_INFO(rejected.count(boundary.node) != 0, "rejected-prefix boundary must be rejected");
+        BTC_CHECK_WITH_INFO(rejected.count(boundary.node) != 0, "rejected-prefix boundary must be rejected");
         scope.emplace(*this, rejected);
         scope->fence_ = boundary;
     }
@@ -150,7 +150,7 @@ std::optional<EvictionEntry> EvictionHeap::bestForDrop(const std::function<bool(
                                                        const std::optional<RejectedPrefixScope>& batch_scope) {
     auto*       scope          = rejected_prefix_scope_;
     const auto* expected_scope = batch_scope ? &*batch_scope : nullptr;
-    RTP_LLM_CHECK_WITH_INFO(scope == expected_scope && (scope == nullptr || &scope->rejected_ == &rejected),
+    BTC_CHECK_WITH_INFO(scope == expected_scope && (scope == nullptr || &scope->rejected_ == &rejected),
                             "rejected-prefix scope does not match the eviction batch");
     if (scope == nullptr) {
         return best(can_evict);

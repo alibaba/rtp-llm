@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/AsyncContext.h"
-#include "rtp_llm/cpp/cache/Types.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/MallocStatus.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
 
@@ -22,7 +22,7 @@ namespace rtp_llm {
 class LoadContextCoordinator;
 class LoadOperation;
 class BlockTree;
-class BlockTreeCacheMetricsReporter;
+class CacheObserver;
 
 struct LoadMatchResult {
     // Keep bool-returning callbacks source-compatible. A callback failure that
@@ -59,7 +59,7 @@ public:
                      const std::shared_ptr<LoadContextCoordinator>& coordinator,
                      std::shared_ptr<StorageBackend>                storage_backend  = nullptr,
                      StorageRequest                                 storage_request  = {},
-                     const BlockTreeCacheMetricsReporter*           metrics_reporter = nullptr);
+                     const CacheObserver*           metrics_reporter = nullptr);
     ~LoadAsyncContext() override;
 
     bool                   empty() const;
@@ -77,6 +77,10 @@ public:
     size_t deviceReadyBlocks() const;
     bool   hostTransfersSucceeded() const;
     bool   needBackendMatch() const;
+    void   setLocalMatchLengths(size_t device_blocks, size_t device_host_blocks);
+    void setValidPrefix(std::function<bool(size_t)> valid_prefix) {
+        valid_prefix_ = std::move(valid_prefix);
+    }
 
     void                       setMatchCallback(MatchCallback callback);
     void                       setSettlementReadyCallback(SettlementReadyCallback callback);
@@ -89,6 +93,10 @@ public:
     const std::vector<std::shared_ptr<LoadOperation>>& loadOperations() const {
         return load_operations_;
     }
+    // A split scheduler obtains the native remote match before allocating
+    // Device targets, then resumes the same backend request after binding.
+    void startBackendMatchPaused(MatchCallback callback);
+    bool resumeBackendRead();
     void setBackendTargetBlock(size_t key_index, size_t handle_index, BlockIdxType target_block);
 
     const std::vector<TransferDescriptor>&              loadDescs() const;
@@ -120,7 +128,7 @@ public:
         return completion_time_us_.load();
     }
     ErrorInfo    errorInfo() const override;
-    void         deferRelease(std::shared_ptr<BatchKVCacheResource> resource);
+    void         deferRelease(std::function<void()> release_refs);
     MallocStatus mallocStatus() const;
 
 private:
@@ -128,6 +136,7 @@ private:
     void subscribeToJoinedLoads();
     void unsubscribeFromJoinedLoads();
     void onBackendMatch(size_t matched_blocks_num, std::shared_ptr<StorageBackendMatchMeta> match_meta, bool success);
+    void launchBackendRead(std::shared_ptr<StorageBackendMatchMeta> match_meta);
     void onBackendRead(ErrorInfo error);
     void failBeforeCommit();
     void failCommit();
@@ -137,7 +146,7 @@ private:
     void      notifyCompletion();
 
     std::shared_ptr<LoadContextCoordinator>     coordinator_;
-    const BlockTreeCacheMetricsReporter*        metrics_reporter_;
+    const CacheObserver*        metrics_reporter_;
     const uint64_t                              context_id_;
     std::vector<TransferDescriptor>             load_descs_;
     std::vector<bool>                           joined_load_;
@@ -148,18 +157,21 @@ private:
     size_t                                      backend_matched_blocks_{0};
     std::array<size_t, 3>                       matched_blocks_by_tier_{};
     std::unordered_map<size_t, Tier>            reuse_tier_by_path_;
-    const size_t                                matched_device_host_blocks_{0};
+    size_t                                      matched_device_host_blocks_{0};
     size_t                                      device_ready_blocks_{0};
 
-    std::shared_ptr<StorageBackend>   storage_backend_;
-    const std::optional<int64_t>      request_id_;
-    StorageRequest                    storage_request_;
-    const TransferTask                backend_task_;
-    const std::function<bool(size_t)> valid_prefix_;
-    MatchCallback                     match_callback_;
-    const bool                        need_backend_match_{false};
-    bool                              backend_started_{false};
-    bool                              backend_pending_{false};
+    std::shared_ptr<StorageBackend> storage_backend_;
+    const std::optional<int64_t>    request_id_;
+    StorageRequest                  storage_request_;
+    const TransferTask              backend_task_;
+    std::function<bool(size_t)>     valid_prefix_;
+    MatchCallback                   match_callback_;
+    const bool                      need_backend_match_{false};
+    bool                            backend_started_{false};
+    bool                            backend_pending_{false};
+    bool                            pause_backend_read_{false};
+    bool                            backend_read_prepared_{false};
+    std::shared_ptr<StorageBackendMatchMeta> paused_match_meta_;
     // SUCCEEDED closes the remote business budget; FAILED latches its expiry.
     mutable std::atomic<State> backend_deadline_state_{State::SUCCEEDED};
     std::atomic<bool>          commit_started_{false};
@@ -196,7 +208,7 @@ public:
     LoadContextCoordinator(CommitCallback                             commit_callback,
                            AbortCallback                              abort_callback,
                            std::function<bool(std::function<void()>)> defer_cleanup    = {},
-                           const BlockTreeCacheMetricsReporter*       metrics_reporter = nullptr);
+                           const CacheObserver*       metrics_reporter = nullptr);
 
     std::shared_ptr<LoadAsyncContext> create(std::vector<TransferDescriptor>             load_descs,
                                              std::vector<bool>                           joined_load,
@@ -228,7 +240,7 @@ private:
     CommitCallback                             commit_callback_;
     AbortCallback                              abort_callback_;
     std::function<bool(std::function<void()>)> defer_cleanup_;
-    const BlockTreeCacheMetricsReporter*       metrics_reporter_;
+    const CacheObserver*       metrics_reporter_;
     std::function<void()>                      shutdown_wait_observer_for_test_;
 };
 

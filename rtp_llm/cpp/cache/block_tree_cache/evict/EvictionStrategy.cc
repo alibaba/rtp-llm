@@ -4,8 +4,8 @@
 #include <cmath>
 #include <limits>
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/GroupSet.h"
-#include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
-#include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/metrics/CacheObserver.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/CacheDiagnostics.h"
 
 namespace rtp_llm {
 
@@ -29,7 +29,7 @@ WatermarkEvictionStrategy::WatermarkEvictionStrategy(Tier                       
                                                      Tier                                 target,
                                                      EvictionBatchLimits                  limits,
                                                      size_t                               group_set_count,
-                                                     const BlockTreeCacheMetricsReporter& metrics):
+                                                     const CacheObserver& metrics):
     EvictionStrategy(metrics),
     source_(source),
     target_(target),
@@ -49,11 +49,11 @@ void WatermarkEvictionStrategy::updatePending(const GroupSet& group_set, bool re
     auto&        count = watermark_rounds_[group_set.groupSetId()].pending_count;
     const size_t bytes = limits_.max_pending_bytes == 0 ? 0 : group_set.evictionBlockBytes();
     if (reserve) {
-        RTP_LLM_CHECK(bytes <= std::numeric_limits<size_t>::max() - pending_bytes_);
+        BTC_CHECK(bytes <= std::numeric_limits<size_t>::max() - pending_bytes_);
         pending_bytes_ += bytes;
         ++count;
     } else {
-        RTP_LLM_CHECK(count > 0 && bytes <= pending_bytes_);
+        BTC_CHECK(count > 0 && bytes <= pending_bytes_);
         pending_bytes_ -= bytes;
         --count;
     }
@@ -145,7 +145,7 @@ void WatermarkEvictionStrategy::finishTransferBatchScheduling(const GroupSet& gr
 }
 
 size_t WatermarkEvictionStrategy::computeWatermarkEvictCount(
-    const GroupSet& group_set, const std::unordered_map<IBlockPool*, size_t>& pending_release_counts) {
+    const GroupSet& group_set, const std::unordered_map<const IBlockPool*, size_t>& pending_release_counts) {
     const auto  group_set_id   = group_set.groupSetId();
     auto&       round          = watermark_rounds_[group_set_id];
     const auto& watermark      = *round.watermark;
@@ -158,7 +158,7 @@ size_t WatermarkEvictionStrategy::computeWatermarkEvictCount(
         const size_t used          = pool->usedBlocksNum();
         const size_t total         = pool->totalBlocksNum();
         if (pending_count > 0) {
-            RTP_LLM_CHECK_WITH_INFO(pending_count <= used,
+            BTC_CHECK_WITH_INFO(pending_count <= used,
                                     "pending eviction releases exceed used blocks: "
                                             "pool=%s address=%p pending=%zu used=%zu total=%zu low_ratio=%f high_ratio=%f",
                                     pool->poolName().c_str(),
@@ -180,7 +180,7 @@ size_t WatermarkEvictionStrategy::computeWatermarkEvictCount(
             std::max(required_count, effective_used > low_used_blocks ? effective_used - low_used_blocks : 0);
     };
     if (source_ == Tier::DEVICE) {
-        for (const auto& pool : group_set.devicePools()) {
+        for (const auto& pool : group_set.pools().device) {
             inspect(pool.get());
         }
     } else if (auto* pool = group_set.hostOrDiskPool(source_)) {
@@ -227,7 +227,7 @@ std::unique_ptr<WatermarkEvictionStrategy>
 WatermarkEvictionStrategy::create(Tier                                 tier,
                                   const BlockTreeCacheConfig&          config,
                                   size_t                               group_set_count,
-                                  const BlockTreeCacheMetricsReporter& metrics) {
+                                  const CacheObserver& metrics) {
     const Tier target = config.evictionTarget(tier);
     if (target == Tier::NONE && !config.usesWatermark(tier)) {
         return nullptr;

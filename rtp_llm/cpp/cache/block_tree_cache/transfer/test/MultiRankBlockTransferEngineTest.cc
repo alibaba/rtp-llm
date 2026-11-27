@@ -235,7 +235,9 @@ public:
                 result.merge(TransferStatus::DISK_IO_ERROR);
             }
         }
-        return std::make_shared<CompletedTransferAsyncContext>(std::move(result));
+        result.buffer_safe = true;
+        return std::make_shared<CompletedTransferAsyncContext>(
+            std::move(result), descriptors.size(), task.completionProof());
     }
 
     std::vector<std::vector<TransferDescriptor>> batches;
@@ -914,9 +916,7 @@ TEST_F(MultiRankBlockTransferEngineTest, BroadcastManagerStoredCorrectly) {
 
     auto cache = makeBlockTreeCacheForTest(std::move(groups), std::move(cfg), nullptr, broadcast_mgr);
 
-    // Verify BroadcastManager is stored (access via internal member)
-    EXPECT_EQ(cache->transfer_dispatcher_->multi_rank_engine_->broadcast_manager_, broadcast_mgr);
-    EXPECT_EQ(cache->transfer_dispatcher_->multi_rank_engine_->broadcast_manager_->workerNum(), 2u);
+    EXPECT_EQ(cache->transfer_dispatcher_->multi_rank_engine_->participantAddresses(), worker_addrs);
 }
 
 bool executeAndWait(MultiRankBlockTransferEngine&          engine,
@@ -939,6 +939,55 @@ TEST_F(MultiRankBlockTransferEngineTest, BroadcastTransferSucceedsForAllWorkers)
 
     EXPECT_TRUE(executeAndWait(
         *cache->transfer_dispatcher_->multi_rank_engine_, makeBroadcastDescriptors(), /*timeout_ms=*/500));
+}
+
+TEST_F(MultiRankBlockTransferEngineTest, BufferSafetyRequiresEveryWorkerProofRegardlessOfBusinessResult) {
+    for (const bool first_safe : {false, true}) {
+        for (const bool second_safe : {false, true}) {
+            for (const auto second_code : {MemoryOperationResponsePB::OK, MemoryOperationResponsePB::COPY_FAILED}) {
+                SCOPED_TRACE(::testing::Message() << "first_safe=" << first_safe << " second_safe=" << second_safe
+                                                  << " second_code=" << second_code);
+                MultiRankBlockTransferRpcConfig first{true, MemoryOperationResponsePB::OK, grpc::Status::OK};
+                MultiRankBlockTransferRpcConfig second{true, second_code, grpc::Status::OK};
+                first.buffer_safe  = first_safe;
+                second.buffer_safe = second_safe;
+                std::vector<std::unique_ptr<MultiRankBlockTransferRpcServer>> servers;
+                auto manager = makeBroadcastManager({first, second}, servers);
+                ASSERT_NE(manager, nullptr);
+                auto cache   = makeBroadcastCache(manager);
+                auto context = cache->transfer_dispatcher_->multi_rank_engine_->execute(
+                    TransferTask(makeBroadcastDescriptors(), std::chrono::seconds(5)));
+                auto completion = std::make_shared<std::promise<TransferResult>>();
+                auto finished   = completion->get_future();
+                context->onDone([completion](TransferResult result) { completion->set_value(std::move(result)); });
+                ASSERT_EQ(finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+                const auto result = finished.get();
+                EXPECT_EQ(result.ok(), second_code == MemoryOperationResponsePB::OK && first_safe && second_safe);
+                EXPECT_EQ(result.buffer_safe, first_safe && second_safe);
+                context->waitDone();
+                EXPECT_EQ(context->result().buffer_safe, result.buffer_safe);
+            }
+        }
+    }
+}
+
+TEST_F(MultiRankBlockTransferEngineTest, MissingWorkerSafetyProofRemainsUnsafeWithSafePeer) {
+    for (const size_t legacy_rank : {0u, 1u}) {
+        SCOPED_TRACE(::testing::Message() << "legacy_rank=" << legacy_rank);
+        std::vector<MultiRankBlockTransferRpcConfig> configs{{true, MemoryOperationResponsePB::OK, grpc::Status::OK},
+                                                             {true, MemoryOperationResponsePB::OK, grpc::Status::OK}};
+        configs[legacy_rank].buffer_safe.reset();
+        std::vector<std::unique_ptr<MultiRankBlockTransferRpcServer>> servers;
+        auto                                                          manager = makeBroadcastManager(configs, servers);
+        ASSERT_NE(manager, nullptr);
+        auto cache   = makeBroadcastCache(manager);
+        auto context = cache->transfer_dispatcher_->multi_rank_engine_->execute(
+            TransferTask(makeBroadcastDescriptors(), std::chrono::seconds(5)));
+        context->waitDone();
+        EXPECT_FALSE(context->success());
+        EXPECT_EQ(context->errorInfo().code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
+        EXPECT_FALSE(context->result().buffer_safe);
+    }
 }
 
 TEST_F(MultiRankBlockTransferEngineTest, EachBlockCombinesOnlyItsOwnRankResults) {
@@ -1483,11 +1532,12 @@ TEST_F(MultiRankBlockTransferEngineTest, EvictionRpcFailureFreezesOnlyTargetAndR
     EXPECT_FALSE(nodes.back()->group_set_resources[0].hasTier(Tier::DISK));
     EXPECT_FALSE(device_pool->isFrozen(source));
     EXPECT_EQ(device_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u);
+    EXPECT_EQ(device_pool->referencedBlocksNum(BlockTreeRefType::CACHE), 1u);
     EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 1u);
     EXPECT_EQ(host_pool->freeBlocksNum(), 7u);
     EXPECT_EQ(device_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
     EXPECT_EQ(host_pool->referencedBlocksNum(BlockTreeRefType::EVICT), 0u);
-    // The retained source may be retried, but the unknown target must not be reused.
+    // Retrying uses the retained Device source and a different Host target.
     BlockTreeCacheTestPeer::runMaintenanceForTest(*cache);
     BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     ASSERT_TRUE(waitForEvictionSettlement(*cache));

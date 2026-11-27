@@ -6,6 +6,10 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
+
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
@@ -15,12 +19,28 @@ namespace rtp_llm {
 
 class MultiRankBlockTransferEngine;
 class PerRankBlockTransferEngine;
-struct BlockTreeQueueSizes;
+class GroupSet;
+
+// The host owns physical execution. It returns a logical result and reports
+// buffer safety through the proof carried by each accepted local task.
+struct TransferTransport {
+    using Context = std::shared_ptr<TransferAsyncContext>;
+    std::function<Context(TransferTask)> execute_local;
+    std::function<Context(TransferTask, const char*)> execute_parallel;
+    std::vector<std::string> participant_addresses;
+    std::function<void()> cancel_pending;
+    std::function<void()> shutdown;
+    std::function<BlockTreeQueueSizes()> queue_sizes;
+};
+
+
 
 class BlockTransferDispatcher {
 public:
     using TransferDoneCallback = std::function<void(TransferResult)>;
 
+    BlockTransferDispatcher(std::vector<std::shared_ptr<GroupSet>> groups, TransferTransport transport,
+                            std::shared_ptr<BlockTreeReclaimer> reclaimer);
     BlockTransferDispatcher(std::shared_ptr<PerRankBlockTransferEngine>   per_rank_engine,
                             std::shared_ptr<BlockTreeReclaimer>           reclaimer,
                             std::shared_ptr<MultiRankBlockTransferEngine> multi_rank_engine = nullptr);
@@ -61,6 +81,8 @@ private:
                                           const char* completion_operation) const;
     std::vector<TransferTargetBlock> resolveTargetBlockRefs(const TransferTask& task) const;
 
+    const std::vector<std::shared_ptr<GroupSet>> groups_;
+    const TransferTransport transport_;
     std::shared_ptr<PerRankBlockTransferEngine>   per_rank_engine_;
     std::shared_ptr<MultiRankBlockTransferEngine> multi_rank_engine_;
     mutable std::mutex                            inflight_mutex_;

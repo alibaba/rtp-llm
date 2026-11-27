@@ -10,16 +10,17 @@
 namespace rtp_llm {
 
 class BlockTransferDispatcher;
-class BlockTreeCacheMetricsReporter;
+class CacheObserver;
 class BlockTreeTaskPool;
 class EvictionTaskRunner {
 public:
     EvictionTaskRunner(const std::vector<GroupSetPtr>& group_sets,
                        const BlockTransferDispatcher*  transfer_dispatcher,
                        BlockTreeTaskPool*              task_pool,
-                       BlockTreeCacheMetricsReporter&  metrics_reporter);
+                       CacheObserver&  metrics_reporter);
 
-    bool submit(std::shared_ptr<const EvictionTransferTask> task, std::function<void(bool)> on_done) const;
+    bool submit(std::shared_ptr<const EvictionTransferTask> task, std::function<void(bool)> on_done,
+                std::function<void()> run_remote = {}) const;
 
 private:
     void run(std::shared_ptr<const EvictionTransferTask> task, std::function<void(bool)> on_done) const;
@@ -27,7 +28,7 @@ private:
     const std::vector<GroupSetPtr>& group_sets_;
     const BlockTransferDispatcher*  transfer_dispatcher_{nullptr};
     BlockTreeTaskPool*              task_pool_;
-    BlockTreeCacheMetricsReporter&  metrics_reporter_;
+    CacheObserver&  metrics_reporter_;
 };
 
 }  // namespace rtp_llm

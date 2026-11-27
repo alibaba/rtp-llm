@@ -10,7 +10,7 @@
 namespace rtp_llm {
 namespace {
 
-TransferDescriptor removedDiskToHost(size_t group, BlockIdxType disk, BlockIdxType host) {
+TransferDescriptor diskToHost(size_t group, BlockIdxType disk, BlockIdxType host) {
     auto desc = TransferDescriptor::hostToDisk(group, host, disk);
     std::swap(desc.source_tier, desc.target_tier);
     std::swap(desc.source_blocks, desc.target_blocks);
@@ -111,6 +111,79 @@ TEST(TransferResultTest, MergePreservesMessagesAndHighestPriorityCode) {
     }
 }
 
+TEST(TransferResultTest, BusinessStatusAndBlockDiagnosticsNeverImplyBufferSafety) {
+    EXPECT_FALSE(TransferResult{}.buffer_safe);
+    EXPECT_FALSE(TransferResult(3).buffer_safe);
+    EXPECT_FALSE(TransferResult(TransferStatus::OK).buffer_safe);
+    EXPECT_FALSE(TransferResult(ErrorInfo::OkStatus()).buffer_safe);
+    EXPECT_FALSE(TransferResult(TransferStatus::CRC_MISMATCH).buffer_safe);
+    EXPECT_FALSE(TransferResult(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "not submitted"), CacheCopyError::NOT_EXECUTED)
+                     .buffer_safe);
+    const auto aggregate = TransferResult::emptyAggregate(3);
+    EXPECT_TRUE(aggregate.buffer_safe);
+    EXPECT_TRUE(aggregate.ok());
+    EXPECT_EQ(aggregate.block_errors, std::vector<CacheCopyError>(3, CacheCopyError::NOT_EXECUTED));
+}
+
+TEST(TransferResultTest, ConfirmedCopyRequiresEverySafeSuccessfulBlock) {
+    TransferResult result;
+    result.expandBlockErrors(2);
+    EXPECT_FALSE(result.confirmedCopy(2));
+
+    result.buffer_safe = true;
+    EXPECT_TRUE(result.confirmedCopy(2));
+    EXPECT_FALSE(result.confirmedCopy(3));
+
+    result.block_errors[1] = CacheCopyError::NOT_EXECUTED;
+    EXPECT_TRUE(result.ok());
+    EXPECT_FALSE(result.confirmedCopy(2));
+}
+
+TEST(TransferResultTest, EveryContributorMustProveSafetyRegardlessOfBusinessOutcome) {
+    for (const bool first_safe : {false, true}) {
+        for (const bool second_safe : {false, true}) {
+            for (const bool first_ok : {false, true}) {
+                for (const bool second_ok : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << first_safe << second_safe << first_ok << second_ok);
+                    TransferResult first(first_ok ? TransferStatus::OK : TransferStatus::CRC_MISMATCH);
+                    TransferResult second(second_ok ? TransferStatus::OK : TransferStatus::DISK_IO_ERROR);
+                    first.buffer_safe  = first_safe;
+                    second.buffer_safe = second_safe;
+                    auto result        = TransferResult::emptyAggregate();
+                    result.merge(first);
+                    result.merge(second);
+                    EXPECT_EQ(result.buffer_safe, first_safe && second_safe);
+                    EXPECT_EQ(result.ok(), first_ok && second_ok);
+                    EXPECT_EQ(result.copy_error,
+                              !first_ok  ? CacheCopyError::CRC_MISMATCH :
+                              !second_ok ? CacheCopyError::IO_FAILED :
+                                           CacheCopyError::NONE);
+                    // Further proven-safe successes cannot erase missing proof.
+                    TransferResult safe_success(TransferStatus::OK);
+                    safe_success.buffer_safe = true;
+                    result.merge(safe_success);
+                    EXPECT_EQ(result.buffer_safe, first_safe && second_safe);
+                }
+            }
+        }
+    }
+}
+
+TEST(TransferResultTest, UnknownCompletionKeepsBusinessPriorityAndBlocksAggregateSafety) {
+    for (const bool unknown_first : {false, true}) {
+        TransferResult crc(TransferStatus::CRC_MISMATCH);
+        crc.buffer_safe = true;
+        TransferResult unknown(ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "RPC timed out"),
+                               CacheCopyError::RPC_FAILED);
+        auto           result = TransferResult::emptyAggregate();
+        result.merge(unknown_first ? unknown : crc);
+        result.merge(unknown_first ? crc : unknown);
+        EXPECT_FALSE(result.buffer_safe);
+        EXPECT_EQ(result.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
+        EXPECT_EQ(result.copy_error, CacheCopyError::CRC_MISMATCH);
+    }
+}
+
 TEST(TransferResultTest, NestedMergePreservesAllMessagesAndFirstCodeAtEqualPriority) {
     TransferResult result(ErrorInfo(ErrorCode::DEADLINE_EXCEEDED, "first"));
     TransferResult batches(ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "second"));
@@ -125,7 +198,8 @@ TEST(TransferDescriptorTest, FactoriesBuildExecutableDescriptors) {
     EXPECT_TRUE(TransferDescriptor::deviceToHost(0, {1, 2}, 3).isExecutable());
     EXPECT_TRUE(TransferDescriptor::hostToDevice(0, 3, {1, 2}).isExecutable());
     EXPECT_TRUE(TransferDescriptor::hostToDisk(0, 1, 2).isExecutable());
-    EXPECT_FALSE(removedDiskToHost(0, 1, 2).isExecutable());
+    EXPECT_TRUE(diskToHost(0, 1, 2).isExecutable());
+    EXPECT_FALSE(diskToHost(0, 1, NULL_BLOCK_IDX).isExecutable());
     EXPECT_FALSE(removedDeviceToDisk(0, {1, 2}, 3).isExecutable());
     EXPECT_TRUE(TransferDescriptor::diskToDevice(0, 3, {1, 2}).isExecutable());
 }

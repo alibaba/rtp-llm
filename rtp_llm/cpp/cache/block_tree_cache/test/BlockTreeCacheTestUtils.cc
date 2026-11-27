@@ -1,4 +1,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm/RtpStorageBackend.h"
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionTaskRunner.h"
@@ -15,6 +17,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -27,6 +30,13 @@
 namespace rtp_llm::block_tree_cache_test {
 
 using block_transfer_engine_test::bufferSafeResult;
+TreeNode* pendingNodeForTest(const BlockTree& tree, CacheKeyType key) {
+    const auto range = tree.pending_node_pool_.equal_range(BlockTreeKeyView(key));
+    if (range.first == range.second || std::next(range.first) != range.second) {
+        throw std::out_of_range("expected exactly one pending node for the cache key");
+    }
+    return range.first->second.get();
+}
 
 void CallbackBarrier::enterAndWait() {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -317,8 +327,8 @@ MultiNodeResource makeMultiNodeResourceForTest(size_t                        gro
 size_t unreferencedBlocksNum(const DeviceBlockPool& pool) {
     std::lock_guard<std::mutex> lock(pool.mutex_);
     size_t                      count = 0;
-    for (size_t block = 1; block < pool.allocated_.size(); ++block) {
-        if (pool.allocated_[block] != 0 && pool.refcounts_[block] == 0) {
+    for (size_t block = 1; block < pool.refcounts_.size(); ++block) {
+        if (pool.refcounts_[block] == 0 && pool.pageIdentityNoLock(static_cast<BlockIdxType>(block))) {
             ++count;
         }
     }
@@ -505,8 +515,8 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
         storage_backend = nullptr;
     }
     std::shared_ptr<const CacheTopology> storage_topology;
-    StorageBackend::PoolsByTag           storage_pools;
-    StorageBackend::BufferResolver       storage_buffer_resolver;
+    RtpStorageBackend::PoolsByTag           storage_pools;
+    RtpStorageBackend::BufferResolver       storage_buffer_resolver;
     if (storage_backend != nullptr) {
         storage_topology = group_sets.front()->topologyPtr();
         for (const auto& group_set : group_sets) {
@@ -558,9 +568,10 @@ std::unique_ptr<BlockTreeCache> makeBlockTreeCacheForTest(std::vector<GroupSetPt
                                                   reclaimer);
     if (cache->storageBackend()) {
         cache->storageBackend()->setReclaimer(reclaimer);
-        RTP_LLM_CHECK_WITH_INFO(cache->storageBackend()->init(std::move(storage_topology),
-                                                              std::move(storage_pools),
-                                                              std::move(storage_buffer_resolver)),
+        RTP_LLM_CHECK_WITH_INFO(RtpStorageBackend::initEngine(*cache->storageBackend(),
+                                                                 std::move(storage_topology),
+                                                                 std::move(storage_pools),
+                                                                 std::move(storage_buffer_resolver)),
                                 "StorageBackend init failed");
     }
     if (!cache->init()) {

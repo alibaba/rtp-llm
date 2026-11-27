@@ -9,7 +9,7 @@
 
 namespace rtp_llm {
 
-class BlockTreeCacheMetricsReporter;
+class CacheObserver;
 class BlockTransferDispatcher;
 class BlockTreeTaskPool;
 
@@ -18,7 +18,7 @@ public:
     LoadTaskRunner(const std::vector<GroupSetPtr>& group_sets,
                    const BlockTransferDispatcher*  transfer_dispatcher,
                    BlockTreeTaskPool&              task_pool,
-                   BlockTreeCacheMetricsReporter&  metrics_reporter);
+                   CacheObserver&  metrics_reporter);
 
     bool submit(std::shared_ptr<LoadTask> task) const;
 
@@ -28,7 +28,7 @@ private:
     const std::vector<GroupSetPtr>& group_sets_;
     const BlockTransferDispatcher*  transfer_dispatcher_;
     BlockTreeTaskPool&              task_pool_;
-    BlockTreeCacheMetricsReporter&  metrics_reporter_;
+    CacheObserver&  metrics_reporter_;
 };
 
 }  // namespace rtp_llm

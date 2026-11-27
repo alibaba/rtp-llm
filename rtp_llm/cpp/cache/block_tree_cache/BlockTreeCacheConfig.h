@@ -6,16 +6,13 @@
 #include "rtp_llm/cpp/cache/CacheTier.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionHeap.h"
 
+#include "rtp_llm/cpp/cache/block_tree_cache/evict/TierWatermark.h"
+
 namespace rtp_llm {
 
 enum class LastTierEvictionMode {
     ON_DEMAND,
     WATERMARK
-};
-
-struct TierWatermark {
-    double low_ratio{0.0};
-    double high_ratio{0.0};
 };
 
 struct EvictionBatchLimits {
@@ -30,6 +27,9 @@ struct BlockTreeCacheConfig {
     bool enable_host_cache{false};
     bool enable_disk_cache{false};
     bool enable_remote_cache{false};
+
+    bool write_remote_on_host_pressure{false};
+    bool external_device_capacity{false};
 
     // ---- Per-tier watermark ----
     TierWatermark device_watermark;
@@ -90,6 +90,9 @@ struct BlockTreeCacheConfig {
     }
 
     bool usesWatermark(Tier tier) const {
+        if (external_device_capacity) {
+            return (tier == Tier::HOST || tier == Tier::DISK) && isTierEnabled(tier);
+        }
         return tier < Tier::REMOTE && isTierEnabled(tier)
                && (evictionTarget(tier) != Tier::NONE || last_tier_evict_mode == LastTierEvictionMode::WATERMARK);
     }

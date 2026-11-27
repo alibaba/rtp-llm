@@ -10,7 +10,7 @@
 
 namespace rtp_llm {
 
-class BlockTreeCacheMetricsReporter;
+class CacheObserver;
 class GroupSet;
 class IBlockPool;
 
@@ -23,12 +23,12 @@ struct EvictionBatchResult {
 
 class EvictionStrategy {
 public:
-    explicit EvictionStrategy(const BlockTreeCacheMetricsReporter& metrics): metrics_(metrics) {}
+    explicit EvictionStrategy(const CacheObserver& metrics): metrics_(metrics) {}
     virtual ~EvictionStrategy()                                                        = default;
     virtual size_t evictionBatchSize(const GroupSet& group_set, size_t required) const = 0;
 
 protected:
-    const BlockTreeCacheMetricsReporter& metrics_;
+    const CacheObserver& metrics_;
 };
 
 class OnDemandEvictionStrategy final: public EvictionStrategy {
@@ -46,12 +46,12 @@ public:
     static std::unique_ptr<WatermarkEvictionStrategy> create(Tier                                 tier,
                                                              const BlockTreeCacheConfig&          config,
                                                              size_t                               group_set_count,
-                                                             const BlockTreeCacheMetricsReporter& metrics);
+                                                             const CacheObserver& metrics);
     WatermarkEvictionStrategy(Tier                                 source,
                               Tier                                 target,
                               EvictionBatchLimits                  limits,
                               size_t                               group_set_count,
-                              const BlockTreeCacheMetricsReporter& metrics);
+                              const CacheObserver& metrics);
     Tier targetTier() const {
         return target_;
     }
@@ -62,7 +62,7 @@ public:
     size_t evictionBatchSize(const GroupSet& group_set, size_t required) const override;
 
     size_t computeWatermarkEvictCount(const GroupSet&                                group_set,
-                                      const std::unordered_map<IBlockPool*, size_t>& pending_release_counts);
+                                      const std::unordered_map<const IBlockPool*, size_t>& pending_release_counts);
     bool   finishBatchDrop(const GroupSet& group_set, const EvictionBatchResult& result);
     bool   startWatermark(size_t group_set_id, std::optional<TierWatermark> watermark);
     void   stopWatermark(size_t group_set_id);

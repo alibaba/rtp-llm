@@ -28,10 +28,11 @@ struct EvictionEntry {
 // One ordered entry per candidate, indexed by node. A force-drop batch may
 // remember a rejected prefix without changing heap membership.
 class EvictionHeap {
-private:
+public:
     struct EntryLess {
         bool operator()(const EvictionEntry& a, const EvictionEntry& b) const noexcept;
     };
+private:
     using OrderedSet = std::set<EvictionEntry, EntryLess>;
 
 public:
@@ -92,6 +93,7 @@ public:
     bool isSkippingRejectedPrefix() const noexcept {
         return rejected_prefix_scope_ != nullptr;
     }
+    const EvictionEntry& entry(TreeNode* node) const { return *index_.at(node); }
 
     // Collect all current nodes. Used for read-only capacity queries.
     std::vector<TreeNode*> nodes() const {
@@ -101,10 +103,6 @@ public:
             out.push_back(kv.first);
         }
         return out;
-    }
-
-    std::vector<EvictionEntry> orderedEntries() const {
-        return {ordered_.begin(), ordered_.end()};
     }
 
     bool   contains(TreeNode* node) const;

@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheTier.h"
-#include "rtp_llm/cpp/cache/KVCacheResource.h"
+#include "rtp_llm/cpp/cache/BlockIndex.h"
 
 namespace rtp_llm {
 
@@ -64,6 +64,8 @@ struct GroupSetResource {
     uint64_t                       eviction_access_seq{0};
     uint64_t                       generation{0};
     std::shared_ptr<LoadOperation> load_operation;
+    bool          retained_host_replica{false};
+    bool          retained_disk_replica{false};
 
     bool hasTier(Tier tier) const {
         switch (tier) {
@@ -84,7 +86,10 @@ struct GroupSetResource {
                + static_cast<size_t>(hasTier(Tier::DISK));
     }
     bool isValidSteadyState() const {
-        return transfer_state == GroupSetTransferState::IDLE && servingTierCount() <= 1;
+        const size_t host_copy = retained_host_replica && hasCompleteDeviceValue() && hasTier(Tier::HOST);
+        const size_t disk_copy = retained_disk_replica && hasTier(Tier::DISK)
+                                 && (hasCompleteDeviceValue() || hasTier(Tier::HOST));
+        return transfer_state == GroupSetTransferState::IDLE && servingTierCount() <= 1 + host_copy + disk_copy;
     }
     bool is_empty() const {
         return !hasTier(Tier::DEVICE) && !hasTier(Tier::HOST) && !hasTier(Tier::DISK);
@@ -104,6 +109,7 @@ struct GroupSetResource {
     void                      evictFromTier(Tier tier);
     std::vector<BlockIdxType> getBlocks(Tier tier) const;
     void                      setBlocks(Tier tier, const std::vector<BlockIdxType>& blocks);
+    void                      setHostReplica(BlockIdxType block);
     Tier                      getTopTier() const {
         if (hasTier(Tier::DEVICE)) {
             return Tier::DEVICE;

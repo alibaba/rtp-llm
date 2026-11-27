@@ -38,6 +38,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferRequestConverter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/MultiRankBlockTransferEngine.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/PerRankBlockTransferEngine.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/testing/KVCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
@@ -2181,6 +2182,7 @@ private:
 
 class KVCachePayloadTest: public KVCacheManagerTest {
 protected:
+    void standaloneRoundTrip(const KVCacheConfig& options);
     struct Request {
         BatchKVCacheResourcePtr resource;
         CompleteTokenIdsPtr     tokens;
@@ -2453,6 +2455,96 @@ protected:
     std::shared_ptr<KVCacheManager> manager_;
 };
 
+void KVCachePayloadTest::standaloneRoundTrip(const KVCacheConfig& options) {
+    auto config = makeSimpleMhaCacheConfig(3, 17, 8, DataType::TYPE_INT8, 2, 64);
+    manager_ = std::make_shared<KVCacheManager>(config, false, nullptr, options);
+    ASSERT_TRUE(manager_->init());
+    auto cache = manager_->blockTreeCache();
+
+    BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::DEVICE, 0.0);
+
+    auto original = request(1);
+    ASSERT_NO_FATAL_FAILURE(seed(original));
+    evict();
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+    BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::DEVICE, 0.0);
+    ASSERT_EQ(manager_->freeBlocksNum(), 16u);
+    ASSERT_EQ(cache->groupSets()[0]->hostPool()->usedBlocksNum(), 2u);
+    if (options.enable_disk_cache) {
+        BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::HOST, 0.000001);
+        BlockTreeCacheTestPeer::runMaintenanceForTest(*cache);
+        BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+        BlockTreeCacheTestPeer::setTierWatermarkForTest(*cache, Tier::HOST, 0.0);
+        ASSERT_EQ(cache->groupSets()[0]->hostPool()->usedBlocksNum(), 0u);
+        ASSERT_EQ(cache->groupSets()[0]->diskPool()->usedBlocksNum(), 2u);
+    }
+
+    const auto lower_tier = options.enable_disk_cache ? Tier::DISK : Tier::HOST;
+    for (const bool first : {true, false}) {
+        auto hit = cache->match(original.keys);
+        ASSERT_EQ(hit.matched_device_blocks, 0u);
+        ASSERT_EQ(hit.reuse_time_metrics.size(), 2u);
+        for (const auto& metric : hit.reuse_time_metrics) {
+            EXPECT_EQ(metric.tier, lower_tier);
+            EXPECT_EQ(metric.group_type, CacheGroupType::FULL);
+            EXPECT_EQ(metric.reuse_block_first_hit_idletime_ms.has_value(), first);
+            EXPECT_GE(metric.reuse_block_hit_idletime_ms, 0);
+            if (first) {
+                EXPECT_EQ(metric.reuse_block_first_hit_idletime_ms, metric.reuse_block_hit_idletime_ms);
+            }
+        }
+        ASSERT_TRUE(cache->abortPendingLoad(hit.async_context));
+    }
+
+    auto poison = request(9, 16);
+    MallocInfo poison_info{poison.resource, poison.tokens};
+    poison_info.enable_cache_lookup = false;
+    ASSERT_TRUE(manager_->malloc(poison_info).success);
+    ASSERT_NO_FATAL_FAILURE(devicePayload(poison, true, 16));
+    manager_->free({poison.resource, poison.tokens});
+
+    auto restored = request(1);
+    const auto load = manager_->malloc(MallocInfo{restored.resource, restored.tokens});
+    ASSERT_TRUE(load.success);
+    ASSERT_NE(load.async_context, nullptr);
+    load.async_context->waitDone();
+    ASSERT_TRUE(load.async_context->success()) << load.async_context->errorInfo().ToString();
+    ASSERT_NO_FATAL_FAILURE(devicePayload(restored, false, 2));
+    auto device_hit = cache->match(original.keys);
+    ASSERT_EQ(device_hit.matched_device_blocks, 2u);
+    ASSERT_EQ(device_hit.reuse_time_metrics.size(), 2u);
+    for (const auto& metric : device_hit.reuse_time_metrics) {
+        EXPECT_EQ(metric.tier, Tier::DEVICE);
+        EXPECT_TRUE(metric.reuse_block_first_hit_idletime_ms.has_value());
+    }
+    for (const auto& resource : device_hit.matched_device_resources) {
+        cache->groupSets()[resource.group_set_id]->unreferenceBlocks(resource);
+    }
+    manager_->free({restored.resource, restored.tokens});
+}
+
+TEST_F(KVCachePayloadTest, StandaloneHostRoundTripRestoresOverwrittenDevicePages) {
+    KVCacheConfig options;
+    options.enable_memory_cache = true;
+    options.reuse_cache = true;
+    options.memory_cache_size_mb = 4;
+    standaloneRoundTrip(options);
+}
+
+TEST_F(KVCachePayloadTest, StandaloneDiskRoundTripRestoresOverwrittenDevicePages) {
+    block_transfer_engine_test::TempDirGuard disk("standalone_disk_round_trip");
+    KVCacheConfig options;
+    options.enable_memory_cache = true;
+    options.reuse_cache = true;
+    options.memory_cache_size_mb = 4;
+    options.enable_disk_cache = true;
+    options.disk_cache_buffered_io = true;
+    options.disk_cache_size_mb = 4;
+    options.disk_cache_paths = disk.path;
+    standaloneRoundTrip(options);
+    manager_.reset();
+}
+
 TEST_F(KVCachePayloadTest, WriteEvictLoadBackPreservesEveryKVAndScaleByte) {
     roundTrip(/*concurrent=*/false);
 }
@@ -2713,6 +2805,46 @@ TEST_F(KVCacheManagerTest, ExecuteFunctionPreservesWireErrorsAcrossEmptyPPGroupS
         EXPECT_EQ(engine->submitted_batch_count, failed ? 2u : 1u);
         EXPECT_EQ(engine->submitted_descriptor_count, failed ? 4u : 2u);
     }
+}
+
+TEST_F(KVCacheManagerTest, BackgroundRecoveryNotifiesHostCapacityAfterLateProofWithoutRepeatingSettlement) {
+    auto cache_config = makeSimpleMhaCacheConfig(1, 4, 2, DataType::TYPE_INT8);
+    KVCacheConfig options;
+    options.enable_memory_cache                      = true;
+    options.memory_cache_size_mb                     = 1;
+    options.block_tree_frozen_force_release_timeout_ms = 0;
+    KVCacheManager manager(cache_config, false, nullptr, options);
+    ASSERT_TRUE(manager.init());
+    const auto& cache = manager.blockTreeCache();
+    const auto& groups = cache->groupSets();
+    auto engine = std::make_shared<RecordingBatchTransferEngine>(groups);
+    engine->completion_error = ErrorInfo(ErrorCode::TRANSFER_COMPLETION_UNKNOWN, "local I/O outcome unknown");
+    BlockTransferDispatcher dispatcher(engine, cache->reclaimer_);
+    const auto host = groups.front()->hostPool();
+    ASSERT_NE(host, nullptr);
+    const auto target = host->malloc();
+    ASSERT_TRUE(target.has_value());
+    host->incTreeRef(*target, BlockTreeRefType::EVICT);
+    auto released = std::make_shared<std::promise<void>>();
+    auto ready = released->get_future();
+    host->setCapacityChangeCallback([released] { released->set_value(); });
+    std::atomic<size_t> settlements{0};
+    dispatcher.runTransfer(
+        TransferTask({TransferDescriptor::deviceToHost(0, {1}, *target)}, std::chrono::seconds(30)),
+        [&](TransferResult result) {
+            ++settlements;
+            EXPECT_EQ(result.status.code(), ErrorCode::TRANSFER_COMPLETION_UNKNOWN);
+            EXPECT_TRUE(host->isFrozen(*target));
+            host->decTreeRef(*target, BlockTreeRefType::EVICT);
+        }, "evict");
+    ASSERT_EQ(settlements.load(), 1u);
+    ASSERT_NE(engine->last_proof, nullptr);
+    EXPECT_EQ(ready.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    engine->last_proof->report(true);
+    ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_FALSE(host->isAllocated(*target));
+    EXPECT_EQ(settlements.load(), 1u);
+    EXPECT_EQ(engine->submitted_batch_count, 1u);
 }
 
 TEST_F(KVCacheManagerTest, FrozenForceReleaseTimeoutReachesRecoveryWorker) {
@@ -3026,12 +3158,11 @@ TEST_F(KVCacheManagerTest, FirstStageRootBroadcastsAcrossAllPPAndTPWorkers) {
             cache_config, /*warmup=*/true, nullptr, kv_cache_config, parallelism_config, runtime_config);
         ASSERT_TRUE(manager->init());
         ASSERT_NE(manager->blockTreeCache(), nullptr);
-        ASSERT_NE(manager->blockTreeCache()->transfer_dispatcher_->multi_rank_engine_->broadcast_manager_, nullptr);
-        EXPECT_EQ(manager->blockTreeCache()->transfer_dispatcher_->multi_rank_engine_->broadcast_manager_->workerNum(),
-                  worker_count);
-
-        const auto& broadcast = manager->blockTreeCache()->transfer_dispatcher_->multi_rank_engine_->broadcast_manager_;
-        EXPECT_EQ(broadcast->worker_addrs_, runtime_config.worker_grpc_addrs);
+        const auto& engine = manager->blockTreeCache()->transfer_dispatcher_->multi_rank_engine_;
+        ASSERT_NE(engine, nullptr);
+        const auto& participants = engine->participantAddresses();
+        EXPECT_EQ(participants.size(), worker_count);
+        EXPECT_EQ(participants, runtime_config.worker_grpc_addrs);
     }
 }
 
