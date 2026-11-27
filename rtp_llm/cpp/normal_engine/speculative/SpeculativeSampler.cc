@@ -16,7 +16,7 @@ namespace speculative {
 FastTopKSamplerOutput FastTopKSampler::topOne(const torch::Tensor& logits, torch::Tensor tokens) {
     auto probs = torch::zeros_like(logits).scatter_(-1, tokens, 1.0);
     execMappingDraft2Target({tokens, d2t_map_, static_cast<int>(tokens.size(0)), 0, 1});
-    return {std::move(probs), std::move(tokens)};
+    return {std::move(probs), tokens.to(torch::kInt32)};
 }
 
 FastTopKSamplerOutput FastTopKSampler::forwardDecode(const torch::Tensor& logits) {
