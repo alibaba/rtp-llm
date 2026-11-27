@@ -155,7 +155,7 @@ std::shared_ptr<IRdmaConnection> RdmaClient::getConnection(const std::string& ip
     }
 
     startConnection(new_conn, ip, port);
-    return new_conn;
+    return install_result.connection;
 }
 
 std::shared_ptr<RdmaConnection> RdmaClient::makeConnection(const std::string& ip, uint32_t port) {
