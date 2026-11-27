@@ -786,13 +786,13 @@ def _get_startup_real_warmup_token_lens(py_env_configs: PyEnvConfigs):
 def _get_startup_real_warmup_grpc_addresses(py_env_configs: PyEnvConfigs):
     from rtp_llm.distribute.distributed_server import (
         get_dp_addrs_from_world_info,
-        get_world_info,
+        get_frontend_world_info,
     )
 
     parallelism_config = py_env_configs.parallelism_config
     resolve_trace = None
     try:
-        world_info = get_world_info(
+        world_info = get_frontend_world_info(
             server_config=py_env_configs.server_config,
             distribute_config=py_env_configs.distribute_config,
             parallelism_config=parallelism_config,

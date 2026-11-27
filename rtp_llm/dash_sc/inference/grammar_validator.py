@@ -864,12 +864,19 @@ class GrammarValidator:
                 return
             self._spawning += deficit
             self._coordinator_running = True
-        threading.Thread(
+        coordinator = threading.Thread(
             target=self._spawn_many,
             args=(deficit,),
             name="grammar-sandbox-coordinator",
             daemon=True,
-        ).start()
+        )
+        try:
+            coordinator.start()
+        except RuntimeError:
+            with self._pool_lock:
+                self._spawning -= deficit
+                self._coordinator_running = False
+            logger.exception("Unable to start the grammar sandbox coordinator")
 
     def _spawn_many(self, count: int) -> None:
         try:

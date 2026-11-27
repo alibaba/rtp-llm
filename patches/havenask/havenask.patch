@@ -50,12 +50,13 @@ index 03ff7ce5..bdaff505 100644
 diff --git aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsRecord.cpp aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsRecord.cpp
 --- aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsRecord.cpp
 +++ aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsRecord.cpp
-@@ -50,6 +50,35 @@
+@@ -50,6 +50,36 @@
 
  const string &MetricsRecord::Name() const { return info_->Name(); }
 
 +void MetricsRecord::OverrideTags(const map<string, string> &tags, const std::set<string> &keys) {
-+    const auto &current = tags_->GetTagsMap();
++    static const map<string, string> emptyTags;
++    const auto &current = tags_ ? tags_->GetTagsMap() : emptyTags;
 +    bool changed = false;
 +    for (const auto &key : keys) {
 +        auto oldTag = current.find(key);
@@ -109,25 +110,26 @@ diff --git aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsRecord.h aio
 diff --git aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp
 --- aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp
 +++ aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp
-@@ -53,6 +53,17 @@
+@@ -53,6 +53,18 @@
  }
 
  void MetricsSystem::Init(MetricsConfig *config) {
 +    output_override_tags_.clear();
++    const auto &globalTags = config->global_tags()->GetTagsMap();
++    const auto &commonTags = config->CommonTags();
 +    for (const auto &key : output_tag_keys_) {
-+        const auto &globalTags = config->global_tags()->GetTagsMap();
 +        auto globalTag = globalTags.find(key);
-+        auto commonTag = config->CommonTags().find(key);
 +        if (globalTag != globalTags.end()) {
 +            output_override_tags_[key] = globalTag->second;
-+        } else if (config->use_common_tag() && commonTag != config->CommonTags().end()) {
++        } else if (auto commonTag = commonTags.find(key);
++                   config->use_common_tag() && commonTag != commonTags.end()) {
 +            output_override_tags_[key] = commonTag->second;
 +        }
 +    }
      if (!initSink(config)) {
          AUTIL_LOG(ERROR, "sink init fail, metric system event timer stop");
          return;
-@@ -114,6 +125,11 @@
+@@ -114,6 +126,11 @@
  }
 
  void MetricsSystem::PublishMetrics(MetricsRecords &records) {
@@ -142,7 +144,11 @@ diff --git aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.cpp a
 diff --git aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.h aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.h
 --- aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.h
 +++ aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.h
-@@ -39,6 +39,8 @@
+@@ -15,1 +15,3 @@
+ #include <vector>
++#include <map>
++#include <set>
+@@ -39,6 +41,8 @@
      MetricsSystem &operator=(const MetricsSystem &) = delete;
 
  public:
@@ -151,7 +157,7 @@ diff --git aios/kmonitor/cpp_client/src/kmonitor/client/core/MetricsSystem.h aio
      void Init(MetricsConfig *config);
      void Stop();
      bool Started();
-@@ -77,6 +79,8 @@
+@@ -77,6 +81,8 @@
      int64_t random_time_;
      std::mutex queue_mutex_;
      std::queue<std::pair<int64_t, MetricsRecords>> publish_queue_;

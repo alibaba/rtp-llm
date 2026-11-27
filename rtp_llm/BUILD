@@ -160,11 +160,19 @@ py_library(
 )
 
 py_library(
+    name = "scr_lifecycle",
+    srcs = ["utils/scr/__init__.py", "utils/scr/lifecycle.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "utils",
-    srcs = glob([
-        "utils/**/*.py",
-    ]),
+    srcs = glob(
+        ["utils/**/*.py"],
+        exclude = ["utils/scr/__init__.py", "utils/scr/lifecycle.py"],
+    ),
     deps = [
+        ":scr_lifecycle",
         ":torch",
         ":safetensors",
         #":decord",
