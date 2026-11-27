@@ -22,7 +22,7 @@ def _dspark_query_inputs_kernel(
     query_positions,
     prefix32,
     active,
-    B: tl.constexpr,
+    B,
     WIDTH: tl.constexpr,
     NOISE: tl.constexpr,
     STORE_PREFIX: tl.constexpr,
@@ -50,15 +50,15 @@ def _dspark_commit_rows_kernel(
     ends,
     requests,
     positions,
-    B: tl.constexpr,
-    ROWS: tl.constexpr,
+    B,
+    ROWS,
     STEPS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
     mask = row < ROWS
     lo = tl.full((BLOCK,), 0, tl.int32)
-    hi = tl.full((BLOCK,), B, tl.int32)
+    hi = tl.zeros((BLOCK,), dtype=tl.int32) + B
     for _ in tl.static_range(STEPS):
         searching = lo < hi
         mid = (lo + hi) // 2

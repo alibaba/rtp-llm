@@ -11,6 +11,8 @@ from rtp_llm.models_py.modules.dsv41.fp8.decode._fused_prepare_meta_triton impor
     try_snapshot_block_tables,
 )
 from rtp_llm.models_py.speculative._dspark_prepare_triton import (
+    _dspark_commit_rows_kernel,
+    _dspark_query_inputs_kernel,
     try_map_context_rows,
     try_prepare_proposal,
 )
@@ -210,6 +212,57 @@ class BoundaryPrepareTest(unittest.TestCase):
                         self.assertTrue(
                             (meta.topk_buffer_compressed[batch:] == -99).all().item()
                         )
+
+    def test_dynamic_batch_and_rows_reuse_triton_compilation(self):
+        dev = torch.cuda.current_device()
+        commit_cache = _dspark_commit_rows_kernel.device_caches[dev][0]
+        commit_base = None
+        # All batches in [7, 10] share STEPS = (batch + 1).bit_length() == 4.
+        for batch, rows in ((7, 17), (8, 29), (9, 43), (10, 61)):
+            starts = torch.arange(batch, device="cuda", dtype=torch.int64) * 5 + 1
+            lengths = (torch.arange(batch, device="cuda", dtype=torch.int64) % 4) + 1
+            ends = starts + lengths + 100
+            actual = try_map_context_rows(starts, lengths, ends, rows)
+            index = torch.arange(rows, device="cuda")
+            req = torch.searchsorted(starts, index, right=True) - 1
+            safe = req.clamp(0, batch - 1)
+            valid = (
+                (req >= 0)
+                & (index >= starts[safe])
+                & (index < starts[safe] + lengths[safe])
+            )
+            positions = ends[safe] - lengths[safe] + index - starts[safe]
+            expected = (
+                torch.where(valid, req, -1).int(),
+                torch.where(valid, positions, -1).int(),
+            )
+            for a, e in zip(actual, expected):
+                self.assertTrue(torch.equal(a, e), (batch, rows))
+            if commit_base is None:
+                commit_base = len(commit_cache)
+            else:
+                self.assertEqual(len(commit_cache), commit_base)
+
+        query_cache = _dspark_query_inputs_kernel.device_caches[dev][0]
+        query_base = None
+        for batch in (3, 7, 15, 31):
+            ids = torch.arange(batch * 6, device="cuda", dtype=torch.int32)
+            prefixes = torch.arange(batch, device="cuda", dtype=torch.int32) * 10
+            actual = try_prepare_proposal(ids, prefixes, width=6, noise_token_id=1)
+            expected_ids = torch.full((batch, 6), 1, device="cuda", dtype=torch.int32)
+            expected_ids[:, 0] = ids.reshape(batch, 6)[:, 0]
+            expected = (
+                expected_ids,
+                prefixes.long()[:, None] + torch.arange(6, device="cuda"),
+                prefixes,
+                prefixes > 0,
+            )
+            for a, e in zip(actual, expected):
+                self.assertTrue(torch.equal(a, e), batch)
+            if query_base is None:
+                query_base = len(query_cache)
+            else:
+                self.assertEqual(len(query_cache), query_base)
 
 
 if __name__ == "__main__":
