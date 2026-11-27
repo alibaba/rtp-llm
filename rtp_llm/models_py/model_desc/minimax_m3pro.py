@@ -51,6 +51,10 @@ class MiniMaxM3ProModel(GptModelBase):
     """Model-owned M3Pro attention, lookahead, dense, and MoE composition."""
 
     requires_host_context_total_kv_length = False
+    # The target-verify graph uses the device metadata and has no CPU replan.
+    skip_cuda_graph_host_attention_mirrors = (
+        os.environ.get("RTP_LLM_M3PRO_CUDA_GRAPH_DEVICE_ONLY_METADATA") == "1"
+    )
 
     def __init__(
         self,

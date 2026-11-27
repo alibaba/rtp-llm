@@ -842,7 +842,9 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // NOTE: we do H2H after D2D copies to let GPU finish the D2D copies as soon as possible,
     // so that the GPU can start the kernel launch as soon as possible.
 
-    {
+    // A device-only verify graph has no CPU attention replan. Its captured
+    // metadata addresses are refreshed by the existing device copies above.
+    if (!skip_host_attention_mirrors_) {
         RTP_LLM_PROFILE_SCOPE("cuda_graph.prepareAttentionInputs(host_mirror_copy)");
 
         // H2H copies (common to both modes)

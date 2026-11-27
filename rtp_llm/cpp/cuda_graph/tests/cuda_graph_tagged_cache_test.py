@@ -71,6 +71,18 @@ class TaggedSequenceLengthModel:
         return PyModelOutputs(inputs.input_hiddens + signature)
 
 
+class DeviceOnlyTaggedSequenceLengthModel(TaggedSequenceLengthModel):
+    skip_cuda_graph_host_attention_mirrors = True
+
+    def prepare_fmha_impl(
+        self, inputs: PyModelInputs, is_cuda_graph: bool = False,
+        cuda_graph_selection_mode: Optional[str] = None,
+    ):
+        if is_cuda_graph:
+            self.host_prefix = inputs.attention_inputs["full"].prefix_lengths
+        return None
+
+
 class TaggedDecodePaddingModel:
     """Expose metadata that must describe rounded decode rows as safe dummies."""
 
@@ -1444,6 +1456,40 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                         output.hidden_states,
                         expected_signature.unsqueeze(0).expand_as(output.hidden_states),
                     )
+
+    @unittest.skipUnless(torch.version.cuda is not None, "CUDA only")
+    def test_device_only_target_verify_refreshes_device_metadata(self) -> None:
+        model = DeviceOnlyTaggedSequenceLengthModel()
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            model, HIDDEN_SIZE, 64, KERNEL_BLOCK_TABLE_WIDTH,
+            [4], GROUP_TAGS, True, 5,
+        )
+        self.assertFalse(model.host_prefix.is_cuda)
+        for batch_size, prefix_len in ((4, 11), (2, 17), (4, 13)):
+            previous_mirror = model.host_prefix.clone()
+            inputs = _build_target_verify_inputs(
+                GROUP_TAGS, {"full": 2, "aux": 1},
+                batch_size=batch_size, query_len=5, prefix_len=prefix_len,
+            )
+            tagged = inputs.attention_inputs
+            for tag in GROUP_TAGS:
+                values = tagged[tag]
+                # The native test runner builds device views from these inputs.
+                values.prefix_lengths = values.prefix_lengths.cuda()
+                values.input_lengths = values.input_lengths.cuda()
+                tagged[tag] = values
+            inputs.attention_inputs = tagged
+            self.assertTrue(runner.canRun(inputs))
+            output = runner.forward(inputs)
+            torch.cuda.synchronize()
+            expected = torch.tensor(
+                [20, batch_size * (5 + prefix_len) + (4 - batch_size) * 5,
+                 20, prefix_len + 1 if batch_size == 4 else 5],
+                dtype=output.hidden_states.dtype, device=output.hidden_states.device,
+            )
+            torch.testing.assert_close(output.hidden_states, expected.expand_as(output.hidden_states))
+            torch.testing.assert_close(model.host_prefix[:batch_size], previous_mirror[:batch_size])
 
     def test_target_verify_clears_static_token_metadata_after_shrink(self) -> None:
         query_len = 8

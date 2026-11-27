@@ -31,7 +31,8 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
                                                     const torch::Tensor& temperature,
                                                     const torch::Tensor& markov_w1,
                                                     const torch::Tensor& markov_w2,
-                                                    size_t               draft_vocab_size) const {
+                                                    size_t               draft_vocab_size,
+                                                    size_t               retained_proposals) const {
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.sample_dspark_draft");
     RTP_LLM_CHECK_WITH_INFO(temperature.defined() && temperature.is_cuda() && temperature.is_contiguous()
                                 && temperature.scalar_type() == torch::kFloat32 && temperature.dim() == 1,
@@ -46,9 +47,12 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
     RTP_LLM_CHECK_WITH_INFO(anchors.defined() && anchors.is_cuda() && anchors.numel() == batch_size,
                             "DSpARK anchors must be a CUDA tensor with one token per request");
 
+    RTP_LLM_CHECK_WITH_INFO(retained_proposals > 0 && retained_proposals <= propose_step_,
+                            "DSpARK retained proposals must fit the draft width");
+    const auto probabilities_steps = static_cast<int64_t>(retained_proposals);
     auto previous_tokens = anchors.reshape({batch_size}).to(torch::kLong);
     auto all_probabilities =
-        torch::empty({batch_size, static_cast<int64_t>(propose_step_), static_cast<int64_t>(draft_vocab_size)},
+        torch::empty({batch_size, probabilities_steps, static_cast<int64_t>(draft_vocab_size)},
                      torch::TensorOptions().dtype(torch::kFloat32).device(base_logits.device()));
     std::vector<torch::Tensor> token_columns;
     token_columns.reserve(propose_step_);
@@ -75,7 +79,9 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
         if (d2t_map_.defined()) {
             sampled_target_tokens = d2t_map_.index_select(0, sampled_draft_tokens.to(torch::kLong)).to(torch::kInt32);
         }
-        all_probabilities.select(1, step).copy_(sampling_probabilities);
+        if (step < probabilities_steps) {
+            all_probabilities.select(1, step).copy_(sampling_probabilities);
+        }
         token_columns.push_back(sampled_target_tokens);
         previous_tokens = sampled_target_tokens.to(torch::kLong);
     }

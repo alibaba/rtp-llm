@@ -427,27 +427,6 @@ torch::Tensor columnAsFlat(const torch::Tensor& tensor, int64_t col) {
     return tensor.select(dim, col).reshape({-1});
 }
 
-// DSpark anchor: the stream's newest committed token. Steady streams read the
-// per-round GPU accept state; a fresh stream (first round after PD handoff)
-// falls back to host token ids, where the handoff wrote the first generated
-// token. The SPOutputBuffer is deliberately not consulted: prepareStreams
-// zero-initializes it for dspark streams, so its content is noise here.
-torch::Tensor dsparkNewestToken(const GenerateStreamPtr& stream, const GenerateStream::MtpAsyncDeviceState& state) {
-    const auto& accept_tokens = state.accept_tokens_gpu;
-    const auto& accept_len    = state.accept_len_gpu;
-    if (accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined() && accept_len.is_cuda()) {
-        auto idx_t = (accept_len - 1).to(torch::kLong);
-        return accept_tokens.squeeze(0).index_select(/*dim=*/0, idx_t);
-    }
-    if (stream->isFakeStream()) {
-        return torch::zeros({1}, cudaInt32Options());
-    }
-    return stream->completeTokenIds()
-        .index({0, static_cast<int64_t>(stream->seqLength()) - 1})
-        .reshape({1})
-        .to(torch::kInt32);
-}
-
 // Round-head per-stream state: the anchor (newest committed token) and the
 // committed end (committed length - 1). The propose and verify builders read
 // exactly the same stream state, so both consume this one derivation.
@@ -465,10 +444,32 @@ dsparkRoundHeadState(const StreamGroups& stream_groups, const GptModelInputs& mo
     // the host copy. A batch-wide host fallback would shift the steady
     // streams' geometry backwards whenever one fresh stream joins the batch.
     torch::Tensor host_seq_lens;
-    int64_t       idx = 0;
+    torch::Tensor host_anchors;
+    int64_t       host_anchor_count = 0;
+    int64_t       idx               = 0;
     for (const auto& stream : stream_groups.allStreams()) {
-        const auto state = stream->getMtpAsyncDeviceState();
-        anchors.push_back(toCudaInt32(dsparkNewestToken(stream, state), host_holder).reshape({1}));
+        const auto  state         = stream->getMtpAsyncDeviceState();
+        const auto& accept_tokens = state.accept_tokens_gpu;
+        const auto& accept_len    = state.accept_len_gpu;
+        if (accept_tokens.defined() && accept_tokens.is_cuda() && accept_len.defined() && accept_len.is_cuda()) {
+            auto last_index = (accept_len - 1).to(torch::kLong);
+            auto last_token = accept_tokens.squeeze(0).index_select(0, last_index);
+            anchors.push_back(toCudaInt32(last_token, host_holder).reshape({1}));
+        } else {
+            // A proposal-less stream gets its anchor from committed host history.
+            // Stage all host anchors in one pinned buffer, including fake rows.
+            if (!host_anchors.defined()) {
+                host_anchors = torch::zeros({batch_size}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
+            }
+            int32_t anchor = 0;
+            if (!stream->isFakeStream()) {
+                const auto tokens = stream->completeTokenIds();
+                anchor = tokens.data_ptr<int32_t>()[(stream->seqLength() - 1) * tokens.stride(1)];
+            }
+            host_anchors.data_ptr<int32_t>()[idx] = anchor;
+            ++host_anchor_count;
+            anchors.emplace_back();
+        }
         const auto& next_seq_len = state.next_seq_len_gpu;
         if (next_seq_len.defined() && next_seq_len.is_cuda()) {
             committed_end_parts.push_back((next_seq_len.reshape({1}) - 1).to(torch::kInt32));
@@ -480,9 +481,19 @@ dsparkRoundHeadState(const StreamGroups& stream_groups, const GptModelInputs& mo
         }
         ++idx;
     }
-    auto anchors_cat    = torch::cat(anchors, 0);
     auto committed_ends = torch::cat(committed_end_parts, 0);
-    return {std::move(anchors_cat), std::move(committed_ends)};
+    if (host_anchor_count != 0) {
+        auto staged = toCudaInt32(host_anchors, host_holder);
+        if (host_anchor_count == batch_size) {
+            return {std::move(staged), std::move(committed_ends)};
+        }
+        for (int64_t row = 0; row < batch_size; ++row) {
+            if (!anchors[row].defined()) {
+                anchors[row] = staged.narrow(0, row, 1);
+            }
+        }
+    }
+    return {torch::cat(anchors, 0), std::move(committed_ends)};
 }
 
 torch::Tensor pickOneStepTargetLastToken(const GenerateStreamPtr& stream) {
@@ -918,32 +929,27 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         return value && std::strcmp(value, "1") == 0;
     }();
     const bool pack_history = is_dspark_ && pack_verify_history;
+    bool compact_history = false;
+#if USING_CUDA
+    static const bool compact_verify_history = [] {
+        const auto* value = std::getenv("M3PRO_COMPACT_DSPARK_VERIFY_HISTORY");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    compact_history = compact_verify_history && is_dspark_ && stream_groups.contextStreams().empty()
+                      && !spec_logits_result.has_active_processor
+                      && std::all_of(all_streams.begin(), all_streams.end(), [](const auto& stream) {
+                             const auto& config = stream->generateConfig();
+                             return !stream->hasNumBeams() && config->repetition_penalty == 1.0f
+                                    && config->presence_penalty == 0.0f && config->frequency_penalty == 0.0f
+                                    && config->no_repeat_ngram_size.value_or(0) == 0;
+                         });
+#endif
 
+    // Without history-dependent processing, the sampler only writes the last
+    // column, which is also what rejection sampling and the bonus token read.
     SamplerInputs sampler_inputs =
-        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, verified_proposals);
+        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, verified_proposals, !compact_history);
     fillSamplerCommonInputs(sampler_inputs, all_streams, true, verified_proposals);
-
-    const auto history_width = static_cast<int64_t>(sampler_inputs.step + 1);
-    const auto rows_per_history = pack_history ? int64_t{1} : static_cast<int64_t>(score_len);
-    auto host_histories = sampler_inputs.token_ids.narrow(0, 0, batch_size * rows_per_history);
-    int64_t batch_idx = 0;
-    for (auto& stream : all_streams) {
-        auto complete_token_ids = stream->completeTokenIds();
-        auto seq_len            = static_cast<int64_t>(stream->seqLength());
-
-        copyScoreSamplerTokenIds(
-            host_histories, complete_token_ids, batch_idx, rows_per_history, seq_len);
-        RTP_LLM_CHECK_WITH_INFO(
-            seq_len + static_cast<int64_t>(verified_proposals) <= static_cast<int64_t>(sampler_inputs.step + 1),
-            "MTP verify sampler history exceeds its allocated width: seq_len=%ld gamma=%zu step=%zu",
-            seq_len,
-            verified_proposals,
-            sampler_inputs.step);
-        batch_idx += rows_per_history;
-        RTP_LLM_LOG_DEBUG("stream [%s], sampler inputs token ids = [%s]",
-                          stream->streamLogTag().c_str(),
-                          tensorDebugStringWithData<int32_t>(sampler_inputs.token_ids).c_str());
-    }
 
     RTP_LLM_CHECK_WITH_INFO(model_output.logits.dim() == 2
                                 && model_output.logits.size(1) >= static_cast<int64_t>(vocab_size_),
@@ -966,27 +972,51 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
                                 && draft_token_ids.size(1) == gamma,
                             "MTP verify draft tokens must be int32 [B,gamma]");
 
-    // The sampler already needs token history on device. Fill every proposal
-    // slot once for all score rows, then let each row's sequence length expose
-    // exactly proposals [0, score_position).
-    auto device_histories = host_histories.to(torch::kCUDA, /*non_blocking=*/true);
-    auto histories = pack_history
-                         ? device_histories.unsqueeze(1).expand({batch_size, rows, history_width}).contiguous()
-                         : device_histories.view({batch_size, rows, history_width});
-    auto proposals     = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true)
-                         .contiguous()
-                         .view({batch_size, 1, gamma})
-                         .expand({batch_size, rows, gamma});
-    auto base_lengths = sampler_inputs.sequence_lengths.view({batch_size, rows})
-                            .select(1, 0)
-                            .to(torch::Device(torch::kCUDA), torch::kLong, /*non_blocking=*/true)
-                            .view({batch_size, 1, 1});
-    auto proposal_offsets =
-        torch::arange(gamma, torch::TensorOptions().dtype(torch::kLong).device(torch::Device(torch::kCUDA)))
-            .view({1, 1, gamma});
-    auto proposal_columns = (base_lengths + proposal_offsets).expand({batch_size, rows, gamma});
-    histories.scatter_(2, proposal_columns, proposals);
-    sampler_inputs.token_ids = histories.view({static_cast<int64_t>(total_batch_size), history_width});
+    if (!compact_history) {
+        const auto history_width = static_cast<int64_t>(sampler_inputs.step + 1);
+        const auto rows_per_history = pack_history ? int64_t{1} : static_cast<int64_t>(score_len);
+        auto host_histories = sampler_inputs.token_ids.narrow(0, 0, batch_size * rows_per_history);
+        int64_t batch_idx = 0;
+        for (auto& stream : all_streams) {
+            auto complete_token_ids = stream->completeTokenIds();
+            auto seq_len            = static_cast<int64_t>(stream->seqLength());
+
+            copyScoreSamplerTokenIds(
+                host_histories, complete_token_ids, batch_idx, rows_per_history, seq_len);
+            RTP_LLM_CHECK_WITH_INFO(
+                seq_len + static_cast<int64_t>(verified_proposals) <= static_cast<int64_t>(sampler_inputs.step + 1),
+                "MTP verify sampler history exceeds its allocated width: seq_len=%ld gamma=%zu step=%zu",
+                seq_len,
+                verified_proposals,
+                sampler_inputs.step);
+            batch_idx += rows_per_history;
+            RTP_LLM_LOG_DEBUG("stream [%s], sampler inputs token ids = [%s]",
+                              stream->streamLogTag().c_str(),
+                              tensorDebugStringWithData<int32_t>(sampler_inputs.token_ids).c_str());
+        }
+
+        // The sampler already needs token history on device. Fill every proposal
+        // slot once for all score rows, then let each row's sequence length expose
+        // exactly proposals [0, score_position).
+        auto device_histories = host_histories.to(torch::kCUDA, /*non_blocking=*/true);
+        auto histories = pack_history
+                             ? device_histories.unsqueeze(1).expand({batch_size, rows, history_width}).contiguous()
+                             : device_histories.view({batch_size, rows, history_width});
+        auto proposals     = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true)
+                             .contiguous()
+                             .view({batch_size, 1, gamma})
+                             .expand({batch_size, rows, gamma});
+        auto base_lengths = sampler_inputs.sequence_lengths.view({batch_size, rows})
+                                .select(1, 0)
+                                .to(torch::Device(torch::kCUDA), torch::kLong, /*non_blocking=*/true)
+                                .view({batch_size, 1, 1});
+        auto proposal_offsets =
+            torch::arange(gamma, torch::TensorOptions().dtype(torch::kLong).device(torch::Device(torch::kCUDA)))
+                .view({1, 1, gamma});
+        auto proposal_columns = (base_lengths + proposal_offsets).expand({batch_size, rows, gamma});
+        histories.scatter_(2, proposal_columns, proposals);
+        sampler_inputs.token_ids = histories.view({static_cast<int64_t>(total_batch_size), history_width});
+    }
 
     // lm_head shards may contain TP-alignment padding. Synthetic columns must
     // not participate in target sampling or the rejection distribution.

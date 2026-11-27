@@ -1627,11 +1627,6 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     if (target_verify_sampler_ && isTpRank0()) {
         const auto verified_proposals = static_cast<int64_t>(target_verify_width_ - 1);
         draft_sampler_output.token_ids = draft_sampler_output.token_ids.narrow(1, 0, verified_proposals).contiguous();
-        draft_sampler_output.all_probs = draft_sampler_output.all_probs.narrow(1, 0, verified_proposals);
-        // Reduced-vocabulary rejection already scatters into a contiguous full-vocab buffer.
-        if (draft_vocab_size_ == vocab_size_) {
-            draft_sampler_output.all_probs = draft_sampler_output.all_probs.contiguous();
-        }
     }
 
     spec_logits_processor_present =
@@ -2321,7 +2316,8 @@ SamplerOutput MtpExecutor::sampleDSparkDraft(const StreamGroups&  stream_groups,
     buffer_holder_.hold_host(temperature_cpu);
     auto temperature = temperature_cpu.to(base_logits.device(), /*non_blocking=*/true);
     return speculative_sampler_->sampleDSparkDraft(
-        base_logits, anchors, temperature, dspark_markov_w1_, dspark_markov_w2_, draft_vocab_size_);
+        base_logits, anchors, temperature, dspark_markov_w1_, dspark_markov_w2_, draft_vocab_size_,
+        target_verify_width_ - 1);
 }
 
 void MtpExecutor::runDSparkProposal(GptModelInputs&                                  proposal_input,

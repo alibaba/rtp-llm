@@ -9,6 +9,7 @@ pre-quantized context features), and the layers are MiniMaxM3ProDSparkLayer
 over the checkpoint's native F8_E4M3 + U8-scale recipe.
 """
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -147,6 +148,11 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
         self.cp_rank = int(parallelism_config.tp_rank) if self.cp_enabled else 0
         self.cache_cp_size = self.cp_size if cp.kv_cache_sharded else 1
         self.cache_cp_rank = self.cp_rank if cp.kv_cache_sharded else 0
+        # Non-CP proposal and commit graphs use device metadata and no CPU replan.
+        self.skip_cuda_graph_host_attention_mirrors = (
+            self.cp_size == 1
+            and os.environ.get("RTP_LLM_M3PRO_CUDA_GRAPH_DEVICE_ONLY_METADATA") == "1"
+        )
         # The C++ wrapper applies this capability only to forward_commit.
         self.cuda_graph_commit_table_overwrite = (
             self.cp_size == 1 and self.cache_cp_size == 1

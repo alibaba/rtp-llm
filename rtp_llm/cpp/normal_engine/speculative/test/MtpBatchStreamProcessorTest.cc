@@ -17,6 +17,7 @@
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/SampleInfos.h"
+#include "rtp_llm/cpp/models/Sampler.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorStates.h"
 #include "rtp_llm/cpp/models/logits_processor/ThinkModeLogitsProcessor.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -238,6 +239,127 @@ TEST_F(MtpBatchStreamProcessorTest, testRejectionSamplerKeepsForceAcceptancePerS
     EXPECT_EQ(toVec<int32_t>(result.accept_len), (std::vector<int32_t>{2, 1}));
     EXPECT_EQ(toVec<int32_t>(result.accept_tokens[0]), (std::vector<int32_t>{2, 3}));
     EXPECT_EQ(result.accept_tokens[1][0].item<int32_t>(), 1);
+}
+
+TEST_F(MtpBatchStreamProcessorTest, testDSparkDraftRetainsVerifyPrefixWithoutChangingProposals) {
+    constexpr int64_t batch = 2;
+    constexpr int64_t draft_width = 7;
+    constexpr int64_t verify_proposals = 4;
+    constexpr int64_t vocab = 128;
+    const auto fp32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+
+    torch::manual_seed(4781);
+    auto logits = torch::randn({batch * draft_width, vocab}, fp32);
+    auto anchors = torch::tensor({0, 71}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    auto temperatures = torch::tensor({1.0e-6f, 0.7f}, fp32);
+    auto markov_w1 = torch::randn({vocab, 8}, fp32);
+    auto markov_w2 = torch::randn({vocab, 8}, fp32);
+    speculative::SpeculativeSampler sampler({}, draft_width);
+
+    torch::manual_seed(7643);
+    auto full = sampler.sampleDSparkDraft(logits, anchors, temperatures, markov_w1, markov_w2, vocab, draft_width);
+    auto rng_after_full = torch::rand({batch}, fp32);
+    torch::manual_seed(7643);
+    auto prefix =
+        sampler.sampleDSparkDraft(logits, anchors, temperatures, markov_w1, markov_w2, vocab, verify_proposals);
+    auto rng_after_prefix = torch::rand({batch}, fp32);
+
+    EXPECT_EQ(prefix.token_ids.size(1), draft_width);
+    EXPECT_EQ(prefix.all_probs.size(1), verify_proposals);
+    EXPECT_TRUE(prefix.all_probs.is_contiguous());
+    EXPECT_TRUE(torch::equal(prefix.token_ids, full.token_ids));
+    EXPECT_TRUE(torch::equal(prefix.all_probs, full.all_probs.narrow(1, 0, verify_proposals)));
+    EXPECT_TRUE(torch::equal(rng_after_full, rng_after_prefix));
+}
+
+TEST_F(MtpBatchStreamProcessorTest, testCompactDSparkVerifyHistoryPreservesSamplerOutput) {
+#if USING_CUDA
+    const auto* enabled = std::getenv("M3PRO_COMPACT_DSPARK_VERIFY_HISTORY");
+    if (!enabled || std::strcmp(enabled, "1") != 0) {
+        GTEST_SKIP() << "requires M3PRO_COMPACT_DSPARK_VERIFY_HISTORY=1";
+    }
+    ModelConfig model_config;
+    model_config.max_seq_len = 32;
+    model_config.vocab_size = 4;
+    model_config.num_layers = 1;
+    RuntimeConfig runtime_config;
+    ResourceContext resources;
+    auto first = createContextStream(model_config, runtime_config, resources, {0}, 1);
+    auto second = createContextStream(model_config, runtime_config, resources, {0, 1}, 2);
+    for (auto& stream : {first, second}) {
+        stream->setIsContextStream(false);
+        stream->setScoreLen(2);
+        stream->setReturnAllProbs(ReturnAllProbsMode::ORIGINAL);
+        stream->generateConfig()->do_sample = false;
+    }
+    first->generateConfig()->force_sp_accept = true;
+    StreamGroups groups({first, second});
+    SpeculativeExecutionConfig sp_config;
+    sp_config.gen_num_per_cycle = 1;
+    sp_config.type = SP_TYPE_DSPARK;
+    auto processor = MtpBatchStreamProcessor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, makeProcessorCacheConfig(), sp_config, false);
+    GptModelOutputs model_output;
+    model_output.logits = torch::tensor(
+        {{1.0f, 4.0f, 0.0f, 2.0f}, {1.0f, 2.0f, 0.0f, 4.0f},
+         {1.0f, 4.0f, 0.0f, 2.0f}, {1.0f, 2.0f, 0.0f, 4.0f}}).cuda();
+    SamplerOutput draft;
+    draft.token_ids = torch::tensor({{2}, {2}}, torch::kInt32).cuda();
+    draft.token_ids_are_point_mass = true;
+
+    auto compact = processor.gatherSpecSamplerInput(groups, model_output, {}, draft.token_ids);
+    ASSERT_TRUE(compact.ok());
+    ASSERT_EQ(compact->token_ids.size(1), 1);
+    EXPECT_EQ(compact->step, 0);
+
+    // A configured penalty keeps whole-batch history, even though the existing
+    // greedy sampling contract ignores penalties for do_sample=false.
+    second->generateConfig()->repetition_penalty = 1.2f;
+    auto full = processor.gatherSpecSamplerInput(groups, model_output, {}, draft.token_ids);
+    ASSERT_TRUE(full.ok());
+    ASSERT_GT(full->token_ids.size(1), 1);
+    EXPECT_TRUE(torch::equal(compact->sequence_lengths, full->sequence_lengths));
+
+    Sampler sampler({4});
+    auto compact_output = sampler.forward(compact.value());
+    auto full_output = sampler.forward(full.value());
+    EXPECT_TRUE(torch::equal(compact_output.token_ids.squeeze(1),
+                             full_output.token_ids.select(1, full_output.token_ids.size(1) - 1)));
+    EXPECT_TRUE(torch::equal(compact_output.all_probs, full_output.all_probs));
+    compact_output.all_probs = compact_output.all_probs.view({2, 2, 4});
+    full_output.all_probs = full_output.all_probs.view({2, 2, 4});
+    speculative::SpeculativeSampler rejection({}, 1);
+    auto compact_result = rejection.forward({first, second}, draft, compact_output);
+    auto full_result = rejection.forward({first, second}, draft, full_output);
+    EXPECT_TRUE(torch::equal(compact_result.accept_len, full_result.accept_len));
+    EXPECT_TRUE(torch::equal(compact_result.accept_tokens, full_result.accept_tokens));
+
+    second->generateConfig()->repetition_penalty = 1.0f;
+    for (auto& stream : {first, second}) {
+        stream->generateConfig()->do_sample = true;
+        stream->generateConfig()->top_k = 0;
+        stream->generateConfig()->top_p = 0.95f;
+    }
+    auto stochastic_compact = processor.gatherSpecSamplerInput(groups, model_output, {}, draft.token_ids);
+    ASSERT_TRUE(stochastic_compact.ok());
+    ASSERT_EQ(stochastic_compact->token_ids.size(1), 1);
+    second->setIsContextStream(true);
+    StreamGroups fallback_groups({first, second});
+    auto stochastic_full = processor.gatherSpecSamplerInput(fallback_groups, model_output, {}, draft.token_ids);
+    ASSERT_TRUE(stochastic_full.ok());
+    ASSERT_GT(stochastic_full->token_ids.size(1), 1);
+    EXPECT_TRUE(torch::equal(stochastic_compact->sequence_lengths, stochastic_full->sequence_lengths));
+
+    torch::manual_seed(7643);
+    auto sampled_compact = sampler.forward(stochastic_compact.value());
+    torch::manual_seed(7643);
+    auto sampled_full = sampler.forward(stochastic_full.value());
+    EXPECT_TRUE(torch::equal(sampled_compact.token_ids.squeeze(1),
+                             sampled_full.token_ids.select(1, sampled_full.token_ids.size(1) - 1)));
+    EXPECT_TRUE(torch::equal(sampled_compact.all_probs, sampled_full.all_probs));
+#else
+    GTEST_SKIP() << "compact verification history is CUDA-only";
+#endif
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testGatherSpecSamplerInputBuildsPositionSpecificHistories) {
@@ -1142,6 +1264,14 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkPrepareAndVerifyUsePerStreamDevice
     EXPECT_EQ((std::vector<int32_t>{30,  40,  50,  31,  41,  51,  32,  42,  52,  33,  43,  53,
                                     122, 122, 122, 123, 123, 123, 124, 124, 124, 125, 125, 125}),
               toVec<int32_t>(model_input.combo_position_ids));
+    steady_stream->setMtpAsyncDeviceState({});
+    GptModelInputs host_input;
+    host_input.sequence_lengths = torch::tensor({1, 2}, torch::kInt32);
+    const auto host_round = processor.buildDSparkRoundState(stream_groups, host_input, host_holder);
+    EXPECT_TRUE(host_round.anchors.is_cuda());
+    EXPECT_EQ((std::vector<int32_t>{11, 22}), toVec<int32_t>(host_round.anchors));
+    EXPECT_EQ((std::vector<int32_t>{1, 2}), toVec<int32_t>(host_round.committed_ends));
+
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testDSparkW5VerifiesAndCommitsOnlyTheProposalPrefix) {
