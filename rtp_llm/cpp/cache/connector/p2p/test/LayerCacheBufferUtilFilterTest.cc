@@ -122,6 +122,22 @@ TEST_F(LayerCacheBufferUtilFilterTest, RouteProjectionRejectsNullBlock) {
     EXPECT_NE(results.status().ToString().find("cache_key=101 block_id=-1"), std::string::npos);
 }
 
+TEST_F(LayerCacheBufferUtilFilterTest, CheckpointRestoresLastKeyIntoCommittedSsmBank) {
+    for (const auto layout : {LinearStateLayout::SINGLE_SSM, LinearStateLayout::DOUBLE_BUFFER_SSM}) {
+        const std::vector<int32_t> banks = layout == LinearStateLayout::SINGLE_SSM
+                                               ? std::vector<int32_t>{17} : std::vector<int32_t>{17, 23};
+        auto resource = makeResource(1, 1, {0}, {CacheGroupType::LINEAR}, banks, {101, 102, 103, 104});
+        auto group = topology_->group("group0");
+        group.policy.group_type = CacheGroupType::REQUEST_STATE;
+        group.policy.linear_state_layout = layout;
+        auto restored = LayerCacheBufferUtil::convertLayerTagForRoute(resource, group, 0, {3}, 0, 1, 1);
+        ASSERT_TRUE(restored.ok()) << restored.status().ToString();
+        ASSERT_NE(restored.value(), nullptr);
+        EXPECT_EQ(restored.value()->getBlockId(104), 17);
+        EXPECT_FALSE(LayerCacheBufferUtil::convertLayerTagForRoute(resource, group, 0, {2}, 0, 1, 1).ok());
+    }
+}
+
 TEST_F(LayerCacheBufferUtilFilterTest, SwaPhysicalTailMatchesPublicationForCpFourToOne) {
     for (size_t key_count : {280u, 281u, 282u, 283u}) {
         SCOPED_TRACE(key_count);

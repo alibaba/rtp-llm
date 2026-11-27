@@ -93,7 +93,8 @@ ErrorInfo P2PWorkerDecodeRead::buildRecvTasks(const P2PWorkerRoutePlan&         
             return fail_registration("read: route=" + std::to_string(route.route_id) + " tag=" + route.cache_tag
                                      + " has no layer buffers, unique_key=" + unique_key);
         }
-        const auto*  spec = config_.topology ? config_.topology->group(route.cache_tag).spec.get() : nullptr;
+        const auto& local_tag = route.storage_tag.empty() ? route.cache_tag : route.storage_tag;
+        const auto* spec = config_.topology ? config_.topology->group(local_tag).spec.get() : nullptr;
         const size_t payload_bytes =
             route.slice_payload_bytes != 0 ? route.slice_payload_bytes : (spec ? spec->k_block_payload_bytes() : 0);
 
@@ -103,7 +104,7 @@ ErrorInfo P2PWorkerDecodeRead::buildRecvTasks(const P2PWorkerRoutePlan&         
                                          + " has a null layer buffer, unique_key=" + unique_key);
             }
             const int layer_id = layer_cache_buffer->getLayerId();
-            if (route.cache_tag != layer_cache_buffer->cacheTag()) {
+            if (local_tag != layer_cache_buffer->cacheTag()) {
                 return fail_registration("read: route=" + std::to_string(route.route_id) + " tag=" + route.cache_tag
                                          + " layer=" + std::to_string(layer_id)
                                          + ": layer buffer tag does not match route");
@@ -145,7 +146,7 @@ ErrorInfo P2PWorkerDecodeRead::buildRecvTasks(const P2PWorkerRoutePlan&         
             // key 由编排层签发的 route_id + plan digest 命名 —— 两侧不做任何独立推导。
             const std::string route_layer_key = P2PKeyUtil::makeRouteLayerKey(unique_key,
                                                                               config_.global_layer_begin + layer_id,
-                                                                              layer_cache_buffer->cacheTag(),
+                                                                              route.cache_tag,
                                                                               route.route_id,
                                                                               worker_plan.plan_digest);
 

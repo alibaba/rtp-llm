@@ -52,6 +52,31 @@ public:
             if (auto mha_spec = std::dynamic_pointer_cast<const MHAKVCacheSpec>(group.spec)) {
                 g.global_kv_heads = mha_spec->globalKvHeads();
             }
+            const auto state = group.policy.linear_state_layout;
+            if (state == LinearStateLayout::SPLIT_REPLAY) {
+                continue;  // Request-local draft workspace is never handed off.
+            }
+            if (state == LinearStateLayout::SPLIT_EXPORT || state == LinearStateLayout::SPLIT_CONV
+                || state == LinearStateLayout::SINGLE_SSM || state == LinearStateLayout::DOUBLE_BUFFER_SSM) {
+                // Describe the TP-local checkpoint on the wire, independent of D's allocator rows.
+                auto add_state = [&](const std::string& tag, size_t bytes) {
+                    ShardLayout::GroupLayout wire;
+                    wire.policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+                    wire.spec_type = KVCacheSpecType::LinearAttention;
+                    wire.seq_size_per_block = g.seq_size_per_block;
+                    wire.kv_block_stride_bytes = wire.k_block_payload_bytes = bytes;
+                    layout.groups.emplace(tag, wire);
+                };
+                if (state == LinearStateLayout::SPLIT_EXPORT) {
+                    add_state("linear.ssm", group.spec->k_block_size_bytes());
+                    add_state("linear.conv", group.spec->v_block_size_bytes());
+                    // Keep packed publication available to a legacy decode allocator.
+                } else {
+                    add_state(state == LinearStateLayout::SPLIT_CONV ? "linear.conv" : "linear.ssm",
+                              g.kv_block_stride_bytes);
+                    continue;
+                }
+            }
             layout.groups[group.tag] = g;
         }
 
@@ -65,6 +90,21 @@ public:
             g.pre_sliced = is_prefill_role && layout.effectiveSlice(tag) != CpBlockSliceMode::NONE;
         }
         return layout;
+    }
+
+    static std::string localTag(const CacheTopology& topology, const std::string& wire) {
+        if (wire == "linear.ssm" || wire == "linear.conv") {
+            for (const auto& group : topology.groups()) {
+                const auto state = group.policy.linear_state_layout;
+                if (state == LinearStateLayout::SPLIT_EXPORT
+                    || (wire == "linear.conv" && state == LinearStateLayout::SPLIT_CONV)
+                    || (wire == "linear.ssm" && (state == LinearStateLayout::SINGLE_SSM
+                                                 || state == LinearStateLayout::DOUBLE_BUFFER_SSM))) {
+                    return group.tag;
+                }
+            }
+        }
+        return wire;
     }
 
     /// @brief 由本端布局推导对端布局（跨端协议零改动的落点，见设计文档 §3.2）。
