@@ -136,6 +136,45 @@ TEST(CacheTopologyTest, PhysicalGroupResolvesMultipleMtpModuleLayerRanges) {
     EXPECT_ANY_THROW((void)config.physicalGroupForLayer(5, "full"));
 }
 
+TEST(CacheTopologyTest, M3ProDSpARKWindowHasDraftLayersAndSeparateCapacity) {
+    CacheConfig target;
+    target.layer_num = 2;
+    target.setTopology({makeGroup("m3pro_kv"), makeGroup("m3pro_index_k")},
+                       {{0, {"m3pro_kv", "m3pro_index_k"}}, {1, {"m3pro_kv", "m3pro_index_k"}}});
+    auto window = makeGroup("m3pro_dspark_window", CacheGroupType::SWA);
+    window.policy.sliding_window_size = 2048;
+    window.policy.active_tail_blocks = 129;
+    window.policy.explicit_block_num = 2112;
+    window.block_num = 2112;
+    CacheConfig draft;
+    draft.layer_num = 2;
+    draft.setTopology({window}, {{0, {window.tag}}, {1, {window.tag}}});
+
+    const auto child = target.mergeMTPModule(draft, 0, target.layer_num);
+    target.mtp_sub_configs.push_back(child);
+    EXPECT_EQ(target.groupTags(), (std::vector<std::string>{"m3pro_kv", "m3pro_index_k", window.tag}));
+    EXPECT_EQ(target.layerIdsForGroup("m3pro_kv"), (std::vector<int>{0, 1}));
+    EXPECT_EQ(target.layerIdsForGroup(window.tag), (std::vector<int>{2, 3}));
+    EXPECT_EQ(child->groupTags(), target.groupTags());
+    EXPECT_EQ(child->layerIdsForGroup(window.tag), (std::vector<int>{0, 1}));
+    EXPECT_EQ(target.group(window.tag).block_num, 2112u);
+    EXPECT_EQ(target.group("m3pro_kv").block_num, 16u);
+    EXPECT_EQ(&target.physicalGroupForLayer(2, window.tag), &child->group(window.tag));
+}
+
+TEST(CacheTopologyTest, M3ProDSpARKWindowRequiresSlidingWindowPolicy) {
+    CacheConfig target;
+    target.layer_num = 1;
+    target.setTopology({makeGroup("m3pro_kv")}, {{0, {"m3pro_kv"}}});
+    CacheConfig draft;
+    draft.layer_num = 1;
+    draft.setTopology({makeGroup("m3pro_dspark_window", CacheGroupType::SWA)},
+                      {{0, {"m3pro_dspark_window"}}});
+    const auto original = target.topologyPtr();
+    EXPECT_ANY_THROW(target.mergeMTPModule(draft, 0, target.layer_num));
+    EXPECT_EQ(target.topologyPtr(), original);
+}
+
 TEST(CacheTopologyTest, GroupTagsKeepConstructionOrderAndStableStorage) {
     auto        topology = CacheTopology::create({makeGroup("zeta"), makeGroup("alpha")}, {{0, {"alpha", "zeta"}}});
     const auto& tags     = topology->groupTags();

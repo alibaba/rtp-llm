@@ -103,6 +103,7 @@ private:
     kmonitor::MetricsReporterPtr                  metrics_reporter_;
     std::unique_ptr<ProposeModelEngineInitParams> propose_params_;
     StepWindowProfiler                            step_profiler_;
+    uint64_t                                      decode_window_step_sequence_ = 0;
     int                                           reserve_step_ = 0;
 };
 

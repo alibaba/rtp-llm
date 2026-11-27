@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
 #include <limits>
 #include <optional>
 #include <string>
@@ -381,6 +383,22 @@ struct SpeculativeExecutionConfig {
     bool        sp_dspark_sample_from_anchor = true;
     std::string to_string() const;
     size_t      speculativeReserveStep() const;
+
+    // DSpARK can score a prefix of its fixed-width proposals. The target and
+    // commit graphs use this row count; the proposal graph keeps the trained width.
+    int64_t dsparkTargetVerifyWidth() const {
+        const auto full_width = gen_num_per_cycle + 1;
+        const char* value = std::getenv("RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH");
+        if (type != SP_TYPE_DSPARK || !value || !*value) {
+            return full_width;
+        }
+        char* end = nullptr;
+        const auto width = std::strtol(value, &end, 10);
+        if (end == value || *end || width < 2 || width > full_width) {
+            throw std::invalid_argument("RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH must be in [2, gen_num_per_cycle + 1]");
+        }
+        return width;
+    }
 
     // Helper functions for enum conversion
     static SpeculativeType from_string(const std::string& str);

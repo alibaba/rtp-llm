@@ -1304,7 +1304,14 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                                                 layer_id);
 
                         for (const auto& tag : mtp_layer_tags) {
-                            auto request_key      = makeTaggedRequestKey(load_context.request_id, layer_id, tag);
+                            const bool draft_window = tag == "m3pro_dspark_window";
+                            if (draft_window) {
+                                RTP_LLM_CHECK_WITH_INFO(mtp_model_id == 0 && load_context.reuse_block_size == 0,
+                                                        "DSpARK draft window handoff requires a cold load in module 0");
+                            }
+                            // The producer still publishes full draft pages under m3pro_kv.
+                            const std::string wire_tag = draft_window ? "m3pro_kv" : tag;
+                            auto request_key = makeTaggedRequestKey(load_context.request_id, layer_id, wire_tag);
                             auto load_layer_cache = std::make_shared<RequestBlockBuffer>(
                                 std::to_string(load_context.request_id), request_key);
 
@@ -1318,13 +1325,14 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                                 cacheKeysPerPhysicalBlock(mtp_cache_cfg.topology().group(tag).seqSizePerBlock(),
                                                           mtp_cache_cfg.seq_size_per_block);
 
-                            if (!shouldLoadGroupFromPeer(mtp_cache_cfg, group_type, tag, i)) {
+                            const auto wire_group_type = draft_window ? CacheGroupType::FULL : group_type;
+                            if (!shouldLoadGroupFromPeer(mtp_cache_cfg, wire_group_type, tag, i)) {
                                 continue;
                             }
                             for (const auto& plan_pair : load_plan) {
                                 const size_t block_pos       = static_cast<size_t>(plan_pair.offset_index);
                                 const size_t cache_key_index = static_cast<size_t>(plan_pair.key_index);
-                                if (!shouldLoadBlockFromPeer(group_type, block_pos, i)) {
+                                if (!shouldLoadBlockFromPeer(wire_group_type, block_pos, i)) {
                                     continue;
                                 }
                                 markCacheKeyRange(required_cache_key_counts,
@@ -1336,7 +1344,7 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                                     continue;
                                 }
                                 auto cache_key = makeCacheKey(
-                                    model_id, std::to_string(load_context.cache_keys[cache_key_index]), layer_id, tag);
+                                    model_id, std::to_string(load_context.cache_keys[cache_key_index]), layer_id, wire_tag);
                                 const bool mtp_use_mla = mtp_cache_cfg.use_mla;
                                 const bool mtp_use_kv_key_prefix =
                                     mtp_use_mla || mtp_use_opaque_kv_store || mtp_use_hybrid;

@@ -783,6 +783,16 @@ void NormalEngine::initializeAndPublishCacheManager(ResourceContext&            
 
 void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) {
     normalizeSystemPromptCacheConfig();
+#if USING_CUDA
+    const char* release_unused = std::getenv("RTP_LLM_M3PRO_DSPARK_TRIM_BEFORE_KV");
+    if (pd_sep_config.role_type == RoleType::DECODE && sp_config.type == SP_TYPE_DSPARK
+        && !warm_up_result && release_unused != nullptr && std::strcmp(release_unused, "1") == 0) {
+        const auto before = getGpuExecStatus().device_memory_status.free_bytes;
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        const auto after = getGpuExecStatus().device_memory_status.free_bytes;
+        RTP_LLM_LOG_INFO("M3PRO_DSPARK_KV_TRIM free_before=%zu free_after=%zu", before, after);
+    }
+#endif
     const bool use_device_malloc_block_pool = shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config);
     const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
                                                   &propose_params_->getEngineInitParams().model_config_ :
@@ -996,6 +1006,10 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
 
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
+    const bool trace_decode_window = pd_sep_config.role_type == RoleType::DECODE
+                                     && sp_config.type == SP_TYPE_DSPARK && parallelism_config.tp_rank == 0
+                                     && MtpBatchStreamProcessor::decodeWindowTraceEnabled();
+    const auto window_sequence = trace_decode_window ? ++decode_window_step_sequence_ : 0;
     while (pause_) {
         // wait 50ms if system paused.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1036,6 +1050,9 @@ absl::Status NormalEngine::step() try {
         }
     }
 
+    const bool trace_this_step = trace_decode_window && !step_profiler_.enabled()
+                                 && (streams.size() == 16 || streams.size() == 24);
+
     {
         // NormalExecutor drives startStep/finishStep via callbacks; MtpExecutor
         // has no callbacks yet, so bracket the propose path here on the engine
@@ -1056,8 +1073,18 @@ absl::Status NormalEngine::step() try {
     // without this gate the gauge gets diluted to ~0 by idle iterations.
     if (parallelism_config.tp_rank == 0 && !streams.empty()) {
         RTP_LLM_PROFILE_SCOPE("engine.normal.report_metrics_work");
-        auto step_latency = autil::TimeUtility::currentTimeInMicroSeconds() - step_begin_time_us;
-        reportMetrics({step_latency});
+        const auto step_end_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        reportMetrics({step_end_us - step_begin_time_us});
+        if (trace_this_step && status.ok()) {
+            RTP_LLM_LOG_INFO(
+                "M3PRO_DECODE_STEP rank=%ld seq=%llu schedule_us=%ld begin_us=%ld end_us=%ld batch=%zu",
+                parallelism_config.dp_rank,
+                static_cast<unsigned long long>(window_sequence),
+                tps_schedule_time_us,
+                step_begin_time_us,
+                step_end_us,
+                streams.size());
+        }
     }
 
     return status;

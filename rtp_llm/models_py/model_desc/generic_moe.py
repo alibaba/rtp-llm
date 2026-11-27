@@ -212,8 +212,12 @@ class GenericMoeLayer(nn.Module):
         return shared_expert_output
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self._forward_with_router_logits(hidden_states, self.gate(hidden_states))
+
+    def _forward_with_router_logits(
+        self, hidden_states: torch.Tensor, router_logits: torch.Tensor
+    ) -> torch.Tensor:
         num_tokens, _ = hidden_states.shape
-        router_logits = self.gate(hidden_states)
 
         topk_weights = torch.empty(
             (num_tokens, self.top_k),

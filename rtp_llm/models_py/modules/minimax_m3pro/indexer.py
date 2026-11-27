@@ -1,8 +1,10 @@
-"""Per-index-head block selection for MiniMax-M3Pro's Q4/K4 indexer."""
+"""Block selection for MiniMax-M3Pro's Q4/K4 indexer."""
 
 from __future__ import annotations
 
 from typing import NamedTuple, Optional
+
+import os
 
 import torch
 import triton
@@ -18,6 +20,21 @@ from rtp_llm.models_py.modules.minimax_m3pro.cache_codec import (
     _e2m1_to_float,
     _round_e2m1,
 )
+from rtp_llm.models_py.modules.minimax_m3pro.lookahead import (
+    INDEX_CENTROIDS,
+    reduce_centroid_block_scores,
+)
+
+_DECODE_VERIFY_SCORE = os.environ.get("M3PRO_DECODE_VERIFY_SCORE", "")
+if _DECODE_VERIFY_SCORE not in ("", "fp16", "nvfp4"):
+    raise ValueError("M3PRO_DECODE_VERIFY_SCORE must be fp16 or nvfp4")
+if _DECODE_VERIFY_SCORE == "nvfp4":
+    from .quad_query_native import quad_query_scores_out
+elif _DECODE_VERIFY_SCORE:
+    from .quad_query import quad_query_scores_out
+
+_reported_decode_score_shapes = set()
+
 
 INDEX_HEADS = 16
 TOPK_BLOCKS = 128
@@ -32,6 +49,7 @@ except (ImportError, OSError):
 
 _INDEX_DIM = tl.constexpr(INDEX_DIM)
 _INDEX_HEADS = tl.constexpr(INDEX_HEADS)
+_INDEX_CENTROIDS = tl.constexpr(INDEX_CENTROIDS)
 _INDEX_GROUP_SIZE = tl.constexpr(INDEX_GROUP_SIZE)
 _INDEX_PAYLOAD_BYTES = tl.constexpr(INDEX_PAYLOAD_BYTES)
 _INDEX_SCALE_BYTES = tl.constexpr(INDEX_SCALE_BYTES)
@@ -75,6 +93,57 @@ def _quantize_query_kernel(values, payload, scales, rows: tl.constexpr):
 
 
 @triton.jit
+def _pool_index_heads_to_q4(index_q, compress_query, out_payload, out_scales):
+    row = tl.program_id(0).to(tl.int64)
+    centroid = tl.program_id(1).to(tl.int64)
+    channels = tl.arange(0, 128)
+    head = centroid * 4 + tl.arange(0, 4)
+    q = tl.load(index_q + (row * 16 + head[:, None]) * 128 + channels[None, :]).to(tl.float32)
+    query = tl.load(compress_query + channels).to(tl.float32)
+    logits = tl.sum(q * query[None, :], axis=1) * (128**-0.5)
+    logits -= tl.max(logits, axis=0)
+    weights = tl.exp(logits)
+    weights /= tl.sum(weights, axis=0)
+    pooled = tl.sum(q * weights[:, None], axis=0)
+    # Preserve the BF16 store/reload boundary of the original two kernels.
+    groups = pooled.to(tl.bfloat16).to(tl.float32).reshape((8, 16))
+    maximum = tl.maximum(tl.max(tl.abs(groups), axis=1), 6.0 * (2.0**-9))
+    scale = (maximum / 6.0).to(tl.float8e4nv, fp_downcast_rounding="rtne")
+    normalized = tl.minimum(
+        tl.maximum(tl.div_rn(groups, scale.to(tl.float32)[:, None]), -6.0), 6.0
+    ).reshape((128,))
+    codes = _round_e2m1(normalized).reshape((64, 2))
+    even, odd = tl.split(codes)
+    index = row * 4 + centroid
+    tl.store(out_payload + index * 64 + tl.arange(0, 64), even | (odd << 4))
+    tl.store(out_scales + index * 8 + tl.arange(0, 8), scale.to(tl.uint8, bitcast=True))
+
+
+@triton.jit
+def _softmax_pool_index_heads_kernel(index_q, compress_query, out):
+    row = tl.program_id(0).to(tl.int64)
+    centroid = tl.program_id(1).to(tl.int64)
+    group_head = tl.arange(0, 4)
+    channels = tl.arange(0, _INDEX_DIM)
+    head = centroid * 4 + group_head
+    q = tl.load(
+        index_q
+        + (row * _INDEX_HEADS + head[:, None]) * _INDEX_DIM
+        + channels[None, :]
+    ).to(tl.float32)
+    query = tl.load(compress_query + channels).to(tl.float32)
+    logits = tl.sum(q * query[None, :], axis=1) * (_INDEX_DIM**-0.5)
+    logits -= tl.max(logits, axis=0)
+    weights = tl.exp(logits)
+    weights /= tl.sum(weights, axis=0)
+    pooled = tl.sum(q * weights[:, None], axis=0)
+    tl.store(
+        out + (row * _INDEX_CENTROIDS + centroid) * _INDEX_DIM + channels,
+        pooled,
+    )
+
+
+@triton.jit
 def _block_score_kernel(
     q_payload,
     q_scales,
@@ -91,10 +160,12 @@ def _block_score_kernel(
     num_pages,
     num_requests,
     num_blocks,
+    query_heads: tl.constexpr,
     qk_scale: tl.constexpr,
     init_blocks: tl.constexpr,
     local_blocks: tl.constexpr,
     blocks_per_program: tl.constexpr,
+    program_stride: tl.constexpr,
 ):
     query = tl.program_id(0).to(tl.int64)
     first_block = tl.program_id(1) * blocks_per_program
@@ -110,19 +181,31 @@ def _block_score_kernel(
     )
     visible_tokens = tl.maximum(tl.minimum(query_position + 1, sequence_length), 0)
     visible_blocks = (visible_tokens + _PAGE_SIZE - 1) // _PAGE_SIZE
+    # The graph-captured table is sized for the maximum context.  Bound the
+    # launch grid and let each program walk strided chunks on device.  Programs
+    # outside the visible prefix return immediately; long contexts still cover
+    # every logical block without a host read or a graph-unsafe shape change.
+    if first_block >= visible_blocks:
+        return
     local_start = tl.maximum(visible_blocks - local_blocks, 0)
 
-    heads = tl.arange(0, _INDEX_HEADS)
+    # A four-column K@Q tile underutilizes the tensor core on current CUDA
+    # targets.  Repeat the four semantic centroids to a 16-column MMA tile and
+    # store only the first four results.  This preserves scores exactly while
+    # trading redundant FLOPs for substantially better hardware utilization.
+    compute_heads: tl.constexpr = _INDEX_HEADS if query_heads == 4 else query_heads
+    heads = tl.arange(0, compute_heads)
+    q_heads = heads % query_heads
     channels = tl.arange(0, _INDEX_DIM)
     q_packed = tl.load(
         q_payload
-        + (query * _INDEX_HEADS + heads[None, :]) * _INDEX_PAYLOAD_BYTES
+        + (query * query_heads + q_heads[None, :]) * _INDEX_PAYLOAD_BYTES
         + channels[:, None] // 2
     )
     q_code = (q_packed.to(tl.int32) >> ((channels[:, None] % 2) * 4)) & 15
     q_scale_raw = tl.load(
         q_scales
-        + (query * _INDEX_HEADS + heads[None, :]) * _INDEX_SCALE_BYTES
+        + (query * query_heads + q_heads[None, :]) * _INDEX_SCALE_BYTES
         + channels[:, None] // _INDEX_GROUP_SIZE
     )
     q = (
@@ -130,67 +213,75 @@ def _block_score_kernel(
         * q_scale_raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
     ).to(tl.float16)
 
-    block = first_block + tl.arange(0, blocks_per_program)
-    block_valid = valid_batch & (block < num_blocks) & (block < visible_blocks)
-    physical_page = tl.load(
-        block_table + batch * table_stride + block,
-        mask=block_valid,
-        other=-1,
-    ).to(tl.int64)
-    block_valid &= (physical_page >= 0) & (physical_page < num_pages)
-    token_lane = tl.arange(0, _PAGE_SIZE)
-    page = tl.reshape(
-        physical_page[:, None] + tl.zeros((blocks_per_program, _PAGE_SIZE), tl.int64),
-        (blocks_per_program * _PAGE_SIZE,),
-    )
-    token_in_page = tl.reshape(
-        token_lane[None, :] + tl.zeros((blocks_per_program, _PAGE_SIZE), tl.int32),
-        (blocks_per_program * _PAGE_SIZE,),
-    )
-    logical_token = block[:, None] * _PAGE_SIZE + token_lane[None, :]
-    token_valid = tl.reshape(
-        block_valid[:, None] & (logical_token < visible_tokens),
-        (blocks_per_program * _PAGE_SIZE,),
-    )
-    safe_page = tl.where(token_valid, page, 0)
-    page_base = index_cache + safe_page[:, None] * (_PAGE_SIZE * _INDEX_ENTRY_BYTES)
-    packed = tl.load(
-        page_base
-        + token_in_page[:, None] * _INDEX_PAYLOAD_BYTES
-        + channels[None, :] // 2,
-        mask=token_valid[:, None],
-        other=0,
-    )
-    code = (packed.to(tl.int32) >> ((channels[None, :] % 2) * 4)) & 15
-    scale_raw = tl.load(
-        page_base
-        + _PAGE_SIZE * _INDEX_PAYLOAD_BYTES
-        + token_in_page[:, None] * _INDEX_SCALE_BYTES
-        + channels[None, :] // _INDEX_GROUP_SIZE,
-        mask=token_valid[:, None],
-        other=0,
-    )
-    k = (
-        _e2m1_to_float(code) * scale_raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    ).to(tl.float16)
-    token_scores = tl.dot(k, q, out_dtype=tl.float32) * qk_scale
-    token_scores = tl.where(token_valid[:, None], token_scores, float("-inf"))
-    scores = tl.max(
-        token_scores.reshape((blocks_per_program, _PAGE_SIZE, _INDEX_HEADS)),
-        axis=1,
-    )
-    forced_init = block[:, None] < init_blocks
-    forced_local = block[:, None] >= local_start
-    scores = tl.where(
-        block_valid[:, None] & forced_init,
-        1.0e30,
-        tl.where(block_valid[:, None] & forced_local, 1.0e29, scores),
-    )
-    tl.store(
-        out + query * out_stride_m + heads[None, :] * out_stride_h + block[:, None],
-        scores,
-        mask=block[:, None] < num_blocks,
-    )
+    while (first_block < num_blocks) & (first_block < visible_blocks):
+        block = first_block + tl.arange(0, blocks_per_program)
+        block_valid = valid_batch & (block < num_blocks) & (block < visible_blocks)
+        physical_page = tl.load(
+            block_table + batch * table_stride + block,
+            mask=block_valid,
+            other=-1,
+        ).to(tl.int64)
+        block_valid &= (physical_page >= 0) & (physical_page < num_pages)
+        token_lane = tl.arange(0, _PAGE_SIZE)
+        page = tl.reshape(
+            physical_page[:, None]
+            + tl.zeros((blocks_per_program, _PAGE_SIZE), tl.int64),
+            (blocks_per_program * _PAGE_SIZE,),
+        )
+        token_in_page = tl.reshape(
+            token_lane[None, :]
+            + tl.zeros((blocks_per_program, _PAGE_SIZE), tl.int32),
+            (blocks_per_program * _PAGE_SIZE,),
+        )
+        logical_token = block[:, None] * _PAGE_SIZE + token_lane[None, :]
+        token_valid = tl.reshape(
+            block_valid[:, None] & (logical_token < visible_tokens),
+            (blocks_per_program * _PAGE_SIZE,),
+        )
+        safe_page = tl.where(token_valid, page, 0)
+        page_base = index_cache + safe_page[:, None] * (_PAGE_SIZE * _INDEX_ENTRY_BYTES)
+        packed = tl.load(
+            page_base
+            + token_in_page[:, None] * _INDEX_PAYLOAD_BYTES
+            + channels[None, :] // 2,
+            mask=token_valid[:, None],
+            other=0,
+        )
+        code = (packed.to(tl.int32) >> ((channels[None, :] % 2) * 4)) & 15
+        scale_raw = tl.load(
+            page_base
+            + _PAGE_SIZE * _INDEX_PAYLOAD_BYTES
+            + token_in_page[:, None] * _INDEX_SCALE_BYTES
+            + channels[None, :] // _INDEX_GROUP_SIZE,
+            mask=token_valid[:, None],
+            other=0,
+        )
+        k = (
+            _e2m1_to_float(code)
+            * scale_raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        ).to(tl.float16)
+        token_scores = tl.dot(k, q, out_dtype=tl.float32) * qk_scale
+        token_scores = tl.where(token_valid[:, None], token_scores, float("-inf"))
+        scores = tl.max(
+            token_scores.reshape((blocks_per_program, _PAGE_SIZE, compute_heads)),
+            axis=1,
+        )
+        forced_init = block[:, None] < init_blocks
+        forced_local = block[:, None] >= local_start
+        scores = tl.where(
+            block_valid[:, None] & forced_init,
+            1.0e30,
+            tl.where(block_valid[:, None] & forced_local, 1.0e29, scores),
+        )
+        tl.store(
+            out
+            + query * out_stride_m
+            + heads[None, :] * out_stride_h
+            + block[:, None],
+            scores,
+            mask=(block[:, None] < num_blocks) & (heads[None, :] < query_heads),
+        )
+        first_block += program_stride
 
 
 @triton.jit
@@ -208,15 +299,16 @@ def quantize_index_q(
     payload_out: Optional[torch.Tensor] = None,
     scale_out: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``[queries,16,128]`` BF16/FP16 index queries to Q4."""
+    """Quantize ``[queries,heads,128]`` BF16/FP16 index queries to Q4."""
     if (
         not values.is_cuda
         or values.ndim != 3
-        or tuple(values.shape[1:]) != (INDEX_HEADS, INDEX_DIM)
+        or values.shape[1] not in (4, INDEX_HEADS)
+        or values.shape[2] != INDEX_DIM
         or values.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         or not values.is_contiguous()
     ):
-        raise ValueError("index Q must be CUDA BF16/FP16/FP32 [queries,16,128]")
+        raise ValueError("index Q must be CUDA BF16/FP16/FP32 [queries,4|16,128]")
     payload_shape = (*values.shape[:2], INDEX_PAYLOAD_BYTES)
     scale_shape = (*values.shape[:2], INDEX_SCALE_BYTES)
     if payload_out is None:
@@ -230,21 +322,71 @@ def quantize_index_q(
         or payload_out.dtype != torch.uint8
         or not payload_out.is_contiguous()
     ):
-        raise ValueError("payload_out must be uint8 [queries,16,64]")
+        raise ValueError("payload_out must be uint8 [queries,heads,64]")
     if (
         scale_out.shape != scale_shape
         or scale_out.dtype != torch.uint8
         or not scale_out.is_contiguous()
     ):
-        raise ValueError("scale_out must be uint8 [queries,16,8]")
+        raise ValueError("scale_out must be uint8 [queries,heads,8]")
     if payload_out.device != values.device or scale_out.device != values.device:
         raise ValueError("index Q outputs must share the input device")
-    rows = values.shape[0] * INDEX_HEADS
+    rows = values.shape[0] * values.shape[1]
     if rows:
         _quantize_query_kernel[(rows,)](
             values, payload_out, scale_out, rows=rows, num_warps=4
         )
     return payload_out, scale_out
+
+
+def quantize_pooled_index_q(
+    index_q: torch.Tensor, compress_query: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pool four BF16 index heads per centroid and emit packed Q4."""
+    rows = index_q.shape[0]
+    payload = torch.empty((rows, INDEX_CENTROIDS, INDEX_PAYLOAD_BYTES),
+                          dtype=torch.uint8, device=index_q.device)
+    scales = torch.empty((rows, INDEX_CENTROIDS, INDEX_SCALE_BYTES),
+                         dtype=torch.uint8, device=index_q.device)
+    _pool_index_heads_to_q4[(rows, INDEX_CENTROIDS)](
+        index_q, compress_query, payload, scales, num_warps=4
+    )
+    return payload, scales
+
+
+def softmax_pool_index_heads_out(
+    index_q: torch.Tensor,
+    compress_query: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Allocation-free CUDA implementation of the inferred 16-to-4 pooling."""
+    if (
+        not index_q.is_cuda
+        or index_q.ndim != 3
+        or tuple(index_q.shape[1:]) != (INDEX_HEADS, INDEX_DIM)
+        or index_q.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or not index_q.is_contiguous()
+    ):
+        raise ValueError("index_q must be contiguous CUDA [queries,16,128]")
+    if (
+        compress_query.shape != (INDEX_DIM,)
+        or compress_query.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or compress_query.device != index_q.device
+        or not compress_query.is_contiguous()
+    ):
+        raise ValueError("compress_query must be contiguous CUDA [128]")
+    if (
+        out.shape != (index_q.shape[0], INDEX_CENTROIDS, INDEX_DIM)
+        or out.dtype != index_q.dtype
+        or out.device != index_q.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError("out must match contiguous [queries,4,128] on the Q device")
+    if index_q.shape[0]:
+        _softmax_pool_index_heads_kernel[(index_q.shape[0], INDEX_CENTROIDS)](
+            index_q, compress_query, out, num_warps=4
+        )
+    return out
 
 
 def index_block_scores_out(
@@ -260,13 +402,19 @@ def index_block_scores_out(
     qk_scale: float = INDEX_DIM**-0.5,
     init_blocks: int = 1,
     local_blocks: int = 9,
+    native_prefill: bool = False,
 ) -> torch.Tensor:
-    """Write scores ``[queries,16,logical_blocks]`` without allocations."""
+    """Write per-centroid scores or native shared Prefill scores into out."""
     queries = q_payload.shape[0]
-    if q_payload.shape != (queries, INDEX_HEADS, INDEX_PAYLOAD_BYTES):
-        raise ValueError("q_payload must be [queries,16,64]")
-    if q_scales.shape != (queries, INDEX_HEADS, INDEX_SCALE_BYTES):
-        raise ValueError("q_scales must be [queries,16,8]")
+    query_heads = q_payload.shape[1] if q_payload.ndim == 3 else 0
+    if query_heads not in (4, INDEX_HEADS) or q_payload.shape != (
+        queries,
+        query_heads,
+        INDEX_PAYLOAD_BYTES,
+    ):
+        raise ValueError("q_payload must be [queries,4|16,64]")
+    if q_scales.shape != (queries, query_heads, INDEX_SCALE_BYTES):
+        raise ValueError("q_scales must be [queries,heads,8]")
     if q_payload.dtype != torch.uint8 or q_scales.dtype != torch.uint8:
         raise TypeError("Q4 query payload and scales must be uint8")
     if not q_payload.is_contiguous() or not q_scales.is_contiguous():
@@ -282,12 +430,16 @@ def index_block_scores_out(
         raise ValueError("block_table must be a 2-D integer tensor")
     if block_table.stride(1) != 1:
         raise ValueError("block_table must be contiguous in its block dimension")
-    if (
-        out.shape != (queries, INDEX_HEADS, block_table.shape[1])
-        or out.dtype != torch.float32
-    ):
-        raise ValueError("out must be FP32 [queries,16,logical_blocks]")
-    if out.stride(2) != 1:
+    if native_prefill and query_heads != INDEX_CENTROIDS:
+        raise ValueError("native Prefill score requires four query centroids")
+    expected_shape = (
+        (queries, block_table.shape[1])
+        if native_prefill
+        else (queries, query_heads, block_table.shape[1])
+    )
+    if out.shape != expected_shape or out.dtype != torch.float32:
+        raise ValueError(f"out must be FP32 with shape {expected_shape}")
+    if out.stride(-1) != 1:
         raise ValueError("out must be contiguous in its block dimension")
     for tensor, size, name in (
         (query_batch_ids, queries, "query_batch_ids"),
@@ -315,11 +467,68 @@ def index_block_scores_out(
         not tensor.is_cuda or tensor.device != q_payload.device for tensor in tensors
     ):
         raise ValueError("all indexer tensors must share one CUDA device")
+    if native_prefill:
+        from .quad_query_native import quad_query_scores_out as score_prefill
+
+        return score_prefill(
+            q_payload,
+            q_scales,
+            index_cache,
+            block_table,
+            query_batch_ids,
+            query_positions,
+            sequence_lengths,
+            out,
+            qk_scale=qk_scale,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            blocks_per_program=8,
+            num_warps=4,
+            query_tile=8,
+            query_group=8,
+            native_nvfp4=True,
+        )
+    if _DECODE_VERIFY_SCORE and query_heads == INDEX_CENTROIDS and queries in (80, 120):
+        capability = torch.cuda.get_device_capability(q_payload.device)
+        table_shape = tuple(block_table.shape)
+        use_quad = (
+            table_shape[0] == queries // 5
+            and table_shape[1] in (5016, 5122)
+            and capability == (10, 3)
+        )
+        geometry = (queries, table_shape, tuple(block_table.stride()), capability, use_quad)
+        if geometry not in _reported_decode_score_shapes:
+            _reported_decode_score_shapes.add(geometry)
+            mode = _DECODE_VERIFY_SCORE if use_quad else "legacy"
+            print(f"M3PRO_DECODE_SCORE queries={queries} pages={table_shape} "
+                  f"stride={tuple(block_table.stride())} capability={capability} mode={mode}", flush=True)
+        if use_quad:
+            native = _DECODE_VERIFY_SCORE == "nvfp4"
+            options = {"native_nvfp4": True, "single_owner_fast_path": True} if native else {}
+            return quad_query_scores_out(
+                q_payload,
+                q_scales,
+                index_cache,
+                block_table,
+                query_batch_ids,
+                query_positions,
+                sequence_lengths,
+                out,
+                qk_scale=qk_scale,
+                init_blocks=init_blocks,
+                local_blocks=local_blocks,
+                blocks_per_program=8 if native else 16,
+                num_warps=4 if native else 8,
+                query_group=5,
+                **options,
+            )
     if queries and block_table.shape[1]:
         blocks_per_program = 16
-        _block_score_kernel[
-            (queries, triton.cdiv(block_table.shape[1], blocks_per_program))
-        ](
+        block_programs = min(
+            triton.cdiv(block_table.shape[1], blocks_per_program), 128
+        )
+        out.fill_(-float("inf"))
+        _block_score_kernel[(queries, block_programs)](
             q_payload,
             q_scales,
             index_cache,
@@ -335,10 +544,12 @@ def index_block_scores_out(
             index_cache.shape[0],
             block_table.shape[0],
             block_table.shape[1],
+            query_heads=query_heads,
             qk_scale=float(qk_scale),
             init_blocks=init_blocks,
             local_blocks=local_blocks,
             blocks_per_program=blocks_per_program,
+            program_stride=block_programs * blocks_per_program,
             num_warps=8,
             num_stages=1,
         )
@@ -366,12 +577,12 @@ def index_score_topk_out(
     if topk <= 0 or topk > scores_out.shape[-1]:
         raise ValueError("TopK output width must be in [1, logical_blocks]")
     if values_out.shape != expected_output_shape or values_out.dtype != torch.float32:
-        raise ValueError("values_out must be FP32 [queries,16,topk]")
+        raise ValueError("values_out must be FP32 [queries,heads,topk]")
     if indices_out.shape != expected_output_shape or indices_out.dtype not in (
         torch.int32,
         torch.int64,
     ):
-        raise ValueError("indices_out must be INT32 or INT64 [queries,16,topk]")
+        raise ValueError("indices_out must be INT32 or INT64 [queries,heads,topk]")
     if (
         not values_out.is_cuda
         or not indices_out.is_cuda
@@ -441,7 +652,7 @@ def index_score_topk(
     if topk <= 0:
         raise ValueError("topk must be positive")
     scores = torch.empty(
-        (q_payload.shape[0], INDEX_HEADS, block_table.shape[1]),
+        (q_payload.shape[0], q_payload.shape[1], block_table.shape[1]),
         dtype=torch.float32,
         device=q_payload.device,
     )
@@ -474,3 +685,184 @@ def index_score_topk(
     return IndexSelection(
         indices.to(torch.int32), values, scores if return_all_scores else None
     )
+
+
+def index_score_topk_shared(
+    q_payload: torch.Tensor,
+    q_scales: torch.Tensor,
+    index_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_batch_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    *,
+    topk: int = TOPK_BLOCKS,
+    init_blocks: int = 1,
+    local_blocks: int = 9,
+    return_all_scores: bool = False,
+    native_prefill: bool = False,
+) -> IndexSelection:
+    """Select one shared page set from four compressed index centroids."""
+    if q_payload.ndim != 3 or q_payload.shape[1] != INDEX_CENTROIDS:
+        raise ValueError("shared selection requires Q4 payload [queries,4,64]")
+    if topk <= 0:
+        raise ValueError("topk must be positive")
+    use_native_prefill = (
+        native_prefill
+        and q_payload.shape[0] == 12000
+        and block_table.ndim == 2
+        and block_table.shape[0] == 24
+        and block_table.shape[1] >= topk
+        and q_payload.is_cuda
+        and torch.cuda.get_device_capability(q_payload.device) == (10, 3)
+        and native_topk128_available()
+    )
+    score_shape = (
+        (q_payload.shape[0], block_table.shape[1])
+        if use_native_prefill
+        else (q_payload.shape[0], INDEX_CENTROIDS, block_table.shape[1])
+    )
+    score_buffer = torch.empty(
+        score_shape,
+        dtype=torch.float32,
+        device=q_payload.device,
+    )
+    index_block_scores_out(
+        q_payload,
+        q_scales,
+        index_cache,
+        block_table,
+        query_batch_ids,
+        query_positions,
+        sequence_lengths,
+        score_buffer,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        native_prefill=use_native_prefill,
+    )
+    scores = score_buffer if use_native_prefill else reduce_centroid_block_scores(score_buffer)
+    selected = min(topk, scores.shape[-1])
+    # D1a #3: the native fused Top-128 operator replaces the torch.topk
+    # 4-kernel mbtopk decomposition (one kernel per call, ~62 calls/step at
+    # decode). Guarded to the exact k=128 no-padding case; the generic
+    # torch.topk path remains for every other configuration.
+    if selected == topk and topk == TOPK_BLOCKS and native_topk128_available():
+        values = torch.empty(
+            (scores.shape[0], topk), dtype=torch.float32, device=scores.device
+        )
+        indices = torch.empty(
+            (scores.shape[0], topk), dtype=torch.int32, device=scores.device
+        )
+        _rtp_llm_ops.topk_v3_k128(
+            scores.view(-1, scores.shape[-1]),
+            indices.view(-1, topk),
+            values.view(-1, topk),
+            scores.shape[-1],
+        )
+    else:
+        values, indices = torch.topk(scores, selected, dim=-1, sorted=False)
+    if selected < topk:
+        pad = topk - selected
+        values = torch.cat(
+            (values, values.new_full((values.shape[0], pad), -float("inf"))), -1
+        )
+        indices = torch.cat(
+            (indices, indices.new_full((indices.shape[0], pad), -1)), -1
+        )
+    if values.numel():
+        _sanitize_topk_kernel[(values.shape[0],)](
+            values, indices, values.shape[0], topk=topk
+        )
+    return IndexSelection(
+        indices.to(torch.int32), values, scores if return_all_scores else None
+    )
+
+
+def index_score_topk_shared_out(
+    q_payload: torch.Tensor,
+    q_scales: torch.Tensor,
+    index_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_batch_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    centroid_scores_out: torch.Tensor,
+    scores_out: torch.Tensor,
+    values_out: torch.Tensor,
+    indices_out: torch.Tensor,
+    *,
+    init_blocks: int = 1,
+    local_blocks: int = 9,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocation-free shared selection for eager/CUDA-graph hot paths."""
+    queries = q_payload.shape[0]
+    logical_blocks = block_table.shape[1]
+    topk = indices_out.shape[-1]
+    score_capacity = scores_out.shape[1] if scores_out.ndim == 2 else 0
+    if q_payload.ndim != 3 or q_payload.shape[1] != INDEX_CENTROIDS:
+        raise ValueError("shared selection requires Q4 payload [queries,4,64]")
+    if centroid_scores_out.shape != (queries, INDEX_CENTROIDS, logical_blocks):
+        raise ValueError("centroid_scores_out must be FP32 [queries,4,blocks]")
+    if centroid_scores_out.dtype != torch.float32:
+        raise TypeError("centroid_scores_out must be FP32")
+    if (
+        scores_out.ndim != 2
+        or scores_out.shape[0] != queries
+        or score_capacity < max(logical_blocks, topk)
+        or scores_out.dtype != torch.float32
+    ):
+        raise ValueError(
+            "scores_out must be FP32 [queries,capacity] with capacity >= blocks,topk"
+        )
+    if values_out.shape != (queries, topk) or values_out.dtype != torch.float32:
+        raise ValueError("values_out must be FP32 [queries,topk]")
+    if indices_out.shape != (queries, topk) or indices_out.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError("indices_out must be INT32 or INT64 [queries,topk]")
+    outputs = (centroid_scores_out, scores_out, values_out, indices_out)
+    if any(
+        not tensor.is_cuda
+        or tensor.device != q_payload.device
+        or not tensor.is_contiguous()
+        for tensor in outputs
+    ):
+        raise ValueError("shared selection outputs must be contiguous on the Q device")
+    index_block_scores_out(
+        q_payload,
+        q_scales,
+        index_cache,
+        block_table,
+        query_batch_ids,
+        query_positions,
+        sequence_lengths,
+        centroid_scores_out,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+    )
+    scores_out.fill_(-float("inf"))
+    torch.amax(
+        centroid_scores_out,
+        dim=1,
+        out=scores_out[:, :logical_blocks],
+    )
+    if indices_out.dtype == torch.int32:
+        if topk != TOPK_BLOCKS or not native_topk128_available():
+            raise ValueError("INT32 TopK output requires the native Top128 operator")
+        _rtp_llm_ops.topk_v3_k128(
+            scores_out, indices_out, values_out, score_capacity
+        )
+    else:
+        torch.topk(
+            scores_out,
+            topk,
+            dim=-1,
+            sorted=False,
+            out=(values_out, indices_out),
+        )
+    if values_out.numel():
+        _sanitize_topk_kernel[(queries,)](
+            values_out, indices_out, queries, topk=topk
+        )
+    return indices_out, values_out

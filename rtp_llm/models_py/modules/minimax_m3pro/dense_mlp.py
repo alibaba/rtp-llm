@@ -8,7 +8,11 @@ from rtp_llm.models_py.modules.minimax_m3pro.mxfp8_linear import M3ProMXFP8Linea
 
 class M3ProDenseMLP(nn.Module):
     def __init__(
-        self, weights: dict, intermediate_size: int, alpha: float, limit: float
+        self,
+        weights: dict,
+        intermediate_size: int,
+        alpha: float,
+        limit: float,
     ):
         super().__init__()
         if alpha <= 0 or limit <= 0:
@@ -34,7 +38,12 @@ class M3ProDenseMLP(nn.Module):
         self.alpha = alpha
         self.limit = limit
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, skip_allreduce: bool = False
+    ) -> torch.Tensor:
         gate = self.gate(x).clamp(max=self.limit)
         up = self.up(x).clamp(min=-self.limit, max=self.limit)
+        # These checkpoint tensors are currently replicated, not TP-sharded.
+        # Accept GenericMoe's interface but never reduce identical full outputs.
+        del skip_allreduce
         return self.down(gate * torch.sigmoid(gate * self.alpha) * (up + 1))

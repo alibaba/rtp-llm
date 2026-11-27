@@ -1114,6 +1114,52 @@ TEST_F(MtpBatchStreamProcessorTest, testDSparkPrepareAndVerifyUsePerStreamDevice
               toVec<int32_t>(model_input.combo_position_ids));
 }
 
+TEST_F(MtpBatchStreamProcessorTest, testDSparkW5VerifiesAndCommitsOnlyTheProposalPrefix) {
+    constexpr int32_t proposal_width = 7;
+    constexpr int32_t verify_width   = 5;
+    autil::EnvGuard verify_width_env("RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH", "5");
+
+    ModelConfig                 model_config;
+    PDSepConfig                 pd_sep_config;
+    ProfilingDebugLoggingConfig profiling_debug_logging_config;
+    CacheConfig                 cache_config = makeProcessorCacheConfig();
+    SpeculativeExecutionConfig  sp_config;
+    model_config.max_seq_len                          = 2048;
+    model_config.attn_config.rope_config.index_factor = 1;
+    sp_config.type                    = SP_TYPE_DSPARK;
+    sp_config.gen_num_per_cycle       = proposal_width;
+    sp_config.sp_dspark_mask_token_id = 255;
+    MtpBatchStreamProcessor processor(
+        model_config, pd_sep_config, profiling_debug_logging_config, cache_config, sp_config, false);
+
+    auto options = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    MtpBatchStreamProcessor::DSparkRoundState round_state;
+    round_state.anchors        = torch::tensor({101, 201}, options);
+    round_state.committed_ends = torch::tensor({23, 37}, options);
+    round_state.position_bases = torch::tensor({{81}, {119}}, options);
+    auto proposals = torch::tensor({{11, 12, 13, 14, 15, 16, 17}, {21, 22, 23, 24, 25, 26, 27}}, options);
+    TensorHolder holder;
+    GptModelInputs proposal_input;
+    processor.prepareDSparkProposeModelInput(round_state, proposal_input, holder);
+    EXPECT_EQ((std::vector<int32_t>{proposal_width, proposal_width}), toVec<int32_t>(proposal_input.input_lengths));
+
+    GptModelInputs target_input;
+    processor.prepareDSparkTargetVerifyModelInput(round_state, target_input, proposals, holder);
+    EXPECT_EQ((std::vector<int32_t>{101, 11, 12, 13, 14, 201, 21, 22, 23, 24}),
+              toVec<int32_t>(target_input.combo_tokens));
+    EXPECT_EQ((std::vector<int32_t>{verify_width, verify_width}), toVec<int32_t>(target_input.input_lengths));
+    EXPECT_EQ((std::vector<int32_t>{23, 37}), toVec<int32_t>(target_input.prefix_lengths));
+    EXPECT_EQ((std::vector<int32_t>{81, 82, 83, 84, 85, 119, 120, 121, 122, 123}),
+              toVec<int32_t>(target_input.combo_position_ids));
+    EXPECT_TRUE(target_input.is_target_verify);
+
+    auto features = torch::ones({2 * verify_width, 16}, options.dtype(torch::kBFloat16));
+    auto verify_tokens = target_input.combo_tokens.clone();
+    processor.updateDecodePostDSparkCommitInput(target_input, features, 2);
+    EXPECT_TRUE(torch::equal(target_input.combo_tokens, verify_tokens));
+    EXPECT_TRUE(torch::equal(target_input.last_hidden_states, features));
+}
+
 TEST_F(MtpBatchStreamProcessorTest, testDSparkDecodeCommitPreservesDenseVerifyGeometry) {
     constexpr int32_t gamma = 3;
 

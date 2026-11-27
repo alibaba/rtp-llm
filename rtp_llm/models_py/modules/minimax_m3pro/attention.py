@@ -35,6 +35,49 @@ _TL_SPARSE_BLOCK_SIZE = tl.constexpr(16)
 
 
 @triton.jit
+def _plan_shared_prefill_pages(
+    BLOCK_TABLE,
+    SELECTED_BLOCKS,
+    QUERY_BATCH_IDS,
+    QUERY_POSITIONS,
+    SEQUENCE_LENGTHS,
+    PAGE_PLAN,
+    table_stride_b,
+    table_stride_page,
+    selected_stride_m,
+    selected_stride_k,
+    num_requests,
+    table_width,
+    num_pages,
+    TOPK: tl.constexpr,
+):
+    query = tl.program_id(0).to(tl.int64)
+    selected_idx = tl.arange(0, TOPK)
+    batch = tl.load(QUERY_BATCH_IDS + query).to(tl.int64)
+    valid_batch = (batch >= 0) & (batch < num_requests)
+    seq_len = tl.load(SEQUENCE_LENGTHS + batch, mask=valid_batch, other=0).to(tl.int64)
+    query_pos = tl.load(QUERY_POSITIONS + query).to(tl.int64)
+    visible_end = tl.minimum(query_pos + 1, seq_len)
+    logical = tl.load(
+        SELECTED_BLOCKS + query * selected_stride_m + selected_idx * selected_stride_k
+    ).to(tl.int64)
+    valid_logical = (logical >= 0) & (logical < table_width)
+    physical = tl.load(
+        BLOCK_TABLE + batch * table_stride_b + logical * table_stride_page,
+        mask=valid_batch & valid_logical,
+        other=-1,
+    ).to(tl.int64)
+    valid_page = valid_batch & valid_logical & (physical >= 0) & (physical < num_pages)
+    token_start = logical * _TL_SPARSE_BLOCK_SIZE
+    visible_tokens = tl.minimum(
+        tl.where(visible_end > token_start, visible_end - token_start, 0), _TL_SPARSE_BLOCK_SIZE
+    ).to(tl.int32)
+    # High bits encode the physical page, low five bits the visible token count.
+    descriptor = tl.where(valid_page & (visible_tokens > 0), (physical.to(tl.int32) << 5) | visible_tokens, 0)
+    tl.store(PAGE_PLAN + query * TOPK + selected_idx, descriptor)
+
+
+@triton.jit
 def _sparse_attention_kernel(
     Q,
     MAIN_CACHE,
@@ -45,6 +88,7 @@ def _sparse_attention_kernel(
     SEQUENCE_LENGTHS,
     Q_SCALE,
     K_SCALE,
+    PAGE_PLAN,
     OUT,
     q_stride_m,
     q_stride_h,
@@ -76,15 +120,36 @@ def _sparse_attention_kernel(
     Q_GROUP: tl.constexpr,
     V_TILE: tl.constexpr,
     INDEX_DTYPE: tl.constexpr,
+    HAS_PAGE_PLAN: tl.constexpr,
+    HEAD_GROUPS_CONTIGUOUS: tl.constexpr,
+    INTERLEAVE_QUERY_PAIRS: tl.constexpr,
+    TRIM_VALUE_PADDING: tl.constexpr,
 ):
-    query = tl.program_id(0)
-    q_group = tl.program_id(1)
-    groups_per_index_head: tl.constexpr = _TL_Q_HEADS_PER_INDEX_HEAD // Q_GROUP
-    index_head = q_group // groups_per_index_head
-    q_subgroup = q_group % groups_per_index_head
+    if HEAD_GROUPS_CONTIGUOUS:
+        groups: tl.constexpr = _TL_MAIN_Q_HEADS // Q_GROUP
+        block = tl.program_id(0)
+        if INTERLEAVE_QUERY_PAIRS:
+            query = (block // (groups * 2)) * 2 + block % 2
+            q_group = (block % (groups * 2)) // 2
+        else:
+            query = block // groups
+            q_group = block % groups
+    else:
+        query = tl.program_id(0)
+        q_group = tl.program_id(1)
+    if Q_GROUP > _TL_Q_HEADS_PER_INDEX_HEAD:
+        index_head = 0  # Shared selection has zero head stride.
+    else:
+        index_head = q_group // (_TL_Q_HEADS_PER_INDEX_HEAD // Q_GROUP)
     value_tile = tl.program_id(2)
     if query >= num_queries:
         return
+    # FIX (int64 query-row offsets, restored from the Oct 2026 optimization
+    # attention_reuse_k.py): production prefill reaches 160K queries; Q/OUT
+    # row offsets then exceed INT32 (160K*128*256), which wraps and faults.
+    # Keep every query-row address calculation in INT64 even when metadata
+    # tensors are INT32.
+    query = query.to(tl.int64)
 
     raw_batch = tl.load(QUERY_BATCH_IDS + query).to(INDEX_DTYPE)
     valid_batch = (raw_batch >= 0) & (raw_batch < num_requests)
@@ -95,7 +160,7 @@ def _sparse_attention_kernel(
     )
     visible_end = tl.minimum(query_pos + 1, seq_len)
     q_in_group = tl.arange(0, Q_GROUP)
-    q_head = index_head * _TL_Q_HEADS_PER_INDEX_HEAD + q_subgroup * Q_GROUP + q_in_group
+    q_head = q_group * Q_GROUP + q_in_group
     qk_d = tl.arange(0, BLOCK_QK)
     v_in_tile = tl.arange(0, V_TILE)
     v_d = value_tile * V_TILE + v_in_tile
@@ -117,75 +182,84 @@ def _sparse_attention_kernel(
     running_max = tl.full((Q_GROUP,), float("-inf"), tl.float32)
     running_sum = tl.zeros((Q_GROUP,), tl.float32)
     accumulator = tl.zeros((Q_GROUP, V_TILE), tl.float32)
+    if TRIM_VALUE_PADDING:
+        tail_d = 128 + tl.arange(0, 64)
+        tail_accumulator = tl.zeros((Q_GROUP, 64), tl.float32)
 
     # Keep this as a loop in generated code.  Unrolling the production TopK=128
     # case makes cold Triton compilation take minutes and bloats the kernel.
     for selected_idx in range(0, TOPK):
-        sparse_block = tl.load(
-            SELECTED_BLOCKS
-            + query * selected_stride_m
-            + index_head * selected_stride_h
-            + selected_idx * selected_stride_k,
-        ).to(INDEX_DTYPE)
-        token_pos = sparse_block * _TL_SPARSE_BLOCK_SIZE + token_in_block
-        if page_size == _TL_SPARSE_BLOCK_SIZE:
-            logical_page = sparse_block
+        if HAS_PAGE_PLAN:
+            descriptor = tl.load(PAGE_PLAN + query * TOPK + selected_idx)
+            physical_page = (descriptor >> 5).to(INDEX_DTYPE)
             in_page = token_in_block
-            page_in_range = (sparse_block >= 0) & (logical_page < table_width)
-            physical_page = tl.load(
-                BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
-                mask=valid_batch & page_in_range,
-                other=-1,
-            ).to(INDEX_DTYPE)
-        elif page_size == 64:
-            logical_page = sparse_block // 4
-            in_page = (sparse_block % 4) * 16 + token_in_block
-            page_in_range = (sparse_block >= 0) & (logical_page < table_width)
-            physical_page = tl.load(
-                BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
-                mask=valid_batch & page_in_range,
-                other=-1,
-            ).to(INDEX_DTYPE)
-        elif page_size == 8:
-            logical_page_0 = sparse_block * 2
-            page_0_in_range = (sparse_block >= 0) & (logical_page_0 < table_width)
-            page_1_in_range = (sparse_block >= 0) & (logical_page_0 + 1 < table_width)
-            physical_page_0 = tl.load(
-                BLOCK_TABLE
-                + batch * table_stride_b
-                + logical_page_0 * table_stride_page,
-                mask=valid_batch & page_0_in_range,
-                other=-1,
-            ).to(INDEX_DTYPE)
-            physical_page_1 = tl.load(
-                BLOCK_TABLE
-                + batch * table_stride_b
-                + (logical_page_0 + 1) * table_stride_page,
-                mask=valid_batch & page_1_in_range,
-                other=-1,
-            ).to(INDEX_DTYPE)
-            second_page = token_in_block >= 8
-            in_page = token_in_block % 8
-            page_in_range = tl.where(second_page, page_1_in_range, page_0_in_range)
-            physical_page = tl.where(second_page, physical_page_1, physical_page_0)
+            valid_token = token_in_block < (descriptor & 31)
         else:
-            logical_page = token_pos // page_size
-            in_page = token_pos % page_size
-            page_in_range = (sparse_block >= 0) & (logical_page < table_width)
-            physical_page = tl.load(
-                BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
-                mask=valid_batch & page_in_range,
-                other=-1,
+            sparse_block = tl.load(
+                SELECTED_BLOCKS
+                + query * selected_stride_m
+                + index_head * selected_stride_h
+                + selected_idx * selected_stride_k,
             ).to(INDEX_DTYPE)
-        valid_token = (
-            (token_in_block < _TL_SPARSE_BLOCK_SIZE)
-            & valid_batch
-            & (token_pos >= 0)
-            & (token_pos < visible_end)
-            & page_in_range
-            & (physical_page >= 0)
-            & (physical_page < num_pages)
-        )
+            token_pos = sparse_block * _TL_SPARSE_BLOCK_SIZE + token_in_block
+            if page_size == _TL_SPARSE_BLOCK_SIZE:
+                logical_page = sparse_block
+                in_page = token_in_block
+                page_in_range = (sparse_block >= 0) & (logical_page < table_width)
+                physical_page = tl.load(
+                    BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
+                    mask=valid_batch & page_in_range,
+                    other=-1,
+                ).to(INDEX_DTYPE)
+            elif page_size == 64:
+                logical_page = sparse_block // 4
+                in_page = (sparse_block % 4) * 16 + token_in_block
+                page_in_range = (sparse_block >= 0) & (logical_page < table_width)
+                physical_page = tl.load(
+                    BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
+                    mask=valid_batch & page_in_range,
+                    other=-1,
+                ).to(INDEX_DTYPE)
+            elif page_size == 8:
+                logical_page_0 = sparse_block * 2
+                page_0_in_range = (sparse_block >= 0) & (logical_page_0 < table_width)
+                page_1_in_range = (sparse_block >= 0) & (logical_page_0 + 1 < table_width)
+                physical_page_0 = tl.load(
+                    BLOCK_TABLE
+                    + batch * table_stride_b
+                    + logical_page_0 * table_stride_page,
+                    mask=valid_batch & page_0_in_range,
+                    other=-1,
+                ).to(INDEX_DTYPE)
+                physical_page_1 = tl.load(
+                    BLOCK_TABLE
+                    + batch * table_stride_b
+                    + (logical_page_0 + 1) * table_stride_page,
+                    mask=valid_batch & page_1_in_range,
+                    other=-1,
+                ).to(INDEX_DTYPE)
+                second_page = token_in_block >= 8
+                in_page = token_in_block % 8
+                page_in_range = tl.where(second_page, page_1_in_range, page_0_in_range)
+                physical_page = tl.where(second_page, physical_page_1, physical_page_0)
+            else:
+                logical_page = token_pos // page_size
+                in_page = token_pos % page_size
+                page_in_range = (sparse_block >= 0) & (logical_page < table_width)
+                physical_page = tl.load(
+                    BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
+                    mask=valid_batch & page_in_range,
+                    other=-1,
+                ).to(INDEX_DTYPE)
+            valid_token = (
+                (token_in_block < _TL_SPARSE_BLOCK_SIZE)
+                & valid_batch
+                & (token_pos >= 0)
+                & (token_pos < visible_end)
+                & page_in_range
+                & (physical_page >= 0)
+                & (physical_page < num_pages)
+            )
         if page_size == _TL_SPARSE_BLOCK_SIZE or page_size == 64:
             k_page_offset = physical_page * cache_stride_page
             v_page_offset = physical_page * cache_stride_page
@@ -229,11 +303,9 @@ def _sparse_attention_kernel(
             tl.exp2((scores - new_max[:, None]) * 1.4426950408889634),
             0.0,
         )
+        v_base = MAIN_CACHE + v_page_offset + in_page[:, None] * cache_stride_token
         v = tl.load(
-            MAIN_CACHE
-            + v_page_offset
-            + in_page[:, None] * cache_stride_token
-            + v_d[None, :] * cache_stride_d,
+            v_base + v_d[None, :] * cache_stride_d,
             mask=valid_token[:, None] & (v_d[None, :] < _TL_MAIN_V_DIM),
             other=0.0,
         ).to(tl.bfloat16)
@@ -246,6 +318,16 @@ def _sparse_attention_kernel(
         accumulator = accumulator * alpha[:, None] + tl.dot(
             probability_for_dot, v, out_dtype=tl.float32
         )
+        if TRIM_VALUE_PADDING:
+            # Reuse the same probability and keep the per-page update order.
+            tail_v = tl.load(
+                v_base + tail_d[None, :] * cache_stride_d,
+                mask=valid_token[:, None],
+                other=0.0,
+            ).to(tl.bfloat16)
+            tail_accumulator = tail_accumulator * alpha[:, None] + tl.dot(
+                probability_for_dot, tail_v, out_dtype=tl.float32
+            )
         running_sum = running_sum * alpha + tl.sum(probability, axis=1)
         running_max = new_max
 
@@ -262,6 +344,19 @@ def _sparse_attention_kernel(
         output,
         mask=(q_head[:, None] < _TL_MAIN_Q_HEADS) & (v_d[None, :] < _TL_MAIN_V_DIM),
     )
+    if TRIM_VALUE_PADDING:
+        tail_output = tl.where(
+            running_sum[:, None] > 0.0,
+            tail_accumulator / running_sum[:, None],
+            0.0,
+        )
+        tl.store(
+            OUT
+            + query * out_stride_m
+            + q_head[:, None] * out_stride_h
+            + tail_d[None, :] * out_stride_d,
+            tail_output,
+        )
 
 
 @triton.jit
@@ -305,6 +400,8 @@ def _sparse_attention_split_partial_kernel(
     INDEX_DTYPE: tl.constexpr,
     PV_DTYPE: tl.constexpr,
     NORMALIZE_PV_SCALE: tl.constexpr,
+    HEAD_TILE: tl.constexpr = 8,
+    PREFETCH_PAGE_IDS: tl.constexpr = False,
 ):
     """Compute independently normalized attention partitions."""
     packed_query = tl.program_id(0)
@@ -314,6 +411,12 @@ def _sparse_attention_split_partial_kernel(
     value_tile = tl.program_id(2)
     if query >= num_queries:
         return
+    # FIX (int64 query-row offsets, restored from the Oct 2026 optimization
+    # attention_reuse_k.py): production prefill reaches 160K queries; Q/OUT
+    # row offsets then exceed INT32 (160K*128*256), which wraps and faults.
+    # Keep every query-row address calculation in INT64 even when metadata
+    # tensors are INT32.
+    query = query.to(tl.int64)
     raw_batch = tl.load(QUERY_BATCH_IDS + query).to(INDEX_DTYPE)
     valid_batch = (raw_batch >= 0) & (raw_batch < num_requests)
     batch = tl.where(valid_batch, raw_batch, 0)
@@ -322,7 +425,7 @@ def _sparse_attention_split_partial_kernel(
         INDEX_DTYPE
     )
     visible_end = tl.minimum(query_pos + 1, seq_len)
-    q_head = index_head * 8 + tl.arange(0, 8)
+    q_head = index_head * HEAD_TILE + tl.arange(0, HEAD_TILE)
     qk_d = tl.arange(0, 256)
     token_in_block = tl.arange(0, 16)
     v_d = value_tile * V_TILE + tl.arange(0, V_TILE)
@@ -332,30 +435,48 @@ def _sparse_attention_split_partial_kernel(
         + q_head[:, None] * q_stride_h
         + qk_d[None, :] * q_stride_d
     )
-    query_scale = tl.full((8,), 1.0, tl.float32)
+    query_scale = tl.full((HEAD_TILE,), 1.0, tl.float32)
     if HAS_Q_SCALE:
         query_scale = tl.load(Q_SCALE + query * 128 + q_head).to(tl.float32)
-    running_max = tl.full((8,), float("-inf"), tl.float32)
-    running_sum = tl.zeros((8,), tl.float32)
-    accumulator = tl.zeros((8, V_TILE), tl.float32)
+    running_max = tl.full((HEAD_TILE,), float("-inf"), tl.float32)
+    running_sum = tl.zeros((HEAD_TILE,), tl.float32)
+    accumulator = tl.zeros((HEAD_TILE, V_TILE), tl.float32)
+    if PREFETCH_PAGE_IDS:
+        selected_indices = split * CHUNK + tl.arange(0, CHUNK)
+        logical_pages = tl.load(
+            SELECTED_BLOCKS + query * selected_stride_m + selected_indices * selected_stride_k,
+        ).to(INDEX_DTYPE)
+        in_range = (logical_pages >= 0) & (logical_pages < table_width)
+        physical_pages = tl.load(
+            BLOCK_TABLE + batch * table_stride_b + logical_pages * table_stride_page,
+            mask=valid_batch & in_range,
+            other=-1,
+        ).to(INDEX_DTYPE)
     for local_idx in range(0, CHUNK):
         selected_idx = split * CHUNK + local_idx
-        sparse_block = tl.load(
-            SELECTED_BLOCKS
-            + query * selected_stride_m
-            + index_head * selected_stride_h
-            + selected_idx * selected_stride_k
-        ).to(INDEX_DTYPE)
+        if PREFETCH_PAGE_IDS:
+            lane = tl.arange(0, 1) + local_idx
+            sparse_block = tl.sum(tl.gather(logical_pages, lane, 0), 0)
+        else:
+            sparse_block = tl.load(
+                SELECTED_BLOCKS
+                + query * selected_stride_m
+                + index_head * selected_stride_h
+                + selected_idx * selected_stride_k
+            ).to(INDEX_DTYPE)
         token_pos = sparse_block * 16 + token_in_block
         if page_size == 16:
             logical_page = sparse_block
             in_page = token_in_block
             page_in_range = (sparse_block >= 0) & (logical_page < table_width)
-            physical_page = tl.load(
-                BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
-                mask=valid_batch & page_in_range,
-                other=-1,
-            ).to(INDEX_DTYPE)
+            if PREFETCH_PAGE_IDS:
+                physical_page = tl.sum(tl.gather(physical_pages, lane, 0), 0)
+            else:
+                physical_page = tl.load(
+                    BLOCK_TABLE + batch * table_stride_b + logical_page * table_stride_page,
+                    mask=valid_batch & page_in_range,
+                    other=-1,
+                ).to(INDEX_DTYPE)
         elif page_size == 64:
             logical_page = sparse_block // 4
             in_page = (sparse_block % 4) * 16 + token_in_block
@@ -608,7 +729,7 @@ def m3pro_sparse_attention_workspace(
     :func:`m3pro_sparse_attention_out` on the same CUDA stream.  Concurrent
     launches need distinct workspaces.
     """
-    config = _split_config(q.shape[0], selected_blocks.shape[2])
+    config = _split_config(q.shape[0], selected_blocks.shape[-1])
     if config is None:
         return None
     split_k = config.count
@@ -623,6 +744,17 @@ def m3pro_sparse_attention_workspace(
         device=q.device,
     )
     return M3ProSparseAttentionWorkspace(partial_max, partial_sum, partial_acc)
+
+
+def _selection_strides(selected_blocks: torch.Tensor) -> tuple[int, int, int]:
+    """Return row/head/topk strides for shared or legacy per-head selection."""
+    if selected_blocks.dim() == 2:
+        return selected_blocks.stride(0), 0, selected_blocks.stride(1)
+    return (
+        selected_blocks.stride(0),
+        selected_blocks.stride(1),
+        selected_blocks.stride(2),
+    )
 
 
 def _validate_attention_inputs(
@@ -655,12 +787,17 @@ def _validate_attention_inputs(
     if block_table.dim() != 2 or block_table.dtype not in (torch.int32, torch.int64):
         raise TypeError("block_table must be a 2-D int32/int64 tensor")
     require_cuda_contiguous_on_device(block_table, "block_table", q.device)
-    if selected_blocks.dim() != 3 or selected_blocks.shape[:2] != (
+    shared_selection = (
+        selected_blocks.dim() == 2 and selected_blocks.shape[0] == q.shape[0]
+    )
+    per_head_selection = selected_blocks.dim() == 3 and selected_blocks.shape[:2] == (
         q.shape[0],
         INDEX_Q_HEADS,
-    ):
+    )
+    if not shared_selection and not per_head_selection:
         raise ValueError(
-            f"selected_blocks must have shape [queries,{INDEX_Q_HEADS},topk]"
+            "selected_blocks must have shape [queries,topk] or "
+            f"[queries,{INDEX_Q_HEADS},topk]"
         )
     if selected_blocks.dtype not in (torch.int32, torch.int64):
         raise TypeError("selected_blocks must be int32 or int64")
@@ -706,6 +843,9 @@ def m3pro_sparse_attention(
     output: Optional[torch.Tensor] = None,
     workspace: Optional[M3ProSparseAttentionWorkspace] = None,
     validate_inputs: bool = True,
+    enable_decode_head_tile_16: bool = False,
+    prefetch_decode_page_ids: bool = False,
+    enable_prefill_pair_query_order: bool = False,
 ) -> torch.Tensor:
     """Run checked attention or launch into prevalidated reusable buffers.
 
@@ -758,7 +898,7 @@ def m3pro_sparse_attention(
         if output.device != q.device:
             raise ValueError("output must be on the same device as q")
 
-    split_config = _split_config(q.shape[0], selected_blocks.shape[2])
+    split_config = _split_config(q.shape[0], selected_blocks.shape[-1])
     split_k = split_config.count if split_config is not None else 0
     if split_config is not None:
         if workspace is None:
@@ -794,7 +934,10 @@ def m3pro_sparse_attention(
 
     if output.numel() == 0:
         return output
-    topk = selected_blocks.shape[2]
+    topk = selected_blocks.shape[-1]
+    selected_stride_m, selected_stride_h, selected_stride_k = _selection_strides(
+        selected_blocks
+    )
     index_dtype = _index_dtype(
         block_table,
         selected_blocks,
@@ -818,11 +961,23 @@ def m3pro_sparse_attention(
         }
         if q.shape[0] > 5:
             partial_launch_options["maxnreg"] = 200
+        head_tile = Q_HEADS_PER_INDEX_HEAD
+        if (
+            enable_decode_head_tile_16
+            and q.shape[0] in (80, 120, 128, 192)
+            and selected_blocks.ndim == 2
+            and page_size == SPARSE_BLOCK_SIZE
+            and query_scale is not None
+            and key_scale_cache is not None
+            and torch.cuda.get_device_capability(q.device) == (10, 3)
+        ):
+            head_tile = 16
+            partial_launch_options["num_warps"] = 2
         partial_max, partial_sum, partial_acc = workspace
         _sparse_attention_split_partial_kernel[
             (
                 q.shape[0] * split_k,
-                INDEX_Q_HEADS,
+                MAIN_Q_HEADS // head_tile,
                 triton.cdiv(MAIN_V_DIM, split_value_tile),
             )
         ](
@@ -848,9 +1003,9 @@ def m3pro_sparse_attention(
             key_scale_cache.stride(1) if key_scale_cache is not None else 0,
             block_table.stride(0),
             block_table.stride(1),
-            selected_blocks.stride(0),
-            selected_blocks.stride(1),
-            selected_blocks.stride(2),
+            selected_stride_m,
+            selected_stride_h,
+            selected_stride_k,
             q.shape[0],
             main_cache.shape[0],
             sequence_lengths.numel(),
@@ -865,6 +1020,8 @@ def m3pro_sparse_attention(
             INDEX_DTYPE=index_dtype,
             PV_DTYPE=pv_dtype,
             NORMALIZE_PV_SCALE=normalize_pv_scale,
+            HEAD_TILE=head_tile,
+            PREFETCH_PAGE_IDS=prefetch_decode_page_ids and head_tile == 16,
             **partial_launch_options,
         )
         _sparse_attention_split_reduce_kernel[
@@ -911,13 +1068,48 @@ def m3pro_sparse_attention(
         value_tile = 256
         num_warps = 2
         num_stages = 1
-    _sparse_attention_kernel[
-        (
+    use_pair_query_order = (
+        enable_prefill_pair_query_order
+        and q.shape[0] == 12000
+        and selected_blocks.ndim == 2
+        and topk == 128
+        and page_size == SPARSE_BLOCK_SIZE
+        and q.dtype == torch.float8_e4m3fn
+        and main_cache.dtype == torch.float8_e4m3fn
+        and main_cache.shape[0] < (1 << 26)
+        and query_scale is not None
+        and key_scale_cache is not None
+        and torch.cuda.get_device_capability(q.device) == (10, 3)
+    )
+    page_plan = selected_blocks
+    if use_pair_query_order:
+        page_plan = torch.empty((q.shape[0], topk), dtype=torch.int32, device=q.device)
+        _plan_shared_prefill_pages[(q.shape[0],)](
+            block_table,
+            selected_blocks,
+            query_batch_ids,
+            query_positions,
+            sequence_lengths,
+            page_plan,
+            block_table.stride(0),
+            block_table.stride(1),
+            selected_stride_m,
+            selected_stride_k,
+            sequence_lengths.numel(),
+            block_table.shape[1],
+            main_cache.shape[0],
+            TOPK=topk,
+            num_warps=4,
+        )
+        q_group, num_warps, value_tile = 16, 2, 128
+        grid = (q.shape[0] * (MAIN_Q_HEADS // q_group), 1, 1)
+    else:
+        grid = (
             q.shape[0],
             INDEX_Q_HEADS * (Q_HEADS_PER_INDEX_HEAD // q_group),
             triton.cdiv(MAIN_V_DIM, value_tile),
         )
-    ](
+    _sparse_attention_kernel[grid](
         q,
         main_cache,
         block_table,
@@ -927,6 +1119,7 @@ def m3pro_sparse_attention(
         sequence_lengths,
         query_scale if query_scale is not None else q,
         key_scale_cache if key_scale_cache is not None else main_cache,
+        page_plan,
         output,
         q.stride(0),
         q.stride(1),
@@ -938,9 +1131,9 @@ def m3pro_sparse_attention(
         key_scale_cache.stride(1) if key_scale_cache is not None else 0,
         block_table.stride(0),
         block_table.stride(1),
-        selected_blocks.stride(0),
-        selected_blocks.stride(1),
-        selected_blocks.stride(2),
+        selected_stride_m,
+        selected_stride_h,
+        selected_stride_k,
         output.stride(0),
         output.stride(1),
         output.stride(2),
@@ -958,6 +1151,10 @@ def m3pro_sparse_attention(
         Q_GROUP=q_group,
         V_TILE=value_tile,
         INDEX_DTYPE=index_dtype,
+        HAS_PAGE_PLAN=use_pair_query_order,
+        HEAD_GROUPS_CONTIGUOUS=use_pair_query_order,
+        INTERLEAVE_QUERY_PAIRS=use_pair_query_order,
+        TRIM_VALUE_PADDING=use_pair_query_order,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -989,7 +1186,7 @@ def m3pro_sparse_attention_out(
     """
     if validate_inputs:
         raise ValueError("validate once with m3pro_sparse_attention before hot use")
-    config = _split_config(q.shape[0], selected_blocks.shape[2])
+    config = _split_config(q.shape[0], selected_blocks.shape[-1])
     if config is None:
         raise ValueError("hot path requires queries in [1,256] and topk=128")
     split_k = config.count
@@ -1008,6 +1205,9 @@ def m3pro_sparse_attention_out(
         query_batch_ids,
         query_positions,
         sequence_lengths,
+    )
+    selected_stride_m, selected_stride_h, selected_stride_k = _selection_strides(
+        selected_blocks
     )
     partial_max, partial_sum, partial_acc = workspace
     _sparse_attention_split_partial_kernel[
@@ -1039,9 +1239,9 @@ def m3pro_sparse_attention_out(
         key_scale_cache.stride(1) if key_scale_cache is not None else 0,
         block_table.stride(0),
         block_table.stride(1),
-        selected_blocks.stride(0),
-        selected_blocks.stride(1),
-        selected_blocks.stride(2),
+        selected_stride_m,
+        selected_stride_h,
+        selected_stride_k,
         q.shape[0],
         main_cache.shape[0],
         sequence_lengths.numel(),
@@ -1115,8 +1315,11 @@ def m3pro_sparse_attention_reference(
         visible_end = min(int(query_positions[m]) + 1, int(sequence_lengths[request]))
         head_rows = []
         for q_head in range(MAIN_Q_HEADS):
-            index_head = q_head // Q_HEADS_PER_INDEX_HEAD
-            logical_blocks = selected_blocks[m, index_head].to(torch.int64)
+            if selected_blocks.dim() == 2:
+                logical_blocks = selected_blocks[m].to(torch.int64)
+            else:
+                index_head = q_head // Q_HEADS_PER_INDEX_HEAD
+                logical_blocks = selected_blocks[m, index_head].to(torch.int64)
             token_positions = (
                 logical_blocks[:, None] * SPARSE_BLOCK_SIZE
                 + torch.arange(SPARSE_BLOCK_SIZE, device=q.device)

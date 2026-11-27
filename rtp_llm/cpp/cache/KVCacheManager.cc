@@ -142,6 +142,12 @@ void reportPoolCacheMetrics(const kmonitor::MetricsReporterPtr& metrics_reporter
 std::shared_ptr<const CacheTopology> projectTopology(const CacheTopology&       source,
                                                      const std::vector<size_t>& global_layer_ids) {
     std::vector<GroupBase> groups = source.groups();
+    // This projection belongs to the target model. The coordinator and MTP
+    // layouts still expose the independent DSpARK pool.
+    groups.erase(std::remove_if(groups.begin(),
+                                groups.end(),
+                                [](const GroupBase& group) { return group.tag == "m3pro_dspark_window"; }),
+                 groups.end());
 
     std::vector<LayerBase> layers;
     layers.reserve(global_layer_ids.size());

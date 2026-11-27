@@ -208,7 +208,11 @@ public:
     void initRunningStreams() {
         // set kvcache block
         for (auto it = running_streams_.begin(); it != running_streams_.end(); it++) {
-            (*it)->setPerfTest(true);
+            // Synthetic batches discard speculative output tokens. A real
+            // handoff must keep its committed tokens even in this scheduler.
+            if (!(*it)->hasSpeculativeHandoff()) {
+                (*it)->setPerfTest(true);
+            }
             // reset start time，to get more accurate avg token time
             (*it)->resetBeginTime(autil::TimeUtility::currentTimeInMicroSeconds());
             // only set gen_timeline = True for first rank

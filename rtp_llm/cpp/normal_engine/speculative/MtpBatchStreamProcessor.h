@@ -7,6 +7,11 @@
 
 namespace rtp_llm {
 
+struct DecodeWindowTraceKey {
+    int64_t schedule_us = 0;
+    int64_t dp_rank = 0;
+};
+
 class MtpBatchStreamProcessor: public NormalBatchStreamProcessor {
 public:
     static torch::Tensor makeEngramVerifyWindows(const torch::Tensor& anchor, const torch::Tensor& tokens);
@@ -20,6 +25,7 @@ public:
                             bool                               warm_up):
         NormalBatchStreamProcessor(model_config, pd_sep_config, profiling_debug_logging_config, cache_config, warm_up),
         propose_step_(sp_config.gen_num_per_cycle),
+        target_verify_width_(sp_config.dsparkTargetVerifyWidth()),
         vocab_size_(model_config.vocab_size),
         is_dspark_(sp_config.type == SP_TYPE_DSPARK),
         dspark_mask_token_id_(static_cast<int32_t>(sp_config.sp_dspark_mask_token_id)),
@@ -37,9 +43,12 @@ public:
                                  const MergedOutput&  propose_output,
                                  const torch::Tensor& draft_last_hidden_states) const;
 
+    static bool decodeWindowTraceEnabled();
+
     absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                                const MergedOutput&                          draft_prefill_output) const;
+                                const MergedOutput&                          draft_prefill_output,
+                                DecodeWindowTraceKey                       trace_key = {}) const;
 
     absl::StatusOr<GptModelInputs> gatherDecodeModelInput(const StreamGroups& stream_groups,
                                                           TensorHolder&       host_holder) const;
@@ -189,6 +198,7 @@ protected:
     }
 
     int     propose_step_;
+    int64_t target_verify_width_;
     size_t  vocab_size_                = 0;
     bool    is_dspark_                 = false;
     int32_t dspark_mask_token_id_      = -1;

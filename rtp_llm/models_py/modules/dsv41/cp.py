@@ -709,6 +709,18 @@ def _cp_restore_gathered_full_2d(
     return full
 
 
+def cp_all_gather_rank_major(
+    local_2d: torch.Tensor,
+    cp_ctx: CPContext,
+    *,
+    profile_name: str,
+) -> torch.Tensor:
+    """Gather CP-local rows without restoring logical order."""
+    local_2d = _cp_gather_2d(local_2d, cp_ctx)
+    with record_function_range(f"{profile_name}.launch"):
+        return all_gather(local_2d, group=Group.TP)
+
+
 def cp_all_gather_full(
     local_2d: torch.Tensor,
     cp_ctx: CPContext,
@@ -722,9 +734,7 @@ def cp_all_gather_full(
     contract violation.
     """
     profile_name = profile_name or f"{_DEFAULT_CP_PROFILE_NAME}.sync"
-    local_2d = _cp_gather_2d(local_2d, cp_ctx)
-    with record_function_range(f"{profile_name}.launch"):
-        gathered = all_gather(local_2d, group=Group.TP)
+    gathered = cp_all_gather_rank_major(local_2d, cp_ctx, profile_name=profile_name)
     # gathered: [cp_size * chunk_length, H]
     with record_function_range(f"{profile_name}.restore"):
         return _cp_restore_gathered_full_2d(gathered, cp_ctx)

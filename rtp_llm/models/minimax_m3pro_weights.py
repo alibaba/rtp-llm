@@ -44,10 +44,6 @@ DENSE_UP_SCALE = "minimax_m3pro.dense_up_scale"
 DENSE_DOWN_SCALE = "minimax_m3pro.dense_down_scale"
 
 
-def add_unit_offset(tensors: List[torch.Tensor]) -> torch.Tensor:
-    return (tensors[0] + 1.0).contiguous()
-
-
 def stack_w13_global_scales(tensors: List[torch.Tensor]) -> torch.Tensor:
     if len(tensors) % 2:
         raise ValueError("NVFP4 w13 scales must be up/gate pairs")
@@ -152,12 +148,12 @@ class MiniMaxM3ProWeight(ModelDeployWeightInfo):
             AtomicWeight(
                 W.pre_ln_gamma,
                 [CkptWeightInfo(root + "input_layernorm.weight", identity)],
-                add_unit_offset,
+                identity,
             ),
             AtomicWeight(
                 W.post_ln_gamma,
                 [CkptWeightInfo(root + "post_attention_layernorm.weight", identity)],
-                add_unit_offset,
+                identity,
             ),
         ]
         for side, weight_key, scale_key in (
@@ -351,7 +347,7 @@ class MiniMaxM3ProWeight(ModelDeployWeightInfo):
             AtomicWeight(
                 W.final_ln_gamma,
                 [CkptWeightInfo(self.prefix + "model.norm.weight", identity)],
-                add_unit_offset,
+                identity,
             ),
             AtomicWeight(
                 W.lm_head,

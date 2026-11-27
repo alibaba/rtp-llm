@@ -169,14 +169,14 @@ class MiniMaxM3ProModelTest(unittest.TestCase):
         self.assertEqual(config.attn_config.kernel_tokens_per_block, 16)
         self.assertEqual(len(config.kv_cache_spec_descs), 6)
 
-    def test_runtime_guard_precedes_weight_loading(self):
+    def test_runtime_uses_standard_weight_loading(self):
         model = MiniMaxM3Pro.__new__(MiniMaxM3Pro)
-        with patch.object(BaseModel, "load") as base_load:
-            for skip_python_model in (False, True):
-                with self.subTest(skip_python_model=skip_python_model):
-                    with self.assertRaisesRegex(NotImplementedError, "lookahead"):
-                        model.load(skip_python_model=skip_python_model)
-            base_load.assert_not_called()
+        for skip_python_model in (False, True):
+            with self.subTest(skip_python_model=skip_python_model):
+                with patch.object(BaseModel, "load") as base_load:
+                    result = model.load(skip_python_model=skip_python_model)
+                    base_load.assert_called_once_with(skip_python_model=skip_python_model)
+                    self.assertIs(result, base_load.return_value)
 
     def test_weight_class_remains_available(self):
         self.assertIs(MiniMaxM3Pro.get_weight_cls(), MiniMaxM3ProWeight)

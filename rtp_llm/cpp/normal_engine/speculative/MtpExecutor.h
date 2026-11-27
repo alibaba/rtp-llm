@@ -130,7 +130,9 @@ protected:
                              MtpMetricsCollector&                metrics_collector,
                              int64_t                             schedule_time_us);
 
-    absl::Status decodeStep(const std::list<GenerateStreamPtr>& streams, MtpMetricsCollector& metrics_collector);
+    absl::Status decodeStep(const std::list<GenerateStreamPtr>& streams,
+                            MtpMetricsCollector&                metrics_collector,
+                            DecodeWindowTraceKey                trace_key);
 
     // decodeStep helpers — extracted to keep decodeStep readable. Each helper
     // owns a single phase (prepare, forward, broadcast, dispatch) and
@@ -171,7 +173,8 @@ protected:
                                       GptModelOutputs                              draft_prefill_model_output,
                                       SamplerOutput                                draft_prefill_sampler_output,
                                       std::shared_ptr<torch::Event>                rejection_event,
-                                      std::shared_ptr<torch::Event>                draft_event);
+                                      std::shared_ptr<torch::Event>                draft_event,
+                                      DecodeWindowTraceKey                        trace_key);
 
     void draftModelDecode(GptModelInputs&             model_input,
                           const StreamGroups&         stream_groups,
@@ -219,7 +222,8 @@ protected:
                                      const torch::Tensor&                         kv_cache_kernel_block_id,
                                      MergedOutput                                 draft_prefill_output,
                                      std::shared_ptr<torch::Event>                rejection_event,
-                                     std::shared_ptr<torch::Event>                draft_event);
+                                     std::shared_ptr<torch::Event>                draft_event,
+                                     DecodeWindowTraceKey                        trace_key);
 
     // Synchronous dispatch also publishes the same per-stream device state as
     // the async path, using the host seqLength after specUpdate as truth.
@@ -268,6 +272,7 @@ private:
     DataType data_type_;
     size_t   hidden_size_;
     size_t   propose_step_;
+    size_t   target_verify_width_;
     // Fixed-width block diffusion: one draft forward emits gamma proposals;
     // unlike MTP there is no autoregressive draft loop or hidden-state chain.
     bool is_dspark_ = false;
@@ -283,6 +288,7 @@ private:
     std::shared_ptr<ModelBase>                       draft_model_;
     std::shared_ptr<ModelBase>                       sp_prefill_draft_model_;
     std::unique_ptr<speculative::SpeculativeSampler> speculative_sampler_;
+    std::unique_ptr<speculative::SpeculativeSampler> target_verify_sampler_;
     std::unique_ptr<speculative::FastTopKSampler>    fast_topk_sampler_;
 
     // Keeps async copy source tensors alive across release points.

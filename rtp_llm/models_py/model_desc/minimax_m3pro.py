@@ -1,0 +1,369 @@
+"""Eager Python model composition for MiniMax-M3Pro."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+import os
+
+import torch
+
+# VERIFYDBG: forward-mode probe counter (see M3PRO_VERIFY_DEBUG).
+_M3PRO_FWD_COUNT = 0
+_M3PRO_KV_COUNT = 0
+from torch import nn
+
+from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models.minimax_m3pro_kv_cache import INDEX_K_TAG, MAIN_KV_TAG
+from rtp_llm.models_py.model_desc.module_base import GptModelBase
+from rtp_llm.models_py.modules import Embedding, MultimodalEmbeddingInjector
+from rtp_llm.models_py.modules.minimax_m3pro.decoder_layer import (
+    M3ProDecoderLayer,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.kv_cache_utils import (
+    create_m3pro_cache_store_writer,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.layer_stack import (
+    run_m3pro_layer_stack,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.lookahead import (
+    EagerLookaheadSelectionRing,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.model_attention import (
+    M3ProGemmaRMSResNorm,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.moe import (
+    PREFILL_CHUNK_PLAN,
+    prepare_m3pro_prefill_chunks,
+)
+from rtp_llm.models_py.modules.minimax_m3pro.runtime_metadata import (
+    build_runtime_metadata,
+)
+from rtp_llm.ops import DeviceResourceConfig, MoeConfig, ParallelismConfig
+from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModelOutputs
+from rtp_llm.utils.model_weight import W
+
+
+
+class MiniMaxM3ProModel(GptModelBase):
+    """Model-owned M3Pro attention, lookahead, dense, and MoE composition."""
+
+    def __init__(
+        self,
+        model_config: ModelConfig,
+        parallelism_config: ParallelismConfig,
+        weights: ModelWeights,
+        moe_config: MoeConfig,
+        max_generate_batch_size: int,
+        fmha_config=None,
+        py_hw_kernel_config=None,
+        device_resource_config: DeviceResourceConfig | None = None,
+    ) -> None:
+        super().__init__(
+            model_config,
+            parallelism_config,
+            weights,
+            max_generate_batch_size,
+            fmha_config,
+            py_hw_kernel_config,
+            device_resource_config,
+        )
+        # Sparse attention weights are replicated. Non-CP tensor parallelism
+        # would duplicate complete outputs and therefore remains unsupported.
+        if parallelism_config.get_attn_tp_size() != 1:
+            raise RuntimeError(
+                "M3Pro replicated attention does not support tensor parallelism"
+            )
+        self.embed_tokens = Embedding(
+            model_config,
+            parallelism_config,
+            weights.get_global_weight(W.embedding),
+        )
+        self.multimodal_embedding_injector = (
+            MultimodalEmbeddingInjector()
+            if getattr(model_config.mm_model_config, "is_multimodal", False)
+            else None
+        )
+        enable_cuda_graph = bool(
+            py_hw_kernel_config is not None
+            and py_hw_kernel_config.enable_cuda_graph
+        )
+        self.layers = nn.ModuleList(
+            [
+                M3ProDecoderLayer(
+                    model_config,
+                    parallelism_config,
+                    weights.weights[layer_idx],
+                    layer_idx,
+                    moe_config,
+                    max_generate_batch_size,
+                    enable_cuda_graph=enable_cuda_graph,
+                    hw_kernel_config=py_hw_kernel_config,
+                )
+                for layer_idx in range(self.layer_num)
+            ]
+        )
+        self.norm = M3ProGemmaRMSResNorm(
+            weights.get_global_weight(W.final_ln_gamma),
+            eps=model_config.layernorm_eps,
+        )
+        self._selection_ring = EagerLookaheadSelectionRing(self.layer_num)
+        self._forward_epoch = 0
+        self._cache_epoch = 0
+        self._verified_cp_moe_capacity = None
+        self._use_cp_local_moe_plan = os.environ.get("M3PRO_CP_PREFILL_LOCAL_MOE_PLAN") == "1"
+        self._init_capture_context(
+            self._capture_canonical_layer,
+            self._capture_canonical_final,
+        )
+
+    def initialize(self, init_resource: PyModelInitResources) -> bool:
+        initialized = super().initialize(init_resource)
+        self._cache_epoch += 1
+        self._verified_cp_moe_capacity = None
+        self._selection_ring.abort_forward()
+        return initialized
+
+    def _capture_canonical_layer(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor | None
+    ) -> torch.Tensor:
+        if residual is None:
+            raise ValueError("M3Pro capture requires a residual tensor")
+        return hidden_states + residual
+
+    def _capture_canonical_final(
+        self, hidden_states: torch.Tensor, residual: torch.Tensor | None
+    ) -> torch.Tensor:
+        if residual is None:
+            raise ValueError("M3Pro finalization requires a residual tensor")
+        return self.norm(hidden_states, residual)[0]
+
+    def _get_fmha_group_tags(self):
+        return [MAIN_KV_TAG, INDEX_K_TAG]
+
+    def has_mtp_hidden_buffer(self) -> bool:
+        # m31 alignment (MiniMaxM31Model.has_mtp_hidden_buffer): the C++
+        # PyWrappedModel ctor probes this method on CP+speculative-prefill
+        # engines and refuses to construct the target model without the
+        # rank-local MTP hidden buffer hand-off ("speculative prefill CP
+        # requires the target model to provide a rank-local MTP hidden
+        # buffer"). The factory wires capture_aux_hidden_layer_ids only when
+        # sp_type=dspark, so this mirrors the m31 contract exactly.
+        return bool(self._mtp_aux_capture_layer_ids)
+
+    def prepare_fmha_impl(
+        self,
+        inputs: PyModelInputs,
+        is_cuda_graph: bool = False,
+        cuda_graph_selection_mode: str | None = None,
+    ):
+        del is_cuda_graph, cuda_graph_selection_mode
+        tagged = inputs.attention_inputs
+        if not isinstance(tagged, Mapping) or set(tagged) != {
+            MAIN_KV_TAG,
+            INDEX_K_TAG,
+        }:
+            raise RuntimeError("M3Pro requires exactly its main/index input groups")
+        # M3 Pro owns its sparse attention implementation, so no generic FMHA
+        # object is required.  During graph capture the lookahead ring runs
+        # once in Python and records dependencies between fixed tensor
+        # addresses; replay executes only the captured CUDA work.
+        return None
+
+    def _embedding(self, inputs: PyModelInputs) -> torch.Tensor:
+        """Text-only path stays byte-identical; MM requests splice features."""
+        injector = self.multimodal_embedding_injector
+        multimodal_inputs = getattr(inputs, "multimodal_inputs", None)
+        multimodal_features = getattr(multimodal_inputs, "multimodal_features", None)
+        if injector is None or not multimodal_features:
+            return self.embed_tokens(inputs.input_ids)
+        pos_ids = getattr(inputs, "combo_position_ids", None)
+        type_ids = inputs.embedding_inputs.combo_tokens_type_ids
+        mask = inputs.embedding_inputs.text_tokens_mask
+        inputs_embeds = self.embed_tokens(
+            inputs.input_ids,
+            pos_ids,
+            type_ids,
+            mask,
+        )
+        return injector(
+            inputs_embeds,
+            multimodal_features,
+            multimodal_inputs.mm_features_locs,
+        )
+
+    def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
+        del fmha_impl
+        self.prepare_fmha_impl(inputs)
+        if self.kv_cache is None:
+            raise RuntimeError("M3Pro requires initialized main/index KV caches")
+        hidden_states = self._embedding(inputs)
+        residual = torch.zeros_like(hidden_states)
+        metadata = build_runtime_metadata(
+            inputs,
+            self.kv_cache,
+            range(self.layer_num),
+            parallelism_config=self.parallelism_config,
+        )
+        capture = self.capture_context(inputs.capture_hidden_states)
+        cache_writer = create_m3pro_cache_store_writer(
+            self.kv_cache, inputs.attention_inputs
+        )
+
+        def after_layer(layer_idx, layer_hidden, layer_residual):
+            capture.capture_layer(layer_idx, layer_hidden, layer_residual)
+            if capture_aux and layer_idx in self._mtp_aux_capture_layer_id_set:
+                self.capture_aux_hidden(layer_idx, layer_hidden, layer_residual)
+            if cache_writer is not None:
+                cache_writer(layer_idx)
+
+        main_inputs = inputs.attention_inputs[MAIN_KV_TAG]
+        if os.environ.get("M3PRO_VERIFY_DEBUG") and not torch.cuda.is_current_stream_capturing():
+            import sys as _sys
+
+            global _M3PRO_FWD_COUNT
+            _M3PRO_FWD_COUNT += 1
+            try:
+                _ids = (
+                    inputs.input_ids.detach().reshape(-1)[:12].cpu().tolist()
+                    if inputs.input_ids is not None
+                    else None
+                )
+                # fake-stream warmup ids start [0, 32, ...]; real requests do not
+                _nonfake = _ids is not None and len(_ids) > 1 and _ids[1] != 32
+                if _M3PRO_FWD_COUNT <= 40 or _nonfake:
+                    print(
+                        f"[M3PRO-VERIFYDBG] fwd#{_M3PRO_FWD_COUNT} is_prefill={bool(getattr(main_inputs, 'is_prefill', False))} "
+                        f"is_target_verify={bool(getattr(main_inputs, 'is_target_verify', False))} "
+                        f"ids_shape={tuple(inputs.input_ids.shape) if inputs.input_ids is not None else None} ids_head={_ids}",
+                        file=_sys.stderr,
+                        flush=True,
+                    )
+                # KV content probe: compare the verify's first table block with
+                # the null block 0 to detect an empty/misaligned P/D KV load
+                # under the merged (target+draft) cache layout.
+                global _M3PRO_KV_COUNT
+                _M3PRO_KV_COUNT += 1
+                if _nonfake or _M3PRO_KV_COUNT <= 2:
+                    try:
+                        from rtp_llm.models_py.model_desc.block_map import (
+                            get_layer_caches_for_groups,
+                        )
+
+                        _kv_stats = []
+                        _b = 0
+                        for _li in (0, min(30, self.layer_num - 1)):
+                            _caches = get_layer_caches_for_groups(
+                                self.kv_cache, _li, (MAIN_KV_TAG, INDEX_K_TAG)
+                            )
+                            _base = _caches[MAIN_KV_TAG].kv_cache_base
+                            _b = int(_base.shape[0])
+                            for _blk in (0, 1):
+                                _row = _base[_blk].view(torch.uint8).float()
+                                _nz = float((_row != 0).float().mean())
+                                _mu = float(_row.mean())
+                                _hex = _base[_blk].view(torch.uint8)[:24].cpu().numpy().tobytes().hex()
+                                _kv_stats.append(
+                                    f"L{_li}b{_blk}:nz{_nz:.3f}m{_mu:.1f}h{_hex}"
+                                )
+                        print(
+                            f"[M3PRO-VERIFYDBG] verify KVPURE [{' '.join(_kv_stats)}] block_count={_b}",
+                            file=_sys.stderr,
+                            flush=True,
+                        )
+                    except Exception as _e:
+                        print(
+                            f"[M3PRO-VERIFYDBG] verify KVPURE logerr={_e}",
+                            file=_sys.stderr,
+                            flush=True,
+                        )
+            except Exception as _e:
+                print(f"[M3PRO-VERIFYDBG] fwd#{_M3PRO_FWD_COUNT} logerr={_e}", file=_sys.stderr, flush=True)
+        # DSpARK: capture target layer boundaries into the shared MTP hidden
+        # buffer. The factory wires capture ids on this config only when
+        # sp_type=dspark; every other path keeps the zero-cost default.
+        capture_aux = bool(self._mtp_aux_capture_layer_ids)
+        if capture_aux:
+            self.begin_aux_hidden_capture(
+                hidden_states, main_inputs.is_target_verify
+            )
+        # DSpARK's verify forward is prefill-shaped and executes inside the
+        # decode CUDA graph; the chunk planner's unpinned CPU tensor, EP
+        # collective and .tolist() sync are illegal during capture (and the
+        # verify's B*(gamma+1) rows never need chunking). Mirror the M3.1
+        # target's guards.
+        is_prefill = bool(main_inputs.is_prefill) and not bool(
+            getattr(main_inputs, "is_target_verify", False)
+        )
+        plan = (
+            prepare_m3pro_prefill_chunks(
+                self.layers,
+                int(hidden_states.shape[0]),
+                hidden_states.device,
+                cp_context=metadata[0].cp_context if self._use_cp_local_moe_plan and metadata else None,
+                verified_cp_capacity=self._verified_cp_moe_capacity,
+            )
+            if is_prefill
+            and not (
+                hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
+            )
+            else None
+        )
+        if plan is not None and plan.cp_capacity_verified:
+            self._verified_cp_moe_capacity = plan.capacity
+        plan_token = PREFILL_CHUNK_PLAN.set(plan)
+        self._forward_epoch += 1
+        try:
+            hidden_states, residual = run_m3pro_layer_stack(
+                self.layers,
+                hidden_states,
+                residual,
+                metadata,
+                self._selection_ring,
+                forward_epoch=self._forward_epoch,
+                cache_epoch=self._cache_epoch,
+                score_after_cache_write=is_prefill,
+                after_layer=after_layer,
+            )
+        finally:
+            PREFILL_CHUNK_PLAN.reset(plan_token)
+        if capture_aux:
+            self.finish_aux_hidden_capture()
+        outputs = capture.finalize(hidden_states, residual)
+        if capture_aux:
+            outputs.mtp_target_hidden_states = self._mtp_target_hidden_states
+        if os.environ.get("M3PRO_VERIFY_DEBUG") and bool(
+            getattr(main_inputs, "is_target_verify", False)
+        ) and not torch.cuda.is_current_stream_capturing():
+            try:
+                import sys as _sys
+
+                _fields = []
+                for _name in dir(outputs):
+                    if _name.startswith("_"):
+                        continue
+                    try:
+                        _v = getattr(outputs, _name)
+                    except Exception:
+                        continue
+                    if torch.is_tensor(_v):
+                        _fields.append(
+                            f"{_name}={tuple(_v.shape)}mean{float(_v.abs().mean()) if _v.numel() else -1:.3f}"
+                        )
+                print(
+                    f"[M3PRO-VERIFYDBG] verify RETURN fields=[{'; '.join(_fields[:8])}]",
+                    file=_sys.stderr,
+                    flush=True,
+                )
+            except Exception as _e:
+                print(
+                    f"[M3PRO-VERIFYDBG] verify RETURN logerr={_e}",
+                    file=_sys.stderr,
+                    flush=True,
+                )
+        return outputs
+
+
+__all__ = ["MiniMaxM3ProModel"]

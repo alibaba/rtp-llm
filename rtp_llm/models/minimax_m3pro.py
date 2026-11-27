@@ -34,7 +34,7 @@ def _validate_checkpoint_envelope(checkpoint: dict) -> None:
 
 
 class MiniMaxM3Pro(BaseModel):
-    """Text target metadata and weights, before the full forward is available."""
+    """Production text model backed by the validated M3 Pro Python forward."""
 
     @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:
@@ -67,15 +67,26 @@ class MiniMaxM3Pro(BaseModel):
         return MiniMaxM3ProWeight
 
     def load(self, skip_python_model: bool = False):
-        del skip_python_model
-        raise NotImplementedError(
-            "MiniMax-M3 Pro loading is not enabled: the authoritative two-layer "
-            "indexer lookahead state machine and main-Q norm/YaRN/per-head "
-            "quantization contract are not implemented"
-        )
+        """Load the validated model through the standard Python-model path."""
+        return super().load(skip_python_model=skip_python_model)
+
+    def support_cuda_graph(self) -> bool:
+        return True
 
     def _create_python_model(self):
-        raise NotImplementedError("MiniMax-M3 Pro Python forward is not implemented")
+        from rtp_llm.models_py.model_desc.minimax_m3pro import MiniMaxM3ProModel
+
+        self.py_model = MiniMaxM3ProModel(
+            self.model_config,
+            self.parallelism_config,
+            self.weight,
+            self.moe_config,
+            max_generate_batch_size=self.max_generate_batch_size,
+            fmha_config=self.fmha_config,
+            py_hw_kernel_config=self.hw_kernel_config,
+            device_resource_config=self.device_resource_config,
+        )
+        return self.py_model
 
 
 register_model("minimax_m3pro", MiniMaxM3Pro)

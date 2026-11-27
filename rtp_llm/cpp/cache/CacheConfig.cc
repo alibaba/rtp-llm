@@ -218,17 +218,23 @@ CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index,
     RTP_LLM_CHECK_WITH_INFO(module_index >= 0, "CacheConfig::mergeMTPModule invalid module_index=%d", module_index);
 
     const auto default_alias_target_gid = resolveDefaultMTPGroupAlias(*this, propose_config);
+    auto       target_groups            = topology().groups();
     bool       any_group                = false;
     for (const auto& propose_group : propose_config.topology().groups()) {
         const auto& tag              = propose_group.tag;
-        const bool  has_exact_target = std::any_of(topology().groups().begin(),
-                                                  topology().groups().end(),
+        const bool  has_exact_target = std::any_of(target_groups.begin(),
+                                                  target_groups.end(),
                                                   [&tag](const auto& group) { return group.tag == tag; });
-        // Every declared draft segment needs backing in an existing target
-        // pool. Dropping an unmatched tag would also omit its memory budget.
-        RTP_LLM_CHECK_WITH_INFO(has_exact_target || (!any_group && default_alias_target_gid.has_value()),
-                                "CacheConfig::mergeMTPModule unmapped draft cache group tag=%s",
-                                tag.c_str());
+        if (!has_exact_target && tag == "m3pro_dspark_window"
+            && propose_group.policy.group_type == CacheGroupType::SWA
+            && propose_group.policy.sliding_window_size > 0) {
+            // The coordinator owns this pool, but only draft layers use it.
+            target_groups.push_back(propose_group);
+        } else {
+            RTP_LLM_CHECK_WITH_INFO(has_exact_target || (!any_group && default_alias_target_gid.has_value()),
+                                    "CacheConfig::mergeMTPModule unmapped draft cache group tag=%s",
+                                    tag.c_str());
+        }
         any_group = true;
     }
     auto sub_cfg = std::make_shared<CacheConfig>(propose_config);
@@ -239,7 +245,6 @@ CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index,
         static_cast<uint64_t>(main_layer_num) + (static_cast<uint64_t>(module_index) + 1) * mtp_layer_num;
     RTP_LLM_CHECK_WITH_INFO(total_layers <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
                             "CacheConfig::mergeMTPModule layer count exceeds int range");
-    auto target_groups = topology().groups();
     auto target_layers = topology().layers();
     target_layers.resize(total_layers);
     for (size_t layer_id = 0; layer_id < target_layers.size(); ++layer_id) {

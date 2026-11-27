@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/utils/StringUtil.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include "autil/TimeUtility.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -724,9 +725,18 @@ absl::Status MtpBatchStreamProcessor::dispatchPrefill(const StreamGroups&  strea
     return absl::OkStatus();
 }
 
+bool MtpBatchStreamProcessor::decodeWindowTraceEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("RTP_LLM_TRACE_DECODE_WINDOW");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+
 absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&                          stream_groups,
                                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                                                     const MergedOutput& draft_prefill_output) const {
+                                                     const MergedOutput& draft_prefill_output,
+                                                     DecodeWindowTraceKey trace_key) const {
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
 
     std::vector<StreamSpecUpdateInfo> spec_update_infos;
@@ -736,7 +746,36 @@ absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&        
     // to avoid cuda sync, we need to set propose token in extra loop
     updateProposeTokens(stream_groups, draft_prefill_output, spec_update_infos);
 
-    stream_groups.updateStreams(spec_update_infos);
+    const auto& streams = stream_groups.decodeStreams();
+    const bool check_shape = trace_key.schedule_us > 0 && !streams.empty()
+                             && stream_groups.contextStreams().empty()
+                             && stream_groups.totalDecodeBatchSize() == streams.size();
+    const int input_tokens = check_shape ? streams.front()->inputLength() : 0;
+    const int device_reuse = check_shape ? streams.front()->deviceReuseLength() : 0;
+    const bool force_accept = check_shape && streams.front()->forceSpAccept();
+    const bool trace_commit = check_shape && std::all_of(streams.begin(), streams.end(), [&](const auto& stream) {
+        return stream->hasSpeculativeHandoff() && !stream->isFakeStream() && !stream->isPerfTest()
+               && stream->inputLength() == input_tokens && stream->deviceReuseLength() == device_reuse
+               && stream->forceSpAccept() == force_accept;
+    });
+    StreamGroups::SpeculativeCommitCounts commits;
+    stream_groups.updateStreams(spec_update_infos, trace_commit ? &commits : nullptr);
+    if (trace_commit) {
+        RTP_LLM_LOG_INFO(
+            "M3PRO_DECODE_COMMIT rank=%ld schedule_us=%ld commit_us=%ld batch=%zu input=%d device_reuse=%d forced=%d "
+            "rounds=%ld accepted=%ld proposed=%ld committed=%ld",
+            trace_key.dp_rank,
+            trace_key.schedule_us,
+            autil::TimeUtility::currentTimeInMicroSeconds(),
+            streams.size(),
+            input_tokens,
+            device_reuse,
+            static_cast<int>(force_accept),
+            commits.rounds,
+            commits.accepted,
+            commits.proposed,
+            commits.committed);
+    }
 
     RTP_LLM_LOG_DEBUG("dispatch decode done");
     return absl::OkStatus();
@@ -870,27 +909,37 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1, "stream tile num must be 1 in ScoreExecutor");
     }
 
-    size_t score_len        = propose_step_ + 1;
-    size_t total_batch_size = stream_groups.size() * score_len;
+    const auto verified_proposals = static_cast<size_t>(target_verify_width_ - 1);
+    const auto score_len          = static_cast<size_t>(target_verify_width_);
+    const auto batch_size         = static_cast<int64_t>(stream_groups.size());
+    const auto total_batch_size   = stream_groups.size() * score_len;
+    static const bool pack_verify_history = [] {
+        const auto* value = std::getenv("M3PRO_PACK_VERIFY_HISTORY");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const bool pack_history = is_dspark_ && pack_verify_history;
 
     SamplerInputs sampler_inputs =
-        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, propose_step_);
-    fillSamplerCommonInputs(sampler_inputs, all_streams, true, propose_step_);
+        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, verified_proposals);
+    fillSamplerCommonInputs(sampler_inputs, all_streams, true, verified_proposals);
 
+    const auto history_width = static_cast<int64_t>(sampler_inputs.step + 1);
+    const auto rows_per_history = pack_history ? int64_t{1} : static_cast<int64_t>(score_len);
+    auto host_histories = sampler_inputs.token_ids.narrow(0, 0, batch_size * rows_per_history);
     int64_t batch_idx = 0;
     for (auto& stream : all_streams) {
         auto complete_token_ids = stream->completeTokenIds();
         auto seq_len            = static_cast<int64_t>(stream->seqLength());
 
         copyScoreSamplerTokenIds(
-            sampler_inputs.token_ids, complete_token_ids, batch_idx, static_cast<int64_t>(score_len), seq_len);
+            host_histories, complete_token_ids, batch_idx, rows_per_history, seq_len);
         RTP_LLM_CHECK_WITH_INFO(
-            seq_len + static_cast<int64_t>(propose_step_) <= static_cast<int64_t>(sampler_inputs.step + 1),
+            seq_len + static_cast<int64_t>(verified_proposals) <= static_cast<int64_t>(sampler_inputs.step + 1),
             "MTP verify sampler history exceeds its allocated width: seq_len=%ld gamma=%zu step=%zu",
             seq_len,
-            propose_step_,
+            verified_proposals,
             sampler_inputs.step);
-        batch_idx += static_cast<int64_t>(score_len);
+        batch_idx += rows_per_history;
         RTP_LLM_LOG_DEBUG("stream [%s], sampler inputs token ids = [%s]",
                           stream->streamLogTag().c_str(),
                           tensorDebugStringWithData<int32_t>(sampler_inputs.token_ids).c_str());
@@ -910,8 +959,7 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
         }
     }
 
-    const auto batch_size = static_cast<int64_t>(stream_groups.size());
-    const auto gamma      = static_cast<int64_t>(propose_step_);
+    const auto gamma      = static_cast<int64_t>(verified_proposals);
     const auto rows       = static_cast<int64_t>(score_len);
     RTP_LLM_CHECK_WITH_INFO(draft_token_ids.defined() && draft_token_ids.scalar_type() == torch::kInt32
                                 && draft_token_ids.dim() == 2 && draft_token_ids.size(0) == batch_size
@@ -921,8 +969,10 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
     // The sampler already needs token history on device. Fill every proposal
     // slot once for all score rows, then let each row's sequence length expose
     // exactly proposals [0, score_position).
-    auto token_ids_gpu = sampler_inputs.token_ids.to(torch::kCUDA, /*non_blocking=*/true);
-    auto histories     = token_ids_gpu.view({batch_size, rows, static_cast<int64_t>(sampler_inputs.step + 1)});
+    auto device_histories = host_histories.to(torch::kCUDA, /*non_blocking=*/true);
+    auto histories = pack_history
+                         ? device_histories.unsqueeze(1).expand({batch_size, rows, history_width}).contiguous()
+                         : device_histories.view({batch_size, rows, history_width});
     auto proposals     = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true)
                          .contiguous()
                          .view({batch_size, 1, gamma})
@@ -936,7 +986,7 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
             .view({1, 1, gamma});
     auto proposal_columns = (base_lengths + proposal_offsets).expand({batch_size, rows, gamma});
     histories.scatter_(2, proposal_columns, proposals);
-    sampler_inputs.token_ids = std::move(token_ids_gpu);
+    sampler_inputs.token_ids = histories.view({static_cast<int64_t>(total_batch_size), history_width});
 
     // lm_head shards may contain TP-alignment padding. Synthetic columns must
     // not participate in target sampling or the rejection distribution.
@@ -1455,14 +1505,15 @@ void MtpBatchStreamProcessor::prepareDSparkTargetVerifyModelInput(const DSparkRo
                             propose_step_);
 
     auto anchor_col = round_state.anchors.reshape({batch_size, 1});
-    auto verify     = torch::cat({anchor_col, proposals.to(torch::kInt32)}, 1).reshape({-1});
+    auto verified   = proposals.narrow(1, 0, target_verify_width_ - 1);
+    auto verify     = torch::cat({anchor_col, verified.to(torch::kInt32)}, 1).reshape({-1});
     if (round_state.engram_windows.defined()) {
         model_input.engram_token_windows = makeEngramVerifyWindows(toCudaInt32(round_state.engram_windows, host_holder),
-                                                                   verify.reshape({batch_size, propose_step_ + 1}));
+                                                                   verify.reshape({batch_size, target_verify_width_}));
     }
     model_input.prefix_lengths = round_state.committed_ends;
-    setVerifyPairInputs(model_input, std::move(verify), batch_size, propose_step_ + 1, host_holder);
-    model_input.combo_position_ids = expandDSparkPositionIds(round_state.position_bases, propose_step_ + 1);
+    setVerifyPairInputs(model_input, std::move(verify), batch_size, target_verify_width_, host_holder);
+    model_input.combo_position_ids = expandDSparkPositionIds(round_state.position_bases, target_verify_width_);
     model_input.is_target_verify   = true;
 }
 
@@ -1483,13 +1534,13 @@ void MtpBatchStreamProcessor::expandDSparkTargetVerifyPositionIdsFromProposal(Gp
                             proposal_width,
                             position_factor);
     auto bases = model_input.combo_position_ids.reshape({batch_size, proposal_width, position_factor}).select(1, 0);
-    model_input.combo_position_ids = expandDSparkPositionIds(bases, propose_step_ + 1);
+    model_input.combo_position_ids = expandDSparkPositionIds(bases, target_verify_width_);
 }
 
 void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
                                                                 const torch::Tensor& target_features,
                                                                 size_t               batch_size) {
-    const int64_t verify_width = propose_step_ + 1;
+    const int64_t verify_width = target_verify_width_;
     RTP_LLM_CHECK_WITH_INFO(target_features.defined(),
                             "dspark decode tail: target MTP hidden buffer did not provide aux features");
     RTP_LLM_CHECK_WITH_INFO(target_features.size(0) == static_cast<int64_t>(batch_size) * verify_width,

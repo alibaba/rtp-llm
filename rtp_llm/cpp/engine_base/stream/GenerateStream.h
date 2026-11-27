@@ -166,7 +166,7 @@ public:
         return GenerationPrefillCudaGraphStatus::NOT_REQUESTED;
     }
     void update(const StreamUpdateInfo& update_info);
-    void specUpdate(const StreamSpecUpdateInfo& update_info);
+    int specUpdate(const StreamSpecUpdateInfo& update_info);
     bool updateKvCacheBlocks(const torch::Tensor& src_batch_indices);
 
     virtual size_t scoreLen() const {
@@ -543,6 +543,11 @@ public:
         setReuseLength(seqLength() - 1);
         setSpEditRun(false);
         setMtpTokenIndex(seqLength() - 1);
+        has_speculative_handoff_ = true;
+    }
+
+    bool hasSpeculativeHandoff() const {
+        return has_speculative_handoff_;
     }
 
     size_t getMtpTokenIndex() {
@@ -995,6 +1000,7 @@ protected:
     bool                               sp_edit_run_          = false;
     std::vector<int>                   propose_token_;
     bool                               contain_propose_token_ = false;
+    bool                               has_speculative_handoff_ = false;
     int                                mtp_token_index_       = 0;
     SpeculativeExecutorStreamOutputPtr sp_output_buffer_      = nullptr;
     // Separate lock/cv avoids deadlocking releaseResource with worker updates

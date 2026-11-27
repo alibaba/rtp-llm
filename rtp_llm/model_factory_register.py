@@ -235,9 +235,11 @@ def _register_builtin_lazy_models() -> None:
     register_lazy_model("cohere", "rtp_llm.models.llama", ["CohereForCausalLM"])
     register_lazy_model("mpt", "rtp_llm.models.mpt")
     register_lazy_model("phi", "rtp_llm.models.phi")
-    # M3 Pro is text-only for now. Do not map the checkpoint's outer VL
-    # architecture until vision/projector support is implemented.
     register_lazy_model("minimax_m3pro", "rtp_llm.models.minimax_m3pro")
+    register_lazy_model("minimax_m3pro_vl", "rtp_llm.models.minimax_m3pro_vl")
+    register_lazy_model(
+        "minimax_m3pro_dspark", "rtp_llm.models.minimax_m3pro_dspark", ["DSparkMiniMaxDraftModel"]
+    )
     register_lazy_model("qwen", "rtp_llm.models.qwen", ["QWenLMHeadModel"])
     register_lazy_model("qwen_7b", "rtp_llm.models.qwen")
     register_lazy_model("qwen_13b", "rtp_llm.models.qwen")

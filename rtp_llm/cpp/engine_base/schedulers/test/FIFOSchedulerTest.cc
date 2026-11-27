@@ -1391,11 +1391,14 @@ TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerSchedulesNonzeroBatch) {
 
     auto generation_1 = makeStream({1, 2}, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
     auto generation_2 = makeStream({3, 4}, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
+    generation_1->initSpeculativeHandoffPositions();
     ASSERT_TRUE(enqueueIndividually(scheduler, {generation_1, generation_2}));
 
     auto result = scheduler.schedule();
     ASSERT_TRUE(result.ok());
     ASSERT_EQ(result.value().size(), 2);
+    EXPECT_FALSE(generation_1->isPerfTest());
+    EXPECT_TRUE(generation_2->isPerfTest());
     for (const auto& stream : result.value()) {
         EXPECT_FALSE(stream->isContextStream());
     }

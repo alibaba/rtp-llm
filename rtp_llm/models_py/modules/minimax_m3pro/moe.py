@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
 from contextvars import ContextVar
 from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from torch import nn
 
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
@@ -32,21 +34,42 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.fp8_fp4_route
 from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.buffer import (
     _get_or_create_mega_output,
 )
+from rtp_llm.models.minimax_m3pro_weights import (
+    DENSE_DOWN_SCALE, DENSE_DOWN_WEIGHT, DENSE_GATE_SCALE, DENSE_GATE_WEIGHT,
+    DENSE_UP_SCALE, DENSE_UP_WEIGHT,
+)
 from rtp_llm.models_py.modules.minimax_m3pro.dense_mlp import M3ProDenseMLP
 from rtp_llm.models_py.modules.minimax_m3pro.moe_pack import pack_m3pro_nvfp4_inputs
+from rtp_llm.ops import RoleType
 from rtp_llm.utils.model_weight import W
 from rtp_llm.utils.warmup import model_warm_up_enabled
 
 _NVFP4_BUFFERS = {}
 _NVFP4_PARTIAL_OUTPUTS = {}
 _NVFP4_WARMED_KEYS = set()
-_M3PRO_MOE_PARTS = 2
+# The full-width experiment changes where the routed projection narrows to BF16.
+_M3PRO_MOE_PARTS = 1 if os.environ.get("M3PRO_NVFP4_MOE_FULL_INTERMEDIATE") == "1" else 2
+
+
+class M3ProRouterGate(nn.Module):
+    """Run the checkpoint FP32 router without downcasting its weights."""
+
+    def __init__(self, gate: nn.Module):
+        super().__init__()
+        self.gate = gate
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        weight = getattr(self.gate, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            raise RuntimeError("M3Pro router gate must expose its checkpoint weight")
+        return self.gate(hidden_states.to(weight.dtype))
 
 
 @dataclass(frozen=True)
 class M3ProPrefillChunkPlan:
     capacity: int
     chunks: int
+    cp_capacity_verified: bool = False
 
 
 PREFILL_CHUNK_PLAN: ContextVar[M3ProPrefillChunkPlan | None] = ContextVar(
@@ -54,7 +77,9 @@ PREFILL_CHUNK_PLAN: ContextVar[M3ProPrefillChunkPlan | None] = ContextVar(
 )
 
 
-def prepare_m3pro_prefill_chunks(layers, local_rows: int, device):
+def prepare_m3pro_prefill_chunks(
+    layers, local_rows: int, device, *, cp_context=None, verified_cp_capacity=None
+):
     executors = [
         layer.mlp.fused_moe.fused_experts
         for layer in layers
@@ -71,16 +96,33 @@ def prepare_m3pro_prefill_chunks(layers, local_rows: int, device):
         )
     ):
         raise ValueError("M3Pro Prefill requires equal MoE chunk capacity <=16384")
-    group = _get_validated_world_ep_group(executors[0].cfg, dist)
+    cfg = executors[0].cfg
+    group = _get_validated_world_ep_group(cfg, dist)
     local_chunks = max(1, (local_rows + capacity - 1) // capacity)
-    agreement = torch.tensor(
-        [local_chunks, capacity, -capacity], dtype=torch.int64, device=device
-    )
+    # ZigZag pads each request to an equal number of rows per CP rank. Only
+    # a CP group covering all EP ranks has one common row count.
+    full_cp = cp_context is not None and cp_context.cp_size == cfg.ep_size
+    if full_cp and (
+        cp_context.chunk_length != local_rows
+        or cp_context.padded_seq_len != local_rows * cp_context.cp_size
+    ):
+        raise ValueError("M3Pro Prefill rows disagree with the CP chunk plan")
+    if full_cp and verified_cp_capacity is not None:
+        if verified_cp_capacity != capacity:
+            raise ValueError("M3Pro Prefill MoE capacity changed after initialization")
+        return M3ProPrefillChunkPlan(capacity, local_chunks, cp_capacity_verified=True)
+
+    values = [local_chunks, capacity, -capacity]
+    if full_cp:
+        values.extend((local_rows, -local_rows))
+    agreement = torch.tensor(values, dtype=torch.int64, device=device)
     dist.all_reduce(agreement, op=dist.ReduceOp.MAX, group=group)
-    chunks, maximum, negative_minimum = agreement.tolist()
+    chunks, maximum, negative_minimum, *rows = agreement.tolist()
     if maximum != -negative_minimum:
         raise ValueError("M3Pro Prefill MoE capacity differs across EP ranks")
-    return M3ProPrefillChunkPlan(capacity, chunks)
+    if full_cp and rows[0] != -rows[1]:
+        raise ValueError("M3Pro Prefill CP rows differ across EP ranks")
+    return M3ProPrefillChunkPlan(capacity, chunks, cp_capacity_verified=full_cp)
 
 
 def _run_prefill_chunks(hidden, weights, ids, forward, plan):
@@ -111,7 +153,7 @@ def _run_prefill_chunks(hidden, weights, ids, forward, plan):
     return output
 
 
-def _nvfp4_buffer(config, intermediate_hidden: int, device: torch.device):
+def _nvfp4_buffer(config, intermediate_hidden: int, device: torch.device, *, include_shared=False):
     import deep_gemm
 
     device = torch.device(device)
@@ -124,6 +166,7 @@ def _nvfp4_buffer(config, intermediate_hidden: int, device: torch.device):
         config.n_activated_experts,
         config.dim,
         intermediate_hidden,
+        config.n_shared_experts if include_shared else 0,
     )
     buffer = _NVFP4_BUFFERS.get(key)
     if buffer is None:
@@ -136,6 +179,7 @@ def _nvfp4_buffer(config, intermediate_hidden: int, device: torch.device):
                 hidden=config.dim,
                 intermediate_hidden=intermediate_hidden,
                 activation="swiglu_oai",
+                **({"num_shared_experts": config.n_shared_experts} if include_shared else {}),
             )
         _NVFP4_BUFFERS[key] = buffer
     return buffer
@@ -279,13 +323,14 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
             tensors["i13"][0],
             tensors["i2"][0],
         )
-        part_intermediate = intermediate // _M3PRO_MOE_PARTS
+        parts = 1 if self.includes_shared_expert else _M3PRO_MOE_PARTS
+        part_intermediate = intermediate // parts
         gate_w, up_w = gate_up_w.chunk(2, dim=1)
         gate_s, up_s = gate_up_s.chunk(2, dim=1)
         self.l1_weights = []
         self.l2_weights = []
         with torch.cuda.device(first_device):
-            for part in range(_M3PRO_MOE_PARTS):
+            for part in range(parts):
                 start = part * part_intermediate
                 end = start + part_intermediate
                 part_w13 = torch.cat(
@@ -325,7 +370,12 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
         ):
             weights.pop(key)
         with torch.cuda.device(first_device):
-            self.buffer = _nvfp4_buffer(cfg, part_intermediate, first_device)
+            self._shared_weights = {}
+            if self.includes_shared_expert:
+                self._setup_mxfp8_shared_weights(weights, deep_gemm)
+            self.buffer = _nvfp4_buffer(
+                cfg, part_intermediate, first_device, include_shared=self.includes_shared_expert
+            )
             output_capacity = _mega_output_capacity(
                 self.buffer, cfg.max_tokens_per_rank
             )
@@ -335,12 +385,13 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
                 torch.bfloat16,
                 first_device,
             )
-            self.partial_output = _get_or_create_partial_output(
-                output_capacity,
-                hidden,
-                torch.bfloat16,
-                first_device,
-            )
+            self.outputs = (self.output,)
+            if parts == 2:
+                self.outputs += (
+                    _get_or_create_partial_output(
+                        output_capacity, hidden, torch.bfloat16, first_device
+                    ),
+                )
         self._maybe_warmup_jit_once(part_intermediate)
 
     @torch.inference_mode()
@@ -418,22 +469,16 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
             try:
                 for count in counts:
                     dist.barrier(group=group)
-                    pack_m3pro_nvfp4_inputs(
-                        x[:count], weights[:count], ids[:count], self.buffer
-                    )
-                    for output, l1, l2 in (
-                        (self.output[:count], self.l1_weights[0], self.l2_weights[0]),
-                        (
-                            self.partial_output[:count],
-                            self.l1_weights[1],
-                            self.l2_weights[1],
-                        ),
+                    self._stage_inputs(x[:count], weights[:count], ids[:count])
+                    for output, l1, l2 in zip(
+                        self.outputs, self.l1_weights, self.l2_weights, strict=True
                     ):
                         deep_gemm.nvfp4_nvfp4_mega_moe(
-                            output,
+                            output[:count],
                             l1,
                             l2,
                             self.buffer,
+                            **self._shared_weights,
                             recipe=(1, 1, 16),
                             activation="swiglu_oai",
                             activation_clamp=cfg.swiglu_limit,
@@ -447,6 +492,9 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
             _NVFP4_WARMED_KEYS.add(key)
             del x, weights, ids
             torch.cuda.empty_cache()
+
+    def _stage_inputs(self, x, topk_weights, topk_ids):
+        pack_m3pro_nvfp4_inputs(x, topk_weights, topk_ids, self.buffer)
 
     def execute(
         self,
@@ -477,39 +525,114 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
         topk_ids = payload.expert_topk_ids
         if topk_weights is None or topk_ids is None or topk_ids.dtype != torch.int64:
             raise ValueError("M3Pro MegaMoE requires FP32 weights and INT64 IDs")
-        output = self.output[: x.shape[0]]
-        partial_output = self.partial_output[: x.shape[0]]
+        rows = x.shape[0]
+        output = self.output[:rows]
         with torch.cuda.device(x.device):
-            pack_m3pro_nvfp4_inputs(x, topk_weights, topk_ids, self.buffer)
-            deep_gemm.nvfp4_nvfp4_mega_moe(
-                output,
-                self.l1_weights[0],
-                self.l2_weights[0],
-                self.buffer,
-                recipe=(1, 1, 16),
-                activation="swiglu_oai",
-                activation_clamp=limit,
-                activation_alpha=alpha,
-                fast_math=True,
-                assume_all_topk_valid=True,
-            )
-            deep_gemm.nvfp4_nvfp4_mega_moe(
-                partial_output,
-                self.l1_weights[1],
-                self.l2_weights[1],
-                self.buffer,
-                recipe=(1, 1, 16),
-                activation="swiglu_oai",
-                activation_clamp=limit,
-                activation_alpha=alpha,
-                fast_math=True,
-                assume_all_topk_valid=True,
-            )
-            output.add_(partial_output)
+            self._stage_inputs(x, topk_weights, topk_ids)
+            for destination, l1, l2 in zip(
+                self.outputs, self.l1_weights, self.l2_weights, strict=True
+            ):
+                deep_gemm.nvfp4_nvfp4_mega_moe(
+                    destination[:rows],
+                    l1,
+                    l2,
+                    self.buffer,
+                    **self._shared_weights,
+                    recipe=(1, 1, 16),
+                    activation="swiglu_oai",
+                    activation_clamp=limit,
+                    activation_alpha=alpha,
+                    fast_math=True,
+                    assume_all_topk_valid=True,
+                )
+            if len(self.outputs) == 2:
+                output.add_(self.outputs[1][:rows])
         return CombineForwardPayload(fused_expert_output=output)
 
 
+class M3ProNVFP4MegaSEExecutor(M3ProNVFP4MegaExecutor):
+    includes_shared_expert = True
+
+    def _setup_mxfp8_shared_weights(self, weights, deep_gemm):
+        cfg = self.cfg
+        if cfg.n_shared_experts != 1 or cfg.has_shared_expert_gate:
+            raise ValueError("M3Pro MegaMoE-SE requires one ungated MXFP8 shared expert")
+        if not hasattr(deep_gemm, "transform_shared_weights_for_mega_moe_nvfp4"):
+            raise RuntimeError("M3Pro MegaMoE-SE requires DeepGEMM NVFP4 shared support")
+
+        def projection(weight_key, scale_key, shape):
+            weight = weights.pop(weight_key)
+            scales = weights.pop(scale_key)
+            n, k = shape
+            if (
+                tuple(weight.shape) != shape or weight.dtype != torch.float8_e4m3fn
+                or scales.shape != (n, k // 32) or scales.dtype != torch.uint8
+                or scales.device != weight.device
+            ):
+                raise ValueError(f"Invalid checkpoint MXFP8 geometry for {weight_key}")
+            return weight, scales
+
+        hidden, inter = cfg.dim, cfg.moe_inter_dim
+        gate, gate_scale = projection(DENSE_GATE_WEIGHT, DENSE_GATE_SCALE, (inter, hidden))
+        up, up_scale = projection(DENSE_UP_WEIGHT, DENSE_UP_SCALE, (inter, hidden))
+        down, down_scale = projection(DENSE_DOWN_WEIGHT, DENSE_DOWN_SCALE, (hidden, inter))
+        w13 = torch.cat((gate.view(torch.uint8), up.view(torch.uint8)), dim=0).view(gate.dtype)
+        s13 = torch.cat((gate_scale, up_scale), dim=0)
+
+        def pack(weight, scale):
+            n, k = weight.shape
+            # Preserve the standalone M3Pro MXFP8 zero-scale normalization.
+            scale = torch.exp2(scale.float().clamp_min(1) - 127.0)
+            return weight, deep_gemm.transform_sf_into_required_layout(scale, n, k, (1, 32))
+
+        l1, l2 = deep_gemm.transform_shared_weights_for_mega_moe_nvfp4(
+            pack(w13, s13), pack(down.contiguous(), down_scale)
+        )
+        self._shared_weights = {"shared_l1_weights": l1, "shared_l2_weights": l2}
+
+    def _stage_inputs(self, x, topk_weights, topk_ids):
+        import deep_gemm
+        import flashinfer
+
+        from rtp_llm.models_py.triton_kernels.moe.mega_moe_se_input_pack import (
+            stage_mega_moe_se_shared_l1_scales,
+        )
+
+        super()._stage_inputs(x, topk_weights, topk_ids)
+        rows, hidden = x.shape
+        if rows == 0:
+            return
+        buf = self.buffer
+        q, scale = flashinfer.mxfp8_quantize(
+            x, is_sf_swizzled_layout=False, alignment=32,
+            backend="cuda" if x.numel() > 2**31 - 1 else "cute-dsl",
+        )
+        buf.shared_l1_acts[:rows].view(q.dtype).copy_(q)
+        block_m = deep_gemm.get_block_m_for_mega_moe_nvfp4(
+            self.cfg.ep_size, buf.num_experts, buf.num_max_tokens_per_rank, rows, buf.num_topk
+        )
+        packed = scale.reshape(rows, hidden // 32).contiguous().clamp_min(1).view(torch.int32)
+        stage_mega_moe_se_shared_l1_scales(packed, buf.shared_l1_acts_sf, rows, block_m)
+
+
 class M3ProMoeLayer(GenericMoeLayer):
+    def forward_with_router_input(
+        self, hidden_states: torch.Tensor, router_input: torch.Tensor
+    ) -> torch.Tensor:
+        return self._forward_with_router_logits(hidden_states, self.gate(router_input))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The checkpoint deliberately stores router weights in FP32 while the
+        # decoder stream is BF16. GenericMoe's plain F.linear path requires
+        # equal dtypes, so keep the router calculation explicitly in FP32.
+        self.gate = M3ProRouterGate(self.gate)
+        # M3Pro shared-expert weights are replicated by the current loader.
+        # Force GenericMoe's fallback: routed experts finalize their own
+        # collective and the complete shared result is merged locally.
+        self.use_ep_shared_allreduce = False
+        self.use_unified_tp_allreduce = False
+
     def _create_shared_expert(
         self,
         activation_type,
@@ -527,12 +650,32 @@ class M3ProMoeLayer(GenericMoeLayer):
         )
 
     def _create_fused_moe(self, config_adapter, weights):
+        # Dedicated Decode only runs proposal/verify rounds. With an explicit
+        # Decode token bound, reserving space for a Prefill batch wastes HBM.
+        if (
+            config_adapter.parallelism_config.role_type == RoleType.DECODE
+            and config_adapter.decode_max_tokens_per_rank > 0
+        ):
+            config_adapter.prefill_max_tokens_per_rank = 0
+        else:
+            # Prefill admission includes cached prefix tokens. The executor
+            # receives only local rows and chunks the compute at this cap.
+            config_adapter.prefill_max_tokens_per_rank = min(
+                config_adapter.prefill_max_tokens_per_rank, 16384
+            )
+        config_adapter.max_tokens_per_rank = max(
+            config_adapter.decode_max_tokens_per_rank,
+            config_adapter.prefill_max_tokens_per_rank,
+            1,
+        )
         quant = FusedMoEQuantConfig(quant_dtype="nvfp4", block_shape=[1, 16])
+        shared = config_adapter.moe_strategy == "mega_moe_se"
+        executor = M3ProNVFP4MegaSEExecutor if shared else M3ProNVFP4MegaExecutor
         return FusedMoe(
             MegaMoeRouter(config_adapter, quant),
-            M3ProNVFP4MegaExecutor(config_adapter, quant, weights),
+            executor(config_adapter, quant, weights),
             config_adapter.expert_num,
-            "m3pro_nvfp4_mega",
+            "m3pro_nvfp4_mega_se" if shared else "m3pro_nvfp4_mega",
         )
 
     def _moe_activation_args(self):

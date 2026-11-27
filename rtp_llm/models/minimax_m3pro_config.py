@@ -1,7 +1,12 @@
 """Checkpoint configuration for MiniMax-M3Pro."""
 
+import os
+
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models.minimax_m3pro_kv_cache import build_m3pro_kv_cache_descs
+
+
+M3PRO_DIALOGUE_END_TOKEN_ID = 200021
 
 
 def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
@@ -11,6 +16,16 @@ def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
     layers = int(text["num_hidden_layers"])
     freq = text["moe_layer_freq"]
     sparse_freq = sparse["sparse_attention_freq"]
+    # Debug-only bring-up hook: truncate the layer stack so P/D+DSpark
+    # protocol bugs iterate in ~1 min instead of ~10 min per cycle.
+    # Both roles must set the same value or the KV shapes mismatch.
+    _layers_override = os.environ.get("M3PRO_NUM_LAYERS_OVERRIDE")
+    if _layers_override:
+        _requested = int(_layers_override)
+        if 0 < _requested < layers:
+            layers = _requested
+            freq = freq[:layers]
+            sparse_freq = sparse_freq[:layers]
     if len(freq) != layers or len(sparse_freq) != layers or not all(sparse_freq):
         raise ValueError("MiniMax-M3Pro requires all layers and sparse attention")
     if freq[:4] != [0] * 4 or freq[4:] != [1] * (layers - 4):
@@ -42,7 +57,8 @@ def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
         or sparse.get("sparse_indexer_lookahead_source") != "pre_ffn_norm"
         or sparse.get("sparse_index_compress_type") != "softmax_pool"
         or int(sparse["sparse_index_compress_centroids"]) != 4
-        or sparse.get("index_k_quant_type", quant.get("index_k_quant_type")) != "nvfp4"
+        or sparse.get("index_k_quant_type", quant.get("index_k_quant_type"))
+        != "nvfp4"
     ):
         raise ValueError("MiniMax-M3Pro sparse attention contract is unsupported")
     if (
@@ -75,7 +91,13 @@ def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
     config.n_shared_experts = int(text["n_shared_experts"])
     config.moe_style = 2
     config.scoring_func = 1  # sigmoid
-    config.has_moe_norm = bool(text.get("norm_topk_prob", True))
+    # The production M3 Pro checkpoint serializes the inherited default as
+    # JSON null.  ``bool(None)`` would silently disable the required top-k
+    # normalization and amplify that error through every MoE layer.
+    norm_topk_prob = text.get("norm_topk_prob")
+    if norm_topk_prob not in (None, True):
+        raise ValueError("MiniMax-M3Pro requires normalized top-k routing")
+    config.has_moe_norm = True
     config.moe_n_group = 1
     config.moe_topk_group = 1
     config.routed_scaling_factor = float(text["routed_scaling_factor"])
@@ -83,6 +105,10 @@ def configure_m3pro_model(config: ModelConfig, checkpoint: dict) -> None:
     config.swiglu_limit = float(text["swiglu_limit"])
     config.expert_weight_dtype = "fp4"
     config.enable_fp32_lm_head = False
+    # The tokenizer exposes 200020 as EOS, but M3 Pro text checkpoints emit
+    # 200021 ("]!d~[") to end an assistant turn. Register it model-wide so
+    # callers do not need to pass an OpenAI `stop` override on every request.
+    config.special_tokens.stop_words_id_list = [[M3PRO_DIALOGUE_END_TOKEN_ID]]
 
     attn.head_num = int(text["num_attention_heads"])
     attn.kv_head_num = int(text["num_key_value_heads"])

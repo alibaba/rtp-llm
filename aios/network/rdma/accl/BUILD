@@ -15,7 +15,7 @@ cc_library(
     name = "accl_impl",
     srcs = if_rdma(glob(["*.cpp"])),
     hdrs = if_rdma(glob(["*.h"])),
-    copts = ["-DUSE_RDMA=1"],
+    defines = ["USE_RDMA=1"],
     include_prefix = ".",
     deps = [
         "@havenask//aios/autil:json",

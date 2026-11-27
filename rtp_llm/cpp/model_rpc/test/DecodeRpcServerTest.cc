@@ -1022,6 +1022,24 @@ TEST(DecodeRpcServerTest, CompactStateGroupLoadsGlobalTailKeysIntoCanonicalSlots
     EXPECT_EQ(keyOffsetPairs(plan), (KeyOffsetPairs{{9, 4}, {10, 5}}));
 }
 
+TEST(DecodeRpcServerTest, M3ProDraftWindowLoadsOnlyAbsoluteTailPages) {
+    auto policy = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    policy.cp_mapping = CpBlockMappingMode::NONE;
+    policy.active_tail_blocks = 129;
+    for (size_t published_pages : {23u, 129u, 4999u, 5000u, 5001u}) {
+        // Allocator slots may reserve more pages past the published context.
+        const auto plan = DecodeRpcServer::buildGroupLoadPlan(
+            policy, published_pages + 3, published_pages, 0, true, 16, 16);
+        const size_t tail_pages = std::min(published_pages, size_t{129});
+        ASSERT_EQ(plan.size(), tail_pages);
+        for (size_t index = 0; index < tail_pages; ++index) {
+            const auto logical = static_cast<int>(published_pages - tail_pages + index);
+            EXPECT_EQ(plan[index].key_index, logical);
+            EXPECT_EQ(plan[index].offset_index, logical);
+        }
+    }
+}
+
 TEST(DecodeRpcServerTest, CompactStateGroupLoadPlanMatchesProducerStorePlan) {
     // The consumer must project exactly like the producer: same (key, offset)
     // pairs, or the decode reads a key the prefill never registered.

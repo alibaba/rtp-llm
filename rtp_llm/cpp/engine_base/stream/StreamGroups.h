@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -330,15 +331,28 @@ public:
         return debug_string.str();
     }
 
-    void updateStreams(const std::vector<StreamSpecUpdateInfo>& spec_update_infos) const {
+    struct SpeculativeCommitCounts {
+        int64_t committed = 0;
+        int64_t rounds    = 0;
+        int64_t accepted  = 0;
+        int64_t proposed  = 0;
+    };
+
+    void updateStreams(const std::vector<StreamSpecUpdateInfo>& spec_update_infos,
+                       SpeculativeCommitCounts* counts = nullptr) const {
         int stream_idx = 0;
         for (auto& stream : decode_streams_) {
-            stream->specUpdate(spec_update_infos[stream_idx]);
-            stream_idx++;
+            const auto& info = spec_update_infos[stream_idx++];
+            const auto tokens = stream->specUpdate(info);
+            if (counts && tokens > 0 && info.speculative_propose_step > 0) {
+                counts->committed += tokens;
+                ++counts->rounds;
+                counts->accepted += std::clamp(info.accepted_draft_tokens, 0, info.speculative_propose_step);
+                counts->proposed += info.speculative_propose_step;
+            }
         }
         for (auto& stream : context_streams_) {
-            stream->specUpdate(spec_update_infos[stream_idx]);
-            stream_idx++;
+            stream->specUpdate(spec_update_infos[stream_idx++]);
         }
     }
 

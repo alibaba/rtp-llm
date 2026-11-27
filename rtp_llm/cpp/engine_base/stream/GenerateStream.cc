@@ -1159,7 +1159,7 @@ void GenerateStream::matchStopWordsList(int batch_id) {
     }
 }
 
-void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
+int GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     // Worker-thread MTP bookkeeping updates tokens/output and finish checks
     // before the next async dispatch. The speculative propose_step+1 window
     // already covers stop/EOS/max-token boundaries.
@@ -1167,7 +1167,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     std::lock_guard<std::mutex> lock(*mutex_);
     RTP_LLM_LOG_DEBUG("stream [%s] spec update", streamLogTag().c_str());
     if (!prepareUpdateWithoutLock(update_info.error_info, update_info.force_update_info)) {
-        return;
+        return 0;
     }
 
     const auto& new_tokens = update_info.new_tokens;
@@ -1193,7 +1193,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
                                ErrorCode::OUT_OF_VOCAB_RANGE,
                                "output token id:" + std::to_string(error_token_id)
                                    + " out of vocab size: " + std::to_string(vocab_size_));
-        return;
+        return 0;
     }
 
     int nxt_cached_len   = seqLength() - 1;
@@ -1203,7 +1203,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
     // once before mutating speculative buffers, cache layout or published output.
     if (auto error = updateLogitProcessorStatus(new_tokens, accept_token_num); error.has_value()) {
         reportEventWithoutLock(StreamEvents::Error, error->code(), error->ToString());
-        return;
+        return 0;
     }
 
     if (update_info.speculative_propose_step > 0) {
@@ -1283,6 +1283,7 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
                   torch::Tensor(),
                   update_info.update_remote_generate,
                   update_info.force_update_info});
+    return accept_token_num;
 }
 
 void GenerateStream::update(const StreamUpdateInfo& update_info) {
