@@ -153,8 +153,8 @@ public:
         }
     }
 
-    void evaluateWaitingStreams() {
-        // Finalize errored streams before selecting a batch so they cannot count toward its size.
+    void reapErroredWaitingStreams() {
+        // Cancelled P/D streams may already own KV even before they form a batch.
         for (auto it = waiting_streams_.begin(); it != waiting_streams_.end();) {
             if (!(*it)->hasError()) {
                 ++it;
@@ -164,12 +164,9 @@ public:
             it = waiting_streams_.erase(it);
         }
 
-        // The outer gate counted entries that may just have been removed. Only an already-draining
-        // mixed-mode tail may bypass the batch-size gate after errors are reaped.
-        if (waiting_streams_.size() < batch_size_ && !draining_mixed_modes_) {
-            return;
-        }
+    }
 
+    void evaluateWaitingStreams() {
         // Homogeneous queues run exactly batch_size_ streams; a mixed queue may yield a smaller
         // mode-homogeneous batch and drain its remaining tail in subsequent rounds.
         std::list<GenerateStreamPtr> selected_streams;
@@ -243,6 +240,9 @@ public:
         evaluateAndUpdateStreams(loading_cache_streams_);
         evaluateAndUpdateStreams(running_streams_);
 
+        if (running_streams_.empty()) {
+            reapErroredWaitingStreams();
+        }
         if (waiting_streams_.empty()) {
             draining_mixed_modes_ = false;
         }

@@ -1263,6 +1263,37 @@ TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerKeepsHomogeneousPositiveTailBe
     EXPECT_FALSE(tail->hasEvent(StreamEvents::CanRun));
 }
 
+TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerReleasesCancelledKVBelowBatchGate) {
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeBatchDecodeResources(makeMhaCacheConfig(1, 32, 1, 4, 1, rtp_llm::DataType::TYPE_FP16));
+    ASSERT_TRUE(cache_manager->init());
+    BatchDecodeScheduler scheduler(runtime_config, cache_manager, nullptr);
+
+    auto first = makeStream({1, 2}, model_config, runtime_config, resource_context);
+    auto second = makeStream({3, 4}, model_config, runtime_config, resource_context);
+    ASSERT_TRUE(enqueueIndividually(scheduler, {first, second}));
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    ASSERT_EQ(batch->size(), 2u);
+
+    auto cancelled = makeStream({5, 6}, model_config, runtime_config, resource_context);
+    const auto free_before_cancelled = cache_manager->freeBlocksNum();
+    ASSERT_TRUE(cancelled->initKVBlock().ok());
+    ASSERT_LT(cache_manager->freeBlocksNum(), free_before_cancelled);
+    ASSERT_TRUE(scheduler.enqueue(cancelled).ok());
+    cancelled->reportError(ErrorCode::CANCELLED, "donor disconnected below the Decode batch gate");
+    for (const auto& stream : batch.value()) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+
+    const auto idle = scheduler.schedule();
+    ASSERT_TRUE(idle.ok());
+    EXPECT_TRUE(idle->empty());
+    EXPECT_EQ(cancelled->getStatus(), StreamState::FINISHED);
+    EXPECT_TRUE(cancelled->streamCacheResource().isResourceReleased());
+    EXPECT_EQ(scheduler.onflightStreams(), 0);
+}
+
 TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerKeepsBatchGateAfterReapingError) {
     for (bool error_first : {false, true}) {
         SCOPED_TRACE(error_first ? "error before healthy" : "error after healthy");
