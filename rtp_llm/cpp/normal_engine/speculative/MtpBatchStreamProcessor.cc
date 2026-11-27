@@ -1325,7 +1325,23 @@ void MtpBatchStreamProcessor::updateProposeTokens(const StreamGroups&           
         // the gRPC-visible one-step MTP proposal. PDFUSION consumes
         // draft_token_gpu and keeps this undefined, so ensure_cpu_mirror() stays
         // lazy. DSpARK never reaches this path for commit-only dispatches.
-        const bool need_cpu_int = !on_gpu || stream->queryPdSep();
+        bool need_cpu_int = !on_gpu || stream->queryPdSep();
+#if USING_ROCM
+        // Decode ingress also sets queryPdSep(). After async dispatch publishes
+        // this round's GPU proposal and length, D consumes them locally. Only
+        // P needs a host proposal for the handoff. Keep the CPU fallback for
+        // any row without the matching published state.
+        if (on_gpu && need_cpu_int && next_batch_size == 1
+            && stream->resourceContext().role_type == RoleType::DECODE) {
+            const auto state = stream->getMtpAsyncDeviceState();
+            const auto& proposal = state.propose_tokens_gpu;
+            if (proposal.defined() && proposal.is_cuda() && state.next_seq_len_gpu.defined()
+                && state.next_seq_len_gpu.is_cuda()
+                && proposal.data_ptr() == spec_update_infos[stream_idx].draft_token_gpu->data_ptr()) {
+                need_cpu_int = false;
+            }
+        }
+#endif
         if (need_cpu_int) {
             const auto& cpu_ids = ensure_cpu_mirror();
             int         propose_token =
