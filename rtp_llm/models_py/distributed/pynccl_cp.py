@@ -63,14 +63,22 @@ for _fp8_name in (
 
 
 _OPT_ENABLED = False
+_DEFER_PADDED_SCATTER = False
 _KV_OVERLAP_COMMS = {}
 _KV_OVERLAP_STREAMS = {}
+_INDEXER_OVERLAP_COMMS = {}
+_INDEXER_OVERLAP_STREAMS = {}
 
 
-def configure(enabled: bool) -> None:
+def configure(enabled: bool, *, defer_padded_scatter: bool = False) -> None:
     """Publish the parsed model hardware configuration before collectives run."""
-    global _OPT_ENABLED
+    global _OPT_ENABLED, _DEFER_PADDED_SCATTER
     _OPT_ENABLED = bool(enabled)
+    _DEFER_PADDED_SCATTER = enabled and defer_padded_scatter
+
+
+def defer_padded_scatter_enabled() -> bool:
+    return _DEFER_PADDED_SCATTER
 
 
 class _NCCLLib:
@@ -267,12 +275,16 @@ def _torch_all_gather(input: torch.Tensor, group: Any) -> torch.Tensor:
     return all_gather(input, group=group)
 
 
-def _get_comm(process_group, device: torch.device, *, kv_overlap=False):
+def _get_comm(process_group, device: torch.device, *, kv_overlap=False, indexer=False):
     """Collectively create and cache the direct NCCL communicator at startup."""
     global _LIB
 
     key = _comm_key(process_group, device)
-    cache = _KV_OVERLAP_COMMS if kv_overlap else _COMMS
+    cache = (
+        _INDEXER_OVERLAP_COMMS
+        if indexer
+        else (_KV_OVERLAP_COMMS if kv_overlap else _COMMS)
+    )
     cached = cache.get(key)
     if cached is not None:
         return cached
@@ -302,15 +314,33 @@ def warmup_kv_overlap(group, device):
     return _KV_OVERLAP_STREAMS[key]
 
 
-def all_gather_kv_overlap(input, group):
+def indexer_overlap_stream(group, device):
+    return _INDEXER_OVERLAP_STREAMS.get(
+        _comm_key(_resolve_process_group(group), device)
+    )
+
+
+def all_gather_indexer_overlap(input, group):
+    return all_gather_kv_overlap(input, group, indexer=True)
+
+
+def all_gather_kv_overlap(input, group, *, output=None, indexer=False):
     """Enqueue a byte-preserving gather on the current CP overlap stream."""
     process_group = _resolve_process_group(group)
-    lib, comm = _KV_OVERLAP_COMMS[_comm_key(process_group, input.device)]
-    output = torch.empty(
-        (_world_size(process_group) * input.shape[0], *input.shape[1:]),
-        dtype=input.dtype,
-        device=input.device,
-    )
+    lib, comm = (_INDEXER_OVERLAP_COMMS if indexer else _KV_OVERLAP_COMMS)[
+        _comm_key(process_group, input.device)
+    ]
+    shape = (_world_size(process_group) * input.shape[0], *input.shape[1:])
+    if output is None:
+        output = input.new_empty(shape)
+    if (
+        tuple(output.shape) != shape
+        or output.dtype != input.dtype
+        or output.device != input.device
+        or not output.is_contiguous()
+        or not input.is_contiguous()
+    ):
+        raise ValueError("invalid CP gather buffer")
     lib.all_gather(
         input.data_ptr(),
         output.data_ptr(),
@@ -351,7 +381,7 @@ def destroy() -> None:
     # These auxiliary communicators own no registered windows. Abort them
     # uniformly on all ranks so a remote failure cannot strand teardown in a
     # local CUDA stream synchronization or a mismatched communicator destroy.
-    for lib, comm in _KV_OVERLAP_COMMS.values():
+    for lib, comm in (*_KV_OVERLAP_COMMS.values(), *_INDEXER_OVERLAP_COMMS.values()):
         try:
             lib.abort_comm(comm)
         except RuntimeError as error:
@@ -378,6 +408,8 @@ def destroy() -> None:
     _COMMS.clear()
     _KV_OVERLAP_COMMS.clear()
     _KV_OVERLAP_STREAMS.clear()
+    _INDEXER_OVERLAP_STREAMS.clear()
+    _INDEXER_OVERLAP_COMMS.clear()
     _WORLD_SIZES.clear()
     _LIB = None
 
@@ -589,6 +621,12 @@ def warmup(
                     f"GLM5 pynccl requires an NCCL process group, got {backend}"
                 )
             _get_comm(process_group, resolved_device)
+        warmup_kv_overlap(process_group, resolved_device)
+        _get_comm(process_group, resolved_device, indexer=True)
+        if key not in _INDEXER_OVERLAP_STREAMS:
+            _INDEXER_OVERLAP_STREAMS[key] = torch.cuda.Stream(
+                device=resolved_device, priority=-1
+            )
         _init_symm_windows(process_group, resolved_device)
 
 

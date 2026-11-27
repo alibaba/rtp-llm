@@ -187,6 +187,7 @@ class MlaAttention(nn.Module):
         q_c_scale: Optional[torch.Tensor] = None,
         prev_topk_indices: Optional[torch.Tensor] = None,
         force_reuse_topk_indices: bool = False,
+        prepared_cp_k=None,
     ) -> Optional[torch.Tensor]:
         if self.reuse_topk_indices or force_reuse_topk_indices:
             if not fmha_impl.is_sparse():
@@ -207,6 +208,7 @@ class MlaAttention(nn.Module):
             kv_cache,
             fmha_impl.fmha_params,
             fmha_impl.attn_inputs,
+            prepared_cp_k=prepared_cp_k,
             use_fast_path=not fmha_impl.is_sparse(),
             cp_params=fmha_impl.cp_params,
             x_fp8=x_fp8,
@@ -236,6 +238,7 @@ class MlaAttention(nn.Module):
         force_reuse_topk_indices: bool = False,
         return_topk: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        indexer_fmha_impl = indexer_kv_cache = None
         if self.attn_config.is_sparse:
             required_tags = {"default", "indexer_kv"}
             if not isinstance(fmha_impl, Mapping) or set(fmha_impl) != required_tags:
@@ -275,8 +278,47 @@ class MlaAttention(nn.Module):
             default_fmha_impl = cast(MlaImplBase, fmha_impl)
             default_kv_cache = cast(Optional[LayerKVCache], kv_cache)
 
-        fmha_impl = default_fmha_impl
-        kv_cache = default_kv_cache
+        prefetch = nullcontext(None)
+        if (
+            self.indexer is not None
+            and indexer_kv_cache is not None
+            and indexer_fmha_impl.is_sparse()
+            and indexer_fmha_impl.cp_params is not None
+            and not self.reuse_topk_indices
+            and not force_reuse_topk_indices
+        ):
+            prefetch = self.indexer.prefetch_cp_k(
+                hidden_states, indexer_kv_cache, indexer_fmha_impl, x_fp8, x_scale
+            )
+        with prefetch as prepared_cp_k:
+            return self._forward_projections(
+                hidden_states,
+                default_fmha_impl,
+                default_kv_cache,
+                indexer_fmha_impl,
+                indexer_kv_cache,
+                x_fp8,
+                x_scale,
+                prev_topk_indices,
+                force_reuse_topk_indices,
+                return_topk,
+                prepared_cp_k,
+            )
+
+    def _forward_projections(
+        self,
+        hidden_states,
+        fmha_impl,
+        kv_cache,
+        indexer_fmha_impl,
+        indexer_kv_cache,
+        x_fp8,
+        x_scale,
+        prev_topk_indices,
+        force_reuse_topk_indices,
+        return_topk,
+        prepared_cp_k,
+    ):
         input_shape = hidden_states.shape[:-1]
         early_prefetch = self.q_lora_rank > 0 and self.layer_idx in getattr(
             fmha_impl, "pinned_mla_groups", {}
@@ -338,6 +380,7 @@ class MlaAttention(nn.Module):
                     q_c_scale,
                     prev_topk_indices,
                     force_reuse_topk_indices,
+                    prepared_cp_k,
                 )
                 if topk_indices is None:
                     raise RuntimeError("decode working set requires Indexer TopK")
@@ -373,7 +416,9 @@ class MlaAttention(nn.Module):
             compressed_kv = self.kv_a_layernorm(compressed_kv.contiguous())
 
         layered_cache = getattr(fmha_impl, "layered_prefill_cache", None)
-        prepare_cache = defer_q_projection and fmha_impl.overlap_cache_before_q
+        prepare_cache = (
+            defer_q_projection and layered_cache is not None and fmha_impl.overlap_cache_before_q
+        )
         cache_context = (
             layered_cache.attention(
                 self.layer_idx,
@@ -388,6 +433,8 @@ class MlaAttention(nn.Module):
             if defer_q_projection:
                 attention_scope.enter_context(
                     fmha_impl.prefetch_kv_projections(compressed_kv, k_pe)
+                    if layered_cache is not None
+                    else fmha_impl.prefetch_resident_kv_projections(compressed_kv, k_pe, kv_cache)
                 )
                 if prepare_cache:
                     attention_cache = attention_scope.enter_context(cache_context)
@@ -409,6 +456,7 @@ class MlaAttention(nn.Module):
                     q_c_scale,
                     prev_topk_indices,
                     force_reuse_topk_indices,
+                    prepared_cp_k,
                 )
             # q_c and its quantized representation are Indexer-only. Releasing
             # the local references here lets SparseMLA reuse their blocks;
