@@ -301,14 +301,13 @@ class BackendRPCServerVisitorFrontendCacheMetricTest(unittest.TestCase):
 class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_decode_load_routing_scope(self):
-        for hip, role, entrance, expected in (
-            ("rocm", RoleType.PREFILL, False, True),
-            ("rocm", RoleType.PREFILL, True, False),
-            ("rocm", RoleType.DECODE, True, False),
-            (None, RoleType.PREFILL, False, False),
+        for hip, role, expected in (
+            ("rocm", RoleType.PREFILL, True),
+            ("rocm", RoleType.DECODE, False),
+            (None, RoleType.PREFILL, False),
         ):
-            with self.subTest(hip=hip, role=role, entrance=entrance):
-                config = Mock(role_type=role, decode_entrance=entrance, max_rpc_timeout_ms=0)
+            with self.subTest(hip=hip, role=role):
+                config = Mock(role_type=role, max_rpc_timeout_ms=0)
                 with patch.object(torch.version, "hip", hip):
                     visitor = BackendRPCServerVisitor(128, 64, config, [])
                 try:
@@ -597,6 +596,7 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_mixed_frontend_requests_all_missing_configured_roles(self):
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor._balance_decode_load = False
         visitor._local_prefill_addresses = []
         visitor._mm_cache_routing = False
         visitor.master_config = None
@@ -626,6 +626,7 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         self,
     ):
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor._balance_decode_load = False
         visitor._local_prefill_addresses = []
         visitor._mm_cache_routing = False
         visitor.master_config = None

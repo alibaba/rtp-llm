@@ -11,7 +11,7 @@ from transformers import AutoTokenizer
 
 ROOT = Path('results')
 MODEL = ''
-URL = 'http://127.0.0.1:29700/v1/chat/completions'
+URL = 'http://127.0.0.1:29800/v1/chat/completions'
 INPUT = 6656
 OUTPUT = 347
 PREFIX = 5200
@@ -139,7 +139,7 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--model-dir', required=True)
-    parser.add_argument('--base-url', default='http://127.0.0.1:29700')
+    parser.add_argument('--base-url', default='http://127.0.0.1:29800')
     parser.add_argument('--result-dir', type=Path, required=True)
     parser.add_argument('--seed-start', type=int, default=800)
     args = parser.parse_args()
