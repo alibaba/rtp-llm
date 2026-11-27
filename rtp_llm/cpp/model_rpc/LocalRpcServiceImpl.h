@@ -14,16 +14,19 @@ class LocalRpcServiceImpl: public RpcService::Service {
 public:
     LocalRpcServiceImpl() {}
     virtual ~LocalRpcServiceImpl() {}
+    virtual void updateRuntimeEndpoints(const RuntimeConfig& runtime_config) {
+        if (local_server_) {
+            local_server_->updateRuntimeEndpoints(runtime_config);
+        }
+    }
+    void startServices() {
+        if (local_server_) {
+            local_server_->startServices();
+        }
+    }
     virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
                               std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
                               py::object                                             mm_process_engine) {
-        local_server_ = std::make_shared<LocalRpcServer>();
-        return local_server_->init(maga_init_params, std::move(propose_params), mm_process_engine);
-    }
-    grpc::Status init(const EngineInitParams&                                maga_init_params,
-                      std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
-                      py::object                                             weight_manager,
-                      py::object                                             mm_process_engine) {
         local_server_ = std::make_shared<LocalRpcServer>();
         return local_server_->init(maga_init_params, std::move(propose_params), mm_process_engine);
     }
@@ -149,6 +152,10 @@ public:
 
     std::shared_ptr<KVCacheManager> getCacheManager() const {
         return local_server_ ? local_server_->getCacheManager() : nullptr;
+    }
+
+    std::shared_ptr<EngineBase> getEngine() const {
+        return local_server_ ? local_server_->getEngine() : nullptr;
     }
 
     virtual size_t onflightRequestNum() {
