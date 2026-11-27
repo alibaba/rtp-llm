@@ -638,3 +638,39 @@ diff --git a/aiter/ops/flydsl/fused_moe_gfx942.py b/aiter/ops/flydsl/fused_moe_g
          or activation not in (ActivationType.Silu, ActivationType.Swiglu)
          or not (is_bf16 or is_fp8)
      ):
+diff --git a/atom/model_ops/fla_ops/chunk_o.py b/atom/model_ops/fla_ops/chunk_o.py
+--- a/atom/model_ops/fla_ops/chunk_o.py
++++ b/atom/model_ops/fla_ops/chunk_o.py
+@@ -228,7 +228,24 @@
+     def grid(meta):
+         return (triton.cdiv(V, meta["BV"]), NT, B * H)
+ 
+-    chunk_fwd_kernel_o[grid](
++    kernel = chunk_fwd_kernel_o
++    launch = {}
++    if head_major_vk and NT >= 480 and (Hg, H, K, V, BT) == (8, 24, 128, 128, 64):
++        from atom.plugin.prepare import is_rtpllm
++
++        if (
++            is_rtpllm()
++            and torch.version.hip
++            and torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0] == "gfx942"
++        ):
++            # The warm-up shape underestimates the BK/BV tiling cost for long prefills.
++            # Call the same JIT kernel with the measured tile and its two heuristic flags.
++            kernel = chunk_fwd_kernel_o.fn.fn
++            launch = {
++                "BK": 32, "BV": 64, "num_warps": 4, "num_stages": 2,
++                "USE_G": g is not None, "IS_VARLEN": cu_seqlens is not None,
++            }
++    kernel[grid](
+         q,
+         k,
+         v,
+@@ -246,5 +263,6 @@
+         BT=BT,
+         HEAD_MAJOR_VK=head_major_vk,
+         USE_EXP2=head_major_vk,
++        **launch,
+     )
+     return o
