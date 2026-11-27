@@ -315,17 +315,6 @@ def _target_verify_geometry(
         ).contiguous(),
     )
 
-    expected_cu = cached_step_value(
-        self,
-        ("query_cu", batch_size, query_len, device),
-        lambda: torch.arange(
-            0,
-            (batch_size + 1) * query_len,
-            query_len,
-            dtype=torch.int32,
-            device=device,
-        ),
-    )
     cu_seqlens = self.main_inputs.cu_seqlens_device
     if (
         cu_seqlens.dtype != torch.int32
@@ -336,6 +325,17 @@ def _target_verify_geometry(
             "qwen4_exp QSA target-verify cu_seqlens do not match gamma+1"
         )
     if not graph_target:
+        expected_cu = cached_step_value(
+            self,
+            ("query_cu", batch_size, query_len, device),
+            lambda: torch.arange(
+                0,
+                (batch_size + 1) * query_len,
+                query_len,
+                dtype=torch.int32,
+                device=device,
+            ),
+        )
         checks.add(
             (cu_seqlens != expected_cu).any(),
             "qwen4_exp QSA target-verify cu_seqlens do not match gamma+1",
@@ -510,7 +510,7 @@ def _target_verify_geometry(
             "batch_size": batch_size,
             "query_len": query_len,
             "prefixes": prefixes_device,
-            "cu_seqlens": expected_cu,
+            "cu_seqlens": cu_seqlens.contiguous(),
             "visible_lengths": visible_lengths,
             "compressed_lengths": compressed_lengths,
             "max_ctx_len": max_ctx_len,

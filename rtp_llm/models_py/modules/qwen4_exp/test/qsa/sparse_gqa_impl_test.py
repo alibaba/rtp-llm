@@ -1479,6 +1479,7 @@ class SparseGqaImplForwardTest(unittest.TestCase):
             page_size,
             kv_head_num,
             _validated_plan,
+            bthd_output=False,
         ):
             from rtp_llm.models_py.modules.qwen4_exp.qsa.fmha_plans import PagedInputs
 
@@ -1496,8 +1497,9 @@ class SparseGqaImplForwardTest(unittest.TestCase):
                 indices_shape=tuple(indices.shape),
                 page_size=page_size,
                 kv_head_num=kv_head_num,
+                bthd_output=bthd_output,
             )
-            return q
+            return q.transpose(1, 2) if bthd_output else q
 
         with patch(
             "rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha."
