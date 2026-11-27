@@ -105,13 +105,17 @@ public:
     void updateSchedulerInfo(const std::string& scheduler_info) override {
         BatchDecodeSchedulerConfigLocal config;
         autil::legacy::FromJsonString(config, scheduler_info);
-        batch_size_ = config.batch_size_;
-        if (config.mode_ == "decode") {
-            scheduler_type_ = SchedulerType::kBatchDecode;
-        } else if (config.mode_ == "prefill") {
-            scheduler_type_ = SchedulerType::kBatchPrefill;
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            batch_size_ = config.batch_size_;
+            if (config.mode_ == "decode") {
+                scheduler_type_ = SchedulerType::kBatchDecode;
+            } else if (config.mode_ == "prefill") {
+                scheduler_type_ = SchedulerType::kBatchPrefill;
+            }
+            RTP_LLM_LOG_INFO("BatchDecodeScheduler update batch size to %d, mode to %d", batch_size_, int(scheduler_type_));
         }
-        RTP_LLM_LOG_INFO("BatchDecodeScheduler update batch size to %d, mode to %d", batch_size_, int(scheduler_type_));
+        cond_.notify_all();
     }
 
     // 根据状态机转移后的目标状态，将 stream 路由到对应的队列

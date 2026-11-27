@@ -1,4 +1,5 @@
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <algorithm>
@@ -1201,6 +1202,40 @@ TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerRestoresBatchGateAfterMixedMod
     EXPECT_EQ(full_batch_it->get(), late_same_mode.get());
     ++full_batch_it;
     EXPECT_EQ(full_batch_it->get(), batch_peer.get());
+}
+
+TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerWakesWhenBatchGateIsLowered) {
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeBatchDecodeResources(test::makeSimpleMhaCacheConfig(1, 32, 1, rtp_llm::DataType::TYPE_FP16, 1, 4));
+    ASSERT_TRUE(cache_manager->init());
+    BatchDecodeScheduler scheduler(runtime_config, cache_manager, nullptr);
+    auto stream = makeStream({1, 2}, model_config, runtime_config, resource_context);
+    ASSERT_TRUE(scheduler.enqueue(stream).ok());
+    ASSERT_EQ(scheduler.batch_size_, 2u);
+
+    std::promise<void> initial_check;
+    auto               initial_check_done = initial_check.get_future();
+    auto waiter = std::async(std::launch::async, [&] {
+        std::unique_lock<std::mutex> lock(scheduler.lock_);
+        bool                         first_check = true;
+        return scheduler.cond_.wait_for(lock, std::chrono::seconds(2), [&] {
+            const bool ready = scheduler.waiting_streams_.size() >= scheduler.batch_size_;
+            if (first_check) {
+                first_check = false;
+                initial_check.set_value();
+            }
+            return ready;
+        });
+    });
+    initial_check_done.wait();
+    scheduler.updateSchedulerInfo(R"({"batch_size": 1, "mode": "decode"})");
+    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
+    ASSERT_TRUE(waiter.get());
+
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    ASSERT_EQ(batch->size(), 1u);
+    EXPECT_EQ(batch->front(), stream);
 }
 
 TEST_F(FIFOSchedulerTest, testBatchDecodeSchedulerKeepsHomogeneousPositiveTailBehindBatchGate) {
