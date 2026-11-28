@@ -93,7 +93,7 @@ def run_group(url, model, group, case_ids, prompt_tokens, output_tokens, rounds)
     return records
 
 
-def summarize(records, expected_output_tokens):
+def summarize(records, expected_output_tokens, allow_concurrent_unstable=False):
     grouped = defaultdict(list)
     for record in records:
         grouped[(record["group"], record["case_id"])].append(record)
@@ -102,6 +102,17 @@ def summarize(records, expected_output_tokens):
         hashes = sorted({record["output_sha256"] for record in case_records})
         if len(hashes) != 1:
             unstable.append({"group": group, "case_id": case_id, "output_sha256": hashes})
+
+    def allowed_unstable(item):
+        group = item["group"]
+        try:
+            concurrency = int(group.removeprefix("concurrency_"))
+        except ValueError:
+            return False
+        return allow_concurrent_unstable and group.startswith("concurrency_") and concurrency > 1
+
+    allowed = [item for item in unstable if allowed_unstable(item)]
+    fatal = [item for item in unstable if not allowed_unstable(item)]
     errors = [
         record
         for record in records
@@ -116,7 +127,12 @@ def summarize(records, expected_output_tokens):
             "unstable_cases": sum(1 for item in unstable if item["group"] == group),
             "prompt_tokens": sorted({record["prompt_tokens"] for record in group_records}),
         }
-    return {"groups": groups, "request_errors": errors, "unstable_cases": unstable}
+    return {
+        "groups": groups,
+        "request_errors": errors,
+        "unstable_cases": fatal,
+        "allowed_unstable_cases": allowed,
+    }
 
 
 def main():
@@ -129,6 +145,11 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--skip-boundary", action="store_true")
     parser.add_argument("--boundary-only", action="store_true")
+    parser.add_argument(
+        "--allow-concurrent-unstable",
+        action="store_true",
+        help="allow known batching-dependent text branches only for concurrency > 1",
+    )
     args = parser.parse_args()
     if args.concurrency < 1 or args.rounds < 2 or args.output_tokens < 1:
         parser.error("concurrency and output-tokens must be positive; rounds must be at least two")
@@ -174,7 +195,7 @@ def main():
         "url": args.url,
         "rounds": args.rounds,
         "request_count": len(records),
-        **summarize(records, expected_output_tokens),
+        **summarize(records, expected_output_tokens, args.allow_concurrent_unstable),
     }
     with open(args.output, "w", encoding="utf-8") as output:
         json.dump({"report": report, "records": records}, output, ensure_ascii=False, indent=2)

@@ -59,6 +59,10 @@ protected:
     // Default off — production behaviour unchanged unless explicitly enabled.
     bool useStreamAsync() const;
 
+    // Ascend defaults to async only at decode batch >= 2: batch 1 has no peer
+    // decode work to overlap and measured slower. Other backends ignore it.
+    bool useStreamAsyncForDecodeBatch(size_t decode_batch_size) const;
+
     // Skip the front-loaded previous-worker sync when DROP_BROAD_SYNC=1.
     // Host stream state may still be mutating; NormalAsyncDeviceState only
     // covers sampled token and seq_len for batch-1 decode.

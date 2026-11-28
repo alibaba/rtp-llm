@@ -58,6 +58,15 @@ TEST_P(EngineStopTest, StopWaitsForInFlightDecodeDispatch) {
     auto* executor                        = dynamic_cast<NormalExecutor*>(engine->executor_.get());
     ASSERT_NE(executor, nullptr);
     EXPECT_EQ(executor->useStreamAsync(), stream_async);
+    if (stream_async) {
+#if USING_ASCEND
+        EXPECT_FALSE(executor->useStreamAsyncForDecodeBatch(1));
+        EXPECT_TRUE(executor->useStreamAsyncForDecodeBatch(2));
+#else
+        // CUDA/ROCm ignore the Ascend threshold and preserve existing behavior.
+        EXPECT_TRUE(executor->useStreamAsyncForDecodeBatch(1));
+#endif
+    }
     EXPECT_EQ(executor->batch_stream_processor_->output_dispatcher_->thread_pool_ != nullptr, GetParam() > 0);
 
     auto query                             = std::make_shared<GenerateInput>();

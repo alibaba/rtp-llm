@@ -13,4 +13,10 @@ inline constexpr const char* streamAsyncEnvName() {
 #endif
 }
 
+// Only the Ascend normal-decode dispatcher consumes this threshold. CUDA/ROCm
+// deliberately retain their existing behavior even when this variable is set.
+inline constexpr const char* streamAsyncMinDecodeBatchEnvName() {
+    return "RTP_LLM_ASCEND_STREAM_ASYNC_MIN_DECODE_BATCH";
+}
+
 }  // namespace rtp_llm

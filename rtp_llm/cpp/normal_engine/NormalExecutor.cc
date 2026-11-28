@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include "autil/EnvUtil.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/models/ModelInputsLogger.h"
@@ -405,12 +406,15 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
     // Stream-async dispatch is opt-in and only useful for decode-only batches:
     // the next iteration can overlap forward prep with worker D2H/update work.
     // Prefill gets no overlap benefit and would only add worker startup cost.
+    // Ascend also requires the measured-benefit minimum decode batch. Keep the
+    // worker joins above unconditional on the master switch so falling below
+    // the threshold safely drains any previous asynchronous dispatch.
     const bool is_decode_only = stream_groups.totalContextBatchSize() == 0 && stream_groups.totalDecodeBatchSize() > 0;
     StreamGroups::TokenCountsByPriority token_counts_by_priority;
     if (metrics_reporter_ && tp_rank_ == 0) {
         token_counts_by_priority = stream_groups.tokenCountsByPriority();
     }
-    if (useStreamAsync() && is_decode_only) {
+    if (is_decode_only && useStreamAsyncForDecodeBatch(stream_groups.totalDecodeBatchSize())) {
         RTP_LLM_PROFILE_SCOPE("executor.dispatch_output(stream_async)");
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
@@ -501,6 +505,31 @@ bool NormalExecutor::useStreamAsync() const {
         return readEnvFlagOnce(streamAsyncEnvName(), "normal-stream-async", "useStreamAsync");
     }();
     return enabled;
+}
+
+bool NormalExecutor::useStreamAsyncForDecodeBatch(size_t decode_batch_size) const {
+    if (!useStreamAsync()) {
+        return false;
+    }
+#if USING_ASCEND
+    static const size_t min_decode_batch = []() {
+        // Batch 1 has no peer decode work to overlap and measured slower on
+        // Ascend. Multi-request decode benefits from asynchronous dispatch.
+        const int configured = autil::EnvUtil::getEnv(streamAsyncMinDecodeBatchEnvName(), 2);
+        if (configured < 1) {
+            RTP_LLM_LOG_WARNING("[normal-stream-async] invalid %s=%d; falling back to 2",
+                                streamAsyncMinDecodeBatchEnvName(),
+                                configured);
+            return size_t{2};
+        }
+        RTP_LLM_LOG_INFO("[normal-stream-async] %s=%d", streamAsyncMinDecodeBatchEnvName(), configured);
+        return static_cast<size_t>(configured);
+    }();
+    return decode_batch_size >= min_decode_batch;
+#else
+    (void)decode_batch_size;
+    return true;
+#endif
 }
 
 bool NormalExecutor::useDropBroadSync() const {
