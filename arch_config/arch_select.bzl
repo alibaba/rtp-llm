@@ -138,7 +138,7 @@ def subscribe_deps():
         }),
     )
 
-_M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+40ac2e1.cu132-py3-none-any.whl#sha256=0d64a37f658e541f2b423c512398c568e4fc02cca9d2efd0b214c4e002bf164b"
+_M3PRO_FMHA_REQUIREMENT = "fmha-sm100[main-prefill,main-decode] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+61b102c.cu132-py3-none-any.whl#sha256=9f90444c48dfae4770a2ed3d77bf761679d554af30dcddc77421868de23d8efc"
 
 def whl_deps():
     return select({

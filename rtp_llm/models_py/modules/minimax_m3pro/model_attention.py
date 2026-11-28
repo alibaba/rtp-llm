@@ -428,10 +428,9 @@ class M3ProModelAttention(nn.Module):
             and torch.version.cuda.startswith("13.")
             and torch.cuda.get_device_capability(q_fp8.device) in ((10, 0), (10, 3))
         ):
-            # The pinned MSA decode API supports up to 256 queries and TopK128.
             if (
                 meta.is_decode
-                and tokens <= 256
+                and tokens <= 1024
                 and selected_blocks.ndim in (2, 3)
                 and selected_blocks.shape[-1] == 128
             ):

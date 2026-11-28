@@ -339,6 +339,78 @@ class M3ProModelAttentionTest(unittest.TestCase):
             decode_layer.o_proj.input, decode_rtp.flatten(1), rtol=0, atol=0
         )
 
+    def test_blackwell_msa_unsplit_decode_bounds(self):
+        if (
+            torch.version.cuda is None
+            or not torch.version.cuda.startswith("13.")
+            or torch.cuda.get_device_capability() not in ((10, 0), (10, 3))
+        ):
+            self.skipTest("CUDA 13 on SM100 or SM103 required")
+
+        import fmha_sm100
+
+        for tokens in (257, 1024, 1025):
+            with self.subTest(tokens=tokens):
+                layer = self._attention(tokens)
+                slots = torch.arange(tokens, device="cuda", dtype=torch.int32)
+                pages = (tokens + PAGE_SIZE - 1) // PAGE_SIZE
+                table = torch.arange(pages, device="cuda", dtype=torch.int32)[:, None]
+                lengths = torch.full_like(table[:, 0], PAGE_SIZE)
+                lengths[-1] = tokens - (pages - 1) * PAGE_SIZE
+                meta = M3ProAttentionMetadata(
+                    query_batch_ids=slots // PAGE_SIZE,
+                    query_positions=slots % PAGE_SIZE,
+                    sequence_lengths=lengths,
+                    main_block_table=table,
+                    index_block_table=table,
+                    main_slots=slots,
+                    index_slots=slots,
+                    main_cache=torch.zeros(
+                        pages,
+                        PAGE_SIZE,
+                        MAIN_ENTRY_BYTES,
+                        device="cuda",
+                        dtype=torch.uint8,
+                    ),
+                    index_cache=torch.zeros(
+                        pages,
+                        PAGE_SIZE,
+                        INDEX_ENTRY_BYTES,
+                        device="cuda",
+                        dtype=torch.uint8,
+                    ),
+                    is_decode=True,
+                )
+                selected = torch.full(
+                    (tokens, 128), -1, device="cuda", dtype=torch.int32
+                )
+                selected[:, 0] = 0
+                hidden = torch.zeros(tokens, 7168, device="cuda", dtype=torch.bfloat16)
+                with patch.object(
+                    fmha_sm100,
+                    "sparse_main_decode_func",
+                    wraps=fmha_sm100.sparse_main_decode_func,
+                ) as msa, patch(
+                    "rtp_llm.models_py.modules.minimax_m3pro.model_attention.m3pro_sparse_attention",
+                    wraps=m3pro_sparse_attention,
+                ) as rtp:
+                    layer(hidden, meta, selected)
+                if tokens <= 1024:
+                    msa.assert_called_once()
+                    rtp.assert_not_called()
+                    expected = m3pro_sparse_attention(
+                        *msa.call_args.args, **msa.call_args.kwargs
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            layer.o_proj.input.view(torch.int16),
+                            expected.flatten(1).view(torch.int16),
+                        )
+                    )
+                else:
+                    msa.assert_not_called()
+                    rtp.assert_called_once()
+
     def test_consumer_selection_uses_index_q_projection(self):
         module = self._attention()
         meta = self._metadata()
