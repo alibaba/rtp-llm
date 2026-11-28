@@ -204,7 +204,16 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
                 "DSpark CP-local hidden rows must match runtime shuffle rows"
             )
         device = starts.device
-        prefixes = attn.prefix_lengths.to(device=device)
+        _prefix_dev = getattr(attn, "prefix_lengths_device", None)
+        if (
+            _prefix_dev is not None
+            and _prefix_dev.dtype == attn.prefix_lengths.dtype
+            and _prefix_dev.shape == attn.prefix_lengths.shape
+            and _prefix_dev.device == device
+        ):
+            prefixes = _prefix_dev
+        else:
+            prefixes = attn.prefix_lengths.to(device=device)
         requests, positions = map_cp_context_rows(
             info.prefill_cp_chunk_lengths.to(device=device),
             shuffle.to(device=device),

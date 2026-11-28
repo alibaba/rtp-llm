@@ -306,10 +306,15 @@ class DSparkProposerMixin:
             if cp_info is not None
             else None
         )
-        if global_lengths is not None and int(global_lengths.numel()) >= batch_size:
-            committed_lengths = global_lengths[:batch_size].to(
-                device=device, dtype=torch.long
-            )
+        if (
+            global_lengths is not None
+            and int(global_lengths.numel()) >= batch_size
+            and device.type == "cuda"
+            and global_lengths.device.type == "cpu"
+        ):
+            _staged_lengths = torch.empty(batch_size, dtype=torch.long, pin_memory=True)
+            _staged_lengths.copy_(global_lengths[:batch_size])
+            committed_lengths = _staged_lengths.to(device=device, non_blocking=True)
         committed_ends = prefix_lengths + committed_lengths
 
         # Row windows are the plain prefix sum of the standard input_lengths;
