@@ -2101,6 +2101,60 @@ TEST_F(MtpExecutorTest, testDSparkPrefillCommitDoesNotUseTargetVerifyContract) {
     EXPECT_TRUE(stream->getProposeToken().empty());
 }
 
+TEST_F(MtpExecutorTest, testDSparkFakePrefillKeepsAlignmentWithoutDraftFeatures) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle    = 3;
+    test_config.sp_type              = SP_TYPE_DSPARK;
+    test_config.dspark_mask_token_id = 0;
+    test_config.role_type            = RoleType::PREFILL;
+    auto components                  = createMtpExecutorComponents(test_config);
+
+    GptModelInputs fake_input;
+    fake_input.combo_tokens      = torch::tensor({0}, torch::kInt32);
+    fake_input.input_lengths     = torch::tensor({1}, torch::kInt32);
+    fake_input.prefix_lengths    = torch::tensor({0}, torch::kInt32);
+    fake_input.lm_output_indexes = torch::tensor({0}, torch::kInt32);
+
+    GptModelOutputs cold_output;
+    cold_output.all_hidden_states       = torch::zeros({1, 2});
+    cold_output.mtp_target_hidden_states = torch::empty({0, 6});
+
+    auto reused_output = cold_output;
+    reused_output.mtp_target_hidden_states = torch::ones({1, 6});
+
+    auto* target  = components.fake_target_model.get();
+    auto* draft   = components.fake_draft_prefill_model.get();
+    auto* sampler = components.fake_sampler.get();
+    target->setInputs({fake_input, fake_input});
+    target->setOutputs({cold_output, reused_output});
+    draft->setInputs({fake_input, fake_input});
+    draft->setOutputs({GptModelOutputs{}, GptModelOutputs{}});
+    draft->setInputObserver([](const GptModelInputs& inputs) {
+        EXPECT_TRUE(inputs.is_fake_stream);
+        EXPECT_FALSE(inputs.last_hidden_states.defined());
+    });
+
+    auto& executor = *components.executor;
+    setupFakeModels(&executor,
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+    auto resource_context          = components.resource_context;
+    resource_context.cache_manager = executor.cache_manager_;
+    for (int round = 0; round < 2; ++round) {
+        auto stream =
+            MtpExecutor::createMinFakePrefillStream(1, components.model_config, components.runtime_config, resource_context);
+        const auto status = executor.process({stream});
+        ASSERT_TRUE(status.ok()) << status.ToString();
+    }
+    EXPECT_EQ(target->forwardCount(), 2);
+    EXPECT_EQ(draft->forwardCount(), 2);
+    EXPECT_EQ(sampler->forwardCount(), 0);
+}
+
 TEST_F(MtpExecutorTest, testDSparkPublicationFailurePreventsPrefillDispatch) {
     MtpExecutorTestConfig test_config;
     test_config.gen_num_per_cycle    = 3;

@@ -2207,7 +2207,8 @@ void MtpBatchStreamProcessor::validatePrefillDSparkCommitInput(const GptModelInp
     // keys derive from these standard fields, which describe exactly the
     // committed prompt — no override channel needed.
     RTP_LLM_CHECK_WITH_INFO(propose_step_ > 0, "dspark draft width must be positive");
-    RTP_LLM_CHECK_WITH_INFO(model_input.last_hidden_states.defined(),
+    // Idle ranks still enter the draft forward for alignment with active peers.
+    RTP_LLM_CHECK_WITH_INFO(model_input.is_fake_stream || model_input.last_hidden_states.defined(),
                             "dspark prefill: target MTP hidden buffer did not provide aux features");
 }
 
