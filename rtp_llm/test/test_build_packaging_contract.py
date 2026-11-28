@@ -2110,8 +2110,15 @@ class BuildPackagingContractTest(TestCase):
             # The fixed main BUILD separates two CPU helpers from five GPU
             # counterparts; Native pytest retains its original SM100_ARM route.
             if filename in {"decode_attn_metadata_test.py", "kv_write_decode_test.py"}:
-                self.assertIn(
-                    'deps = ["//rtp_llm/models_py:dsv4_decode_cpu"]', target, filename
+                rule = ast.parse(f"py_test(\n{target}\n)").body[0].value
+                deps = next(kw.value for kw in rule.keywords if kw.arg == "deps")
+                self.assertCountEqual(
+                    ast.literal_eval(deps),
+                    [
+                        "//rtp_llm/models_py:dsv4_decode_cpu",
+                        "@pip_dsv4_test_pytest//:pkg",
+                    ],
+                    filename,
                 )
                 self.assertNotIn("exec_properties", target, filename)
             else:
@@ -2299,7 +2306,11 @@ class BuildPackagingContractTest(TestCase):
                     args += ast.literal_eval(assignments["_DECODE_COMMON"])
                     args += ["--decode_capture_config", capture]
                 else:
-                    fields = {key.value: value for key, value in zip(config.keys, config.values()) if key}
+                    fields = {
+                        key.value: value
+                        for key, value in zip(config.keys, config.values)
+                        if key is not None
+                    }
                     args = ast.literal_eval(fields["perf_args"])
                 self.assertEqual(ast.literal_eval(target["args"]), args)
         method = next(node for node in suite.body
