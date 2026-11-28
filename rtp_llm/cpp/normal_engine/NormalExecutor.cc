@@ -778,6 +778,19 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
     // releaseResource defers while the worker reads/updates those blocks.
     auto streams_for_inc = stream_groups_copy.allStreams();
     for (auto& s : streams_for_inc) {
+#if USING_ASCEND
+        // The scheduler checks this host-only upper bound before the next KV
+        // reservation. Device-input publishing already records the same value;
+        // without device input, previous workers have been joined by gather or
+        // pre-sampler fallback, so seqLength() is stable on this thread.
+        if (!useDeviceInput()) {
+            const int seq_length = s->seqLength();
+            s->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
+                .last_real_seq_len = seq_length,
+                .next_real_seq_len = seq_length + 1,
+            });
+        }
+#endif
         s->incPendingAsyncBookkeeping();
     }
 
