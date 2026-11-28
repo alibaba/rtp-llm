@@ -458,8 +458,9 @@ def _get_bazel_cmd_prefix(build_config: str) -> tuple:
     """
     bazel_args = parse_bazel_config(default_config=build_config)
     arm_cache_only = _is_arm_bazel_config(bazel_args)
+    # Bazel uses the last --jobs option. An explicit build setting takes priority.
+    bazel_args = _get_local_jobs_args(force_local=arm_cache_only) + bazel_args
     bazel_args.extend(_get_remote_bazel_args(arm_cache_only=arm_cache_only))
-    bazel_args.extend(_get_local_jobs_args(force_local=arm_cache_only))
     has_output_root = any("--output_user_root" in arg for arg in bazel_args)
 
     cmd = ["bazelisk"]
@@ -648,7 +649,7 @@ def _get_remote_bazel_args(arm_cache_only: bool = False) -> list:
 
 
 def _get_local_jobs_args(force_local: bool = False) -> list:
-    """Get --jobs arg based on local CPU count.
+    """Default local Bazel concurrency to the runner's CPU allocation.
 
     Skipped when remote execution is on, *unless* ``force_local`` is True
     (e.g. ARM cache-only builds, which still execute actions locally).
@@ -661,7 +662,7 @@ def _get_local_jobs_args(force_local: bool = False) -> list:
         )
     )
     if cpu > 0:
-        return [f"--jobs={cpu * 10}"]
+        return [f"--jobs={cpu}"]
     return []
 
 

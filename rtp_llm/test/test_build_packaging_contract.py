@@ -518,7 +518,7 @@ class BuildPackagingContractTest(TestCase):
                 os.environ.pop("RTP_BAZEL_CACHE_SCOPE", None)
             return setup_module._get_bazel_cmd_prefix("cuda12_9")
 
-    def test_bazel_cache_scope_defaults_to_platform_cache(self):
+    def test_bazel_cmd_prefix_defaults_to_platform_cache_and_allocated_cpu(self):
         setup_module = _load_setup_module()
 
         cmd, build_args = self._bazel_cmd_prefix(setup_module)
@@ -531,6 +531,16 @@ class BuildPackagingContractTest(TestCase):
             ],
         )
         self.assertEqual(build_args, ["--config=cuda12_9"])
+
+        with patch.dict(os.environ, {"AONE_CI_REQUESTED_CPU": "32"}, clear=True):
+            _, args = setup_module._get_bazel_cmd_prefix("cuda12_9")
+            self.assertEqual(
+                [arg for arg in args if arg.startswith("--jobs=")], ["--jobs=32"]
+            )
+
+            os.environ["RTP_BAZEL_APPEND_CONFIG"] = "--jobs=8"
+            _, args = setup_module._get_bazel_cmd_prefix("cuda12_9")
+            self.assertEqual(args[-1], "--jobs=8")
 
     def test_bazel_cache_scope_isolates_cpp_ut_cache(self):
         setup_module = _load_setup_module()
