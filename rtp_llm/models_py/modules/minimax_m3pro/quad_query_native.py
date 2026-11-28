@@ -36,6 +36,7 @@ def _quad_query_block_scores(
     query_tile: tl.constexpr,
     query_group: tl.constexpr,
     shared_scores: tl.constexpr,
+    complete_shared_store: tl.constexpr,
     single_owner_fast_path: tl.constexpr,
     native_nvfp4: tl.constexpr,
 ):
@@ -73,6 +74,7 @@ def _quad_query_block_scores(
             other=-1,
         ).to(tl.int64)
         earlier_owner = tl.sum(((lanes < owner_lane) & (lane_batches == batch)).to(tl.int32), 0)
+        max_blocks = tl.full((), 0, tl.int64)
         if (batch >= 0) & (batch < num_requests) & (earlier_owner == 0):
             active = column_batches == batch
             length = tl.load(sequence_lengths + batch).to(tl.int64)
@@ -198,6 +200,18 @@ def _quad_query_block_scores(
                             mask=active[None, :] & (blocks[:, None] < num_blocks),
                         )
                     block_start += program_stride
+        if complete_shared_store:
+            if earlier_owner == 0:
+                # Each CTA fills only its strided tiles skipped by the dot loop.
+                tail_start = first_block + tl.cdiv(tl.maximum(max_blocks - first_block, 0), program_stride) * program_stride
+                owner_lanes = lane_valid & (lane_batches == batch)
+                for tile_start in range(tail_start, num_blocks, program_stride):
+                    blocks = tile_start + tl.arange(0, blocks_per_program)
+                    tl.store(
+                        out + (first_query + lanes[None, :]) * out_stride_m + blocks[:, None],
+                        -float("inf"),
+                        mask=owner_lanes[None, :] & (blocks[:, None] < num_blocks),
+                    )
 
 
 def quad_query_scores_out(
@@ -219,6 +233,7 @@ def quad_query_scores_out(
     query_group=5,
     single_owner_fast_path=False,
     native_nvfp4=False,
+    complete_shared_store=False,
 ):
     """Write per-centroid or shared scores for four packed index centroids."""
     queries, centroids, _ = q_payload.shape
@@ -230,7 +245,14 @@ def quad_query_scores_out(
         raise ValueError("native NVFP4 requires at least 8 queries and 8 blocks per program")
     if not 1 <= query_group <= query_tile:
         raise ValueError("live tile rows must fit the padded tile")
-    out.fill_(-float("inf"))
+    if complete_shared_store:
+        if not (
+            native_nvfp4 and query_group == 5 and single_owner_fast_path
+            and out.shape == (queries, block_table.shape[1]) and out.is_contiguous()
+        ):
+            raise ValueError("full score store requires contiguous native W5 shared output")
+    else:
+        out.fill_(-float("inf"))
     if not queries or not block_table.shape[1]:
         return out
     block_programs = min(triton.cdiv(block_table.shape[1], blocks_per_program), 128)
@@ -258,6 +280,7 @@ def quad_query_scores_out(
         query_tile=query_tile,
         query_group=query_group,
         shared_scores=out.ndim == 2,
+        complete_shared_store=complete_shared_store,
         single_owner_fast_path=single_owner_fast_path,
         native_nvfp4=native_nvfp4,
         num_warps=num_warps,

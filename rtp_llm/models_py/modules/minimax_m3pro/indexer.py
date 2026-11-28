@@ -34,6 +34,23 @@ elif _DECODE_VERIFY_SCORE:
     from .quad_query import quad_query_scores_out
 
 _reported_decode_score_shapes = set()
+_DECODE_SHARED_SCORE = (
+    _DECODE_VERIFY_SCORE == "nvfp4"
+    and os.environ.get("M3PRO_DECODE_SHARED_SCORE", "0") == "1"
+    and os.environ.get("M3PRO_ROLE", "").strip().lower() == "decode"
+    and os.environ.get("RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH") == "5"
+)
+
+
+def _decode_shared_score_geometry(queries, block_table):
+    return (
+        _DECODE_SHARED_SCORE
+        and queries in (80, 120)
+        and block_table.ndim == 2
+        and block_table.shape[0] == queries // 5
+        and block_table.shape[1] in (5016, 5122)
+        and block_table.stride() == (block_table.shape[1], 1)
+    )
 
 # --- W4 candidate (independent install layer, review-corrected) ---------------
 # Enables the shipped native quad block-score kernel for real Decode at target
@@ -466,6 +483,7 @@ def index_block_scores_out(
     local_blocks: int = 9,
     native_prefill: bool = False,
     w4_shared_out: bool = False,
+    decode_shared_output: bool = False,
 ) -> torch.Tensor:
     """Write per-centroid scores or native shared Prefill scores into out."""
     queries = q_payload.shape[0]
@@ -506,6 +524,11 @@ def index_block_scores_out(
             "native nvfp4, SM103, rows == queries//4, page columns 5016/5122, "
             "dense block table)"
         )
+    if decode_shared_output and (
+        native_prefill or query_heads != INDEX_CENTROIDS
+        or not _decode_shared_score_geometry(queries, block_table)
+    ):
+        raise ValueError("shared Decode score requires native W5 NVFP4 geometry")
     if native_prefill:
         expected_shape = (queries, block_table.shape[1])
     elif w4_native:
@@ -515,6 +538,8 @@ def index_block_scores_out(
             if out.ndim == 2
             else (queries, query_heads, block_table.shape[1])
         )
+    elif decode_shared_output:
+        expected_shape = (queries, block_table.shape[1])
     else:
         expected_shape = (queries, query_heads, block_table.shape[1])
     if out.shape != expected_shape or out.dtype != torch.float32:
@@ -585,6 +610,8 @@ def index_block_scores_out(
         if use_quad:
             native = _DECODE_VERIFY_SCORE == "nvfp4"
             options = {"native_nvfp4": True, "single_owner_fast_path": True} if native else {}
+            if decode_shared_output:
+                options["complete_shared_store"] = True
             return quad_query_scores_out(
                 q_payload,
                 q_scales,
@@ -634,6 +661,8 @@ def index_block_scores_out(
             single_owner_fast_path=True,
             native_nvfp4=True,
         )
+    if decode_shared_output:
+        raise ValueError("shared Decode score requires the SM103 native W5 kernel")
     if queries and block_table.shape[1]:
         blocks_per_program = 16
         block_programs = min(
@@ -831,13 +860,17 @@ def index_score_topk_shared(
     )
     use_w4_shared = False
     if not use_native_prefill and _w4_score_policy_shared():
-        # any gate mismatch keeps the 3-D allocation and the existing fallback
-        use_w4_shared = w4_native_gate(
-            q_payload.shape[0], block_table, q_payload.device
-        )
+        use_w4_shared = w4_native_gate(q_payload.shape[0], block_table, q_payload.device)
+    use_shared_decode = (
+        not native_prefill
+        and _decode_shared_score_geometry(q_payload.shape[0], block_table)
+        and q_payload.is_cuda
+        and torch.cuda.get_device_capability(q_payload.device) == (10, 3)
+    )
+    shared_scores = use_native_prefill or use_w4_shared or use_shared_decode
     score_shape = (
         (q_payload.shape[0], block_table.shape[1])
-        if (use_native_prefill or use_w4_shared)
+        if shared_scores
         else (q_payload.shape[0], INDEX_CENTROIDS, block_table.shape[1])
     )
     score_buffer = torch.empty(
@@ -858,10 +891,11 @@ def index_score_topk_shared(
         local_blocks=local_blocks,
         native_prefill=use_native_prefill,
         w4_shared_out=use_w4_shared,
+        decode_shared_output=use_shared_decode,
     )
     scores = (
         score_buffer
-        if (use_native_prefill or use_w4_shared)
+        if shared_scores
         else reduce_centroid_block_scores(score_buffer)
     )
     selected = min(topk, scores.shape[-1])
