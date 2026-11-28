@@ -307,6 +307,7 @@ markers = [
     "timeout(timeout): per-test timeout override from pytest-timeout",
 
     # Feature markers
+    "frontend: tests for frontend-only builds",
     "open_skip: skip in open source build",
     "remote_cache: remote KV-cache / CAS smoke tests (smoke_remote_cache_oss profile)",
 ]

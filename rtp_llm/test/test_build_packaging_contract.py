@@ -1327,6 +1327,12 @@ class BuildPackagingContractTest(TestCase):
         self.assertTrue(profiles["py_ut_oss_sm8x"].get("forbid_skips"))
         self.assertIn("not open_skip", profiles["py_ut_oss_sm8x"]["markexpr"])
         self.assertIn("not frontend", profiles["py_ut_oss_sm8x"]["markexpr"])
+        self.assertTrue(
+            any(
+                marker.startswith("frontend:")
+                for marker in pyproject["tool"]["pytest"]["ini_options"]["markers"]
+            )
+        )
         self.assertEqual(
             profiles["py_ut_sm100"].get("paths"),
             [
