@@ -193,6 +193,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/common:fuse_copy_op",
         "//rtp_llm/cpp/multimodal_processor:multimodal_types",
     ] + select({
+        "//:using_rocm": ["//rtp_llm/models_py/bindings/rocm:speculative_sampling"],
         "//:using_cuda": [
             "//rtp_llm/models_py/bindings/cuda/kernels:attention_input_metadata",
             "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp8_quant",
