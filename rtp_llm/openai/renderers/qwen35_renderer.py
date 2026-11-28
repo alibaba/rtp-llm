@@ -13,6 +13,68 @@ from rtp_llm.openai.renderers.qwen3_code_renderer import Qwen3CoderRenderer
 from rtp_llm.openai.renderers.qwen_vl_renderer import Qwen2VLRenderer
 
 
+# Matches the Qwen split rules used by the checkpoint. Other pre-tokenizers
+# can merge across the boundaries below and must use whole-prompt encoding.
+_QWEN_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|"
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
+def _can_split_prompt(backend) -> bool:
+    from tokenizers.models import BPE
+
+    if not isinstance(backend.model, BPE) or backend.model.dropout:
+        return False
+    if not all((backend.normalizer, backend.pre_tokenizer, backend.post_processor)):
+        return False
+    split = json.loads(backend.pre_tokenizer.__getstate__())
+    return (
+        split == {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": _QWEN_SPLIT},
+                    "behavior": "Isolated",
+                    "invert": False,
+                },
+                {
+                    "type": "ByteLevel",
+                    "add_prefix_space": False,
+                    "trim_offsets": True,
+                    "use_regex": False,
+                },
+            ],
+        }
+        and json.loads(backend.normalizer.__getstate__()) == {"type": "NFC"}
+        and json.loads(backend.post_processor.__getstate__()).get("type") == "ByteLevel"
+        and all(
+            not (tok.lstrip or tok.rstrip or tok.single_word or any(c.isspace() for c in tok.content))
+            for tok in backend.get_added_tokens_decoder().values()
+        )
+    )
+
+
+def _split_prompt(text: str) -> list[str]:
+    # An isolated space between words starts the next Qwen pre-token. A line
+    # break before a letter finishes the previous one. NFC cannot compose
+    # across either boundary. Keep the space with the word on its right.
+    pieces = []
+    start = 0
+    for i in range(1, 4):
+        mid = len(text) * i // 4
+        for j in range(mid, min(mid + 192, len(text) - 1)):
+            if (text[j] == " " and text[j - 1].isalpha() and text[j + 1].isalpha()) or (
+                text[j - 1] == "\n" and text[j].isalpha()
+            ):
+                pieces.append(text[start:j])
+                start = j
+                break
+    pieces.append(text[start:])
+    return pieces
+
+
 class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
     # QwenRenderer adds these for its legacy tokenizer.  In Qwen3.5 they decode
     # as ordinary text, so they must not become generation stop sequences.
@@ -38,6 +100,7 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
             vit_config,
         )
         self._prompt_backend = None
+        self._split_long_pd_prompts = False
         if (
             renderer_params.model_type == "atom_qwen4_exp"
             and os.getenv("ROLE_TYPE", "PDFUSION").upper() in ("PREFILL", "DECODE", "PDFUSION")
@@ -53,6 +116,7 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
                 and hasattr(hf.backend_tokenizer, "encode_batch_fast")
             ):
                 self._prompt_backend = hf.backend_tokenizer
+                self._split_long_pd_prompts = os.getenv("ROLE_TYPE", "").upper() == "DECODE"
                 self.render_chat_in_thread = True
         self.extra_stop_word_ids_list = [
             stop_word_ids
@@ -95,7 +159,16 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
             and backend.encode_special_tokens
             == self.tokenizer.tokenizer.split_special_tokens
         ):
-            input_ids = backend.encode_batch_fast([prompt_and_mm_input.prompt])[0].ids
+            prompt = prompt_and_mm_input.prompt
+            if (
+                self._split_long_pd_prompts
+                and len(prompt) >= 8192
+                and _can_split_prompt(backend)
+            ):
+                encodings = backend.encode_batch_fast(_split_prompt(prompt))
+                input_ids = [token for encoding in encodings for token in encoding.ids]
+            else:
+                input_ids = backend.encode_batch_fast([prompt])[0].ids
         else:
             input_ids = self.tokenizer.encode(prompt_and_mm_input.prompt)
         return RenderedInputs(
