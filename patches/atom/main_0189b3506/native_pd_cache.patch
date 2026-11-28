@@ -721,7 +721,7 @@ index 333404e..2683c49 100644
              self.ple_embedding.eos_token_id,
              history_width=self.ple_embedding.ngram_size - 1,
 diff --git a/atom/model_ops/qwen4_exp/qsa_attention.py b/atom/model_ops/qwen4_exp/qsa_attention.py
-index 5c2d6c4..87b675f 100644
+index 5c2d6c4..786ceca 100644
 --- a/atom/model_ops/qwen4_exp/qsa_attention.py
 +++ b/atom/model_ops/qwen4_exp/qsa_attention.py
 @@ -59,6 +59,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
@@ -732,7 +732,7 @@ index 5c2d6c4..87b675f 100644
      qsa_select_paged_tokens,
      qsa_sparse_paged_gqa,
      qsa_store_quantized_rows,
-@@ -481,35 +482,65 @@ class Qwen4ExpAttention(nn.Module):
+@@ -481,44 +482,78 @@ class Qwen4ExpAttention(nn.Module):
          depends only on its own query, so the result is the same.
          """
          index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
@@ -818,7 +818,12 @@ index 5c2d6c4..87b675f 100644
                  normalized,
              )
  
-@@ -518,7 +549,7 @@ class Qwen4ExpAttention(nn.Module):
+         allow_flydsl = get_forward_context().context.is_prefill
++        if allow_flydsl:
++            publish = getattr(self, "_rtp_cache_ready_callback", None)
++            if publish is not None:
++                publish(self)
+         if rows is None:
              return qsa_select_paged_tokens(
                  index_q,
                  self.compressed_key_cache,
@@ -827,7 +832,7 @@ index 5c2d6c4..87b675f 100644
                  qsa.token_to_req,
                  qsa.logical_positions,
                  qsa.seq_lens,
-@@ -532,7 +563,7 @@ class Qwen4ExpAttention(nn.Module):
+@@ -532,7 +567,7 @@ class Qwen4ExpAttention(nn.Module):
          groups, width = qsa_select_paged_groups(
              index_q[local],
              self.compressed_key_cache,
@@ -836,7 +841,7 @@ index 5c2d6c4..87b675f 100644
              qsa.token_to_req[local],
              qsa.logical_positions[local],
              qsa.seq_lens,
-@@ -646,8 +677,13 @@ class Qwen4ExpAttention(nn.Module):
+@@ -646,8 +681,13 @@ class Qwen4ExpAttention(nn.Module):
          if qsa.context_slots is None:
              k, v = key.contiguous(), value.contiguous()
          else:
@@ -852,7 +857,7 @@ index 5c2d6c4..87b675f 100644
          # The expansion drops columns no row can reach (short contexts select
          # every complete block, then the tail, left-aligned), so padding with -1
          # keeps each row's layout. The kernel does not validate it: a malformed
-@@ -687,6 +723,12 @@ class Qwen4ExpAttention(nn.Module):
+@@ -687,6 +727,12 @@ class Qwen4ExpAttention(nn.Module):
              block_tables=torch.arange(pages, device=device, dtype=torch.int32)[None],
              seq_lens=torch.tensor([tokens], device=device, dtype=torch.int32),
              max_seq_len=tokens,
@@ -866,7 +871,7 @@ index 5c2d6c4..87b675f 100644
          names = (
              "k_cache",
 diff --git a/atom/plugin/rtpllm/models/qwen4_exp.py b/atom/plugin/rtpllm/models/qwen4_exp.py
-index a37685b..97ba3b8 100644
+index a37685b..ad26e2d 100644
 --- a/atom/plugin/rtpllm/models/qwen4_exp.py
 +++ b/atom/plugin/rtpllm/models/qwen4_exp.py
 @@ -6,12 +6,19 @@ import inspect
@@ -1030,12 +1035,12 @@ index a37685b..97ba3b8 100644
          self._cg_mtp_meta_bufs = mtp_buffers
          from atom.plugin.rtpllm.utils.split_ssm_storage import warm_buffers
          warm_buffers(self)
-@@ -290,6 +303,49 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
+@@ -290,6 +303,62 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
              return buffers
          return getattr(self, "_cg_meta_bufs", None)
  
 +    @contextmanager
-+    def _publish_pd_cache_layers(self, tagged):
++    def _publish_pd_cache_layers(self, tagged, *, draft=False):
 +        """Publish completed cache writes while the layer runs its MoE."""
 +        publications = {}
 +        if isinstance(tagged, dict):
@@ -1049,6 +1054,7 @@ index a37685b..97ba3b8 100644
 +                publications[tag] = (plan, writer)
 +
 +        handles = []
++        early_publishers = []
 +        try:
 +            if publications:
 +                for layer_idx, layer in enumerate(self.model.model.layers):
@@ -1069,18 +1075,30 @@ index a37685b..97ba3b8 100644
 +                        if layer.layer_type == "linear_attention"
 +                        else layer.self_attn
 +                    )
-+                    handles.append(attention.register_forward_hook(publish))
++                    if draft and layer.layer_type in ("full_attention", "qwen_sparse_attention"):
++                        def finish(module, *_, publish=publish):
++                            if getattr(module, "_rtp_cache_ready_callback", None) is not None:
++                                del module._rtp_cache_ready_callback
++                                publish(module, None, None)
++                        attention._rtp_cache_ready_callback = finish
++                        early_publishers.append(attention)
++                        handles.append(attention.register_forward_hook(finish))
++                    else:
++                        handles.append(attention.register_forward_hook(publish))
 +            yield
 +        finally:
 +            # Do not leave request plans or hooks on decode/graph forwards,
 +            # including when a layer or cache publication raises.
++            for attention in early_publishers:
++                if hasattr(attention, "_rtp_cache_ready_callback"):
++                    del attention._rtp_cache_ready_callback
 +            for handle in handles:
 +                handle.remove()
 +
      def forward(self, inputs, fmha_impl=None):
          tagged = inputs.attention_inputs
          if isinstance(tagged, dict):
-@@ -314,7 +370,10 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
+@@ -314,7 +383,10 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
              inputs.attention_inputs.is_cuda_graph = True
          from atom.config import use_custom_atom_config
  
@@ -1092,7 +1110,7 @@ index a37685b..97ba3b8 100644
              if bool(
                  getattr(
                      getattr(
-@@ -676,13 +735,24 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -676,13 +748,24 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
  
      @classmethod
      def _post_build_model_config(cls, model_config: ModelConfig) -> None:
@@ -1123,7 +1141,7 @@ index a37685b..97ba3b8 100644
              for desc in layer:
                  if desc.cache_type == KVCacheSpecType.LINEAR:
                      desc.dtype = DataType.TYPE_BF16
-@@ -693,13 +763,13 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -693,13 +776,13 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
                      ):
                          desc.linear_state_layout = LinearStateLayout.SPLIT_EXPORT
                      tail = desc.tail or CacheTailPolicyDesc()
@@ -1140,7 +1158,7 @@ index a37685b..97ba3b8 100644
          with open(
              os.path.join(model_config.ckpt_path, "config.json"), encoding="utf-8"
          ) as file:
-@@ -717,7 +787,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -717,7 +800,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
          )
          if len(layer_types) != model_config.num_layers:
              raise ValueError("Qwen4Exp QSA layer count differs from RTP model layers")
@@ -1148,7 +1166,7 @@ index a37685b..97ba3b8 100644
          if block_size <= 0 or ratio <= 0 or block_size % ratio or index_dim <= 0:
              raise ValueError(
                  "Qwen4Exp QSA cache requires positive, ratio-aligned block geometry"
-@@ -726,46 +795,12 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -726,46 +808,12 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
              kv_cache_config, "multi_task_prompt_str", None
          ):
              raise ValueError("Qwen4Exp RTP plugin does not support cached task prompts")
@@ -1197,13 +1215,13 @@ index a37685b..97ba3b8 100644
  
      def _create_python_model(self):
          from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
-@@ -981,5 +1016,9 @@ class _ATOMQwen4ExpMTPRuntime(_ATOMQwen4ExpRuntime):
+@@ -981,5 +1029,9 @@ class _ATOMQwen4ExpMTPRuntime(_ATOMQwen4ExpRuntime):
              get_forward_context().context.is_draft = True
 -            with use_custom_atom_config(self.model.atom_config):
 +            # Draft pages have their own cache model ID and writer.
 +            with (
 +                use_custom_atom_config(self.model.atom_config),
-+                self._publish_pd_cache_layers(inputs.attention_inputs_by_tag),
++                self._publish_pd_cache_layers(inputs.attention_inputs_by_tag, draft=True),
 +            ):
                  draft_embeds = self._draft_vision_embeddings(
                      input_ids, self.model.model.embed_tokens, is_multimodal
