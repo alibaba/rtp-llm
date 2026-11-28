@@ -592,7 +592,7 @@ def _get_triton_kernels():
             tl.store(output_ids + offset, tl.where(live, gid, original), mask)
             tl.store(output_weights + offset, tl.where(live, 1.0 / K, 0.0), mask)
             if replica_draws is not None:
-                tl.static_assert(SAIL and M == 32 and K == 6)
+                tl.static_assert(SAIL and K == 6)
                 draw = tl.load(replica_draws + offset, mask & live, other=0)
                 replica = gid + 384
                 own_master = gid // 56 == replica_rank
@@ -2444,7 +2444,8 @@ class PPUMoE:
             or (config[1], config[3]) != (6, 8)
             or self._fake_balance_policy != "sail_round_robin"
             or not ids.is_cuda
-            or ids.shape != (32, 6)
+            or ids.ndim != 2
+            or ids.shape[1] != 6
         ):
             return None
         layer = self._eplb_layers.get(layer_id)

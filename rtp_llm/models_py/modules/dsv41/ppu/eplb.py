@@ -111,7 +111,7 @@ def batch_sail_replica_draws(engine, mode, rows, device):
     """Generate independent draws for the same dense E448 replica policy once per replay."""
     if (
         os.environ.get("RTP_V41_PPU_SAIL_BATCHED_REPLICA_RNG", "1") != "1"
-        or mode != "dense" or rows != 32
+        or mode != "dense" or rows not in (32, 64, 128)
         or (engine.num_routed_experts, engine.num_physical_experts, engine.ep_size) != (384, 448, 8)
         or len(engine._eplb_layers) != 40
         or not all(hasattr(layer, "map_sail_draws") for layer in engine._eplb_layers.values())
