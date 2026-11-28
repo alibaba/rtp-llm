@@ -132,7 +132,13 @@ public:
         auto alarm = std::make_shared<grpc::Alarm>();
         auto tag = std::make_unique<Tag>(Tag{nullptr, std::move(complete), alarm});
         void* key = tag.get();
-        const auto deadline = gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(delay_ms, GPR_TIMESPAN));
+        const auto deadline =
+#if USING_ROCM
+            // gRPC rounds absolute alarm deadlines up to the next millisecond.
+            // A ready PD completion belongs on the executor immediately.
+            delay_ms == 0 ? gpr_inf_past(GPR_CLOCK_MONOTONIC) :
+#endif
+            gpr_time_add(gpr_now(GPR_CLOCK_MONOTONIC), gpr_time_from_millis(delay_ms, GPR_TIMESPAN));
         std::function<void()> cancel =
             [weak_state = std::weak_ptr<State>(state_), weak_alarm = std::weak_ptr<grpc::Alarm>(alarm), key] {
                 auto state = weak_state.lock();
