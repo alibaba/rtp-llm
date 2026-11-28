@@ -347,6 +347,23 @@ TEST(DSparkSamplerTest, CompactTargetSamplerKeepsValidSparseCandidateIds) {
     EXPECT_TRUE(torch::allclose(output.all_probs.sum(-1), torch::ones({2}, floats)));
 }
 
+#if USE_PPU
+TEST(PpuDSparkSamplerTest, RejectionGraphPreparationKeepsEagerSampling) {
+    constexpr int batch = 1, steps = 3, vocab = 17;
+    const torch::Device device(torch::kCUDA, 0);
+    SpeculativeSampler sampler({}, steps);
+    sampler.prepareRejectionGraphs(device, vocab, {batch});
+
+    const auto ints    = torch::TensorOptions().device(device).dtype(torch::kInt32);
+    const auto draft   = torch::zeros({batch, steps}, ints);
+    const auto target  = torch::zeros({batch * (steps + 1), 1}, ints);
+    const auto uniform = torch::zeros({batch, steps + 1}, ints.dtype(torch::kFloat32));
+    const auto probs   = torch::empty({batch, steps + 1, vocab}, uniform.options());
+    const auto masks   = torch::zeros({2, batch}, torch::kBool);
+    SpeculativeSamplerOutput output;
+    EXPECT_FALSE(sampler.replayRejectionGraph(output, masks, draft, target, uniform, probs, true));
+}
+#else
 TEST(DSparkSamplerTest, RejectionGraphsPreserveMasksAndResultOwnership) {
     const c10::cuda::CUDAGuard guard(0);
     const auto                 ints  = torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32);
@@ -476,6 +493,8 @@ TEST(DSparkSamplerTest, RejectionGraphReplaysChangingAllocatedLengths) {
         }
     }
 }
+
+#endif
 
 TEST(DSparkSamplerTest, StableHeadOutputReplaysSamplingAndPreservesFallbacks) {
     const c10::cuda::CUDAGuard guard(0);

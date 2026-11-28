@@ -141,7 +141,9 @@ static bool sameGraphTensor(const torch::Tensor& a, const torch::Tensor& b, cons
 void SpeculativeSampler::prepareRejectionGraphs(const torch::Device&    device,
                                                 int                     vocab,
                                                 const std::vector<int>& batch_sizes) {
-#if USING_CUDA
+    // The PPU runtime can block while resolving a captured kernel node.
+    // Its rejection sampler uses the existing eager kernel.
+#if USING_CUDA && !USE_PPU
     if (!device.is_cuda() || vocab <= 0 || propose_step_ == 0 || batch_sizes.empty())
         return;
     const c10::cuda::CUDAGuard guard(device);
@@ -236,7 +238,7 @@ bool SpeculativeSampler::replayRejectionGraph(SpeculativeSamplerOutput& output,
                                               const torch::Tensor&      probs,
                                               bool                      point_mass,
                                               const torch::Tensor&      valid_draft_lengths) const {
-#if USING_CUDA
+#if USING_CUDA && !USE_PPU
     const auto& graphs = rejection_graphs_;
     if (!graphs || !point_mass || draft.device() != graphs->device || target.device() != graphs->device
         || uniform.device() != graphs->device || draft.scalar_type() != torch::kInt32
