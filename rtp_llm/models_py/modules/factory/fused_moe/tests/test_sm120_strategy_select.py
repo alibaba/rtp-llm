@@ -706,6 +706,54 @@ class Sm120ExecutorContractTest(unittest.TestCase):
             Fp8Fp4A2aDecodeExecutor.check_conditions(checker, cfg)
             self.assertFalse(checker.all_passed())
 
+    def test_production_factory_registry_includes_sm120_strategies_in_order(self):
+        import importlib
+
+        import rtp_llm.models_py.modules.factory.fused_moe as fused_moe_pkg
+        from rtp_llm.models_py.modules.factory.fused_moe.factory import FusedMoeFactory
+
+        saved = FusedMoeFactory._registry
+        try:
+            with (
+                patch("rtp_llm.models_py.utils.arch.is_cuda", return_value=True),
+                patch("rtp_llm.models_py.utils.arch.get_sm", return_value=(12, 0)),
+                patch("torch.cuda.is_available", return_value=True),
+                patch(
+                    "rtp_llm.models_py.modules.factory.fused_moe.is_cuda",
+                    return_value=True,
+                ),
+                patch(
+                    "rtp_llm.models_py.modules.factory.fused_moe.get_sm",
+                    return_value=(12, 0),
+                ),
+            ):
+                importlib.reload(fused_moe_pkg)
+                reg = FusedMoeFactory._registry
+            assert reg is not None
+            with _Sm120Runtime():
+                self.assertIsInstance(
+                    reg.get_strategy(
+                        _config(ep_size=4, attn_tp_size=4, is_decode_role=False)
+                    ),
+                    CudaFp8Fp4EpGatherReduceStrategy,
+                )
+                self.assertIsInstance(
+                    reg.get_strategy(
+                        _config(
+                            ep_size=4,
+                            strategy="fp8_fp4_a2a_decode",
+                            is_decode_role=True,
+                        )
+                    ),
+                    CudaFp8Fp4A2aDecodeStrategy,
+                )
+                self.assertIsInstance(
+                    reg.get_strategy(_config(ep_size=1)),
+                    CudaFlashInferGroupedFp4Strategy,
+                )
+        finally:
+            FusedMoeFactory.set_registry(saved)
+
     def test_return_precision_preserves_fp32_partials_before_transport(self):
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_a2a_decode import (
             Fp8Fp4A2aDecodeExecutor,

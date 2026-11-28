@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Optional
 from rtp_llm.access_logger.access_logger import AccessLogger
 from rtp_llm.config.engine_config import EngineConfig, update_worker_addrs
 from rtp_llm.config.log_config import get_log_path
-from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
+from rtp_llm.config.moe_strategy_constants import (
+    moe_requires_deepep,
+    normalize_moe_strategy,
+)
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.distribute.distributed_server import DistributedServer, get_world_info
 from rtp_llm.metrics import kmonitor
@@ -63,6 +66,9 @@ class BackendManager(object):
             self.py_env_configs,
             nccl_comm_config=self._distributed_server.get_nccl_comm_config(),
         )
+        self._distributed_server.validate_world_topology_consistency(
+            engine_config.parallelism_config
+        )
 
         from rtp_llm.models_py.distributed import pynccl_cp
 
@@ -110,6 +116,22 @@ class BackendManager(object):
         self._distributed_server.validate_pp_partition_consistency(
             engine_config.parallelism_config
         )
+        moe_strategy = normalize_moe_strategy(engine_config.moe_config)
+        requires_deepep = (
+            model_config.expert_num > 0
+            and engine_config.parallelism_config.world_size > 1
+            and moe_requires_deepep(engine_config.moe_config)
+        )
+        deepep_supported: Optional[bool] = None
+        if requires_deepep:
+            from rtp_llm.models_py.distributed.deepep_wrapper import DeepEPWrapper
+
+            deepep_supported = bool(DeepEPWrapper.supported())
+        self._distributed_server.validate_moe_ep_consistency(
+            engine_config,
+            model_config.expert_num,
+            deepep_supported=deepep_supported,
+        )
         # Generation-prefill is a secondary runner owned only by the normalized
         # PDFUSION language-model process. Validate its cross-option capacity
         # after EngineConfig has applied the implicit VIT role and ModelFactory
@@ -140,16 +162,15 @@ class BackendManager(object):
             # DeepEP/NVSHMEM wrapper. Initializing it anyway poisons the CUDA
             # context when unused NVSHMEM device state cannot start, so the
             # wrapper is skipped for those strategies.
-            skip_deepep = engine_config.moe_config.moe_strategy in MEGA_MOE_STRATEGIES
-            if skip_deepep and engine_config.moe_config.use_deepep_moe:
+            if engine_config.moe_config.use_deepep_moe and not requires_deepep:
                 logging.info(
                     "moe_strategy=%s does not use DeepEP; skipping DeepEP wrapper "
                     "initialization",
-                    engine_config.moe_config.moe_strategy,
+                    moe_strategy,
                 )
 
             # Initialize DeepEP if enabled
-            if engine_config.moe_config.use_deepep_moe and not skip_deepep:
+            if requires_deepep:
                 try:
                     from rtp_llm.models_py.distributed.deepep_wrapper import (
                         init_deepep_wrapper,
@@ -174,11 +195,7 @@ class BackendManager(object):
                     logging.error(f"Failed to initialize MoriEP wrapper: {e}")
 
             # Raise if a requested EP backend failed to initialize
-            if (
-                engine_config.moe_config.use_deepep_moe
-                and not skip_deepep
-                and not deepep_init_success
-            ):
+            if requires_deepep and not deepep_init_success:
                 raise RuntimeError("DeepEP was requested but failed to initialize")
             if engine_config.moe_config.use_mori_ep and not moriep_init_success:
                 raise RuntimeError(

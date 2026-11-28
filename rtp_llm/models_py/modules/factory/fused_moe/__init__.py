@@ -94,6 +94,8 @@ else:
         CudaNoQuantDpNormalStrategy,
         CudaNoQuantEpLowLatencyStrategy,
         CudaNvfp4MarlinStrategy,
+        CudaFp8Fp4A2aDecodeStrategy,
+        CudaFp8Fp4EpGatherReduceStrategy,
         CudaFlashInferGroupedFp4Strategy,
         CudaW4a8Int4PerChannelEpLowLatencyStrategy,
         CudaW4a8Int4PerChannelEpNormalStrategy,
@@ -110,7 +112,9 @@ else:
     registry.register(CudaMegaMoeFusedStrategy())
     registry.register(CudaGroupedFp4Strategy())
     registry.register(CudaLocalLoopStrategy())
-    # Arch probes keep FlashInfer grouped FP4 exclusive with SM100 grouped_fp4.
+    # Arch probes keep FP8/FP4 collective and FlashInfer strategies exclusive with SM100 paths.
+    registry.register(CudaFp8Fp4EpGatherReduceStrategy())
+    registry.register(CudaFp8Fp4A2aDecodeStrategy())
     registry.register(CudaFlashInferGroupedFp4Strategy())
     registry.register(CudaFp8PerTensorEpLowLatencyStrategy())
     registry.register(CudaFp8PerTensorEpNormalStrategy())
