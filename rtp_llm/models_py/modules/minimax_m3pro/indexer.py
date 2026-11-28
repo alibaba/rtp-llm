@@ -35,6 +35,68 @@ elif _DECODE_VERIFY_SCORE:
 
 _reported_decode_score_shapes = set()
 
+# --- W4 candidate (independent install layer, review-corrected) ---------------
+# Enables the shipped native quad block-score kernel for real Decode at target
+# verify width 4 (64 queries/16 owners, 96 queries/24 owners) on SM103.
+# W5 80/120, Prefill, the unmapped/generic entry and TopK keep the original path.
+# Rollback = drop this install layer from PYTHONPATH; no in-place edit.
+_W4_QUAD_CANDIDATE = True
+_W4_QUERIES = (64, 96)
+_W4_PAGE_COLUMNS = (5016, 5122)
+_W4_CAPABILITY = (10, 3)
+_reported_w4_score_shapes = set()
+
+
+def _w4_score_policy_shared() -> bool:
+    return os.environ.get("M3PRO_W4_SCORE_POLICY", "shared").strip().lower() == "shared"
+
+
+def _w4_flag_on() -> bool:
+    """Opt-in only: M3PRO_W4_QUAD_KERNEL defaults to OFF."""
+    return os.environ.get("M3PRO_W4_QUAD_KERNEL", "0").strip() == "1"
+
+
+def _w4_role_decode() -> bool:
+    return os.environ.get("M3PRO_ROLE", "").strip().lower() in ("decode", "decoder")
+
+
+def _w4_target_width_4() -> bool:
+    """The real DSpARK target verify width, read from the process environment."""
+    return os.environ.get("RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH", "").strip() == "4"
+
+
+def w4_native_gate(queries, block_table, device=None) -> bool:
+    """Full native query_group=4 gate. Cheap checks first; capability last.
+
+    Accepts only the verified dense block-table layout (row stride == page
+    columns, contiguous in the block dimension). A 2-D score buffer is only ever
+    handed to this path, never to the 3-D legacy kernel.
+    """
+    if not (_W4_QUAD_CANDIDATE and _w4_flag_on()):
+        return False
+    if _DECODE_VERIFY_SCORE != "nvfp4":
+        return False
+    if not _w4_role_decode():
+        return False
+    if not _w4_target_width_4():
+        return False
+    if queries not in _W4_QUERIES:
+        return False
+    if not isinstance(block_table, torch.Tensor) or not block_table.is_cuda:
+        return False
+    if block_table.ndim != 2 or block_table.dtype not in (torch.int32, torch.int64):
+        return False
+    rows, columns = tuple(block_table.shape)
+    if rows != queries // 4 or columns not in _W4_PAGE_COLUMNS:
+        return False
+    if block_table.stride(1) != 1 or block_table.stride(0) != columns:
+        return False
+    if not block_table.is_contiguous():
+        return False
+    if device is None:
+        device = block_table.device
+    return tuple(torch.cuda.get_device_capability(device)) == _W4_CAPABILITY
+
 
 INDEX_HEADS = 16
 TOPK_BLOCKS = 128
@@ -403,6 +465,7 @@ def index_block_scores_out(
     init_blocks: int = 1,
     local_blocks: int = 9,
     native_prefill: bool = False,
+    w4_shared_out: bool = False,
 ) -> torch.Tensor:
     """Write per-centroid scores or native shared Prefill scores into out."""
     queries = q_payload.shape[0]
@@ -432,11 +495,28 @@ def index_block_scores_out(
         raise ValueError("block_table must be contiguous in its block dimension")
     if native_prefill and query_heads != INDEX_CENTROIDS:
         raise ValueError("native Prefill score requires four query centroids")
-    expected_shape = (
-        (queries, block_table.shape[1])
-        if native_prefill
-        else (queries, query_heads, block_table.shape[1])
-    )
+    w4_native = False
+    if not native_prefill and query_heads == INDEX_CENTROIDS:
+        w4_native = w4_native_gate(queries, block_table, q_payload.device)
+    if w4_shared_out and not w4_native:
+        # A 2-D buffer must never reach the 3-D legacy kernel: reject pre-launch.
+        raise ValueError(
+            "w4_shared_out=True requires the verified native query_group=4 gate "
+            "(Decode role, RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH=4, M3PRO_W4_QUAD_KERNEL=1, "
+            "native nvfp4, SM103, rows == queries//4, page columns 5016/5122, "
+            "dense block table)"
+        )
+    if native_prefill:
+        expected_shape = (queries, block_table.shape[1])
+    elif w4_native:
+        # the gate decides the kernel; the caller's buffer policy decides the shape
+        expected_shape = (
+            (queries, block_table.shape[1])
+            if out.ndim == 2
+            else (queries, query_heads, block_table.shape[1])
+        )
+    else:
+        expected_shape = (queries, query_heads, block_table.shape[1])
     if out.shape != expected_shape or out.dtype != torch.float32:
         raise ValueError(f"out must be FP32 with shape {expected_shape}")
     if out.stride(-1) != 1:
@@ -522,6 +602,38 @@ def index_block_scores_out(
                 query_group=5,
                 **options,
             )
+    if w4_native:
+        from .quad_query_native import quad_query_scores_out as score_w4
+
+        capability = tuple(torch.cuda.get_device_capability(q_payload.device))
+        geometry = (queries, tuple(block_table.shape), tuple(block_table.stride()), capability,
+                    "w4_quad", out.ndim)
+        if geometry not in _reported_w4_score_shapes:
+            _reported_w4_score_shapes.add(geometry)
+            print(f"M3PRO_DECODE_SCORE queries={queries} pages={tuple(block_table.shape)} "
+                  f"stride={tuple(block_table.stride())} capability={capability} "
+                  f"mode=w4_quad group=4 out_ndim={out.ndim} "
+                  f"target_verify_width={os.environ.get('RTP_LLM_DSPARK_TARGET_VERIFY_WIDTH')}",
+                  flush=True)
+        return score_w4(
+            q_payload,
+            q_scales,
+            index_cache,
+            block_table,
+            query_batch_ids,
+            query_positions,
+            sequence_lengths,
+            out,
+            qk_scale=qk_scale,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            blocks_per_program=8,
+            num_warps=4,
+            query_tile=8,
+            query_group=4,
+            single_owner_fast_path=True,
+            native_nvfp4=True,
+        )
     if queries and block_table.shape[1]:
         blocks_per_program = 16
         block_programs = min(
@@ -717,9 +829,15 @@ def index_score_topk_shared(
         and torch.cuda.get_device_capability(q_payload.device) == (10, 3)
         and native_topk128_available()
     )
+    use_w4_shared = False
+    if not use_native_prefill and _w4_score_policy_shared():
+        # any gate mismatch keeps the 3-D allocation and the existing fallback
+        use_w4_shared = w4_native_gate(
+            q_payload.shape[0], block_table, q_payload.device
+        )
     score_shape = (
         (q_payload.shape[0], block_table.shape[1])
-        if use_native_prefill
+        if (use_native_prefill or use_w4_shared)
         else (q_payload.shape[0], INDEX_CENTROIDS, block_table.shape[1])
     )
     score_buffer = torch.empty(
@@ -739,8 +857,13 @@ def index_score_topk_shared(
         init_blocks=init_blocks,
         local_blocks=local_blocks,
         native_prefill=use_native_prefill,
+        w4_shared_out=use_w4_shared,
     )
-    scores = score_buffer if use_native_prefill else reduce_centroid_block_scores(score_buffer)
+    scores = (
+        score_buffer
+        if (use_native_prefill or use_w4_shared)
+        else reduce_centroid_block_scores(score_buffer)
+    )
     selected = min(topk, scores.shape[-1])
     # D1a #3: the native fused Top-128 operator replaces the torch.topk
     # 4-kernel mbtopk decomposition (one kernel per call, ~62 calls/step at
