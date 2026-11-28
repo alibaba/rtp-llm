@@ -10,6 +10,7 @@
 #define private public
 #define protected public
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
 #undef protected
 #undef private
@@ -47,7 +48,7 @@ class EngineStopTest: public DeviceTestBase, public ::testing::WithParamInterfac
 // Separate Bazel targets set RTP_LLM_STREAM_ASYNC before process startup because
 // NormalExecutor caches this flag. Both modes also exercise worker counts 0/2.
 TEST_P(EngineStopTest, StopWaitsForInFlightDecodeDispatch) {
-    const char* async_env = std::getenv("RTP_LLM_STREAM_ASYNC");
+    const char* async_env = std::getenv(streamAsyncEnvName());
     ASSERT_NE(async_env, nullptr);
     const bool stream_async = std::string(async_env) == "1";
 

@@ -19,6 +19,7 @@
 #include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/model_rpc/DecodeRpcServer.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
@@ -709,7 +710,7 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
                 const char* value = std::getenv(name);
                 return value != nullptr && std::string(value) == "1";
             };
-            if (env_on("RTP_LLM_STREAM_ASYNC") || env_on("RTP_LLM_MTP_ASYNC_DEVICE_STATE")) {
+            if (env_on(streamAsyncEnvName()) || env_on("RTP_LLM_MTP_ASYNC_DEVICE_STATE")) {
                 generate_stream->setMtpAsyncDeviceState(GenerateStream::MtpAsyncDeviceState{
                     .epoch                        = 0,
                     .accept_len_gpu               = std::move(accept_len),

@@ -10,6 +10,7 @@
 #endif
 #include "autil/EnvUtil.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
@@ -47,7 +48,7 @@ std::optional<std::string> validateOutputVocabRequest(GenerateConfig& config, si
 }
 
 bool useStreamAsyncReserveTokens() {
-    return autil::EnvUtil::getEnv("RTP_LLM_STREAM_ASYNC", false);
+    return autil::EnvUtil::getEnv(streamAsyncEnvName(), false);
 }
 
 }  // namespace

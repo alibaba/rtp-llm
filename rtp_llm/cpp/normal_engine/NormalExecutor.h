@@ -54,8 +54,8 @@ public:
     bool updateEplbConfig(const EPLBConfig& config) override;
 
 protected:
-    // Stream-async dispatch gate. Reuses the same env var as MtpExecutor so a
-    // single launcher knob (`RTP_LLM_STREAM_ASYNC=1`) flips both paths.
+    // Stream-async dispatch gate. Uses the backend-specific env var shared with
+    // MtpExecutor so one launcher knob flips both paths on the current device.
     // Default off — production behaviour unchanged unless explicitly enabled.
     bool useStreamAsync() const;
 

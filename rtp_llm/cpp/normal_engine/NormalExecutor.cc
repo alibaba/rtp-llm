@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -497,7 +498,7 @@ bool NormalExecutor::updateEplbConfig(const EPLBConfig& config) {
 
 bool NormalExecutor::useStreamAsync() const {
     static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_STREAM_ASYNC", "normal-stream-async", "useStreamAsync");
+        return readEnvFlagOnce(streamAsyncEnvName(), "normal-stream-async", "useStreamAsync");
     }();
     return enabled;
 }

@@ -21,6 +21,7 @@ from rtp_llm.config.server_config_setup import (
     setup_and_configure_server,
 )
 from rtp_llm.ops import RoleType, SpeculativeType, VitSeparation
+from rtp_llm.device.device_type import is_ascend
 from rtp_llm.server.server_args.server_args import setup_args
 from rtp_llm.utils.concurrency_controller import init_controller
 from rtp_llm.utils.process_manager import (
@@ -829,6 +830,11 @@ def _new_startup_real_warmup_request_id(index: int) -> int:
     return (int(time.time() * 1000000) + index) & 0x7FFFFFFFFFFFFFFF
 
 
+def _stream_async_env_name() -> str:
+    """Match StreamAsyncConfig.h for warmup and engine consistency."""
+    return "RTP_LLM_ASCEND_STREAM_ASYNC" if is_ascend() else "RTP_LLM_STREAM_ASYNC"
+
+
 def _get_startup_real_warmup_speculative_reserve_step(
     py_env_configs: PyEnvConfigs,
 ) -> int:
@@ -846,7 +852,7 @@ def _get_startup_real_warmup_speculative_reserve_step(
     # Match GenerateStream::useStreamAsyncReserveTokens(): one verify window
     # in synchronous mode, or two in-flight proposal windows when async
     # bookkeeping is on.
-    stream_async = str_to_bool(os.environ.get("RTP_LLM_STREAM_ASYNC", "0") or "0")
+    stream_async = str_to_bool(os.environ.get(_stream_async_env_name(), "0") or "0")
     return 2 * gamma + 1 if stream_async else gamma + 1
 
 

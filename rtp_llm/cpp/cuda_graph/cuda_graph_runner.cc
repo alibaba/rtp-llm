@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cuda_graph/combo_position_ids_validation.h"
 #include "rtp_llm/cpp/cuda_graph/prepared_attention_inputs_guard.h"
@@ -133,7 +134,7 @@ bool streamAsyncReplayPrepEnabled() {
             const char* value = std::getenv(name);
             return value != nullptr && std::string(value) == "1";
         };
-        return is_on("RTP_LLM_STREAM_ASYNC") || is_on("RTP_LLM_MTP_ASYNC_PREPARE");
+        return is_on(streamAsyncEnvName()) || is_on("RTP_LLM_MTP_ASYNC_PREPARE");
     }();
     return enabled;
 }

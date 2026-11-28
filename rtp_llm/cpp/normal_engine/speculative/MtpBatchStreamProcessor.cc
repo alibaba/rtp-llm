@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorStates.h"
@@ -184,7 +185,7 @@ bool useMtpDeviceInput() {
 }
 
 bool useMtpDeviceState() {
-    const char* stream_async = std::getenv("RTP_LLM_STREAM_ASYNC");
+    const char* stream_async = std::getenv(streamAsyncEnvName());
     const char* device_state = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
     return (stream_async != nullptr && std::string(stream_async) == "1")
            || (device_state != nullptr && std::string(device_state) == "1");

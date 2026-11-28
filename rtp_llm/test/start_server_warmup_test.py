@@ -20,24 +20,30 @@ class StartupRealWarmupTest(unittest.TestCase):
         mtp = self._configs(SpeculativeType.MTP, 3)
         dspark = self._configs(SpeculativeType.DSPARK, 3)
 
-        with patch.dict("os.environ", {"RTP_LLM_STREAM_ASYNC": "0"}):
-            self.assertEqual(
-                start_server._get_startup_real_warmup_speculative_reserve_step(mtp),
-                4,
-            )
-            self.assertEqual(
-                start_server._get_startup_real_warmup_speculative_reserve_step(dspark),
-                9,
-            )
-        with patch.dict("os.environ", {"RTP_LLM_STREAM_ASYNC": "1"}):
-            self.assertEqual(
-                start_server._get_startup_real_warmup_speculative_reserve_step(mtp),
-                7,
-            )
-            self.assertEqual(
-                start_server._get_startup_real_warmup_speculative_reserve_step(dspark),
-                9,
-            )
+        with patch.object(start_server, "is_ascend", return_value=False):
+            with patch.dict("os.environ", {"RTP_LLM_STREAM_ASYNC": "0"}, clear=True):
+                self.assertEqual(
+                    start_server._get_startup_real_warmup_speculative_reserve_step(mtp),
+                    4,
+                )
+                self.assertEqual(
+                    start_server._get_startup_real_warmup_speculative_reserve_step(dspark),
+                    9,
+                )
+            # The Ascend-only variable must not alter GPU warmup sizing.
+            with patch.dict(
+                "os.environ",
+                {"RTP_LLM_STREAM_ASYNC": "1", "RTP_LLM_ASCEND_STREAM_ASYNC": "0"},
+                clear=True,
+            ):
+                self.assertEqual(
+                    start_server._get_startup_real_warmup_speculative_reserve_step(mtp),
+                    7,
+                )
+                self.assertEqual(
+                    start_server._get_startup_real_warmup_speculative_reserve_step(dspark),
+                    9,
+                )
         self.assertEqual(
             start_server._get_startup_real_warmup_request_token_len(
                 token_len=1048576,
@@ -46,6 +52,28 @@ class StartupRealWarmupTest(unittest.TestCase):
             ),
             1048568,
         )
+
+    def test_ascend_reserve_ignores_gpu_switch(self):
+        mtp = self._configs(SpeculativeType.MTP, 3)
+        with patch.object(start_server, "is_ascend", return_value=True):
+            with patch.dict(
+                "os.environ",
+                {"RTP_LLM_STREAM_ASYNC": "1", "RTP_LLM_ASCEND_STREAM_ASYNC": "0"},
+                clear=True,
+            ):
+                self.assertEqual(
+                    start_server._get_startup_real_warmup_speculative_reserve_step(mtp),
+                    4,
+                )
+            with patch.dict(
+                "os.environ",
+                {"RTP_LLM_STREAM_ASYNC": "0", "RTP_LLM_ASCEND_STREAM_ASYNC": "1"},
+                clear=True,
+            ):
+                self.assertEqual(
+                    start_server._get_startup_real_warmup_speculative_reserve_step(mtp),
+                    7,
+                )
 
 
 if __name__ == "__main__":

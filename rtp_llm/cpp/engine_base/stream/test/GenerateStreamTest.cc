@@ -5,6 +5,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
@@ -20,6 +21,14 @@
 using namespace std;
 
 namespace rtp_llm {
+
+TEST(StreamAsyncConfigTest, UsesBackendSpecificEnvironmentVariable) {
+#if USING_ASCEND
+    EXPECT_STREQ(streamAsyncEnvName(), "RTP_LLM_ASCEND_STREAM_ASYNC");
+#else
+    EXPECT_STREQ(streamAsyncEnvName(), "RTP_LLM_STREAM_ASYNC");
+#endif
+}
 
 TEST(GenerateInputTest, PrefixPreservesCustomOutputTokenIdentity) {
     GenerateInput input;
@@ -709,7 +718,7 @@ TEST_F(GenerateStreamTest, publicReadinessReaderIsSafeDuringPublication) {
 }
 
 TEST_F(GenerateStreamTest, testSpeculativeMaxLengthUsesGreaterConfiguredAndAsyncReserve) {
-    autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "1");
+    autil::EnvGuard stream_async(streamAsyncEnvName(), "1");
     auto            builder = GenerateStreamBuilder();
     auto            stream  = builder.createContextStream({1, 2, 3, 4, 5, 6});
 
