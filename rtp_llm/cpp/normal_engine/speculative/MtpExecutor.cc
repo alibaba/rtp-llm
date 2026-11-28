@@ -1857,7 +1857,14 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         maybePrintModelInput(model_input, "prefill target model");
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         model_output          = std::move(forwardModel(model_.get(), model_input, ModelInputsModelRole::TARGET));
-        maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, cp_enabled ? -1 : model_input.combo_tokens.numel());
+        if (is_dspark_ && model_input.is_fake_stream) {
+            // The alignment token has no draft KV to seed. The auxiliary buffer
+            // may still be empty at startup or contain rows from an earlier request.
+            model_output.all_hidden_states = torch::Tensor();
+        } else {
+            maybeOverrideLastHiddenWithMtpBuffer(
+                model_output, *model_, cp_enabled ? -1 : model_input.combo_tokens.numel());
+        }
         model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
