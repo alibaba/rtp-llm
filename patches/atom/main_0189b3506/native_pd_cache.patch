@@ -866,7 +866,7 @@ index 5c2d6c4..87b675f 100644
          names = (
              "k_cache",
 diff --git a/atom/plugin/rtpllm/models/qwen4_exp.py b/atom/plugin/rtpllm/models/qwen4_exp.py
-index a37685b..43f2dec 100644
+index a37685b..97ba3b8 100644
 --- a/atom/plugin/rtpllm/models/qwen4_exp.py
 +++ b/atom/plugin/rtpllm/models/qwen4_exp.py
 @@ -6,12 +6,19 @@ import inspect
@@ -1030,13 +1030,13 @@ index a37685b..43f2dec 100644
          self._cg_mtp_meta_bufs = mtp_buffers
          from atom.plugin.rtpllm.utils.split_ssm_storage import warm_buffers
          warm_buffers(self)
-@@ -290,6 +303,43 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
+@@ -290,6 +303,49 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
              return buffers
          return getattr(self, "_cg_meta_bufs", None)
  
 +    @contextmanager
 +    def _publish_pd_cache_layers(self, tagged):
-+        """Publish completed layers while later prefill layers are computing."""
++        """Publish completed cache writes while the layer runs its MoE."""
 +        publications = {}
 +        if isinstance(tagged, dict):
 +            for tag, attn_inputs in tagged.items():
@@ -1056,14 +1056,20 @@ index a37685b..43f2dec 100644
 +                    def publish(_module, _inputs, _output, layer_idx=layer_idx):
 +                        # write() records an event on the current compute stream
 +                        # and retains the cache pages until transfer completes.
-+                        # The layer has queued all QSA/GDN/PLE state updates here.
++                        # PLE precedes attention. QSA/GDN cache writes are queued
++                        # by attention; the following MoE only consumes hidden states.
 +                        for cache in self.kv_cache.get_layer_cache_groups(layer_idx):
 +                            publication = publications.get(str(cache.tag))
 +                            if publication is not None:
 +                                plan, writer = publication
 +                                writer.write(plan, cache)
 +
-+                    handles.append(layer.register_forward_hook(publish))
++                    attention = (
++                        layer.linear_attn
++                        if layer.layer_type == "linear_attention"
++                        else layer.self_attn
++                    )
++                    handles.append(attention.register_forward_hook(publish))
 +            yield
 +        finally:
 +            # Do not leave request plans or hooks on decode/graph forwards,
@@ -1074,7 +1080,7 @@ index a37685b..43f2dec 100644
      def forward(self, inputs, fmha_impl=None):
          tagged = inputs.attention_inputs
          if isinstance(tagged, dict):
-@@ -314,7 +364,10 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
+@@ -314,7 +370,10 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
              inputs.attention_inputs.is_cuda_graph = True
          from atom.config import use_custom_atom_config
  
@@ -1086,7 +1092,7 @@ index a37685b..43f2dec 100644
              if bool(
                  getattr(
                      getattr(
-@@ -676,13 +729,24 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -676,13 +735,24 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
  
      @classmethod
      def _post_build_model_config(cls, model_config: ModelConfig) -> None:
@@ -1117,7 +1123,7 @@ index a37685b..43f2dec 100644
              for desc in layer:
                  if desc.cache_type == KVCacheSpecType.LINEAR:
                      desc.dtype = DataType.TYPE_BF16
-@@ -693,13 +757,13 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -693,13 +763,13 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
                      ):
                          desc.linear_state_layout = LinearStateLayout.SPLIT_EXPORT
                      tail = desc.tail or CacheTailPolicyDesc()
@@ -1134,7 +1140,7 @@ index a37685b..43f2dec 100644
          with open(
              os.path.join(model_config.ckpt_path, "config.json"), encoding="utf-8"
          ) as file:
-@@ -717,7 +781,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -717,7 +787,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
          )
          if len(layer_types) != model_config.num_layers:
              raise ValueError("Qwen4Exp QSA layer count differs from RTP model layers")
@@ -1142,7 +1148,7 @@ index a37685b..43f2dec 100644
          if block_size <= 0 or ratio <= 0 or block_size % ratio or index_dim <= 0:
              raise ValueError(
                  "Qwen4Exp QSA cache requires positive, ratio-aligned block geometry"
-@@ -726,46 +789,12 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -726,46 +795,12 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
              kv_cache_config, "multi_task_prompt_str", None
          ):
              raise ValueError("Qwen4Exp RTP plugin does not support cached task prompts")
@@ -1191,27 +1197,17 @@ index a37685b..43f2dec 100644
  
      def _create_python_model(self):
          from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
-@@ -986,6 +1015,20 @@ class _ATOMQwen4ExpMTPRuntime(_ATOMQwen4ExpRuntime):
-                 hc = self.model(
-                     input_ids, rope_positions + 1, hc_input, inputs_embeds=draft_embeds
+@@ -981,5 +1016,9 @@ class _ATOMQwen4ExpMTPRuntime(_ATOMQwen4ExpRuntime):
+             get_forward_context().context.is_draft = True
+-            with use_custom_atom_config(self.model.atom_config):
++            # Draft pages have their own cache model ID and writer.
++            with (
++                use_custom_atom_config(self.model.atom_config),
++                self._publish_pd_cache_layers(inputs.attention_inputs_by_tag),
++            ):
+                 draft_embeds = self._draft_vision_embeddings(
+                     input_ids, self.model.model.embed_tokens, is_multimodal
                  )
-+        # The one-layer MTP draft has its own cache model ID. The decode
-+        # worker loads these pages independently from the target-model pages.
-+        draft_inputs_by_tag = tagged if isinstance(tagged, dict) else {"full": tagged}
-+        for tag, draft_inputs in draft_inputs_by_tag.items():
-+            plan = getattr(draft_inputs, "cache_store_inputs", None)
-+            if plan is None:
-+                continue
-+            writer = getattr(draft_inputs, "cache_store_writer", None)
-+            if writer is None:
-+                raise RuntimeError(f"Qwen4Exp MTP PD cache writer is missing for {tag}")
-+            for layer_idx in range(len(self.model.model.layers)):
-+                for cache in self.kv_cache.get_layer_cache_groups(layer_idx):
-+                    if str(cache.tag) == tag:
-+                        writer.write(plan, cache)
-         hc = hc.flatten(1)
-         mixed = self.model._head_input(hc)
-         return PyModelOutputs(mixed, hc)
 diff --git a/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py b/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
 index 8642f10..813a475 100644
 --- a/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
