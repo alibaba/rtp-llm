@@ -46,14 +46,18 @@ def plan_engine_cpu_affinity(
     """Plan all local ranks together, using one distinct physical core per rank."""
     try:
         allowed = os.sched_getaffinity(0)
+        override = os.environ.get("RTP_V41_PPU_ENGINE_CPU_LIST")
+        cpus = None if override is None else tuple(map(int, override.split(",")))
+        if cpus is not None and (len(cpus) != len(rank_devices) or not set(cpus) <= allowed):
+            raise ValueError("the requested engine CPU list must cover local ranks within the CPU mask")
         used_cores = set()
         plan = {}
-        for rank, device_id in sorted(rank_devices.items()):
+        for index, (rank, device_id) in enumerate(sorted(rank_devices.items())):
             pci_bdf = _device_pci_bdf(device_id)
             node = int((sysfs / "bus/pci/devices" / pci_bdf / "numa_node").read_text())
             if node < 0:
                 raise ValueError(f"NUMA node is unknown for PCI device {pci_bdf}")
-            candidates = allowed & _read_cpus(
+            candidates = [cpus[index]] if cpus is not None else allowed & _read_cpus(
                 sysfs / f"devices/system/node/node{node}/cpulist"
             )
             for cpu in sorted(candidates):
@@ -68,6 +72,8 @@ def plan_engine_cpu_affinity(
                     plan[rank] = EngineCpuPlacement(device_id, pci_bdf, node, cpu)
                     break
             else:
+                if cpus is not None:
+                    raise ValueError(f"requested CPU {cpus[index]} shares a physical core with another engine")
                 raise ValueError(f"rank {rank} has no free physical core in NUMA {node}")
         return plan
     except (AttributeError, ImportError, OSError, RuntimeError, ValueError) as error:
