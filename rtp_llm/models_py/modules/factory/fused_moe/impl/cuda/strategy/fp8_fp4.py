@@ -169,3 +169,99 @@ class CudaLocalLoopStrategy(_CudaFp8Fp4Strategy):
         )
 
         return LocalLoopExecutor
+
+
+class _CudaFp8Fp4PassThroughStrategy(_CudaFp8Fp4Strategy):
+    """Pass-through FP8/FP4 strategy whose executors own EP communication."""
+
+    def can_handle(self, config: MoEConfigAdapter) -> bool:
+        if not getattr(config, "allow_collective_fp8_fp4", False):
+            # Base strategy evaluation imports the executor and runs its probes.
+            self.skip_reason = None
+            return False
+        return super().can_handle(config)
+
+    def get_attributes(self) -> StrategyAttributes:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.fp8_fp4_router import (
+            Fp8Fp4Router,
+        )
+
+        return StrategyAttributes(
+            router_class=Fp8Fp4Router,
+            executor_class=self.get_executor_class(),
+            quant_config=FusedMoEQuantConfig(
+                quant_dtype="fp8_fp4",
+                block_shape=[128, 32],
+            ),
+        )
+
+
+class CudaFlashInferGroupedFp4Strategy(_CudaFp8Fp4PassThroughStrategy):
+    """Rank-local FlashInfer grouped FP4 path; exclusive with SM100 paths."""
+
+    strategy_name = "grouped_fp4"
+    requires_ep = False
+
+    @classmethod
+    def get_executor_class(cls) -> Type:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.flashinfer_grouped_fp4 import (
+            FlashInferGroupedFp4Executor,
+        )
+
+        return FlashInferGroupedFp4Executor
+
+
+class CudaFp8Fp4EpGatherReduceStrategy(_CudaFp8Fp4PassThroughStrategy):
+    strategy_name = "fp8_fp4_ep_gather_reduce"
+    requires_ep = True
+
+    @classmethod
+    def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
+        super().check_conditions(checker, config)
+        # Reject DP > 1 with ep_gather_reduce across all callers (auto and
+        # explicit): DP > 1 can place ranks in different prefill/decode
+        # phases, making WORLD collectives unsafe. Fp8Fp4MoeRuntimeConfig
+        # mirrors dp_size to ep_size, so check physical_dp_size (or pure-CP).
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_ep_gather_reduce import (
+            is_pure_cp,
+            physical_dp_size,
+        )
+
+        # ep_size<=1 cannot select this EP backend; short-circuit so
+        # physical_dp_size does not raise when attn_tp_size does not
+        # divide ep_size (e.g. EP1/TP>=2, which should stay on grouped_fp4).
+        try:
+            allowed = int(config.ep_size) > 1 and (
+                is_pure_cp(config) or physical_dp_size(config) <= 1
+            )
+        except ValueError:
+            allowed = False
+        checker.check(allowed)
+
+    @classmethod
+    def get_executor_class(cls) -> Type:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_ep_gather_reduce import (
+            Fp8Fp4EpGatherReduceExecutor,
+        )
+
+        return Fp8Fp4EpGatherReduceExecutor
+
+
+class CudaFp8Fp4A2aDecodeStrategy(_CudaFp8Fp4PassThroughStrategy):
+    """Explicit-only DP/EP decode transport; never chosen by ``auto``."""
+
+    strategy_name = "fp8_fp4_a2a_decode"
+    requires_ep = True
+
+    @classmethod
+    def check_conditions(cls, checker: Any, config: MoEConfigAdapter) -> None:
+        super().check_conditions(checker, config)
+        checker.check(config.moe_strategy == cls.strategy_name)
+
+    @classmethod
+    def get_executor_class(cls) -> Type:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_a2a_decode import (
+            Fp8Fp4A2aDecodeExecutor,
+        )
+
+        return Fp8Fp4A2aDecodeExecutor

@@ -1,3 +1,4 @@
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import (
@@ -10,6 +11,7 @@ from typing import (
     Optional,
     Tuple,
     TypedDict,
+    TypeVar,
     Union,
     final,
 )
@@ -203,6 +205,10 @@ class FusedMoeDataRouter(ABC):
 class FusedMoeExpertExecutor(ABC):
     includes_shared_expert = False
     execute_empty_inputs = False
+    preserve_output_dtype = False
+    requires_oom_defrag_retry: bool = False
+    defrag_on_large_prefill: bool = False
+    use_batch_invariant_cp_gate: bool = False
 
     def __init__(
         self,
@@ -485,3 +491,126 @@ class FusedMoe(torch.nn.Module):
         ), f"output batch size mismatch: expected {hidden_states.shape}, got {output.shape}"
 
         return output
+
+
+_T = TypeVar("_T")
+
+
+class MoeWorkspace:
+    """Thread-safe lazy workspace holder owned by a model instance."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._impls: dict[Any, Any] = {}
+        self._caches: dict[tuple[str, str, Optional[int], Optional[int]], dict[Any, Any]] = {}
+        self._retired_graph_buffers: list[Any] = []
+
+    def get_or_create(self, factory: Callable[[], _T], key: Any = None) -> _T:
+        """Return or initialize a keyed sub-workspace owned by this model holder."""
+        cache_key = factory if key is None else key
+        impl = self._impls.get(cache_key)
+        if impl is None:
+            with self._lock:
+                impl = self._impls.get(cache_key)
+                if impl is None:
+                    impl = factory()
+                    self._impls[cache_key] = impl
+        return impl
+
+    @staticmethod
+    def is_graph_context(device: torch.device) -> bool:
+        """Return whether ``device`` is capturing or warming up a CUDA graph."""
+        from rtp_llm.models_py.utils.cuda_graph_warmup import (
+            cuda_graph_warmup_forward_enabled,
+            stream_is_capturing,
+        )
+
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return False
+        return bool(stream_is_capturing(device) or cuda_graph_warmup_forward_enabled())
+
+    def cache_with_context(
+        self, namespace: str, device: torch.device
+    ) -> tuple[dict[Any, Any], bool, bool]:
+        """Return ``(bucket, capturing, graph)`` scoped by stream or CUDA graph."""
+        from rtp_llm.models_py.utils.cuda_graph_warmup import stream_is_capturing
+
+        capturing = stream_is_capturing(device)
+        graph = bool(capturing or self.is_graph_context(device))
+        if device.type == "cuda" and torch.cuda.is_available():
+            dev_idx = (
+                torch.cuda.current_device() if device.index is None else device.index
+            )
+            stream = None if graph else torch.cuda.current_stream(device).cuda_stream
+        else:
+            dev_idx = device.index
+            stream = None if graph else 0
+        key = (namespace, device.type, dev_idx, stream)
+        with self._lock:
+            bucket = self._caches.get(key)
+            if bucket is None:
+                bucket = {}
+                self._caches[key] = bucket
+            return bucket, capturing, graph
+
+    def cache(self, namespace: str, device: torch.device) -> dict[Any, Any]:
+        """Return a per-stream or graph-scoped cache bucket for ``namespace``."""
+        return self.cache_with_context(namespace, device)[0]
+
+    def get_or_update(
+        self,
+        namespace: str,
+        device: torch.device,
+        key: Any,
+        *,
+        is_usable: Callable[[Any], bool],
+        build: Callable[[Any, bool, bool], Any],
+        retire_previous: bool = True,
+    ) -> Any:
+        """Atomically look up, validate, or rebuild a scoped cache entry."""
+        from rtp_llm.models_py.utils.cuda_graph_warmup import stream_is_capturing
+
+        capturing = stream_is_capturing(device)
+        graph = bool(capturing or self.is_graph_context(device))
+        if device.type == "cuda" and torch.cuda.is_available():
+            dev_idx = (
+                torch.cuda.current_device() if device.index is None else device.index
+            )
+            stream = None if graph else torch.cuda.current_stream(device).cuda_stream
+        else:
+            dev_idx = device.index
+            stream = None if graph else 0
+        bucket_key = (namespace, device.type, dev_idx, stream)
+        with self._lock:
+            bucket = self._caches.setdefault(bucket_key, {})
+            cached = bucket.get(key)
+            if cached is not None and is_usable(cached):
+                return cached
+            value = build(cached, capturing, graph)
+            if retire_previous and cached is not None and cached is not value and graph:
+                self._retired_graph_buffers.append(cached)
+            bucket[key] = value
+            return value
+
+    def retire_if_graph(self, device: torch.device, obj: Any) -> None:
+        """Retain superseded buffers created under graph contexts so raw pointers stay valid."""
+        if obj is not None and self.is_graph_context(device):
+            with self._lock:
+                self._retired_graph_buffers.append(obj)
+
+
+_WORKSPACE_INIT_LOCK = threading.Lock()
+
+
+def workspace_for(config: Any) -> MoeWorkspace:
+    """Return or initialize the model-owned ``MoeWorkspace`` attached to ``config``."""
+    holder = getattr(config, "moe_workspace", None)
+    if isinstance(holder, MoeWorkspace):
+        return holder
+    with _WORKSPACE_INIT_LOCK:
+        holder = getattr(config, "moe_workspace", None)
+        if isinstance(holder, MoeWorkspace):
+            return holder
+        workspace = MoeWorkspace()
+        config.moe_workspace = workspace
+        return workspace

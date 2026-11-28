@@ -15,6 +15,9 @@ from .fp8_fp4 import (
     CudaMegaMoeFusedStrategy,
     CudaMegaMoeSEStrategy,
     CudaMegaMoeStrategy,
+    CudaFp8Fp4A2aDecodeStrategy,
+    CudaFp8Fp4EpGatherReduceStrategy,
+    CudaFlashInferGroupedFp4Strategy,
 )
 from .fp8_per_block import (
     CudaFp8PerBlockEpLowLatencyStrategy,
@@ -72,4 +75,7 @@ __all__ = [
     "CudaMegaMoeStrategy",
     "CudaGroupedFp4Strategy",
     "CudaLocalLoopStrategy",
+    "CudaFlashInferGroupedFp4Strategy",
+    "CudaFp8Fp4EpGatherReduceStrategy",
+    "CudaFp8Fp4A2aDecodeStrategy",
 ]

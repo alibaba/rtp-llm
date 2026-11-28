@@ -36,8 +36,15 @@ def _validate_execution_providers(index: int, model_name: str = "DeepSeek-V4") -
     from rtp_llm.models_py.modules.dsv4.fp8.flashinfer_sparse_mla import (
         sparse_mla_available,
     )
+    from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.flashinfer_grouped_fp4 import (
+        flashinfer_eager_fp4_available,
+        flashinfer_graph_fp4_available,
+    )
+    from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.fp8_fp4_a2a_decode import (
+        has_deepgemm_grouped_fp8_fp4_kernel,
+    )
 
-    del index
+    device = torch.device("cuda", index)
     try:
         import deep_gemm
     except (ImportError, AttributeError, OSError, RuntimeError):
@@ -62,6 +69,18 @@ def _validate_execution_providers(index: int, model_name: str = "DeepSeek-V4") -
                 ),
             ),
             ("the SM120 sparse MLA operation", sparse_mla_available()),
+            (
+                "the FlashInfer eager grouped FP4 operations",
+                flashinfer_eager_fp4_available(device),
+            ),
+            (
+                "the SM120 graph MoE operation and workspace API",
+                flashinfer_graph_fp4_available(device),
+            ),
+            (
+                "the SM120 grouped FP8×FP4 decode operation",
+                has_deepgemm_grouped_fp8_fp4_kernel(device),
+            ),
         )
         if not available
     ]
