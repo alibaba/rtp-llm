@@ -1891,10 +1891,7 @@ class ShardedEmbeddingCacheTest(unittest.TestCase):
     def test_residency_profile_counts_only_published_entries_per_shard(self):
         from rtp_llm.multimodal.mm_embedding_cache import ShardedMMEmbeddingCache
 
-        with (
-            patch("rtp_llm.multimodal.mm_embedding_cache._PROFILE_LOCAL_HITS", True),
-            patch("rtp_llm.multimodal.mm_embedding_cache.kmonitor.report") as report,
-        ):
+        with patch("rtp_llm.multimodal.mm_embedding_cache.kmonitor.report") as report:
             cache = ShardedMMEmbeddingCache(0, 8192, shards=2, report_metrics=True)
             self.addCleanup(cache.close)
             source = torch.arange(64, dtype=torch.bfloat16)
