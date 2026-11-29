@@ -204,12 +204,12 @@ def cuda13_x86_test_gpu():
     return "SM103_TEST"
 
 def cuda13_test_exec_properties(gpu_count = 1):
-    """GPU test pools; internal builds override CUDA13 pool names."""
+    """Keep GPU requirements on the test runner so compilation uses the build pool."""
     return select({
-        "@rtp_llm//:using_cuda13_arm": {"gpu": "SM100_ARM", "gpu_count": str(gpu_count)},
-        "@rtp_llm//:using_cuda13_x86": {"gpu": "SM100_X86", "gpu_count": str(gpu_count)},
-        "@rtp_llm//:using_cuda12_arm": {"gpu": "SM100_ARM", "gpu_count": str(gpu_count)},
-        "//conditions:default": {"gpu": "A10", "gpu_count": str(gpu_count)},
+        "@rtp_llm//:using_cuda13_arm": {"test.gpu": "SM100_ARM", "test.gpu_count": str(gpu_count)},
+        "@rtp_llm//:using_cuda13_x86": {"test.gpu": "SM100_X86", "test.gpu_count": str(gpu_count)},
+        "@rtp_llm//:using_cuda12_arm": {"test.gpu": "SM100_ARM", "test.gpu_count": str(gpu_count)},
+        "//conditions:default": {"test.gpu": "A10", "test.gpu_count": str(gpu_count)},
     })
 
 def torch_archive_aliases():

@@ -213,7 +213,8 @@ class BuildPackagingContractTest(TestCase):
             for config, pool in expected_pools.items():
                 with self.subTest(config=config, gpu_count=gpu_count):
                     self.assertEqual(
-                        branches[config], {"gpu": pool, "gpu_count": str(gpu_count)}
+                        branches[config],
+                        {"test.gpu": pool, "test.gpu_count": str(gpu_count)},
                     )
         self.assertEqual(
             namespace["cuda13_test_exec_properties"](),
@@ -541,6 +542,63 @@ class BuildPackagingContractTest(TestCase):
             os.environ["RTP_BAZEL_APPEND_CONFIG"] = "--jobs=8"
             _, args = setup_module._get_bazel_cmd_prefix("cuda12_9")
             self.assertEqual(args[-1], "--jobs=8")
+
+    def test_remote_defaults_preserve_job_compile_strategy_and_concurrency(self):
+        setup_module = _load_setup_module()
+        job_args = (
+            "--jobs=32 --spawn_strategy=sandboxed,local --strategy=TestRunner=remote"
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {"RTP_REMOTE": "1", "RTP_BAZEL_APPEND_CONFIG": job_args},
+                clear=True,
+            ),
+            patch.object(
+                setup_module, "_load_remote_config", return_value={"jobs": 320}
+            ),
+            patch.object(
+                setup_module,
+                "_resolve_reapi_endpoint",
+                side_effect=["grpc://127.0.0.1:50051", "grpc://127.0.0.1:50052"],
+            ),
+        ):
+            _, args = setup_module._get_bazel_cmd_prefix("cuda13")
+
+        self.assertLess(
+            args.index("--config=online_aone_bazel_remote"),
+            args.index("--spawn_strategy=sandboxed,local"),
+        )
+        self.assertEqual([a for a in args if a.startswith("--jobs=")][-1], "--jobs=32")
+        self.assertIn("--strategy=TestRunner=remote", args)
+
+    def test_cache_only_build_keeps_resolved_cache_after_explicit_remote_config(self):
+        setup_module = _load_setup_module()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "RTP_REMOTE": "1",
+                    "RTP_BAZEL_APPEND_CONFIG": "--config=online_aone_bazel_remote",
+                },
+                clear=True,
+            ),
+            patch.object(
+                setup_module, "_load_remote_config", return_value={"jobs": 320}
+            ),
+            patch.object(
+                setup_module,
+                "_resolve_reapi_endpoint",
+                return_value="grpc://127.0.0.1:50051",
+            ),
+        ):
+            _, args = setup_module._get_bazel_cmd_prefix("cuda13_arm")
+
+        self.assertLess(
+            args.index("--config=online_aone_bazel_remote"),
+            args.index("--remote_cache=grpc://127.0.0.1:50051"),
+        )
+        self.assertFalse(any(arg.startswith("--remote_executor=") for arg in args))
 
     def test_bazel_cache_scope_isolates_cpp_ut_cache(self):
         setup_module = _load_setup_module()
@@ -1992,8 +2050,9 @@ class BuildPackagingContractTest(TestCase):
             "rtp_llm/cpp/utils/test/BUILD", "device_pin_test"
         )
         self.assertEqual(device_pin["env"]["GPU_COUNT"], "1")
-        self.assertEqual(device_pin["exec_properties"]["gpu_count"], "1")
-        self.assertEqual(device_pin["exec_properties"]["gpu"], "A10")
+        self.assertEqual(
+            device_pin["exec_properties"], {"test.gpu": "A10", "test.gpu_count": "1"}
+        )
 
         # Preserve both main's H20_CU13 route and the original Native A10 route.
         for name, gpu in (

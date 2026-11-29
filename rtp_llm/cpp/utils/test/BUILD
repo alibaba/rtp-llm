@@ -40,7 +40,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"gpu": "A10"},
+    exec_properties = {"test.gpu": "A10"},
 
 )
 
@@ -55,7 +55,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"gpu": "A10"},
+    exec_properties = {"test.gpu": "A10"},
 )
 
 cc_test(
@@ -71,7 +71,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"gpu": "A10"},
+    exec_properties = {"test.gpu": "A10"},
 )
 
 cc_test(
@@ -84,7 +84,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"gpu": "A10"},
+    exec_properties = {"test.gpu": "A10"},
 )
 
 cc_test(
@@ -99,8 +99,8 @@ cc_test(
         "TEST_USING_DEVICE": "CUDA",
     },
     exec_properties = {
-        "gpu": "A10",
-        "gpu_count": "1",
+        "test.gpu": "A10",
+        "test.gpu_count": "1",
     },
 )
 

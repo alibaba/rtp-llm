@@ -458,9 +458,19 @@ def _get_bazel_cmd_prefix(build_config: str) -> tuple:
     """
     bazel_args = parse_bazel_config(default_config=build_config)
     arm_cache_only = _is_arm_bazel_config(bazel_args)
-    # Bazel uses the last --jobs option. An explicit build setting takes priority.
-    bazel_args = _get_local_jobs_args(force_local=arm_cache_only) + bazel_args
-    bazel_args.extend(_get_remote_bazel_args(arm_cache_only=arm_cache_only))
+    remote_args = _get_remote_bazel_args(arm_cache_only=arm_cache_only)
+    # Named rc configs expand in place. Apply remote strategy and job defaults
+    # before the caller's flags, but keep the resolved service addresses after
+    # any rc config that supplies its own hostnames.
+    address_flags = ("--remote_cache=", "--remote_executor=")
+    remote_defaults = [arg for arg in remote_args if not arg.startswith(address_flags)]
+    remote_addresses = [arg for arg in remote_args if arg.startswith(address_flags)]
+    bazel_args = [
+        *_get_local_jobs_args(force_local=arm_cache_only),
+        *remote_defaults,
+        *bazel_args,
+        *remote_addresses,
+    ]
     has_output_root = any("--output_user_root" in arg for arg in bazel_args)
 
     cmd = ["bazelisk"]
