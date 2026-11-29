@@ -3738,7 +3738,10 @@ class AttentionV41FP8(AttentionFP8):
                     or (
                         cached_mask[1] is not None
                         and cached_mask[1].shape
-                        == (T, (capacity + candidate_size - 1) // candidate_size)
+                        == (
+                            all_logits.shape[0] if fp8_score_bundle is not None else T,
+                            (capacity + candidate_size - 1) // candidate_size,
+                        )
                     )
                 )
                 and (fp8_score_bundle is None or (len(cached_mask) == 4 and cached_mask[1] is not None))
@@ -3818,25 +3821,28 @@ class AttentionV41FP8(AttentionFP8):
                             if plan_work is not None and overlap is not None:
                                 overlap.handoff_candidates(plan_work)
                     elif candidate_source >= 0 and self.layer_id > candidate_source:
-                        if cached_mask[1] is None:
-                            # Sparse consumers never need a bitmap. A dense
-                            # fallback builds it once per forward, after the
-                            # FULL producer's stream join; replay reruns writes.
-                            flags = decode_topk.build_candidate_flags(
-                                candidates, capacity, candidate_size
+                        if fp8_score_bundle is not None and fp8_score_bundle.compact_pages is not None:
+                            pass
+                        else:
+                            if cached_mask[1] is None:
+                                # Sparse consumers never need a bitmap. A dense
+                                # fallback builds it once per forward, after the
+                                # FULL producer's stream join; replay reruns writes.
+                                flags = decode_topk.build_candidate_flags(
+                                    candidates, capacity, candidate_size
+                                )
+                                cached_mask = (
+                                    candidates,
+                                    flags,
+                                    candidate_size,
+                                    "sorted_prefix",
+                                )
+                                shared["candidate_mask"] = cached_mask
+                            decode_topk.mask_candidates(
+                                all_logits, cached_mask[1], candidate_size,
+                                lengths=topk_visible if fp8_score_bundle is not None else None,
+                                flag_lengths=cached_mask[3] if fp8_score_bundle is not None else None,
                             )
-                            cached_mask = (
-                                candidates,
-                                flags,
-                                candidate_size,
-                                "sorted_prefix",
-                            )
-                            shared["candidate_mask"] = cached_mask
-                        decode_topk.mask_candidates(
-                            all_logits, cached_mask[1], candidate_size,
-                            lengths=topk_visible if fp8_score_bundle is not None else None,
-                            flag_lengths=cached_mask[3] if fp8_score_bundle is not None else None,
-                        )
                 if output is None:
                     output = decode_topk.select_tokens(
                         all_logits, topk_visible, self.index_topk, **token_options

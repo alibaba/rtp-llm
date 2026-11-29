@@ -496,15 +496,12 @@ def score_decode_indexer(
             raise ValueError("FP8 primary indexer is enabled only on SM90")
         from ._v41_sm90_fp8_indexer_score import score_paged_fp8_indexer
 
-        if request_ids is not None:
-            b, s, h, d = q.shape
-            block_table = block_table.index_select(0, request_ids.long())
-            q = q.reshape(b * s, 1, h, d)
-            weights = weights.reshape(b * s, 1, h)
-            context_lens = context_lens.reshape(b * s, 1)
         return score_paged_fp8_indexer(
             q, weights, freqs_cis, positions, pool, block_table, context_lens,
             max_ctx_len=max_ctx_len, rope_head_dim=rope_head_dim,
+            request_ids=request_ids,
+            candidate_blocks=candidate_blocks,
+            candidate_size=8,
         )
     if prepared_query is None:
         b, s, h, d = q.shape
