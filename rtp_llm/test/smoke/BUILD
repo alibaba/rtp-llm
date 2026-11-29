@@ -334,3 +334,26 @@ custom_smoke_test(
     tags = ["dsv41_cuda13", "model_contract", "dspark_contract"],
     data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
 )
+# Both roles share one eight-GPU SM103 host, matching the GLM5.3 CP8/DP8 smoke.
+py_test(
+    name = "glm54_loop_vit_pd_sm103",
+    main = "glm54_loop_vit_pd_sm103.py",
+    srcs = glob(["*.py"], exclude = ["*_test.py"]),
+    imports = [".."],
+    data = [
+        "glm54_fake_vit_spec.json",
+        "glm54_loop_vit_roles.json",
+        "//rtp_llm:sdk",
+    ],
+    deps = SMOKE_FRAMEWORK_DEPS,
+    legacy_create_init = 0,
+    timeout = "eternal",
+    env = {
+        "GPU_COUNT": "8",
+        "SMOKE_SERVER_START_TIMEOUT_S": "1500",
+        "RTP_LLM_RANK_STARTUP_TIMEOUT_S": "1200",
+        "SMOKE_SERVER_STOP_TIMEOUT_S": "120",
+    },
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "8"},
+    tags = ["manual", "smoke_case", "SM103_CU13"],
+)

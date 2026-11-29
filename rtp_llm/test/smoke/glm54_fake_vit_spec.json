@@ -1,0 +1,159 @@
+{
+  "vision_config": {
+    "attention_bias": true,
+    "attention_dropout": 0.0,
+    "depth": 24,
+    "hidden_act": "silu",
+    "hidden_size": 1024,
+    "image_size": 448,
+    "in_channels": 3,
+    "initializer_range": 0.02,
+    "intermediate_size": 4096,
+    "model_type": "glm5_next_vision",
+    "num_heads": 16,
+    "out_hidden_size": 4096,
+    "patch_size": 14,
+    "projection_intermediate_size": 10240,
+    "rms_norm_eps": 1e-05,
+    "spatial_merge_size": 2,
+    "swiglu_limit": 10.0,
+    "temporal_patch_size": 2
+  },
+  "processor_config": {
+    "image_processor": {
+      "do_rescale": true,
+      "patch_expand_factor": 1,
+      "merge_size": 2,
+      "image_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "image_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "temporal_patch_size": 2,
+      "patch_size": 14,
+      "min_image_tokens": 16,
+      "max_image_tokens": 8000,
+      "image_processor_type": "Glm5NextImageProcessor"
+    },
+    "video_processor": {
+      "do_rescale": true,
+      "video_processor_type": "Glm5NextVideoProcessor",
+      "patch_expand_factor": 1,
+      "merge_size": 2,
+      "image_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "image_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "temporal_patch_size": 2,
+      "patch_size": 14,
+      "min_image_tokens": 16,
+      "max_image_tokens": 240000,
+      "fps": 2
+    },
+    "processor_class": "Glm5NextProcessor"
+  },
+  "tensor_shapes": {
+    "model.visual.blocks.{layer}.attn.k_norm.weight": [
+      64
+    ],
+    "model.visual.blocks.{layer}.attn.proj.bias": [
+      1024
+    ],
+    "model.visual.blocks.{layer}.attn.proj.weight": [
+      1024,
+      1024
+    ],
+    "model.visual.blocks.{layer}.attn.q_norm.weight": [
+      64
+    ],
+    "model.visual.blocks.{layer}.attn.qkv.bias": [
+      3072
+    ],
+    "model.visual.blocks.{layer}.attn.qkv.weight": [
+      3072,
+      1024
+    ],
+    "model.visual.blocks.{layer}.mlp.down_proj.bias": [
+      1024
+    ],
+    "model.visual.blocks.{layer}.mlp.down_proj.weight": [
+      1024,
+      4096
+    ],
+    "model.visual.blocks.{layer}.mlp.gate_proj.bias": [
+      4096
+    ],
+    "model.visual.blocks.{layer}.mlp.gate_proj.weight": [
+      4096,
+      1024
+    ],
+    "model.visual.blocks.{layer}.mlp.up_proj.bias": [
+      4096
+    ],
+    "model.visual.blocks.{layer}.mlp.up_proj.weight": [
+      4096,
+      1024
+    ],
+    "model.visual.blocks.{layer}.norm1.weight": [
+      1024
+    ],
+    "model.visual.blocks.{layer}.norm2.weight": [
+      1024
+    ],
+    "model.visual.downsample.bias": [
+      4096
+    ],
+    "model.visual.downsample.weight": [
+      4096,
+      1024,
+      2,
+      2
+    ],
+    "model.visual.merger.down_proj.weight": [
+      4096,
+      10240
+    ],
+    "model.visual.merger.gate_proj.weight": [
+      10240,
+      4096
+    ],
+    "model.visual.merger.post_projection_norm.bias": [
+      4096
+    ],
+    "model.visual.merger.post_projection_norm.weight": [
+      4096
+    ],
+    "model.visual.merger.proj.weight": [
+      4096,
+      4096
+    ],
+    "model.visual.merger.up_proj.weight": [
+      10240,
+      4096
+    ],
+    "model.visual.patch_embed.proj.bias": [
+      1024
+    ],
+    "model.visual.patch_embed.proj.weight": [
+      1024,
+      3,
+      2,
+      14,
+      14
+    ],
+    "model.visual.post_layernorm.weight": [
+      1024
+    ]
+  }
+}
