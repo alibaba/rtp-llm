@@ -16,12 +16,14 @@ import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
+import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.sync.status.WorkerDirectory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -129,6 +131,24 @@ class PreparedPrefillSelectionTest {
         assertEquals(1, refreshed.candidates().size());
         try (SelectedRole selected = picker.pick(request, RoleType.PREFILL, "g", refreshed).value()) {
             assertSame(second, PrefillChoice.from(selected, request.seqLen()).endpoint());
+        }
+    }
+
+    @Test
+    void recoveredEventMatchesGetEqualCreditAndAnUnsyncedWorkerRemainsEligible() {
+        PrefillEndpoint recovering = publish("10.0.0.3", "5");
+        HostCacheMatch knownPrefix = HostCacheMatch.local(2);
+        CacheMatchResult matches = new CacheMatchResult(Map.of(), CacheMatchSource.SGLANG_KV_EVENTS, 0, 4)
+                .withSglangMatches(Map.of(first.getStatus().getGenerationId(), knownPrefix,
+                        second.getStatus().getGenerationId(), knownPrefix));
+        when(cache.findMatchingEngines(any())).thenReturn(matches);
+
+        PrefillInputs inputs = picker.prepare(request("1").ctx(), RoleType.PREFILL, "g");
+        assertEquals(3, inputs.candidates().size());
+        for (PrefillCandidateWork candidate : inputs.candidates()) {
+            long expectedTokens = candidate.endpoint() == recovering ? 0 : 8;
+            assertEquals(expectedTokens, candidate.routingCacheMatchTokens());
+            assertEquals(expectedTokens, candidate.cacheHitTokens());
         }
     }
 

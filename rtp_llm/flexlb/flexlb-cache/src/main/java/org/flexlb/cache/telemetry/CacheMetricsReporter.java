@@ -267,9 +267,11 @@ public class CacheMetricsReporter {
         monitor.report(CACHE_LOCAL_STANDBY_MAPPING_COUNT, mappingCount);
     }
 
-    public void reportSglangEventWorkers(long registered, long ready) {
+    public void reportSglangEventWorkers(long registered, long complete, long partial) {
         monitor.report(CACHE_SGLANG_EVENT_WORKERS, FlexMetricTags.of("state", "registered"), registered);
-        monitor.report(CACHE_SGLANG_EVENT_WORKERS, FlexMetricTags.of("state", "ready"), ready);
+        monitor.report(CACHE_SGLANG_EVENT_WORKERS, FlexMetricTags.of("state", "ready"), complete + partial);
+        monitor.report(CACHE_SGLANG_EVENT_WORKERS, FlexMetricTags.of("state", "complete"), complete);
+        monitor.report(CACHE_SGLANG_EVENT_WORKERS, FlexMetricTags.of("state", "partial"), partial);
     }
 
     public void reportActiveCacheMatchSource(CacheMatchSource source) {

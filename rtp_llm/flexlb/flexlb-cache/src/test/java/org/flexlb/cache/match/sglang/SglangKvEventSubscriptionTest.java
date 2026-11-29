@@ -4,8 +4,9 @@ import org.flexlb.config.SglangKvEventsConfig;
 import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.msgpack.core.MessageBufferPacker;
 import org.msgpack.core.MessagePack;
 import org.zeromq.SocketType;
@@ -26,9 +27,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SglangKvEventSubscriptionTest {
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(longs = {0, 105})
     @Timeout(12)
-    void bootstrapsAcrossReplayMessagesAndRepairsMissedFinalLiveRemoval() throws Exception {
+    void bootstrapsAcrossReplayMessagesAndRepairsMissedFinalLiveRemoval(long firstSequence) throws Exception {
         SglangKvEventsConfig config = new SglangKvEventsConfig();
         config.setReconcileIntervalMs(300);
         config.setReplayTimeoutMs(2_000);
@@ -47,20 +49,52 @@ class SglangKvEventSubscriptionTest {
             try {
                 byte[] subscriber = receiveReplayStart(replay, 0);
                 byte[] topic = config.getTopic().getBytes(StandardCharsets.UTF_8);
-                sendReplay(replay, subscriber, topic, 0, store(11));
+                sendReplay(replay, subscriber, topic, firstSequence, store(11));
                 assertNull(cache.findPrefix(List.of(11L), 64));
-                sendReplay(replay, subscriber, topic, 1, store(22));
+                sendReplay(replay, subscriber, topic, firstSequence + 1, store(22));
                 sendReplay(replay, subscriber, new byte[0], -1, new byte[0]);
                 waitForMatch(cache, 2);
 
-                subscriber = receiveReplayStart(replay, 2);
-                sendReplay(replay, subscriber, topic, 2, remove(22));
+                subscriber = receiveReplayStart(replay, firstSequence + 2);
+                sendReplay(replay, subscriber, topic, firstSequence + 2, remove(22));
                 sendReplay(replay, subscriber, new byte[0], -1, new byte[0]);
                 waitForMatch(cache, 1);
+                assertEquals(firstSequence == 0 ? SglangWorkerCache.PredictionState.COMPLETE
+                        : SglangWorkerCache.PredictionState.PARTIAL, cache.predictionState());
+
+                // The next live batch exposes a missing STORE. Replay also includes the live REMOVE.
+                assertTrue(live.sendMore(topic));
+                assertTrue(live.sendMore(sequence(firstSequence + 4)));
+                assertTrue(live.send(remove(11)));
+                subscriber = receiveReplayStart(replay, firstSequence + 3);
+                sendReplay(replay, subscriber, topic, firstSequence + 3, store(22));
+                sendReplay(replay, subscriber, topic, firstSequence + 4, remove(11));
+                sendReplay(replay, subscriber, new byte[0], -1, new byte[0]);
+                waitForMatch(cache, 0);
+                assertEquals(HostCacheMatch.local(1), cache.findPrefix(List.of(22L), 64));
+
+                // Lose two batches entirely. Only the live STORE survives the gap.
+                assertTrue(live.sendMore(topic));
+                assertTrue(live.sendMore(sequence(firstSequence + 7)));
+                assertTrue(live.send(store(11)));
+                // Answer both periodic and gap-triggered replay until the live STORE advances the cursor.
+                long cursor;
+                do {
+                    subscriber = replay.recv();
+                    assertNotNull(subscriber);
+                    assertArrayEquals(new byte[0], replay.recv());
+                    cursor = ByteBuffer.wrap(replay.recv()).getLong();
+                    sendReplay(replay, subscriber, new byte[0], -1, new byte[0]);
+                } while (cursor == firstSequence + 5);
+                assertEquals(firstSequence + 8, cursor);
+                waitForMatch(cache, 1);
+                assertEquals(HostCacheMatch.local(0), cache.findPrefix(List.of(22L), 64));
+                assertEquals(SglangWorkerCache.PredictionState.PARTIAL, cache.predictionState());
             } finally {
                 subscription.stop();
                 reader.join(TimeUnit.SECONDS.toMillis(3));
                 assertTrue(!reader.isAlive(), "Subscription did not stop");
+                assertNull(cache.findPrefix(List.of(11L), 64));
             }
         }
     }

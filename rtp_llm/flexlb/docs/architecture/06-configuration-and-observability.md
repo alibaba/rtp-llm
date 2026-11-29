@@ -259,7 +259,8 @@ UniConfig / Nacos 的 v3 部分更新示例：
   Prefill SGLang 通过 `--kv-events-config` 设置
   `{"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"sglang-kv"}`。
   适用范围是单独立缓存实例和无 LoRA、无 cache salt 的纯文本前缀。
-  `app.cache.sglang.event.workers` 上报注册与可预测 worker 数。
+  `app.cache.sglang.event.workers` 通过 `state` 上报注册数（registered）、可预测数（ready）
+  及其中完整（complete）和部分已知（partial）的 worker 数。
   `app.cache.hit.comparison.sglang.event.predicted.tokens` 上报选中 Prefill 的预测命中，
   `app.cache.hit.comparison.sglang.event.delta.tokens` 上报实际命中减去预测命中。
 - `optimizer`：启用开关和服务发现轮询间隔。

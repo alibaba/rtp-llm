@@ -96,14 +96,14 @@ final class SglangKvEventSubscription implements Runnable {
                 throw new IOException("Failed to start SGLang KV event sockets");
             }
             waitForPublisher(monitor);
-            replayFromNextSequence(replay, monitor);
+            replayFromNextSequence(replay, monitor, null);
             long interval = TimeUnit.MILLISECONDS.toNanos(config.getReconcileIntervalMs());
             long nextReplayAt = System.nanoTime() + interval;
             while (isRunning()) {
                 checkPublisherConnection(monitor);
                 if (System.nanoTime() - nextReplayAt >= 0) {
                     // Fetch events lost at the end of the stream, where no later live sequence can reveal a gap.
-                    replayFromNextSequence(replay, monitor);
+                    replayFromNextSequence(replay, monitor, null);
                     nextReplayAt = System.nanoTime() + interval;
                 }
                 byte[] firstFrame = live.recv();
@@ -111,9 +111,8 @@ final class SglangKvEventSubscription implements Runnable {
                     Frame frame = readFrame(live, firstFrame);
                     if (frame.sequence() > cache.nextSequence()) {
                         cache.suspendMatches();
-                        replayFromNextSequence(replay, monitor);
-                    }
-                    if (frame.sequence() >= cache.nextSequence()) {
+                        replayFromNextSequence(replay, monitor, frame);
+                    } else if (frame.sequence() == cache.nextSequence()) {
                         updateCache(frame);
                     }
                 }
@@ -162,7 +161,7 @@ final class SglangKvEventSubscription implements Runnable {
         }
     }
 
-    private void replayFromNextSequence(ZMQ.Socket replay, ZMQ.Socket monitor) throws IOException {
+    private void replayFromNextSequence(ZMQ.Socket replay, ZMQ.Socket monitor, Frame pendingLive) throws IOException {
         long deadline = replayDeadline();
         byte[] start = ByteBuffer.allocate(Long.BYTES).putLong(cache.nextSequence()).array();
         if (!replay.sendMore(new byte[0]) || !replay.send(start)) {
@@ -181,6 +180,10 @@ final class SglangKvEventSubscription implements Runnable {
             Frame frame = readFrame(replay, nextFrame(replay));
             if (frame.sequence() == -1 && frame.topic().length == 0 && frame.payload().length == 0) {
                 checkPublisherConnection(monitor);
+                // Resolve the known live gap before readers can use the rebuilt index.
+                if (pendingLive != null && pendingLive.sequence() >= cache.nextSequence()) {
+                    updateCache(pendingLive);
+                }
                 cache.finishReplay();
                 return;
             }

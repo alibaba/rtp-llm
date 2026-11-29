@@ -88,9 +88,16 @@ public final class SglangKvEventCacheMatchProvider {
                 readers.execute(reader);
                 return new Subscription(cache, reader);
             }));
-            long ready =
-                    subscriptions.values().stream().filter(subscription -> subscription.cache().isAvailable()).count();
-            metrics.reportSglangEventWorkers(statuses.size(), ready);
+            long complete = 0;
+            long partial = 0;
+            for (Subscription subscription : subscriptions.values()) {
+                switch (subscription.cache().predictionState()) {
+                    case COMPLETE -> complete++;
+                    case PARTIAL -> partial++;
+                    case UNAVAILABLE -> { }
+                }
+            }
+            metrics.reportSglangEventWorkers(statuses.size(), complete, partial);
         } catch (RuntimeException error) {
             log.warn("Could not update SGLang KV event subscriptions", error);
         }

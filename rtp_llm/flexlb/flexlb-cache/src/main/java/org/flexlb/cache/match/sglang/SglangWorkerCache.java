@@ -16,7 +16,9 @@ final class SglangWorkerCache {
     private Map<Long, Integer> blockSizes = new HashMap<>();
     private long nextSequence;
     private boolean completeHistory = true;
-    private volatile boolean available;
+    private boolean available;
+
+    enum PredictionState { UNAVAILABLE, COMPLETE, PARTIAL }
 
     SglangWorkerCache(int maxBlocks) {
         this.maxBlocks = maxBlocks;
@@ -26,8 +28,16 @@ final class SglangWorkerCache {
         return nextSequence;
     }
 
-    boolean isAvailable() {
-        return available;
+    PredictionState predictionState() {
+        long stamp = blocksLock.readLock();
+        try {
+            if (!available) {
+                return PredictionState.UNAVAILABLE;
+            }
+            return completeHistory ? PredictionState.COMPLETE : PredictionState.PARTIAL;
+        } finally {
+            blocksLock.unlockRead(stamp);
+        }
     }
 
     void suspendMatches() {
@@ -73,18 +83,15 @@ final class SglangWorkerCache {
         if (change.action() == SglangKvEventBatch.Action.CLEAR) {
             blockSizes = new HashMap<>();
             completeHistory = true;
-        } else if (completeHistory) {
+        } else {
             for (long hash : change.hashes()) {
                 if (change.action() == SglangKvEventBatch.Action.REMOVE) {
                     blockSizes.remove(hash);
-                } else {
+                } else if (blockSizes.size() < maxBlocks || blockSizes.containsKey(hash)) {
                     blockSizes.put(hash, change.blockSize());
-                    if (blockSizes.size() > maxBlocks) {
-                        blockSizes = new HashMap<>();
-                        completeHistory = false;
-                        available = false;
-                        break;
-                    }
+                } else {
+                    // Keep tracking removals for known blocks even when a new hash cannot fit.
+                    completeHistory = false;
                 }
             }
         }
@@ -93,7 +100,7 @@ final class SglangWorkerCache {
     void finishReplay() {
         long stamp = blocksLock.writeLock();
         try {
-            available = completeHistory;
+            available = true;
         } finally {
             blocksLock.unlockWrite(stamp);
         }

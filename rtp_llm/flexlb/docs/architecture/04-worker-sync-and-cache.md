@@ -196,9 +196,13 @@ cache 版本做增量；响应恒更新 KV token 总量，版本更新时把 `ca
   请求通过既有的 `sglang_sha256` keys 逐块匹配，从第一个未命中的块停止。
 - JeroMQ 连接 SGLang 原生 PUB 和 replay ROUTER，MessagePack 解码 GPU 的
   `BlockStored`、`BlockRemoved` 和 `AllBlocksCleared`。缓存表仅存 hash 和 block size。
-- 初次订阅先连接实时流，再请求回放。回放从序列 0 或 `AllBlocksCleared` 起连续才可供查询。
-  遇到序列跳跃，通过 replay 补齐缺失批次。定期 replay 捕获没有后续实时事件的尾部缺失。
-  回放缺失、断连或超出块数上限会撤下该 worker 的预测，路由继续按现有耗时和容量流程运行。
+- 初次订阅先连接实时流，再从 0 请求回放。序列跳跃时先补拉；窗口已覆盖缺口时丢弃旧表，
+  从第一个仍可用的批次重建部分索引。回放追平后，完整和部分索引按同样的连续前缀规则计分。
+  `AllBlocksCleared` 从事件所在位置恢复完整性。定期增量 replay 捕获尾部缺失。
+- 达到块数上限时保留已知块，跳过容纳不下的新 hash 并标记为部分索引；淘汰释放空间后可继续收录。
+  断连时停用旧预测。健康 worker 在恢复期间继续参加正常选路。
+- 对含 Mamba 的混合模型，原生 GPU 事件记录 KV 页的驻留情况。引擎还会检查匹配边界上的
+  Mamba 状态；即使事件历史完整，连续 KV 页数也只能用于预测，实际可复用长度以 worker 反馈为准。
 - shadow 使用原策略结果选路，SGLang 预测随请求关联到选中的 Prefill worker generation，
   由 WorkerStatus 的有效 prefix length 反馈对照。active 将已同步 worker 的本地命中数交给
   现有 Prefill 评分逻辑。
