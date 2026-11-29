@@ -67,7 +67,6 @@ def _expected_ue8m0_dequant(values: torch.Tensor) -> torch.Tensor:
 
 
 def _tp2_indexer_worker(rank: int, nccl_port: int) -> None:
-    import deep_gemm
     import torch.distributed as dist
 
     from rtp_llm.models_py.kernels.cuda.fast_topk import (
@@ -264,14 +263,11 @@ def _tp2_indexer_worker(rank: int, nccl_port: int) -> None:
             atol=0,
         )
 
-        reference_logits = deep_gemm.fp8_mqa_logits(
-            q_fp8[total_local_ids].contiguous(),
-            (gathered_k, gathered_scale_bytes.view(torch.float32).view(-1)),
-            q_scale[total_local_ids].squeeze(-1).contiguous(),
-            row_starts,
-            row_ends,
-            clean_logits=False,
+        dot = torch.einsum(
+            "qhd,kd->qhk", q_fp8[total_local_ids].float(), gathered_k.float()
         )
+        reference_logits = (dot.relu() * q_scale[total_local_ids].float()).sum(dim=1)
+        reference_logits *= gathered_scale_bytes.view(torch.float32).view(-1)
         expected_topk = fast_topk_transform_ragged_fused(
             score=reference_logits,
             lengths=lengths,
@@ -346,11 +342,17 @@ class GetTopkRaggedCPTest(TestCase):
         q = torch.ones((4, 32, 128), device=self.device).to(torch.float8_e4m3fn)
         weights = torch.ones((4, 32, 1), device=self.device, dtype=torch.float32)
         result = op._get_topk_ragged(q, weights, cache, params, inputs)
-        for row, visible in enumerate((2048, 2048, 65, 66)):
+        # The fused operation returns indices into the concatenated KV buffer.
+        second_start = prefixes[0] + lengths[0]
+        for row, (start, visible) in enumerate(
+            ((0, 2048), (0, 2048), (second_start, 65), (second_start, 66))
+        ):
             valid = result[row][result[row] >= 0].sort().values
             torch.testing.assert_close(
                 valid,
-                torch.arange(visible, dtype=torch.int32, device=self.device),
+                torch.arange(
+                    start, start + visible, dtype=torch.int32, device=self.device
+                ),
                 rtol=0,
                 atol=0,
             )

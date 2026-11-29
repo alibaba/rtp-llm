@@ -7,7 +7,6 @@ import math
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
 
-import deep_gemm
 import torch
 import torch.nn.functional as F
 from fastsafetensors.frameworks import K
@@ -336,86 +335,34 @@ def precompute_freqs_cis(attn_config: AttentionConfigs) -> torch.Tensor:
     return freqs_cis
 
 
-def _ref_fp8_mqa_logits(
-    q: torch.Tensor,
-    kv: torch.Tensor,
-    weights: torch.Tensor,
-    cu_seqlen_ks: torch.Tensor,
-    cu_seqlen_ke: torch.Tensor,
-):
-    k_fp8, k_scale = kv
-    q = q.float()
-    k = k_fp8.float()
-
-    # mask_lo = (
-    #     torch.arange(0, seq_len_kv, device="cuda")[None, :] >= cu_seqlen_ks[:, None]
-    # )
-    # mask_hi = (
-    #     torch.arange(0, seq_len_kv, device="cuda")[None, :] < cu_seqlen_ke[:, None]
-    # )
-    # mask = mask_lo & mask_hi
-    score = torch.einsum("mhd,nd->hmn", q, k)
-    logits = (score.relu() * weights.unsqueeze(-1).transpose(0, 1)).sum(dim=0)
-    # logits = logits.masked_fill(~mask, float("-inf"))
-    if k_scale.dim() == 2:
-        k_scale = k_scale.squeeze(-1)  # [N, 1] -> [N]
-    logits = logits * k_scale.unsqueeze(0)  # [M, N] * [1, N]
-
-    return logits
+def _ref_fp8_mqa_logits(q, kv, weights):
+    keys, scales = kv
+    dot = torch.einsum("qhd,kd->qhk", q.float(), keys.float())
+    return (dot.relu() * weights.float().unsqueeze(-1)).sum(dim=1) * scales.reshape(-1)
 
 
-def cdiv(a: int, b: int) -> int:
-    """Ceiling division."""
-    return -(a // -b)
-
-
-def _ref_fp8_paged_mqa_logits(
-    q: torch.Tensor,
-    kv_cache: torch.Tensor,
-    weights: torch.Tensor,
-    context_lens: torch.Tensor,
-    block_tables: torch.Tensor,
-    max_model_len: int,
-):
-    batch_size, next_n, _, _ = q.size()
-    _, block_size, _, _ = kv_cache.size()
-    logits = torch.full(
-        [batch_size * next_n, max_model_len],
-        float("-inf"),
-        device=q.device,
-        dtype=torch.float32,
-    )
-    context_lens_list = context_lens.tolist()
-    for i in range(batch_size):
-        context_len = context_lens_list[i]
-        q_offsets = torch.arange(context_len - next_n, context_len, device="cuda")
-        weight_slice = (
-            weights[i * next_n : (i + 1) * next_n, :].transpose(0, 1).contiguous()
+def _ref_fp8_paged_mqa_logits(q, kv_cache, weights, context_lens, block_table, max_len):
+    batch, next_n, _, head_dim = q.shape
+    page_size = kv_cache.shape[1]
+    # Each page contains all FP8 keys followed by the FP32 scale for each slot.
+    pages = kv_cache.reshape(kv_cache.shape[0], -1)
+    split = page_size * head_dim
+    key_bytes = pages[:, :split].reshape(-1, page_size, head_dim)
+    scales = pages[:, split:].contiguous().view(torch.float32).reshape(-1, page_size)
+    logits = torch.full((batch * next_n, max_len), -float("inf"), device=q.device)
+    for b, length in enumerate(context_lens.tolist()):
+        page_ids = block_table[b, : (length + page_size - 1) // page_size].long()
+        kv = (
+            key_bytes[page_ids]
+            .view(torch.float8_e4m3fn)
+            .reshape(-1, head_dim)[:length],
+            scales[page_ids].reshape(-1)[:length],
         )
-        for block_rk in range(cdiv(context_len, block_size)):
-            block_idx = block_tables[i][block_rk]
-            qx, kx = q[i], kv_cache[block_idx]
-            k_offsets = torch.arange(
-                block_rk * block_size,
-                (block_rk + 1) * block_size,
-                device="cuda",
-            )
-            mask = (k_offsets[None, :] < context_len) & (
-                k_offsets[None, :] <= q_offsets[:, None]
-            )
-            s = torch.where(
-                mask[None, :, :],
-                (qx.transpose(0, 1) @ kx.transpose(0, 1).transpose(1, 2)).to(
-                    logits.dtype
-                ),
-                float("-inf"),
-            )
-            s = torch.relu(s) * weight_slice[..., None]
-            s = s.sum(dim=0)
-            logits[
-                i * next_n : (i + 1) * next_n,
-                block_rk * block_size : (block_rk + 1) * block_size,
-            ] = torch.where(k_offsets[None, :] <= q_offsets[:, None], s, float("-inf"))
+        rows = slice(b * next_n, (b + 1) * next_n)
+        values = _ref_fp8_mqa_logits(q[b], kv, weights[rows])
+        query_positions = length - next_n + torch.arange(next_n, device=q.device)
+        valid = torch.arange(length, device=q.device) <= query_positions[:, None]
+        logits[rows, :length] = values.masked_fill(~valid, -float("inf"))
     return logits
 
 
@@ -649,9 +596,6 @@ def prepare_indexer_params(
         slot_mapping = block_numbers.long() * seq_size_per_block + block_offsets.long()
 
     seqlens_32 = seq_lens.to(torch.int32).to("cuda")
-    schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-        seqlens_32.view(-1, 1), blocksize, deep_gemm.get_num_sms()
-    )
 
     return SimpleNamespace(
         expanded_seq_lens=expanded_seq_lens,
@@ -668,7 +612,6 @@ def prepare_indexer_params(
         ks=ks,
         ke=ke,
         is_prefill=is_prefill,
-        schedule_metadata=schedule_metadata,
     )
 
 
@@ -799,23 +742,7 @@ class IndexerRef(torch.nn.Module):
         if self.params.is_prefill:
             kv_fp8 = (k_fp8, k_scale)
             weights = weights.squeeze(-1)
-            # clean_logits = False时，超出有效序列范围的 logits 值未清除
-            # clean_logits has done in topk
-            # ref_logits = _ref_fp8_mqa_logits(
-            #     q=q_fp8.to(torch.float32),
-            #     kv=kv_fp8,
-            #     weights=weights,
-            #     cu_seqlen_ks=ks,
-            #     cu_seqlen_ke=ke,
-            # )
-            ref_logits = deep_gemm.fp8_mqa_logits(
-                q_fp8,
-                kv_fp8,
-                weights,
-                self.params.ks,
-                self.params.ke,
-                clean_logits=False,
-            )
+            ref_logits = _ref_fp8_mqa_logits(q_fp8, kv_fp8, weights)
 
             # _ref_torch_transform_ragged_impl只支持expanded_seq_lens中所有len相同的情况
             # 单独测试fast_topk_transform_ragged_fused
@@ -846,15 +773,13 @@ class IndexerRef(torch.nn.Module):
             # len of k
             max_seq_len = self.params.block_table.shape[1] * self.blocksize
             # clean_logits has done in topk
-            ref_logits = deep_gemm.fp8_paged_mqa_logits(
+            ref_logits = _ref_fp8_paged_mqa_logits(
                 q_fp8.unsqueeze(1),
                 kv_cache_fp8.view(dtype=torch.uint8),
                 weights,
-                self.params.seq_lens.to(torch.int32).to("cuda").view(-1, 1),
+                self.params.seq_lens,
                 self.params.block_table,
-                self.params.schedule_metadata,
                 max_seq_len,
-                clean_logits=False,
             )
             topk_indices = _ref_torch_transform_decode_impl(
                 score=ref_logits,

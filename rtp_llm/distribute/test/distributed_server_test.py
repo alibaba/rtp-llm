@@ -76,8 +76,7 @@ def init_server(
         py_env_configs.parallelism_config.local_rank
     )
     ds.DistributedServer(py_env_configs, rank, world_size)
-    while not stop_event.is_set():
-        time.sleep(1)
+    stop_event.wait()
 
 
 def regist_server(
@@ -98,8 +97,7 @@ def regist_server(
     )
     server = ds.DistributedServer(py_env_configs, rank, world_size)
     server.regist()
-    while not stop_event.is_set():
-        time.sleep(1)
+    stop_event.wait()
 
 
 def start_server(
@@ -382,6 +380,8 @@ class DistributedServerTest(unittest.TestCase):
             target=init_server, args=(py_env_configs, 1, 2, stop_event)
         )
         t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(stop_event.set)
         py_env_configs.server_config.ip = socket.gethostbyname(socket.gethostname())
         set_parallelism_config(
             py_env_configs.parallelism_config,
@@ -402,7 +402,6 @@ class DistributedServerTest(unittest.TestCase):
 
         server.safe_store_set("foo", "bar")
         assert server.safe_store_get("foo") == "bar"
-        stop_event.set()
 
     def test_split_ip_port_valid(self):
         ip, port = ds.split_ip_port("1.2.3.4:1234")
@@ -446,16 +445,16 @@ class DistributedServerTest(unittest.TestCase):
         stop_event = threading.Event()
 
         # rank1
-        stop_event = threading.Event()
         t = threading.Thread(
             target=regist_server, args=(py_env_configs, 1, 2, stop_event)
         )
         t.start()
+        self.addCleanup(t.join, 5)
+        self.addCleanup(stop_event.set)
 
         # rank0
         py_env_configs_0: PyEnvConfigs = setup_args(args=[])
         setup_and_configure_server(py_env_configs_0)
-        stop_event = threading.Event()
         py_env_configs_0.server_config.ip = socket.gethostbyname(
             socket.gethostname()
         )
@@ -479,7 +478,6 @@ class DistributedServerTest(unittest.TestCase):
 
         assert len(server0._world_info.members) == 2
         assert server0._world_info.master is not None
-        stop_event.set()
 
 
 if __name__ == "__main__":

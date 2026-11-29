@@ -1130,4 +1130,16 @@ class SiluMulMaskedTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+
+    class AutomatedTests(unittest.TestLoader):
+        def getTestCaseNames(self, test_case):
+            return [
+                name
+                for name in super().getTestCaseNames(test_case)
+                if not any(
+                    mark.name == "manual"
+                    for mark in getattr(getattr(test_case, name), "pytestmark", ())
+                )
+            ]
+
+    unittest.main(testLoader=AutomatedTests())

@@ -163,7 +163,16 @@ class TestHeadwisePrefillOp(unittest.TestCase):
         k_ = k.view(B, S_k, H_k, D).transpose(1, 2).contiguous()
         v_ = v.view(B, S_k, H_k, D).transpose(1, 2).contiguous()
         mask = self._make_flex_mask(S_q, S_k, case.window_left)
-        out = self.compiled_flex_attention(q_, k_, v_, block_mask=mask, enable_gqa=True)
+        # Short prefix-cached queries still exercise prefill. Use the prefill
+        # reference kernel also for these shapes on H20.
+        out = self.compiled_flex_attention(
+            q_,
+            k_,
+            v_,
+            block_mask=mask,
+            enable_gqa=True,
+            kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
+        )
         return out.transpose(1, 2).reshape(B * S_q, H_q, D)
 
     def forward_headwise_op(
