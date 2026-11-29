@@ -1756,6 +1756,8 @@ class AttentionFP8(_BaseAttentionFP8):
         prefill_workspace: Optional[PrefillWorkspace],
         profile_name: str,
         out: Optional[torch.Tensor] = None,
+        # Passed by inherited ``_attn_fp8_swa_via_concat``; unused on PPU.
+        backend_inputs=None,
     ) -> torch.Tensor:
         """Run sparse prefill attention in Q chunks and project immediately.
 

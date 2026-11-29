@@ -6,6 +6,11 @@ exports_files(
     visibility = ["//rtp_llm/models_py/modules/factory/linear/test:__pkg__"],
 )
 
+exports_files(
+    ["modules/dsv4/fp8/attention.py"],
+    visibility = ["//rtp_llm/models_py/modules/dsv4/ppu/test:__pkg__"],
+)
+
 py_library(
     name = "utils",
     srcs = glob([
