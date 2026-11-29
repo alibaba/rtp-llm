@@ -207,7 +207,10 @@ def main():
         env = json.loads(
             Path(__file__).with_name("glm54_loop_vit_roles.json").read_text()
         )
-        env["prefill"]["DISK_CACHE_PATHS"] = str(Path(tmp) / "prefill-disk")
+        env["prefill"]["DISK_CACHE_PATHS"] = ",".join(
+            str(Path(tmp) / f"prefill-disk-{rank}")
+            for rank in range(int(env["prefill"]["WORLD_SIZE"]))
+        )
         for role in env:
             if not os.access(env[role]["CUDAHOSTCXX"], os.X_OK):
                 # Use the compiler and matching nvcc flags from --config=cuda13.

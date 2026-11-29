@@ -29,7 +29,7 @@
     "GLM5_INDEXER_TOPK_BACKEND": "topk_v3",
     "GRPC_CLIENT_CHANNEL_BACKUP_POLL_INTERVAL_MS": "500",
     "KERNEL_SEQ_SIZE_PER_BLOCK": "64",
-    "KV_CACHE_MEM_MB": "4096",
+    "KV_CACHE_MEM_MB": "49152",
     "LD_LIBRARY_PATH": "/opt/conda310/lib/python3.10/site-packages/z3/lib:/usr/local/cuda-13.2/lib64:/usr/local/cuda/lib64:/opt/conda310/lib/python3.10/site-packages/nvidia/cu13/lib:/opt/conda310/lib/python3.10/site-packages/torch/lib:/opt/rh/gcc-toolset-13/root/usr/lib64:/usr/local/nvidia/lib64:/usr/lib64:/usr/local/lib64:/usr/local/lib:/lib64:/lib",
     "LOAD_CACHE_TIMEOUT_MS": "900000",
     "MAX_SEQ_LEN": "8192",
