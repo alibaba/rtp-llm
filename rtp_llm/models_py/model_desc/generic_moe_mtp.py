@@ -11,6 +11,9 @@ from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
 from rtp_llm.models_py.model_desc.glm5 import Glm5ModelBase
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import LinearFactory, RMSNorm, RMSResNorm
+from rtp_llm.models_py.modules.base.common.multimodal_embedding import (
+    MultimodalEmbeddingInjector,
+)
 from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 from rtp_llm.ops import MoeConfig, ParallelismConfig, RoleType
 from rtp_llm.ops.compute_ops import PyModelInputs, PyModelOutputs
@@ -66,6 +69,9 @@ class GenericMoeMTPModel(Glm5ModelBase):
             weights.global_weights[W.multi_tokens_predict_hnorm],
             eps=model_config.layernorm_eps,
         )
+        # Draft prefill receives the target's shifted vision features even
+        # when the draft checkpoint itself contains only text weights.
+        self.multimodal_embedding_injector = MultimodalEmbeddingInjector()
         self._mtp_frontend_native = (
             native()
             if model_config.model_type in ("glm_5", "glm_5_mtp")
@@ -122,6 +128,7 @@ class GenericMoeMTPModel(Glm5ModelBase):
         clone.max_generate_batch_size = self.max_generate_batch_size
 
         clone.embed_tokens = self.embed_tokens
+        clone.multimodal_embedding_injector = self.multimodal_embedding_injector
         clone.pre_fc_norm_embedding = self.pre_fc_norm_embedding
         clone.pre_fc_norm_hidden = self.pre_fc_norm_hidden
         clone._mtp_frontend_native = self._mtp_frontend_native
@@ -252,19 +259,22 @@ class GenericMoeMTPModel(Glm5ModelBase):
         positions = getattr(
             getattr(default_fmha, "fmha_params", None), "positions_d", None
         )
-        frontend = try_mtp_frontend(
-            self._mtp_frontend_native,
-            self.embed_tokens,
-            inputs.input_hiddens,
-            self.pre_fc_norm_embedding,
-            self.pre_fc_norm_hidden,
-            input_ids,
-            positions,
-        )
+        multimodal_inputs = getattr(inputs, "multimodal_inputs", None)
+        frontend = None
+        if not getattr(multimodal_inputs, "multimodal_features", None):
+            frontend = try_mtp_frontend(
+                self._mtp_frontend_native,
+                self.embed_tokens,
+                inputs.input_hiddens,
+                self.pre_fc_norm_embedding,
+                self.pre_fc_norm_hidden,
+                input_ids,
+                positions,
+            )
         residual = None
         if frontend is None:
             inputs_embeds = self._mask_position_zero_embeddings(
-                self.embed_tokens(input_ids), positions
+                self.embedding(inputs), positions
             )
             e_norm = self.pre_fc_norm_embedding(inputs_embeds)
             h_norm = self.pre_fc_norm_hidden(inputs.input_hiddens)

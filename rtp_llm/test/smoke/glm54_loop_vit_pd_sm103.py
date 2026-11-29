@@ -28,7 +28,7 @@ DONORS = [
 ]
 
 
-def request_image(port, serial):
+def request_image(port, serial, *, timeout_s=180):
     # Unique image bytes exercise the vision encoder beyond the warmup.
     image = Image.new("RGB", (224, 224), (86, 140, 190))
     image.putpixel((10, 10), (serial & 255, (serial >> 8) & 255, (serial >> 16) & 255))
@@ -51,7 +51,7 @@ def request_image(port, serial):
             }
         ],
         "max_tokens": 64,
-        "extra_configs": {"min_new_tokens": 16},
+        "extra_configs": {"min_new_tokens": 16, "timeout_ms": timeout_s * 1000},
         "temperature": 0.0,
         "enable_thinking": False,
         "aux_info": True,
@@ -59,7 +59,9 @@ def request_image(port, serial):
     }
     begin = time.monotonic()
     response = requests.post(
-        f"http://127.0.0.1:{port}/v1/chat/completions", json=body, timeout=(10, 180)
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        json=body,
+        timeout=(10, timeout_s + 10),
     )
     if response.status_code != 200:
         raise RuntimeError(
@@ -94,7 +96,8 @@ def request_image(port, serial):
 class Glm54PDSmoke(DpSeperationCaseRunner):
     def curl_server(self, server_manager):
         port = int(server_manager.port)
-        warmup = request_image(port, 0)
+        # The first long prefill compiles shape-specific DeepGEMM kernels on each rank.
+        warmup = request_image(port, 0, timeout_s=600)
         output_dir = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", "."))
         marker = b"GLM5 loop layer range [26, 54), passes=2, logical_layers=106"
         for role in ("prefill", "decode"):
