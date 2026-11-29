@@ -490,7 +490,9 @@ class V41EmptyBytesRpcTest(unittest.TestCase):
                 if invalid == "schema":
                     request.v41_inputs.schema_version = 2
                 else:
-                    request.multimodal_inputs.add(url="https://example/image")
+                    request.multimodal_inputs.add(
+                        multimodal_url="https://example/image"
+                    )
                 with self.assertRaises(grpc.RpcError) as error:
                     self.stub.RemoteMultimodalEmbedding(request, timeout=2)
                 self.assertNotEqual(error.exception.code(), grpc.StatusCode.OK)

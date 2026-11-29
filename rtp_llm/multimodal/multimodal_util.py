@@ -265,7 +265,6 @@ class MultimodalInput:
         self.tensor = tensor if tensor is not None else torch.empty(1)
 
 
-
 class IgraphItemKeyCountMismatchError(Exception):
 
     def __init__(self, requested_count: int, received_count: int, message: str = None):
@@ -344,6 +343,7 @@ def _download_http_content(
     url: str,
     headers: dict,
     max_file_size_kb: Optional[int],
+    http_timeout: Optional[float] = None,
     *,
     deadline=None,
     cancellation_event=None,
@@ -352,11 +352,15 @@ def _download_http_content(
 
     response = None
     try:
-        if deadline is None and cancellation_event is None:
+        if deadline is None and cancellation_event is None and http_timeout is None:
             response = request_get(url, headers)
         else:
             response = request_get(
-                url, headers, deadline=deadline, cancellation_event=cancellation_event
+                url,
+                headers,
+                timeout=http_timeout,
+                deadline=deadline,
+                cancellation_event=cancellation_event,
             )
         if response.status_code != 200:
             raise_mm(MMErr.DL_FAILED, ExceptionType.MM_DOWNLOAD_FAILED)
@@ -409,12 +413,15 @@ def _download_url_bytes(
     url: str,
     download_headers: str = "",
     max_file_size_kb: Optional[int] = VitConfig.DEFAULT_MM_IMAGE_MAX_FILE_SIZE_KB,
+    http_timeout: Optional[float] = None,
 ) -> bytes:
     """Download raw bytes for *url* (HTTP/HTTPS, OSS, base64, or local path)."""
     headers = _get_http_heads(download_headers)
     try:
         if url.startswith("http") or url.startswith("https"):
-            content = _download_http_content(url, headers, max_file_size_kb)
+            content = _download_http_content(
+                url, headers, max_file_size_kb, http_timeout
+            )
         elif url.startswith("oss"):
             from rtp_llm.utils.oss_util import get_bytes_io_from_oss_path
 
@@ -457,9 +464,17 @@ def get_bytes_io_from_url(
 
     load_start = time.monotonic()
     try:
+        # Bound socket inactivity without cancelling a shared transfer when a waiter leaves.
+        http_timeout = (
+            None
+            if deadline is None
+            else min(10.0, max(0.001, deadline - time.monotonic()))
+        )
         cached_bytes = _url_singleflight.download(
             url,
-            lambda: _download_url_bytes(url, download_headers, max_file_size_kb),
+            lambda: _download_url_bytes(
+                url, download_headers, max_file_size_kb, http_timeout
+            ),
             url_data_cache_.check_cache,
             url_data_cache_.insert_cache,
             deadline=deadline,
