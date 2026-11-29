@@ -48,12 +48,19 @@ std::shared_ptr<HixlMemoryUtil> HixlMemoryUtil::create(const std::string& engine
 }
 
 HixlMemoryUtil::~HixlMemoryUtil() {
+    if (frozen_) {
+        RTP_LLM_LOG_ERROR(
+            "HIXL memory registry destroyed while still frozen (%zu regions); skipping deregistration until process exit",
+            registrations_.size());
+        return;
+    }
     if (!checked(aclrtSetCurrentContext(context_), "restore finalize context")) {
-        std::terminate();
+        RTP_LLM_LOG_ERROR("HIXL finalize context activation failed; skipping deregistration");
+        return;
     }
     for (const auto& item : registrations_) {
         if (!checked(engine_->DeregisterMem(item.second.handle), "deregister finalized pool")) {
-            std::terminate();
+            RTP_LLM_LOG_ERROR("HIXL finalize DeregisterMem failed; continuing teardown");
         }
     }
     engine_->Finalize();

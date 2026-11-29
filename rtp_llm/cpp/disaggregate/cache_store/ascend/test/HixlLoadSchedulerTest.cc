@@ -130,5 +130,28 @@ TEST(HixlLoadSchedulerTest, DuplicateRetirementDoesNotFreeAnotherSlot) {
     EXPECT_EQ(queue.retiredThrough("P"), second);
 }
 
+TEST(HixlLoadSchedulerTest, StalledEndpointDoesNotStarveHealthyEndpoint) {
+    HixlLoadScheduler queue(1, 4);
+    queue.start();
+    std::promise<uint64_t>          dead_a, dead_b, healthy_a;
+    std::promise<HixlLoadRejection> rda, rdb, rha;
+    auto                            fda = dead_a.get_future();
+    auto                            fdb = dead_b.get_future();
+    auto                            fha = healthy_a.get_future();
+    ASSERT_TRUE(queue.submit(load(dead_a, rda, 5s, "dead-peer")));
+    ASSERT_EQ(fda.wait_for(2s), std::future_status::ready);
+    ASSERT_TRUE(queue.submit(load(dead_b, rdb, 5s, "dead-peer")));
+    EXPECT_EQ(fdb.wait_for(20ms), std::future_status::timeout);
+
+    ASSERT_TRUE(queue.submit(load(healthy_a, rha, 5s, "healthy-peer")));
+    ASSERT_EQ(fha.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(fha.get(), 1);
+    queue.retired("healthy-peer", 1);
+    queue.retired("dead-peer", fda.get());
+    ASSERT_EQ(fdb.wait_for(2s), std::future_status::ready);
+    queue.retired("dead-peer", fdb.get());
+    EXPECT_TRUE(queue.waitForIdle(2s));
+}
+
 }  // namespace
 }  // namespace rtp_llm

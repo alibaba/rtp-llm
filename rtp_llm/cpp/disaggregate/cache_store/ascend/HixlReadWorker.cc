@@ -94,7 +94,7 @@ void HixlLoadScheduler::run() {
                 break;
             }
             auto& peer = peers_[it->endpoint];
-            if (active_ < max_inflight_ && peer.hasSequenceSpace()) {
+            if (peer.active.size() < max_inflight_ && peer.hasSequenceSpace()) {
                 sequence = ++peer.next_sequence;
                 peer.active.insert(sequence);
                 ++active_;

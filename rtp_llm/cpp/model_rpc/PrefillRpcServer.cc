@@ -556,7 +556,8 @@ void PrefillRpcServer::remoteLoadCacheEnd(PrefillGenerateContext& prefill_contex
     // This is called after cache store transfer is complete.
     if (prefill_context.generate_input->generate_config->pd_separation) {
         prefill_context.getStream()->releaseKVCacheForPDSep();
-        if (resource_.cache_store->getMemoryUtil()->requiresBlockLease()) {
+        const auto memory_util = resource_.cache_store ? resource_.cache_store->getMemoryUtil() : nullptr;
+        if (memory_util && memory_util->requiresBlockLease()) {
             resource_.cache_store->markRequestEnd(std::to_string(prefill_context.getStream()->streamId()));
         }
     }

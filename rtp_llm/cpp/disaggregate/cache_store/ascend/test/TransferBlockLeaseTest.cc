@@ -157,11 +157,64 @@ public:
 TEST_F(TransferBlockLeaseTest, EarlyCancellationOnlyBlocksDirectPublication) {
     RequestBlockBufferStore tcp(std::make_shared<NoRdmaMemoryUtilImpl>());
     RequestBlockBufferStore direct(std::make_shared<LeaseMemoryUtil>());
+    RequestBlockBufferStore null_util(nullptr);
     auto request = std::make_shared<RequestBlockBuffer>("request");
     tcp.delRequestBlockBuffer("request");
     direct.delRequestBlockBuffer("request");
+    null_util.delRequestBlockBuffer("request");
     EXPECT_TRUE(tcp.setRequestBlockBuffer(request));
     EXPECT_FALSE(direct.setRequestBlockBuffer(request));
+}
+
+TEST_F(TransferBlockLeaseTest, LeaseUsesWeakPoolReferenceAndDestroysSafelyAfterPool) {
+    auto ids   = pool->allocate(1);
+    auto lease = std::make_shared<TransferBlockLease>(pool, ids);
+    std::weak_ptr<LeaseTestPool> weak_pool = pool;
+    pool->requestFree(ids);
+    pool.reset();
+    EXPECT_TRUE(weak_pool.expired());
+    lease.reset();
+}
+
+TEST_F(TransferBlockLeaseTest, RestartedReaderEvictsPreviousInstanceGrantsOnSameEngine) {
+    auto ids   = pool->allocate(1);
+    auto block = std::make_shared<BlockBuffer>(
+        "kv", std::shared_ptr<void>(std::make_shared<TransferBlockLease>(pool, ids), pool.get()), 16, true, true);
+    HixlSourceGrants grants;
+    ASSERT_TRUE(grants.reserve("reader-v1", "10.0.0.1:9000", 1));
+    ASSERT_TRUE(grants.acquireReserved("reader-v1", 1, {block}));
+    pool->requestFree(ids);
+    block.reset();
+    EXPECT_EQ(grants.size(), 1);
+    EXPECT_EQ(pool->freeBlocksNum(), 6);
+
+    // Same engine_id with a new reader instance ID proves reader-v1 restarted.
+    ASSERT_TRUE(grants.reserve("reader-v2", "10.0.0.1:9000", 1));
+    EXPECT_EQ(grants.size(), 0);
+    EXPECT_EQ(pool->freeBlocksNum(), 7);
+    // Late RPCs from the superseded reader cannot re-acquire or disrupt reader-v2.
+    EXPECT_FALSE(grants.reserve("reader-v1", "10.0.0.1:9000", 2));
+    EXPECT_TRUE(grants.retire("reader-v1", "10.0.0.1:9000", 1));
+    EXPECT_TRUE(grants.retire("reader-v2", "10.0.0.1:9000", 1));
+}
+
+TEST_F(TransferBlockLeaseTest, ReclaimEngineReleasesGrantsAfterLinkDrain) {
+    auto ids   = pool->allocate(1);
+    auto block = std::make_shared<BlockBuffer>(
+        "kv", std::shared_ptr<void>(std::make_shared<TransferBlockLease>(pool, ids), pool.get()), 16, true, true);
+    HixlSourceGrants grants;
+    ASSERT_TRUE(grants.reserve("reader-dead", "10.0.0.2:9000", 1));
+    ASSERT_TRUE(grants.acquireReserved("reader-dead", 1, {block}));
+    pool->requestFree(ids);
+    block.reset();
+    EXPECT_EQ(grants.size(), 1);
+    EXPECT_GE(grants.oldestGrantAge().count(), 0);
+    EXPECT_EQ(pool->freeBlocksNum(), 6);
+
+    EXPECT_EQ(grants.reclaimEngine("10.0.0.2:9000"), 1);
+    EXPECT_EQ(grants.size(), 0);
+    EXPECT_EQ(grants.oldestGrantAge().count(), 0);
+    EXPECT_EQ(pool->freeBlocksNum(), 7);
 }
 
 class MockReadDriver: public HixlReadDriver {

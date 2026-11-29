@@ -687,7 +687,8 @@ KVCacheInfo KVCacheManager::buildKVCacheInfo(int64_t latest_version, bool need_c
 // 系统资源管理
 
 void KVCacheManager::regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store) {
-    if (cache_store && cache_store->getMemoryUtil()->requiresBlockLease()) {
+    const auto memory_util = cache_store ? cache_store->getMemoryUtil() : nullptr;
+    if (memory_util && memory_util->requiresBlockLease()) {
         std::unordered_map<std::string, std::weak_ptr<DeviceBlockPool>> pools;
         for (const auto& group : coordinator_manager_->cacheGroups()) {
             pools.emplace(group->tag(), group->blockPool());

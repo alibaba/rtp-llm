@@ -40,7 +40,7 @@ bool RequestBlockBufferStore::setRequestBlockBuffer(const std::shared_ptr<Reques
         }
     }
 
-    if (!staging_blocks.empty() && memory_util_->requiresBlockLease()) {
+    if (!staging_blocks.empty() && memory_util_ && memory_util_->requiresBlockLease()) {
         RTP_LLM_LOG_ERROR("HIXL publication requires registered device memory, request=%s",
                           request_block_buffer->getRequestId().c_str());
         return false;
@@ -214,7 +214,7 @@ void RequestBlockBufferStore::delRequestBlockBuffer(const std::string& requestid
     std::shared_ptr<RequestBlockBuffer> request_block_buffer;
     {
         std::unique_lock<std::shared_mutex> lock(request_cache_map_mutex_);
-        if (memory_util_->requiresBlockLease()) {
+        if (memory_util_ && memory_util_->requiresBlockLease()) {
             request_cache_map_.try_emplace(requestid, nullptr);
         }
         auto                                iter = request_cache_map_.find(requestid);

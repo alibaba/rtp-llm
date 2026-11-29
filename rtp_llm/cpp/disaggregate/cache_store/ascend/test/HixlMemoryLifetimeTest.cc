@@ -169,5 +169,18 @@ TEST_F(HixlMemoryLifetimeTest, FailedDeregisterKeepsStorageForSubsequentCleanup)
     EXPECT_TRUE(util->deregUserMr(address, true));
     EXPECT_TRUE(alive.expired());
 }
+
+TEST_F(HixlMemoryLifetimeTest, FrozenShutdownSkipsDeregisterWithoutTerminating) {
+    auto               util    = memory();
+    auto               storage = std::make_shared<int>(7);
+    std::weak_ptr<int> alive   = storage;
+    ASSERT_TRUE(util->regUserMrWithOwner(storage.get(), sizeof(int), true, 0, storage));
+    storage.reset();
+    util->freezeRegistrations();
+    util.reset();
+    EXPECT_EQ(sdk.deregisters, 0);
+    EXPECT_EQ(sdk.finalizes, 0);
+    EXPECT_TRUE(alive.expired());
+}
 }  // namespace
 }  // namespace rtp_llm

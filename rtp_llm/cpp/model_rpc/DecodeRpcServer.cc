@@ -1201,8 +1201,9 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                 auto load_layer_cache =
                     std::make_shared<RequestBlockBuffer>(std::to_string(load_context.request_id), request_key);
 
-                const auto& block_ids = load_context.blockIdsForGroup(tag).blocks();
-                auto lease = resource_.cache_store->getMemoryUtil()->requiresBlockLease() ?
+                const auto& block_ids   = load_context.blockIdsForGroup(tag).blocks();
+                const auto& memory_util = resource_.cache_store->getMemoryUtil();
+                auto        lease       = (memory_util && memory_util->requiresBlockLease()) ?
                     resource_.cache_store->retainTransferBlocks(block_ids, tag) : std::shared_ptr<void>{};
                 auto        block_num = block_ids.size();
                 size_t      model_id  = maga_init_params_.model_id;
@@ -1335,8 +1336,9 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                             auto load_layer_cache = std::make_shared<RequestBlockBuffer>(
                                 std::to_string(load_context.request_id), request_key);
 
-                            const auto& block_ids = load_context.blockIdsForGroup(tag).blocks();
-                            auto lease = resource_.cache_store->getMemoryUtil()->requiresBlockLease() ?
+                            const auto& block_ids   = load_context.blockIdsForGroup(tag).blocks();
+                            const auto& memory_util = resource_.cache_store->getMemoryUtil();
+                            auto        lease       = (memory_util && memory_util->requiresBlockLease()) ?
                                 resource_.cache_store->retainTransferBlocks(block_ids, tag) : std::shared_ptr<void>{};
                             auto        block_num = block_ids.size();
                             size_t      model_id  = module_plan.cache_model_id;

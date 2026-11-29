@@ -17,7 +17,8 @@
 
 namespace rtp_llm {
 namespace {
-constexpr size_t kMaxInflightLoads = 64;
+constexpr size_t   kMaxInflightLoads  = 64;
+constexpr uint32_t kMaxReleaseRetries = 50;
 
 std::string instanceId() {
     std::random_device random;
@@ -140,6 +141,7 @@ public:
     std::shared_ptr<HixlTimerQueue>    timers;
     std::shared_ptr<HixlMemoryUtil>    memory;
     std::unique_ptr<HixlReadProgress>  progress;
+    std::atomic<bool>                  stopping{false};
 };
 
 namespace {
@@ -174,15 +176,15 @@ private:
         sequence_    = sequence;
         auto channel = state_->tcp->getChannel(ip_, port_);
         if (!channel) {
-            // No RPC was sent. Retire the sequence as well, so future calls do
-            // not leave a permanent hole in the source's retirement window.
-            retireAndFinish(CacheStoreErrorCode::LoadConnectFailed);
+            // Manifest RPC was never sent, so no remote grant exists. Retire locally
+            // without entering release retries against an unreachable endpoint.
+            retireLocallyAndFinish(CacheStoreErrorCode::LoadConnectFailed);
             return;
         }
         const auto remaining =
             std::chrono::ceil<std::chrono::milliseconds>(deadline_ - std::chrono::steady_clock::now()).count();
         if (remaining <= 0) {
-            retireAndFinish(CacheStoreErrorCode::LoadBufferTimeout);
+            retireLocallyAndFinish(CacheStoreErrorCode::LoadBufferTimeout);
             return;
         }
         auto  self = shared_from_this();
@@ -227,6 +229,14 @@ private:
         if (!state_->progress->submit(std::move(job))) {
             retireAndFinish(CacheStoreErrorCode::PushWorkerItemFailed);
         }
+    }
+
+    void retireLocallyAndFinish(CacheStoreErrorCode error) {
+        if (retirement_started_.exchange(true)) {
+            return;
+        }
+        state_->admission->retired(ip_ + ":" + std::to_string(port_), sequence_);
+        finish(error);
     }
 
     void retireAndFinish(CacheStoreErrorCode error) {
@@ -274,8 +284,19 @@ private:
     }
 
     void retryRelease() {
-        // A lost reply is retried idempotently. Never expire a source DMA grant
-        // on a timer; unacknowledged calls continue occupying bounded admission.
+        // Physical READ DMA has already drained before release() is invoked.
+        // Bound retries so an unreachable peer cannot pin local admission or block shutdown.
+        const auto retries = ++release_retries_;
+        if (state_->stopping.load(std::memory_order_acquire) || retries > kMaxReleaseRetries) {
+            RTP_LLM_LOG_WARNING(
+                "HIXL release to %s:%u seq=%llu stopped after %u retries; retiring local admission slot",
+                ip_.c_str(),
+                port_,
+                static_cast<unsigned long long>(sequence_),
+                retries);
+            state_->admission->retired(ip_ + ":" + std::to_string(port_), sequence_);
+            return;
+        }
         auto self = shared_from_this();
         state_->timers->schedule(HixlTimerQueue::Clock::now() + std::chrono::milliseconds(100),
                                  [self] { self->release(); });
@@ -286,6 +307,7 @@ private:
     std::shared_ptr<CacheStoreClientLoadMetricsCollector> collector_;
     uint64_t                                              sequence_{0};
     std::atomic<bool>                                     retirement_started_{false};
+    std::atomic<uint32_t>                                 release_retries_{0};
     const std::string                                     ip_;
     const uint32_t                                        port_;
     const std::chrono::steady_clock::time_point           deadline_;
@@ -350,39 +372,64 @@ HixlMessager::~HixlMessager() {
     request_block_buffer_store_->stop();
     client_->admission->stop();
     client_->progress->stop();
+    client_->stopping.store(true, std::memory_order_release);
     if (!client_->admission->waitForIdle(std::chrono::seconds(30))) {
-        RTP_LLM_LOG_ERROR("HIXL shutdown still has %zu unacknowledged control operations",
+        RTP_LLM_LOG_ERROR("HIXL shutdown still has %zu unacknowledged control operations; continuing teardown",
                           client_->admission->inflight());
-        std::terminate();
     }
     // Keep the release RPC available while remote readers finish their DMA.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (grants_->size() != 0) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            RTP_LLM_LOG_ERROR("HIXL shutdown has live source grants; retaining memory until process exit");
-            std::terminate();
-        }
+    while (grants_->size() != 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (grants_->size() != 0) {
+        RTP_LLM_LOG_WARNING(
+            "HIXL shutdown has %zu live source grants (oldest=%ldms); draining reader links before cleanup",
+            grants_->size(),
+            static_cast<long>(grants_->oldestGrantAge().count()));
     }
     server_.reset();
     service_.reset();
     client_->timers->stop();
     HixlSdkReadDriver driver(client_->memory, 1000);
-    if (!driver.activate()) {
-        std::terminate();
-    }
-    for (const auto& peer : grants_->readerEngines()) {
-        if (!driver.disconnect(peer)) {
-            std::terminate();
-        }
-        while (driver.connection(peer) != HixlLinkState::CLOSED) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                RTP_LLM_LOG_ERROR("HIXL source disconnect did not drain %s", peer.c_str());
-                std::terminate();
+    bool              all_links_closed = driver.activate();
+    if (all_links_closed) {
+        const auto disconnect_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (const auto& peer : grants_->readerEngines()) {
+            if (!driver.disconnect(peer)) {
+                RTP_LLM_LOG_ERROR("HIXL source disconnect failed for %s", peer.c_str());
+                all_links_closed = false;
+                continue;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            bool closed = false;
+            while (std::chrono::steady_clock::now() < disconnect_deadline) {
+                if (driver.connection(peer) == HixlLinkState::CLOSED) {
+                    closed = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (closed) {
+                const auto reclaimed = grants_->reclaimEngine(peer);
+                if (reclaimed > 0) {
+                    RTP_LLM_LOG_WARNING(
+                        "HIXL reclaimed %zu lingering source grants after %s reached CLOSED", reclaimed, peer.c_str());
+                }
+            } else {
+                RTP_LLM_LOG_ERROR("HIXL source disconnect did not drain %s", peer.c_str());
+                all_links_closed = false;
+            }
         }
+    } else {
+        RTP_LLM_LOG_ERROR("HIXL shutdown context activation failed; skipping memory deregistration");
     }
-    client_->memory->thawAfterDisconnect();
+    if (all_links_closed && grants_->size() == 0) {
+        client_->memory->thawAfterDisconnect();
+    } else {
+        RTP_LLM_LOG_ERROR(
+            "HIXL shutdown retaining frozen memory until process exit (remaining_grants=%zu, oldest=%ldms)",
+            grants_->size(),
+            static_cast<long>(grants_->oldestGrantAge().count()));
+    }
 }
 }  // namespace rtp_llm

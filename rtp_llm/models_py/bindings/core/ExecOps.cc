@@ -496,7 +496,8 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
         }
 
         if (request_blocks->getBlocksCount() > 0) {
-            if (cache_store->getMemoryUtil()->requiresBlockLease()) {
+            const auto& memory_util = cache_store->getMemoryUtil();
+            if (memory_util && memory_util->requiresBlockLease()) {
                 publication_owners->push_back(
                     cache_store->retainTransferBlocks(publication_lease_blocks, layer_kv.tag));
             }

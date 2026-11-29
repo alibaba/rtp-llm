@@ -3,6 +3,7 @@
 
 #include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlManifest.h"
 
+#include <iterator>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -14,10 +15,28 @@ size_t HixlSourceGrants::size() const {
     size_t                      count = 0;
     for (const auto& session : sessions_) {
         for (const auto& active : session.second.active) {
-            count += !active.second.empty();
+            count += !active.second.blocks.empty();
         }
     }
     return count;
+}
+
+std::chrono::milliseconds HixlSourceGrants::oldestGrantAge() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto                        oldest = std::chrono::steady_clock::time_point::max();
+    for (const auto& session : sessions_) {
+        for (const auto& active : session.second.active) {
+            if (!active.second.blocks.empty() && active.second.acquired_at < oldest) {
+                oldest = active.second.acquired_at;
+            }
+        }
+    }
+    if (oldest == std::chrono::steady_clock::time_point::max()) {
+        return std::chrono::milliseconds(0);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    return now > oldest ? std::chrono::duration_cast<std::chrono::milliseconds>(now - oldest) :
+                          std::chrono::milliseconds(0);
 }
 
 HixlSourceGrants::Session* HixlSourceGrants::sessionLocked(const std::string& reader,
@@ -33,6 +52,7 @@ HixlSourceGrants::Session* HixlSourceGrants::sessionLocked(const std::string& re
         // acknowledged watermark, retaining lower in-flight IDs when
         // RPCs arrive out of order. Never advance an existing session.
         it = sessions_.emplace(reader, Session{engine, retired_through, {}, {}}).first;
+        active_reader_by_engine_[engine] = reader;
     }
     auto& session = it->second;
     if (session.engine != engine || (transfer > session.retired && transfer - session.retired > kHixlTransferWindow)) {
@@ -45,22 +65,53 @@ bool HixlSourceGrants::reserve(const std::string& reader,
                                const std::string& engine,
                                uint64_t           transfer,
                                uint64_t           retired_through) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto*                       session = sessionLocked(reader, engine, transfer, retired_through);
-    return session && transfer > session->retired && session->completed.count(transfer) == 0
-           && session->active.try_emplace(transfer).second;
+    // Destroy evicted block leases outside mutex_ to avoid lock inversion with allocators.
+    std::vector<std::shared_ptr<BlockBuffer>> evicted;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (evicted_readers_.count(reader) != 0) {
+            return false;
+        }
+        if (sessions_.find(reader) == sessions_.end()) {
+            if (transfer <= retired_through || transfer - retired_through > kHixlTransferWindow) {
+                return false;
+            }
+            // A fresh reader instance ID on the same engine_id (ip:rdma_port) proves
+            // the previous process bound to that endpoint has restarted; evict its grants.
+            auto prev = active_reader_by_engine_.find(engine);
+            if (prev != active_reader_by_engine_.end() && prev->second != reader) {
+                auto old_it = sessions_.find(prev->second);
+                if (old_it != sessions_.end()) {
+                    for (auto& grant : old_it->second.active) {
+                        evicted.insert(evicted.end(),
+                                       std::make_move_iterator(grant.second.blocks.begin()),
+                                       std::make_move_iterator(grant.second.blocks.end()));
+                    }
+                    evicted_readers_.insert(old_it->first);
+                    sessions_.erase(old_it);
+                }
+            }
+        }
+        auto* session = sessionLocked(reader, engine, transfer, retired_through);
+        return session && transfer > session->retired && session->completed.count(transfer) == 0
+               && session->active.try_emplace(transfer).second;
+    }
 }
 
 bool HixlSourceGrants::acquireReserved(const std::string&                               reader,
                                        uint64_t                                         transfer,
                                        const std::vector<std::shared_ptr<BlockBuffer>>& blocks) {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto&                       session = sessions_.at(reader);
-    auto                        active  = session.active.find(transfer);
-    if (active == session.active.end()) {
+    auto                        session_it = sessions_.find(reader);
+    if (session_it == sessions_.end()) {
         return false;
     }
-    active->second = blocks;
+    auto active = session_it->second.active.find(transfer);
+    if (active == session_it->second.active.end()) {
+        return false;
+    }
+    active->second.blocks      = blocks;
+    active->second.acquired_at = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -72,7 +123,16 @@ bool HixlSourceGrants::retire(const std::string& reader,
     std::vector<std::shared_ptr<BlockBuffer>> retired;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto*                       session = sessionLocked(reader, engine, transfer, retired_through);
+        if (evicted_readers_.count(reader) != 0) {
+            return true;
+        }
+        auto prev = active_reader_by_engine_.find(engine);
+        if (sessions_.find(reader) == sessions_.end() && prev != active_reader_by_engine_.end()
+            && prev->second != reader) {
+            // Stale release for a superseded reader instance; already reclaimed.
+            return true;
+        }
+        auto* session = sessionLocked(reader, engine, transfer, retired_through);
         if (!session) {
             return false;
         }
@@ -81,7 +141,7 @@ bool HixlSourceGrants::retire(const std::string& reader,
         }
         auto it = session->active.find(transfer);
         if (it != session->active.end()) {
-            retired = std::move(it->second);
+            retired = std::move(it->second.blocks);
             session->active.erase(it);
         }
         session->completed.insert(transfer);
@@ -90,6 +150,32 @@ bool HixlSourceGrants::retire(const std::string& reader,
         }
     }
     return true;
+}
+
+size_t HixlSourceGrants::reclaimEngine(const std::string& engine) {
+    std::vector<std::shared_ptr<BlockBuffer>> reclaimed;
+    size_t                                    reclaimed_grants = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = sessions_.begin(); it != sessions_.end();) {
+            if (it->second.engine == engine) {
+                for (auto& grant : it->second.active) {
+                    if (!grant.second.blocks.empty()) {
+                        ++reclaimed_grants;
+                        reclaimed.insert(reclaimed.end(),
+                                         std::make_move_iterator(grant.second.blocks.begin()),
+                                         std::make_move_iterator(grant.second.blocks.end()));
+                    }
+                }
+                evicted_readers_.insert(it->first);
+                it = sessions_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        active_reader_by_engine_.erase(engine);
+    }
+    return reclaimed_grants;
 }
 
 std::vector<std::string> HixlSourceGrants::readerEngines() const {

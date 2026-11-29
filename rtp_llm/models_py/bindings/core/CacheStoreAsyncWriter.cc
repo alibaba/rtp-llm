@@ -430,7 +430,8 @@ void CacheStoreAsyncWriter::write(const torch_ext::PyCacheStoreInputs& cache_sto
     // PyWrappedModel has materialized the tag-local metadata on the host.
     // Pin pages before queueing so cancellation cannot recycle queued writes.
     std::vector<std::shared_ptr<void>> publication_leases;
-    if (cache_store->getMemoryUtil()->requiresBlockLease()) {
+    const auto&                        memory_util = cache_store->getMemoryUtil();
+    if (memory_util && memory_util->requiresBlockLease()) {
         const auto offsets = cache_store_inputs.host_kv_cache_offset.accessor<int32_t, 2>();
         const auto pd = cache_store_inputs.request_pd_separation.accessor<bool, 1>();
         const int64_t contexts = cache_store_inputs.request_id.numel();
