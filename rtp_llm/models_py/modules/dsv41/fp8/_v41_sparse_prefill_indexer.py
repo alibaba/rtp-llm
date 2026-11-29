@@ -582,7 +582,7 @@ def remap(
         return None
     if logits is not None and not (
         logits.device == columns.device
-        and logits.dtype == torch.bfloat16
+        and logits.dtype in (torch.bfloat16, torch.float32)
         and logits.shape == (plan.rows, plan.sparse_columns)
         and logits.stride(1) == 1
         and logits.stride(0) >= plan.sparse_columns

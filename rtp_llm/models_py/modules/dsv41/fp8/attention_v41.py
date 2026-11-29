@@ -2493,6 +2493,62 @@ class AttentionV41FP8(AttentionFP8):
                                 plan,
                             )
                     elif fp8_indexer:
+                        fp8_sparse = (
+                            contiguous
+                            and candidates is not None
+                            and not publish_candidates
+                            and candidate_source >= 0
+                            and self.layer_id > candidate_source
+                            and candidate_size == 8
+                            and candidates.shape[1] * candidate_size < key_count
+                            and candidates.shape[1] * candidate_size >= min(self.index_topk, key_count)
+                            and (stop - start) <= sparse_prefill_indexer.MAX_CHUNK_ROWS
+                        )
+                        plan = (
+                            _prefill_sparse_plan(
+                                shared,
+                                (
+                                    "sm90_fp8",
+                                    b,
+                                    chunk_index,
+                                    stop - start,
+                                    key_count,
+                                    self.compress_ratio,
+                                    candidate_size,
+                                ),
+                                candidates[output_rows],
+                                visible,
+                                key_count,
+                                candidate_size,
+                            )
+                            if fp8_sparse
+                            else None
+                        )
+                        if plan is not None:
+                            from ._v41_sm90_fp8_prefill import score_fp8_prefill_sparse
+
+                            with record_function_range("dsv41.prefill.indexer.fp8_sparse_logits"):
+                                logits = score_fp8_prefill_sparse(
+                                    q_fp8[chunk], dense_weights[chunk], keys.quant, keys.scale, plan
+                                )
+                            k = min(self.index_topk, key_count)
+                            sel = prefill_topk.try_select_tokens(
+                                logits, plan.end, k, bounds=(plan.row_ks, plan.end), filter_finite=False
+                            )
+                            if sel is None:
+                                from ._v41_grouped_prefill_score import _mask_tail_kernel
+
+                                _mask_tail_kernel[(logits.shape[0],)](
+                                    logits, plan.end, logits.shape[1], logits.stride(0), 256
+                                )
+                                scores, sel = logits.topk(k, dim=-1)
+                                sel = torch.where(scores.isfinite(), sel, -1).int()
+                                del scores
+                            sparse_prefill_indexer.remap(
+                                sel, plan, logits=logits, out=out[output_rows, :k]
+                            )
+                            del logits, sel
+                            continue
                         with record_function_range("dsv41.prefill.indexer.fp8_dg_logits"):
                             logits = score_fp8_prefill_chunk(
                                 q_fp8[chunk], dense_weights[chunk], keys, visible

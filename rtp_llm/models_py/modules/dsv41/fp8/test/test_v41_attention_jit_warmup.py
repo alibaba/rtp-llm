@@ -1600,21 +1600,45 @@ class V41AttentionWarmupCPU(unittest.TestCase):
                     "FLAG_STRIDE",
                 },
             },
+            "_v41_sm90_fp8_prefill.py": {
+                "_score_fp8_prefill_sparse_kernel": {
+                    "K_SPAN",
+                    "Q_STRIDE",
+                    "W_STRIDE",
+                    "IDX_STRIDE",
+                    "OUT_STRIDE",
+                    "SPARSE_COLS",
+                },
+            },
             "_v41_sm90_fp8_indexer_score.py": {
                 "_build_packed_pairs_kernel": {"T"},
+                "_pack_paged_qwl_kernel": {
+                    "stride_q_src",
+                    "stride_w_src",
+                    "stride_q_dst",
+                    "stride_w_dst",
+                },
                 "_scatter_candidate_subblocks_kernel": {
                     "stride_c_row",
                     "stride_m_row",
                     "K_cand",
                     "max_pages",
                 },
-                "_compact_candidate_pages_kernel": {
+                "_compact_count_pages_kernel": {
+                    "stride_full_row",
+                    "stride_cc_row",
+                    "max_pages",
+                    "num_chunks",
+                },
+                "_compact_write_pages_kernel": {
                     "stride_full_row",
                     "stride_bt_row",
                     "stride_cp_row",
                     "stride_sm_row",
+                    "stride_cc_row",
                     "max_pages",
                     "max_compact_pages",
+                    "num_chunks",
                 },
                 "_mask_compact_logits_kernel": {
                     "stride_l_row",

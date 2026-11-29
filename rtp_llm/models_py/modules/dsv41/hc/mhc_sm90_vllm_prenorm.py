@@ -816,8 +816,11 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                         (raw_bits & 0x7FFFFF) != 0, T.uint32(1), T.uint32(0)
                     )
                     scale = T.reinterpret(T.float32, exp_bits << 23)
+                    inv_scale = T.call_pure_extern(
+                        "float32", "__fdiv_rn", T.float32(1.0), scale
+                    )
                     for v in T.unroll(norm_vec):
-                        scaled = T.call_pure_extern("float32", "__fdiv_rn", o_f32[v], scale)
+                        scaled = o_f32[v] * inv_scale
                         scaled = T.if_then_else(scaled == scaled, scaled, T.float32(-448.0))
                         q_reg[v] = T.clamp(
                             scaled, T.float32(-448.0), T.float32(448.0)

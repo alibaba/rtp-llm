@@ -152,3 +152,102 @@ def score_fp8_prefill_grouped(
         ends.contiguous(),
         max_seqlen_k,
     )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "K_SPAN",
+        "Q_STRIDE",
+        "W_STRIDE",
+        "IDX_STRIDE",
+        "OUT_STRIDE",
+        "SPARSE_COLS",
+    ]
+)
+def _score_fp8_prefill_sparse_kernel(
+    q_ptr,
+    w_ptr,
+    k_quant_ptr,
+    k_scale_ptr,
+    sparse_indices_ptr,
+    sparse_end_ptr,
+    out_ptr,
+    K_SPAN,
+    Q_STRIDE,
+    W_STRIDE,
+    IDX_STRIDE,
+    OUT_STRIDE,
+    SPARSE_COLS,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    n_tile = tl.program_id(1)
+    sparse_end = tl.load(sparse_end_ptr + row)
+    cols = n_tile * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_cols = cols < SPARSE_COLS
+    if n_tile * BLOCK_N >= sparse_end:
+        tl.store(out_ptr + row * OUT_STRIDE + cols, -float("inf"), mask=in_cols)
+        return
+
+    valid = cols < sparse_end
+    blk = tl.load(
+        sparse_indices_ptr + row * IDX_STRIDE + (cols >> 3),
+        mask=valid,
+        other=0,
+    ).to(tl.int64)
+    key_pos = blk * 8 + (cols & 7)
+    valid_k = valid & (key_pos >= 0) & (key_pos < K_SPAN)
+
+    h_offs = tl.arange(0, 32)
+    d_offs = tl.arange(0, 128)
+    q = tl.load(
+        q_ptr + row * Q_STRIDE + h_offs[:, None] * 128 + d_offs[None, :]
+    )
+    k = tl.load(
+        k_quant_ptr + key_pos[:, None] * 128 + d_offs[None, :],
+        mask=valid_k[:, None],
+        other=0.0,
+    )
+    ks = tl.load(k_scale_ptr + key_pos, mask=valid_k, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + row * W_STRIDE + h_offs).to(tl.float32)
+
+    dots = tl.dot(k, tl.trans(q), out_dtype=tl.float32)
+    scores = tl.sum(tl.maximum(dots, 0.0) * w[None, :], axis=1) * ks
+    scores = tl.where(valid_k, scores, -float("inf"))
+    tl.store(out_ptr + row * OUT_STRIDE + cols, scores, mask=in_cols)
+
+
+def score_fp8_prefill_sparse(
+    q_fp8: torch.Tensor,
+    w_fold: torch.Tensor,
+    k_quant: torch.Tensor,
+    k_scale: torch.Tensor,
+    plan,
+) -> torch.Tensor:
+    """Score only candidate 8-token K blocks on SM90 using Hopper FP8 WGMMA."""
+    q_c = q_fp8.contiguous()
+    w_c = w_fold.float().contiguous()
+    rows = q_c.shape[0]
+    sparse_cols = plan.sparse_columns
+    out = torch.empty((rows, sparse_cols), dtype=torch.float32, device=q_c.device)
+    if rows == 0 or sparse_cols == 0:
+        return out
+    block_n = 64
+    _score_fp8_prefill_sparse_kernel[(rows, triton.cdiv(sparse_cols, block_n))](
+        q_c,
+        w_c,
+        k_quant,
+        k_scale,
+        plan.sparse_indices,
+        plan.end,
+        out,
+        K_SPAN=int(k_scale.numel()),
+        Q_STRIDE=q_c.stride(0),
+        W_STRIDE=w_c.stride(0),
+        IDX_STRIDE=plan.sparse_indices.stride(0),
+        OUT_STRIDE=out.stride(0),
+        SPARSE_COLS=sparse_cols,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+    return out

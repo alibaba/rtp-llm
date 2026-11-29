@@ -185,6 +185,107 @@ def try_select_batched(
     score_options = {"balance_kv_tiles": True} if schedule_builder else {}
     if schedule_builder and small_batch:
         score_options["cache_schedule_capability"] = True
+    if filtering_candidates and candidate_size == 8 and candidates.shape[1] > 0:
+        from . import _v41_sparse_prefill_indexer as sparse_prefill_indexer
+        from ._v41_sm90_fp8_prefill import score_fp8_prefill_grouped, score_fp8_prefill_sparse
+
+        plan_cache = shared.get("prefill_sparse_plans")
+        if plan_cache is None or plan_cache[0] is not candidates:
+            plan_cache = [candidates, {}, 0]
+            shared["prefill_sparse_plans"] = plan_cache
+        plan_limit = max(
+            0, int(os.environ.get("DSV41_SPARSE_PREFILL_PLAN_MAX_BYTES", 256 * 1024**2))
+        )
+        bounds_by_group = None
+        for group, q_g, w_g, target in zip(
+            grouped.layout,
+            grouped.split_rows(q_payload),
+            grouped.split_rows(weights),
+            grouped.split_rows(out),
+        ):
+            rows = group.rows
+            row_count = rows.stop - rows.start
+            cand_rows = candidates[rows]
+            count = min(attn.index_topk, group.width)
+            if count != target.shape[1]:
+                target = target[:, :count]
+            plan = None
+            if (
+                cand_rows.shape[1] * candidate_size < group.width
+                and cand_rows.shape[1] * candidate_size >= count
+                and row_count <= sparse_prefill_indexer.MAX_CHUNK_ROWS
+            ):
+                pkey = (
+                    "sm90_fp8_batched",
+                    group.first,
+                    group.stop,
+                    rows.start,
+                    rows.stop,
+                    group.scale.numel(),
+                    attn.compress_ratio,
+                    candidate_size,
+                    cand_rows.shape[1],
+                    positions,
+                    positions.stride(0),
+                    req_ids,
+                    key_counts,
+                )
+                plan = plan_cache[1].get(pkey)
+                if plan is None:
+                    plan = sparse_prefill_indexer.prepare_plan(
+                        cand_rows,
+                        positions[rows],
+                        group.scale.numel(),
+                        candidate_size,
+                        request_ids=req_ids[rows],
+                        request_key_counts=key_counts,
+                        request_start=group.first,
+                        request_stop=group.stop,
+                        positions_ratio=attn.compress_ratio,
+                        sm90=True,
+                    )
+                    if plan is not None and plan_cache[2] + plan.nbytes <= plan_limit:
+                        plan_cache[1][pkey] = plan
+                        plan_cache[2] += plan.nbytes
+            if plan is not None:
+                logits = score_fp8_prefill_sparse(q_g, w_g, group.payload, group.scale, plan)
+                sel = topk.try_select_tokens(
+                    logits, plan.end, count, bounds=(plan.row_ks, plan.end), filter_finite=False
+                )
+                if sel is None:
+                    _mask_tail_kernel[(logits.shape[0],)](
+                        logits, plan.end, logits.shape[1], logits.stride(0), 256
+                    )
+                    scores, sel = logits.topk(count, dim=-1)
+                    sel = torch.where(scores.isfinite(), sel, -1).int()
+                    del scores
+                sparse_prefill_indexer.remap(sel, plan, logits=logits, out=target)
+                del logits, sel
+            else:
+                if bounds_by_group is None:
+                    bounds_by_group = list(grouped._iter_bounds())
+                idx = grouped.layout.index(group)
+                _, starts, ends, zeros, visible = bounds_by_group[idx]
+                logits = score_fp8_prefill_grouped(
+                    q_g, w_g, group.payload, group.scale, starts, ends, group.width
+                )
+                _apply_prefill_candidates(
+                    shared, logits, visible, rows, candidate_size, candidate_blocks, False, mask_tail=True
+                )
+                selected = topk.try_select_tokens(
+                    logits, visible, count, bounds=(zeros, visible), out=target
+                )
+                if selected is None:
+                    _mask_tail_kernel[(logits.shape[0],)](
+                        logits, visible, logits.shape[1], logits.stride(0), 256
+                    )
+                    scores, selected = logits.topk(count, dim=-1)
+                    selected = torch.where(scores.isfinite(), selected, -1).int()
+                if selected is not target:
+                    target.copy_(selected)
+                del logits
+        return True
+
     targets = iter(grouped.split_rows(out))
     # Keep the score generator directly in the loop: zip/enumerate can retain
     # its previous yielded tuple while allocating the next score chunk.

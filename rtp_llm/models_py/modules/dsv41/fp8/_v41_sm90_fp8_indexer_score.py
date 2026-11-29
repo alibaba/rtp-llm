@@ -107,15 +107,23 @@ def _scatter_candidate_subblocks_kernel(
     K_cand,
     max_pages,
     BLOCK_K: tl.constexpr,
+    src_idx_ptr=None,
+    USE_SRC_IDX: tl.constexpr = False,
 ):
     q = tl.program_id(0).to(tl.int64)
     k_block = tl.program_id(1)
     seq_len = tl.load(lengths_ptr + q)
     if seq_len <= 0:
         return
+    if USE_SRC_IDX:
+        src = tl.load(src_idx_ptr + q).to(tl.int64)
+        if src < 0:
+            return
+    else:
+        src = q
     offs = k_block * BLOCK_K + tl.arange(0, BLOCK_K)
     mask = offs < K_cand
-    c = tl.load(cand_ptr + q * stride_c_row + offs, mask=mask, other=-1)
+    c = tl.load(cand_ptr + src * stride_c_row + offs, mask=mask, other=-1)
     valid = mask & (c >= 0) & (c * 8 < seq_len)
     page = c // 8
     valid = valid & (page < max_pages)
@@ -126,58 +134,188 @@ def _scatter_candidate_subblocks_kernel(
 
 @triton.jit(
     do_not_specialize=[
-        "stride_full_row",
-        "stride_bt_row",
-        "stride_cp_row",
-        "stride_sm_row",
-        "max_pages",
-        "max_compact_pages",
+        "stride_q_src",
+        "stride_w_src",
+        "stride_q_dst",
+        "stride_w_dst",
     ]
 )
-def _compact_candidate_pages_kernel(
+def _pack_paged_qwl_kernel(
+    src_idx_ptr,
+    q_src_ptr,
+    w_src_ptr,
+    l_src_ptr,
+    q_dst_ptr,
+    w_dst_ptr,
+    l_dst_ptr,
+    sched_len_ptr,
+    stride_q_src,
+    stride_w_src,
+    stride_q_dst,
+    stride_w_dst,
+    WRITE_SCHED_LEN: tl.constexpr,
+):
+    pair = tl.program_id(0).to(tl.int64)
+    slot = tl.program_id(1).to(tl.int64)
+    q_row = pair * 2 + slot
+    src = tl.load(src_idx_ptr + q_row).to(tl.int64)
+    valid = src >= 0
+
+    # Copy 32 * 128 = 4096 uint8 bytes per query row in 8 chunks of 512 bytes.
+    d_offs = tl.arange(0, 512)
+    for c in tl.static_range(8):
+        byte_offs = c * 512 + d_offs
+        q_val = tl.load(q_src_ptr + src * stride_q_src + byte_offs, mask=valid, other=0)
+        tl.store(q_dst_ptr + q_row * stride_q_dst + byte_offs, q_val)
+
+    h_offs = tl.arange(0, 32)
+    w_val = tl.load(w_src_ptr + src * stride_w_src + h_offs, mask=valid, other=0.0)
+    tl.store(w_dst_ptr + q_row * stride_w_dst + h_offs, w_val)
+
+    l_val = tl.load(l_src_ptr + src, mask=valid, other=0)
+    tl.store(l_dst_ptr + q_row, l_val)
+
+    if WRITE_SCHED_LEN and slot == 0:
+        src1 = tl.load(src_idx_ptr + pair * 2 + 1).to(tl.int64)
+        l1 = tl.load(l_src_ptr + src1, mask=(src1 >= 0), other=0)
+        tl.store(sched_len_ptr + pair * 2, l_val)
+        tl.store(sched_len_ptr + pair * 2 + 1, tl.maximum(l_val, l1))
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_full_row",
+        "stride_cc_row",
+        "max_pages",
+        "num_chunks",
+    ]
+)
+def _compact_count_pages_kernel(
     subblock_full_ptr,
-    block_table_ptr,
-    pair_req_ptr,
-    compact_pages_ptr,
-    compact_table_ptr,
-    subblock_mask_ptr,
-    compact_num_pages_ptr,
+    actual_lengths_ptr,
+    chunk_counts_ptr,
     stride_full_row,
-    stride_bt_row,
-    stride_cp_row,
-    stride_sm_row,
+    stride_cc_row,
     max_pages,
-    max_compact_pages,
+    num_chunks,
     next_n: tl.constexpr,
     BLOCK_P: tl.constexpr,
 ):
     pair_idx = tl.program_id(0).to(tl.int64)
-    req_id = tl.load(pair_req_ptr + pair_idx).to(tl.int64)
+    chunk = tl.program_id(1)
     q0 = pair_idx * next_n
-    out_k = 0
-    for p_start in tl.range(0, max_pages, BLOCK_P):
-        p_offs = p_start + tl.arange(0, BLOCK_P)
-        p_valid = p_offs < max_pages
-        m0 = tl.load(subblock_full_ptr + q0 * stride_full_row + p_offs, mask=p_valid, other=0)
+    l0 = tl.load(actual_lengths_ptr + q0)
+    if next_n == 2:
+        l1 = tl.load(actual_lengths_ptr + q0 + 1)
+        max_len = tl.maximum(l0, l1)
+    else:
+        max_len = l0
+    pair_max_pages = tl.minimum(max_pages, (max_len + 63) // 64)
+    if chunk * BLOCK_P >= pair_max_pages:
+        tl.store(chunk_counts_ptr + pair_idx * stride_cc_row + chunk, 0)
+        return
+    p_offs = chunk * BLOCK_P + tl.arange(0, BLOCK_P)
+    p_valid = p_offs < pair_max_pages
+    m0 = tl.load(subblock_full_ptr + q0 * stride_full_row + p_offs, mask=p_valid, other=0)
+    if next_n == 2:
+        m1 = tl.load(subblock_full_ptr + (q0 + 1) * stride_full_row + p_offs, mask=p_valid, other=0)
+        has_any = (m0 | m1) != 0
+    else:
+        has_any = m0 != 0
+    cnt = tl.sum(has_any.to(tl.int32), axis=0)
+    tl.store(chunk_counts_ptr + pair_idx * stride_cc_row + chunk, cnt)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "stride_full_row",
+        "stride_bt_row",
+        "stride_cp_row",
+        "stride_sm_row",
+        "stride_cc_row",
+        "max_pages",
+        "max_compact_pages",
+        "num_chunks",
+    ]
+)
+def _compact_write_pages_kernel(
+    subblock_full_ptr,
+    block_table_ptr,
+    pair_req_ptr,
+    actual_lengths_ptr,
+    chunk_counts_ptr,
+    compact_pages_ptr,
+    compact_table_ptr,
+    subblock_mask_ptr,
+    compact_num_pages_ptr,
+    context_lens_ptr,
+    topk_lengths_ptr,
+    stride_full_row,
+    stride_bt_row,
+    stride_cp_row,
+    stride_sm_row,
+    stride_cc_row,
+    max_pages,
+    max_compact_pages,
+    num_chunks,
+    next_n: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    CHUNK_PAD: tl.constexpr,
+):
+    pair_idx = tl.program_id(0).to(tl.int64)
+    chunk = tl.program_id(1)
+    q0 = pair_idx * next_n
+    c_offs = tl.arange(0, CHUNK_PAD)
+    all_cnts = tl.load(
+        chunk_counts_ptr + pair_idx * stride_cc_row + c_offs,
+        mask=c_offs < num_chunks,
+        other=0,
+    )
+    if chunk == 0:
+        total = tl.minimum(tl.sum(all_cnts, axis=0), max_compact_pages)
+        tl.store(compact_num_pages_ptr + pair_idx, total)
+        clen = total * 64
+        tl.store(context_lens_ptr + q0, clen)
+        l0 = tl.load(actual_lengths_ptr + q0)
+        tl.store(topk_lengths_ptr + q0, tl.where(l0 > 0, clen, 0))
         if next_n == 2:
-            m1 = tl.load(subblock_full_ptr + (q0 + 1) * stride_full_row + p_offs, mask=p_valid, other=0)
-            has_any = (m0 | m1) != 0
-        else:
-            m1 = 0
-            has_any = m0 != 0
-        csum = tl.cumsum(has_any.to(tl.int32), axis=0)
-        k_idx = out_k + csum - 1
-        write_mask = has_any & (k_idx < max_compact_pages)
-        tl.store(compact_pages_ptr + pair_idx * stride_cp_row + k_idx, p_offs, mask=write_mask)
-        phys = tl.load(block_table_ptr + req_id * stride_bt_row + p_offs, mask=write_mask, other=0)
-        tl.store(compact_table_ptr + pair_idx * stride_cp_row + k_idx, phys, mask=write_mask)
-        tl.store(subblock_mask_ptr + q0 * stride_sm_row + k_idx, m0.to(tl.uint8), mask=write_mask)
-        if next_n == 2:
-            tl.store(subblock_mask_ptr + (q0 + 1) * stride_sm_row + k_idx, m1.to(tl.uint8), mask=write_mask)
-        out_k += tl.sum(has_any.to(tl.int32), axis=0)
-    if out_k > max_compact_pages:
-        out_k = max_compact_pages
-    tl.store(compact_num_pages_ptr + pair_idx, out_k)
+            tl.store(context_lens_ptr + q0 + 1, clen)
+            l1 = tl.load(actual_lengths_ptr + q0 + 1)
+            tl.store(topk_lengths_ptr + q0 + 1, tl.where(l1 > 0, clen, 0))
+
+    my_cnt = tl.load(chunk_counts_ptr + pair_idx * stride_cc_row + chunk)
+    if my_cnt == 0:
+        return
+    out_base = tl.sum(tl.where(c_offs < chunk, all_cnts, 0), axis=0)
+    if out_base >= max_compact_pages:
+        return
+
+    req_id = tl.load(pair_req_ptr + pair_idx).to(tl.int64)
+    l0 = tl.load(actual_lengths_ptr + q0)
+    if next_n == 2:
+        l1 = tl.load(actual_lengths_ptr + q0 + 1)
+        max_len = tl.maximum(l0, l1)
+    else:
+        max_len = l0
+    pair_max_pages = tl.minimum(max_pages, (max_len + 63) // 64)
+    p_offs = chunk * BLOCK_P + tl.arange(0, BLOCK_P)
+    p_valid = p_offs < pair_max_pages
+    m0 = tl.load(subblock_full_ptr + q0 * stride_full_row + p_offs, mask=p_valid, other=0)
+    if next_n == 2:
+        m1 = tl.load(subblock_full_ptr + (q0 + 1) * stride_full_row + p_offs, mask=p_valid, other=0)
+        has_any = (m0 | m1) != 0
+    else:
+        m1 = 0
+        has_any = m0 != 0
+    csum = tl.cumsum(has_any.to(tl.int32), axis=0)
+    k_idx = out_base + csum - 1
+    write_mask = has_any & (k_idx < max_compact_pages)
+    tl.store(compact_pages_ptr + pair_idx * stride_cp_row + k_idx, p_offs, mask=write_mask)
+    phys = tl.load(block_table_ptr + req_id * stride_bt_row + p_offs, mask=write_mask, other=0)
+    tl.store(compact_table_ptr + pair_idx * stride_cp_row + k_idx, phys, mask=write_mask)
+    tl.store(subblock_mask_ptr + q0 * stride_sm_row + k_idx, m0.to(tl.uint8), mask=write_mask)
+    if next_n == 2:
+        tl.store(subblock_mask_ptr + (q0 + 1) * stride_sm_row + k_idx, m1.to(tl.uint8), mask=write_mask)
 
 
 @triton.jit(
@@ -361,25 +499,46 @@ def score_paged_fp8_indexer(
     )
 
     token_out_idx: torch.Tensor | None = None
+    src_idx_flat: torch.Tensor | None = None
+    will_compact = (
+        candidate_blocks is not None
+        and candidate_size == 8
+        and candidate_blocks.shape[1] > 0
+        and min(block_table.shape[1], (1 if (request_ids is None and s == 1) else 2) * candidate_blocks.shape[1]) < block_table.shape[1]
+        and min(block_table.shape[1], (1 if (request_ids is None and s == 1) else 2) * candidate_blocks.shape[1]) * 64 >= min_compact_ctx
+    )
+    schedule_lengths: torch.Tensor | None = None
     if request_ids is not None:
         t = b * s
         src_idx, pair_req, token_out_idx = _build_packed_pairs(request_ids.reshape(t))
-        q_flat = q_fp8.reshape(t, h, d)
-        w_flat = w_fold.reshape(t, h)
-        l_flat = lengths.reshape(t)
-        valid_src = src_idx >= 0
-        safe_src = src_idx.clamp(min=0).long()
-        q_dg = torch.where(
-            valid_src[:, :, None, None],
-            q_flat.view(torch.uint8)[safe_src],
-            0,
-        ).view(q_flat.dtype)
-        w_dg = torch.where(valid_src[:, :, None], w_flat[safe_src], 0.0).view(t * 2, h)
-        lengths_padded = torch.where(valid_src, l_flat[safe_src], 0)
+        src_idx_flat = src_idx.view(-1)
+        q_flat = q_fp8.reshape(t, h, d).contiguous()
+        w_flat = w_fold.reshape(t, h).contiguous()
+        l_flat = lengths.reshape(t).contiguous()
         next_n = 2
         rows = t
         padded_s = 2
-        actual_lengths = lengths_padded.contiguous().view(-1)
+        q_dg = torch.empty((rows, 2, h, d), dtype=q_fp8.dtype, device=q.device)
+        w_dg = torch.empty((rows * 2, h), dtype=w_fold.dtype, device=q.device)
+        actual_lengths = torch.empty((rows * 2,), dtype=torch.int32, device=q.device)
+        if not will_compact:
+            schedule_lengths = torch.empty((rows * 2,), dtype=torch.int32, device=q.device)
+        _pack_paged_qwl_kernel[(rows, 2)](
+            src_idx_flat,
+            q_flat.view(torch.uint8),
+            w_flat,
+            l_flat,
+            q_dg.view(torch.uint8),
+            w_dg,
+            actual_lengths,
+            schedule_lengths if schedule_lengths is not None else actual_lengths,
+            q_flat.stride(0),
+            w_flat.stride(0),
+            q_dg.view(rows * 2, h, d).stride(0),
+            w_dg.stride(0),
+            WRITE_SCHED_LEN=not will_compact,
+            num_warps=4,
+        )
     else:
         next_n = 1 if s == 1 else 2
         groups = (s + next_n - 1) // next_n
@@ -401,71 +560,93 @@ def score_paged_fp8_indexer(
         actual_lengths = lengths_padded.contiguous().view(-1)
         pair_req = torch.arange(b, dtype=torch.int32, device=q.device).repeat_interleave(groups)
 
-    cand_aligned: torch.Tensor | None = None
+    cand_src: torch.Tensor | None = None
+    use_cand_src_idx = False
     if candidate_blocks is not None and candidate_size == 8:
         k_cand = candidate_blocks.shape[1]
         if candidate_blocks.shape[0] == rows * next_n:
-            cand_aligned = candidate_blocks
+            cand_src = candidate_blocks
         elif request_ids is not None and candidate_blocks.shape[0] == b * s:
-            cand_aligned = torch.where(
-                valid_src[:, :, None],
-                candidate_blocks[safe_src],
-                -1,
-            ).reshape(rows * 2, k_cand)
+            cand_src = candidate_blocks
+            use_cand_src_idx = True
         elif request_ids is None and padded_s != s and candidate_blocks.shape[0] == b * s:
             cand_padded = torch.full(
                 (b, padded_s, k_cand), -1, dtype=candidate_blocks.dtype, device=q.device
             )
             cand_padded[:, :s] = candidate_blocks.reshape(b, s, k_cand)
-            cand_aligned = cand_padded.view(rows * next_n, k_cand)
+            cand_src = cand_padded.view(rows * next_n, k_cand)
 
     compact_pages: torch.Tensor | None = None
     if (
-        cand_aligned is not None
-        and cand_aligned.shape[1] > 0
-        and min(block_table.shape[1], next_n * cand_aligned.shape[1]) < block_table.shape[1]
-        and min(block_table.shape[1], next_n * cand_aligned.shape[1]) * 64 >= min_compact_ctx
+        cand_src is not None
+        and cand_src.shape[1] > 0
+        and min(block_table.shape[1], next_n * cand_src.shape[1]) < block_table.shape[1]
+        and min(block_table.shape[1], next_n * cand_src.shape[1]) * 64 >= min_compact_ctx
     ):
-        cand_aligned = cand_aligned.to(torch.int32).contiguous()
-        k_cand = cand_aligned.shape[1]
+        cand_src = cand_src.to(torch.int32).contiguous()
+        k_cand = cand_src.shape[1]
         max_pages = block_table.shape[1]
         max_compact_pages = min(max_pages, next_n * k_cand)
         num_q = rows * next_n
         subblock_full = torch.zeros((num_q, max_pages), dtype=torch.int32, device=q.device)
         block_k = 256
         _scatter_candidate_subblocks_kernel[(num_q, triton.cdiv(k_cand, block_k))](
-            cand_aligned,
+            cand_src,
             actual_lengths,
             subblock_full,
-            cand_aligned.stride(0),
+            cand_src.stride(0),
             subblock_full.stride(0),
             k_cand,
             max_pages,
             BLOCK_K=block_k,
+            src_idx_ptr=src_idx_flat if use_cand_src_idx else actual_lengths,
+            USE_SRC_IDX=use_cand_src_idx,
         )
         compact_pages = torch.empty((rows, max_compact_pages), dtype=torch.int32, device=q.device)
         table = torch.empty((rows, max_compact_pages), dtype=torch.int32, device=q.device)
         subblock_mask = torch.empty((num_q, max_compact_pages), dtype=torch.uint8, device=q.device)
         compact_num_pages = torch.empty((rows,), dtype=torch.int32, device=q.device)
-        _compact_candidate_pages_kernel[(rows,)](
+        context_lens = torch.empty((rows, next_n), dtype=torch.int32, device=q.device)
+        topk_lengths = torch.empty((num_q,), dtype=torch.int32, device=q.device)
+        block_p = 256
+        num_chunks = triton.cdiv(max_pages, block_p)
+        chunk_pad = max(64, triton.next_power_of_2(num_chunks))
+        chunk_counts = torch.empty((rows, num_chunks), dtype=torch.int32, device=q.device)
+        _compact_count_pages_kernel[(rows, num_chunks)](
+            subblock_full,
+            actual_lengths,
+            chunk_counts,
+            subblock_full.stride(0),
+            chunk_counts.stride(0),
+            max_pages=max_pages,
+            num_chunks=num_chunks,
+            next_n=next_n,
+            BLOCK_P=block_p,
+        )
+        _compact_write_pages_kernel[(rows, num_chunks)](
             subblock_full,
             block_table,
             pair_req,
+            actual_lengths,
+            chunk_counts,
             compact_pages,
             table,
             subblock_mask,
             compact_num_pages,
+            context_lens.view(-1),
+            topk_lengths,
             subblock_full.stride(0),
             block_table.stride(0),
             compact_pages.stride(0),
             subblock_mask.stride(0),
+            chunk_counts.stride(0),
             max_pages=max_pages,
             max_compact_pages=max_compact_pages,
+            num_chunks=num_chunks,
             next_n=next_n,
-            BLOCK_P=256,
+            BLOCK_P=block_p,
+            CHUNK_PAD=chunk_pad,
         )
-        compact_len = compact_num_pages * 64
-        context_lens = compact_len.unsqueeze(1).expand(rows, next_n).contiguous()
         score_max_ctx = max_compact_pages * 64
         metadata = deep_gemm.get_paged_mqa_logits_metadata(
             context_lens, 64, _get_num_sms(q.device)
@@ -474,7 +655,7 @@ def score_paged_fp8_indexer(
             (q_dg, None), pages.unsqueeze(2), w_dg, context_lens,
             table, metadata, score_max_ctx,
         )
-        _mask_compact_logits_kernel[(num_q, triton.cdiv(score_max_ctx, 256))](
+        _mask_compact_logits_kernel[(num_q, triton.cdiv(score_max_ctx, 512))](
             logits,
             subblock_mask,
             compact_pages,
@@ -485,9 +666,8 @@ def score_paged_fp8_indexer(
             compact_pages.stride(0),
             max_compact_pages=max_compact_pages,
             next_n=next_n,
-            BLOCK_T=256,
+            BLOCK_T=512,
         )
-        topk_lengths = torch.where(actual_lengths > 0, context_lens.view(-1), 0)
         return PagedFP8Scores(
             logits,
             topk_lengths,
@@ -501,13 +681,14 @@ def score_paged_fp8_indexer(
             compact_num_pages=compact_num_pages,
         )
 
-    schedule_lengths = lengths_padded.clone()
-    if next_n == 2:
-        # SM90 metadata schedules each Q2 atom from its last query's length.
-        # Cover the first query even for odd tails or nonmonotonic lengths.
-        # TopK below retains the original per-query visible lengths.
-        pairs = schedule_lengths.view(rows, 2)
-        pairs[:, 1] = torch.maximum(pairs[:, 0], pairs[:, 1])
+    if schedule_lengths is None:
+        schedule_lengths = actual_lengths.clone()
+        if next_n == 2:
+            # SM90 metadata schedules each Q2 atom from its last query's length.
+            # Cover the first query even for odd tails or nonmonotonic lengths.
+            # TopK below retains the original per-query visible lengths.
+            pairs = schedule_lengths.view(rows, 2)
+            pairs[:, 1] = torch.maximum(pairs[:, 0], pairs[:, 1])
     context_lens = schedule_lengths.view(rows, next_n)
     table = block_table.index_select(0, pair_req.long()).contiguous()
     metadata = deep_gemm.get_paged_mqa_logits_metadata(

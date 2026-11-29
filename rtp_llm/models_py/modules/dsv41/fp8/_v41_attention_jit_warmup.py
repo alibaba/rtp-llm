@@ -909,7 +909,7 @@ def _warm_fp8_indexer_layout(attn, device, max_seq_len, *, include_prefill: bool
     )
     from ._v41_sm90_fp8_indexer_score import score_paged_fp8_indexer
     from ._v41_sm90_fp8_prefill import (
-        quantize_contiguous_fp8_indexer, score_fp8_prefill_chunk,
+        quantize_contiguous_fp8_indexer, score_fp8_prefill_chunk, score_fp8_prefill_sparse,
     )
     from ._indexer_q_quant_triton import indexer_q_rope_fp8_quant_fold_indexed
 
@@ -936,6 +936,23 @@ def _warm_fp8_indexer_layout(attn, device, max_seq_len, *, include_prefill: bool
     )
     if include_prefill:
         contiguous = quantize_contiguous_fp8_indexer(keys)
+        from . import _v41_sparse_prefill_indexer as sparse_prefill_indexer
+        from ._v41_prefill_topk import try_select_tokens as prefill_try_select_tokens
+
+        q_sp = torch.zeros((2, 32, 128), dtype=torch.float8_e4m3fn, device=device)
+        w_sp = torch.ones((2, 32), dtype=torch.float32, device=device)
+        cand_sp = torch.arange(64, dtype=torch.int32, device=device)[None].expand(2, -1).contiguous()
+        vis_sp = torch.full((2,), prefill_width, dtype=torch.int32, device=device)
+        plan_sp = sparse_prefill_indexer.prepare_plan(
+            cand_sp, vis_sp, prefill_width, 8, sm90=True
+        )
+        if plan_sp is not None:
+            logits_sp = score_fp8_prefill_sparse(q_sp, w_sp, contiguous.quant, contiguous.scale, plan_sp)
+            sel_sp = prefill_try_select_tokens(
+                logits_sp, plan_sp.end, 512, bounds=(plan_sp.row_ks, plan_sp.end), filter_finite=False
+            )
+            if sel_sp is not None:
+                sparse_prefill_indexer.remap(sel_sp, plan_sp, logits=logits_sp)
     for query_len in (1, 2, 3, 5):
         q = torch.zeros((1, query_len, 32, 128), dtype=torch.bfloat16, device=device)
         weights = torch.ones((1, query_len, 32), dtype=torch.float32, device=device)
