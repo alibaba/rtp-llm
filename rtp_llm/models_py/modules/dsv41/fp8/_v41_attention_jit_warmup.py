@@ -941,15 +941,28 @@ def _warm_fp8_indexer_layout(attn, device, max_seq_len, *, include_prefill: bool
 
         q_sp = torch.zeros((2, 32, 128), dtype=torch.float8_e4m3fn, device=device)
         w_sp = torch.ones((2, 32), dtype=torch.float32, device=device)
-        cand_sp = torch.arange(64, dtype=torch.int32, device=device)[None].expand(2, -1).contiguous()
         vis_sp = torch.full((2,), prefill_width, dtype=torch.int32, device=device)
+        req_sp = torch.zeros((2,), dtype=torch.int32, device=device)
+        rkc_sp = torch.tensor([prefill_width], dtype=torch.int32, device=device)
+        for k_c in sorted({64, int(getattr(attn, "v41_config", {}).get("candidate_topk_blocks", 512) or 512), 2048}):
+            cand_sp = torch.zeros((2, k_c), dtype=torch.int32, device=device)
+            kc_width = max(prefill_width, k_c * 8)
+            rkc_c = torch.tensor([kc_width], dtype=torch.int32, device=device)
+            sparse_prefill_indexer.prepare_plan(cand_sp, vis_sp, kc_width, 8, sm90=True)
+            sparse_prefill_indexer.prepare_plan(
+                cand_sp, vis_sp, kc_width, 8,
+                request_ids=req_sp, request_key_counts=rkc_c,
+                request_start=0, request_stop=1, positions_ratio=1, sm90=True,
+            )
+        cand_sp64 = torch.arange(64, dtype=torch.int32, device=device)[None].expand(2, -1).contiguous()
         plan_sp = sparse_prefill_indexer.prepare_plan(
-            cand_sp, vis_sp, prefill_width, 8, sm90=True
+            cand_sp64, vis_sp, prefill_width, 8, sm90=True
         )
         if plan_sp is not None:
             logits_sp = score_fp8_prefill_sparse(q_sp, w_sp, contiguous.quant, contiguous.scale, plan_sp)
+            sel_buf = torch.empty((2, 512), dtype=torch.int32, device=device)
             sel_sp = prefill_try_select_tokens(
-                logits_sp, plan_sp.end, 512, bounds=(plan_sp.row_ks, plan_sp.end), filter_finite=False
+                logits_sp, plan_sp.end, 512, bounds=(plan_sp.row_ks, plan_sp.end), out=sel_buf, filter_finite=False
             )
             if sel_sp is not None:
                 sparse_prefill_indexer.remap(sel_sp, plan_sp, logits=logits_sp)

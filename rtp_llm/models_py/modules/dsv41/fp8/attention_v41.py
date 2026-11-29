@@ -2503,6 +2503,9 @@ class AttentionV41FP8(AttentionFP8):
                             and candidates.shape[1] * candidate_size < key_count
                             and candidates.shape[1] * candidate_size >= min(self.index_topk, key_count)
                             and (stop - start) <= sparse_prefill_indexer.MAX_CHUNK_ROWS
+                            and sparse_prefill_indexer._plan_supported(
+                                candidates[output_rows], visible, key_count, candidate_size, sm90=True
+                            )
                         )
                         plan = (
                             _prefill_sparse_plan(
@@ -2532,8 +2535,9 @@ class AttentionV41FP8(AttentionFP8):
                                     q_fp8[chunk], dense_weights[chunk], keys.quant, keys.scale, plan
                                 )
                             k = min(self.index_topk, key_count)
+                            sel_buf = torch.empty((logits.shape[0], k), dtype=torch.int32, device=logits.device)
                             sel = prefill_topk.try_select_tokens(
-                                logits, plan.end, k, bounds=(plan.row_ks, plan.end), filter_finite=False
+                                logits, plan.end, k, bounds=(plan.row_ks, plan.end), out=sel_buf, filter_finite=False
                             )
                             if sel is None:
                                 from ._v41_grouped_prefill_score import _mask_tail_kernel

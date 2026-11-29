@@ -788,7 +788,7 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                 mean_sq = T.call_pure_extern(
                     "float32", "__fdiv_rn", csq, T.float32(hidden_size)
                 )
-                rsqrt_n = T.rsqrt(mean_sq + norm_eps)
+                rsqrt_n = T.alloc_var(T.float32, init=T.rsqrt(mean_sq + norm_eps))
                 for b in T.unroll(norm_blocks):
                     h_base = b * (norm_threads * norm_vec) + tid * norm_vec
                     for v in T.vectorized(norm_vec):
@@ -804,23 +804,36 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                         local_max = T.max(local_max, av)
                     for v in T.vectorized(norm_vec):
                         layer_input[tok, h_base + v] = o_reg[v]
-                    g_max = T.max(local_max, T.shfl_xor(local_max, 1))
+                    g_max = T.alloc_var(
+                        T.float32,
+                        init=T.max(local_max, T.shfl_xor(local_max, 1)),
+                    )
                     g_max = T.max(g_max, T.shfl_xor(g_max, 2))
                     g_max = T.max(g_max, T.float32(1.1754943508222875e-38))
-                    raw = T.max(
-                        T.call_pure_extern("float32", "__fdiv_rn", g_max, T.float32(448.0)),
-                        T.float32(1.0e-10),
+                    raw_v = T.alloc_var(
+                        T.float32,
+                        init=T.max(
+                            T.call_pure_extern("float32", "__fdiv_rn", g_max, T.float32(448.0)),
+                            T.float32(1.0e-10),
+                        ),
                     )
-                    raw_bits = T.reinterpret(T.uint32, raw)
-                    exp_bits = ((raw_bits >> 23) & 255) + T.if_then_else(
-                        (raw_bits & 0x7FFFFF) != 0, T.uint32(1), T.uint32(0)
+                    raw_bits = T.alloc_var(T.uint32, init=T.reinterpret(T.uint32, raw_v))
+                    exp_bits = T.alloc_var(
+                        T.uint32,
+                        init=((raw_bits >> 23) & 255)
+                        + T.if_then_else((raw_bits & 0x7FFFFF) != 0, T.uint32(1), T.uint32(0)),
                     )
-                    scale = T.reinterpret(T.float32, exp_bits << 23)
-                    inv_scale = T.call_pure_extern(
-                        "float32", "__fdiv_rn", T.float32(1.0), scale
+                    scale_v = T.alloc_var(T.float32, init=T.reinterpret(T.float32, exp_bits << 23))
+                    inv_exp_i = T.alloc_var(
+                        T.int32,
+                        init=T.max(T.int32(254) - T.Cast("int32", exp_bits), T.int32(0)),
+                    )
+                    inv_scale_v = T.alloc_var(
+                        T.float32,
+                        init=T.reinterpret(T.float32, T.Cast("uint32", inv_exp_i) << 23),
                     )
                     for v in T.unroll(norm_vec):
-                        scaled = o_f32[v] * inv_scale
+                        scaled = o_f32[v] * inv_scale_v
                         scaled = T.if_then_else(scaled == scaled, scaled, T.float32(-448.0))
                         q_reg[v] = T.clamp(
                             scaled, T.float32(-448.0), T.float32(448.0)
@@ -829,7 +842,7 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                         layer_input_fp8[tok, h_base + v] = q_reg[v]
                     if (tid % 4) == 0:
                         sf_out = T.if_then_else(
-                            scale > T.float32(3.4e38), T.float32(0.5), scale
+                            scale_v > T.float32(3.4e38), T.float32(0.5), scale_v
                         )
                         layer_input_sf[b * 16 + (tid // 4), tok] = sf_out
 

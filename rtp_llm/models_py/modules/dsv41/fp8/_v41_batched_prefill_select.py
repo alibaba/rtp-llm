@@ -249,8 +249,9 @@ def try_select_batched(
                         plan_cache[2] += plan.nbytes
             if plan is not None:
                 logits = score_fp8_prefill_sparse(q_g, w_g, group.payload, group.scale, plan)
+                sel_buf = torch.empty((logits.shape[0], count), dtype=torch.int32, device=logits.device)
                 sel = topk.try_select_tokens(
-                    logits, plan.end, count, bounds=(plan.row_ks, plan.end), filter_finite=False
+                    logits, plan.end, count, bounds=(plan.row_ks, plan.end), out=sel_buf, filter_finite=False
                 )
                 if sel is None:
                     _mask_tail_kernel[(logits.shape[0],)](
