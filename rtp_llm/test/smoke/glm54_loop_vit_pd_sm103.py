@@ -209,6 +209,19 @@ def main():
         )
         env["prefill"]["DISK_CACHE_PATHS"] = str(Path(tmp) / "prefill-disk")
         for role in env:
+            # The Bazel launcher supplies CUDA libraries from its runfiles.
+            library_paths = (
+                os.environ.get("LD_LIBRARY_PATH", ""),
+                env[role]["LD_LIBRARY_PATH"],
+            )
+            env[role]["LD_LIBRARY_PATH"] = os.pathsep.join(
+                dict.fromkeys(
+                    path
+                    for value in library_paths
+                    for path in value.split(os.pathsep)
+                    if path
+                )
+            )
             env[role]["CUDA_COREDUMP_FILE"] = f"{tmp}/{role}.%h.%p.%t"
             if not Path(env[role]["TRITON_PTXAS_PATH"]).is_file():
                 env[role]["TRITON_PTXAS_PATH"] = "/usr/local/cuda/bin/ptxas"
