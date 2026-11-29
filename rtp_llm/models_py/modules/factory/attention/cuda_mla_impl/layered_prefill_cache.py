@@ -203,6 +203,16 @@ class ContiguousPrefillCache:
         )
         self.block_table = plan.table.to(device=self.device, dtype=op.block_table.dtype)
         self.slots = plan.slots.to(device=self.device, dtype=slots.dtype)
+        self.original_rank_major_slots = getattr(op, "rank_major_slot_mapping", None)
+        if self.original_rank_major_slots is not None:
+            # Gather row order stays fixed while backing pages are remapped
+            # into the small staging allocation. Keep unused padded rows at -1.
+            self.staged_rank_major_slots = torch.full_like(
+                self.original_rank_major_slots, -1
+            )
+            self.staged_rank_major_slots.index_copy_(
+                0, op.kv_restore_unpad_indices, self.slots
+            )
         self.fetch_runs, self.write_runs = plan.fetch, plan.write
 
     @staticmethod
@@ -307,6 +317,8 @@ class ContiguousPrefillCache:
             op.block_table = self.block_table
             if self.sharded:
                 op.sharded_slot_mapping = self.slots
+                if self.original_rank_major_slots is not None:
+                    op.rank_major_slot_mapping = self.staged_rank_major_slots
             else:
                 fmha.rope_params.slot_mapping.copy_(self.slots)
             writer_owner.write_cache_store_impl = None
@@ -316,6 +328,8 @@ class ContiguousPrefillCache:
             op.block_table = original_table
             if self.sharded:
                 op.sharded_slot_mapping = self.original_slots
+                if self.original_rank_major_slots is not None:
+                    op.rank_major_slot_mapping = self.original_rank_major_slots
             else:
                 fmha.rope_params.slot_mapping.copy_(self.original_slots)
 

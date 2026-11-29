@@ -36,6 +36,7 @@ class ToyAttention(gm.MlaAttention):
         self.indexer = nn.Linear(1, 1, bias=False) if has_indexer else None
         if self.indexer is not None:
             self.indexer.layer_idx = i
+            self.indexer.packed_index_weight = None
 
     def forward(self, hidden, cache):
         if cache.layer_id != self.layer_idx:
@@ -54,6 +55,7 @@ class ToyLayer(gm.Glm5MoeDecoderLayer):
         self.input_layernorm = nn.Identity()
         self.post_attention_layernorm = nn.Identity()
         self.cmp = None
+        self._drain_kv_prefetch_before_moe = False
 
     def forward(self, hidden, residual, fmha_impl, kv_cache, **kwargs):
         if self.self_attn.has_indexer:
@@ -405,6 +407,7 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         inputs = SimpleNamespace(
             input_ids=torch.zeros(2, 1),
             capture_hidden_states=False,
+            prefill_layer_progress=None,
         )
         fmha = {"default": object(), "indexer_kv": object()}
         with patch.object(gm, "should_enable_glm5_cmp", return_value=False):
@@ -447,6 +450,7 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         inputs = SimpleNamespace(
             input_ids=ids,
             capture_hidden_states=False,
+            prefill_layer_progress=None,
             combo_position_ids=torch.arange(len(ids)),
             embedding_inputs=SimpleNamespace(
                 combo_tokens_type_ids=None,

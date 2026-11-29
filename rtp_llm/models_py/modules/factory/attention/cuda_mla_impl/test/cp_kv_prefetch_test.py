@@ -55,6 +55,7 @@ def _check_same_layer(rank, group, device, stream):
     op.sharded_kv_restore_indices = torch.arange(4, device=device)
     op.sharded_local_kv_lens = ints([2])
     op.sharded_actual_local_kv_lens = ints([2])
+    op.sharded_workspace_starts = ints([0])
     op.sharded_actual_workspace_starts = ints([0])
     op.sharded_total_local_kv_len = 2
     op.sharded_actual_total_local_kv_len = 2
@@ -63,6 +64,8 @@ def _check_same_layer(rank, group, device, stream):
         dtype=torch.int64,
         device=device,
     )
+    # This fixture's logical and rank-major rows are already in the same order.
+    op.rank_major_slot_mapping = op.sharded_slot_mapping
     op.kv_cache_write_op = MlaKVCacheWriteOp(KvCacheDataType.FP8)
     op.mla_params = impl.rope_params
     published = []

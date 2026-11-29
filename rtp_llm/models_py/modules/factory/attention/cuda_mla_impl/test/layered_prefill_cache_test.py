@@ -106,6 +106,12 @@ class LayeredPrefillCacheTest(unittest.TestCase):
                 cache, backing, fmha = self._fixture(sharded)
                 op = fmha.fmha_impl
                 original_table = op.block_table
+                if sharded:
+                    # Gather order is [second, padding, first, padding].
+                    op.sharded_slot_mapping = op.sharded_slot_mapping.long()
+                    op.kv_restore_unpad_indices = torch.tensor([2, 0], device=cache.device)
+                    physical = torch.tensor([18, -1, 17, -1], device=cache.device)
+                    op.rank_major_slot_mapping = physical
                 writer_owner = op if sharded else fmha
                 publications = []
 
@@ -121,6 +127,8 @@ class LayeredPrefillCacheTest(unittest.TestCase):
                         with cache.attention(layer, fmha, canonical) as staged:
                             if layer == 0:
                                 self.assertIs(staged, canonical)
+                                if sharded:
+                                    self.assertIs(op.rank_major_slot_mapping, physical)
                                 continue
                             self.assertEqual(staged.layer_id, layer)
                             self.assertEqual(staged.tag, "default")
@@ -133,7 +141,14 @@ class LayeredPrefillCacheTest(unittest.TestCase):
                                 else fmha.rope_params.slot_mapping
                             )
                             self.assertEqual(slots.cpu().tolist(), [5, 6])
-                            staged.kv_cache_base[1, 1:3].fill_(10 + layer)
+                            if sharded:
+                                mapped = op.rank_major_slot_mapping
+                                self.assertEqual(mapped.tolist(), [6, -1, 5, -1])
+                                staged.kv_cache_base.flatten(0, 1).index_fill_(
+                                    0, mapped[mapped >= 0], 10 + layer
+                                )
+                            else:
+                                staged.kv_cache_base[1, 1:3].fill_(10 + layer)
 
                 torch.cuda.current_stream().synchronize()
                 self.assertIs(op.block_table, original_table)
@@ -142,6 +157,7 @@ class LayeredPrefillCacheTest(unittest.TestCase):
                 self.assertEqual(fmha.rope_params.slot_mapping.cpu().tolist(), [17, 18])
                 if sharded:
                     self.assertEqual(op.sharded_slot_mapping.cpu().tolist(), [17, 18])
+                    self.assertIs(op.rank_major_slot_mapping, physical)
                 self.assertEqual([layer.layer_id for layer, _ in publications], [1, 2])
                 for layer_cache, event in publications:
                     layer = layer_cache.layer_id
