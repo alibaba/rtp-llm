@@ -1623,6 +1623,38 @@ class V41AttentionWarmupCPU(unittest.TestCase):
                                 skipped.update(ast.literal_eval(keyword.value))
                     self.assertTrue(dynamic <= skipped)
 
+    def test_sm90_schedules_warm_q_norm_rope(self) -> None:
+        from contextlib import nullcontext
+        from unittest.mock import patch
+
+        from rtp_llm.models_py.modules.dsv41.fp8 import _v41_attention_jit_warmup as warmup
+
+        fake_attn = object()
+        called = []
+
+        def fake_warm_q_norm_rope(attn, device) -> None:
+            called.append((attn, device))
+
+        with (
+            patch.object(warmup, "_collect_attentions", return_value={"layer0": fake_attn}),
+            patch.object(warmup, "_collect_pool_layouts", return_value={}),
+            patch.object(warmup, "_warm_q_norm_rope", side_effect=fake_warm_q_norm_rope),
+            patch.object(warmup, "_WARMED", set()),
+            patch.object(warmup.torch.cuda, "is_available", return_value=True),
+            patch.object(warmup.torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch.object(warmup.torch.cuda, "device", return_value=nullcontext()),
+            patch.object(warmup.torch.cuda, "synchronize", return_value=None),
+        ):
+            warmup.warm_dsv41_attention_kernels(
+                model=object(),
+                kv_cache=None,
+                device=warmup.torch.device("cuda:0"),
+                max_batch_size=4,
+                max_seq_len=128,
+            )
+
+        self.assertEqual(called, [(fake_attn, warmup.torch.device("cuda:0"))])
+
 
 if __name__ == "__main__":
     unittest.main()

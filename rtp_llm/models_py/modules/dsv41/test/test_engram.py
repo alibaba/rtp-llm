@@ -405,5 +405,54 @@ class SharedTableLeaseTest(unittest.TestCase):
         self.assertEqual(self._names(), [])
 
 
+class EngramSm90SmallMFp8GemmAttachTest(unittest.TestCase):
+    def test_sm90_small_m_fp8_gemm_attach_dispatch_and_fallback(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from rtp_llm.models_py.modules.dsv41.fp8 import _sm90_small_m_fp8_gemm
+        from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
+
+        layout = SimpleNamespace(n_hash_cols=24, head_dim=256)
+        embedding = SimpleNamespace(
+            _quantized_lookup_supported=True,
+            supports_async_prefetch=False,
+            _uses_external_storage=False,
+        )
+        q_weight = torch.empty(1, 1)
+        k_weight = torch.empty(1, 1)
+
+        compatible_wkv = V41MXFP8Linear.__new__(V41MXFP8Linear)
+        torch.nn.Module.__init__(compatible_wkv)
+        compatible_wkv.register_buffer(
+            "weight", torch.empty((25600, 6144), dtype=torch.float8_e4m3fn)
+        )
+
+        incompatible_wkv = V41MXFP8Linear.__new__(V41MXFP8Linear)
+        torch.nn.Module.__init__(incompatible_wkv)
+        incompatible_wkv.register_buffer(
+            "weight", torch.empty((128, 64), dtype=torch.float8_e4m3fn)
+        )
+
+        with patch.object(
+            _sm90_small_m_fp8_gemm, "attach_sm90_small_m_fp8_gemm", return_value=True
+        ) as mock_attach:
+            engram.Engram(
+                layout, 0, embedding, compatible_wkv, q_weight, k_weight, 1e-6
+            )
+            mock_attach.assert_called_once_with(compatible_wkv)
+
+            mock_attach.reset_mock()
+            engram.Engram(
+                layout, 0, embedding, incompatible_wkv, q_weight, k_weight, 1e-6
+            )
+            mock_attach.assert_not_called()
+
+            engram.Engram(
+                layout, 0, embedding, torch.nn.Linear(64, 128), q_weight, k_weight, 1e-6
+            )
+            mock_attach.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

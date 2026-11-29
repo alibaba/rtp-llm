@@ -2101,8 +2101,28 @@ class Engram(nn.Module):
             from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
             self._direct_fp8_lookup = type(wkv) is V41MXFP8Linear
+            if self._direct_fp8_lookup:
+                self._maybe_attach_sm90_small_m_wkv()
+
+    def _maybe_attach_sm90_small_m_wkv(self):
+        if not self._direct_fp8_lookup:
+            return
+        wkv_weight = getattr(self.wkv, "weight", None)
+        if wkv_weight is None:
+            sm90_linear = getattr(self.wkv, "_sm90_linear", None)
+            wkv_weight = getattr(sm90_linear, "weight", None)
+        if (
+            isinstance(wkv_weight, torch.Tensor)
+            and tuple(wkv_weight.shape) == (25600, 6144)
+        ):
+            from rtp_llm.models_py.modules.dsv41.fp8._sm90_small_m_fp8_gemm import (
+                attach_sm90_small_m_fp8_gemm,
+            )
+
+            attach_sm90_small_m_fp8_gemm(self.wkv)
 
     def warmup_lookup(self, ids, device):
+        self._maybe_attach_sm90_small_m_wkv()
         if self._direct_fp8_lookup:
             return self.embed_tokens.lookup_quantized(ids, device, prepare=True)
         return self.embed_tokens(ids, device)

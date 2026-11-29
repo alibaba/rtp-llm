@@ -1879,6 +1879,8 @@ def warmup_v41_attention_jit(
                         partial(_warm_fp8_indexer_layout, attn, device, max_seq_len),
                         True,
                     )
+            for key, attn in attentions.items():
+                run(("q_norm_rope", key), partial(_warm_q_norm_rope, attn, device))
             return
         run(("swa_refresh",), partial(_warm_swa_refresh, device))
         run(("norm_quant",), partial(_warm_norm_quant, device))

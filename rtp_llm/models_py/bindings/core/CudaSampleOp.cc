@@ -548,8 +548,13 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams&  params,
         }
     } else {
         const auto* device_properties   = at::cuda::getDeviceProperties(probs_t.get_device());
-        const bool  exact_joint_small_k = torch_ext::deepselect_fp32_available() && device_properties->major == 10
-                                         && (device_properties->minor == 0 || device_properties->minor == 3)
+        const bool  exact_joint_small_k = torch_ext::deepselect_fp32_available()
+                                         && torch_ext::deepselectFp32TopkDispatch(
+                                             device_properties->major,
+                                             device_properties->minor,
+                                             torch_ext::deepselect_fp32_sm90_image_available(),
+                                             device_properties->sharedMemPerBlockOptin,
+                                             probs_t.size(0))
                                          && need_renorm_probs && !all_top_p_one && force_topk == 0
                                          && probs_t.size(1) >= 512 && probs_t.size(1) % 256 == 0
                                          && (mode.min_top_k >= 2 && mode.max_top_k <= 512);

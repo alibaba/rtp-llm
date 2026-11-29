@@ -1127,6 +1127,10 @@ def select_config(m: int, n: int, k: int) -> Optional[Tuple[int, int, int, int]]
             # 25 <= M <= 32, narrow-N: NS32 SK=2 beats Swap64!
             return (1, 2, 1, 64)
         # Wider N (o_proj, kv_b/q_b, engram, fc, shared_w13, shared_w2, index_wq)
+        if m >= 16 and n <= 4096 and k_blocks <= 16:
+            # NS32 doubles N-tiles (e.g. 64 -> 128 on index_wq 4096x1280) to
+            # better saturate 132 SMs when K is short.
+            return (1, 1, 1, 64)
         mb = 2 if n >= 16384 else 1
         return (0, 1, mb, m_tile)
 

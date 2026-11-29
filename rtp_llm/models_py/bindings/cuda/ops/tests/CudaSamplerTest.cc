@@ -2394,6 +2394,74 @@ TEST_F(CudaSamplerTest, testExactJointSmallTopKUsesFullVocabularyTopPAndRetainsT
     EXPECT_LT(sampled[7], 3);
 }
 
+TEST_F(CudaSamplerTest, testExactJointSmallTopKSm90RowBoundaryMatchesReference) {
+    constexpr int64_t vocab = 129280;
+    for (const int64_t rows : {int64_t{128}, int64_t{129}}) {
+        SCOPED_TRACE(rows);
+        std::vector<float>   logits(rows * vocab, -100.0f);
+        std::vector<int32_t> top_k_vec(rows, 50);
+        std::vector<float>   top_p_vec(rows, 0.85f);
+        for (int64_t r = 0; r < rows; ++r) {
+            if (r == 0) {
+                logits[r * vocab + 0] = std::log(0.5f);
+                logits[r * vocab + 1] = std::log(0.3f);
+                logits[r * vocab + 2] = std::log(0.19f);
+                logits[r * vocab + 3] = std::log(0.01f);
+                top_k_vec[r]          = 2;
+                top_p_vec[r]          = 0.55f;
+            } else if (r == 1) {
+                for (int i = 0; i < 60; ++i) {
+                    logits[r * vocab + i] = 5.0f;
+                }
+                top_k_vec[r] = 40;
+                top_p_vec[r] = 0.95f;
+            } else {
+                for (int i = 0; i < 64; ++i) {
+                    logits[r * vocab + (i * 1999 + r) % vocab] = 4.0f - 0.05f * i;
+                }
+                if (r % 17 == 0) {
+                    top_p_vec[r] = 1.0f;
+                }
+            }
+        }
+        auto         scores = cudaTensor(logits, {rows, vocab});
+        auto         tokens = cudaIntTensor(std::vector<int32_t>(rows * 2, 0), {rows, 2});
+        auto         probs  = torch::zeros_like(scores);
+        GreedyParams params({scores,
+                             cudaIntTensor(std::vector<int32_t>(rows, -1), {rows}),
+                             cudaIntTensor(std::vector<int32_t>(rows, 1), {rows}),
+                             tokens,
+                             1,
+                             pinnedIntTensor(top_k_vec),
+                             pinnedFloatTensor(top_p_vec),
+                             pinnedFloatTensor(std::vector<float>(rows, 1.0f))});
+        params.output_all_probs          = probs;
+        params.skip_logits_probs_restore = true;
+        auto generator                   = torch::make_generator<at::CUDAGeneratorImpl>();
+        generator.set_current_seed(1729 + rows);
+        params.generator.assign(rows, generator);
+        execSampleGreedy(prepareSamplingParams(params, params.logits.size(0)));
+        check_cuda_error();
+
+        auto q       = toHostFloat(probs);
+        auto sampled = toHostInt(tokens);
+        for (int64_t r = 0; r < rows; ++r) {
+            double row_sum = 0.0;
+            for (int64_t c = 0; c < vocab; ++c) {
+                row_sum += q[r * vocab + c];
+            }
+            EXPECT_NEAR(row_sum, 1.0, 1e-4);
+            EXPECT_GT(q[r * vocab + sampled[r * 2 + 1]], 0.0f);
+        }
+        EXPECT_NEAR(q[0], 0.625f, 1e-4f);
+        EXPECT_NEAR(q[1], 0.375f, 1e-4f);
+        EXPECT_EQ(q[2], 0.0f);
+        for (int i = 0; i < 60; ++i) {
+            EXPECT_NEAR(q[vocab + i], 1.0f / 60.0f, 1e-4f);
+        }
+    }
+}
+
 TEST_F(CudaSamplerTest, AttentionMetadataMatchesSerialForRaggedAndMultiTileBatches) {
     for (int batch : {0, 1, 7, 64, 257, 513}) {
         for (bool with_prefix : {false, true}) {
