@@ -28,9 +28,6 @@ from rtp_llm.multimodal.vit_metrics import (
 )
 from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 
-_PROFILE_LOCAL_HITS = os.environ.get("MM_EMB_LOCAL_HIT_PROFILE", "1") == "1"
-
-
 # Terminal entries share a permanently signaled event. A pending entry only
 # needs its own wait queue if a caller actually waits.
 _SIGNALED_EVENT = threading.Event()
@@ -623,8 +620,7 @@ class MMEmbeddingCacheEntry:
                 None if deadline is None else max(0.0, deadline - time.monotonic())
             )
             if (
-                _PROFILE_LOCAL_HITS
-                and vit_request_source.get() == HASH_FILL
+                vit_request_source.get() == HASH_FILL
                 and self._cache_hit_implementation
                 and self.tier
                 and random.getrandbits(4) == 0
@@ -1319,9 +1315,7 @@ class MMEmbeddingCache:
         self._gpu_pool = _TensorMemoryPool(gpu_max_bytes, gpu_device)
         self._cpu_pool = _TensorMemoryPool(cpu_max_bytes, torch.device("cpu"))
         self._report_metrics_enabled = report_metrics
-        self._residency_tags = (
-            {"cache_shard": "0"} if report_metrics and _PROFILE_LOCAL_HITS else None
-        )
+        self._residency_tags = {"cache_shard": "0"}
         self._owns_lifetime_metrics = lifetime_metrics is None
         self._lifetime_metrics = lifetime_metrics or (
             _CacheLifetimeMetrics(gpu_max_bytes + cpu_max_bytes)
@@ -2164,17 +2158,16 @@ class MMEmbeddingCache:
         if not self._report_metrics_enabled:
             return
         kmonitor.report(GaugeMetrics.VIT_EMBEDDING_CACHE_BYTES_METRIC, size_bytes)
-        if self._residency_tags is not None:
-            kmonitor.report(
-                GaugeMetrics.VIT_EMBEDDING_CACHE_RESIDENT_ENTRIES_METRIC,
-                entries,
-                self._residency_tags,
-            )
-            kmonitor.report(
-                GaugeMetrics.VIT_EMBEDDING_CACHE_RESIDENT_BYTES_METRIC,
-                size_bytes,
-                self._residency_tags,
-            )
+        kmonitor.report(
+            GaugeMetrics.VIT_EMBEDDING_CACHE_RESIDENT_ENTRIES_METRIC,
+            entries,
+            self._residency_tags,
+        )
+        kmonitor.report(
+            GaugeMetrics.VIT_EMBEDDING_CACHE_RESIDENT_BYTES_METRIC,
+            size_bytes,
+            self._residency_tags,
+        )
 
 
 def is_current_cache_entry(cache, key, entry):
@@ -2257,9 +2250,8 @@ class ShardedMMEmbeddingCache:
                 _split_budget(cpu_max_bytes, shards),
             )
         ]
-        if report_metrics and _PROFILE_LOCAL_HITS:
-            for index, shard in enumerate(self._shards):
-                shard._residency_tags = {"cache_shard": str(index)}
+        for index, shard in enumerate(self._shards):
+            shard._residency_tags = {"cache_shard": str(index)}
         if report_metrics and "MM_EMB_NATIVE_LOCAL_CACHE_HOSTS" in os.environ:
             logging.info("MM_EMB_LOCAL_CACHE_IMPLEMENTATION %s", cache_class.__name__)
         self.instance_id = uuid.uuid4().hex
