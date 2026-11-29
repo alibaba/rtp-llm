@@ -191,7 +191,7 @@ cache 版本做增量；响应恒更新 KV token 总量，版本更新时把 `ca
 
 ### SGLang 原生 KV 事件
 
-- `SglangKvEventCacheMatchProvider` 使用 WorkerDirectory 的 PREFILL 状态建立订阅，每个 worker
+- `SglangKvEventCacheMatchProvider` 使用 WorkerDirectory 的 PREFILL 和 PDFUSION 状态建立订阅，每个 worker
   generation 维护独立的 `block hash → block size` 表。每个 IP 只支持一个独立缓存实例。
   请求通过既有的 `sglang_sha256` keys 逐块匹配，从第一个未命中的块停止。
 - JeroMQ 连接 SGLang 原生 PUB 和 replay ROUTER，MessagePack 解码 GPU 的
@@ -203,7 +203,7 @@ cache 版本做增量；响应恒更新 KV token 总量，版本更新时把 `ca
   断连时停用旧预测。健康 worker 在恢复期间继续参加正常选路。
 - 对含 Mamba 的混合模型，原生 GPU 事件记录 KV 页的驻留情况。引擎还会检查匹配边界上的
   Mamba 状态；即使事件历史完整，连续 KV 页数也只能用于预测，实际可复用长度以 worker 反馈为准。
-- shadow 使用原策略结果选路，SGLang 预测随请求关联到选中的 Prefill worker generation，
+- shadow 使用原策略选路，SGLang 预测关联到选中的 PREFILL 或 PDFUSION worker generation，
   由 WorkerStatus 的有效 prefix length 反馈对照。active 将已同步 worker 的本地命中数交给
   现有 Prefill 评分逻辑。
 

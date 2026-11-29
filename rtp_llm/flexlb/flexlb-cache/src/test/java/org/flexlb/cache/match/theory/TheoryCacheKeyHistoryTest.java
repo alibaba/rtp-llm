@@ -95,11 +95,26 @@ class TheoryCacheKeyHistoryTest {
         return history;
     }
 
+    @Test
+    void should_use_pdfusion_capacity_when_the_prefill_pool_is_empty() {
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.loadBalanceConfig()).thenReturn(new FlexlbConfig());
+        WorkerStatusProvider workers = workerCapacity(RoleType.PDFUSION, 200L, 100L);
+        TheoryCacheKeyHistory history = new TheoryCacheKeyHistory(configService, workers);
+
+        assertEquals(20L, history.record(List.of(11L)).getPoolCapacityKeys());
+        assertEquals(1L, history.record(List.of(11L)).getRequestHitOccurrences());
+    }
+
     private static WorkerStatusProvider prefillCapacity(long totalKvCacheTokens, long blockSize) {
+        return workerCapacity(RoleType.PREFILL, totalKvCacheTokens, blockSize);
+    }
+
+    private static WorkerStatusProvider workerCapacity(RoleType role, long totalKvCacheTokens, long blockSize) {
         WorkerStatusProvider provider = mock(WorkerStatusProvider.class);
         WorkerStatus worker = mock(WorkerStatus.class);
         WorkerStatus.EngineObservation capacity = mock(WorkerStatus.EngineObservation.class);
-        when(provider.getWorkerStatuses(RoleType.PREFILL, null)).thenReturn(List.of(worker));
+        when(provider.getWorkerStatuses(role, null)).thenReturn(List.of(worker));
         when(worker.committedEngineObservation()).thenReturn(capacity);
         when(capacity.totalKvCacheTokens()).thenReturn(totalKvCacheTokens);
         when(capacity.blockSize()).thenReturn(blockSize);

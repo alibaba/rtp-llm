@@ -56,6 +56,9 @@ public class TheoryCacheKeyHistory {
     private OptionalLong estimateHistoryCapacity(WindowSettings settings) {
         Collection<WorkerStatus> prefillWorkers = workerStatusProvider.getWorkerStatuses(RoleType.PREFILL, null);
         if (prefillWorkers.isEmpty()) {
+            prefillWorkers = workerStatusProvider.getWorkerStatuses(RoleType.PDFUSION, null);
+        }
+        if (prefillWorkers.isEmpty()) {
             return OptionalLong.empty();
         }
         WorkerStatus representativePrefillWorker = prefillWorkers.iterator().next();

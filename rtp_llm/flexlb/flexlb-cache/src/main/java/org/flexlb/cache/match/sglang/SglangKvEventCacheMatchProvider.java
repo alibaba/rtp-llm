@@ -14,6 +14,7 @@ import org.zeromq.ZContext;
 
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
@@ -61,7 +62,8 @@ public final class SglangKvEventCacheMatchProvider {
 
     private void updateWorkers() {
         try {
-            Collection<WorkerStatus> statuses = workers.getWorkerStatuses(RoleType.PREFILL, null);
+            Collection<WorkerStatus> statuses = new ArrayList<>(workers.getWorkerStatuses(RoleType.PREFILL, null));
+            statuses.addAll(workers.getWorkerStatuses(RoleType.PDFUSION, null));
             Map<String, Integer> workersAtIp = new HashMap<>();
             for (WorkerStatus worker : statuses) {
                 if (worker.isActiveGeneration()) {
@@ -104,7 +106,7 @@ public final class SglangKvEventCacheMatchProvider {
     }
 
     public Map<Long, HostCacheMatch> findMatchingWorkers(CacheMatchQuery query) {
-        if (config == null || query.roleType() != RoleType.PREFILL || query.blockSize() <= 0
+        if (config == null || query.roleType() == null || !query.roleType().supportsPrefill() || query.blockSize() <= 0
                 || query.blockCacheKeys() == null) {
             return Map.of();
         }

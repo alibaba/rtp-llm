@@ -256,7 +256,7 @@ UniConfig / Nacos 的 v3 部分更新示例：
   默认 `shadow=true`，`shadowBaseline` 填原路由的 `cacheMatching` 对象，省略时沿用 `LOCAL_SYNC`。
   `shadow=false` 启用事件选路，可移除该服务的 `MODEL_SERVICE_CONFIG.kvcm` 和
   `workerRegistry.cacheStatus` 覆盖项。模式和订阅参数变更需要重启 Master。
-  Prefill SGLang 通过 `--kv-events-config` 设置
+  PREFILL 或 PDFUSION SGLang 通过 `--kv-events-config` 设置
   `{"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"sglang-kv"}`。
   适用范围是单独立缓存实例和无 LoRA、无 cache salt 的纯文本前缀。
   `app.cache.sglang.event.workers` 通过 `state` 上报注册数（registered）、可预测数（ready）

@@ -1,9 +1,14 @@
 package org.flexlb.cache.match.sglang;
 
+import org.flexlb.cache.domain.CacheMatchQuery;
+import org.flexlb.cache.telemetry.CacheMetricsReporter;
+import org.flexlb.config.CacheMatchConfiguration;
 import org.flexlb.config.SglangKvEventsConfig;
 import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.master.WorkerStatus;
+import org.flexlb.dao.master.WorkerStatusProvider;
 import org.flexlb.dao.route.RoleType;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -24,6 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class SglangKvEventSubscriptionTest {
 
@@ -95,6 +102,40 @@ class SglangKvEventSubscriptionTest {
                 reader.join(TimeUnit.SECONDS.toMillis(3));
                 assertTrue(!reader.isAlive(), "Subscription did not stop");
                 assertNull(cache.findPrefix(List.of(11L), 64));
+            }
+        }
+    }
+
+    @Test
+    @Timeout(12)
+    void discoversFusionWorkersAndMatchesTheirPartiallyReplayedPrefix() throws Exception {
+        SglangKvEventsConfig config = new SglangKvEventsConfig();
+        WorkerStatusProvider workers = mock(WorkerStatusProvider.class);
+        WorkerStatus worker = WorkerStatus.createDiscovered(RoleType.PDFUSION, "g", "127.0.0.1", 80, 81, "site");
+        when(workers.getWorkerStatuses(RoleType.PDFUSION, null)).thenReturn(List.of(worker));
+        when(workers.getWorkerStatuses(RoleType.PDFUSION, "g")).thenReturn(List.of(worker));
+        CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
+        when(configuration.getSglangKvEvents()).thenReturn(config);
+        var provider = new SglangKvEventCacheMatchProvider(workers, configuration, mock(CacheMetricsReporter.class));
+        var query = new CacheMatchQuery("fusion", List.of(11L), 64, RoleType.PDFUSION, "g");
+        try (ZContext context = new ZContext();
+                ZMQ.Socket live = context.createSocket(SocketType.PUB);
+                ZMQ.Socket replay = context.createSocket(SocketType.ROUTER)) {
+            replay.setReceiveTimeOut(3000);
+            config.setPublishPort(live.bindToRandomPort("tcp://127.0.0.1"));
+            config.setReplayPort(replay.bindToRandomPort("tcp://127.0.0.1"));
+            provider.start();
+            try {
+                byte[] subscriber = receiveReplayStart(replay, 0);
+                sendReplay(replay, subscriber, config.getTopic().getBytes(StandardCharsets.UTF_8), 105, store(11));
+                sendReplay(replay, subscriber, new byte[0], -1, new byte[0]);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (provider.findMatchingWorkers(query).isEmpty() && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                assertEquals(HostCacheMatch.local(1), provider.findMatchingWorkers(query).get(worker.getGenerationId()));
+            } finally {
+                provider.stop();
             }
         }
     }
