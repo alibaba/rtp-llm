@@ -58,7 +58,7 @@ BlockTreeCache::BlockTreeCache(std::unique_ptr<BlockTree>                     tr
             config_.enable_device_cache,
             storage_backend_,
             [this] { scheduleCapacityCheck(); }),
-    storer_(tree_.get(), evictor_, *metrics_reporter_, storage_backend_, [this] { scheduleCapacityCheck(); }),
+    storer_(tree_.get(), evictor_, storage_backend_, [this] { scheduleCapacityCheck(); }),
     reclaimer_(std::move(reclaimer)),
     capacity_callback_state_(std::make_shared<CapacityCallbackState>(this)) {
     metrics_reporter_->initEvictionMetricGroupTypes(tree_->groupSets());
