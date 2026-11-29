@@ -787,6 +787,7 @@ __global__ void wgmma_pure_k1(
         if (r0 < M) stg_cg_f2(partial + ((int64_t)r0 * SPLIT_K + sk) * E + col, make_float2(d[j * 4 + 0], d[j * 4 + 1]));
         if (r1 < M) stg_cg_f2(partial + ((int64_t)r1 * SPLIT_K + sk) * E + col, make_float2(d[j * 4 + 2], d[j * 4 + 3]));
     }
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 // ============================================================================
@@ -809,6 +810,7 @@ __global__ void tk384_pack_k2(
                      bid - M, num_pack_ctas, sub_w, lane_id, 3);
         return;
     }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
     __shared__ uint32_t s_keys[18];
     __shared__ float s_vals[18];
     __shared__ int s_eids[18];
@@ -1257,11 +1259,24 @@ def _launch_1k(
         ctypes.c_int32(num_pack_ctas),
     )
     arg_ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-    _check_drv(
-        _CUDA_DRV.cuLaunchKernel(
-            fn, grid_x, 1, 1, block_x, 1, 1, 0, stream, ctypes.addressof(arg_ptrs), 0
+    if hasattr(_CUDA_DRV, "cuLaunchKernelEx") and hasattr(_CUDA_DRV, "CUlaunchConfig"):
+        cfg = _CUDA_DRV.CUlaunchConfig()
+        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = grid_x, 1, 1
+        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = block_x, 1, 1
+        cfg.sharedMemBytes = 0
+        cfg.hStream = stream
+        attr = _CUDA_DRV.CUlaunchAttribute()
+        attr.id = _CUDA_DRV.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+        attr.value.programmaticStreamSerializationAllowed = 1
+        cfg.attrs = [attr]
+        cfg.numAttrs = 1
+        _check_drv(_CUDA_DRV.cuLaunchKernelEx(cfg, fn, ctypes.addressof(arg_ptrs), 0))
+    else:
+        _check_drv(
+            _CUDA_DRV.cuLaunchKernel(
+                fn, grid_x, 1, 1, block_x, 1, 1, 0, stream, ctypes.addressof(arg_ptrs), 0
+            )
         )
-    )
 
 
 def _launch_k1(
@@ -1338,11 +1353,24 @@ def _launch_k2_pack(
         ctypes.c_int32(num_pack_ctas),
     )
     arg_ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-    _check_drv(
-        _CUDA_DRV.cuLaunchKernel(
-            fn, grid_x, 1, 1, block_x, 1, 1, 0, stream, ctypes.addressof(arg_ptrs), 0
+    if hasattr(_CUDA_DRV, "cuLaunchKernelEx") and hasattr(_CUDA_DRV, "CUlaunchConfig"):
+        cfg = _CUDA_DRV.CUlaunchConfig()
+        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = grid_x, 1, 1
+        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = block_x, 1, 1
+        cfg.sharedMemBytes = 0
+        cfg.hStream = stream
+        attr = _CUDA_DRV.CUlaunchAttribute()
+        attr.id = _CUDA_DRV.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+        attr.value.programmaticStreamSerializationAllowed = 1
+        cfg.attrs = [attr]
+        cfg.numAttrs = 1
+        _check_drv(_CUDA_DRV.cuLaunchKernelEx(cfg, fn, ctypes.addressof(arg_ptrs), 0))
+    else:
+        _check_drv(
+            _CUDA_DRV.cuLaunchKernel(
+                fn, grid_x, 1, 1, block_x, 1, 1, 0, stream, ctypes.addressof(arg_ptrs), 0
+            )
         )
-    )
 
 
 def fused_sm90_gate_gemv_pack(

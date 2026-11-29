@@ -530,7 +530,315 @@ def mhc_pre_collapsed_norm_tilelang(
                         layer_input[tok, h_base + v] = o_reg[v]
 
 
+@tilelang.jit(pass_configs=_PASS_CONFIGS_FAST)
+def mhc_pre_collapsed_norm_fp8_tilelang(
+    partials,
+    square_partials,
+    hc_scale,
+    hc_base,
+    collapsed,
+    norm_weight,
+    pre_mix_out,
+    post_mix,
+    comb_mix,
+    layer_input,
+    layer_input_fp8,
+    layer_input_sf,
+    hidden_size: int,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    norm_eps: float,
+    sf_col_stride: int,
+    n_splits: int = 10,
+    hc_mult: int = 4,
+    threads: int = 256,
+    rms_numel: int = 0,
+):
+    """Parallel SM90 epilogue with fused lossless FP8 G32 output."""
+    assert hc_mult == 4
+    assert hidden_size == 5120
+    norm_threads = 64
+    norm_vec = 8
+    norm_blocks = hidden_size // (norm_threads * norm_vec)
+    num_warps = threads // 32
+    hc_mult3 = hc_mult * (2 + hc_mult)
+    if rms_numel == 0:
+        rms_numel = hc_mult * hidden_size
+    num_tokens = T.dynamic("num_tokens")
+    sf_numel = T.dynamic("sf_numel")
+
+    partials: T.Tensor[[n_splits, num_tokens, hc_mult3], T.float32]  # type: ignore[no-redef, valid-type]
+    square_partials: T.Tensor[[n_splits, num_tokens], T.float32]  # type: ignore[no-redef, valid-type]
+    hc_scale: T.Tensor[[3], T.float32]  # type: ignore[no-redef, valid-type]
+    hc_base: T.Tensor[[hc_mult3], T.float32]  # type: ignore[no-redef, valid-type]
+    collapsed: T.Tensor[[num_tokens, hidden_size], T.bfloat16]  # type: ignore[no-redef, valid-type]
+    norm_weight: T.Tensor[[hidden_size], T.bfloat16]  # type: ignore[no-redef, valid-type]
+    pre_mix_out: T.Tensor[[num_tokens, hc_mult], T.float32]  # type: ignore[no-redef, valid-type]
+    post_mix: T.Tensor[[num_tokens, hc_mult], T.float32]  # type: ignore[no-redef, valid-type]
+    comb_mix: T.Tensor[[num_tokens, hc_mult * hc_mult], T.float32]  # type: ignore[no-redef, valid-type]
+    layer_input: T.Tensor[[num_tokens, hidden_size], T.bfloat16]  # type: ignore[no-redef, valid-type]
+    layer_input_fp8: T.Tensor[[num_tokens, hidden_size], T.float8_e4m3fn]  # type: ignore[no-redef, valid-type]
+    layer_input_sf: T.Tensor[[sf_numel], T.float32]  # type: ignore[no-redef, valid-type]
+
+    with T.Kernel(num_tokens, 2, threads=threads) as (tok, role):
+        tid = T.get_thread_binding(0)
+        warp = tid // 32
+        lane = tid % 32
+
+        if role == 1:
+            if n_splits > 20:
+                warp_reduce = T.alloc_shared((num_warps, hc_mult3), T.float32)
+                warp_sq = T.alloc_shared((num_warps,), T.float32)
+                acc_sq = T.alloc_var(T.float32, init=0.0)
+                for s in T.serial(warp, n_splits, num_warps):
+                    if lane == 0:
+                        acc_sq += square_partials[s, tok]
+                acc_sq = T.warp_reduce_sum(acc_sq)
+                if lane == 0:
+                    warp_sq[warp] = acc_sq
+                for idx in T.serial(lane, hc_mult3, 32):
+                    acc = T.alloc_var(T.float32, init=0.0)
+                    for s in T.serial(warp, n_splits, num_warps):
+                        acc += partials[s, tok, idx]
+                    warp_reduce[warp, idx] = acc
+                T.sync_threads()
+
+                if warp == 0:
+                    total_sq = T.alloc_var(T.float32, init=0.0)
+                    if lane < num_warps:
+                        total_sq = warp_sq[lane]
+                    total_sq = T.warp_reduce_sum(total_sq)
+                    rms_val = T.rsqrt(
+                        total_sq / T.float32(rms_numel) + rms_eps * rms_eps
+                    )
+                    s0 = hc_scale[0]
+                    s1 = hc_scale[1]
+                    s2 = hc_scale[2]
+                    if lane == 0:
+                        for c in T.unroll(hc_mult):
+                            v = T.alloc_var(T.float32, init=0.0)
+                            for w in T.unroll(num_warps):
+                                v += warp_reduce[w, c]
+                            pre_mix_out[tok, c] = T.sigmoid(
+                                v * rms_val * s0 + hc_base[c]
+                            ) + hc_pre_eps
+                        for c in T.unroll(hc_mult):
+                            v = T.alloc_var(T.float32, init=0.0)
+                            for w in T.unroll(num_warps):
+                                v += warp_reduce[w, hc_mult + c]
+                            post_mix[tok, c] = (
+                                T.sigmoid(
+                                    v * rms_val * s1 + hc_base[hc_mult + c]
+                                )
+                                * hc_post_mult_value
+                            )
+                        mat = T.alloc_local((hc_mult * hc_mult,), T.float32)
+                        for r_id in T.unroll(hc_mult):
+                            for c in T.unroll(hc_mult):
+                                idx = 2 * hc_mult + r_id * hc_mult + c
+                                v = T.alloc_var(T.float32, init=0.0)
+                                for w in T.unroll(num_warps):
+                                    v += warp_reduce[w, idx]
+                                mat[r_id * hc_mult + c] = (
+                                    v * rms_val * s2 + hc_base[idx]
+                                )
+                        for r_id in T.unroll(hc_mult):
+                            rm = T.max(
+                                T.max(mat[r_id * hc_mult + 0], mat[r_id * hc_mult + 1]),
+                                T.max(mat[r_id * hc_mult + 2], mat[r_id * hc_mult + 3]),
+                            )
+                            for c in T.unroll(hc_mult):
+                                mat[r_id * hc_mult + c] = T.exp(
+                                    mat[r_id * hc_mult + c] - rm
+                                )
+                            inv_r = 1.0 / (
+                                (mat[r_id * hc_mult + 0] + mat[r_id * hc_mult + 1])
+                                + (mat[r_id * hc_mult + 2] + mat[r_id * hc_mult + 3])
+                            )
+                            for c in T.unroll(hc_mult):
+                                mat[r_id * hc_mult + c] = (
+                                    mat[r_id * hc_mult + c] * inv_r + hc_sinkhorn_eps
+                                )
+                        for c in T.unroll(hc_mult):
+                            csum = (
+                                (mat[0 * hc_mult + c] + mat[1 * hc_mult + c])
+                                + (mat[2 * hc_mult + c] + mat[3 * hc_mult + c])
+                                + hc_sinkhorn_eps
+                            )
+                            inv_c = 1.0 / csum
+                            for r_id in T.unroll(hc_mult):
+                                mat[r_id * hc_mult + c] *= inv_c
+                        for _ in T.unroll(sinkhorn_repeat - 1):
+                            for r_id in T.unroll(hc_mult):
+                                inv_r = 1.0 / (
+                                    (mat[r_id * hc_mult + 0] + mat[r_id * hc_mult + 1])
+                                    + (mat[r_id * hc_mult + 2] + mat[r_id * hc_mult + 3])
+                                    + hc_sinkhorn_eps
+                                )
+                                for c in T.unroll(hc_mult):
+                                    mat[r_id * hc_mult + c] *= inv_r
+                            for c in T.unroll(hc_mult):
+                                csum = (
+                                    (mat[0 * hc_mult + c] + mat[1 * hc_mult + c])
+                                    + (mat[2 * hc_mult + c] + mat[3 * hc_mult + c])
+                                    + hc_sinkhorn_eps
+                                )
+                                inv_c = 1.0 / csum
+                                for r_id in T.unroll(hc_mult):
+                                    mat[r_id * hc_mult + c] *= inv_c
+                        for i in T.unroll(hc_mult * hc_mult):
+                            comb_mix[tok, i] = mat[i]
+            else:
+                if warp == 0:
+                    sq = T.alloc_var(T.float32, init=0.0)
+                    if lane < n_splits:
+                        sq = square_partials[lane, tok]
+                    sq = T.warp_reduce_sum(sq)
+                    rms_val = T.rsqrt(
+                        sq / T.float32(rms_numel) + rms_eps * rms_eps
+                    )
+                    s0 = hc_scale[0]
+                    s1 = hc_scale[1]
+                    s2 = hc_scale[2]
+                    if tid < hc_mult:
+                        acc_pre = T.alloc_var(T.float32, init=0.0)
+                        for s in T.unroll(n_splits):
+                            acc_pre += partials[s, tok, tid]
+                        pre_mix_out[tok, tid] = (
+                            T.sigmoid(acc_pre * rms_val * s0 + hc_base[tid])
+                            + hc_pre_eps
+                        )
+
+                        acc_post = T.alloc_var(T.float32, init=0.0)
+                        for s in T.unroll(n_splits):
+                            acc_post += partials[s, tok, hc_mult + tid]
+                        post_mix[tok, tid] = (
+                            T.sigmoid(
+                                acc_post * rms_val * s1 + hc_base[hc_mult + tid]
+                            )
+                            * hc_post_mult_value
+                        )
+
+                    row = T.alloc_local((hc_mult,), T.float32)
+                    csum = T.alloc_local((hc_mult,), T.float32)
+                    r_id = tid & 3
+                    for c in T.unroll(hc_mult):
+                        idx = 2 * hc_mult + r_id * hc_mult + c
+                        acc_c = T.alloc_var(T.float32, init=0.0)
+                        for s in T.unroll(n_splits):
+                            acc_c += partials[s, tok, idx]
+                        row[c] = acc_c * rms_val * s2 + hc_base[idx]
+
+                    rm = T.max(T.max(row[0], row[1]), T.max(row[2], row[3]))
+                    for c in T.unroll(hc_mult):
+                        row[c] = T.exp(row[c] - rm)
+                    inv_r = T.alloc_var(
+                        T.float32,
+                        init=1.0 / ((row[0] + row[1]) + (row[2] + row[3])),
+                    )
+                    for c in T.unroll(hc_mult):
+                        row[c] = row[c] * inv_r + hc_sinkhorn_eps
+
+                    for c in T.unroll(hc_mult):
+                        csum[c] = row[c] + T.shfl_xor(row[c], 1)
+                    for c in T.unroll(hc_mult):
+                        csum[c] = csum[c] + T.shfl_xor(csum[c], 2) + hc_sinkhorn_eps
+                    for c in T.unroll(hc_mult):
+                        row[c] = row[c] * (1.0 / csum[c])
+
+                    if rms_val >= 0.0:
+                        for _ in T.unroll(sinkhorn_repeat - 1):
+                            inv_r = 1.0 / (
+                                (row[0] + row[1])
+                                + (row[2] + row[3])
+                                + hc_sinkhorn_eps
+                            )
+                            for c in T.unroll(hc_mult):
+                                row[c] = row[c] * inv_r
+                            for c in T.unroll(hc_mult):
+                                csum[c] = row[c] + T.shfl_xor(row[c], 1)
+                            for c in T.unroll(hc_mult):
+                                csum[c] = (
+                                    csum[c] + T.shfl_xor(csum[c], 2) + hc_sinkhorn_eps
+                                )
+                            for c in T.unroll(hc_mult):
+                                row[c] = row[c] * (1.0 / csum[c])
+
+                    if tid < hc_mult:
+                        for c in T.unroll(hc_mult):
+                            comb_mix[tok, tid * hc_mult + c] = row[c]
+        else:
+            warp_sq = T.alloc_shared((2,), T.float32)
+            c_reg = T.alloc_local((norm_blocks, norm_vec), T.bfloat16)
+            w_reg = T.alloc_local((norm_vec,), T.bfloat16)
+            o_reg = T.alloc_local((norm_vec,), T.bfloat16)
+            o_f32 = T.alloc_local((norm_vec,), T.float32)
+            q_reg = T.alloc_local((norm_vec,), T.float8_e4m3fn)
+
+            if tid < norm_threads:
+                local_sq = T.alloc_var(T.float32, init=0.0)
+                for b in T.unroll(norm_blocks):
+                    h_base = b * (norm_threads * norm_vec) + tid * norm_vec
+                    for v in T.vectorized(norm_vec):
+                        c_reg[b, v] = collapsed[tok, h_base + v]
+                    for v in T.unroll(norm_vec):
+                        cv = T.float32(c_reg[b, v])
+                        local_sq += cv * cv
+                local_sq = T.warp_reduce_sum(local_sq)
+                if lane == 0:
+                    warp_sq[warp] = local_sq
+            T.sync_threads()
+
+            if tid < norm_threads:
+                csq = warp_sq[0] + warp_sq[1]
+                mean_sq = T.call_pure_extern(
+                    "float32", "__fdiv_rn", csq, T.float32(hidden_size)
+                )
+                rsqrt_n = T.rsqrt(mean_sq + norm_eps)
+                for b in T.unroll(norm_blocks):
+                    h_base = b * (norm_threads * norm_vec) + tid * norm_vec
+                    for v in T.vectorized(norm_vec):
+                        w_reg[v] = norm_weight[h_base + v]
+                    local_max = T.alloc_var(T.float32, init=0.0)
+                    for v in T.unroll(norm_vec):
+                        o_reg[v] = T.bfloat16(
+                            T.float32(c_reg[b, v]) * rsqrt_n * T.float32(w_reg[v])
+                        )
+                        ov = T.float32(o_reg[v])
+                        o_f32[v] = ov
+                        av = T.if_then_else(ov == ov, T.abs(ov), T.float32(0.0))
+                        local_max = T.max(local_max, av)
+                    for v in T.vectorized(norm_vec):
+                        layer_input[tok, h_base + v] = o_reg[v]
+                    g_max = T.max(local_max, T.shfl_xor(local_max, 1))
+                    g_max = T.max(g_max, T.shfl_xor(g_max, 2))
+                    g_max = T.max(g_max, T.float32(1.1754943508222875e-38))
+                    raw = T.max(
+                        T.call_pure_extern("float32", "__fdiv_rn", g_max, T.float32(448.0)),
+                        T.float32(1.0e-10),
+                    )
+                    raw_bits = T.reinterpret(T.uint32, raw)
+                    exp_bits = ((raw_bits >> 23) & 255) + T.if_then_else(
+                        (raw_bits & 0x7FFFFF) != 0, T.uint32(1), T.uint32(0)
+                    )
+                    scale = T.reinterpret(T.float32, exp_bits << 23)
+                    for v in T.unroll(norm_vec):
+                        scaled = T.call_pure_extern("float32", "__fdiv_rn", o_f32[v], scale)
+                        scaled = T.if_then_else(scaled == scaled, scaled, T.float32(-448.0))
+                        q_reg[v] = T.clamp(
+                            scaled, T.float32(-448.0), T.float32(448.0)
+                        ).astype(T.float8_e4m3fn)
+                    for v in T.vectorized(norm_vec):
+                        layer_input_fp8[tok, h_base + v] = q_reg[v]
+                    if (tid % 4) == 0:
+                        layer_input_sf[tok + (b * 16 + (tid // 4)) * sf_col_stride] = scale
+
+
 __all__ = [
     "mhc_pre_big_fuse_with_norm_tilelang",
     "mhc_pre_collapsed_norm_tilelang",
+    "mhc_pre_collapsed_norm_fp8_tilelang",
 ]

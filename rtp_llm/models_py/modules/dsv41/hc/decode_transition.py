@@ -115,13 +115,9 @@ def forward_decode_layer(
                 # bf16(routed + shared); the SM90 seam rebuilds it inline.
                 combine = (output.routed, output.shared)
                 output = output.routed
-            # The SM90 seam returns a BF16 normalized input. Let the existing
-            # QKV linear choose its native BF16 small-M path or its established
-            # group-32 FP8 quantizer. MegaMHC's optional FP8 output uses a
-            # different minimum scale and would change tiny-input results.
             output_fp8 = _can_quantize_attention_input(
                 layer, output, attn_fn
-            ) and not is_sm90(output.device)
+            )
             prepared = try_fused_post_pre(
                 output,
                 hidden.residual,

@@ -42,9 +42,11 @@ prepare_tf32_rne_weight = importlib.import_module(
     "rtp_llm.models_py.3rdparty.tile_kernels.mhc.norm_fn_kernel"
 ).prepare_tf32_rne_weight
 
-_mhc_pre_collapsed_norm = importlib.import_module(
+_mhc_prenorm_mod = importlib.import_module(
     "rtp_llm.models_py.modules.dsv41.hc.mhc_sm90_vllm_prenorm"
-).mhc_pre_collapsed_norm_tilelang
+)
+_mhc_pre_collapsed_norm = _mhc_prenorm_mod.mhc_pre_collapsed_norm_tilelang
+_mhc_pre_collapsed_norm_fp8 = _mhc_prenorm_mod.mhc_pre_collapsed_norm_fp8_tilelang
 
 HC = 4
 DIM = 5120
@@ -55,7 +57,7 @@ VEC = 4
 
 # Single-N-tile (zero redundant residual reads, zero block barriers) regime.
 _MID_MIN_TOKENS = 16
-_MID_MAX_TOKENS = 24
+_MID_MAX_TOKENS = 64
 _MID_SPLITS = 40
 _MID_THREADS = 32
 _MID_VEC = 4
@@ -418,7 +420,8 @@ def run(
     sinkhorn_repeat: int,
     rmsnorm_eps: float,
     combine: tuple[torch.Tensor, torch.Tensor] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    output_fp8: bool = False,
+):
     """Return residual, normalized input, next pre, post and combine mixes.
 
     ``combine`` carries the deferred ``(routed, shared)`` MoE pair.  When it is
@@ -518,6 +521,52 @@ def run(
             collapsed,
         )
 
+    if output_fp8:
+        from rtp_llm.models_py.modules.dsv41._sm90_quant_scale_fused import (
+            mn_major_row_stride,
+            mn_major_scale_output,
+        )
+
+        normalized_fp8 = torch.empty(
+            (tokens, DIM), dtype=torch.float8_e4m3fn, device=x.device
+        )
+        sf_col_stride = mn_major_row_stride(tokens)
+        normalized_sf = mn_major_scale_output(tokens, DIM // 32, x.device)
+        _mhc_pre_collapsed_norm_fp8(
+            partials,
+            square_partials,
+            scale,
+            base,
+            collapsed,
+            norm_weight,
+            next_pre,
+            next_post,
+            next_comb,
+            normalized,
+            normalized_fp8,
+            normalized_sf.as_strided((normalized_sf.untyped_storage().size() // 4,), (1,)),
+            hidden_size=DIM,
+            rms_eps=hc_norm_eps,
+            hc_pre_eps=pre_eps,
+            hc_sinkhorn_eps=sinkhorn_eps,
+            hc_post_mult_value=2.0,
+            sinkhorn_repeat=sinkhorn_repeat,
+            norm_eps=rmsnorm_eps,
+            sf_col_stride=sf_col_stride,
+            n_splits=p_splits,
+            hc_mult=HC,
+            threads=_EPILOGUE_THREADS,
+            rms_numel=HC * DIM,
+        )
+        return (
+            residual_out,
+            normalized,
+            next_pre,
+            next_post,
+            next_comb,
+            (normalized_fp8, normalized_sf),
+        )
+
     _mhc_pre_collapsed_norm(
         partials,
         square_partials,
@@ -544,9 +593,11 @@ def run(
     return residual_out, normalized, next_pre, next_post, next_comb
 
 
-def _stream_key(device: torch.device, tokens: int, combine: bool) -> tuple:
+def _stream_key(
+    device: torch.device, tokens: int, combine: bool, output_fp8: bool = False
+) -> tuple:
     stream = torch.cuda.current_stream(device)
-    return stream.device.index, stream.cuda_stream, _regime_key(tokens), combine
+    return stream.device.index, stream.cuda_stream, _regime_key(tokens), combine, output_fp8
 
 
 def try_vllm_two_kernel_post_pre(
@@ -559,6 +610,7 @@ def try_vllm_two_kernel_post_pre(
     norm: torch.nn.Module,
     *,
     combine: tuple[torch.Tensor, torch.Tensor] | None = None,
+    output_fp8: bool = False,
 ):
     """Run the low-token SM90 path, returning ``None`` outside its contract.
 
@@ -641,10 +693,10 @@ def try_vllm_two_kernel_post_pre(
         return None
     with torch.cuda.device(device):
         capturing = torch.cuda.is_current_stream_capturing()
-        skey = _stream_key(device, tokens, combine is not None)
+        skey = _stream_key(device, tokens, combine is not None, output_fp8)
         if capturing and skey not in _WARMED_STREAMS:
             return None
-        new_residual, normalized, new_pre, new_post, new_comb = run(
+        run_res = run(
             attn_out.view(tokens, DIM),
             residual.view(tokens, HC, DIM),
             post.view(tokens, HC),
@@ -667,16 +719,22 @@ def try_vllm_two_kernel_post_pre(
                     combine[1].view(tokens, DIM),
                 )
             ),
+            output_fp8=output_fp8,
         )
+        new_residual, normalized, new_pre, new_post, new_comb = run_res[:5]
         if not capturing:
             _WARMED_STREAMS.add(skey)
     next_hc.pre_mix_out = new_pre.view(*leading, HC)
-    return (
+    base_res = (
         new_residual.view(*leading, HC, DIM),
         normalized.view(*leading, DIM),
         new_post.view(*leading, HC, 1),
         new_comb.view(*leading, HC, HC),
     )
+    if output_fp8:
+        q_out, sf_out = run_res[5]
+        return (*base_res, (q_out.view(*leading, DIM), sf_out))
+    return base_res
 
 
 __all__ = ["run", "try_vllm_two_kernel_post_pre"]

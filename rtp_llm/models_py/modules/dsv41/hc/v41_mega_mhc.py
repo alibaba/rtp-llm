@@ -459,18 +459,24 @@ def try_fused_post_pre(
     if (
         original_tokens is None
         and not reuse_residual
-        and not output_fp8
         and moe_inputs is None
     ):
         if _can_try_sm90_mega_mhc(attn_out):
             sm90_backend = _get_sm90_mega_mhc()
             if sm90_backend is not None:
                 result = sm90_backend.try_vllm_two_kernel_post_pre(
-                    attn_out, residual, post, comb, previous, next_hc, norm
+                    attn_out,
+                    residual,
+                    post,
+                    comb,
+                    previous,
+                    next_hc,
+                    norm,
+                    output_fp8=output_fp8,
                 )
                 if result is not None:
                     return result
-        if _can_try_sm90_largebs_mega_mhc(attn_out):
+        if not output_fp8 and _can_try_sm90_largebs_mega_mhc(attn_out):
             largebs_backend = _get_sm90_largebs_mega_mhc()
             if largebs_backend is not None:
                 result = largebs_backend.try_sm90_largebs_post_pre(
