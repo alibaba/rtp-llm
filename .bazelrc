@@ -287,7 +287,8 @@ test:cuda12_9 --test_env=CUDAHOSTCXX=/opt/rh/gcc-toolset-12/root/usr/bin/g++
 test:cuda12_9 --test_env=NVCC_PREPEND_FLAGS=-ccbin=/opt/rh/gcc-toolset-12/root/usr/bin/g++
 test:cuda12_9 --test_env=PATH=/opt/rh/gcc-toolset-12/root/usr/bin:/opt/conda310/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 test:cuda12_9 --test_env=RAYON_NUM_THREADS=8
-test:cuda12_9 --test_env=TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+# Triton 3.4 uses its bundled CUDA 12 ptxas, including on CUDA 13 workers.
+test:cuda12_9 --test_env=TRITON_PTXAS_PATH=
 
 build:cpu --copt="-DENABLE_BF16=1"
 build:cpu --define=using_cuda=false --define=using_cuda_nvcc=false --define=using_cpu=true
