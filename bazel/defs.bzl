@@ -82,7 +82,7 @@ def _runfiles_alias_impl(ctx):
         runfiles = ctx.runfiles(
             files = [src],
             symlinks = {ctx.attr.runfile_path: src},
-        ),
+        ).merge(ctx.attr.src[DefaultInfo].default_runfiles),
     )
 
 runfiles_alias = rule(

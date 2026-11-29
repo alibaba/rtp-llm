@@ -44,6 +44,7 @@ py_test(
     name = "test_ep_scatter",
     srcs = ["test_ep_scatter.py"],
     deps = [
+        "@pip_dsv4_test_pytest//:pkg",
         "//rtp_llm/models_py/triton_kernels:moe",
     ] + [
         ":torch",
@@ -70,6 +71,7 @@ py_test(
     name = "test_mega_moe_gate_pack",
     srcs = ["test_mega_moe_gate_pack.py"],
     deps = [
+        "@pip_dsv4_test_pytest//:pkg",
         "//rtp_llm/models_py/triton_kernels:moe",
     ] + [
         ":torch",

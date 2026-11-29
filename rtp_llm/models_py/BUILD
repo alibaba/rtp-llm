@@ -29,11 +29,9 @@ py_library(
         "modules/dsv4/fp8/decode/pool_slot_mapping.py",
         "modules/dsv4/kv_cache_utils.py",
     ],
-    data = [
-        "//rtp_llm:__init__.py",
-    ],
     visibility = ["//visibility:public"],
     deps = [
+        "//rtp_llm:package_init",
         "//rtp_llm:torch",
     ],
 )

@@ -270,6 +270,7 @@ py_test(
         "test_aiter_flydsl_gdn_decode.py",
     ],
     deps = [
+        "@pip_dsv4_test_pytest//:pkg",
         "//rtp_llm/models_py/triton_kernels:fla",
     ] + [
         ":einops",

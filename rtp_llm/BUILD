@@ -163,6 +163,18 @@ py_library(
 )
 
 py_library(
+    name = "package_init",
+    srcs = [
+        "__init__.py",
+        "utils/import_util.py",
+        "utils/torch_patch.py",
+        "utils/triton_compile_patch.py",
+    ],
+    deps = [":torch"],
+    visibility = ["//rtp_llm/models_py:__pkg__"],
+)
+
+py_library(
     name = "utils",
     srcs = glob([
         "utils/**/*.py",

@@ -876,7 +876,9 @@ class BuildPackagingContractTest(TestCase):
         module = importlib.util.module_from_spec(spec)
         assert spec.loader is not None
 
-        with patch.dict("sys.modules", {"libtest_cuda_graph_runner": None}):
+        with patch.dict(
+            "sys.modules", {"rtp_llm.libs.test.libtest_cuda_graph_runner": None}
+        ):
             spec.loader.exec_module(module)
             with self.assertRaisesRegex(
                 ImportError, "libtest_cuda_graph_runner.so not found"

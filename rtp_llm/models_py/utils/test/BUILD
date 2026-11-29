@@ -5,6 +5,10 @@ py_test (
         "//rtp_llm/models_py/standalone:py_standalone_testlib",
     ],
     env = {"GPU_COUNT": "1"},
+    exec_properties = select({
+        "//:using_cuda13_x86": {"test.gpu": "L20_CU13", "test.gpu_count": "1"},
+        "//conditions:default": {},
+    }),
 )
 
 py_test (

@@ -1,5 +1,6 @@
 load("@arch_config//:arch_select.bzl", "cuda13_test_exec_properties", "cuda13_x86_test_gpu", "torch_deps")
 load("//:def.bzl", "copts")
+load("//bazel:defs.bzl", "runfiles_alias")
 load("@rules_cc//cc:defs.bzl", cuda13_cc_test = "cc_test")
 
 [
@@ -126,7 +127,7 @@ cc_binary(
 
 py_library(
     name = "cuda_graph_test_utils",
-    srcs = ["cuda_graph_test_utils.py"],
+    srcs = ["cuda_graph_test_utils.py", "single_group_kv_cache.py"],
     deps = [
         "//rtp_llm/models_py:utils",
         "//rtp_llm/test/model_test/test_util",
@@ -140,10 +141,10 @@ py_test(
         "cuda_graph_decode_padding.py",
     ],
     data = [
-        ":test_cuda_graph_runner",
         "//:th_transformer",
     ],
     deps = [
+        ":cuda_graph_test_runner",
         ":cuda_graph_test_utils",
         "//rtp_llm/test/model_test/test_util",
     ],
@@ -164,10 +165,10 @@ py_test(
         "cuda_graph_prefill.py",
     ],
     data = [
-        ":test_cuda_graph_runner",
         "//:th_transformer",
     ],
     deps = [
+        ":cuda_graph_test_runner",
         ":cuda_graph_test_utils",
         "//rtp_llm/test/model_test/test_util",
     ],
@@ -194,10 +195,10 @@ py_test(
     name = "cuda_graph_tagged_cache_test",
     srcs = ["cuda_graph_tagged_cache_test.py"],
     data = [
-        ":test_cuda_graph_runner",
         "//:th_transformer",
     ],
     deps = [
+        ":cuda_graph_test_runner",
         ":cuda_graph_test_utils",
         "//rtp_llm/models_py:modules",
         "//rtp_llm/test/model_test/test_util",
@@ -239,10 +240,10 @@ py_test(
     srcs = ["cuda_graph_tagged_cache_test.py"],
     args = ["TestCudaGraphTaggedCache.test_dirty_capture_failure_is_fail_closed"],
     data = [
-        ":test_cuda_graph_runner",
         "//:th_transformer",
     ],
     deps = [
+        ":cuda_graph_test_runner",
         ":cuda_graph_test_utils",
         "//rtp_llm/models_py:modules",
         "//rtp_llm/test/model_test/test_util",
@@ -371,11 +372,16 @@ py_test(
     exec_properties = {"gpu": "MI308X-ROCM7"},
 )
 
-# Supply the existing lazy facade and its actual shared library in Bazel runfiles.
+runfiles_alias(
+    name = "cuda_graph_test_binding",
+    src = ":test_cuda_graph_runner",
+    runfile_path = "rtp_llm/libs/test/libtest_cuda_graph_runner.so",
+)
+
 py_library(
     name = "cuda_graph_test_runner",
     srcs = ["cuda_graph_test_runner.py"],
-    data = [":test_cuda_graph_runner"],
+    data = [":cuda_graph_test_binding"],
     imports = ["."],
     visibility = ["//visibility:public"],
 )
