@@ -1,5 +1,6 @@
 {
   "decode": {
+    "CACHE_STORE_TCP_WORKER_QUEUE_SIZE": "16384",
     "CC": "/opt/rh/gcc-toolset-13/root/usr/bin/gcc",
     "CONCURRENCY_LIMIT": "64",
     "CP_ROTATE_METHOD": "PREFILL_CP",
