@@ -10,6 +10,7 @@ import org.flexlb.cache.match.localstandby.LocalStandbyCacheManager;
 import org.flexlb.cache.match.localstandby.LocalStandbyCacheMatchProvider;
 import org.flexlb.cache.match.localstandby.LocalStandbyComparisonService;
 import org.flexlb.cache.match.localsync.LocalSyncCacheMatchProvider;
+import org.flexlb.cache.match.sglang.SglangKvEventCacheMatchProvider;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.CacheMatchConfiguration;
 import org.flexlb.dao.cache.HostCacheMatch;
@@ -39,18 +40,19 @@ public class CacheMatchQueryOrchestrator {
     private final LocalStandbyComparisonService comparisonService;
     private final CacheMetricsReporter cacheMetricsReporter;
     private final CacheMatchConfiguration configuration;
+    private final SglangKvEventCacheMatchProvider sglangProvider;
     private final AtomicLong nextKvcmWarningNanos = new AtomicLong(Long.MIN_VALUE);
 
     @Autowired
-    public CacheMatchQueryOrchestrator(
-            LocalSyncCacheMatchProvider localSyncProvider,
-            KvcmCacheMatchProvider kvcmProvider,
-            LocalStandbyCacheMatchProvider localStandbyProvider,
-            LocalStandbyCacheManager localStandbyCacheManager,
-            CacheMatchFailoverManager failoverManager,
-            LocalStandbyComparisonService comparisonService,
-            CacheMetricsReporter cacheMetricsReporter,
-            CacheMatchConfiguration configuration) {
+    public CacheMatchQueryOrchestrator(LocalSyncCacheMatchProvider localSyncProvider,
+                                       KvcmCacheMatchProvider kvcmProvider,
+                                       LocalStandbyCacheMatchProvider localStandbyProvider,
+                                       LocalStandbyCacheManager localStandbyCacheManager,
+                                       CacheMatchFailoverManager failoverManager,
+                                       LocalStandbyComparisonService comparisonService,
+                                       CacheMetricsReporter cacheMetricsReporter,
+                                       CacheMatchConfiguration configuration,
+                                       SglangKvEventCacheMatchProvider sglangProvider) {
         this.localSyncProvider = localSyncProvider;
         this.kvcmProvider = kvcmProvider;
         this.localStandbyProvider = localStandbyProvider;
@@ -59,11 +61,30 @@ public class CacheMatchQueryOrchestrator {
         this.comparisonService = comparisonService;
         this.cacheMetricsReporter = cacheMetricsReporter;
         this.configuration = configuration;
+        this.sglangProvider = sglangProvider;
         log.info("Cache match query orchestrator initialized: source={}", effectiveSource());
     }
 
     public CacheMatchResult findMatchingEngines(CacheMatchQuery query) {
         long startTimeNs = System.nanoTime();
+        if (configuration.getSglangKvEvents() == null) {
+            return queryRoutingSource(query, startTimeNs);
+        }
+        if (!configuration.getSglangKvEvents().isShadow()) {
+            Map<Long, HostCacheMatch> matches = sglangProvider.findMatchingWorkers(query);
+            return new CacheMatchResult(Map.of(), CacheMatchSource.SGLANG_KV_EVENTS, elapsedUs(startTimeNs),
+                    query.blockSize(), !matches.isEmpty(), matches);
+        }
+        CacheMatchResult baseline = queryRoutingSource(query, startTimeNs);
+        try {
+            return baseline.withSglangMatches(sglangProvider.findMatchingWorkers(query));
+        } catch (RuntimeException error) {
+            log.warn("SGLang KV event shadow query failed; requestId={}", query.requestId(), error);
+            return baseline;
+        }
+    }
+
+    private CacheMatchResult queryRoutingSource(CacheMatchQuery query, long startTimeNs) {
         if (!configuration.isKvcmEnabled()) {
             return queryLocalSync(query, startTimeNs);
         }
@@ -99,6 +120,9 @@ public class CacheMatchQueryOrchestrator {
     }
 
     public CacheMatchSource effectiveSource() {
+        if (configuration.getSglangKvEvents() != null && !configuration.getSglangKvEvents().isShadow()) {
+            return CacheMatchSource.SGLANG_KV_EVENTS;
+        }
         if (!configuration.isKvcmEnabled()) {
             return CacheMatchSource.LOCAL_SYNC;
         }

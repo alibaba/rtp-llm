@@ -26,13 +26,12 @@ public class CacheMatchConfiguration {
     private final boolean localSyncEnabled;
     private final boolean localStandbyEnabled;
     private final boolean autoSwitchEnabled;
+    private final SglangKvEventsConfig sglangKvEvents;
 
     @Autowired
-    public CacheMatchConfiguration(
-            ModelMetaConfig modelMetaConfig,
-            ConfigService configService) {
+    public CacheMatchConfiguration(ModelMetaConfig modelMetaConfig, ConfigService configService) {
         this(modelMetaConfig, configService.loadBalanceConfig());
-        if (kvcmEnabled) {
+        if (kvcmEnabled && sglangKvEvents == null) {
             configService.addUpdateListener(this::applyRuntimeConfigUpdate);
         }
     }
@@ -41,14 +40,17 @@ public class CacheMatchConfiguration {
         this.serviceRoutes = List.copyOf(modelMetaConfig.getServiceRoutes());
         this.kvcmServiceRoute = resolveKvcmServiceRoute(serviceRoutes);
         this.kvcmConfig = kvcmServiceRoute == null ? null : kvcmServiceRoute.getKvcm();
-        this.kvcmEnabled = flexlbConfig.isKvcmAndStandbyEnabled();
+        CacheMatchingConfig matching = flexlbConfig.getCacheMatching();
+        this.sglangKvEvents = matching instanceof SglangKvEventsConfig events ? events : null;
+        CacheMatchingConfig routingConfig =
+                sglangKvEvents != null && sglangKvEvents.isShadow() ? sglangKvEvents.getShadowBaseline() : matching;
+        this.kvcmEnabled = routingConfig instanceof KvcmCacheMatchingConfig;
         if (kvcmEnabled && kvcmConfig == null) {
-            throw new IllegalStateException(
-                    "FLEXLB_CONFIG cacheMatching.type=" + flexlbConfig.getKvcmAndStandbyConfig().getType()
-                            + " requires MODEL_SERVICE_CONFIG kvcm topology");
+            throw new IllegalStateException("FLEXLB_CONFIG cacheMatching.type=" + routingConfig.getType()
+                    + " requires MODEL_SERVICE_CONFIG kvcm topology");
         }
-        this.kvcmRuntimeConfig = kvcmEnabled ? flexlbConfig.getKvcmAndStandbyConfig() : null;
-        this.localSyncEnabled = !kvcmEnabled;
+        this.kvcmRuntimeConfig = kvcmEnabled ? (KvcmCacheMatchingConfig) routingConfig : null;
+        this.localSyncEnabled = routingConfig.getType() == CacheMatchMode.LOCAL_SYNC;
         this.localStandbyEnabled = kvcmEnabled;
         this.localStandbyConfig = kvcmEnabled
                 ? kvcmRuntimeConfig.getLocalStandby()
@@ -63,7 +65,7 @@ public class CacheMatchConfiguration {
      * the freshly deserialized instance safely visible to routing threads.
      */
     private void applyRuntimeConfigUpdate(FlexlbConfig config) {
-        if (config.getCacheMatching().getType() == CacheMatchMode.LOCAL_SYNC) {
+        if (!config.isKvcmAndStandbyEnabled()) {
             log.warn("Ignored runtime cacheMatching.type change; activating another cache match "
                     + "mode requires a restart");
             return;
@@ -83,7 +85,14 @@ public class CacheMatchConfiguration {
     }
 
     public CacheMatchMode getConfiguredMode() {
-        return kvcmEnabled ? kvcmRuntimeConfig.getType() : CacheMatchMode.LOCAL_SYNC;
+        return sglangKvEvents == null ? getRoutingMode() : CacheMatchMode.SGLANG_KV_EVENTS;
+    }
+
+    public CacheMatchMode getRoutingMode() {
+        if (kvcmEnabled) {
+            return kvcmRuntimeConfig.getType();
+        }
+        return localSyncEnabled ? CacheMatchMode.LOCAL_SYNC : CacheMatchMode.SGLANG_KV_EVENTS;
     }
 
     private ServiceRoute resolveKvcmServiceRoute(List<ServiceRoute> routes) {
@@ -100,6 +109,11 @@ public class CacheMatchConfiguration {
                 "Cache match configuration initialized: configuredMode={}, kvcmEnabled={}, "
                         + "localSyncEnabled={}, localStandbyEnabled={}, autoSwitchEnabled={}",
                 getConfiguredMode(), kvcmEnabled, localSyncEnabled, localStandbyEnabled, autoSwitchEnabled);
+        if (sglangKvEvents != null) {
+            log.info("SGLang KV events: shadow={}, routingMode={}, publishPort={}, replayPort={}, topic={}",
+                    sglangKvEvents.isShadow(), getRoutingMode(), sglangKvEvents.getPublishPort(),
+                    sglangKvEvents.getReplayPort(), sglangKvEvents.getTopic());
+        }
         if (kvcmEnabled) {
             log.info("KVCM cache matching configuration: serviceId={}, address={}, namespace={}, "
                             + "requestTimeoutMs={}, leaderRefreshIntervalMs={}, "

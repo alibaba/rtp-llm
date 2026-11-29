@@ -3,6 +3,7 @@ package org.flexlb.sync.synchronizer;
 import io.micrometer.core.instrument.util.NamedThreadFactory;
 import org.flexlb.cache.match.CacheAwareService;
 import org.flexlb.cache.match.localsync.DynamicCacheIntervalService;
+import org.flexlb.config.CacheMatchConfiguration;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.config.ModelMetaConfig;
@@ -40,6 +41,7 @@ public final class MasterEngineSynchronizer {
     private final WorkerDirectory workerDirectory;
     private final EngineHealthReporter engineHealthReporter;
     private final FlexlbConfig flexlbConfig;
+    private final boolean cacheStatusPollEnabled;
     private final EngineGrpcService engineGrpcService;
     private final CacheAwareService cacheAwareService;
     private final DynamicCacheIntervalService cacheIntervalService;
@@ -58,12 +60,14 @@ public final class MasterEngineSynchronizer {
                                     ModelMetaConfig modelMetaConfig,
                                     CacheAwareService cacheAwareService,
                                     DynamicCacheIntervalService cacheIntervalService,
-                                    ConfigService configService) {
+                                    ConfigService configService,
+                                    CacheMatchConfiguration cacheMatchConfiguration) {
 
         this.workerAddressService = workerAddressService;
         this.engineHealthReporter = engineHealthReporter;
         this.workerDirectory = workerDirectory;
         this.flexlbConfig = configService.loadBalanceConfig();
+        this.cacheStatusPollEnabled = cacheMatchConfiguration.isLocalSyncEnabled();
         this.engineGrpcService = engineGrpcService;
         this.cacheAwareService = cacheAwareService;
         this.cacheIntervalService = cacheIntervalService;
@@ -123,7 +127,7 @@ public final class MasterEngineSynchronizer {
                 engineSyncExecutor.submit(new EngineSyncRunner(modelName, workerDirectory, workerAddressService,
                         statusCheckExecutor, engineHealthReporter, engineGrpcService, roleType, cacheAwareService,
                         cacheIntervalService, syncRequestTimeoutMs, syncCount, syncEngineStatusInterval,
-                        flexlbConfig.isKvcmAndStandbyEnabled(),
+                        !cacheStatusPollEnabled,
                         flexlbConfig.getWorkerRegistry().getCacheStatus().isFullSnapshotDebugMode(),
                         statusStaleAfterUs));
             }

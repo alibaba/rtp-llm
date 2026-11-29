@@ -75,8 +75,15 @@ public final class CacheHitFeedbackTracker {
                 result.querySucceeded() ? predictedHitTokens : -1,
                 kvcm, match == null ? 0 : CacheMatchResult.matchedTokens(match.localMatchBlocks(), blockSize, inputTokens),
                 match == null ? 0 : CacheMatchResult.matchedTokens(match.globalMatchBlocks(), blockSize, inputTokens), 0, 0);
+        HostCacheMatch eventMatch = result.sglangMatch(worker);
+        CacheHitComparisonResult.CachePrediction eventPrediction =
+                eventMatch == null
+                        ? null
+                        : new CacheHitComparisonResult.CachePrediction(
+                                CacheMatchResult.matchedTokens(eventMatch.localMatchBlocks(), blockSize, inputTokens),
+                                -1, -1);
         predictions.put(new Key(worker.getGenerationId(), role, requestId), new Prediction(seed,
-                comparisonService.captureComparison(requestId, role), theoryHitTokens));
+                comparisonService.captureComparison(requestId, role), theoryHitTokens, eventPrediction));
     }
 
     List<CompletableFuture<CacheHitComparisonResult>> observe(WorkerStatus worker,
@@ -142,9 +149,12 @@ public final class CacheHitFeedbackTracker {
                         actualAvailable ? task.prefixLength() : -1,
                         actualAvailable && seed.predictedHitTokens() >= 0
                                 ? task.prefixLength() - seed.predictedHitTokens() : -1);
-                results.add(comparison.apply(feedback).thenCombine(
-                        prediction.theoryHitTokens.copy().completeOnTimeout(null, 1, TimeUnit.SECONDS),
-                        CacheHitComparisonResult::withTheoryHitTokens));
+                results.add(comparison.apply(feedback)
+                        .thenApply(result -> prediction.eventPrediction == null
+                                ? result
+                                : result.withSglangEventPrediction(prediction.eventPrediction))
+                        .thenCombine(prediction.theoryHitTokens.copy().completeOnTimeout(null, 1, TimeUnit.SECONDS),
+                                CacheHitComparisonResult::withTheoryHitTokens));
             }
         }
         if (telemetry == null) {
@@ -207,15 +217,18 @@ public final class CacheHitFeedbackTracker {
     private static final class Prediction {
         private final CacheHitFeedback seed;
         private final CompletableFuture<Long> theoryHitTokens;
+        private final CacheHitComparisonResult.CachePrediction eventPrediction;
         private final AtomicReference<Function<CacheHitFeedback, CompletableFuture<CacheHitComparisonResult>>> comparison;
         private final AtomicBoolean statusLogged = new AtomicBoolean();
 
         private Prediction(CacheHitFeedback seed,
                            Function<CacheHitFeedback, CompletableFuture<CacheHitComparisonResult>> comparison,
-                           CompletableFuture<Long> theoryHitTokens) {
+                           CompletableFuture<Long> theoryHitTokens,
+                           CacheHitComparisonResult.CachePrediction eventPrediction) {
             this.seed = seed;
             this.comparison = new AtomicReference<>(comparison);
             this.theoryHitTokens = theoryHitTokens;
+            this.eventPrediction = eventPrediction;
         }
     }
 }

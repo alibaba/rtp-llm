@@ -372,6 +372,25 @@ public final class FlexlbConfigValidator {
         if (cacheMatching.getType() == CacheMatchMode.LOCAL_SYNC) {
             return;
         }
+        if (cacheMatching instanceof SglangKvEventsConfig events) {
+            require(events.getPublishPort() > 0 && events.getPublishPort() <= 65535, "cacheMatching.publishPort",
+                    "must be a TCP port");
+            require(events.getReplayPort() > 0 && events.getReplayPort() <= 65535
+                    && events.getReplayPort() != events.getPublishPort(), "cacheMatching.replayPort",
+                    "must be a distinct TCP port");
+            require(events.getTopic() != null && !events.getTopic().isBlank(), "cacheMatching.topic",
+                    "must not be blank");
+            positive(events.getMaxBlocksPerWorker(), "cacheMatching.maxBlocksPerWorker");
+            positive(events.getReconcileIntervalMs(), "cacheMatching.reconcileIntervalMs");
+            positive(events.getReplayTimeoutMs(), "cacheMatching.replayTimeoutMs");
+            require(events.getShadowBaseline() != null
+                    && events.getShadowBaseline().getType() != CacheMatchMode.SGLANG_KV_EVENTS,
+                    "cacheMatching.shadowBaseline", "must use an existing cache matching mode");
+            if (events.isShadow()) {
+                validateCacheMatching(events.getShadowBaseline());
+            }
+            return;
+        }
         KvcmCacheMatchingConfig kvcm = (KvcmCacheMatchingConfig) cacheMatching;
         positive(kvcm.getRequestTimeoutMs(), "cacheMatching.requestTimeoutMs");
         positive(kvcm.getLeaderRefreshIntervalMs(),

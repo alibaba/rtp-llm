@@ -65,8 +65,9 @@ class ConfigServiceTest {
         for (CacheMatchMode type : CacheMatchMode.values()) {
             FlexlbConfig config = ConfigTestFixtures.parse("{\"cacheMatching\":{\"type\":\"" + type + "\"}}");
             assertEquals(type, config.getCacheMatching().getType());
-            assertEquals(type != CacheMatchMode.LOCAL_SYNC, config.isKvcmAndStandbyEnabled());
-            if (type != CacheMatchMode.LOCAL_SYNC) {
+            boolean kvcmMode = type == CacheMatchMode.KVCM || type == CacheMatchMode.LOCAL_STANDBY;
+            assertEquals(kvcmMode, config.isKvcmAndStandbyEnabled());
+            if (kvcmMode) {
                 assertSame(config.getCacheMatching(), config.getKvcmAndStandbyConfig());
             }
 

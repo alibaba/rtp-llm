@@ -41,6 +41,7 @@ import static org.flexlb.constant.MetricConstant.CACHE_MATCH_STANDBY_FALLBACK_QP
 import static org.flexlb.constant.MetricConstant.CACHE_REQUEST_TOTAL;
 import static org.flexlb.constant.MetricConstant.CACHE_ROUTING_CANDIDATE_MAX_HIT_TOKENS;
 import static org.flexlb.constant.MetricConstant.CACHE_ROUTING_SELECTED_MATCH_HIT_TOKENS;
+import static org.flexlb.constant.MetricConstant.CACHE_SGLANG_EVENT_WORKERS;
 import static org.flexlb.constant.MetricConstant.CACHE_THEORY_EVICT_AGE_MS_SUM;
 import static org.flexlb.constant.MetricConstant.CACHE_THEORY_EVICT_COUNT;
 import static org.flexlb.constant.MetricConstant.CACHE_THEORY_HIT_COUNT;
@@ -127,6 +128,7 @@ public class CacheMetricsReporter {
         monitor.register(CACHE_REQUEST_TOTAL, FlexMetricType.QPS);
         monitor.register(CACHE_LOCAL_STANDBY_CAPACITY_REJECTED_QPS, FlexMetricType.QPS, FlexPriorityType.NORMAL);
         monitor.register(CACHE_LOCAL_STANDBY_MAPPING_COUNT, FlexMetricType.GAUGE);
+        monitor.register(CACHE_SGLANG_EVENT_WORKERS, FlexMetricType.GAUGE);
         monitor.register(CACHE_MATCH_ACTIVE_SOURCE, FlexMetricType.GAUGE, FlexPriorityType.NORMAL);
         monitor.register(CACHE_MATCH_SOURCE_CHANGE_QPS, FlexMetricType.QPS, FlexPriorityType.NORMAL);
         monitor.register(CACHE_MATCH_STANDBY_FALLBACK_QPS, FlexMetricType.QPS, FlexPriorityType.NORMAL);
@@ -263,6 +265,11 @@ public class CacheMetricsReporter {
 
     public void reportLocalStandbyMappingCount(long mappingCount) {
         monitor.report(CACHE_LOCAL_STANDBY_MAPPING_COUNT, mappingCount);
+    }
+
+    public void reportSglangEventWorkers(long registered, long ready) {
+        monitor.report(CACHE_SGLANG_EVENT_WORKERS, FlexMetricTags.of("state", "registered"), registered);
+        monitor.report(CACHE_SGLANG_EVENT_WORKERS, FlexMetricTags.of("state", "ready"), ready);
     }
 
     public void reportActiveCacheMatchSource(CacheMatchSource source) {

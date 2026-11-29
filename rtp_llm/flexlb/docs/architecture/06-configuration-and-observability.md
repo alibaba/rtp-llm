@@ -245,11 +245,23 @@ UniConfig / Nacos 的 v3 部分更新示例：
 - `serviceDiscovery`：connect/read timeout、poll interval 与连接池运行参数。
   持续空结果保留已有地址，不按空结果次数或持续时间撤销 worker。
 - `cacheMatching`：默认 `KVCM`，要求 `MODEL_SERVICE_CONFIG.kvcm` 提供定位信息。
-  支持 `LOCAL_SYNC` / `KVCM` / `LOCAL_STANDBY`；KVCM 和 LOCAL_STANDBY 共用查询、健康、远端命中
+  支持 `LOCAL_SYNC` / `KVCM` / `LOCAL_STANDBY` / `SGLANG_KV_EVENTS`。KVCM 和 LOCAL_STANDBY 共用查询、健康、远端命中
   （`medium` / `topKHostCount` / `backendTypes`）和 Local Standby 参数。
   使用 Worker 本地同步缓存时显式设置 `cacheMatching.type=LOCAL_SYNC`。
   Java 配置接口通过 `getType()` 提供模式；`isKvcmAndStandbyEnabled()` 对 KVCM 和 LOCAL_STANDBY
   返回 true，`getKvcmAndStandbyConfig()` 提供这两个模式共用的参数。
+  `SGLANG_KV_EVENTS` 启动时读取 `publishPort`（5557）、`replayPort`（5558）、
+  `topic`（`sglang-kv`）、`maxBlocksPerWorker`（250000）、
+  `reconcileIntervalMs`（1000）和 `replayTimeoutMs`（5000）。
+  默认 `shadow=true`，`shadowBaseline` 填原路由的 `cacheMatching` 对象，省略时沿用 `LOCAL_SYNC`。
+  `shadow=false` 启用事件选路，可移除该服务的 `MODEL_SERVICE_CONFIG.kvcm` 和
+  `workerRegistry.cacheStatus` 覆盖项。模式和订阅参数变更需要重启 Master。
+  Prefill SGLang 通过 `--kv-events-config` 设置
+  `{"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558","topic":"sglang-kv"}`。
+  适用范围是单独立缓存实例和无 LoRA、无 cache salt 的纯文本前缀。
+  `app.cache.sglang.event.workers` 上报注册与可预测 worker 数。
+  `app.cache.hit.comparison.sglang.event.predicted.tokens` 上报选中 Prefill 的预测命中，
+  `app.cache.hit.comparison.sglang.event.delta.tokens` 上报实际命中减去预测命中。
 - `optimizer`：启用开关和服务发现轮询间隔。
 - `consistency`：`NONE` / `ZOOKEEPER` tagged union；ZooKeeper 分支拥有连接和 master
   刷新参数。

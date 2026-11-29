@@ -1,6 +1,7 @@
 package org.flexlb.cache.domain;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonPropertyOrder;
 import org.flexlb.dao.master.WorkerIdentity;
@@ -12,28 +13,51 @@ import org.flexlb.dao.master.WorkerIdentity;
  * @param workerIdentity worker identity providing the routing/PV identity
  *                       {@code ip:port@engineIndex}; omitted from PV JSON itself
  */
-@JsonPropertyOrder({
-        "event", "requestId", "source", "role", "group", "worker", "state", "inputTokens",
-        "actualHitTokens", "theoryHitTokens", "kvcmPrediction", "localSyncPrediction", "localStandbyPrediction"
-})
-public record CacheHitComparisonResult(
-        String event,
-        String requestId,
-        String source,
-        String role,
-        String group,
-        @JsonIgnore WorkerIdentity workerIdentity,
-        String state,
-        long inputTokens,
-        long actualHitTokens,
-        Long theoryHitTokens,
-        CachePrediction kvcmPrediction,
-        CachePrediction localSyncPrediction,
-        CachePrediction localStandbyPrediction) {
+@JsonPropertyOrder({"event", "requestId", "source", "role", "group", "worker", "state", "inputTokens",
+        "actualHitTokens", "theoryHitTokens", "kvcmPrediction", "localSyncPrediction", "localStandbyPrediction",
+        "sglangEventPrediction"})
+public record CacheHitComparisonResult(String event,
+                                       String requestId,
+                                       String source,
+                                       String role,
+                                       String group,
+                                       @JsonIgnore WorkerIdentity workerIdentity,
+                                       String state,
+                                       long inputTokens,
+                                       long actualHitTokens,
+                                       Long theoryHitTokens,
+                                       CachePrediction kvcmPrediction,
+                                       CachePrediction localSyncPrediction,
+                                       CachePrediction localStandbyPrediction,
+                                       @JsonInclude(JsonInclude.Include.NON_NULL) CachePrediction sglangEventPrediction) {
+
+    public CacheHitComparisonResult(String event,
+                                    String requestId,
+                                    String source,
+                                    String role,
+                                    String group,
+                                    WorkerIdentity workerIdentity,
+                                    String state,
+                                    long inputTokens,
+                                    long actualHitTokens,
+                                    Long theoryHitTokens,
+                                    CachePrediction kvcmPrediction,
+                                    CachePrediction localSyncPrediction,
+                                    CachePrediction localStandbyPrediction) {
+        this(event, requestId, source, role, group, workerIdentity, state, inputTokens, actualHitTokens,
+                theoryHitTokens, kvcmPrediction, localSyncPrediction, localStandbyPrediction, null);
+    }
 
     public CacheHitComparisonResult withTheoryHitTokens(Long tokens) {
-        return new CacheHitComparisonResult(event, requestId, source, role, group, workerIdentity, state,
-                inputTokens, actualHitTokens, tokens, kvcmPrediction, localSyncPrediction, localStandbyPrediction);
+        return new CacheHitComparisonResult(event, requestId, source, role, group, workerIdentity, state, inputTokens,
+                actualHitTokens, tokens, kvcmPrediction, localSyncPrediction, localStandbyPrediction,
+                sglangEventPrediction);
+    }
+
+    public CacheHitComparisonResult withSglangEventPrediction(CachePrediction prediction) {
+        return new CacheHitComparisonResult(event, requestId, source, role, group, workerIdentity, state, inputTokens,
+                actualHitTokens, theoryHitTokens, kvcmPrediction, localSyncPrediction, localStandbyPrediction,
+                prediction);
     }
 
     /** Routing/PV identity in {@code ip:port@engineIndex} format. */

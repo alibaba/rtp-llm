@@ -38,7 +38,7 @@ public class CacheMatchFailoverManager {
                                      ConfigService configService) {
         this.autoSwitchEnabled = configuration.isAutoSwitchEnabled();
         this.kvcmEnabled = configuration.isKvcmEnabled();
-        this.configuredMode = configuration.getConfiguredMode();
+        this.configuredMode = configuration.getRoutingMode();
         this.kvcmGrpcClient = kvcmGrpcClient;
         this.cacheMetricsReporter = cacheMetricsReporter;
         CacheMatchSource initialSource = CacheMatchSource.valueOf(configuredMode.name());
@@ -47,14 +47,15 @@ public class CacheMatchFailoverManager {
         if (kvcmEnabled) {
             this.kvcmGrpcClient.setHealthSnapshotListener(ignored -> updateFromKvcmHealth());
             updateFromKvcmHealth();
-            configService.addUpdateListener(this::updateConfiguredMode);
+            if (configuration.getSglangKvEvents() == null) {
+                configService.addUpdateListener(this::updateConfiguredMode);
+            }
         }
     }
 
     private synchronized void updateConfiguredMode(FlexlbConfig config) {
         CacheMatchMode type = config.getCacheMatching().getType();
-        if (type == CacheMatchMode.LOCAL_SYNC) {
-            // LOCAL_SYNC uses components selected at startup, so switching to it requires a restart.
+        if (!config.isKvcmAndStandbyEnabled()) {
             return;
         }
         if (type == configuredMode) {

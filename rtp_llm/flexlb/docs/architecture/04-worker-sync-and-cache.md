@@ -189,12 +189,25 @@ cache 版本做增量；响应恒更新 KV token 总量，版本更新时把 `ca
 逻辑 `ip:httpPort@index`。KVCM 对 N=1 worker 兼容旧 physical `ip:httpPort` key：logical key
 未命中时才回退查询 physical key；N>1 或非 KVCM source 仍要求 exact match，无法匹配时按零命中忽略。
 
+### SGLang 原生 KV 事件
+
+- `SglangKvEventCacheMatchProvider` 使用 WorkerDirectory 的 PREFILL 状态建立订阅，每个 worker
+  generation 维护独立的 `block hash → block size` 表。每个 IP 只支持一个独立缓存实例。
+  请求通过既有的 `sglang_sha256` keys 逐块匹配，从第一个未命中的块停止。
+- JeroMQ 连接 SGLang 原生 PUB 和 replay ROUTER，MessagePack 解码 GPU 的
+  `BlockStored`、`BlockRemoved` 和 `AllBlocksCleared`。缓存表仅存 hash 和 block size。
+- 初次订阅先连接实时流，再请求回放。回放从序列 0 或 `AllBlocksCleared` 起连续才可供查询。
+  遇到序列跳跃，通过 replay 补齐缺失批次。定期 replay 捕获没有后续实时事件的尾部缺失。
+  回放缺失、断连或超出块数上限会撤下该 worker 的预测，路由继续按现有耗时和容量流程运行。
+- shadow 使用原策略结果选路，SGLang 预测随请求关联到选中的 Prefill worker generation，
+  由 WorkerStatus 的有效 prefix length 反馈对照。active 将已同步 worker 的本地命中数交给
+  现有 Prefill 评分逻辑。
+
 ### KVCM（外部 KV Cache Manager）
 
 - 开关：`FLEXLB_CONFIG.cacheMatching.type=KVCM` 或 `LOCAL_STANDBY`；`MODEL_SERVICE_CONFIG.kvcm` 只提供
-  KVCM address/namespace/port/discovery 定位信息；
-  `CacheMatchConfiguration` 推导不变量 **`localSyncEnabled = !kvcmEnabled`、
-  `localStandbyEnabled = kvcmEnabled`**。
+  KVCM address/namespace/port/discovery 定位信息。
+  `CacheMatchConfiguration` 根据实际参与选路的模式启用 GetCacheStatus 或 KVCM 相关组件。
 - `KvcmGrpcClient`（flexlb-grpc）：向 KVCM **leader** 发 `GetHostCacheState`
   （namespace = `deploymentName_blockSize`，QueryType 按 worker `kvCacheGroupMode` 映射
   QT_PREFIX_MATCH / QT_PREFIX_MATCH_WITH_MAMBA），响应 `HostCacheMatch{host_ip_port, local,

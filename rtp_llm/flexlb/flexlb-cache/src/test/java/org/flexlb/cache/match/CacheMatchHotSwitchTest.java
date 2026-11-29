@@ -200,7 +200,7 @@ class CacheMatchHotSwitchTest {
             healthUpdate = healthCaptor.getValue();
             orchestrator = new CacheMatchQueryOrchestrator(mock(LocalSyncCacheMatchProvider.class), kvcmProvider,
                     standbyProvider, mock(LocalStandbyCacheManager.class), manager,
-                    mock(LocalStandbyComparisonService.class), reporter, configuration);
+                    mock(LocalStandbyComparisonService.class), reporter, configuration, null);
         }
 
         private void switchTo(String mode) {

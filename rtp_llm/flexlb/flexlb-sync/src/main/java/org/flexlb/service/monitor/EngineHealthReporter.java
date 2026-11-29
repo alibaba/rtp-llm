@@ -48,6 +48,8 @@ import static org.flexlb.constant.MetricConstant.CACHE_HIT_COMPARISON_KVCM_LOCAL
 import static org.flexlb.constant.MetricConstant.CACHE_HIT_COMPARISON_KVCM_PREDICTED_TOKENS;
 import static org.flexlb.constant.MetricConstant.CACHE_HIT_COMPARISON_LOCAL_STANDBY_DELTA_RATIO;
 import static org.flexlb.constant.MetricConstant.CACHE_HIT_COMPARISON_LOCAL_STANDBY_DELTA_TOKENS;
+import static org.flexlb.constant.MetricConstant.CACHE_HIT_COMPARISON_SGLANG_EVENT_DELTA_TOKENS;
+import static org.flexlb.constant.MetricConstant.CACHE_HIT_COMPARISON_SGLANG_EVENT_PREDICTED_TOKENS;
 import static org.flexlb.constant.MetricConstant.CACHE_KEY_SIZE;
 import static org.flexlb.constant.MetricConstant.CACHE_STATUS_CHECK_FAIL;
 import static org.flexlb.constant.MetricConstant.CACHE_STATUS_CHECK_SUCCESS_PERIOD;
@@ -226,6 +228,10 @@ public class EngineHealthReporter {
                 FlexMetricType.COUNTER, FlexPriorityType.NORMAL);
         this.monitor.register(CACHE_HIT_COMPARISON_KVCM_PREDICTED_TOKENS,
                 FlexMetricType.COUNTER, FlexPriorityType.NORMAL);
+        this.monitor.register(CACHE_HIT_COMPARISON_SGLANG_EVENT_PREDICTED_TOKENS, FlexMetricType.COUNTER,
+                FlexPriorityType.NORMAL);
+        this.monitor.register(CACHE_HIT_COMPARISON_SGLANG_EVENT_DELTA_TOKENS, FlexMetricType.GAUGE,
+                FlexPriorityType.NORMAL);
         this.monitor.register(CACHE_HIT_COMPARISON_INPUT_TOKENS,
                 FlexMetricType.COUNTER, FlexPriorityType.NORMAL);
         this.monitor.register(CACHE_HIT_COMPARISON_DELTA_TOKENS,
@@ -693,6 +699,7 @@ public class EngineHealthReporter {
         CacheHitComparisonResult.CachePrediction kvcmPrediction = comparison.kvcmPrediction();
         CacheHitComparisonResult.CachePrediction localSyncPrediction = comparison.localSyncPrediction();
         CacheHitComparisonResult.CachePrediction localStandbyPrediction = comparison.localStandbyPrediction();
+        CacheHitComparisonResult.CachePrediction sglangPrediction = comparison.sglangEventPrediction();
         String metricIp = worker != null && Objects.equals(worker.getWorkerIdentity(), comparison.workerIdentity())
                 ? worker.getMetricIpPort() : comparison.worker();
         FlexMetricTags tags = FlexMetricTags.of(
@@ -705,6 +712,7 @@ public class EngineHealthReporter {
             case KVCM -> kvcmPrediction;
             case LOCAL_SYNC -> localSyncPrediction;
             case LOCAL_STANDBY -> localStandbyPrediction;
+                    case SGLANG_KV_EVENTS -> sglangPrediction;
         };
         long inputTokens = comparison.inputTokens();
         RoleType role = RoleType.valueOf(comparison.role());
@@ -731,6 +739,10 @@ public class EngineHealthReporter {
             cacheMetricsReporter.reportLocalStandbyPrediction(
                     role, metricIp, localStandbyPrediction.predictedHitTokens(), inputTokens);
         }
+        if (sglangPrediction != null) {
+            monitor.report(CACHE_HIT_COMPARISON_SGLANG_EVENT_PREDICTED_TOKENS, tags,
+                    sglangPrediction.predictedHitTokens());
+        }
         if (comparison.actualHitTokens() < 0) {
             return;
         }
@@ -743,6 +755,10 @@ public class EngineHealthReporter {
         if (sourcePrediction != null) {
             monitor.report(CACHE_HIT_COMPARISON_DELTA_TOKENS, tags,
                     comparison.actualHitTokens() - sourcePrediction.predictedHitTokens());
+        }
+        if (sglangPrediction != null) {
+            monitor.report(CACHE_HIT_COMPARISON_SGLANG_EVENT_DELTA_TOKENS, tags,
+                    comparison.actualHitTokens() - sglangPrediction.predictedHitTokens());
         }
         if (kvcmPrediction != null && kvcmPrediction.localPredictionTokens() >= 0) {
             monitor.report(CACHE_HIT_COMPARISON_KVCM_LOCAL_DELTA_TOKENS, tags,

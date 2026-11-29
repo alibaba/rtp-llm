@@ -41,7 +41,7 @@ public class EngineGrpcClient implements EngineAddressResolver.Listener {
     private final GrpcChannelFactory channelFactory;
     private final GrpcChannelPool<EngineChannelKey> channelPool;
     private final GrpcReporter grpcReporter;
-    private final boolean kvcmEnabled;
+    private final boolean cacheStatusPollingDisabled;
     private final long enqueueTimeoutMillis;
 
     public EngineGrpcClient(
@@ -53,16 +53,16 @@ public class EngineGrpcClient implements EngineAddressResolver.Listener {
     }
 
     @Autowired
-    public EngineGrpcClient(
-            EngineAddressResolver addressResolver,
-            GrpcChannelFactory channelFactory,
-            GrpcReporter grpcReporter,
-            CacheMatchConfiguration cacheMatchConfiguration,
-            @Value("${flexlb.engine-grpc.enqueue-timeout-ms:5000}") long enqueueTimeoutMillis) {
+    public EngineGrpcClient(EngineAddressResolver addressResolver,
+                            GrpcChannelFactory channelFactory,
+                            GrpcReporter grpcReporter,
+                            CacheMatchConfiguration cacheMatchConfiguration,
+                            @Value("${flexlb.engine-grpc.enqueue-timeout-ms:5000}") long enqueueTimeoutMillis) {
         this.channelFactory = channelFactory;
         this.channelPool = new GrpcChannelPool<>(key -> channelFactory.create(key.target()));
         this.grpcReporter = grpcReporter;
-        this.kvcmEnabled = cacheMatchConfiguration.isKvcmEnabled();
+        this.cacheStatusPollingDisabled = cacheMatchConfiguration.isKvcmEnabled()
+                || cacheMatchConfiguration.getSglangKvEvents() != null && !cacheMatchConfiguration.isLocalSyncEnabled();
         if (enqueueTimeoutMillis <= 0L) {
             throw new IllegalArgumentException("enqueueTimeoutMillis must be positive");
         }
@@ -82,7 +82,7 @@ public class EngineGrpcClient implements EngineAddressResolver.Listener {
             String ip = host.getIp();
             activeIps.add(ip);
             for (ServiceType serviceType : ServiceType.values()) {
-                if (kvcmEnabled && serviceType.isCacheStatusService()) {
+                if (cacheStatusPollingDisabled && serviceType.isCacheStatusService()) {
                     continue;
                 }
                 int port = serviceType.isStatusService()

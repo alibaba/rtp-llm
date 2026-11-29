@@ -14,8 +14,8 @@ import java.util.Set;
 public final class FlexlbConfigMerger {
 
     private static final String FLEXLB_CONFIG = "FLEXLB_CONFIG";
-    private static final Set<String> REPLACE_ON_TYPE_CHANGE_PATHS = Set.of(
-            "cacheMatching", "consistency", "scheduler.ordering", "scheduler.decision");
+    private static final Set<String> REPLACE_ON_TYPE_CHANGE_PATHS = Set.of("cacheMatching",
+            "cacheMatching.shadowBaseline", "consistency", "scheduler.ordering", "scheduler.decision");
 
     private FlexlbConfigMerger() {}
 

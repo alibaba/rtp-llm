@@ -22,6 +22,33 @@ import static org.mockito.Mockito.when;
 class CacheMatchConfigurationTest {
 
     @Test
+    void sglangShadowUsesConfiguredRoutingBaseline() {
+        FlexlbConfig config = ConfigTestFixtures.parse("""
+                {"cacheMatching":{"type":"SGLANG_KV_EVENTS","shadowBaseline":{"type":"KVCM"}}}
+                """);
+        CacheMatchConfiguration configuration =
+                new CacheMatchConfiguration(modelMetaConfig(route("service-1", true)), config);
+
+        assertEquals(CacheMatchMode.SGLANG_KV_EVENTS, configuration.getConfiguredMode());
+        assertEquals(CacheMatchMode.KVCM, configuration.getRoutingMode());
+        assertTrue(configuration.isKvcmEnabled());
+        assertTrue(configuration.getSglangKvEvents().isShadow());
+    }
+
+    @Test
+    void activeSglangDoesNotRequireKvcmTopologyOrPollCacheStatus() {
+        FlexlbConfig config = ConfigTestFixtures.parse("""
+                {"cacheMatching":{"type":"SGLANG_KV_EVENTS","shadow":false}}
+                """);
+        CacheMatchConfiguration configuration =
+                new CacheMatchConfiguration(modelMetaConfig(route("service-1", false)), config);
+
+        assertEquals(CacheMatchMode.SGLANG_KV_EVENTS, configuration.getRoutingMode());
+        assertFalse(configuration.isKvcmEnabled());
+        assertFalse(configuration.isLocalSyncEnabled());
+    }
+
+    @Test
     void defaultsToKvcmAndRequiresTopology() {
         FlexlbConfig config = ConfigTestFixtures.parse("{}");
         CacheMatchConfiguration configuration =

@@ -11,9 +11,12 @@ import org.flexlb.cache.match.localstandby.LocalStandbyCacheManager;
 import org.flexlb.cache.match.localstandby.LocalStandbyCacheMatchProvider;
 import org.flexlb.cache.match.localstandby.LocalStandbyComparisonService;
 import org.flexlb.cache.match.localsync.LocalSyncCacheMatchProvider;
+import org.flexlb.cache.match.sglang.SglangKvEventCacheMatchProvider;
 import org.flexlb.cache.telemetry.CacheMetricsReporter;
 import org.flexlb.config.CacheMatchConfiguration;
+import org.flexlb.config.SglangKvEventsConfig;
 import org.flexlb.dao.cache.HostCacheMatch;
+import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -44,6 +47,7 @@ class CacheMatchQueryOrchestratorTest {
             mock(LocalSyncCacheMatchProvider.class);
     private final KvcmCacheMatchProvider kvcmProvider = mock(KvcmCacheMatchProvider.class);
     private final CacheMatchConfiguration configuration = mock(CacheMatchConfiguration.class);
+    private final SglangKvEventCacheMatchProvider sglangProvider = mock(SglangKvEventCacheMatchProvider.class);
     private final LocalStandbyCacheMatchProvider localStandbyProvider =
             mock(LocalStandbyCacheMatchProvider.class);
     private final LocalStandbyCacheManager localStandbyCacheManager =
@@ -56,6 +60,43 @@ class CacheMatchQueryOrchestratorTest {
             mock(CacheMetricsReporter.class);
     private final CacheMatchQuery query = new CacheMatchQuery(
             "request-1", List.of(11L, 22L), 2192L, RoleType.PREFILL, "default");
+
+    @Test
+    void sglangShadowMatchesNeverReplaceBaselineRoutingMatches() {
+        SglangKvEventsConfig events = new SglangKvEventsConfig();
+        WorkerStatus worker = WorkerStatus.createDiscovered(RoleType.PREFILL, "default", "127.0.0.1", 80, 81, "site");
+        HostCacheMatch baseline = HostCacheMatch.local(1);
+        HostCacheMatch eventMatch = HostCacheMatch.local(2);
+        when(configuration.getSglangKvEvents()).thenReturn(events);
+        when(sglangProvider.findMatchingWorkers(query)).thenReturn(Map.of(worker.getGenerationId(), eventMatch));
+        when(localSyncProvider.findMatchingEngines(query.requestId(), query.blockCacheKeys(), query.blockSize(),
+                query.roleType(), query.group())).thenReturn(Map.of(worker.getLogicalIpPort(), baseline));
+
+        CacheMatchResult result = orchestrator().findMatchingEngines(query);
+
+        assertEquals(CacheMatchSource.LOCAL_SYNC, result.source());
+        assertEquals(baseline, result.hostMatch(worker));
+        assertEquals(eventMatch, result.sglangMatch(worker));
+    }
+
+    @Test
+    void sglangActiveMatchesAreLimitedToTheQueriedWorkerGeneration() {
+        SglangKvEventsConfig events = new SglangKvEventsConfig();
+        events.setShadow(false);
+        WorkerStatus worker = WorkerStatus.createDiscovered(RoleType.PREFILL, "default", "127.0.0.1", 80, 81, "site");
+        WorkerStatus replacement =
+                WorkerStatus.createDiscovered(RoleType.PREFILL, "default", "127.0.0.1", 80, 81, "site");
+        HostCacheMatch eventMatch = HostCacheMatch.local(2);
+        when(configuration.getSglangKvEvents()).thenReturn(events);
+        when(sglangProvider.findMatchingWorkers(query)).thenReturn(Map.of(worker.getGenerationId(), eventMatch));
+
+        CacheMatchResult result = orchestrator().findMatchingEngines(query);
+
+        assertEquals(CacheMatchSource.SGLANG_KV_EVENTS, result.source());
+        assertEquals(eventMatch, result.hostMatch(worker));
+        assertNull(result.hostMatch(replacement));
+        verifyNoMoreInteractions(localSyncProvider, kvcmProvider);
+    }
 
     @Test
     void invalidLocalStandbyBlockSizeReturnsFailedQueryWithoutInvokingProvider() {
@@ -328,15 +369,9 @@ class CacheMatchQueryOrchestratorTest {
     }
 
     private CacheMatchQueryOrchestrator orchestrator() {
-        return new CacheMatchQueryOrchestrator(
-                localSyncProvider,
-                kvcmProvider,
-                localStandbyProvider,
-                localStandbyCacheManager,
-                failoverManager,
-                comparisonService,
-                cacheMetricsReporter,
-                configuration);
+        return new CacheMatchQueryOrchestrator(localSyncProvider, kvcmProvider, localStandbyProvider,
+                localStandbyCacheManager, failoverManager, comparisonService, cacheMetricsReporter, configuration,
+                sglangProvider);
     }
 
     private CacheMatchQuery standbyQuery() {

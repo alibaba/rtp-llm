@@ -7,6 +7,7 @@ import org.flexlb.cache.domain.CacheMatchResult;
 import org.flexlb.cache.domain.CacheMatchSource;
 import org.flexlb.cache.match.localstandby.LocalStandbyComparisonService;
 import org.flexlb.config.ConfigService;
+import org.flexlb.dao.cache.HostCacheMatch;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.TaskPhase;
@@ -45,9 +46,11 @@ class CacheHitFeedbackTrackerTest {
         when(comparisonService.captureComparison("healthy", RoleType.PREFILL))
                 .thenReturn(feedback -> CompletableFuture.completedFuture(comparison(worker)));
         CacheHitFeedbackTracker tracker = new CacheHitFeedbackTracker(comparisonService, configService);
+        CacheMatchResult baseline = new CacheMatchResult(Map.of(), CacheMatchSource.KVCM, 0, 64)
+                .withSglangMatches(Map.of(worker.getGenerationId(), HostCacheMatch.local(1)));
         for (String requestId : List.of("broken", "healthy")) {
             tracker.track(requestId, RoleType.PREFILL, "default", worker,
-                    100, 0, CacheMatchResult.empty(CacheMatchSource.KVCM), CompletableFuture.completedFuture(null));
+                    100, 0, baseline, CompletableFuture.completedFuture(null));
         }
         WorkerStatus.TaskTelemetry telemetry = new WorkerStatus.TaskTelemetry(
                 true, 1, 2, 3, 4, 5, 0, 6, 0, 0, 0, 0, 0, 0, 0);
@@ -66,6 +69,7 @@ class CacheHitFeedbackTrackerTest {
 
         assertEquals(1, results.size());
         assertTrue(results.getFirst().isDone());
+        assertEquals(64, results.getFirst().join().sglangEventPrediction().predictedHitTokens());
         Cache<?, ?> associations = assertInstanceOf(Cache.class, ReflectionTestUtils.getField(tracker, "predictions"));
         associations.cleanUp();
         assertEquals(0, associations.estimatedSize(), "A failed Finished callback must also release its association");

@@ -13,12 +13,20 @@ import java.util.Map;
  * and has one {@link HostCacheMatch} containing the raw local/global block counts. KVCM responses
  * from legacy single-engine deployments can use the physical {@code ip:port} identity.
  */
-public record CacheMatchResult(
-        Map<String, HostCacheMatch> hostMatches,
-        CacheMatchSource source,
-        long queryTimeUs,
-        long blockSize,
-        boolean querySucceeded) {
+public record CacheMatchResult(Map<String, HostCacheMatch> hostMatches,
+                               CacheMatchSource source,
+                               long queryTimeUs,
+                               long blockSize,
+                               boolean querySucceeded,
+                               Map<Long, HostCacheMatch> sglangMatches) {
+
+    public CacheMatchResult(Map<String, HostCacheMatch> hostMatches,
+                            CacheMatchSource source,
+                            long queryTimeUs,
+                            long blockSize,
+                            boolean querySucceeded) {
+        this(hostMatches, source, queryTimeUs, blockSize, querySucceeded, Map.of());
+    }
 
     public CacheMatchResult(Map<String, HostCacheMatch> hostMatches, CacheMatchSource source,
                             long queryTimeUs, long blockSize) {
@@ -31,6 +39,14 @@ public record CacheMatchResult(
 
     public static CacheMatchResult failed(CacheMatchSource source, long queryTimeUs) {
         return new CacheMatchResult(Collections.emptyMap(), source, queryTimeUs, 0, false);
+    }
+
+    public CacheMatchResult withSglangMatches(Map<Long, HostCacheMatch> matches) {
+        return new CacheMatchResult(hostMatches, source, queryTimeUs, blockSize, querySucceeded, matches);
+    }
+
+    public HostCacheMatch sglangMatch(WorkerStatus worker) {
+        return worker != null && worker.isActiveGeneration() ? sglangMatches.get(worker.getGenerationId()) : null;
     }
 
     public static long matchedTokens(double matchBlocks, long blockSize, long inputTokens) {
@@ -59,6 +75,9 @@ public record CacheMatchResult(
      * when no exact logical match exists. Multi-engine workers require an exact logical match.
      */
     public HostCacheMatch hostMatch(WorkerStatus workerStatus) {
+        if (source == CacheMatchSource.SGLANG_KV_EVENTS) {
+            return sglangMatch(workerStatus);
+        }
         if (workerStatus == null) {
             return null;
         }

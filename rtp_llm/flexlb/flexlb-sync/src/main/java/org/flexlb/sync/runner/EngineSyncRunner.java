@@ -55,7 +55,7 @@ public class EngineSyncRunner implements Runnable {
 
     private final Long syncEngineStatusInterval;
 
-    private final boolean kvcmEnabled;
+    private final boolean cacheStatusPollDisabled;
 
     private final boolean cacheFullSnapshotDebugMode;
 
@@ -94,7 +94,7 @@ public class EngineSyncRunner implements Runnable {
                             long syncRequestTimeoutMs,
                             LongAdder syncCount,
                             Long syncEngineStatusInterval,
-                            boolean kvcmEnabled,
+                            boolean cacheStatusPollDisabled,
                             boolean cacheFullSnapshotDebugMode,
                             long statusStaleAfterUs) {
 
@@ -110,7 +110,7 @@ public class EngineSyncRunner implements Runnable {
         this.syncRequestTimeoutMs = syncRequestTimeoutMs;
         this.syncCount = syncCount;
         this.syncEngineStatusInterval = syncEngineStatusInterval;
-        this.kvcmEnabled = kvcmEnabled;
+        this.cacheStatusPollDisabled = cacheStatusPollDisabled;
         this.cacheFullSnapshotDebugMode = cacheFullSnapshotDebugMode;
         if (statusStaleAfterUs <= 0L) {
             throw new IllegalArgumentException(
@@ -208,8 +208,8 @@ public class EngineSyncRunner implements Runnable {
                     logger.debug("Skip status check for worker: {}, previous request in progress", workerIpPort);
                 }
 
-                WorkerStatus.PollLease cachePollLease = kvcmEnabled
-                        ? null : workerStatus.tryBeginCachePoll();
+                WorkerStatus.PollLease cachePollLease =
+                        cacheStatusPollDisabled ? null : workerStatus.tryBeginCachePoll();
                 if (cachePollLease != null) {
                     boolean handedOff = false;
                     try {

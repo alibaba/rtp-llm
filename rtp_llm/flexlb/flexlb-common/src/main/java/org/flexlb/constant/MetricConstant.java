@@ -401,6 +401,11 @@ public class MetricConstant {
      */
     public static final String CACHE_HIT_COMPARISON_KVCM_PREDICTED_TOKENS =
             "app.cache.hit.comparison.kvcm.predicted.tokens";
+    public static final String CACHE_HIT_COMPARISON_SGLANG_EVENT_PREDICTED_TOKENS =
+            "app.cache.hit.comparison.sglang.event.predicted.tokens";
+    public static final String CACHE_HIT_COMPARISON_SGLANG_EVENT_DELTA_TOKENS =
+            "app.cache.hit.comparison.sglang.event.delta.tokens";
+    public static final String CACHE_SGLANG_EVENT_WORKERS = "app.cache.sglang.event.workers";
     /**
      * Accumulated input tokens from requests with valid cache-hit feedback.
      */

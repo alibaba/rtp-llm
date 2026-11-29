@@ -127,7 +127,7 @@ class CacheHitFeedbackFlowTest {
                 .thenReturn(Map.of(worker.getLogicalIpPort(), new HostCacheMatch(2, 6)));
         when(failover.activeSource()).thenReturn(CacheMatchSource.KVCM);
         var query = new CacheMatchQueryOrchestrator(mock(LocalSyncCacheMatchProvider.class), kvcm, standby,
-                mock(LocalStandbyCacheManager.class), failover, comparison, cacheMetrics, cacheConfig);
+                mock(LocalStandbyCacheManager.class), failover, comparison, cacheMetrics, cacheConfig, null);
         cache = new CacheAwareService(cacheMetrics, query, new CacheHitFeedbackTracker(comparison, configs),
                 mock(CacheMetadataUpdateOrchestrator.class));
         EngineGrpcClient engineClient = mock(EngineGrpcClient.class);
