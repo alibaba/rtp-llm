@@ -1,4 +1,4 @@
-"""Exact-host denylist for multimodal HTTP downloads."""
+"""Domain configuration for multimodal HTTP downloads."""
 
 import json
 import os
@@ -23,10 +23,8 @@ def _hostname(host: str) -> str:
     return unquote_unreserved(host).lower().rstrip(".")
 
 
-@lru_cache(maxsize=1)
-def _parse_domains(raw: str) -> frozenset[str]:
+def parse_download_domains(entries: object, field: str) -> frozenset[str]:
     try:
-        entries = json.loads(raw)
         if not isinstance(entries, list):
             raise ValueError
         hosts = set()
@@ -52,26 +50,38 @@ def _parse_domains(raw: str) -> frozenset[str]:
         return frozenset(hosts)
     except ValueError as error:
         raise ValueError(
-            f"{_ENV} expects a JSON list of hostnames or HTTP(S) origins, "
+            f"{field} expects a JSON list of hostnames or HTTP(S) origins, "
             'e.g. ["https://web.archive.org/"]'
         ) from error
 
 
+@lru_cache(maxsize=1)
+def _parse_blocked_domains(raw: str) -> frozenset[str]:
+    try:
+        entries = json.loads(raw)
+    except ValueError as error:
+        raise ValueError(f"{_ENV} expects a JSON list of domains") from error
+    return parse_download_domains(entries, _ENV)
+
+
 def blocked_download_domains() -> frozenset[str]:
-    return _parse_domains(os.environ.get(_ENV) or "[]")
+    return _parse_blocked_domains(os.environ.get(_ENV) or "[]")
 
 
-def _check_url(url: str, hosts: frozenset[str]) -> None:
+def download_url_host(url: str) -> str:
     match = _AUTHORITY.match(url.lstrip())
     if match is None:
-        return
+        return ""
     try:
-        host = _hostname(parse_url("http://" + match[1]).host or "")
+        return _hostname(parse_url("http://" + match[1]).host or "")
     except ValueError as error:
         raise FtRuntimeException(
             ExceptionType.MM_WRONG_FORMAT_ERROR, "Invalid multimodal download URL"
         ) from error
-    if host in hosts:
+
+
+def _check_url(url: str, hosts: frozenset[str]) -> None:
+    if download_url_host(url) in hosts:
         raise FtRuntimeException(
             ExceptionType.MM_WRONG_FORMAT_ERROR, "Multimodal download domain is blocked"
         )

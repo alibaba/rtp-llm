@@ -156,7 +156,7 @@ class MediaNetwork:
         req.cache_key = hashlib.sha256(
             headers_text.encode() + b"\0" + url.encode()
         ).hexdigest()
-        if self.proxy_for is not None and (proxy := self.proxy_for(region)):
+        if self.proxy_for is not None and (proxy := self.proxy_for(region, url)):
             req.proxy = proxy
             req.proxy_headers = self.proxy_headers
         via_proxy = bool(req.proxy)
