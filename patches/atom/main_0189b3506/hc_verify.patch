@@ -24,23 +24,24 @@
          self.hidden_size = hidden_size
          self.hc_count = hc_count
          self.hc_dim = hc_count * hidden_size
-@@ -152,6 +162,15 @@
+@@ -152,6 +162,16 @@
              self.block_inject_weight.weight.data = fused[rank:]
          self.fused_w_cat = fused
          self.fused_rank = rank
 +        self._verify_up_weight = None
++        from atom.utils import is_mi308x
 +        weight = self.input_mix_weight_up.weight
 +        if (self._verify_project is not None and self.block_inject_weight is not None
-+                and os.getenv("RTP_LLM_ROCM_HC_PTPC_UP") == "1"
++                and os.getenv("ROLE_TYPE", "").upper() != "PREFILL"
 +                and weight.shape == (10240, 320) and weight.dtype == torch.bfloat16
-+                and weight.is_cuda and torch.cuda.get_device_properties(weight.device).gcnArchName.split(":")[0] == "gfx942"):
++                and is_mi308x(weight.device)):
 +            from atom.model_ops.qwen4_exp.packed_hc_verify import pack_verify_weight
 +
 +            self._verify_up_weight = pack_verify_weight(weight)
  
      def mix_fused(
          self,
-@@ -207,8 +226,21 @@
+@@ -207,8 +227,21 @@
              hyper_input, self.hc_norm.weight, eps, self.hc_count, block_out, raw_prev
          )
          rank = self.fused_rank
@@ -64,7 +65,7 @@
          up = tgemm.mm(gate, w_up, otype=gate.dtype)
          quantized = None
          if quant_dtype is None:
-@@ -218,7 +250,6 @@
+@@ -218,7 +251,6 @@
                  normed, up, self.hc_count, quant_dtype
              )
              quantized = (mixed_q, mixed_scale)
