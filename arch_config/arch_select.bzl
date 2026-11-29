@@ -166,8 +166,8 @@ def whl_deps():
             # source upstream is download.pytorch.org/whl/cu130).
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
-            # CI-built DeepGEMM: opt_glm5 with isolated SM120 GEMMs.
-            "deep_gemm==2.8.0+122e18b.cu132",
+            # Keep this wheel in sync with the CUDA 13 x86 lock for NVFP4 scale layout conversion.
+            "deep_gemm @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep_gemm/deep_gemm-2.8.2+522942a.cu132-cp310-cp310-linux_x86_64.whl#sha256=806896fa0e88c5c50f5f02bc1c0c72983506a9bc079bed4d6829b184e7e83957",
             "flash-mla==1.0.0+9241ae3",
             "deep-ep==2.1.0+a56d615",
             "fast-hadamard-transform==1.1.0+e7706fa.cu132.torch2.11.cxx11abitrue",
