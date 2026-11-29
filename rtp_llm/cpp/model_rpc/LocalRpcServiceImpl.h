@@ -15,6 +15,16 @@ class LocalRpcServiceImpl: public RpcService::Service {
 public:
     LocalRpcServiceImpl() {}
     virtual ~LocalRpcServiceImpl() {}
+    virtual void updateRuntimeEndpoints(const RuntimeConfig& runtime_config) {
+        if (local_server_) {
+            local_server_->updateRuntimeEndpoints(runtime_config);
+        }
+    }
+    void startServices() {
+        if (local_server_) {
+            local_server_->startServices();
+        }
+    }
     virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
                               py::object                                             mm_process_engine,
                               std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params) {
@@ -170,7 +180,7 @@ public:
     }
 
     std::shared_ptr<EngineBase> getEngine() const {
-        return local_server_->getEngine();
+        return local_server_ ? local_server_->getEngine() : nullptr;
     };
 
     std::shared_ptr<MultimodalProcessor> getMultimodalProcessor() const {

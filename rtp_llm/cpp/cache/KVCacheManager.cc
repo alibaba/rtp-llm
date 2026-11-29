@@ -113,6 +113,12 @@ KVCacheManager::~KVCacheManager() {
 // 初始化和配置相关
 
 bool KVCacheManager::init() {
+    return prepare() && startServices();
+}
+
+bool KVCacheManager::prepare() {
+    RTP_LLM_CHECK_WITH_INFO(!allocator_ && !coordinator_ && !metrics_reporter_thread_.joinable(),
+                            "KVCacheManager::prepare called more than once");
     RTP_LLM_CHECK_WITH_INFO(!config_.cache_specs.empty(), "cache specs must not be empty");
 
     auto shared_cache = std::make_shared<SharedBlockCache>();
@@ -158,13 +164,30 @@ bool KVCacheManager::init() {
     allocator_->setSharedBlockCache(shared_cache);
     RTP_LLM_CHECK_WITH_INFO(allocator_->init(), "KVCacheAllocator init failed");
 
+    initKVMemoryController();
+    return true;
+}
+
+void KVCacheManager::updateRuntimeEndpoints(const RuntimeConfig& runtime_config, const std::string& pod_ip) {
+    RTP_LLM_CHECK_WITH_INFO(!coordinator_, "cache endpoints can only be updated before services start");
+    runtime_config_.worker_addrs      = runtime_config.worker_addrs;
+    runtime_config_.worker_grpc_addrs = runtime_config.worker_grpc_addrs;
+    // This branch has no KVCM event publisher; its connector uses the runtime addresses above.
+    (void)pod_ip;
+}
+
+bool KVCacheManager::startServices() {
+    if (coordinator_) {
+        return true;
+    }
+    RTP_LLM_CHECK_WITH_INFO(allocator_ != nullptr, "KV cache must be prepared before services start");
+    initConnectorCoordinator();
+
     if (metrics_reporter_) {
         stop_.store(false, std::memory_order_relaxed);
         metrics_reporter_thread_ = std::thread(&KVCacheManager::reportMetricsLoop, this);
     }
 
-    initKVMemoryController();
-    initConnectorCoordinator();
     return true;
 }
 

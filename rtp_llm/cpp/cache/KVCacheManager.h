@@ -41,6 +41,12 @@ public:
 
     // 初始化和配置相关
     bool init();
+    bool prepare();
+    bool startServices();
+    void updateRuntimeEndpoints(const RuntimeConfig& runtime_config, const std::string& pod_ip);
+    bool initialized() const {
+        return allocator_ != nullptr;
+    }
 
     const CacheConfig& cacheConfig() const;
     const CacheConfig& getMTPModuleCacheConfig(int mtp_module_id) const;
@@ -80,6 +86,9 @@ public:
         int block_index, int layer_id, KVCacheRegionName region_name, int partition_count, int partition_id) const;
 
     CacheLayerLayout allLayerCacheBase() const;
+    std::vector<torch::Tensor> gpuCacheTensors() const {
+        return allocator_ ? allocator_->gpuCacheTensors() : std::vector<torch::Tensor>{};
+    }
 
     // for main model; it's too hack for mtp module, but we need to keep it for now
     CacheLayerLayout getMainModelCacheLayerLayout() const;
@@ -182,7 +191,7 @@ private:
     const kmonitor::MetricsReporterPtr metrics_reporter_;
     const KVCacheConfig                kv_cache_config_;
     const ParallelismConfig            parallelism_config_;
-    const RuntimeConfig                runtime_config_;
+    RuntimeConfig                      runtime_config_;
     const SpeculativeExecutionConfig   sp_config_;
     const PDSepConfig                  pd_sep_config_;
     const CacheStoreConfig             cache_store_config_;

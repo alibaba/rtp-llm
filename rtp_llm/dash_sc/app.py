@@ -15,7 +15,7 @@ import signal
 import threading
 import time
 import traceback
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 from rtp_llm.config.engine_config import derive_grammar_compile_threads
 from rtp_llm.config.grammar_tokenizer_info import (
@@ -43,6 +43,7 @@ from rtp_llm.openai.renderer_factory import ChatRendererFactory
 from rtp_llm.openai.renderers.custom_renderer import RendererParams
 from rtp_llm.ops import TaskType
 from rtp_llm.server.backend_rpc_server_visitor import create_backend_rpc_server_visitor
+from rtp_llm.utils.scr.template_utils import register_server_config_template_hook
 
 _PROXY_MODE_ENV_KEY = "DASH_SC_GRPC_PROXY_MODE"
 _FORWARD_ENV_KEY = "DASH_SC_GRPC_FORWARD_ADDR"
@@ -395,29 +396,16 @@ def _derive_stop_word_ids_list(
 class DashScApp:
     """Self-contained lifecycle for a per-rank DashSc gRPC server.
 
-    Startup order (``start``):
-      1. Pick mode from ``DASH_SC_GRPC_PROXY_MODE`` (proxy if true,
-         inference otherwise). Inference mode additionally builds
-         ``ModelConfig`` + ``BackendRPCServerVisitor``; proxy mode skips both
-         since it only needs service discovery plus an outbound channel cache.
-      2. In inference mode, build ``ModelConfig`` / tokenizer / servicer before
-         loop startup. In proxy mode, initialize the servicer on the gRPC owner
-         loop for a consistent async lifecycle.
-      3. Spin up a dedicated asyncio loop in a background thread — same loop
-         hosts the aio gRPC server AND backend ``enqueue`` coroutines, so the
-         request path never leaves this loop.
-      4. Construct the proxy servicer on that loop when in proxy mode.
-      5. Wait for every DashSc worker to finish initialization at the shared
-         bind barrier.
-      6. Call ``self._grpc_server.start_on_loop`` (schedules start on the
-         loop and blocks the main thread until bind succeeds or raises).
-      7. Notify the parent via the pipe, then block the main thread waiting on
-         SIGTERM/SIGINT.
+    Startup prepares model/tokenizer state and registers metrics, then waits at
+    the local bind barrier and optional checkpoint barrier. Once released, it
+    creates discovery clients, the enqueue loop, grammar workers and servicer,
+    binds gRPC, notifies the parent, and waits for shutdown.
     """
 
     def __init__(self, py_env_configs: PyEnvConfigs):
         self.py_env_configs = py_env_configs
         self.server_config = py_env_configs.server_config
+        register_server_config_template_hook(py_env_configs)
         self.dash_sc_grpc_config = py_env_configs.dash_sc_grpc_config
 
         self._enqueue_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -556,7 +544,25 @@ class DashScApp:
         except Exception as e:
             logging.warning("[DashScApp] servicer cleanup failed: %s", e, exc_info=True)
 
-    def start(self, ready_pipe_writer=None, bind_barrier=None) -> None:
+    def start(
+        self,
+        ready_pipe_writer=None,
+        bind_barrier=None,
+        on_ready: Optional[Callable[[], None]] = None,
+        on_prebind: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Start the gRPC server and block on the process service loop.
+
+        ``on_prebind`` runs after local process initialization and the local
+        bind barrier, but before the network listener is created.  It is used
+        by the SCR template path to make the control-plane barrier the last
+        startup gate before serving.
+
+        ``on_ready`` runs after ``start_on_loop`` has successfully bound the
+        gRPC endpoint, but before this method enters its shutdown wait.  The
+        callback is deliberately here (rather than in the launcher after
+        ``start``) because ``start`` is a blocking, main-thread lifecycle.
+        """
         servicer: Any = None
         try:
             port = self.server_config.dash_sc_grpc_server_port
@@ -575,12 +581,6 @@ class DashScApp:
                     embedding_config=self.py_env_configs.embedding_config,
                     quantization_config=self.py_env_configs.quantization_config,
                     render_config=self.py_env_configs.render_config,
-                )
-
-                backend_visitor = create_backend_rpc_server_visitor(
-                    py_env_configs=self.py_env_configs,
-                    model_config=model_config,
-                    source_role="dash",
                 )
 
                 base_tok = TokenizerFactory.create(
@@ -618,15 +618,50 @@ class DashScApp:
                 derive_grammar_compile_threads(
                     grammar_config, self.py_env_configs.parallelism_config
                 )
+
+            # Register py_rtp_* metrics so ``grpc_metrics``' kmonitor.report
+            # calls find their metric objects. Idempotent — matches FrontendServer.__init__
+            # so dashboards/alerts see gRPC and HTTP paths under the same metric family
+            # (split via the ``protocol`` tag ``grpc_metrics`` injects).
+            kmonitor.init()
+
+            _wait_for_bind_barrier(
+                bind_barrier,
+                self.server_config.rank_id,
+                self.server_config.frontend_server_id,
+            )
+            if on_prebind is not None:
+                on_prebind()
+            # Restore resumes here with repaired identity. Create serving
+            # workers and their threads only after the checkpoint barrier.
+            loop = self._start_enqueue_loop()
+            if is_proxy:
+                fut = asyncio.run_coroutine_threadsafe(
+                    _create_proxy_servicer_on_loop(
+                        rank_id=self.server_config.rank_id,
+                        server_id=self.server_config.frontend_server_id,
+                    ),
+                    loop,
+                )
+                try:
+                    servicer = fut.result(timeout=_PROXY_SERVICER_STARTUP_TIMEOUT_S)
+                except BaseException:
+                    fut.cancel()
+                    raise
+            else:
+                backend_visitor = create_backend_rpc_server_visitor(
+                    py_env_configs=self.py_env_configs,
+                    model_config=model_config,
+                    source_role="dash",
+                )
+
                 grammar_validator = None
                 if (
                     model_config.task_type == TaskType.LANGUAGE_MODEL
                     and grammar_config.grammar_backend.strip().lower() == "xgrammar"
                 ):
                     grammar_validator = GrammarValidator(
-                        build_model_grammar_tokenizer_info_json(
-                            base_tok, model_config
-                        ),
+                        build_model_grammar_tokenizer_info_json(base_tok, model_config),
                         grammar_config,
                         self.py_env_configs.grammar_admission_config,
                     )
@@ -644,33 +679,6 @@ class DashScApp:
                     repetition_monitor_config=repetition_monitor_config,
                     grammar_validator=grammar_validator,
                 )
-
-            loop = self._start_enqueue_loop()
-            if is_proxy:
-                fut = asyncio.run_coroutine_threadsafe(
-                    _create_proxy_servicer_on_loop(
-                        rank_id=self.server_config.rank_id,
-                        server_id=self.server_config.frontend_server_id,
-                    ),
-                    loop,
-                )
-                try:
-                    servicer = fut.result(timeout=_PROXY_SERVICER_STARTUP_TIMEOUT_S)
-                except BaseException:
-                    fut.cancel()
-                    raise
-
-            # Register py_rtp_* metrics so ``grpc_metrics``' kmonitor.report
-            # calls find their metric objects. Idempotent — matches FrontendServer.__init__
-            # so dashboards/alerts see gRPC and HTTP paths under the same metric family
-            # (split via the ``protocol`` tag ``grpc_metrics`` injects).
-            kmonitor.init()
-
-            _wait_for_bind_barrier(
-                bind_barrier,
-                self.server_config.rank_id,
-                self.server_config.frontend_server_id,
-            )
             logging.info(
                 "[DashScApp] starting gRPC server rank_id=%s server_id=%s port=%s mode=%s",
                 self.server_config.rank_id,
@@ -689,6 +697,8 @@ class DashScApp:
                 rank_id=self.server_config.rank_id,
             )
             logging.info("[DashScApp] gRPC server bound on port %s", port)
+            if on_ready is not None:
+                on_ready()
         except BaseException as e:
             _abort_bind_barrier(bind_barrier)
             error_trace = traceback.format_exc()

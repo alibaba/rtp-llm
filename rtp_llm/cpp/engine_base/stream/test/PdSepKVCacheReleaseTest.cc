@@ -133,6 +133,9 @@ public:
 
 class MinimalEngine: public EngineBase {
 public:
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
     MinimalEngine(const EngineInitParams& params, std::shared_ptr<KVCacheManager> cache_manager): EngineBase(params) {
         resource_context_.cache_manager = std::move(cache_manager);
     }

@@ -72,6 +72,7 @@ py_library(
         "//rtp_llm:frontend",
         "//rtp_llm/metrics:metrics",
         "//rtp_llm:orjson",
+        "//rtp_llm:protobuf",
         "//rtp_llm:sentencepiece",
         "//rtp_llm:tiktoken",
         "//rtp_llm:utils",

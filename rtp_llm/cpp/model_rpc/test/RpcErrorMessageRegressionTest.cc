@@ -15,6 +15,9 @@ namespace {
 // execution is protected by the standard GPU test lock.
 class StatusTestEngine: public EngineBase {
 public:
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
     StatusTestEngine(): EngineBase(EngineInitParams{}) {}
     GenerateStreamPtr enqueue(const std::shared_ptr<GenerateInput>&) override {
         return nullptr;

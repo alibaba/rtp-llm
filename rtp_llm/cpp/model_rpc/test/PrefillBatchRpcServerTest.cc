@@ -20,6 +20,9 @@ namespace {
 
 class PartialEnqueueEngine: public EngineBase {
 public:
+    absl::Status startLoop() override {
+        return absl::OkStatus();
+    }
     // EngineBase requires a scheduler; this inert implementation keeps the
     // batch-enqueue tests focused on their per-context cancellation path.
     class NoopScheduler: public SchedulerBase {

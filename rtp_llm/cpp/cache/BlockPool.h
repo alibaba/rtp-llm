@@ -37,6 +37,12 @@ public:
     BlockCachePtr blockCache();
 
     MemoryType                 where() const;
+    std::vector<torch::Tensor> gpuCacheTensors() const {
+        if (cache_aligned_buffer_.defined() && cache_aligned_buffer_.is_cuda() && cache_aligned_buffer_.numel() > 0) {
+            return {cache_aligned_buffer_};
+        }
+        return {};
+    }
     std::vector<torch::Tensor> allLayerCacheBase() const;
     std::vector<torch::Tensor> allLayerScaleCacheBase() const;
 

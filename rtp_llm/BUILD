@@ -1,4 +1,5 @@
 package(default_visibility = ["//visibility:public"])
+exports_files(["BUILD"])
 load("@rules_python//python:packaging.bzl", "py_package", "py_wheel")
 # make different torch for different device when in compiling
 load("//bazel:defs.bzl", "upload_pkg", "copy_target_to", "upload_wheel", "rename_wheel", "rename_wheel_aarch64")
@@ -74,6 +75,7 @@ arch_with_version_dep = select({
 
 requirement(names = [
     "sentencepiece",
+    "requests",
     "transformers",
     "pynvml",
     "tiktoken",
@@ -155,6 +157,12 @@ py_library(
 )
 
 py_library(
+    name = "scr_lifecycle",
+    srcs = ["utils/scr/__init__.py", "utils/scr/lifecycle.py"],
+    visibility = ["//visibility:public"],
+)
+
+py_library(
     name = "utils",
     srcs = glob([
         "utils/**/*.py",
@@ -162,10 +170,15 @@ py_library(
         "utils/jit_cache_manager.py",
         "utils/jit_cache_store.py",
         "utils/warmup.py",
+        "utils/scr/__init__.py",
+        "utils/scr/lifecycle.py",
         "utils/test/*.py",
         "utils/test/**/*.py",
+        "utils/scr/test/*.py",
+        "utils/scr/test/**/*.py",
     ]),
     deps = [
+        ":scr_lifecycle",
         ":torch",
         ":safetensors",
         #":decord",
@@ -338,6 +351,7 @@ py_library(
     srcs = glob([
         "vipserver/*.py",
     ]),
+    deps = [":requests"],
 )
 
 filegroup(

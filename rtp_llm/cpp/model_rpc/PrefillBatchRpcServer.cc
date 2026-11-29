@@ -608,8 +608,15 @@ grpc::Status PrefillBatchRpcServer::init(const EngineInitParams&                
     if (!ret.ok()) {
         return ret;
     }
-    initThreadPools();
     return grpc::Status::OK;
+}
+
+void PrefillBatchRpcServer::startServices() {
+    if (services_started_) {
+        return;
+    }
+    PrefillRpcServer::startServices();
+    initThreadPools();
 }
 
 // ---------------------------------------------------------------------------

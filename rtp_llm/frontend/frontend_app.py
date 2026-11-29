@@ -6,7 +6,7 @@ import signal
 import socket
 import threading
 import time
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from anyio import CapacityLimiter
 from anyio.lowlevel import RunVar
@@ -26,9 +26,9 @@ from rtp_llm.config.log_config import get_log_path
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.uvicorn_config import get_uvicorn_logging_config
 from rtp_llm.distribute.distributed_server import (
+    get_frontend_world_info,
     get_global_tcp_store,
     get_global_world_info_from_store,
-    get_world_info,
 )
 from rtp_llm.embedding.embedding_type import TYPE_STR, EmbeddingType
 from rtp_llm.frontend.frontend_server import FrontendServer
@@ -44,6 +44,7 @@ from rtp_llm.openai.api_datatype import ChatCompletionRequest
 from rtp_llm.server.misc import format_exception
 from rtp_llm.utils.concurrency_controller import ConcurrencyException
 from rtp_llm.utils.grpc_client_wrapper import GrpcClientWrapper
+from rtp_llm.utils.scr.template_utils import register_server_config_template_hook
 from rtp_llm.utils.util import async_request_server
 from rtp_llm.utils.version_info import VersionInfo
 
@@ -291,6 +292,7 @@ class FrontendApp(object):
     ):
         self.py_env_configs = py_env_configs
         self.server_config = py_env_configs.server_config
+        register_server_config_template_hook(py_env_configs)
         self.frontend_server = FrontendServer(
             self.server_config.rank_id,
             self.server_config.frontend_server_id,
@@ -298,11 +300,59 @@ class FrontendApp(object):
         )
         self.shutdown_manager = FrontendShutdownManager()
         self.separated_frontend = separated_frontend
+        self._grpc_client: Optional[GrpcClientWrapper] = None
+
+        logging.info(
+            f"frontend app rank_id = {self.server_config.rank_id}, "
+            f"server_port = {self.server_config.server_port}, frontend_server_id = {self.server_config.frontend_server_id}"
+        )
+
+    @property
+    def grpc_client(self) -> GrpcClientWrapper:
+        if self._grpc_client is None:
+            raise RuntimeError("frontend gRPC client is not initialized")
+        return self._grpc_client
+
+    @grpc_client.setter
+    def grpc_client(self, client: Optional[GrpcClientWrapper]) -> None:
+        # Tests and embedders inject a client; start() builds it after on_prebind.
+        self._grpc_client = client
+
+    async def _wait_backend_health_ready_impl(self) -> None:
+        """Loop until backend gRPC health_check returns ok (used when PD 不分离)."""
+        if self.frontend_server.is_embedding:
+            return
+        timeout_s = 3600
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                response = await self.grpc_client.post_request("health_check", {})
+                if response.get("status") == "ok":
+                    logging.info(
+                        "Backend health_check ready, starting frontend rank_id=%s frontend_server_id=%s",
+                        self.server_config.rank_id,
+                        self.server_config.frontend_server_id,
+                    )
+                    return
+            except Exception as e:
+                logging.debug(
+                    "Backend not ready, starting frontend rank_id=%s frontend_server_id=%s: %s",
+                    self.server_config.rank_id,
+                    self.server_config.frontend_server_id,
+                    e,
+                )
+            await asyncio.sleep(1)
+        raise RuntimeError(
+            "Backend health_check did not become ready within %ds" % timeout_s
+        )
+
+    def _init_grpc_client(self) -> None:
+        py_env_configs = self.py_env_configs
 
         # DP addresses are serving route targets; lifecycle control must fan out
         # to every backend rank because sleep/wake_up is process-local.
         engine_config = EngineConfig.create(py_env_configs, nccl_comm_config=None)
-        world_info = get_world_info(
+        world_info = get_frontend_world_info(
             server_config=py_env_configs.server_config,
             distribute_config=py_env_configs.distribute_config,
             parallelism_config=py_env_configs.parallelism_config,
@@ -348,7 +398,7 @@ class FrontendApp(object):
                 parallelism_config=engine_config.parallelism_config,
             )
 
-        self.grpc_client = GrpcClientWrapper(
+        self._grpc_client = GrpcClientWrapper(
             self.server_config.rpc_server_port,
             dp_addresses=dp_addresses,
             client_config=client_config,
@@ -364,40 +414,28 @@ class FrontendApp(object):
             expected_control_address_count,
         )
 
-        logging.info(
-            f"frontend app rank_id = {self.server_config.rank_id}, "
-            f"server_port = {self.server_config.server_port}, frontend_server_id = {self.server_config.frontend_server_id}"
-        )
+    def start(
+        self,
+        on_ready: Optional[Callable[[], None]] = None,
+        on_prebind: Optional[Callable[[], None]] = None,
+    ):
+        """Start the HTTP server and block on its main-thread service loop.
 
-    async def _wait_backend_health_ready_impl(self) -> None:
-        """Loop until backend gRPC health_check returns ok (used when PD 不分离)."""
-        if self.frontend_server.is_embedding:
-            return
-        timeout_s = 3600
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            try:
-                response = await self.grpc_client.post_request("health_check", {})
-                if response.get("status") == "ok":
-                    logging.info(
-                        "Backend health_check ready, starting frontend rank_id=%s frontend_server_id=%s",
-                        self.server_config.rank_id,
-                        self.server_config.frontend_server_id,
-                    )
-                    return
-            except Exception as e:
-                logging.debug(
-                    "Backend not ready, starting frontend rank_id=%s frontend_server_id=%s: %s",
-                    self.server_config.rank_id,
-                    self.server_config.frontend_server_id,
-                    e,
-                )
-            await asyncio.sleep(1)
-        raise RuntimeError(
-            "Backend health_check did not become ready within %ds" % timeout_s
-        )
+        ``on_prebind`` runs after application initialization but before the
+        listening socket is created.  A checkpoint/template barrier belongs
+        here: the process must remain out of service until the control plane
+        releases the barrier.
 
-    def start(self):
+        ``on_ready`` is invoked by the ASGI startup hook, after the socket has
+        been bound and (for a colocated backend) the backend health check has
+        completed.  It must be installed before ``server.run``: this method
+        intentionally blocks and therefore callers cannot reliably run a
+        readiness callback after it returns.
+        """
+        self._on_ready = on_ready
+        if on_prebind is not None:
+            on_prebind()
+        self._init_grpc_client()
         self.frontend_server.start()
         app = self.create_app()
 
@@ -469,6 +507,9 @@ class FrontendApp(object):
                     self.frontend_server._global_controller.max_concurrency * 2
                 )
             )
+            on_ready = getattr(self, "_on_ready", None)
+            if on_ready is not None:
+                on_ready()
 
         def draining_response():
             reason = (

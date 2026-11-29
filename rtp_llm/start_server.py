@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager, nullcontext
 
 from rtp_llm.utils.time_util import timer_wrapper
 from rtp_llm.utils.util import str_to_bool
@@ -27,6 +28,16 @@ from rtp_llm.utils.process_manager import (
     DEFER_FIRST_SIGTERM_VALUE,
     ProcessManager,
 )
+from rtp_llm.utils.scr.template_utils import ScrParticipantManifest
+from rtp_llm.utils.scr.template_utils import (
+    arrive_scr_template_barrier as arrive_scr_checkpoint_barrier,
+)
+from rtp_llm.utils.scr.template_utils import (
+    build_scr_participant_manifest,
+    get_scr_barrier_return_time,
+    template_phase_active,
+)
+from rtp_llm.utils.signal_guard import ignore_sigpipe
 from rtp_llm.utils.warmup import configure_warmup
 
 setup_logging()
@@ -51,6 +62,100 @@ STARTUP_REAL_WARMUP_TOKEN_ID = 100
 
 class StartupRealWarmupAddressResolutionError(RuntimeError):
     pass
+
+
+def _build_scr_participant_manifest(
+    py_env_configs: PyEnvConfigs,
+) -> ScrParticipantManifest | None:
+    """Freeze the Epsilon quorum for all participating processes in this Pod.
+
+    Worker IDs are Pod-local. The controller must scope each rendezvous to a
+    single Pod, including when a deployment has multiple Pods.
+    """
+
+    # A feature-enabled normal serving process must not enter a template
+    # rendezvous or advertise participants before the controller selects a
+    # checkpoint/restore phase.
+    role = py_env_configs.role_config.role_type
+    # A standalone ViT Pod owns its own listeners and never enters Epsilon.
+    if role == RoleType.VIT or not template_phase_active():
+        return None
+
+    participants: list[tuple[str, object]] = [("start_server", "0")]
+    if role != RoleType.FRONTEND:
+        # ViT separation describes the deployment. Prefill and decode still
+        # own their LLM ranks. The backend dispatches from this frozen plan.
+        pc = py_env_configs.parallelism_config
+        local_world_size = pc.local_world_size
+        if (
+            local_world_size <= 0
+            or pc.world_size % local_world_size
+            or pc.world_rank % local_world_size
+            or not 0 <= pc.world_rank < pc.world_size
+        ):
+            raise ValueError("SCR backend ranks require aligned Pod topology")
+        if local_world_size > 1:
+            participants.append(("backend_manager", "0"))
+        for world_rank in range(pc.world_rank, pc.world_rank + local_world_size):
+            participants.append(("backend_rank", str(world_rank)))
+
+    frontend_specs = [
+        (rank, server_id)
+        for rank in _iter_serving_world_ranks(py_env_configs)
+        for server_id in range(py_env_configs.server_config.frontend_server_count)
+    ]
+    for rank, server_id in frontend_specs:
+        participants.append(("frontend", f"{rank}:{server_id}"))
+        participants.append(("dash_sc", f"{rank}:{server_id}"))
+
+    manifest = build_scr_participant_manifest(participants)
+    logging.info(
+        "sCR unified process manifest frozen: worker_num=%d participants=%s",
+        manifest.worker_num,
+        dict(manifest.participant_ids),
+    )
+    return manifest
+
+
+def _start_parent_scr_arrival(
+    scr_manifest: ScrParticipantManifest | None,
+) -> int | None:
+    """Synchronously enter the same Epsilon quorum as every spawned process.
+
+    The parent has no listener to defer.  Waiting synchronously prevents the
+    parent from running health checks and marking the service ready before the
+    controller has captured the complete process tree.
+    """
+
+    if scr_manifest is None or not template_phase_active():
+        return None
+    worker_id = scr_manifest.worker_id("start_server", "0")
+    result = arrive_scr_checkpoint_barrier(
+        worker_id=worker_id,
+        worker_num=scr_manifest.worker_num,
+        fail_closed=True,
+    )
+    logging.info(
+        "sCR parent reached pre-service arrival worker_id=%d worker_num=%d result=%r",
+        worker_id,
+        scr_manifest.worker_num,
+        result,
+    )
+    return result
+
+
+@contextmanager
+def _without_scr():
+    # Spawn imports modules before invoking the child entry point. Disable
+    # RTP-LLM template participation for children outside the template quorum:
+    # standalone ViT and in-place restarted backend generations.
+    key = "RTPLLM_ENABLE_SCR"
+    saved = os.environ.pop(key, None)
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.environ[key] = saved
 
 
 def check_server_health(server_port, path="/health"):
@@ -99,11 +204,16 @@ def start_backend_server_impl(
     global_controller,
     py_env_configs: PyEnvConfigs,
     process_manager: ProcessManager = None,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
     from rtp_llm.start_backend_server import start_backend_server
 
     # only for debug
     if py_env_configs.profiling_debug_logging_config.debug_load_server:
+        if template_phase_active():
+            raise RuntimeError(
+                "--debug_load_server cannot run during an SCR template phase"
+            )
         start_backend_server(global_controller, py_env_configs, None)
         os._exit(-1)
 
@@ -121,12 +231,17 @@ def start_backend_server_impl(
     try:
         backend_process = multiprocessing.Process(
             target=start_backend_server,
-            args=(global_controller, py_env_configs, pipe_writer),
+            args=(global_controller, py_env_configs, pipe_writer, scr_manifest),
             name="backend_manager",
         )
         # Start under the weight-memory-saver preload context (sleep level-2)
         # when configured; otherwise this is a plain process.start().
-        start_memory_saver_configured_process(backend_process)
+        with (
+            _without_scr()
+            if py_env_configs.role_config.role_type == RoleType.VIT
+            else nullcontext()
+        ):
+            start_memory_saver_configured_process(backend_process)
     finally:
         if old_defer is None:
             os.environ.pop(DEFER_FIRST_SIGTERM_ENV, None)
@@ -192,6 +307,18 @@ def start_backend_server_impl(
     return backend_process
 
 
+def _iter_serving_world_ranks(py_env_configs: PyEnvConfigs):
+    """Use the resolved Pod topology for both the manifest and spawned workers."""
+    pc = py_env_configs.parallelism_config
+    if pc.local_world_size <= 0:
+        raise ValueError("local_world_size must be positive to enumerate serving ranks")
+    node_base = pc.world_rank // pc.local_world_size * pc.local_world_size
+    for local_rank in range(pc.local_world_size):
+        world_rank = node_base + local_rank
+        if local_rank == 0 or world_rank % pc.tp_size == 0:
+            yield world_rank
+
+
 def _iter_serving_ranks(py_env_configs: PyEnvConfigs):
     """Yield (rank, local_world_size) for each rank that should host frontend/dash_sc.
 
@@ -199,7 +326,7 @@ def _iter_serving_ranks(py_env_configs: PyEnvConfigs):
     any tp_rank==0 rank.
     """
     pc = py_env_configs.parallelism_config
-    local_world_size = pc.world_size
+    local_world_size = pc.local_world_size
     if "LOCAL_WORLD_SIZE" in os.environ:
         logging.info(
             f"multi rank starts with local world size specified in env: {os.environ['LOCAL_WORLD_SIZE']}"
@@ -223,6 +350,7 @@ def start_dash_sc_server_impl(
     global_controller,
     py_env_configs: PyEnvConfigs,
     process_manager=None,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
     from rtp_llm.start_dash_sc_server import start_dash_sc_server
 
@@ -232,7 +360,7 @@ def start_dash_sc_server_impl(
     frontend_server_count = py_env_configs.server_config.frontend_server_count
     worker_specs = [
         (rank, server_id)
-        for rank in _iter_serving_ranks(py_env_configs)
+        for rank in _iter_serving_world_ranks(py_env_configs)
         for server_id in range(frontend_server_count)
     ]
     if not worker_specs:
@@ -256,8 +384,11 @@ def start_dash_sc_server_impl(
                 bind_barrier,
             ),
             name=f"dash_sc_server_{rank}_{server_id}",
+            kwargs={"scr_manifest": scr_manifest},
         )
         process.start()
+        if process_manager:
+            process_manager.add_process(process, shutdown_group="frontend")
         pipe_writer.close()
         dash_sc_processes.append(process)
         dash_sc_pipe_readers.append(pipe_reader)
@@ -321,54 +452,31 @@ def start_frontend_server_impl(
     global_controller,
     py_env_configs: PyEnvConfigs,
     process_manager=None,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
     from rtp_llm.start_frontend_server import start_frontend_server
 
-    frontend_server_count = py_env_configs.server_config.frontend_server_count
-    if frontend_server_count < 1:
-        logging.info(
-            "frontend server's count is {frontend_server_count}, this may be a mistake"
-        )
-
     frontend_processes = []
-
-    pc = py_env_configs.parallelism_config
-    local_world_size = pc.world_size
-    if "LOCAL_WORLD_SIZE" in os.environ:
-        logging.info(
-            f"multi rank starts with local world size specified in env: {os.environ['LOCAL_WORLD_SIZE']}"
-        )
-        local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
-    else:
-        logging.info(
-            f"multi rank starts with default local world size: {local_world_size}, world size = {pc.world_size}"
-        )
-
-    # To reduce the number of frontend servers, we only start those with tp_rank=0;
-    # however, since k8s needs to check machine heartbeat, rank 0 on each machine also needs to be started.
-    for rank in range(local_world_size):
-        for i in range(frontend_server_count):
-            if rank == 0 or (pc.world_rank + rank) % pc.tp_size == 0:
-                logging.info(
-                    f"[PROCESS_SPAWN]Start frontend server process rank_{rank}_server_{i} outer"
-                )
-                process = multiprocessing.Process(
-                    target=start_frontend_server,
-                    args=(
-                        rank,
-                        i,
-                        global_controller,
-                        py_env_configs,
-                    ),
-                    name=f"frontend_server_{i}",
-                )
-                frontend_processes.append(process)
+    for world_rank in _iter_serving_world_ranks(py_env_configs):
+        for server_id in range(py_env_configs.server_config.frontend_server_count):
+            process = multiprocessing.Process(
+                target=start_frontend_server,
+                args=(world_rank, server_id, global_controller, py_env_configs),
+                kwargs={"scr_manifest": scr_manifest},
+                name=f"frontend_server_{world_rank}_{server_id}",
+            )
+            frontend_processes.append(process)
+            with (
+                _without_scr()
+                if py_env_configs.role_config.role_type == RoleType.VIT
+                else nullcontext()
+            ):
                 process.start()
-            else:
-                logging.info(f"rank {pc.world_rank + rank} skipping frontend startup")
+            if process_manager:
+                process_manager.add_process(process, shutdown_group="frontend")
 
     if process_manager and frontend_processes:
-        # Register health check with ProcessManager for the first frontend server
+
         def check_frontend_ready():
             return check_server_health(
                 py_env_configs.server_config.start_port, path="/frontend_health"
@@ -380,7 +488,6 @@ def start_frontend_server_impl(
             check_ready_fn=check_frontend_ready,
             retry_interval_seconds=0.1,
         )
-
     return frontend_processes
 
 
@@ -461,6 +568,7 @@ def _mark_startup_warmup_health_gate_ready(gate_file):
 
 
 def main():
+    ignore_sigpipe("at server start")
     _install_hot_hook_runtime("main")
     py_env_configs: PyEnvConfigs = setup_args()
     setup_and_configure_server(py_env_configs)
@@ -474,6 +582,13 @@ def start_server(py_env_configs: PyEnvConfigs):
         py_env_configs.runtime_config.model_warm_up,
     )
     start_time = time.time()
+    barrier_return_time = None
+    if (
+        py_env_configs.vit_config.vit_separation == VitSeparation.VIT_SEPARATION_ROLE
+        and py_env_configs.role_config.role_type == RoleType.PDFUSION
+    ):
+        py_env_configs.role_config.role_type = RoleType.VIT
+    scr_manifest = _build_scr_participant_manifest(py_env_configs)
     try:
         multiprocessing.set_start_method("spawn")
     except RuntimeError as e:
@@ -501,25 +616,24 @@ def start_server(py_env_configs: PyEnvConfigs):
         if py_env_configs.role_config.role_type != RoleType.FRONTEND:
             logging.info("start backend server")
             backend_process = start_backend_server_impl(
-                global_controller, py_env_configs, process_manager
+                global_controller, py_env_configs, process_manager, scr_manifest
             )
             process_manager.add_process(backend_process, shutdown_group="backend")
 
         logging.info("start frontend server")
         frontend_process = start_frontend_server_impl(
-            global_controller, py_env_configs, process_manager
+            global_controller, py_env_configs, process_manager, scr_manifest
         )
-        process_manager.add_processes(frontend_process, shutdown_group="frontend")
 
         if py_env_configs.role_config.role_type != RoleType.VIT:
             logging.info("start dash_sc server")
             dash_sc_processes = start_dash_sc_server_impl(
-                global_controller, py_env_configs, process_manager
+                global_controller, py_env_configs, process_manager, scr_manifest
             )
-            if dash_sc_processes:
-                process_manager.add_processes(
-                    dash_sc_processes, shutdown_group="frontend"
-                )
+
+        _start_parent_scr_arrival(scr_manifest)
+        if scr_manifest is not None and template_phase_active():
+            barrier_return_time = get_scr_barrier_return_time()
 
         # Start parallel health checks and wait for completion
         if not process_manager.run_health_checks():
@@ -532,7 +646,11 @@ def start_server(py_env_configs: PyEnvConfigs):
         logging.info(
             f"Backend RPC service is listening on 0.0.0.0, IP/IP range can be customized as needed"
         )
-        consume_s = time.time() - start_time
+        consume_s = (
+            time.monotonic() - barrier_return_time
+            if barrier_return_time is not None
+            else time.time() - start_time
+        )
         logging.info(f"start server took {consume_s:.2f}s")
     except Exception as e:
         logging.error(f"start failed, trace: {traceback.format_exc()}")

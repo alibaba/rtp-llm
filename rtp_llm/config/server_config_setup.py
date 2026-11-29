@@ -18,7 +18,6 @@ from rtp_llm.ops import (
 from rtp_llm.utils.fuser import fetch_remote_file_to_local
 
 
-
 def auto_configure_deepep(
     moe_config,
     deep_ep_config,
@@ -182,6 +181,19 @@ def _apply_auto_deepep_config(
     )
 
 
+def _explicit_local_world_size() -> Optional[int]:
+    raw = os.environ.get("LOCAL_WORLD_SIZE")
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw)
+    except ValueError as e:
+        raise ValueError(f"LOCAL_WORLD_SIZE must be an integer, got {raw!r}") from e
+    if value <= 0:
+        raise ValueError(f"LOCAL_WORLD_SIZE must be positive, got {value}")
+    return value
+
+
 def set_parallelism_config(
     parallelism_config: ParallelismConfig,
     world_rank: Optional[int] = None,
@@ -199,7 +211,12 @@ def set_parallelism_config(
         py_ffn_disaggregate_config: Optional FFN disaggregate config to apply when enabled.
     """
     world_size = parallelism_config.world_size
-    need_local = world_size > 1 and parallelism_config.local_world_size == 1
+    explicit_local_size = _explicit_local_world_size()
+    need_local = (
+        world_size > 1
+        and parallelism_config.local_world_size == 1
+        and explicit_local_size != 1
+    )
     if need_local:
         if torch.cuda.is_available():
             n = min(torch.cuda.device_count(), world_size)
@@ -490,6 +507,8 @@ def setup_cuda_device_and_accl_env(local_rank: int) -> None:
             logging.info(
                 f"try decode ACCL_NIC_GPU_AFFINITY failed, content is {content}"
             )
+
+
 def setup_and_configure_server(py_env_configs: PyEnvConfigs):
     """
     Build parallelism_config from env and run auto_configure_deepep.

@@ -118,6 +118,7 @@ private:
 // -> prepareGroup -> enqueueGroupStreams -> publishSlot).
 class PrefillBatchRpcServer: public PrefillRpcServer {
 public:
+    void startServices() override;
     PrefillBatchRpcServer();
     ~PrefillBatchRpcServer() override;
 

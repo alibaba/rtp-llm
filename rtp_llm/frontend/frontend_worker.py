@@ -21,7 +21,7 @@ from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.distribute.distributed_server import (
     WorldInfo,
     get_dp_addrs_from_world_info,
-    get_world_info,
+    get_frontend_world_info,
 )
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import TokenizerFactory
 from rtp_llm.pipeline.pipeline import Pipeline
@@ -77,7 +77,7 @@ class FrontendWorker:
         engine_config = EngineConfig.create(py_env_configs, nccl_comm_config=None)
 
         # Get world_info from config
-        world_info = get_world_info(
+        world_info = get_frontend_world_info(
             server_config=py_env_configs.server_config,
             distribute_config=py_env_configs.distribute_config,
             parallelism_config=py_env_configs.parallelism_config,

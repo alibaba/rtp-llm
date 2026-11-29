@@ -496,6 +496,14 @@ def setup_args() -> PyEnvConfigs:
         "1" if getattr(parsed_args, "sleep_release_collective_memory", False) else "0"
     )
 
+    # Native metrics and spawned workers must observe the CLI-resolved switch
+    # before model construction and service imports.
+    from rtp_llm.utils.scr.lifecycle import RTPLLM_ENABLE_SCR_ENV
+
+    os.environ[RTPLLM_ENABLE_SCR_ENV] = (
+        "1" if py_env_configs.server_config.enable_scr else "0"
+    )
+
     # Normalize the two switches before model construction and process spawn.
     from rtp_llm.utils.warmup import configure_warmup
 

@@ -30,7 +30,7 @@ from rtp_llm.model_loader.weight_memory_saver import (
 from rtp_llm.model_loader.weight_memory_saver import (
     start_configured_process as start_memory_saver_configured_process,
 )
-from rtp_llm.ops import VitSeparation
+from rtp_llm.ops import RoleType, VitSeparation
 from rtp_llm.utils.concurrency_controller import (
     ConcurrencyController,
     set_global_controller,
@@ -42,6 +42,12 @@ from rtp_llm.utils.process_manager import (
     DEFER_FIRST_SIGTERM_VALUE,
     ProcessManager,
 )
+from rtp_llm.utils.scr.template_utils import ScrParticipantManifest
+from rtp_llm.utils.scr.template_utils import (
+    arrive_scr_template_barrier as arrive_scr_checkpoint_barrier,
+)
+from rtp_llm.utils.scr.template_utils import register_for_scr, template_phase_active
+from rtp_llm.utils.signal_guard import ignore_sigpipe
 from rtp_llm.utils.util import copy_gemm_config
 
 setup_logging()
@@ -135,12 +141,110 @@ def _install_hot_hook_runtime(role: str) -> None:
         logging.error("failed to install RTP hot hook runtime for %s: %s", role, e)
 
 
+def _register_scr_resources(backend_manager, py_env_configs):
+    """Install the optional Epsilon worker hooks after engine initialization.
+
+    This is deliberately rank-local.  The control plane owns the complete
+    dump/restore lifecycle; RTP-LLM only publishes optional KV-cache and
+    before-checkpoint registration hints to Epsilon.
+    """
+
+    if not template_phase_active() or backend_manager is None:
+        return None
+
+    try:
+        engine = getattr(backend_manager, "engine", None)
+        local_rank = int(getattr(py_env_configs.parallelism_config, "local_rank", 0))
+        registered = register_for_scr(
+            engine,
+            local_rank=local_rank,
+        )
+        if not registered:
+            logging.warning(
+                "sCR/Epsilon registration was not ready on local rank %s; "
+                "controller fallback remains available",
+                local_rank,
+            )
+        return engine
+    except Exception:
+        # SCR is optional and must never turn a normal model startup failure
+        # into a process-wide outage.
+        logging.exception("failed to initialize sCR worker integration")
+        return None
+
+
+def _start_scr_rank_arrival(backend_manager, py_env_configs, scr_manifest=None):
+    """Synchronously announce this CUDA rank's pre-service safe point."""
+
+    if not template_phase_active() or backend_manager is None:
+        return None
+    try:
+        pc = py_env_configs.parallelism_config
+        # The launcher freezes the quorum before spawning, so a rank that
+        # reaches the barrier without a manifest has no slot to claim.
+        if scr_manifest is None:
+            raise RuntimeError(
+                "sCR phase is active but no participant manifest was provided"
+            )
+        rank_key = str(pc.world_rank)
+        worker_id = scr_manifest.worker_id("backend_rank", rank_key)
+        worker_num = scr_manifest.worker_num
+        logging.info(
+            "sCR rank arrival mapping resolved: local_rank=%s worker_id=%s "
+            "worker_num=%s phase=%s",
+            getattr(pc, "local_rank", 0),
+            worker_id,
+            worker_num,
+            os.environ.get("SCR_PHASE", ""),
+        )
+        result = arrive_scr_checkpoint_barrier(
+            worker_id=worker_id,
+            worker_num=worker_num,
+            fail_closed=True,
+        )
+        logging.info(
+            "sCR backend rank reached pre-service arrival worker_id=%d worker_num=%d result=%r",
+            worker_id,
+            worker_num,
+            result,
+        )
+        return result
+    except Exception:
+        # Once the external controller has selected a template phase, a
+        # participant that failed to arrive must not bind listeners and create
+        # an incomplete template. SCR-disabled/inactive startup never enters
+        # this branch and remains fail-open.
+        logging.exception("failed to start sCR snapshot-barrier arrival")
+        raise
+
+
+def _start_scr_manager_arrival(scr_manifest):
+    """Synchronously announce the manager's pre-service safe point."""
+
+    if scr_manifest is None or not template_phase_active():
+        return None
+    worker_id = scr_manifest.worker_id("backend_manager", "0")
+    result = arrive_scr_checkpoint_barrier(
+        worker_id=worker_id,
+        worker_num=scr_manifest.worker_num,
+        fail_closed=True,
+    )
+    logging.info(
+        "sCR backend manager reached pre-service arrival worker_id=%d worker_num=%d result=%r",
+        worker_id,
+        scr_manifest.worker_num,
+        result,
+    )
+    return result
+
+
 def local_rank_start(
     global_controller: ConcurrencyController,
     py_env_configs: PyEnvConfigs,
     world_rank: int = 0,
     pipe_writer=None,
     jit_cache_ready=None,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
     """Start local rank with proper signal handling for graceful shutdown"""
     _install_hot_hook_runtime(f"backend_rank_{world_rank}")
@@ -286,6 +390,12 @@ def local_rank_start(
         if shutdown_pending:
             shutdown_requested = True
             backend_manager.request_shutdown()
+        ignore_sigpipe("after engine startup")
+        _register_scr_resources(backend_manager, py_env_configs)
+        _start_scr_rank_arrival(
+            backend_manager, py_env_configs, scr_manifest=scr_manifest
+        )
+        backend_manager.start_service()
         logging.info("Backend server initialized successfully, sending ready status")
 
         # Send startup success message
@@ -369,10 +479,15 @@ def _create_rank_processes(
     py_env_configs: PyEnvConfigs,
     ctx,
     jit_cache_ready,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
     """Create and start rank processes."""
     pc = py_env_configs.parallelism_config
-    local_world_size = _get_local_world_size(py_env_configs)
+    local_world_size = (
+        pc.local_world_size
+        if scr_manifest is not None
+        else _get_local_world_size(py_env_configs)
+    )
     cuda_device_list = _get_cuda_device_list()
     _validate_dp_configuration(py_env_configs)
     processes, rank_pipe_readers = [], []
@@ -389,6 +504,7 @@ def _create_rank_processes(
                 world_rank,
                 writer,
                 jit_cache_ready,
+                scr_manifest,
             ),
             name=f"rank-{world_rank}",
         )
@@ -504,8 +620,11 @@ def multi_rank_start(
     global_controller: ConcurrencyController,
     py_env_configs: PyEnvConfigs,
     pipe_writer=None,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
     """Start multi-rank backend server with proper process management"""
+    if scr_manifest is not None and py_env_configs.distribute_config.fake_gang_env:
+        raise ValueError("FAKE_GANG_ENV cannot participate in an SCR template")
     try:
         multiprocessing.set_start_method("spawn")
     except RuntimeError as e:
@@ -520,7 +639,7 @@ def multi_rank_start(
     ctx = multiprocessing.get_context("spawn")
     jit_cache_ready = ctx.Event()
     processes, rank_pipe_readers = _create_rank_processes(
-        global_controller, py_env_configs, ctx, jit_cache_ready
+        global_controller, py_env_configs, ctx, jit_cache_ready, scr_manifest
     )
     manager.set_processes(processes, shutdown_group="backend")
     local_world_size = len(processes)
@@ -530,9 +649,8 @@ def multi_rank_start(
 
     # Wait for all ranks to report startup status
     try:
-        _wait_for_ranks_startup(
-            processes, rank_pipe_readers, local_world_size, manager
-        )
+        _start_scr_manager_arrival(scr_manifest)
+        _wait_for_ranks_startup(processes, rank_pipe_readers, local_world_size, manager)
 
         # Report success via external pipe
         _send_pipe_status(
@@ -637,6 +755,7 @@ def start_backend_server(
     global_controller: ConcurrencyController,
     py_env_configs: PyEnvConfigs,
     pipe_writer=None,
+    scr_manifest: ScrParticipantManifest | None = None,
 ):
     _install_hot_hook_runtime("backend_manager")
     logging.info(f"[PROCESS_START]Start backend server process")
@@ -644,7 +763,7 @@ def start_backend_server(
     os.makedirs("logs", exist_ok=True)
     load_gpu_nic_affinity()
 
-    if py_env_configs.vit_config.vit_separation == VitSeparation.VIT_SEPARATION_ROLE:
+    if py_env_configs.role_config.role_type == RoleType.VIT:
         from rtp_llm.server.vit_rpc_server import vit_start_server
 
         return vit_start_server()
@@ -655,15 +774,25 @@ def start_backend_server(
         )
     )
 
+    pc = py_env_configs.parallelism_config
+    if scr_manifest is not None:
+        os.environ["LOCAL_WORLD_SIZE"] = str(pc.local_world_size)
     if not torch.cuda.is_available():
+        if scr_manifest is not None and pc.local_world_size > 1:
+            raise RuntimeError(
+                "SCR backend manifest requires multiple local ranks, but CUDA is unavailable"
+            )
         return local_rank_start(
             global_controller,
             py_env_configs,
+            pc.world_rank,
+            pipe_writer,
+            scr_manifest=scr_manifest,
         )
 
-    pc = py_env_configs.parallelism_config
     if (
-        pc.world_size % torch.cuda.device_count() != 0
+        scr_manifest is None
+        and pc.world_size % torch.cuda.device_count() != 0
         and pc.world_size > torch.cuda.device_count()
     ):
         raise Exception(
@@ -671,14 +800,22 @@ def start_backend_server(
             not support WORLD_SIZE {pc.world_size} for {torch.cuda.device_count()} local gpu"
         )
 
-    if torch.cuda.device_count() > 1 and pc.world_size > 1:
-        return multi_rank_start(global_controller, py_env_configs, pipe_writer)
+    multi_rank = (
+        "backend_manager:0" in scr_manifest.participant_ids
+        if scr_manifest is not None
+        else torch.cuda.device_count() > 1 and pc.world_size > 1
+    )
+    if multi_rank:
+        return multi_rank_start(
+            global_controller, py_env_configs, pipe_writer, scr_manifest
+        )
     else:
         return local_rank_start(
             global_controller,
             py_env_configs,
-            0,
+            pc.world_rank,
             pipe_writer,
+            scr_manifest=scr_manifest,
         )
 
 

@@ -102,3 +102,33 @@ cc_test(
     },
     exec_properties = {'gpu':'H20'},
 )
+
+cc_test(
+    name = "deferred_engine_start_test",
+    srcs = ["DeferredEngineStartTest.cc"],
+    copts = test_copts,
+    deps = [
+        ":mock_engine",
+        "//rtp_llm/cpp/model_rpc:model_rpc_server",
+        "@havenask//aios/autil:base64",
+        "@havenask//aios/autil:zlib",
+    ] + cuda13_torch_link_deps,
+    env = {"TEST_USING_DEVICE": "CUDA"},
+    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["H20_CU13"],
+)
+
+cc_test(
+    name = "rpc_startup_test",
+    srcs = ["RpcStartupTest.cc"],
+    copts = test_copts,
+    deps = [
+        ":mock_engine",
+        "//rtp_llm/cpp/pybind:th_transformer_lib",
+        "@havenask//aios/autil:base64",
+        "@havenask//aios/autil:zlib",
+    ] + cuda13_torch_link_deps,
+    env = {"TEST_USING_DEVICE": "CUDA"},
+    exec_properties = {"gpu": "H20_CU13"},
+    tags = ["H20_CU13"],
+)

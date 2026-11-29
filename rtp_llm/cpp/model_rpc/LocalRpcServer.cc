@@ -23,6 +23,7 @@
 #include "autil/EnvUtil.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/utils/TorchCudaOom.h"
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
@@ -107,14 +108,6 @@ grpc::Status LocalRpcServer::init(const EngineInitParams&                       
     metrics_reporter_ = maga_init_params.metrics_reporter;
     RTP_LLM_LOG_INFO("LocalRpcServer aux_string %s", maga_init_params_.misc_config.aux_string.c_str());
     propose_maga_init_params_ = propose_params.get();
-    if (maga_init_params_.parallelism_config.tp_rank == 0
-        && !maga_init_params_.runtime_config.worker_grpc_addrs.empty()) {
-        tp_broadcaster_ = std::make_shared<BroadcastManager>(maga_init_params_.runtime_config.worker_grpc_addrs);
-        if (!tp_broadcaster_->init()) {
-            RTP_LLM_LOG_WARNING("failed to init tp broadcaster");
-            tp_broadcaster_.reset();
-        }
-    }
 
     {
         pybind11::gil_scoped_release release;
@@ -125,7 +118,6 @@ grpc::Status LocalRpcServer::init(const EngineInitParams&                       
     if (maga_init_params.runtime_config.enable_sleep_mode) {
         admission_gate_ = std::make_shared<AdmissionGate>(&engine_->sleepController(), resolveInstanceId());
     }
-    installSleepHooks();
     if (!mm_process_engine.is_none()) {
         auto vit_separation = maga_init_params.vit_config.vit_separation;
         if (vit_separation == VitSeparation::VIT_SEPARATION_REMOTE) {
@@ -590,6 +582,40 @@ size_t LocalRpcServer::cancelAbortableStreams() {
         ++cancelled;
     }
     return cancelled;
+}
+
+void LocalRpcServer::updateRuntimeEndpoints(const RuntimeConfig& runtime_config) {
+    if (services_started_) {
+        RTP_LLM_FAIL("runtime endpoints can only be updated before services start");
+    }
+    engine_->resourceContext().cache_manager->updateRuntimeEndpoints(runtime_config,
+                                                                     autil::EnvUtil::getEnv("RequestedIP", ""));
+    maga_init_params_.runtime_config.worker_addrs      = runtime_config.worker_addrs;
+    maga_init_params_.runtime_config.worker_grpc_addrs = runtime_config.worker_grpc_addrs;
+}
+
+void LocalRpcServer::startServices() {
+    if (services_started_) {
+        return;
+    }
+    // Open the multimodal RDMA reader before starting the engine loop.
+    if (mm_processor_) {
+        mm_processor_->startTransport();
+    }
+    RTP_LLM_CHECK_WITH_INFO(engine_ != nullptr, "RPC engine is missing");
+    THROW_IF_STATUS_ERROR(engine_->startLoop());
+    if (maga_init_params_.runtime_config.enable_sleep_mode) {
+        installSleepHooks();
+    }
+    if (maga_init_params_.parallelism_config.tp_rank == 0
+        && !maga_init_params_.runtime_config.worker_grpc_addrs.empty()) {
+        tp_broadcaster_ = std::make_shared<BroadcastManager>(maga_init_params_.runtime_config.worker_grpc_addrs);
+        if (!tp_broadcaster_->init()) {
+            RTP_LLM_LOG_WARNING("failed to init TP broadcaster");
+            tp_broadcaster_.reset();
+        }
+    }
+    services_started_ = true;
 }
 
 grpc::Status LocalRpcServer::serializeErrorMsg(const string& request_key, ErrorInfo error_info) {

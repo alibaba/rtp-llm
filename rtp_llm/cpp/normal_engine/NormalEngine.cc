@@ -146,7 +146,6 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     releaseHostMemoryCache();
 
     initScheduler();
-    (void)startLoop();
 }
 
 void NormalEngine::initExecutor(const EngineInitParams&                        params,
@@ -428,7 +427,7 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                                       cache_store_config,
                                                                       use_cuda_malloc_block_pool);
         resource_context_.role_type     = pd_sep_config.role_type;
-        if (!resource_context_.cache_manager->init()) {
+        if (!resource_context_.cache_manager->prepare()) {
             RTP_LLM_FAIL("init kv cache manager failed");
         }
 
@@ -454,7 +453,7 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                                       cache_store_config,
                                                                       use_cuda_malloc_block_pool);
         resource_context_.role_type     = pd_sep_config.role_type;
-        if (!resource_context_.cache_manager->init()) {
+        if (!resource_context_.cache_manager->prepare()) {
             RTP_LLM_FAIL("init kv cache manager failed");
         }
         const auto& cache_cfg    = resource_context_.cache_manager->cacheConfig();
@@ -483,6 +482,15 @@ KVCacheInfo NormalEngine::getCacheStatusInfo(int64_t latest_version, bool need_c
 }
 
 absl::Status NormalEngine::startLoop() {
+    if (!executor_) {
+        return absl::FailedPreconditionError("cannot start engine loop without an executor");
+    }
+    if (loop_thread_) {
+        return absl::OkStatus();
+    }
+    if (!resource_context_.cache_manager->startServices()) {
+        return absl::InternalError("failed to start KV cache services");
+    }
     if (parallelism_config.tp_rank == 0) {
         RTP_LLM_LOG_INFO("start init system prompt");
         THROW_IF_STATUS_ERROR(initSystemPrompt());
@@ -500,7 +508,10 @@ absl::Status NormalEngine::stop() {
     sleep_round_fence_.stop();
     restart();
     RETURN_IF_STATUS_ERROR(scheduler_->stop());
-    loop_thread_->join();
+    if (loop_thread_) {
+        loop_thread_->join();
+        loop_thread_.reset();
+    }
     return absl::OkStatus();
 }
 

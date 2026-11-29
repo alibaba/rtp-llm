@@ -1,7 +1,40 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from rtp_llm.server.backend_manager import BackendManager
+
+
+class BackendManagerServiceStartTest(unittest.TestCase):
+    def test_services_start_before_allocator_runtime_is_enabled(self):
+        manager = BackendManager.__new__(BackendManager)
+        order = Mock()
+        manager.engine = order.engine
+        with patch(
+            "rtp_llm.server.backend_manager.enable_runtime_expandable", order.expand
+        ), patch(
+            "rtp_llm.server.backend_manager.release_init_segment_splitting",
+            order.release,
+        ):
+            manager.start_service()
+        self.assertEqual(
+            [c[0] for c in order.mock_calls],
+            ["engine.start_service", "expand", "release"],
+        )
+
+    def test_failed_service_start_does_not_enable_runtime_allocator(self):
+        manager = BackendManager.__new__(BackendManager)
+        manager.engine = Mock()
+        manager.engine.start_service.side_effect = RuntimeError("listener failed")
+        with patch(
+            "rtp_llm.server.backend_manager.enable_runtime_expandable"
+        ) as expand, patch(
+            "rtp_llm.server.backend_manager.release_init_segment_splitting"
+        ) as release, self.assertRaisesRegex(
+            RuntimeError, "listener failed"
+        ):
+            manager.start_service()
+        expand.assert_not_called()
+        release.assert_not_called()
 
 
 class _FakeEngine:

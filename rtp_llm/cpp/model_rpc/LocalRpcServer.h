@@ -36,9 +36,14 @@ class LocalRpcServer {
 public:
     LocalRpcServer() {}
     virtual ~LocalRpcServer() {}
+    // Prepare engine state. The request loop and RPC transports start later.
     virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
                               py::object                                             mm_process_engine,
                               std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params);
+
+    // Start services after the startup barrier and before binding model RPC.
+    virtual void startServices();
+    virtual void updateRuntimeEndpoints(const RuntimeConfig& runtime_config);
 
     grpc::Status
     GetWorkerStatus(grpc::ServerContext* context, const ::StatusVersionPB* request, ::WorkerStatusPB* response);
@@ -106,8 +111,10 @@ public:
     virtual size_t onflightRequestNum();
     virtual size_t activeCacheTransferCount();
 
-    void stop() {
-        (void)engine_->stop();
+    virtual void stop() {
+        if (engine_) {
+            (void)engine_->stop();
+        }
     }
 
     virtual EngineScheduleInfo getEngineScheduleInfo(int64_t latest_finised_version);
@@ -180,6 +187,7 @@ protected:
     mutable std::mutex                                         abortable_streams_mutex_;
     std::unordered_map<int64_t, std::weak_ptr<GenerateStream>> abortable_streams_;
     std::shared_ptr<BroadcastManager>                          tp_broadcaster_;
+    bool                                                       services_started_{false};
     // Level-2 wake overlaps the host memory-cache pinned rebuild (restoreMemoryCacheBacking,
     // pure host cudaHostAlloc + memcpy) with the GPU weight reload. Launched at the start of
     // restoreRestorableGpuMemory, joined in restoreKvMemoryBackingAndResetMetadata before the

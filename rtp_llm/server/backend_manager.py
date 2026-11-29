@@ -23,9 +23,12 @@ from rtp_llm.model_loader.weight_memory_saver import (
     release_init_segment_splitting,
 )
 from rtp_llm.models_py.distributed.collective_torch import init_distributed_environment
-from rtp_llm.ops import TaskType, VitSeparation
+from rtp_llm.ops import RoleType, TaskType, VitSeparation
 from rtp_llm.utils.concurrency_controller import get_global_controller
 from rtp_llm.utils.gpu_mem_probe import log_gpu_mem
+from rtp_llm.utils.scr import network
+from rtp_llm.utils.scr.lifecycle import get_template_lifecycle, template_phase_active
+from rtp_llm.utils.scr.restore_context import RestoreContext
 
 if TYPE_CHECKING:
     from rtp_llm.async_decoder_engine.base_engine import BaseEngine
@@ -49,6 +52,8 @@ class BackendManager(object):
         if py_env_configs.parallelism_config.world_rank == 0:
             kmonitor.init()
         self.engine: Optional["BaseEngine"] = None
+        self._engine_config = None
+        self._world_info = None
         self._shutdown_requested = threading.Event()
 
     def start(self):
@@ -96,6 +101,14 @@ class BackendManager(object):
             enable_sleep_mode=engine_config.runtime_config.enable_sleep_mode,
             is_embedding=model_config.task_type != TaskType.LANGUAGE_MODEL,
         )
+        if (
+            template_phase_active()
+            and model_config.task_type != TaskType.LANGUAGE_MODEL
+        ):
+            raise RuntimeError(
+                "SCR template startup does not support embedding engines yet; "
+                "refusing to start listeners before the arrival barrier"
+            )
 
         if engine_config.runtime_config.enable_sleep_mode:
             # Keep sleep-disabled initialization unchanged. These prerequisites
@@ -144,6 +157,8 @@ class BackendManager(object):
             engine_config.parallelism_config,
             world_info,
         )
+        self._engine_config = engine_config
+        self._world_info = world_info
         # Let engine_config finalize based on model_config (e.g. scheduler config)
         ModelFactory.update_engine_config_from_model_config(
             engine_config=engine_config,
@@ -190,17 +205,52 @@ class BackendManager(object):
             self.engine.task_type,
         )
 
-        # Engine is ready: weights are loaded and the KV cache arena has been
-        # allocated and (for PD/RDMA) MR-registered -- RtpLLMOp.init() blocks on
-        # is_server_ready_, so from_model_configs above does not return until the
-        # cache-store MR registration on the grpc init thread has finished. Only
-        # now turn on expandable_segments (deferred through init so weights + KV
-        # land at low, registerable VA); runtime forward buffers get the benefit.
-        # No-op unless expandable_segments:True was requested with sleep mode.
+        get_template_lifecycle().register_fixup("backend-endpoints", self)
+
+    def restore_fixup(self, context: RestoreContext) -> None:
+        if self._engine_config is None or self._world_info is None:
+            raise RuntimeError("backend endpoint fixup requested before start")
+        current = get_world_info(
+            self.py_env_configs.server_config,
+            self.py_env_configs.distribute_config,
+            self.py_env_configs.parallelism_config,
+            distributed_server=self._distributed_server,
+        )
+        world_info = network.resolve_world_info(
+            current,
+            self.py_env_configs.parallelism_config,
+            self._distributed_server.gang_info,
+        )
+        self.py_env_configs.server_config.ip = context.pod_ip
+        # The platform projection is live data, unlike the checkpointed world.
+        # Use node ranks directly; RPC/control endpoints remain on their VIPs.
+        update_worker_addrs(
+            self._engine_config.runtime_config,
+            self._engine_config.parallelism_config,
+            world_info,
+            (
+                self._distributed_server.gang_info.read()
+                if network.enabled(self.py_env_configs.parallelism_config)
+                else None
+            ),
+            role_type=getattr(
+                getattr(self._engine_config, "pd_sep_config", None),
+                "role_type",
+                RoleType.PDFUSION,
+            ),
+        )
+        self._world_info = world_info
+        refresh = getattr(self.engine, "update_runtime_endpoints", None)
+        if refresh is None:
+            raise RuntimeError("engine does not support template endpoint fixup")
+        refresh(self._engine_config.runtime_config, world_info)
+
+    def start_service(self):
+        """Phase two runs only after the startup barrier has released."""
+        start_service = getattr(self.engine, "start_service", None)
+        if start_service is not None:
+            start_service()
         enable_runtime_expandable()
-        # Same boundary for the init-phase segment-split cap: the load-time staging
-        # segments have already been returned, so runtime allocations go back to
-        # torch's default splitting rather than paying its fragmentation forever.
         release_init_segment_splitting()
 
     def serve_forever(self):
