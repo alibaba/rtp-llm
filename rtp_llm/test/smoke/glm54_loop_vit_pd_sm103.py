@@ -209,6 +209,14 @@ def main():
         )
         env["prefill"]["DISK_CACHE_PATHS"] = str(Path(tmp) / "prefill-disk")
         for role in env:
+            if not os.access(env[role]["CUDAHOSTCXX"], os.X_OK):
+                # Use the compiler and matching nvcc flags from --config=cuda13.
+                for key in ("CC", "CXX", "CUDAHOSTCXX", "NVCC_PREPEND_FLAGS", "PATH"):
+                    env[role][key] = os.environ[key]
+                if not os.access(env[role]["CUDAHOSTCXX"], os.X_OK):
+                    raise RuntimeError(
+                        f"Missing CUDA host compiler {env[role]['CUDAHOSTCXX']}"
+                    )
             # The Bazel launcher supplies CUDA libraries from its runfiles.
             library_paths = (
                 os.environ.get("LD_LIBRARY_PATH", ""),
