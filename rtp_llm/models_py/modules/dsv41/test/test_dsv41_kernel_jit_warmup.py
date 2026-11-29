@@ -1752,7 +1752,22 @@ class V41KernelJitWarmupTest(unittest.TestCase):
             "rtp_llm.models_py.modules.dsv41.fp8._v41_attention_jit_warmup",
             warmup_v41_sm90_decode_attention_jit=mock.Mock(),
         )
+        fake_hc_warmup = fake_module(
+            "rtp_llm.models_py.modules.dsv41.hc.v41_jit_warmup",
+            warmup_v41_hc_jit=mock.Mock(),
+        )
+        fake_model = types.SimpleNamespace(
+            _is_decode_role=True,
+            kv_cache=None,
+            v4=object(),
+            _v4_args=types.SimpleNamespace(max_seq_len=128),
+        )
         with (
+            mock.patch.object(warmup, "resolve_v41_decode_warmup_max_m", return_value=8),
+            mock.patch.object(warmup.common, "_is_cuda_device", return_value=True),
+            mock.patch.object(warmup.common, "_assert_not_capturing"),
+            mock.patch.object(warmup.common, "_sync_cuda"),
+            mock.patch.object(warmup.common, "_release_cuda_cache"),
             mock.patch.object(warmup, "warmup_v41_dense_jit"),
             mock.patch.object(warmup, "warmup_v41_shared_expert_jit"),
             mock.patch.object(warmup, "warmup_v41_decode_query_jit"),
@@ -1760,16 +1775,19 @@ class V41KernelJitWarmupTest(unittest.TestCase):
             mock.patch.object(warmup, "warmup_v41_engram_jit") as engram_jit,
             mock.patch.dict(
                 sys.modules,
-                {"rtp_llm.models_py.modules.dsv41.fp8._v41_attention_jit_warmup": fake_attn_warmup},
+                {
+                    "rtp_llm.models_py.modules.dsv41.fp8._v41_attention_jit_warmup": fake_attn_warmup,
+                    "rtp_llm.models_py.modules.dsv41.hc.v41_jit_warmup": fake_hc_warmup,
+                },
             ),
         ):
             with mock.patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
-                warmup.warmup_v41_decode_jit(object(), device="cuda:0")
+                warmup.warmup_v41_decode_jit(fake_model, device="cuda:0")
             engram_jit.assert_not_called()
             fake_attn_warmup.warmup_v41_sm90_decode_attention_jit.assert_not_called()
 
             with mock.patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)):
-                warmup.warmup_v41_decode_jit(object(), device="cuda:0")
+                warmup.warmup_v41_decode_jit(fake_model, device="cuda:0")
             engram_jit.assert_called_once()
             fake_attn_warmup.warmup_v41_sm90_decode_attention_jit.assert_called_once()
 

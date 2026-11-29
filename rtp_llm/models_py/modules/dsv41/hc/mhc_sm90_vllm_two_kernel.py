@@ -524,14 +524,16 @@ def run(
     if output_fp8:
         from rtp_llm.models_py.modules.dsv41._sm90_quant_scale_fused import (
             mn_major_row_stride,
-            mn_major_scale_output,
         )
 
         normalized_fp8 = torch.empty(
             (tokens, DIM), dtype=torch.float8_e4m3fn, device=x.device
         )
         sf_col_stride = mn_major_row_stride(tokens)
-        normalized_sf = mn_major_scale_output(tokens, DIM // 32, x.device)
+        sf_storage = torch.empty(
+            (DIM // 32, sf_col_stride), dtype=torch.float32, device=x.device
+        )
+        normalized_sf = sf_storage[:, :tokens].transpose(0, 1)
         _mhc_pre_collapsed_norm_fp8(
             partials,
             square_partials,
@@ -544,7 +546,7 @@ def run(
             next_comb,
             normalized,
             normalized_fp8,
-            normalized_sf.as_strided((DIM // 32, sf_col_stride), (sf_col_stride, 1)),
+            sf_storage,
             hidden_size=DIM,
             rms_eps=hc_norm_eps,
             hc_pre_eps=pre_eps,
