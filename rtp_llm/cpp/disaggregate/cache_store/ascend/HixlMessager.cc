@@ -11,14 +11,18 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 
 #include <atomic>
+#include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace rtp_llm {
 namespace {
-constexpr size_t   kMaxInflightLoads  = 64;
-constexpr uint32_t kMaxReleaseRetries = 50;
+constexpr size_t   kMaxInflightLoads          = 64;
+constexpr uint32_t kMaxReleaseRetries         = 50;
+constexpr size_t   kMaxDeferredReleasesPerPeer = 4096;
 
 std::string instanceId() {
     std::random_device random;
@@ -132,7 +136,7 @@ CacheStoreErrorCode readError(HixlReadResult result) {
 }
 }  // namespace
 
-class HixlClientState {
+class HixlClientState: public std::enable_shared_from_this<HixlClientState> {
 public:
     std::unique_ptr<HixlLoadScheduler> admission;
     std::string                        reader;
@@ -142,6 +146,142 @@ public:
     std::shared_ptr<HixlMemoryUtil>    memory;
     std::unique_ptr<HixlReadProgress>  progress;
     std::atomic<bool>                  stopping{false};
+
+    void enqueueDeferredRelease(const std::string& ip, uint32_t port, uint64_t sequence, bool force = false) {
+        if (stopping.load(std::memory_order_acquire)) {
+            return;
+        }
+        const auto endpoint = ip + ":" + std::to_string(port);
+        bool       schedule = false;
+        {
+            std::lock_guard<std::mutex> lock(backlog_mutex_);
+            auto&                       peer = release_backlog_[endpoint];
+            peer.ip                          = ip;
+            peer.port                        = port;
+            if (force || peer.sequences.size() < kMaxDeferredReleasesPerPeer) {
+                peer.sequences.insert(sequence);
+            }
+            if (!peer.draining && !peer.sequences.empty()) {
+                peer.draining = true;
+                schedule      = true;
+            }
+        }
+        if (schedule) {
+            scheduleDeferredDrain(endpoint, std::chrono::milliseconds(1000));
+        }
+    }
+
+    void triggerDeferredDrain(const std::string& endpoint) {
+        if (stopping.load(std::memory_order_acquire)) {
+            return;
+        }
+        bool schedule = false;
+        {
+            std::lock_guard<std::mutex> lock(backlog_mutex_);
+            auto                        it = release_backlog_.find(endpoint);
+            if (it != release_backlog_.end() && !it->second.sequences.empty() && !it->second.draining) {
+                it->second.draining = true;
+                schedule            = true;
+            }
+        }
+        if (schedule) {
+            scheduleDeferredDrain(endpoint, std::chrono::milliseconds(0));
+        }
+    }
+
+private:
+    struct DeferredPeer {
+        std::string        ip;
+        uint32_t           port{0};
+        std::set<uint64_t> sequences;
+        bool               draining{false};
+    };
+
+    void scheduleDeferredDrain(const std::string& endpoint, std::chrono::milliseconds delay) {
+        std::weak_ptr<HixlClientState> weak_self = shared_from_this();
+        timers->schedule(HixlTimerQueue::Clock::now() + delay, [weak_self, endpoint] {
+            if (auto self = weak_self.lock()) {
+                self->drainDeferredRelease(endpoint);
+            }
+        });
+    }
+
+    void drainDeferredRelease(const std::string& endpoint) {
+        if (stopping.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(backlog_mutex_);
+            auto                        it = release_backlog_.find(endpoint);
+            if (it != release_backlog_.end()) {
+                it->second.draining = false;
+            }
+            return;
+        }
+        std::string ip;
+        uint32_t    port     = 0;
+        uint64_t    sequence = 0;
+        {
+            std::lock_guard<std::mutex> lock(backlog_mutex_);
+            auto                        it = release_backlog_.find(endpoint);
+            if (it == release_backlog_.end() || it->second.sequences.empty()) {
+                if (it != release_backlog_.end()) {
+                    release_backlog_.erase(it);
+                }
+                return;
+            }
+            ip       = it->second.ip;
+            port     = it->second.port;
+            sequence = *it->second.sequences.begin();
+        }
+        auto channel = tcp->getChannel(ip, port);
+        if (!channel) {
+            scheduleDeferredDrain(endpoint, std::chrono::milliseconds(1000));
+            return;
+        }
+        std::weak_ptr<HixlClientState> weak_self = shared_from_this();
+        auto* call = new RpcCall<hixl_proto::ReleaseRequest, hixl_proto::ReleaseResponse>(
+            channel, 1000, [weak_self, endpoint, sequence](bool ok, const auto& response) {
+                auto self = weak_self.lock();
+                if (!self) {
+                    return;
+                }
+                if (self->stopping.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(self->backlog_mutex_);
+                    auto                        it = self->release_backlog_.find(endpoint);
+                    if (it != self->release_backlog_.end()) {
+                        it->second.draining = false;
+                    }
+                    return;
+                }
+                if (ok && response.released()) {
+                    bool more = false;
+                    {
+                        std::lock_guard<std::mutex> lock(self->backlog_mutex_);
+                        auto                        it = self->release_backlog_.find(endpoint);
+                        if (it != self->release_backlog_.end()) {
+                            it->second.sequences.erase(sequence);
+                            if (it->second.sequences.empty()) {
+                                self->release_backlog_.erase(it);
+                            } else {
+                                more = true;
+                            }
+                        }
+                    }
+                    if (more) {
+                        self->scheduleDeferredDrain(endpoint, std::chrono::milliseconds(0));
+                    }
+                } else {
+                    self->scheduleDeferredDrain(endpoint, std::chrono::milliseconds(1000));
+                }
+            });
+        call->request.set_reader_id(reader);
+        call->request.set_reader_engine_id(engine);
+        call->request.set_transfer_id(sequence);
+        call->request.set_retired_through(admission->retiredThrough(endpoint));
+        hixl_proto::HixlCacheStoreService_Stub stub(channel.get());
+        stub.release(&call->controller, &call->request, &call->response, call);
+    }
+
+    std::mutex                                    backlog_mutex_;
+    std::unordered_map<std::string, DeferredPeer> release_backlog_;
 };
 
 namespace {
@@ -236,6 +376,9 @@ private:
             return;
         }
         state_->admission->retired(ip_ + ":" + std::to_string(port_), sequence_);
+        // Also hand off to the decoupled low-frequency release backlog so the source's
+        // session watermark closes this sequence hole once the endpoint is reachable.
+        state_->enqueueDeferredRelease(ip_, port_, sequence_);
         finish(error);
     }
 
@@ -270,7 +413,9 @@ private:
         auto* call = new RpcCall<hixl_proto::ReleaseRequest, hixl_proto::ReleaseResponse>(
             channel, 1000, [self](bool ok, const auto& response) {
                 if (ok && response.released()) {
-                    self->state_->admission->retired(self->ip_ + ":" + std::to_string(self->port_), self->sequence_);
+                    const auto endpoint = self->ip_ + ":" + std::to_string(self->port_);
+                    self->state_->admission->retired(endpoint, self->sequence_);
+                    self->state_->triggerDeferredDrain(endpoint);
                 } else {
                     self->retryRelease();
                 }
@@ -285,16 +430,18 @@ private:
 
     void retryRelease() {
         // Physical READ DMA has already drained before release() is invoked.
-        // Bound retries so an unreachable peer cannot pin local admission or block shutdown.
+        // Bound fast retries so an unreachable peer cannot pin local admission or block shutdown;
+        // hand off to the decoupled low-frequency backlog so source grants/watermarks recover once peer is back.
         const auto retries = ++release_retries_;
         if (state_->stopping.load(std::memory_order_acquire) || retries > kMaxReleaseRetries) {
             RTP_LLM_LOG_WARNING(
-                "HIXL release to %s:%u seq=%llu stopped after %u retries; retiring local admission slot",
+                "HIXL release to %s:%u seq=%llu handing off to deferred backlog after %u retries; retiring local admission slot",
                 ip_.c_str(),
                 port_,
                 static_cast<unsigned long long>(sequence_),
                 retries);
             state_->admission->retired(ip_ + ":" + std::to_string(port_), sequence_);
+            state_->enqueueDeferredRelease(ip_, port_, sequence_, /*force=*/true);
             return;
         }
         auto self = shared_from_this();

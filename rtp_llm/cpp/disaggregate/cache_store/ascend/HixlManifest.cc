@@ -55,7 +55,26 @@ HixlSourceGrants::Session* HixlSourceGrants::sessionLocked(const std::string& re
         active_reader_by_engine_[engine] = reader;
     }
     auto& session = it->second;
-    if (session.engine != engine || (transfer > session.retired && transfer - session.retired > kHixlTransferWindow)) {
+    if (session.engine != engine) {
+        return nullptr;
+    }
+    if (retired_through > session.retired) {
+        uint64_t safe_watermark = retired_through;
+        for (const auto& entry : session.active) {
+            if (entry.first > session.retired && entry.first <= safe_watermark) {
+                // Never skip an active/reserved transfer that may still hold a live DMA grant.
+                safe_watermark = entry.first - 1;
+            }
+        }
+        if (safe_watermark > session.retired) {
+            session.retired = safe_watermark;
+            session.completed.erase(session.completed.begin(), session.completed.upper_bound(session.retired));
+            while (session.completed.erase(session.retired + 1)) {
+                ++session.retired;
+            }
+        }
+    }
+    if (transfer > session.retired && transfer - session.retired > kHixlTransferWindow) {
         return nullptr;
     }
     return &session;

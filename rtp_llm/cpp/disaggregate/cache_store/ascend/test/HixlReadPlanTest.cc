@@ -171,5 +171,28 @@ TEST(HixlSourceGrantsTest, RejectsInvalidInitialWatermarks) {
     EXPECT_TRUE(source.reserve("reader", "engine", kHixlTransferWindow + 2, 2));
 }
 
+TEST(HixlSourceGrantsTest, ExistingSessionAdvancesPastEmptyGapsWithoutSkippingLiveGrants) {
+    HixlSourceGrants source;
+    ASSERT_TRUE(source.reserve("reader", "engine", 1));
+    ASSERT_TRUE(source.retire("reader", "engine", 1));
+    // Sequence 2 was retired locally without ever reaching source; advancing past the
+    // 1024 window must succeed because no active grant exists for sequence 2.
+    const uint64_t next = kHixlTransferWindow + 10;
+    ASSERT_TRUE(source.reserve("reader", "engine", next, next - 1));
+    auto               owner = std::make_shared<int>(42);
+    std::weak_ptr<int> alive = owner;
+    auto               block = std::make_shared<BlockBuffer>("kv", owner, sizeof(int), true, true);
+    ASSERT_TRUE(source.acquireReserved("reader", next, {block}));
+    block.reset();
+    owner.reset();
+    // Once an active grant exists at `next`, a higher watermark must NOT skip past it.
+    const uint64_t far = next + kHixlTransferWindow + 5;
+    EXPECT_FALSE(source.reserve("reader", "engine", far, far - 1));
+    EXPECT_FALSE(alive.expired());
+    ASSERT_TRUE(source.retire("reader", "engine", next, next - 1));
+    EXPECT_TRUE(alive.expired());
+    ASSERT_TRUE(source.reserve("reader", "engine", far, far - 1));
+}
+
 }  // namespace
 }  // namespace rtp_llm
