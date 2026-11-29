@@ -272,5 +272,7 @@ py_library(
 py_test(
     name = "glm5_layer_repeat_model_test",
     srcs = ["glm5_layer_repeat_model_test.py"],
+    env = {"GPU_COUNT": "1"},
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
     deps = py_test_deps + ["//rtp_llm:testlib"],
 )
