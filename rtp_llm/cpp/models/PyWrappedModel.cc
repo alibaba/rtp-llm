@@ -47,6 +47,35 @@ torch::Tensor toHostAsync(const torch::Tensor& tensor, bool& has_d2h) {
     return host;
 }
 
+bool isHostContiguousIdentity(const torch::Tensor& indexes, int64_t expected_rows) {
+    if (!indexes.defined() || indexes.is_cuda() || !indexes.is_contiguous() || indexes.dim() != 1
+        || indexes.numel() != expected_rows) {
+        return false;
+    }
+    if (expected_rows == 0) {
+        return true;
+    }
+    if (indexes.scalar_type() == torch::kInt32) {
+        const auto* ptr = indexes.data_ptr<int32_t>();
+        for (int64_t i = 0; i < expected_rows; ++i) {
+            if (ptr[i] != static_cast<int32_t>(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (indexes.scalar_type() == torch::kInt64) {
+        const auto* ptr = indexes.data_ptr<int64_t>();
+        for (int64_t i = 0; i < expected_rows; ++i) {
+            if (ptr[i] != i) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 /** Pair init() with a full drain on exceptional exits. On the normal tracked
  * path, finish submissions here and leave publication completion and error
  * handling to the caller. */
@@ -440,17 +469,29 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
 
     if (context_batch_size > 0 && py_attn_inputs.input_lengths.is_cuda()) {
         py_attn_inputs.total_tokens = inputs.combo_tokens.defined() ? static_cast<int>(inputs.combo_tokens.numel()) : 0;
-        // Must match cu_kv_seqlens_device's definition (input_lengths +
-        // prefix_lengths): the CUDA graph padding fill copies this scalar into
-        // the cu_kv_seqlens tail, and a prefix-less value makes the array
-        // non-monotonic whenever prefix reuse / target verify is active.
-        // prefix_lengths here is a source tensor (never a deferred H2D copy),
-        // so summing it is safe; item() adds one stream sync on this path.
-        int64_t prefix_sum = 0;
-        if (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0) {
-            prefix_sum = py_attn_inputs.prefix_lengths.sum().item<int64_t>();
+#if USING_CUDA
+        if (py_attn_inputs.is_target_verify || py_attn_inputs.is_draft_extend) {
+            // On CUDA, target_verify and draft_extend CUDA graph fills read
+            // cu_kv_seqlens_device[context_batch_size] directly on GPU via
+            // addCudaGraphPrepareFillRegionFromDevice, and ragged prefill top-k
+            // (indexer_op._compute_topk_ragged_prefill) is never executed on these
+            // phases. Avoid the D2H cudaStreamSynchronize from sum().item().
+            py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens;
+        } else
+#endif
+        {
+            // Must match cu_kv_seqlens_device's definition (input_lengths +
+            // prefix_lengths): the CUDA graph padding fill copies this scalar into
+            // the cu_kv_seqlens tail, and a prefix-less value makes the array
+            // non-monotonic whenever prefix reuse / target verify is active.
+            // prefix_lengths here is a source tensor (never a deferred H2D copy),
+            // so summing it is safe; item() adds one stream sync on this path.
+            int64_t prefix_sum = 0;
+            if (py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0) {
+                prefix_sum = py_attn_inputs.prefix_lengths.sum().item<int64_t>();
+            }
+            py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens + static_cast<int>(prefix_sum);
         }
-        py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens + static_cast<int>(prefix_sum);
         py_attn_inputs.cu_seqlens              = torch::empty({0}, host_i32);
         py_attn_inputs.cu_seqlens_device       = torch::empty({batch_size + 1}, cuda_i32);
         py_attn_inputs.cu_kv_seqlens_device    = torch::empty({batch_size + 1}, cuda_i32);
@@ -1268,11 +1309,16 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
                             && kernel.device() == hidden.device(),
                         "FP8 LM head requires its FP32 weight scale on the hidden device");
             auto rows = hidden.to(torch::kBFloat16).contiguous();
+            const bool keep_bf16 = (dspark_model_role_ == DSparkModelRole::PROPOSE);
             if (rows.size(0) == 0) {
-                logits = torch::empty({0, kernel.size(0)}, rows.options().dtype(torch::kFloat32));
+                logits = torch::empty({0, kernel.size(0)},
+                                      rows.options().dtype(keep_bf16 ? torch::kBFloat16 : torch::kFloat32));
             } else if (kernel.size(0) % 16 != 0 || kernel.size(1) % 16 != 0) {
                 auto weight = (kernel.to(torch::kFloat32) * head.scales).to(torch::kBFloat16);
-                logits      = torch::mm(rows, weight.t()).to(torch::kFloat32);
+                logits      = torch::mm(rows, weight.t());
+                if (!keep_bf16) {
+                    logits = logits.to(torch::kFloat32);
+                }
             } else {
                 // Quantize only live rows; zero padding must not change their amax domain.
                 const auto padded_rows = ((rows.size(0) + 15) / 16) * 16;
@@ -1280,8 +1326,10 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
                 auto       scale       = torch::zeros({1}, rows.options().dtype(torch::kFloat32));
                 per_tensor_quant_fp8(rows, quantized, scale, false);
                 logits = at::_scaled_mm(quantized, kernel.t(), scale, head.scales, {}, {}, torch::kBFloat16)
-                             .narrow(0, 0, rows.size(0))
-                             .to(torch::kFloat32);
+                             .narrow(0, 0, rows.size(0));
+                if (!keep_bf16) {
+                    logits = logits.to(torch::kFloat32);
+                }
             }
 #else
             TORCH_CHECK(false, "FP8 LM head requires a CUDA build with FP8 support");
@@ -1379,13 +1427,24 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
         }
         printTorchTensorData(lm_output_indexes, "lm_output_indexes");
 
-        buffer_holder_.hold_host(lm_output_indexes);
-        auto lm_output_indexes_device = lm_output_indexes.to(torch::kCUDA, /*non_blocking=*/true);
+        const bool need_last_hidden_select = has_context_request && !need_all_logits;
+        const bool host_identity =
+            (need_last_hidden_select || need_all_logits) && isHostContiguousIdentity(lm_output_indexes, hidden.size(0));
+
+        torch::Tensor lm_output_indexes_long;
+        auto          ensure_output_indexes_long = [&]() -> const torch::Tensor& {
+            if (!lm_output_indexes_long.defined()) {
+                buffer_holder_.hold_host(lm_output_indexes);
+                auto lm_output_indexes_device = lm_output_indexes.to(torch::kCUDA, /*non_blocking=*/true);
+                lm_output_indexes_long        = lm_output_indexes_device.to(torch::kLong);
+            }
+            return lm_output_indexes_long;
+        };
 
         torch::Tensor last_hidden;
-        if (has_context_request && !need_all_logits) {
+        if (need_last_hidden_select && !host_identity) {
             RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(index_select_last_hidden)");
-            last_hidden = torch::index_select(hidden, 0, lm_output_indexes_device.to(torch::kLong));
+            last_hidden = torch::index_select(hidden, 0, ensure_output_indexes_long());
         } else {
             last_hidden = hidden;
         }
@@ -1430,11 +1489,16 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
         outputs.all_hidden_states = hidden;
         if (need_all_logits) {
             RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(need_all_logits_index)");
-            const auto output_indexes = lm_output_indexes_device.to(torch::kLong);
-            outputs.all_logits        = logits;
-            outputs.logits            = torch::index_select(logits, 0, output_indexes);
-            /** Prompt scoring expands LM-head rows, but hidden_states must retain the same selected rows as logits. */
-            outputs.hidden_states = torch::index_select(hidden, 0, output_indexes);
+            outputs.all_logits = logits;
+            if (host_identity) {
+                outputs.logits        = logits;
+                outputs.hidden_states = hidden;
+            } else {
+                const auto& output_indexes = ensure_output_indexes_long();
+                outputs.logits             = torch::index_select(logits, 0, output_indexes);
+                /** Prompt scoring expands LM-head rows, but hidden_states must retain the same selected rows as logits. */
+                outputs.hidden_states = torch::index_select(hidden, 0, output_indexes);
+            }
         } else if (merged_eagle3_hidden.defined()) {
             outputs.all_hidden_states = merged_eagle3_hidden;
         }

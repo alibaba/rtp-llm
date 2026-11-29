@@ -2,6 +2,7 @@
 #include "rtp_llm/models_py/bindings/core/CommonDefines.h"
 
 #include <limits>
+#include <tuple>
 
 #if USING_CUDA
 #include <ATen/cuda/CUDAContext.h>
@@ -16,9 +17,12 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/sampling/temperature_host.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/sampling/softmax_host.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/speculative_sampling/sampling_host.h"
+#include <cuda_runtime.h>
 #include <cstddef>
+#include <mutex>
 #include <random>
 #include <memory>
+#include <vector>
 #endif
 
 using namespace std;
@@ -178,78 +182,285 @@ std::pair<torch::Tensor, torch::Tensor> makeSamplingSeedOffsetTensors(const std:
     return {seed_d, offset_d};
 }
 
-bool canUseCompactSamplerOutput(const GreedyParams& params) {
-    return params.token_ids.is_cuda() && params.token_ids.is_contiguous() && params.token_ids.dim() == 2
-           && params.token_ids.scalar_type() == torch::kInt32 && params.token_ids.size(0) == params.logits.size(0)
-           && params.token_ids.size(0) > 1 && params.token_ids.size(1) > 1;
+struct PenaltyWorkspaceKey {
+    int      device_id;
+    uint64_t stream_id;
+
+    bool operator==(const PenaltyWorkspaceKey& other) const {
+        return device_id == other.device_id && stream_id == other.stream_id;
+    }
+};
+
+struct PenaltyWorkspaceEntry {
+    PenaltyWorkspaceKey key;
+    torch::Tensor       buffer;
+    uint64_t            last_used_seq = 0;
+};
+
+class PenaltyWorkspaceCache {
+public:
+    static constexpr size_t kMaxEntriesPerDevice = 4;
+
+    torch::Tensor
+    acquireZeroed(int device_id, uint64_t stream_id, int64_t required_elems, const torch::TensorOptions& options) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const PenaltyWorkspaceKey   key{device_id, stream_id};
+        const uint64_t              seq = ++seq_counter_;
+
+        for (auto& entry : entries_) {
+            if (entry.key == key) {
+                entry.last_used_seq = seq;
+                if (entry.buffer.numel() < required_elems) {
+                    entry.buffer = torch::zeros({required_elems}, options);
+                }
+                return entry.buffer;
+            }
+        }
+
+        size_t   device_count = 0;
+        size_t   lru_idx      = entries_.size();
+        uint64_t lru_seq      = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].key.device_id == device_id) {
+                ++device_count;
+                if (entries_[i].last_used_seq < lru_seq) {
+                    lru_seq = entries_[i].last_used_seq;
+                    lru_idx = i;
+                }
+            }
+        }
+        if (device_count >= kMaxEntriesPerDevice && lru_idx < entries_.size()) {
+            entries_.erase(entries_.begin() + static_cast<ptrdiff_t>(lru_idx));
+        }
+
+        auto buffer = torch::zeros({required_elems}, options);
+        entries_.push_back(PenaltyWorkspaceEntry{key, buffer, seq});
+        return buffer;
+    }
+
+private:
+    std::mutex                         mutex_;
+    std::vector<PenaltyWorkspaceEntry> entries_;
+    uint64_t                           seq_counter_ = 0;
+};
+
+torch::Tensor getZeroedPenaltyWorkspace(int                         device_id,
+                                        cudaStream_t                stream,
+                                        int64_t                     required_elems,
+                                        const torch::TensorOptions& options) {
+    cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+    unsigned long long      stream_id      = 0;
+    if (cudaStreamIsCapturing(stream, &capture_status) == cudaSuccess && capture_status == cudaStreamCaptureStatusNone
+        && cudaStreamGetId(stream, &stream_id) == cudaSuccess) {
+        static auto* cache = new PenaltyWorkspaceCache();
+        return cache->acquireZeroed(device_id, static_cast<uint64_t>(stream_id), required_elems, options);
+    }
+    return torch::zeros({required_elems}, options);
 }
 
-void processLogits(const GreedyParams& params, const torch::Tensor& device_tokens, torch::Tensor& transposed_tokens) {
+void processLogits(const GreedyParams& params, const torch::Tensor& device_tokens) {
     const auto vocab_size_padded  = params.logits.size(1);
     const auto decoder_batch_size = params.sequence_lengths.size(0);
     const auto batch_size         = params.logits.size(0);
     const auto step               = params.step;
-    auto       cur_stream         = at::cuda::getCurrentCUDAStream().stream();
+    if (batch_size <= 0) {
+        return;
+    }
+    const auto dev = params.logits.device();
+    RTP_LLM_CHECK_WITH_INFO(dev.is_cuda(), "processLogits expects CUDA logits tensor");
+    at::cuda::CUDAGuard device_guard(dev);
+    const auto          dev_opts   = torch::TensorOptions().device(dev);
+    auto                cur_stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
 
-    if (std::any_of(params.temperature.data_ptr<float>(),
-                    params.temperature.data_ptr<float>() + batch_size,
-                    [&](auto t) { return t != 1.0f; })) {
-        auto temperature_gpu = params.temperature.to(torch::kCUDA, true);
+    RTP_LLM_CHECK_WITH_INFO(params.temperature.defined() && params.temperature.scalar_type() == torch::kFloat32
+                                && params.temperature.numel() >= batch_size,
+                            "temperature must be float32 with at least batch_size elements");
+    if (params.temperature.is_cpu()) {
+        auto temp_cpu = params.temperature.is_contiguous() ? params.temperature : params.temperature.contiguous();
+        const float* temp_ptr = temp_cpu.data_ptr<float>();
+        if (std::any_of(temp_ptr, temp_ptr + batch_size, [](float t) { return t != 1.0f; })) {
+            const bool all_temp_equal =
+                std::all_of(temp_ptr + 1, temp_ptr + batch_size, [v = temp_ptr[0]](float x) { return x == v; });
+            if (all_temp_equal) {
+                applySamplerTemperature(params.logits, temp_ptr[0], cur_stream);
+            } else {
+                auto temperature_gpu = temp_cpu.reshape({-1})
+                                           .slice(0, 0, batch_size)
+                                           .to(dev_opts, /*non_blocking=*/temp_cpu.is_pinned());
+                applySamplerTemperature(params.logits, temperature_gpu, cur_stream);
+            }
+        }
+    } else {
+        auto temperature_gpu =
+            (params.temperature.device() == dev && params.temperature.is_contiguous()) ?
+                params.temperature :
+                params.temperature.to(dev_opts, /*non_blocking=*/true).contiguous();
         applySamplerTemperature(params.logits, temperature_gpu, cur_stream);
     }
+
+    torch::Tensor row_major_tokens;
+    auto          get_row_major_tokens = [&]() -> const torch::Tensor& {
+        if (!row_major_tokens.defined()) {
+            row_major_tokens =
+                (device_tokens.dim() == 2 && device_tokens.stride(1) == 1) ? device_tokens : device_tokens.contiguous();
+        }
+        return row_major_tokens;
+    };
 
     if (params.repetition_penalty.has_value()) {
         RTP_LLM_CHECK(params.presence_penalty.has_value() && params.frequency_penalty.has_value());
         const auto& repetition_penalty = params.repetition_penalty.value();
         const auto& presence_penalty   = params.presence_penalty.value();
         const auto& frequency_penalty  = params.frequency_penalty.value();
-        if (std::any_of(repetition_penalty.data_ptr<float>(),
-                        repetition_penalty.data_ptr<float>() + batch_size,
-                        [&](auto t) { return t != 1.0f; })
-            || std::any_of(presence_penalty.data_ptr<float>(),
-                           presence_penalty.data_ptr<float>() + batch_size,
-                           [&](auto t) { return t != 0.0f; })
-            || std::any_of(frequency_penalty.data_ptr<float>(),
-                           frequency_penalty.data_ptr<float>() + batch_size,
-                           [&](auto t) { return t != 0.0f; })) {
-            // Only history-dependent penalties need a full transposed token buffer.
-            if (!transposed_tokens.defined()) {
-                transposed_tokens = device_tokens.transpose(0, 1).contiguous();
+        RTP_LLM_CHECK_WITH_INFO(repetition_penalty.defined() && repetition_penalty.scalar_type() == torch::kFloat32
+                                    && repetition_penalty.numel() >= batch_size,
+                                "repetition_penalty must be float32 with at least batch_size elements");
+        RTP_LLM_CHECK_WITH_INFO(presence_penalty.defined() && presence_penalty.scalar_type() == torch::kFloat32
+                                    && presence_penalty.numel() >= batch_size,
+                                "presence_penalty must be float32 with at least batch_size elements");
+        RTP_LLM_CHECK_WITH_INFO(frequency_penalty.defined() && frequency_penalty.scalar_type() == torch::kFloat32
+                                    && frequency_penalty.numel() >= batch_size,
+                                "frequency_penalty must be float32 with at least batch_size elements");
+
+        const bool    rep_is_cpu  = repetition_penalty.is_cpu();
+        const bool    pres_is_cpu = presence_penalty.is_cpu();
+        const bool    freq_is_cpu = frequency_penalty.is_cpu();
+        torch::Tensor rep_cpu =
+            rep_is_cpu ? (repetition_penalty.is_contiguous() ? repetition_penalty : repetition_penalty.contiguous()) :
+                         torch::Tensor();
+        torch::Tensor pres_cpu =
+            pres_is_cpu ? (presence_penalty.is_contiguous() ? presence_penalty : presence_penalty.contiguous()) :
+                          torch::Tensor();
+        torch::Tensor freq_cpu =
+            freq_is_cpu ? (frequency_penalty.is_contiguous() ? frequency_penalty : frequency_penalty.contiguous()) :
+                          torch::Tensor();
+
+        const float* rep_ptr  = rep_is_cpu ? rep_cpu.data_ptr<float>() : nullptr;
+        const float* pres_ptr = pres_is_cpu ? pres_cpu.data_ptr<float>() : nullptr;
+        const float* freq_ptr = freq_is_cpu ? freq_cpu.data_ptr<float>() : nullptr;
+
+        const bool need_rep =
+            !rep_is_cpu || std::any_of(rep_ptr, rep_ptr + batch_size, [](float t) { return t != 1.0f; });
+        const bool need_pres =
+            !pres_is_cpu || std::any_of(pres_ptr, pres_ptr + batch_size, [](float t) { return t != 0.0f; });
+        const bool need_freq =
+            !freq_is_cpu || std::any_of(freq_ptr, freq_ptr + batch_size, [](float t) { return t != 0.0f; });
+
+        if (need_rep || need_pres || need_freq) {
+            const auto&   tokens_rm            = get_row_major_tokens();
+            const int     token_stride         = static_cast<int>(tokens_rm.stride(0));
+            bool          use_uniform_len      = false;
+            int           uniform_input_length = static_cast<int>(step + 1);
+            torch::Tensor sequence_lengths_gpu;
+            if (decoder_batch_size >= batch_size) {
+                if (params.sequence_lengths.is_cpu()) {
+                    auto seq_cpu = params.sequence_lengths.is_contiguous() ? params.sequence_lengths :
+                                                                             params.sequence_lengths.contiguous();
+                    const auto* sptr = seq_cpu.data_ptr<int32_t>();
+                    if (std::all_of(sptr + 1, sptr + batch_size, [v = sptr[0]](int32_t x) { return x == v; })) {
+                        use_uniform_len      = true;
+                        uniform_input_length = sptr[0];
+                    }
+                }
+                if (!use_uniform_len) {
+                    sequence_lengths_gpu = params.sequence_lengths.slice(0, 0, batch_size)
+                                               .to(dev_opts, /*non_blocking=*/true)
+                                               .contiguous();
+                }
+            } else {
+                sequence_lengths_gpu =
+                    params.input_lengths.to(dev_opts, /*non_blocking=*/true, /*copy=*/true);
+                if (!sequence_lengths_gpu.is_contiguous()) {
+                    sequence_lengths_gpu = sequence_lengths_gpu.contiguous();
+                }
+                if (decoder_batch_size > 0) {
+                    auto dst_slice = sequence_lengths_gpu.slice(0, 0, decoder_batch_size);
+                    auto seq_src =
+                        params.sequence_lengths.slice(0, 0, decoder_batch_size).to(dev_opts, /*non_blocking=*/true);
+                    dst_slice.copy_(seq_src, /*non_blocking=*/true);
+                }
             }
-            // Build sequence_lengths: clone input_lengths, then overwrite first decoder_batch_size entries
-            auto sequence_lengths_gpu = params.input_lengths.to(torch::kCUDA, true);
-            if (decoder_batch_size > 0) {
-                auto dst_slice = sequence_lengths_gpu.slice(0, 0, decoder_batch_size);
-                dst_slice.copy_(params.sequence_lengths.to(torch::kCUDA, true), true);
+            const int64_t required_ws_elems = static_cast<int64_t>(batch_size) * vocab_size_padded;
+            auto          penalty_ws =
+                getZeroedPenaltyWorkspace(dev.index(),
+                                          cur_stream,
+                                          required_ws_elems,
+                                          torch::TensorOptions().dtype(torch::kInt32).device(dev));
+
+            const bool all_rep_equal =
+                rep_is_cpu
+                && std::all_of(rep_ptr + 1, rep_ptr + batch_size, [v = rep_ptr[0]](float x) { return x == v; });
+            const bool all_pres_equal =
+                pres_is_cpu
+                && std::all_of(pres_ptr + 1, pres_ptr + batch_size, [v = pres_ptr[0]](float x) { return x == v; });
+            const bool all_freq_equal =
+                freq_is_cpu
+                && std::all_of(freq_ptr + 1, freq_ptr + batch_size, [v = freq_ptr[0]](float x) { return x == v; });
+
+            torch::Tensor repetition_penalty_gpu;
+            torch::Tensor presence_penalty_gpu;
+            torch::Tensor frequency_penalty_gpu;
+            if (!all_rep_equal) {
+                repetition_penalty_gpu = rep_is_cpu ?
+                                             rep_cpu.reshape({-1})
+                                                 .slice(0, 0, batch_size)
+                                                 .to(dev_opts, /*non_blocking=*/rep_cpu.is_pinned()) :
+                                             repetition_penalty.to(dev_opts, /*non_blocking=*/true).contiguous();
             }
-            auto penalty_ws = torch::zeros({(int64_t)batch_size, (int64_t)vocab_size_padded},
-                                           torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
-            auto repetition_penalty_gpu = repetition_penalty.to(torch::kCUDA, true);
-            auto presence_penalty_gpu   = presence_penalty.to(torch::kCUDA, true);
-            auto frequency_penalty_gpu  = frequency_penalty.to(torch::kCUDA, true);
-            invokeBatchApplyRepetitionPenalty(params.logits.data_ptr<float>(),
-                                              penalty_ws.data_ptr<int32_t>(),
-                                              repetition_penalty_gpu.data_ptr<float>(),
-                                              presence_penalty_gpu.data_ptr<float>(),
-                                              frequency_penalty_gpu.data_ptr<float>(),
-                                              transposed_tokens.data_ptr<int32_t>(),
-                                              batch_size,
-                                              batch_size,  // local_batch_size
-                                              vocab_size_padded,
-                                              sequence_lengths_gpu.data_ptr<int32_t>(),
-                                              step + 1,  // max_input_length
-                                              step + 1,  // step
-                                              cur_stream);
+            if (!all_pres_equal) {
+                presence_penalty_gpu = pres_is_cpu ?
+                                           pres_cpu.reshape({-1})
+                                               .slice(0, 0, batch_size)
+                                               .to(dev_opts, /*non_blocking=*/pres_cpu.is_pinned()) :
+                                           presence_penalty.to(dev_opts, /*non_blocking=*/true).contiguous();
+            }
+            if (!all_freq_equal) {
+                frequency_penalty_gpu = freq_is_cpu ?
+                                            freq_cpu.reshape({-1})
+                                                .slice(0, 0, batch_size)
+                                                .to(dev_opts, /*non_blocking=*/freq_cpu.is_pinned()) :
+                                            frequency_penalty.to(dev_opts, /*non_blocking=*/true).contiguous();
+            }
+            invokeBatchApplyRepetitionPenaltyRowMajorSparse(
+                params.logits.data_ptr<float>(),
+                penalty_ws.data_ptr<int32_t>(),
+                all_rep_equal ? nullptr : repetition_penalty_gpu.data_ptr<float>(),
+                all_pres_equal ? nullptr : presence_penalty_gpu.data_ptr<float>(),
+                all_freq_equal ? nullptr : frequency_penalty_gpu.data_ptr<float>(),
+                all_rep_equal ? rep_ptr[0] : 1.0f,
+                all_pres_equal ? pres_ptr[0] : 0.0f,
+                all_freq_equal ? freq_ptr[0] : 0.0f,
+                tokens_rm.data_ptr<int32_t>(),
+                batch_size,
+                token_stride,
+                vocab_size_padded,
+                use_uniform_len ? nullptr : sequence_lengths_gpu.data_ptr<int32_t>(),
+                uniform_input_length,
+                step + 1,  // max_input_length
+                step + 1,  // step
+                cur_stream);
             // NOTE: here step is max_len - 1
         }
     }
 
     if (decoder_batch_size && params.no_repeat_ngram_size.has_value()) {
         const auto& no_repeat_ngram_size = params.no_repeat_ngram_size.value();
-        if (any_of(no_repeat_ngram_size.data_ptr<int32_t>(),
-                   no_repeat_ngram_size.data_ptr<int32_t>() + decoder_batch_size,
-                   [](auto s) { return s != 0; })) {
-            auto no_repeat_ngram_size_gpu = no_repeat_ngram_size.to(torch::kCUDA, true);
+        RTP_LLM_CHECK_WITH_INFO(no_repeat_ngram_size.defined() && no_repeat_ngram_size.scalar_type() == torch::kInt32
+                                    && no_repeat_ngram_size.numel() >= decoder_batch_size,
+                                "no_repeat_ngram_size must be int32 with at least decoder_batch_size elements");
+        bool need_ban_ngram = !no_repeat_ngram_size.is_cpu();
+        if (no_repeat_ngram_size.is_cpu()) {
+            auto ngram_cpu =
+                no_repeat_ngram_size.is_contiguous() ? no_repeat_ngram_size : no_repeat_ngram_size.contiguous();
+            need_ban_ngram = std::any_of(ngram_cpu.data_ptr<int32_t>(),
+                                         ngram_cpu.data_ptr<int32_t>() + decoder_batch_size,
+                                         [](int32_t s) { return s != 0; });
+        }
+        if (need_ban_ngram) {
+            const auto& tokens_rm    = get_row_major_tokens();
+            const auto  token_stride = tokens_rm.stride(0);
+            auto        no_repeat_ngram_size_gpu =
+                no_repeat_ngram_size.to(dev_opts, /*non_blocking=*/true).contiguous();
             // Build array of pointers to each batch's token ids
             const bool    use_persistent_buffers = params.sampling_buffers != nullptr;
             torch::Tensor output_ids_ptrs;
@@ -262,13 +473,14 @@ void processLogits(const GreedyParams& params, const torch::Tensor& device_token
                                                torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
             }
             for (int64_t i = 0; i < (int64_t)decoder_batch_size; i++) {
-                output_ids_ptrs.data_ptr<int64_t>()[i] = (int64_t)(device_tokens.data_ptr<int32_t>() + i * (step + 1));
+                output_ids_ptrs.data_ptr<int64_t>()[i] = (int64_t)(tokens_rm.data_ptr<int32_t>() + i * token_stride);
             }
-            auto output_ids_ptrs_gpu = output_ids_ptrs.to(torch::kCUDA, use_persistent_buffers);
+            auto output_ids_ptrs_gpu = output_ids_ptrs.to(dev_opts, use_persistent_buffers);
             // SamplerInputs stores real sequence lengths, while the imported
             // TensorRT-LLM no-repeat kernel still expects the last valid
             // token index and adds one internally.
-            auto sequence_last_indexes_gpu = params.sequence_lengths.to(torch::kCUDA, true).sub(1);
+            auto sequence_last_indexes_gpu =
+                params.sequence_lengths.to(dev_opts, /*non_blocking=*/true).sub(1).contiguous();
 
             tensorrt_llm::kernels::invokeBanRepeatNgram(params.logits.data_ptr<float>(),
                                                         (int32_t const**)(output_ids_ptrs_gpu.data_ptr()),
@@ -291,135 +503,255 @@ void processLogits(const GreedyParams& params, const torch::Tensor& device_token
 
 static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const torch::Tensor& samples_t) {
     const auto batch_size = params.logits.size(0);
-    auto       cur_stream = at::cuda::getCurrentCUDAStream().stream();
+    const auto dev        = params.logits.device();
+    RTP_LLM_CHECK_WITH_INFO(dev.is_cuda(), "flashinferSampleGreedy expects CUDA logits tensor");
+    at::cuda::CUDAGuard device_guard(dev);
+    auto                cur_stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
 
     // [batch_size, vocab_size] — compute softmax probabilities.
     // Copy result back to logits to preserve the in-place behavior of the original kernel,
     // since callers may reuse the logits tensor across iterations.
     auto probs_t = samplerSoftmaxInplace(params.logits);
-    auto success = torch::empty({(int64_t)batch_size}, torch::TensorOptions().dtype(torch::kBool).device(torch::kCUDA));
 
     constexpr bool deterministic       = true;
     constexpr int  max_sampling_rounds = 32;
     auto [seed_t, offset_t] =
         makeSamplingSeedOffsetTensors(params.generator, batch_size, max_sampling_rounds, params.sampling_buffers);
 
-    torch::Tensor success_t = success;
-    torch::Tensor top_k_t   = params.top_k;
-    torch::Tensor top_p_t   = params.top_p;
+    auto uploadHostVec = [&](const auto& vec, c10::ScalarType dtype) -> torch::Tensor {
+        using ElemT = std::decay_t<decltype(vec[0])>;
+        auto host_t = torch::empty({static_cast<int64_t>(vec.size())}, torch::TensorOptions().dtype(dtype));
+        if (!vec.empty()) {
+            std::memcpy(host_t.data_ptr<ElemT>(), vec.data(), vec.size() * sizeof(ElemT));
+        }
+        return host_t.to(torch::TensorOptions().device(probs_t.device()).dtype(dtype), /*non_blocking=*/false);
+    };
     torch::Tensor output_all_probs_t;
     if (params.output_all_probs.has_value()) {
         output_all_probs_t = params.output_all_probs.value();
     }
     if (params.cum_log_probs.has_value() && !output_all_probs_t.defined()) {
-        output_all_probs_t = torch::zeros_like(probs_t);
+        output_all_probs_t = torch::empty_like(probs_t);
     }
     const auto output_width = output_all_probs_t.defined() ? output_all_probs_t.size(1) : probs_t.size(1);
     RTP_LLM_CHECK_WITH_INFO(output_width > 0 && output_width <= probs_t.size(1),
                             "output probability width must be in (0, padded vocab size]");
     const bool need_full_sampling_probs = output_all_probs_t.defined() && output_width < probs_t.size(1);
-    auto       sampling_probs_t         = need_full_sampling_probs ? torch::zeros_like(probs_t) : output_all_probs_t;
+    auto       sampling_probs_t         = need_full_sampling_probs ? torch::empty_like(probs_t) : output_all_probs_t;
 
-    // top_k/top_p are CPU tensors with int32/float32 dtype
-    auto top_k_ptr = params.top_k.data_ptr<int32_t>();
-    auto top_p_ptr = params.top_p.data_ptr<float>();
+    RTP_LLM_CHECK_WITH_INFO(params.top_k.defined() && params.top_k.scalar_type() == torch::kInt32
+                                && params.top_k.numel() >= batch_size,
+                            "top_k must be int32 with at least batch_size elements");
+    RTP_LLM_CHECK_WITH_INFO(params.top_p.defined() && params.top_p.scalar_type() == torch::kFloat32
+                                && params.top_p.numel() >= batch_size,
+                            "top_p must be float32 with at least batch_size elements");
+    auto top_k_cpu = (params.top_k.is_cpu() && params.top_k.is_contiguous()) ?
+                         params.top_k :
+                         params.top_k.to(torch::kCPU).contiguous();
+    auto top_p_cpu = (params.top_p.is_cpu() && params.top_p.is_contiguous()) ?
+                         params.top_p :
+                         params.top_p.to(torch::kCPU).contiguous();
 
-    std::transform(top_p_ptr, top_p_ptr + batch_size, top_p_ptr, [&](auto t) { return std::abs(t) < 1e-7 ? 1.0 : t; });
+    std::vector<int32_t> top_k_vec(top_k_cpu.data_ptr<int32_t>(), top_k_cpu.data_ptr<int32_t>() + batch_size);
+    std::vector<float>   top_p_vec(static_cast<size_t>(batch_size));
+    const float*         raw_top_p_ptr = top_p_cpu.data_ptr<float>();
+    for (int64_t i = 0; i < batch_size; ++i) {
+        const float v = raw_top_p_ptr[i];
+        top_p_vec[i]  = (std::abs(v) < 1e-7f) ? 1.0f : v;
+    }
 
     const bool need_renorm_probs  = sampling_probs_t.defined() && !params.return_original_all_probs;
-    const bool all_top_k_one      = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t == 1; });
-    const bool all_top_k_no_limit = std::all_of(top_k_ptr, top_k_ptr + batch_size, [](auto t) { return t <= 0; });
+    const bool all_top_k_one      = std::all_of(top_k_vec.begin(), top_k_vec.end(), [](int32_t t) { return t == 1; });
+    const bool all_top_k_no_limit = std::all_of(top_k_vec.begin(), top_k_vec.end(), [](int32_t t) { return t <= 0; });
     const bool all_top_p_one =
-        std::all_of(top_p_ptr, top_p_ptr + batch_size, [](auto t) { return std::abs(t - 1.0f) < 1e-7; });
+        std::all_of(top_p_vec.begin(), top_p_vec.end(), [](float t) { return std::abs(t - 1.0f) < 1e-7f; });
 
+    const bool can_fuse_renorm_sample =
+        need_renorm_probs && sampling_probs_t.is_contiguous() && probs_t.data_ptr() != sampling_probs_t.data_ptr();
+
+    torch::Tensor success;
     if (all_top_k_one) {
         torch::Tensor selected_tokens = torch::argmax(probs_t, -1, /*keepdim=*/false);
         samples_t.copy_(selected_tokens, true);
-        success = torch::Tensor();  // mark as undefined — all succeeded
         if (need_renorm_probs) {
-            top_k_renorm_probs(probs_t, sampling_probs_t, top_k_t, 0, (int64_t)cur_stream);
+            top_k_renorm_probs(probs_t, sampling_probs_t, std::nullopt, 1, (int64_t)cur_stream);
         }
     } else if (all_top_k_no_limit) {
-        const bool exact_top_p_one = std::all_of(top_p_ptr, top_p_ptr + batch_size, [](auto t) { return t == 1.0f; });
+        success =
+            torch::empty({(int64_t)batch_size}, torch::TensorOptions().dtype(torch::kBool).device(probs_t.device()));
+        const bool exact_top_p_one = std::all_of(top_p_vec.begin(), top_p_vec.end(), [](float t) { return t == 1.0f; });
         if (exact_top_p_one) {
             // The unfiltered case needs no nucleus threshold search. Preserve
             // the existing per-request Philox reservation above (32), the
             // logits/probability outputs and every filtered/greedy fallback.
-            sampling_from_probs(probs_t,
-                                samples_t,
-                                success_t,
-                                std::nullopt,
-                                deterministic,
-                                seed_t,
-                                0,
-                                offset_t,
-                                0,
-                                (int64_t)cur_stream);
-        } else {
-            top_p_sampling_from_probs(probs_t,
-                                      samples_t,
-                                      success_t,
-                                      std::nullopt,
-                                      top_p_t,
-                                      1.0,
-                                      deterministic,
-                                      seed_t,
-                                      0,
-                                      offset_t,
-                                      0,
-                                      (int64_t)cur_stream);
-        }
-        if (need_renorm_probs) {
-            if (exact_top_p_one) {
-                // Softmax probabilities are nonnegative and have positive row
-                // sums. Renormalize explicitly; returning the original softmax
-                // would change the distribution consumed by rejection sampling.
-                torch::div_out(sampling_probs_t, probs_t, probs_t.sum(-1, /*keepdim=*/true));
+            if (can_fuse_renorm_sample) {
+                top_p_renorm_and_sample_probs(probs_t,
+                                              sampling_probs_t,
+                                              samples_t,
+                                              success,
+                                              std::nullopt,
+                                              std::nullopt,
+                                              1.0,
+                                              deterministic,
+                                              seed_t,
+                                              0,
+                                              offset_t,
+                                              0,
+                                              (int64_t)cur_stream);
             } else {
-                top_p_renorm_probs(probs_t, sampling_probs_t, top_p_t, 1.0, (int64_t)cur_stream);
+                sampling_from_probs(probs_t,
+                                    samples_t,
+                                    success,
+                                    std::nullopt,
+                                    deterministic,
+                                    seed_t,
+                                    0,
+                                    offset_t,
+                                    0,
+                                    (int64_t)cur_stream);
+                if (need_renorm_probs) {
+                    // Softmax probabilities are nonnegative and have positive row
+                    // sums. Renormalize explicitly; returning the original softmax
+                    // would change the distribution consumed by rejection sampling.
+                    torch::div_out(sampling_probs_t, probs_t, probs_t.sum(-1, /*keepdim=*/true));
+                }
+            }
+        } else {
+            const bool all_top_p_equal =
+                batch_size > 0
+                && std::all_of(top_p_vec.begin() + 1, top_p_vec.end(), [v = top_p_vec[0]](float x) { return x == v; });
+            std::optional<torch::Tensor> top_p_arg =
+                all_top_p_equal ? std::nullopt : std::make_optional(uploadHostVec(top_p_vec, at::kFloat));
+            const double top_p_scalar = all_top_p_equal ? static_cast<double>(top_p_vec[0]) : 1.0;
+
+            if (can_fuse_renorm_sample) {
+                top_p_renorm_and_sample_probs(probs_t,
+                                              sampling_probs_t,
+                                              samples_t,
+                                              success,
+                                              std::nullopt,
+                                              top_p_arg,
+                                              top_p_scalar,
+                                              deterministic,
+                                              seed_t,
+                                              0,
+                                              offset_t,
+                                              0,
+                                              (int64_t)cur_stream);
+            } else {
+                top_p_sampling_from_probs(probs_t,
+                                          samples_t,
+                                          success,
+                                          std::nullopt,
+                                          top_p_arg,
+                                          top_p_scalar,
+                                          deterministic,
+                                          seed_t,
+                                          0,
+                                          offset_t,
+                                          0,
+                                          (int64_t)cur_stream);
+                if (need_renorm_probs) {
+                    top_p_renorm_probs(probs_t, sampling_probs_t, top_p_arg, top_p_scalar, (int64_t)cur_stream);
+                }
             }
         }
     } else {
+        success =
+            torch::empty({(int64_t)batch_size}, torch::TensorOptions().dtype(torch::kBool).device(probs_t.device()));
         // top_k<=0 means "no limit" in RTP config. The combined FlashInfer
         // kernel takes a top_k array, so normalize mixed batches after the
-        // pure top-p route has been selected.
-        std::transform(top_k_ptr, top_k_ptr + batch_size, top_k_ptr, [](auto t) { return t <= 0 ? 1 << 30 : t; });
+        // pure top-p route has been selected without mutating caller params.top_k.
+        std::transform(
+            top_k_vec.begin(), top_k_vec.end(), top_k_vec.begin(), [](int32_t t) { return t <= 0 ? (1 << 30) : t; });
+        const bool all_top_k_equal =
+            batch_size > 0
+            && std::all_of(top_k_vec.begin() + 1, top_k_vec.end(), [v = top_k_vec[0]](int32_t x) { return x == v; });
+        std::optional<torch::Tensor> top_k_arg =
+            all_top_k_equal ? std::nullopt : std::make_optional(uploadHostVec(top_k_vec, at::kInt));
+        const int64_t top_k_scalar = all_top_k_equal ? static_cast<int64_t>(top_k_vec[0]) : 0;
+
         if (all_top_p_one) {
-            top_k_sampling_from_probs(probs_t,
-                                      samples_t,
-                                      success_t,
-                                      std::nullopt,
-                                      top_k_t,
-                                      0,
-                                      deterministic,
-                                      seed_t,
-                                      0,
-                                      offset_t,
-                                      0,
-                                      (int64_t)cur_stream);
-            if (need_renorm_probs) {
-                top_k_renorm_probs(probs_t, sampling_probs_t, top_k_t, 0, (int64_t)cur_stream);
+            if (can_fuse_renorm_sample) {
+                top_k_renorm_and_sample_probs(probs_t,
+                                              sampling_probs_t,
+                                              samples_t,
+                                              success,
+                                              std::nullopt,
+                                              top_k_arg,
+                                              top_k_scalar,
+                                              deterministic,
+                                              seed_t,
+                                              0,
+                                              offset_t,
+                                              0,
+                                              (int64_t)cur_stream);
+            } else {
+                top_k_sampling_from_probs(probs_t,
+                                          samples_t,
+                                          success,
+                                          std::nullopt,
+                                          top_k_arg,
+                                          top_k_scalar,
+                                          deterministic,
+                                          seed_t,
+                                          0,
+                                          offset_t,
+                                          0,
+                                          (int64_t)cur_stream);
+                if (need_renorm_probs) {
+                    top_k_renorm_probs(probs_t, sampling_probs_t, top_k_arg, top_k_scalar, (int64_t)cur_stream);
+                }
             }
         } else {
-            top_k_top_p_sampling_from_probs(probs_t,
-                                            samples_t,
-                                            success_t,
-                                            std::nullopt,
-                                            top_k_t,
-                                            0,
-                                            top_p_t,
-                                            1.0,
-                                            deterministic,
-                                            seed_t,
-                                            0,
-                                            offset_t,
-                                            0,
-                                            (int64_t)cur_stream);
-            if (need_renorm_probs) {
-                torch::Tensor temp_t = torch::zeros_like(sampling_probs_t);
-                /** Joint sampling applies top-p to the original distribution; return the same support. */
-                top_p_renorm_probs(probs_t, temp_t, top_p_t, 1.0, (int64_t)cur_stream);
-                top_k_renorm_probs(temp_t, sampling_probs_t, top_k_t, 0, (int64_t)cur_stream);
+            const bool all_top_p_equal =
+                batch_size > 0
+                && std::all_of(top_p_vec.begin() + 1, top_p_vec.end(), [v = top_p_vec[0]](float x) { return x == v; });
+            std::optional<torch::Tensor> top_p_arg =
+                all_top_p_equal ? std::nullopt : std::make_optional(uploadHostVec(top_p_vec, at::kFloat));
+            const double top_p_scalar = all_top_p_equal ? static_cast<double>(top_p_vec[0]) : 1.0;
+
+            if (can_fuse_renorm_sample) {
+                top_k_top_p_renorm_and_sample_probs(probs_t,
+                                                    sampling_probs_t,
+                                                    samples_t,
+                                                    success,
+                                                    std::nullopt,
+                                                    top_k_arg,
+                                                    top_k_scalar,
+                                                    top_p_arg,
+                                                    top_p_scalar,
+                                                    deterministic,
+                                                    seed_t,
+                                                    0,
+                                                    offset_t,
+                                                    0,
+                                                    (int64_t)cur_stream);
+            } else {
+                top_k_top_p_sampling_from_probs(probs_t,
+                                                samples_t,
+                                                success,
+                                                std::nullopt,
+                                                top_k_arg,
+                                                top_k_scalar,
+                                                top_p_arg,
+                                                top_p_scalar,
+                                                deterministic,
+                                                seed_t,
+                                                0,
+                                                offset_t,
+                                                0,
+                                                (int64_t)cur_stream);
+                if (need_renorm_probs) {
+                    /** Joint sampling applies top-k and top-p to the original distribution; return the same support. */
+                    top_k_top_p_renorm_probs(probs_t,
+                                             sampling_probs_t,
+                                             top_k_arg,
+                                             top_k_scalar,
+                                             top_p_arg,
+                                             top_p_scalar,
+                                             (int64_t)cur_stream);
+                }
             }
         }
     }
@@ -441,43 +773,55 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const tor
 }
 
 GreedyOutput sampleGreedy(const GreedyParams& params) {
-    auto device_tokens = params.token_ids.to(torch::kCUDA, true);
-    // Compact output staging depends only on the token buffer layout. Build
-    // transposed history lazily when a repetition/presence/frequency penalty consumes it.
-    auto transposed_tokens =
-        canUseCompactSamplerOutput(params) ? torch::Tensor() : device_tokens.transpose(0, 1).contiguous();
+    const auto dev = params.logits.device();
+    RTP_LLM_CHECK_WITH_INFO(dev.is_cuda(), "sampleGreedy expects CUDA logits tensor");
+    at::cuda::CUDAGuard device_guard(dev);
+    const auto          dev_opts      = torch::TensorOptions().device(dev);
+    auto                device_tokens = params.token_ids.to(dev_opts, /*non_blocking=*/true);
 
-    const auto batch_size        = params.logits.size(0);
-    bool       has_not_do_sample = params.do_sample.has_value()
-                                   && std::any_of(params.do_sample.value().data_ptr<bool>(),
-                                                  params.do_sample.value().data_ptr<bool>() + batch_size,
-                                                  [&](auto t) { return !t; });
-    bool       need_do_sample    = (!params.do_sample.has_value())
-                                   || std::any_of(params.do_sample.value().data_ptr<bool>(),
-                                                  params.do_sample.value().data_ptr<bool>() + batch_size,
-                                                  [&](auto t) { return t; });
+    const auto batch_size = params.logits.size(0);
+    bool       has_not_do_sample = false;
+    bool       need_do_sample    = true;
+    torch::Tensor do_sample_cpu;
+    if (params.do_sample.has_value()) {
+        const auto& do_sample = params.do_sample.value();
+        RTP_LLM_CHECK_WITH_INFO(do_sample.defined() && do_sample.scalar_type() == torch::kBool
+                                    && do_sample.numel() >= batch_size,
+                                "do_sample must be bool with at least batch_size elements");
+        do_sample_cpu = (do_sample.is_cpu() && do_sample.is_contiguous()) ?
+                            do_sample :
+                            do_sample.to(torch::kCPU).contiguous();
+        const bool* ds_ptr = do_sample_cpu.data_ptr<bool>();
+        has_not_do_sample = std::any_of(ds_ptr, ds_ptr + batch_size, [](bool t) { return !t; });
+        need_do_sample    = std::any_of(ds_ptr, ds_ptr + batch_size, [](bool t) { return t; });
+    }
     if (need_do_sample) {
         torch::Tensor selected_logits;
         torch::Tensor mask_tensor;
         if (has_not_do_sample) {
-            auto do_sample_gpu = params.do_sample.value().to(torch::kCUDA, true);
+            auto do_sample_gpu = params.do_sample.value().to(dev_opts, /*non_blocking=*/true);
             mask_tensor        = do_sample_gpu.reshape({(int64_t)batch_size, 1}).logical_not();
             selected_logits    = params.logits.masked_select(mask_tensor);
         }
-        processLogits(params, device_tokens, transposed_tokens);
+        processLogits(params, device_tokens);
         if (has_not_do_sample) {
             params.logits.masked_scatter_(mask_tensor, selected_logits);
         }
     }
 
     // Preserve the initial output slot, including unsuccessful-sample behavior.
-    auto         samples_t = transposed_tokens.defined() ? transposed_tokens.select(0, transposed_tokens.size(0) - 1) :
-                                                           device_tokens.select(1, device_tokens.size(1) - 1).contiguous();
+    auto         samples_t = device_tokens.select(1, device_tokens.size(1) - 1).contiguous();
     GreedyOutput output;
     // fast path for topk = 1
     // TODO: Support output_all_probs and cum_log_probs in this fast path.
-    auto top_k_ptr = params.top_k.data_ptr<int32_t>();
-    if (std::all_of(top_k_ptr, top_k_ptr + batch_size, [&](auto t) { return t == 1; })
+    RTP_LLM_CHECK_WITH_INFO(params.top_k.defined() && params.top_k.scalar_type() == torch::kInt32
+                                && params.top_k.numel() >= batch_size,
+                            "top_k must be int32 with at least batch_size elements");
+    auto top_k_cpu = (params.top_k.is_cpu() && params.top_k.is_contiguous()) ?
+                         params.top_k :
+                         params.top_k.to(torch::kCPU).contiguous();
+    auto top_k_ptr = top_k_cpu.data_ptr<int32_t>();
+    if (std::all_of(top_k_ptr, top_k_ptr + batch_size, [](int32_t t) { return t == 1; })
         && !params.output_all_probs.has_value() && !params.cum_log_probs.has_value()) {
         samples_t.copy_(torch::argmax(params.logits, -1, /*keepdim=*/false), true);
     } else {
@@ -485,9 +829,72 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     }
 
     // Sampling only changes the output column; every history prefix stays in place.
-    params.token_ids.select(1, params.token_ids.size(1) - 1).copy_(samples_t, true);
+    // Skip redundant self-copy when samples_t already aliases the output column (e.g. stride == 1).
+    auto dst_last_col = params.token_ids.select(1, params.token_ids.size(1) - 1);
+    if (!dst_last_col.is_cuda() || dst_last_col.data_ptr() != samples_t.data_ptr()) {
+        dst_last_col.copy_(samples_t, true);
+    }
     check_cuda_error();
     return output;
+}
+
+std::tuple<uint64_t, uint64_t> getSeedAndOffset(int increment_size) {
+    RTP_LLM_CHECK_WITH_INFO(increment_size > 0, "increment_size must be positive, got %d", increment_size);
+    return get_seed_and_offset(increment_size);
+}
+
+void sampleFromProbsInto(const SampleFromProbsIntoParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(
+        params.probabilities.defined() && params.probabilities.is_cuda() && params.probabilities.dim() == 2
+            && params.probabilities.scalar_type() == torch::kFloat32 && params.probabilities.is_contiguous(),
+        "probability sampling expects contiguous CUDA FP32 [batch,vocab] probabilities");
+    const auto batch_size = params.probabilities.size(0);
+    const auto device     = params.probabilities.device();
+    RTP_LLM_CHECK_WITH_INFO(
+        params.out_token_ids.defined() && params.out_token_ids.is_cuda() && params.out_token_ids.dim() == 1
+            && params.out_token_ids.size(0) == batch_size && params.out_token_ids.scalar_type() == torch::kInt32
+            && params.out_token_ids.is_contiguous() && params.out_token_ids.device() == device,
+        "sampleFromProbsInto expects contiguous CUDA int32 [batch] out_token_ids on matching device");
+    RTP_LLM_CHECK_WITH_INFO(params.out_valid.defined() && params.out_valid.is_cuda() && params.out_valid.dim() == 1
+                                && params.out_valid.size(0) == batch_size
+                                && params.out_valid.scalar_type() == torch::kBool && params.out_valid.is_contiguous()
+                                && params.out_valid.device() == device,
+                            "sampleFromProbsInto expects contiguous CUDA bool [batch] out_valid on matching device");
+    const bool has_seed_arr   = params.seed_arr.defined();
+    const bool has_offset_arr = params.offset_arr.defined();
+    RTP_LLM_CHECK_WITH_INFO(has_seed_arr == has_offset_arr,
+                            "sampleFromProbsInto requires both seed_arr and offset_arr or neither");
+    if (has_seed_arr) {
+        RTP_LLM_CHECK_WITH_INFO(
+            params.seed_arr.is_cuda() && params.seed_arr.dim() == 1 && params.seed_arr.size(0) == batch_size
+                && params.seed_arr.scalar_type() == torch::kInt64 && params.seed_arr.is_contiguous()
+                && params.seed_arr.device() == device,
+            "sampleFromProbsInto expects contiguous CUDA int64 [batch] seed_arr on matching device");
+        RTP_LLM_CHECK_WITH_INFO(
+            params.offset_arr.is_cuda() && params.offset_arr.dim() == 1 && params.offset_arr.size(0) == batch_size
+                && params.offset_arr.scalar_type() == torch::kInt64 && params.offset_arr.is_contiguous()
+                && params.offset_arr.device() == device,
+            "sampleFromProbsInto expects contiguous CUDA int64 [batch] offset_arr on matching device");
+    }
+    if (batch_size == 0) {
+        return;
+    }
+
+    at::cuda::CUDAGuard device_guard(device);
+    uint64_t            seed_val   = 0;
+    uint64_t            offset_val = 0;
+    if (!has_seed_arr) {
+        std::tie(seed_val, offset_val) = get_seed_and_offset(/*increment_size=*/4);
+    }
+    sampling_from_probs(params.probabilities,
+                        params.out_token_ids,
+                        params.out_valid,
+                        std::nullopt,
+                        /*deterministic=*/true,
+                        has_seed_arr ? std::optional<torch::Tensor>(params.seed_arr) : std::nullopt,
+                        seed_val,
+                        has_offset_arr ? std::optional<torch::Tensor>(params.offset_arr) : std::nullopt,
+                        offset_val);
 }
 
 torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
@@ -496,21 +903,26 @@ torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
                             "probability sampling expects contiguous CUDA FP32 [batch,vocab] probabilities");
     const auto          batch_size = probabilities.size(0);
     at::cuda::CUDAGuard device_guard(probabilities.device());
-    auto [seed, offset] = get_seed_and_offset(/*increment_size=*/4);
-
-    auto token_ids =
+    auto                token_ids =
         torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kInt32).device(probabilities.device()));
     auto valid = torch::empty({batch_size}, torch::TensorOptions().dtype(torch::kBool).device(probabilities.device()));
-    sampling_from_probs(probabilities,
-                        token_ids,
-                        valid,
-                        std::nullopt,
-                        /*deterministic=*/true,
-                        std::nullopt,
-                        seed,
-                        std::nullopt,
-                        offset);
+    sampleFromProbsInto({probabilities, token_ids, valid, torch::Tensor(), torch::Tensor()});
     return token_ids;
+}
+
+torch::Tensor execSamplerSoftmaxInplace(const torch::Tensor& logits) {
+    // Multi-CTA split softmax for large-vocab sampling logits; the single-CTA
+    // torch::softmax dispatch is latency-bound (~58us for a 129280-wide row on
+    // SM103) while the split trio keeps PyTorch's exact FP32 accumulation
+    // order. Off the split domain (small/unaligned vocab, rows > 256, non-CUDA)
+    // return a plain torch::softmax so callers that only consume the returned
+    // probabilities pay no extra copy-back versus torch::softmax itself.
+    if (!canSamplerSplitSoftmax(logits)) {
+        auto probs = torch::softmax(logits, -1);
+        logits.copy_(probs);
+        return probs;
+    }
+    return samplerSoftmaxInplace(logits);
 }
 
 void rejectionSampling(const RejectionSamplingParams& params) {
@@ -879,6 +1291,29 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     return {success};
 }
 
+std::tuple<uint64_t, uint64_t> getSeedAndOffset(int increment_size) {
+    RTP_LLM_CHECK_WITH_INFO(increment_size > 0, "increment_size must be positive, got %d", increment_size);
+    return get_seed_and_offset(increment_size);
+}
+
+void sampleFromProbsInto(const SampleFromProbsIntoParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(
+        params.probabilities.defined() && params.probabilities.is_cuda() && params.probabilities.dim() == 2
+            && params.probabilities.scalar_type() == torch::kFloat32 && params.probabilities.is_contiguous(),
+        "probability sampling expects contiguous CUDA/HIP FP32 [batch,vocab] probabilities");
+    RTP_LLM_CHECK_WITH_INFO(
+        params.out_token_ids.defined() && params.out_token_ids.is_cuda() && params.out_token_ids.dim() == 1
+            && params.out_token_ids.size(0) == params.probabilities.size(0)
+            && params.out_token_ids.scalar_type() == torch::kInt32 && params.out_token_ids.is_contiguous()
+            && params.out_token_ids.device() == params.probabilities.device(),
+        "sampleFromProbsInto expects contiguous HIP int32 [batch] out_token_ids");
+    auto tokens = sampleFromProbs(params.probabilities);
+    params.out_token_ids.copy_(tokens, /*non_blocking=*/true);
+    if (params.out_valid.defined()) {
+        params.out_valid.fill_(true);
+    }
+}
+
 torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
     RTP_LLM_CHECK_WITH_INFO(probabilities.defined() && probabilities.is_cuda() && probabilities.dim() == 2
                                 && probabilities.scalar_type() == torch::kFloat32 && probabilities.is_contiguous(),
@@ -888,6 +1323,14 @@ torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
     // process-local default generator. The regular ROCm sampler above uses the
     // same fallback because FlashInfer sampling is not stable for TP > 1.
     return torch::multinomial(probabilities, 1, /*replacement=*/false).squeeze(-1).to(torch::kInt32);
+}
+
+torch::Tensor execSamplerSoftmaxInplace(const torch::Tensor& logits) {
+    // The CUDA split-softmax trio is unavailable here; keep the shared
+    // in-place probabilities contract of the sampler wrapper.
+    auto probs = torch::softmax(logits, -1);
+    logits.copy_(probs, true);
+    return probs;
 }
 
 }  // namespace rtp_llm
@@ -1224,6 +1667,36 @@ void mappingDraft2Target(const MappingDraft2TargetParams& params) {
     auto safe_tokens   = active_tokens.to(torch::kLong).clamp(0, params.d2t_map.numel() - 1);
     auto mapped_tokens = params.d2t_map.index_select(0, safe_tokens.flatten()).reshape_as(active_tokens);
     active_tokens.copy_(torch::where(valid_tokens, mapped_tokens.to(active_tokens.dtype()), active_tokens));
+}
+
+std::tuple<uint64_t, uint64_t> getSeedAndOffset(int increment_size) {
+    (void)increment_size;
+    return {0, 0};
+}
+
+void sampleFromProbsInto(const SampleFromProbsIntoParams& params) {
+    RTP_LLM_CHECK_WITH_INFO(params.probabilities.defined() && params.probabilities.dim() == 2
+                                && params.probabilities.scalar_type() == torch::kFloat32
+                                && params.probabilities.is_contiguous(),
+                            "probability sampling expects contiguous FP32 [batch,vocab] probabilities");
+    RTP_LLM_CHECK_WITH_INFO(params.out_token_ids.defined() && params.out_token_ids.dim() == 1
+                                && params.out_token_ids.size(0) == params.probabilities.size(0)
+                                && params.out_token_ids.scalar_type() == torch::kInt32
+                                && params.out_token_ids.is_contiguous()
+                                && params.out_token_ids.device() == params.probabilities.device(),
+                            "sampleFromProbsInto expects contiguous int32 [batch] out_token_ids");
+    if (params.probabilities.size(0) == 0) {
+        return;
+    }
+    auto sampled = torch::multinomial(params.probabilities, 1, /*replacement=*/false).squeeze(-1).to(torch::kInt32);
+    params.out_token_ids.copy_(sampled);
+    if (params.out_valid.defined()) {
+        params.out_valid.fill_(true);
+    }
+}
+
+torch::Tensor execSamplerSoftmaxInplace(const torch::Tensor& logits) {
+    return logits.copy_(torch::softmax(logits, -1));
 }
 
 #endif  // USING_CUDA / USING_ROCM / generic fallback

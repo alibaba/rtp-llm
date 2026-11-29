@@ -1,5 +1,8 @@
 #pragma once
 
+#include <functional>
+#include <memory>
+
 #include "absl/status/statusor.h"
 #include "c10/core/Event.h"
 #include "rtp_llm/cpp/engine_base/EngineInitParams.h"
@@ -59,13 +62,28 @@ struct SpeculativeSamplingParams {
 // Works on CPU as well as CUDA/ROCm so filtering semantics have a small oracle test.
 torch::Tensor dflashDraftProbabilities(const torch::Tensor& logits, const GenerateConfig& config);
 
+struct DSparkGraphState;
+
 class SpeculativeSampler {
 public:
-    SpeculativeSampler(torch::Tensor d2t_map, size_t propose_step): d2t_map_(d2t_map), propose_step_(propose_step) {}
+    SpeculativeSampler(torch::Tensor d2t_map, size_t propose_step);
+    virtual ~SpeculativeSampler();
+
+    void   setDSparkCudaGraphEnabled(bool enabled);
+    bool   dsparkCudaGraphEnabled() const;
+    size_t dsparkGraphCacheSize() const;
+
+    using PrepareSpecCapFn = std::function<torch::Tensor(const torch::Device&)>;
 
     virtual SpeculativeSamplerOutput forward(const SpeculativeSamplingParams& params,
                                              SamplerOutput&                   draft_sampler_output,
                                              SamplerOutput&                   target_sampler_output);
+
+    SpeculativeSamplerOutput forwardWithSpecCap(const SpeculativeSamplingParams& params,
+                                                SamplerOutput&                   draft_sampler_output,
+                                                SamplerOutput&                   target_sampler_output,
+                                                const PrepareSpecCapFn&          prepare_spec_cap,
+                                                bool&                            fused_cap_applied);
 
     SamplerOutput sampleDSparkDraft(const torch::Tensor& base_logits,
                                     const torch::Tensor& anchors,
@@ -82,9 +100,15 @@ private:
     void batchSample(SpeculativeSamplerOutput&        sample_output,
                      const SpeculativeSamplingParams& params,
                      SamplerOutput&                   draft_sampler_output,
-                     SamplerOutput&                   target_sampler_output) const;
+                     SamplerOutput&                   target_sampler_output,
+                     const PrepareSpecCapFn*          prepare_spec_cap  = nullptr,
+                     bool*                            fused_cap_applied = nullptr) const;
 
 protected:
+    size_t dsparkGraphCaptureCount() const;
+    size_t dsparkGraphReplayCount() const;
+    bool   dsparkCaptureDirty() const;
+
     torch::Tensor        d2t_map_;
     size_t               propose_step_;
     mutable TensorHolder buffer_holder_;
@@ -92,6 +116,10 @@ protected:
     // Reusable buffer for draft_probs vocab-padding when draft/target vocab sizes differ.
     // Grow-only; reused across batchSample calls to avoid per-forward GPU allocation in hot path.
     mutable torch::Tensor draft_probs_padding_buffer_;
+
+private:
+    bool                                      dspark_cuda_graph_enabled_ = false;
+    mutable std::unique_ptr<DSparkGraphState> dspark_graph_state_;
 };
 
 }  // namespace speculative
