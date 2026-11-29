@@ -66,6 +66,14 @@ public:
                                bool                               enable_storage_backend = true,
                                std::optional<int64_t>             request_id             = {},
                                bool                               skip_linear            = false);
+    ErrorInfo            matchForExternalInsert(const CacheKeysType&  cache_keys,
+                                                size_t                required_prefix_blocks,
+                                                BlockTreeMatchResult& match_result,
+                                                bool                  require_device_prefix = true);
+    ErrorInfo            insertExternalBlocks(const CacheKeysType&                              cache_keys,
+                                              size_t                                            start_block,
+                                              const std::vector<std::vector<GroupSetResource>>& resources,
+                                              int64_t                                           deadline_ms);
     void                 insert(const CacheKeysType&                              cache_keys,
                                 const std::vector<std::vector<GroupSetResource>>& resources,
                                 Tier                                              target_tier);
@@ -76,7 +84,8 @@ public:
                   bool                                              is_resident,
                   std::optional<int64_t>                            request_id         = {},
                   size_t                                            remote_reuse_begin = 0,
-                  size_t                                            remote_reuse_end   = 0);
+                  size_t                                            remote_reuse_end   = 0,
+                  const ReuseAccounting&                            accounting         = {});
     // Evict on demand to free num_blocks in the DEVICE pool for this group
     // (target_tier = NONE, content dropped). Returns the number actually freed.
     // Skips plans containing device blocks that would remain referenced after dropping.
@@ -133,7 +142,11 @@ public:
 private:
     struct CapacityCallbackState;
 
-    void scheduleCapacityCheck();
+    ErrorInfo validateWritebackPrefixLocked(const CacheKeysType&          cache_keys,
+                                            const std::vector<TreeNode*>& path,
+                                            size_t                        required_prefix_blocks,
+                                            bool                          require_device_prefix = true) const;
+    void      scheduleCapacityCheck();
 
     BlockTreeCacheConfig                           config_;
     std::unique_ptr<BlockTree>                     tree_;
