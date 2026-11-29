@@ -14,6 +14,7 @@ from rtp_llm.config.quant_config import (
     Fp8PerTensorQuantConfig,
     ModelOptFp4Config,
     QuantizationConfig,
+    resolve_fp8_moe_recipe,
 )
 from rtp_llm.model_loader.attn_weight import AttnConfig
 from rtp_llm.model_loader.ffn_weight import FfnConfig, FfnWeight
@@ -504,7 +505,9 @@ class ModelDeployWeightInfo:
                 moe_strategy=self.moe_strategy,
             )
         if self._quant_algo is not None and self._quant_algo.isQuant():
-            weight_info = weight_info.to_quant_weight_info(self._quant_config)
+            weight_info = weight_info.to_quant_weight_info(
+                resolve_fp8_moe_recipe(self._quant_config, self.moe_strategy)
+            )
 
         if self.output_vocab_ids:
             weight_info = ModelWeightInfo(

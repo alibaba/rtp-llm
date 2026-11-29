@@ -967,7 +967,7 @@ class LoadQuantPerBlockFp8Weight(PerBlockFp8Weight):
         name = src_weight_info.name
         if name not in cls.w8a8_weight_list or name in [W.mla_kc, W.mla_vc]:
             return False
-        return True
+        return not (quant_config.skip_moe and isinstance(src_weight_info, MoeAtomicWeight))
 
     def __init__(
         self,

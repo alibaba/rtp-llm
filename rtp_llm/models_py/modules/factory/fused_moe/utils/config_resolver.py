@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from rtp_llm.config.quant_config import get_moe_quant_method
 from rtp_llm.device.device_type import DeviceType, get_device_type
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
@@ -35,7 +36,7 @@ class MoeConfigResolver:
         Returns:
             Whether quantization is enabled
         """
-        return config.model_config.quant_config is not None
+        return MoeConfigResolver.get_quant_method(config) is not None
 
     @staticmethod
     def is_bf16(config: MoEConfigAdapter) -> bool:
@@ -59,9 +60,9 @@ class MoeConfigResolver:
         Returns:
             Quantization method name, or None if quantization is not enabled
         """
-        if config.model_config.quant_config is None:
-            return None
-        return config.model_config.quant_config.get_method()
+        return get_moe_quant_method(
+            config.model_config.quant_config, getattr(config, "moe_strategy", None)
+        )
 
     @staticmethod
     def is_ep_enabled(config: MoEConfigAdapter) -> bool:

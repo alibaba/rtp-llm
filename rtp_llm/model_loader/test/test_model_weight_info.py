@@ -695,6 +695,38 @@ def make_lm_head(ckpt_names=("lm_head.weight",)):
 
 
 class MegaMoeLoadRecipeTest(unittest.TestCase):
+    def test_no_moe_preset_keeps_fp8_linears_and_selects_expert_format(self):
+        from rtp_llm.config.quant_config import (
+            get_moe_quant_method,
+            init_quant_config,
+            resolve_fp8_moe_recipe,
+        )
+        from rtp_llm.model_loader.per_block_fp8_quant_weight import (
+            LoadQuantPerBlockFp8Weight,
+        )
+
+        preset = init_quant_config("FP8_PER_BLOCK_NO_MOE")
+        expert = MoeAtomicWeight(W.moe_w1, [CkptWeightInfo("expert.weight")])
+        linear = AtomicWeight(W.attn_o_w, [CkptWeightInfo("attention.weight")])
+        for strategy, quantize_expert in (
+            ("auto", False),
+            ("mega_moe", False),
+            ("mega_moe_fp8", True),
+            ("mega_moe_fp8_se", True),
+        ):
+            with self.subTest(strategy=strategy):
+                config = resolve_fp8_moe_recipe(preset, strategy)
+                self.assertTrue(LoadQuantPerBlockFp8Weight.support(config, linear))
+                self.assertEqual(
+                    LoadQuantPerBlockFp8Weight.support(config, expert), quantize_expert
+                )
+                self.assertEqual(
+                    get_moe_quant_method(preset, strategy),
+                    "FP8_PER_BLOCK" if quantize_expert else None,
+                )
+        self.assertTrue(preset.skip_moe)
+        self.assertFalse(init_quant_config("FP8_PER_BLOCK").skip_moe)
+
     def test_resolved_strategy_selects_conversion_before_online_fp8(self):
         from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
         from rtp_llm.model_loader.online_modelopt_fp4_quant_weight import (

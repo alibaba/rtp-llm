@@ -3,10 +3,13 @@ import logging
 import os
 import weakref
 from abc import ABC, abstractmethod
+from copy import copy
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
+
+from rtp_llm.config.mega_moe import FP8_MEGA_MOE_STRATEGIES
 
 QWEN4_FP8_NVFP4_RECIPE = "qwen4_fp8_nvfp4"
 
@@ -533,9 +536,11 @@ class Fp8BlockWiseQuantConfig(QuantizationConfig):
         bits: int = 8,
         group_size: int = 128,
         is_quanted: bool = False,
+        skip_moe: bool = False,
         **kwargs: Any,
     ):
         super().__init__(bits=bits, group_size=group_size, is_quanted=is_quanted)
+        self.skip_moe = skip_moe
         self.scale_fmt = kwargs.get("scale_fmt", None)
 
     @classmethod
@@ -1092,6 +1097,25 @@ class CompressedW8A8Int8PerChannelQuantConfig(QuantizationConfig):
         )
 
 
+def resolve_fp8_moe_recipe(quant_config, moe_strategy):
+    """An explicitly selected FP8 MegaMoE executor needs FP8 routed weights."""
+    if (
+        isinstance(quant_config, Fp8BlockWiseQuantConfig)
+        and quant_config.skip_moe
+        and moe_strategy in FP8_MEGA_MOE_STRATEGIES
+    ):
+        quant_config = copy(quant_config)
+        quant_config.skip_moe = False
+    return quant_config
+
+
+def get_moe_quant_method(quant_config, moe_strategy):
+    config = resolve_fp8_moe_recipe(quant_config, moe_strategy)
+    if config is None or (isinstance(config, Fp8BlockWiseQuantConfig) and config.skip_moe):
+        return None
+    return config.get_method()
+
+
 DEFAULT_FP8_BLOCK_WISE_QUANT_CONFIG = Fp8BlockWiseQuantConfig(
     bits=8,
     group_size=Fp8BlockWiseQuantConfig.DEFAULT_FP8_QUANT_BLOCK_SIZE,
@@ -1141,6 +1165,7 @@ preset_quant_config = {
     "FP8": DEFAULT_FP8_PER_TENSOR_QUANT_CONFIG,
     "FP8_DYNAMIC_PER_TENSOR": DEFAULT_FP8_DYNAMIC_PER_TENSOR_QUANT_CONFIG,
     "FP8_PER_BLOCK": DEFAULT_FP8_BLOCK_WISE_QUANT_CONFIG,
+    "FP8_PER_BLOCK_NO_MOE": Fp8BlockWiseQuantConfig(skip_moe=True),
     "FP8_PER_CHANNEL_COMPRESSED": DEFAULT_FP8_PER_CHANNEL_COMPRESSED_QUANT_CONFIG,
     "FP8_PER_CHANNEL_QUARK": DEFAULT_FP8_PER_CHANNEL_QUARK_QUANT_CONFIG,
     "QUARKMXFP4": DEFAULT_QUARK_MXFP4_QUANT_CONFIG,

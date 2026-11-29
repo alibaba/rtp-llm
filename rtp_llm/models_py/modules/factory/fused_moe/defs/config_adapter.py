@@ -6,7 +6,7 @@ This allows Router and Executor classes to work with specific config objects.
 from typing import Optional
 
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.config.quant_config import QuantizationConfig
+from rtp_llm.config.quant_config import QuantizationConfig, get_moe_quant_method
 from rtp_llm.ops import MoeConfig, ParallelismConfig
 
 
@@ -113,10 +113,8 @@ class MoEConfigAdapter:
         effective_quant_config = (
             quant_config if quant_config is not None else model_config.quant_config
         )
-        self.moe_quant_method = (
-            effective_quant_config.get_method()
-            if effective_quant_config is not None
-            else None
+        self.moe_quant_method = get_moe_quant_method(
+            effective_quant_config, moe_config.moe_strategy
         )
         self.data_type = model_config.data_type
         self.head_num = model_config.attn_config.head_num
