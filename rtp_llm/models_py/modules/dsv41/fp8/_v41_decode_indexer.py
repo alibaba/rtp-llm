@@ -436,6 +436,7 @@ def score_decode_indexer(
     prepared_query: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     request_ids: torch.Tensor | None = None,
     candidate_blocks: torch.Tensor | None = None,
+    min_compact_ctx: int = 512,
 ) -> torch.Tensor | None:
     """Return [B*S,max_ctx_len], or None for an unsupported fast path.
 
@@ -502,6 +503,7 @@ def score_decode_indexer(
             request_ids=request_ids,
             candidate_blocks=candidate_blocks,
             candidate_size=8,
+            min_compact_ctx=min_compact_ctx,
         )
     if prepared_query is None:
         b, s, h, d = q.shape

@@ -66,7 +66,8 @@ def apply_vision_residual_rmsnorm(x, residual, weight, eps):
         and x.is_contiguous()
         and residual.is_contiguous()
         and weight.is_contiguous()
-        and torch.cuda.get_device_capability(x.device)[0] == 10
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(x.device)[0] in (9, 10)
     ):
         return None
     if triton is None:

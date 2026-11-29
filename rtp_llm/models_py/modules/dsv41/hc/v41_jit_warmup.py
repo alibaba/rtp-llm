@@ -284,29 +284,32 @@ def _launch_sm90_mega(pair, tokens, device):
         .expand(1, tokens, 4, 4)
         .contiguous()
     )
-    if (
-        v41_mega_mhc.try_fused_post_pre(
-            hidden, residual, post, comb, previous, next_hc, norm
-        )
-        is None
-    ):
-        raise RuntimeError("V4.1 HC warmup SM90 mega_mhc rejected a reachable shape")
-    # The decode seam hands over the deferred routed/shared pair instead of the
-    # materialized bf16(routed + shared); that is a distinct kernel variant.
-    if (
-        v41_mega_mhc.try_fused_post_pre(
-            hidden,
-            residual,
-            post,
-            comb,
-            previous,
-            next_hc,
-            norm,
-            combine=(torch.zeros_like(hidden), torch.zeros_like(hidden)),
-        )
-        is None
-    ):
-        raise RuntimeError("V4.1 HC warmup SM90 combine rejected a reachable shape")
+    for output_fp8 in (False, True):
+        if (
+            v41_mega_mhc.try_fused_post_pre(
+                hidden, residual, post, comb, previous, next_hc, norm,
+                output_fp8=output_fp8,
+            )
+            is None
+        ):
+            raise RuntimeError("V4.1 HC warmup SM90 mega_mhc rejected a reachable shape")
+        # The decode seam hands over the deferred routed/shared pair instead of the
+        # materialized bf16(routed + shared); that is a distinct kernel variant.
+        if (
+            v41_mega_mhc.try_fused_post_pre(
+                hidden,
+                residual,
+                post,
+                comb,
+                previous,
+                next_hc,
+                norm,
+                combine=(torch.zeros_like(hidden), torch.zeros_like(hidden)),
+                output_fp8=output_fp8,
+            )
+            is None
+        ):
+            raise RuntimeError("V4.1 HC warmup SM90 combine rejected a reachable shape")
 
 
 def _launch_sm90_largebs(pair, tokens, device, *, combine):

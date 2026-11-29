@@ -82,6 +82,20 @@ def _can_quantize_attention_input(layer, x, attn_fn) -> bool:
     )
 
 
+def _can_sm90_quantize_attention_input(layer, x) -> bool:
+    tokens = x.numel() // x.shape[-1]
+    if not 0 < tokens <= 64:
+        return False
+    policy = os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
+    if policy not in ("auto", "legacy"):
+        return False
+    from rtp_llm.models_py.modules.dsv41.sm90_deepgemm_dense import (
+        native_mn_major_scales,
+    )
+
+    return native_mn_major_scales(getattr(layer.attn, "wq_a_wkv", None))
+
+
 def forward_decode_layer(
     layer,
     hidden: torch.Tensor | PendingDecodePost,
@@ -117,6 +131,9 @@ def forward_decode_layer(
                 output = output.routed
             output_fp8 = _can_quantize_attention_input(
                 layer, output, attn_fn
+            ) and (
+                not is_sm90(output.device)
+                or _can_sm90_quantize_attention_input(layer, output)
             )
             prepared = try_fused_post_pre(
                 output,

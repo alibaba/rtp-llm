@@ -61,6 +61,7 @@ def _supported(gate: torch.Tensor, up: torch.Tensor) -> bool:
         and up.stride(1) == 1
         and gate.stride(0) >= _VISION_INTERMEDIATE
         and up.stride(0) >= _VISION_INTERMEDIATE
+        and torch.version.hip is None
         and torch.cuda.get_device_capability(gate.device)[0] in (9, 10)
     )
 
@@ -87,13 +88,13 @@ def _bf16_silu_table(device: torch.device) -> Optional[torch.Tensor]:
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["N"])
     def _vision_silu_mul_lut_kernel(
         GATE,
         UP,
         TABLE,
         OUT,
-        N: tl.constexpr,
+        N,
         WIDTH: tl.constexpr,
         GATE_STRIDE: tl.constexpr,
         UP_STRIDE: tl.constexpr,

@@ -896,7 +896,7 @@ def _warm_indexer(attn, max_seq_len, device):
         )
 
 
-def _warm_fp8_indexer_layout(attn, device, max_seq_len):
+def _warm_fp8_indexer_layout(attn, device, max_seq_len, *, include_prefill: bool = True):
     """Compile SM90 FP8 prefill/decode and bounded TopK before graph capture."""
     import torch
 
@@ -934,7 +934,8 @@ def _warm_fp8_indexer_layout(attn, device, max_seq_len):
         ).view(1, -1),
         pool,
     )
-    contiguous = quantize_contiguous_fp8_indexer(keys)
+    if include_prefill:
+        contiguous = quantize_contiguous_fp8_indexer(keys)
     for query_len in (1, 2, 3, 5):
         q = torch.zeros((1, query_len, 32, 128), dtype=torch.bfloat16, device=device)
         weights = torch.ones((1, query_len, 32), dtype=torch.float32, device=device)
@@ -943,15 +944,57 @@ def _warm_fp8_indexer_layout(attn, device, max_seq_len):
         q_fp8, folded = indexer_q_rope_fp8_quant_fold_indexed(
             q, weights, attn.freqs_cis, positions, attn.rope_head_dim
         )
-        score_fp8_prefill_chunk(
-            q_fp8.view(query_len, 32, 128), folded.view(query_len, 32),
-            contiguous, lengths.view(-1),
-        )
+        if include_prefill:
+            score_fp8_prefill_chunk(
+                q_fp8.view(query_len, 32, 128), folded.view(query_len, 32),
+                contiguous, lengths.view(-1),
+            )
         paged = score_paged_fp8_indexer(
             q, weights, attn.freqs_cis, positions, pages, table, lengths,
             max_ctx_len=capacity, rope_head_dim=attn.rope_head_dim,
         )
         select_tokens(paged.logits, paged.lengths, 512)
+    # Warm compact candidate_blocks reindex (next_n=1, next_n=2) and packed request_ids.
+    warmup_topks = sorted({512, int(getattr(attn, "index_topk", 512) or 512)})
+    max_topk = warmup_topks[-1]
+    k_cand = max(8, (max_topk + 63) // 64)
+    compact_pages_total = max(20, 2 * k_cand + 4)
+    compact_ctx = compact_pages_total * 64
+    compact_table = torch.ones((1, compact_pages_total), dtype=torch.int32, device=device)
+    for query_len in (1, 2):
+        q = torch.zeros((1, query_len, 32, 128), dtype=torch.bfloat16, device=device)
+        weights = torch.ones((1, query_len, 32), dtype=torch.float32, device=device)
+        positions = torch.arange(query_len, dtype=torch.int64, device=device)
+        lengths = torch.full((1, query_len), compact_ctx, dtype=torch.int32, device=device)
+        cand = torch.arange(k_cand, dtype=torch.int32, device=device)[None].expand(query_len, -1).contiguous()
+        paged_c = score_paged_fp8_indexer(
+            q, weights, attn.freqs_cis, positions, pages, compact_table, lengths,
+            max_ctx_len=compact_ctx, rope_head_dim=attn.rope_head_dim,
+            candidate_blocks=cand, candidate_size=8, min_compact_ctx=max_topk,
+        )
+        for k in warmup_topks:
+            sel_c = select_tokens(paged_c.logits, paged_c.lengths, k)
+            paged_c.compact_selected(sel_c)
+    q_pack = torch.zeros((1, 4, 32, 128), dtype=torch.bfloat16, device=device)
+    w_pack = torch.ones((1, 4, 32), dtype=torch.float32, device=device)
+    pos_pack = torch.arange(4, dtype=torch.int64, device=device)
+    len_pack = torch.full((1, 4), compact_ctx, dtype=torch.int32, device=device)
+    req_ids = torch.zeros(4, dtype=torch.int32, device=device)
+    cand_pack = torch.arange(k_cand, dtype=torch.int32, device=device)[None].expand(4, -1).contiguous()
+    paged_p = score_paged_fp8_indexer(
+        q_pack, w_pack, attn.freqs_cis, pos_pack, pages, compact_table, len_pack,
+        max_ctx_len=compact_ctx, rope_head_dim=attn.rope_head_dim,
+        request_ids=req_ids,
+    )
+    for k in warmup_topks:
+        paged_p.compact_selected(select_tokens(paged_p.logits, paged_p.lengths, k))
+    paged_pc = score_paged_fp8_indexer(
+        q_pack, w_pack, attn.freqs_cis, pos_pack, pages, compact_table, len_pack,
+        max_ctx_len=compact_ctx, rope_head_dim=attn.rope_head_dim,
+        request_ids=req_ids, candidate_blocks=cand_pack, candidate_size=8, min_compact_ctx=max_topk,
+    )
+    for k in warmup_topks:
+        paged_pc.compact_selected(select_tokens(paged_pc.logits, paged_pc.lengths, k))
     candidate_config = getattr(attn, "v41_config", {})
     candidate_size = int(candidate_config.get("candidate_block_size", 8)) or 8
     candidate_count = int(candidate_config.get("candidate_topk_blocks", 512)) or 512
@@ -971,6 +1014,36 @@ def _warm_fp8_indexer_layout(attn, device, max_seq_len):
         candidate_logits, flags, candidate_size,
         lengths=candidate_lengths, flag_lengths=candidate_lengths,
     )
+    if include_prefill:
+        from rtp_llm.models_py.modules.dsv41.fp8 import (
+            _v41_prefill_candidates as prefill_candidates,
+        )
+        from ._v41_grouped_prefill_score import _grouped_score_bounds_kernel
+
+        p_width = min(max(candidate_size * candidate_count + candidate_size, 64), max_seq_len)
+        p_logits = torch.zeros((2, p_width), dtype=torch.float32, device=device)
+        for vis_dtype in (torch.int32, torch.int64):
+            p_vis = torch.full((2,), p_width, dtype=vis_dtype, device=device)
+            p_sel = prefill_candidates.select_candidates(
+                p_logits, p_vis, candidate_size, candidate_count, build_bitmap=False
+            )
+            if prefill_candidates.bitmap_is_bounded(2, p_width, candidate_size):
+                p_dense = prefill_candidates.select_candidates(
+                    p_logits, p_vis, candidate_size, candidate_count, build_bitmap=True
+                )
+                if p_dense is not None:
+                    prefill_candidates.mask_candidates(p_logits, p_dense[1], candidate_size)
+            if p_sel is not None and prefill_candidates.bitmap_is_bounded(2, p_width, candidate_size):
+                p_flags = prefill_candidates.build_flags(p_sel[0], p_width, candidate_size)
+                if p_flags is not None:
+                    prefill_candidates.mask_candidates(p_logits, p_flags, candidate_size)
+        g_pos = torch.full((4,), 1023, dtype=torch.int64, device=device)
+        g_req = torch.full((4,), 1, dtype=torch.int64, device=device)
+        g_cnt = torch.full((2,), 1024, dtype=torch.int32, device=device)
+        g_bnd = torch.empty((4, 4), dtype=torch.int32, device=device)
+        _grouped_score_bounds_kernel[(1,)](
+            g_pos, g_req, g_cnt, g_bnd, 4, 2, 1, 2, 1024, 1024, attn.compress_ratio, num_warps=4,
+        )
 
 
 def _native_topk_warmup_shapes(max_seq_len):
@@ -1703,6 +1776,7 @@ def _warm_q_norm_rope(attn, device):
     strided_q_rmsnorm(combined[..., :rank], attn.q_norm, attn.eps)
     if (
         device.type == "cuda"
+        and torch.version.hip is None
         and torch.cuda.get_device_capability(device)[0] in (9, 10)
         and rank % 128 == 0
     ):
@@ -1717,7 +1791,11 @@ def _warm_q_norm_rope(attn, device):
             if uses_native_mn_major_scales(attn)
             else query_norm_quant
         )
-        quantize(combined[..., :rank], attn.q_norm, attn.eps, emit_norm=False)
+        for q_rows in (2, 16):
+            q_comb = torch.zeros(
+                (1, q_rows, rank + attn.head_dim), dtype=torch.bfloat16, device=device
+            )
+            quantize(q_comb[..., :rank], attn.q_norm, attn.eps, emit_norm=False)
     swa_kv_norm_rope(
         combined[..., rank:],
         attn.kv_norm,
@@ -1778,6 +1856,78 @@ def _warm_sm90_v4_pool(layout, cp_size, cp_rank, device):
         codec.quantize_and_insert_k_cache_cp_byte_sliced(
             keys, local, slots, layout.entries, cp_rank, cp_size, compaction
         )
+
+
+def _warm_sm90_main_pool(attn, layout, cp_size, cp_rank, device):
+    import torch
+
+    from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_global as producer
+    from rtp_llm.models_py.modules.dsv41.fp8 import _v41_prefill_metadata as meta
+    from rtp_llm.models_py.modules.dsv41.fp8._v41_prefill_pools import _group_row_metadata
+
+    rows = 16
+    starts = torch.zeros((1,), dtype=torch.int64, device=device)
+    _warm_chunk_metadata(meta, layout.ratio, attn.window_size, device)
+    for offset, table_offset in _slot_metadata_layouts():
+        metadata_positions = _indexer_warmup_vector(rows, torch.int64, device, 1, offset)
+        metadata_requests = _indexer_warmup_vector(rows, torch.int64, device, 1, offset, fill=0)
+        table = torch.ones(2 + table_offset, dtype=torch.int32, device=device)[table_offset:].view(1, 2)
+        for ends in (None, torch.full_like(starts, rows + offset)):
+            _require_launch(
+                meta.try_slot_mapping(
+                    metadata_positions,
+                    metadata_requests,
+                    table,
+                    layout.entries,
+                    layout.tokens_per_block,
+                    layout.ratio,
+                    cp_size,
+                    cp_rank,
+                    owner_tokens_per_block=layout.owner_tokens_per_block,
+                    state=False,
+                    seq_ends=ends,
+                ),
+                f"sm90 slot mapping {layout}",
+                enabled=layout.owner_tokens_per_block % layout.tokens_per_block == 0,
+            )
+    if layout.ratio == 2:
+        _warm_raw_producer_metadata(layout.ratio, cp_size, device)
+    pool_ends = torch.tensor([0, 2 * layout.ratio, 3 * layout.ratio], dtype=torch.int64, device=device)
+    _group_row_metadata(pool_ends, 0, 3, 512, layout.ratio)
+    pool = _private_pool(layout, 584, device)
+    previous = torch.zeros((1, 1024), dtype=torch.float32, device=device) if layout.ratio == 2 else None
+    for count in (1, 8, 16):
+        for stride in (512, 1024):
+            values = torch.zeros((2 * count, stride), dtype=torch.float32, device=device)
+            scores = values[:, -512:]
+            for offset, slot_offset, boundary_offset in product((0, 1), repeat=3):
+                indices = _indexer_warmup_vector(count, torch.int64, device, 1, boundary_offset)
+                indices.mul_(2).add_(1 - 2 * boundary_offset)
+                pos = _indexer_warmup_vector(2 * count, torch.int64, device, 1, offset)
+                req = _indexer_warmup_vector(2 * count, torch.int64, device, 1, offset, fill=0)
+                write_slots = _private_slots(count + slot_offset, layout.entries, device)[slot_offset:]
+                for has_carry in (False, True) if layout.ratio == 2 else (False,):
+                    carry = (values[:1, :512].contiguous(), scores[:1].contiguous()) if has_carry else None
+                    _require_launch(
+                        producer.compress_main(
+                            values[:, :512],
+                            scores if layout.ratio == 2 else None,
+                            attn.global_norm,
+                            attn.eps,
+                            pos,
+                            req,
+                            starts,
+                            previous,
+                            indices,
+                            attn.freqs_cis,
+                            pool,
+                            write_slots,
+                            layout.ratio,
+                            carry,
+                        ),
+                        "sm90 main compression",
+                        enabled=producer._enabled(values),
+                    )
 
 
 def warmup_v41_attention_jit(
@@ -1848,8 +1998,15 @@ def warmup_v41_attention_jit(
 
     with torch.inference_mode(), torch.cuda.device(device):
         if capability == 9:
-            # The other warmup routines include SM100-only DeepGEMM/indexer
-            # specializations. Warm only the actual SM90 V4 pool codecs here.
+            run(("swa_refresh",), partial(_warm_swa_refresh, device))
+            from rtp_llm.models_py.modules.dsv41.attn_type import (
+                CSA_KV,
+                CSA_STATE,
+                HCA_KV,
+                INDEXER_KV,
+                INDEXER_KV_2,
+                SWA_KV,
+            )
             layouts = _collect_pool_layouts(
                 attentions, kv_cache, cp_size, kv_cache_sharded
             )
@@ -1861,6 +2018,21 @@ def warmup_v41_attention_jit(
                         ("sm90_v4_pool", layout, attn_key, size, rank),
                         partial(_warm_sm90_v4_pool, layout, size, rank, device),
                     )
+                    if layout.region == SWA_KV:
+                        run(
+                            ("sm90_swa_metadata", layout, attn_key, max_batch_size),
+                            partial(_warm_swa_metadata, attn, layout, max_batch_size, device),
+                        )
+                    else:
+                        run(
+                            ("sm90_main_pool", layout, attn_key, size, rank),
+                            partial(_warm_sm90_main_pool, attn, layout, size, rank, device),
+                        )
+                elif layout.region == CSA_STATE:
+                    run(
+                        ("sm90_state_pool", layout, attn_key, size, rank),
+                        partial(_warm_pool, attn, layout, size, rank, max_batch_size, device),
+                    )
                 elif (
                     layout.entry_width == 132
                     and getattr(attn, "_indexer_mode", "fp4") == "fp8_dg"
@@ -1869,17 +2041,47 @@ def warmup_v41_attention_jit(
                         ("sm90_fp8_indexer_pool", layout, attn_key, size, rank),
                         partial(_warm_pool, attn, layout, size, rank, max_batch_size, device),
                     )
-            for attn_key, attn in attentions.items():
-                if (
-                    getattr(attn, "is_index_source", False)
-                    and getattr(attn, "_indexer_mode", "fp4") == "fp8_dg"
-                ):
-                    run(
-                        ("sm90_fp8_indexer", attn_key, max_seq_len),
-                        partial(_warm_fp8_indexer_layout, attn, device, max_seq_len),
-                        True,
-                    )
+            if kv_cache is not None and kv_cache_sharded and cp_size > 1 and max_batch_size >= 1:
+                paired = {}
+                for layout, attn_key in layouts:
+                    paired.setdefault(attn_key, {})[layout.region] = layout
+                for regions in paired.values():
+                    main_layout = regions.get(CSA_KV, regions.get(HCA_KV))
+                    index_layout = regions.get(INDEXER_KV, regions.get(INDEXER_KV_2))
+                    if main_layout is None or index_layout is None:
+                        continue
+                    producer_layouts = (main_layout, index_layout)
+                    if main_layout.ratio == 2:
+                        state_layout = regions.get(CSA_STATE)
+                        producer_layouts += (
+                            (state_layout,) if state_layout is not None else ()
+                        )
+                    if len(producer_layouts) == (3 if main_layout.ratio == 2 else 2):
+                        run(
+                            ("fused_producer", producer_layouts, cp_size, cp_rank),
+                            partial(
+                                _warm_fused_producer_metadata,
+                                producer_layouts,
+                                cp_size,
+                                cp_rank,
+                                device,
+                            ),
+                        )
             for key, attn in attentions.items():
+                run(("flash_mla", key), partial(_warm_flash_mla, attn, device))
+                if getattr(attn, "is_index_source", False) and getattr(attn, "compress_ratio", 0):
+                    run(("candidate_topk",), partial(_warm_candidate_topk, device))
+                    if getattr(attn, "index_n_heads", 0) == 32:
+                        run(
+                            ("grouped_bounds", key),
+                            partial(_warm_grouped_bounds, attn, device),
+                        )
+                    if getattr(attn, "_indexer_mode", "fp4") == "fp8_dg":
+                        run(
+                            ("sm90_fp8_indexer", key, max_seq_len),
+                            partial(_warm_fp8_indexer_layout, attn, device, max_seq_len, include_prefill=True),
+                            True,
+                        )
                 run(("q_norm_rope", key), partial(_warm_q_norm_rope, attn, device))
             return
         run(("swa_refresh",), partial(_warm_swa_refresh, device))
@@ -1977,4 +2179,69 @@ def warmup_v41_attention_jit(
             )
 
 
-__all__ = ["warmup_v41_attention_jit"]
+def warmup_v41_sm90_decode_attention_jit(v4, *, max_seq_len, device):
+    """Prewarm SM90 decode-reachable attention/indexer kernels using private buffers."""
+    import torch
+
+    from rtp_llm.device.device_type import is_cuda
+    from rtp_llm.models_py.modules.dsv41.dsv4_kernel_jit_warmup import (
+        _assert_not_capturing,
+        _run_deepgemm_warmup_launch_with_retry,
+        _run_deepgemm_warmup_launches_serialized,
+        _run_triton_warmup_launch_with_retry,
+    )
+    from rtp_llm.utils.warmup import model_warm_up_enabled
+
+    device = torch.device(device)
+    if (
+        not is_cuda()
+        or torch.version.hip is not None
+        or not model_warm_up_enabled()
+        or device.type != "cuda"
+        or torch.cuda.get_device_capability(device) != (9, 0)
+    ):
+        return
+    _assert_not_capturing()
+    attentions = _collect_attentions(v4)
+    stream = torch.cuda.current_stream(device)
+    prefix = (device.index, stream.cuda_stream)
+
+    def run(key, fn, deepgemm=False):
+        key = prefix + key
+        if key in _WARMED:
+            return
+        launch = partial(
+            _run_triton_warmup_launch_with_retry,
+            "DSV41 Decode Attention",
+            str(key),
+            fn,
+            device=device,
+        )
+        if deepgemm:
+            launch = partial(
+                _run_deepgemm_warmup_launch_with_retry,
+                "DSV41 Decode Attention",
+                str(key),
+                launch,
+                device=device,
+            )
+            _run_deepgemm_warmup_launches_serialized("DSV41 Decode Attention", launch)
+        else:
+            launch()
+        torch.cuda.synchronize(device)
+        _WARMED.add(key)
+
+    with torch.inference_mode(), torch.cuda.device(device):
+        for key, attn in attentions.items():
+            run(("q_norm_rope", key), partial(_warm_q_norm_rope, attn, device))
+            if getattr(attn, "is_index_source", False) and getattr(attn, "compress_ratio", 0):
+                run(("candidate_topk",), partial(_warm_candidate_topk, device))
+                if getattr(attn, "_indexer_mode", "fp4") == "fp8_dg":
+                    run(
+                        ("sm90_fp8_indexer_decode", key, max_seq_len),
+                        partial(_warm_fp8_indexer_layout, attn, device, max_seq_len, include_prefill=False),
+                        True,
+                    )
+
+
+__all__ = ["warmup_v41_attention_jit", "warmup_v41_sm90_decode_attention_jit"]

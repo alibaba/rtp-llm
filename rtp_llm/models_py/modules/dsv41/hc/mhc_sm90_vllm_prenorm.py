@@ -551,7 +551,6 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
     hc_post_mult_value: float,
     sinkhorn_repeat: int,
     norm_eps: float,
-    sf_col_stride: int,
     n_splits: int = 10,
     hc_mult: int = 4,
     threads: int = 256,
@@ -567,8 +566,9 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
     hc_mult3 = hc_mult * (2 + hc_mult)
     if rms_numel == 0:
         rms_numel = hc_mult * hidden_size
+    inv_rms_numel = 1.0 / rms_numel
     num_tokens = T.dynamic("num_tokens")
-    sf_numel = T.dynamic("sf_numel")
+    sf_col_stride = T.dynamic("sf_col_stride")
 
     partials: T.Tensor[[n_splits, num_tokens, hc_mult3], T.float32]  # type: ignore[no-redef, valid-type]
     square_partials: T.Tensor[[n_splits, num_tokens], T.float32]  # type: ignore[no-redef, valid-type]
@@ -581,7 +581,7 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
     comb_mix: T.Tensor[[num_tokens, hc_mult * hc_mult], T.float32]  # type: ignore[no-redef, valid-type]
     layer_input: T.Tensor[[num_tokens, hidden_size], T.bfloat16]  # type: ignore[no-redef, valid-type]
     layer_input_fp8: T.Tensor[[num_tokens, hidden_size], T.float8_e4m3fn]  # type: ignore[no-redef, valid-type]
-    layer_input_sf: T.Tensor[[sf_numel], T.float32]  # type: ignore[no-redef, valid-type]
+    layer_input_sf: T.Tensor[[hidden_size // 32, sf_col_stride], T.float32]  # type: ignore[no-redef, valid-type]
 
     with T.Kernel(num_tokens, 2, threads=threads) as (tok, role):
         tid = T.get_thread_binding(0)
@@ -611,9 +611,7 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                     if lane < num_warps:
                         total_sq = warp_sq[lane]
                     total_sq = T.warp_reduce_sum(total_sq)
-                    rms_val = T.rsqrt(
-                        total_sq / T.float32(rms_numel) + rms_eps * rms_eps
-                    )
+                    rms_val = T.rsqrt(total_sq * inv_rms_numel + rms_eps)
                     s0 = hc_scale[0]
                     s1 = hc_scale[1]
                     s2 = hc_scale[2]
@@ -671,24 +669,25 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                             inv_c = 1.0 / csum
                             for r_id in T.unroll(hc_mult):
                                 mat[r_id * hc_mult + c] *= inv_c
-                        for _ in T.unroll(sinkhorn_repeat - 1):
-                            for r_id in T.unroll(hc_mult):
-                                inv_r = 1.0 / (
-                                    (mat[r_id * hc_mult + 0] + mat[r_id * hc_mult + 1])
-                                    + (mat[r_id * hc_mult + 2] + mat[r_id * hc_mult + 3])
-                                    + hc_sinkhorn_eps
-                                )
-                                for c in T.unroll(hc_mult):
-                                    mat[r_id * hc_mult + c] *= inv_r
-                            for c in T.unroll(hc_mult):
-                                csum = (
-                                    (mat[0 * hc_mult + c] + mat[1 * hc_mult + c])
-                                    + (mat[2 * hc_mult + c] + mat[3 * hc_mult + c])
-                                    + hc_sinkhorn_eps
-                                )
-                                inv_c = 1.0 / csum
+                        if rms_val >= 0.0:
+                            for _ in T.unroll(sinkhorn_repeat - 1):
                                 for r_id in T.unroll(hc_mult):
-                                    mat[r_id * hc_mult + c] *= inv_c
+                                    inv_r = 1.0 / (
+                                        (mat[r_id * hc_mult + 0] + mat[r_id * hc_mult + 1])
+                                        + (mat[r_id * hc_mult + 2] + mat[r_id * hc_mult + 3])
+                                        + hc_sinkhorn_eps
+                                    )
+                                    for c in T.unroll(hc_mult):
+                                        mat[r_id * hc_mult + c] *= inv_r
+                                for c in T.unroll(hc_mult):
+                                    csum = (
+                                        (mat[0 * hc_mult + c] + mat[1 * hc_mult + c])
+                                        + (mat[2 * hc_mult + c] + mat[3 * hc_mult + c])
+                                        + hc_sinkhorn_eps
+                                    )
+                                    inv_c = 1.0 / csum
+                                    for r_id in T.unroll(hc_mult):
+                                        mat[r_id * hc_mult + c] *= inv_c
                         for i in T.unroll(hc_mult * hc_mult):
                             comb_mix[tok, i] = mat[i]
             else:
@@ -697,9 +696,7 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                     if lane < n_splits:
                         sq = square_partials[lane, tok]
                     sq = T.warp_reduce_sum(sq)
-                    rms_val = T.rsqrt(
-                        sq / T.float32(rms_numel) + rms_eps * rms_eps
-                    )
+                    rms_val = T.rsqrt(sq * inv_rms_numel + rms_eps)
                     s0 = hc_scale[0]
                     s1 = hc_scale[1]
                     s2 = hc_scale[2]
@@ -834,7 +831,10 @@ def mhc_pre_collapsed_norm_fp8_tilelang(
                     for v in T.vectorized(norm_vec):
                         layer_input_fp8[tok, h_base + v] = q_reg[v]
                     if (tid % 4) == 0:
-                        layer_input_sf[tok + (b * 16 + (tid // 4)) * sf_col_stride] = scale
+                        sf_out = T.if_then_else(
+                            exp_bits == T.uint32(255), T.float32(0.5), scale
+                        )
+                        layer_input_sf[b * 16 + (tid // 4), tok] = sf_out
 
 
 __all__ = [

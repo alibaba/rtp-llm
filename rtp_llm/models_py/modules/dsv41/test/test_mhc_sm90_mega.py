@@ -48,13 +48,27 @@ class MhcSm90MegaHostTest(unittest.TestCase):
         for kwargs in (
             {"original_tokens": 16},
             {"reuse_residual": True},
-            {"output_fp8": True},
         ):
             with self.subTest(kwargs=kwargs), patch.object(
                 mega, "_get_sm90_mega_mhc"
             ) as backend:
                 self.assertIsNone(mega.try_fused_post_pre(**args, **kwargs))
             backend.assert_not_called()
+
+    def test_sm90_backend_accepts_output_fp8_with_and_without_combine(self):
+        args = _cpu_args()
+        sentinel = object()
+        backend = Mock()
+        backend.try_vllm_two_kernel_post_pre.return_value = sentinel
+        combine = (torch.zeros((1, 1, 8), dtype=torch.bfloat16), torch.zeros((1, 1, 8), dtype=torch.bfloat16))
+        for extra in ({"output_fp8": True}, {"combine": combine, "output_fp8": True}):
+            backend.try_vllm_two_kernel_post_pre.reset_mock()
+            with (
+                patch.object(mega, "_can_try_sm90_mega_mhc", return_value=True),
+                patch.object(mega, "_get_sm90_mega_mhc", return_value=backend),
+            ):
+                self.assertIs(mega.try_fused_post_pre(**args, **extra), sentinel)
+            self.assertTrue(backend.try_vllm_two_kernel_post_pre.call_args.kwargs["output_fp8"])
 
 
 if __name__ == "__main__":

@@ -349,7 +349,7 @@ def try_project_prefill_quantized_qkv(
         return None
     if not is_supported(linear, x, attn.q_norm, attn.q_lora_rank):
         return None
-    if _device_capability(x.device.index)[0] not in (9, 10):
+    if torch.version.hip is not None or _device_capability(x.device.index)[0] not in (9, 10):
         return None
     if attn.q_lora_rank % 128 != 0:
         return None

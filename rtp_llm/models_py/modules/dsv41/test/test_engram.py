@@ -411,25 +411,23 @@ class EngramSm90SmallMFp8GemmAttachTest(unittest.TestCase):
         from unittest.mock import patch
 
         from rtp_llm.models_py.modules.dsv41.fp8 import _sm90_small_m_fp8_gemm
-        from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
+        V41MXFP8Linear = type("V41MXFP8Linear", (torch.nn.Module,), {})
         layout = SimpleNamespace(n_hash_cols=24, head_dim=256)
         embedding = SimpleNamespace(
-            _quantized_lookup_supported=True,
+            _quantized_lookup_supported=False,
             supports_async_prefetch=False,
             _uses_external_storage=False,
         )
         q_weight = torch.empty(1, 1)
         k_weight = torch.empty(1, 1)
 
-        compatible_wkv = V41MXFP8Linear.__new__(V41MXFP8Linear)
-        torch.nn.Module.__init__(compatible_wkv)
+        compatible_wkv = V41MXFP8Linear()
         compatible_wkv.register_buffer(
             "weight", torch.empty((25600, 6144), dtype=torch.float8_e4m3fn)
         )
 
-        incompatible_wkv = V41MXFP8Linear.__new__(V41MXFP8Linear)
-        torch.nn.Module.__init__(incompatible_wkv)
+        incompatible_wkv = V41MXFP8Linear()
         incompatible_wkv.register_buffer(
             "weight", torch.empty((128, 64), dtype=torch.float8_e4m3fn)
         )

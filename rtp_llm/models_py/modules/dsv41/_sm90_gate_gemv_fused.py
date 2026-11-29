@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM90 fused MoE router (BF16 Gate-GEMV/WGMMA + sqrtsoftplus + TopK + FP8 Pack).
 
-Replaces the 3-kernel decode router sequence on Hopper (L20Z / SM90):
+Replaces the 3-kernel decode router sequence on Hopper (SM90):
   1. cuBLASLt BF16 split-K GEMM  (``F.linear(x, gate._weight_bf16())``)
   2. cuBLASLt split-K reduction
   3. Triton ``_v4_gate_sqrtsoftplus_topk_kernel(HAS_PACK=True)``
@@ -839,6 +839,7 @@ __global__ void tk128_pack_k2(
                      bid - row_ctas, num_pack_ctas, warp_id, lane_id, 4);
         return;
     }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
     int row = bid * 4 + warp_id;
     if (row >= M) return;
     run_topk_e128_1warp<SPLIT_K, false>(
@@ -969,8 +970,11 @@ _STREAM_BUFFERS: Dict[Tuple[int, int], Tuple[torch.Tensor, torch.Tensor]] = {}
 _CAPTURE_BUFFERS: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
 
 
+_PDL_LAUNCH_SUPPORTED = False
+
+
 def _probe_bindings() -> bool:
-    global _BINDINGS_PROBED, _CUDA_DRV, _NVRTC
+    global _BINDINGS_PROBED, _CUDA_DRV, _NVRTC, _PDL_LAUNCH_SUPPORTED
     if _BINDINGS_PROBED:
         return _CUDA_DRV is not None and _NVRTC is not None
     with _LOCK:
@@ -982,11 +986,35 @@ def _probe_bindings() -> bool:
 
             _CUDA_DRV = cuda_drv
             _NVRTC = nvrtc
+            _PDL_LAUNCH_SUPPORTED = (
+                all(
+                    hasattr(cuda_drv, attr)
+                    for attr in (
+                        "cuLaunchKernelEx",
+                        "CUlaunchConfig",
+                        "CUlaunchAttribute",
+                        "CUlaunchAttributeID",
+                    )
+                )
+                and hasattr(
+                    cuda_drv.CUlaunchAttributeID,
+                    "CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION",
+                )
+            )
         except Exception:  # noqa: BLE001
             _CUDA_DRV = None
             _NVRTC = None
+            _PDL_LAUNCH_SUPPORTED = False
         _BINDINGS_PROBED = True
         return _CUDA_DRV is not None and _NVRTC is not None
+
+
+def _pdl_enabled() -> bool:
+    return (
+        _PDL_LAUNCH_SUPPORTED
+        and os.environ.get("DSV41_PDL", "1") == "1"
+        and os.environ.get("DSV4_SM90_GATE_PDL", "1") != "0"
+    )
 
 
 def _check_nvrtc(res):
@@ -1259,24 +1287,11 @@ def _launch_1k(
         ctypes.c_int32(num_pack_ctas),
     )
     arg_ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-    if hasattr(_CUDA_DRV, "cuLaunchKernelEx") and hasattr(_CUDA_DRV, "CUlaunchConfig"):
-        cfg = _CUDA_DRV.CUlaunchConfig()
-        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = grid_x, 1, 1
-        cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = block_x, 1, 1
-        cfg.sharedMemBytes = 0
-        cfg.hStream = stream
-        attr = _CUDA_DRV.CUlaunchAttribute()
-        attr.id = _CUDA_DRV.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
-        attr.value.programmaticStreamSerializationAllowed = 1
-        cfg.attrs = [attr]
-        cfg.numAttrs = 1
-        _check_drv(_CUDA_DRV.cuLaunchKernelEx(cfg, fn, ctypes.addressof(arg_ptrs), 0))
-    else:
-        _check_drv(
-            _CUDA_DRV.cuLaunchKernel(
-                fn, grid_x, 1, 1, block_x, 1, 1, 0, stream, ctypes.addressof(arg_ptrs), 0
-            )
+    _check_drv(
+        _CUDA_DRV.cuLaunchKernel(
+            fn, grid_x, 1, 1, block_x, 1, 1, 0, stream, ctypes.addressof(arg_ptrs), 0
         )
+    )
 
 
 def _launch_k1(
@@ -1332,6 +1347,7 @@ def _launch_k2_pack(
     route_scale: float,
     norm_eps: float,
     num_pack_ctas: int,
+    use_pdl: bool = False,
 ) -> None:
     args = (
         ctypes.c_void_p(partial.data_ptr()),
@@ -1353,7 +1369,7 @@ def _launch_k2_pack(
         ctypes.c_int32(num_pack_ctas),
     )
     arg_ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-    if hasattr(_CUDA_DRV, "cuLaunchKernelEx") and hasattr(_CUDA_DRV, "CUlaunchConfig"):
+    if use_pdl and _pdl_enabled():
         cfg = _CUDA_DRV.CUlaunchConfig()
         cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = grid_x, 1, 1
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = block_x, 1, 1
@@ -1552,6 +1568,7 @@ def _dispatch_sm90_gate_gemv_pack(
                 rs,
                 eps,
                 num_pack,
+                use_pdl=True,
             )
         else:  # 65 <= m <= 128
             _launch_k1(
@@ -1582,6 +1599,7 @@ def _dispatch_sm90_gate_gemv_pack(
                 rs,
                 eps,
                 num_pack,
+                use_pdl=True,
             )
         return
 
@@ -1700,6 +1718,7 @@ def _dispatch_sm90_gate_gemv_pack(
             rs,
             eps,
             num_pack,
+            use_pdl=True,
         )
     else:  # 65 <= m <= 128
         _launch_k1(
@@ -1730,4 +1749,5 @@ def _dispatch_sm90_gate_gemv_pack(
             rs,
             eps,
             num_pack,
+            use_pdl=True,
         )

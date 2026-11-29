@@ -2101,11 +2101,10 @@ class Engram(nn.Module):
             from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
             self._direct_fp8_lookup = type(wkv) is V41MXFP8Linear
-            if self._direct_fp8_lookup:
-                self._maybe_attach_sm90_small_m_wkv()
+        self._maybe_attach_sm90_small_m_wkv()
 
     def _maybe_attach_sm90_small_m_wkv(self):
-        if not self._direct_fp8_lookup:
+        if type(self.wkv).__name__ != "V41MXFP8Linear":
             return
         wkv_weight = getattr(self.wkv, "weight", None)
         if wkv_weight is None:

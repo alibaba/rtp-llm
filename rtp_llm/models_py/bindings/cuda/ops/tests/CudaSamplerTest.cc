@@ -2396,6 +2396,7 @@ TEST_F(CudaSamplerTest, testExactJointSmallTopKUsesFullVocabularyTopPAndRetainsT
 
 TEST_F(CudaSamplerTest, testExactJointSmallTopKSm90RowBoundaryMatchesReference) {
     constexpr int64_t vocab = 129280;
+    std::vector<float> q_128;
     for (const int64_t rows : {int64_t{128}, int64_t{129}}) {
         SCOPED_TRACE(rows);
         std::vector<float>   logits(rows * vocab, -100.0f);
@@ -2458,6 +2459,19 @@ TEST_F(CudaSamplerTest, testExactJointSmallTopKSm90RowBoundaryMatchesReference) 
         EXPECT_EQ(q[2], 0.0f);
         for (int i = 0; i < 60; ++i) {
             EXPECT_NEAR(q[vocab + i], 1.0f / 60.0f, 1e-4f);
+        }
+        for (int64_t c = 60; c < vocab; ++c) {
+            EXPECT_EQ(q[vocab + c], 0.0f);
+        }
+        if (rows == 128) {
+            q_128 = std::move(q);
+        } else {
+            ASSERT_EQ(q_128.size(), static_cast<size_t>(128 * vocab));
+            for (int64_t r = 0; r < 128; ++r) {
+                for (int64_t c = 0; c < vocab; ++c) {
+                    EXPECT_NEAR(q_128[r * vocab + c], q[r * vocab + c], 1e-5f);
+                }
+            }
         }
     }
 }

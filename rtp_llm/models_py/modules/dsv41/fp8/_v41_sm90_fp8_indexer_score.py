@@ -21,10 +21,21 @@ class PagedFP8Scores:
     token_out_idx: torch.Tensor | None = None
     compact_pages: torch.Tensor | None = None
     compact_next_n: int = 1
+    actual_lengths: torch.Tensor | None = None
+    subblock_mask: torch.Tensor | None = None
+    compact_num_pages: torch.Tensor | None = None
 
     def compact_selected(self, selected: torch.Tensor) -> torch.Tensor:
         if self.compact_pages is not None:
-            selected = remap_compact_topk(selected, self.compact_pages, self.compact_next_n)
+            selected = remap_compact_topk(
+                selected,
+                self.compact_pages,
+                self.compact_next_n,
+                actual_lengths=self.actual_lengths,
+                subblock_mask=self.subblock_mask,
+                compact_num_pages=self.compact_num_pages,
+                logits=self.logits,
+            )
         if self.token_out_idx is not None:
             return selected.index_select(0, self.token_out_idx).contiguous()
         batch = selected.shape[0] // self.padded_query_len
@@ -33,13 +44,13 @@ class PagedFP8Scores:
         ).contiguous()
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _build_packed_pairs_kernel(
     req_ids_ptr,
     src_idx_ptr,
     pair_req_ptr,
     token_out_idx_ptr,
-    T: tl.constexpr,
+    T,
 ):
     """Group consecutive packed tokens with the same request_id into next_n=2 pairs."""
     g = 0
@@ -80,23 +91,24 @@ def _build_packed_pairs(request_ids: torch.Tensor) -> tuple[torch.Tensor, torch.
         src_idx,
         pair_req,
         token_out_idx,
-        T=t,
+        t,
+        num_warps=1,
     )
     return src_idx, pair_req, token_out_idx
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["stride_c_row", "stride_m_row", "K_cand", "max_pages"])
 def _scatter_candidate_subblocks_kernel(
     cand_ptr,
     lengths_ptr,
     subblock_full_ptr,
     stride_c_row,
     stride_m_row,
-    K_cand: tl.constexpr,
-    max_pages: tl.constexpr,
+    K_cand,
+    max_pages,
     BLOCK_K: tl.constexpr,
 ):
-    q = tl.program_id(0)
+    q = tl.program_id(0).to(tl.int64)
     k_block = tl.program_id(1)
     seq_len = tl.load(lengths_ptr + q)
     if seq_len <= 0:
@@ -112,7 +124,16 @@ def _scatter_candidate_subblocks_kernel(
     tl.atomic_or(subblock_full_ptr + q * stride_m_row + page, bit, mask=valid)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "stride_full_row",
+        "stride_bt_row",
+        "stride_cp_row",
+        "stride_sm_row",
+        "max_pages",
+        "max_compact_pages",
+    ]
+)
 def _compact_candidate_pages_kernel(
     subblock_full_ptr,
     block_table_ptr,
@@ -125,16 +146,16 @@ def _compact_candidate_pages_kernel(
     stride_bt_row,
     stride_cp_row,
     stride_sm_row,
-    max_pages: tl.constexpr,
-    max_compact_pages: tl.constexpr,
+    max_pages,
+    max_compact_pages,
     next_n: tl.constexpr,
     BLOCK_P: tl.constexpr,
 ):
-    pair_idx = tl.program_id(0)
-    req_id = tl.load(pair_req_ptr + pair_idx)
+    pair_idx = tl.program_id(0).to(tl.int64)
+    req_id = tl.load(pair_req_ptr + pair_idx).to(tl.int64)
     q0 = pair_idx * next_n
     out_k = 0
-    for p_start in range(0, max_pages, BLOCK_P):
+    for p_start in tl.range(0, max_pages, BLOCK_P):
         p_offs = p_start + tl.arange(0, BLOCK_P)
         p_valid = p_offs < max_pages
         m0 = tl.load(subblock_full_ptr + q0 * stride_full_row + p_offs, mask=p_valid, other=0)
@@ -159,7 +180,14 @@ def _compact_candidate_pages_kernel(
     tl.store(compact_num_pages_ptr + pair_idx, out_k)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "stride_l_row",
+        "stride_sm_row",
+        "stride_cp_row",
+        "max_compact_pages",
+    ]
+)
 def _mask_compact_logits_kernel(
     logits_ptr,
     subblock_mask_ptr,
@@ -169,11 +197,11 @@ def _mask_compact_logits_kernel(
     stride_l_row,
     stride_sm_row,
     stride_cp_row,
-    max_compact_pages: tl.constexpr,
+    max_compact_pages,
     next_n: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
-    q = tl.program_id(0)
+    q = tl.program_id(0).to(tl.int64)
     t_block = tl.program_id(1)
     pair_idx = q // next_n
     num_pages = tl.load(compact_num_pages_ptr + pair_idx)
@@ -196,26 +224,59 @@ def _mask_compact_logits_kernel(
     tl.store(logits_ptr + q * stride_l_row + offs, val, mask=in_bounds)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "stride_sel_row",
+        "stride_cp_row",
+        "stride_sm_row",
+        "stride_l_row",
+        "K_topk",
+    ]
+)
 def _remap_compact_topk_kernel(
     sel_ptr,
     compact_pages_ptr,
     out_ptr,
+    actual_lengths_ptr,
+    subblock_mask_ptr,
+    compact_num_pages_ptr,
+    logits_ptr,
     stride_sel_row,
     stride_cp_row,
-    K_topk: tl.constexpr,
+    stride_sm_row,
+    stride_l_row,
+    K_topk,
     next_n: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    HAS_FILTER: tl.constexpr,
 ):
-    q = tl.program_id(0)
+    q = tl.program_id(0).to(tl.int64)
     pair_idx = q // next_n
     offs = tl.arange(0, BLOCK_K)
     mask = offs < K_topk
     idx = tl.load(sel_ptr + q * stride_sel_row + offs, mask=mask, other=-1)
-    valid = mask & (idx >= 0)
-    k = tl.maximum(idx // 64, 0)
-    orig_page = tl.load(compact_pages_ptr + pair_idx * stride_cp_row + k, mask=valid, other=0)
-    orig_pos = tl.where(valid, orig_page * 64 + (idx & 63), -1)
+    if HAS_FILTER:
+        num_pages = tl.load(compact_num_pages_ptr + pair_idx)
+        seq_len = tl.load(actual_lengths_ptr + q)
+        valid = mask & (idx >= 0) & (seq_len > 0)
+        k = idx // 64
+        in_page = idx & 63
+        sub = in_page >> 3
+        in_pages = valid & (k < num_pages)
+        k_safe = tl.where(in_pages, k, 0).to(tl.int64)
+        sm = tl.load(subblock_mask_ptr + q * stride_sm_row + k_safe, mask=in_pages, other=0).to(tl.int32)
+        orig_page = tl.load(compact_pages_ptr + pair_idx * stride_cp_row + k_safe, mask=in_pages, other=0)
+        orig_pos = orig_page * 64 + in_page
+        idx_safe = tl.where(in_pages, idx, 0).to(tl.int64)
+        val = tl.load(logits_ptr + q * stride_l_row + idx_safe, mask=in_pages, other=float("inf"))
+        logit_ok = (seq_len <= K_topk) | (tl.abs(val) < float("inf"))
+        keep = in_pages & (((sm >> sub) & 1) != 0) & (orig_pos < seq_len) & logit_ok
+        orig_pos = tl.where(keep, orig_pos, -1)
+    else:
+        valid = mask & (idx >= 0)
+        k = tl.maximum(idx // 64, 0)
+        orig_page = tl.load(compact_pages_ptr + pair_idx * stride_cp_row + k, mask=valid, other=0)
+        orig_pos = tl.where(valid, orig_page * 64 + (idx & 63), -1)
     tl.store(out_ptr + q * stride_sel_row + offs, orig_pos, mask=mask)
 
 
@@ -223,19 +284,37 @@ def remap_compact_topk(
     selected: torch.Tensor,
     compact_pages: torch.Tensor,
     next_n: int,
+    *,
+    actual_lengths: torch.Tensor | None = None,
+    subblock_mask: torch.Tensor | None = None,
+    compact_num_pages: torch.Tensor | None = None,
+    logits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     num_q, k_topk = selected.shape
     out = torch.empty_like(selected)
     block_k = triton.next_power_of_2(k_topk)
+    has_filter = (
+        actual_lengths is not None
+        and subblock_mask is not None
+        and compact_num_pages is not None
+        and logits is not None
+    )
     _remap_compact_topk_kernel[(num_q,)](
         selected,
         compact_pages,
         out,
+        actual_lengths if has_filter else selected,
+        subblock_mask if has_filter else selected,
+        compact_num_pages if has_filter else selected,
+        logits if has_filter else selected,
         selected.stride(0),
         compact_pages.stride(0),
-        K_topk=k_topk,
+        subblock_mask.stride(0) if has_filter else 0,
+        logits.stride(0) if has_filter else 0,
+        k_topk,
         next_n=next_n,
         BLOCK_K=block_k,
+        HAS_FILTER=has_filter,
     )
     return out
 
@@ -254,6 +333,7 @@ def score_paged_fp8_indexer(
     request_ids: torch.Tensor | None = None,
     candidate_blocks: torch.Tensor | None = None,
     candidate_size: int = 8,
+    min_compact_ctx: int = 512,
 ) -> PagedFP8Scores:
     """Return native FP32 logits and lengths for arbitrary speculative S.
 
@@ -294,7 +374,7 @@ def score_paged_fp8_indexer(
             q_flat.view(torch.uint8)[safe_src],
             0,
         ).view(q_flat.dtype)
-        w_dg = (w_flat[safe_src] * valid_src[:, :, None].to(w_flat.dtype)).view(t * 2, h)
+        w_dg = torch.where(valid_src[:, :, None], w_flat[safe_src], 0.0).view(t * 2, h)
         lengths_padded = torch.where(valid_src, l_flat[safe_src], 0)
         next_n = 2
         rows = t
@@ -336,25 +416,31 @@ def score_paged_fp8_indexer(
             cand_padded = torch.full(
                 (b, padded_s, k_cand), -1, dtype=candidate_blocks.dtype, device=q.device
             )
-            cand_padded[:, :s] = candidate_blocks.view(b, s, k_cand)
+            cand_padded[:, :s] = candidate_blocks.reshape(b, s, k_cand)
             cand_aligned = cand_padded.view(rows * next_n, k_cand)
 
     compact_pages: torch.Tensor | None = None
-    if cand_aligned is not None:
+    if (
+        cand_aligned is not None
+        and cand_aligned.shape[1] > 0
+        and min(block_table.shape[1], next_n * cand_aligned.shape[1]) < block_table.shape[1]
+        and min(block_table.shape[1], next_n * cand_aligned.shape[1]) * 64 >= min_compact_ctx
+    ):
+        cand_aligned = cand_aligned.to(torch.int32).contiguous()
         k_cand = cand_aligned.shape[1]
         max_pages = block_table.shape[1]
         max_compact_pages = min(max_pages, next_n * k_cand)
         num_q = rows * next_n
         subblock_full = torch.zeros((num_q, max_pages), dtype=torch.int32, device=q.device)
-        block_k = min(256, triton.next_power_of_2(max(1, k_cand)))
+        block_k = 256
         _scatter_candidate_subblocks_kernel[(num_q, triton.cdiv(k_cand, block_k))](
             cand_aligned,
             actual_lengths,
             subblock_full,
-            candidate_blocks.stride(0),
+            cand_aligned.stride(0),
             subblock_full.stride(0),
-            K_cand=k_cand,
-            max_pages=max_pages,
+            k_cand,
+            max_pages,
             BLOCK_K=block_k,
         )
         compact_pages = torch.empty((rows, max_compact_pages), dtype=torch.int32, device=q.device)
@@ -410,6 +496,9 @@ def score_paged_fp8_indexer(
             token_out_idx=token_out_idx,
             compact_pages=compact_pages,
             compact_next_n=next_n,
+            actual_lengths=actual_lengths,
+            subblock_mask=subblock_mask,
+            compact_num_pages=compact_num_pages,
         )
 
     schedule_lengths = lengths_padded.clone()

@@ -260,6 +260,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
 
         if (
             not self.vision.blocks
+            or torch.version.hip is not None
             or torch.cuda.get_device_capability(self._device)[0] not in (9, 10)
         ):
             return
@@ -274,6 +275,23 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             apply_vision_qk_rope(q, k, cos, sin)
             x = torch.zeros(8, 1024, device=self._device, dtype=torch.bfloat16)
             apply_vision_residual_rmsnorm(x, x, block.norm1.weight, block.norm1.eps)
+            from rtp_llm.models_py.modules.dsv41.vision_downsample_triton import (
+                apply_vision_downsample,
+            )
+            from rtp_llm.models_py.modules.dsv41.vision_silu_mul_fused import (
+                apply_vision_silu_mul,
+            )
+
+            silu_in = torch.zeros(8, 2816, device=self._device, dtype=torch.bfloat16)
+            apply_vision_silu_mul(silu_in, silu_in)
+            silu_chunked = torch.zeros(8, 5632, device=self._device, dtype=torch.bfloat16)
+            g_c, u_c = silu_chunked.chunk(2, -1)
+            apply_vision_silu_mul(g_c, u_c)
+            apply_vision_downsample(
+                torch.zeros(18, 1024, device=self._device, dtype=torch.bfloat16),
+                [(3, 3), (3, 3)],
+                3,
+            )
             if block.attn._attention_backend == "fa4":
                 from rtp_llm.models_py.modules.dsv41.vision_attention import (
                     warmup_vision_fa4_varlen,

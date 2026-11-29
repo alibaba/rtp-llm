@@ -331,6 +331,26 @@ def warmup_v41_dense_jit(model, *, max_m, device):
                     device=device,
                 )
                 del x
+            if sm90:
+                adapter = module._sm90_linear
+                orig_forward = getattr(adapter, "_sm90_small_m_orig_forward", None)
+                if orig_forward is not None:
+                    fallback_ms = tuple(m for m in (16, 32, 64) if m <= max_m)
+                    if fallback_ms:
+                        saved_forward = adapter._forward
+                        adapter._forward = orig_forward
+                        try:
+                            for m in fallback_ms:
+                                x = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+                                common._run_deepgemm_warmup_launch_with_retry(
+                                    "DSV41 DenseGEMM fallback",
+                                    f"{name} M={m}",
+                                    partial(module, x),
+                                    device=device,
+                                )
+                                del x
+                        finally:
+                            adapter._forward = saved_forward
             common._sync_cuda(device)
             common._release_cuda_cache(device)
         if sm90:
@@ -655,6 +675,8 @@ def warmup_v41_engram_jit(model, *, max_m, device):
             "DSV41 Engram", f"hash rows={rows}", hash_launch, device=device
         )
         for layer, capabilities in zip(layers, lookup_capabilities):
+            if hasattr(layer, "_maybe_attach_sm90_small_m_wkv"):
+                layer._maybe_attach_sm90_small_m_wkv()
             ids = hashes[:, layer.layer_hash_index].contiguous()
             if rows <= limit:
                 lookup = (
@@ -853,6 +875,19 @@ def warmup_v41_decode_jit(model, *, device):
     warmup_v41_hc_jit(model.v4, max_m=max_m, device=device)
     warmup_v41_decode_query_jit(model, max_m=max_m, device=device)
     warmup_v41_mega_jit(model, max_m=max_m, device=device, decode=True)
+    if (
+        is_cuda()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(device) == (9, 0)
+    ):
+        from rtp_llm.models_py.modules.dsv41.fp8._v41_attention_jit_warmup import (
+            warmup_v41_sm90_decode_attention_jit,
+        )
+
+        warmup_v41_engram_jit(model, max_m=max_m, device=device)
+        warmup_v41_sm90_decode_attention_jit(
+            model.v4, max_seq_len=int(model._v4_args.max_seq_len), device=device
+        )
     common._sync_cuda(device)
     common._release_cuda_cache(device)
     logging.info(

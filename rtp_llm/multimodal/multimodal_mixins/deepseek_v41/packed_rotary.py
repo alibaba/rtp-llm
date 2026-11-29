@@ -67,17 +67,17 @@ def apply_packed_vision_qk_rope(q, k, cos, sin):
     return output[:, :16], output[:, 16:]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "START_ROW", "TOTAL_ROWS", "SEQUENCE_LENGTH"])
 def _vision_qk_rotary_bhsd_kernel(
     QK,
     COS,
     SIN,
     OUT,
-    N: tl.constexpr,
+    N,
     ROW_STRIDE: tl.constexpr,
     START_ROW,
-    TOTAL_ROWS: tl.constexpr,
-    SEQUENCE_LENGTH: tl.constexpr,
+    TOTAL_ROWS,
+    SEQUENCE_LENGTH,
 ):
     heads = tl.program_id(0) * 2 + tl.arange(0, 2)
     rows = tl.program_id(1) * 8 + tl.arange(0, 8)

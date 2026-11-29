@@ -504,6 +504,8 @@ class PrefillGlobalCudaTest(unittest.TestCase):
             torch.testing.assert_close(c.index_pool, expected, rtol=0, atol=0)
 
     def test_index_fp8_epilogue_bytes_and_zero_signs(self):
+        if torch.version.hip is not None or tuple(torch.cuda.get_device_capability()) != (9, 0):
+            self.skipTest("FP8 prefill index store is SM90-only")
         for dtype in (torch.bfloat16, torch.float32):
             for ratio in (1, 2):
                 c = _case(513, ratio, norm_dtype=dtype)

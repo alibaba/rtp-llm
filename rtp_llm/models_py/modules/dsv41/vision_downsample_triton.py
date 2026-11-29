@@ -19,16 +19,16 @@ except ModuleNotFoundError as error:
 
 if triton is not None:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["H", "W", "L", "OW"])
     def _batch_downsample_columns(
         X,
         Y,
-        H: tl.constexpr,
-        W: tl.constexpr,
+        H,
+        W,
         C: tl.constexpr,
         R: tl.constexpr,
-        L: tl.constexpr,
-        OW: tl.constexpr,
+        L,
+        OW,
         BC: tl.constexpr,
         BL: tl.constexpr,
     ):
@@ -81,6 +81,7 @@ def is_supported(x, grids, ratio):
         and width > 0
         and all(grid == grids[0] for grid in grids)
         and x.shape[0] == len(grids) * height * width
+        and torch.version.hip is None
         and torch.cuda.get_device_capability(x.device)[0] in (9, 10)
     )
 
@@ -96,19 +97,20 @@ def apply_vision_downsample(x, grids, ratio):
         dtype=x.dtype,
         device=x.device,
     )
-    _batch_downsample_columns[
-        (triton.cdiv(x.shape[1], 32), triton.cdiv(length, 32), len(grids))
-    ](
-        x,
-        columns,
-        height,
-        width,
-        x.shape[1],
-        ratio,
-        length,
-        triton.cdiv(width, ratio),
-        32,
-        32,
-        num_warps=4,
-    )
+    with torch.cuda.device(x.device):
+        _batch_downsample_columns[
+            (triton.cdiv(x.shape[1], 32), triton.cdiv(length, 32), len(grids))
+        ](
+            x,
+            columns,
+            height,
+            width,
+            x.shape[1],
+            ratio,
+            length,
+            triton.cdiv(width, ratio),
+            32,
+            32,
+            num_warps=4,
+        )
     return list(columns.unbind(0))

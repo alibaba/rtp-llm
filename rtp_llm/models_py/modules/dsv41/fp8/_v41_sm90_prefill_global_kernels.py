@@ -97,15 +97,9 @@ def _frequencies(freqs, device):
 
 def _main_pool(pool, device):
     return _pool(pool, device, 288) or (
-        torch.cuda.get_device_capability(device) == (9, 0)
+        torch.version.hip is None
+        and torch.cuda.get_device_capability(device) == (9, 0)
         and _pool(pool, device, 584)
-    )
-
-
-def _index_pool(pool, device):
-    return _pool(pool, device, 68) or (
-        torch.cuda.get_device_capability(device) == (9, 0)
-        and _pool(pool, device, 132)
     )
 
 

@@ -347,15 +347,31 @@ class CrossLayerMHCCPUTest(unittest.TestCase):
         for value, ref in zip(got, expected):
             torch.testing.assert_close(value, ref, rtol=0, atol=0)
 
-    def test_sm90_transition_uses_bf16_consumer_contract(self):
+    def test_sm90_transition_uses_fp8_for_small_m_and_bf16_for_large_m_or_v2(self):
+        seen = []
+
         def backend(*args, output_fp8=False):
-            self.assertFalse(output_fp8)
-            return reference_transition(*args)
+            seen.append(output_fp8)
+            return reference_transition(*args, output_fp8=output_fp8)
 
         with patch.object(
             transition, "_can_quantize_attention_input", return_value=True
-        ), patch.object(transition, "is_sm90", return_value=True):
+        ), patch.object(transition, "is_sm90", return_value=True), patch(
+            "rtp_llm.models_py.modules.dsv41.sm90_deepgemm_dense.native_mn_major_scales",
+            return_value=True,
+        ):
+            seen.clear()
             self.assertEqual(self.compare(backend=backend), 2)
+            self.assertEqual(seen, [True, True])
+            with patch.dict(os.environ, {"DSV4_FP8_QUANT_KERNEL": "v2"}):
+                seen.clear()
+                self.assertEqual(self.compare(backend=backend), 2)
+                self.assertEqual(seen, [False, False])
+        self.assertFalse(
+            transition._can_sm90_quantize_attention_input(
+                make_blocks()[0], torch.zeros(65, 8)
+            )
+        )
 
     def test_fp8_gate_preserves_overrides_and_non_native_attention(self):
         layer = make_blocks()[0]

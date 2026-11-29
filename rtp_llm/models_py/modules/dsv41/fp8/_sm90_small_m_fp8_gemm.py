@@ -1,7 +1,7 @@
 """SM90 Hopper Zero-TMA-OOB Warp-Specialized TMA+WGMMA Split-K G32 FP8 Dense GEMM.
 
-Accelerates DeepSeek-V4.1 native group-32 FP8 dense projections on SM90 (e.g.
-L20Z 132 SMs / H100) across decode & speculative verification batch sizes
+Accelerates DeepSeek-V4.1 native group-32 FP8 dense projections on SM90 (Hopper
+132 SMs / H100) across decode & speculative verification batch sizes
 ``1 <= M <= 128`` (BS=1..16 with verify/draft widths 4/5 -> M=4, 5, 16, 20,
 32, 40, 64, 80):
 
@@ -983,39 +983,48 @@ def _load_library() -> Optional[ctypes.CDLL]:
             os.makedirs(cache, exist_ok=True)
             so_path = os.path.join(cache, f"libsm90_small_m_fp8_gemm_{digest}.so")
             if not os.path.isfile(so_path):
-                pid = os.getpid()
-                cu_tmp = os.path.join(cache, f"sm90_small_m_fp8_gemm_{digest}_{pid}.cu")
-                so_tmp = os.path.join(cache, f"libsm90_small_m_fp8_gemm_{digest}_{pid}.so.tmp")
-                with open(cu_tmp, "w", encoding="utf-8") as fh:
-                    fh.write(_CUDA_SOURCE)
-                try:
-                    subprocess.check_call(
-                        [
-                            nvcc,
-                            "-O3",
-                            "-gencode=arch=compute_90a,code=sm_90a",
-                            "--ptxas-options=--register-usage-level=10",
-                            "--shared",
-                            "-Xcompiler",
-                            "-fPIC",
-                            "-std=c++17",
-                            "-lcuda",
-                            "-diag-suppress=177",
-                            cu_tmp,
-                            "-o",
-                            so_tmp,
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                    )
-                    os.replace(so_tmp, so_path)
-                finally:
-                    for path in (cu_tmp, so_tmp):
-                        if os.path.exists(path):
+                import fcntl
+
+                lock_path = os.path.join(cache, f"sm90_small_m_fp8_gemm_{digest}.lock")
+                with open(lock_path, "a", encoding="utf-8") as lock_fh:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        if not os.path.isfile(so_path):
+                            pid = os.getpid()
+                            cu_tmp = os.path.join(cache, f"sm90_small_m_fp8_gemm_{digest}_{pid}.cu")
+                            so_tmp = os.path.join(cache, f"libsm90_small_m_fp8_gemm_{digest}_{pid}.so.tmp")
+                            with open(cu_tmp, "w", encoding="utf-8") as fh:
+                                fh.write(_CUDA_SOURCE)
                             try:
-                                os.remove(path)
-                            except OSError:
-                                pass
+                                subprocess.check_call(
+                                    [
+                                        nvcc,
+                                        "-O3",
+                                        "-gencode=arch=compute_90a,code=sm_90a",
+                                        "--ptxas-options=--register-usage-level=10",
+                                        "--shared",
+                                        "-Xcompiler",
+                                        "-fPIC",
+                                        "-std=c++17",
+                                        "-lcuda",
+                                        "-diag-suppress=177",
+                                        cu_tmp,
+                                        "-o",
+                                        so_tmp,
+                                    ],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.PIPE,
+                                )
+                                os.replace(so_tmp, so_path)
+                            finally:
+                                for path in (cu_tmp, so_tmp):
+                                    if os.path.exists(path):
+                                        try:
+                                            os.remove(path)
+                                        except OSError:
+                                            pass
+                    finally:
+                        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             lib = ctypes.CDLL(so_path)
             lib.init_sm90_small_m_fp8_gemm.argtypes = []
             lib.init_sm90_small_m_fp8_gemm.restype = ctypes.c_int
@@ -1109,7 +1118,7 @@ def select_config(m: int, n: int, k: int) -> Optional[Tuple[int, int, int, int]]
     """Return ``(mode, split_k, min_blocks, max_sfa_box_m)`` or ``None`` for DeepGEMM fallback.
 
     Modes: ``0 = Swap64``, ``1 = NS32``, ``2 = NS64`` (Dual-WG for ``M > 64``).
-    Empirically calibrated on L20Z (SM90, 132 SMs, 3.01 TB/s HBM) under cold-L2
+    Empirically calibrated on Hopper / SM90 (132 SMs, 3.01 TB/s HBM) under cold-L2
     CUDA-Graph replay across ``M in [1..128]``.
     """
     if m <= 0 or m > 128 or n < 64 or (n % 64) != 0 or k < 128 or (k % 128) != 0:

@@ -1600,6 +1600,40 @@ class V41AttentionWarmupCPU(unittest.TestCase):
                     "FLAG_STRIDE",
                 },
             },
+            "_v41_sm90_fp8_indexer_score.py": {
+                "_build_packed_pairs_kernel": {"T"},
+                "_scatter_candidate_subblocks_kernel": {
+                    "stride_c_row",
+                    "stride_m_row",
+                    "K_cand",
+                    "max_pages",
+                },
+                "_compact_candidate_pages_kernel": {
+                    "stride_full_row",
+                    "stride_bt_row",
+                    "stride_cp_row",
+                    "stride_sm_row",
+                    "max_pages",
+                    "max_compact_pages",
+                },
+                "_mask_compact_logits_kernel": {
+                    "stride_l_row",
+                    "stride_sm_row",
+                    "stride_cp_row",
+                    "max_compact_pages",
+                },
+                "_remap_compact_topk_kernel": {
+                    "stride_sel_row",
+                    "stride_cp_row",
+                    "stride_sm_row",
+                    "stride_l_row",
+                    "K_topk",
+                },
+            },
+            "_v41_sm90_fp8_indexer_cache.py": {
+                "_expand_table_kernel": {"B", "N", "STRIDE"},
+                "_sanitize_table_kernel": {"B", "N", "STRIDE"},
+            },
         }
         for filename, functions in cases.items():
             nodes = {
@@ -1625,11 +1659,10 @@ class V41AttentionWarmupCPU(unittest.TestCase):
 
     def test_sm90_schedules_warm_q_norm_rope(self) -> None:
         from contextlib import nullcontext
-        from unittest.mock import patch
 
-        from rtp_llm.models_py.modules.dsv41.fp8 import _v41_attention_jit_warmup as warmup
+        import torch
 
-        fake_attn = object()
+        fake_attn = attention(0, ratio=2, producer=True)
         called = []
 
         def fake_warm_q_norm_rope(attn, device) -> None:
@@ -1638,22 +1671,91 @@ class V41AttentionWarmupCPU(unittest.TestCase):
         with (
             patch.object(warmup, "_collect_attentions", return_value={"layer0": fake_attn}),
             patch.object(warmup, "_collect_pool_layouts", return_value={}),
+            patch.object(warmup, "_warm_swa_refresh"),
+            patch.object(warmup, "_warm_flash_mla"),
             patch.object(warmup, "_warm_q_norm_rope", side_effect=fake_warm_q_norm_rope),
             patch.object(warmup, "_WARMED", set()),
-            patch.object(warmup.torch.cuda, "is_available", return_value=True),
-            patch.object(warmup.torch.cuda, "get_device_capability", return_value=(9, 0)),
-            patch.object(warmup.torch.cuda, "device", return_value=nullcontext()),
-            patch.object(warmup.torch.cuda, "synchronize", return_value=None),
+            patch(
+                "rtp_llm.device.device_type.is_cuda",
+                return_value=True,
+            ),
+            patch(
+                "rtp_llm.utils.warmup.model_warm_up_enabled",
+                return_value=True,
+            ),
+            patch(
+                "rtp_llm.models_py.modules.dsv41.dsv4_kernel_jit_warmup._assert_not_capturing",
+            ),
+            patch(
+                "rtp_llm.models_py.modules.dsv41.dsv4_kernel_jit_warmup._run_triton_warmup_launch_with_retry",
+                side_effect=lambda _label, _desc, fn, **kw: fn(),
+            ),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)),
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=7)),
+            patch.object(torch.cuda, "synchronize", return_value=None),
         ):
-            warmup.warm_dsv41_attention_kernels(
-                model=object(),
-                kv_cache=None,
-                device=warmup.torch.device("cuda:0"),
-                max_batch_size=4,
+            warmup.warmup_v41_attention_jit(
+                object(),
                 max_seq_len=128,
+                max_m=128,
+                max_batch_size=4,
+                cp_size=1,
+                cp_rank=0,
+                kv_cache_sharded=False,
+                device=torch.device("cuda:0"),
+                kv_cache=None,
             )
 
-        self.assertEqual(called, [(fake_attn, warmup.torch.device("cuda:0"))])
+        self.assertEqual(called, [(fake_attn, torch.device("cuda:0"))])
+
+    def test_warmup_v41_sm90_decode_attention_jit_noops_on_non_sm90_and_warms_on_sm90(self) -> None:
+        from contextlib import nullcontext
+
+        import torch
+
+        fake_attn = attention(0, ratio=2, producer=True)
+        fake_attn._indexer_mode = "fp8_dg"
+        fake_attn.is_index_source = True
+        with (
+            patch.object(warmup, "_collect_attentions", return_value={"layer0": fake_attn}),
+            patch.object(warmup, "_collect_pool_layouts", return_value={}),
+            patch.object(warmup, "_warm_swa_refresh") as swa_refresh,
+            patch.object(warmup, "_warm_swa_metadata") as swa_meta,
+            patch.object(warmup, "_warm_sm90_main_pool") as sm90_pool,
+            patch.object(warmup, "_warm_candidate_topk") as cand_topk,
+            patch.object(warmup, "_warm_fp8_indexer_layout") as fp8_idx,
+            patch.object(warmup, "_warm_q_norm_rope") as q_rope,
+            patch.object(warmup, "_WARMED", set()),
+            patch("rtp_llm.device.device_type.is_cuda", return_value=True),
+            patch("rtp_llm.utils.warmup.model_warm_up_enabled", return_value=True),
+            patch("rtp_llm.models_py.modules.dsv41.dsv4_kernel_jit_warmup._assert_not_capturing"),
+            patch(
+                "rtp_llm.models_py.modules.dsv41.dsv4_kernel_jit_warmup._run_triton_warmup_launch_with_retry",
+                side_effect=lambda _label, _desc, fn, **kw: fn(),
+            ),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "device", return_value=nullcontext()),
+            patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(cuda_stream=7)),
+            patch.object(torch.cuda, "synchronize", return_value=None),
+        ):
+            with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+                warmup.warmup_v41_sm90_decode_attention_jit(
+                    object(), max_seq_len=128, device=torch.device("cuda:0")
+                )
+            q_rope.assert_not_called()
+            cand_topk.assert_not_called()
+            fp8_idx.assert_not_called()
+
+            with patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)):
+                warmup.warmup_v41_sm90_decode_attention_jit(
+                    object(), max_seq_len=128, device=torch.device("cuda:0")
+                )
+            q_rope.assert_called()
+            cand_topk.assert_called()
+            fp8_idx.assert_called()
+            self.assertFalse(fp8_idx.call_args.kwargs.get("include_prefill", True))
 
 
 if __name__ == "__main__":

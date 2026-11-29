@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens", "window_stride", "dead_stride"])
 def _hash_windows_kernel(
     windows,
     dead_mask,

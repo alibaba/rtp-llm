@@ -39,7 +39,7 @@ import triton.language as tl
 @triton.jit(do_not_specialize=["N"])
 def _vision_qk_rotary_kernel(QK, COS, SIN, OUT, N, ROW_STRIDE: tl.constexpr):
     heads = tl.program_id(0) * 2 + tl.arange(0, 2)
-    rows = tl.program_id(1) * 8 + tl.arange(0, 8)
+    rows = (tl.program_id(1) * 8 + tl.arange(0, 8)).to(tl.int64)
     dims = tl.arange(0, 32)
     cos = tl.load(
         COS + rows[:, None] * 32 + dims[None, :], rows[:, None] < N, other=1.0
@@ -83,6 +83,8 @@ def _enabled_or_supported(q, k, cos, sin):
         and cos.is_contiguous()
         and sin.is_contiguous()
         and q.device == k.device == cos.device == sin.device
+        and torch.version.hip is None
+        and q.shape[0] <= 65535 * 8
         and torch.cuda.get_device_capability(q.device)[0] in (9, 10)
         and q.untyped_storage().data_ptr() == k.untyped_storage().data_ptr()
         and k.data_ptr() == q.data_ptr() + 1024 * q.element_size()
@@ -95,8 +97,9 @@ def apply_vision_qk_rope(q, k, cos, sin):
         return None
     n = q.shape[0]
     qk = q.as_strided((n, 32, 64), (3072, 64, 1))
-    output = torch.empty((n, 32, 64), dtype=q.dtype, device=q.device)
-    _vision_qk_rotary_kernel[(16, triton.cdiv(n, 8))](
-        qk, cos, sin, output, n, 3072, enable_fp_fusion=False
-    )
+    with torch.cuda.device(q.device):
+        output = torch.empty((n, 32, 64), dtype=q.dtype, device=q.device)
+        _vision_qk_rotary_kernel[(16, triton.cdiv(n, 8))](
+            qk, cos, sin, output, n, 3072, enable_fp_fusion=False
+        )
     return output[:, :16], output[:, 16:]

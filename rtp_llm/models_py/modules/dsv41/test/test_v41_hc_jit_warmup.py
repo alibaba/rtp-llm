@@ -784,6 +784,20 @@ class V41HCJitWarmupCPU(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "mega_mhc"):
                 warmup._launch_mega(pair, 1, "cpu")
 
+    def test_launch_sm90_mega_warms_all_output_fp8_and_combine_combinations(self):
+        owner = block()
+        pair = warmup._clone_pair((owner.attn_hc, owner.ffn_hc, owner.ffn_norm), "cpu")
+        with patch.object(warmup.v41_mega_mhc, "try_fused_post_pre", return_value=(None,)) as fused:
+            warmup._launch_sm90_mega(pair, 1, "cpu")
+        combos = {
+            (bool(c.kwargs.get("output_fp8", False)), bool(c.kwargs.get("combine", False)))
+            for c in fused.call_args_list
+        }
+        self.assertEqual(
+            combos,
+            {(False, False), (False, True), (True, False), (True, True)},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

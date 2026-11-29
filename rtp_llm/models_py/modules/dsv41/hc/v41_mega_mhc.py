@@ -423,7 +423,6 @@ def try_fused_post_pre(
         if (
             original_tokens is not None
             or reuse_residual
-            or output_fp8
             or moe_inputs is not None
         ):
             return None
@@ -439,10 +438,11 @@ def try_fused_post_pre(
                     next_hc,
                     norm,
                     combine=combine,
+                    output_fp8=output_fp8,
                 )
                 if result is not None:
                     return result
-        if _can_try_sm90_largebs_mega_mhc(attn_out):
+        if not output_fp8 and _can_try_sm90_largebs_mega_mhc(attn_out):
             largebs_backend = _get_sm90_largebs_mega_mhc()
             if largebs_backend is not None:
                 return largebs_backend.try_sm90_largebs_post_pre(

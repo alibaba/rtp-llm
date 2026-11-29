@@ -9,7 +9,7 @@ import triton.language as tl
 from ._sm90_quant_scale_fused import _decode_exponent, mn_major_scale_output
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["stride_x", "stride_sf"])
 def _query_norm_quant_kernel(
     X,
     W,

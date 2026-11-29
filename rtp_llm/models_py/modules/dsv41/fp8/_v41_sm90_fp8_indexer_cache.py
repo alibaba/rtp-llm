@@ -45,9 +45,9 @@ def dg_pages(pool: torch.Tensor) -> torch.Tensor:
     return pool.view(-1, PAGE_ENTRIES, ENTRY_BYTES)
 
 
-@triton.jit
-def _expand_table_kernel(src, dst, B: tl.constexpr, N: tl.constexpr, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+@triton.jit(do_not_specialize=["B", "N", "STRIDE"])
+def _expand_table_kernel(src, dst, B, N, STRIDE, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = i < B * N
     b = i // N
     n = i % N
@@ -57,9 +57,9 @@ def _expand_table_kernel(src, dst, B: tl.constexpr, N: tl.constexpr, STRIDE: tl.
     tl.store(dst + b * (2 * N) + 2 * n + 1, tl.where(raw > 0, page0 + 1, 0), mask=mask)
 
 
-@triton.jit
-def _sanitize_table_kernel(src, dst, B: tl.constexpr, N: tl.constexpr, STRIDE: tl.constexpr, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+@triton.jit(do_not_specialize=["B", "N", "STRIDE"])
+def _sanitize_table_kernel(src, dst, B, N, STRIDE, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = i < B * N
     raw = tl.load(src + (i // N) * STRIDE + i % N, mask, other=0)
     tl.store(dst + i, tl.maximum(raw, 0), mask)

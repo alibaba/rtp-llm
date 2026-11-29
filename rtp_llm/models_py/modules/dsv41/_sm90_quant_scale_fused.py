@@ -82,7 +82,14 @@ def _quantize(values, V2: tl.constexpr, EPS: tl.constexpr = 1.1754943508222875e-
     return payload, _decode_exponent(exponent & 255)
 
 
-@triton.jit(do_not_specialize=["rows", "input_stride"])
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "input_stride",
+        "scale_row_stride",
+        "scale_column_stride",
+    ]
+)
 def _dense_quant_kernel(
     x, q, scales, rows, input_stride, scale_row_stride, scale_column_stride,
     K: tl.constexpr, V2: tl.constexpr, GROUPS: tl.constexpr = 4
@@ -102,7 +109,16 @@ def _dense_quant_kernel(
 
 
 @triton.jit(
-    do_not_specialize=["rows", "input_stride", "head_stride", "frequency_stride"]
+    do_not_specialize=[
+        "rows",
+        "input_stride",
+        "head_stride",
+        "frequency_stride",
+        "frequency_column_stride",
+        "scale_group_stride",
+        "scale_row_stride",
+        "scale_column_stride",
+    ]
 )
 def _woa_quant_kernel(
     x,
@@ -156,7 +172,17 @@ def _woa_quant_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["rows", "row_stride", "column_stride"])
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "row_stride",
+        "column_stride",
+        "rows_per_group",
+        "out_group_stride",
+        "out_row_stride",
+        "out_column_stride",
+    ]
+)
 def _unpack_kernel(
     packed, out, rows, row_stride, column_stride,
     rows_per_group, out_group_stride, out_row_stride,

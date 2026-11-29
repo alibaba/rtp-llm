@@ -323,6 +323,7 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams&  params,
                                            const torch::Tensor& transposed_tokens,
                                            bool                 temperature_folded,
                                            int64_t              force_topk) {
+    at::cuda::CUDAGuard device_guard(params.logits.device());
     const auto& mode       = params.mode;
     const auto  batch_size = params.logits.size(0);
     auto        cur_stream = at::cuda::getCurrentCUDAStream().stream();
@@ -556,6 +557,10 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams&  params,
                                              device_properties->sharedMemPerBlockOptin,
                                              probs_t.size(0))
                                          && need_renorm_probs && !all_top_p_one && force_topk == 0
+                                         && probs_t.is_contiguous() && sampling_probs_t.is_contiguous()
+                                         && probs_t.scalar_type() == torch::kFloat32
+                                         && sampling_probs_t.scalar_type() == torch::kFloat32
+                                         && !sampling_probs_t.is_alias_of(probs_t)
                                          && probs_t.size(1) >= 512 && probs_t.size(1) % 256 == 0
                                          && (mode.min_top_k >= 2 && mode.max_top_k <= 512);
         if (exact_joint_small_k) {

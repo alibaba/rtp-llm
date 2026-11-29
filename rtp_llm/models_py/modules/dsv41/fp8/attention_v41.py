@@ -3672,6 +3672,7 @@ class AttentionV41FP8(AttentionFP8):
                 prepared_query=prepared,
                 request_ids=shared.get("decode_packed_request_ids"),
                 candidate_blocks=score_candidates,
+                min_compact_ctx=self.index_topk,
             )
             if self._indexer_mode == "fp8_dg":
                 from ._v41_sm90_fp8_indexer_score import PagedFP8Scores
