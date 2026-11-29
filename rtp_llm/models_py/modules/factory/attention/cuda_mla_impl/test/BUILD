@@ -64,6 +64,7 @@ py_test(
 
 py_test(
     name = "glm5_cp_kv_prefetch_test",
+    main = "cp_kv_prefetch_test.py",
     srcs = ["cp_kv_prefetch_test.py"],
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
     env = {"GPU_COUNT": "2"},

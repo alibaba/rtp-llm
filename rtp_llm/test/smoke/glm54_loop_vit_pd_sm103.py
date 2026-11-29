@@ -51,6 +51,7 @@ def request_image(port, serial):
             }
         ],
         "max_tokens": 64,
+        "extra_configs": {"min_new_tokens": 16},
         "temperature": 0.0,
         "enable_thinking": False,
         "aux_info": True,
@@ -86,6 +87,7 @@ def request_image(port, serial):
         "prompt_tokens": usage["prompt_tokens"],
         "image_tokens": details["image_tokens"],
         "iter_count": aux["iter_count"],
+        "speculative_draft_rounds": aux["speculative_draft_rounds"],
     }
 
 
@@ -93,6 +95,22 @@ class Glm54PDSmoke(DpSeperationCaseRunner):
     def curl_server(self, server_manager):
         port = int(server_manager.port)
         warmup = request_image(port, 0)
+        output_dir = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", "."))
+        marker = b"GLM5 loop layer range [26, 54), passes=2, logical_layers=106"
+        for role in ("prefill", "decode"):
+            logs = output_dir / f"{role}_logs"
+            candidates = [logs / "process.log", *sorted(logs.glob("main_*.log*"))]
+            for log in candidates:
+                if log.is_file():
+                    with log.open("rb") as handle:
+                        if any(marker in line for line in handle):
+                            print(
+                                f"Observed 106 logical layers in {role}/{log.name}",
+                                flush=True,
+                            )
+                            break
+            else:
+                raise RuntimeError(f"No runtime loop plan found in {logs}")
         print(f"Unmeasured warmup {warmup}", flush=True)
         duration = 300
         concurrency = 8
@@ -159,6 +177,8 @@ class Glm54PDSmoke(DpSeperationCaseRunner):
         )
         dest.write_text(json.dumps(report, indent=2))
         print({k: v for k, v in report.items() if k != "request_samples"}, flush=True)
+        if not any(row["speculative_draft_rounds"] > 0 for row in samples):
+            raise RuntimeError(f"No speculative decode rounds observed; see {dest}")
         if errors or elapsed < duration or any(not w["requests"] for w in windows):
             raise RuntimeError(f"Failed five-minute sustained inference; see {dest}")
         return TaskStates(ret=True, total_count=len(samples))
