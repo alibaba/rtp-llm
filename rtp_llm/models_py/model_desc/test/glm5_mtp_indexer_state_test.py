@@ -1,10 +1,23 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
 from rtp_llm.models_py.model_desc.generic_moe_mtp import GenericMoeMTPModel
+from rtp_llm.models_py.modules.base.common.multimodal_embedding import (
+    MultimodalEmbeddingInjector,
+)
+
+
+class MaskedEmbedding(nn.Embedding):
+    """CPU lookup with the same text-mask contract as the CUDA kernel."""
+
+    def forward(self, ids, position_ids=None, token_types=None, text_tokens_mask=None):
+        if text_tokens_mask is not None:
+            ids = torch.where(text_tokens_mask.bool(), ids, 0)
+        return super().forward(ids)
 
 
 class Glm5MtpIndexerStateTest(unittest.TestCase):
@@ -98,7 +111,7 @@ class Glm5MtpIndexerStateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.model.set_mtp_indexer_role(3)
 
-    def test_graph_clone_runs_draft_forward_with_its_frontend(self):
+    def _build_forward_model(self):
         model = self.model
         model.config.num_layers = 0
         model.config.vocab_size = 4
@@ -108,12 +121,17 @@ class Glm5MtpIndexerStateTest(unittest.TestCase):
         model.max_generate_batch_size = 2
         model.device_type = torch.device("cpu")
         model.layers = nn.ModuleList()
-        model.embed_tokens = nn.Embedding(4, 2)
+        model.embed_tokens = MaskedEmbedding(4, 2)
+        model.multimodal_embedding_injector = MultimodalEmbeddingInjector()
         model.embed_tokens.tp_size = 1
         model.pre_fc_norm_embedding = model.pre_fc_norm_hidden = nn.Identity()
         model.fc = nn.Identity()
         model.norm = lambda hidden, residual: (hidden + residual, residual)
         model._mtp_indexer_share_enabled = False
+        return model
+
+    def test_graph_clone_runs_draft_forward_with_its_frontend(self):
+        model = self._build_forward_model()
         inputs = SimpleNamespace(
             input_ids=torch.tensor([1]),
             input_hiddens=torch.tensor([[2.0, 3.0]]),
@@ -129,6 +147,63 @@ class Glm5MtpIndexerStateTest(unittest.TestCase):
                 actual = clone(inputs, fmha_impl=object()).hidden_states
                 torch.testing.assert_close(actual, expected)
                 self.assertIs(clone._mtp_frontend_native, frontend)
+                self.assertIs(
+                    clone.multimodal_embedding_injector,
+                    model.multimodal_embedding_injector,
+                )
+
+    def test_shifted_visual_rows_are_injected_before_draft_embedding_norm(self):
+        model = self._build_forward_model()
+        model._mtp_frontend_native = object()
+        # The shifted first row is visual at position zero. The third and
+        # fourth rows span another image. Hash IDs cannot index the vocabulary.
+        inputs = SimpleNamespace(
+            input_ids=torch.tensor([872314, 1, -663024, 980721, 3]),
+            input_hiddens=torch.arange(10, dtype=torch.float32).view(5, 2),
+            combo_position_ids=None,
+            embedding_inputs=SimpleNamespace(
+                combo_tokens_type_ids=None, text_tokens_mask=torch.tensor([0, 1, 0, 0, 1])
+            ),
+            multimodal_inputs=SimpleNamespace(
+                multimodal_features=[
+                    torch.tensor([[2.0, 3.0]]),
+                    torch.tensor([[7.0, 8.0], [9.0, 10.0]]),
+                ],
+                mm_features_locs=torch.tensor([0, 2], dtype=torch.int32),
+            ),
+            prefill_layer_progress=None,
+        )
+        fmha = SimpleNamespace(
+            fmha_params=SimpleNamespace(positions_d=torch.tensor([0, 1, 2, 3, 4]))
+        )
+        expected = torch.stack(
+            [
+                torch.zeros(2),
+                model.embed_tokens.weight[1],
+                *inputs.multimodal_inputs.multimodal_features[1],
+                model.embed_tokens.weight[3],
+            ]
+        )
+        norm_inputs = []
+        model.pre_fc_norm_embedding = nn.Identity()
+        model.pre_fc_norm_embedding.register_forward_pre_hook(
+            lambda _, args: norm_inputs.append(args[0].clone())
+        )
+        clone = model.clone_for_cuda_graph()
+        with patch(
+            "rtp_llm.models_py.model_desc.generic_moe_mtp.try_mtp_frontend",
+            return_value=None,
+        ) as frontend:
+            clone(inputs, fmha_impl=fmha)
+            frontend.assert_not_called()
+            self.assertEqual(len(norm_inputs), 1)
+            torch.testing.assert_close(norm_inputs[0], expected)
+
+            # Empty side inputs on text-only work must still try the fused path.
+            inputs.multimodal_inputs.multimodal_features = []
+            inputs.input_ids = torch.tensor([0, 1, 2, 3, 3])
+            clone(inputs, fmha_impl=fmha)
+            frontend.assert_called_once()
 
     def test_only_position_zero_embedding_is_masked(self):
         embeddings = torch.arange(12).reshape(3, 4).float()
