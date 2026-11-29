@@ -2054,17 +2054,31 @@ class BuildPackagingContractTest(TestCase):
             device_pin["exec_properties"], {"test.gpu": "A10", "test.gpu_count": "1"}
         )
 
-        # Preserve both main's H20_CU13 route and the original Native A10 route.
-        for name, gpu in (
-            ("cache_store_gtest", "H20_CU13"),
-            ("cache_store_gtest_native_a10", "A10"),
+        for name, expected_properties in (
+            ("cache_store_gtest", {"gpu": "H20_CU13", "gpu_count": "2"}),
+            (
+                "cache_store_gtest_native_a10",
+                {"test.gpu": "A10", "test.gpu_count": "2"},
+            ),
         ):
             cache_store = target_attributes(
                 "rtp_llm/cpp/disaggregate/cache_store/test/BUILD", name
             )
             self.assertEqual(cache_store["env"]["GPU_COUNT"], "2")
-            self.assertEqual(cache_store["exec_properties"]["gpu_count"], "2")
-            self.assertEqual(cache_store["exec_properties"]["gpu"], gpu)
+            self.assertEqual(cache_store["exec_properties"], expected_properties)
+
+        for path, name in (
+            ("rtp_llm/cpp/api_server/BUILD", "http_client_gtest"),
+            (
+                "rtp_llm/cpp/cache/connector/p2p/transfer/test/BUILD",
+                "transfer_task_test_native_a10",
+            ),
+        ):
+            with self.subTest(target=name):
+                self.assertEqual(
+                    target_attributes(path, name)["exec_properties"],
+                    {"test.gpu": "A10"},
+                )
 
         block_pool = target_attributes(
             "rtp_llm/cpp/cache/test/BUILD", "block_pool_device_malloc_test"

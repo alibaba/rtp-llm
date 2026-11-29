@@ -183,9 +183,9 @@ py_test(
 # Preserve exact original Native platform contracts under explicit compatibility labels.
 _native_original_test_deps = ['//rtp_llm/cpp/testing:device_test_utils', '//rtp_llm/models_py/bindings/cuda/ops:cuda_impl', '//rtp_llm/cpp/normal_engine:normal_engine', '//rtp_llm/cpp/models:models', '//rtp_llm/cpp/config:config_modules', '@com_google_googletest//:gtest', '@com_google_googletest//:gtest_main', '@local_config_cuda//cuda:cuda_headers', '@local_config_cuda//cuda:cudart'] + torch_deps()
 
-cc_test(name='model_data_test_native_a10', srcs=['ModelDataTest.cc'], data=[], copts=test_copts, deps=_native_original_test_deps + ['//rtp_llm/cpp/distribute:cpu_tp_broadcaster'], env={'TEST_USING_DEVICE': 'CUDA'}, exec_properties={'gpu': 'A10'}, tags=['A10'])
+cc_test(name='model_data_test_native_a10', srcs=['ModelDataTest.cc'], data=[], copts=test_copts, deps=_native_original_test_deps + ['//rtp_llm/cpp/distribute:cpu_tp_broadcaster'], env={'TEST_USING_DEVICE': 'CUDA'}, exec_properties={'test.gpu': 'A10'}, tags=['A10'])
 
-cc_test(name='model_inputs_logger_test_native_a10', srcs=['ModelInputsLoggerTest.cc'], copts=test_copts, deps=['//rtp_llm/cpp/models:model_inputs_logger', '@com_google_googletest//:gtest', '@com_google_googletest//:gtest_main'] + torch_deps(), exec_properties={'gpu': 'A10'}, tags=['A10'])
+cc_test(name='model_inputs_logger_test_native_a10', srcs=['ModelInputsLoggerTest.cc'], copts=test_copts, deps=['//rtp_llm/cpp/models:model_inputs_logger', '@com_google_googletest//:gtest', '@com_google_googletest//:gtest_main'] + torch_deps(), exec_properties={'test.gpu': 'A10'}, tags=['A10'])
 
 py_test(name='model_inputs_replay_test_native_h20', srcs=['model_inputs_replay_test.py'], tags=['manual', 'H20'], deps=['//rtp_llm/models_py/standalone:auto_model'], exec_properties={'gpu': 'H20'})
 

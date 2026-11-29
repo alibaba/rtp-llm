@@ -351,7 +351,7 @@ cc_test(
         "//rtp_llm/cpp/cuda_graph:combo_position_ids_validation",
         "@com_google_googletest//:gtest_main",
     ] + torch_deps(),
-    exec_properties = {'gpu':'A10'},
+    exec_properties = {'test.gpu':'A10'},
     tags = ["A10"],
 )
 
