@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
@@ -130,7 +131,8 @@ std::shared_ptr<KVCacheManager> createGenerationPrefillCudaGraphWarmUpCacheManag
     // This temporary pool only supplies the KV tensor bound into the captured
     // model. The warmup config publishes complete per-group capacities before
     // KVCacheManager allocates the reserved block 0, as in decode warmup.
-    auto cache_manager = std::make_shared<KVCacheManager>(cache_config, /*warmup=*/true);
+    // Project the temporary allocator as CP1 after resolving the real physical specs.
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config, /*cp_manager=*/nullptr, /*warmup=*/true);
     RTP_LLM_CHECK_WITH_INFO(cache_manager->init(), "init generation prefill CUDA graph warmup KV cache manager failed");
     return cache_manager;
 }
@@ -561,10 +563,8 @@ std::shared_ptr<KVCacheManager> NormalEngine::createWarmupCacheManager() {
     // temporary capacity needed by fake streams.
     auto cache_config = CacheConfigCreator::createWarmupConfig(
         model_config_, parallelism_config, kv_cache_config, cache_gen_num_per_cycle);
-    ParallelismConfig temp_parallelism_config;
-    RuntimeConfig     temp_runtime_config;
-    auto              cache_manager = make_shared<KVCacheManager>(
-        cache_config, true, nullptr, KVCacheConfig{}, temp_parallelism_config, temp_runtime_config);
+    // Keep the physical specs and select CP1 only for the temporary allocator.
+    auto cache_manager = make_shared<KVCacheManager>(cache_config, /*cp_manager=*/nullptr, /*warmup=*/true);
     if (!cache_manager->init()) {
         RTP_LLM_FAIL("init warmup kv cache manager failed");
     }
@@ -958,8 +958,18 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
     absl::Status status      = absl::OkStatus();
     bool         cache_ready = false;
     try {
-        check_context.cache_manager = std::make_shared<KVCacheManager>(
-            cache_config, false, nullptr, check_config, parallelism_config, runtime_config);
+        check_context.cache_manager = std::make_shared<KVCacheManager>(cache_config,
+                                                                       false,
+                                                                       nullptr,
+                                                                       check_config,
+                                                                       parallelism_config,
+                                                                       runtime_config,
+                                                                       SpeculativeExecutionConfig{},
+                                                                       PDSepConfig{},
+                                                                       CacheStoreConfig{},
+                                                                       false,
+                                                                       nullptr,
+                                                                       cp_manager_);
         cache_ready = check_context.cache_manager->init();
         cudaSyncAndCheck();
     } catch (const std::exception& e) {
@@ -1081,7 +1091,8 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                      pd_sep_config,
                                                      cache_store_config,
                                                      use_device_malloc_block_pool,
-                                                     std::move(block_tree_layout));
+                                                     std::move(block_tree_layout),
+                                                     cp_manager_);
     initializeAndPublishCacheManager(resource_context_,
                                      kv_cache_group_num_,
                                      pd_sep_config.role_type,

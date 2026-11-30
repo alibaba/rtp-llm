@@ -79,6 +79,7 @@ cc_test(
         "exclusive-if-local",
     ],
     deps = pool_test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":block_tree_cache_test_utils",
         "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache_layout",
         "//rtp_llm/cpp/cache:cache_core",

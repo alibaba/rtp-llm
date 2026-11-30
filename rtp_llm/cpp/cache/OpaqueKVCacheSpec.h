@@ -110,75 +110,9 @@ protected:
         block_stride_bytes_ = block_stride_bytes;
     }
 
-    static bool cpScaleSeqSize(const KVCacheSpecDesc& desc) {
-        return desc.cp.has_value() && desc.cp->scale_seq_size.value_or(false);
-    }
-
-    static bool cpAlignPayload(const KVCacheSpecDesc& desc) {
-        return desc.cp.has_value() && desc.cp->align_payload.value_or(false);
-    }
-
-    static CpPrefillSliceLayout cpPrefillSliceLayout(const KVCacheSpecDesc& desc) {
-        if (!desc.cp.has_value() || !desc.cp->prefill_slice_layout.has_value()) {
-            return CpPrefillSliceLayout::NONE;
-        }
-        return *desc.cp->prefill_slice_layout;
-    }
-
-    static bool cpPrefillSlicePayload(const KVCacheSpecDesc& desc) {
-        return cpPrefillSliceLayout(desc) == CpPrefillSliceLayout::PAYLOAD;
-    }
-
-    static bool cpPrefillSliceBlockStride(const KVCacheSpecDesc& desc) {
-        return cpPrefillSliceLayout(desc) == CpPrefillSliceLayout::BLOCK_STRIDE;
-    }
-
-    static uint32_t fixedRegionCpSize(const KVCacheSpecDesc& desc, const SpecBuildContext& ctx) {
-        const bool needs_cp_size = cpScaleSeqSize(desc) || cpAlignPayload(desc) || cpPrefillSlicePayload(desc)
-                                   || cpPrefillSliceBlockStride(desc);
-        if (!needs_cp_size) {
-            return 1;
-        }
-        RTP_LLM_CHECK_WITH_INFO(ctx.parallelism_config != nullptr,
-                                "KVCacheSpecDesc tag=%s cache_type=%d requires SpecBuildContext.parallelism_config",
-                                desc.tag.c_str(),
-                                static_cast<int>(desc.cache_type));
-        const auto& parallelism_config = *ctx.parallelism_config;
-        if (!parallelism_config.prefill_cp_config.kv_cache_sharded) {
-            return 1;
-        }
-        if (parallelism_config.role_type == RoleType::PREFILL && parallelism_config.tp_size > 1) {
-            return static_cast<uint32_t>(parallelism_config.tp_size);
-        }
-        if (parallelism_config.role_type == RoleType::DECODE
-            && parallelism_config.prefill_cp_config.is_prefill_enabled()) {
-            RTP_LLM_CHECK_WITH_INFO(
-                parallelism_config.prefill_cp_config.prefill_cp_size > 1,
-                "fixed/SWA CP sharding decode requires explicit prefill_cp_size when PREFILL_CP and kv_cache_sharded are enabled");
-            return static_cast<uint32_t>(parallelism_config.prefill_cp_config.prefill_cp_size);
-        }
-        return 1;
-    }
-
-    static bool isPrefillCpSliced(const KVCacheSpecDesc& desc, const SpecBuildContext& ctx) {
-        const auto cp_size = fixedRegionCpSize(desc, ctx);
-        if (cp_size <= 1) {
-            return false;
-        }
-        RTP_LLM_CHECK_WITH_INFO(ctx.parallelism_config != nullptr,
-                                "KVCacheSpecDesc tag=%s cache_type=%d requires SpecBuildContext.parallelism_config",
-                                desc.tag.c_str(),
-                                static_cast<int>(desc.cache_type));
-        return ctx.parallelism_config->role_type == RoleType::PREFILL;
-    }
-
-    static uint32_t seqSizePerBlock(const KVCacheSpecDesc& desc, const SpecBuildContext& ctx) {
+    static uint32_t seqSizePerBlock(const SpecBuildContext& ctx, const CpSpecGeometry& geometry) {
         const uint32_t ctx_seq_size = ctx.seq_size_per_block == 0 ? 1 : ctx.seq_size_per_block;
-        const uint32_t cp_size      = fixedRegionCpSize(desc, ctx);
-        if (cpScaleSeqSize(desc) && cp_size > 1) {
-            return ctx_seq_size * cp_size;
-        }
-        return ctx_seq_size;
+        return ctx_seq_size * geometry.sequence_scale;
     }
 
     static uint32_t alignUpToMultiple(uint32_t value, uint32_t multiple) {
@@ -194,7 +128,7 @@ protected:
         return (raw + 1) & ~1U;
     }
 
-    static uint32_t entryCount(const KVCacheSpecDesc& desc, const SpecBuildContext& ctx) {
+    static uint32_t entryCount(const KVCacheSpecDesc& desc, const SpecBuildContext& ctx, const CpSpecGeometry& geometry) {
         uint32_t entries = 0;
         switch (desc.entry_count_mode) {
             case OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED:
@@ -222,14 +156,7 @@ protected:
                 break;
         }
 
-        const auto cp_size = fixedRegionCpSize(desc, ctx);
-        if (cp_size > 1 && (cpAlignPayload(desc) || cpPrefillSlicePayload(desc))) {
-            entries = alignUpToMultiple(entries, cp_size);
-            if (cpPrefillSlicePayload(desc) && isPrefillCpSliced(desc, ctx)) {
-                entries /= cp_size;
-            }
-        }
-        return entries;
+        return alignUpToMultiple(entries, geometry.entry_alignment) / geometry.payload_divisor;
     }
 
     static size_t payloadBytes(uint32_t entry_elems, uint32_t entry_count, DataType entry_dtype) {
@@ -253,23 +180,21 @@ protected:
     static size_t fixedStateBlockStrideBytes(const KVCacheSpecDesc&  desc,
                                              size_t                  payload_bytes,
                                              uint32_t                entry_count,
-                                             const SpecBuildContext& ctx) {
-        const auto cp_size = fixedRegionCpSize(desc, ctx);
-        if (cp_size <= 1 || !cpPrefillSliceBlockStride(desc)) {
+                                             const CpSpecGeometry& geometry) {
+        if (geometry.stride_alignment == 1) {
             return blockStrideBytes(desc, payload_bytes, entry_count);
         }
-        const size_t align             = desc.block_stride_bytes_alignment > 0 ?
-                                             std::lcm(desc.block_stride_bytes_alignment, static_cast<size_t>(cp_size)) :
-                                             static_cast<size_t>(cp_size);
+        const size_t width = geometry.stride_alignment;
+        const size_t align = desc.block_stride_bytes_alignment > 0 ?
+                                 std::lcm(desc.block_stride_bytes_alignment, width) :
+                                 width;
         const size_t full_stride_bytes = ((payload_bytes + align - 1) / align) * align;
-        RTP_LLM_CHECK_WITH_INFO(full_stride_bytes % cp_size == 0,
+        RTP_LLM_CHECK_WITH_INFO(full_stride_bytes % width == 0,
                                 "CP prefill byte slicing tag=%s full stride %zu must be divisible by cp_size %u",
                                 desc.tag.c_str(),
                                 full_stride_bytes,
-                                cp_size);
-        // Both PD roles must agree on the complete physical block. Only the
-        // prefill allocation stores one rank's contiguous byte slice.
-        return isPrefillCpSliced(desc, ctx) ? full_stride_bytes / cp_size : full_stride_bytes;
+                                geometry.stride_alignment);
+        return full_stride_bytes / geometry.stride_divisor;
     }
 
 protected:
@@ -293,7 +218,9 @@ struct CompressedKVCacheSpec: public OpaqueKVCacheSpec {
         type = KVCacheSpecType::OpaqueKV;
     }
 
-    static KVCacheSpecPtr build(const KVCacheSpecDesc& desc, const SpecBuildContext& ctx) {
+    static KVCacheSpecPtr build(const KVCacheSpecDesc& desc,
+                                const SpecBuildContext& ctx,
+                                const CpSpecGeometry& geometry) {
         RTP_LLM_CHECK_WITH_INFO(desc.entry_elems > 0,
                                 "COMPRESSED_KV KVCacheSpecDesc tag=%s requires positive entry_elems",
                                 desc.tag.c_str());
@@ -301,13 +228,13 @@ struct CompressedKVCacheSpec: public OpaqueKVCacheSpec {
                                 "COMPRESSED_KV KVCacheSpecDesc tag=%s requires valid entry_dtype",
                                 desc.tag.c_str());
 
-        const auto seq                   = seqSizePerBlock(desc, ctx);
+        const auto seq                   = seqSizePerBlock(ctx, geometry);
         const auto kernel                = SpecBuilder::kernelSeqSizePerBlock(desc, ctx, seq);
         auto       spec                  = std::make_shared<CompressedKVCacheSpec>(desc.tag, seq, kernel, 1);
         spec->entry_dtype_               = desc.entry_dtype;
         auto page_ctx                    = ctx;
         page_ctx.kernel_tokens_per_block = kernel;
-        const uint32_t entries           = entryCount(desc, page_ctx);
+        const uint32_t entries           = entryCount(desc, page_ctx, geometry);
         const size_t   payload           = payloadBytes(desc.entry_elems, entries, desc.entry_dtype);
         const size_t   stride            = blockStrideBytes(desc, payload, entries);
         const size_t   bpk =
@@ -344,25 +271,23 @@ struct FixedStateCacheSpec: public OpaqueKVCacheSpec {
         type = KVCacheSpecType::OpaqueState;
     }
 
-    static KVCacheSpecPtr build(const KVCacheSpecDesc& desc, const SpecBuildContext& ctx) {
+    static KVCacheSpecPtr build(const KVCacheSpecDesc& desc,
+                                const SpecBuildContext& ctx,
+                                const CpSpecGeometry& geometry) {
         RTP_LLM_CHECK_WITH_INFO(
             desc.entry_elems > 0, "FIXED_STATE KVCacheSpecDesc tag=%s requires positive entry_elems", desc.tag.c_str());
         RTP_LLM_CHECK_WITH_INFO(desc.entry_dtype != DataType::TYPE_INVALID,
                                 "FIXED_STATE KVCacheSpecDesc tag=%s requires valid entry_dtype",
                                 desc.tag.c_str());
 
-        const auto seq         = seqSizePerBlock(desc, ctx);
+        const auto seq         = seqSizePerBlock(ctx, geometry);
         const auto kernel      = SpecBuilder::kernelSeqSizePerBlock(desc, ctx, seq);
         auto       spec        = std::make_shared<FixedStateCacheSpec>(desc.tag, seq, kernel, 1);
         spec->entry_dtype_     = desc.entry_dtype;
-        const uint32_t entries = entryCount(desc, ctx);
+        const uint32_t entries = entryCount(desc, ctx, geometry);
         const size_t   payload = payloadBytes(desc.entry_elems, entries, desc.entry_dtype);
-        const size_t   stride  = fixedStateBlockStrideBytes(desc, payload, entries, ctx);
-        spec->setLayout(desc.entry_elems,
-                        entries,
-                        payload,
-                        stride,
-                        isPrefillCpSliced(desc, ctx) && cpPrefillSliceBlockStride(desc));
+        const size_t   stride  = fixedStateBlockStrideBytes(desc, payload, entries, geometry);
+        spec->setLayout(desc.entry_elems, entries, payload, stride, geometry.stride_divisor > 1);
         return spec;
     }
 

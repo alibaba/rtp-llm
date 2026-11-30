@@ -27,7 +27,7 @@ cc_library(
     deps = [
         ":layer_block_converter",
         "//rtp_llm/cpp/cache:cache_config",
-        "//rtp_llm/cpp/cache:cp_slot_mapper",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_transfer_page",
         "//rtp_llm/cpp/utils:core_utils",
         "//rtp_llm/cpp/cache:batch_kv_cache_resource",
         "//rtp_llm/cpp/cache:tp_cache_transfer_layout",

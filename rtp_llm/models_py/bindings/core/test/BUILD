@@ -70,6 +70,7 @@ cc_test(
 
 exec_ops_test_deps = [
     "//rtp_llm/cpp/cache:batch_kv_cache_resource",
+    "//rtp_llm/cpp/distribute/context_parallel:cp_cache_store_plan",
     "//rtp_llm/cpp/cache/test:cache_config_test_utils",
     "//rtp_llm/cpp/cache:cache_config",
     "//rtp_llm/cpp/cache:kv_cache_specs",

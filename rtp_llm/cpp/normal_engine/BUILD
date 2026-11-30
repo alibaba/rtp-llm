@@ -42,6 +42,7 @@ cc_library(
     }),
     deps = [
         "//rtp_llm/cpp/distribute:cpu_tp_broadcaster",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":pipeline_types",
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/cache:cache_config",

@@ -23,7 +23,7 @@
 #include <unistd.h>
 
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
@@ -960,19 +960,14 @@ fillSeedPayload(const std::shared_ptr<KVCacheManager>& manager, const CacheConfi
     return true;
 }
 
-inline std::optional<size_t> cpCanonicalBlockPosition(const CPSlotMapper& mapper,
-                                                      const CacheConfig&  config,
-                                                      std::string_view    tag,
-                                                      size_t              path_index) {
-    if (mapper.blockRoundRobinGroup(config, tag) || mapper.compactLastRankGroup(config, tag)) {
-        return path_index;
-    }
-    return (path_index + 1) * static_cast<size_t>(mapper.cpSize()) - 1;
+inline std::optional<size_t>
+cpCanonicalBlockPosition(const CpManager::CacheProjection& projection, std::string_view tag, size_t path_index) {
+    return projection.groupSlot(std::string(tag), projection.coveredEnd(path_index + 1));
 }
 
 inline bool fillCpCanonicalSeedPayload(const std::shared_ptr<KVCacheManager>& manager,
                                        const CacheConfig&                     config,
-                                       const CPSlotMapper&                    mapper,
+                                       const CpManager::CacheProjection&      projection,
                                        const SeededPrefix&                    seed) {
     if (manager == nullptr || seed.blocks_by_group.size() != static_cast<size_t>(config.groupNums())) {
         return false;
@@ -984,7 +979,7 @@ inline bool fillCpCanonicalSeedPayload(const std::shared_ptr<KVCacheManager>& ma
 
         const auto& blocks = seed.blocks_by_group.at(tag);
         for (size_t path_index = 0; path_index < seed.cache_keys.size(); ++path_index) {
-            const auto position = cpCanonicalBlockPosition(mapper, config, tag, path_index);
+            const auto position = cpCanonicalBlockPosition(projection, tag, path_index);
             if (!position.has_value() || *position >= blocks.size() || isNullBlockIdx(blocks[*position])
                 || !fillGroupBlockPayload(manager, config, tag, blocks[*position], path_index, /*poison=*/false)) {
                 return false;
@@ -1066,12 +1061,12 @@ inline bool requestReusesExpectedPath(const BlockTreeCache&          cache,
     return true;
 }
 
-inline bool requestReusesExpectedCpCanonicalPath(const BlockTreeCache&          cache,
-                                                 const CacheConfig&             config,
-                                                 const CPSlotMapper&            mapper,
-                                                 const CacheKeysType&           canonical_keys,
-                                                 const BatchKVCacheResourcePtr& request_resource,
-                                                 size_t                         logical_reuse_blocks) {
+inline bool requestReusesExpectedCpCanonicalPath(const BlockTreeCache&             cache,
+                                                 const CacheConfig&                config,
+                                                 const CpManager::CacheProjection& projection,
+                                                 const CacheKeysType&              canonical_keys,
+                                                 const BatchKVCacheResourcePtr&    request_resource,
+                                                 size_t                            logical_reuse_blocks) {
     if (request_resource == nullptr || logical_reuse_blocks == 0 || logical_reuse_blocks > canonical_keys.size()) {
         return false;
     }
@@ -1092,13 +1087,15 @@ inline bool requestReusesExpectedCpCanonicalPath(const BlockTreeCache&          
         for (size_t member_index = 0; member_index < group_set->groupTags().size(); ++member_index) {
             const auto& tag        = group_set->groupTags()[member_index];
             const auto  group_type = config.topology().group(tag).policy.group_type;
-            if ((group_type == CacheGroupType::FULL && !mapper.blockRoundRobinGroup(config, tag))
-                || (group_type == CacheGroupType::SWA && !mapper.compactLastRankGroup(config, tag))) {
+            if ((group_type == CacheGroupType::FULL && !projection.usesRoundRobin(tag))
+                || (group_type == CacheGroupType::SWA
+                    && !(!projection.isIdentity()
+                         && config.group(tag).policy.cp_mapping == CpBlockMappingMode::COMPACT_LAST_RANK))) {
                 return false;
             }
             const auto& request_blocks = request_resource->blocks(0, tag);
             for (size_t path_index = reuse_begin; path_index < logical_reuse_blocks; ++path_index) {
-                const auto  position = cpCanonicalBlockPosition(mapper, config, tag, path_index);
+                const auto  position = cpCanonicalBlockPosition(projection, tag, path_index);
                 const auto* node     = found[path_index];
                 if (!position.has_value() || *position >= request_blocks.size() || node == nullptr
                     || group_set_id >= node->group_set_resources.size()) {
@@ -1278,11 +1275,11 @@ inline std::optional<SeededPrefix> seedDevicePrefix(const std::shared_ptr<KVCach
 
 inline std::optional<SeededPrefix> seedCpCanonicalDevicePrefix(const std::shared_ptr<KVCacheManager>& manager,
                                                                const CacheConfig&                     config,
-                                                               const std::shared_ptr<CPSlotMapper>&   mapper,
+                                                               const CpManager::CacheProjection&      projection,
                                                                int                                    token_offset,
                                                                int                                    logical_blocks) {
-    if (manager == nullptr || mapper == nullptr || !mapper->isSharded() || logical_blocks <= 0
-        || logical_blocks % mapper->cpSize() != 0) {
+    if (manager == nullptr || projection.isIdentity() || logical_blocks <= 0
+        || !projection.isCompleteKeyRange(logical_blocks)) {
         return std::nullopt;
     }
     const int    seq_size_per_block = static_cast<int>(config.seq_size_per_block);
@@ -1300,7 +1297,7 @@ inline std::optional<SeededPrefix> seedCpCanonicalDevicePrefix(const std::shared
     }
 
     seed.full_cache_keys = seed.resource->cacheKeys();
-    seed.cache_keys      = mapper->canonicalCacheKeys(seed.full_cache_keys);
+    seed.cache_keys      = projection.routeCacheKeys(seed.full_cache_keys);
     seed.blocks_by_group.reserve(static_cast<size_t>(config.groupNums()));
     for (const auto& tag : config.groupTags()) {
         seed.blocks_by_group.emplace(tag, seed.resource->blocks(0, tag));
@@ -1398,11 +1395,23 @@ protected:
     void initManager(uint32_t device_blocks, int64_t lower_cache_size_mb = 8, int cp_size = 1) {
         ASSERT_FALSE(disk_dir_.path().empty());
         cache_config_ = makeCompactDsv4CacheConfig(device_blocks, cp_size);
+        cache_config_.local_kv_cache_sharded = cp_size > 1;
+        ParallelismConfig parallelism;
+        parallelism.tp_size                            = cp_size;
+        parallelism.prefill_cp_config.kv_cache_sharded = cp_size > 1;
 
         manager_ = std::make_shared<KVCacheManager>(cache_config_,
                                                     /*warmup=*/false,
                                                     nullptr,
-                                                    makeTierConfig(GetParam(), disk_dir_.path(), lower_cache_size_mb));
+                                                    makeTierConfig(GetParam(), disk_dir_.path(), lower_cache_size_mb),
+                                                    parallelism,
+                                                    RuntimeConfig{},
+                                                    SpeculativeExecutionConfig{},
+                                                    PDSepConfig{},
+                                                    CacheStoreConfig{},
+                                                    false,
+                                                    nullptr,
+                                                    std::make_shared<const CpManager>(parallelism));
         ASSERT_TRUE(manager_->init());
         ASSERT_NE(manager_->blockTreeCache(), nullptr);
         auto cache = manager_->blockTreeCache();

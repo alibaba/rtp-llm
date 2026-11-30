@@ -127,8 +127,6 @@ struct ShardLayout {
         return groups.at(tag);
     }
 
-    // ---- 生效的 CP 语义：镜像 CPSlotMapper::layoutForGroup ----
-
     /// FULL follows local CP ownership; compact state retains its physical CP geometry.
     CpBlockMappingMode effectiveMapping(const std::string& tag) const {
         if (!hasGroup(tag) || physicalCpSize(tag) <= 1) {

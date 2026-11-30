@@ -109,6 +109,7 @@ cc_test(
         "main.cc",
     ],
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/cache/test:block_tree_cache_allocator_test_helper",
         ":mock_generate_stream",
         ":test_rpc_server",
@@ -156,6 +157,7 @@ cc_test(
     srcs = ["DecodeWritebackIntegrationTest.cc", "main.cc"],
     linkstatic = True,
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/cache/connector/p2p:connector",
         "//rtp_llm/cpp/cache/connector/p2p/transfer/tcp:tcp_backend",
         "//rtp_llm/cpp/cache/test:block_tree_cache_allocator_test_helper",

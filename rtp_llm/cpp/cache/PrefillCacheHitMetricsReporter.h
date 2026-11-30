@@ -5,9 +5,9 @@
 
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/RecentCacheKeyWindow.h"
 #include "rtp_llm/cpp/cache/Types.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 
 namespace rtp_llm {
 
@@ -16,11 +16,8 @@ public:
     explicit PrefillCacheHitMetricsReporter(kmonitor::MetricsReporterPtr metrics_reporter);
     ~PrefillCacheHitMetricsReporter();
 
-    void record(const BatchKVCacheResource&          resource,
-                const std::shared_ptr<CPSlotMapper>& cp_mapper,
-                int64_t                              request_id,
-                int64_t                              token_num,
-                int                                  seq_size_per_block);
+    void
+    record(const BatchKVCacheResource& resource, const CpManager::CacheProjection& layout, int64_t request_id, int64_t token_num);
 
 private:
     struct TheoryHitStats;
@@ -30,7 +27,6 @@ private:
     std::unique_ptr<TheoryHitStats> theory_stats_;
 };
 
-CacheKeysType buildPrefillTheoryWindowKeys(const BatchKVCacheResource&          resource,
-                                           const std::shared_ptr<CPSlotMapper>& cp_mapper);
+CacheKeysType buildPrefillTheoryWindowKeys(const BatchKVCacheResource& resource, const CpManager::CacheProjection& layout);
 
 }  // namespace rtp_llm

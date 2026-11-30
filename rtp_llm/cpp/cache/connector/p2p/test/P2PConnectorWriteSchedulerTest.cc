@@ -12,7 +12,7 @@
 
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerDecodeWrite.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerDecodeRead.h"
@@ -1921,9 +1921,9 @@ TEST_F(P2PConnectorWriteSchedulerTest, CpWritebackIncludesPromptBoundaryAndPubli
     kv_ready_token_count_    = 19;
     keys_                    = calculateCacheKeys(token_ids_.data(), 16, 4);
     routing_.prefill_cp_size = 2;
-    allocator_               = std::make_shared<Allocator>(config_);
+    config_.local_kv_cache_sharded = true;
+    allocator_                     = std::make_shared<Allocator>(config_, std::make_shared<const CpManager>(0, 2));
     ASSERT_TRUE(allocator_->init());
-    allocator_->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     ASSERT_TRUE(test::seedCompleteBlockTreePath(allocator_, {keys_[1]}).success);
     prefill_config_.parallelism_config.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
     prefill_config_.parallelism_config.prefill_cp_config.kv_cache_sharded = true;

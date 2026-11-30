@@ -16,6 +16,7 @@ cc_test(
     deps = [
         "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan",
         "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan_glue",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_transfer_page",
         "@com_google_googletest//:gtest",
     ],
 )

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 
 #include <cstddef>
@@ -23,20 +24,9 @@ struct PartitionSpec {
     }
 };
 
-/// @brief CP 字节切分参数，直接喂给 CPSlotMapper::sliceBlockForPeer。
+/// @brief CP 字节切分参数，用于构造本端的实际传输区间。
 /// 只施加在「持整块」的那一侧，且用对端的 CP 几何（设计文档 Step 4）。
-struct SliceSpec {
-    CpBlockSliceMode mode  = CpBlockSliceMode::NONE;
-    int              count = 1;
-    int              index = 0;
-
-    bool operator==(const SliceSpec& o) const {
-        return mode == o.mode && count == o.count && index == o.index;
-    }
-    bool operator!=(const SliceSpec& o) const {
-        return !(*this == o);
-    }
-};
+using SliceSpec = CpTransferSlice;
 
 /// @brief 键选择规则：一个「模 lcm(src.cpSize, dst.cpSize) 的剩余类」，外加 COMPACT 的尾键例外。
 ///

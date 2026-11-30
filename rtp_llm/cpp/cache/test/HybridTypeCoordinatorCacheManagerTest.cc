@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
@@ -3010,14 +3010,13 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReclaimPeakForecastFallsBackForUns
         config.enable_linear_cache_reclaim = true;
 // Full-checkpoint materialization window, the pre-#1574 linear_step=1
         config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
-        auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+        config.local_kv_cache_sharded      = test_case.cp_sharded;
+        const auto    layout               = std::make_shared<const CpManager>(0, test_case.cp_sharded ? 2 : 1);
+        auto          allocator            = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, layout);
         KVCacheConfig kv_config;
         kv_config.enable_device_cache = test_case.device_cache;
         allocator->setBlockTreeCacheConfigForTest(kv_config);
         ASSERT_TRUE(allocator->init());
-        if (test_case.cp_sharded) {
-            allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, config.seq_size_per_block));
-        }
         auto resource = makeBatchResource(test_case.current_width, config, {});
         auto estimate = [&](LinearCachePolicy linear_cache_policy) {
             return allocator->estimateBatchPeakNeedBlocks(

@@ -5,7 +5,7 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
@@ -238,14 +238,10 @@ protected:
 
     static GenerateStreamPtr createMtpCacheStream(
         CacheConfig config, int seq_len, int reserve_step, int cp_size = 1, bool prepare_decode = true) {
-        auto manager = std::make_shared<KVCacheManager>(config);
-        EXPECT_TRUE(manager->init());
-        if (cp_size > 1) {
-            auto mapper              = std::make_shared<CPSlotMapper>(0, cp_size, config.seq_size_per_block);
-            manager->cp_slot_mapper_ = mapper;
-            manager->coordinator_manager_->setCPSlotMapper(mapper);
-        }
         ResourceContext resource;
+        config.local_kv_cache_sharded = cp_size > 1;
+        auto manager = std::make_shared<KVCacheManager>(config, std::make_shared<const CpManager>(0, cp_size));
+        EXPECT_TRUE(manager->init());
         resource.cache_manager = manager;
         resource.role_type     = RoleType::DECODE;
         auto input             = std::make_shared<GenerateInput>();

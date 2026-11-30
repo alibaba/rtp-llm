@@ -1,4 +1,6 @@
 #pragma once
+
+#include <array>
 #include "rtp_llm/cpp/cache/connector/Meta.h"
 
 #include <atomic>
@@ -7,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,7 +29,6 @@
 
 namespace rtp_llm {
 
-class CPSlotMapper;
 class CacheStore;
 class BroadcastManager;
 struct BlockTreeCacheLayout;
@@ -51,7 +53,10 @@ public:
                    const PDSepConfig&                 pd_sep_config                = PDSepConfig{},
                    const CacheStoreConfig&            cache_store_config           = CacheStoreConfig{},
                    bool                               use_device_malloc_block_pool = false,
-                   BlockTreeCacheLayoutConstPtr       block_tree_layout            = nullptr);
+                   BlockTreeCacheLayoutConstPtr       block_tree_layout            = nullptr,
+                   std::shared_ptr<const CpManager>   cp_manager                   = nullptr);
+    KVCacheManager(const CacheConfig& config, std::shared_ptr<const CpManager> cp_manager, bool warmup = false):
+        KVCacheManager(config, warmup, nullptr, {}, {}, {}, {}, {}, {}, false, nullptr, std::move(cp_manager)) {}
     ~KVCacheManager();
 
     // 初始化和配置相关
@@ -66,6 +71,7 @@ public:
     }
 
     const CacheConfig& cacheConfig() const;
+    CpManager::CacheProjection cacheProjection() const;
     const CacheConfig& getMTPModuleCacheConfig(int mtp_module_id) const;
 
     // 显存管理和缓存分配
@@ -218,13 +224,6 @@ public:
     std::shared_ptr<KVCacheResource>
     incrKVCacheRef(const KVCacheResource& resource, const CacheKeysType& cache_keys, bool is_connector = true);
 
-    // CP page-level RR sharding context. Returns nullptr when sharding is not active
-    // (single-rank or kv_cache_sharded=false).  Used by connector / cache_store to
-    // remap cacheKeys -> last-rank-key namespace.
-    std::shared_ptr<CPSlotMapper> cpSlotMapper() const {
-        return cp_slot_mapper_;
-    }
-
     bool writebackEnabled() const;
     // Call once per non-skipped Decode model step, from the executor on each TP/PP rank.
     uint64_t beginWritebackStep();
@@ -251,11 +250,13 @@ private:
     std::function<void()>             allocationChangeCallback() const;
     void                              reportMetricsLoop();
     void                              reportPrefillCacheHitMetrics(const MallocInfo& malloc_info, bool is_first_malloc);
-    bool                              initP2PConnector();
     std::shared_ptr<BroadcastManager> createMultiRankBlockTransferManager() const;
     // 成员变量
-    CacheConfig                config_;
-    CoordinatorCacheManagerPtr coordinator_manager_;
+    CacheConfig                      config_;
+    bool initP2PConnector();
+    const std::shared_ptr<const CpManager> cp_manager_;
+    CoordinatorCacheManagerPtr       coordinator_manager_;
+
     std::map<std::string, std::vector<std::optional<torch_ext::LinearReplayLayerCache>>> linear_replay_by_tag_;
     std::shared_ptr<LinearReplaySlotPool>        linear_replay_slots_;
     std::shared_ptr<LinearReplayRetirementQueue> linear_replay_retirement_;
@@ -276,7 +277,6 @@ private:
     void initCacheEventPublisher(std::shared_ptr<KVCacheEventReporter> reporter = nullptr);
     void stopCacheEventPublisher();
 
-    std::shared_ptr<CPSlotMapper>                   cp_slot_mapper_;
     std::unique_ptr<PrefillCacheHitMetricsReporter> prefill_cache_hit_metrics_reporter_;
 
     std::atomic<bool> stop_{false};

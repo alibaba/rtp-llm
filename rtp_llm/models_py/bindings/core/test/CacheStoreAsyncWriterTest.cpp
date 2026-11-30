@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfig.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
@@ -338,45 +337,70 @@ TEST_F(CacheStoreAsyncWriterTest, SelectsRequestedMtpCacheConfig) {
     EXPECT_EQ(writer.cache_manager_, cache_manager);
     EXPECT_EQ(writer.cache_config_->groupTags(), std::vector<std::string>{"draft"});
     EXPECT_EQ(writer.cache_model_id_, 7);
-    EXPECT_EQ(writer.cp_rank_, 0);
-    EXPECT_EQ(writer.cp_size_, 1);
 }
 
-TEST_F(CacheStoreAsyncWriterTest, UsesPhysicalCpTopologyFromAllocatorMapper) {
-    auto              config = makeWriterTestCacheConfig("default", /*kv_stride=*/16);
-    // Physical KV ownership is resolved by the model/cache config, independently
-    // of forward-only CP execution settings.
-    config.local_kv_cache_sharded = true;
-    ParallelismConfig parallelism;
-    parallelism.tp_rank                            = 1;
-    parallelism.tp_size                            = 2;
-    parallelism.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
-    parallelism.prefill_cp_config.kv_cache_sharded = true;
-    auto cache_manager                             = std::make_shared<KVCacheManager>(
-        config, /*warmup=*/true, /*metrics_reporter=*/nullptr, KVCacheConfig{}, parallelism);
-    ASSERT_NE(cache_manager->cpSlotMapper(), nullptr);
-    ASSERT_EQ(cache_manager->cpSlotMapper()->cpRank(), 1);
-    ASSERT_EQ(cache_manager->cpSlotMapper()->cpSize(), 2);
-    CacheStoreAsyncWriter writer(/*device_id=*/-1, cache_manager);
+TEST_F(CacheStoreAsyncWriterTest, PublishesAllocatedPagesInTheGlobalKeyNamespace) {
+    for (bool sharded : {false, true}) {
+        for (int rank : {0, 1}) {
+            SCOPED_TRACE(::testing::Message() << "sharded=" << sharded << " rank=" << rank);
+            auto              config = makeWriterTestCacheConfig("default", /*kv_stride=*/16, /*block_num=*/4);
+            ParallelismConfig parallelism;
+            parallelism.tp_rank                            = rank;
+            parallelism.tp_size                            = 2;
+            parallelism.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
+            parallelism.prefill_cp_config.kv_cache_sharded = sharded;
+            config.local_kv_cache_sharded = sharded;
+            auto manager = std::make_shared<KVCacheManager>(config,
+                                                            false,
+                                                            nullptr,
+                                                            KVCacheConfig{},
+                                                            parallelism,
+                                                            RuntimeConfig{},
+                                                            SpeculativeExecutionConfig{},
+                                                            PDSepConfig{},
+                                                            CacheStoreConfig{},
+                                                            false,
+                                                            nullptr,
+                                                            std::make_shared<const CpManager>(parallelism));
 
-    EXPECT_EQ(writer.cp_rank_, 1);
-    EXPECT_EQ(writer.cp_size_, 2);
-}
+            std::vector<int64_t>          published_keys;
+            std::vector<int32_t>          published_ids;
+            torch_ext::PyCacheStoreInputs inputs;
+            inputs.input_lengths_host    = torch::tensor({3}, torch::kInt32);
+            inputs.prefix_lengths_host   = torch::tensor({0}, torch::kInt32);
+            inputs.publish_start_tokens  = torch::tensor({0}, torch::kInt32);
+            inputs.host_kv_cache_offset  = torch::tensor({3, 1, 2}, torch::kInt32).reshape({1, 3});
+            inputs.request_id            = torch::tensor({int64_t{42}}, torch::kInt64);
+            inputs.request_pd_separation = torch::tensor({true}, torch::kBool);
+            inputs.cache_keys =
+                torch::tensor({int64_t{101}, int64_t{102}, int64_t{103}}, torch::kInt64).reshape({1, 3});
+            inputs.p2p_layer_write =
+                [&](auto, auto, const auto&, const auto& keys, const auto& ids, auto, const auto&, auto) {
+                    published_keys = keys;
+                    published_ids  = ids;
+                    return true;
+                };
+            torch_ext::LayerKVCache layer;
+            layer.kv_cache_base      = torch::zeros({4, 16}, torch::kUInt8);
+            layer.seq_size_per_block = 1;
+            layer.layer_id           = 0;
+            layer.tag                = "default";
 
-TEST_F(CacheStoreAsyncWriterTest, ForwardCpWithoutPhysicalShardingKeepsCompleteNamespace) {
-    for (size_t tp_rank = 0; tp_rank < 2; ++tp_rank) {
-        auto              config = makeWriterTestCacheConfig("default", /*kv_stride=*/16);
-        ParallelismConfig parallelism;
-        parallelism.tp_rank                            = tp_rank;
-        parallelism.tp_size                            = 2;
-        parallelism.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
-        parallelism.prefill_cp_config.kv_cache_sharded = false;
-        auto cache_manager                             = std::make_shared<KVCacheManager>(
-            config, /*warmup=*/true, /*metrics_reporter=*/nullptr, KVCacheConfig{}, parallelism);
-        CacheStoreAsyncWriter writer(/*device_id=*/-1, cache_manager);
-
-        EXPECT_EQ(writer.cp_rank_, 0) << "tp_rank=" << tp_rank;
-        EXPECT_EQ(writer.cp_size_, 1) << "tp_rank=" << tp_rank;
+            CacheStoreAsyncWriter writer(-1, manager);
+            writer.init();
+            writer.write(inputs, layer);
+            writer.waitAllDone();
+            if (!sharded) {
+                EXPECT_EQ(published_keys, (std::vector<int64_t>{101, 102, 103}));
+                EXPECT_EQ(published_ids, (std::vector<int32_t>{3, 1, 2}));
+            } else if (rank == 0) {
+                EXPECT_EQ(published_keys, (std::vector<int64_t>{101, 103}));
+                EXPECT_EQ(published_ids, (std::vector<int32_t>{3, 1}));
+            } else {
+                EXPECT_EQ(published_keys, (std::vector<int64_t>{102}));
+                EXPECT_EQ(published_ids, (std::vector<int32_t>{3}));
+            }
+        }
     }
 }
 

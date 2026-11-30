@@ -1,6 +1,6 @@
 #include "rtp_llm/cpp/cache/connector/p2p/plan/KVCacheTransferPlanner.h"
 
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 
 #include <algorithm>
 #include <limits>
@@ -80,7 +80,7 @@ int subBlockCount(const ShardLayout& side, const std::string& tag) {
 
 // 一侧在一条 route 上实际参与传输的字节数。
 //
-// 注意两种 slice 模式的**分母不同**，必须与 CPSlotMapper::sliceBlockForPeer 一致：
+// 注意两种 slice 模式的**分母不同**：
 //   EQUAL_BYTES   -> block.size_bytes / cp_size （整个 block stride）
 //   PAYLOAD_BYTES -> spec->k_block_payload_bytes() / cp_size （只覆盖 payload 区间，
 //                    stride 的对齐填充尾部不参与传输）
@@ -149,14 +149,15 @@ bool KVCacheTransferPlanner::ownsPosition(
     if (cp_size <= 0 || cp_rank < 0 || cp_rank >= cp_size) {
         return false;
     }
-    if (side.group(tag).policy.group_type != CacheGroupType::FULL) {
-        const size_t span = side.group(tag).seq_size_per_block / side.cache_key_tokens_per_block;
-        return pos % span == span - 1 || pos + 1 == count;
-    }
-    CacheGroupPolicy policy = side.group(tag).policy;
-    // 镜像 CPSlotMapper::layoutForGroup：cpSize() <= 1 时 mapping 退化为 NONE。
+    const auto& group  = side.group(tag);
+    auto        policy = group.policy;
     policy.cp_mapping = side.effectiveMapping(tag);
-    return CPSlotMapper::physicalBlockPosition(policy, pos, count, cp_rank, side.physicalCpSize(tag)).has_value();
+    const auto page    = CpTransferPage::forEndpoint(policy,
+                                                  group.seq_size_per_block,
+                                                  side.cache_key_tokens_per_block,
+                                                  group.policy.group_type == CacheGroupType::FULL ? cp_rank : 0,
+                                                  side.physicalCpSize(tag));
+    return page.slot(pos, count).has_value();
 }
 
 ErrorInfo
@@ -283,7 +284,7 @@ KVCacheTransferPlanner::validateTag(const ShardLayout& src, const ShardLayout& d
     // (b) 键维度：单侧自完备性。head 分片与 block RR 分片不能同时作用于同一 group，
     // 否则 rank r 只持有 (head r) x (block ≡ r mod N)，缺 (N-1)/N 的数据。
     // 注意 (a) 抓不到这条 —— 两侧还原出的全局块大小相等，缺失在键维度。
-    // (c) cp_slice 的前置条件。CPSlotMapper::sliceBlockForPeer 要求 parts.size() == 1，
+    // (c) cp_slice 的前置条件。实际切片要求 parts.size() == 1，
     // 即被切的 block 必须是单一 BlockInfo —— 这与 head 维切分（产出 K/V 两个子块）互斥。
     // PAYLOAD_BYTES 的整除检查在生成实际切片的 route 时执行。
     for (bool is_src : {true, false}) {

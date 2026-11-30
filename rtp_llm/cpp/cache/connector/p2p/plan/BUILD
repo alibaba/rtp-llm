@@ -14,7 +14,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         "//rtp_llm/cpp/cache:cache_group_type",
-        "//rtp_llm/cpp/cache:cp_slot_mapper",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_transfer_page",
         "//rtp_llm/cpp/cache:kv_cache_specs",
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/cpp/utils:error_code",

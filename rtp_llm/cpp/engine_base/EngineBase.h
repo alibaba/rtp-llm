@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <utility>
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 
 #include "absl/status/status.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
@@ -101,6 +102,7 @@ public:
     std::shared_ptr<KVCacheManager> getCacheManager() const;
 
 protected:
+    std::shared_ptr<const CpManager> cp_manager_;
     ResourceContext                resource_context_;
     int32_t                        kv_cache_group_num_ = 1;
     std::unique_ptr<SchedulerBase> scheduler_          = nullptr;

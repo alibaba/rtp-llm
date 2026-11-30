@@ -6,6 +6,7 @@
 #include "rtp_llm/cpp/cache/test/TestLayoutSpec.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpCacheStorePlan.h"
 #include "rtp_llm/cpp/testing/TestLogCapture.h"
 #include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/models_py/bindings/core/CacheStoreAsyncWriter.h"
@@ -22,6 +23,28 @@
 #include <unordered_map>
 
 using namespace rtp_llm;
+
+static void writeCacheStoreWithProjection(const torch_ext::PyCacheStoreInputs& inputs,
+                                          const torch_ext::LayerKVCache&       layer,
+                                          const CacheConfig&                  config,
+                                          std::shared_ptr<CacheStore>          store,
+                                          size_t                               model_id,
+                                          int                                  rank,
+                                          int                                  width,
+                                          std::shared_ptr<torch::Event>        event,
+                                          CacheStoreCompletionRegistrar        register_completion = nullptr) {
+    runtimeWriteCacheStore(inputs,
+                           layer,
+                           config,
+                           std::move(store),
+                           model_id,
+                           width,
+                           [rank, width](const CacheGroupPolicy& policy, size_t keys, size_t span, bool hybrid, size_t start) {
+                               return projectCacheStoreBlocks(policy, keys, span, hybrid, start, rank, width);
+                           },
+                           std::move(event),
+                           std::move(register_completion));
+}
 
 // MockCacheStore: captures every store() call (request-id + block count).
 class MockCacheStore: public rtp_llm::CacheStore {
@@ -249,7 +272,7 @@ static void expectMlaPhysicalViewUsesExplicitStride(const torch::Tensor& kv_cach
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -463,7 +486,7 @@ TEST_F(ExecOpsTest, testWriteCacheStorePublishesOnlyCurrentGroupBlockPerRequest)
     layer.kv_cache_base = torch::zeros({2, 64}, torch::kUInt8);
     layer.layer_id = 0;
     layer.tag = "default";
-    runtimeWriteCacheStore(inputs, layer, config, store, 0, 0, 1, nullptr);
+    writeCacheStoreWithProjection(inputs, layer, config, store, 0, 0, 1, nullptr);
     ASSERT_EQ(store->records.size(), 2u);
     EXPECT_EQ(store->records[0].block_count, 1u);
     EXPECT_EQ(store->records[1].block_count, 1u);
@@ -491,7 +514,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreRejectsUndefinedRequestId) {
     layer_cache.tag                = "default";
 
     try {
-        runtimeWriteCacheStore(inputs,
+        writeCacheStoreWithProjection(inputs,
                                layer_cache,
                                config,
                                std::make_shared<MockCacheStore>(),
@@ -515,7 +538,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreRejectsMissingPublishStartTokens) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    EXPECT_ANY_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
+    EXPECT_ANY_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
 }
 
 TEST_F(ExecOpsTest, testWriteCacheStoreCallbackFailureReachesPublicationWait) {
@@ -540,7 +563,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreCallbackFailureReachesPublicationWait) {
     CacheStoreAsyncWriter writer;
     writer.init(/*track_store_completions=*/true);
 
-    EXPECT_NO_THROW(runtimeWriteCacheStore(
+    EXPECT_NO_THROW(writeCacheStoreWithProjection(
         inputs,
         layer_cache,
         config,
@@ -578,7 +601,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSynchronousThrowCompletesTokenExactlyOnce
     CacheStoreAsyncWriter writer;
     writer.init(/*track_store_completions=*/true);
 
-    EXPECT_THROW(runtimeWriteCacheStore(
+    EXPECT_THROW(writeCacheStoreWithProjection(
                      inputs,
                      layer_cache,
                      config,
@@ -618,7 +641,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreDuplicateCallbackDoesNotUnderflow) {
     CacheStoreAsyncWriter writer;
     writer.init(/*track_store_completions=*/true);
 
-    EXPECT_NO_THROW(runtimeWriteCacheStore(
+    EXPECT_NO_THROW(writeCacheStoreWithProjection(
         inputs,
         layer_cache,
         config,
@@ -656,7 +679,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreZeroSelectedBlocksRegistersNoCompletion) 
     CacheStoreAsyncWriter writer;
     writer.init(/*track_store_completions=*/true);
 
-    EXPECT_NO_THROW(runtimeWriteCacheStore(
+    EXPECT_NO_THROW(writeCacheStoreWithProjection(
         inputs,
         layer_cache,
         config,
@@ -695,7 +718,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreTrackedPublicationWithoutCacheStoreThrows
 
     // Skipping here would leave zero pending callbacks, so the caller's wait
     // would falsely report a successful publication.
-    EXPECT_ANY_THROW(runtimeWriteCacheStore(
+    EXPECT_ANY_THROW(writeCacheStoreWithProjection(
         inputs,
         layer_cache,
         config,
@@ -757,7 +780,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreMhaKernelViewKeepsExplicitKvAndScaleStrid
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -820,7 +843,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreDispatchesCpProjectedP2PLayerWithoutCache
     inputs.prefix_lengths_host = prefix_lengths;
     inputs.host_kv_cache_offset = block_ids;
     auto config = makeCacheConfig(128, 64, 0, 16, layer_cache.tag);
-    ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 1, 2, nullptr));
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 1, 2, nullptr));
 
     EXPECT_EQ(call_count, 1);
     EXPECT_EQ(captured_keys, (std::vector<int64_t>{101, 103}));
@@ -860,7 +883,7 @@ TEST_F(ExecOpsTest, testWriteCacheStorePreservesRequestDeadlinesWithSameRequestI
     inputs.prefix_lengths_host = prefix_lengths;
     inputs.host_kv_cache_offset = block_ids;
     auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
-    ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
     EXPECT_EQ(published_keys, (std::vector<std::pair<int64_t, int64_t>>{{42, 123456}, {42, 123457}}));
     EXPECT_EQ(published_blocks, (std::vector<std::vector<int32_t>>{{1}, {2}}));
 }
@@ -895,7 +918,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSkipsEmptyCpProjection) {
     inputs.prefix_lengths_host = prefix_lengths;
     inputs.host_kv_cache_offset = block_ids;
     auto config = makeCacheConfig(1, 64, 0, 16, layer_cache.tag);
-    ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 3, 4, nullptr));
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 3, 4, nullptr));
     EXPECT_EQ(call_count, 0);
 }
 
@@ -929,7 +952,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreFailsBeforeDispatchingLaterRequestsOnP2PL
     inputs.prefix_lengths_host  = torch::tensor({0, 0}, torch::kInt32);
     inputs.host_kv_cache_offset = torch::tensor({{1}, {2}}, torch::kInt32);
     auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
-    EXPECT_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr), std::runtime_error);
+    EXPECT_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr), std::runtime_error);
     EXPECT_EQ(dispatched, (std::vector<int64_t>{42}));
 }
 
@@ -958,7 +981,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSkipsEmptySparseP2PProjection) {
     inputs.prefix_lengths_host = prefix_lengths;
     inputs.host_kv_cache_offset = block_ids;
     auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
-    EXPECT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
+    EXPECT_NO_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr));
     EXPECT_EQ(calls, 0);
 }
 
@@ -988,7 +1011,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreRejectsNonIntegerP2PCacheKeyTensor) {
     inputs.prefix_lengths_host = prefix_lengths;
     inputs.host_kv_cache_offset = block_ids;
     auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
-    EXPECT_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr),
+    EXPECT_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr),
                  std::runtime_error);
 }
 
@@ -1018,7 +1041,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreRejectsMissingP2PCacheKeys) {
     inputs.prefix_lengths_host = prefix_lengths;
     inputs.host_kv_cache_offset = block_ids;
     auto config = makeCacheConfig(4, 64, 0, 16, layer_cache.tag);
-    EXPECT_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr),
+    EXPECT_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, 0, 1, nullptr),
                  std::runtime_error);
 }
 
@@ -1045,7 +1068,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSharedPoolUsesPhysicalBlockStrideInsteadO
     layer_cache.layer_id           = 1;
     layer_cache.tag                = "linear";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1095,7 +1118,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreCpStateSendsCompleteRankLocalRow) {
     inputs.prefix_lengths_host  = torch::tensor({2}, torch::kInt32);
     inputs.host_kv_cache_offset = torch::tensor({{0, 1}}, torch::kInt32);
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/1, /*cp_size=*/2, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1139,7 +1162,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreCpSingleTokenBlocksUseCanonicalKeys) {
 
     inputs.host_kv_cache_offset = torch::arange(static_cast<int64_t>(local_block_num), torch::kInt32).reshape({1, -1});
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/1, /*cp_size=*/2, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1183,7 +1206,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreUnscaledCpSwaKeepsFlatTailSlots) {
     layer_cache.layer_id           = 1;
     layer_cache.tag                = "state";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/1, /*cp_size=*/2, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1193,6 +1216,35 @@ TEST_F(ExecOpsTest, testWriteCacheStoreUnscaledCpSwaKeepsFlatTailSlots) {
         const auto key = "kv_" + cacheKeyAt(inputs, key_index, layer_cache.layer_id, layer_cache.tag);
         EXPECT_NE(record.blocks.find(key), record.blocks.end());
     }
+}
+
+TEST_F(ExecOpsTest, RejectsInvalidCompactScaleBeforePrefixValidation) {
+    auto store                 = std::make_shared<MockCacheStore>();
+    auto inputs                = makePyCacheStoreInputs(2, 3);
+    inputs.prefix_lengths_host = torch::tensor({1}, torch::kInt32);
+    auto config                = makeCacheConfig(6, 64, 0, 3, "swa", 0, defaultCacheGroupPolicy(CacheGroupType::SWA));
+    config.seq_size_per_block  = 2;
+    torch_ext::LayerKVCache layer;
+    layer.kv_cache_base      = torch::zeros({3, 64}, torch::kUInt8);
+    layer.seq_size_per_block = 6;
+    layer.layer_id           = 0;
+    layer.tag                = "swa";
+
+    bool                  projected = false;
+    CacheStorePlanBuilder plan      = [&](const auto&, size_t, size_t, bool, size_t) {
+        projected = true;
+        return std::vector<CacheStoreBlockPair>{};
+    };
+    try {
+        runtimeWriteCacheStore(inputs, layer, config, store, 0, 2, plan, nullptr);
+        FAIL() << "invalid compact scale was accepted";
+    } catch (const std::runtime_error& error) {
+        EXPECT_NE(
+            std::string(error.what()).find("cache-store tag=swa compact block scale=3 does not match cp_size=2"),
+            std::string::npos);
+    }
+    EXPECT_FALSE(projected);
+    EXPECT_TRUE(store->records.empty());
 }
 
 TEST_F(ExecOpsTest, testWriteCacheStoreCpRoundRobinUsesRealRequestKeyCount) {
@@ -1223,7 +1275,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreCpRoundRobinUsesRealRequestKeyCount) {
     inputs.input_lengths_host   = torch::tensor({22}, torch::kInt32);
     inputs.host_kv_cache_offset = torch::arange(static_cast<int64_t>(local_block_num), torch::kInt32).reshape({1, -1});
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/2, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1271,7 +1323,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreCpRoundRobinIgnoresPaddedBatchKeys) {
     layer_cache.tag                = "default";
     auto cache_store               = std::make_shared<MockCacheStore>();
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/2, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 2u);
@@ -1314,7 +1366,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreHeterogeneousGroupUsesEndpointKeys) {
     inputs.host_kv_cache_offset =
         torch::arange(static_cast<int64_t>(group_block_count), torch::kInt32).reshape({1, -1});
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1356,7 +1408,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreCpHeterogeneousGroupUsesOneLocalEndpointP
 
     for (int cp_rank = 0; cp_rank < 2; ++cp_rank) {
         auto cache_store = std::make_shared<MockCacheStore>();
-        ASSERT_NO_THROW(runtimeWriteCacheStore(
+        ASSERT_NO_THROW(writeCacheStoreWithProjection(
             inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, cp_rank, /*cp_size=*/2, nullptr));
 
         ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1393,7 +1445,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreFailureBufferContainsEveryBlockKey) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1429,7 +1481,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSuccessDoesNotLogBlockKeys) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     const auto log_content = log_capture.content();
@@ -1486,7 +1538,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreTag_LinearGroup) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "linear";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u) << "Expected exactly one store() call for the single request";
@@ -1544,7 +1596,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreLinearPublishesOnlyPackedBlock) {
             cache.tag                = "linear";
             cache.seq_size_per_block = 2;
             cache.kv_cache_base      = torch::zeros({1, static_cast<int64_t>(spec->block_size_bytes())}, torch::kUInt8);
-            ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, cache, config, store, 0, 0, cp_size, nullptr));
+            ASSERT_NO_THROW(writeCacheStoreWithProjection(inputs, cache, config, store, 0, 0, cp_size, nullptr));
             ASSERT_EQ(store->records.size(), 1u);
             const auto  key    = cacheKeyAt(inputs, 0, 0, "linear");
             const auto& blocks = store->records[0].blocks;
@@ -1573,7 +1625,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreTag_FullGroup) {
     layer_cache.tag                = "full";
 
     size_t registrar_calls = 0;
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs,
         layer_cache,
         config,
@@ -1624,14 +1676,14 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSameLayerRoutesByTag) {
 
     auto linear_store = std::make_shared<MockCacheStore>();
     layer_cache.tag   = "linear";
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, linear_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
     ASSERT_EQ(linear_store->records.size(), 1u);
     EXPECT_EQ(linear_store->records[0].block_count, 1u);
 
     auto full_store = std::make_shared<MockCacheStore>();
     layer_cache.tag = "full";
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, full_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
     ASSERT_EQ(full_store->records.size(), 1u);
     EXPECT_EQ(full_store->records[0].block_count, block_num);
@@ -1648,7 +1700,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreRejectsNonLocalBlockTable) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    EXPECT_ANY_THROW(runtimeWriteCacheStore(
+    EXPECT_ANY_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 }
 
@@ -1669,7 +1721,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreTag_LocalOffset) {
     layer_cache.layer_id           = 1;
     layer_cache.tag                = "full";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1698,7 +1750,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreSkipsNullPhysicalBlocks) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1739,10 +1791,10 @@ TEST_F(ExecOpsTest, testWriteCacheStoreDefersMaskedCyclicRowsUntilFinalChunk) {
                 }
                 return true;
             };
-            ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, rank, 2, nullptr));
+            ASSERT_NO_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, rank, 2, nullptr));
             EXPECT_EQ(publications, 0);
             inputs.host_kv_cache_offset = torch::tensor({{0, 1}}, torch::kInt32);
-            ASSERT_NO_THROW(runtimeWriteCacheStore(inputs, layer_cache, config, nullptr, 0, rank, 2, nullptr));
+            ASSERT_NO_THROW(writeCacheStoreWithProjection(inputs, layer_cache, config, nullptr, 0, rank, 2, nullptr));
             EXPECT_EQ(publications, 1);
         }
     }
@@ -1768,7 +1820,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreUsesDecoderOffsetForContextBlockRow) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1797,7 +1849,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreUsesCacheModelIdInKeyNamespace) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, cache_model_id, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 1u);
@@ -1844,7 +1896,7 @@ TEST_F(ExecOpsTest, testWriteCacheStoreReadsNonContiguousHostMetadata) {
     layer_cache.layer_id           = 0;
     layer_cache.tag                = "default";
 
-    ASSERT_NO_THROW(runtimeWriteCacheStore(
+    ASSERT_NO_THROW(writeCacheStoreWithProjection(
         inputs, layer_cache, config, cache_store, /*cache_model_id=*/0, /*cp_rank=*/0, /*cp_size=*/1, nullptr));
 
     ASSERT_EQ(cache_store->records.size(), 2u);

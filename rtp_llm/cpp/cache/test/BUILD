@@ -162,7 +162,7 @@ cc_test(
     srcs = ["KVCacheLayoutViewTest.cc"],
     copts = test_copts,
     deps = [
-        "//rtp_llm/cpp/cache:cp_slot_mapper",
+        "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan",
         "//rtp_llm/cpp/cache:cache_types",
         "//rtp_llm/cpp/cache:kv_cache_specs",
         "//rtp_llm/models_py/bindings:op_defs",
@@ -173,14 +173,17 @@ cc_test(
 )
 
 cc_test(
-    name = "cp_slot_mapper_test",
+    name = "cp_manager_test",
     srcs = [
-        "CPSlotMapperTest.cc",
+        "CpManagerTest.cc",
     ],
     data = [],
     copts = test_copts,
     deps = [
-        "//rtp_llm/cpp/cache:cp_slot_mapper",
+        "//rtp_llm/cpp/cache:cache_config",
+        "//rtp_llm/cpp/cache:kv_cache_specs",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_transfer_page",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ],
@@ -324,6 +327,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",
@@ -342,6 +346,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/cache/connector/p2p/test:mock_generate_stream",
         ":block_pool_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",
@@ -369,6 +374,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":block_pool_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
         "//rtp_llm/cpp/engine_base/schedulers",
@@ -382,11 +388,13 @@ cc_test(
 cc_test(
     name = "kv_cache_manager_cp_test",
     srcs = [
-        "KVCacheManagerCPSlotMapperTest.cc",
+        "KVCacheManagerCPTest.cc",
     ],
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/cache:prefill_cache_hit_metrics_reporter",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":block_pool_test_helper",
     ],
     env = {},
@@ -402,6 +410,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",
@@ -420,6 +429,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",
@@ -437,6 +447,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
         "//rtp_llm/cpp/cache/block_tree_cache",
@@ -458,6 +469,8 @@ cc_test(
         ":block_pool_test_helper",
         ":block_tree_cache_allocator_test_helper",
         "//rtp_llm/cpp/cache:kv_cache_transfer_planner",
+        "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/cache/block_tree_cache",
     ],
     env = {},

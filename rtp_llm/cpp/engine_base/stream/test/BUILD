@@ -42,6 +42,7 @@ cc_test(
     data = [],
     copts = test_copts,
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
         "//rtp_llm/cpp/cache/block_tree_cache/test:bounded_thread_test_utils",
     ],
@@ -59,7 +60,7 @@ cc_test(
     ],
     data = [],
     copts = test_copts,
-    deps = test_deps,
+    deps = test_deps + ["//rtp_llm/cpp/distribute/context_parallel:cp_manager"],
     env = {
         "TEST_USING_DEVICE": "CUDA",
         "RTP_LLM_STREAM_ASYNC": "0",
@@ -102,6 +103,7 @@ cc_test(
         "//rtp_llm/cpp/cache/connector/p2p/plan:transfer_plan_glue",
         "//rtp_llm/cpp/cache/connector/p2p:layer_cache_buffer",
         "//rtp_llm/cpp/cache/connector/p2p:layer_block_converter",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/disaggregate/cache_store",
         "//rtp_llm/cpp/model_rpc:model_rpc_server",
         "//rtp_llm/models_py/bindings/common",

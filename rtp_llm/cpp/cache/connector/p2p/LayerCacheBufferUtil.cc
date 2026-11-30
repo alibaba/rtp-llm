@@ -1,11 +1,9 @@
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBufferUtil.h"
 
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 #include "rtp_llm/cpp/cache/LinearTpCacheLayout.h"
 #include <algorithm>
 #include <exception>
-#include <map>
-#include <stdexcept>
 #include <utility>
 
 namespace rtp_llm {
@@ -18,21 +16,6 @@ ErrorInfo conversionError(const std::string& message) {
 std::string bufferContext(const LayerCacheBuffer& buffer, int64_t key, int32_t block_id) {
     return "layer=" + std::to_string(buffer.getLayerId()) + " tag=" + buffer.cacheTag()
            + " cache_key=" + std::to_string(key) + " block_id=" + std::to_string(block_id);
-}
-// The same physical-tail/end-key projection used by ExecOps publication.
-// A state block can cover multiple base keys even when transport CP is one.
-std::map<size_t, size_t> stateProjection(const GroupBase& group, size_t key_count, size_t key_tokens) {
-    if (key_tokens == 0 || group.seqSizePerBlock() == 0 || group.seqSizePerBlock() % key_tokens != 0) {
-        throw std::invalid_argument("invalid group/cache-key token stride");
-    }
-    const size_t             span  = group.seqSizePerBlock() / key_tokens;
-    const size_t             slots = key_count / span + (key_count % span != 0);
-    std::map<size_t, size_t> result;
-    // The group span already incorporates CP scaling. Do not compact it again.
-    for (const auto& pair : buildCacheStorePlan(group.policy, slots, 0, true, 0, 1, span, key_count)) {
-        result.emplace(static_cast<size_t>(pair.key_index), static_cast<size_t>(pair.offset_index));
-    }
-    return result;
 }
 }  // namespace
 
@@ -111,55 +94,23 @@ LayerCacheBufferUtil::convertLayerTag(KVCacheResource& resource,
         || static_cast<size_t>(start_block_idx) > count) {
         return conversionError(context + ": invalid range or CP rank/size");
     }
-    size_t begin = static_cast<size_t>(start_block_idx);
+    const size_t begin = static_cast<size_t>(start_block_idx);
     if (block_count > 0 && static_cast<size_t>(block_count) > count - begin) {
         return conversionError(context + ": requested block range exceeds cache keys");
     }
     const size_t end = block_count >= 0 ? begin + static_cast<size_t>(block_count) : count;
-    std::vector<size_t> positions;
-    if (group.policy.group_type != CacheGroupType::FULL) {
-        try {
-            for (const auto& [pos, slot] : stateProjection(group, count, cache_key_tokens_per_block)) {
-                (void)slot;
-                if (pos >= begin && pos < end) {
-                    positions.push_back(pos);
-                }
-            }
-        } catch (const std::exception& error) {
-            return conversionError(context + ": " + error.what());
-        }
-    } else {
-        if (group.policy.active_tail_blocks > 0) {
-            const size_t tail = static_cast<size_t>(group.policy.active_tail_blocks);
-            begin             = std::max(begin, end > tail ? end - tail : 0);
-        }
-        for (size_t pos = begin; pos < end; ++pos) {
-            if (CPSlotMapper::physicalBlockPosition(group.policy, pos, count, cp_rank, cp_size)) {
-                positions.push_back(pos);
-            }
-        }
-    }
     try {
+        const auto page = CpTransferPage::forEndpoint(
+            group.policy, group.seqSizePerBlock(), cache_key_tokens_per_block, cp_rank, cp_size);
         const auto& blocks = resource.blocksForLayer(layer_id, group.tag);
-        const bool state_group = group.policy.group_type != CacheGroupType::FULL;
-        const auto state_slots = state_group ? stateProjection(group, count, cache_key_tokens_per_block) :
-                                               std::map<size_t, size_t>{};
         std::vector<size_t> available;
-        for (size_t pos : positions) {
-            std::optional<size_t> physical;
-            if (state_group) {
-                const auto it = state_slots.find(pos);
-                if (it != state_slots.end()) {
-                    physical = it->second;
-                }
-            } else {
-                physical = CPSlotMapper::physicalBlockPosition(group.policy, pos, count, cp_rank, cp_size);
-            }
-            if (!physical || *physical >= blocks.size()) {
+        for (const size_t pos : page.inventoryPositions(begin, end, count)) {
+            const auto slot = page.slot(pos, count);
+            if (!slot || *slot >= blocks.size()) {
                 return conversionError(context + ": physical block position out of range");
             }
             // Inventory publishes only available blocks; required routes remain strict below.
-            if (!isNullBlockIdx(blocks[*physical])) {
+            if (!isNullBlockIdx(blocks[*slot])) {
                 available.push_back(pos);
             }
         }
@@ -193,9 +144,8 @@ LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resourc
         const auto& blocks =
             shared_pp_block_table ? resource.blocks(group.tag) : resource.blocksForLayer(layer_id, group.tag);
         auto        buffer = std::make_shared<LayerCacheBuffer>(layer_id, group.tag);
-        const bool  state_group = group.policy.group_type != CacheGroupType::FULL;
-        const auto  state_slots =
-            state_group ? stateProjection(group, keys.size(), cache_key_tokens_per_block) : std::map<size_t, size_t>{};
+        const auto  page   = CpTransferPage::forEndpoint(
+            group.policy, group.seqSizePerBlock(), cache_key_tokens_per_block, cp_rank, cp_size);
         // Resolve every requested key exactly; an inactive/missing slot is an error, never a silent skip.
         for (size_t pos : logical_positions) {
             const std::string pos_context = context + " logical_pos=" + std::to_string(pos);
@@ -203,14 +153,9 @@ LayerCacheBufferUtil::convertLayerTagForRoute(KVCacheResource&           resourc
                 return conversionError(pos_context
                                        + " cache_key=<missing> block_id=<missing>: logical position out of range");
             }
-            std::optional<size_t> physical;
-            if (state_group) {
-                const auto it = state_slots.find(pos);
-                if (it != state_slots.end()) {
-                    physical = it->second;
-                }
-            } else {
-                physical = CPSlotMapper::physicalBlockPosition(group.policy, pos, keys.size(), cp_rank, cp_size);
+            auto physical = page.slot(pos, keys.size());
+            if (physical && !page.isActiveStateSlot(*physical, keys.size())) {
+                physical.reset();
             }
             const std::string key_context = pos_context + " cache_key=" + std::to_string(keys[pos]);
             if (!physical || *physical >= blocks.size()) {
@@ -380,10 +325,7 @@ LayerCacheBufferUtil::buildKeyBlockInfosSliced(const std::shared_ptr<LayerBlockC
                                                size_t                                      payload_bytes) {
     const std::string context =
         buffer ? "layer=" + std::to_string(buffer->getLayerId()) + " tag=" + buffer->cacheTag() : "layer/tag=<missing>";
-    if (slice.count <= 0 || slice.index < 0 || slice.index >= slice.count
-        || (slice.mode != CpBlockSliceMode::NONE && slice.mode != CpBlockSliceMode::EQUAL_BYTES
-            && slice.mode != CpBlockSliceMode::PAYLOAD_BYTES)
-        || (slice.mode == CpBlockSliceMode::NONE && slice.count != 1) || (slice.count > 1 && partition_count != 1)) {
+    if (!slice.valid() || (slice.count > 1 && partition_count != 1)) {
         return conversionError(context
                                + ": invalid/incompatible slice mode=" + std::to_string(static_cast<int>(slice.mode))
                                + " count=" + std::to_string(slice.count) + " index=" + std::to_string(slice.index)
@@ -393,28 +335,21 @@ LayerCacheBufferUtil::buildKeyBlockInfosSliced(const std::shared_ptr<LayerBlockC
     if (!blocks.ok() || slice.mode == CpBlockSliceMode::NONE || slice.count == 1) {
         return blocks;
     }
-    const size_t              count = static_cast<size_t>(slice.count);
-    const size_t              index = static_cast<size_t>(slice.index);
     transfer::KeyBlockInfoMap result;
     for (const auto& [key, info] : blocks.value()) {
         const auto key_context = bufferContext(*buffer, key, buffer->getBlockId(key));
         if (info->blocks.size() != 1) {
             return conversionError(key_context + ": expected one block part for CP slice");
         }
-        auto         part  = info->blocks.front();
-        const size_t bytes = slice.mode == CpBlockSliceMode::PAYLOAD_BYTES ? payload_bytes : part.size_bytes;
-        if (bytes == 0 || bytes > part.size_bytes || bytes % count != 0) {
-            return conversionError(key_context + ": invalid slice bytes=" + std::to_string(bytes) + " block_bytes="
-                                   + std::to_string(part.size_bytes) + " count=" + std::to_string(count));
+        auto       part  = info->blocks.front();
+        const auto range = slice.physicalRange(part.size_bytes, payload_bytes);
+        if (!range) {
+            return conversionError(key_context + ": invalid slice bytes="
+                                   + std::to_string(slice.byteExtent(part.size_bytes, payload_bytes)) + " block_bytes="
+                                   + std::to_string(part.size_bytes) + " count=" + std::to_string(slice.count));
         }
-        const size_t size = bytes / count;
-        // index < count and bytes <= block size guarantee both operations cannot overflow.
-        const size_t offset = size * index;
-        if (offset > part.size_bytes || size > part.size_bytes - offset) {
-            return conversionError(key_context + ": slice out of bounds");
-        }
-        part.addr       = static_cast<char*>(part.addr) + offset;
-        part.size_bytes = size;
+        part.addr       = static_cast<char*>(part.addr) + range->offset;
+        part.size_bytes = range->size;
         transfer::KeyBlockInfo sliced;
         sliced.cache_key = key;
         sliced.blocks.push_back(part);

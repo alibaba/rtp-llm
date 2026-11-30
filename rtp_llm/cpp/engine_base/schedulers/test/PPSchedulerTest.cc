@@ -107,7 +107,9 @@ protected:
                                                SpeculativeType type                           = SP_TYPE_NONE,
                                                bool            cp_enabled                     = false,
                                                int             chunk_size                     = 0,
-                                               int64_t         max_batch_tokens_without_cache = 0) {
+                                               int64_t         max_batch_tokens_without_cache = 0,
+                                               int             tp_size                        = 2,
+                                               CPRotateMethod  cp_method = CPRotateMethod::ALL_GATHER) {
         ModelConfig model_config;
         model_config.max_seq_len                 = model_max_seq_len_;
         model_config.vocab_size                  = 128;
@@ -122,8 +124,8 @@ protected:
         ParallelismConfig parallelism_config;
         parallelism_config.pp_size = 2;
         if (cp_enabled) {
-            parallelism_config.tp_size                  = 2;
-            parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
+            parallelism_config.tp_size                  = tp_size;
+            parallelism_config.prefill_cp_config.method = cp_method;
         }
         SpeculativeExecutionConfig sp_config;
         sp_config.type              = type;
@@ -509,6 +511,22 @@ TEST_F(PPSchedulerTest, KvLimitCountsExistingAndNewOwnersOnce) {
     EXPECT_EQ(waiting->getStatus(), StreamState::WAITING);
     EXPECT_FALSE(waiting->hasEvent(StreamEvents::CanRun));
     EXPECT_EQ(waiting->curBlocksNum(), 0u);
+}
+
+TEST_F(PPSchedulerTest, PrefillBudgetPadsEachRowOnlyForComputeCp) {
+    const auto stream = createStream({1, 2, 3, 4, 5}, false, false, 8, {}, RoleType::PREFILL);
+    stream->generateConfig()->num_return_sequences = 3;
+    ASSERT_GT(stream->currentBatchSize(), 1);
+    const auto rows  = static_cast<size_t>(stream->currentBatchSize());
+    auto       cp1   = createScheduler(100, RoleType::PREFILL, SP_TYPE_NONE, true, 0, 0, 1);
+    auto       cp2   = createScheduler(100, RoleType::PREFILL, SP_TYPE_NONE, true, 0, 0, 2);
+    auto layout_only = createScheduler(100, RoleType::PREFILL, SP_TYPE_NONE, true, 0, 0, 2, CPRotateMethod::PREFILL_CP);
+
+    EXPECT_TRUE(cp1->cp_force_single_prefill_);
+    EXPECT_FALSE(layout_only->cp_force_single_prefill_);
+    EXPECT_EQ(cp1->prefillTokenCostWithoutCache(stream), 5 * rows);
+    EXPECT_EQ(cp2->prefillTokenCostWithoutCache(stream), 8 * rows);
+    EXPECT_EQ(layout_only->prefillTokenCostWithoutCache(stream), 5 * rows);
 }
 
 TEST_F(PPSchedulerTest, AsyncLoadsRespectCurrentBatchLimitsAndExecutionMode) {

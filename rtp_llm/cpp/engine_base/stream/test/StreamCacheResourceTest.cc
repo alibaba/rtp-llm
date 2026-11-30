@@ -14,7 +14,7 @@
 #define protected public
 #include "rtp_llm/cpp/metrics/ServiceStatus.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
@@ -347,14 +347,15 @@ protected:
                                        role_type);
     }
 
-    void prepareResourceWithCacheConfig(const CacheConfig&      cache_config,
+    void prepareResourceWithCacheConfig(CacheConfig             cache_config,
                                         const std::vector<int>& input_tokens,
                                         bool                    reuse_cache,
                                         RoleType                role_type,
                                         const KVCacheConfig&    kv_cache_config      = {},
                                         int                     num_return_sequences = 2,
                                         std::optional<int>      max_new_tokens       = std::nullopt,
-                                        PDSepConfig             pd_sep_config        = {}) {
+                                        PDSepConfig             pd_sep_config        = {},
+                                        int                     cp_size              = 1) {
         pd_sep_config.role_type = role_type;
         // This fixture exercises allocation and reuse, not RDMA admission. Role
         // configuration still reaches the real coordinator's reuse policy.
@@ -363,14 +364,19 @@ protected:
         if (pd_sep_config.role_type == RoleType::PREFILL || pd_sep_config.role_type == RoleType::DECODE) {
             cache_runtime_config.worker_grpc_addrs = {"127.0.0.1:12345"};
         }
-        cache_manager_ = std::make_shared<KVCacheManager>(cache_config,
+        cache_config.local_kv_cache_sharded = cp_size > 1;
+        cache_manager_                      = std::make_shared<KVCacheManager>(cache_config,
                                                           /*warmup=*/false,
                                                           /*metrics_reporter=*/nullptr,
                                                           kv_cache_config,
                                                           ParallelismConfig{},
                                                           cache_runtime_config,
                                                           SpeculativeExecutionConfig{},
-                                                          pd_sep_config);
+                                                          pd_sep_config,
+                                                          CacheStoreConfig{},
+                                                          false,
+                                                          nullptr,
+                                                          std::make_shared<const CpManager>(0, cp_size));
         ASSERT_TRUE(cache_manager_->init());
         // Ordinary allocator tests must not initiate P2P handshakes with the
         // placeholder worker. Registration tests install their connector below.
@@ -521,6 +527,10 @@ protected:
     } while (0)
 
 protected:
+    int reuseBlockTokens() const {
+        return cache_manager_->cacheProjection().reuseBlockTokens();
+    }
+
     autil::EnvGuard                 perf_scope;
     GenerateStreamPtr               stream_;
     std::shared_ptr<KVCacheManager> cache_manager_;
@@ -2078,7 +2088,7 @@ TEST_F(StreamCacheResourceTest, P2PRegistrationWaitsForAllocatorMaterialization)
     ASSERT_TRUE(resource.loadCacheDone());
     EXPECT_EQ(store->resource_map_.count("materialized-handoff"), 1u);
     EXPECT_EQ(resource.treeCoveredBlockNum(), 1u);
-    EXPECT_EQ(stream_->hostReuseLength(), resource.reuseBlockTokens());
+    EXPECT_EQ(stream_->hostReuseLength(), reuseBlockTokens());
     EXPECT_FALSE(stream_->hasError());
     store->markTerminal(
         stream_->uniqueKey(), stream_->deadlineMs(), P2PConnectorResourceStore::TerminalReason::COMPLETED);
@@ -2795,10 +2805,10 @@ TEST_F(StreamCacheResourceTest, RemoteReadFailurePublishesOnlyReadyLocalTiersWit
         SCOPED_TRACE(static_cast<int>(error));
         for (bool local_success : {false, true}) {
             SCOPED_TRACE(local_success);
-            prepareResourceWithInputTokens(std::vector<int>(16, 1), true, RoleType::PREFILL);
+            prepareResourceWithCacheConfig(
+                init_config(), std::vector<int>(16, 1), true, RoleType::PREFILL, {}, 2, std::nullopt, {}, 2);
             auto& resource                  = stream_->streamCacheResource();
-            cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(0, 2, 2);
-            const int reuse_unit            = resource.reuseBlockTokens();
+            const int reuse_unit            = reuseBlockTokens();
             auto      context         = makeAllocatorLoadContext(3, {Tier::DEVICE, Tier::HOST, Tier::DISK}, false);
             context->backend_pending_ = true;
             ASSERT_TRUE(context->commit());
@@ -2952,10 +2962,10 @@ TEST_F(StreamCacheResourceTest, WritebackAccountingIsRecomputedAfterClearingAnAt
 }
 
 TEST_F(StreamCacheResourceTest, WritebackAccountingUsesCanonicalCpBlocks) {
-    prepareResource(true, RoleType::PREFILL);
+    prepareResourceWithCacheConfig(
+        init_config(), {1, 2, 3, 4, 5, 6}, true, RoleType::PREFILL, {}, 2, std::nullopt, {}, 2);
     auto& resource                  = stream_->streamCacheResource();
-    cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(0, 2, 2);
-    ASSERT_EQ(resource.reuseBlockTokens(), 4);
+    ASSERT_EQ(reuseBlockTokens(), 4);
     stream_->setInitialReuseLength(4);
     resource.reuse_accounting_.unaccounted_blocks = {{0, 0}};
     resource.finalizeReuseAccounting();
@@ -3056,12 +3066,13 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessUsesCpGroupPolicyReuseUn
     ASSERT_EQ(policies.size(), 1u);
     policies.front().cp_mapping = CpBlockMappingMode::NONE;
     test::setTestGroupPolicies(cache_config, policies);
-    prepareResourceWithCacheConfig(cache_config, {1, 2, 3, 4, 5, 6}, /*reuse_cache=*/true, RoleType::PREFILL);
+    prepareResourceWithCacheConfig(
+        cache_config, {1, 2, 3, 4, 5, 6}, /*reuse_cache=*/true, RoleType::PREFILL, {}, 2, std::nullopt, {}, 2);
     auto& resource = stream_->streamCacheResource();
 
-    cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/2);
     auto load_context               = makeAllocatorLoadContext(2, {Tier::DEVICE, Tier::HOST}, /*commit=*/false);
-    auto allocator    = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_,
+                                                                                      cache_manager_->cp_manager_);
     cache_manager_->coordinator_manager_ = allocator;
     EXPECT_CALL(*allocator, initMallocForCommonLen(testing::_))
         .WillOnce(testing::Return(MallocResult{true, /*reuse_len=*/2, 0, load_context}));
@@ -3089,20 +3100,19 @@ TEST_F(StreamCacheResourceTest, PrefillPublicationKeepsAllCompletedLogicalKeysUn
         policies.push_back(policy);
     }
     test::setTestGroupPolicies(config, policies);
-    prepareResourceWithCacheConfig(config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, true, RoleType::PREFILL);
+    prepareResourceWithCacheConfig(
+        config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, true, RoleType::PREFILL, {}, 2, std::nullopt, {}, 2);
     const auto linear_group = static_cast<int>(config.topology().groupIdForTag("linear"));
     cache_manager_->config_.linear_replay =
         LinearReplayPlan::create({linear_group}, 1, 4, {1, 1}, {1, 1}, false, DataType::TYPE_FP16, 1);
-    const auto mapper               = std::make_shared<CPSlotMapper>(0, 2, 2);
-    cache_manager_->cp_slot_mapper_ = mapper;
     auto&               resource    = stream_->streamCacheResource();
     const CacheKeysType keys{101, 102, 103, 104, 105};
     resource.kvCacheMutable().setBatchCacheKeys(0, keys);
-    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
+    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_,
+                                                                                      cache_manager_->cp_manager_);
     cache_manager_->coordinator_manager_ = allocator;
     EXPECT_CALL(*allocator, insertIntoCache(testing::_, testing::_)).WillOnce([&](const InsertInfo& info, size_t&) {
         EXPECT_EQ(info.batch_kv_cache_resource->cacheKeys(0), (CacheKeysType{101, 102, 103, 104}));
-        EXPECT_EQ(mapper->canonicalCacheKeys(info.batch_kv_cache_resource->cacheKeys(0)), (CacheKeysType{102, 104}));
     });
 
     resource.publishPrefillCache(9);
@@ -3318,10 +3328,10 @@ TEST_F(StreamCacheResourceTest, HostSuccessDiskFailureKeepsJointPrefixAndDetache
 }
 
 TEST_F(StreamCacheResourceTest, HostSuccessDiskFailureUsesJointPrefixWithCpReuseUnit) {
-    prepareResourceWithInputTokens(std::vector<int>(16, 1), true, RoleType::PREFILL);
-    cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(0, 2, 2);
+    prepareResourceWithCacheConfig(
+        init_config(), std::vector<int>(16, 1), true, RoleType::PREFILL, {}, 2, std::nullopt, {}, 2);
     auto&     resource              = stream_->streamCacheResource();
-    const int unit                  = resource.reuseBlockTokens();
+    const int unit                  = reuseBlockTokens();
     stream_->setReuseLength(unit);
     auto context = makeAllocatorLoadContext(4, {Tier::DEVICE, Tier::HOST, Tier::DISK, Tier::HOST}, false, 1, 2);
     ASSERT_TRUE(context->commit());

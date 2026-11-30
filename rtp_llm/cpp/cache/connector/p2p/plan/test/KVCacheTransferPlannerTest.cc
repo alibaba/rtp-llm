@@ -2,7 +2,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
 
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 #include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/OpaqueKVCacheSpec.h"
 
@@ -634,12 +634,26 @@ TEST(PlannerGroupA, AsymmetricDecodeKeepsCompactGeometryButFullPagesAreUnsharded
     EXPECT_EQ(full_positions, (std::set<size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8}));
     for (const auto* route : result.plan.forTag(kFixedTag)) {
         EXPECT_EQ(KVCacheTransferPlanner::resolveKeys(route->src_keys, 9), (std::vector<size_t>{7, 8}));
-        EXPECT_EQ(CPSlotMapper::physicalBlockPosition(dst.group(kFixedTag).policy, 7, 9, 0,
-                                                     dst.physicalCpSize(kFixedTag)), 1u);
-        EXPECT_EQ(CPSlotMapper::physicalBlockPosition(dst.group(kFixedTag).policy, 8, 9, 0,
-                                                     dst.physicalCpSize(kFixedTag)), 2u);
+        const auto page = CpTransferPage::forEndpoint(dst.group(kFixedTag).policy,
+                                                      dst.group(kFixedTag).seq_size_per_block,
+                                                      dst.cache_key_tokens_per_block,
+                                                      0,
+                                                      dst.physicalCpSize(kFixedTag));
+        EXPECT_EQ(page.slot(7, 9), 1u);
+        EXPECT_EQ(page.slot(8, 9), 2u);
     }
     EXPECT_FALSE(result.plan.forTag(kFixedTag).empty());
+}
+
+TEST(PlannerGroupA, FullGroupIgnoresByteSlicePolicy) {
+    auto full            = makeMlaFullGroup();
+    auto swa             = makeSwaGroup();
+    full.policy.cp_slice = CpBlockSliceMode::EQUAL_BYTES;
+    swa.policy.cp_slice  = CpBlockSliceMode::EQUAL_BYTES;
+    const auto layout    = makeLayout(2, CPRotateMethod::ALL_GATHER, true, {{kFullTag, full}, {kFixedTag, swa}});
+    EXPECT_EQ(layout.effectiveMapping(kFullTag), CpBlockMappingMode::BLOCK_ROUND_ROBIN);
+    EXPECT_EQ(layout.effectiveSlice(kFullTag), CpBlockSliceMode::NONE);
+    EXPECT_EQ(layout.effectiveSlice(kFixedTag), CpBlockSliceMode::EQUAL_BYTES);
 }
 
 // 用例 A9: CP 字节切分（prefill 预切片、decode 持整块）
@@ -760,7 +774,7 @@ TEST(PlannerGroupA, A11b_BothSidesShardedAndEqualIsAllowed) {
 }
 
 TEST(PlannerGroupA, LocalFullPageRoundRobinRoutesEachKeyOnce) {
-    for (const auto& [src_tp, dst_tp] : {std::pair<int, int>{8, 4}, {4, 8}, {8, 8}}) {
+    for (const auto& [src_tp, dst_tp] : {std::pair<int, int>{2, 4}, {4, 2}, {8, 4}, {4, 8}, {8, 8}}) {
         auto src               = mlaLayout(src_tp, CPRotateMethod::ALL_GATHER, true);
         auto dst               = mlaLayout(dst_tp);
         src.local_full_page_rr = true;
@@ -1226,8 +1240,8 @@ std::set<size_t> neededKeys(const ShardLayout& dst, const std::string& tag, int 
     CacheGroupPolicy policy = dst.group(tag).policy;
     policy.cp_mapping        = dst.effectiveMapping(tag);
     for (size_t pos = 0; pos < count; ++pos) {
-        if (CPSlotMapper::physicalBlockPosition(policy, pos, count, dst.cpRank(dst_rank), dst.cpSize())
-                .has_value()) {
+        if (policy.cp_mapping != CpBlockMappingMode::BLOCK_ROUND_ROBIN
+            || static_cast<int>(pos % dst.cpSize()) == dst.cpRank(dst_rank)) {
             out.insert(pos);
         }
     }
@@ -1535,7 +1549,7 @@ TEST(PlannerGroupD, FactoryMirrorsCpStatePayloadFromRealSpecs) {
                     SpecBuildContext ctx;
                     ctx.seq_size_per_block = kSeqSizePerBlock;
                     ctx.parallelism_config = &pc;
-                    auto spec = FixedStateCacheSpec::build(desc, ctx);
+                    auto      spec         = SpecBuilder::build(desc, ctx);
                     GroupBase group;
                     group.tag                       = kFixedTag;
                     group.spec                      = spec;

@@ -19,10 +19,18 @@ KVCacheSpecPtr SpecBuilder::build(const KVCacheSpecDesc& desc, const SpecBuildCo
             spec = LinearKVCacheSpec::build(desc, ctx);
             break;
         case KVCacheSpecType::OpaqueKV:
-            spec = CompressedKVCacheSpec::build(desc, ctx);
+            spec = CompressedKVCacheSpec::build(
+                desc,
+                ctx,
+                CpStorageGeometry::resolveSpec(
+                    desc.cp, ctx.parallelism_config, desc.tag, static_cast<int>(desc.cache_type)));
             break;
         case KVCacheSpecType::OpaqueState:
-            spec = FixedStateCacheSpec::build(desc, ctx);
+            spec = FixedStateCacheSpec::build(
+                desc,
+                ctx,
+                CpStorageGeometry::resolveSpec(
+                    desc.cp, ctx.parallelism_config, desc.tag, static_cast<int>(desc.cache_type)));
             break;
     }
     RTP_LLM_CHECK_WITH_INFO(spec != nullptr, "unknown KVCacheSpecType=%d", static_cast<int>(desc.cache_type));

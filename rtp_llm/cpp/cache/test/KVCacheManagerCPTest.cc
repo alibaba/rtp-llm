@@ -6,9 +6,10 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/test/BlockPoolTestHelper.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
+#include "rtp_llm/cpp/cache/PrefillCacheHitMetricsReporter.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
@@ -133,7 +134,24 @@ static BatchKVCacheResourcePtr makeResource(int batch_size, const CacheConfig& c
     return res;
 }
 
-class KVCacheManagerCPSlotMapperTest: public ::testing::Test {
+TEST(PrefillCacheHitMetricsTest, CountsOnlyCompleteCanonicalKeysAcrossBatches) {
+    const auto config   = makeTestConfig(20, 4, /*local_sharding=*/true);
+    auto resource = makeResource(3, config);
+    resource->setBatchCacheKeys(0, {1, 2, 3, 4});
+    resource->setBatchCacheKeys(1, {5, 6, 7});
+    resource->setBatchCacheKeys(2, {});
+    const auto identity = CpManager(0, 1).projectCache(config);
+    const auto sharded  = CpManager(0, 2).projectCache(config);
+
+    resource->setLastBlockAligned(true);
+    EXPECT_EQ(buildPrefillTheoryWindowKeys(*resource, identity), (CacheKeysType{1, 2, 3, 4, 5, 6, 7}));
+    EXPECT_EQ(buildPrefillTheoryWindowKeys(*resource, sharded), (CacheKeysType{2, 4, 6}));
+    resource->setLastBlockAligned(false);
+    EXPECT_EQ(buildPrefillTheoryWindowKeys(*resource, identity), (CacheKeysType{1, 2, 3, 5, 6}));
+    EXPECT_EQ(buildPrefillTheoryWindowKeys(*resource, sharded), (CacheKeysType{2, 6}));
+}
+
+class KVCacheManagerCPTest: public ::testing::Test {
 protected:
     void SetUp() override {
         rtp_llm::initLogger();
@@ -141,12 +159,14 @@ protected:
     }
 };
 
-TEST_F(KVCacheManagerCPSlotMapperTest, ExplicitCompactPrefillTp8AndDecodeTp4AllocateOwnedPages) {
+TEST_F(KVCacheManagerCPTest, ExplicitCompactPrefillTp8AndDecodeTp4AllocateOwnedPages) {
     for (const auto role : {RoleType::PREFILL, RoleType::DECODE}) {
         const size_t tp_size = role == RoleType::PREFILL ? 8 : 4;
         RuntimeConfig runtime;
         for (size_t lane = 0; lane < tp_size; ++lane) {
-            runtime.worker_grpc_addrs.push_back("127.0.0.1:" + std::to_string(12345 + lane));
+            const auto grpc_port = std::to_string(12345 + lane);
+            runtime.worker_grpc_addrs.push_back("127.0.0.1:" + grpc_port);
+            runtime.worker_addrs.push_back("127.0.0.1:" + std::to_string(13000 + lane) + ":" + grpc_port);
         }
         for (size_t rank = 0; rank < tp_size; ++rank) {
             SCOPED_TRACE(rank);
@@ -163,13 +183,23 @@ TEST_F(KVCacheManagerCPSlotMapperTest, ExplicitCompactPrefillTp8AndDecodeTp4Allo
             PDSepConfig pd;
             pd.role_type             = role;
             pd.cache_store_rdma_mode = false;
-            auto manager             = std::make_shared<KVCacheManager>(
-                config, false, nullptr, KVCacheConfig{}, par, runtime, SpeculativeExecutionConfig{}, pd);
+            pd.cache_store_listen_port = 0;
+            const auto cp_manager      = std::make_shared<const CpManager>(par);
+            auto       manager         = std::make_shared<KVCacheManager>(config,
+                                                            false,
+                                                            nullptr,
+                                                            KVCacheConfig{},
+                                                            par,
+                                                            runtime,
+                                                            SpeculativeExecutionConfig{},
+                                                            pd,
+                                                            CacheStoreConfig{},
+                                                            false,
+                                                            nullptr,
+                                                            cp_manager);
             ASSERT_TRUE(manager->init());
-            ASSERT_NE(manager->cpSlotMapper(), nullptr);
-            EXPECT_EQ(manager->cpSlotMapper()->cpRank(), rank);
-            EXPECT_EQ(manager->cpSlotMapper()->cpSize(), tp_size);
-            // Thirteen global pages, including a partial last page. The mapper
+            EXPECT_EQ(manager->cacheProjection().cpSize(), tp_size);
+            // Thirteen global pages, including a partial last page. The cache projection
             // reserves uniform compact capacity, including safe tail padding.
             auto resource = makeResource(1, config);
             auto tokens   = makeTokenIds(1, 13 * 4096 - 17, 4096);
@@ -180,7 +210,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, ExplicitCompactPrefillTp8AndDecodeTp4Allo
     }
 }
 
-TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCpShardsThem) {
+TEST_F(KVCacheManagerCPTest, DecodeTpReplicatesFullPagesWhilePrefillCpShardsThem) {
     ModelConfig model;
     model.num_layers                          = 1;
     model.attn_config.tokens_per_block        = 256;
@@ -221,15 +251,28 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCp
             PDSepConfig pd;
             pd.role_type = role;
             pd.cache_store_rdma_mode = false;
+            pd.cache_store_listen_port = 0;
             auto config  = finalizeCacheConfig(CacheConfigCreator::createConfig(model, par, {}), 20);
             EXPECT_EQ(config.group(full.tag).seqSizePerBlock(), 256u);
             EXPECT_EQ(config.group(swa.tag).seqSizePerBlock(), 512u);
             RuntimeConfig runtime;
             runtime.worker_grpc_addrs = {"127.0.0.1:12345", "127.0.0.1:12346"};
-            auto manager              = std::make_shared<KVCacheManager>(
-                config, false, nullptr, KVCacheConfig{}, par, runtime, SpeculativeExecutionConfig{}, pd);
+            runtime.worker_addrs = {"127.0.0.1:13000:12345", "127.0.0.1:13001:12346"};
+            const auto cp             = std::make_shared<const CpManager>(par);
+            auto       manager        = std::make_shared<KVCacheManager>(config,
+                                                            false,
+                                                            nullptr,
+                                                            KVCacheConfig{},
+                                                            par,
+                                                            runtime,
+                                                            SpeculativeExecutionConfig{},
+                                                            pd,
+                                                            CacheStoreConfig{},
+                                                            false,
+                                                            nullptr,
+                                                            cp);
             ASSERT_TRUE(manager->init());
-            EXPECT_EQ(manager->cpSlotMapper() != nullptr, role == RoleType::PREFILL);
+            EXPECT_EQ(manager->cacheProjection().cpSize(), role == RoleType::PREFILL ? 2 : 1);
             auto       resource = makeResource(1, config);
             auto       tokens   = makeTokenIds(1, 783, 256);
             const auto result   = manager->malloc(MallocInfo{resource, tokens});
@@ -247,8 +290,43 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DecodeTpReplicatesFullPagesWhilePrefillCp
     }
 }
 
-// When kv_cache_sharded is false (default), cpSlotMapper() should return nullptr.
-TEST_F(KVCacheManagerCPSlotMapperTest, NoCPSharding_ReturnsNullMapper) {
+TEST_F(KVCacheManagerCPTest, SharedCpManagerProjectsShardedAndReplicatedPoolsWhileWarmupUsesCp1) {
+    auto model                 = makePageRrModelConfig();
+    model.use_page_rr_kv_cache = true;
+    ParallelismConfig parallelism;
+    parallelism.tp_rank                            = 1;
+    parallelism.tp_size                            = 2;
+    parallelism.prefill_cp_config.kv_cache_sharded = true;
+    auto config                              = CacheConfigCreator::createWarmupConfig(model, parallelism, 0);
+    ASSERT_TRUE(config.local_kv_cache_sharded);
+
+    const auto     cp_manager = std::make_shared<const CpManager>(parallelism);
+    KVCacheManager temporary_pool(config, /*cp_manager=*/nullptr, /*warmup=*/true);
+    KVCacheManager rank_pool(config, cp_manager);
+    auto           replicated_config         = config;
+    replicated_config.local_kv_cache_sharded = false;
+    KVCacheManager replicated_pool(replicated_config, cp_manager);
+    EXPECT_EQ(temporary_pool.cacheProjection().cpSize(), 1);
+    EXPECT_EQ(rank_pool.cacheProjection().cpSize(), 2);
+    EXPECT_EQ(replicated_pool.cacheProjection().cpSize(), 1);
+    ASSERT_TRUE(temporary_pool.init());
+    ASSERT_TRUE(rank_pool.init());
+    ASSERT_TRUE(replicated_pool.init());
+    EXPECT_EQ(temporary_pool.getKVCacheInfo(-1, false).block_size, config.seq_size_per_block);
+    EXPECT_EQ(rank_pool.getKVCacheInfo(-1, false).block_size, config.seq_size_per_block * 2);
+    EXPECT_EQ(replicated_pool.getKVCacheInfo(-1, false).block_size, config.seq_size_per_block);
+    for (const auto& group : config.groups()) {
+        EXPECT_EQ(temporary_pool.cacheConfig().group(group.tag).seqSizePerBlock(), group.seqSizePerBlock());
+        EXPECT_EQ(temporary_pool.cacheConfig().group(group.tag).kvBlockStrideBytes(), group.kvBlockStrideBytes());
+        if (group.policy.cp_mapping == CpBlockMappingMode::BLOCK_ROUND_ROBIN) {
+            EXPECT_FALSE(temporary_pool.cacheProjection().usesRoundRobin(group.tag));
+            EXPECT_TRUE(rank_pool.cacheProjection().usesRoundRobin(group.tag));
+            EXPECT_FALSE(replicated_pool.cacheProjection().usesRoundRobin(group.tag));
+        }
+    }
+}
+
+TEST_F(KVCacheManagerCPTest, DisabledCpUsesSingleLocalRank) {
     auto              config = makeTestConfig();
     ParallelismConfig par;
     par.role_type                          = RoleType::PREFILL;
@@ -257,16 +335,26 @@ TEST_F(KVCacheManagerCPSlotMapperTest, NoCPSharding_ReturnsNullMapper) {
     par.tp_size                            = 2;
     par.prefill_cp_config.kv_cache_sharded = false;
 
-    // The fixture has complete capacities; manager construction does not run
-    // collectives. cp_slot_mapper_ is constructed in both warmup and normal modes.
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp         = std::make_shared<const CpManager>(par);
+    const auto projection = cp->projectCache(config);
+    auto       mgr        = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp);
     ASSERT_TRUE(mgr->init());
 
-    EXPECT_EQ(mgr->cpSlotMapper(), nullptr);
+    EXPECT_TRUE(projection.isIdentity());
 }
 
-// When tp_size == 1, cpSlotMapper() should return nullptr even if kv_cache_sharded is true.
-TEST_F(KVCacheManagerCPSlotMapperTest, SingleRank_ReturnsNullMapper) {
+TEST_F(KVCacheManagerCPTest, SingleRankUsesUnshardedGeometry) {
     auto              config = makeTestConfig();
     ParallelismConfig par;
     par.role_type                          = RoleType::PREFILL;
@@ -275,16 +363,26 @@ TEST_F(KVCacheManagerCPSlotMapperTest, SingleRank_ReturnsNullMapper) {
     par.tp_size                            = 1;
     par.prefill_cp_config.kv_cache_sharded = true;
 
-    // The fixture has complete capacities; manager construction does not run
-    // collectives. cp_slot_mapper_ is constructed in both warmup and normal modes.
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp         = std::make_shared<const CpManager>(par);
+    const auto projection = cp->projectCache(config);
+    auto       mgr        = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp);
     ASSERT_TRUE(mgr->init());
 
-    EXPECT_EQ(mgr->cpSlotMapper(), nullptr);
+    EXPECT_TRUE(projection.isIdentity());
 }
 
-// When kv_cache_sharded is true and tp_size > 1, cpSlotMapper() should return a valid mapper.
-TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_ReturnsValidMapper) {
+TEST_F(KVCacheManagerCPTest, CPShardingEnabled_UsesShardedGeometry) {
     const int seq_size_per_block = 4;
     auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
@@ -295,21 +393,28 @@ TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_ReturnsValidMapper) {
     par.tp_size                            = 2;
     par.prefill_cp_config.kv_cache_sharded = true;
 
-    // The fixture has complete capacities; manager construction does not run
-    // collectives. cp_slot_mapper_ is constructed in both warmup and normal modes.
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp         = std::make_shared<const CpManager>(par);
+    const auto projection = cp->projectCache(config);
+    auto       mgr        = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp);
     ASSERT_TRUE(mgr->init());
 
-    auto mapper = mgr->cpSlotMapper();
-    ASSERT_NE(mapper, nullptr);
-    EXPECT_TRUE(mapper->isSharded());
-    EXPECT_EQ(mapper->cpRank(), 1);
-    EXPECT_EQ(mapper->cpSize(), 2);
-    EXPECT_EQ(mapper->blockSize(), seq_size_per_block);
-    EXPECT_EQ(mapper->virtualBlockSize(), seq_size_per_block * 2);
+    EXPECT_FALSE(projection.isIdentity());
+    EXPECT_EQ(mgr->cacheProjection().cpSize(), 2);
+    EXPECT_EQ(projection.canonicalTokenStride(), seq_size_per_block * 2);
 }
 
-TEST_F(KVCacheManagerCPSlotMapperTest, PrefillCPShardingEnabled_ReturnsValidMapper) {
+TEST_F(KVCacheManagerCPTest, PrefillCPShardingEnabled_UsesShardedGeometry) {
     auto config = makeTestConfig(/*block_num=*/20, /*seq_size_per_block=*/4, /*local_sharding=*/true);
 
     ParallelismConfig par;
@@ -320,15 +425,25 @@ TEST_F(KVCacheManagerCPSlotMapperTest, PrefillCPShardingEnabled_ReturnsValidMapp
     par.tp_rank                            = 1;
     par.tp_size                            = 2;
 
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp_manager = std::make_shared<const CpManager>(par);
+
+    auto mgr = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp_manager);
     ASSERT_TRUE(mgr->init());
-    const auto mapper = mgr->cpSlotMapper();
-    ASSERT_NE(mapper, nullptr);
-    EXPECT_EQ(mapper->cpRank(), 1);
-    EXPECT_EQ(mapper->cpSize(), 2);
+    EXPECT_EQ(mgr->cacheProjection().cpSize(), 2);
 }
 
-TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_CacheInfoReportsVirtualBlockSize) {
+TEST_F(KVCacheManagerCPTest, CPShardingEnabled_CacheInfoReportsVirtualBlockSize) {
     const int seq_size_per_block = 4;
     auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
@@ -339,7 +454,20 @@ TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_CacheInfoReportsVirtual
     par.tp_size                            = 4;
     par.prefill_cp_config.kv_cache_sharded = true;
 
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp_manager = std::make_shared<const CpManager>(par);
+
+    auto mgr = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp_manager);
     ASSERT_TRUE(mgr->init());
 
     auto info = mgr->getKVCacheInfo(/*latest_version=*/-1, /*need_cache_keys=*/false);
@@ -349,24 +477,36 @@ TEST_F(KVCacheManagerCPSlotMapperTest, CPShardingEnabled_CacheInfoReportsVirtual
 // Partial tails may be allocated as live KV blocks before they become cacheable
 // full blocks. CP invariants must therefore be based on logical sequence length,
 // not cacheKeys().size().
-TEST_F(KVCacheManagerCPSlotMapperTest, CPShardedMallocAllowsPartialTailWithoutCacheKey) {
+TEST_F(KVCacheManagerCPTest, CPShardedMallocAllowsPartialTailWithoutCacheKey) {
     const int seq_size_per_block = 4;
-    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block);
+    auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
     ParallelismConfig par;
+    par.tp_size                            = 2;
+    par.prefill_cp_config.kv_cache_sharded = true;
     par.role_type                = RoleType::PREFILL;
     par.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
 
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/false, nullptr, KVCacheConfig{}, par);
+    const auto cp_manager = std::make_shared<const CpManager>(par);
+
+    auto mgr = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/false,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp_manager);
     ASSERT_TRUE(mgr->init());
 
     auto resource  = makeResource(1, config);
     auto token_ids = makeTokenIds(1, /*seq_len=*/1, seq_size_per_block);
 
     MallocInfo info{resource, token_ids};
-    auto       cp_mapper = std::make_shared<CPSlotMapper>(0, 2, seq_size_per_block);
-    mgr->cp_slot_mapper_ = cp_mapper;
-    mgr->coordinator_manager_->setCPSlotMapper(cp_mapper);
 
     auto result = mgr->malloc(info);
     ASSERT_TRUE(result.success);
@@ -379,7 +519,71 @@ TEST_F(KVCacheManagerCPSlotMapperTest, CPShardedMallocAllowsPartialTailWithoutCa
     EXPECT_EQ(resource->cacheKeys(0).size(), 0);
 }
 
-TEST_F(KVCacheManagerCPSlotMapperTest, WeightedPoolAdmissionCountsCpBeamTailCopiesFromLogicalSequenceLength) {
+TEST_F(KVCacheManagerCPTest, FiveGlobalPagesReserveThreeLocalPagesOnBothRanks) {
+    for (const int rank : {0, 1}) {
+        SCOPED_TRACE(rank);
+        auto              config = makeTestConfig(20, 4, /*local_sharding=*/true);
+        ParallelismConfig parallelism;
+        parallelism.tp_size                            = 2;
+        parallelism.tp_rank                            = rank;
+        parallelism.prefill_cp_config.kv_cache_sharded = true;
+        const auto    cp                               = std::make_shared<const CpManager>(parallelism);
+        const auto    projection                       = cp->projectCache(config);
+        KVCacheConfig storage;
+        storage.reuse_cache = true;
+        storage.enable_device_cache = true;
+        auto manager                = std::make_shared<KVCacheManager>(config,
+                                                        /*warmup=*/true,
+                                                        nullptr,
+                                                        storage,
+                                                        parallelism,
+                                                        RuntimeConfig{},
+                                                        SpeculativeExecutionConfig{},
+                                                        PDSepConfig{},
+                                                        CacheStoreConfig{},
+                                                        false,
+                                                        nullptr,
+                                                        cp);
+        ASSERT_TRUE(manager->init());
+        ASSERT_EQ(manager->cacheProjection().cpSize(), projection.canonicalTokenStride() / config.seq_size_per_block);
+
+        auto       resource = makeResource(1, config);
+        auto       tokens   = makeTokenIds(1, 24, 4);
+        tokens->setSeqLength(20);
+        MallocInfo request{resource, tokens};
+        request.enable_cache_lookup = false;
+        request.reuse_cache         = false;
+        ASSERT_TRUE(manager->malloc(request).success);
+        const auto pages = resource->blocks(0, "default");
+        ASSERT_EQ(pages.size(), 3u);
+        EXPECT_EQ(manager->estimatePeakNeedBlocks(
+                      resource, 20, 20, 4, 0, false, 1, LinearCachePolicy::KEEP_HISTORY, "default"),
+                  0);
+        auto publishAndRead = [&](int expected_reuse) {
+            size_t resident = 0;
+            manager->insertIntoCache({resource, tokens, false}, resident);
+            auto reader = makeResource(1, config);
+            auto query = makeTokenIds(1, 25, 4);
+            auto hit = manager->malloc(MallocInfo{reader, query});
+            ASSERT_TRUE(hit.success);
+            EXPECT_EQ(hit.reuse_len, expected_reuse);
+            ASSERT_EQ(reader->blocksNum(0, "default"), 4u);
+            const auto& blocks = reader->blocks(0, "default");
+            EXPECT_TRUE(std::equal(pages.begin(), pages.begin() + expected_reuse / 8, blocks.begin()));
+            manager->free({reader, query});
+        };
+        publishAndRead(16);
+        const auto free_before = manager->freeBlocksNum();
+        tokens->setSeqLength(24);
+        ASSERT_TRUE(manager->malloc(request).success);
+        EXPECT_EQ(resource->blocks(0, "default"), pages);
+        EXPECT_EQ(manager->freeBlocksNum(), free_before);
+        publishAndRead(24);
+        manager->free(FreeInfo{resource, tokens});
+    }
+}
+
+TEST_F(KVCacheManagerCPTest, WeightedPoolAdmissionCountsCpBeamTailCopiesFromLogicalSequenceLength) {
     constexpr int block_size = 4;
     for (const int rank : {0, 1}) {
         for (const int seq_len : {5, 8}) {
@@ -393,9 +597,21 @@ TEST_F(KVCacheManagerCPSlotMapperTest, WeightedPoolAdmissionCountsCpBeamTailCopi
             par.tp_rank                            = rank;
             par.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
             par.prefill_cp_config.kv_cache_sharded = true;
-            auto manager = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+            const auto cp                          = std::make_shared<const CpManager>(par);
+            const auto projection                  = cp->projectCache(config);
+            auto       manager                     = std::make_shared<KVCacheManager>(config,
+                                                            /*warmup=*/true,
+                                                            nullptr,
+                                                            KVCacheConfig{},
+                                                            par,
+                                                            RuntimeConfig{},
+                                                            SpeculativeExecutionConfig{},
+                                                            PDSepConfig{},
+                                                            CacheStoreConfig{},
+                                                            false,
+                                                            nullptr,
+                                                            cp);
             ASSERT_TRUE(manager->init());
-            ASSERT_NE(manager->cpSlotMapper(), nullptr);
             auto       resource = makeResource(1, config);
             auto       tokens   = makeTokenIds(1, seq_len, block_size);
             MallocInfo allocation{resource, tokens};
@@ -403,7 +619,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, WeightedPoolAdmissionCountsCpBeamTailCopi
             allocation.enable_cache_lookup = false;
             ASSERT_TRUE(manager->malloc(allocation).success);
             ASSERT_EQ(resource->blocksNum(0, "default"), 1u);
-            ASSERT_EQ(manager->cpSlotMapper()->effectiveSeqLenForAlloc(seq_len), block_size);
+            ASSERT_EQ(projection.localAllocationTokens(config.groups().front().tag, seq_len), block_size);
 
             // CP allocation rounds the local token count to a whole block,
             // but beam forking uses the original logical tail alignment.
@@ -431,11 +647,11 @@ TEST_F(KVCacheManagerCPSlotMapperTest, WeightedPoolAdmissionCountsCpBeamTailCopi
     }
 }
 
-// malloc() should use the manager-level cpSlotMapper.
+// malloc() should use the manager-level CP geometry.
 // With CP sharding (cp_size=2, block_size=4), virtual_block_size=8.
 // A sequence of 16 tokens needs ceil(16/8)=2 physical blocks per batch (not 4).
 // Keep this pre-existing multi-rank case disabled pending its dedicated harness.
-TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocAutoInjectReducesBlockCount) {
+TEST_F(KVCacheManagerCPTest, DISABLED_MallocAutoInjectReducesBlockCount) {
     const int seq_size_per_block = 4;
     auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
@@ -446,9 +662,19 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocAutoInjectReducesBlockCoun
     par.tp_size                            = 2;
     par.prefill_cp_config.kv_cache_sharded = true;
 
-    // The fixture has complete capacities; manager construction does not run
-    // collectives. cp_slot_mapper_ is constructed in both warmup and normal modes.
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp_manager = std::make_shared<const CpManager>(par);
+    auto       mgr        = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp_manager);
     ASSERT_TRUE(mgr->init());
 
     const int seq_len   = 16;
@@ -466,7 +692,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocAutoInjectReducesBlockCoun
 
 // Without CP sharding, the same seq_len should allocate more blocks.
 // Keep this pre-existing multi-rank case disabled pending its dedicated harness.
-TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocWithoutCPAllocatesFullBlocks) {
+TEST_F(KVCacheManagerCPTest, DISABLED_MallocWithoutCPAllocatesFullBlocks) {
     const int seq_size_per_block = 4;
     auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block);
 
@@ -477,9 +703,19 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocWithoutCPAllocatesFullBloc
     par.tp_size                            = 2;
     par.prefill_cp_config.kv_cache_sharded = false;
 
-    // The fixture has complete capacities; manager construction does not run
-    // collectives. cp_slot_mapper_ is constructed in both warmup and normal modes.
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp_manager = std::make_shared<const CpManager>(par);
+    auto       mgr        = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp_manager);
     ASSERT_TRUE(mgr->init());
 
     const int seq_len   = 16;
@@ -494,9 +730,9 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_MallocWithoutCPAllocatesFullBloc
     EXPECT_EQ(resource->blocksNum(0, "default"), 4);
 }
 
-// Allocator-level cp_slot_mapper should drive malloc sharding.
+// The allocator uses its local CP configuration for malloc sharding.
 // Keep this pre-existing multi-rank case disabled pending its dedicated harness.
-TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_AllocatorMapperControlsMalloc) {
+TEST_F(KVCacheManagerCPTest, DISABLED_AllocatorMapperControlsMalloc) {
     const int seq_size_per_block = 4;
     auto      config             = makeTestConfig(/*block_num=*/30, seq_size_per_block, /*local_sharding=*/true);
 
@@ -504,34 +740,42 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_AllocatorMapperControlsMalloc) {
     par.role_type                          = RoleType::PREFILL;
     par.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
     par.tp_rank                            = 0;
-    par.tp_size                            = 2;
+    par.tp_size                            = 4;
     par.prefill_cp_config.kv_cache_sharded = true;
 
-    // The fixture has complete capacities; manager construction does not run
-    // collectives. cp_slot_mapper_ is constructed in both warmup and normal modes.
-    auto mgr = std::make_shared<KVCacheManager>(config, /*warmup=*/true, nullptr, KVCacheConfig{}, par);
+    const auto cp_manager = std::make_shared<const CpManager>(par);
+    auto       mgr        = std::make_shared<KVCacheManager>(config,
+                                                /*warmup=*/true,
+                                                nullptr,
+                                                KVCacheConfig{},
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp_manager);
     ASSERT_TRUE(mgr->init());
 
     const int seq_len   = 64;
     auto      resource  = makeResource(1, config);
     auto      token_ids = makeTokenIds(1, seq_len, seq_size_per_block);
 
-    auto explicit_mapper = std::make_shared<CPSlotMapper>(0, 4, seq_size_per_block);
+
     // virtual_block_size = 4 * 4 = 16
     // effectiveSeqLenForAlloc(64) = ceil(64/16)*4 = 16 tokens => ceil(16/4) = 4 blocks
 
     MallocInfo info{resource, token_ids};
-    mgr->cp_slot_mapper_ = explicit_mapper;
-    mgr->coordinator_manager_->setCPSlotMapper(explicit_mapper);
     auto result = mgr->malloc(info);
     ASSERT_TRUE(result.success);
 
     EXPECT_EQ(resource->blocksNum(0, "default"), 4);
 }
 
-// insertIntoCache() should also use the manager-level mapper.
+// insertIntoCache() should also use the local CP geometry.
 // DISABLED: same reason as above (multi-rank harness needed).
-TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_InsertAutoInjectsMapper) {
+TEST_F(KVCacheManagerCPTest, DISABLED_InsertAutoInjectsMapper) {
     const int seq_size_per_block = 4;
     auto      config             = makeTestConfig(/*block_num=*/20, seq_size_per_block, /*local_sharding=*/true);
 
@@ -546,7 +790,20 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_InsertAutoInjectsMapper) {
     kv_cfg.reuse_cache         = true;
     kv_cfg.enable_device_cache = true;
 
-    auto mgr = std::make_shared<KVCacheManager>(config, false, nullptr, kv_cfg, par);
+    const auto cp_manager = std::make_shared<const CpManager>(par);
+
+    auto mgr = std::make_shared<KVCacheManager>(config,
+                                                false,
+                                                nullptr,
+                                                kv_cfg,
+                                                par,
+                                                RuntimeConfig{},
+                                                SpeculativeExecutionConfig{},
+                                                PDSepConfig{},
+                                                CacheStoreConfig{},
+                                                false,
+                                                nullptr,
+                                                cp_manager);
     ASSERT_TRUE(mgr->init());
     // virtual_block_size = 4 * 2 = 8
     // effectiveSeqLenForAlloc(16) = ceil(16/8) * 4 = 8 tokens worth => ceil(8/4) = 2 blocks
@@ -561,7 +818,7 @@ TEST_F(KVCacheManagerCPSlotMapperTest, DISABLED_InsertAutoInjectsMapper) {
     auto result                     = mgr->malloc(malloc_info);
     ASSERT_TRUE(result.success);
 
-    // Insert into cache using the allocator-level cp_slot_mapper.
+    // Insert into cache using the allocator's local CP configuration.
     // This should not crash and should use sharded insert logic.
     InsertInfo insert_info{resource, token_ids, /*is_resident=*/false};
     {

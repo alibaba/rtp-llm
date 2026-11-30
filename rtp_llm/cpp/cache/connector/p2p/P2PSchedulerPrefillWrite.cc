@@ -1,6 +1,5 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerPrefillWrite.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PWritebackResourceUtil.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
@@ -129,9 +128,13 @@ ErrorInfo P2PSchedulerPrefillWrite::buildPrefillRankRoutes(const TransferPlan&  
                                                            size_t                          block_count,
                                                            P2PBroadcastClient::RankRoutes& routes,
                                                            int64_t*                        planned_bytes) const {
-    const auto& cp = coordinator_manager_->cpSlotMapper();
-    return planner_.buildRankRoutes(
-        plan, resource, start_block, block_count, cp ? cp->cpSize() : 1, routes, planned_bytes);
+    return planner_.buildRankRoutes(plan,
+                                    resource,
+                                    start_block,
+                                    block_count,
+                                    coordinator_manager_->cacheProjection().cpSize(),
+                                    routes,
+                                    planned_bytes);
 }
 
 void P2PSchedulerPrefillWrite::PrefillWriteRequest::fail(const ErrorInfo& failure) {
@@ -635,9 +638,9 @@ void P2PSchedulerPrefillWrite::handleWrite(const P2PConnectorStartWriteBackReque
     const auto&  pc        = config_.parallelism_config;
     const auto&  cp_config = pc.prefill_cp_config;
     const size_t cp_size   = cp_config.is_enabled() && cp_config.kv_cache_sharded ? pc.tp_size : 1;
-    const auto&  cp_mapper = coordinator_manager_->cpSlotMapper();
-    if (cp_size == 0 || block_size == 0 || blocks % cp_size != 0 || block_size != coordinator_manager_->seqSizePerBlock()
-        || cp_size != static_cast<size_t>(cp_mapper ? cp_mapper->cpSize() : 1)) {
+    if (cp_size == 0 || block_size == 0 || blocks % cp_size != 0
+        || block_size != coordinator_manager_->seqSizePerBlock()
+        || cp_size != static_cast<size_t>(coordinator_manager_->cacheProjection().cpSize())) {
         return invalid("writeback allocator layout or canonical key alignment mismatch");
     }
     const size_t prompt_blocks = request.input_length() / block_size / cp_size * cp_size;

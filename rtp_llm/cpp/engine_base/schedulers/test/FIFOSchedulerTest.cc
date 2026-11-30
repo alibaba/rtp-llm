@@ -17,7 +17,7 @@
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionRatioScheduler.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/test/mock/MockCoordinatorCacheManager.h"
@@ -283,11 +283,16 @@ struct ChunkSchedulerTestConfig {
 template<typename SchedulerType>
 class ChunkSchedulerTestEnv {
 public:
-    explicit ChunkSchedulerTestEnv(const ChunkSchedulerTestConfig& config, const CacheConfig* cache_config = nullptr):
-        cache_manager(std::make_shared<KVCacheManager>(
-            cache_config ? *cache_config :
-                           rtp_llm::test::makeSimpleMhaCacheConfig(
-                               1, config.block_num, config.seq_size_per_block, rtp_llm::DataType::TYPE_FP16, 1, 4))) {
+    explicit ChunkSchedulerTestEnv(const ChunkSchedulerTestConfig& config,
+                                   const CacheConfig*              cache_config = nullptr,
+                                   int                             cp_size      = 0) {
+        auto cache                     = cache_config ? *cache_config :
+                                                        rtp_llm::test::makeSimpleMhaCacheConfig(
+                                        1, config.block_num, config.seq_size_per_block, DataType::TYPE_FP16, 1, 4);
+        cache.local_kv_cache_sharded   = cp_size > 1;
+        cache_manager                  = cp_size > 0 ?
+                                             std::make_shared<KVCacheManager>(cache, std::make_shared<const CpManager>(0, cp_size)) :
+                                             std::make_shared<KVCacheManager>(cache);
         resource_context.cache_manager = cache_manager;
         resource_context.role_type     = config.role_type;
 
@@ -954,7 +959,7 @@ TEST_F(FIFOSchedulerTest, testCheckInputLengthIgnoresBatchSizeFanOut) {
 }
 
 TEST_F(FIFOSchedulerTest, testCpForceSinglePrefillConfig) {
-    auto schedule_two_prefills = [](bool cp_force_single_prefill) {
+    auto schedule_two_prefills = [](CPRotateMethod method, int tp_size, bool cp_force_single_prefill) {
         CacheConfig                     cache_config  = makeMhaCacheConfig(1, 4, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);
         std::shared_ptr<KVCacheManager> cache_manager = std::make_shared<KVCacheManager>(cache_config);
         EXPECT_TRUE(cache_manager->init());
@@ -969,9 +974,9 @@ TEST_F(FIFOSchedulerTest, testCpForceSinglePrefillConfig) {
         runtime_config.fifo_scheduler_config.cp_force_single_prefill = cp_force_single_prefill;
         PDSepConfig         pd_sep_config;
         ParallelismConfig   parallelism_config;
-        parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
-        FIFOScheduler scheduler(
-            runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+        parallelism_config.tp_size                  = tp_size;
+        parallelism_config.prefill_cp_config.method = method;
+        FIFOScheduler scheduler(runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
 
         vector<GenerateStreamPtr> streams;
         for (size_t i = 0; i < 2; ++i) {
@@ -987,8 +992,9 @@ TEST_F(FIFOSchedulerTest, testCpForceSinglePrefillConfig) {
         return streams_status.value().streams.size();
     };
 
-    ASSERT_EQ(schedule_two_prefills(true), 1);
-    ASSERT_EQ(schedule_two_prefills(false), 2);
+    ASSERT_EQ(schedule_two_prefills(CPRotateMethod::ALL_GATHER, 1, true), 1);
+    ASSERT_EQ(schedule_two_prefills(CPRotateMethod::ALL_GATHER, 1, false), 2);
+    ASSERT_EQ(schedule_two_prefills(CPRotateMethod::PREFILL_CP, 2, true), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -6704,10 +6710,6 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCyclicGroupBlocks) {
         env.resource_context.reuse_cache                   = test_case.global_reuse;
         env.resource_context.ignore_request_cache_switches = test_case.ignore_request_switches;
         ASSERT_TRUE(env.init());
-        if (test_case.cp_size > 0) {
-            env.cache_manager->cp_slot_mapper_ =
-                std::make_shared<CPSlotMapper>(0, test_case.cp_size, test_case.block_size);
-        }
         auto stream                           = env.makeStream(std::vector<int>(1200, 1));
         stream->generateConfig()->reuse_cache = test_case.request_reuse;
         bool accepted;
@@ -6747,10 +6749,10 @@ TEST_F(FIFOSchedulerTest, testChunkedPrefillChecksCyclicGroupBlocks) {
         for (bool group_enqueue : {false, true}) {
             SCOPED_TRACE(testing::Message() << "group_enqueue=" << group_enqueue);
             config.role_type = RoleType::PREFILL;
-            ChunkSchedulerTestEnv<FIFOScheduler> fifo(config, &cache_config);
+            ChunkSchedulerTestEnv<FIFOScheduler> fifo(config, &cache_config, test_case.cp_size);
             verify(fifo, test_case, group_enqueue);
             config.role_type = RoleType::PDFUSION;
-            ChunkSchedulerTestEnv<PDFusionRatioScheduler> pdfusion(config, &cache_config);
+            ChunkSchedulerTestEnv<PDFusionRatioScheduler> pdfusion(config, &cache_config, test_case.cp_size);
             verify(pdfusion, test_case, group_enqueue);
         }
     }

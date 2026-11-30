@@ -10,7 +10,6 @@
 #include "absl/status/statusor.h"
 #include "rtp_llm/cpp/engine_base/stream/ResourceContext.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/LinearReplayPool.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 
@@ -150,10 +149,6 @@ public:
     }
 
     // KVCacheResource reuse counters follow the topology's canonical cache-key namespace.
-    int reuseBlockTokens() const {
-        const auto& mapper = resource_context_.cache_manager->cpSlotMapper();
-        return mapper ? mapper->reuseBlockTokens(resource_context_.cache_manager->cacheConfig()) : seqSizePerBlock();
-    }
 
     void setNeedReleaseResource(bool need_release_resource) {
         need_release_resource_ = need_release_resource;

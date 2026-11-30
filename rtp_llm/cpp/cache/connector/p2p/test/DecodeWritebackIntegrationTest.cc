@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <future>
 #include <numeric>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <cuda_runtime.h>
@@ -20,7 +21,7 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
 #include "rtp_llm/cpp/cache/connector/p2p/LayerBlockConverterImpl.h"
@@ -174,11 +175,14 @@ protected:
         return "127.0.0.1:" + std::to_string(port);
     }
 
+    std::shared_ptr<const CpManager> prefill_cp_;
+
     std::shared_ptr<KVCacheManager> makeManager(RoleType                          role,
                                                 const std::shared_ptr<Allocator>& allocator,
                                                 bool                              enabled = true,
                                                 double max_kv_ratio = CacheStoreConfig{}.p2p_writeback_max_kv_ratio,
-                                                const KVCacheConfig& kv_cache_config = {}) {
+                                                const KVCacheConfig&             kv_cache_config = {},
+                                                std::shared_ptr<const CpManager> cp              = nullptr) {
         PDSepConfig pd;
         pd.role_type = role;
         CacheStoreConfig store;
@@ -193,10 +197,12 @@ protected:
                                              RuntimeConfig{},
                                              SpeculativeExecutionConfig{},
                                              pd,
-                                             store);
+                                             store,
+                                             false,
+                                             nullptr,
+                                             cp ? cp : (role == RoleType::PREFILL ? prefill_cp_ : nullptr));
         manager->coordinator_manager_ = allocator;
         manager->block_tree_cache_    = allocator->blockTreeCache();
-        manager->cp_slot_mapper_      = allocator->cpSlotMapper();
         return manager;
     }
 
@@ -354,13 +360,12 @@ protected:
         config_.cache_key_hash_seed         = 42;
         prefill_config_                     = stageConfig(RoleType::PREFILL, 0);
         prefill_config_.cache_key_hash_seed = config_.cache_key_hash_seed;
-        source_                             = std::make_shared<Allocator>(config_);
-        target_                             = std::make_shared<Allocator>(prefill_config_);
+        prefill_config_.local_kv_cache_sharded = prefillCpSize() > 1;
+        prefill_cp_                            = std::make_shared<const CpManager>(0, prefillCpSize());
+        source_                                = std::make_shared<Allocator>(config_);
+        target_                             = std::make_shared<Allocator>(prefill_config_, prefill_cp_);
         ASSERT_TRUE(source_->init());
         ASSERT_TRUE(target_->init());
-        if (prefillCpSize() > 1) {
-            target_->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, prefillCpSize(), config_.seq_size_per_block));
-        }
         decode_ = makeManager(RoleType::DECODE, source_);
         // Keep tiny receiver pools focused on transfer/lifecycle; scheduler tests exercise the capacity threshold.
         prefill_                         = makeManager(RoleType::PREFILL, target_, true, 1.0);
@@ -386,15 +391,19 @@ protected:
             for (int rank = 1; rank < total; ++rank) {
                 const int  tp_rank      = rank % tp_size;
                 const int  pp_rank      = rank / tp_size;
-                const auto local_config = stageConfig(role, pp_rank);
-                auto       allocator    = std::make_shared<Allocator>(local_config);
+                auto       local_config             = stageConfig(role, pp_rank);
+                const int  cp_size      = role == RoleType::PREFILL ? prefillCpSize() : 1;
+                local_config.local_kv_cache_sharded = cp_size > 1;
+                const auto cp                       = std::make_shared<const CpManager>(tp_rank % cp_size, cp_size);
+                auto       allocator    = std::make_shared<Allocator>(local_config, cp);
                 ASSERT_TRUE(allocator->init());
-                if (role == RoleType::PREFILL && prefillCpSize() > 1) {
-                    allocator->setCPSlotMapper(
-                        std::make_shared<CPSlotMapper>(tp_rank, prefillCpSize(), config_.seq_size_per_block));
-                }
                 auto manager =
-                    makeManager(role, allocator, true, role == RoleType::PREFILL ? 1.0 : CacheStoreConfig{}.p2p_writeback_max_kv_ratio);
+                    makeManager(role,
+                                allocator,
+                                true,
+                                role == RoleType::PREFILL ? 1.0 : CacheStoreConfig{}.p2p_writeback_max_kv_ratio,
+                                {},
+                                cp);
                 auto service           = std::make_unique<WritebackService>();
                 service->local.engine_ = std::make_shared<WritebackEngine>(manager);
                 int rpc_port           = 0;

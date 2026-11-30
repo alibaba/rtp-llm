@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOSchedulerBase.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 
 #include <algorithm>
 #include <chrono>
@@ -6,7 +7,6 @@
 #include <unordered_set>
 #include <sstream>
 
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/utils/Logger.h"
@@ -141,7 +141,6 @@ absl::Status FIFOSchedulerBase::checkChunkedPrefillRequest(const GenerateStreamP
     }
 
     const auto& cache_config = cache_manager_->cacheConfig();
-    const auto  cp_mapper    = cache_manager_->cpSlotMapper();
     const bool  reuse_cache  = stream->streamCacheResource().reuseCache();
     const int64_t seq_length = stream->seqLength();
     const int64_t rows       = stream->currentBatchSize();
@@ -158,8 +157,8 @@ absl::Status FIFOSchedulerBase::checkChunkedPrefillRequest(const GenerateStreamP
                 error_msg = "[chunked_prefill] cache group [" + group.tag
                             + "] requires reuse_cache_tail_blocks >= " + std::to_string(prompt_blocks) + ", got "
                             + std::to_string(cache_config.reuse_cache_tail_blocks);
-            } else if (cp_mapper && cp_mapper->isSharded() && group.policy.group_type != CacheGroupType::FULL
-                       && group.policy.cp_mapping == CpBlockMappingMode::BLOCK_ROUND_ROBIN) {
+            } else if (group.policy.group_type != CacheGroupType::FULL
+                       && cache_manager_->cacheProjection().usesRoundRobin(group.tag)) {
                 error_msg = "[chunked_prefill] cache group [" + group.tag
                             + "] does not support BLOCK_ROUND_ROBIN with CP cache sharding";
             } else if (group.policy.shared_chunk_state

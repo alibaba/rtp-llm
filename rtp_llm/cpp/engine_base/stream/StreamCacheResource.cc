@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/engine_base/stream/StreamCacheResource.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
@@ -618,9 +619,11 @@ void StreamCacheResource::finalizeReuseAccounting() {
     if (reuse_accounting_done_ || resource_context_.role_type == RoleType::DECODE) {
         return;
     }
-    const int    tokens           = reuseBlockTokens();
-    const size_t first_use_blocks = reuse_accounting_.unaccountedBlocks(stream_->initialReuseLength() / tokens);
-    stream_->setWritebackFirstUseLength(static_cast<int>(first_use_blocks) * tokens);
+    const auto& cache       = *resource_context_.cache_manager;
+    const auto   projection  = cache.cacheProjection();
+    const size_t first_use_blocks =
+        reuse_accounting_.unaccountedBlocks(projection.reusableKeyCount(stream_->initialReuseLength()));
+    stream_->setWritebackFirstUseLength(projection.reuseTokens(first_use_blocks));
     reuse_accounting_.unaccounted_blocks.resize(first_use_blocks);
     reuse_accounting_done_ = true;
 }
@@ -683,7 +686,9 @@ void StreamCacheResource::publishAllocatorReuse(const LoadAsyncContext& context,
                             local,
                             host,
                             disk);
-    const int tokens = reuseBlockTokens();
+    const auto& cache      = *resource_context_.cache_manager;
+    const auto  projection = cache.cacheProjection();
+    const int   tokens     = projection.reuseBlockTokens();
     RTP_LLM_CHECK_WITH_INFO(tokens > 0 && total <= static_cast<size_t>(std::numeric_limits<int>::max()) / tokens,
                             "allocator reuse token count exceeds int range: blocks=%zu tokens=%d",
                             total,
@@ -697,7 +702,10 @@ void StreamCacheResource::publishAllocatorReuse(const LoadAsyncContext& context,
         resource.setDiskReuseBlockNum(disk);
         resource.setStorageBackendReuseBlockNum(backend);
     }
-    publishReuseLengths(total * tokens, host * tokens, disk * tokens, backend * tokens);
+    publishReuseLengths(CpManager::reuseTokens(total, tokens),
+                        CpManager::reuseTokens(host, tokens),
+                        CpManager::reuseTokens(disk, tokens),
+                        CpManager::reuseTokens(backend, tokens));
 }
 
 absl::Status StreamCacheResource::finalizeAllocatorLoad() {
@@ -717,12 +725,12 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
     } else if (!timed_out && resource_context_.role_type == RoleType::PREFILL && malloc_status == MallocStatus::NONE) {
         const bool backend_timeout = load_context && load_context->backendTimedOut();
         skip_remote_cache_         = skip_remote_cache_ || backend_timeout;
-        const int ready_length =
-            load_context ? static_cast<int>(load_context->deviceReadyBlocks()) * reuseBlockTokens() : 0;
+        const auto& manager = resource_context_.cache_manager;
+        const int   ready_length =
+            load_context ? manager->cacheProjection().reuseTokens(load_context->deviceReadyBlocks()) : 0;
         const bool reuse_local =
             load_context && (load_context->localLoadSucceeded() || ready_length > stream_->reuseLength());
         const int   reuse_length = reuse_local ? ready_length : stream_->reuseLength();
-        const auto& manager      = resource_context_.cache_manager;
         linear_checkpoint_hole =
             isContextStream() && stream_->chunkedPrefillEnabled() && reuseCache()
             && hasLinearCheckpointHole(

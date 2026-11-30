@@ -50,6 +50,7 @@ cc_library(
         "*.cc",
     ], exclude = ["CompleteTokenIds.cc"]),
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/observability:execution_recorder",
         "//rtp_llm/cpp/telemetry:telemetry",
         ":generate_types",
@@ -59,7 +60,6 @@ cc_library(
         "//rtp_llm/cpp/models:models",
         "//rtp_llm/cpp/models:logits_processor",
         "//rtp_llm/cpp/cache:cache",
-        "//rtp_llm/cpp/cache:cp_slot_mapper",
         "//rtp_llm/cpp/cache/connector:connector_base",
         "//rtp_llm/cpp/cache/connector/p2p:connector",
         "//rtp_llm/cpp/cache/connector/p2p:metrics",

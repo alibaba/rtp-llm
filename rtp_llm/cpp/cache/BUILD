@@ -17,20 +17,6 @@ cc_library(
 )
 
 cc_library(
-    name = "cp_slot_mapper",
-    srcs = ["CPSlotMapper.cc"],
-    hdrs = ["CPSlotMapper.h"],
-    copts = copts(),
-    visibility = ["//visibility:public"],
-    deps = [
-        ":batch_kv_cache_resource",
-        ":cache_config",
-        ":cache_group_type",
-        "//rtp_llm/cpp/utils:core_utils",
-    ],
-)
-
-cc_library(
     name = "cache_group_type",
     hdrs = [
         "CacheGroupType.h",
@@ -81,6 +67,7 @@ cc_library(
         ":block_info",
         ":kv_cache_spec_type",
         ":tp_cache_transfer_layout",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_storage_geometry",
         ":cache_group_type",
         "//rtp_llm/cpp/config:config_modules",
         "//rtp_llm/cpp/model_utils:model_utils",
@@ -210,9 +197,9 @@ cc_library(
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":batch_kv_cache_resource",
         ":cache_types",
-        ":cp_slot_mapper",
         ":recent_cache_key_window",
         "//rtp_llm/cpp/metrics",
         "//rtp_llm/cpp/utils:core_utils",
@@ -290,9 +277,9 @@ cc_library(
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":pool_metrics",
         ":cache_types",
-        ":cp_slot_mapper",
         ":single_type_cache_manager",
         "//rtp_llm/cpp/cache/block_tree_cache:device_block_pool",
         "//rtp_llm/cpp/metrics:metrics",
@@ -312,10 +299,10 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":pool_metrics",
-        ":cp_slot_mapper",
         ":device_block_pool_config_helper",
         ":coordinator_cache_manager_hdr",
         ":single_type_cache_manager",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/engine_base/stream:complete_token_ids",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
@@ -358,11 +345,13 @@ cc_library(
         ":batch_kv_cache_resource",
         ":cache_types",
         ":coordinator_cache_manager",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":prefill_cache_hit_metrics_reporter",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/config:model_config",
         "//rtp_llm/cpp/config:rank_layout",
         "//rtp_llm/cpp/config:stage_layer_range",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_storage_geometry",
         "//rtp_llm/cpp/engine_base/stream:complete_token_ids",
         "//rtp_llm/models_py/bindings/core:exec_ops_hdr",
         "//rtp_llm/models_py/bindings/core:type_convert",
@@ -422,7 +411,7 @@ cc_library(
         "//rtp_llm/cpp/cache/events:kv_cache_event_publisher",
         ":cache_async_context",
         ":cache_core",
-        ":cp_slot_mapper",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":prefill_cache_hit_metrics_reporter",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/model_rpc:broadcast_manager",

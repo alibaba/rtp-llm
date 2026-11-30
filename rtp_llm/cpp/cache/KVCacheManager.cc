@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorMetrics.h"
@@ -19,7 +20,6 @@
 #include <unordered_set>
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/CacheTier.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
@@ -222,6 +222,10 @@ void reportCacheOperation(const kmonitor::MetricsReporterPtr&          metrics_r
 
 }  // namespace
 
+CpManager::CacheProjection KVCacheManager::cacheProjection() const {
+    return cp_manager_ ? cp_manager_->projectCache(config_) : CpManager::projectUnshardedCache(config_);
+}
+
 KVCacheManager::KVCacheManager(const CacheConfig&                 config,
                                bool                               warmup,
                                const kmonitor::MetricsReporterPtr metrics_reporter,
@@ -232,8 +236,10 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
                                const PDSepConfig&                 pd_sep_config,
                                const CacheStoreConfig&            cache_store_config,
                                bool                               use_device_malloc_block_pool,
-                               BlockTreeCacheLayoutConstPtr       block_tree_layout):
+                               BlockTreeCacheLayoutConstPtr       block_tree_layout,
+                               std::shared_ptr<const CpManager>   cp_manager):
     config_(config),
+    cp_manager_(std::move(cp_manager)),
     metrics_reporter_(metrics_reporter),
     kv_cache_config_(kv_cache_config),
     parallelism_config_(parallelism_config),
@@ -259,18 +265,11 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
         }
     }
 
-    // Allocation, cache-store projection and PD loading share this local mapper.
-    // The upstream Prefill shard count does not determine Decode's local layout.
-    if (config_.local_kv_cache_sharded && parallelism_config_.tp_size > 1) {
-        cp_slot_mapper_ = std::make_shared<CPSlotMapper>(static_cast<int>(parallelism_config_.tp_rank),
-                                                         static_cast<int>(parallelism_config_.tp_size),
-                                                         static_cast<int>(config_.seq_size_per_block));
-        RTP_LLM_LOG_INFO("CP sharded KV cache enabled: cp_rank=%d, cp_size=%d, block_size=%zu, "
-                         "virtual_block_size=%d",
-                         (int)parallelism_config_.tp_rank,
-                         (int)parallelism_config_.tp_size,
-                         config_.seq_size_per_block,
-                         cp_slot_mapper_->virtualBlockSize());
+    const auto projection = cacheProjection();
+    (void)projection.reuseBlockTokens();
+    if (!projection.isIdentity()) {
+        RTP_LLM_LOG_INFO("Sharded KV cache enabled: block_size=%zu, virtual_block_size=%d",
+                         config_.seq_size_per_block, projection.canonicalTokenStride());
     }
 
     if (pd_sep_config_.role_type == RoleType::PREFILL) {
@@ -332,14 +331,14 @@ bool KVCacheManager::init() {
                                                                      AllocationType::DEVICE,
                                                                      metrics_reporter_,
                                                                      kv_cache_config_.reserve_block_ratio,
-                                                                     pd_sep_config_.role_type);
+                                                                     pd_sep_config_.role_type,
+                                                                     cp_manager_);
 
     if (use_device_malloc_block_pool_) {
         RTP_LLM_LOG_INFO("use raw device malloc KV cache block-pool backing");
         coordinator_manager_->setUseDeviceMallocBlockPool(true);
     }
 
-    coordinator_manager_->setCPSlotMapper(cp_slot_mapper_);
     coordinator_manager_->setSkipRemoteReusedWrite(pd_sep_config_.role_type == RoleType::PREFILL);
     RTP_LLM_CHECK_WITH_INFO(coordinator_manager_->init(), "CoordinatorCacheManager init failed");
     initLinearReplayPool();
@@ -499,10 +498,9 @@ void KVCacheManager::reportPrefillCacheHitMetrics(const MallocInfo& malloc_info,
         return;
     }
     prefill_cache_hit_metrics_reporter_->record(*malloc_info.batch_kv_cache_resource,
-                                                cp_slot_mapper_,
+                                                cacheProjection(),
                                                 malloc_info.request_id,
-                                                malloc_info.complete_token_ids->seqLength(),
-                                                config_.seq_size_per_block);
+                                                malloc_info.complete_token_ids->seqLength());
 }
 
 void KVCacheManager::free(const FreeInfo& free_info) {
@@ -952,9 +950,7 @@ KVCacheInfo KVCacheManager::getKVCacheInfo(int64_t latest_version, bool need_cac
         info.cached_keys              = std::move(snapshot.keys);
     }
 
-    const size_t block_size_tokens = cp_slot_mapper_ && cp_slot_mapper_->isSharded() ?
-                                         cp_slot_mapper_->virtualBlockSize() :
-                                         config_.seq_size_per_block;
+    const size_t block_size_tokens = cacheProjection().canonicalTokenStride();
 
     const auto capacity     = coordinator_manager_->tokenCapacity(block_size_tokens);
     info.block_size         = block_size_tokens;
@@ -1320,9 +1316,7 @@ void KVCacheManager::initCacheEventPublisher(std::shared_ptr<KVCacheEventReporte
         publisher_context.model_name   = runtime_config_.model_name;
         publisher_context.dtype        = getDataTypeStr(config_.dtype);
         // CoordinatorCacheManager inserts canonical CP keys into the tree at this token stride.
-        publisher_context.block_size_tokens = cp_slot_mapper_ && cp_slot_mapper_->isSharded() ?
-                                                  cp_slot_mapper_->virtualBlockSize() :
-                                                  static_cast<int32_t>(config_.seq_size_per_block);
+        publisher_context.block_size_tokens = cacheProjection().canonicalTokenStride();
         // Pipeline parallelism is rejected above because a unique PP owner is
         // not represented in ParallelismConfig yet.
         for (const auto& tag : reuse_group_tags) {

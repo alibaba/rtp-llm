@@ -17,7 +17,6 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
@@ -503,17 +502,13 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         }
     }
 
-    // Canonical CP keys cover a virtual token block. Keep the physical layout
-    // unchanged and publish the key stride only to cache matching/remote storage.
     auto cache_topology = cache_config.topologyPtr();
-    if (const auto mapper = coordinator_manager->cpSlotMapper(); mapper && mapper->isSharded()) {
-        auto         groups  = cache_topology->groups();
-        const size_t cp_size = static_cast<size_t>(mapper->cpSize());
-        RTP_LLM_CHECK_WITH_INFO(cache_config.seq_size_per_block <= std::numeric_limits<size_t>::max() / cp_size,
-                                "canonical CP cache key stride overflow");
+    const auto projection     = coordinator_manager->cacheProjection();
+    if (!projection.isIdentity()) {
+        auto groups = cache_topology->groups();
         for (auto& group : groups) {
             auto spec                    = group.spec->clone();
-            spec->cache_key_token_stride = cache_config.seq_size_per_block * cp_size;
+            spec->cache_key_token_stride = projection.canonicalTokenStride();
             group.spec                   = std::move(spec);
         }
         cache_topology = CacheTopology::create(std::move(groups), cache_topology->layers());
