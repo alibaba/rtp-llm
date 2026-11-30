@@ -2684,9 +2684,10 @@ bool NaviSchedScheduleContext::prepareResultNode(size_t nodeIndex, bool reuseAss
             lookupMembers);
     auto latencyPrediction = std::make_shared<NaviSchedLatencyPrediction>();
     batchState.predictedExecutionLatencyMs = estimateBatchExecutionLatencyMs(
-        nodeIndex, batchState.requestIndexes, latencyPrediction.get(), &matchedBlockCounts);
-    if (NonLinearPrefillModelR::usesGeometryForVersion(
-            _scheduleNodes[nodeIndex].getLatencyBinaryVersion()) &&
+        nodeIndex, batchState.requestIndexes, latencyPrediction.get(), &matchedBlockCounts,
+        _queuePredictionTimeUs);
+    if ((NonLinearPrefillModelR::usesGeometryForVersion(node.getLatencyBinaryVersion()) ||
+         NonLinearPrefillModelR::usesNativePP4ForVersion(node.getLatencyBinaryVersion())) &&
         !std::isfinite(batchState.predictedExecutionLatencyMs)) {
         return false;
     }
@@ -2717,7 +2718,7 @@ bool NaviSchedScheduleContext::prepareResultNode(size_t nodeIndex, bool reuseAss
                 if (!capture || !capture->observation.readyOnlyHbmBlockCounts ||
                     storage >= capture->observation.readyOnlyHbmBlockCounts->size() ||
                     capture->observation.readyOnlyHbmBlockCounts->at(storage) < 0)
-                    return preparationFailure("missing_hbm_load_classification");
+                    return false;
                 const auto hbmBlocks = capture->observation.readyOnlyHbmBlockCounts->at(storage);
                 // Compare blocks to avoid overflow, retaining the same frozen
                 // physical HBM observation that produced the selected hit.

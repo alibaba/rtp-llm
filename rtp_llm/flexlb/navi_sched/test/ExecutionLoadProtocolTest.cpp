@@ -346,11 +346,11 @@ TEST(ExecutionLoadElapsedProtocolTest, BinaryReplayRetainsBothExpectedWorkloadCo
 
 namespace navi_sched {
 TEST(ExecutionLoadElapsedProtocolTest, PreviousAgentMessagesAreRejectedBeforeReadingChangedPayload) {
-    EXPECT_EQ(43,NAVI_SCHED_AGENT_UPDATE_VERSION);
-    EXPECT_EQ(43,NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION);
-    EXPECT_EQ(44,NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION);
+    EXPECT_EQ(45,NAVI_SCHED_AGENT_UPDATE_VERSION);
+    EXPECT_EQ(45,NAVI_SCHED_AGENT_UPDATE_MIN_SUPPORTED_VERSION);
+    EXPECT_EQ(46,NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION);
     constexpr uint64_t sentinel=0x1122334455667788ULL;
-    for(int32_t oldVersion:{41,42}) {
+    for(int32_t oldVersion:{26,27,28,29,41,42,43,44}) {
         autil::DataBuffer wire;wire.write(oldVersion);wire.write(sentinel);
         AgentUpdateToMasterData received;
         ASSERT_NO_THROW(received.deserialize(wire));
@@ -359,7 +359,7 @@ TEST(ExecutionLoadElapsedProtocolTest, PreviousAgentMessagesAreRejectedBeforeRea
         uint64_t unread=0;wire.read(unread);EXPECT_EQ(sentinel,unread);
     }
     autil::DataBuffer batch;
-    batch.write(int32_t(44));batch.write(uint32_t(2));batch.write(int32_t(41));batch.write(sentinel);
+    batch.write(int32_t(46));batch.write(uint32_t(2));batch.write(int32_t(43));batch.write(sentinel);
     AgentUpdateToMasterData received;
     ASSERT_NO_THROW(received.deserialize(batch));
     EXPECT_FALSE(received.valid());EXPECT_TRUE(received.updates.empty());

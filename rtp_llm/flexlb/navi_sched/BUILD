@@ -603,7 +603,6 @@ cc_test(
     copts = ["-fno-access-control"],
     data = [
         ":wheel_python_runtime",
-        "testdata/pending_cache/master-batch-3516.json",
     ],
     deps = [
         "//aios/autil:hash_map",

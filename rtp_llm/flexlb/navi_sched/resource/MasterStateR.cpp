@@ -1620,7 +1620,8 @@ bool MasterStateR::NodeState::tryMatchAssignedCacheBatch(
     int64_t *counts) const
 {
     return blockSize > 0 && matchCacheBatch(requests, counts, nullptr, nullptr, nullptr,
-                                          nullptr, nullptr, blockSize);
+                                          nullptr, nullptr, nullptr, nullptr, nullptr,
+                                          blockSize);
 }
 
 bool MasterStateR::NodeState::getReadyExternalCacheKeyStates(

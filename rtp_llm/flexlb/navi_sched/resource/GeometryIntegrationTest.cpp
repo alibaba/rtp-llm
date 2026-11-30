@@ -4598,3 +4598,50 @@ TEST_F(GeometryIntegrationTest, testLiveCompletionPreservesFuturePreparationWith
     ASSERT_TRUE(input.requests.front().needsFirstQuery);
 }
 } // namespace navi_sched
+
+
+namespace navi_sched {
+TEST_F(GeometryIntegrationTest, testParallelResultKeepsNativeCacheClassificationAndPrediction)
+{
+    auto context=liveCompletionContext();
+    auto &node=context->_scheduleNodes[0];
+    auto info=std::make_shared<NaviSchedNodeInfo>(*node._info);
+    info->bizName="test";info->serverAddress="127.0.0.1:19002";
+    info->collectorAddress="127.0.0.1:19001";node._info=info;
+    auto capture=std::make_shared<NaviSchedExecutionCacheInputCapture>();
+    for(auto &item:context->_requests) {
+        item.request.promptTokenCount=8192;item.request.blockSize=4096;
+        TPUPrefillRequestInput input{8192,4096,0};
+        input.externalReadTokens=capture->inputs.empty() ? 0 : 4096;
+        capture->inputs.push_back(input);
+    }
+    capture->observation.readyOnlyHbmBlockCounts=std::vector<int64_t>{1,0};
+    node._executionCacheInputs=capture;
+    node._matchedBlockCounts=std::make_shared<const std::vector<int64_t>>(2,1);
+    node._prefillExecutionPolicy->asyncKVLookupEnabled = true;
+    node._prefillExecutionPolicy->asyncKVLookupHashBlockSize = 4096;
+    ASSERT_TRUE(node.classifiesNewRequestKVLoad());
+    const auto prepared=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,prepared.installed)<<prepared.nodes.at(0).reason;
+    const auto predictionTimeUs=context->_scheduleTimeUs+20000;
+    NaviSchedLatencyPrediction reference;
+    const double expected=context->estimateBatchExecutionLatencyMs(
+        0,{0,1},&reference,nullptr,predictionTimeUs);
+    ASSERT_TRUE(std::isfinite(expected));
+    context->_selectedNodeIndexes={0,0};context->_decisions.resize(2);
+    ASSERT_TRUE(context->beginResultPreparation(predictionTimeUs));
+    ASSERT_TRUE(context->prepareResultNode(0));
+    ASSERT_TRUE(context->completeResultPreparation());
+    for(size_t i=0;i<2;++i) {
+        const auto &decision=context->_decisions[i];
+        ASSERT_TRUE(decision.executionLoadIncluded.has_value());
+        EXPECT_EQ(i==0,*decision.executionLoadIncluded);
+        EXPECT_EQ(4096,decision.predictedCacheHitTokenCount);
+        EXPECT_DOUBLE_EQ(expected,decision.predictedExecutionLatencyMs);
+        ASSERT_TRUE(decision.latencyPrediction);
+        EXPECT_EQ(reference.features.getBatchCount(),decision.latencyPrediction->features.getBatchCount());
+        EXPECT_EQ(reference.features.getCacheMissTokenCount(),decision.latencyPrediction->features.getCacheMissTokenCount());
+    }
+    EXPECT_EQ(context->_decisions[0].batchId,context->_decisions[1].batchId);
+}
+} // namespace navi_sched

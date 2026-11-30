@@ -179,7 +179,7 @@ TEST(NaviSchedNativePPStateTest,
     update->serialize(ordinary);
     AgentUpdateToMasterData ordinaryReceived;
     ordinaryReceived.deserialize(ordinary);
-    ASSERT_EQ(43, ordinaryReceived.version);
+    ASSERT_EQ(45, ordinaryReceived.version);
     ASSERT_TRUE(ordinaryReceived.workload->sameWorkload(value));
     auto later = std::make_shared<AgentUpdateToMasterData>();
     later->event = update->event;
@@ -194,9 +194,9 @@ TEST(NaviSchedNativePPStateTest,
     AgentUpdateToMasterData received;
     received.deserialize(envelope);
     ASSERT_TRUE(received.valid());
-    ASSERT_EQ(44, received.version);
+    ASSERT_EQ(46, received.version);
     ASSERT_EQ(size_t(2), received.updates.size());
-    ASSERT_EQ(43, received.updates[0]->version);
+    ASSERT_EQ(45, received.updates[0]->version);
     ASSERT_TRUE(received.updates[0]->workload->sameWorkload(value));
     ASSERT_EQ(6000, received.updates[1]->workload->nativePPObservationAgeUs);
     ASSERT_EQ(received.updates[0]->workload->nativePPState->observationId,
@@ -399,4 +399,63 @@ TEST(NaviSchedNativePPStateTest, RequestLifetimeSurvivesBothWireMessages)
     }
 }
 
+} // namespace navi_sched
+
+
+namespace navi_sched {
+TEST(NaviSchedNativePPStateTest, CombinedAdmissionAndNativeWorkloadRoundTrip)
+{
+    auto value=workload();
+    value.admissionRunningRequestCount=1;
+    value.admissionWaitingRequestCount=0;
+    value.executionLoadTracked=true;
+    NaviSchedKVPreparation load;
+    load.requestId=123;load.localBatchId=1;
+    load.contextTokens=8192;load.computeTokens=8193;
+    load.runningCapacity=true;load.state=NativeKVExecutionState::EXECUTING;
+    value.executionLoadRequests={load};
+    ASSERT_TRUE(value.valid());
+    auto first=std::make_shared<AgentUpdateToMasterData>();
+    first->event=NaviSchedAgentEvent::WORKLOAD_UPDATED;
+    first->eventTimeUs=1000;
+    first->workload=std::make_shared<NaviSchedWorkloadSnapshot>(value);
+    ASSERT_TRUE(first->valid());
+    auto second=std::make_shared<AgentUpdateToMasterData>();
+    second->event=first->event;
+    second->eventTimeUs=1001;
+    second->workload=std::make_shared<NaviSchedWorkloadSnapshot>(value);
+    for(const auto &input:{first,AgentUpdateToMasterData::makeBatch({first,second})}) {
+        ASSERT_TRUE(input);ASSERT_TRUE(input->valid());
+        autil::DataBuffer wire;input->serialize(wire);
+        AgentUpdateToMasterData output;output.deserialize(wire);
+        ASSERT_TRUE(output.valid());ASSERT_EQ(0u,wire.getDataLen());
+        std::vector<const AgentUpdateToMasterData *> decoded;
+        if(output.updates.empty()) decoded.push_back(&output);
+        else for(const auto &entry:output.updates) decoded.push_back(entry.get());
+        for(const auto &entry:decoded) {
+            ASSERT_TRUE(entry->workload);
+            EXPECT_EQ(1,entry->workload->admissionRunningRequestCount);
+            EXPECT_EQ(0,entry->workload->admissionWaitingRequestCount);
+            EXPECT_EQ(1,entry->workload->runningElapsedRequestCount);
+            EXPECT_TRUE(entry->workload->sameWorkload(value));
+            ASSERT_TRUE(entry->workload->nativePPState);
+            EXPECT_EQ(*value.nativePPState,*entry->workload->nativePPState);
+            ASSERT_EQ(1u,entry->workload->executionLoadRequests.size());
+            EXPECT_EQ(load,entry->workload->executionLoadRequests.front());
+        }
+    }
+}
+TEST(NaviSchedNativePPStateTest, RejectsPriorPayloadAndEnvelopeVersionsBeforeBodyRead)
+{
+    for(int32_t version:{26,27,28,29,41,42,43,44}) {
+        autil::DataBuffer wire;wire.write(version);
+        const auto versionBytes=wire.getDataLen();
+        const uint32_t sentinel=0xabcdef01;wire.write(sentinel);
+        const auto payloadBytes=wire.getDataLen()-versionBytes;
+        AgentUpdateToMasterData output;output.deserialize(wire);
+        EXPECT_FALSE(output.valid())<<version;
+        EXPECT_EQ(payloadBytes,wire.getDataLen())<<version;
+        uint32_t remaining=0;wire.read(remaining);EXPECT_EQ(sentinel,remaining);
+    }
+}
 } // namespace navi_sched

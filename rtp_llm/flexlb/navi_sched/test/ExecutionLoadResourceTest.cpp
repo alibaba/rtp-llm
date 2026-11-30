@@ -337,8 +337,8 @@ TEST(ExecutionLoadResourceTest, testKVLoadLatencyMetricDoesNotTreatFailedLoadAsS
 
 TEST(ExecutionLoadResourceTest, testWorkloadElapsedRequestCountRoundTrip) {
     EXPECT_EQ(28, NAVI_SCHED_DATA_VERSION);
-    EXPECT_EQ(43, NAVI_SCHED_AGENT_UPDATE_VERSION);
-    EXPECT_EQ(44, NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION);
+    EXPECT_EQ(45, NAVI_SCHED_AGENT_UPDATE_VERSION);
+    EXPECT_EQ(46, NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION);
     EXPECT_NE(NAVI_SCHED_AGENT_UPDATE_VERSION, NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION);
     NaviSchedWorkloadSnapshot workload;
     workload.revision = 1;
