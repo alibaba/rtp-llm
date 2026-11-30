@@ -1,4 +1,4 @@
-load("//:def.bzl", "cc_test_wrapper", "copts")
+load("//:def.bzl", "cc_test_wrapper", "copts", "sm8x_test_exec_properties")
 load("@rtp_llm//bazel:defs.bzl", "torch_deps")
 
 cc_test = cc_test_wrapper
@@ -63,7 +63,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {'test.gpu':'A10'},
+    exec_properties = sm8x_test_exec_properties(),
 )
 
 cc_test(

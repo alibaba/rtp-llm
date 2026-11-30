@@ -1,4 +1,4 @@
-load("//:def.bzl", "copts")
+load("//:def.bzl", "copts", "sm8x_test_exec_properties")
 load("@rtp_llm//bazel:defs.bzl", "torch_deps")
 
 test_copts = [
@@ -40,7 +40,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"test.gpu": "A10"},
+    exec_properties = sm8x_test_exec_properties(),
 
 )
 
@@ -55,7 +55,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"test.gpu": "A10"},
+    exec_properties = sm8x_test_exec_properties(),
 )
 
 cc_test(
@@ -71,7 +71,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"test.gpu": "A10"},
+    exec_properties = sm8x_test_exec_properties(),
 )
 
 cc_test(
@@ -84,7 +84,7 @@ cc_test(
     env = {
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {"test.gpu": "A10"},
+    exec_properties = sm8x_test_exec_properties(),
 )
 
 cc_test(
@@ -98,10 +98,7 @@ cc_test(
         "GPU_COUNT": "1",
         "TEST_USING_DEVICE": "CUDA",
     },
-    exec_properties = {
-        "test.gpu": "A10",
-        "test.gpu_count": "1",
-    },
+    exec_properties = sm8x_test_exec_properties(gpu_count = 1),
 )
 
 cc_test(

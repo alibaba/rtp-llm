@@ -1,4 +1,4 @@
-load("//:def.bzl", "copts")
+load("//:def.bzl", "copts", "sm8x_test_exec_properties")
 load("@arch_config//:arch_select.bzl", "embedding_arpc_deps")
 
 embedding_arpc_deps()
@@ -115,5 +115,5 @@ cc_test(
         "@havenask//aios/network/arpc:arpc",
     ],
     copts = ["-fno-access-control",],
-    exec_properties = {"test.gpu": "A10"},
+    exec_properties = sm8x_test_exec_properties(),
 )

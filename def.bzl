@@ -153,6 +153,14 @@ def rocm_copts():
 def any_cuda_copts():
     return copts() + cuda_default_copts() + if_cuda(["-nvcc_options=objdir-as-tempdir"]) + rocm_default_copts() + if_rocm(["-Wc++17-extensions"])
 
+def sm8x_test_exec_properties(gpu_count = None):
+    """Select the SM8x test worker that supports the CUDA toolchain."""
+    count = {"test.gpu_count": str(gpu_count)} if gpu_count != None else {}
+    return select({
+        "//:using_cuda13_x86": {"test.gpu": "L20_CU13"} | count,
+        "//conditions:default": {"test.gpu": "A10"} | count,
+    })
+
 def cc_test_wrapper(
         name,
         srcs,

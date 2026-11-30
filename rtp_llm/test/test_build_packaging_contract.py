@@ -2018,6 +2018,19 @@ class BuildPackagingContractTest(TestCase):
             )
 
     def test_cpp_device_pin_targets_request_the_resources_they_assert(self):
+        definitions = ast.parse((PROJECT_ROOT / "def.bzl").read_text())
+        sm8x = next(
+            fn
+            for fn in definitions.body
+            if isinstance(fn, ast.FunctionDef)
+            and fn.name == "sm8x_test_exec_properties"
+        )
+        functions = {"select": lambda branches: branches}
+        exec(
+            compile(ast.Module(body=[sm8x], type_ignores=[]), "def.bzl", "exec"),
+            functions,
+        )
+
         def target_attributes(relative_path, target_name):
             build_text = (PROJECT_ROOT / relative_path).read_text()
             target = next(
@@ -2040,21 +2053,44 @@ class BuildPackagingContractTest(TestCase):
                     continue
                 value = keyword.value
                 if isinstance(value, ast.Call):
-                    self.assertIsInstance(value.func, ast.Name)
-                    self.assertEqual(value.func.id, "select")
-                    self.assertEqual(len(value.args), 1)
-                    self.assertEqual(value.keywords, [])
-                    value = value.args[0]
-                attributes[keyword.arg] = ast.literal_eval(value)
+                    self.assertIn(
+                        value.func.id, ("select", "sm8x_test_exec_properties")
+                    )
+                    attributes[keyword.arg] = functions[value.func.id](
+                        *(ast.literal_eval(arg) for arg in value.args),
+                        **{kw.arg: ast.literal_eval(kw.value) for kw in value.keywords},
+                    )
+                else:
+                    attributes[keyword.arg] = ast.literal_eval(value)
             return attributes
 
         device_pin = target_attributes(
             "rtp_llm/cpp/utils/test/BUILD", "device_pin_test"
         )
         self.assertEqual(device_pin["env"]["GPU_COUNT"], "1")
-        self.assertEqual(
-            device_pin["exec_properties"], {"test.gpu": "A10", "test.gpu_count": "1"}
-        )
+        for path, names in {
+            "rtp_llm/cpp/utils/test/BUILD": (
+                "lru_cache_test",
+                "dfa_util_test",
+                "prefix_to_candidate_tokens_test",
+                "linear_blocks_utils_test",
+                "device_pin_test",
+            ),
+            "rtp_llm/cpp/api_server/BUILD": ("http_client_gtest",),
+            "rtp_llm/cpp/engine_base/schedulers/test/BUILD": (
+                "batch_decode_scheduler_test",
+            ),
+        }.items():
+            for name in names:
+                with self.subTest(target=name):
+                    count = {"test.gpu_count": "1"} if name == "device_pin_test" else {}
+                    self.assertEqual(
+                        target_attributes(path, name)["exec_properties"],
+                        {
+                            "//:using_cuda13_x86": {"test.gpu": "L20_CU13", **count},
+                            "//conditions:default": {"test.gpu": "A10", **count},
+                        },
+                    )
 
         for name, expected_properties in (
             ("cache_store_gtest", {"gpu": "H20_CU13", "gpu_count": "2"}),
@@ -2069,18 +2105,13 @@ class BuildPackagingContractTest(TestCase):
             self.assertEqual(cache_store["env"]["GPU_COUNT"], "2")
             self.assertEqual(cache_store["exec_properties"], expected_properties)
 
-        for path, name in (
-            ("rtp_llm/cpp/api_server/BUILD", "http_client_gtest"),
-            (
+        self.assertEqual(
+            target_attributes(
                 "rtp_llm/cpp/cache/connector/p2p/transfer/test/BUILD",
                 "transfer_task_test_native_a10",
-            ),
-        ):
-            with self.subTest(target=name):
-                self.assertEqual(
-                    target_attributes(path, name)["exec_properties"],
-                    {"test.gpu": "A10"},
-                )
+            )["exec_properties"],
+            {"test.gpu": "A10"},
+        )
 
         block_pool = target_attributes(
             "rtp_llm/cpp/cache/test/BUILD", "block_pool_device_malloc_test"
