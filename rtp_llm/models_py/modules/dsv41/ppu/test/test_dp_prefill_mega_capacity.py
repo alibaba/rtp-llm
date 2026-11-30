@@ -293,8 +293,12 @@ class DPPrefillCapacityCPU(unittest.TestCase):
             self.assertTrue(engine.prepare_dp_prefill_forward.call_args.kwargs["supported"])
             self.assertEqual(engine.prepare_dp_prefill_forward.call_args.args[1], 441)
             model._is_decode_role = True
-            prepare()
-            self.assertTrue(engine.prepare_dp_prefill_forward.call_args.kwargs["fatal"])
+            for idle in (False, True):
+                with self.subTest(decode_idle=idle):
+                    engine.prepare_dp_prefill_forward.reset_mock()
+                    state.idle = idle
+                    prepare()
+                    engine.prepare_dp_prefill_forward.assert_not_called()
 
 
 class _SyntheticGate(torch.nn.Module):

@@ -29,12 +29,7 @@ def rdma_transport_deps():
     # via @alibaba_rdma) is selected only by internal overlay builds, which
     # set --define=use_rdma=true.
     #
-    # Within the ON configuration the platform matrix is the pre-migration
-    # one: only CUDA-family platforms ever linked the barex transport. Its
-    # sources pull CUDA-only torch headers (ATen/cuda/CUDAContextLight.h ->
-    # cuda_runtime_api.h), which do not resolve under the ROCm toolchain and
-    # were never built on any non-CUDA lane — AMD/PPU/others keep the
-    # no-impl stub, matching the arch-select this open-sourcing replaced.
+    # The Barex provider uses the CUDA stream APIs supplied by CUDA and PPU.
     # Two flat aliases instead of one nested select: each select has a
     # single non-default key, so no multi-match can occur.
     native.alias(
@@ -51,6 +46,7 @@ def rdma_transport_deps():
             "@rtp_llm//:cuda_pre_12_9": "@rtp_llm//rtp_llm/cpp/rdma_transport/barex:barex_rdma_transport_impl",
             "@rtp_llm//:using_cu12_9_or_13_x86": "@rtp_llm//rtp_llm/cpp/rdma_transport/barex:barex_rdma_transport_impl",
             "@rtp_llm//:using_cuda12_arm": "@rtp_llm//rtp_llm/cpp/rdma_transport/barex:barex_rdma_transport_impl",
+            "@rtp_llm//:using_ppu": "@rtp_llm//rtp_llm/cpp/rdma_transport/barex:barex_rdma_transport_impl",
             "//conditions:default": "@rtp_llm//rtp_llm/cpp/rdma_transport:rdma_transport_no_impl",
         }),
         visibility = ["//visibility:public"],

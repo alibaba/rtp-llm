@@ -41,6 +41,33 @@ from rtp_llm.tools.v41.preflight import (
 
 
 class IntegrationTest(unittest.TestCase):
+    def test_vit_role_skips_ppu_language_model_validation(self):
+        config = NS(
+            model_args=NS(model_type="deepseek_v41", max_seq_len=16384),
+            role_config=NS(role_type="VIT"),
+            vit_config=NS(vit_separation="VIT_SEPARATION_LOCAL"),
+            parallelism_config=NS(
+                world_size=1, local_world_size=1,
+                prefill_cp_config=NS(method="DISABLED"),
+            ),
+            py_hw_kernel_config=NS(enable_cuda_graph=False),
+            sp_config=NS(type="NONE"),
+        )
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "rtp_llm.config.v41_runtime.v41_backend_for_config", return_value="ppu"
+        ):
+            validate_v41_server_config(config)
+            config.vit_config.vit_separation = "VIT_SEPARATION_ROLE"
+            config.role_config.role_type = "PDFUSION"
+            validate_v41_server_config(config)
+            config.vit_config.vit_separation = "VIT_SEPARATION_REMOTE"
+            for role in ("PREFILL", "DECODE"):
+                config.role_config.role_type = role
+                with self.subTest(role=role), self.assertRaisesRegex(
+                    ValueError, "local_world_size=8"
+                ):
+                    validate_v41_server_config(config)
+
     def test_zero_overhead_scheduler_profile(self):
         options = dict(shared_decode_graph=True, dspark_gamma=3)
         parent = {"RTP_V41_PPU_MOE_BACKEND": "megamoe"}

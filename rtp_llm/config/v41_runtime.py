@@ -390,9 +390,16 @@ def validate_v41_server_config(config):
         return
     if model_type not in ("deepseek_v41", "deepseek_v41_dspark"):
         raise ValueError("V4.1 PPU supports the text target and its DSpark draft only")
+    role = enum_name(config.role_config.role_type)
+    # A dedicated ViT worker loads the visual encoder, without an LLM engine.
+    if role == "VIT" or (
+        role == "PDFUSION"
+        and enum_name(config.vit_config.vit_separation) == "VIT_SEPARATION_ROLE"
+    ):
+        return
     parallelism = config.parallelism_config
     flags = zero_overhead_flags(
-        os.environ, role=enum_name(config.role_config.role_type), speculative=enum_name(config.sp_config.type),
+        os.environ, role=role, speculative=enum_name(config.sp_config.type),
         graph=config.py_hw_kernel_config.enable_cuda_graph,
         single_host=parallelism.world_size == parallelism.local_world_size,
         gamma=getattr(config.sp_config, "gen_num_per_cycle", 0),

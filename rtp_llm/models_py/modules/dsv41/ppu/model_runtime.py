@@ -422,17 +422,20 @@ class SharedNativeRuntime:
     def _prepare_dp_prefill_mega_capacity(self, state):
         if not getattr(self, "dp_prefill_capacity_enabled", False):
             return
+        model = self.model
+        if model._is_decode_role:
+            return
         from rtp_llm.models_py.modules.dsv41.ppu._quant import is_ppu
         from rtp_llm.models_py.modules.dsv41.ppu.quant_mode import MXFP4_FP8_PTPC
 
-        model, policy = self.model, self.policy
+        policy = self.policy
         args, parallel = model._v4_args, model.parallelism_config
         static_bad = (
             getattr(parallel, "tp_size", None) != 1
             or tuple(getattr(args, name, None) for name in ("tp_size", "dp_size", "ep_size")) != (1, 8, 8)
             or getattr(model, "_prefill_cp_size", None) != 1
             or getattr(args, "dp_rank", None) != getattr(args, "ep_rank", None)
-            or model._is_decode_role or model._is_speculative
+            or model._is_speculative
             or model.shared_weight_views.quant_mode != MXFP4_FP8_PTPC
             or (self.device != getattr(self, "_prefill_entry_device", None)
                 and (not is_ppu() or torch.cuda.get_device_capability(self.device) != (8, 9)))
