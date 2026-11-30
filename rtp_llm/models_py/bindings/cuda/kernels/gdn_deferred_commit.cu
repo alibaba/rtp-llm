@@ -568,6 +568,450 @@ __global__ void commitDeferredGdnConvKernel(const GdnLayerCommitDesc* __restrict
     }
 }
 
+// H20 SM90 vectorized deferred SSM commit kernel:
+// - 256 threads/CTA (16 half-warps x 16 lanes), 4 V-rows/half-warp = 64 V-rows/CTA (4x metadata/k-load reuse)
+// - 8 K-elements/lane -> 16B streaming __ldcs/__stcs (uint4 for BF16/FP16, 2x float4 for FP32)
+// - __ldg vector loads on stash_k and stash_v
+template<typename StateT, typename ValT, bool StochasticRound = false>
+__global__ void __launch_bounds__(256) commitDeferredGdnSsmVecKernel(const GdnLayerCommitDesc* __restrict__ descs,
+                                                                     int32_t num_layers,
+                                                                     int32_t max_nv_ctas,
+                                                                     const int32_t* __restrict__ accept_lengths,
+                                                                     const int32_t* __restrict__ seq_lengths_plus_1,
+                                                                     const int32_t* __restrict__ block_map,
+                                                                     int64_t block_map_stride,
+                                                                     int64_t block_map_width,
+                                                                     int64_t seq_size_per_block,
+                                                                     int64_t min_valid_block_id,
+                                                                     bool    write_to_spec_slot) {
+    constexpr int32_t kRowsHalfWarp = 4;
+    constexpr int32_t kRowsCta      = 64;  // 16 half-warps * 4 rows
+    constexpr int32_t kColsPerLane  = 8;
+
+    const int32_t layer_idx = static_cast<int32_t>(blockIdx.x) / max_nv_ctas;
+    const int32_t nv        = static_cast<int32_t>(blockIdx.x) - layer_idx * max_nv_ctas;
+    const int32_t b         = static_cast<int32_t>(blockIdx.y);
+    const int32_t hv        = static_cast<int32_t>(blockIdx.z);
+    if (layer_idx >= num_layers) {
+        return;
+    }
+
+    const GdnLayerCommitDesc desc = descs[layer_idx];
+    if (hv >= desc.HV) {
+        return;
+    }
+
+    const int32_t tid       = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp_id   = tid >> 5;
+    const int32_t half_warp = tid >> 4;
+    const int32_t half_lane = tid & 15;
+    const int32_t v_warp    = nv * kRowsCta + warp_id * 8;
+    if (v_warp >= desc.V) {
+        return;
+    }
+    const int32_t v_base = nv * kRowsCta + half_warp * kRowsHalfWarp;
+
+    const int32_t seq_len_p1 = seq_lengths_plus_1[b];
+    const int32_t accept     = accept_lengths[b];
+    if (seq_len_p1 <= 0 || accept <= 0 || accept > desc.cap_T || b >= desc.cap_B) {
+        return;
+    }
+
+    const int32_t* __restrict__ bm_row = block_map + static_cast<int64_t>(b) * block_map_stride;
+    const bool    has_prior            = (seq_len_p1 >= 2);
+    const int64_t load_off             = has_prior ? ((static_cast<int64_t>(seq_len_p1) - 2) / seq_size_per_block) : 0;
+    if (load_off < 0 || load_off >= block_map_width) {
+        return;
+    }
+    const int64_t read_block_id = static_cast<int64_t>(bm_row[load_off]);
+    if (read_block_id < min_valid_block_id) {
+        return;
+    }
+
+    StateT*       ssm_cache = reinterpret_cast<StateT*>(desc.ssm_cache_ptr);
+    const ValT*   stash_v   = reinterpret_cast<const ValT*>(desc.stash_v_ptr);
+    const float*  stash_k   = desc.stash_k_ptr;
+    const float*  stash_g   = desc.stash_exp_g_ptr;
+    const float*  stash_bt  = desc.stash_beta_ptr;
+    const int32_t K         = desc.K;
+    const int32_t V         = desc.V;
+    const int32_t group_sz  = desc.HV / desc.H;
+    const int32_t i_h       = hv / group_sz;
+    const int64_t hv_off    = static_cast<int64_t>(hv) * static_cast<int64_t>(V) * static_cast<int64_t>(K);
+    const int32_t k_start   = half_lane * kColsPerLane;
+    const bool    k_full_8  = ((K & 7) == 0) && (k_start + 7 < K);
+
+    float h[kRowsHalfWarp][kColsPerLane];
+    if (has_prior) {
+        const StateT* h0_hv = ssm_cache + read_block_id * desc.ssm_stride_block + hv_off;
+#pragma unroll
+        for (int r = 0; r < kRowsHalfWarp; ++r) {
+            const int32_t v_row = v_base + r;
+            if (v_row < V) {
+                const StateT* row_ptr = h0_hv + static_cast<int64_t>(v_row) * K + k_start;
+                if constexpr (std::is_same_v<StateT, float>) {
+                    if (k_full_8 && (reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                        const float4 v_lo = __ldcs(reinterpret_cast<const float4*>(row_ptr));
+                        const float4 v_hi = __ldcs(reinterpret_cast<const float4*>(row_ptr + 4));
+                        h[r][0]           = v_lo.x;
+                        h[r][1]           = v_lo.y;
+                        h[r][2]           = v_lo.z;
+                        h[r][3]           = v_lo.w;
+                        h[r][4]           = v_hi.x;
+                        h[r][5]           = v_hi.y;
+                        h[r][6]           = v_hi.z;
+                        h[r][7]           = v_hi.w;
+                        continue;
+                    }
+                } else {
+                    if (k_full_8 && (reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                        const uint4 v4 = __ldcs(reinterpret_cast<const uint4*>(row_ptr));
+                        float       lo[4], hi[4];
+                        unpackVec4<StateT>(make_uint2(v4.x, v4.y), lo);
+                        unpackVec4<StateT>(make_uint2(v4.z, v4.w), hi);
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            h[r][c]     = lo[c];
+                            h[r][4 + c] = hi[c];
+                        }
+                        continue;
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < kColsPerLane; ++c) {
+                    const int32_t k_idx = k_start + c;
+                    h[r][c]             = (k_idx < K) ? toFloat(row_ptr[c]) : 0.0f;
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < kColsPerLane; ++c) {
+                    h[r][c] = 0.0f;
+                }
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < kRowsHalfWarp; ++r) {
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                h[r][c] = 0.0f;
+            }
+        }
+    }
+
+    const int64_t sk_base = static_cast<int64_t>(b) * desc.stash_k_stride_b + static_cast<int64_t>(i_h) * K + k_start;
+    const int64_t sv_base =
+        static_cast<int64_t>(b) * desc.stash_v_stride_b + static_cast<int64_t>(hv) * V + static_cast<int64_t>(v_base);
+    const int64_t sg_base = static_cast<int64_t>(b) * desc.stash_g_stride_b + static_cast<int64_t>(hv);
+    const int64_t sb_base = static_cast<int64_t>(b) * desc.stash_beta_stride_b + static_cast<int64_t>(hv);
+
+    for (int32_t t = 0; t < accept; ++t) {
+        const float* sk_ptr = stash_k + sk_base + static_cast<int64_t>(t) * desc.stash_k_stride_t;
+        float        kv[kColsPerLane];
+        if (k_full_8 && (reinterpret_cast<uintptr_t>(sk_ptr) & 15u) == 0u) {
+            const float4 k_lo = __ldg(reinterpret_cast<const float4*>(sk_ptr));
+            const float4 k_hi = __ldg(reinterpret_cast<const float4*>(sk_ptr + 4));
+            kv[0]             = k_lo.x;
+            kv[1]             = k_lo.y;
+            kv[2]             = k_lo.z;
+            kv[3]             = k_lo.w;
+            kv[4]             = k_hi.x;
+            kv[5]             = k_hi.y;
+            kv[6]             = k_hi.z;
+            kv[7]             = k_hi.w;
+        } else {
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                kv[c] = (k_start + c < K) ? __ldg(sk_ptr + c) : 0.0f;
+            }
+        }
+
+        const float exp_g = __ldg(stash_g + sg_base + static_cast<int64_t>(t) * desc.stash_g_stride_t);
+        const float beta  = __ldg(stash_bt + sb_base + static_cast<int64_t>(t) * desc.stash_beta_stride_t);
+
+        const ValT* sv_ptr = stash_v + sv_base + static_cast<int64_t>(t) * desc.stash_v_stride_t;
+        float       v_in[kRowsHalfWarp];
+        if constexpr (sizeof(ValT) == 2) {
+            if ((v_base + 3 < V) && (reinterpret_cast<uintptr_t>(sv_ptr) & 7u) == 0u) {
+                const uint2 v2 = __ldg(reinterpret_cast<const uint2*>(sv_ptr));
+                unpackVec4<ValT>(v2, v_in);
+            } else {
+#pragma unroll
+                for (int r = 0; r < kRowsHalfWarp; ++r) {
+                    v_in[r] = (v_base + r < V) ? toFloat(__ldg(sv_ptr + r)) : 0.0f;
+                }
+            }
+        } else {
+            if ((v_base + 3 < V) && (reinterpret_cast<uintptr_t>(sv_ptr) & 15u) == 0u) {
+                const float4 v4 = __ldg(reinterpret_cast<const float4*>(sv_ptr));
+                v_in[0]         = v4.x;
+                v_in[1]         = v4.y;
+                v_in[2]         = v4.z;
+                v_in[3]         = v4.w;
+            } else {
+#pragma unroll
+                for (int r = 0; r < kRowsHalfWarp; ++r) {
+                    v_in[r] = (v_base + r < V) ? __ldg(sv_ptr + r) : 0.0f;
+                }
+            }
+        }
+
+#pragma unroll
+        for (int r = 0; r < kRowsHalfWarp; ++r) {
+            float partial = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                h[r][c] *= exp_g;
+                partial = fmaf(h[r][c], kv[c], partial);
+            }
+#pragma unroll
+            for (int mask = 8; mask > 0; mask >>= 1) {
+                partial += __shfl_xor_sync(0xffffffffu, partial, mask);
+            }
+            const float dv = (v_in[r] - partial) * beta;
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                h[r][c] = fmaf(dv, kv[c], h[r][c]);
+            }
+        }
+
+        const bool is_last = (t == accept - 1);
+        const bool is_cp   = ((static_cast<int64_t>(seq_len_p1) + t) % seq_size_per_block) == 0;
+        if (is_last || is_cp) {
+            const int64_t base_write_off = (static_cast<int64_t>(seq_len_p1) - 1) / seq_size_per_block;
+            const int64_t slot_off       = write_to_spec_slot ?
+                                               (base_write_off + t) :
+                                               ((static_cast<int64_t>(seq_len_p1) + t - 1) / seq_size_per_block);
+            if (slot_off >= 0 && slot_off < block_map_width) {
+                const int64_t write_block_id = static_cast<int64_t>(bm_row[slot_off]);
+                if (write_block_id >= min_valid_block_id) {
+                    StateT*        ht_hv    = ssm_cache + write_block_id * desc.ssm_stride_block + hv_off;
+                    const uint32_t step_pos = static_cast<uint32_t>(seq_len_p1 + t);
+#pragma unroll
+                    for (int r = 0; r < kRowsHalfWarp; ++r) {
+                        const int32_t v_row = v_base + r;
+                        if (v_row < V) {
+                            StateT* row_ptr = ht_hv + static_cast<int64_t>(v_row) * K + k_start;
+                            if constexpr (std::is_same_v<StateT, float>) {
+                                if (k_full_8 && (reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                                    __stcs(reinterpret_cast<float4*>(row_ptr),
+                                           make_float4(h[r][0], h[r][1], h[r][2], h[r][3]));
+                                    __stcs(reinterpret_cast<float4*>(row_ptr + 4),
+                                           make_float4(h[r][4], h[r][5], h[r][6], h[r][7]));
+                                    continue;
+                                }
+                            } else {
+                                if (k_full_8 && (reinterpret_cast<uintptr_t>(row_ptr) & 15u) == 0u) {
+                                    const float lo_vals[4] = {h[r][0], h[r][1], h[r][2], h[r][3]};
+                                    const float hi_vals[4] = {h[r][4], h[r][5], h[r][6], h[r][7]};
+                                    const uint2 lo_u2 =
+                                        packVec4<StateT, StochasticRound>(lo_vals,
+                                                                          static_cast<uint32_t>(layer_idx),
+                                                                          static_cast<uint32_t>(b),
+                                                                          static_cast<uint32_t>(hv),
+                                                                          static_cast<uint32_t>(v_row),
+                                                                          static_cast<uint32_t>(k_start),
+                                                                          step_pos);
+                                    const uint2 hi_u2 =
+                                        packVec4<StateT, StochasticRound>(hi_vals,
+                                                                          static_cast<uint32_t>(layer_idx),
+                                                                          static_cast<uint32_t>(b),
+                                                                          static_cast<uint32_t>(hv),
+                                                                          static_cast<uint32_t>(v_row),
+                                                                          static_cast<uint32_t>(k_start + 4),
+                                                                          step_pos);
+                                    __stcs(reinterpret_cast<uint4*>(row_ptr),
+                                           make_uint4(lo_u2.x, lo_u2.y, hi_u2.x, hi_u2.y));
+                                    continue;
+                                }
+                            }
+                            if constexpr (StochasticRound && sizeof(StateT) == 2) {
+                                const uint32_t key = (static_cast<uint32_t>(layer_idx) * 0x9E3779B9u)
+                                                     ^ (static_cast<uint32_t>(hv) << 16) ^ static_cast<uint32_t>(b);
+                                const uint2 rnd_lo = philox2x32(step_pos,
+                                                                (static_cast<uint32_t>(v_row) << 10)
+                                                                    | (static_cast<uint32_t>(k_start) & 0x3FFu),
+                                                                key);
+                                const uint2 rnd_hi = philox2x32(step_pos,
+                                                                (static_cast<uint32_t>(v_row) << 10)
+                                                                    | (static_cast<uint32_t>(k_start + 4) & 0x3FFu),
+                                                                key);
+#pragma unroll
+                                for (int c = 0; c < kColsPerLane; ++c) {
+                                    if (k_start + c < K) {
+                                        const uint2&   rnd_src = (c < 4) ? rnd_lo : rnd_hi;
+                                        const uint32_t word    = ((c & 2) == 0) ? rnd_src.x : rnd_src.y;
+                                        const uint16_t rng16 =
+                                            static_cast<uint16_t>((c & 1) == 0 ? (word & 0xFFFFu) : (word >> 16));
+                                        row_ptr[c] = fromFloatStochastic<StateT>(h[r][c], rng16);
+                                    }
+                                }
+                            } else {
+#pragma unroll
+                                for (int c = 0; c < kColsPerLane; ++c) {
+                                    if (k_start + c < K) {
+                                        row_ptr[c] = fromFloat<StateT>(h[r][c]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<typename ConvT>
+__global__ void __launch_bounds__(256) commitDeferredGdnConvVecKernel(const GdnLayerCommitDesc* __restrict__ descs,
+                                                                      int32_t num_layers,
+                                                                      int32_t max_dim_ctas,
+                                                                      const int32_t* __restrict__ accept_lengths,
+                                                                      const int32_t* __restrict__ seq_lengths_plus_1,
+                                                                      const int32_t* __restrict__ block_map,
+                                                                      int64_t block_map_stride,
+                                                                      int64_t block_map_width,
+                                                                      int64_t seq_size_per_block,
+                                                                      int64_t min_valid_block_id,
+                                                                      bool    write_to_spec_slot) {
+    const int32_t layer_idx = static_cast<int32_t>(blockIdx.x) / max_dim_ctas;
+    const int32_t dim_cta   = static_cast<int32_t>(blockIdx.x) - layer_idx * max_dim_ctas;
+    const int32_t b         = static_cast<int32_t>(blockIdx.y);
+    const int32_t d0        = (dim_cta * 256 + static_cast<int32_t>(threadIdx.x)) * 4;
+    if (layer_idx >= num_layers) {
+        return;
+    }
+
+    const GdnLayerCommitDesc desc      = descs[layer_idx];
+    const int32_t            state_len = desc.conv_state_len;
+    if (d0 >= desc.conv_dim || state_len <= 0 || state_len > 5) {
+        return;
+    }
+
+    const int32_t seq_len_p1 = seq_lengths_plus_1[b];
+    const int32_t accept     = accept_lengths[b];
+    if (seq_len_p1 <= 0 || accept <= 0 || accept > desc.cap_T || b >= desc.cap_B) {
+        return;
+    }
+
+    const int32_t* __restrict__ bm_row = block_map + static_cast<int64_t>(b) * block_map_stride;
+    const bool    has_prior            = (seq_len_p1 >= 2);
+    const int64_t load_off             = has_prior ? ((static_cast<int64_t>(seq_len_p1) - 2) / seq_size_per_block) : 0;
+    if (load_off < 0 || load_off >= block_map_width) {
+        return;
+    }
+    const int64_t read_block_id = static_cast<int64_t>(bm_row[load_off]);
+    if (read_block_id < min_valid_block_id) {
+        return;
+    }
+
+    ConvT*       conv_cache = reinterpret_cast<ConvT*>(desc.conv_cache_ptr);
+    const ConvT* stash_x    = reinterpret_cast<const ConvT*>(desc.stash_x_ptr);
+    const bool   full4      = (d0 + 3 < desc.conv_dim);
+
+    auto load4 = [&](const ConvT* ptr, ConvT(&dst)[4]) {
+        if constexpr (sizeof(ConvT) == 2) {
+            if (full4 && (reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u) {
+                const uint2 v2 = __ldcs(reinterpret_cast<const uint2*>(ptr));
+                std::memcpy(dst, &v2, sizeof(uint2));
+                return;
+            }
+        } else {
+            if (full4 && (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+                const float4 v4 = __ldcs(reinterpret_cast<const float4*>(ptr));
+                std::memcpy(dst, &v4, sizeof(float4));
+                return;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (d0 + j < desc.conv_dim) {
+                dst[j] = ptr[j];
+            }
+        }
+    };
+
+    auto store4 = [&](ConvT* ptr, const ConvT(&src)[4]) {
+        if constexpr (sizeof(ConvT) == 2) {
+            if (full4 && (reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u) {
+                uint2 v2;
+                std::memcpy(&v2, src, sizeof(uint2));
+                __stcs(reinterpret_cast<uint2*>(ptr), v2);
+                return;
+            }
+        } else {
+            if (full4 && (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+                float4 v4;
+                std::memcpy(&v4, src, sizeof(float4));
+                __stcs(reinterpret_cast<float4*>(ptr), v4);
+                return;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (d0 + j < desc.conv_dim) {
+                ptr[j] = src[j];
+            }
+        }
+    };
+
+    ConvT col[5][4];
+    if (has_prior) {
+        const ConvT* src_base = conv_cache + read_block_id * desc.conv_stride_block + d0;
+#pragma unroll
+        for (int s = 0; s < 5; ++s) {
+            if (s < state_len) {
+                load4(src_base + static_cast<int64_t>(s) * desc.conv_dim, col[s]);
+            }
+        }
+    } else {
+        const ConvT zero_val = fromFloat<ConvT>(0.0f);
+#pragma unroll
+        for (int s = 0; s < 5; ++s) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                col[s][j] = zero_val;
+            }
+        }
+    }
+
+    const int64_t sx_base = static_cast<int64_t>(b) * desc.stash_x_stride_b + d0;
+    for (int32_t t = 0; t < accept; ++t) {
+        const bool is_last = (t == accept - 1);
+        const bool is_cp   = ((static_cast<int64_t>(seq_len_p1) + t) % seq_size_per_block) == 0;
+        if (!is_last && !is_cp) {
+            continue;
+        }
+        const int64_t base_write_off = (static_cast<int64_t>(seq_len_p1) - 1) / seq_size_per_block;
+        const int64_t slot_off       = write_to_spec_slot ? (base_write_off + t) :
+                                                            ((static_cast<int64_t>(seq_len_p1) + t - 1) / seq_size_per_block);
+        if (slot_off < 0 || slot_off >= block_map_width) {
+            continue;
+        }
+        const int64_t write_block_id = static_cast<int64_t>(bm_row[slot_off]);
+        if (write_block_id < min_valid_block_id) {
+            continue;
+        }
+
+        const int32_t step_accept = t + 1;
+        ConvT*        dst_base    = conv_cache + write_block_id * desc.conv_stride_block + d0;
+#pragma unroll
+        for (int s = 0; s < 5; ++s) {
+            if (s < state_len) {
+                const int32_t src_idx = step_accept + s;
+                if (src_idx < state_len) {
+                    store4(dst_base + static_cast<int64_t>(s) * desc.conv_dim, col[src_idx]);
+                } else {
+                    const int32_t x_tok = src_idx - state_len;
+                    ConvT         xv[4] = {};
+                    load4(stash_x + sx_base + static_cast<int64_t>(x_tok) * desc.stash_x_stride_t, xv);
+                    store4(dst_base + static_cast<int64_t>(s) * desc.conv_dim, xv);
+                }
+            }
+        }
+    }
+}
+
 template<typename StateT, typename ValT, bool StochasticRound>
 void launchSsmKernelForValType(const GdnLayerCommitDesc* descs_dev,
                                int32_t                   num_layers,
@@ -583,10 +1027,27 @@ void launchSsmKernelForValType(const GdnLayerCommitDesc* descs_dev,
                                int64_t                   seq_size_per_block,
                                int64_t                   min_valid_block_id,
                                cudaStream_t              stream,
-                               bool                      write_to_spec_slot) {
+                               bool                      write_to_spec_slot,
+                               bool                      use_ssm_vec) {
     const dim3 grid(static_cast<uint32_t>(num_layers * max_nv_ctas),
                     static_cast<uint32_t>(batch_size),
                     static_cast<uint32_t>(max_hv));
+    if (use_ssm_vec) {
+        constexpr int kVecThreads = 256;
+        commitDeferredGdnSsmVecKernel<StateT, ValT, StochasticRound>
+            <<<grid, kVecThreads, 0, stream>>>(descs_dev,
+                                               num_layers,
+                                               max_nv_ctas,
+                                               accept_ptr,
+                                               seq_p1_ptr,
+                                               bm_ptr,
+                                               bm_stride,
+                                               bm_width,
+                                               seq_size_per_block,
+                                               min_valid_block_id,
+                                               write_to_spec_slot);
+        return;
+    }
     constexpr int kThreads = 128;
     if (max_k <= 64) {
         commitDeferredGdnSsmKernel<StateT, ValT, 2, StochasticRound><<<grid, kThreads, 0, stream>>>(descs_dev,
@@ -644,7 +1105,8 @@ void dispatchSsmValType(torch::ScalarType         val_dtype,
                         int64_t                   seq_size_per_block,
                         int64_t                   min_valid_block_id,
                         cudaStream_t              stream,
-                        bool                      write_to_spec_slot) {
+                        bool                      write_to_spec_slot,
+                        bool                      use_ssm_vec) {
     switch (val_dtype) {
         case torch::kBFloat16:
             launchSsmKernelForValType<StateT, __nv_bfloat16, StochasticRound>(descs_dev,
@@ -661,7 +1123,8 @@ void dispatchSsmValType(torch::ScalarType         val_dtype,
                                                                               seq_size_per_block,
                                                                               min_valid_block_id,
                                                                               stream,
-                                                                              write_to_spec_slot);
+                                                                              write_to_spec_slot,
+                                                                              use_ssm_vec);
             break;
         case torch::kHalf:
             launchSsmKernelForValType<StateT, __half, StochasticRound>(descs_dev,
@@ -678,7 +1141,8 @@ void dispatchSsmValType(torch::ScalarType         val_dtype,
                                                                        seq_size_per_block,
                                                                        min_valid_block_id,
                                                                        stream,
-                                                                       write_to_spec_slot);
+                                                                       write_to_spec_slot,
+                                                                       use_ssm_vec);
             break;
         case torch::kFloat32:
             launchSsmKernelForValType<StateT, float, StochasticRound>(descs_dev,
@@ -695,7 +1159,8 @@ void dispatchSsmValType(torch::ScalarType         val_dtype,
                                                                       seq_size_per_block,
                                                                       min_valid_block_id,
                                                                       stream,
-                                                                      write_to_spec_slot);
+                                                                      write_to_spec_slot,
+                                                                      use_ssm_vec);
             break;
         default:
             RTP_LLM_CHECK_WITH_INFO(
@@ -720,7 +1185,8 @@ void dispatchSsmRounding(bool                      stochastic_round,
                          int64_t                   seq_size_per_block,
                          int64_t                   min_valid_block_id,
                          cudaStream_t              stream,
-                         bool                      write_to_spec_slot) {
+                         bool                      write_to_spec_slot,
+                         bool                      use_ssm_vec) {
     if constexpr (std::is_same_v<StateT, float>) {
         (void)stochastic_round;
         dispatchSsmValType<float, false>(val_dtype,
@@ -738,7 +1204,8 @@ void dispatchSsmRounding(bool                      stochastic_round,
                                          seq_size_per_block,
                                          min_valid_block_id,
                                          stream,
-                                         write_to_spec_slot);
+                                         write_to_spec_slot,
+                                         use_ssm_vec);
     } else if (stochastic_round) {
         dispatchSsmValType<StateT, true>(val_dtype,
                                          descs_dev,
@@ -755,7 +1222,8 @@ void dispatchSsmRounding(bool                      stochastic_round,
                                          seq_size_per_block,
                                          min_valid_block_id,
                                          stream,
-                                         write_to_spec_slot);
+                                         write_to_spec_slot,
+                                         use_ssm_vec);
     } else {
         dispatchSsmValType<StateT, false>(val_dtype,
                                           descs_dev,
@@ -772,7 +1240,8 @@ void dispatchSsmRounding(bool                      stochastic_round,
                                           seq_size_per_block,
                                           min_valid_block_id,
                                           stream,
-                                          write_to_spec_slot);
+                                          write_to_spec_slot,
+                                          use_ssm_vec);
     }
 }
 
@@ -826,7 +1295,8 @@ void invokeCommitDeferredGdnState(const GdnLayerCommitDesc* descs_dev,
     const int64_t        bm_stride  = block_map.stride(0);
     const int64_t        bm_width   = block_map.size(1);
 
-    const int32_t max_nv_ctas = (max_v + 15) / 16;
+    const bool    use_ssm_vec = (max_k == 128) && (max_v > 0);
+    const int32_t max_nv_ctas = use_ssm_vec ? ((max_v + 63) / 64) : ((max_v + 15) / 16);
     if (max_nv_ctas > 0 && max_hv > 0) {
         switch (ssm_dtype) {
             case torch::kFloat32:
@@ -846,7 +1316,8 @@ void invokeCommitDeferredGdnState(const GdnLayerCommitDesc* descs_dev,
                                            seq_size_per_block,
                                            min_valid_block_id,
                                            stream,
-                                           write_to_spec_slot);
+                                           write_to_spec_slot,
+                                           use_ssm_vec);
                 break;
             case torch::kBFloat16:
                 dispatchSsmRounding<__nv_bfloat16>(stochastic_round,
@@ -865,7 +1336,8 @@ void invokeCommitDeferredGdnState(const GdnLayerCommitDesc* descs_dev,
                                                    seq_size_per_block,
                                                    min_valid_block_id,
                                                    stream,
-                                                   write_to_spec_slot);
+                                                   write_to_spec_slot,
+                                                   use_ssm_vec);
                 break;
             case torch::kHalf:
                 dispatchSsmRounding<__half>(stochastic_round,
@@ -884,7 +1356,8 @@ void invokeCommitDeferredGdnState(const GdnLayerCommitDesc* descs_dev,
                                             seq_size_per_block,
                                             min_valid_block_id,
                                             stream,
-                                            write_to_spec_slot);
+                                            write_to_spec_slot,
+                                            use_ssm_vec);
                 break;
             default:
                 RTP_LLM_CHECK_WITH_INFO(
@@ -896,12 +1369,28 @@ void invokeCommitDeferredGdnState(const GdnLayerCommitDesc* descs_dev,
         RTP_LLM_CHECK_WITH_INFO(max_conv_state_len <= 5,
                                 "invokeCommitDeferredGdnState supports conv_state_len <= 5, got %d",
                                 max_conv_state_len);
-        const int32_t max_dim_ctas = (max_conv_dim + 255) / 256;
+        const bool    use_conv_vec = (max_conv_dim >= 128);
+        const int32_t max_dim_ctas = use_conv_vec ? ((max_conv_dim + 1023) / 1024) : ((max_conv_dim + 255) / 256);
         const dim3    conv_grid(static_cast<uint32_t>(num_layers * max_dim_ctas), static_cast<uint32_t>(batch_size));
         constexpr int kConvThreads = 256;
-        switch (conv_dtype) {
-            case torch::kBFloat16:
-                commitDeferredGdnConvKernel<__nv_bfloat16><<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
+        if (use_conv_vec) {
+            switch (conv_dtype) {
+                case torch::kBFloat16:
+                    commitDeferredGdnConvVecKernel<__nv_bfloat16>
+                        <<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
+                                                                 num_layers,
+                                                                 max_dim_ctas,
+                                                                 accept_ptr,
+                                                                 seq_p1_ptr,
+                                                                 bm_ptr,
+                                                                 bm_stride,
+                                                                 bm_width,
+                                                                 seq_size_per_block,
+                                                                 min_valid_block_id,
+                                                                 write_to_spec_slot);
+                    break;
+                case torch::kHalf:
+                    commitDeferredGdnConvVecKernel<__half><<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
                                                                                                    num_layers,
                                                                                                    max_dim_ctas,
                                                                                                    accept_ptr,
@@ -912,36 +1401,70 @@ void invokeCommitDeferredGdnState(const GdnLayerCommitDesc* descs_dev,
                                                                                                    seq_size_per_block,
                                                                                                    min_valid_block_id,
                                                                                                    write_to_spec_slot);
-                break;
-            case torch::kHalf:
-                commitDeferredGdnConvKernel<__half><<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
-                                                                                            num_layers,
-                                                                                            max_dim_ctas,
-                                                                                            accept_ptr,
-                                                                                            seq_p1_ptr,
-                                                                                            bm_ptr,
-                                                                                            bm_stride,
-                                                                                            bm_width,
-                                                                                            seq_size_per_block,
-                                                                                            min_valid_block_id,
-                                                                                            write_to_spec_slot);
-                break;
-            case torch::kFloat32:
-                commitDeferredGdnConvKernel<float><<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
-                                                                                           num_layers,
-                                                                                           max_dim_ctas,
-                                                                                           accept_ptr,
-                                                                                           seq_p1_ptr,
-                                                                                           bm_ptr,
-                                                                                           bm_stride,
-                                                                                           bm_width,
-                                                                                           seq_size_per_block,
-                                                                                           min_valid_block_id,
-                                                                                           write_to_spec_slot);
-                break;
-            default:
-                RTP_LLM_CHECK_WITH_INFO(
-                    false, "invokeCommitDeferredGdnState unsupported conv_dtype=%d", static_cast<int>(conv_dtype));
+                    break;
+                case torch::kFloat32:
+                    commitDeferredGdnConvVecKernel<float><<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
+                                                                                                  num_layers,
+                                                                                                  max_dim_ctas,
+                                                                                                  accept_ptr,
+                                                                                                  seq_p1_ptr,
+                                                                                                  bm_ptr,
+                                                                                                  bm_stride,
+                                                                                                  bm_width,
+                                                                                                  seq_size_per_block,
+                                                                                                  min_valid_block_id,
+                                                                                                  write_to_spec_slot);
+                    break;
+                default:
+                    RTP_LLM_CHECK_WITH_INFO(
+                        false, "invokeCommitDeferredGdnState unsupported conv_dtype=%d", static_cast<int>(conv_dtype));
+            }
+        } else {
+            switch (conv_dtype) {
+                case torch::kBFloat16:
+                    commitDeferredGdnConvKernel<__nv_bfloat16>
+                        <<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
+                                                                 num_layers,
+                                                                 max_dim_ctas,
+                                                                 accept_ptr,
+                                                                 seq_p1_ptr,
+                                                                 bm_ptr,
+                                                                 bm_stride,
+                                                                 bm_width,
+                                                                 seq_size_per_block,
+                                                                 min_valid_block_id,
+                                                                 write_to_spec_slot);
+                    break;
+                case torch::kHalf:
+                    commitDeferredGdnConvKernel<__half><<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
+                                                                                                num_layers,
+                                                                                                max_dim_ctas,
+                                                                                                accept_ptr,
+                                                                                                seq_p1_ptr,
+                                                                                                bm_ptr,
+                                                                                                bm_stride,
+                                                                                                bm_width,
+                                                                                                seq_size_per_block,
+                                                                                                min_valid_block_id,
+                                                                                                write_to_spec_slot);
+                    break;
+                case torch::kFloat32:
+                    commitDeferredGdnConvKernel<float><<<conv_grid, kConvThreads, 0, stream>>>(descs_dev,
+                                                                                               num_layers,
+                                                                                               max_dim_ctas,
+                                                                                               accept_ptr,
+                                                                                               seq_p1_ptr,
+                                                                                               bm_ptr,
+                                                                                               bm_stride,
+                                                                                               bm_width,
+                                                                                               seq_size_per_block,
+                                                                                               min_valid_block_id,
+                                                                                               write_to_spec_slot);
+                    break;
+                default:
+                    RTP_LLM_CHECK_WITH_INFO(
+                        false, "invokeCommitDeferredGdnState unsupported conv_dtype=%d", static_cast<int>(conv_dtype));
+            }
         }
     }
 }

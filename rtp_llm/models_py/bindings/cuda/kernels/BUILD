@@ -161,6 +161,18 @@ cc_library(
 )
 
 cc_library(
+    name = "nvlink_fused_ar_norm_quant",
+    srcs = ["nvlink_fused_ar_norm_quant.cu"],
+    hdrs = ["nvlink_fused_ar_norm_quant.h"],
+    deps = [
+        "@local_config_cuda//cuda:cuda_headers",
+        "@local_config_cuda//cuda:cudart",
+    ] + torch_deps(),
+    copts = cuda_copts(),
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
     name = "draft_embed_norm_quant",
     srcs = ["draft_embed_norm_quant.cu"],
     hdrs = ["draft_embed_norm_quant.h"],

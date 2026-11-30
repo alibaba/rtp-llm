@@ -3,6 +3,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/util/Float8_e4m3fn.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -33,9 +34,7 @@ __device__ __forceinline__ void pdl_trigger_launch_completion() {
 }  // namespace
 
 template<int THREADS_PER_SUBWARP>
-__device__ __forceinline__ float GroupReduceMax(float val, const int tid) {
-    unsigned mask = 0xffffffff;
-
+__device__ __forceinline__ float GroupReduceMax(float val, const unsigned mask) {
     static_assert((THREADS_PER_SUBWARP & (THREADS_PER_SUBWARP - 1)) == 0 && THREADS_PER_SUBWARP <= 16
                       && THREADS_PER_SUBWARP >= 1,
                   "THREADS_PER_SUBWARP must be 1, 2, 4, 8, or 16");
@@ -165,44 +164,42 @@ struct NaiveScheduler {
                                     int&  subwarps_per_block,
                                     dim3& grid,
                                     dim3& block) {
-        subwarps_per_block = ([=]() -> int {
-            if (num_groups % 16 == 0) {
-                return 16;
-            } else if (num_groups % 8 == 0) {
-                return 8;
-            } else if (num_groups % 4 == 0) {
-                return 4;
-            } else if (num_groups % 2 == 0) {
-                return 2;
-            }
-            return 1;
-        })();
-        grid               = dim3(num_groups / subwarps_per_block);
-        block              = dim3(subwarps_per_block * threads_per_subwarp);
+        (void)num_local_experts;
+        (void)hidden_dim_num_groups;
+        subwarps_per_block = static_cast<int>(std::min<int64_t>(16, std::max<int64_t>(1, num_groups)));
+        grid = dim3(
+            static_cast<unsigned int>((static_cast<int64_t>(num_groups) + subwarps_per_block - 1) / subwarps_per_block));
+        block = dim3(static_cast<unsigned int>(subwarps_per_block * threads_per_subwarp));
     }
 
     template<bool FUSE_SILU_AND_MUL, int GROUP_SIZE, int THREADS_PER_SUBWARP, typename FUNC>
     __device__ __forceinline__ static void execute(const int      subwarps_per_block,
                                                    const int      hidden_dim_num_groups,
+                                                   const int      num_groups,
                                                    const int32_t* masked_m,
                                                    const int      num_tokens_per_expert,
                                                    FUNC           fn) {
+        (void)masked_m;
         constexpr int expert_idx = 0;
 
         const int64_t subwarp_id = threadIdx.x / THREADS_PER_SUBWARP;
         const int     lane_id    = threadIdx.x % THREADS_PER_SUBWARP;
 
-        const int64_t block_group_id = blockIdx.x * subwarps_per_block;
+        const int64_t block_group_id = static_cast<int64_t>(blockIdx.x) * subwarps_per_block;
         const int64_t group_id       = block_group_id + subwarp_id;
+        if (group_id >= num_groups) {
+            return;
+        }
+        const unsigned active_mask = __activemask();
 
         int64_t input_group_start_offset;
         if constexpr (!FUSE_SILU_AND_MUL) {
             input_group_start_offset = group_id * GROUP_SIZE;
         }
 
-        const int token_idx = group_id / hidden_dim_num_groups;
+        const int token_idx = static_cast<int>(group_id / hidden_dim_num_groups);
         // At the hidden_size dimension, we are handling idx-th group
-        const int hidden_dim_group_idx = group_id % hidden_dim_num_groups;
+        const int hidden_dim_group_idx = static_cast<int>(group_id % hidden_dim_num_groups);
 
         if constexpr (FUSE_SILU_AND_MUL) {
             const int hidden_size    = hidden_dim_num_groups * GROUP_SIZE;
@@ -211,7 +208,7 @@ struct NaiveScheduler {
         }
 
         pdl_grid_dependency_sync();
-        fn(expert_idx, token_idx, hidden_dim_group_idx, lane_id, input_group_start_offset);
+        fn(expert_idx, token_idx, hidden_dim_group_idx, lane_id, input_group_start_offset, active_mask);
     }
 };
 
@@ -227,6 +224,7 @@ struct MaskedLayoutScheduler {
                                     int&  subwarps_per_block,
                                     dim3& grid,
                                     dim3& block) {
+        (void)num_groups;
         subwarps_per_block = SUBWARPS_PER_BLOCK;
         TORCH_CHECK(hidden_dim_num_groups % subwarps_per_block == 0);
         grid  = dim3(hidden_dim_num_groups / subwarps_per_block, TOKEN_DIM_BLOCK_NUM_PER_EXPERT, num_local_experts);
@@ -236,9 +234,12 @@ struct MaskedLayoutScheduler {
     template<bool FUSE_SILU_AND_MUL, int GROUP_SIZE, int THREADS_PER_SUBWARP, typename FUNC>
     __device__ __forceinline__ static void execute(const int      subwarps_per_block,
                                                    const int      hidden_dim_num_groups,
+                                                   const int      num_groups,
                                                    const int32_t* masked_m,
                                                    const int      num_tokens_per_expert,
                                                    FUNC           fn) {
+        (void)subwarps_per_block;
+        (void)num_groups;
         const int64_t subwarp_id = threadIdx.x / THREADS_PER_SUBWARP;
         const int     lane_id    = threadIdx.x % THREADS_PER_SUBWARP;
 
@@ -255,7 +256,7 @@ struct MaskedLayoutScheduler {
             const int     hidden_size              = hidden_dim_num_groups * GROUP_SIZE;
             const int64_t input_group_start_offset = compute_input_group_start_offset<FUSE_SILU_AND_MUL>(
                 expert_idx, token_idx, hidden_dim_group_idx, hidden_size, num_tokens_per_expert, GROUP_SIZE);
-            fn(expert_idx, token_idx, hidden_dim_group_idx, lane_id, input_group_start_offset);
+            fn(expert_idx, token_idx, hidden_dim_group_idx, lane_id, input_group_start_offset, 0xffffffffu);
         }
     }
 };
@@ -276,6 +277,7 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
                                                   const int32_t* __restrict__ masked_m,
                                                   const int   subwarps_per_block,
                                                   const int   hidden_dim_num_groups,
+                                                  const int   num_groups,
                                                   const float eps,
                                                   // TODO can this be removed?
                                                   const int scale_expert_stride,
@@ -288,13 +290,15 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
     SCHEDULER::execute<FUSE_SILU_AND_MUL, GROUP_SIZE, THREADS_PER_SUBWARP>(
         subwarps_per_block,
         hidden_dim_num_groups,
+        num_groups,
         masked_m,
         num_tokens_per_expert,
-        [&](const int     expert_idx,
-            const int     token_idx,
-            const int     hidden_dim_group_idx,
-            const int     lane_id,
-            const int64_t input_group_start_offset) {
+        [&](const int      expert_idx,
+            const int      token_idx,
+            const int      hidden_dim_group_idx,
+            const int      lane_id,
+            const int64_t  input_group_start_offset,
+            const unsigned active_mask) {
             constexpr uint32_t INPUT_PRIMARY_VEC_SIZE  = INPUT_PRIMARY_VEC_NUM_BYTES / sizeof(T);
             constexpr uint32_t INPUT_PRIMARY_INT4_SIZE = INPUT_PRIMARY_VEC_NUM_BYTES / sizeof(int4);
 
@@ -394,7 +398,7 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
                 local_absmax  = fmaxf(local_absmax, abs_val);
             }
 
-            local_absmax = GroupReduceMax<THREADS_PER_SUBWARP>(local_absmax, lane_id);
+            local_absmax = GroupReduceMax<THREADS_PER_SUBWARP>(local_absmax, active_mask);
 
             float y_scale, y_scale_inv;
             if constexpr (PRESERVE_SILU_MUL_ROUNDING) {
@@ -459,16 +463,16 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
     pdl_trigger_launch_completion();
 }
 
-template<int WARPS_PER_BLOCK>
+template<int WARPS_PER_BLOCK, bool SCALE_UE8M0>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
-    fused_silu_mul_quant_fp8_ue8m0_kernel(const __nv_bfloat16* __restrict__ input,
-                                          c10::Float8_e4m3fn* __restrict__ output_q,
-                                          uint32_t* __restrict__ output_s,
-                                          const int64_t num_warps,
-                                          const int     K,
-                                          const int     scale_cols,
-                                          const int64_t aligned_M,
-                                          const float   eps) {
+    fused_silu_mul_quant_fp8_kernel(const __nv_bfloat16* __restrict__ input,
+                                    c10::Float8_e4m3fn* __restrict__ output_q,
+                                    void* __restrict__ output_s,
+                                    const int64_t num_warps,
+                                    const int     K,
+                                    const int     scale_cols,
+                                    const int64_t aligned_M,
+                                    const float   eps) {
     const int64_t warp_id = static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + (threadIdx.x >> 5);
     if (warp_id >= num_warps) {
         return;
@@ -485,10 +489,12 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
     const int  group_col    = scale_col * 4 + subwarp_in_warp;
     const bool valid_group  = group_col < num_k_groups;
 
-    uint32_t             exp_biased = 0u;
-    int64_t              out_offset = 0;
-    __nv_bfloat162       act_bf2[8];
-    float                y_scale = 0.0f;
+    [[maybe_unused]] uint32_t exp_biased = 0u;
+    int64_t                   out_offset = 0;
+    __nv_bfloat162            act_bf2[8];
+    float                     y_scale      = 0.0f;
+    [[maybe_unused]] float    s_inv        = 1.0f;
+    float                     local_absmax = eps;
 
     pdl_grid_dependency_sync();
 
@@ -515,8 +521,6 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
         std::memcpy(gate_bf2, gate_i4, sizeof(gate_bf2));
         std::memcpy(up_bf2, up_i4, sizeof(up_bf2));
 
-        float local_absmax = eps;
-
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const float2 g2 = __bfloat1622float2(gate_bf2[p]);
@@ -530,25 +534,36 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
             local_absmax             = fmaxf(local_absmax, fabsf(f2.x));
             local_absmax             = fmaxf(local_absmax, fabsf(f2.y));
         }
-
-        local_absmax = GroupReduceMax<8>(local_absmax, lane_id);
-
-        // Preserve exact local_absmax / 448.0f division at power-of-2 boundaries, then
-        // extract IEEE-754 ceil(log2(s_raw)) and exact power-of-2 reciprocal without SFU ops.
-        const float    s_raw  = fmaxf(local_absmax / 448.0f, 1e-10f);
-        const uint32_t s_bits = __float_as_uint(s_raw);
-        exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
-        exp_biased            = exp_biased < 254u ? exp_biased : 254u;
-
-        y_scale = __uint_as_float((254u - exp_biased) << 23);
     }
 
-    // Pack the 4 subwarps' UE8M0 scale bytes into one uint32_t and emit one 32-bit store.
-    // Out-of-bounds subwarps keep exp_biased = 0 so trailing packed bytes are deterministically zero.
-    const uint32_t pair   = exp_biased | (__shfl_xor_sync(0xffffffff, exp_biased, 8) << 8);
-    const uint32_t packed = pair | (__shfl_xor_sync(0xffffffff, pair, 16) << 16);
-    if (lane_in_warp == 0) {
-        output_s[static_cast<int64_t>(scale_col) * aligned_M + token_idx] = packed;
+    local_absmax = GroupReduceMax<8>(local_absmax, 0xffffffffu);
+
+    if (valid_group) {
+        if constexpr (SCALE_UE8M0) {
+            // Preserve exact local_absmax / 448.0f division at power-of-2 boundaries, then
+            // extract IEEE-754 ceil(log2(s_raw)) and exact power-of-2 reciprocal without SFU ops.
+            const float    s_raw  = fmaxf(local_absmax / 448.0f, 1e-10f);
+            const uint32_t s_bits = __float_as_uint(s_raw);
+            exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+            exp_biased            = exp_biased < 254u ? exp_biased : 254u;
+
+            y_scale = __uint_as_float((254u - exp_biased) << 23);
+        } else {
+            s_inv = fmaxf(local_absmax, fmaxf(eps, 1e-30f)) / 448.0f;
+            if (lane_id == 0) {
+                static_cast<float*>(output_s)[static_cast<int64_t>(group_col) * aligned_M + token_idx] = s_inv;
+            }
+        }
+    }
+
+    if constexpr (SCALE_UE8M0) {
+        // Pack the 4 subwarps' UE8M0 scale bytes into one uint32_t and emit one 32-bit store.
+        // Out-of-bounds subwarps keep exp_biased = 0 so trailing packed bytes are deterministically zero.
+        const uint32_t pair   = exp_biased | (__shfl_xor_sync(0xffffffff, exp_biased, 8) << 8);
+        const uint32_t packed = pair | (__shfl_xor_sync(0xffffffff, pair, 16) << 16);
+        if (lane_in_warp == 0) {
+            static_cast<uint32_t*>(output_s)[static_cast<int64_t>(scale_col) * aligned_M + token_idx] = packed;
+        }
     }
 
     if (valid_group) {
@@ -558,7 +573,12 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const float2 f2 = __bfloat1622float2(act_bf2[p]);
-            float2       q2 = fmul2_rn(f2, y_scale_2);
+            float2       q2;
+            if constexpr (SCALE_UE8M0) {
+                q2 = fmul2_rn(f2, y_scale_2);
+            } else {
+                q2 = {f2.x / s_inv, f2.y / s_inv};
+            }
             q2.x            = fminf(fmaxf(q2.x, -448.0f), 448.0f);
             q2.y            = fminf(fmaxf(q2.y, -448.0f), 448.0f);
             out_fp8x2[p]    = __nv_cvt_float2_to_fp8x2(q2, __NV_SATFINITE, __NV_E4M3);
@@ -572,26 +592,27 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
     pdl_trigger_launch_completion();
 }
 
-inline void launch_fused_silu_mul_quant_fp8_ue8m0(const __nv_bfloat16* input,
-                                                  c10::Float8_e4m3fn*  output_q,
-                                                  uint32_t*            output_s,
-                                                  int64_t              M,
-                                                  int                  K,
-                                                  int64_t              aligned_M,
-                                                  float                eps,
-                                                  cudaStream_t         stream) {
+template<bool SCALE_UE8M0>
+inline void launch_fused_silu_mul_quant_fp8(const __nv_bfloat16* input,
+                                            c10::Float8_e4m3fn*  output_q,
+                                            void*                output_s,
+                                            int64_t              M,
+                                            int                  K,
+                                            int64_t              aligned_M,
+                                            float                eps,
+                                            cudaStream_t         stream) {
     if (M <= 0) {
         return;
     }
     const int     num_k_groups = K / 128;
     const int     scale_cols   = (num_k_groups + 3) / 4;
-    const int64_t num_warps  = M * scale_cols;
+    const int64_t num_warps    = M * scale_cols;
 
     auto launch = [&](auto warps_tag) {
         constexpr int WARPS_PER_BLOCK = decltype(warps_tag)::value;
         const int64_t blocks          = (num_warps + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
         TORCH_CHECK(blocks <= std::numeric_limits<int>::max(), "grid blocks exceed int32 range");
-        LAUNCH_KERNEL_WITH_PDL((fused_silu_mul_quant_fp8_ue8m0_kernel<WARPS_PER_BLOCK>),
+        LAUNCH_KERNEL_WITH_PDL((fused_silu_mul_quant_fp8_kernel<WARPS_PER_BLOCK, SCALE_UE8M0>),
                                static_cast<unsigned int>(blocks),
                                WARPS_PER_BLOCK * 32,
                                0,
@@ -655,19 +676,21 @@ void sgl_per_token_group_quant_8bit_v2(
     const int  scale_hidden_stride   = static_cast<int>(output_s.stride(-1));
 
     if (preserve_silu_mul_rounding) {
-        TORCH_CHECK(fuse_silu_and_mul && !masked_layout && scale_ue8m0 && is_column_major,
-                    "Dense SiLU quant requires unmasked fused activation and column-major UE8M0 scales");
+        TORCH_CHECK(fuse_silu_and_mul && !masked_layout && is_column_major,
+                    "Dense SiLU quant requires unmasked fused activation and column-major scales");
         TORCH_CHECK(input.scalar_type() == at::ScalarType::BFloat16 && input.dim() == 2 && group_size == 128,
                     "Dense SiLU quant requires BF16 [tokens, 2 * hidden] and group_size=128");
         TORCH_CHECK(dst_type == at::ScalarType::Float8_e4m3fn && output_q.dim() == 2
                         && output_q.size(0) == input.size(0) && output_q.size(1) * 2 == input.size(1)
                         && output_q.size(1) % 128 == 0,
                     "Dense SiLU quant requires FP8 [tokens, hidden] and hidden divisible by 128");
-        TORCH_CHECK(output_s.scalar_type() == at::ScalarType::Int && output_s.size(0) == input.size(0)
-                        && output_s.size(1) == (hidden_dim_num_groups + 3) / 4 && output_s.stride(0) == 1
+        const int64_t expected_scale_cols  = scale_ue8m0 ? ((hidden_dim_num_groups + 3) / 4) : hidden_dim_num_groups;
+        const auto    expected_scale_dtype = scale_ue8m0 ? at::ScalarType::Int : at::ScalarType::Float;
+        TORCH_CHECK(output_s.scalar_type() == expected_scale_dtype && output_s.size(0) == input.size(0)
+                        && output_s.size(1) == expected_scale_cols && output_s.stride(0) == 1
                         && output_s.stride(1) == (input.size(0) + 3) / 4 * 4 && output_s.device() == input.device()
                         && output_q.device() == input.device(),
-                    "Dense SiLU quant requires TMA-aligned packed UE8M0 scales on the input device");
+                    "Dense SiLU quant requires TMA-aligned column-major scales on the input device");
         CHECK_EQ(DtypeInfo<c10::Float8_e4m3fn>::MIN, min_8bit);
         CHECK_EQ(DtypeInfo<c10::Float8_e4m3fn>::MAX, max_8bit);
         TORCH_CHECK(reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16 == 0,
@@ -676,14 +699,25 @@ void sgl_per_token_group_quant_8bit_v2(
         const int64_t M         = input.size(0);
         const int     K         = static_cast<int>(output_q.size(1));
         const int64_t aligned_M = (M + 3) / 4 * 4;
-        launch_fused_silu_mul_quant_fp8_ue8m0(static_cast<const __nv_bfloat16*>(input.data_ptr()),
-                                              static_cast<c10::Float8_e4m3fn*>(output_q.data_ptr()),
-                                              static_cast<uint32_t*>(output_s.data_ptr()),
-                                              M,
-                                              K,
-                                              aligned_M,
-                                              static_cast<float>(eps),
-                                              stream);
+        if (scale_ue8m0) {
+            launch_fused_silu_mul_quant_fp8<true>(static_cast<const __nv_bfloat16*>(input.data_ptr()),
+                                                  static_cast<c10::Float8_e4m3fn*>(output_q.data_ptr()),
+                                                  output_s.data_ptr(),
+                                                  M,
+                                                  K,
+                                                  aligned_M,
+                                                  static_cast<float>(eps),
+                                                  stream);
+        } else {
+            launch_fused_silu_mul_quant_fp8<false>(static_cast<const __nv_bfloat16*>(input.data_ptr()),
+                                                   static_cast<c10::Float8_e4m3fn*>(output_q.data_ptr()),
+                                                   output_s.data_ptr(),
+                                                   M,
+                                                   K,
+                                                   aligned_M,
+                                                   static_cast<float>(eps),
+                                                   stream);
+        }
         return;
     }
 
@@ -710,6 +744,7 @@ void sgl_per_token_group_quant_8bit_v2(
                                static_cast<int32_t*>(masked_m.has_value() ? masked_m->data_ptr() : 0),                 \
                                subwarps_per_block,                                                                     \
                                hidden_dim_num_groups,                                                                  \
+                               num_groups,                                                                             \
                                static_cast<float>(eps),                                                                \
                                scale_expert_stride,                                                                    \
                                scale_hidden_stride,                                                                    \
@@ -795,8 +830,9 @@ void sgl_per_token_group_quant_8bit_v2(
 #undef LAUNCH_KERNEL_INNER
 }
 
-std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m0_cuda(const at::Tensor& gate_up,
-                                                                                       double            eps) {
+std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_cuda(const at::Tensor& gate_up,
+                                                                                 double            eps,
+                                                                                 bool              scale_ue8m0) {
     CHECK_INPUT(gate_up);
     TORCH_CHECK(gate_up.scalar_type() == at::ScalarType::BFloat16 && gate_up.dim() == 2 && gate_up.size(1) > 0
                     && gate_up.size(1) % 256 == 0,
@@ -811,26 +847,43 @@ std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m
                 "Dense SiLU quant requires 16-byte aligned input");
 
     const int     hidden_dim_num_groups = K / 128;
-    const int     scale_cols            = (hidden_dim_num_groups + 3) / 4;
+    const int     scale_cols            = scale_ue8m0 ? ((hidden_dim_num_groups + 3) / 4) : hidden_dim_num_groups;
     const int64_t aligned_M             = (M + 3) / 4 * 4;
+    const auto    scale_dtype           = scale_ue8m0 ? at::ScalarType::Int : at::ScalarType::Float;
 
     at::Tensor x_q     = at::empty({M, K}, gate_up.options().dtype(at::ScalarType::Float8_e4m3fn));
-    at::Tensor x_s_buf = at::empty({scale_cols, aligned_M}, gate_up.options().dtype(at::ScalarType::Int));
+    at::Tensor x_s_buf = at::empty({scale_cols, aligned_M}, gate_up.options().dtype(scale_dtype));
     at::Tensor x_s     = x_s_buf.as_strided({M, scale_cols}, {1, M > 0 ? aligned_M : 1});
 
     if (M > 0) {
         cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-        launch_fused_silu_mul_quant_fp8_ue8m0(static_cast<const __nv_bfloat16*>(gate_up.data_ptr()),
-                                              static_cast<c10::Float8_e4m3fn*>(x_q.data_ptr()),
-                                              static_cast<uint32_t*>(x_s_buf.data_ptr()),
-                                              M,
-                                              K,
-                                              aligned_M,
-                                              static_cast<float>(eps),
-                                              stream);
+        if (scale_ue8m0) {
+            launch_fused_silu_mul_quant_fp8<true>(static_cast<const __nv_bfloat16*>(gate_up.data_ptr()),
+                                                  static_cast<c10::Float8_e4m3fn*>(x_q.data_ptr()),
+                                                  x_s_buf.data_ptr(),
+                                                  M,
+                                                  K,
+                                                  aligned_M,
+                                                  static_cast<float>(eps),
+                                                  stream);
+        } else {
+            launch_fused_silu_mul_quant_fp8<false>(static_cast<const __nv_bfloat16*>(gate_up.data_ptr()),
+                                                   static_cast<c10::Float8_e4m3fn*>(x_q.data_ptr()),
+                                                   x_s_buf.data_ptr(),
+                                                   M,
+                                                   K,
+                                                   aligned_M,
+                                                   static_cast<float>(eps),
+                                                   stream);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 
     return std::make_tuple(std::move(x_q), std::move(x_s));
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m0_cuda(const at::Tensor& gate_up,
+                                                                                       double            eps) {
+    return fused_silu_mul_per_token_group_quant_fp8_cuda(gate_up, eps, true);
 }
 }  // namespace rtp_llm

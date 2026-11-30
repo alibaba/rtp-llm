@@ -122,6 +122,13 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("gate_up"),
                   py::arg("eps") = 1e-4);
 
+    rtp_ops_m.def("fused_silu_mul_per_token_group_quant_fp8",
+                  &fused_silu_mul_per_token_group_quant_fp8,
+                  "Fused SiLU+mul and blockwise FP8 quantization (FP32 or UE8M0 scales)",
+                  py::arg("gate_up"),
+                  py::arg("eps")         = 1e-4,
+                  py::arg("scale_ue8m0") = false);
+
     rtp_ops_m.def("rms_res_norm_ue8m0_quant",
                   &torch_ext::rms_res_norm_ue8m0_quant,
                   "Fused residual add + RMSNorm + UE8M0 blockwise FP8 quantization",
@@ -130,6 +137,16 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("weight"),
                   py::arg("eps")         = 1e-6,
                   py::arg("return_bf16") = false);
+
+    rtp_ops_m.def("rms_res_norm_fp8_quant",
+                  &torch_ext::rms_res_norm_fp8_quant,
+                  "Fused residual add + RMSNorm + blockwise FP8 quantization (FP32 or UE8M0 scales)",
+                  py::arg("hidden_states"),
+                  py::arg("residual")    = py::none(),
+                  py::arg("weight"),
+                  py::arg("eps")         = 1e-6,
+                  py::arg("return_bf16") = false,
+                  py::arg("scale_ue8m0") = false);
 
     rtp_ops_m.def("rms_norm_gated_ue8m0_quant",
                   &torch_ext::rms_norm_gated_ue8m0_quant,
@@ -140,6 +157,17 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("eps")        = 1e-6,
                   py::arg("has_norm")   = true,
                   py::arg("is_sigmoid") = false);
+
+    rtp_ops_m.def("rms_norm_gated_fp8_quant",
+                  &torch_ext::rms_norm_gated_fp8_quant,
+                  "Fused RMSNorm + gated activation + blockwise FP8 quantization (FP32 or UE8M0 scales)",
+                  py::arg("x"),
+                  py::arg("gate"),
+                  py::arg("weight")      = py::none(),
+                  py::arg("eps")         = 1e-6,
+                  py::arg("has_norm")    = true,
+                  py::arg("is_sigmoid")  = false,
+                  py::arg("scale_ue8m0") = false);
 
     rtp_ops_m.def("embedding",
                   &embedding,

@@ -296,29 +296,25 @@ __device__ __forceinline__ void writeUe8m0ScaleByte(uint32_t* __restrict__ outpu
     }
 }
 
-template<typename ValT, bool OUTPUT_UE8M0, bool IS_SIGMOID>
-__device__ __forceinline__ void normGatedEpilogueWarpVec4(const float* __restrict__ s_o,
-                                                          const float4 z4,
-                                                          const float* __restrict__ s_w,
-                                                          c10::Float8_e4m3fn* __restrict__ output_q,
-                                                          uint32_t* __restrict__ output_s,
-                                                          ValT* __restrict__ output_y,
-                                                          int64_t stride_q_row,
-                                                          int64_t stride_y_row,
-                                                          int64_t aligned_M,
-                                                          int64_t row_t,
-                                                          int32_t hv,
-                                                          int32_t HV,
-                                                          float   norm_eps,
-                                                          float   quant_eps,
-                                                          int32_t lane) {
-    const float4 o4 = reinterpret_cast<const float4*>(s_o)[lane];
-    float        sum_sq =
-        fmaf(o4.x, o4.x, fmaf(o4.y, o4.y, fmaf(o4.z, o4.z, o4.w * o4.w)));
+template<typename ValT, int QUANT_MODE, bool IS_SIGMOID>
+__device__ __forceinline__ void normGatedEpilogueValsWarpVec4(const float4 o4,
+                                                              const float4 z4,
+                                                              const float4 w4,
+                                                              c10::Float8_e4m3fn* __restrict__ output_q,
+                                                              void* __restrict__ output_s,
+                                                              ValT* __restrict__ output_y,
+                                                              int64_t stride_q_row,
+                                                              int64_t stride_y_row,
+                                                              int64_t aligned_M,
+                                                              int64_t row_t,
+                                                              int32_t hv,
+                                                              int32_t HV,
+                                                              float   norm_eps,
+                                                              float   quant_eps,
+                                                              int32_t lane) {
+    float sum_sq     = fmaf(o4.x, o4.x, fmaf(o4.y, o4.y, fmaf(o4.z, o4.z, o4.w * o4.w)));
     sum_sq           = warpReduceSum(sum_sq);
     const float rstd = rsqrtf(fmaf(sum_sq, 1.0f / static_cast<float>(kDim), norm_eps));
-
-    const float4 w4 = reinterpret_cast<const float4*>(s_w)[lane];
 
     const float act0 = IS_SIGMOID ? fast_sigmoid(z4.x) : fast_silu(z4.x);
     const float act1 = IS_SIGMOID ? fast_sigmoid(z4.y) : fast_silu(z4.y);
@@ -332,41 +328,140 @@ __device__ __forceinline__ void normGatedEpilogueWarpVec4(const float* __restric
 
     const int64_t col_off = static_cast<int64_t>(hv) * kDim + lane * kColsPerLane;
 
-    if constexpr (OUTPUT_UE8M0) {
+    if constexpr (QUANT_MODE != 0) {
+        (void)output_y;
+        (void)stride_y_row;
         const __nv_bfloat162 ybf0 = __float22bfloat162_rn(make_float2(y0, y1));
         const __nv_bfloat162 ybf1 = __float22bfloat162_rn(make_float2(y2, y3));
         const float2         yf0  = __bfloat1622float2(ybf0);
         const float2         yf1  = __bfloat1622float2(ybf1);
 
-        float local_absmax = fmaxf(quant_eps, fmaxf(fmaxf(fabsf(yf0.x), fabsf(yf0.y)), fmaxf(fabsf(yf1.x), fabsf(yf1.y))));
+        const float local_absmax =
+            fmaxf(quant_eps, fmaxf(fmaxf(fabsf(yf0.x), fabsf(yf0.y)), fmaxf(fabsf(yf1.x), fabsf(yf1.y))));
         const float absmax = warpReduceMax(local_absmax);
 
-        const float    s_raw      = fmaxf(absmax * (1.0f / 448.0f), 1e-10f);
-        const uint32_t s_bits     = __float_as_uint(s_raw);
-        uint32_t       exp_biased = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
-        if (exp_biased >= 254u) {
-            exp_biased = 254u;
+        float inv_scale;
+        if constexpr (QUANT_MODE == 1) {
+            const float    s_raw      = fmaxf(absmax * (1.0f / 448.0f), 1e-10f);
+            const uint32_t s_bits     = __float_as_uint(s_raw);
+            uint32_t       exp_biased = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+            if (exp_biased >= 254u) {
+                exp_biased = 254u;
+            }
+            const uint32_t s_ue8m0_bits = exp_biased << 23;
+            inv_scale                   = 1.0f / __uint_as_float(s_ue8m0_bits);
+            if (lane == 0) {
+                writeUe8m0ScaleByte(static_cast<uint32_t*>(output_s), aligned_M, row_t, hv, HV, exp_biased);
+            }
+        } else {
+            (void)HV;
+            const float s_inv = fmaxf(absmax, quant_eps) / 448.0f;
+            inv_scale         = 1.0f / s_inv;
+            if (lane == 0) {
+                static_cast<float*>(output_s)[static_cast<int64_t>(hv) * aligned_M + row_t] = s_inv;
+            }
         }
-        const uint32_t s_ue8m0_bits = exp_biased << 23;
-        const float    inv_scale    = 1.0f / __uint_as_float(s_ue8m0_bits);
 
-        const __nv_fp8x2_e4m3 q01(make_float2(yf0.x * inv_scale, yf0.y * inv_scale));
-        const __nv_fp8x2_e4m3 q23(make_float2(yf1.x * inv_scale, yf1.y * inv_scale));
+        const float2          q01_in = make_float2(fminf(fmaxf(yf0.x * inv_scale, -448.0f), 448.0f),
+                                          fminf(fmaxf(yf0.y * inv_scale, -448.0f), 448.0f));
+        const float2          q23_in = make_float2(fminf(fmaxf(yf1.x * inv_scale, -448.0f), 448.0f),
+                                          fminf(fmaxf(yf1.y * inv_scale, -448.0f), 448.0f));
+        const __nv_fp8x2_e4m3 q01(q01_in);
+        const __nv_fp8x2_e4m3 q23(q23_in);
         const uint32_t        q4 = static_cast<uint32_t>(q01.__x) | (static_cast<uint32_t>(q23.__x) << 16);
 
         *reinterpret_cast<uint32_t*>(output_q + row_t * stride_q_row + col_off) = q4;
-        if (lane == 0) {
-            writeUe8m0ScaleByte(output_s, aligned_M, row_t, hv, HV, exp_biased);
-        }
     } else {
+        (void)output_q;
+        (void)output_s;
+        (void)stride_q_row;
+        (void)aligned_M;
+        (void)HV;
+        (void)quant_eps;
         const float yv[4] = {y0, y1, y2, y3};
         storeVec4FromFloat(output_y + row_t * stride_y_row + col_off, yv);
     }
 }
 
-template<typename ValT, bool OUTPUT_UE8M0>
+template<typename ValT, int QUANT_MODE, bool IS_SIGMOID>
+__device__ __forceinline__ void normGatedEpilogueWarpVec4(const float* __restrict__ s_o,
+                                                          const float4 z4,
+                                                          const float* __restrict__ s_w,
+                                                          c10::Float8_e4m3fn* __restrict__ output_q,
+                                                          void* __restrict__ output_s,
+                                                          ValT* __restrict__ output_y,
+                                                          int64_t stride_q_row,
+                                                          int64_t stride_y_row,
+                                                          int64_t aligned_M,
+                                                          int64_t row_t,
+                                                          int32_t hv,
+                                                          int32_t HV,
+                                                          float   norm_eps,
+                                                          float   quant_eps,
+                                                          int32_t lane) {
+    const float4 o4 = reinterpret_cast<const float4*>(s_o)[lane];
+    const float4 w4 = reinterpret_cast<const float4*>(s_w)[lane];
+    normGatedEpilogueValsWarpVec4<ValT, QUANT_MODE, IS_SIGMOID>(o4,
+                                                                z4,
+                                                                w4,
+                                                                output_q,
+                                                                output_s,
+                                                                output_y,
+                                                                stride_q_row,
+                                                                stride_y_row,
+                                                                aligned_M,
+                                                                row_t,
+                                                                hv,
+                                                                HV,
+                                                                norm_eps,
+                                                                quant_eps,
+                                                                lane);
+}
+
+template<typename ValT, int QUANT_MODE>
+__device__ __forceinline__ void zeroOutputsRowWarp(c10::Float8_e4m3fn* __restrict__ output_q,
+                                                   void* __restrict__ output_s,
+                                                   ValT* __restrict__ output_y,
+                                                   int64_t stride_q_row,
+                                                   int64_t stride_y_row,
+                                                   int64_t aligned_M,
+                                                   int64_t row_t,
+                                                   int32_t hv,
+                                                   int32_t HV,
+                                                   float   quant_eps,
+                                                   int32_t lane) {
+    const int64_t col_off = static_cast<int64_t>(hv) * kDim + lane * kColsPerLane;
+    if constexpr (QUANT_MODE == 1) {
+        (void)output_y;
+        (void)stride_y_row;
+        const uint32_t zero_exp = (lane == 0) ? computeUe8m0ZeroExp(quant_eps) : 0u;
+        *reinterpret_cast<uint32_t*>(output_q + row_t * stride_q_row + col_off) = 0u;
+        if (lane == 0) {
+            writeUe8m0ScaleByte(static_cast<uint32_t*>(output_s), aligned_M, row_t, hv, HV, zero_exp);
+        }
+    } else if constexpr (QUANT_MODE == 2) {
+        (void)output_y;
+        (void)stride_y_row;
+        (void)HV;
+        *reinterpret_cast<uint32_t*>(output_q + row_t * stride_q_row + col_off) = 0u;
+        if (lane == 0) {
+            static_cast<float*>(output_s)[static_cast<int64_t>(hv) * aligned_M + row_t] = quant_eps / 448.0f;
+        }
+    } else {
+        (void)output_q;
+        (void)output_s;
+        (void)stride_q_row;
+        (void)aligned_M;
+        (void)HV;
+        (void)quant_eps;
+        const float zeros[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        storeVec4FromFloat(output_y + row_t * stride_y_row + col_off, zeros);
+    }
+}
+
+template<typename ValT, int QUANT_MODE>
 __device__ __forceinline__ void zeroOutputsWarp(c10::Float8_e4m3fn* __restrict__ output_q,
-                                                uint32_t* __restrict__ output_s,
+                                                void* __restrict__ output_s,
                                                 ValT* __restrict__ output_y,
                                                 int64_t stride_q_row,
                                                 int64_t stride_y_row,
@@ -377,22 +472,18 @@ __device__ __forceinline__ void zeroOutputsWarp(c10::Float8_e4m3fn* __restrict__
                                                 int32_t HV,
                                                 float   quant_eps,
                                                 int32_t lane) {
-    const int64_t col_off = static_cast<int64_t>(hv) * kDim + lane * kColsPerLane;
-    if constexpr (OUTPUT_UE8M0) {
-        const uint32_t zero_exp = (lane == 0) ? computeUe8m0ZeroExp(quant_eps) : 0u;
-        for (int32_t t = 0; t < T; ++t) {
-            const int64_t row_t = static_cast<int64_t>(b) * T + t;
-            *reinterpret_cast<uint32_t*>(output_q + row_t * stride_q_row + col_off) = 0u;
-            if (lane == 0) {
-                writeUe8m0ScaleByte(output_s, aligned_M, row_t, hv, HV, zero_exp);
-            }
-        }
-    } else {
-        const float zeros[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int32_t t = 0; t < T; ++t) {
-            const int64_t row_t = static_cast<int64_t>(b) * T + t;
-            storeVec4FromFloat(output_y + row_t * stride_y_row + col_off, zeros);
-        }
+    for (int32_t t = 0; t < T; ++t) {
+        zeroOutputsRowWarp<ValT, QUANT_MODE>(output_q,
+                                             output_s,
+                                             output_y,
+                                             stride_q_row,
+                                             stride_y_row,
+                                             aligned_M,
+                                             static_cast<int64_t>(b) * T + t,
+                                             hv,
+                                             HV,
+                                             quant_eps,
+                                             lane);
     }
 }
 
@@ -401,7 +492,7 @@ __device__ __forceinline__ void zeroOutputsWarp(c10::Float8_e4m3fn* __restrict__
 // - Overlapped Phase 0: seq_len/block_map, q, k, v, z, a/b, norm_w all fetched in parallel
 // - Streaming __ldcs/__stcs on ssm_states avoids evicting downstream GEMM weights from L2
 // - Only 2 __syncthreads() barriers; warps 1..15 store ssm_states concurrently with warp 0 epilogue
-template<typename StateT, typename ValT, bool OUTPUT_UE8M0, bool IS_SIGMOID, bool DEFER_COMMIT>
+template<typename StateT, typename ValT, int QUANT_MODE, bool IS_SIGMOID, bool DEFER_COMMIT>
 __global__ void __launch_bounds__(kCtaThreads, 2)
     gdnFusedRecurrentNormQuantSingleKernel(const ValT* __restrict__ q,
                                            const ValT* __restrict__ k,
@@ -416,7 +507,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
                                            const int32_t* __restrict__ sequence_lengths,
                                            const void* __restrict__ norm_weight_ptr,
                                            c10::Float8_e4m3fn* __restrict__ output_q,
-                                           uint32_t* __restrict__ output_s,
+                                           void* __restrict__ output_s,
                                            ValT* __restrict__ output_y,
                                            float* __restrict__ stash_k,
                                            ValT* __restrict__ stash_v,
@@ -569,7 +660,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
 
     if (!s_valid_row) {
         if (warp_id == 0) {
-            zeroOutputsWarp<ValT, OUTPUT_UE8M0>(
+            zeroOutputsWarp<ValT, QUANT_MODE>(
                 output_q, output_s, output_y, stride_q_row, stride_y_row, aligned_M, b, 1, hv, HV, quant_eps, lane);
             pdl_trigger_launch_completion();
         }
@@ -618,36 +709,35 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
     const float4 k4    = reinterpret_cast<const float4*>(s_k)[lane];
     const float4 q4    = reinterpret_cast<const float4*>(s_q)[lane];
 
-    float partial_hk[kRowsPerWarp];
+    float partial_work[kRowsPerWarp];
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
         h[r][0] *= exp_g;
         h[r][1] *= exp_g;
         h[r][2] *= exp_g;
         h[r][3] *= exp_g;
-        partial_hk[r] = fmaf(h[r][0], k4.x, fmaf(h[r][1], k4.y, fmaf(h[r][2], k4.z, h[r][3] * k4.w)));
+        partial_work[r] = fmaf(h[r][0], k4.x, fmaf(h[r][1], k4.y, fmaf(h[r][2], k4.z, h[r][3] * k4.w)));
     }
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
-        partial_hk[r] = warpReduceSum(partial_hk[r]);
+        partial_work[r] = warpReduceSum(partial_work[r]);
     }
 
-    float partial_oq[kRowsPerWarp];
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
         const float v_row = s_v[v_base + r];
-        const float dv    = (v_row - partial_hk[r]) * beta;
+        const float dv    = (v_row - partial_work[r]) * beta;
         h[r][0]           = fmaf(dv, k4.x, h[r][0]);
         h[r][1]           = fmaf(dv, k4.y, h[r][1]);
         h[r][2]           = fmaf(dv, k4.z, h[r][2]);
         h[r][3]           = fmaf(dv, k4.w, h[r][3]);
-        partial_oq[r]     = fmaf(h[r][0], q4.x, fmaf(h[r][1], q4.y, fmaf(h[r][2], q4.z, h[r][3] * q4.w)));
+        partial_work[r]   = fmaf(h[r][0], q4.x, fmaf(h[r][1], q4.y, fmaf(h[r][2], q4.z, h[r][3] * q4.w)));
     }
 #pragma unroll
     for (int r = 0; r < kRowsPerWarp; ++r) {
-        partial_oq[r] = warpReduceSum(partial_oq[r]);
+        partial_work[r] = warpReduceSum(partial_work[r]);
         if (lane == 0) {
-            s_o[v_base + r] = partial_oq[r];
+            s_o[v_base + r] = partial_work[r];
         }
     }
 
@@ -655,8 +745,21 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
 
     if (warp_id == 0) {
         const float4 z4 = reinterpret_cast<const float4*>(s_z)[lane];
-        normGatedEpilogueWarpVec4<ValT, OUTPUT_UE8M0, IS_SIGMOID>(
-            s_o, z4, s_w, output_q, output_s, output_y, stride_q_row, stride_y_row, aligned_M, b, hv, HV, norm_eps, quant_eps, lane);
+        normGatedEpilogueWarpVec4<ValT, QUANT_MODE, IS_SIGMOID>(s_o,
+                                                                z4,
+                                                                s_w,
+                                                                output_q,
+                                                                output_s,
+                                                                output_y,
+                                                                stride_q_row,
+                                                                stride_y_row,
+                                                                aligned_M,
+                                                                b,
+                                                                hv,
+                                                                HV,
+                                                                norm_eps,
+                                                                quant_eps,
+                                                                lane);
     }
 
     if constexpr (!DEFER_COMMIT) {
@@ -677,7 +780,8 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
 // - Preloads all T steps of q, k, v, gating across all 16 warps in parallel
 // - Unrolled recurrence with ZERO __syncthreads() between t = 0..T-1
 // - Parallel epilogue across warps 0..T-1 simultaneously
-template<typename StateT, typename ValT, bool OUTPUT_UE8M0, bool IS_SIGMOID, bool DEFER_COMMIT>
+// - Optional CONST_T (> 0) shrinks SMEM and unrolls recurrence to minimize SM90 register/SMEM pressure.
+template<typename StateT, typename ValT, int QUANT_MODE, bool IS_SIGMOID, bool DEFER_COMMIT, int32_t CONST_T = 0>
 __global__ void __launch_bounds__(kCtaThreads, 2)
     gdnFusedRecurrentNormQuantPrefetchKernel(const ValT* __restrict__ q,
                                              const ValT* __restrict__ k,
@@ -692,7 +796,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
                                              const int32_t* __restrict__ sequence_lengths,
                                              const void* __restrict__ norm_weight_ptr,
                                              c10::Float8_e4m3fn* __restrict__ output_q,
-                                             uint32_t* __restrict__ output_s,
+                                             void* __restrict__ output_s,
                                              ValT* __restrict__ output_y,
                                              float* __restrict__ stash_k,
                                              ValT* __restrict__ stash_v,
@@ -756,16 +860,18 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
     const int32_t i_h        = hv / group_sz;
     const int32_t k_start    = lane * kColsPerLane;
     const int64_t ssm_hv_off = static_cast<int64_t>(hv) * kDim * kDim;
+    constexpr int32_t kSmemT     = (CONST_T > 0) ? CONST_T : kMaxPrefetchT;
+    const int32_t     actual_T   = (CONST_T > 0) ? CONST_T : T;
 
-    __shared__ float         s_k[kMaxPrefetchT][kDim];
-    __shared__ float         s_q[kMaxPrefetchT][kDim];
-    __shared__ float         s_v[kMaxPrefetchT][kDim];
-    __shared__ float         s_o[kMaxPrefetchT][kDim];
+    __shared__ float         s_k[kSmemT][kDim];
+    __shared__ float         s_q[kSmemT][kDim];
+    __shared__ float         s_v[kSmemT][kDim];
+    __shared__ float         s_o[kSmemT][kDim];
     __shared__ float         s_w[kDim];
-    __shared__ float         s_exp_g[kMaxPrefetchT];
-    __shared__ float         s_beta[kMaxPrefetchT];
+    __shared__ float         s_exp_g[kSmemT];
+    __shared__ float         s_beta[kSmemT];
     __shared__ const StateT* s_h0_hv;
-    __shared__ StateT*       s_write_ptrs[kMaxPrefetchT];
+    __shared__ StateT*       s_write_ptrs[kSmemT];
     __shared__ bool          s_has_init;
     __shared__ bool          s_valid_row;
 
@@ -792,7 +898,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
         s_has_init  = has_init;
         s_h0_hv     = (valid_row && has_init) ? (ssm_states + read_block_id * ssm_stride_block + ssm_hv_off) : nullptr;
         if constexpr (!DEFER_COMMIT) {
-            for (int32_t t = 0; t < T; ++t) {
+            for (int32_t t = 0; t < actual_T; ++t) {
                 StateT* wt = nullptr;
                 if (valid_row) {
                     const int64_t wb_id = static_cast<int64_t>(bm_row[base_write_off + t]);
@@ -805,7 +911,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
         }
     }
 
-    if (warp_id < T) {
+    if (warp_id < actual_T) {
         const int32_t step = warp_id;
         float         kv[4];
         loadVec4Float(
@@ -830,7 +936,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
         reinterpret_cast<float4*>(s_v[step])[lane] = make_float4(vv[0], vv[1], vv[2], vv[3]);
     } else if (warp_id >= 8) {
         const int32_t step = warp_id - 8;
-        if (step < T) {
+        if (step < actual_T) {
             float qv[4];
             loadVec4Float(
                 q + static_cast<int64_t>(b) * stride_qb + static_cast<int64_t>(step) * stride_qt
@@ -849,7 +955,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
             const int64_t w_off = (shared_weight ? 0 : static_cast<int64_t>(hv) * kDim) + k_start;
             loadVec4WeightKind(norm_weight_ptr, w_off, weight_kind, w_vals);
             reinterpret_cast<float4*>(s_w)[lane] = make_float4(w_vals[0], w_vals[1], w_vals[2], w_vals[3]);
-        } else if (warp_id == 9 && lane < T) {
+        } else if (warp_id == 9 && lane < actual_T) {
             const float a_val        = readScalarKind(a_ptr, static_cast<int64_t>(b) * stride_ab + static_cast<int64_t>(lane) * stride_at + hv, a_kind);
             const float b_val        = readScalarKind(b_ptr, static_cast<int64_t>(b) * stride_bb + static_cast<int64_t>(lane) * stride_bt + hv, b_kind);
             const float dt_bias      = readScalarKind(dt_bias_ptr, hv, dt_bias_kind);
@@ -866,15 +972,25 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
 
     if (!s_valid_row) {
         if (warp_id == 0) {
-            zeroOutputsWarp<ValT, OUTPUT_UE8M0>(
-                output_q, output_s, output_y, stride_q_row, stride_y_row, aligned_M, b, T, hv, HV, quant_eps, lane);
+            zeroOutputsWarp<ValT, QUANT_MODE>(output_q,
+                                              output_s,
+                                              output_y,
+                                              stride_q_row,
+                                              stride_y_row,
+                                              aligned_M,
+                                              b,
+                                              actual_T,
+                                              hv,
+                                              HV,
+                                              quant_eps,
+                                              lane);
             pdl_trigger_launch_completion();
         }
         return;
     }
 
     if constexpr (DEFER_COMMIT) {
-        if (has_stash && warp_id < T) {
+        if (has_stash && warp_id < actual_T) {
             const int32_t step = warp_id;
             if (hv == i_h * group_sz) {
                 const float4 k4    = reinterpret_cast<const float4*>(s_k[step])[lane];
@@ -914,42 +1030,41 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
         }
     }
 
-    for (int32_t t = 0; t < T; ++t) {
+    auto run_step = [&](int32_t t) {
         const float  exp_g = s_exp_g[t];
         const float  beta  = s_beta[t];
         const float4 k4    = reinterpret_cast<const float4*>(s_k[t])[lane];
         const float4 q4    = reinterpret_cast<const float4*>(s_q[t])[lane];
 
-        float partial_hk[kRowsPerWarp];
+        float partial_work[kRowsPerWarp];
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
             h[r][0] *= exp_g;
             h[r][1] *= exp_g;
             h[r][2] *= exp_g;
             h[r][3] *= exp_g;
-            partial_hk[r] = fmaf(h[r][0], k4.x, fmaf(h[r][1], k4.y, fmaf(h[r][2], k4.z, h[r][3] * k4.w)));
+            partial_work[r] = fmaf(h[r][0], k4.x, fmaf(h[r][1], k4.y, fmaf(h[r][2], k4.z, h[r][3] * k4.w)));
         }
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
-            partial_hk[r] = warpReduceSum(partial_hk[r]);
+            partial_work[r] = warpReduceSum(partial_work[r]);
         }
 
-        float partial_oq[kRowsPerWarp];
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
             const float v_row = s_v[t][v_base + r];
-            const float dv    = (v_row - partial_hk[r]) * beta;
+            const float dv    = (v_row - partial_work[r]) * beta;
             h[r][0]           = fmaf(dv, k4.x, h[r][0]);
             h[r][1]           = fmaf(dv, k4.y, h[r][1]);
             h[r][2]           = fmaf(dv, k4.z, h[r][2]);
             h[r][3]           = fmaf(dv, k4.w, h[r][3]);
-            partial_oq[r]     = fmaf(h[r][0], q4.x, fmaf(h[r][1], q4.y, fmaf(h[r][2], q4.z, h[r][3] * q4.w)));
+            partial_work[r]   = fmaf(h[r][0], q4.x, fmaf(h[r][1], q4.y, fmaf(h[r][2], q4.z, h[r][3] * q4.w)));
         }
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
-            partial_oq[r] = warpReduceSum(partial_oq[r]);
+            partial_work[r] = warpReduceSum(partial_work[r]);
             if (lane == 0) {
-                s_o[t][v_base + r] = partial_oq[r];
+                s_o[t][v_base + r] = partial_work[r];
             }
         }
 
@@ -963,25 +1078,49 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
                 }
             }
         }
+    };
+
+    if constexpr (CONST_T > 0) {
+#pragma unroll
+        for (int32_t t = 0; t < CONST_T; ++t) {
+            run_step(t);
+        }
+    } else {
+        for (int32_t t = 0; t < actual_T; ++t) {
+            run_step(t);
+        }
     }
 
     __syncthreads();
 
-    if (warp_id < T) {
+    if (warp_id < actual_T) {
         const int32_t t     = warp_id;
-        const int64_t row_t = static_cast<int64_t>(b) * T + t;
+        const int64_t row_t = static_cast<int64_t>(b) * actual_T + t;
         float         zv[4];
         loadVec4Float(z + row_t * stride_zb + static_cast<int64_t>(hv) * kDim + k_start, zv);
         const float4 z4 = make_float4(zv[0], zv[1], zv[2], zv[3]);
-        normGatedEpilogueWarpVec4<ValT, OUTPUT_UE8M0, IS_SIGMOID>(
-            s_o[t], z4, s_w, output_q, output_s, output_y, stride_q_row, stride_y_row, aligned_M, row_t, hv, HV, norm_eps, quant_eps, lane);
+        normGatedEpilogueWarpVec4<ValT, QUANT_MODE, IS_SIGMOID>(s_o[t],
+                                                                z4,
+                                                                s_w,
+                                                                output_q,
+                                                                output_s,
+                                                                output_y,
+                                                                stride_q_row,
+                                                                stride_y_row,
+                                                                aligned_M,
+                                                                row_t,
+                                                                hv,
+                                                                HV,
+                                                                norm_eps,
+                                                                quant_eps,
+                                                                lane);
     }
 
     pdl_trigger_launch_completion();
 }
 
 // Fallback loop kernel for arbitrary T > kMaxPrefetchT (e.g., 9 <= T <= 16).
-template<typename StateT, typename ValT, bool OUTPUT_UE8M0, bool IS_SIGMOID, bool DEFER_COMMIT>
+template<typename StateT, typename ValT, int QUANT_MODE, bool IS_SIGMOID, bool DEFER_COMMIT>
 __global__ void __launch_bounds__(kCtaThreads, 2)
     gdnFusedRecurrentNormQuantLoopKernel(const ValT* __restrict__ q,
                                          const ValT* __restrict__ k,
@@ -996,7 +1135,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
                                          const int32_t* __restrict__ sequence_lengths,
                                          const void* __restrict__ norm_weight_ptr,
                                          c10::Float8_e4m3fn* __restrict__ output_q,
-                                         uint32_t* __restrict__ output_s,
+                                         void* __restrict__ output_s,
                                          ValT* __restrict__ output_y,
                                          float* __restrict__ stash_k,
                                          ValT* __restrict__ stash_v,
@@ -1057,8 +1196,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
     }
 
     const int32_t group_sz     = HV / H;
-    const int32_t i_h          = hv / group_sz;
-    const bool    is_stash_k_w = (hv == i_h * group_sz);
+    const int32_t i_h                  = hv / group_sz;
     const int32_t v_base       = warp_id * kRowsPerWarp;
     const int32_t k_start      = lane * kColsPerLane;
     const int64_t ssm_hv_off   = static_cast<int64_t>(hv) * kDim * kDim;
@@ -1110,7 +1248,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
 
     if (!s_valid_row) {
         if (warp_id == 0) {
-            zeroOutputsWarp<ValT, OUTPUT_UE8M0>(
+            zeroOutputsWarp<ValT, QUANT_MODE>(
                 output_q, output_s, output_y, stride_q_row, stride_y_row, aligned_M, b, T, hv, HV, quant_eps, lane);
             pdl_trigger_launch_completion();
         }
@@ -1154,7 +1292,7 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
             }
             reinterpret_cast<float4*>(s_k)[lane] = make_float4(kv[0], kv[1], kv[2], kv[3]);
             if constexpr (DEFER_COMMIT) {
-                if (has_stash && is_stash_k_w) {
+                if (has_stash && (hv == i_h * group_sz)) {
                     storeVec4FromFloat(stash_k + static_cast<int64_t>(b) * stride_sk_b + static_cast<int64_t>(step) * stride_sk_t
                                            + static_cast<int64_t>(i_h) * stride_sk_h + k_start,
                                        kv);
@@ -1218,36 +1356,35 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
         const float4 k4    = reinterpret_cast<const float4*>(s_k)[lane];
         const float4 q4    = reinterpret_cast<const float4*>(s_q)[lane];
 
-        float partial_hk[kRowsPerWarp];
+        float partial_work[kRowsPerWarp];
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
             h[r][0] *= exp_g;
             h[r][1] *= exp_g;
             h[r][2] *= exp_g;
             h[r][3] *= exp_g;
-            partial_hk[r] = fmaf(h[r][0], k4.x, fmaf(h[r][1], k4.y, fmaf(h[r][2], k4.z, h[r][3] * k4.w)));
+            partial_work[r] = fmaf(h[r][0], k4.x, fmaf(h[r][1], k4.y, fmaf(h[r][2], k4.z, h[r][3] * k4.w)));
         }
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
-            partial_hk[r] = warpReduceSum(partial_hk[r]);
+            partial_work[r] = warpReduceSum(partial_work[r]);
         }
 
-        float partial_oq[kRowsPerWarp];
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
             const float v_row = s_v[v_base + r];
-            const float dv    = (v_row - partial_hk[r]) * beta;
+            const float dv    = (v_row - partial_work[r]) * beta;
             h[r][0]           = fmaf(dv, k4.x, h[r][0]);
             h[r][1]           = fmaf(dv, k4.y, h[r][1]);
             h[r][2]           = fmaf(dv, k4.z, h[r][2]);
             h[r][3]           = fmaf(dv, k4.w, h[r][3]);
-            partial_oq[r]     = fmaf(h[r][0], q4.x, fmaf(h[r][1], q4.y, fmaf(h[r][2], q4.z, h[r][3] * q4.w)));
+            partial_work[r]   = fmaf(h[r][0], q4.x, fmaf(h[r][1], q4.y, fmaf(h[r][2], q4.z, h[r][3] * q4.w)));
         }
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
-            partial_oq[r] = warpReduceSum(partial_oq[r]);
+            partial_work[r] = warpReduceSum(partial_work[r]);
             if (lane == 0) {
-                s_o[v_base + r] = partial_oq[r];
+                s_o[v_base + r] = partial_work[r];
             }
         }
 
@@ -1256,8 +1393,21 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
         const int64_t row_t = static_cast<int64_t>(b) * T + t;
         if (warp_id == 0) {
             const float4 z4 = reinterpret_cast<const float4*>(s_z[t & 1])[lane];
-            normGatedEpilogueWarpVec4<ValT, OUTPUT_UE8M0, IS_SIGMOID>(
-                s_o, z4, s_w, output_q, output_s, output_y, stride_q_row, stride_y_row, aligned_M, row_t, hv, HV, norm_eps, quant_eps, lane);
+            normGatedEpilogueWarpVec4<ValT, QUANT_MODE, IS_SIGMOID>(s_o,
+                                                                    z4,
+                                                                    s_w,
+                                                                    output_q,
+                                                                    output_s,
+                                                                    output_y,
+                                                                    stride_q_row,
+                                                                    stride_y_row,
+                                                                    aligned_M,
+                                                                    row_t,
+                                                                    hv,
+                                                                    HV,
+                                                                    norm_eps,
+                                                                    quant_eps,
+                                                                    lane);
         }
 
         if constexpr (!DEFER_COMMIT) {
@@ -1277,6 +1427,378 @@ __global__ void __launch_bounds__(kCtaThreads, 2)
     }
 
     __syncthreads();
+    pdl_trigger_launch_completion();
+}
+
+// H20 SM90 low-concurrency occupancy kernel (Stage 1 of 2):
+// Splits V=128 rows across SPLIT_V CTAs (8 warps = 256 threads/CTA) so small-B*HV
+// workloads (e.g. B=1..3, HV=12) fill 48..72 SMs instead of 12..36 SMs.
+template<typename StateT, typename ValT, int32_t SPLIT_V, bool DEFER_COMMIT, int32_t CONST_T = 0>
+__global__ void __launch_bounds__(256, SPLIT_V) gdnSplitVRecurrentKernel(const ValT* __restrict__ q,
+                                                                         const ValT* __restrict__ k,
+                                                                         const ValT* __restrict__ v,
+                                                                         const void* __restrict__ a_ptr,
+                                                                         const void* __restrict__ b_ptr,
+                                                                         const void* __restrict__ a_log_ptr,
+                                                                         const void* __restrict__ dt_bias_ptr,
+                                                                         StateT* __restrict__ ssm_states,
+                                                                         const int32_t* __restrict__ block_map,
+                                                                         const int32_t* __restrict__ sequence_lengths,
+                                                                         float* __restrict__ o_tmp,
+                                                                         float* __restrict__ stash_k,
+                                                                         ValT* __restrict__ stash_v,
+                                                                         float* __restrict__ stash_exp_g,
+                                                                         float* __restrict__ stash_beta,
+                                                                         int32_t    B,
+                                                                         int32_t    T,
+                                                                         int32_t    H,
+                                                                         int32_t    HV,
+                                                                         int64_t    seq_size_per_block,
+                                                                         float      q_scale,
+                                                                         bool       use_qk_l2norm,
+                                                                         bool       has_stash,
+                                                                         ScalarKind a_kind,
+                                                                         ScalarKind b_kind,
+                                                                         ScalarKind alog_kind,
+                                                                         ScalarKind dt_bias_kind,
+                                                                         int64_t    stride_qb,
+                                                                         int64_t    stride_qt,
+                                                                         int64_t    stride_qh,
+                                                                         int64_t    stride_kb,
+                                                                         int64_t    stride_kt,
+                                                                         int64_t    stride_kh,
+                                                                         int64_t    stride_vb,
+                                                                         int64_t    stride_vt,
+                                                                         int64_t    stride_vh,
+                                                                         int64_t    stride_ab,
+                                                                         int64_t    stride_at,
+                                                                         int64_t    stride_bb,
+                                                                         int64_t    stride_bt,
+                                                                         int64_t    ssm_stride_block,
+                                                                         int64_t    block_map_stride,
+                                                                         int64_t    stride_o_row,
+                                                                         int64_t    stride_sk_b,
+                                                                         int64_t    stride_sk_t,
+                                                                         int64_t    stride_sk_h,
+                                                                         int64_t    stride_sv_b,
+                                                                         int64_t    stride_sv_t,
+                                                                         int64_t    stride_sv_hv,
+                                                                         int64_t    stride_sg_b,
+                                                                         int64_t    stride_sg_t,
+                                                                         int64_t    stride_sb_b,
+                                                                         int64_t    stride_sb_t) {
+    static_assert(SPLIT_V == 2 || SPLIT_V == 4, "SPLIT_V must be 2 or 4");
+    constexpr int32_t kSplitWarps       = 8;
+    constexpr int32_t kVPerCta          = kDim / SPLIT_V;
+    constexpr int32_t kSplitRowsPerWarp = kVPerCta / kSplitWarps;
+    constexpr int32_t kSmemT            = (CONST_T > 0) ? CONST_T : kMaxPrefetchT;
+    const int32_t     actual_T          = (CONST_T > 0) ? CONST_T : T;
+
+    const int32_t hv        = static_cast<int32_t>(blockIdx.x);
+    const int32_t by        = static_cast<int32_t>(blockIdx.y);
+    const int32_t b         = by / SPLIT_V;
+    const int32_t split_idx = by - b * SPLIT_V;
+    const int32_t tid       = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp_id   = tid >> 5;
+    const int32_t lane      = tid & 31;
+    if (hv >= HV || b >= B) {
+        return;
+    }
+
+    const int32_t group_sz     = HV / H;
+    const int32_t i_h          = hv / group_sz;
+    const int32_t k_start      = lane * kColsPerLane;
+    const int32_t v_cta_base   = split_idx * kVPerCta;
+    const int32_t v_local_base = warp_id * kSplitRowsPerWarp;
+    const int32_t v_warp_base  = v_cta_base + v_local_base;
+    const int64_t ssm_hv_off   = static_cast<int64_t>(hv) * kDim * kDim;
+
+    __shared__ float         s_k[kSmemT][kDim];
+    __shared__ float         s_q[kSmemT][kDim];
+    __shared__ float         s_v[kSmemT][kVPerCta];
+    __shared__ float         s_exp_g[kSmemT];
+    __shared__ float         s_beta[kSmemT];
+    __shared__ const StateT* s_h0_hv;
+    __shared__ StateT*       s_write_ptrs[kSmemT];
+    __shared__ bool          s_has_init;
+    __shared__ bool          s_valid_row;
+
+    pdl_grid_dependency_sync();
+
+    if (warp_id == 0 && lane == 0) {
+        const int64_t  seq_len        = static_cast<int64_t>(sequence_lengths[b]);
+        bool           valid_row      = (seq_len > 0);
+        const bool     has_init       = (seq_len >= 2);
+        const int64_t  base_write_off = valid_row ? ((seq_len - 1) / seq_size_per_block) : 0;
+        const int32_t* bm_row         = block_map + static_cast<int64_t>(b) * block_map_stride;
+        int64_t        read_block_id  = 0;
+        if (valid_row) {
+            const int64_t load_off = has_init ? ((seq_len - 2) / seq_size_per_block) : base_write_off;
+            read_block_id          = static_cast<int64_t>(bm_row[load_off]);
+            valid_row              = (read_block_id > 0);
+        }
+        s_valid_row = valid_row;
+        s_has_init  = has_init;
+        s_h0_hv     = (valid_row && has_init) ? (ssm_states + read_block_id * ssm_stride_block + ssm_hv_off) : nullptr;
+        if constexpr (!DEFER_COMMIT) {
+            for (int32_t t = 0; t < actual_T; ++t) {
+                StateT* wt = nullptr;
+                if (valid_row) {
+                    const int64_t wb_id = static_cast<int64_t>(bm_row[base_write_off + t]);
+                    if (wb_id > 0) {
+                        wt = ssm_states + wb_id * ssm_stride_block + ssm_hv_off;
+                    }
+                }
+                s_write_ptrs[t] = wt;
+            }
+        }
+    }
+
+    if (warp_id < actual_T) {
+        const int32_t step = warp_id;
+        float         kv[4];
+        loadVec4Float(k + static_cast<int64_t>(b) * stride_kb + static_cast<int64_t>(step) * stride_kt
+                          + static_cast<int64_t>(i_h) * stride_kh + k_start,
+                      kv);
+        if (use_qk_l2norm) {
+            float       sum_k2 = fmaf(kv[0], kv[0], fmaf(kv[1], kv[1], fmaf(kv[2], kv[2], kv[3] * kv[3])));
+            const float k_inv  = rsqrtf(warpReduceSum(sum_k2) + kL2NormEps);
+            kv[0] *= k_inv;
+            kv[1] *= k_inv;
+            kv[2] *= k_inv;
+            kv[3] *= k_inv;
+        }
+        reinterpret_cast<float4*>(s_k[step])[lane] = make_float4(kv[0], kv[1], kv[2], kv[3]);
+
+        float qv[4];
+        loadVec4Float(q + static_cast<int64_t>(b) * stride_qb + static_cast<int64_t>(step) * stride_qt
+                          + static_cast<int64_t>(i_h) * stride_qh + k_start,
+                      qv);
+        float mult = q_scale;
+        if (use_qk_l2norm) {
+            const float sum_q2 = fmaf(qv[0], qv[0], fmaf(qv[1], qv[1], fmaf(qv[2], qv[2], qv[3] * qv[3])));
+            mult *= rsqrtf(warpReduceSum(sum_q2) + kL2NormEps);
+        }
+        reinterpret_cast<float4*>(s_q[step])[lane] =
+            make_float4(qv[0] * mult, qv[1] * mult, qv[2] * mult, qv[3] * mult);
+
+        if (lane < (kVPerCta / 4)) {
+            float vv[4];
+            loadVec4Float(v + static_cast<int64_t>(b) * stride_vb + static_cast<int64_t>(step) * stride_vt
+                              + static_cast<int64_t>(hv) * stride_vh + v_cta_base + lane * 4,
+                          vv);
+            reinterpret_cast<float4*>(s_v[step])[lane] = make_float4(vv[0], vv[1], vv[2], vv[3]);
+        }
+    }
+    if (warp_id == (kSplitWarps - 1) && lane < actual_T) {
+        const float a_val = readScalarKind(
+            a_ptr, static_cast<int64_t>(b) * stride_ab + static_cast<int64_t>(lane) * stride_at + hv, a_kind);
+        const float b_val = readScalarKind(
+            b_ptr, static_cast<int64_t>(b) * stride_bb + static_cast<int64_t>(lane) * stride_bt + hv, b_kind);
+        const float dt_bias      = readScalarKind(dt_bias_ptr, hv, dt_bias_kind);
+        const float neg_exp_alog = -expf(readScalarKind(a_log_ptr, hv, alog_kind));
+        const float x            = a_val + dt_bias;
+        const float softp        = (x <= kGatingThr) ? log1pf(expf(x)) : x;
+        s_exp_g[lane]            = expf(neg_exp_alog * softp);
+        const float beta_r       = 1.0f / (1.0f + expf(-b_val));
+        s_beta[lane]             = roundBetaByKind(beta_r, b_kind);
+    }
+
+    __syncthreads();
+
+    if (!s_valid_row) {
+        pdl_trigger_launch_completion();
+        return;
+    }
+
+    if constexpr (DEFER_COMMIT) {
+        if (has_stash && warp_id < actual_T) {
+            const int32_t step = warp_id;
+            if (split_idx == 0 && hv == i_h * group_sz) {
+                const float4 k4    = reinterpret_cast<const float4*>(s_k[step])[lane];
+                const float  kv[4] = {k4.x, k4.y, k4.z, k4.w};
+                storeVec4FromFloat(stash_k + static_cast<int64_t>(b) * stride_sk_b
+                                       + static_cast<int64_t>(step) * stride_sk_t
+                                       + static_cast<int64_t>(i_h) * stride_sk_h + k_start,
+                                   kv);
+            }
+            if (lane < (kVPerCta / 4)) {
+                const int32_t v_off = v_cta_base + lane * 4;
+                copyVec4Same(v + static_cast<int64_t>(b) * stride_vb + static_cast<int64_t>(step) * stride_vt
+                                 + static_cast<int64_t>(hv) * stride_vh + v_off,
+                             stash_v + static_cast<int64_t>(b) * stride_sv_b + static_cast<int64_t>(step) * stride_sv_t
+                                 + static_cast<int64_t>(hv) * stride_sv_hv + v_off);
+            }
+            if (split_idx == 0 && lane == 0) {
+                stash_exp_g[static_cast<int64_t>(b) * stride_sg_b + static_cast<int64_t>(step) * stride_sg_t + hv] =
+                    s_exp_g[step];
+                stash_beta[static_cast<int64_t>(b) * stride_sb_b + static_cast<int64_t>(step) * stride_sb_t + hv] =
+                    s_beta[step];
+            }
+        }
+    }
+
+    float h[kSplitRowsPerWarp][kColsPerLane];
+    if (s_has_init) {
+        const StateT* h0_warp = s_h0_hv + static_cast<int64_t>(v_warp_base) * kDim + k_start;
+#pragma unroll
+        for (int r = 0; r < kSplitRowsPerWarp; ++r) {
+            loadVec4Float<StateT, true>(h0_warp + static_cast<int64_t>(r) * kDim, h[r]);
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < kSplitRowsPerWarp; ++r) {
+#pragma unroll
+            for (int c = 0; c < kColsPerLane; ++c) {
+                h[r][c] = 0.0f;
+            }
+        }
+    }
+
+    auto run_step = [&](int32_t t) {
+        const float   exp_g = s_exp_g[t];
+        const float   beta  = s_beta[t];
+        const float4  k4    = reinterpret_cast<const float4*>(s_k[t])[lane];
+        const float4  q4    = reinterpret_cast<const float4*>(s_q[t])[lane];
+        const int64_t row_t = static_cast<int64_t>(b) * actual_T + t;
+
+        float partial_work[kSplitRowsPerWarp];
+#pragma unroll
+        for (int r = 0; r < kSplitRowsPerWarp; ++r) {
+            h[r][0] *= exp_g;
+            h[r][1] *= exp_g;
+            h[r][2] *= exp_g;
+            h[r][3] *= exp_g;
+            partial_work[r] = fmaf(h[r][0], k4.x, fmaf(h[r][1], k4.y, fmaf(h[r][2], k4.z, h[r][3] * k4.w)));
+        }
+#pragma unroll
+        for (int r = 0; r < kSplitRowsPerWarp; ++r) {
+            partial_work[r] = warpReduceSum(partial_work[r]);
+        }
+
+#pragma unroll
+        for (int r = 0; r < kSplitRowsPerWarp; ++r) {
+            const float v_row = s_v[t][v_local_base + r];
+            const float dv    = (v_row - partial_work[r]) * beta;
+            h[r][0]           = fmaf(dv, k4.x, h[r][0]);
+            h[r][1]           = fmaf(dv, k4.y, h[r][1]);
+            h[r][2]           = fmaf(dv, k4.z, h[r][2]);
+            h[r][3]           = fmaf(dv, k4.w, h[r][3]);
+            partial_work[r]   = fmaf(h[r][0], q4.x, fmaf(h[r][1], q4.y, fmaf(h[r][2], q4.z, h[r][3] * q4.w)));
+        }
+#pragma unroll
+        for (int r = 0; r < kSplitRowsPerWarp; ++r) {
+            partial_work[r] = warpReduceSum(partial_work[r]);
+            if (lane == 0) {
+                o_tmp[row_t * stride_o_row + static_cast<int64_t>(hv) * kDim + v_warp_base + r] = partial_work[r];
+            }
+        }
+
+        if constexpr (!DEFER_COMMIT) {
+            StateT* ht_hv = s_write_ptrs[t];
+            if (ht_hv != nullptr) {
+                StateT* ht_warp = ht_hv + static_cast<int64_t>(v_warp_base) * kDim + k_start;
+#pragma unroll
+                for (int r = 0; r < kSplitRowsPerWarp; ++r) {
+                    storeVec4FromFloat<StateT, true>(ht_warp + static_cast<int64_t>(r) * kDim, h[r]);
+                }
+            }
+        }
+    };
+
+    if constexpr (CONST_T > 0) {
+#pragma unroll
+        for (int32_t t = 0; t < CONST_T; ++t) {
+            run_step(t);
+        }
+    } else {
+        for (int32_t t = 0; t < actual_T; ++t) {
+            run_step(t);
+        }
+    }
+
+    pdl_trigger_launch_completion();
+}
+
+// H20 SM90 low-concurrency occupancy kernel (Stage 2 of 2):
+// Zero-SMEM warp-level gated RMSNorm + optional FP8 quant (UE8M0 or col-major TMA FP32 scales).
+template<typename ValT, int QUANT_MODE, bool IS_SIGMOID, int32_t WARPS_PER_CTA>
+__global__ void __launch_bounds__(WARPS_PER_CTA * 32)
+    gdnSplitVNormGatedQuantKernel(const float* __restrict__ o_tmp,
+                                  const ValT* __restrict__ z,
+                                  const int32_t* __restrict__ block_map,
+                                  const int32_t* __restrict__ sequence_lengths,
+                                  const void* __restrict__ norm_weight_ptr,
+                                  c10::Float8_e4m3fn* __restrict__ output_q,
+                                  void* __restrict__ output_s,
+                                  ValT* __restrict__ output_y,
+                                  int32_t    B,
+                                  int32_t    T,
+                                  int32_t    HV,
+                                  int64_t    seq_size_per_block,
+                                  float      norm_eps,
+                                  float      quant_eps,
+                                  bool       shared_weight,
+                                  ScalarKind weight_kind,
+                                  int64_t    stride_o_row,
+                                  int64_t    stride_zb,
+                                  int64_t    block_map_stride,
+                                  int64_t    stride_q_row,
+                                  int64_t    stride_y_row,
+                                  int64_t    aligned_M) {
+    const int32_t warp_id     = static_cast<int32_t>(threadIdx.x) >> 5;
+    const int32_t lane        = static_cast<int32_t>(threadIdx.x) & 31;
+    const int32_t task        = static_cast<int32_t>(blockIdx.x) * WARPS_PER_CTA + warp_id;
+    const int32_t total_tasks = B * T * HV;
+
+    pdl_grid_dependency_sync();
+
+    if (task < total_tasks) {
+        const int64_t row_t = static_cast<int64_t>(task / HV);
+        const int32_t hv    = task - static_cast<int32_t>(row_t) * HV;
+        const int32_t b     = static_cast<int32_t>(row_t) / T;
+
+        const int64_t seq_len   = static_cast<int64_t>(sequence_lengths[b]);
+        bool          valid_row = (seq_len > 0);
+        if (valid_row) {
+            const int64_t load_off =
+                (seq_len >= 2) ? ((seq_len - 2) / seq_size_per_block) : ((seq_len - 1) / seq_size_per_block);
+            valid_row = (block_map[static_cast<int64_t>(b) * block_map_stride + load_off] > 0);
+        }
+
+        if (!valid_row) {
+            zeroOutputsRowWarp<ValT, QUANT_MODE>(
+                output_q, output_s, output_y, stride_q_row, stride_y_row, aligned_M, row_t, hv, HV, quant_eps, lane);
+        } else {
+            const int32_t k_start = lane * kColsPerLane;
+            const int64_t col_off = static_cast<int64_t>(hv) * kDim + k_start;
+            float         ov[4], zv[4], wv[4];
+            loadVec4Float<float, true>(o_tmp + row_t * stride_o_row + col_off, ov);
+            loadVec4Float(z + row_t * stride_zb + col_off, zv);
+            const int64_t w_off = (shared_weight ? 0 : static_cast<int64_t>(hv) * kDim) + k_start;
+            loadVec4WeightKind(norm_weight_ptr, w_off, weight_kind, wv);
+
+            const float4 o4 = make_float4(ov[0], ov[1], ov[2], ov[3]);
+            const float4 z4 = make_float4(zv[0], zv[1], zv[2], zv[3]);
+            const float4 w4 = make_float4(wv[0], wv[1], wv[2], wv[3]);
+            normGatedEpilogueValsWarpVec4<ValT, QUANT_MODE, IS_SIGMOID>(o4,
+                                                                        z4,
+                                                                        w4,
+                                                                        output_q,
+                                                                        output_s,
+                                                                        output_y,
+                                                                        stride_q_row,
+                                                                        stride_y_row,
+                                                                        aligned_M,
+                                                                        row_t,
+                                                                        hv,
+                                                                        HV,
+                                                                        norm_eps,
+                                                                        quant_eps,
+                                                                        lane);
+        }
+    }
+
     pdl_trigger_launch_completion();
 }
 
@@ -1305,7 +1827,9 @@ gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
                                     const std::optional<at::Tensor>& stash_k,
                                     const std::optional<at::Tensor>& stash_v,
                                     const std::optional<at::Tensor>& stash_exp_g,
-                                    const std::optional<at::Tensor>& stash_beta) {
+                                    const std::optional<at::Tensor>& stash_beta,
+                                    bool                             output_fp32_scale,
+                                    bool                             sm90_split_occupancy) {
     CHECK_CUDA(q);
     CHECK_CUDA(k);
     CHECK_CUDA(v);
@@ -1326,15 +1850,19 @@ gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
                     && sequence_lengths.device() == dev && norm_weight.device() == dev,
                 "gdn_fused_recurrent_norm_quant: all tensors must share the same CUDA device");
 
+    TORCH_CHECK(!(output_ue8m0 && output_fp32_scale),
+                "gdn_fused_recurrent_norm_quant: output_ue8m0 and output_fp32_scale are mutually exclusive");
+    const int quant_mode = output_ue8m0 ? 1 : (output_fp32_scale ? 2 : 0);
+
     TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4,
                 "gdn_fused_recurrent_norm_quant: q, k, v must be 4D [B, T, H/HV, K/V]");
     TORCH_CHECK(q.scalar_type() == k.scalar_type() && q.scalar_type() == v.scalar_type(),
                 "gdn_fused_recurrent_norm_quant: q, k, v must have matching dtype");
     TORCH_CHECK(q.scalar_type() == at::ScalarType::BFloat16 || q.scalar_type() == at::ScalarType::Half,
                 "gdn_fused_recurrent_norm_quant: q, k, v must be BFloat16 or Float16");
-    if (output_ue8m0) {
+    if (quant_mode != 0) {
         TORCH_CHECK(q.scalar_type() == at::ScalarType::BFloat16,
-                    "gdn_fused_recurrent_norm_quant: output_ue8m0 requires BFloat16 inputs");
+                    "gdn_fused_recurrent_norm_quant: FP8 quantized outputs require BFloat16 inputs");
     }
 
     const int64_t B64  = q.size(0);
@@ -1463,20 +1991,22 @@ gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
     std::optional<at::Tensor> scales_opt = std::nullopt;
     std::optional<at::Tensor> y_out_opt  = std::nullopt;
     c10::Float8_e4m3fn*       out_q_ptr  = nullptr;
-    uint32_t*                 out_s_ptr  = nullptr;
+    void*                     out_s_ptr  = nullptr;
     void*                     out_y_raw  = nullptr;
     int64_t                   stride_q_r = 0;
     int64_t                   stride_y_r = 0;
 
-    if (output_ue8m0) {
-        at::Tensor y_fp8    = at::empty({M64, out_K}, q.options().dtype(at::ScalarType::Float8_e4m3fn));
-        at::Tensor scales_s = at::empty({scale_cols, aligned_M}, q.options().dtype(at::ScalarType::Int));
-        at::Tensor scales   = scales_s.as_strided({M64, scale_cols}, {1, M64 > 0 ? aligned_M : 1});
-        out_q_ptr           = static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr());
-        out_s_ptr           = static_cast<uint32_t*>(scales_s.data_ptr());
-        stride_q_r          = y_fp8.stride(0);
-        y_fp8_opt           = std::move(y_fp8);
-        scales_opt          = std::move(scales);
+    if (quant_mode != 0) {
+        at::Tensor y_fp8       = at::empty({M64, out_K}, q.options().dtype(at::ScalarType::Float8_e4m3fn));
+        const auto scale_dim   = (quant_mode == 1) ? static_cast<int64_t>(scale_cols) : HV64;
+        const auto scale_dtype = (quant_mode == 1) ? at::ScalarType::Int : at::ScalarType::Float;
+        at::Tensor scales_s    = at::empty({scale_dim, aligned_M}, q.options().dtype(scale_dtype));
+        at::Tensor scales      = scales_s.as_strided({M64, scale_dim}, {1, M64 > 0 ? aligned_M : 1});
+        out_q_ptr              = static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr());
+        out_s_ptr              = scales_s.data_ptr();
+        stride_q_r             = y_fp8.stride(0);
+        y_fp8_opt              = std::move(y_fp8);
+        scales_opt             = std::move(scales);
     } else {
         at::Tensor y_out = at::empty({M64, out_K}, q.options());
         out_y_raw        = y_out.data_ptr();
@@ -1500,15 +2030,138 @@ gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
         const int64_t z_sb = z.stride(0);
         const int64_t ssm_sb = ssm_states.stride(0), bm_sb = block_map.stride(0);
 
-        auto launch_typed = [&](auto state_tag, auto val_tag, auto ue8m0_tag, auto sig_tag, auto defer_tag) {
+        auto launch_typed = [&](auto state_tag, auto val_tag, auto quant_tag, auto sig_tag, auto defer_tag) {
             using StateT             = decltype(state_tag);
             using ValT               = decltype(val_tag);
-            constexpr bool OUT_UE8M0 = decltype(ue8m0_tag)::value;
+            constexpr int  QMODE     = decltype(quant_tag)::value;
             constexpr bool SIG       = decltype(sig_tag)::value;
             constexpr bool DEFER     = decltype(defer_tag)::value;
 
-            if (T32 == 1) {
-                LAUNCH_KERNEL_WITH_PDL((gdnFusedRecurrentNormQuantSingleKernel<StateT, ValT, OUT_UE8M0, SIG, DEFER>),
+            if (sm90_split_occupancy && T32 > 1 && B32 * HV32 < 40 && T32 <= kMaxPrefetchT) {
+                at::Tensor    o_tmp        = at::empty({M64, out_K}, q.options().dtype(at::ScalarType::Float));
+                const int64_t stride_o_row = o_tmp.stride(0);
+                float*        o_tmp_ptr    = o_tmp.data_ptr<float>();
+
+                auto launch_split_stage1 = [&](auto split_tag, auto ct_tag) {
+                    constexpr int32_t SPLIT_V = decltype(split_tag)::value;
+                    constexpr int32_t CT      = decltype(ct_tag)::value;
+                    const dim3 split_grid(static_cast<unsigned int>(HV32), static_cast<unsigned int>(B32 * SPLIT_V));
+                    LAUNCH_KERNEL_WITH_PDL((gdnSplitVRecurrentKernel<StateT, ValT, SPLIT_V, DEFER, CT>),
+                                           split_grid,
+                                           256,
+                                           0,
+                                           stream,
+                                           reinterpret_cast<const ValT*>(q.data_ptr()),
+                                           reinterpret_cast<const ValT*>(k.data_ptr()),
+                                           reinterpret_cast<const ValT*>(v.data_ptr()),
+                                           a.data_ptr(),
+                                           b.data_ptr(),
+                                           a_log.data_ptr(),
+                                           dt_bias.data_ptr(),
+                                           reinterpret_cast<StateT*>(ssm_states.data_ptr()),
+                                           block_map.data_ptr<int32_t>(),
+                                           sequence_lengths.data_ptr<int32_t>(),
+                                           o_tmp_ptr,
+                                           stash_k_ptr,
+                                           reinterpret_cast<ValT*>(stash_v_raw),
+                                           stash_g_ptr,
+                                           stash_beta_ptr,
+                                           B32,
+                                           T32,
+                                           H32,
+                                           HV32,
+                                           seq_size_per_block,
+                                           q_scale,
+                                           use_qk_l2norm,
+                                           has_stash,
+                                           a_kind,
+                                           b_kind,
+                                           alog_kind,
+                                           dt_bias_kind,
+                                           q_sb,
+                                           q_st,
+                                           q_sh,
+                                           k_sb,
+                                           k_st,
+                                           k_sh,
+                                           v_sb,
+                                           v_st,
+                                           v_sh,
+                                           stride_ab,
+                                           stride_at,
+                                           stride_bb,
+                                           stride_bt,
+                                           ssm_sb,
+                                           bm_sb,
+                                           stride_o_row,
+                                           stride_sk_b,
+                                           stride_sk_t,
+                                           stride_sk_h,
+                                           stride_sv_b,
+                                           stride_sv_t,
+                                           stride_sv_hv,
+                                           stride_sg_b,
+                                           stride_sg_t,
+                                           stride_sb_b,
+                                           stride_sb_t);
+                };
+
+                auto dispatch_ct = [&](auto split_tag) {
+                    if (T32 == 1) {
+                        launch_split_stage1(split_tag, std::integral_constant<int32_t, 1>{});
+                    } else if (T32 == 4) {
+                        launch_split_stage1(split_tag, std::integral_constant<int32_t, 4>{});
+                    } else {
+                        launch_split_stage1(split_tag, std::integral_constant<int32_t, 0>{});
+                    }
+                };
+
+                if (B32 * HV32 <= 19) {
+                    dispatch_ct(std::integral_constant<int32_t, 4>{});
+                } else {
+                    dispatch_ct(std::integral_constant<int32_t, 2>{});
+                }
+
+                const int32_t total_tasks         = B32 * T32 * HV32;
+                auto          launch_split_stage2 = [&](auto warps_tag) {
+                    constexpr int32_t  WARPS_PER_CTA = decltype(warps_tag)::value;
+                    const unsigned int blocks =
+                        static_cast<unsigned int>((total_tasks + WARPS_PER_CTA - 1) / WARPS_PER_CTA);
+                    LAUNCH_KERNEL_WITH_PDL((gdnSplitVNormGatedQuantKernel<ValT, QMODE, SIG, WARPS_PER_CTA>),
+                                           dim3(blocks),
+                                           WARPS_PER_CTA * 32,
+                                           0,
+                                           stream,
+                                           o_tmp_ptr,
+                                           reinterpret_cast<const ValT*>(z.data_ptr()),
+                                           block_map.data_ptr<int32_t>(),
+                                           sequence_lengths.data_ptr<int32_t>(),
+                                           norm_weight.data_ptr(),
+                                           out_q_ptr,
+                                           out_s_ptr,
+                                           reinterpret_cast<ValT*>(out_y_raw),
+                                           B32,
+                                           T32,
+                                           HV32,
+                                           seq_size_per_block,
+                                           static_cast<float>(norm_eps),
+                                           kQuantEps,
+                                           shared_weight,
+                                           weight_kind,
+                                           stride_o_row,
+                                           z_sb,
+                                           bm_sb,
+                                           stride_q_r,
+                                           stride_y_r,
+                                           aligned_M);
+                };
+                if (total_tasks <= 78) {
+                    launch_split_stage2(std::integral_constant<int32_t, 1>{});
+                } else {
+                    launch_split_stage2(std::integral_constant<int32_t, 4>{});
+                }
+            } else if (T32 == 1) {
+                LAUNCH_KERNEL_WITH_PDL((gdnFusedRecurrentNormQuantSingleKernel<StateT, ValT, QMODE, SIG, DEFER>),
                                        grid,
                                        kCtaThreads,
                                        0,
@@ -1568,77 +2221,86 @@ gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
                                        stride_sg_b,
                                        stride_sb_b);
             } else if (T32 <= kMaxPrefetchT) {
-                LAUNCH_KERNEL_WITH_PDL((gdnFusedRecurrentNormQuantPrefetchKernel<StateT, ValT, OUT_UE8M0, SIG, DEFER>),
-                                       grid,
-                                       kCtaThreads,
-                                       0,
-                                       stream,
-                                       reinterpret_cast<const ValT*>(q.data_ptr()),
-                                       reinterpret_cast<const ValT*>(k.data_ptr()),
-                                       reinterpret_cast<const ValT*>(v.data_ptr()),
-                                       reinterpret_cast<const ValT*>(z.data_ptr()),
-                                       a.data_ptr(),
-                                       b.data_ptr(),
-                                       a_log.data_ptr(),
-                                       dt_bias.data_ptr(),
-                                       reinterpret_cast<StateT*>(ssm_states.data_ptr()),
-                                       block_map.data_ptr<int32_t>(),
-                                       sequence_lengths.data_ptr<int32_t>(),
-                                       norm_weight.data_ptr(),
-                                       out_q_ptr,
-                                       out_s_ptr,
-                                       reinterpret_cast<ValT*>(out_y_raw),
-                                       stash_k_ptr,
-                                       reinterpret_cast<ValT*>(stash_v_raw),
-                                       stash_g_ptr,
-                                       stash_beta_ptr,
-                                       B32,
-                                       T32,
-                                       H32,
-                                       HV32,
-                                       seq_size_per_block,
-                                       q_scale,
-                                       static_cast<float>(norm_eps),
-                                       kQuantEps,
-                                       use_qk_l2norm,
-                                       shared_weight,
-                                       has_stash,
-                                       a_kind,
-                                       b_kind,
-                                       alog_kind,
-                                       dt_bias_kind,
-                                       weight_kind,
-                                       q_sb,
-                                       q_st,
-                                       q_sh,
-                                       k_sb,
-                                       k_st,
-                                       k_sh,
-                                       v_sb,
-                                       v_st,
-                                       v_sh,
-                                       z_sb,
-                                       stride_ab,
-                                       stride_at,
-                                       stride_bb,
-                                       stride_bt,
-                                       ssm_sb,
-                                       bm_sb,
-                                       stride_q_r,
-                                       stride_y_r,
-                                       aligned_M,
-                                       stride_sk_b,
-                                       stride_sk_t,
-                                       stride_sk_h,
-                                       stride_sv_b,
-                                       stride_sv_t,
-                                       stride_sv_hv,
-                                       stride_sg_b,
-                                       stride_sg_t,
-                                       stride_sb_b,
-                                       stride_sb_t);
+                auto launch_prefetch = [&](auto ct_tag) {
+                    constexpr int32_t CT = decltype(ct_tag)::value;
+                    LAUNCH_KERNEL_WITH_PDL(
+                        (gdnFusedRecurrentNormQuantPrefetchKernel<StateT, ValT, QMODE, SIG, DEFER, CT>),
+                        grid,
+                        kCtaThreads,
+                        0,
+                        stream,
+                        reinterpret_cast<const ValT*>(q.data_ptr()),
+                        reinterpret_cast<const ValT*>(k.data_ptr()),
+                        reinterpret_cast<const ValT*>(v.data_ptr()),
+                        reinterpret_cast<const ValT*>(z.data_ptr()),
+                        a.data_ptr(),
+                        b.data_ptr(),
+                        a_log.data_ptr(),
+                        dt_bias.data_ptr(),
+                        reinterpret_cast<StateT*>(ssm_states.data_ptr()),
+                        block_map.data_ptr<int32_t>(),
+                        sequence_lengths.data_ptr<int32_t>(),
+                        norm_weight.data_ptr(),
+                        out_q_ptr,
+                        out_s_ptr,
+                        reinterpret_cast<ValT*>(out_y_raw),
+                        stash_k_ptr,
+                        reinterpret_cast<ValT*>(stash_v_raw),
+                        stash_g_ptr,
+                        stash_beta_ptr,
+                        B32,
+                        T32,
+                        H32,
+                        HV32,
+                        seq_size_per_block,
+                        q_scale,
+                        static_cast<float>(norm_eps),
+                        kQuantEps,
+                        use_qk_l2norm,
+                        shared_weight,
+                        has_stash,
+                        a_kind,
+                        b_kind,
+                        alog_kind,
+                        dt_bias_kind,
+                        weight_kind,
+                        q_sb,
+                        q_st,
+                        q_sh,
+                        k_sb,
+                        k_st,
+                        k_sh,
+                        v_sb,
+                        v_st,
+                        v_sh,
+                        z_sb,
+                        stride_ab,
+                        stride_at,
+                        stride_bb,
+                        stride_bt,
+                        ssm_sb,
+                        bm_sb,
+                        stride_q_r,
+                        stride_y_r,
+                        aligned_M,
+                        stride_sk_b,
+                        stride_sk_t,
+                        stride_sk_h,
+                        stride_sv_b,
+                        stride_sv_t,
+                        stride_sv_hv,
+                        stride_sg_b,
+                        stride_sg_t,
+                        stride_sb_b,
+                        stride_sb_t);
+                };
+                if (sm90_split_occupancy && T32 == 4) {
+                    launch_prefetch(std::integral_constant<int32_t, 4>{});
+                } else {
+                    launch_prefetch(std::integral_constant<int32_t, 0>{});
+                }
             } else {
-                LAUNCH_KERNEL_WITH_PDL((gdnFusedRecurrentNormQuantLoopKernel<StateT, ValT, OUT_UE8M0, SIG, DEFER>),
+                LAUNCH_KERNEL_WITH_PDL((gdnFusedRecurrentNormQuantLoopKernel<StateT, ValT, QMODE, SIG, DEFER>),
                                        grid,
                                        kCtaThreads,
                                        0,
@@ -1710,43 +2372,45 @@ gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
             }
         };
 
-        auto dispatch_defer = [&](auto state_tag, auto val_tag, auto ue8m0_tag, auto sig_tag) {
+        auto dispatch_defer = [&](auto state_tag, auto val_tag, auto quant_tag, auto sig_tag) {
             if (defer_state_commit) {
-                launch_typed(state_tag, val_tag, ue8m0_tag, sig_tag, std::true_type{});
+                launch_typed(state_tag, val_tag, quant_tag, sig_tag, std::true_type{});
             } else {
-                launch_typed(state_tag, val_tag, ue8m0_tag, sig_tag, std::false_type{});
+                launch_typed(state_tag, val_tag, quant_tag, sig_tag, std::false_type{});
             }
         };
 
-        auto dispatch_sig = [&](auto state_tag, auto val_tag, auto ue8m0_tag) {
+        auto dispatch_sig = [&](auto state_tag, auto val_tag, auto quant_tag) {
             if (is_sigmoid) {
-                dispatch_defer(state_tag, val_tag, ue8m0_tag, std::true_type{});
+                dispatch_defer(state_tag, val_tag, quant_tag, std::true_type{});
             } else {
-                dispatch_defer(state_tag, val_tag, ue8m0_tag, std::false_type{});
+                dispatch_defer(state_tag, val_tag, quant_tag, std::false_type{});
             }
         };
 
-        auto dispatch_state = [&](auto val_tag, auto ue8m0_tag) {
+        auto dispatch_state = [&](auto val_tag, auto quant_tag) {
             const at::ScalarType st = ssm_states.scalar_type();
             if (st == at::ScalarType::BFloat16) {
-                dispatch_sig(__nv_bfloat16{}, val_tag, ue8m0_tag);
+                dispatch_sig(__nv_bfloat16{}, val_tag, quant_tag);
             } else if (st == at::ScalarType::Half) {
-                dispatch_sig(__half{}, val_tag, ue8m0_tag);
+                dispatch_sig(__half{}, val_tag, quant_tag);
             } else if (st == at::ScalarType::Float) {
-                dispatch_sig(float{}, val_tag, ue8m0_tag);
+                dispatch_sig(float{}, val_tag, quant_tag);
             } else {
                 TORCH_CHECK(false, "gdn_fused_recurrent_norm_quant: unsupported ssm_states dtype");
             }
         };
 
         if (q.scalar_type() == at::ScalarType::BFloat16) {
-            if (output_ue8m0) {
-                dispatch_state(__nv_bfloat16{}, std::true_type{});
+            if (quant_mode == 1) {
+                dispatch_state(__nv_bfloat16{}, std::integral_constant<int, 1>{});
+            } else if (quant_mode == 2) {
+                dispatch_state(__nv_bfloat16{}, std::integral_constant<int, 2>{});
             } else {
-                dispatch_state(__nv_bfloat16{}, std::false_type{});
+                dispatch_state(__nv_bfloat16{}, std::integral_constant<int, 0>{});
             }
         } else {
-            dispatch_state(__half{}, std::false_type{});
+            dispatch_state(__half{}, std::integral_constant<int, 0>{});
         }
 
         C10_CUDA_KERNEL_LAUNCH_CHECK();

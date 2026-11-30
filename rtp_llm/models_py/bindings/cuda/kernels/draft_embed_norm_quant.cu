@@ -123,17 +123,17 @@ __device__ __forceinline__ const __nv_bfloat16* resolve_half_pointers(const IdxT
     return hidden_states + row * stride_h_row;
 }
 
-template<bool PLUS_ONE>
-__device__ __forceinline__ void quantize_and_store_group(const float2                        x_f2[4],
-                                                          const __nv_bfloat162                w_bf2[4],
-                                                          float                               rstd,
-                                                          float                               quant_eps,
-                                                          int                                 lane_in_16,
-                                                          int                                 global_group,
-                                                          int64_t                             row,
-                                                          int64_t                             aligned_M,
-                                                          c10::Float8_e4m3fn* __restrict__    dst_q,
-                                                          uint32_t* __restrict__              output_s) {
+template<bool PLUS_ONE, bool SCALE_UE8M0>
+__device__ __forceinline__ void quantize_and_store_group(const float2         x_f2[4],
+                                                         const __nv_bfloat162 w_bf2[4],
+                                                         float                rstd,
+                                                         float                quant_eps,
+                                                         int                  lane_in_16,
+                                                         int                  global_group,
+                                                         int64_t              row,
+                                                         int64_t              aligned_M,
+                                                         c10::Float8_e4m3fn* __restrict__ dst_q,
+                                                         void* __restrict__ output_s) {
     float2 y_f2[4];
     float  local_absmax = quant_eps;
 #pragma unroll
@@ -148,18 +148,27 @@ __device__ __forceinline__ void quantize_and_store_group(const float2           
         local_absmax    = fmaxf(local_absmax, fmaxf(fabsf(yf.x), fabsf(yf.y)));
     }
 
-    local_absmax              = GroupReduceMax<16>(local_absmax);
-    const float    s_raw      = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
-    const uint32_t s_bits     = __float_as_uint(s_raw);
-    uint32_t       exp_biased = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
-    exp_biased                = exp_biased < 254u ? exp_biased : 254u;
-    const float y_scale       = __uint_as_float((254u - exp_biased) << 23);
+    local_absmax = GroupReduceMax<16>(local_absmax);
+    float y_scale;
+    if constexpr (SCALE_UE8M0) {
+        const float    s_raw      = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
+        const uint32_t s_bits     = __float_as_uint(s_raw);
+        uint32_t       exp_biased = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+        exp_biased                = exp_biased < 254u ? exp_biased : 254u;
+        y_scale                   = __uint_as_float((254u - exp_biased) << 23);
 
-    if (lane_in_16 == 0) {
-        const int scale_col = global_group >> 2;
-        const int byte_idx  = global_group & 3;
-        reinterpret_cast<uint8_t*>(output_s + static_cast<int64_t>(scale_col) * aligned_M + row)[byte_idx] =
-            static_cast<uint8_t>(exp_biased);
+        if (lane_in_16 == 0) {
+            const int scale_col                         = global_group >> 2;
+            const int byte_idx                          = global_group & 3;
+            reinterpret_cast<uint8_t*>(static_cast<uint32_t*>(output_s) + static_cast<int64_t>(scale_col) * aligned_M
+                                       + row)[byte_idx] = static_cast<uint8_t>(exp_biased);
+        }
+    } else {
+        const float s_inv = fmaxf(local_absmax, quant_eps) / 448.0f;
+        y_scale           = 1.0f / s_inv;
+        if (lane_in_16 == 0) {
+            static_cast<float*>(output_s)[static_cast<int64_t>(global_group) * aligned_M + row] = s_inv;
+        }
     }
 
     __nv_fp8x2_storage_t out_fp8x2[4];
@@ -177,27 +186,27 @@ __device__ __forceinline__ void quantize_and_store_group(const float2           
 }
 
 // Single-pass 2-groups-per-warp kernel: 16 threads/group (8 elems/thread = 1x int4),
-// grid = (M, 2) so decode/MTP small-M gets 2x CTA concurrency across SM103.
-template<typename IdxT, int WARPS_PER_BLOCK, int MAX_ITERS, bool PLUS_ONE>
+// grid = (M, 2) so decode/MTP small-M gets 2x CTA concurrency across SM90/SM103.
+template<typename IdxT, int WARPS_PER_BLOCK, int MAX_ITERS, bool PLUS_ONE, bool SCALE_UE8M0>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
-    draft_embed_dual_norm_ue8m0_quant_kernel(const IdxT* __restrict__           input_ids,
-                                             const __nv_bfloat16* __restrict__  embed_weight,
-                                             const __nv_bfloat16* __restrict__  hidden_states,
-                                             const __nv_bfloat16* __restrict__  embed_norm_w,
-                                             const __nv_bfloat16* __restrict__  hidden_norm_w,
-                                             const int32_t* __restrict__        mask_ptr,
-                                             c10::Float8_e4m3fn* __restrict__   output_q,
-                                             uint32_t* __restrict__             output_s,
-                                             int64_t                            vocab_size,
-                                             int64_t                            stride_e_row,
-                                             int64_t                            stride_h_row,
-                                             int64_t                            stride_q_row,
-                                             int64_t                            aligned_M,
-                                             int                                half_K,
-                                             int                                half_ngroups,
-                                             float                              inv_K,
-                                             float                              eps,
-                                             float                              quant_eps) {
+    draft_embed_dual_norm_ue8m0_quant_kernel(const IdxT* __restrict__ input_ids,
+                                             const __nv_bfloat16* __restrict__ embed_weight,
+                                             const __nv_bfloat16* __restrict__ hidden_states,
+                                             const __nv_bfloat16* __restrict__ embed_norm_w,
+                                             const __nv_bfloat16* __restrict__ hidden_norm_w,
+                                             const int32_t* __restrict__ mask_ptr,
+                                             c10::Float8_e4m3fn* __restrict__ output_q,
+                                             void* __restrict__ output_s,
+                                             int64_t vocab_size,
+                                             int64_t stride_e_row,
+                                             int64_t stride_h_row,
+                                             int64_t stride_q_row,
+                                             int64_t aligned_M,
+                                             int     half_K,
+                                             int     half_ngroups,
+                                             float   inv_K,
+                                             float   eps,
+                                             float   quant_eps) {
     const int64_t row          = blockIdx.x;
     const int     half         = static_cast<int>(blockIdx.y);
     const int     warp_idx     = threadIdx.x >> 5;
@@ -274,22 +283,22 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
             const int4     w_i4    = ld_global_nc(reinterpret_cast<const int4*>(w_base + col_off));
             __nv_bfloat162 w_bf2[4];
             std::memcpy(w_bf2, &w_i4, sizeof(w_bf2));
-            quantize_and_store_group<PLUS_ONE>(x_f2[it],
-                                               w_bf2,
-                                               rstd,
-                                               quant_eps,
-                                               lane_in_16,
-                                               base_group + g,
-                                               row,
-                                               aligned_M,
-                                               q_row_ptr + col_off,
-                                               output_s);
+            quantize_and_store_group<PLUS_ONE, SCALE_UE8M0>(x_f2[it],
+                                                            w_bf2,
+                                                            rstd,
+                                                            quant_eps,
+                                                            lane_in_16,
+                                                            base_group + g,
+                                                            row,
+                                                            aligned_M,
+                                                            q_row_ptr + col_off,
+                                                            output_s);
         }
     }
     pdl_trigger_launch_completion();
 }
 
-template<typename IdxT, bool PLUS_ONE>
+template<typename IdxT, bool PLUS_ONE, bool SCALE_UE8M0>
 void launch_draft_embed_dual_norm_ue8m0(const IdxT*          input_ids_ptr,
                                         const __nv_bfloat16* embed_ptr,
                                         const __nv_bfloat16* hidden_ptr,
@@ -297,7 +306,7 @@ void launch_draft_embed_dual_norm_ue8m0(const IdxT*          input_ids_ptr,
                                         const __nv_bfloat16* hidden_w_ptr,
                                         const int32_t*       mask_ptr,
                                         c10::Float8_e4m3fn*  q_ptr,
-                                        uint32_t*            s_ptr,
+                                        void*                s_ptr,
                                         int64_t              M,
                                         int64_t              vocab_size,
                                         int64_t              stride_e_row,
@@ -313,7 +322,7 @@ void launch_draft_embed_dual_norm_ue8m0(const IdxT*          input_ids_ptr,
     auto       launch = [&](auto wb_tag, auto it_tag) {
         constexpr int WB = decltype(wb_tag)::value;
         constexpr int IT = decltype(it_tag)::value;
-        LAUNCH_KERNEL_WITH_PDL((draft_embed_dual_norm_ue8m0_quant_kernel<IdxT, WB, IT, PLUS_ONE>),
+        LAUNCH_KERNEL_WITH_PDL((draft_embed_dual_norm_ue8m0_quant_kernel<IdxT, WB, IT, PLUS_ONE, SCALE_UE8M0>),
                                grid,
                                WB * 32,
                                0,
@@ -353,7 +362,7 @@ void launch_draft_embed_dual_norm_ue8m0(const IdxT*          input_ids_ptr,
         } else if (half_ngroups <= 32) {
             launch(std::integral_constant<int, 16>{}, std::integral_constant<int, 1>{});
         } else if (half_ngroups <= 40) {
-            // Exact fit for Qwen3.8 / Qwen3.5 K=5120 (40 groups -> 20 warps, 640 threads/CTA).
+            // Exact fit for Qwen3.5 K=5120 (40 groups -> 20 warps, 640 threads/CTA).
             launch(std::integral_constant<int, 20>{}, std::integral_constant<int, 1>{});
         } else {
             launch(std::integral_constant<int, 32>{}, std::integral_constant<int, 1>{});
@@ -376,15 +385,16 @@ void launch_draft_embed_dual_norm_ue8m0(const IdxT*          input_ids_ptr,
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor> draft_embed_dual_norm_ue8m0_quant_cuda(
-    const at::Tensor&                input_ids,
-    const at::Tensor&                embed_weight,
-    const at::Tensor&                hidden_states,
-    const at::Tensor&                embed_norm_weight,
-    const at::Tensor&                hidden_norm_weight,
-    const std::optional<at::Tensor>& text_tokens_mask,
-    double                           eps,
-    bool                             plus_one) {
+std::tuple<at::Tensor, at::Tensor>
+draft_embed_dual_norm_ue8m0_quant_cuda(const at::Tensor&                input_ids,
+                                       const at::Tensor&                embed_weight,
+                                       const at::Tensor&                hidden_states,
+                                       const at::Tensor&                embed_norm_weight,
+                                       const at::Tensor&                hidden_norm_weight,
+                                       const std::optional<at::Tensor>& text_tokens_mask,
+                                       double                           eps,
+                                       bool                             plus_one,
+                                       bool                             scale_ue8m0) {
     CHECK_CUDA(input_ids);
     CHECK_CUDA(embed_weight);
     CHECK_CUDA(hidden_states);
@@ -440,66 +450,77 @@ std::tuple<at::Tensor, at::Tensor> draft_embed_dual_norm_ue8m0_quant_cuda(
     const int                  half_ngroups  = K / 128;
     const int                  total_ngroups = 2 * half_ngroups;
     const int                  scale_cols    = (total_ngroups + 3) / 4;
+    const int                  scale_dim     = scale_ue8m0 ? scale_cols : total_ngroups;
     const int64_t              aligned_M     = (M + 3) / 4 * 4;
+    const auto                 scale_dtype   = scale_ue8m0 ? at::ScalarType::Int : at::ScalarType::Float;
 
     at::Tensor y_fp8    = at::empty({M, out_K}, hidden_states.options().dtype(at::ScalarType::Float8_e4m3fn));
-    at::Tensor scales_s = at::empty({scale_cols, aligned_M}, hidden_states.options().dtype(at::ScalarType::Int));
-    at::Tensor scales   = scales_s.as_strided({M, scale_cols}, {1, M > 0 ? aligned_M : 1});
+    at::Tensor scales_s = at::empty({scale_dim, aligned_M}, hidden_states.options().dtype(scale_dtype));
+    at::Tensor scales   = scales_s.as_strided({M, scale_dim}, {1, M > 0 ? aligned_M : 1});
 
     if (M > 0) {
         TORCH_CHECK(M <= std::numeric_limits<unsigned int>::max(), "M exceeds CUDA gridIdx.x range");
         cudaStream_t stream = at::cuda::getCurrentCUDAStream();
         const float  inv_K  = 1.0f / static_cast<float>(K);
 
-        auto dispatch_plus_one = [&](auto idx_tag) {
-            using IdxT = decltype(idx_tag);
-            const auto* ids_ptr = input_ids.data_ptr<IdxT>();
-            const auto* emb_ptr = reinterpret_cast<const __nv_bfloat16*>(embed_weight.data_ptr());
-            const auto* hid_ptr = reinterpret_cast<const __nv_bfloat16*>(hidden_states.data_ptr());
-            const auto* ew_ptr  = reinterpret_cast<const __nv_bfloat16*>(embed_norm_weight.data_ptr());
-            const auto* hw_ptr  = reinterpret_cast<const __nv_bfloat16*>(hidden_norm_weight.data_ptr());
-            auto*       q_ptr   = static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr());
-            auto*       s_ptr   = static_cast<uint32_t*>(scales_s.data_ptr());
-            if (plus_one) {
-                launch_draft_embed_dual_norm_ue8m0<IdxT, true>(ids_ptr,
-                                                               emb_ptr,
-                                                               hid_ptr,
-                                                               ew_ptr,
-                                                               hw_ptr,
-                                                               mask_ptr,
-                                                               q_ptr,
-                                                               s_ptr,
-                                                               M,
-                                                               embed_weight.size(0),
-                                                               embed_weight.stride(0),
-                                                               hidden_states.stride(0),
-                                                               y_fp8.stride(0),
-                                                               aligned_M,
-                                                               K,
-                                                               half_ngroups,
-                                                               inv_K,
-                                                               static_cast<float>(eps),
-                                                               stream);
+        auto dispatch_scale = [&](auto idx_tag, auto plus_tag) {
+            using IdxT              = decltype(idx_tag);
+            constexpr bool PLUS_ONE = decltype(plus_tag)::value;
+            const auto*    ids_ptr  = input_ids.data_ptr<IdxT>();
+            const auto*    emb_ptr  = reinterpret_cast<const __nv_bfloat16*>(embed_weight.data_ptr());
+            const auto*    hid_ptr  = reinterpret_cast<const __nv_bfloat16*>(hidden_states.data_ptr());
+            const auto*    ew_ptr   = reinterpret_cast<const __nv_bfloat16*>(embed_norm_weight.data_ptr());
+            const auto*    hw_ptr   = reinterpret_cast<const __nv_bfloat16*>(hidden_norm_weight.data_ptr());
+            auto*          q_ptr    = static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr());
+            void*          s_ptr    = scales_s.data_ptr();
+            if (scale_ue8m0) {
+                launch_draft_embed_dual_norm_ue8m0<IdxT, PLUS_ONE, true>(ids_ptr,
+                                                                         emb_ptr,
+                                                                         hid_ptr,
+                                                                         ew_ptr,
+                                                                         hw_ptr,
+                                                                         mask_ptr,
+                                                                         q_ptr,
+                                                                         s_ptr,
+                                                                         M,
+                                                                         embed_weight.size(0),
+                                                                         embed_weight.stride(0),
+                                                                         hidden_states.stride(0),
+                                                                         y_fp8.stride(0),
+                                                                         aligned_M,
+                                                                         K,
+                                                                         half_ngroups,
+                                                                         inv_K,
+                                                                         static_cast<float>(eps),
+                                                                         stream);
             } else {
-                launch_draft_embed_dual_norm_ue8m0<IdxT, false>(ids_ptr,
-                                                                emb_ptr,
-                                                                hid_ptr,
-                                                                ew_ptr,
-                                                                hw_ptr,
-                                                                mask_ptr,
-                                                                q_ptr,
-                                                                s_ptr,
-                                                                M,
-                                                                embed_weight.size(0),
-                                                                embed_weight.stride(0),
-                                                                hidden_states.stride(0),
-                                                                y_fp8.stride(0),
-                                                                aligned_M,
-                                                                K,
-                                                                half_ngroups,
-                                                                inv_K,
-                                                                static_cast<float>(eps),
-                                                                stream);
+                launch_draft_embed_dual_norm_ue8m0<IdxT, PLUS_ONE, false>(ids_ptr,
+                                                                          emb_ptr,
+                                                                          hid_ptr,
+                                                                          ew_ptr,
+                                                                          hw_ptr,
+                                                                          mask_ptr,
+                                                                          q_ptr,
+                                                                          s_ptr,
+                                                                          M,
+                                                                          embed_weight.size(0),
+                                                                          embed_weight.stride(0),
+                                                                          hidden_states.stride(0),
+                                                                          y_fp8.stride(0),
+                                                                          aligned_M,
+                                                                          K,
+                                                                          half_ngroups,
+                                                                          inv_K,
+                                                                          static_cast<float>(eps),
+                                                                          stream);
+            }
+        };
+
+        auto dispatch_plus_one = [&](auto idx_tag) {
+            if (plus_one) {
+                dispatch_scale(idx_tag, std::true_type{});
+            } else {
+                dispatch_scale(idx_tag, std::false_type{});
             }
         };
 

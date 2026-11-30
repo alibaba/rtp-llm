@@ -75,8 +75,11 @@ namespace {
 static std::atomic<bool> g_runtime_initialized{false};
 static std::once_flag    g_init_flag;
 
-static int64_t   g_device_id                       = 0;
-thread_local int g_cuda_graph_warmup_forward_depth = 0;
+static int64_t                  g_device_id                       = 0;
+thread_local int                g_cuda_graph_warmup_forward_depth = 0;
+#if USING_CUDA
+static std::atomic<uintptr_t>   g_nvlink_argmax_fn_ptr{0};
+#endif
 }  // anonymous namespace
 
 // ============================================================
@@ -880,6 +883,31 @@ void execSyncCommunication(ParallelMode mode, bool timeout) {
     (void)timeout;  // Python ops are synchronous
 }
 
+#if USING_CUDA
+void setNvlinkArgmaxGatherFn(uintptr_t fn_ptr) {
+    g_nvlink_argmax_fn_ptr.store(fn_ptr, std::memory_order_release);
+}
+
+bool tryNvlinkArgmaxAllGather(const torch::Tensor& packed_local,
+                              torch::Tensor&       packed_gathered,
+                              int64_t              tp_size,
+                              cudaStream_t         stream) {
+    const uintptr_t raw_fn = g_nvlink_argmax_fn_ptr.load(std::memory_order_acquire);
+    if (raw_fn == 0 || !packed_local.defined() || !packed_gathered.defined() || !packed_local.is_cuda()
+        || !packed_gathered.is_cuda() || !packed_local.is_contiguous() || !packed_gathered.is_contiguous()
+        || packed_local.scalar_type() != torch::kInt32 || packed_gathered.scalar_type() != torch::kInt32
+        || packed_local.dim() != 2 || packed_local.size(0) != 2) {
+        return false;
+    }
+    const int64_t rows = packed_local.size(1);
+    if (rows <= 0 || packed_gathered.numel() < tp_size * 2 * rows) {
+        return false;
+    }
+    auto fn = reinterpret_cast<NvlinkArgmaxGatherFn>(raw_fn);
+    return fn(packed_local.data_ptr<int32_t>(), packed_gathered.data_ptr<int32_t>(), rows, tp_size, stream);
+}
+#endif
+
 // ============================================================
 // initRuntime — one-time runtime init (side effects only)
 // ============================================================
@@ -982,6 +1010,13 @@ void registerExecCtxOps(pybind11::module& m) {
         py::gil_scoped_release release;
         CpuTpBroadcaster::instance().reset();
     });
+
+#if USING_CUDA
+    m.def(
+        "set_nvlink_argmax_fn",
+        [](uintptr_t fn_ptr) { setNvlinkArgmaxGatherFn(fn_ptr); },
+        py::arg("fn_ptr"));
+#endif
 }
 
 }  // namespace rtp_llm

@@ -153,8 +153,8 @@ class Sm103KernelsFusionBenchTest(unittest.TestCase):
     def test_o11_k1_fused_qk_norm_rope_fp8_parity_and_bench(self) -> None:
         head_dim = 256
         for cfg_name, q_h, kv_h, gate_w in [
-            ("qwen38_tp1_strided_14336", 24, 4, 6144),
-            ("qwen38_tp_strided", 16, 4, 4096),
+            ("qwen35_tp1_strided_14336", 24, 4, 6144),
+            ("qwen35_tp_strided", 16, 4, 4096),
         ]:
             cfg = self._make_rope_cfg(q_h, kv_h, head_dim)
             qkv_cols = (q_h + 2 * kv_h) * head_dim

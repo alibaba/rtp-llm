@@ -120,7 +120,7 @@ __device__ __forceinline__ int find_seq_idx(int64_t t, const int32_t* __restrict
     return lo;
 }
 
-template<int KERNEL_WIDTH, int ELEMS, typename WeightT, typename BiasT, bool HAS_BIAS, bool HAS_CACHE>
+template<int KERNEL_WIDTH, int ELEMS, typename WeightT, typename BiasT, bool HAS_BIAS, bool HAS_CACHE, bool POW2_BLOCK>
 __global__ void __launch_bounds__(kConvWarpsCta * kWarpSize)
     causal_conv1d_silu_scatter_l2norm_kernel(const __nv_bfloat16* __restrict__ x,
                                              const WeightT* __restrict__       weight,
@@ -206,6 +206,13 @@ __global__ void __launch_bounds__(kConvWarpsCta * kWarpSize)
         return;
     }
 
+    [[maybe_unused]] int64_t block_mask  = 0;
+    [[maybe_unused]] int     block_shift = 0;
+    if constexpr (HAS_CACHE && POW2_BLOCK) {
+        block_mask  = seq_size_per_block - 1;
+        block_shift = __ffsll(static_cast<long long>(seq_size_per_block)) - 1;
+    }
+
     int     seq_idx        = find_seq_idx(t_start, query_start_loc, batch);
     int64_t seq_start      = query_start_loc[seq_idx];
     int64_t seq_end        = query_start_loc[seq_idx + 1];
@@ -213,7 +220,12 @@ __global__ void __launch_bounds__(kConvWarpsCta * kWarpSize)
     int64_t init_block_idx = -1;
     if constexpr (HAS_CACHE) {
         if (prefix_len > 0) {
-            const int64_t init_blk_pos = (prefix_len - 1) / seq_size_per_block;
+            int64_t init_blk_pos;
+            if constexpr (POW2_BLOCK) {
+                init_blk_pos = (prefix_len - 1) >> block_shift;
+            } else {
+                init_blk_pos = (prefix_len - 1) / seq_size_per_block;
+            }
             init_block_idx = static_cast<int64_t>(block_map[static_cast<int64_t>(seq_idx) * stride_bm + init_blk_pos]);
         }
     }
@@ -263,7 +275,12 @@ __global__ void __launch_bounds__(kConvWarpsCta * kWarpSize)
             init_block_idx = -1;
             if constexpr (HAS_CACHE) {
                 if (prefix_len > 0) {
-                    const int64_t init_blk_pos = (prefix_len - 1) / seq_size_per_block;
+                    int64_t init_blk_pos;
+                    if constexpr (POW2_BLOCK) {
+                        init_blk_pos = (prefix_len - 1) >> block_shift;
+                    } else {
+                        init_blk_pos = (prefix_len - 1) / seq_size_per_block;
+                    }
                     init_block_idx =
                         static_cast<int64_t>(block_map[static_cast<int64_t>(seq_idx) * stride_bm + init_blk_pos]);
                 }
@@ -303,11 +320,25 @@ __global__ void __launch_bounds__(kConvWarpsCta * kWarpSize)
             }
 
             if constexpr (HAS_CACHE) {
-                const int64_t tok_in_seq = t - seq_start;
-                const int64_t dest_idx   = prefix_len + tok_in_seq;
-                if (((dest_idx + 1) % seq_size_per_block == 0) || (t + 1 == seq_end)) {
-                    const int64_t write_blk = static_cast<int64_t>(
-                        block_map[static_cast<int64_t>(seq_idx) * stride_bm + (dest_idx / seq_size_per_block)]);
+                const int64_t tok_in_seq  = t - seq_start;
+                const int64_t dest_idx    = prefix_len + tok_in_seq;
+                bool          at_boundary = (t + 1 == seq_end);
+                if (!at_boundary) {
+                    if constexpr (POW2_BLOCK) {
+                        at_boundary = (((dest_idx + 1) & block_mask) == 0);
+                    } else {
+                        at_boundary = (((dest_idx + 1) % seq_size_per_block) == 0);
+                    }
+                }
+                if (at_boundary) {
+                    int64_t blk_pos;
+                    if constexpr (POW2_BLOCK) {
+                        blk_pos = dest_idx >> block_shift;
+                    } else {
+                        blk_pos = dest_idx / seq_size_per_block;
+                    }
+                    const int64_t write_blk =
+                        static_cast<int64_t>(block_map[static_cast<int64_t>(seq_idx) * stride_bm + blk_pos]);
                     if (write_blk >= 0) {
 #pragma unroll
                         for (int j = 0; j < STATE_LEN; ++j) {
@@ -378,32 +409,60 @@ void launch_causal_conv1d_fused(const __nv_bfloat16* x,
     const dim3 grid(static_cast<unsigned int>((total_tokens + kConvTileTokens - 1) / kConvTileTokens),
                     static_cast<unsigned int>((tot_heads + kConvWarpsCta - 1) / kConvWarpsCta));
     if (has_cache) {
-        causal_conv1d_silu_scatter_l2norm_kernel<KERNEL_WIDTH, ELEMS, WeightT, BiasT, HAS_BIAS, true>
-            <<<grid, kConvWarpsCta * kWarpSize, 0, stream>>>(x,
-                                                             weight,
-                                                             bias,
-                                                             conv_states,
-                                                             query_start_loc,
-                                                             block_map,
-                                                             prefix_lengths,
-                                                             q_out,
-                                                             k_out,
-                                                             v_out,
-                                                             total_tokens,
-                                                             batch,
-                                                             stride_x_tok,
-                                                             stride_w_dim,
-                                                             stride_cs_blk,
-                                                             stride_cs_tok,
-                                                             stride_bm,
-                                                             seq_size_per_block,
-                                                             num_k_heads,
-                                                             num_v_heads,
-                                                             head_k_dim,
-                                                             head_v_dim,
-                                                             eps);
+        const bool pow2_block = (seq_size_per_block > 0) && ((seq_size_per_block & (seq_size_per_block - 1)) == 0);
+        if (pow2_block) {
+            causal_conv1d_silu_scatter_l2norm_kernel<KERNEL_WIDTH, ELEMS, WeightT, BiasT, HAS_BIAS, true, true>
+                <<<grid, kConvWarpsCta * kWarpSize, 0, stream>>>(x,
+                                                                 weight,
+                                                                 bias,
+                                                                 conv_states,
+                                                                 query_start_loc,
+                                                                 block_map,
+                                                                 prefix_lengths,
+                                                                 q_out,
+                                                                 k_out,
+                                                                 v_out,
+                                                                 total_tokens,
+                                                                 batch,
+                                                                 stride_x_tok,
+                                                                 stride_w_dim,
+                                                                 stride_cs_blk,
+                                                                 stride_cs_tok,
+                                                                 stride_bm,
+                                                                 seq_size_per_block,
+                                                                 num_k_heads,
+                                                                 num_v_heads,
+                                                                 head_k_dim,
+                                                                 head_v_dim,
+                                                                 eps);
+        } else {
+            causal_conv1d_silu_scatter_l2norm_kernel<KERNEL_WIDTH, ELEMS, WeightT, BiasT, HAS_BIAS, true, false>
+                <<<grid, kConvWarpsCta * kWarpSize, 0, stream>>>(x,
+                                                                 weight,
+                                                                 bias,
+                                                                 conv_states,
+                                                                 query_start_loc,
+                                                                 block_map,
+                                                                 prefix_lengths,
+                                                                 q_out,
+                                                                 k_out,
+                                                                 v_out,
+                                                                 total_tokens,
+                                                                 batch,
+                                                                 stride_x_tok,
+                                                                 stride_w_dim,
+                                                                 stride_cs_blk,
+                                                                 stride_cs_tok,
+                                                                 stride_bm,
+                                                                 seq_size_per_block,
+                                                                 num_k_heads,
+                                                                 num_v_heads,
+                                                                 head_k_dim,
+                                                                 head_v_dim,
+                                                                 eps);
+        }
     } else {
-        causal_conv1d_silu_scatter_l2norm_kernel<KERNEL_WIDTH, ELEMS, WeightT, BiasT, HAS_BIAS, false>
+        causal_conv1d_silu_scatter_l2norm_kernel<KERNEL_WIDTH, ELEMS, WeightT, BiasT, HAS_BIAS, false, true>
             <<<grid, kConvWarpsCta * kWarpSize, 0, stream>>>(x,
                                                              weight,
                                                              bias,

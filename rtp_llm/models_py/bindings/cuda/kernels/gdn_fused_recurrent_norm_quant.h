@@ -18,8 +18,11 @@ namespace rtp_llm {
 //     or BF16/ValT normalized gated output directly for BF16/FP4/SM90 consumers.
 //
 // Returns (y_fp8, scales, y_out):
-//   - output_ue8m0 == true:  (y_fp8 [B*T, HV*V], scales [B*T, ceil(HV/4)], nullopt)
-//   - output_ue8m0 == false: (nullopt, nullopt, y_out [B*T, HV*V])
+//   - output_ue8m0 == true:       (y_fp8 [B*T, HV*V], scales [B*T, ceil(HV/4)] int32, nullopt)
+//   - output_fp32_scale == true:  (y_fp8 [B*T, HV*V], scales [B*T, HV] float32 col-major TMA-aligned, nullopt)
+//   - both false:                 (nullopt, nullopt, y_out [B*T, HV*V])
+// Optional sm90_split_occupancy=true enables H20 SM90 occupancy optimizations
+// (2-stage Split-V recurrence for small B*HV and specialized CONST_T unrolling).
 std::tuple<std::optional<at::Tensor>, std::optional<at::Tensor>, std::optional<at::Tensor>>
 gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
                                     const at::Tensor&                k,
@@ -43,6 +46,8 @@ gdn_fused_recurrent_norm_quant_cuda(const at::Tensor&                q,
                                     const std::optional<at::Tensor>& stash_k,
                                     const std::optional<at::Tensor>& stash_v,
                                     const std::optional<at::Tensor>& stash_exp_g,
-                                    const std::optional<at::Tensor>& stash_beta);
+                                    const std::optional<at::Tensor>& stash_beta,
+                                    bool                             output_fp32_scale    = false,
+                                    bool                             sm90_split_occupancy = false);
 
 }  // namespace rtp_llm

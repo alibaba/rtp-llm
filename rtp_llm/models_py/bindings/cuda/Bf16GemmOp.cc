@@ -68,8 +68,8 @@ at::Tensor cublas_gemm_bf16_bf16_fp32(const at::Tensor& input, const at::Tensor&
     return out;
 }
 
-at::Tensor skinny_bf16_gemm(const at::Tensor& input, const at::Tensor& weight) {
-    return rtp_llm::skinny_bf16_gemm_cuda(input, weight);
+at::Tensor skinny_bf16_gemm(const at::Tensor& input, const at::Tensor& weight, int64_t sm90_opt) {
+    return rtp_llm::skinny_bf16_gemm_cuda(input, weight, sm90_opt);
 }
 
 }  // namespace torch_ext

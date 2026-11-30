@@ -13,8 +13,10 @@ from einops import rearrange
 
 from rtp_llm.models_py.triton_kernels.fla.block import store_ssm_state_to_block_map
 from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
+    _is_sm90_device,
     _prepare_ssm_cache_args,
     _select_cuda_h_o_plan,
+    _select_split_intra_warps,
     chunk_gated_delta_rule_fwd_h,
     chunk_gated_delta_rule_fwd_h_o_cache,
     chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64,
@@ -431,9 +433,7 @@ def _validate_cuda_cache_store_inputs(
     assert (
         q.dtype != torch.float32
     ), "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
-    assert (
-        len(beta.shape) == 3
-    ), "beta must be of shape [B, T, H] if head_first=False."
+    assert len(beta.shape) == 3, "beta must be of shape [B, T, H] if head_first=False."
     B, T, Hg, K = q.shape
     _, _, H, V = v.shape
     if cu_seqlens is not None:
@@ -740,9 +740,7 @@ def _chunk_cuda_cache_store_impl(
     wu_stages = 1 if use_large_tile else 3
     u = torch.empty_like(v)
     w = k.new_empty(B, T, H, K)
-    wu_aligned = (
-        (ptr_with_g | Ai.data_ptr() | u.data_ptr() | w.data_ptr()) & 15
-    ) == 0
+    wu_aligned = ((ptr_with_g | Ai.data_ptr() | u.data_ptr() | w.data_ptr()) & 15) == 0
     fast_launch_triton_kernel(
         recompute_w_u_fwd_kernel,
         (
@@ -798,6 +796,19 @@ def _chunk_cuda_cache_store_impl(
     final_state = (
         k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
     )
+    ho_ptr = ptr_with_g | w.data_ptr() | u.data_ptr() | o.data_ptr()
+    if initial_state is not None:
+        ho_ptr |= initial_state.data_ptr()
+    if final_state is not None:
+        ho_ptr |= final_state.data_ptr()
+    if ssm_states is not None:
+        ho_ptr |= (
+            ssm_states.data_ptr() | prefix_lengths_p.data_ptr() | block_map_p.data_ptr()
+        )
+    use_init = initial_state is not None
+    store_final = final_state is not None
+    store_ssm = ssm_states is not None
+
     use_split_intra, bv_ho, k_first_regs = _select_cuda_h_o_plan(
         N=N,
         T=T,
@@ -809,22 +820,11 @@ def _chunk_cuda_cache_store_impl(
         dev_idx=dev_idx,
         is_log2=False,
     )
-    ho_ptr = ptr_with_g | w.data_ptr() | u.data_ptr() | o.data_ptr()
-    if initial_state is not None:
-        ho_ptr |= initial_state.data_ptr()
-    if final_state is not None:
-        ho_ptr |= final_state.data_ptr()
-    if ssm_states is not None:
-        ho_ptr |= (
-            ssm_states.data_ptr()
-            | prefix_lengths_p.data_ptr()
-            | block_map_p.data_ptr()
-        )
-    use_init = initial_state is not None
-    store_final = final_state is not None
-    store_ssm = ssm_states is not None
 
     if use_split_intra:
+        BK_k2 = min(128, max(64, triton.next_power_of_2(K)))
+        BV_k2 = min(128, max(64, triton.next_power_of_2(V)))
+        k1_warps, k2_warps = _select_split_intra_warps(dev_idx, BK_k2, BV_k2)
         v_new = torch.empty_like(u)
         ho_aligned = ((ho_ptr | v_new.data_ptr()) & 15) == 0
         fast_launch_triton_kernel(
@@ -857,6 +857,7 @@ def _chunk_cuda_cache_store_impl(
                 store_ssm,
                 is_varlen,
                 ho_aligned,
+                k1_warps,
             ),
             (V + bv_ho - 1) // bv_ho,
             N * H,
@@ -893,12 +894,9 @@ def _chunk_cuda_cache_store_impl(
                 store_ssm,
                 is_varlen,
             ),
-            num_warps=2,
+            num_warps=k1_warps,
             num_stages=2,
         )
-        BK_k2 = min(128, max(64, triton.next_power_of_2(K)))
-        BV_k2 = min(128, max(64, triton.next_power_of_2(V)))
-        k2_warps = 8 if (BK_k2 >= 128 and BV_k2 >= 128) else 4
         k2_aligned = ((ptr_with_g | v_new.data_ptr() | o.data_ptr()) & 15) == 0
         fast_launch_triton_kernel(
             chunk_gated_delta_rule_fwd_kernel_o_intra_add,
@@ -922,6 +920,7 @@ def _chunk_cuda_cache_store_impl(
                 True,
                 is_varlen,
                 k2_aligned,
+                k2_warps,
             ),
             (V + BV_k2 - 1) // BV_k2,
             NT,

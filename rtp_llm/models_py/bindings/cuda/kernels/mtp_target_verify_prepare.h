@@ -84,4 +84,27 @@ void invokeFastArgmaxInt32Into(const torch::Tensor& logits,
                                 cudaStream_t         stream,
                                 const int64_t*       d2t_map_ptr  = nullptr,
                                 int64_t              d2t_map_size = 0);
+// Capture-safe distributed argmax helper (Stage 1): finds local max value and
+// global index (`local_idx + vocab_offset`) across `[0, vocab_limit)` columns,
+// packing `[2, batch_size]` int32 as:
+//   row 0 = __float_as_int(max_val), row 1 = max_global_idx.
+// When `vocab_limit <= 0`, emits `(-inf, INT32_MAX)`.
+void invokeFastArgmaxWithValInto(const torch::Tensor& logits,
+                                  int64_t              vocab_limit,
+                                  int64_t              vocab_offset,
+                                  torch::Tensor&       out_packed_local,
+                                  torch::Tensor&       workspace,
+                                  cudaStream_t         stream);
+
+// Capture-safe distributed argmax helper (Stage 2): reduces gathered
+// `[tp_size * 2, batch_size]` (contiguous [tp_size, 2, batch_size]) int32
+// across TP ranks into `out_token_ids [batch_size, 1]` (or >= batch_size) int32,
+// preserving smallest global index tie-breaking and optional `d2t_map` lookup.
+void invokeReducePackedArgmaxInt32Into(const torch::Tensor& packed_gathered,
+                                       int64_t              tp_size,
+                                       int64_t              batch_size,
+                                       torch::Tensor&       out_token_ids,
+                                       cudaStream_t         stream,
+                                       const int64_t*       d2t_map_ptr  = nullptr,
+                                       int64_t              d2t_map_size = 0);
 }  // namespace rtp_llm

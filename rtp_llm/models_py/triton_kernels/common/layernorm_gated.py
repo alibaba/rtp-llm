@@ -10,22 +10,30 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
-
 from rtp_llm.models_py.triton_kernels.common.offset import linear_offset_64
 from rtp_llm.models_py.utils.arch import is_cuda
 
 if is_cuda():
     try:
+        import rtp_llm.ops.compute_ops as _compute_ops
         from rtp_llm.ops.compute_ops import (
             rms_norm_gated_ue8m0_quant as _rms_norm_gated_ue8m0_quant_cuda,
+        )
+        from rtp_llm.ops.compute_ops import (
             rms_res_norm_ue8m0_quant as _rms_res_norm_ue8m0_quant_cuda,
+        )
+
+        _rms_norm_gated_fp8_quant_cuda = getattr(
+            _compute_ops, "rms_norm_gated_fp8_quant", None
         )
     except ImportError:
         _rms_norm_gated_ue8m0_quant_cuda = None
         _rms_res_norm_ue8m0_quant_cuda = None
+        _rms_norm_gated_fp8_quant_cuda = None
 else:
     _rms_norm_gated_ue8m0_quant_cuda = None
     _rms_res_norm_ue8m0_quant_cuda = None
+    _rms_norm_gated_fp8_quant_cuda = None
 
 
 @triton.heuristics({"HAS_RSTD": lambda args: args["Rstd"] is not None})
@@ -210,9 +218,9 @@ def _rms_res_norm_ue8m0_quant_kernel(
     mask = mask_g[:, None]
     off = g[:, None] * GROUP_SIZE + c[None, :]
 
-    h = tl.load(
-        H + linear_offset_64(row, stride_h_row) + off, mask=mask, other=0.0
-    ).to(tl.float32)
+    h = tl.load(H + linear_offset_64(row, stride_h_row) + off, mask=mask, other=0.0).to(
+        tl.float32
+    )
     if HAS_RESIDUAL:
         # Fused residual add: res = h + r, then write the updated residual in-place.
         r = tl.load(
@@ -238,9 +246,7 @@ def _rms_res_norm_ue8m0_quant_kernel(
     exp_u8 = ((sf_bits + 0x007FFFFF) >> 23) & 0xFF
     inv_scale = tl.cast((254 - exp_u8) << 23, tl.float32, bitcast=True)
     y_fp8 = tl.clamp(yf * inv_scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(
-        Y_fp8 + linear_offset_64(row, stride_y_row) + off, y_fp8, mask=mask
-    )
+    tl.store(Y_fp8 + linear_offset_64(row, stride_y_row) + off, y_fp8, mask=mask)
     if PACK_SCALES_I32:
         exp_masked = tl.where(mask_g, exp_u8, 0)
         exp_4 = tl.reshape(exp_masked, [G_PAD // 4, 4])
@@ -338,9 +344,17 @@ def layer_norm_fwd(
     return out, mean, rstd
 
 
-def _can_fuse_ue8m0_project(
-    x: torch.Tensor, gate: torch.Tensor, proj, group_size: int = 128
-) -> bool:
+def _resolve_gate_quant_project_mode(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    proj,
+    group_size: int = 128,
+    weight: Optional[torch.Tensor] = None,
+    has_norm: bool = False,
+    shared_weight: bool = True,
+    activation: str = "sigmoid",
+) -> Optional[bool]:
+    """Return True for UE8M0 fusion, False for SM90 FP32 fusion, or None."""
     if (
         not x.is_cuda
         or x.ndim != 2
@@ -352,16 +366,43 @@ def _can_fuse_ue8m0_project(
         or gate.dtype != torch.bfloat16
         or x.stride(-1) != 1
         or gate.stride(-1) != 1
+        or activation not in ("silu", "sigmoid")
     ):
-        return False
-    supports_fn = getattr(proj, "supports_forward_quantized_ue8m0", None)
-    if callable(supports_fn):
-        return bool(supports_fn(x.shape[0], x.shape[1]))
-    return bool(
+        return None
+    supports_ue8m0 = getattr(proj, "supports_forward_quantized_ue8m0", None)
+    if callable(supports_ue8m0):
+        if supports_ue8m0(x.shape[0], x.shape[1]):
+            return True
+    elif (
         getattr(proj, "scale_ue8m0", False)
         and hasattr(proj, "forward_quantized")
         and getattr(proj, "K", None) == x.shape[1]
-    )
+    ):
+        return True
+
+    if _rms_norm_gated_fp8_quant_cuda is not None:
+        supports_fp32 = getattr(proj, "supports_forward_quantized_fp32", None)
+        if (
+            callable(supports_fp32)
+            and supports_fp32(x.shape[0], x.shape[1])
+            and _can_use_cuda_rms_norm_gated_quant(
+                x,
+                gate,
+                weight,
+                has_norm,
+                shared_weight,
+                activation,
+                require_cuda_op=_rms_norm_gated_fp8_quant_cuda,
+            )
+        ):
+            return False
+    return None
+
+
+def _can_fuse_ue8m0_project(
+    x: torch.Tensor, gate: torch.Tensor, proj, group_size: int = 128
+) -> bool:
+    return _resolve_gate_quant_project_mode(x, gate, proj, group_size) is True
 
 
 def _alloc_fp8_ue8m0_buffers(
@@ -380,16 +421,17 @@ def _alloc_fp8_ue8m0_buffers(
     return y_fp8, scales, scales_u8, base_i32
 
 
-def _can_use_cuda_rms_norm_gated_ue8m0_quant(
+def _can_use_cuda_rms_norm_gated_quant(
     x: torch.Tensor,
     gate: torch.Tensor,
     weight: Optional[torch.Tensor],
     has_norm: bool,
     shared_weight: bool,
     activation: str,
+    require_cuda_op: Optional[object] = _rms_norm_gated_ue8m0_quant_cuda,
 ) -> bool:
     if (
-        _rms_norm_gated_ue8m0_quant_cuda is None
+        require_cuda_op is None
         or not is_cuda()
         or activation not in ("silu", "sigmoid")
         or not x.is_cuda
@@ -430,6 +472,76 @@ def _can_use_cuda_rms_norm_gated_ue8m0_quant(
     return True
 
 
+def _can_use_cuda_rms_norm_gated_ue8m0_quant(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    has_norm: bool,
+    shared_weight: bool,
+    activation: str,
+) -> bool:
+    return _can_use_cuda_rms_norm_gated_quant(
+        x,
+        gate,
+        weight,
+        has_norm,
+        shared_weight,
+        activation,
+        require_cuda_op=_rms_norm_gated_ue8m0_quant_cuda,
+    )
+
+
+def rms_norm_gated_fp8_quant(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    eps: float = 1e-6,
+    has_norm: bool = True,
+    shared_weight: bool = False,
+    activation: str = "silu",
+    scale_ue8m0: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if scale_ue8m0:
+        return rms_norm_gated_ue8m0_quant(
+            x,
+            gate,
+            weight,
+            eps=eps,
+            has_norm=has_norm,
+            shared_weight=shared_weight,
+            activation=activation,
+        )
+    if not _can_use_cuda_rms_norm_gated_quant(
+        x,
+        gate,
+        weight,
+        has_norm,
+        shared_weight,
+        activation,
+        require_cuda_op=_rms_norm_gated_fp8_quant_cuda,
+    ):
+        raise RuntimeError(
+            "rms_norm_gated_fp8_quant requires CUDA op and 16-byte aligned BF16 tensors"
+        )
+    assert _rms_norm_gated_fp8_quant_cuda is not None
+    w_arg = (
+        weight[:128]
+        if (
+            has_norm and shared_weight and weight is not None and weight.shape[0] != 128
+        )
+        else weight
+    )
+    return _rms_norm_gated_fp8_quant_cuda(
+        x,
+        gate,
+        w_arg if has_norm else None,
+        eps,
+        has_norm,
+        activation == "sigmoid",
+        False,
+    )
+
+
 def rms_norm_gated_ue8m0_quant(
     x: torch.Tensor,
     gate: torch.Tensor,
@@ -444,7 +556,12 @@ def rms_norm_gated_ue8m0_quant(
     ):
         w_arg = (
             weight[:128]
-            if (has_norm and shared_weight and weight is not None and weight.shape[0] != 128)
+            if (
+                has_norm
+                and shared_weight
+                and weight is not None
+                and weight.shape[0] != 128
+            )
             else weight
         )
         return _rms_norm_gated_ue8m0_quant_cuda(
@@ -493,6 +610,30 @@ def rms_norm_gated_ue8m0_quant(
     return y_fp8, scales
 
 
+def _launch_gate_quant_project(
+    x: torch.Tensor,
+    gate: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    proj,
+    eps: float,
+    has_norm: bool,
+    shared_weight: bool,
+    activation: str,
+    scale_ue8m0: bool,
+) -> torch.Tensor:
+    y_fp8, scales = rms_norm_gated_fp8_quant(
+        x,
+        gate,
+        weight if has_norm else None,
+        eps=eps,
+        has_norm=has_norm,
+        shared_weight=shared_weight,
+        activation=activation,
+        scale_ue8m0=scale_ue8m0,
+    )
+    return proj.forward_quantized(y_fp8, scales)
+
+
 def _launch_gate_ue8m0_quant_project(
     x: torch.Tensor,
     gate: torch.Tensor,
@@ -503,16 +644,17 @@ def _launch_gate_ue8m0_quant_project(
     shared_weight: bool,
     activation: str,
 ) -> torch.Tensor:
-    y_fp8, scales = rms_norm_gated_ue8m0_quant(
+    return _launch_gate_quant_project(
         x,
         gate,
-        weight if has_norm else None,
-        eps=eps,
+        weight,
+        proj,
+        eps,
         has_norm=has_norm,
         shared_weight=shared_weight,
         activation=activation,
+        scale_ue8m0=True,
     )
-    return proj.forward_quantized(y_fp8, scales)
 
 
 def _can_use_cuda_rms_res_norm_ue8m0_quant(
@@ -611,9 +753,7 @@ def rms_res_norm_ue8m0_quant(
     num_warps = max(2, min(16, target_threads // 32))
     pack_scales_i32 = (ngroups % 4 == 0) and (g_pad >= 4)
     if return_bf16:
-        y_bf16 = torch.empty(
-            (m, n), device=hidden_states.device, dtype=torch.bfloat16
-        )
+        y_bf16 = torch.empty((m, n), device=hidden_states.device, dtype=torch.bfloat16)
         y_bf16_arg = y_bf16
         stride_yb_row = y_bf16.stride(0)
     else:
@@ -795,55 +935,88 @@ class RmsNormGated(torch.nn.Module):
             return_rstd=False,
         )[0]
 
-    def forward_project(self, x: torch.Tensor, gate: torch.Tensor, proj) -> torch.Tensor:
+    def forward_project(
+        self, x: torch.Tensor, gate: torch.Tensor, proj
+    ) -> torch.Tensor:
         assert (
             self.weight.shape[-1] == self.group_size
             or x.shape[-1] == self.weight.shape[-1]
         ), "Weight must match input or group size, input_shape: {}, weight_shape: {}".format(
             x.shape, self.weight.shape
         )
-        if (
+        can_fuse = (
             self.bias is None
             and self.activation in ("silu", "sigmoid")
-            and _can_fuse_ue8m0_project(x, gate, proj, self.group_size)
-        ):
-            return _launch_gate_ue8m0_quant_project(
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and not torch.nn.modules.module._global_forward_hooks
+            and not self._forward_hooks
+            and not self._forward_pre_hooks
+            and "forward" not in self.__dict__
+            and type(self).forward is _ORIG_RMS_NORM_GATED_FORWARD
+            and not getattr(proj, "_forward_hooks", None)
+            and not getattr(proj, "_forward_pre_hooks", None)
+            and "forward" not in getattr(proj, "__dict__", {})
+            and "forward_quantized" not in getattr(proj, "__dict__", {})
+        )
+        if can_fuse:
+            shared_weight = self.weight.shape == (self.group_size,)
+            scale_ue8m0 = _resolve_gate_quant_project_mode(
                 x,
                 gate,
-                self.weight,
                 proj,
-                self.eps,
+                self.group_size,
+                weight=self.weight,
                 has_norm=True,
-                shared_weight=(self.weight.shape == (self.group_size,)),
+                shared_weight=shared_weight,
                 activation=self.activation,
             )
-        return proj(self.forward(x, gate))
+            if scale_ue8m0 is not None:
+                return _launch_gate_quant_project(
+                    x,
+                    gate,
+                    self.weight,
+                    proj,
+                    self.eps,
+                    has_norm=True,
+                    shared_weight=shared_weight,
+                    activation=self.activation,
+                    scale_ue8m0=scale_ue8m0,
+                )
+        return proj(self(x, gate))
+
+
+_ORIG_RMS_NORM_GATED_FORWARD = RmsNormGated.forward
 
 
 def fused_gate_ue8m0_quant_project(
     x: torch.Tensor, gate: torch.Tensor, proj, activation: str = "sigmoid"
 ) -> torch.Tensor:
-    if activation in ("sigmoid", "silu") and _can_fuse_ue8m0_project(
-        x, gate, proj, 128
-    ):
-        return _launch_gate_ue8m0_quant_project(
+    if activation in ("sigmoid", "silu"):
+        scale_ue8m0 = _resolve_gate_quant_project_mode(
             x,
             gate,
-            x,
             proj,
-            1e-6,
+            128,
+            weight=None,
             has_norm=False,
             shared_weight=True,
             activation=activation,
         )
-    return proj(
-        x
-        * (
-            torch.sigmoid(gate)
-            if activation == "sigmoid"
-            else torch.nn.functional.silu(gate)
-        )
-    )
+        if scale_ue8m0 is not None:
+            return _launch_gate_quant_project(
+                x,
+                gate,
+                None,
+                proj,
+                1e-6,
+                has_norm=False,
+                shared_weight=True,
+                activation=activation,
+                scale_ue8m0=scale_ue8m0,
+            )
+    if activation == "sigmoid":
+        return proj(fused_sigmoid_mul(x, gate))
+    return proj(x * torch.nn.functional.silu(gate))
 
 
 @triton.jit

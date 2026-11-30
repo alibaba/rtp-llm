@@ -2,6 +2,7 @@
 #include "rtp_llm/models_py/bindings/cuda/RegisterBaseBindings.hpp"
 #include "rtp_llm/models_py/bindings/cuda/RegisterAttnOpBindings.hpp"
 #include "rtp_llm/models_py/bindings/cuda/Bf16GemmOp.h"
+#include "rtp_llm/models_py/bindings/cuda/NvlinkFusedArOp.h"
 #include "rtp_llm/models_py/bindings/common/CpuTpStatus.h"
 
 #if defined(ENABLE_FP4)
@@ -48,7 +49,8 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   &torch_ext::skinny_bf16_gemm,
                   "Split-K MMA skinny-N BF16 GEMM",
                   py::arg("input"),
-                  py::arg("weight"));
+                  py::arg("weight"),
+                  py::arg("sm90_opt") = 0);
 
     rtp_ops_m.def("per_tensor_quant_fp8",
                   &per_tensor_quant_fp8,
@@ -159,7 +161,7 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
 
     rtp_ops_m.def("draft_embed_dual_norm_ue8m0_quant",
                   &rtp_llm::draft_embed_dual_norm_ue8m0_quant_cuda,
-                  "Fused MTP embedding lookup + dual RMSNorm + UE8M0 group quantization",
+                  "Fused MTP embedding lookup + dual RMSNorm + group FP8 quantization",
                   py::arg("input_ids"),
                   py::arg("embed_weight"),
                   py::arg("hidden_states"),
@@ -167,7 +169,8 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("hidden_norm_weight"),
                   py::arg("text_tokens_mask") = py::none(),
                   py::arg("eps")              = 1e-6,
-                  py::arg("plus_one")         = false);
+                  py::arg("plus_one")         = false,
+                  py::arg("scale_ue8m0")      = true);
 
     rtp_ops_m.def("splitk_repack_ue8m0_scales",
                   &rtp_llm::splitk_repack_ue8m0_scales_cuda,
@@ -201,7 +204,7 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
 
     rtp_ops_m.def("gdn_fused_recurrent_norm_quant",
                   &rtp_llm::gdn_fused_recurrent_norm_quant_cuda,
-                  "Cooperative 16-warp GDN decode recurrence + gated RMSNorm + optional UE8M0 quant",
+                  "Cooperative GDN decode recurrence + gated RMSNorm + optional FP8 quant",
                   py::arg("q"),
                   py::arg("k"),
                   py::arg("v"),
@@ -215,16 +218,62 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("sequence_lengths"),
                   py::arg("norm_weight"),
                   py::arg("seq_size_per_block"),
-                  py::arg("scale")              = 0.0,
-                  py::arg("norm_eps")           = 1e-6,
-                  py::arg("is_sigmoid")         = false,
-                  py::arg("output_ue8m0")       = true,
-                  py::arg("use_qk_l2norm")      = true,
-                  py::arg("defer_state_commit") = false,
-                  py::arg("stash_k")            = py::none(),
-                  py::arg("stash_v")            = py::none(),
-                  py::arg("stash_exp_g")        = py::none(),
-                  py::arg("stash_beta")         = py::none());
+                  py::arg("scale")                = 0.0,
+                  py::arg("norm_eps")             = 1e-6,
+                  py::arg("is_sigmoid")           = false,
+                  py::arg("output_ue8m0")         = true,
+                  py::arg("use_qk_l2norm")        = true,
+                  py::arg("defer_state_commit")   = false,
+                  py::arg("stash_k")              = py::none(),
+                  py::arg("stash_v")              = py::none(),
+                  py::arg("stash_exp_g")          = py::none(),
+                  py::arg("stash_beta")           = py::none(),
+                  py::arg("output_fp32_scale")    = false,
+                  py::arg("sm90_split_occupancy") = false);
+
+    rtp_ops_m.def("nvlink_ar_create_handle",
+                  &rtp_llm::nvlinkArCreateHandleOp,
+                  "Allocate local CUDA IPC workspace for NVLink fused AllReduce+Norm+Quant",
+                  py::arg("tp_rank"),
+                  py::arg("tp_size"),
+                  py::arg("device_id"));
+
+    rtp_ops_m.def("nvlink_ar_connect_peers",
+                  &rtp_llm::nvlinkArConnectPeersOp,
+                  "Map peer CUDA IPC handles for NVLink fused AllReduce+Norm+Quant",
+                  py::arg("all_handles_u8"),
+                  py::arg("tp_rank"),
+                  py::arg("tp_size"),
+                  py::arg("device_id"));
+
+    rtp_ops_m.def("nvlink_ar_destroy",
+                  &rtp_llm::nvlinkArDestroyOp,
+                  "Release NVLink fused AllReduce CUDA IPC workspace and peer handles");
+
+    rtp_ops_m.def("nvlink_ar_is_ready",
+                  &rtp_llm::nvlinkArIsReadyOp,
+                  "Return whether NVLink fused AllReduce IPC workspace is connected");
+
+    rtp_ops_m.def("nvlink_ipc_argmax_gather_fn_ptr",
+                  &rtp_llm::nvlinkIpcArgmaxGatherFnPtrOp,
+                  "Return C hook pointer for Channel 1 NVLink IPC argmax [2, B] gather");
+
+    rtp_ops_m.def("nvlink_fused_ar_res_norm_quant",
+                  &rtp_llm::nvlinkFusedArResNormQuantOp,
+                  "1-shot NVLink P2P fused AllReduce + ResidualAdd + RMSNorm + Dynamic 1x128 FP8 quant",
+                  py::arg("hidden_states"),
+                  py::arg("residual")    = py::none(),
+                  py::arg("weight"),
+                  py::arg("eps")         = 1e-6,
+                  py::arg("return_bf16") = false,
+                  py::arg("scale_ue8m0") = false,
+                  py::arg("plus_one")    = false);
+
+    rtp_ops_m.def("nvlink_argmax_allgather",
+                  &rtp_llm::nvlinkArgmaxAllgatherOp,
+                  "Gather packed [2, B] int32 argmax candidates across TP ranks via NVLink IPC",
+                  py::arg("packed_local"),
+                  py::arg("packed_gathered") = py::none());
 
     registerBaseCudaBindings(rtp_ops_m);
     registerAttnOpBindings(rtp_ops_m);

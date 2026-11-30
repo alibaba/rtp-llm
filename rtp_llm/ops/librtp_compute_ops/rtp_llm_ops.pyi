@@ -355,7 +355,7 @@ def silu_and_mul_scaled_fp4_quant(gate_up: torch.Tensor, input_global_scale: tor
     """
     Fused SiLU+mul and NVFP4 scaled quantization with 128x4 swizzled scales
     """
-def skinny_bf16_gemm(input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def skinny_bf16_gemm(input: torch.Tensor, weight: torch.Tensor, sm90_opt: int = 0) -> torch.Tensor:
     """
     Split-K MMA skinny-N BF16 GEMM
     """
@@ -486,9 +486,10 @@ def draft_embed_dual_norm_ue8m0_quant(
     text_tokens_mask: torch.Tensor | None = None,
     eps: float = 1e-6,
     plus_one: bool = False,
+    scale_ue8m0: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Fused MTP embedding lookup + dual RMSNorm + UE8M0 group quantization
+    Fused MTP embedding lookup + dual RMSNorm + group FP8 quantization
     """
 def splitk_repack_ue8m0_scales(
     x_scales: torch.Tensor,
@@ -547,7 +548,9 @@ def gdn_fused_recurrent_norm_quant(
     stash_v: torch.Tensor | None = None,
     stash_exp_g: torch.Tensor | None = None,
     stash_beta: torch.Tensor | None = None,
+    output_fp32_scale: bool = False,
+    sm90_split_occupancy: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """
-    Cooperative 16-warp GDN decode recurrence + gated RMSNorm + optional UE8M0 quant
+    Cooperative GDN decode recurrence + gated RMSNorm + optional FP8 quant
     """

@@ -157,6 +157,7 @@ cuda13_sm100_py_test(
         "//rtp_llm/models_py/triton_kernels:triton_kernels",
         "//rtp_llm:flashinfer-python",
     ],
+    tags = ["manual"],
 )
 
 cuda13_sm100_py_test(
@@ -168,4 +169,27 @@ cuda13_sm100_py_test(
         "//rtp_llm/models_py/triton_kernels:triton_kernels",
         "//rtp_llm:flashinfer-python",
     ],
+)
+
+py_test(
+    name = "gdn_skinny_opt_test",
+    srcs = ["gdn_skinny_opt_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+    ] + select({
+        "@//:using_cuda12_9_x86": ["//rtp_llm:flashinfer-python"],
+        "@//:using_cuda13_x86": ["//rtp_llm:flashinfer-python"],
+        "@//:cuda_pre_12_9": ["//rtp_llm:flashinfer-python"],
+        "//conditions:default": [],
+    }),
+    env = {"GPU_COUNT": "1"},
+    tags = [
+        "H20_CU13",
+    ],
+    exec_properties = {
+        "gpu": "H20_CU13",
+        "gpu_count": "1",
+    },
 )

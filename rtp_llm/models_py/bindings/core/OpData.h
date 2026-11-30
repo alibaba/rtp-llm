@@ -65,6 +65,9 @@ struct GptModelInputs {
     // Optional CPU host shadow mirroring CUDA `prefix_lengths` so attention metadata
     // setup reads prefix lengths on host without synchronous `.cpu()` / `.item()` D2H calls.
     torch::Tensor prefix_lengths_host;  // [context_batch_size], optional
+    // Optional CPU host shadow mirroring CUDA `input_lengths` so attention metadata
+    // setup reads input lengths on host without synchronous `.cpu()` / `.item()` D2H calls.
+    torch::Tensor input_lengths_host;   // [batch_size], optional
     // First token of this request's FULL cache-store write; zero on its first chunk.
     torch::Tensor p2p_final_prefill;
     torch::Tensor cache_store_publish_start_tokens;  // [context_batch_size], optional
@@ -143,7 +146,8 @@ struct GptModelInputs {
     // MTP draft model state extension after target verification. The outer
     // input remains prefill-shaped (input_lengths + prefix_lengths), while
     // MLA/Indexer must execute as flattened multi-token paged decode.
-    bool is_draft_extend = false;
+    bool is_draft_extend           = false;
+    bool prefer_distributed_argmax = false;
 
     // not sync to other tp rank
     std::vector<std::string> trace_ids;
@@ -190,6 +194,9 @@ struct GptModelOutputs {
 
     /** Downstream activations from a non-last target stage. */
     std::map<std::string, torch::Tensor> pp_intermediates;
+    // Optional pre-computed top-1 greedy token IDs [rows, 1] int32 produced by
+    // distributed argmax over TP-sharded logits (avoids full-vocab AllGather).
+    torch::Tensor token_ids;
 };
 
 struct CopyParams {

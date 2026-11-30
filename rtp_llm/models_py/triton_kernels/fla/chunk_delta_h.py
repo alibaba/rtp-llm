@@ -1156,6 +1156,7 @@ def chunk_gated_delta_rule_fwd_kernel_o_intra_add(
 
 
 _SM_COUNT_CACHE: dict[int, tuple[object, int]] = {}
+_SM90_CACHE: dict[int, bool] = {}
 
 
 def _get_cached_sm_count(dev_idx: int) -> int:
@@ -1169,6 +1170,24 @@ def _get_cached_sm_count(dev_idx: int) -> int:
     num_sms = fn(dev_idx)
     _SM_COUNT_CACHE[dev_idx] = (fn, num_sms)
     return num_sms
+
+
+def _is_sm90_device(dev_idx: int) -> bool:
+    if is_amd:
+        return False
+    cap_fn = torch.cuda.get_device_capability
+    # Bypass cache when unit tests monkey-patch get_device_capability.
+    if hasattr(cap_fn, "assert_called"):
+        return cap_fn(dev_idx) == (9, 0)
+    cached = _SM90_CACHE.get(dev_idx)
+    if cached is not None:
+        return cached
+    try:
+        res = cap_fn(dev_idx) == (9, 0)
+    except Exception:
+        res = False
+    _SM90_CACHE[dev_idx] = res
+    return res
 
 
 def _select_cuda_h_o_plan(
@@ -1198,10 +1217,23 @@ def _select_cuda_h_o_plan(
         and NT > 0
         and T >= 1536 * max(N, 1)
     ):
-        return True, 16, True
+        bv = 16
+        if (
+            _is_sm90_device(dev_idx)
+            and num_sms <= 132
+            and triton.cdiv(V, 32) * N * H >= num_sms
+        ):
+            bv = 32
+        return True, bv, True
     if low_sm_wave:
         return False, 16, True
     return False, 32, False
+
+
+def _select_split_intra_warps(dev_idx: int, BK_k2: int, BV_k2: int) -> tuple[int, int]:
+    if _is_sm90_device(dev_idx):
+        return 4, 4
+    return 2, 8 if (BK_k2 >= 128 and BV_k2 >= 128) else 4
 
 
 def chunk_gated_delta_rule_fwd_h_o_cache(
@@ -1285,6 +1317,9 @@ def chunk_gated_delta_rule_fwd_h_o_cache(
             prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
         )
         NT = chunk_indices.shape[0] if chunk_indices is not None else triton.cdiv(T, BT)
+        BK_k2 = min(128, max(64, triton.next_power_of_2(K)))
+        BV_k2 = min(128, max(64, triton.next_power_of_2(V)))
+        k1_warps, k2_warps = _select_split_intra_warps(dev_idx, BK_k2, BV_k2)
         v_new = torch.empty_like(u)
         chunk_gated_delta_rule_fwd_kernel_h_o_inter_vnew_blockdim64[
             (triton.cdiv(V, bv), N * H)
@@ -1313,13 +1348,10 @@ def chunk_gated_delta_rule_fwd_h_o_cache(
             BT=BT,
             BV=bv,
             SEQ_SIZE_PER_BLOCK=seq_block_const,
-            num_warps=2,
+            num_warps=k1_warps,
             num_stages=2,
         )
         if NT > 0:
-            BK_k2 = min(128, max(64, triton.next_power_of_2(K)))
-            BV_k2 = min(128, max(64, triton.next_power_of_2(V)))
-            k2_warps = 8 if (BK_k2 >= 128 and BV_k2 >= 128) else 4
             chunk_gated_delta_rule_fwd_kernel_o_intra_add[
                 (triton.cdiv(V, BV_k2), NT, B * H)
             ](

@@ -153,9 +153,7 @@ def fast_launch_triton_kernel(
             return
 
     jit_fn = kernel_obj
-    while not isinstance(jit_fn, triton.runtime.JITFunction) and hasattr(
-        jit_fn, "fn"
-    ):
+    while not isinstance(jit_fn, triton.runtime.JITFunction) and hasattr(jit_fn, "fn"):
         jit_fn = jit_fn.fn
     if hasattr(jit_fn, "arg_names"):
         assert len(args_tuple) == len(jit_fn.arg_names), (
@@ -177,9 +175,7 @@ def fast_launch_triton_kernel(
 def _get_static_b1_chunk_indices(
     total: int, device: torch.device, dtype: torch.dtype
 ) -> torch.Tensor:
-    dev_idx = (
-        device.index if device.index is not None else torch.cuda.current_device()
-    )
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     key = (dev_idx, dtype)
     table = _B1_CHUNK_INDICES_CACHE.get(key)
     if table is None:
@@ -242,9 +238,7 @@ def _build_chunk_indices_from_cu_list(
                 break
         if slot_buf is None:
             cap = max(total, 1024)
-            slot_buf = torch.empty(
-                (cap, 2), dtype=dtype, device="cpu", pin_memory=True
-            )
+            slot_buf = torch.empty((cap, 2), dtype=dtype, device="cpu", pin_memory=True)
             slot_ev = torch.cuda.Event()
             if len(pool) < 8:
                 pool.append((slot_buf, slot_ev))
@@ -345,7 +339,9 @@ def prepare_chunk_offsets_from_host(
         else:
             n = len(offsets)
             dev_idx = (
-                device.index if device.index is not None else torch.cuda.current_device()
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
             )
             key = (dev_idx, target_dtype)
             pool = _PINNED_OFFSET_POOL.setdefault(key, [])
@@ -382,7 +378,10 @@ def prepare_chunk_offsets(
         if cached_cu is cu_seqlens and cached_cs == chunk_size:
             return cached_res
     result = torch.cat(
-        [cu_seqlens.new_tensor([0]), triton.cdiv(prepare_lens(cu_seqlens), chunk_size)]
+        [
+            torch.zeros((1,), dtype=cu_seqlens.dtype, device=cu_seqlens.device),
+            triton.cdiv(prepare_lens(cu_seqlens), chunk_size),
+        ]
     ).cumsum(-1)
     if len(_CHUNK_OFFSETS_CACHE) >= 8:
         _CHUNK_OFFSETS_CACHE.pop(0)

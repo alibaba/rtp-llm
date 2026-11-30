@@ -238,8 +238,8 @@ class TestCausalConv1dUpdate(unittest.TestCase):
                         ratio=0,
                     )
 
-    def test_causal_conv1d_update_qwen38_k8_to_k15(self):
-        """Verify Qwen3.8-27B channel_last conv1d across K=8..15 verify seqlen=9..16."""
+    def test_causal_conv1d_update_qwen35_k8_to_k15(self):
+        """Verify Qwen3.5-27B channel_last conv1d across K=8..15 verify seqlen=9..16."""
         device = "cuda"
         dim = 10240
         width = 4

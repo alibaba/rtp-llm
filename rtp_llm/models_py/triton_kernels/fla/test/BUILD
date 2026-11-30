@@ -84,6 +84,7 @@ py_test(
         "test_gdn_decode.py",
     ],
     main = "test_gdn_decode.py",
+    args = ["--bench-only"],
     deps = [
         "//rtp_llm/models_py/triton_kernels:fla",
     ] + [

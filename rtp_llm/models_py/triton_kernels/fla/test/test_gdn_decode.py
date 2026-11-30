@@ -491,8 +491,8 @@ def test_fused_recurrent_with_fused_gating():
                 torch.testing.assert_close(state_fused_3d, state_fused, rtol=0, atol=0)
 
 
-def test_fused_recurrent_qwen38_mtp_states_and_evict_thresholds():
-    """Verify Qwen3.8-27B shapes (H=16, HV=48, D=128) across BV/STATIC_T/evict thresholds."""
+def test_fused_recurrent_qwen35_mtp_states_and_evict_thresholds():
+    """Verify Qwen3.5-27B shapes (H=16, HV=48, D=128) across BV/STATIC_T/evict thresholds."""
     torch.manual_seed(2026)
     device = "cuda"
     H, HV, D = 16, 48, 128
@@ -565,14 +565,14 @@ def test_fused_recurrent_qwen38_mtp_states_and_evict_thresholds():
                 torch.cuda.synchronize()
 
                 assert_close(
-                    f"qwen38 o T={T} N={N} {ssm_dtype}",
+                    f"qwen35 o T={T} N={N} {ssm_dtype}",
                     out_unfused,
                     out_fused,
                     1e-4,
                     err_atol=1e-4,
                 )
                 assert_close(
-                    f"qwen38 ssm T={T} N={N} {ssm_dtype}",
+                    f"qwen35 ssm T={T} N={N} {ssm_dtype}",
                     state_unfused,
                     state_fused,
                     1e-4,
@@ -605,7 +605,7 @@ def test_fused_recurrent_qwen38_mtp_states_and_evict_thresholds():
                             output_final_state=True,
                         )
                         assert_close(
-                            f"qwen38 ref o T={T} N={N}",
+                            f"qwen35 ref o T={T} N={N}",
                             o_ref_s.squeeze(0).to(out_fused.dtype),
                             out_fused[idx],
                             1e-3,
@@ -614,7 +614,7 @@ def test_fused_recurrent_qwen38_mtp_states_and_evict_thresholds():
                         for step in range(1, T + 1):
                             w_blk = int(block_map[idx, step - 1].item())
                             assert_close(
-                                f"qwen38 ref state step={step} T={T} N={N}",
+                                f"qwen35 ref state step={step} T={T} N={N}",
                                 hs_ref[0, step - 1].transpose(1, 2),
                                 state_fused[w_blk],
                                 1e-4,
@@ -622,8 +622,8 @@ def test_fused_recurrent_qwen38_mtp_states_and_evict_thresholds():
                             )
 
 
-def test_fused_recurrent_qwen38_multi_token_bv16_and_evict():
-    """Verify Qwen3.8 multi-token shapes across BV=16 band and evict threshold."""
+def test_fused_recurrent_qwen35_multi_token_bv16_and_evict():
+    """Verify Qwen3.5 multi-token shapes across BV=16 band and evict threshold."""
     torch.manual_seed(2027)
     device = "cuda"
     H, HV, D = 16, 48, 128
@@ -685,14 +685,14 @@ def test_fused_recurrent_qwen38_multi_token_bv16_and_evict():
             )
             torch.cuda.synchronize()
             assert_close(
-                f"qwen38 mt bv16 o T={T} N={N}",
+                f"qwen35 mt bv16 o T={T} N={N}",
                 out_unfused,
                 out_fused,
                 1e-4,
                 err_atol=1e-4,
             )
             assert_close(
-                f"qwen38 mt bv16 ssm T={T} N={N}",
+                f"qwen35 mt bv16 ssm T={T} N={N}",
                 state_unfused,
                 state_fused,
                 1e-4,
@@ -715,7 +715,7 @@ def test_fused_recurrent_qwen38_multi_token_bv16_and_evict():
                 output_final_state=True,
             )
             assert_close(
-                f"qwen38 mt ref o T={T} N={N}",
+                f"qwen35 mt ref o T={T} N={N}",
                 o_ref_s.squeeze(0).to(out_fused.dtype),
                 out_fused[0],
                 1e-3,
@@ -724,7 +724,7 @@ def test_fused_recurrent_qwen38_multi_token_bv16_and_evict():
             for step in range(1, T + 1):
                 w_blk = int(block_map[0, step - 1].item())
                 assert_close(
-                    f"qwen38 mt ref state step={step} T={T} N={N}",
+                    f"qwen35 mt ref state step={step} T={T} N={N}",
                     hs_ref[0, step - 1].transpose(1, 2),
                     state_fused[w_blk],
                     1e-4,
@@ -732,8 +732,8 @@ def test_fused_recurrent_qwen38_multi_token_bv16_and_evict():
                 )
 
 
-def test_fused_recurrent_qwen38_k8_to_k15_parity_and_cudagraph():
-    """Verify Qwen3.8-27B K=8..15 configs across SM10x BV/maxnreg/launcher paths."""
+def test_fused_recurrent_qwen35_k8_to_k15_parity_and_cudagraph():
+    """Verify Qwen3.5-27B K=8..15 configs across SM10x BV/maxnreg/launcher paths."""
     torch.manual_seed(2028)
     device = "cuda"
     H, HV, K = 16, 48, 128
@@ -917,7 +917,7 @@ def test_fused_recurrent_qwen38_k8_to_k15_parity_and_cudagraph():
         torch.testing.assert_close(st_graph, st_eager, rtol=0.0, atol=0.0)
 
 
-def _make_qwen38_inputs(
+def _make_qwen35_inputs(
     bs: int,
     t: int,
     seq_lengths: List[int],
@@ -929,7 +929,7 @@ def _make_qwen38_inputs(
     state_dtype: torch.dtype = torch.float32,
     device: str = "cuda",
 ):
-    """Allocate Qwen3.8-27B GDN decode/verify tensors, strided (a, b), and paged block_map."""
+    """Allocate Qwen3.5-27B GDN decode/verify tensors, strided (a, b), and paged block_map."""
     mixed_qkv = (
         torch.randn(bs, t, H * 2 + HV, D, dtype=torch.bfloat16, device=device) * 0.2
     )
@@ -951,8 +951,8 @@ def _make_qwen38_inputs(
     return q, k, v, a, b, block_map, seq_t, ssm_seed
 
 
-def test_fused_recurrent_qwen38_sm103_parity_and_cudagraph():
-    """Verify Qwen3.8-27B (HK=16, HV=48, K=128, V=128, FP32 state) parity across T={1,5,9},
+def test_fused_recurrent_qwen35_sm103_parity_and_cudagraph():
+    """Verify Qwen3.5-27B (HK=16, HV=48, K=128, V=128, FP32 state) parity across T={1,5,9},
     BS={1,4,8,16}, variable/boundary lengths, zero-block padding, narrow block_map, and CG replay.
     """
     torch.manual_seed(2031)
@@ -973,7 +973,7 @@ def test_fused_recurrent_qwen38_sm103_parity_and_cudagraph():
                 )
 
             for seq_lengths in len_cases:
-                q, k, v, a, b, block_map, seq_t, ssm_seed = _make_qwen38_inputs(
+                q, k, v, a, b, block_map, seq_t, ssm_seed = _make_qwen35_inputs(
                     BS,
                     T,
                     seq_lengths,
@@ -1045,14 +1045,14 @@ def test_fused_recurrent_qwen38_sm103_parity_and_cudagraph():
                 torch.testing.assert_close(out_inf, out_grad, rtol=0.0, atol=0.0)
                 torch.testing.assert_close(state_inf, state_grad, rtol=0.0, atol=0.0)
                 assert_close(
-                    f"qwen38 fused/unfused o BS={BS} T={T}",
+                    f"qwen35 fused/unfused o BS={BS} T={T}",
                     out_unfused,
                     out_inf,
                     1e-4,
                     err_atol=1e-4,
                 )
                 assert_close(
-                    f"qwen38 fused/unfused ssm BS={BS} T={T}",
+                    f"qwen35 fused/unfused ssm BS={BS} T={T}",
                     state_unfused,
                     state_inf,
                     1e-4,
@@ -1150,7 +1150,7 @@ def test_fused_recurrent_qwen38_sm103_parity_and_cudagraph():
             # T==1 narrow block_map[:, :1] view parity (CUDA Graph decode pattern)
             if T == 1:
                 narrow_lens = [1] + [64] * (BS - 1)
-                qn, kn, vn, an, bn, bm_n, sl_n, st_n_seed = _make_qwen38_inputs(
+                qn, kn, vn, an, bn, bm_n, sl_n, st_n_seed = _make_qwen35_inputs(
                     BS,
                     T,
                     narrow_lens,
@@ -1198,7 +1198,7 @@ def test_fused_recurrent_qwen38_sm103_parity_and_cudagraph():
 
             # CUDA Graph capture + dynamic metadata replay verification
             cg_lens = [64] * BS if BS < 4 else [1, 64] * (BS // 2 - 1) + [0, 64]
-            qc, kc, vc, ac, bc, bmc, slc, st_seed_cg = _make_qwen38_inputs(
+            qc, kc, vc, ac, bc, bmc, slc, st_seed_cg = _make_qwen35_inputs(
                 BS, T, cg_lens, H=H, HV=HV, D=K, seq_size_per_block=seq_size_per_block
             )
             if BS >= 4:
@@ -1275,8 +1275,8 @@ def test_fused_recurrent_qwen38_sm103_parity_and_cudagraph():
             torch.testing.assert_close(st_graph, st_eager, rtol=0.0, atol=0.0)
 
 
-def test_fused_recurrent_qwen38_sm103_latency():
-    """Measure Qwen3.8-27B (HK=16, HV=48, K=128, V=128, FP32 state) latency across
+def test_fused_recurrent_qwen35_sm103_latency():
+    """Measure Qwen3.5-27B (HK=16, HV=48, K=128, V=128, FP32 state) latency across
     BS={1,4,8,16} x T={1,5,9}, assert 0 register spills on SM10x, and print before/after table.
     """
     import rtp_llm.models_py.triton_kernels.fla.fused_recurrent as fr_mod
@@ -1290,7 +1290,7 @@ def test_fused_recurrent_qwen38_sm103_latency():
     dt_bias = torch.randn(HV, dtype=torch.bfloat16, device=device) * 0.1
     l2_flush_buf = torch.empty((64 * 1024 * 1024,), dtype=torch.int32, device=device)
 
-    # Unmodified pre-optimization baseline measured on NVIDIA L20D sm_103 (hot_us, cold_us)
+    # Unmodified pre-optimization baseline measured on NVIDIA SM103 (hot_us, cold_us)
     sm103_baseline_us = {
         (1, 1): (10.32, 10.14),
         (4, 1): (10.46, 12.32),
@@ -1355,7 +1355,7 @@ def test_fused_recurrent_qwen38_sm103_latency():
         )
     for T in (1, 5, 9):
         for BS in (1, 4, 8, 16):
-            q, k, v, a, b, block_map, seq_t, ssm_state = _make_qwen38_inputs(
+            q, k, v, a, b, block_map, seq_t, ssm_state = _make_qwen35_inputs(
                 BS,
                 T,
                 [128] * BS,
@@ -1424,8 +1424,8 @@ def test_fused_recurrent_qwen38_sm103_latency():
 
 if __name__ == "__main__":
     if "--bench-only" in sys.argv:
-        test_fused_recurrent_qwen38_sm103_parity_and_cudagraph()
-        test_fused_recurrent_qwen38_sm103_latency()
+        test_fused_recurrent_qwen35_sm103_parity_and_cudagraph()
+        test_fused_recurrent_qwen35_sm103_latency()
         sys.exit(0)
     H = 16
     HV = 32
@@ -1438,7 +1438,7 @@ if __name__ == "__main__":
             _run_fused_recurrent_continuous_batching(
                 bs, seq, H, HV, D, scale, gate_logit_normalizer, torch.bfloat16
             )
-    # Also verify GVA HV=48 (Qwen3.8-27B geometry) at N=24 (evict_first regime)
+    # Also verify GVA HV=48 (Qwen3.5-27B geometry) at N=24 (evict_first regime)
     _run_fused_recurrent_continuous_batching(
         24, 5, 16, 48, 128, scale, gate_logit_normalizer, torch.bfloat16
     )
@@ -1446,8 +1446,7 @@ if __name__ == "__main__":
     test_fused_recurrent_cuda_graph_padding_row_does_not_touch_cache()
     test_fused_recurrent_dummy_page_output_is_initialized()
     test_fused_recurrent_with_fused_gating()
-    test_fused_recurrent_qwen38_mtp_states_and_evict_thresholds()
-    test_fused_recurrent_qwen38_multi_token_bv16_and_evict()
-    test_fused_recurrent_qwen38_k8_to_k15_parity_and_cudagraph()
-    test_fused_recurrent_qwen38_sm103_parity_and_cudagraph()
-    test_fused_recurrent_qwen38_sm103_latency()
+    test_fused_recurrent_qwen35_mtp_states_and_evict_thresholds()
+    test_fused_recurrent_qwen35_multi_token_bv16_and_evict()
+    test_fused_recurrent_qwen35_k8_to_k15_parity_and_cudagraph()
+    test_fused_recurrent_qwen35_sm103_parity_and_cudagraph()

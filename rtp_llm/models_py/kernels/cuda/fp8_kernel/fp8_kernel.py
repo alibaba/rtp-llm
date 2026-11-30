@@ -20,6 +20,7 @@ if is_cuda():
     except ImportError:
         logging.warning("rtp_kernel is unavailable; FP8 CUTLASS MoE is disabled")
 
+    import rtp_llm.ops.compute_ops as _compute_ops
     from rtp_llm.ops.compute_ops import (
         fused_silu_mul_per_token_group_quant_fp8_ue8m0,
         per_tensor_quant_fp8,
@@ -28,7 +29,12 @@ if is_cuda():
         per_token_group_quant_int8,
         per_token_quant_fp8,
     )
+
+    fused_silu_mul_per_token_group_quant_fp8 = getattr(
+        _compute_ops, "fused_silu_mul_per_token_group_quant_fp8", None
+    )
 else:
+    fused_silu_mul_per_token_group_quant_fp8 = None
     logging.info("skip import fp8 quant from rtp_llm_ops for non cuda platform")
 
 logger = logging.getLogger(__name__)
@@ -121,6 +127,28 @@ def create_per_token_group_quant_fp8_output_scale(
         )
 
 
+def fused_silu_mul_fp8_quant(
+    gate_up: torch.Tensor,
+    eps: float = 1e-4,
+    scale_ue8m0: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused SiLU+mul and 1x128 group FP8 quant with TMA-aligned column-major scales."""
+    if fused_silu_mul_per_token_group_quant_fp8 is not None:
+        return fused_silu_mul_per_token_group_quant_fp8(gate_up, eps, scale_ue8m0)
+    if scale_ue8m0:
+        return fused_silu_mul_per_token_group_quant_fp8_ue8m0(gate_up, eps)
+    return sgl_per_token_group_quant_fp8(
+        gate_up,
+        group_size=128,
+        eps=eps,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=False,
+        fuse_silu_and_mul=True,
+        preserve_silu_mul_rounding=False,
+    )
+
+
 def sgl_per_token_group_quant_fp8(
     x: torch.Tensor,
     group_size: int,
@@ -146,13 +174,15 @@ def sgl_per_token_group_quant_fp8(
             and x.shape[-1] % 256 == 0
             and column_major_scales
             and scale_tma_aligned
-            and scale_ue8m0
         ):
             raise ValueError(
                 "Dense SiLU quant requires BF16 [tokens, 2 * hidden], hidden divisible by 128, group 128, "
-                "unmasked input, and TMA-aligned column-major UE8M0 scales"
+                "unmasked input, and TMA-aligned column-major scales"
             )
-        return fused_silu_mul_per_token_group_quant_fp8_ue8m0(x, eps)
+        if scale_ue8m0:
+            return fused_silu_mul_per_token_group_quant_fp8_ue8m0(x, eps)
+        if fused_silu_mul_per_token_group_quant_fp8 is not None:
+            return fused_silu_mul_per_token_group_quant_fp8(x, eps, False)
 
     out_shape = (*x.shape[:-1], x.shape[-1] // (2 if fuse_silu_and_mul else 1))
     x_q = torch.empty(out_shape, device=x.device, dtype=fp8_dtype)
@@ -194,7 +224,9 @@ def sgl_per_token_group_quant_fp8(
                 scale_ue8m0,
                 fuse_silu_and_mul,
                 masked_m,
-                preserve_silu_mul_rounding=True,
+                preserve_silu_mul_rounding=(
+                    fused_silu_mul_per_token_group_quant_fp8 is not None
+                ),
             )
         elif should_auto_use_v2():
             per_token_group_quant_fp8_v2(

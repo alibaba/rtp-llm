@@ -1,4 +1,5 @@
 load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
+load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
 
 py_test (
     name = "silu_mul_masked_test",
@@ -148,5 +149,22 @@ py_test(
     srcs = ["dflash_attention_test.py"],
     main = "dflash_attention_test.py",
     args = ["DFlashAttentionContractTest"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+)
+
+py_test(
+    name = "layernorm_gated_test",
+    srcs = ["layernorm_gated_test.py"],
+    main = "layernorm_gated_test.py",
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    env = {"GPU_COUNT": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {"gpu": "L20_CU13", "gpu_count": "1"},
+)
+
+cuda13_sm100_py_test(
+    name = "layernorm_gated_sm100_test",
+    srcs = ["layernorm_gated_test.py"],
+    main = "layernorm_gated_test.py",
     deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
 )

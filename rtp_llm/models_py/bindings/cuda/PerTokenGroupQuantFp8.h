@@ -34,4 +34,8 @@ void per_token_group_quant_fp8_v2(at::Tensor&                         input,
 
 std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m0(const at::Tensor& gate_up,
                                                                                   double            eps = 1e-4);
+
+std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8(const at::Tensor& gate_up,
+                                                                            double            eps         = 1e-4,
+                                                                            bool              scale_ue8m0 = false);
 }  // namespace torch_ext

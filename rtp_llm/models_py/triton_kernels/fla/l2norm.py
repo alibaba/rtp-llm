@@ -294,9 +294,12 @@ def fused_scatter_qkv_l2norm(
         device.index if device.index is not None else torch.cuda.current_device()
     )
     stream = torch.cuda.current_stream(dev_idx).cuda_stream
-    aligned = (
-        (mixed_qkv.data_ptr() | q.data_ptr() | k.data_ptr() | v.data_ptr()) & 15
-    ) == 0
+    align_mask = (
+        int((mixed_qkv.data_ptr() & 15) == 0)
+        | (int((q.data_ptr() & 15) == 0) << 1)
+        | (int((k.data_ptr() & 15) == 0) << 2)
+        | (int((v.data_ptr() & 15) == 0) << 3)
+    )
     cache_key = (
         "fused_scatter_qkv_l2norm",
         dev_idx,
@@ -308,7 +311,7 @@ def fused_scatter_qkv_l2norm(
         eps,
         BT,
         num_warps,
-        aligned,
+        align_mask,
     )
     fast_launch_triton_kernel(
         fused_scatter_qkv_l2norm_kernel,
@@ -381,15 +384,12 @@ def fused_l2norm_qk(
         dev = q_flat.device
         dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
         stream = torch.cuda.current_stream(dev_idx).cuda_stream
-        aligned = (
-            (
-                q_flat.data_ptr()
-                | k_flat.data_ptr()
-                | q_out.data_ptr()
-                | k_out.data_ptr()
-            )
-            & 15
-        ) == 0
+        align_mask = (
+            int((q_flat.data_ptr() & 15) == 0)
+            | (int((k_flat.data_ptr() & 15) == 0) << 1)
+            | (int((q_out.data_ptr() & 15) == 0) << 2)
+            | (int((k_out.data_ptr() & 15) == 0) << 3)
+        )
         cache_key = (
             "fused_l2norm_qk_small",
             dev_idx,
@@ -399,7 +399,7 @@ def fused_l2norm_qk(
             BLOCK_D,
             eps,
             BT,
-            aligned,
+            align_mask,
         )
         fast_launch_triton_kernel(
             fused_l2norm_qk_kernel_small,

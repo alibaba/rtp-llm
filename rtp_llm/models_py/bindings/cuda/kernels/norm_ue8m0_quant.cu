@@ -83,20 +83,11 @@ __device__ __forceinline__ float2 fmul2_rn(float2 a, float2 b) {
 }
 
 __device__ __forceinline__ float fast_sigmoid(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    return 0.5f * (1.0f + __tanhf(0.5f * x));
-#else
-    return __fdividef(1.0f, 1.0f + __expf(-x));
-#endif
+    return 1.0f / (1.0f + expf(-x));
 }
 
 __device__ __forceinline__ float fast_silu(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    const float half = 0.5f * x;
-    return half * (1.0f + __tanhf(half));
-#else
-    return __fdividef(x, 1.0f + __expf(-x));
-#endif
+    return x * (1.0f / (1.0f + expf(-x)));
 }
 
 __device__ __forceinline__ void st_global(const int4* ptr, const int4& value) {
@@ -120,24 +111,24 @@ __device__ __forceinline__ int4 ld_global(const int4* ptr) {
     return ret;
 }
 
-template<int WARPS_PER_BLOCK, bool HAS_RESIDUAL, bool RETURN_BF16, bool FULL_WARPS>
+template<int WARPS_PER_BLOCK, bool HAS_RESIDUAL, bool RETURN_BF16, bool FULL_WARPS, bool SCALE_UE8M0>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
-    rms_res_norm_ue8m0_quant_kernel(const __nv_bfloat16* __restrict__ hidden_states,
-                                    __nv_bfloat16* __restrict__ residual,
-                                    const __nv_bfloat16* __restrict__ weight,
-                                    c10::Float8_e4m3fn* __restrict__ output_q,
-                                    uint32_t* __restrict__ output_s,
-                                    __nv_bfloat16* __restrict__ output_bf16,
-                                    const int64_t stride_h_row,
-                                    const int64_t stride_r_row,
-                                    const int64_t stride_q_row,
-                                    const int64_t stride_bf16_row,
-                                    const int64_t aligned_M,
-                                    const float   inv_K,
-                                    const int     ngroups,
-                                    const int     scale_cols,
-                                    const float   eps,
-                                    const float   quant_eps) {
+    rms_res_norm_quant_kernel(const __nv_bfloat16* __restrict__ hidden_states,
+                              __nv_bfloat16* __restrict__ residual,
+                              const __nv_bfloat16* __restrict__ weight,
+                              c10::Float8_e4m3fn* __restrict__ output_q,
+                              void* __restrict__ output_s,
+                              __nv_bfloat16* __restrict__ output_bf16,
+                              const int64_t stride_h_row,
+                              const int64_t stride_r_row,
+                              const int64_t stride_q_row,
+                              const int64_t stride_bf16_row,
+                              const int64_t aligned_M,
+                              const float   inv_K,
+                              const int     ngroups,
+                              const int     scale_cols,
+                              const float   eps,
+                              const float   quant_eps) {
     const int64_t row             = blockIdx.x;
     const int     warp_idx        = threadIdx.x >> 5;
     const int     lane_in_warp    = threadIdx.x & 31;
@@ -208,9 +199,10 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
     total_sq       = GroupReduceSum<32>(total_sq);
     const float rstd = rsqrtf(fmaf(total_sq, inv_K, eps));
 
-    __nv_bfloat162 y_bf2[8];
-    uint32_t       exp_biased = 0u;
-    float          y_scale    = 0.0f;
+    __nv_bfloat162            y_bf2[8];
+    [[maybe_unused]] uint32_t exp_biased   = 0u;
+    float                     y_scale      = 0.0f;
+    float                     local_absmax = quant_eps;
 
     if (valid_group) {
         int4 w_i4[2];
@@ -219,7 +211,6 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
         __nv_bfloat162 w_bf2[8];
         std::memcpy(w_bf2, w_i4, sizeof(w_bf2));
 
-        float local_absmax = quant_eps;
 #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const float2         w2  = __bfloat1622float2(w_bf2[p]);
@@ -238,19 +229,32 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
             st_global(yb_ptr, out_bf16_i4[0]);
             st_global(yb_ptr + 1, out_bf16_i4[1]);
         }
-
-        local_absmax          = GroupReduceMax<8>(local_absmax);
-        const float    s_raw  = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
-        const uint32_t s_bits = __float_as_uint(s_raw);
-        exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
-        exp_biased            = exp_biased < 254u ? exp_biased : 254u;
-        y_scale               = __uint_as_float((254u - exp_biased) << 23);
     }
 
-    const uint32_t pair   = exp_biased | (__shfl_xor_sync(0xffffffffu, exp_biased, 8) << 8);
-    const uint32_t packed = pair | (__shfl_xor_sync(0xffffffffu, pair, 16) << 16);
-    if (lane_in_warp == 0 && (FULL_WARPS || warp_idx < scale_cols)) {
-        output_s[static_cast<int64_t>(warp_idx) * aligned_M + row] = packed;
+    local_absmax = GroupReduceMax<8>(local_absmax);
+
+    if (valid_group) {
+        if constexpr (SCALE_UE8M0) {
+            const float    s_raw  = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
+            const uint32_t s_bits = __float_as_uint(s_raw);
+            exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+            exp_biased            = exp_biased < 254u ? exp_biased : 254u;
+            y_scale               = __uint_as_float((254u - exp_biased) << 23);
+        } else {
+            const float s_inv = fmaxf(local_absmax, quant_eps) / 448.0f;
+            y_scale           = 1.0f / s_inv;
+            if (lane_id == 0) {
+                static_cast<float*>(output_s)[static_cast<int64_t>(group_idx) * aligned_M + row] = s_inv;
+            }
+        }
+    }
+
+    if constexpr (SCALE_UE8M0) {
+        const uint32_t pair   = exp_biased | (__shfl_xor_sync(0xffffffffu, exp_biased, 8) << 8);
+        const uint32_t packed = pair | (__shfl_xor_sync(0xffffffffu, pair, 16) << 16);
+        if (lane_in_warp == 0 && (FULL_WARPS || warp_idx < scale_cols)) {
+            static_cast<uint32_t*>(output_s)[static_cast<int64_t>(warp_idx) * aligned_M + row] = packed;
+        }
     }
 
     if (valid_group) {
@@ -274,22 +278,22 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
 // High-concurrency decode variant for ngroups % 4 == 0: 2 warps per scale_col (16 threads/group,
 // 8 elems/thread = 1x int4), overlapped weight prefetch, single-pass y_f2, and byte scale stores
 // without a second block barrier.
-template<int WARPS_PER_BLOCK, bool HAS_RESIDUAL, bool RETURN_BF16>
+template<int WARPS_PER_BLOCK, bool HAS_RESIDUAL, bool RETURN_BF16, bool SCALE_UE8M0>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
-    rms_res_norm_ue8m0_quant_2w_kernel(const __nv_bfloat16* __restrict__ hidden_states,
-                                       __nv_bfloat16* __restrict__ residual,
-                                       const __nv_bfloat16* __restrict__ weight,
-                                       c10::Float8_e4m3fn* __restrict__ output_q,
-                                       uint32_t* __restrict__ output_s,
-                                       __nv_bfloat16* __restrict__ output_bf16,
-                                       const int64_t stride_h_row,
-                                       const int64_t stride_r_row,
-                                       const int64_t stride_q_row,
-                                       const int64_t stride_bf16_row,
-                                       const int64_t aligned_M,
-                                       const float   inv_K,
-                                       const float   eps,
-                                       const float   quant_eps) {
+    rms_res_norm_quant_2w_kernel(const __nv_bfloat16* __restrict__ hidden_states,
+                                 __nv_bfloat16* __restrict__ residual,
+                                 const __nv_bfloat16* __restrict__ weight,
+                                 c10::Float8_e4m3fn* __restrict__ output_q,
+                                 void* __restrict__ output_s,
+                                 __nv_bfloat16* __restrict__ output_bf16,
+                                 const int64_t stride_h_row,
+                                 const int64_t stride_r_row,
+                                 const int64_t stride_q_row,
+                                 const int64_t stride_bf16_row,
+                                 const int64_t aligned_M,
+                                 const float   inv_K,
+                                 const float   eps,
+                                 const float   quant_eps) {
     const int64_t row          = blockIdx.x;
     const int     warp_idx     = threadIdx.x >> 5;
     const int     lane_in_warp = threadIdx.x & 31;
@@ -375,18 +379,27 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
         st_global(reinterpret_cast<int4*>(output_bf16 + row * stride_bf16_row + col_off), out_bf16_i4);
     }
 
-    local_absmax          = GroupReduceMax<16>(local_absmax);
-    const float    s_raw  = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
-    const uint32_t s_bits = __float_as_uint(s_raw);
-    uint32_t       exp_biased = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
-    exp_biased                = exp_biased < 254u ? exp_biased : 254u;
-    const float y_scale       = __uint_as_float((254u - exp_biased) << 23);
+    local_absmax = GroupReduceMax<16>(local_absmax);
+    float y_scale;
+    if constexpr (SCALE_UE8M0) {
+        const float    s_raw      = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
+        const uint32_t s_bits     = __float_as_uint(s_raw);
+        uint32_t       exp_biased = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+        exp_biased                = exp_biased < 254u ? exp_biased : 254u;
+        y_scale                   = __uint_as_float((254u - exp_biased) << 23);
 
-    if (lane_in_16 == 0) {
-        const int scale_col = group_idx >> 2;
-        const int byte_idx  = group_idx & 3;
-        reinterpret_cast<uint8_t*>(output_s + static_cast<int64_t>(scale_col) * aligned_M + row)[byte_idx] =
-            static_cast<uint8_t>(exp_biased);
+        if (lane_in_16 == 0) {
+            const int scale_col = group_idx >> 2;
+            const int byte_idx  = group_idx & 3;
+            reinterpret_cast<uint8_t*>(static_cast<uint32_t*>(output_s) + static_cast<int64_t>(scale_col) * aligned_M
+                                         + row)[byte_idx] = static_cast<uint8_t>(exp_biased);
+        }
+    } else {
+        const float s_inv = fmaxf(local_absmax, quant_eps) / 448.0f;
+        y_scale           = 1.0f / s_inv;
+        if (lane_in_16 == 0) {
+            static_cast<float*>(output_s)[static_cast<int64_t>(group_idx) * aligned_M + row] = s_inv;
+        }
     }
 
     __nv_fp8x2_storage_t out_fp8x2[4];
@@ -405,19 +418,19 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
 }
 
 // Small-M warp-per-group variant: 4 warps/block (128 threads), 4 groups/block (512 elems), 4 elems/thread.
-template<bool HAS_NORM, bool SHARED_WEIGHT, bool IS_SIGMOID>
+template<bool HAS_NORM, bool SHARED_WEIGHT, bool IS_SIGMOID, bool SCALE_UE8M0>
 __global__ void __launch_bounds__(128)
-    rms_norm_gated_ue8m0_quant_small_m_kernel(const __nv_bfloat16* __restrict__ x,
-                                              const __nv_bfloat16* __restrict__ z,
-                                              const __nv_bfloat16* __restrict__ weight,
-                                              c10::Float8_e4m3fn* __restrict__ output_q,
-                                              uint32_t* __restrict__ output_s,
-                                              const int64_t stride_x_row,
-                                              const int64_t stride_z_row,
-                                              const int64_t stride_q_row,
-                                              const int64_t aligned_M,
-                                              const float   eps,
-                                              const float   quant_eps) {
+    rms_norm_gated_quant_small_m_kernel(const __nv_bfloat16* __restrict__ x,
+                                        const __nv_bfloat16* __restrict__ z,
+                                        const __nv_bfloat16* __restrict__ weight,
+                                        c10::Float8_e4m3fn* __restrict__ output_q,
+                                        void* __restrict__ output_s,
+                                        const int64_t stride_x_row,
+                                        const int64_t stride_z_row,
+                                        const int64_t stride_q_row,
+                                        const int64_t aligned_M,
+                                        const float   eps,
+                                        const float   quant_eps) {
     const int64_t row       = blockIdx.x;
     const int     scale_col = blockIdx.y;
     const int     warp_id   = threadIdx.x >> 5;
@@ -480,12 +493,22 @@ __global__ void __launch_bounds__(128)
         }
     }
 
-    local_absmax          = GroupReduceMax<32>(local_absmax);
-    const float    s_raw  = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
-    const uint32_t s_bits = __float_as_uint(s_raw);
-    uint32_t       exp_biased = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
-    exp_biased                = exp_biased < 254u ? exp_biased : 254u;
-    const float y_scale       = __uint_as_float((254u - exp_biased) << 23);
+    local_absmax = GroupReduceMax<32>(local_absmax);
+    [[maybe_unused]] uint32_t exp_biased = 0u;
+    float                     y_scale;
+    if constexpr (SCALE_UE8M0) {
+        const float    s_raw  = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
+        const uint32_t s_bits = __float_as_uint(s_raw);
+        exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+        exp_biased            = exp_biased < 254u ? exp_biased : 254u;
+        y_scale               = __uint_as_float((254u - exp_biased) << 23);
+    } else {
+        const float s_inv = fmaxf(local_absmax, quant_eps) / 448.0f;
+        y_scale           = 1.0f / s_inv;
+        if (lane == 0) {
+            static_cast<float*>(output_s)[static_cast<int64_t>(group_idx) * aligned_M + row] = s_inv;
+        }
+    }
 
     __nv_fp8x2_storage_t out_fp8x2[2];
     const float2         y_scale_2 = {y_scale, y_scale};
@@ -501,36 +524,38 @@ __global__ void __launch_bounds__(128)
     std::memcpy(&out_u32, out_fp8x2, sizeof(out_u32));
     *reinterpret_cast<uint32_t*>(output_q + row * stride_q_row + col_off) = out_u32;
 
-    __shared__ uint8_t s_exp[4];
-    if (lane == 0) {
-        s_exp[warp_id] = static_cast<uint8_t>(exp_biased);
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        uint32_t packed;
-        std::memcpy(&packed, s_exp, sizeof(packed));
-        output_s[static_cast<int64_t>(scale_col) * aligned_M + row] = packed;
+    [[maybe_unused]] __shared__ uint8_t s_exp[4];
+    if constexpr (SCALE_UE8M0) {
+        if (lane == 0) {
+            s_exp[warp_id] = static_cast<uint8_t>(exp_biased);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t packed;
+            std::memcpy(&packed, s_exp, sizeof(packed));
+            static_cast<uint32_t*>(output_s)[static_cast<int64_t>(scale_col) * aligned_M + row] = packed;
+        }
     }
     pdl_trigger_launch_completion();
 }
 
 // High-throughput subwarp-per-group variant: 1 warp = 4 groups = 512 elems, 16 elems/thread, zero SMEM.
-template<int WARPS_PER_BLOCK, bool HAS_NORM, bool SHARED_WEIGHT, bool IS_SIGMOID, bool TAIL_CHECK>
+template<int WARPS_PER_BLOCK, bool HAS_NORM, bool SHARED_WEIGHT, bool IS_SIGMOID, bool TAIL_CHECK, bool SCALE_UE8M0>
 __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
-    rms_norm_gated_ue8m0_quant_warp_kernel(const __nv_bfloat16* __restrict__ x,
-                                           const __nv_bfloat16* __restrict__ z,
-                                           const __nv_bfloat16* __restrict__ weight,
-                                           c10::Float8_e4m3fn* __restrict__ output_q,
-                                           uint32_t* __restrict__ output_s,
-                                           const int64_t num_warps,
-                                           const int64_t stride_x_row,
-                                           const int64_t stride_z_row,
-                                           const int64_t stride_q_row,
-                                           const int     ngroups,
-                                           const int     scale_cols,
-                                           const int64_t aligned_M,
-                                           const float   eps,
-                                           const float   quant_eps) {
+    rms_norm_gated_quant_warp_kernel(const __nv_bfloat16* __restrict__ x,
+                                     const __nv_bfloat16* __restrict__ z,
+                                     const __nv_bfloat16* __restrict__ weight,
+                                     c10::Float8_e4m3fn* __restrict__ output_q,
+                                     void* __restrict__ output_s,
+                                     const int64_t num_warps,
+                                     const int64_t stride_x_row,
+                                     const int64_t stride_z_row,
+                                     const int64_t stride_q_row,
+                                     const int     ngroups,
+                                     const int     scale_cols,
+                                     const int64_t aligned_M,
+                                     const float   eps,
+                                     const float   quant_eps) {
     const int64_t warp_id = static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + (threadIdx.x >> 5);
     if (warp_id >= num_warps) {
         return;
@@ -548,12 +573,16 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
     const int4* x_ptr = reinterpret_cast<const int4*>(x + row * stride_x_row + col_off);
     const int4* z_ptr = reinterpret_cast<const int4*>(z + row * stride_z_row + col_off);
 
-    __nv_bfloat162 y_bf2[8];
-    uint32_t       exp_biased = 0u;
-    float          y_scale    = 0.0f;
+    __nv_bfloat162            y_bf2[8];
+    [[maybe_unused]] uint32_t exp_biased   = 0u;
+    float                     y_scale      = 0.0f;
+    float                     local_absmax = quant_eps;
 
     pdl_grid_dependency_sync();
 
+    __nv_bfloat162 z_bf2[8];
+    float2         x_f2[8];
+    float          sum_sq = 0.0f;
     if (valid_group) {
         int4 x_i4[2], z_i4[2];
         x_i4[0] = ld_global_nc(x_ptr);
@@ -561,23 +590,23 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
         z_i4[0] = ld_global_nc(z_ptr);
         z_i4[1] = ld_global_nc(z_ptr + 1);
 
-        __nv_bfloat162 x_bf2[8], z_bf2[8];
+        __nv_bfloat162 x_bf2[8];
         std::memcpy(x_bf2, x_i4, sizeof(x_bf2));
         std::memcpy(z_bf2, z_i4, sizeof(z_bf2));
 
-        float local_absmax = quant_eps;
-
-        if constexpr (HAS_NORM) {
-            float2 x_f2[8];
-            float  sum_sq = 0.0f;
 #pragma unroll
-            for (int p = 0; p < 8; ++p) {
-                x_f2[p] = __bfloat1622float2(x_bf2[p]);
-                sum_sq  = fmaf(x_f2[p].x, x_f2[p].x, fmaf(x_f2[p].y, x_f2[p].y, sum_sq));
+        for (int p = 0; p < 8; ++p) {
+            x_f2[p] = __bfloat1622float2(x_bf2[p]);
+            if constexpr (HAS_NORM) {
+                sum_sq = fmaf(x_f2[p].x, x_f2[p].x, fmaf(x_f2[p].y, x_f2[p].y, sum_sq));
             }
-            sum_sq           = GroupReduceSum<8>(sum_sq);
-            const float rstd = rsqrtf(fmaf(sum_sq, 1.0f / 128.0f, eps));
+        }
+    }
 
+    if constexpr (HAS_NORM) {
+        sum_sq           = GroupReduceSum<8>(sum_sq);
+        const float rstd = rsqrtf(fmaf(sum_sq, 1.0f / 128.0f, eps));
+        if (valid_group) {
             const int64_t w_off = SHARED_WEIGHT ? static_cast<int64_t>(lane_id) * 16 : col_off;
             const int4*   w_ptr = reinterpret_cast<const int4*>(weight + w_off);
             int4          w_i4[2];
@@ -599,34 +628,46 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
                 const float2 yf           = __bfloat1622float2(ybf);
                 local_absmax              = fmaxf(local_absmax, fmaxf(fabsf(yf.x), fabsf(yf.y)));
             }
-        } else {
-#pragma unroll
-            for (int p = 0; p < 8; ++p) {
-                const float2         x2     = __bfloat1622float2(x_bf2[p]);
-                const float2         z2     = __bfloat1622float2(z_bf2[p]);
-                const float          act0   = IS_SIGMOID ? fast_sigmoid(z2.x) : fast_silu(z2.x);
-                const float          act1   = IS_SIGMOID ? fast_sigmoid(z2.y) : fast_silu(z2.y);
-                const __nv_bfloat162 act_bf = __float22bfloat162_rn(make_float2(act0, act1));
-                const float2         act_f2 = __bfloat1622float2(act_bf);
-                const __nv_bfloat162 ybf    = __float22bfloat162_rn(make_float2(x2.x * act_f2.x, x2.y * act_f2.y));
-                y_bf2[p]                    = ybf;
-                const float2 yf             = __bfloat1622float2(ybf);
-                local_absmax                = fmaxf(local_absmax, fmaxf(fabsf(yf.x), fabsf(yf.y)));
-            }
         }
-
-        local_absmax          = GroupReduceMax<8>(local_absmax);
-        const float    s_raw  = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
-        const uint32_t s_bits = __float_as_uint(s_raw);
-        exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
-        exp_biased            = exp_biased < 254u ? exp_biased : 254u;
-        y_scale               = __uint_as_float((254u - exp_biased) << 23);
+    } else if (valid_group) {
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const float2         z2     = __bfloat1622float2(z_bf2[p]);
+            const float          act0   = IS_SIGMOID ? fast_sigmoid(z2.x) : fast_silu(z2.x);
+            const float          act1   = IS_SIGMOID ? fast_sigmoid(z2.y) : fast_silu(z2.y);
+            const __nv_bfloat162 act_bf = __float22bfloat162_rn(make_float2(act0, act1));
+            const float2         act_f2 = __bfloat1622float2(act_bf);
+            const __nv_bfloat162 ybf = __float22bfloat162_rn(make_float2(x_f2[p].x * act_f2.x, x_f2[p].y * act_f2.y));
+            y_bf2[p]                 = ybf;
+            const float2 yf          = __bfloat1622float2(ybf);
+            local_absmax             = fmaxf(local_absmax, fmaxf(fabsf(yf.x), fabsf(yf.y)));
+        }
     }
 
-    const uint32_t pair   = exp_biased | (__shfl_xor_sync(0xffffffffu, exp_biased, 8) << 8);
-    const uint32_t packed = pair | (__shfl_xor_sync(0xffffffffu, pair, 16) << 16);
-    if (lane_in_warp == 0) {
-        output_s[static_cast<int64_t>(scale_col) * aligned_M + row] = packed;
+    local_absmax = GroupReduceMax<8>(local_absmax);
+
+    if (valid_group) {
+        if constexpr (SCALE_UE8M0) {
+            const float    s_raw  = fmaxf(local_absmax * (1.0f / 448.0f), 1e-10f);
+            const uint32_t s_bits = __float_as_uint(s_raw);
+            exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+            exp_biased            = exp_biased < 254u ? exp_biased : 254u;
+            y_scale               = __uint_as_float((254u - exp_biased) << 23);
+        } else {
+            const float s_inv = fmaxf(local_absmax, quant_eps) / 448.0f;
+            y_scale           = 1.0f / s_inv;
+            if (lane_id == 0) {
+                static_cast<float*>(output_s)[static_cast<int64_t>(group_idx) * aligned_M + row] = s_inv;
+            }
+        }
+    }
+
+    if constexpr (SCALE_UE8M0) {
+        const uint32_t pair   = exp_biased | (__shfl_xor_sync(0xffffffffu, exp_biased, 8) << 8);
+        const uint32_t packed = pair | (__shfl_xor_sync(0xffffffffu, pair, 16) << 16);
+        if (lane_in_warp == 0) {
+            static_cast<uint32_t*>(output_s)[static_cast<int64_t>(scale_col) * aligned_M + row] = packed;
+        }
     }
 
     if (valid_group) {
@@ -649,52 +690,55 @@ __global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_res_norm_ue8m0_quant_cuda(
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_res_norm_fp8_quant_cuda(
     const at::Tensor&                hidden_states,
     const std::optional<at::Tensor>& residual,
     const at::Tensor&                weight,
     double                           eps,
-    bool                             return_bf16) {
+    bool                             return_bf16,
+    bool                             scale_ue8m0) {
     CHECK_CUDA(hidden_states);
     CHECK_CUDA(weight);
     TORCH_CHECK(hidden_states.scalar_type() == at::ScalarType::BFloat16 && hidden_states.dim() == 2,
-                "rms_res_norm_ue8m0_quant: hidden_states must be 2D CUDA BF16");
+                "rms_res_norm_fp8_quant: hidden_states must be 2D CUDA BF16");
     TORCH_CHECK(weight.scalar_type() == at::ScalarType::BFloat16 && weight.dim() == 1,
-                "rms_res_norm_ue8m0_quant: weight must be 1D CUDA BF16");
+                "rms_res_norm_fp8_quant: weight must be 1D CUDA BF16");
     TORCH_CHECK(hidden_states.device() == weight.device(),
-                "rms_res_norm_ue8m0_quant: hidden_states and weight must be on the same device");
+                "rms_res_norm_fp8_quant: hidden_states and weight must be on the same device");
 
-    const int64_t M = hidden_states.size(0);
+    const int64_t M   = hidden_states.size(0);
     const int64_t K64 = hidden_states.size(1);
     TORCH_CHECK(K64 > 0 && K64 % 128 == 0 && K64 <= 8192 && weight.size(0) == K64,
-                "rms_res_norm_ue8m0_quant: hidden size must be in (0, 8192], divisible by 128, and match weight");
+                "rms_res_norm_fp8_quant: hidden size must be in (0, 8192], divisible by 128, and match weight");
     TORCH_CHECK(hidden_states.stride(1) == 1 && weight.stride(0) == 1,
-                "rms_res_norm_ue8m0_quant: inner stride must be 1");
+                "rms_res_norm_fp8_quant: inner stride must be 1");
     TORCH_CHECK(hidden_states.stride(0) % 8 == 0
                     && (M == 0 || reinterpret_cast<std::uintptr_t>(hidden_states.data_ptr()) % 16 == 0)
                     && reinterpret_cast<std::uintptr_t>(weight.data_ptr()) % 16 == 0,
-                "rms_res_norm_ue8m0_quant: hidden_states and weight must be 16-byte aligned");
+                "rms_res_norm_fp8_quant: hidden_states and weight must be 16-byte aligned");
 
     if (residual.has_value()) {
         CHECK_CUDA((*residual));
         TORCH_CHECK(residual->scalar_type() == at::ScalarType::BFloat16 && residual->sizes() == hidden_states.sizes()
                         && residual->device() == hidden_states.device(),
-                    "rms_res_norm_ue8m0_quant: residual shape/dtype/device mismatch");
+                    "rms_res_norm_fp8_quant: residual shape/dtype/device mismatch");
         TORCH_CHECK(residual->stride(1) == 1 && residual->stride(0) % 8 == 0
                         && (M == 0 || reinterpret_cast<std::uintptr_t>(residual->data_ptr()) % 16 == 0),
-                    "rms_res_norm_ue8m0_quant: residual must be 16-byte aligned with stride(1)==1");
+                    "rms_res_norm_fp8_quant: residual must be 16-byte aligned with stride(1)==1");
     }
 
     const c10::cuda::CUDAGuard device_guard(hidden_states.device());
-    const int                  K          = static_cast<int>(K64);
-    const int                  ngroups    = K / 128;
-    const int                  scale_cols = (ngroups + 3) / 4;
-    const int64_t              aligned_M  = (M + 3) / 4 * 4;
+    const int                  K           = static_cast<int>(K64);
+    const int                  ngroups     = K / 128;
+    const int                  scale_cols  = (ngroups + 3) / 4;
+    const int                  scale_dim   = scale_ue8m0 ? scale_cols : ngroups;
+    const int64_t              aligned_M   = (M + 3) / 4 * 4;
+    const auto                 scale_dtype = scale_ue8m0 ? at::ScalarType::Int : at::ScalarType::Float;
 
-    at::Tensor y_fp8     = at::empty({M, K}, hidden_states.options().dtype(at::ScalarType::Float8_e4m3fn));
-    at::Tensor scales_s  = at::empty({scale_cols, aligned_M}, hidden_states.options().dtype(at::ScalarType::Int));
-    at::Tensor scales    = scales_s.as_strided({M, scale_cols}, {1, M > 0 ? aligned_M : 1});
-    at::Tensor r_out     = residual.has_value() ? *residual : at::empty({M, K}, hidden_states.options());
+    at::Tensor y_fp8    = at::empty({M, K}, hidden_states.options().dtype(at::ScalarType::Float8_e4m3fn));
+    at::Tensor scales_s = at::empty({scale_dim, aligned_M}, hidden_states.options().dtype(scale_dtype));
+    at::Tensor scales   = scales_s.as_strided({M, scale_dim}, {1, M > 0 ? aligned_M : 1});
+    at::Tensor r_out    = residual.has_value() ? *residual : at::empty({M, K}, hidden_states.options());
     std::optional<at::Tensor> y_bf16    = std::nullopt;
     __nv_bfloat16*            yb_ptr    = nullptr;
     int64_t                   yb_stride = 0;
@@ -709,12 +753,13 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_re
         cudaStream_t stream = at::cuda::getCurrentCUDAStream();
         const float  inv_K  = 1.0f / static_cast<float>(K);
 
-        auto launch = [&](auto wtag, auto res_tag, auto bf16_tag, auto full_tag) {
-            constexpr int  WB = decltype(wtag)::value;
-            constexpr bool HR = decltype(res_tag)::value;
-            constexpr bool RB = decltype(bf16_tag)::value;
-            constexpr bool FW = decltype(full_tag)::value;
-            LAUNCH_KERNEL_WITH_PDL((rms_res_norm_ue8m0_quant_kernel<WB, HR, RB, FW>),
+        auto launch = [&](auto wtag, auto res_tag, auto bf16_tag, auto full_tag, auto scale_tag) {
+            constexpr int  WB   = decltype(wtag)::value;
+            constexpr bool HR   = decltype(res_tag)::value;
+            constexpr bool RB   = decltype(bf16_tag)::value;
+            constexpr bool FW   = decltype(full_tag)::value;
+            constexpr bool UE8M = decltype(scale_tag)::value;
+            LAUNCH_KERNEL_WITH_PDL((rms_res_norm_quant_kernel<WB, HR, RB, FW, UE8M>),
                                    static_cast<unsigned int>(M),
                                    WB * 32,
                                    0,
@@ -723,7 +768,7 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_re
                                    reinterpret_cast<__nv_bfloat16*>(r_out.data_ptr()),
                                    reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
                                    static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr()),
-                                   static_cast<uint32_t*>(scales_s.data_ptr()),
+                                   scales_s.data_ptr(),
                                    yb_ptr,
                                    hidden_states.stride(0),
                                    r_out.stride(0),
@@ -736,11 +781,18 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_re
                                    static_cast<float>(eps),
                                    1e-4f);
         };
+        auto dispatch_scale = [&](auto wtag, auto res_tag, auto bf16_tag, auto full_tag) {
+            if (scale_ue8m0) {
+                launch(wtag, res_tag, bf16_tag, full_tag, std::true_type{});
+            } else {
+                launch(wtag, res_tag, bf16_tag, full_tag, std::false_type{});
+            }
+        };
         auto dispatch_rb = [&](auto wtag, auto res_tag, auto full_tag) {
             if (return_bf16) {
-                launch(wtag, res_tag, std::true_type{}, full_tag);
+                dispatch_scale(wtag, res_tag, std::true_type{}, full_tag);
             } else {
-                launch(wtag, res_tag, std::false_type{}, full_tag);
+                dispatch_scale(wtag, res_tag, std::false_type{}, full_tag);
             }
         };
         auto dispatch_hr = [&](auto wtag, auto full_tag) {
@@ -751,11 +803,12 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_re
             }
         };
 
-        auto launch_2w = [&](auto wtag, auto res_tag, auto bf16_tag) {
-            constexpr int  WB = decltype(wtag)::value;
-            constexpr bool HR = decltype(res_tag)::value;
-            constexpr bool RB = decltype(bf16_tag)::value;
-            LAUNCH_KERNEL_WITH_PDL((rms_res_norm_ue8m0_quant_2w_kernel<WB, HR, RB>),
+        auto launch_2w = [&](auto wtag, auto res_tag, auto bf16_tag, auto scale_tag) {
+            constexpr int  WB   = decltype(wtag)::value;
+            constexpr bool HR   = decltype(res_tag)::value;
+            constexpr bool RB   = decltype(bf16_tag)::value;
+            constexpr bool UE8M = decltype(scale_tag)::value;
+            LAUNCH_KERNEL_WITH_PDL((rms_res_norm_quant_2w_kernel<WB, HR, RB, UE8M>),
                                    static_cast<unsigned int>(M),
                                    WB * 32,
                                    0,
@@ -764,7 +817,7 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_re
                                    reinterpret_cast<__nv_bfloat16*>(r_out.data_ptr()),
                                    reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr()),
                                    static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr()),
-                                   static_cast<uint32_t*>(scales_s.data_ptr()),
+                                   scales_s.data_ptr(),
                                    yb_ptr,
                                    hidden_states.stride(0),
                                    r_out.stride(0),
@@ -775,11 +828,18 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_re
                                    static_cast<float>(eps),
                                    1e-4f);
         };
+        auto dispatch_2w_scale = [&](auto wtag, auto res_tag, auto bf16_tag) {
+            if (scale_ue8m0) {
+                launch_2w(wtag, res_tag, bf16_tag, std::true_type{});
+            } else {
+                launch_2w(wtag, res_tag, bf16_tag, std::false_type{});
+            }
+        };
         auto dispatch_2w_rb = [&](auto wtag, auto res_tag) {
             if (return_bf16) {
-                launch_2w(wtag, res_tag, std::true_type{});
+                dispatch_2w_scale(wtag, res_tag, std::true_type{});
             } else {
-                launch_2w(wtag, res_tag, std::false_type{});
+                dispatch_2w_scale(wtag, res_tag, std::false_type{});
             }
         };
         auto dispatch_2w_hr = [&](auto wtag) {
@@ -913,63 +973,76 @@ std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_re
     return {y_fp8, scales, y_bf16, r_out};
 }
 
-std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Tensor&                x,
-                                                                   const at::Tensor&                gate,
-                                                                   const std::optional<at::Tensor>& weight,
-                                                                   double                           eps,
-                                                                   bool                             has_norm,
-                                                                   bool                             is_sigmoid) {
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>, at::Tensor> rms_res_norm_ue8m0_quant_cuda(
+    const at::Tensor&                hidden_states,
+    const std::optional<at::Tensor>& residual,
+    const at::Tensor&                weight,
+    double                           eps,
+    bool                             return_bf16) {
+    return rms_res_norm_fp8_quant_cuda(hidden_states, residual, weight, eps, return_bf16, true);
+}
+
+std::tuple<at::Tensor, at::Tensor> rms_norm_gated_fp8_quant_cuda(const at::Tensor&                x,
+                                                                 const at::Tensor&                gate,
+                                                                 const std::optional<at::Tensor>& weight,
+                                                                 double                           eps,
+                                                                 bool                             has_norm,
+                                                                 bool                             is_sigmoid,
+                                                                 bool                             scale_ue8m0) {
     CHECK_CUDA(x);
     CHECK_CUDA(gate);
     TORCH_CHECK(x.scalar_type() == at::ScalarType::BFloat16 && x.dim() == 2
                     && gate.scalar_type() == at::ScalarType::BFloat16 && gate.sizes() == x.sizes(),
-                "rms_norm_gated_ue8m0_quant: x and gate must be matching 2D CUDA BF16 tensors");
-    TORCH_CHECK(x.device() == gate.device(), "rms_norm_gated_ue8m0_quant: x and gate must share device");
-    TORCH_CHECK(x.stride(1) == 1 && gate.stride(1) == 1, "rms_norm_gated_ue8m0_quant: inner stride must be 1");
+                "rms_norm_gated_fp8_quant: x and gate must be matching 2D CUDA BF16 tensors");
+    TORCH_CHECK(x.device() == gate.device(), "rms_norm_gated_fp8_quant: x and gate must share device");
+    TORCH_CHECK(x.stride(1) == 1 && gate.stride(1) == 1, "rms_norm_gated_fp8_quant: inner stride must be 1");
 
     const int64_t M   = x.size(0);
     const int64_t K64 = x.size(1);
     TORCH_CHECK(K64 > 0 && K64 % 128 == 0 && K64 <= std::numeric_limits<int>::max(),
-                "rms_norm_gated_ue8m0_quant: hidden size must be positive and divisible by 128");
+                "rms_norm_gated_fp8_quant: hidden size must be positive and divisible by 128");
     TORCH_CHECK(x.stride(0) % 8 == 0 && gate.stride(0) % 8 == 0
                     && (M == 0
                         || (reinterpret_cast<std::uintptr_t>(x.data_ptr()) % 16 == 0
                             && reinterpret_cast<std::uintptr_t>(gate.data_ptr()) % 16 == 0)),
-                "rms_norm_gated_ue8m0_quant: x and gate must be 16-byte aligned");
+                "rms_norm_gated_fp8_quant: x and gate must be 16-byte aligned");
 
     bool                 shared_weight = true;
     const __nv_bfloat16* w_ptr         = nullptr;
     if (has_norm) {
         TORCH_CHECK(weight.has_value() && weight->is_cuda() && weight->scalar_type() == at::ScalarType::BFloat16
                         && weight->dim() == 1 && weight->stride(0) == 1 && weight->device() == x.device(),
-                    "rms_norm_gated_ue8m0_quant: weight must be contiguous 1D CUDA BF16 on input device");
+                    "rms_norm_gated_fp8_quant: weight must be contiguous 1D CUDA BF16 on input device");
         TORCH_CHECK(weight->size(0) == 128 || weight->size(0) == K64,
-                    "rms_norm_gated_ue8m0_quant: weight must have size 128 or K");
+                    "rms_norm_gated_fp8_quant: weight must have size 128 or K");
         TORCH_CHECK(reinterpret_cast<std::uintptr_t>(weight->data_ptr()) % 16 == 0,
-                    "rms_norm_gated_ue8m0_quant: weight must be 16-byte aligned");
+                    "rms_norm_gated_fp8_quant: weight must be 16-byte aligned");
         shared_weight = (weight->size(0) == 128);
         w_ptr         = reinterpret_cast<const __nv_bfloat16*>(weight->data_ptr());
     }
 
     const c10::cuda::CUDAGuard device_guard(x.device());
-    const int                  K          = static_cast<int>(K64);
-    const int                  ngroups    = K / 128;
-    const int                  scale_cols = (ngroups + 3) / 4;
-    const int64_t              aligned_M  = (M + 3) / 4 * 4;
+    const int                  K           = static_cast<int>(K64);
+    const int                  ngroups     = K / 128;
+    const int                  scale_cols  = (ngroups + 3) / 4;
+    const int                  scale_dim   = scale_ue8m0 ? scale_cols : ngroups;
+    const int64_t              aligned_M   = (M + 3) / 4 * 4;
+    const auto                 scale_dtype = scale_ue8m0 ? at::ScalarType::Int : at::ScalarType::Float;
 
     at::Tensor y_fp8    = at::empty({M, K}, x.options().dtype(at::ScalarType::Float8_e4m3fn));
-    at::Tensor scales_s = at::empty({scale_cols, aligned_M}, x.options().dtype(at::ScalarType::Int));
-    at::Tensor scales   = scales_s.as_strided({M, scale_cols}, {1, M > 0 ? aligned_M : 1});
+    at::Tensor scales_s = at::empty({scale_dim, aligned_M}, x.options().dtype(scale_dtype));
+    at::Tensor scales   = scales_s.as_strided({M, scale_dim}, {1, M > 0 ? aligned_M : 1});
 
     if (M > 0) {
         cudaStream_t stream = at::cuda::getCurrentCUDAStream();
         if (M <= 130 && ngroups % 4 == 0 && scale_cols <= 65535) {
-            auto launch_small = [&](auto hn_tag, auto sw_tag, auto sig_tag) {
-                constexpr bool HN  = decltype(hn_tag)::value;
-                constexpr bool SW  = decltype(sw_tag)::value;
-                constexpr bool SIG = decltype(sig_tag)::value;
+            auto launch_small = [&](auto hn_tag, auto sw_tag, auto sig_tag, auto scale_tag) {
+                constexpr bool HN   = decltype(hn_tag)::value;
+                constexpr bool SW   = decltype(sw_tag)::value;
+                constexpr bool SIG  = decltype(sig_tag)::value;
+                constexpr bool UE8M = decltype(scale_tag)::value;
                 dim3           grid(static_cast<unsigned int>(M), static_cast<unsigned int>(scale_cols));
-                LAUNCH_KERNEL_WITH_PDL((rms_norm_gated_ue8m0_quant_small_m_kernel<HN, SW, SIG>),
+                LAUNCH_KERNEL_WITH_PDL((rms_norm_gated_quant_small_m_kernel<HN, SW, SIG, UE8M>),
                                        grid,
                                        128,
                                        0,
@@ -978,7 +1051,7 @@ std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Ten
                                        reinterpret_cast<const __nv_bfloat16*>(gate.data_ptr()),
                                        w_ptr,
                                        static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr()),
-                                       static_cast<uint32_t*>(scales_s.data_ptr()),
+                                       scales_s.data_ptr(),
                                        x.stride(0),
                                        gate.stride(0),
                                        y_fp8.stride(0),
@@ -986,11 +1059,18 @@ std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Ten
                                        static_cast<float>(eps),
                                        1e-4f);
             };
+            auto dispatch_scale = [&](auto hn_tag, auto sw_tag, auto sig_tag) {
+                if (scale_ue8m0) {
+                    launch_small(hn_tag, sw_tag, sig_tag, std::true_type{});
+                } else {
+                    launch_small(hn_tag, sw_tag, sig_tag, std::false_type{});
+                }
+            };
             auto dispatch_sig = [&](auto hn_tag, auto sw_tag) {
                 if (is_sigmoid) {
-                    launch_small(hn_tag, sw_tag, std::true_type{});
+                    dispatch_scale(hn_tag, sw_tag, std::true_type{});
                 } else {
-                    launch_small(hn_tag, sw_tag, std::false_type{});
+                    dispatch_scale(hn_tag, sw_tag, std::false_type{});
                 }
             };
             if (!has_norm) {
@@ -1003,15 +1083,16 @@ std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Ten
         } else {
             const int64_t num_warps = M * scale_cols;
             const bool    has_tail  = (ngroups % 4 != 0);
-            auto          launch_warp = [&](auto wtag, auto hn_tag, auto sw_tag, auto sig_tag, auto tail_tag) {
+            auto          launch_warp = [&](auto wtag, auto hn_tag, auto sw_tag, auto sig_tag, auto tail_tag, auto scale_tag) {
                 constexpr int  WB     = decltype(wtag)::value;
                 constexpr bool HN     = decltype(hn_tag)::value;
                 constexpr bool SW     = decltype(sw_tag)::value;
                 constexpr bool SIG    = decltype(sig_tag)::value;
                 constexpr bool TAIL   = decltype(tail_tag)::value;
+                constexpr bool UE8M   = decltype(scale_tag)::value;
                 const int64_t  blocks = (num_warps + WB - 1) / WB;
                 TORCH_CHECK(blocks <= std::numeric_limits<int>::max(), "grid blocks exceed int32 range");
-                LAUNCH_KERNEL_WITH_PDL((rms_norm_gated_ue8m0_quant_warp_kernel<WB, HN, SW, SIG, TAIL>),
+                LAUNCH_KERNEL_WITH_PDL((rms_norm_gated_quant_warp_kernel<WB, HN, SW, SIG, TAIL, UE8M>),
                                        static_cast<unsigned int>(blocks),
                                        WB * 32,
                                        0,
@@ -1020,7 +1101,7 @@ std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Ten
                                        reinterpret_cast<const __nv_bfloat16*>(gate.data_ptr()),
                                        w_ptr,
                                        static_cast<c10::Float8_e4m3fn*>(y_fp8.data_ptr()),
-                                       static_cast<uint32_t*>(scales_s.data_ptr()),
+                                       scales_s.data_ptr(),
                                        num_warps,
                                        x.stride(0),
                                        gate.stride(0),
@@ -1031,11 +1112,18 @@ std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Ten
                                        static_cast<float>(eps),
                                        1e-4f);
             };
+            auto dispatch_scale = [&](auto wtag, auto hn_tag, auto sw_tag, auto sig_tag, auto tail_tag) {
+                if (scale_ue8m0) {
+                    launch_warp(wtag, hn_tag, sw_tag, sig_tag, tail_tag, std::true_type{});
+                } else {
+                    launch_warp(wtag, hn_tag, sw_tag, sig_tag, tail_tag, std::false_type{});
+                }
+            };
             auto dispatch_tail = [&](auto wtag, auto hn_tag, auto sw_tag, auto sig_tag) {
                 if (has_tail) {
-                    launch_warp(wtag, hn_tag, sw_tag, sig_tag, std::true_type{});
+                    dispatch_scale(wtag, hn_tag, sw_tag, sig_tag, std::true_type{});
                 } else {
-                    launch_warp(wtag, hn_tag, sw_tag, sig_tag, std::false_type{});
+                    dispatch_scale(wtag, hn_tag, sw_tag, sig_tag, std::false_type{});
                 }
             };
             auto dispatch_sig = [&](auto wtag, auto hn_tag, auto sw_tag) {
@@ -1066,6 +1154,15 @@ std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Ten
     }
 
     return {y_fp8, scales};
+}
+
+std::tuple<at::Tensor, at::Tensor> rms_norm_gated_ue8m0_quant_cuda(const at::Tensor&                x,
+                                                                   const at::Tensor&                gate,
+                                                                   const std::optional<at::Tensor>& weight,
+                                                                   double                           eps,
+                                                                   bool                             has_norm,
+                                                                   bool                             is_sigmoid) {
+    return rms_norm_gated_fp8_quant_cuda(x, gate, weight, eps, has_norm, is_sigmoid, true);
 }
 
 }  // namespace rtp_llm

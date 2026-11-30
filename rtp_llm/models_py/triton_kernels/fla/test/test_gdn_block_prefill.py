@@ -928,9 +928,9 @@ class BlockTest(unittest.TestCase):
                 )
 
     @unittest.skipIf(torch.version.hip is not None, "CUDA-only fused cache-store path")
-    def test_cuda_cache_store_qwen38_shapes_and_lengths(self):
+    def test_cuda_cache_store_qwen35_shapes_and_lengths(self):
         torch.manual_seed(123)
-        # Qwen3.8 exact shape: Hg=16, H=48, K=128, V=128, block=2048.
+        # Qwen3.5 exact shape: Hg=16, H=48, K=128, V=128, block=2048.
         shape_kwargs = dict(Hg=16, H=48, K=128, V=128, seq_size_per_block=2048)
 
         # All critical single-sequence boundary lengths + long sequences across both ssm dtypes.
@@ -1403,6 +1403,38 @@ class BlockTest(unittest.TestCase):
                 ),
                 (False, 32, False),
             )
+            with mock.patch.object(
+                chunk_delta_h.torch.cuda, "get_device_capability", return_value=(9, 0)
+            ):
+                self.assertEqual(
+                    chunk_delta_h._select_cuda_h_o_plan(
+                        1, 2048, 32, 12, 128, 128, 64, 0, False
+                    ),
+                    (True, 16, True),
+                )
+                self.assertEqual(
+                    chunk_delta_h._select_cuda_h_o_plan(
+                        1, 2048, 32, 24, 128, 128, 64, 0, False
+                    ),
+                    (True, 32, True),
+                )
+                self.assertEqual(
+                    chunk_delta_h._select_cuda_h_o_plan(
+                        2, 4096, 64, 12, 128, 128, 64, 0, False
+                    ),
+                    (True, 32, True),
+                )
+                self.assertEqual(
+                    chunk_delta_h._select_split_intra_warps(0, 128, 128), (4, 4)
+                )
+            with mock.patch.object(
+                chunk_delta_h.torch.cuda,
+                "get_device_capability",
+                return_value=(10, 3),
+            ):
+                self.assertEqual(
+                    chunk_delta_h._select_split_intra_warps(0, 128, 128), (2, 8)
+                )
 
         # Force SM103 SM count (148) so even L20/H20 CI workers exercise both
         # BV=16 K-first fused (seq_len=1535) and Arch-2 split intra (seq_len>=1536).

@@ -173,6 +173,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/common:common",
         "//rtp_llm/cpp/config:model_config",
         "//rtp_llm/models_py/bindings/cuda/kernels:user_buffers",
+        "//rtp_llm/models_py/bindings/cuda/kernels:nvlink_fused_ar_norm_quant",
         "//rtp_llm/cpp/utils:profiling_scope",
     ] + select({
         # topk_v3's cluster-launch kernels need cooperative_groups::this_cluster,
@@ -246,6 +247,7 @@ cc_library(
         "//rtp_llm/models_py/bindings/cuda/kernels:causal_conv1d_fused",
         "//rtp_llm/models_py/bindings/cuda/kernels:fused_rope_fp8_kvcache",
         "//rtp_llm/models_py/bindings/cuda/kernels:gdn_fused_recurrent_norm_quant",
+        ":cuda_bindings",
         ":cuda_bindings_base",
         ":cuda_attn_bindings_base",
     ],

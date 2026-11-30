@@ -445,8 +445,8 @@ class DenseSiluGroupQuantTest(TestCase):
 
     TARGET_TOKEN_COUNTS = (128, 256, 500, 512, 1000, 1024)
     TOKEN_COUNTS = TARGET_TOKEN_COUNTS + (131, 257, 503, 1009)
-    QWEN38_DECODE_PREFILL_TOKENS = (1, 2, 3, 5, 15, 32, 65, 512, 4096)
-    QWEN38_HIDDEN_DIM = 17408
+    QWEN35_DECODE_PREFILL_TOKENS = (1, 2, 3, 5, 15, 32, 65, 512, 4096)
+    QWEN35_HIDDEN_DIM = 17408
     HIDDEN_DIM = 3072
 
     def setUp(self):
@@ -642,17 +642,17 @@ class DenseSiluGroupQuantTest(TestCase):
                 )
                 self.assertTrue(torch.equal(scales, expected_scales))
 
-    def test_qwen38_shapes_bit_exact(self):
+    def test_qwen35_shapes_bit_exact(self):
         for eps in (1e-4, 1e-10):
-            for tokens in self.QWEN38_DECODE_PREFILL_TOKENS:
+            for tokens in self.QWEN35_DECODE_PREFILL_TOKENS:
                 with self.subTest(
-                    tokens=tokens, hidden=self.QWEN38_HIDDEN_DIM, eps=eps
+                    tokens=tokens, hidden=self.QWEN35_HIDDEN_DIM, eps=eps
                 ):
                     generator = torch.Generator(device="cuda").manual_seed(
                         tokens * 31 + (1 if eps == 1e-4 else 2)
                     )
                     x = torch.randn(
-                        (tokens, 2 * self.QWEN38_HIDDEN_DIM),
+                        (tokens, 2 * self.QWEN35_HIDDEN_DIM),
                         generator=generator,
                         dtype=torch.bfloat16,
                         device="cuda",
@@ -677,7 +677,7 @@ class DenseSiluGroupQuantTest(TestCase):
 
     def test_empty_tokens_fused_op(self):
         x = torch.empty(
-            (0, 2 * self.QWEN38_HIDDEN_DIM), device="cuda", dtype=torch.bfloat16
+            (0, 2 * self.QWEN35_HIDDEN_DIM), device="cuda", dtype=torch.bfloat16
         )
         expected_q, expected_scales = self._outputs(x)
         op_q, op_scales = self.fused_op(x, 1e-4)
@@ -736,12 +736,12 @@ class DenseSiluGroupQuantTest(TestCase):
                         )
                     )
 
-    def test_fused_op_and_triton_parity_qwen38_tp1_tp2_tp4(self):
+    def test_fused_op_and_triton_parity_qwen35_tp1_tp2_tp4(self):
         from rtp_llm.models_py.triton_kernels.common.activation import (
             silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd,
         )
 
-        # Qwen3.8 intermediate_size = 17408 (TP=1), 8704 (TP=2), 4352 (TP=4).
+        # Qwen3.5 intermediate_size = 17408 (TP=1), 8704 (TP=2), 4352 (TP=4).
         for hidden in (4352, 8704, 17408):
             for tokens in (1, 4, 16, 33):
                 with self.subTest(hidden=hidden, tokens=tokens):
@@ -781,8 +781,8 @@ class DenseSiluGroupQuantTest(TestCase):
                         )
                     )
 
-    def test_fused_op_graph_replay_qwen38_decode(self):
-        for hidden in (4352, self.QWEN38_HIDDEN_DIM):
+    def test_fused_op_graph_replay_qwen35_decode(self):
+        for hidden in (4352, self.QWEN35_HIDDEN_DIM):
             for tokens in (1, 2, 3, 5, 15, 32):
                 with self.subTest(hidden=hidden, tokens=tokens):
                     x = torch.randn(

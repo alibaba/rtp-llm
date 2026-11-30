@@ -16,6 +16,9 @@
 #include <string>
 #include <vector>
 
+#if USING_CUDA
+#include <cuda_runtime.h>
+#endif
 #if USING_ROCM
 #include <hip/hip_runtime.h>
 #include <ATen/hip/HIPContext.h>
@@ -122,6 +125,19 @@ AllReduceOutput execAllReduce(const AllReduceParams& params);
 void            execAllGather(const AllGatherParams& params);
 void            execSyncCommunication(bool timeout = true);
 void            execSyncCommunication(ParallelMode mode, bool timeout = true);
+
+#if USING_CUDA
+using NvlinkArgmaxGatherFn = bool (*)(const int32_t* local_packed,
+                                      int32_t*       gathered_packed,
+                                      int64_t        batch_size,
+                                      int64_t        tp_size,
+                                      cudaStream_t   stream);
+void setNvlinkArgmaxGatherFn(uintptr_t fn_ptr);
+bool tryNvlinkArgmaxAllGather(const torch::Tensor& packed_local,
+                              torch::Tensor&       packed_gathered,
+                              int64_t              tp_size,
+                              cudaStream_t         stream);
+#endif
 
 class P2PWork {
 public:

@@ -1002,6 +1002,165 @@ void launchFastArgmax(const T*     logits_ptr,
     }
 }
 
+__global__ void fillEmptyArgmaxPackedKernel(int32_t* __restrict__ packed_vals,
+                                            int32_t* __restrict__ packed_idxs,
+                                            int32_t batch_size) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= batch_size) {
+        return;
+    }
+    packed_vals[row] = static_cast<int32_t>(0xff800000u);  // -inf
+    packed_idxs[row] = INT32_MAX;
+}
+
+template<typename T>
+__global__ void fastArgmaxWithValStage1Kernel(const T* __restrict__ logits,
+                                              int64_t row_stride,
+                                              int32_t vocab_size,
+                                              int32_t vocab_offset,
+                                              int32_t chunks_per_row,
+                                              float* __restrict__ chunk_vals,
+                                              int32_t* __restrict__ chunk_idxs,
+                                              int32_t* __restrict__ packed_vals,
+                                              int32_t* __restrict__ packed_idxs) {
+    constexpr int kVecElems = static_cast<int>(sizeof(uint4) / sizeof(T));
+    const int32_t row       = static_cast<int32_t>(blockIdx.y);
+    const int32_t chunk     = static_cast<int32_t>(blockIdx.x);
+    const T*      row_ptr   = logits + static_cast<int64_t>(row) * row_stride;
+
+    float   best_val = 0.0f;
+    int32_t best_idx = INT32_MAX;
+
+    if ((reinterpret_cast<uintptr_t>(row_ptr) & 15) == 0) {
+        const int32_t vec_count  = vocab_size / kVecElems;
+        const int32_t chunk_vecs = (vec_count + chunks_per_row - 1) / chunks_per_row;
+        const int32_t vec_start  = chunk * chunk_vecs;
+        const int32_t vec_end    = min(vec_count, vec_start + chunk_vecs);
+        const uint4*  vec_ptr    = reinterpret_cast<const uint4*>(row_ptr);
+
+        for (int32_t v = vec_start + static_cast<int32_t>(threadIdx.x); v < vec_end; v += blockDim.x) {
+            const uint4   raw   = vec_ptr[v];
+            const T*      elems = reinterpret_cast<const T*>(&raw);
+            const int32_t base  = v * kVecElems;
+#pragma unroll
+            for (int j = 0; j < kVecElems; ++j) {
+                const float val = toFloatVal<T>(elems[j]);
+                if (isBetterArgmaxCandidate(val, base + j, best_val, best_idx)) {
+                    best_val = val;
+                    best_idx = base + j;
+                }
+            }
+        }
+        if (chunk == 0) {
+            const int32_t tail_idx = vec_count * kVecElems + static_cast<int32_t>(threadIdx.x);
+            if (tail_idx < vocab_size) {
+                const float val = toFloatVal<T>(row_ptr[tail_idx]);
+                if (isBetterArgmaxCandidate(val, tail_idx, best_val, best_idx)) {
+                    best_val = val;
+                    best_idx = tail_idx;
+                }
+            }
+        }
+    } else {
+        const int32_t chunk_elems = (vocab_size + chunks_per_row - 1) / chunks_per_row;
+        const int32_t start       = chunk * chunk_elems;
+        const int32_t end         = min(vocab_size, start + chunk_elems);
+        for (int32_t idx = start + static_cast<int32_t>(threadIdx.x); idx < end; idx += blockDim.x) {
+            const float val = toFloatVal<T>(row_ptr[idx]);
+            if (isBetterArgmaxCandidate(val, idx, best_val, best_idx)) {
+                best_val = val;
+                best_idx = idx;
+            }
+        }
+    }
+
+    float   block_val = 0.0f;
+    int32_t block_idx = INT32_MAX;
+    blockReduceArgmax<256>(best_val, best_idx, block_val, block_idx);
+
+    if (threadIdx.x == 0) {
+        if (chunks_per_row == 1) {
+            packed_vals[row] = __float_as_int(block_val);
+            packed_idxs[row] = (block_idx != INT32_MAX) ? (block_idx + vocab_offset) : INT32_MAX;
+        } else {
+            const int64_t out_off = static_cast<int64_t>(row) * chunks_per_row + chunk;
+            chunk_vals[out_off]   = block_val;
+            chunk_idxs[out_off]   = block_idx;
+        }
+    }
+}
+
+__global__ void fastArgmaxWithValStage2Kernel(const float* __restrict__ chunk_vals,
+                                              const int32_t* __restrict__ chunk_idxs,
+                                              int32_t chunks_per_row,
+                                              int32_t vocab_offset,
+                                              int32_t* __restrict__ packed_vals,
+                                              int32_t* __restrict__ packed_idxs) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    float         val = 0.0f;
+    int32_t       idx = INT32_MAX;
+    if (static_cast<int32_t>(threadIdx.x) < chunks_per_row) {
+        const int64_t off = static_cast<int64_t>(row) * chunks_per_row + static_cast<int32_t>(threadIdx.x);
+        val               = chunk_vals[off];
+        idx               = chunk_idxs[off];
+    }
+    float   final_val = 0.0f;
+    int32_t final_idx = INT32_MAX;
+    blockReduceArgmax<64>(val, idx, final_val, final_idx);
+    if (threadIdx.x == 0) {
+        packed_vals[row] = __float_as_int(final_val);
+        packed_idxs[row] = (final_idx != INT32_MAX) ? (final_idx + vocab_offset) : INT32_MAX;
+    }
+}
+
+template<typename T>
+void launchFastArgmaxWithVal(const T*     logits_ptr,
+                             int64_t      row_stride,
+                             int32_t      batch_size,
+                             int32_t      vocab_size,
+                             int32_t      vocab_offset,
+                             int32_t      chunks_per_row,
+                             float*       chunk_vals,
+                             int32_t*     chunk_idxs,
+                             int32_t*     packed_vals,
+                             int32_t*     packed_idxs,
+                             cudaStream_t stream) {
+    const dim3 grid(chunks_per_row, batch_size);
+    fastArgmaxWithValStage1Kernel<T><<<grid, 256, 0, stream>>>(
+        logits_ptr, row_stride, vocab_size, vocab_offset, chunks_per_row, chunk_vals, chunk_idxs, packed_vals, packed_idxs);
+    if (chunks_per_row > 1) {
+        fastArgmaxWithValStage2Kernel<<<batch_size, 64, 0, stream>>>(
+            chunk_vals, chunk_idxs, chunks_per_row, vocab_offset, packed_vals, packed_idxs);
+    }
+}
+
+__global__ void reducePackedArgmaxInt32Kernel(const int32_t* __restrict__ packed_gathered,
+                                              int32_t tp_size,
+                                              int32_t batch_size,
+                                              int32_t* __restrict__ out_token_ids,
+                                              const int64_t* __restrict__ d2t_map,
+                                              int32_t d2t_size) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= batch_size) {
+        return;
+    }
+    float   best_val = 0.0f;
+    int32_t best_idx = INT32_MAX;
+    for (int32_t r = 0; r < tp_size; ++r) {
+        const int64_t rank_base = static_cast<int64_t>(r) * 2 * batch_size;
+        const float   cand_val  = __int_as_float(packed_gathered[rank_base + row]);
+        const int32_t cand_idx  = packed_gathered[rank_base + batch_size + row];
+        if (isBetterArgmaxCandidate(cand_val, cand_idx, best_val, best_idx)) {
+            best_val = cand_val;
+            best_idx = cand_idx;
+        }
+    }
+    if (d2t_map != nullptr && best_idx >= 0 && best_idx < d2t_size) {
+        best_idx = static_cast<int32_t>(d2t_map[best_idx]);
+    }
+    out_token_ids[row] = best_idx;
+}
+
 }  // namespace
 
 void invokeFastArgmaxInt32Into(const torch::Tensor& logits,
@@ -1108,6 +1267,146 @@ torch::Tensor invokeFastArgmaxInt32(const torch::Tensor& logits, cudaStream_t st
     torch::Tensor workspace;
     invokeFastArgmaxInt32Into(logits, logits.size(1), out, workspace, stream);
     return out;
+}
+
+void invokeFastArgmaxWithValInto(const torch::Tensor& logits,
+                                 int64_t              vocab_limit,
+                                 int64_t              vocab_offset,
+                                 torch::Tensor&       out_packed_local,
+                                 torch::Tensor&       workspace,
+                                 cudaStream_t         stream) {
+    RTP_LLM_CHECK_WITH_INFO(logits.defined() && logits.is_cuda() && logits.dim() == 2 && logits.size(1) > 0,
+                            "invokeFastArgmaxWithValInto expects a non-empty 2D CUDA logits tensor");
+    RTP_LLM_CHECK_WITH_INFO(logits.size(0) <= INT32_MAX && logits.size(1) <= INT32_MAX
+                                && vocab_offset >= 0 && vocab_offset <= INT32_MAX,
+                            "invokeFastArgmaxWithValInto shape/offset out of int32 range");
+    const auto    batch_size = static_cast<int32_t>(logits.size(0));
+    const int64_t eff_vocab64 =
+        vocab_limit <= 0 ? 0 : std::min<int64_t>(vocab_limit, logits.size(1));
+    RTP_LLM_CHECK_WITH_INFO(out_packed_local.defined() && out_packed_local.is_cuda() && out_packed_local.is_contiguous()
+                                && out_packed_local.scalar_type() == torch::kInt32
+                                && out_packed_local.numel() >= 2 * static_cast<int64_t>(batch_size),
+                            "invokeFastArgmaxWithValInto expects contiguous CUDA int32 out_packed_local >= 2 * B");
+    if (batch_size == 0) {
+        return;
+    }
+
+    c10::cuda::CUDAGuard device_guard(logits.device());
+    int32_t*             packed_vals = out_packed_local.data_ptr<int32_t>();
+    int32_t*             packed_idxs = packed_vals + batch_size;
+    if (eff_vocab64 <= 0) {
+        const int32_t grid_x = (batch_size + 255) / 256;
+        fillEmptyArgmaxPackedKernel<<<grid_x, 256, 0, stream>>>(packed_vals, packed_idxs, batch_size);
+        return;
+    }
+
+    RTP_LLM_CHECK_WITH_INFO(vocab_offset + eff_vocab64 <= INT32_MAX,
+                            "invokeFastArgmaxWithValInto vocab_offset + eff_vocab exceeds int32 range");
+    const auto vocab_size      = static_cast<int32_t>(eff_vocab64);
+    const auto vocab_offset_i32 = static_cast<int32_t>(vocab_offset);
+
+    const bool    can_read_strided = (logits.stride(1) == 1 && logits.stride(0) >= eff_vocab64);
+    torch::Tensor src              = can_read_strided ? logits : logits.narrow(1, 0, eff_vocab64).contiguous();
+    const int64_t row_stride       = src.stride(0);
+
+    constexpr int32_t kElemsPerChunk = 2048;
+    constexpr int32_t kMaxChunks     = 64;
+    const int32_t     chunks_per_row =
+        vocab_size <= 4096 ?
+            1 :
+            std::min(kMaxChunks, std::max<int32_t>(2, (vocab_size + kElemsPerChunk - 1) / kElemsPerChunk));
+
+    float*   chunk_vals = nullptr;
+    int32_t* chunk_idxs = nullptr;
+    if (chunks_per_row > 1) {
+        const int64_t needed_per_half = static_cast<int64_t>(batch_size) * chunks_per_row;
+        if (!workspace.defined() || !workspace.is_cuda() || !workspace.is_contiguous()
+            || workspace.scalar_type() != torch::kInt32 || workspace.numel() < 2 * needed_per_half) {
+            workspace = torch::empty({2, batch_size, chunks_per_row},
+                                     torch::TensorOptions().dtype(torch::kInt32).device(logits.device()));
+        }
+        chunk_vals = reinterpret_cast<float*>(workspace.data_ptr<int32_t>());
+        chunk_idxs = workspace.data_ptr<int32_t>() + needed_per_half;
+    }
+
+    switch (src.scalar_type()) {
+        case torch::kBFloat16:
+            launchFastArgmaxWithVal(reinterpret_cast<const __nv_bfloat16*>(src.data_ptr<at::BFloat16>()),
+                                    row_stride,
+                                    batch_size,
+                                    vocab_size,
+                                    vocab_offset_i32,
+                                    chunks_per_row,
+                                    chunk_vals,
+                                    chunk_idxs,
+                                    packed_vals,
+                                    packed_idxs,
+                                    stream);
+            break;
+        case torch::kHalf:
+            launchFastArgmaxWithVal(reinterpret_cast<const __half*>(src.data_ptr<at::Half>()),
+                                    row_stride,
+                                    batch_size,
+                                    vocab_size,
+                                    vocab_offset_i32,
+                                    chunks_per_row,
+                                    chunk_vals,
+                                    chunk_idxs,
+                                    packed_vals,
+                                    packed_idxs,
+                                    stream);
+            break;
+        case torch::kFloat32:
+            launchFastArgmaxWithVal(src.data_ptr<float>(),
+                                    row_stride,
+                                    batch_size,
+                                    vocab_size,
+                                    vocab_offset_i32,
+                                    chunks_per_row,
+                                    chunk_vals,
+                                    chunk_idxs,
+                                    packed_vals,
+                                    packed_idxs,
+                                    stream);
+            break;
+        default:
+            RTP_LLM_CHECK_WITH_INFO(false, "invokeFastArgmaxWithValInto supports only BF16, FP16, or FP32 logits");
+    }
+}
+
+void invokeReducePackedArgmaxInt32Into(const torch::Tensor& packed_gathered,
+                                       int64_t              tp_size,
+                                       int64_t              batch_size,
+                                       torch::Tensor&       out_token_ids,
+                                       cudaStream_t         stream,
+                                       const int64_t*       d2t_map_ptr,
+                                       int64_t              d2t_map_size) {
+    RTP_LLM_CHECK_WITH_INFO(tp_size > 0 && tp_size <= INT32_MAX && batch_size >= 0 && batch_size <= INT32_MAX,
+                            "invokeReducePackedArgmaxInt32Into invalid tp_size=%ld batch_size=%ld",
+                            tp_size,
+                            batch_size);
+    if (batch_size == 0) {
+        return;
+    }
+    RTP_LLM_CHECK_WITH_INFO(packed_gathered.defined() && packed_gathered.is_cuda() && packed_gathered.is_contiguous()
+                                && packed_gathered.scalar_type() == torch::kInt32
+                                && packed_gathered.numel() >= tp_size * 2 * batch_size,
+                            "invokeReducePackedArgmaxInt32Into expects contiguous CUDA int32 [tp*2, B]");
+    RTP_LLM_CHECK_WITH_INFO(out_token_ids.defined() && out_token_ids.is_cuda() && out_token_ids.is_contiguous()
+                                && out_token_ids.scalar_type() == torch::kInt32 && out_token_ids.numel() >= batch_size,
+                            "invokeReducePackedArgmaxInt32Into expects contiguous CUDA int32 output >= B");
+
+    c10::cuda::CUDAGuard device_guard(packed_gathered.device());
+    const int32_t        bs_i32       = static_cast<int32_t>(batch_size);
+    const int32_t        tp_i32       = static_cast<int32_t>(tp_size);
+    const int32_t        d2t_size_i32 = static_cast<int32_t>(std::min<int64_t>(d2t_map_size, INT32_MAX));
+    const int32_t        grid_x       = (bs_i32 + 127) / 128;
+    reducePackedArgmaxInt32Kernel<<<grid_x, 128, 0, stream>>>(packed_gathered.data_ptr<int32_t>(),
+                                                              tp_i32,
+                                                              bs_i32,
+                                                              out_token_ids.data_ptr<int32_t>(),
+                                                              d2t_map_ptr,
+                                                              d2t_size_i32);
 }
 
 }  // namespace rtp_llm
