@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import TYPE_CHECKING, Optional
 
@@ -50,6 +51,25 @@ def create_engine(
     models = [model]
     if propose_model is not None and propose_model.model is not None:
         models.append(propose_model.model)
+    # Reserve persistent scratch before the collective and KV memory budgets are sized.
+    for loaded in models:
+        py_model = getattr(loaded, "py_model", None)
+        prepare = getattr(py_model, "prepare_inference_workspaces", None)
+        if prepare is not None:
+            params = inspect.signature(prepare).parameters.values()
+            accepts_config = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+            if accepts_config:
+                prepare(engine_config)
+            else:
+                prepare()
     prepare_collective_workspaces([m.model_config for m in models], engine_config)
     prepare_model_gemm_allreduce(models, engine_config)
 

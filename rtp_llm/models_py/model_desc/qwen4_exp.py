@@ -811,6 +811,11 @@ class Qwen4ExpModel(Qwen35Model):
         from rtp_llm.models_py.modules.qwen4_exp.sm120_gr import share_model_workspaces
 
         share_model_workspaces(self)
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
+            Sm120Sa4ModelWorkspaces,
+        )
+
+        self._sm120_sa4_workspaces = Sm120Sa4ModelWorkspaces()
         from rtp_llm.config.qwen4_exp_config import uses_decode_vocab_shard
 
         vocab_parallel = uses_decode_vocab_shard(config, parallelism_config)
@@ -931,6 +936,13 @@ class Qwen4ExpModel(Qwen35Model):
     def _ple_graph_target_transactions(self, value):
         self._ple_coordinator().captured_transactions = value
 
+    def prepare_inference_workspaces(self, engine_config=None) -> None:
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
+            prepare_model_sa4_workspaces,
+        )
+
+        prepare_model_sa4_workspaces(self, engine_config)
+
     def resource_usage(self) -> dict[str, int]:
         totals = {}
         tables = {}
@@ -958,6 +970,9 @@ class Qwen4ExpModel(Qwen35Model):
             for ple in self.ple_layers.values()
             if ple.ple_embedding.vocab_sizes.is_cuda
         }
+        sa4_workspaces = self.__dict__.get("_sm120_sa4_workspaces")
+        if sa4_workspaces is not None:
+            devices.update(d for d in sa4_workspaces.devices() if d.type == "cuda")
         if "_modules" in self.__dict__:
             for module in self.modules():
                 mixer = getattr(module, "_decode_gr", None)
@@ -984,6 +999,8 @@ class Qwen4ExpModel(Qwen35Model):
         decode_reduce = self.__dict__.get("_decode_reduce")
         if decode_reduce is not None:
             decode_reduce.close()
+        if sa4_workspaces is not None:
+            sa4_workspaces.close()
         if "_modules" in self.__dict__:
             from rtp_llm.models_py.modules.qwen4_exp.sm120_gr import (
                 close_model_workspaces,
@@ -1287,6 +1304,15 @@ class Qwen4ExpModel(Qwen35Model):
         return super()._build_attn_meta(
             inputs, device, is_cuda_graph, linear_attention_inputs=linear_inputs
         )
+
+    def prepare_fmha_impl(self, *args, **kwargs):
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
+            bind_model_sa4_workspaces,
+        )
+
+        impls = super().prepare_fmha_impl(*args, **kwargs)
+        bind_model_sa4_workspaces(self, impls)
+        return impls
 
     def _get_fmha_group_tags(self) -> Optional[list[str]]:
         """The attention regions only; side regions need no FMHA impl.

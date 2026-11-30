@@ -136,7 +136,11 @@ def _grouped_sparse_paged_split_kernel(
     WIDE_ADDRESS: tl.constexpr = False,
     FLAT_GRID: tl.constexpr = False,
     BATCH: tl.constexpr = 1,
+    RUN_FALLBACK=None,
 ):
+    if RUN_FALLBACK is not None:
+        if tl.load(RUN_FALLBACK) == 0:
+            return
     if FLAT_GRID:
         linear = tl.program_id(0).to(tl.int64) + tl.program_id(1).to(
             tl.int64
@@ -295,6 +299,7 @@ def grouped_sparse_paged_split(
     fp16_pv=False,
     unit_scale=False,
     block_k=64,
+    run_fallback=None,
 ):
     """Write BF16 output for one split, otherwise FP32 split states.
 
@@ -339,6 +344,7 @@ def grouped_sparse_paged_split(
         lengths,
         selected,
         partial,
+        RUN_FALLBACK=run_fallback,
         QB=q.stride(0),
         QH=q.stride(1),
         QS=q.stride(2),

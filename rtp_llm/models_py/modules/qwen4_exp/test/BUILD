@@ -200,6 +200,13 @@ models_py_test(
 )
 
 models_py_test(
+    name = "qsa_sm120_sa4_test",
+    src = "qsa/qsa_sm120_sa4_test.py",
+    gpu = "RTX_5000_PRO_CU13",
+    deps = _REFERENCE_DEPS,
+)
+
+models_py_test(
     name = "sparse_paged_fmha_test",
     src = "qsa/sparse_paged_fmha_test.py",
     gpu = "RTX_5000_PRO_CU13",
@@ -539,6 +546,7 @@ test_suite(
         "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_cub_topk_test",
         ":qsa_decode_graph_test",
         ":qsa_main_metadata_test",
+        ":qsa_sm120_sa4_test",
         "//rtp_llm/models_py/kernels/cuda/qsa/test:qsa_packed_count_test",
         ":qsa_projection_pair_test",
         ":qsa_target_prepare_test",

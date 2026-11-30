@@ -653,11 +653,23 @@ class AllReduceUnitTest(unittest.TestCase):
 
         target_config = model_config()
         target_config.task_type = TaskType.LANGUAGE_MODEL
-        target = SimpleNamespace(model_config=target_config)
-        draft_config = model_config()
-        draft = SimpleNamespace(model=SimpleNamespace(model_config=draft_config))
-        config = engine_config()
         events = []
+        target = SimpleNamespace(
+            model_config=target_config,
+            py_model=SimpleNamespace(
+                prepare_inference_workspaces=lambda: events.append("target_workspace")
+            ),
+        )
+        draft_config = model_config()
+        draft = SimpleNamespace(
+            model=SimpleNamespace(
+                model_config=draft_config,
+                py_model=SimpleNamespace(
+                    prepare_inference_workspaces=lambda: events.append("draft_workspace")
+                ),
+            ),
+        )
+        config = engine_config()
         constructor = MagicMock(side_effect=lambda **kwargs: events.append("construct"))
         with (
             patch("rtp_llm.ops.ensure_engine_ops_loaded"),
@@ -683,7 +695,39 @@ class AllReduceUnitTest(unittest.TestCase):
         ):
             create_engine(target, config, "", propose_model=draft)
         prepare.assert_called_once_with([target_config, draft_config], config)
-        self.assertEqual(events, ["init", "prepare", "construct"])
+        self.assertEqual(
+            events, ["init", "target_workspace", "draft_workspace", "prepare", "construct"]
+        )
+
+    def test_engine_forwards_engine_config_to_prepare_inference_workspaces(self):
+        from rtp_llm.async_decoder_engine.engine_creator import create_engine
+        from rtp_llm.ops import TaskType
+
+        target_config = model_config()
+        target_config.task_type = TaskType.LANGUAGE_MODEL
+        seen = []
+        target = SimpleNamespace(
+            model_config=target_config,
+            py_model=SimpleNamespace(
+                prepare_inference_workspaces=lambda cfg=None: seen.append(cfg)
+            ),
+        )
+        config = engine_config()
+        with (
+            patch("rtp_llm.ops.ensure_engine_ops_loaded"),
+            patch.object(torch.ops.rtp_llm, "init_engine", create=True),
+            patch.object(all_reduce_module, "prepare_collective_workspaces"),
+            patch.dict(
+                "sys.modules",
+                {
+                    "rtp_llm.async_decoder_engine.rpc_engine": SimpleNamespace(
+                        LanguageCppEngine=MagicMock()
+                    )
+                },
+            ),
+        ):
+            create_engine(target, config, "")
+        self.assertEqual(seen, [config])
 
     def test_peer_budget_rejection_does_not_allocate(self):
         context = self.make_ipc()

@@ -379,6 +379,7 @@ def _prepare_incremental_prefill_inputs(
         selected_indices,
         prefixes_device,
         cu_seqlens,
+        partition_validated=True,
     )
 
 
@@ -457,5 +458,5 @@ def _try_prepare_host_incremental_prefill(
         else _PrefillRequests(lens, prefix_host, visible, selected)
     )
     return IncrementalPrefillInputs(
-        batch, tokens, table, page_size, requests, selected, pd, cu
+        batch, tokens, table, page_size, requests, selected, pd, cu, partition_validated=True
     )

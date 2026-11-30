@@ -128,7 +128,12 @@ def _merge_sparse_paged_splits_kernel(
     QUERIES: tl.constexpr,
     WITH_GATE: tl.constexpr,
     TOTAL_ROWS: tl.constexpr = 0,
+    RUN_FALLBACK=None,
+    GATE_ROW_STRIDE: tl.constexpr = 0,
 ):
+    if RUN_FALLBACK is not None:
+        if tl.load(RUN_FALLBACK) == 0:
+            return
     row = tl.program_id(0).to(tl.int64)
     if TOTAL_ROWS:
         row += tl.program_id(1).to(tl.int64) * tl.num_programs(0)
@@ -145,17 +150,100 @@ def _merge_sparse_paged_splits_kernel(
         numerator = tl.sum(partial * scale[:, None], axis=0)
         denominator = tl.sum(sums * scale, axis=0)
         out = tl.where(denominator > 0, numerator / denominator, 0.0)
-        if WITH_GATE:
+        if WITH_GATE or RUN_FALLBACK is not None:
             batch = row // (HEADS * QUERIES)
             head = (row // QUERIES) % HEADS
             query = row % QUERIES
             offset = ((batch * QUERIES + query) * HEADS + head) * D + rd
-            gate = tl.load(gate_ptr + offset).to(tl.float32)
-            sigmoid = tl.sigmoid(gate).to(tl.bfloat16).to(tl.float32)
-            out = out.to(tl.bfloat16).to(tl.float32) * sigmoid
         else:
             offset = row * D + rd
+        if WITH_GATE:
+            gate_offset = offset
+            if GATE_ROW_STRIDE:
+                gate_offset = (
+                    (batch * QUERIES + query) * GATE_ROW_STRIDE + head * D + rd
+                )
+            gate = tl.load(gate_ptr + gate_offset).to(tl.float32)
+            sigmoid = tl.sigmoid(gate).to(tl.bfloat16).to(tl.float32)
+            out = out.to(tl.bfloat16).to(tl.float32) * sigmoid
         tl.store(out_ptr + offset, out.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _route_sa4_visible_kv(
+    lengths,
+    native_lengths,
+    run_fallback,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LIMIT: tl.constexpr,
+):
+    rows = tl.arange(0, BLOCK)
+    visible = tl.load(lengths + rows, rows < N, other=0)
+    fallback = tl.max(visible, 0) > LIMIT
+    tl.store(run_fallback, fallback.to(tl.int32))
+    # The SA4 wheel already defines zero-visible rows as an empty split.
+    tl.store(native_lengths + rows, tl.where(fallback, 0, visible), rows < N)
+
+
+def route_sa4_visible_kv(lengths, limit):
+    """Produce a device predicate from the replay's query rows, including verify lookahead."""
+    native_lengths = torch.empty_like(lengths)
+    run_fallback = lengths.new_empty(())
+    n = lengths.numel()
+    _route_sa4_visible_kv[(1,)](
+        lengths, native_lengths, run_fallback, n, triton.next_power_of_2(n), limit
+    )
+    return native_lengths, run_fallback
+
+
+def finish_sa4_long_decode(
+    q, cache, table, lengths, selected, out, gate, scale, run_fallback
+):
+    """Overwrite the token-major native output only when this replay exceeds SA4's limit."""
+    from rtp_llm.models_py.kernels.cuda.qsa.grouped_sparse_paged_fmha import (
+        grouped_sparse_paged_split,
+        preferred_splits,
+    )
+
+    batch, heads, queries, dim = q.shape
+    page_size = cache.shape[3]
+    splits = (
+        preferred_splits(q, cache, selected, page_size=page_size, block_k=_BLOCK_K) or 8
+    )
+    partial = torch.empty(
+        (batch, heads, queries, splits, dim + 2),
+        dtype=torch.float32,
+        device=q.device,
+    )
+    grouped_sparse_paged_split(
+        q,
+        cache,
+        table,
+        lengths,
+        selected,
+        partial,
+        page_size=page_size,
+        splits=splits,
+        scale=scale,
+        selected_has_count=selected.shape[-1] == 2052,
+        unit_scale=scale is None,
+        run_fallback=run_fallback,
+    )
+    _merge_sparse_paged_splits_kernel[(batch * heads * queries,)](
+        partial,
+        out,
+        gate if gate is not None else out,
+        D=dim,
+        NUM_SPLITS=splits,
+        HEADS=heads,
+        QUERIES=queries,
+        WITH_GATE=gate is not None,
+        RUN_FALLBACK=run_fallback,
+        GATE_ROW_STRIDE=(
+            gate.stride(0) if gate is not None and not gate.is_contiguous() else 0
+        ),
+    )
 
 
 def sparse_paged_gqa_attn(

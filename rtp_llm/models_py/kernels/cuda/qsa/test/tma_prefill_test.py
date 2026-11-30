@@ -1,4 +1,5 @@
 import math
+import os
 import sys
 import unittest
 from types import SimpleNamespace
@@ -595,7 +596,10 @@ class TmaPrefillTest(unittest.TestCase):
         )
         layer = SimpleNamespace(kv_cache_base=backing, kv_scale_base=scale)
         name = "rtp_llm.models_py.kernels.cuda.qsa.tma_prefill.try_ragged_paged_qsa_prefill"
-        with patch(name, wraps=try_ragged_paged_qsa_prefill) as fast:
+        with (
+            patch.dict(os.environ, {"QWEN_SM120_QSA_SA4": "0"}),
+            patch(name, wraps=try_ragged_paged_qsa_prefill) as fast,
+        ):
             actual = impl._forward_ragged_paged(q, layer, plan, trusted_selected=True)
             fast.assert_called_once()
             self.assertEqual(fast.call_args.args[0].data_ptr(), q.data_ptr())
