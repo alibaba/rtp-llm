@@ -89,7 +89,18 @@ class CausalAttention(nn.Module):
         attn_output = attn_output.reshape(*input_shape, -1).contiguous()
         if gate is not None:
             attn_output = attn_output * torch.sigmoid(gate)
+        if self.tp_size > 1 and hasattr(self.o_proj, "forward_all_reduce"):
+            from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+                get_sm120_fused_gemm_allreduce,
+            )
+
+            if get_sm120_fused_gemm_allreduce() is not None:
+                return self.o_proj.forward_all_reduce(
+                    attn_output,
+                    group=Group.TP,
+                    fallback_all_reduce=getattr(self, "tp_all_reduce", all_reduce),
+                )
         output = self.o_proj(attn_output)
         if self.tp_size > 1:
-            output = all_reduce(output, group=Group.TP)
+            output = getattr(self, "tp_all_reduce", all_reduce)(output, group=Group.TP)
         return output

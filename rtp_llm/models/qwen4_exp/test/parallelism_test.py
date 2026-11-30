@@ -43,7 +43,7 @@ class Qwen4ParallelismTest(unittest.TestCase):
         self.assertTrue(use_nvfp4_tensor_parallel(config))
 
     def test_effective_layout_is_model_owned_and_repeatable(self):
-        for tp, ep in ((1, 1), (2, 1), (2, 2), (8, 8)):
+        for tp, ep in ((1, 1), (2, 1), (2, 2), (4, 4), (8, 8)):
             for rank in range(tp):
                 with self.subTest(tp=tp, ep=ep, rank=rank):
                     original = topology(tp, ep, rank)

@@ -292,12 +292,12 @@ def resolve_qwen4_parallelism(config, parallelism):
     if resolved.ep_size == 1 and resolved.tp_size in (1, 2):
         resolved.ffn_tp_size = resolved.tp_size
         resolved.ffn_tp_rank = resolved.tp_rank
-    elif resolved.ep_size == resolved.tp_size and resolved.tp_size in (2, 8):
+    elif resolved.ep_size == resolved.tp_size and resolved.tp_size in (2, 4, 8):
         # Each rank owns complete local experts and a replicated shared expert.
         resolved.ffn_tp_size = 1
         resolved.ffn_tp_rank = 0
     else:
-        raise ValueError("Qwen4 NVFP4 supports TP1, TP2/EP1, and pure EP2/EP8")
+        raise ValueError("Qwen4 NVFP4 supports TP1, TP2/EP1, and pure EP2/EP4/EP8")
     return resolved
 
 

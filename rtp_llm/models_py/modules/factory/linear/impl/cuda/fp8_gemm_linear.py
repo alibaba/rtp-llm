@@ -159,6 +159,92 @@ class CudaFp8GEMMLinear(LinearBase):
             return self._deepgemm_linear(input)
         return self._flashinfer_linear(input)
 
+    def forward_quantized(
+        self,
+        input_fp8: torch.Tensor,
+        input_scales: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Delegate pre-quantized FP8 group128 GEMM to the DeepGEMM backend."""
+        return self._deepgemm_linear.forward_quantized(input_fp8, input_scales, out=out)
+
+    def forward_quantized_all_reduce(
+        self,
+        input_fp8: torch.Tensor,
+        input_scales: torch.Tensor,
+        group,
+        *,
+        out: Optional[torch.Tensor] = None,
+        fallback_all_reduce=None,
+    ) -> torch.Tensor:
+        """Delegate pre-quantized FP8 group128 GEMM + TP AllReduce with outer/inner hook consensus."""
+        return self._deepgemm_linear.forward_quantized_all_reduce(
+            input_fp8,
+            input_scales,
+            group=group,
+            out=out,
+            fallback_all_reduce=fallback_all_reduce,
+            outer_module=self,
+            fallback_gemm=lambda: self(input_fp8, out=out, input_scales=input_scales),
+        )
+
+    def forward_all_reduce(
+        self,
+        input: torch.Tensor,
+        group,
+        *,
+        out: Optional[torch.Tensor] = None,
+        input_scales: Optional[torch.Tensor] = None,
+        fallback_all_reduce=None,
+    ) -> torch.Tensor:
+        """Run FP8 GEMM + TP AllReduce via SM120 fused path when agreed, else pristine __call__ fallback."""
+        from rtp_llm.models_py.distributed.rank_layout import Group
+        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+            _reduce_into,
+            get_sm120_fused_gemm_allreduce,
+            has_linear_hooks,
+        )
+
+        comm = get_sm120_fused_gemm_allreduce()
+        if comm is not None and group == Group.TP:
+            local_ok = False
+            input_fp8 = None
+            resolved_scales = None
+            use_deepgemm = (
+                out is not None
+                or input_scales is not None
+                or not self._should_use_flashinfer(input)
+            )
+            dg = self._deepgemm_linear
+            if (
+                use_deepgemm
+                and dg.scale_ue8m0
+                and dg.bias is None
+                and not has_linear_hooks(self)
+            ):
+                dg._validate_input(input)
+                input_fp8, resolved_scales = dg.quantize_input(input, input_scales)
+                local_ok = comm.can_fuse(
+                    input_fp8,
+                    resolved_scales,
+                    dg.weight,
+                    dg.weight_scales,
+                    out=out,
+                )
+            if comm.agree_fuse(local_ok):
+                return comm.fused_gemm_allreduce(
+                    input_fp8,
+                    resolved_scales,
+                    dg.weight,
+                    dg.weight_scales,
+                    out=out,
+                )
+
+        output = self(input, out=out, input_scales=input_scales)
+        return _reduce_into(
+            output, group, out=out, fallback_all_reduce=fallback_all_reduce
+        )
+
     def forward_silu_and_mul_quantized(
         self, gate_up: torch.Tensor
     ) -> Optional[torch.Tensor]:
@@ -169,3 +255,26 @@ class CudaFp8GEMMLinear(LinearBase):
         if self._should_use_flashinfer(gate_up[:, : self.K]):
             return None
         return self._deepgemm_linear.forward_silu_and_mul_quantized(gate_up)
+
+    def forward_silu_and_mul_quantized_all_reduce(
+        self,
+        gate_up: torch.Tensor,
+        group,
+        *,
+        fallback_all_reduce=None,
+    ) -> Optional[torch.Tensor]:
+        if (
+            not self.scale_ue8m0
+            or gate_up.dim() != 2
+            or gate_up.shape[1] != 2 * self.K
+            or self.K % 512 != 0
+        ):
+            return None
+        allow_local = not self._should_use_flashinfer(gate_up[:, : self.K])
+        return self._deepgemm_linear.forward_silu_and_mul_quantized_all_reduce(
+            gate_up,
+            group=group,
+            fallback_all_reduce=fallback_all_reduce,
+            outer_module=self,
+            allow_local=allow_local,
+        )

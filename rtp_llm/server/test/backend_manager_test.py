@@ -81,6 +81,7 @@ class BackendManagerStartupTest(unittest.TestCase):
             nccl_init_port=29501,
             backend="nccl",
             collective_config=CollectiveConfig("nccl", False),
+            defer_fused_gemm_ar=True,
             timeout=configs.distribute_config.dist_comm_timeout,
         )
 

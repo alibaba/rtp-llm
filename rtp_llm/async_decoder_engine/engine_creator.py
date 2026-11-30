@@ -43,11 +43,15 @@ def create_engine(
     torch.ops.rtp_llm.init_engine(alog_conf_path)
 
     from rtp_llm.models_py.distributed.all_reduce import prepare_collective_workspaces
+    from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+        prepare_model_gemm_allreduce,
+    )
 
-    model_configs = [model.model_config]
+    models = [model]
     if propose_model is not None and propose_model.model is not None:
-        model_configs.append(propose_model.model.model_config)
-    prepare_collective_workspaces(model_configs, engine_config)
+        models.append(propose_model.model)
+    prepare_collective_workspaces([m.model_config for m in models], engine_config)
+    prepare_model_gemm_allreduce(models, engine_config)
 
     if model.model_config.task_type == TaskType.LANGUAGE_MODEL:
         from rtp_llm.async_decoder_engine.rpc_engine import LanguageCppEngine

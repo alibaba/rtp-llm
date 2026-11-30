@@ -119,3 +119,93 @@ class Qwen4PrefillGatedNorm(torch.nn.Module):
             quantized, scales = norm_quant(x, gate, self.weight, self.eps)
             return consumer.forward_quantized(quantized, scales)
         return projection(self(x, gate))
+
+    def forward_project_all_reduce(
+        self, x, gate, projection, group, *, fallback_all_reduce=None
+    ):
+        """Fused GDN gated-norm + FP8 projection + TP2/TP4/TP8 AllReduce with consensus fallback."""
+        from rtp_llm.models_py.distributed.rank_layout import Group
+        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+            _reduce_into,
+            get_sm120_fused_gemm_allreduce,
+        )
+
+        comm = get_sm120_fused_gemm_allreduce()
+        if (
+            comm is not None
+            and group == Group.TP
+            and self.role in ("PREFILL", "PDFUSION")
+            and x.ndim == 2
+            and x.shape[1] in (1536, 3072)
+            and 2048 <= x.shape[0] <= 8192
+            and x.numel() >= 4 * 1024 * 1024
+        ):
+            # All TP ranks enter this single consensus block on identical static role
+            # and [M, K] shape; every rank-local condition (_supports_prefill, norm_quant,
+            # hooks, method overrides, FlashInfer route, can_fuse) folds into `local_ok`
+            # before a single `agree_fuse` vote so sequence numbers can never diverge.
+            from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_deepgemm_linear import (
+                CudaFp8DeepGEMMLinear,
+            )
+            from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
+                CudaFp8GEMMLinear,
+            )
+
+            def unmodified(module, methods):
+                return (
+                    not module._forward_hooks
+                    and not module._forward_pre_hooks
+                    and all(name not in module.__dict__ for name in methods)
+                )
+
+            consumer = projection
+            use_quant_route = norm_quant is not None and self._supports_prefill(x, gate)
+            if use_quant_route and type(projection) is CudaFp8GEMMLinear:
+                if not unmodified(projection, ("forward", "_should_use_flashinfer")):
+                    use_quant_route = False
+                elif projection._should_use_flashinfer(x):
+                    use_quant_route = False
+                else:
+                    consumer = projection._deepgemm_linear
+
+            local_ok = False
+            quantized = None
+            scales = None
+            if (
+                use_quant_route
+                and type(consumer) is CudaFp8DeepGEMMLinear
+                and consumer.scale_ue8m0
+                and consumer.bias is None
+                and consumer.K == x.shape[1]
+                and consumer.N == 2560
+                and consumer.weight.device == x.device
+                and unmodified(self, ("forward",))
+                and unmodified(
+                    consumer, ("forward", "quantize_input", "forward_quantized")
+                )
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and not torch.nn.modules.module._global_forward_hooks
+            ):
+                quantized, scales = norm_quant(x, gate, self.weight, self.eps)
+                local_ok = comm.can_fuse(
+                    quantized, scales, consumer.weight, consumer.weight_scales
+                )
+
+            if comm.agree_fuse(local_ok):
+                return comm.fused_gemm_allreduce(
+                    quantized, scales, consumer.weight, consumer.weight_scales
+                )
+            return _reduce_into(
+                self.forward_project(x, gate, projection),
+                group,
+                fallback_all_reduce=fallback_all_reduce,
+            )
+
+        normed = self(x, gate)
+        if hasattr(projection, "forward_all_reduce"):
+            return projection.forward_all_reduce(
+                normed, group=group, fallback_all_reduce=fallback_all_reduce
+            )
+        return _reduce_into(
+            projection(normed), group, fallback_all_reduce=fallback_all_reduce
+        )

@@ -471,11 +471,30 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                     attention = attention.reshape(
                         *hidden_states.shape[:-1], -1
                     ).contiguous()
-                    output = self.o_proj(attention)
-                    if self.tp_size > 1:
-                        output = getattr(self, "tp_all_reduce", all_reduce)(
-                            output, group=Group.TP
+                    if self.tp_size > 1 and hasattr(self.o_proj, "forward_all_reduce"):
+                        from rtp_llm.models_py.distributed.sm120_fused_gemm_allreduce import (
+                            get_sm120_fused_gemm_allreduce,
                         )
+
+                        if get_sm120_fused_gemm_allreduce() is not None:
+                            output = self.o_proj.forward_all_reduce(
+                                attention,
+                                group=Group.TP,
+                                fallback_all_reduce=getattr(
+                                    self, "tp_all_reduce", all_reduce
+                                ),
+                            )
+                        else:
+                            output = self.o_proj(attention)
+                            output = getattr(self, "tp_all_reduce", all_reduce)(
+                                output, group=Group.TP
+                            )
+                    else:
+                        output = self.o_proj(attention)
+                        if self.tp_size > 1:
+                            output = getattr(self, "tp_all_reduce", all_reduce)(
+                                output, group=Group.TP
+                            )
                 else:
                     output = CausalAttention.forward(
                         self, hidden_states, fmha_impl, kv_cache, gate
