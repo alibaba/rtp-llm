@@ -50,4 +50,7 @@ def engram_inject_kernel(
     value = tl.load(Projected + token * (HC + 1) * DIM + HC * DIM + col, live, 0).to(
         tl.float32
     )
-    tl.store(Output + offset, hidden + gate * value, live)
+    # Use explicit IEEE-754 FMA so ptxas 12.9 (which still contracts packed
+    # mul.rn.f32x2 + add.rn.f32x2 under --fmad=false) and ptxas 13.2 (which
+    # keeps them unfused) produce identical single-rounding residual updates.
+    tl.store(Output + offset, tl.fma(gate, value, hidden), live)
