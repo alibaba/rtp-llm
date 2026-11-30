@@ -1029,6 +1029,7 @@ void MasterScheduleResultKernel::applySelectedQueueAdmission(
         return;
     }
     struct BatchAdmission {
+        double queueMs;
         double probability;
         bool rejected;
     };
@@ -1043,9 +1044,12 @@ void MasterScheduleResultKernel::applySelectedQueueAdmission(
         if (decision.reason != "cost_selected" || nodeIndex >= admissionByNode.size()) {
             continue;
         }
-        const auto queueMs = decision.predictedQueueLatencyMs;
         auto &admission = admissionByNode[nodeIndex];
         if (!admission) {
+            const auto &node = context._scheduleNodes[nodeIndex];
+            const auto queueMs = node.usesUnifiedLatencyPrediction()
+                ? node.getEstimatedBacklogLatencyMs()
+                : decision.predictedQueueLatencyMs;
             const auto probability = MasterSchedulePrepareKernel::calculateQueueOverloadDropProbability(
                 queueMs, context._queueOverloadScheduleCycleMs,
                 context._queueOverloadStartCycleMultiplier, context._queueOverloadFullCycleMultiplier);
@@ -1058,15 +1062,15 @@ void MasterScheduleResultKernel::applySelectedQueueAdmission(
                 drop = static_cast<double>(sample) / std::numeric_limits<uint64_t>::max() < probability;
             }
             // One dispatch batch per node shares a queue prediction and a batch ID.
-            admission = BatchAdmission{probability, drop};
+            admission = BatchAdmission{queueMs, probability, drop};
             if (context._replay && probability > 0.0 && probability < 1.0) {
                 context._queueOverloadRandomDecisions.push_back(
                     {index, sample, probability, !drop});
             }
         }
         ++evaluated;
-        if (std::isfinite(queueMs)) {
-            totalQueueMs += queueMs;
+        if (std::isfinite(admission->queueMs)) {
+            totalQueueMs += admission->queueMs;
         }
         totalProbability += admission->probability;
         if (admission->rejected) {
