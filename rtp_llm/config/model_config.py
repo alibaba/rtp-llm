@@ -222,6 +222,11 @@ class ModelConfig(CppModelConfig):
         "hidden_size",
         "hidden_state_capture_layer_ids",
         "hidden_state_capture_dtype",
+        "hidden_state_capture_max_inflight_samples",
+        "hidden_state_capture_max_inflight_bytes",
+        "hidden_state_capture_max_inflight_tokens",
+        "hidden_state_capture_max_pending_batches",
+        "hidden_state_capture_poll_interval_ms",
         "attn_config",
         "special_tokens",
         "quant_algo",
@@ -896,6 +901,22 @@ class ModelConfig(CppModelConfig):
                 )
             capture_dtype = capture_dtype_by_name[capture_dtype_name]
 
+        # Per-owner finite payload limits, not temporary allocation headroom.
+        # Defaults live in C++ ModelConfig; an empty capture layer list stays off.
+        def capture_limit(name: str) -> Optional[int]:
+            if name not in model_override_args:
+                return None
+            value = model_override_args[name]
+            if type(value) is not int or not 0 < value <= 2**63 - 1:
+                raise ValueError(f"{name} must be a positive int64 integer")
+            return value
+
+        max_samples = capture_limit("hidden_state_capture_max_inflight_samples")
+        max_bytes = capture_limit("hidden_state_capture_max_inflight_bytes")
+        max_tokens = capture_limit("hidden_state_capture_max_inflight_tokens")
+        max_batches = capture_limit("hidden_state_capture_max_pending_batches")
+        poll_interval_ms = capture_limit("hidden_state_capture_poll_interval_ms")
+
         # Apply only after all capture overrides have been validated so an
         # invalid later field cannot leave an earlier field partially updated.
         self.apply_rope_scaling_override(model_override_args)
@@ -903,6 +924,16 @@ class ModelConfig(CppModelConfig):
             self.hidden_state_capture_layer_ids = layer_ids
         if capture_dtype is not None:
             self.hidden_state_capture_dtype = capture_dtype
+        if max_samples is not None:
+            self.hidden_state_capture_max_inflight_samples = max_samples
+        if max_bytes is not None:
+            self.hidden_state_capture_max_inflight_bytes = max_bytes
+        if max_tokens is not None:
+            self.hidden_state_capture_max_inflight_tokens = max_tokens
+        if max_batches is not None:
+            self.hidden_state_capture_max_pending_batches = max_batches
+        if poll_interval_ms is not None:
+            self.hidden_state_capture_poll_interval_ms = poll_interval_ms
 
     def init_precision_config(
         self, kv_cache_config: Optional[Any], act_type: Optional[str]

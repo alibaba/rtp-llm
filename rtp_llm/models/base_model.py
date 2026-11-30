@@ -172,15 +172,16 @@ class BaseModel(object):
             generate_config = json.load(
                 open(os.path.join(generation_config_path, "generation_config.json"))
             )
-            # Checkpoint null means unspecified; request updates remain strict.
-            self.default_generate_config.update(
-                {
-                    key: value
-                    for key, value in generate_config.items()
-                    if key not in {"max_new_tokens", "min_new_tokens"}
-                    or value is not None
-                }
-            )
+            defaults = {}
+            for key, value in generate_config.items():
+                # Checkpoint null means unspecified; request updates remain strict.
+                if key in {"max_new_tokens", "min_new_tokens"} and value is None:
+                    continue
+                # Only an explicitly disabled legacy export is a checkpoint no-op.
+                if key == "export_hidden_states" and value is False:
+                    continue
+                defaults[key] = value
+            self.default_generate_config.update(defaults)
             logging.info(
                 f"load generate config:{generation_config_path}/generation_config.json: \n\
                          {json.dumps(self.default_generate_config.model_dump(), indent=4)}"
