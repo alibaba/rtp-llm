@@ -69,6 +69,7 @@ public:
     std::vector<at::Generator> generator;
     torch::Tensor              raw_logprobs_logits;
     torch::Tensor              raw_logprobs_row_indices;
+    int32_t                    beam_history_offset = 0;
 };
 
 struct SamplerOutput {
@@ -84,6 +85,8 @@ public:
     bool          token_ids_are_point_mass = false;
     torch::Tensor raw_logprobs_logits;
     torch::Tensor raw_logprobs_row_indices;
+    // With compact beam history, token_ids[:, 0] is this absolute position.
+    int32_t beam_history_offset = 0;
 };
 
 struct MergedOutput {

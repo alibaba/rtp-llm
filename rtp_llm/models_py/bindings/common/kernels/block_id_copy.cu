@@ -12,6 +12,45 @@ __device__ inline void copyVector(uint4* dst, const uint4* src) {
 #endif
 }
 
+#if USING_ROCM
+__device__ inline void copyAsmBeamTail(uint8_t* dst, const uint8_t* src, uint32_t live_tokens) {
+    constexpr uint32_t heads = 8, dim = 128, page = 16, width = 8;
+    constexpr uint32_t plane_bytes = heads * dim * page * sizeof(uint16_t);
+    // K is [head, dim/8, page, 8]; each live token is one aligned 16-byte vector.
+    auto*       dst_k = reinterpret_cast<uint4*>(dst);
+    const auto* src_k = reinterpret_cast<const uint4*>(src);
+    for (uint32_t i = threadIdx.x; i < heads * (dim / width) * page; i += blockDim.x) {
+        if (i % page < live_tokens) {
+            dst_k[i] = src_k[i];
+        }
+    }
+
+    // V is [head, page/8, dim, 8]. Copy complete eight-token vectors, then
+    // decompose each final live prefix into aligned four-, two- and one-token writes.
+    auto*       dst_v = reinterpret_cast<uint16_t*>(dst + plane_bytes);
+    const auto* src_v = reinterpret_cast<const uint16_t*>(src + plane_bytes);
+    const uint32_t tail = live_tokens % width;
+    for (uint32_t channel = threadIdx.x; channel < heads * dim; channel += blockDim.x) {
+        uint32_t offset = (channel / dim) * page * dim + (channel % dim) * width;
+        if (live_tokens >= width) {
+            *reinterpret_cast<uint4*>(dst_v + offset) = *reinterpret_cast<const uint4*>(src_v + offset);
+            offset += dim * width;
+        }
+        if (tail & 4) {
+            *reinterpret_cast<uint2*>(dst_v + offset) = *reinterpret_cast<const uint2*>(src_v + offset);
+            offset += 4;
+        }
+        if (tail & 2) {
+            *reinterpret_cast<uint32_t*>(dst_v + offset) = *reinterpret_cast<const uint32_t*>(src_v + offset);
+            offset += 2;
+        }
+        if (tail & 1) {
+            dst_v[offset] = src_v[offset];
+        }
+    }
+}
+#endif
+
 __global__ void blockIdCopyKernel(const BlockCopyPlane* __restrict__ planes, const int32_t* __restrict__ mappings) {
     const uint64_t row_offset = static_cast<uint64_t>(blockIdx.x) * 4;
     const int      src_id     = mappings[row_offset + 1];
@@ -23,6 +62,12 @@ __global__ void blockIdCopyKernel(const BlockCopyPlane* __restrict__ planes, con
     const auto*    src          = plane.base + static_cast<uint64_t>(src_id) * plane.block_stride;
     auto*          dst          = plane.base + static_cast<uint64_t>(dst_id) * plane.block_stride;
     const uint32_t valid_tokens = mappings[row_offset + 3];
+#if USING_ROCM
+    if (plane.rocm_asm_packed && valid_tokens && valid_tokens < plane.tokens_per_block) {
+        copyAsmBeamTail(dst, src, valid_tokens);
+        return;
+    }
+#endif
     if (plane.tokens_per_block && valid_tokens && valid_tokens < plane.tokens_per_block) {
         // HND is [K/V, head, token, dim]. The valid prefix repeats for every
         // K/V head; copying just the first fraction of the page would corrupt V.

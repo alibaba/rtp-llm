@@ -106,9 +106,14 @@ struct RecordedTokenTiming {
 // failure; rows that never reached output update retain null TTFT.
 class RecordedBatch {
 public:
+    using Rows = std::vector<ExecutionRecorder::Json>;
     RecordedBatch(ExecutionRecorder&                   recorder,
                   ExecutionRecorder::Json              record,
                   std::vector<ExecutionRecorder::Json> rows);
+    RecordedBatch(ExecutionRecorder&      recorder,
+                  ExecutionRecorder::Json record,
+                  size_t                  slots,
+                  std::function<Rows()>   make_rows);
     ~RecordedBatch() noexcept;
     RecordedBatch(const RecordedBatch&)            = delete;
     RecordedBatch& operator=(const RecordedBatch&) = delete;
@@ -144,6 +149,7 @@ private:
     ExecutionRecorder&                   recorder_;
     ExecutionRecorder::Json              record_;
     std::vector<ExecutionRecorder::Json> rows_;
+    std::function<Rows()>                make_rows_;
 };
 
 // Immutable request identity, published by the scheduler before the stream is visible.

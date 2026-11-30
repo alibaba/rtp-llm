@@ -11,10 +11,12 @@ namespace rtp_llm {
 struct GpuBlockCopyPlane {
     torch::Tensor blocks;
     size_t        copy_bytes;
-    // Optional HND layout: repeated [tokens_per_block, token_bytes] head planes.
+    // HND uses repeated [tokens_per_block, token_bytes] head planes.
     // Both zero means opaque bytes; optional valid lengths must then be ignored.
     uint32_t tokens_per_block = 0;
     uint32_t token_bytes      = 0;
+    // The BF16 AITER writer shuffles K and V into different eight-element groups.
+    bool rocm_asm_packed = false;
 };
 
 // GPU copy for a single cache group. Owns the backing tensors, layout descriptors,

@@ -38,7 +38,8 @@ public:
     gatherModelInput(const StreamGroups& stream_groups, TensorHolder& host_holder, bool record_lengths = false) const;
     virtual absl::StatusOr<SamplerInputs> gatherSamplerInput(const StreamGroups&    stream_groups,
                                                              const GptModelInputs&  model_inputs,
-                                                             const GptModelOutputs& model_output) const;
+                                                             const GptModelOutputs& model_output,
+                                                             int32_t                beam_history_offset = 0) const;
 
     // Build only the CUDA kv_cache_kernel_block_id tensor in group_tags row order.
     // Read-only over streams: no stream->step() and no other fields.

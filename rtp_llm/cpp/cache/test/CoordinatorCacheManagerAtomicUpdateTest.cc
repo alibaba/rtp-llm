@@ -52,7 +52,11 @@ TEST_F(CoordinatorCacheManagerAtomicUpdateTest, BatchFreePreservesOtherRequestAn
     resource->setBatchBlocks(0, config.groupTags().front(), blocks);
     for (int beam = 1; beam < 2000; ++beam) {
         pool->incRef({blocks[0], blocks[1]});
-        resource->setBatchBlocks(beam, config.groupTags().front(), {blocks[0], blocks[1], NULL_BLOCK_IDX});
+        BlockIndicesType row{blocks[0], blocks[1]};
+        if (beam % 2 == 0) {
+            row.push_back(NULL_BLOCK_IDX);
+        }
+        resource->setBatchBlocks(beam, config.groupTags().front(), row);
     }
     pool->incRef(blocks[0]);  // another request
     pool->incTreeRef(blocks[1], BlockTreeRefType::EVICT);

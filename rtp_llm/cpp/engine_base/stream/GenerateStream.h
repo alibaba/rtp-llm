@@ -64,6 +64,7 @@ struct StreamUpdateInfo {
     const torch::Tensor top_logprobs{};
     int32_t             logprobs_offset = 0;
     int                 kv_ready_token_count = -1;
+    int32_t             beam_history_offset = 0;
 };
 
 struct StreamSpecUpdateInfo {

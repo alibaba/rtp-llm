@@ -11,44 +11,57 @@ std::shared_ptr<RecordedBatch> Executor::recordBatchInputs(const GptModelInputs&
         throw std::runtime_error("batch CPU length snapshot missing");
     const auto& lengths = *inputs.record_lengths;
     using Json          = ExecutionRecorder::Json;
-    std::vector<Json> rows;
-    auto              append = [&](const auto& streams, const char* phase) {
+    struct StreamRows {
+        Json metadata;
+        int  count;
+    };
+    // Freeze stream state before dispatch. Expand repeated beam metadata on
+    // the recorder thread so sampling a wide beam does not stall inference.
+    std::vector<StreamRows> snapshots;
+    size_t                  slots  = 0;
+    auto                    append = [&](const auto& streams, const char* phase) {
         for (const auto& stream : streams) {
             const auto request = stream->recordedRequest();
-            for (int i = 0; i < stream->currentBatchSize(); ++i) {
-                Json row{{"phase", std::string(phase)},
-                                      {"input_len", stream->inputLength()},
-                                      {"reuse_len", stream->initialReuseLength()}};
-                if (request)
-                    row["request_id"] = "r" + std::to_string(request->id());
-                if (i != 0)
-                    row["sequence_id"] = i;
-                if (stream->isFakeStream())
-                    row["is_fake"] = true;
-                rows.push_back(std::move(row));
-            }
+            Json       row{{"phase", std::string(phase)},
+                                              {"input_len", stream->inputLength()},
+                                              {"reuse_len", stream->initialReuseLength()}};
+            if (request)
+                row["request_id"] = "r" + std::to_string(request->id());
+            if (stream->isFakeStream())
+                row["is_fake"] = true;
+            const int count = stream->currentBatchSize();
+            snapshots.push_back({std::move(row), count});
+            slots += count;
         }
     };
     append(groups.decodeStreams(), "decode");
     append(groups.contextStreams(), "prefill");
-    if (rows.size() != lengths.q_tokens.size() || rows.size() != lengths.kv_tokens_before.size()
-        || rows.size() != static_cast<size_t>(inputs.input_lengths.numel())
+    if (slots != lengths.q_tokens.size() || slots != lengths.kv_tokens_before.size()
+        || slots != static_cast<size_t>(inputs.input_lengths.numel())
         || groups.totalDecodeBatchSize() != static_cast<size_t>(inputs.sequence_lengths.numel())
         || groups.totalContextBatchSize() != static_cast<size_t>(inputs.prefix_lengths.numel()))
         throw std::runtime_error("batch snapshot slot/length count mismatch");
     // JSON numbers lose int64 precision in JavaScript and other double-based consumers.
     Json record{
         {"schema_version", 1}, {"owner_id", recorder.owner()}, {"exec_id", std::to_string(inputs.record_execution_id)}};
-    for (size_t i = 0; i < rows.size(); ++i) {
-        // Preserve every batch slot; omitted lengths mean unknown, not zero.
-        if (lengths.q_tokens[i] > 0) {
-            rows[i]["q_len"] = lengths.q_tokens[i];
+    auto make_rows = [snapshots = std::move(snapshots), lengths]() {
+        RecordedBatch::Rows rows;
+        rows.reserve(lengths.q_tokens.size());
+        for (const auto& snapshot : snapshots) {
+            for (int beam = 0; beam < snapshot.count; ++beam) {
+                const size_t index = rows.size();
+                auto&        row   = rows.emplace_back(snapshot.metadata);
+                if (beam)
+                    row["sequence_id"] = beam;
+                if (lengths.q_tokens[index] > 0)
+                    row["q_len"] = lengths.q_tokens[index];
+                if (lengths.kv_tokens_before[index] >= 0)
+                    row["kv_len"] = lengths.kv_tokens_before[index];
+            }
         }
-        if (lengths.kv_tokens_before[i] >= 0) {
-            rows[i]["kv_len"] = lengths.kv_tokens_before[i];
-        }
-    }
-    return std::make_shared<RecordedBatch>(recorder, std::move(record), std::move(rows));
+        return rows;
+    };
+    return std::make_shared<RecordedBatch>(recorder, std::move(record), slots, std::move(make_rows));
 }
 
 bool Executor::shouldRecordBatch(bool owner, bool has_request_stream, size_t total_model_batch_size) {

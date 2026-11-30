@@ -11,7 +11,8 @@ namespace rtp_llm {
 
 absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGroups&    stream_groups,
                                                                  const GptModelInputs&  model_inputs,
-                                                                 const GptModelOutputs& model_output) const {
+                                                                 const GptModelOutputs& model_output,
+                                                                 int32_t                beam_history_offset) const {
     (void)model_inputs;
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     RTP_LLM_CHECK(!stream_groups.empty());
@@ -20,7 +21,8 @@ absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGro
     auto               total_batch_size_out = stream_groups.totalSamplerBatchSizeOut();
     ReturnAllProbsMode return_all_probs     = stream_groups.needReturnAllProbs();
 
-    SamplerInputs sampler_inputs = allocateSamplerInputs(stream_groups, total_batch_size_in, total_batch_size_out);
+    SamplerInputs sampler_inputs =
+        allocateSamplerInputs(stream_groups, total_batch_size_in, total_batch_size_out, 0, beam_history_offset);
     fillSamplerCommonInputs(sampler_inputs, all_streams);
 
     setLogitsProcessorInputs(sampler_inputs, all_streams);
@@ -40,11 +42,15 @@ absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGro
         auto sampler_batch_size =
             stream->needTilingForSampling() ? stream->nextBatchSize() : stream->currentBatchSize();
 
+        RTP_LLM_CHECK(beam_history_offset >= 0 && beam_history_offset <= seq_len);
+        const auto  row_stride = sampler_inputs.token_ids.size(1);
+        const auto* source     = complete_token_ids.data_ptr<int32_t>() + beam_history_offset;
+        auto*       token_ids  = sampler_inputs.token_ids.data_ptr<int32_t>();
         for (int i = 0; i < sampler_batch_size; ++i) {
             int cur_batch = std::min(i, current_batch_size - 1);
-            memcpy(sampler_inputs.token_ids.data_ptr<int32_t>() + ((batch_idx) * (sampler_inputs.step + 1)),
-                   complete_token_ids.data_ptr<int32_t>() + cur_batch * complete_seq_len,
-                   seq_len * sizeof(int));
+            memcpy(token_ids + batch_idx * row_stride,
+                   source + cur_batch * complete_seq_len,
+                   (seq_len - beam_history_offset) * sizeof(int32_t));
             reinterpret_cast<bool*>(sampler_inputs.finished_mask.data_ptr())[batch_idx] =
                 stream->isSubGenerateDoneWithoutLock(i);
             batch_idx += 1;
@@ -166,7 +172,8 @@ absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGro
 SamplerInputs NormalSamplerInputGatherer::allocateSamplerInputs(const StreamGroups& stream_groups,
                                                                 size_t              total_batch_size_in,
                                                                 size_t              total_batch_size_out,
-                                                                size_t              propose_step) const {
+                                                                size_t              propose_step,
+                                                                int32_t             beam_history_offset) const {
     // TODO(xinfei.sxf) don't sample for chunk stream
     SamplerInputs sampler_inputs;
     sampler_inputs.step             = stream_groups.maxSeqLen() + propose_step;
@@ -199,8 +206,9 @@ SamplerInputs NormalSamplerInputGatherer::allocateSamplerInputs(const StreamGrou
     // Without pinning, the .to(kCUDA) becomes a blocking pageable memcpy that
     // shows up as Memcpy Pageable→Device on the timeline (~33 MiB/rank/step
     // at bs=128 / step=65552).
+    sampler_inputs.beam_history_offset = beam_history_offset;
     sampler_inputs.token_ids =
-        torch::empty({(int64_t)total_batch_size_in, (int64_t)(sampler_inputs.step + 1)}, pinned_i32);
+        torch::empty({bs, static_cast<int64_t>(sampler_inputs.step + 1) - beam_history_offset}, pinned_i32);
     sampler_inputs.generator.resize(total_batch_size_in);
     return sampler_inputs;
 }

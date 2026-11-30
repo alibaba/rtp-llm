@@ -202,7 +202,8 @@ bool CompleteTokenIds::update(const torch::Tensor& new_tokens,
                               int                  vocab_size,
                               bool                 is_beam_search,
                               int64_t              stream_id,
-                              int&                 error_token_id) {
+                              int&                 error_token_id,
+                              int                  beam_history_offset) {
     int new_batch_size = new_tokens.size(0);
     RTP_LLM_CHECK_WITH_INFO(
         new_batch_size <= max_batch_size_, "too many batches, expect < %d, found %d", max_batch_size_, new_batch_size);
@@ -223,9 +224,14 @@ bool CompleteTokenIds::update(const torch::Tensor& new_tokens,
 
     auto       new_tokens_ptr     = new_tokens.data_ptr<int>();  // [batch_size, max_num_new_tokens]
     auto       max_num_new_tokens = new_tokens.size(1);
+    if (beam_history_offset) {
+        RTP_LLM_CHECK(is_beam_search && beam_history_offset > 0 && beam_history_offset <= input_length
+                      && beam_history_offset <= seq_length_
+                      && seq_length_ + num_new_tokens - beam_history_offset <= max_num_new_tokens);
+    }
     const auto get_token_id       = [&](auto batch_idx, auto token_idx) {
         if (is_beam_search) {
-            return (new_tokens_ptr + max_num_new_tokens * batch_idx)[seq_length_ + token_idx];
+            return (new_tokens_ptr + max_num_new_tokens * batch_idx)[seq_length_ - beam_history_offset + token_idx];
         } else {
             return (new_tokens_ptr + max_num_new_tokens * batch_idx)[token_idx];
         }
@@ -240,7 +246,12 @@ bool CompleteTokenIds::update(const torch::Tensor& new_tokens,
             }
         }
         if (is_beam_search) {
-            memcpy(data(i), new_tokens_ptr + i * max_num_new_tokens, sizeof(int) * max_num_new_tokens);
+            if (beam_history_offset && i >= static_cast<size_t>(batch_size_)) {
+                memcpy(data(i), data(0), sizeof(int) * beam_history_offset);
+            }
+            const auto count =
+                beam_history_offset ? seq_length_ + num_new_tokens - beam_history_offset : max_num_new_tokens;
+            memcpy(data(i) + beam_history_offset, new_tokens_ptr + i * max_num_new_tokens, sizeof(int) * count);
         } else {
             if (batch_size_ != new_batch_size && i > 0) {
                 memcpy(data(i), data(0), sizeof(int) * seq_length_);

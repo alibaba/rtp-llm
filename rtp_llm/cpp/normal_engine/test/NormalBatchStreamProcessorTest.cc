@@ -2002,7 +2002,8 @@ public:
 
     absl::StatusOr<SamplerInputs> gatherSamplerInput(const StreamGroups& stream_groups,
                                                      const GptModelInputs&,
-                                                     const GptModelOutputs&) const override {
+                                                     const GptModelOutputs&,
+                                                     int32_t) const override {
         {
             std::lock_guard<std::mutex> lock(probe_->mutex);
             if (!probe_->sampler_entered) {
@@ -2730,6 +2731,38 @@ TEST_F(NormalBatchStreamProcessorTest, testOutputVocabClampsPositiveTopKToLogits
     auto sampler_inputs = processor.gatherSamplerInput(stream_groups, GptModelInputs(), model_output);
     ASSERT_TRUE(sampler_inputs.ok());
     EXPECT_EQ(sampler_inputs->top_k.data_ptr<int32_t>()[0], 2);
+}
+
+TEST_F(NormalBatchStreamProcessorTest, testCompactBeamSamplerGatherKeepsRaggedSuffix) {
+    ResourceContext resource_context;
+    auto            model_config = makeOutputVocabModelConfig();
+    RuntimeConfig   runtime_config;
+    auto            make_stream = [&](std::vector<int> prompt) {
+        auto query             = make_shared<GenerateInput>();
+        query->input_ids       = hostIntBuffer(prompt);
+        query->generate_config = make_shared<GenerateConfig>();
+        auto stream = make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+        stream->generate_status_->status = StreamState::RUNNING;
+        return stream;
+    };
+    auto                       first  = make_stream({1, 2});
+    auto                       second = make_stream({3, 4, 5, 6});
+    StreamGroups               groups({first, second});
+    NormalBatchStreamProcessor processor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, CacheConfig{}, false);
+    GptModelOutputs output;
+    output.logits      = torch::zeros({2, 3}, torch::kFloat32).to(torch::kCUDA);
+    const auto full    = processor.gatherSamplerInput(groups, GptModelInputs{}, output);
+    const auto compact = processor.gatherSamplerInput(groups, GptModelInputs{}, output, 2);
+    ASSERT_TRUE(full.ok());
+    ASSERT_TRUE(compact.ok());
+    EXPECT_EQ(compact->beam_history_offset, 2);
+    EXPECT_EQ(compact->token_ids.size(1), full->token_ids.size(1) - 2);
+    ASSERT_TRUE(torch::equal(compact->sequence_lengths, full->sequence_lengths));
+    for (int i = 0; i < 2; ++i) {
+        const auto n = full->sequence_lengths.data_ptr<int32_t>()[i] - 2;
+        EXPECT_TRUE(torch::equal(compact->token_ids[i].narrow(0, 0, n), full->token_ids[i].narrow(0, 2, n)));
+    }
 }
 
 TEST_F(NormalBatchStreamProcessorTest, testDisabledOutputVocabMasksPaddedLogits) {

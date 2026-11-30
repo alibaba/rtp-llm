@@ -1572,8 +1572,9 @@ void CoordinatorCacheManager::free(const FreeInfo& free_info) {
                             "cache allocator group count mismatch: allocators=%zu topology=%zu",
                             kv_cache_groups_.size(),
                             group_tags.size());
-    std::vector<std::vector<const BlockIndicesType*>> blocks_by_batch;
-    blocks_by_batch.reserve(static_cast<size_t>(kv_cache_resource->batchSize()));
+    const int                            batch_size = kv_cache_resource->batchSize();
+    std::vector<const BlockIndicesType*> block_rows;
+    block_rows.reserve(static_cast<size_t>(batch_size) * group_tags.size());
     for (int batch_id = 0; batch_id < kv_cache_resource->batchSize(); ++batch_id) {
         const auto& resource = kv_cache_resource->cacheResource(batch_id);
         resource.groupBlockIds().validate();
@@ -1582,10 +1583,8 @@ void CoordinatorCacheManager::free(const FreeInfo& free_info) {
                                 batch_id,
                                 resource.groupNums(),
                                 group_tags.size());
-        auto& blocks_by_group = blocks_by_batch.emplace_back();
-        blocks_by_group.reserve(group_tags.size());
         for (const auto& tag : group_tags) {
-            blocks_by_group.push_back(&resource.blocks(tag));
+            block_rows.push_back(&resource.blocks(tag));
         }
     }
 
@@ -1594,13 +1593,30 @@ void CoordinatorCacheManager::free(const FreeInfo& free_info) {
         // requests and tree/transfer holds. The callback runs outside the pool lock.
         std::unordered_map<BlockIdxType, int> counts;
         counts.reserve(kv_cache_resource->curBlocksNum() + kv_cache_resource->batchSize());
-        for (const auto& blocks_by_group : blocks_by_batch) {
-            for (const auto block : *blocks_by_group.front()) {
-                if (!isNullBlockIdx(block)) {
-                    auto& count = counts[block];
-                    RTP_LLM_CHECK(count < std::numeric_limits<int>::max());
-                    ++count;
-                }
+        // Wide beams own the same complete prompt pages. Count each shared
+        // reference once per owner, then visit the private suffixes individually.
+        const auto& first  = *block_rows.front();
+        size_t      common = first.size();
+        for (const auto* row : block_rows) {
+            const auto count = std::min(common, row->size());
+            common           = std::mismatch(first.begin(), first.begin() + count, row->begin()).first - first.begin();
+            if (!common) {
+                break;
+            }
+        }
+        auto release = [&](BlockIdxType block, int owners) {
+            if (!isNullBlockIdx(block)) {
+                auto& count = counts[block];
+                RTP_LLM_CHECK(count <= std::numeric_limits<int>::max() - owners);
+                count += owners;
+            }
+        };
+        for (size_t i = 0; i < common; ++i) {
+            release(first[i], batch_size);
+        }
+        for (const auto* row : block_rows) {
+            for (size_t i = common; i < row->size(); ++i) {
+                release((*row)[i], 1);
             }
         }
         std::vector<DeviceBlockPool::RequestReferenceUpdate> updates;
@@ -1616,9 +1632,10 @@ void CoordinatorCacheManager::free(const FreeInfo& free_info) {
         kv_cache_resource->clearBlocks();
         return;
     }
-    for (const auto& blocks_by_group : blocks_by_batch) {
-        for (size_t group_id = 0; group_id < group_tags.size(); ++group_id) {
-            kv_cache_groups_[group_id]->unreference(*blocks_by_group[group_id]);
+    size_t row = 0;
+    for (int batch_id = 0; batch_id < batch_size; ++batch_id) {
+        for (const auto& group : kv_cache_groups_) {
+            group->unreference(*block_rows[row++]);
         }
     }
     kv_cache_resource->clearBlocks();
@@ -1957,10 +1974,29 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
         const auto&                                          pool = group_block_pools_.front();
         std::vector<DeviceBlockPool::RequestReferenceUpdate> reference_updates;
         size_t                                               replacement_count = 0;
+        const auto&                                          first_blocks = batch_kv_cache_resource->blocks(0, tag);
+        size_t shared_blocks = first_blocks.empty() ? 0 : first_blocks.size() - 1;
+        int    old_owners    = 0;
+        int    new_owners    = 0;
         for (int i = 0; i < old_batch_size; ++i) {
             const auto& blocks = batch_kv_cache_resource->blocks(i, tag);
+            const int   forks  = batch_fork_count[i];
+            if (forks != 1) {
+                ++old_owners;
+                new_owners += forks;
+                const size_t limit = std::min(shared_blocks, blocks.empty() ? size_t{0} : blocks.size() - 1);
+                shared_blocks = std::mismatch(first_blocks.begin(), first_blocks.begin() + limit, blocks.begin()).first
+                                - first_blocks.begin();
+            }
             if (batch_fork_count[i] == 0 && !blocks.empty()) {
                 reference_updates.push_back({blocks.back(), 1, 0});
+            }
+        }
+        // Forked beams typically share every complete prompt page. Submit their
+        // combined references once, after dropped tails to preserve donor order.
+        if (old_owners) {
+            for (size_t j = 0; j < shared_blocks; ++j) {
+                reference_updates.push_back({first_blocks[j], old_owners, new_owners});
             }
         }
         for (int i = 0; i < old_batch_size; ++i) {
@@ -1969,7 +2005,7 @@ bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batc
             if (forks == 1 || blocks.empty()) {
                 continue;
             }
-            for (size_t j = 0; j + 1 < blocks.size(); ++j) {
+            for (size_t j = shared_blocks; j + 1 < blocks.size(); ++j) {
                 reference_updates.push_back({blocks[j], 1, forks});
             }
             if (forks > 1) {
@@ -2521,9 +2557,8 @@ bool CoordinatorCacheManager::doInit() {
                                     layer_id,
                                     group.tag.c_str());
             GpuBlockCopyPlane plane{kv_it->second, physical_group.kvBlockStrideBytes()};
-#if USING_CUDA
             const auto spec = std::dynamic_pointer_cast<const MHAKVCacheSpec>(group.spec);
-            // Only dense, unquantized HND pages have a known per-head token layout.
+            // Partial copies require an unpadded dense page with a known writer layout.
             if (spec && spec->headDim() > 0 && spec->localKvHeads() > 0 && !config_.use_mla && !config_.is_sparse
                 && !config_.use_opaque_kv_cache_store && physical_group.kvScaleStrideBytes() == 0
                 && spec->scale_block_size_bytes() == 0 && spec->kernel_seq_size_per_block == spec->seq_size_per_block
@@ -2536,10 +2571,21 @@ bool CoordinatorCacheManager::doInit() {
                 && plane.blocks.stride(0) * plane.blocks.element_size() == plane.copy_bytes
                 && spec->k_block_size_bytes()
                        == size_t(spec->localKvHeads()) * spec->headDim() * spec->seq_size_per_block * 2) {
+#if USING_ROCM
+                if (config_.rocm_asm_beam_copy && spec->memoryLayoutDType() == DataType::TYPE_BF16
+                    && spec->seq_size_per_block == 16 && spec->headDim() == 128 && spec->localKvHeads() == 8) {
+                    if (planes.empty()) {
+                        RTP_LLM_LOG_INFO("ROCm beam copy uses the BF16 AITER packed live-token layout");
+                    }
+                    plane.rocm_asm_packed  = true;
+                    plane.tokens_per_block = 16;
+                    plane.token_bytes      = 256;
+                }
+#else
                 plane.tokens_per_block = spec->seq_size_per_block;
                 plane.token_bytes      = spec->headDim() * 2;
-            }
 #endif
+            }
             planes.push_back(std::move(plane));
             if (physical_group.kvScaleStrideBytes() > 0) {
                 const auto scale_it = scale_tensors.find(layer_id);

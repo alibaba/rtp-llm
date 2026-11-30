@@ -1534,6 +1534,9 @@ bool GenerateStream::needFinishBySPTokens() {
 }
 
 void GenerateStream::matchEosToken() {
+    if (generateConfig()->ignore_eos) {
+        return;
+    }
     for (int i = 0; i < currentBatchSize(); ++i) {
         matchEosToken(i);
     }
@@ -1551,16 +1554,23 @@ std::vector<int> GenerateStream::getLatestTokens(size_t token_num) {
 }
 
 void GenerateStream::matchStopWordsList() {
-    if (seqLength() == inputLength()) {
+    const auto& config = *generateConfig();
+    if (seqLength() == inputLength() || config.stop_words_list.empty()) {
         return;
     }
+    if (config.ignore_eos
+        && std::all_of(config.stop_words_list.begin(), config.stop_words_list.end(), [&](const auto& words) {
+               return words.size() == 1 && words[0] == special_tokens_.eos_token_id;
+           })) {
+        return;
+    }
+    RTP_LLM_PROFILE_FUNCTION();
     for (int i = 0; i < currentBatchSize(); ++i) {
         matchStopWordsList(i);
     }
 }
 
 void GenerateStream::matchStopWordsList(int batch_id) {
-    RTP_LLM_PROFILE_FUNCTION();
     // note: stop_words_list in generate_config contains stop_words_list in special_tokens
     bool match = false;
     for (auto& stop_words : generate_input_->generate_config->stop_words_list) {
@@ -1869,7 +1879,8 @@ void GenerateStream::updateWithoutLock(const StreamUpdateInfo& update_info,
                                          vocab_size_,
                                          usesBeamSearchTokenLayoutForCurrentStep(),
                                          streamId(),
-                                         error_token_id)) {
+                                         error_token_id,
+                                         update_info.beam_history_offset)) {
             reportEventWithoutLock(StreamEvents::Error,
                                    ErrorCode::OUT_OF_VOCAB_RANGE,
                                    "output token id:" + std::to_string(error_token_id)

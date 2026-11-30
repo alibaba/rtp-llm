@@ -321,6 +321,14 @@ int main(int argc, char** argv) {
             auto failed = make_batch(4);
             throw std::runtime_error("forward failed before dispatch");
         } catch (const std::runtime_error&) {}
+        {
+            auto record          = recorder.identity();
+            record["exec_id"]    = 5;
+            auto deferred        = std::make_shared<RecordedBatch>(recorder, std::move(record), 2, [] {
+                return RecordedBatch::Rows{{{"q_len", 4}}, {{"q_len", 4}, {"sequence_id", 1}}};
+            });
+            deferred->timings[1] = {2500};
+        }
         recorder.close();
         std::istringstream input(readFile(path));
         std::string        line;
@@ -333,12 +341,17 @@ int main(int argc, char** argv) {
             const auto row      = autil::legacy::AnyCast<ExecutionRecorder::Json>(requests.at(0));
             ++count;
             assert(line.find("\"q_len\":4") != std::string::npos);
-            if (count == 1 || count == 4)
+            if (count == 5) {
+                assert(requests.size() == 2);
+                assert(row.count("ttft_us") == 0);
+                assert(line.find("\"sequence_id\":1") != std::string::npos);
+                assert(line.find("\"ttft_us\":2500") != std::string::npos);
+            } else if (count == 1 || count == 4)
                 assert(row.count("ttft_us") == 0);
             else
                 assert(line.find("\"ttft_us\":1250") != std::string::npos);
         }
-        assert(count == 4);
+        assert(count == 5);
     }
     {
         ExecutionRecorder recorder(std::string(directory) + "/normal", 1024);

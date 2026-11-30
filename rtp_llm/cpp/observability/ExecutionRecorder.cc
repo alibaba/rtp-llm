@@ -224,6 +224,12 @@ RecordedBatch::RecordedBatch(ExecutionRecorder&                   recorder,
                              std::vector<ExecutionRecorder::Json> rows):
     timings(rows.size()), recorder_(recorder), record_(std::move(record)), rows_(std::move(rows)) {}
 
+RecordedBatch::RecordedBatch(ExecutionRecorder&      recorder,
+                             ExecutionRecorder::Json record,
+                             size_t                  slots,
+                             std::function<Rows()>   make_rows):
+    timings(slots), recorder_(recorder), record_(std::move(record)), make_rows_(std::move(make_rows)) {}
+
 void RecordedBatch::markTimingError() noexcept {
     if (!timing_error_.exchange(true, std::memory_order_acq_rel)) {
         recorder_.reportSnapshotError("TTFT snapshot slot count mismatch");
@@ -232,22 +238,30 @@ void RecordedBatch::markTimingError() noexcept {
 
 RecordedBatch::~RecordedBatch() noexcept {
     try {
-        recorder_.submitBatch(
-            [record = std::move(record_), rows = std::move(rows_), timings = std::move(timings)]() mutable {
-                ExecutionRecorder::JsonArray requests;
-                requests.reserve(rows.size());
-                for (size_t i = 0; i < rows.size(); ++i) {
-                    if (timings[i].ttft_us)
-                        rows[i]["ttft_us"] = *timings[i].ttft_us;
-                    if (timings[i].kv_len)
-                        rows[i]["kv_len"] = *timings[i].kv_len;
-                    if (timings[i].accept_len)
-                        rows[i]["accept_len"] = *timings[i].accept_len;
-                    requests.emplace_back(std::move(rows[i]));
-                }
-                record["requests"] = std::move(requests);
-                return ExecutionRecorder::toJson(record);
-            });
+        recorder_.submitBatch([record    = std::move(record_),
+                               rows      = std::move(rows_),
+                               make_rows = std::move(make_rows_),
+                               timings   = std::move(timings)]() mutable {
+            if (make_rows) {
+                rows = make_rows();
+            }
+            if (rows.size() != timings.size()) {
+                throw std::runtime_error("batch snapshot row/timing count mismatch");
+            }
+            ExecutionRecorder::JsonArray requests;
+            requests.reserve(rows.size());
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (timings[i].ttft_us)
+                    rows[i]["ttft_us"] = *timings[i].ttft_us;
+                if (timings[i].kv_len)
+                    rows[i]["kv_len"] = *timings[i].kv_len;
+                if (timings[i].accept_len)
+                    rows[i]["accept_len"] = *timings[i].accept_len;
+                requests.emplace_back(std::move(rows[i]));
+            }
+            record["requests"] = std::move(requests);
+            return ExecutionRecorder::toJson(record);
+        });
     } catch (...) {
         recorder_.markError();
     }

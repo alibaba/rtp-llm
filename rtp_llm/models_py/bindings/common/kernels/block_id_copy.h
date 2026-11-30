@@ -17,6 +17,7 @@ struct BlockCopyPlane {
     uint64_t copy_bytes;
     uint32_t tokens_per_block;
     uint32_t token_bytes;
+    bool     rocm_asm_packed;
 };
 
 // mappings is a device int32 [count, 4]: (group=0, src, dst, valid tokens).

@@ -66,6 +66,15 @@ struct GpuBlockCopy::Impl {
                         "invalid block copy stride or size");
             TORCH_CHECK((plane.tokens_per_block == 0) == (plane.token_bytes == 0),
                         "partial block copy requires both token count and token bytes");
+            if (plane.rocm_asm_packed) {
+#if USING_ROCM
+                TORCH_CHECK(plane.tokens_per_block == 16 && plane.token_bytes == 256 && plane.copy_bytes == 65536
+                                && (reinterpret_cast<uintptr_t>(tensor.data_ptr()) | stride) % 16 == 0,
+                            "invalid AITER packed block copy layout");
+#else
+                TORCH_CHECK(false, "AITER packed block copies require ROCm");
+#endif
+            }
             if (plane.tokens_per_block) {
                 const uint64_t head_bytes = uint64_t(plane.tokens_per_block) * plane.token_bytes;
                 TORCH_CHECK(plane.copy_bytes <= std::numeric_limits<uint32_t>::max() && head_bytes <= plane.copy_bytes
@@ -78,7 +87,8 @@ struct GpuBlockCopy::Impl {
                                    static_cast<uint64_t>(stride),
                                    plane.copy_bytes,
                                    plane.tokens_per_block,
-                                   plane.token_bytes});
+                                   plane.token_bytes,
+                                   plane.rocm_asm_packed});
         }
         const auto bytes = descriptors.size() * sizeof(kernels::BlockCopyPlane);
         layout           = torch::empty({static_cast<int64_t>(bytes)},

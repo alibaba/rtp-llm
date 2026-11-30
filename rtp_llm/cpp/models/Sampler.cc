@@ -108,7 +108,9 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
 
     auto processor_errors = preprocessLogits(inputs);
 
-    uint64_t max_seq_len   = inputs.token_ids.size(1);
+    const auto  beam_history_offset = inputs.beam_history_offset;
+    const auto& history             = inputs.token_ids;
+    uint64_t    max_seq_len         = history.size(1);
     auto     num_beams_in  = inputs.num_beams_in.data_ptr<int64_t>();
     auto     num_beams_out = inputs.num_beams_out.data_ptr<int64_t>();
 
@@ -127,7 +129,7 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
     // ROCm: hipMemcpyAsync from pageable memory is truly async, and
     // Tensor::record_stream() rejects at::hip streams.
     // PPU can reject the asynchronous token ID copy on the dedicated stream.
-    auto inputs_token_ids_cuda = inputs.token_ids.to(torch::kCUDA);
+    auto inputs_token_ids_cuda = history.to(torch::kCUDA);
 #else
     torch::Tensor inputs_token_ids_cuda;
     {
@@ -135,7 +137,7 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
         auto copy_done_event = cuda_graph::makeGraphEvent();
         {
             cuda_graph::GraphStreamGuard guard(copy_stream_);
-            inputs_token_ids_cuda = inputs.token_ids.to(torch::kCUDA, /*non_blocking=*/true);
+            inputs_token_ids_cuda = history.to(torch::kCUDA, /*non_blocking=*/true);
             copy_done_event.record(copy_stream_);
         }
         copy_done_event.block(main_stream);
@@ -267,7 +269,7 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                                     "sample_batch_size[%d] must devide by current_num_beams_in[%d]");
 
             const size_t vocab_size      = inputs.logits.size(1);
-            const size_t max_seq_len_val = inputs.token_ids.size(1);
+            const size_t max_seq_len_val = max_seq_len;
 
             auto beam_indices = all_beam_indices.narrow(0, from_batch_idx_out, batch_size_out);
 
@@ -279,6 +281,10 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
             auto input_lengths_reshaped = input_lengths.reshape({(int64_t)beam_batch_size, (int64_t)cur_num_beams_in});
             auto sequence_lengths_reshaped =
                 sequence_lengths.reshape({(int64_t)beam_batch_size, (int64_t)cur_num_beams_in});
+            if (beam_history_offset) {
+                input_lengths_reshaped    = input_lengths_reshaped - beam_history_offset;
+                sequence_lengths_reshaped = sequence_lengths_reshaped - beam_history_offset;
+            }
             auto cum_log_probs_in_reshaped =
                 cum_log_probs_in.defined() ?
                     cum_log_probs_in.reshape({(int64_t)beam_batch_size, (int64_t)cur_num_beams_in}) :
@@ -326,6 +332,7 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
                                                      std::move(processor_errors)});
     output.raw_logprobs_logits      = inputs.raw_logprobs_logits;
     output.raw_logprobs_row_indices = inputs.raw_logprobs_row_indices;
+    output.beam_history_offset      = beam_history_offset;
     return output;
 }
 
