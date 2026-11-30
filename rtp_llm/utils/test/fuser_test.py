@@ -37,8 +37,29 @@ class TestFuser(unittest.TestCase):
             "3 2 0:3 / /models/local rw - tmpfs tmpfs rw\n"
         )
         with patch("builtins.open", mock_open(read_data=mounts)):
-            self.assertEqual(fuser._fuse_mount_options("/models/weights"), {"ro"})
+            self.assertEqual(fuser._fuse_mount_options("/models"), {"ro"})
+            self.assertIsNone(fuser._fuse_mount_options("/models/weights"))
             self.assertIsNone(fuser._fuse_mount_options("/models/local/weights"))
+
+    def test_mount_new_uri_under_fuse_parent(self):
+        uri = "oss://bucket/new-model"
+        with tempfile.TemporaryDirectory() as parent:
+            self.fuser._fuse_path_prefix = parent
+            target = Path(self.fuser._mount_path(uri))
+            mounts = (
+                "1 0 8:1 / / rw - ext4 /dev/root rw\n"
+                f"2 1 0:2 / {parent} rw - fuse.ossfs oss rw\n"
+            )
+            with patch("builtins.open", mock_open(read_data=mounts)), patch.object(
+                self.fuser, "mount_dir", return_value=str(target)
+            ) as mount:
+                for exists in (False, True):
+                    with self.subTest(target_exists=exists):
+                        if exists:
+                            target.mkdir()
+                        self.assertEqual(self.fuser.mount_or_reuse_dir(uri), str(target))
+                        mount.assert_called_once_with(uri, MountRwMode.RWMODE_RO, False)
+                        mount.reset_mock()
 
     @patch("requests.post")
     def test_borrowed_mount_is_not_released(self, post):

@@ -111,7 +111,7 @@ class MountRwMode(Enum):
 
 
 def _fuse_mount_options(path: str) -> Optional[set[str]]:
-    """Find the FUSE mount covering path in this process's mount namespace."""
+    """Return options only if path itself is a visible FUSE mount point."""
     path = os.path.realpath(path)
     matches = []
     with open("/proc/self/mountinfo") as mounts:
@@ -124,7 +124,7 @@ def _fuse_mount_options(path: str) -> Optional[set[str]]:
             if path == mount_path or path.startswith(mount_path.rstrip("/") + "/"):
                 matches.append(
                     (
-                        len(mount_path),
+                        mount_path,
                         fields[0],
                         fields[1],
                         fs_fields[0],
@@ -144,7 +144,7 @@ def _fuse_mount_options(path: str) -> Optional[set[str]]:
     ]
     if not roots:
         return None
-    visible = min(roots, key=lambda entry: entry[0])
+    visible = min(roots, key=lambda entry: len(entry[0]))
     while True:
         children = [
             entry
@@ -153,8 +153,10 @@ def _fuse_mount_options(path: str) -> Optional[set[str]]:
         ]
         if not children:
             break
-        visible = min(children, key=lambda entry: entry[0])
-    _, _, _, fs_type, options = visible
+        visible = min(children, key=lambda entry: len(entry[0]))
+    mount_path, _, _, fs_type, options = visible
+    if mount_path != path:
+        return None
     return (
         options
         if fs_type in ("fuse", "fuseblk") or fs_type.startswith("fuse.")
