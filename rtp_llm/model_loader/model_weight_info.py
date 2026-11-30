@@ -1,4 +1,5 @@
 import functools
+import json
 import logging
 import re
 from contextvars import ContextVar
@@ -87,6 +88,8 @@ _active_weight_database: ContextVar[Optional[BaseDatabase]] = ContextVar(
 
 def _apply_mega_moe_fp4_wrappers(
     weight_info: "ModelWeightInfo",
+    *,
+    model_type: str,
     database: Optional[BaseDatabase] = None,
     quant_config: Optional[QuantizationConfig] = None,
     moe_strategy: str = "auto",
@@ -130,9 +133,18 @@ def _apply_mega_moe_fp4_wrappers(
     )
     if is_offline:
         logging.info(
-            "[mega_moe] offline FP4 MoE detected in ckpt; using "
-            "OfflineMegaMoeFp4MoeWeight%s (skip online quantization)",
-            " and OfflineMegaMoeFp8SharedExpertWeight" if include_shared_expert else "",
+            "Offline FP4 MoE load recipe %s",
+            json.dumps(
+                {
+                    "model_type": model_type,
+                    "moe_strategy": moe_strategy,
+                    "dense_quantization": quant_config.get_method() if quant_config else None,
+                    "prequantized": quant_config.is_quanted() if quant_config else False,
+                    "skip_moe": getattr(quant_config, "skip_moe", None),
+                    "scale_fmt": getattr(quant_config, "scale_fmt", None),
+                    "expert_dtype": "fp4",
+                }
+            ),
         )
 
     from rtp_llm.model_loader.ffn_weight import FfnWeight, MoeWeight
@@ -500,6 +512,7 @@ class ModelDeployWeightInfo:
         if is_glm and online_source:
             weight_info = _apply_mega_moe_fp4_wrappers(
                 weight_info,
+                model_type=self.model_config.model_type,
                 database=database,
                 quant_config=self._quant_config,
                 moe_strategy=self.moe_strategy,
@@ -520,6 +533,7 @@ class ModelDeployWeightInfo:
         if is_glm and not online_source:
             weight_info = _apply_mega_moe_fp4_wrappers(
                 weight_info,
+                model_type=self.model_config.model_type,
                 database=database,
                 quant_config=self._quant_config,
                 moe_strategy=self.moe_strategy,

@@ -524,7 +524,7 @@ class Glm54MockVitTest(unittest.TestCase):
             Glm54MockVitMixin.eval_mm_model_size(params, "", ""), param_count * 2
         )
 
-    def test_packed_visual_forward_preserves_each_image_and_zero_pads(self):
+    def test_mixed_image_sizes_keep_feature_hashes_after_a_partial_cache_hit(self):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(7)
             visual = Glm53FlashVisionModel(vision_config()).eval()
@@ -546,24 +546,30 @@ class Glm54MockVitTest(unittest.TestCase):
             for grid in grids
         ]
 
-        result = embedding.batched_embedding(data, [MMUrlType.IMAGE] * len(data))
-
-        self.assertEqual(len(result), len(data))
         with torch.inference_mode():
-            for (features, position_ids, layout), (pixels, grid) in zip(result, data):
-                expected = visual(pixels, grid)
-                self.assertEqual(len(features), 1)
-                self.assertEqual(features[0].shape, (expected.shape[0], 24))
-                self.assertIsNone(position_ids)
-                self.assertIsNone(layout)
-                torch.testing.assert_close(
-                    features[0][:, : config.out_hidden_size],
-                    expected,
-                    rtol=1e-5,
-                    atol=1e-6,
-                )
-                padding = features[0][:, config.out_hidden_size :]
-                torch.testing.assert_close(padding, torch.zeros_like(padding))
+            expected = [
+                torch.nn.functional.pad(visual(pixels, grid), (0, embedding.padding))
+                for pixels, grid in data
+            ]
+            # The two PD roles can have different images in the embedding cache.
+            for indices in ([0, 1, 2], [1, 0], [2]):
+                with self.subTest(indices=indices):
+                    results = embedding.batched_embedding(
+                        [data[i] for i in indices], [MMUrlType.IMAGE] * len(indices)
+                    )
+                    self.assertEqual(len(results), len(indices))
+                    for i, (features, position_ids, layout) in zip(indices, results):
+                        self.assertIsNone(position_ids)
+                        self.assertIsNone(layout)
+                        self.assertEqual(len(features), 1)
+                        # P/D hashes the raw bytes of each visual token row.
+                        # Comparing those bytes also checks the zero padding.
+                        self.assertTrue(
+                            torch.equal(
+                                features[0].contiguous().view(torch.uint8),
+                                expected[i].contiguous().view(torch.uint8),
+                            )
+                        )
 
 
 if __name__ == "__main__":

@@ -695,6 +695,29 @@ def make_lm_head(ckpt_names=("lm_head.weight",)):
 
 
 class MegaMoeLoadRecipeTest(unittest.TestCase):
+    def test_no_moe_preset_respects_checkpoint_quantization(self):
+        from rtp_llm.config.model_config import ModelConfig
+        from rtp_llm.ops import KVCacheConfig
+
+        offline = {
+            "quant_method": "fp8",
+            "weight_block_size": [128, 128],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4",
+        }
+        for checkpoint, skip_moe in (({}, True), ({"quantization_config": offline}, False)):
+            with self.subTest(checkpoint=checkpoint), tempfile.TemporaryDirectory() as tmp:
+                with open(os.path.join(tmp, "config.json"), "w") as handle:
+                    json.dump(checkpoint, handle)
+                model = ModelConfig()
+                model.model_type = "glm_5"
+                model.ckpt_path = tmp
+                model.quantization = "FP8_PER_BLOCK_NO_MOE"
+                model.init_precision_config(KVCacheConfig(), "BF16")
+                self.assertEqual(model.quant_config.get_method(), "FP8_PER_BLOCK")
+                self.assertEqual(model.quant_config.skip_moe, skip_moe)
+                self.assertEqual(model.quant_config.is_quanted(), bool(checkpoint))
+
     def test_no_moe_preset_keeps_fp8_linears_and_selects_expert_format(self):
         from rtp_llm.config.quant_config import (
             get_moe_quant_method,

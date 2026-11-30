@@ -28,13 +28,22 @@ DONORS = [
 ]
 
 
-def request_image(port, serial, *, timeout_s=180):
-    # Unique image bytes exercise the vision encoder beyond the warmup.
-    image = Image.new("RGB", (224, 224), (86, 140, 190))
+def image_part(size, serial):
+    image = Image.new("RGB", (size, size), (86, 140, 190))
     image.putpixel((10, 10), (serial & 255, (serial >> 8) & 255, (serial >> 16) & 255))
     buf = io.BytesIO()
     image.save(buf, format="PNG")
     uri = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": uri}}
+
+
+def request_image(port, serial, *, timeout_s=180):
+    # The mixed request can reuse its larger image and must encode its small
+    # image identically whether it is a cache miss alone or with another image.
+    images = [image_part(224, serial - serial % 2)]
+    if serial % 2:
+        images.append(image_part(112, serial))
+    expected_image_tokens = 80 if len(images) == 2 else 64
     body = {
         "model": "glm_5",
         "messages": [
@@ -42,7 +51,7 @@ def request_image(port, serial, *, timeout_s=180):
                 "role": "user",
                 "content": [
                     {"type": "text", "text": f"Sample {serial}. "},
-                    {"type": "image_url", "image_url": {"url": uri}},
+                    *images,
                     {
                         "type": "text",
                         "text": "Describe the image. " + " green red" * 1100,
@@ -74,10 +83,11 @@ def request_image(port, serial, *, timeout_s=180):
     if not (
         len(result["choices"]) == 1
         and aux["pd_sep"] is True
-        and details["image_tokens"] == 64
+        and details["image_tokens"] == expected_image_tokens
     ):
         raise RuntimeError(
-            f"Expected PD and 64 image tokens, got pd_sep={aux['pd_sep']}, details={details}"
+            f"Expected PD and {expected_image_tokens} image tokens, "
+            f"got pd_sep={aux['pd_sep']}, details={details}"
         )
     if usage["prompt_tokens"] <= 2048 or usage["completion_tokens"] < 1:
         raise RuntimeError(
@@ -87,6 +97,7 @@ def request_image(port, serial, *, timeout_s=180):
         "elapsed_s": time.monotonic() - begin,
         "output_tokens": usage["completion_tokens"],
         "prompt_tokens": usage["prompt_tokens"],
+        "image_count": len(images),
         "image_tokens": details["image_tokens"],
         "iter_count": aux["iter_count"],
         "speculative_draft_rounds": aux["speculative_draft_rounds"],
@@ -96,24 +107,51 @@ def request_image(port, serial, *, timeout_s=180):
 class Glm54PDSmoke(DpSeperationCaseRunner):
     def curl_server(self, server_manager):
         port = int(server_manager.port)
-        # The first long prefill compiles shape-specific DeepGEMM kernels on each rank.
-        warmup = request_image(port, 0, timeout_s=600)
+        # Compile the single-image and mixed-image prompt shapes before timing.
+        warmup = [request_image(port, serial, timeout_s=600) for serial in (0, 1)]
         output_dir = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", "."))
         marker = b"GLM5 loop layer range [26, 54), passes=2, logical_layers=106"
+        quantization = {}
         for role in ("prefill", "decode"):
             logs = output_dir / f"{role}_logs"
             candidates = [logs / "process.log", *sorted(logs.glob("main_*.log*"))]
+            loop_found = False
+            recipe = None
             for log in candidates:
                 if log.is_file():
                     with log.open("rb") as handle:
-                        if any(marker in line for line in handle):
-                            print(
-                                f"Observed 106 logical layers in {role}/{log.name}",
-                                flush=True,
+                        for line in handle:
+                            if marker in line:
+                                loop_found = True
+                            _, found, payload = line.partition(
+                                b"Offline FP4 MoE load recipe "
                             )
-                            break
-            else:
+                            if found:
+                                observed = json.loads(payload)
+                                if observed["model_type"] == "glm_5":
+                                    recipe = observed
+                    if loop_found and recipe is not None:
+                        break
+            if not loop_found:
                 raise RuntimeError(f"No runtime loop plan found in {logs}")
+            if recipe != {
+                "model_type": "glm_5",
+                "moe_strategy": "mega_moe",
+                "dense_quantization": "FP8_PER_BLOCK",
+                "prequantized": True,
+                "skip_moe": False,
+                "scale_fmt": "ue8m0",
+                "expert_dtype": "fp4",
+            }:
+                raise RuntimeError(
+                    f"Unexpected {role} worker quantization in {logs}: {recipe}"
+                )
+            role_env = dict(item.split("=", 1) for item in self.env_args[role])
+            quantization[role] = {
+                "requested": role_env["QUANTIZATION"],
+                "effective": recipe,
+            }
+            print(f"Observed 106 logical layers and {role} weight recipe {recipe}", flush=True)
         print(f"Unmeasured warmup {warmup}", flush=True)
         duration = 300
         concurrency = 8
@@ -121,7 +159,7 @@ class Glm54PDSmoke(DpSeperationCaseRunner):
         deadline = started + duration
         samples = []
         errors = []
-        serial = 1
+        serial = 2
         with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
             active = set()
             while time.monotonic() < deadline or active:
@@ -165,8 +203,7 @@ class Glm54PDSmoke(DpSeperationCaseRunner):
             )
         report = {
             "gpu": torch.cuda.get_device_name(0),
-            "moe_strategy": "mega_moe",
-            "quantization": "FP8_PER_BLOCK_NO_MOE",
+            "quantization": quantization,
             "duration_s_with_drain": elapsed,
             "concurrency": concurrency,
             "successful_requests": len(samples),

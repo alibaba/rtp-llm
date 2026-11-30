@@ -736,46 +736,9 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
     def batched_embedding(self, data_list, mm_types, **kwargs):
         if len(data_list) != len(mm_types):
             raise ValueError("GLM53 media and type counts differ")
-        if not data_list:
-            return []
-        if len(data_list) == 1:
-            return [self.embedding(data_list[0], mm_type=mm_types[0], **kwargs)]
-        # Group equal spatial lengths so all their time groups share one SDPA.
-        order = sorted(
-            range(len(data_list)),
-            key=lambda i: int(data_list[i][1][0, 1]) * int(data_list[i][1][0, 2]),
-        )
-        result = [None] * len(data_list)
-        budget = self.get_batch_work_budget(len(data_list))
-        current, work = [], MMWorkEstimate()
-
-        def run(indices):
-            if len(indices) == 1:
-                i = indices[0]
-                result[i] = self.embedding(data_list[i], mm_type=mm_types[i], **kwargs)
-                return
-            pixels = torch.cat([data_list[i][0] for i in indices]).to(
-                self._device, dtype=self._data_type
-            )
-            grids = torch.cat([data_list[i][1].cpu() for i in indices])
-            encoded = self.visual(pixels, grids)
-            counts = [
-                int(data_list[i][0].shape[0]) // self.visual.spatial_merge_size**2
-                for i in indices
-            ]
-            for i, value in zip(indices, encoded.split(counts)):
-                result[i] = self._format_embeddings(value, data_list[i])
-
-        for i in order:
-            estimate = self.estimate_work(data_list[i], mm_types[i])
-            if current and not (work + estimate).fits_within(budget):
-                run(current)
-                current, work = [], MMWorkEstimate()
-            current.append(i)
-            work = work + estimate
-        if current:
-            run(current)
-        return result
+        # P/D hashes each row's bytes. BF16 projections can round differently
+        # when other media change the GEMM shape, including after a cache hit.
+        return super().batched_embedding(data_list, mm_types, **kwargs)
 
     def _format_embeddings(self, embeddings, data):
         if len(data) == 2:
