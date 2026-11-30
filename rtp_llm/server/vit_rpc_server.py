@@ -131,14 +131,21 @@ def _abort_ft_runtime(context, error: FtRuntimeException) -> None:
 
 
 class MultimodalRpcServer(MultimodalRpcServiceServicer):
+
     def __init__(
         self,
         mm_process_engine: MMProcessEngine,
         transport_config=None,
         local_device_id: int = 0,
+        *,
+        native_inline: bool = False,
     ):
         self.engine = mm_process_engine
-        self._transport = create_mm_output_transport(transport_config, local_device_id)
+        self._transport = create_mm_output_transport(
+            transport_config,
+            local_device_id,
+            native_inline=native_inline,
+        )
 
     def _register_rpc_completion(self, context):
         rpc_done = threading.Event()

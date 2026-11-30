@@ -632,6 +632,29 @@ class MMProcessEngineGpuBatchTest(TestCase):
             [list(_DEFAULT_CONFIG) for _ in range(n)],
         )
 
+    def test_native_workers_selected_by_engine_config(self):
+        config = VitConfig()
+        config.vit_cpp_streams = 2
+        model = FakeModel(MagicMock())
+        model.model_config.model_type = "atom_qwen4_exp"
+        runtime = "rtp_llm.multimodal.native_vit.runtime"
+        with patch(f"{runtime}.RtpImagePreprocess") as preprocess, patch(
+            f"{runtime}.NativeStreamScheduler"
+        ) as scheduler:
+            engine = MMProcessEngine(
+                model.mm_part, model.model_config, config, ProfilingDebugLoggingConfig()
+            )
+            self.addCleanup(engine.stop)
+            self.assertIs(engine.preprocess_executor, preprocess.return_value)
+            self.assertIs(engine._scheduler, scheduler.return_value)
+            self.assertEqual(scheduler.call_args.kwargs["streams"], 2)
+            self.assertIs(scheduler.call_args.kwargs["mm_part"], model.mm_part)
+            self.assertIsNone(scheduler.call_args.kwargs["encoder"])
+
+    def test_partial_native_tower_config_fails_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "ViT AOTI requires"):
+            self._make_engine(vit_aoti_model="tower.so")
+
     def test_gpu_batch_order_and_outputs(self):
         """Single multi-image request: emb/pos/extra preserve input order."""
         engine, _ = self._make_engine()

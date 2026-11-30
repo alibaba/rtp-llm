@@ -464,6 +464,22 @@ def _start_vit_server_impl(
     # mapping with the existing process-local rank semantics.
     load_gpu_nic_affinity()
 
+    cpp_proxy = py_env_configs.vit_config.vit_cpp_proxy_bin
+    if cpp_proxy:
+        if (
+            vit_server_count != 1
+            or py_env_configs.vit_config.output_transport.mode != "grpc"
+        ):
+            raise ValueError(
+                "vit_cpp_proxy_bin supports one ViT process and inline gRPC transport"
+            )
+        if not os.path.isfile(cpp_proxy) or not os.access(cpp_proxy, os.X_OK):
+            raise ValueError(
+                f"ViT proxy executable is missing or not executable: {cpp_proxy}"
+            )
+        if server_config.rpc_server_port >= 65535:
+            raise ValueError("ViT proxy needs one additional worker gRPC port")
+
     if vit_server_count > 1:
         logging.info(
             f"[VIT_SERVER] Starting in PROXY mode: 1 proxy + {vit_server_count} workers "
@@ -554,7 +570,8 @@ def _start_vit_server_impl(
         # 保存 worker 地址列表，用于健康检查
 
     else:
-        grpc_port = py_env_configs.server_config.rpc_server_port
+        external_grpc_port = server_config.rpc_server_port
+        grpc_port = external_grpc_port + 1 if cpp_proxy else external_grpc_port
         http_port = py_env_configs.server_config.server_port
         vit_server_port = http_port
         logging.info(
@@ -575,6 +592,21 @@ def _start_vit_server_impl(
         )
         start_vit_process(process)
         vit_processes = [process]
+        if cpp_proxy:
+            # Keep the worker's HTTP health/profile endpoints. Only its gRPC
+            # socket moves behind the single-backend proxy.
+            proxy = torch.multiprocessing.Process(
+                target=os.execl,
+                args=(
+                    cpp_proxy,
+                    cpp_proxy,
+                    f"0.0.0.0:{external_grpc_port}",
+                    f"127.0.0.1:{grpc_port}",
+                ),
+                name="vit_cpp_proxy",
+            )
+            start_vit_process(proxy)
+            vit_processes.append(proxy)
 
     if process_manager is not None and vit_processes:
         logging.info(
@@ -583,7 +615,21 @@ def _start_vit_server_impl(
         )
 
         def check_vit_ready():
-            return check_server_health(vit_server_port)
+            if not check_server_health(vit_server_port):
+                return False
+            if cpp_proxy:
+                import grpc
+
+                with grpc.insecure_channel(
+                    f"127.0.0.1:{external_grpc_port}"
+                ) as channel:
+                    try:
+                        channel.unary_unary("/MultimodalRpcService/GetWorkerStatus")(
+                            b"", timeout=2
+                        )
+                    except grpc.RpcError:
+                        return False
+            return True
 
         process_manager.register_health_check(
             processes=vit_processes,

@@ -455,6 +455,10 @@ class VitConfig:
 
     def __init__(self):
         self.vit_separation: VitSeparation = VitSeparation.VIT_SEPARATION_LOCAL
+        self.vit_cpp_streams: int = 0
+        self.vit_aoti_bridge: str = ""
+        self.vit_aoti_model: str = ""
+        self.vit_cpp_proxy_bin: str = ""
         self.vit_trt: int = 0
         self.trt_cache_enabled: int = 0
         self.trt_cache_path: Optional[str] = None

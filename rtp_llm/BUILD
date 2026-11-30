@@ -279,6 +279,11 @@ py_library(
         "multimodal/*.py",
         "multimodal/**/*.py",
     ]),
+    data = glob([
+        "multimodal/native_vit/*.cpp",
+        "multimodal/native_vit/*.h",
+        "multimodal/native_vit/*.sh",
+    ]),
     deps = [
         ":utils",
         ":Pillow",

@@ -28,6 +28,9 @@ class GrpcInlineOutputBackend(MMTerminalBackend):
 
     name = TRANSPORT_BYTES
 
+    def __init__(self, pack_tensor=None):
+        self._pack_tensor = pack_tensor or trans_from_tensor
+
     def transfer(
         self, request: MultimodalInputsPB, res: MMEmbeddingRes
     ) -> MMOutputResult:
@@ -51,14 +54,14 @@ class GrpcInlineOutputBackend(MMTerminalBackend):
             len(res.extra_input) > 0
         )
         receipt = MultimodalOutputPB(
-            multimodal_embedding=trans_from_tensor(torch.concat(res.embeddings)),
+            multimodal_embedding=self._pack_tensor(torch.concat(res.embeddings)),
             split_size=[e.shape[0] for e in res.embeddings],
         )
         if contain_pos:
             receipt.multimodal_pos_id.CopyFrom(
-                trans_from_tensor(torch.concat(res.position_ids))
+                self._pack_tensor(torch.concat(res.position_ids))
             )
         if contain_extra_input:
             for extra in res.extra_input:
-                receipt.multimodal_extra_input.append(trans_from_tensor(extra))
+                receipt.multimodal_extra_input.append(self._pack_tensor(extra))
         return receipt

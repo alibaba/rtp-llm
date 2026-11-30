@@ -7,6 +7,7 @@ import os
 import signal
 import threading
 import time
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -767,6 +768,38 @@ class MMProcessEngine:
         )
 
         self.mm_part = mm_part
+        scheduler = MMScheduler
+        native_streams = vit_config.vit_cpp_streams
+        if vit_config.vit_aoti_model or vit_config.vit_aoti_bridge:
+            if not (
+                vit_config.vit_aoti_model
+                and vit_config.vit_aoti_bridge
+                and native_streams
+            ):
+                raise ValueError(
+                    "ViT AOTI requires a model, a bridge and positive vit_cpp_streams"
+                )
+        if native_streams:
+            if model_config.model_type not in (
+                "qwen4_exp",
+                "atom_qwen4_exp",
+            ) or not hasattr(mm_part, "_encode_images"):
+                raise ValueError(
+                    "vit_cpp_streams requires the ATOM qwen4_exp image embedding"
+                )
+            from rtp_llm.multimodal.native_vit.runtime import (
+                NativeStreamScheduler,
+                RtpImagePreprocess,
+            )
+
+            encoder = None
+            if vit_config.vit_aoti_model:
+                from rtp_llm.multimodal.native_vit.encoder import FixedGridImages
+
+                encoder = FixedGridImages(mm_part, vit_config, device)
+            scheduler = partial(
+                NativeStreamScheduler, streams=native_streams, encoder=encoder
+            )
 
         self._remote_embedding_cache = None
         if vit_config.mm_remote_cache_enable:
@@ -823,7 +856,14 @@ class MMProcessEngine:
         preprocess_params = self.mm_part.get_preprocess_params()
         preprocess_func = self.mm_part.preprocess_input
 
-        if vit_config.use_local_preprocess:
+        if native_streams:
+            fallback = LocalPreprocessExecutor(
+                preprocess_func, vit_config, preprocess_params
+            )
+            self.preprocess_executor = RtpImagePreprocess(
+                fallback, vit_config, preprocess_params
+            )
+        elif vit_config.use_local_preprocess:
             self.preprocess_executor: PreprocessExecutor = LocalPreprocessExecutor(
                 preprocess_func, vit_config, preprocess_params
             )
@@ -868,7 +908,7 @@ class MMProcessEngine:
 
         try:
             scheduler_args = vit_config.embedding_scheduler_args()
-            self._scheduler = MMScheduler(
+            self._scheduler = scheduler(
                 mm_part=mm_part,
                 device=self.device,
                 forward_profiler=self.profiler.profile_forward,

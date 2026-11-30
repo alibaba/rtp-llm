@@ -105,6 +105,38 @@ def init_vit_group_args(parser, vit_config):
     ##############################################################################################################
     vit_group = parser.add_argument_group("Vit Configuration")
     vit_group.add_argument(
+        "--vit_cpp_streams",
+        env_name="RTP_VIT_CPP_STREAMS",
+        bind_to=(vit_config, "vit_cpp_streams"),
+        type=_non_negative_int,
+        default=0,
+        help="C++ forward lanes per Qwen4 ATOM worker process (0 uses the standard scheduler).",
+    )
+    vit_group.add_argument(
+        "--vit_aoti_bridge",
+        env_name="RTP_VIT_AOTI_BRIDGE",
+        bind_to=(vit_config, "vit_aoti_bridge"),
+        type=str,
+        default="",
+        help="Path to the ROCm AOTInductor runner bridge.",
+    )
+    vit_group.add_argument(
+        "--vit_aoti_model",
+        env_name="RTP_VIT_AOTI_MODEL",
+        bind_to=(vit_config, "vit_aoti_model"),
+        type=str,
+        default="",
+        help="Fixed-grid ViT shared library built from the serving checkpoint.",
+    )
+    vit_group.add_argument(
+        "--vit_cpp_proxy_bin",
+        env_name="RTP_VIT_CPP_PROXY_BIN",
+        bind_to=(vit_config, "vit_cpp_proxy_bin"),
+        type=str,
+        default="",
+        help="Single-backend C++ gRPC proxy executable for a standalone ViT zone.",
+    )
+    vit_group.add_argument(
         "--vit_separation",
         env_name="VIT_SEPARATION",
         bind_to=(vit_config, "vit_separation"),

@@ -78,3 +78,42 @@ if __name__ == '__main__':
 ```
 
 hints: Grpc port is START_PORT + 1.
+
+### ATOM Qwen4 image workers on MI308X
+
+For an independent ViT zone, start `rtp_llm.start_server` with `ROLE_TYPE=VIT` and
+`--vit_separation 1`. The example below uses one service process on the selected
+GPU. Its two C++ forward threads use distinct HIP streams and share the engine's
+weights and embedding cache. `--mm_preprocess_max_workers` controls the C++ image
+preprocessing pool independently. The first startup builds the Torch C++
+extension and requires a C++ compiler, Ninja and a writable Torch extensions cache.
+
+```bash
+ROLE_TYPE=VIT HIP_VISIBLE_DEVICES=4 python -m rtp_llm.start_server \
+  --checkpoint_path "$CHECKPOINT" --tokenizer_path "$CHECKPOINT" \
+  --model_type qwen4_exp --external_model_packages atom.plugin.rtpllm.models \
+  --tp_size 1 --vit_separation 1 --vit_server_count 1 \
+  --vit_cpp_streams 2 --mm_preprocess_max_workers 2
+```
+
+The scheduler uses ATOM eager forward by default. To serve a compiled tower,
+export it from the **same checkpoint** in the target ROCm/PyTorch environment
+and build the bridge with the serving interpreter's Torch installation.
+
+```bash
+python -m rtp_llm.multimodal.native_vit.export --checkpoint "$CHECKPOINT" --output "$ARTIFACT_DIR"
+rtp_llm/multimodal/native_vit/build_encoder_bridge.sh "$ARTIFACT_DIR/rtp_encoder.so"
+```
+
+Add `--vit_aoti_bridge "$ARTIFACT_DIR/rtp_encoder.so" --vit_aoti_model "$ARTIFACT_DIR/vit.so"`
+to the ViT command. The compiled path accepts one BF16 image grid of
+`[1, 40, 18]` per item. Other grids use ATOM eager forward. The two backends
+can produce different BF16 embedding values and feature hashes.
+
+For a single-process inline-gRPC zone, build the optional proxy with
+`rtp_llm/multimodal/native_vit/build_vit_rpc_proxy.sh "$GRPC_PREFIX" "$ARTIFACT_DIR/vit_rpc_proxy"`
+and pass `--vit_cpp_proxy_bin "$ARTIFACT_DIR/vit_rpc_proxy"`.
+P uses the zone's normal gRPC address. The service supervisor starts the proxy
+there and the worker on the next port. The worker serves HTTP health and profiling
+on the usual HTTP port. For multiple ViT service processes use the built-in
+multi-backend proxy. Each process then owns its own cache.
