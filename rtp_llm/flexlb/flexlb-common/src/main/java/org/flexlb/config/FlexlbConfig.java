@@ -23,6 +23,7 @@ public final class FlexlbConfig {
     private WorkerRegistryConfig workerRegistry = new WorkerRegistryConfig();
     private ObservabilityConfig observability = new ObservabilityConfig();
     private GrpcServerConfig grpcServer = new GrpcServerConfig();
+    private EngineGrpcConfig engineGrpc = new EngineGrpcConfig();
     private ServiceDiscoveryRuntimeConfig serviceDiscovery = new ServiceDiscoveryRuntimeConfig();
     private CacheMatchingConfig cacheMatching = new LocalSyncCacheMatchingConfig();
     private OptimizerRuntimeConfig optimizer = new OptimizerRuntimeConfig();
@@ -137,5 +138,17 @@ public final class FlexlbConfig {
 
         /** 静默时间：下线后每次 Schedule 到达重新计时，期满后等待已接收 RPC 完成。 */
         private long shutdownQuietPeriodMs = 5_000L;
+    }
+
+    /**
+     * Configures Engine gRPC callbacks, shared client I/O and the KV cache snapshot receive limit.
+     */
+    @Getter
+    @Setter
+    public static final class EngineGrpcConfig {
+        private int executorThreads = 32;
+        private int executorQueueCapacity = 10_000;
+        private int eventLoopThreads = 8;
+        private int kvCacheMaxInboundMessageBytes = 128 * 1024 * 1024;
     }
 }

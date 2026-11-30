@@ -548,6 +548,8 @@ message CacheStatusPB {
     int64 version = 4;
     map<int64, bool> cache_keys = 5;
     MultimodalCacheStatusPB multimodal_cache = 6;
+    // Prefer this list when nonempty; otherwise fall back to legacy cache_keys.
+    repeated sfixed64 cache_key_list = 7 [packed = true];
 }
 
 message MultimodalCacheStatusPB {
@@ -738,6 +740,8 @@ message WorkerStatusPB {
     // Prompt tokens for a cold, single-request startup warmup generating one token.
     // Only populated when include_warmup_input_limit is requested.
     int32 max_warmup_input_tokens = 28;
+    // ViT only. Absent when media load is unknown; a present zero means idle.
+    google.protobuf.Int64Value mm_inflight_inputs = 29;
 }
 
 message EmbeddingInputPB {
