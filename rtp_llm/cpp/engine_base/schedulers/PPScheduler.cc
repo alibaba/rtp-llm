@@ -267,11 +267,11 @@ void PPScheduler::maintainWaitingStreams() {
                                 "this request is not using PD separation.");
         }
 
-        /** A PD request enters Decode as a context stream so admission can start the KV load.
-         * The handoff installs the first token before the stream can be admitted for execution.
-         */
-        if (pd_sep_config_.role_type == RoleType::DECODE && stream->isContextStream()
-            && (!stream->queryPdSep() || stream->hasEvent(StreamEvents::LoadInitiated))) {
+        // Decode records the peer's TP size after GetPeerInfo succeeds. Let that stream initiate its KV load.
+        // On return to WAITING the handoff must have supplied the first token and switched it to decode.
+        const bool awaiting_remote_prefill =
+            stream->queryPdSep() && stream->getPrefillTpSize() > 0 && !stream->hasEvent(StreamEvents::LoadInitiated);
+        if (pd_sep_config_.role_type == RoleType::DECODE && stream->isContextStream() && !awaiting_remote_prefill) {
             stream->reportError(ErrorCode::INVALID_PARAMS,
                                 "PP DECODE does not support local prefill; "
                                 "prefill must be completed on a PREFILL instance before decode scheduling.");

@@ -128,13 +128,15 @@ std::string KVCacheConfig::to_string() const {
         << "reserve_block_ratio: " << reserve_block_ratio << "\n"
         << "memory_cache_size_mb: " << memory_cache_size_mb << "\n"
         << "memory_cache_swa_block_ratio: " << memory_cache_swa_block_ratio << "\n"
-        << "memory_cache_sync_timeout_ms: " << memory_cache_sync_timeout_ms << "\n"
+        << "device_host_timeout_ms: " << device_host_timeout_ms << "\n"
         << "disk_cache_paths: " << disk_cache_paths << "\n"
         << "disk_cache_size_mb: " << disk_cache_size_mb << "\n"
         << "disk_cache_buffered_io: " << disk_cache_buffered_io << "\n"
-        << "disk_cache_sync_timeout_ms: " << disk_cache_sync_timeout_ms << "\n"
-        << "disk_cache_evict_timeout_ms: " << disk_cache_evict_timeout_ms << "\n"
-        << "disk_cache_evict_max_pending_bytes: " << disk_cache_evict_max_pending_bytes << "\n"
+        << "disk_to_device_timeout_ms: " << disk_to_device_timeout_ms << "\n"
+        << "host_to_disk_timeout_ms: " << host_to_disk_timeout_ms << "\n"
+        << "block_tree_last_tier_evict_strategy: " << block_tree_last_tier_evict_strategy << "\n"
+        << "device_cache_evict_max_pending_bytes: " << device_cache_evict_max_pending_bytes << "\n"
+        << "host_cache_evict_max_pending_bytes: " << host_cache_evict_max_pending_bytes << "\n"
         << "disk_cache_staging_block_count: " << disk_cache_staging_block_count << "\n"
         << "memory_cache_max_descriptors_per_transfer_batch: " << memory_cache_max_descriptors_per_transfer_batch
         << "\n"
@@ -388,7 +390,10 @@ std::string CacheStoreConfig::to_string() const {
         << "p2p_rdma_enable_h2d_copy: " << p2p_rdma_enable_h2d_copy << "\n"
         << "p2p_rdma_staging_total_bytes: " << p2p_rdma_staging_total_bytes << "\n"
         << "p2p_prefill_sender_thread_count: " << p2p_prefill_sender_thread_count << "\n"
-        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n";
+        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n"
+        << "p2p_writeback_enable: " << p2p_writeback_enable << "\n"
+        << "p2p_writeback_require_device_prefix: " << p2p_writeback_require_device_prefix << "\n"
+        << "p2p_writeback_max_kv_ratio: " << p2p_writeback_max_kv_ratio << "\n";
     return oss.str();
 }
 

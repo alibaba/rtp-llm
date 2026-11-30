@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -23,6 +24,7 @@
 
 namespace rtp_llm {
 class BroadcastManager;
+class LoadOperation;
 }
 
 namespace rtp_llm::block_tree_cache_test {
@@ -86,8 +88,9 @@ MultiNodeResource makeMultiNodeResourceForTest(size_t                        gro
                                                const std::vector<TreeNode*>& nodes,
                                                const MultiNodeBlocks&        blocks);
 
-size_t             unreferencedBlocksNum(const DeviceBlockPool& pool);
-DeviceBlockPoolPtr makeStructuralDevicePool(size_t group_set_id);
+size_t                         unreferencedBlocksNum(const DeviceBlockPool& pool);
+DeviceBlockPoolPtr             makeStructuralDevicePool(size_t group_set_id);
+std::shared_ptr<LoadOperation> makeLoadOperationForTest(Tier source_tier = Tier::HOST, uint64_t workflow_id = 1);
 void releaseDeviceBlocks(BlockTreeCache& cache, const DeviceBlockPoolPtr& pool, const BlockIdList& blocks);
 void releaseRequestRefsForTest(BlockTreeCache& cache, const std::vector<MultiNodeResource>& resources);
 
@@ -134,12 +137,20 @@ private:
     std::atomic<size_t>              submit_count_{0};
 };
 
+struct RecoveryTestOptions {
+    int     rank{0};
+    int64_t interval_ms{0};
+    int64_t query_timeout_ms{1000};
+    int64_t force_release_timeout_ms{60000};
+};
+
 std::unique_ptr<BlockTreeCache>
 makeBlockTreeCacheForTest(std::vector<GroupSetPtr>                   group_sets,
                           BlockTreeCacheConfig                       config            = {},
                           std::shared_ptr<StorageBackend>            storage_backend   = nullptr,
                           std::shared_ptr<BroadcastManager>          broadcast_manager = nullptr,
-                          std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter  = nullptr);
+                          std::shared_ptr<kmonitor::MetricsReporter> metrics_reporter  = nullptr,
+                          RecoveryTestOptions                        recovery          = {});
 
 bool insertGroupSetResources(BlockTreeCache&                                   cache,
                              const CacheKeysType&                              cache_keys,
@@ -179,7 +190,7 @@ public:
     static void   runMaintenanceForTest(BlockTreeCache& cache);
     static bool
     evictOneForGroupSetForTest(BlockTreeCache& cache, size_t group_set_id, Tier tier, bool force_drop = false);
-    static int  reclaimBlocksForTest(BlockTreeCache& cache, size_t num_blocks, Tier tier = Tier::DEVICE);
+    static int  dropBlocksForTest(BlockTreeCache& cache, size_t num_blocks, Tier tier = Tier::DEVICE);
     static void waitForTaskPoolIdleForTest(const BlockTreeCache& cache);
     static void setTransferDrainObserverForTest(BlockTreeCache& cache, std::function<void()> observer);
     static std::unique_lock<std::mutex> lockForTest(const BlockTreeCache& cache);
@@ -218,6 +229,7 @@ private:
 
 struct FullSWAEnvironmentOptions {
     size_t task_pool_size{8};
+    size_t business_queue_max_size{1000};
     size_t path_length{4};
     size_t usable_device_blocks{16};
     size_t usable_host_blocks{16};
@@ -237,11 +249,11 @@ public:
 
     void evictAll(Tier tier);
     void runMaintenance();
-    void reclaimAll();
+    void dropAll();
 
     bool allResourcesAtTier(Tier tier) const;
     void expectPayloads() const;
-    void expectFullyReclaimed() const;
+    void expectAllBlocksFree() const;
     void expectPoolFreeCounts(const std::vector<size_t>& device_free,
                               const std::vector<size_t>& host_free,
                               const std::vector<size_t>& disk_free) const;
