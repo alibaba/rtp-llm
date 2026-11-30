@@ -30,6 +30,11 @@
 #include <limits>
 #include <memory>
 #include <pybind11/embed.h>
+#if USING_CUDA
+#include <torch/version.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <cuda_runtime_api.h>
+#endif
 
 namespace py = pybind11;
 
@@ -41,6 +46,36 @@ namespace rtp_llm {
 class NormalEngineTest: public DeviceTestBase {
 public:
 };
+
+#if USING_CUDA && (TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 6))
+TEST_F(NormalEngineTest, AutomaticPrefillPoolSkipsDisabledCachingButExplicitRequestFails) {
+    namespace allocator = c10::cuda::CUDACachingAllocator;
+    if (allocator::name() != "native") {
+        GTEST_SKIP() << "runtime allocator switch requires the native CUDA allocator";
+    }
+    struct RestoreAllocator {
+        bool enabled = allocator::isEnabled();
+        ~RestoreAllocator() { allocator::enable(enabled); }
+    } restore;
+    allocator::enable(false);
+    size_t free_bytes, total_bytes;
+    ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+    const auto free_mb = static_cast<int64_t>(free_bytes / (1024 * 1024));
+    if (free_mb < 1536) {
+        GTEST_SKIP() << "need one GiB of free memory to exercise pool preallocation";
+    }
+    RuntimeConfig runtime;
+    runtime.torch_cuda_pool_prealloc_safety_mb = free_mb - 1536;
+    EXPECT_NO_THROW(NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType::PREFILL, 0, runtime));
+    runtime.torch_cuda_pool_prealloc_mb = 1024;
+    try {
+        NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType::PREFILL, 0, runtime);
+        FAIL() << "an explicit preallocation needs caching";
+    } catch (const std::exception& e) {
+        EXPECT_THAT(std::string(e.what()), ::testing::HasSubstr("requires caching to be enabled"));
+    }
+}
+#endif
 
 TEST_F(NormalEngineTest, StopRetainsScheduledResourcesUntilForwardFinishes) {
     autil::EnvGuard async("RTP_LLM_STREAM_ASYNC", "0");

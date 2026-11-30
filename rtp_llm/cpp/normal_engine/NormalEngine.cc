@@ -172,10 +172,11 @@ private:
     int64_t                      baseline_reserved_   = 0;
 };
 #endif
-#if USING_CUDA
-constexpr size_t kMiB = 1024 * 1024;
+}  // anonymous namespace
 
-void preallocateTorchCudaPoolForPrefill(RoleType role_type, int device_id, const RuntimeConfig& config) {
+#if USING_CUDA
+void NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType role_type, int device_id, const RuntimeConfig& config) {
+    constexpr size_t kMiB = 1024 * 1024;
     if (role_type != RoleType::PREFILL) {
         return;
     }
@@ -204,14 +205,32 @@ void preallocateTorchCudaPoolForPrefill(RoleType role_type, int device_id, const
         return;
     }
 
+    const auto options = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id);
+    if (c10::cuda::CUDACachingAllocator::name() == "native") {
+        // Environment overrides and the runtime allocator switch can independently bypass the native pool.
+        // Check whether an allocation actually goes through it before allocating the whole free-memory budget.
+        const auto before = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id).allocated_bytes[0].allocated;
+        auto       probe  = torch::empty({1}, options);
+        const auto after  = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id).allocated_bytes[0].allocated;
+        if (after == before) {
+            RTP_LLM_CHECK_WITH_INFO(max_mb < 0, "explicit Torch CUDA pool preallocation requires caching to be enabled");
+            RTP_LLM_LOG_INFO("skipping automatic Torch CUDA pool preallocation because caching is disabled");
+            return;
+        }
+    }
     const int64_t target_bytes = target_mb * static_cast<int64_t>(kMiB);
     {
-        auto buffer = torch::empty(
-            {target_bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id));
+        auto buffer = torch::empty({target_bytes}, options);
     }
 
     const auto stats        = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id);
     const auto cached_bytes = stats.reserved_bytes[0].current - stats.allocated_bytes[0].current;
+    if (max_mb < 0 && cached_bytes < target_bytes) {
+        RTP_LLM_LOG_WARNING("automatic Torch CUDA pool preallocation did not retain the target: target=%ld MiB cached=%ld MiB",
+                            target_mb,
+                            cached_bytes / static_cast<int64_t>(kMiB));
+        return;
+    }
     RTP_LLM_CHECK_WITH_INFO(cached_bytes >= target_bytes,
                             "Torch CUDA pool preallocation failed: target=%ld MiB cached=%ld MiB",
                             target_mb,
@@ -225,7 +244,6 @@ void preallocateTorchCudaPoolForPrefill(RoleType role_type, int device_id, const
                      safety_mb);
 }
 #endif
-}  // anonymous namespace
 
 int NormalEngine::calculateReserveStep(const EngineInitParams& params) {
     const auto main_reserve = params.sp_config.speculativeReserveStep();

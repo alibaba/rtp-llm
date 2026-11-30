@@ -53,6 +53,7 @@ public:
 
 private:
 #if USING_CUDA
+    static void preallocateTorchCudaPoolForPrefill(RoleType role_type, int device_id, const RuntimeConfig& config);
     static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig& model_config,
                                                                     const RuntimeConfig& runtime_config,
                                                                     const KVCacheConfig& cache_config,
