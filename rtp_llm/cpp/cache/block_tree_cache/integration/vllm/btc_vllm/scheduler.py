@@ -100,9 +100,6 @@ class BtcScheduler:
         if "btc_v6d" in extra or "btc_tree_library" in extra:
             raise ValueError("Use btc_pace and the standalone block-tree-cache wheel")
         self.remote_config = extra.get("btc_pace")
-        self._overlap_loads = extra.get("btc_overlap_loads", False)
-        if type(self._overlap_loads) is not bool or self._overlap_loads and self.remote_config is None:
-            raise ValueError("btc_overlap_loads must be a boolean and requires btc_pace when enabled")
         self._model_identity = (
             config.model_config.model,
             config.cache_config.cache_dtype,
@@ -373,7 +370,7 @@ class BtcScheduler:
                 self._requests[rid] = request_id
                 self._request_names[request_id] = rid
                 admission = self._admissions[rid] = _Admission(keys, limits)
-                admission.plan = self.native.match(request_id, keys, limits, overlap_loads=self._overlap_loads)
+                admission.plan = self.native.match(request_id, keys, limits, overlap_loads=limits.allow_remote)
             elif admission.plan is None:
                 admission.plan = self.native.poll_match(self._requests[rid])
         except Error as error:

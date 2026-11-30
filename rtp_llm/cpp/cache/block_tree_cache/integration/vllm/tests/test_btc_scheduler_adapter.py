@@ -276,7 +276,7 @@ def test_pending_admission_polls_until_claim_and_reuses_selected_pages():
     assert scheduler.external(request) == (8, True)
     assert scheduler.match(request, None)[0] is blocks
     native.match.assert_called_once_with(
-        1, (b"a", b"b"), Limits(16, max_load_tokens=8), overlap_loads=False,
+        1, (b"a", b"b"), Limits(16, max_load_tokens=8), overlap_loads=True,
     )
     assert native.poll_match.call_args_list == [call(1), call(1)]
     scheduler.finish_request("one")
@@ -312,23 +312,29 @@ def test_admission_retry_is_abandoned_and_changed_input_gets_a_new_id(retry_init
     assert native.cancel.call_args_list == [call(1), call(2)]
 
 
-def test_binding_a_local_admission_does_not_cancel_the_native_request():
-    from block_tree_cache import Status
+@pytest.mark.parametrize("has_remote,cap", [(False, None), (True, 0)])
+def test_binding_a_local_admission_does_not_cancel_the_native_request(has_remote, cap):
+    from block_tree_cache import Limits, Status
 
     scheduler = _admission_scheduler()
+    if not has_remote:
+        scheduler._remote = None
     native = scheduler.native
     plan = SimpleNamespace(ready_tokens=0, recoverable_tokens=0, pages=(), split_load=False, close=Mock())
     native.match.return_value = plan
     native.bind.return_value = Status.OK
     request = SimpleNamespace(
-        request_id="local", block_hashes=[b"a"], num_tokens=9, kv_transfer_params={},
+        request_id="local", block_hashes=[b"a"], num_tokens=9,
+        kv_transfer_params={} if cap is None else {"max_load_tokens": cap},
     )
     blocks, ready = scheduler.match(request, None)
     assert ready == 0
     assert scheduler.match(request, None)[0] is blocks
     assert scheduler.bind_allocated(request, blocks.plan)
     scheduler.allocated(request, blocks, 0)
-    native.match.assert_called_once()
+    native.match.assert_called_once_with(
+        1, (b"a",), Limits(8, allow_remote=False, max_load_tokens=cap), overlap_loads=False,
+    )
     native.poll_match.assert_not_called()
     native.bind.assert_called_once_with(plan, [])
     native.cancel.assert_not_called()
@@ -343,7 +349,6 @@ def test_split_binds_the_union_once_and_installs_the_actual_group_rows(frontier)
     from vllm.v1.metrics.stats import PrefillStats
 
     scheduler = _admission_scheduler()
-    scheduler._overlap_loads = True
     scheduler.group_sizes = (8, 8, 8)
     pool = scheduler.pool = BlockPool(20, enable_caching=True, hash_block_size=8)
     null = pool.null_block
