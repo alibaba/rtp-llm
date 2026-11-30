@@ -2169,7 +2169,7 @@ class FlashInferTRTLLMDecodeOp(object):
                 )
                 max_prefix = _host_max_int(src_prefix) if batch_size > 0 else 0
             else:
-                q_red = src_input if src_input.numel() == 1 else src_input[0]
+                q_red = src_input.reshape(()) if src_input.numel() == 1 else src_input[0]
                 if batch_size == 0:
                     q_len = int(q_red.item())
                     max_prefix = 0

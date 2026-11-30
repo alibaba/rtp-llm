@@ -379,5 +379,141 @@ class TestPrefillPagedCudaGraphFP8(TestPrefillPagedCudaGraph):
             quantize_to_fp8_if_needed(values, torch.bfloat16)
 
 
+class TestPrefillPagedCudaGraphDraftFA2(
+    _PrefillPagedCudaGraphTestMixin, BaseAttentionTest
+):
+    def test_sm90_draft_extend_uses_fa2_and_shared_workspace(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_impl import (
+            py_flashinfer_mha,
+        )
+
+        config = self._create_config(
+            head_num=12,
+            head_num_kv=2,
+            size_per_head=128,
+            seq_size_per_block=PAGE_SIZE,
+        )
+        config.attn_configs.kv_cache_dtype = KvCacheDataType.BASE
+        draft_inp_1 = self._make_inputs(
+            [5, 5], [0, 0], with_copy_params=True, max_seq_len=5
+        )
+        draft_inp_1.is_draft_extend = True
+        draft_inp_2 = self._make_inputs(
+            [3, 3], [0, 0], with_copy_params=True, max_seq_len=3
+        )
+        draft_inp_2.is_draft_extend = True
+        non_draft_inp = self._make_inputs(
+            [5, 5], [0, 0], with_copy_params=True, max_seq_len=5
+        )
+        non_draft_inp.is_draft_extend = False
+
+        fake_impl = SimpleNamespace()
+        create_fn = py_flashinfer_mha.PyFlashinferPagedPrefillImpl._create_fmha_impl
+        with patch.object(py_flashinfer_mha, "is_sm90", return_value=True):
+            op1 = create_fn(fake_impl, config.attn_configs, draft_inp_1)
+            op2 = create_fn(fake_impl, config.attn_configs, draft_inp_2)
+            op_normal = create_fn(fake_impl, config.attn_configs, non_draft_inp)
+
+        self.assertEqual(op1.prefill_wrapper._backend, "fa2")
+        self.assertEqual(op2.prefill_wrapper._backend, "fa2")
+        self.assertFalse(op1._owns_workspace)
+        self.assertFalse(op2._owns_workspace)
+        self.assertTrue(op1._workspace_compacted)
+        self.assertEqual(
+            op1.g_workspace_buffer.data_ptr(), op2.g_workspace_buffer.data_ptr()
+        )
+        self.assertEqual(op_normal.prefill_wrapper._backend, "auto")
+        self.assertTrue(op_normal._owns_workspace)
+
+        with patch.object(
+            py_flashinfer_mha, "release_py_flashinfer_workspace_buffer"
+        ) as rel_mock:
+            op1.__del__()
+            rel_mock.assert_not_called()
+            op_normal.__del__()
+            rel_mock.assert_called_once()
+
+    def test_draft_extend_fa2_prefix0_capture_replay_with_padded_zeros(self):
+        config = self._create_config(
+            head_num=12,
+            head_num_kv=2,
+            size_per_head=128,
+            seq_size_per_block=PAGE_SIZE,
+        )
+        config.attn_configs.kv_cache_dtype = KvCacheDataType.BASE
+        active_inputs = [5, 3]
+        active_prefixes = [256, 512]
+        seq_lengths = [p + i for p, i in zip(active_prefixes, active_inputs)]
+        total_q = sum(active_inputs)
+        total_kv = sum(seq_lengths)
+        max_blocks_replay = max(math.ceil(s / PAGE_SIZE) for s in seq_lengths)
+
+        q = torch.randn(total_q, 12, 128, dtype=torch.float16, device=self.device)
+        k = torch.randn(total_kv, 2, 128, dtype=torch.float16, device=self.device)
+        v = torch.randn(total_kv, 2, 128, dtype=torch.float16, device=self.device)
+
+        normal_inp = self._make_inputs(active_inputs, active_prefixes)
+        offsets = [0]
+        for s in seq_lengths:
+            offsets.append(offsets[-1] + s)
+        kv_cache = fill_paged_kv_cache(
+            [k[offsets[i] : offsets[i + 1]] for i in range(len(seq_lengths))],
+            [v[offsets[i] : offsets[i + 1]] for i in range(len(seq_lengths))],
+            seq_lengths,
+            normal_inp.kv_cache_kernel_block_id,
+            PAGE_SIZE,
+            2,
+            128,
+            torch.float16,
+            self.device,
+        )
+        eager_op = PyFlashinferPrefillPagedAttnOp(
+            config.attn_configs, normal_inp, backend="fa2"
+        )
+        eager_op.prepare(normal_inp)
+        eager_out = eager_op.forward(q, kv_cache)
+
+        # Capture CUDA graph at prefix=0 with max_batch_size=4 and page capacity
+        # sized for replay, then replay active_bs=2 < cap_bs=4 with long prefixes.
+        cap_inp = self._make_inputs(
+            [5, 5, 5, 5], [0, 0, 0, 0], with_copy_params=True, max_seq_len=5
+        )
+        cap_inp.is_draft_extend = True
+        cap_inp.kv_cache_kernel_block_id = torch.zeros(
+            4, max_blocks_replay, dtype=torch.int32
+        )
+        cg_op = PyFlashinferPrefillPagedAttnOp(
+            config.attn_configs, cap_inp, backend="fa2"
+        )
+        cg_op.prepare(cap_inp)
+        q_graph = torch.zeros(20, 12, 128, dtype=torch.float16, device=self.device)
+        # Warmup once before capture on non-default stream.
+        s = torch.cuda.Stream()
+        with torch.cuda.stream(s):
+            _ = cg_op.forward(q_graph, kv_cache)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                graph_out = cg_op.forward(q_graph, kv_cache)
+        torch.cuda.synchronize()
+
+        replay_inp = self._make_inputs(
+            active_inputs, active_prefixes, with_copy_params=True, max_seq_len=5
+        )
+        replay_inp.is_draft_extend = True
+        q_graph.zero_()
+        q_graph[:total_q].copy_(q)
+        cg_op.prepare(replay_inp, forbid_realloc=True)
+        g.replay()
+        torch.cuda.synchronize()
+
+        compare_tensors(
+            eager_out,
+            graph_out[:total_q],
+            rtol=1e-3,
+            atol=1e-3,
+            name="draft FA2 prefix0 CUDA graph capture -> active padded replay",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

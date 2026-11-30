@@ -26,6 +26,13 @@ except ImportError:
 
 try:
     from rtp_llm.ops.compute_ops import (
+        fused_silu_mul_per_token_group_quant_fp8 as _fused_silu_mul_quant_fp8_op,
+    )
+except ImportError:
+    _fused_silu_mul_quant_fp8_op = None
+
+try:
+    from rtp_llm.ops.compute_ops import (
         splitk_bf16_reduce as _splitk_bf16_reduce_op,
         splitk_repack_ue8m0_scales as _splitk_repack_ue8m0_scales_op,
     )
@@ -316,6 +323,14 @@ class CudaFp8DeepGEMMLinear(LinearBase):
     def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
         return bool(self.scale_ue8m0 and m > 0 and k == self.K)
 
+    def supports_forward_quantized_fp32(self, m: int, k: int) -> bool:
+        return bool(
+            not self.scale_ue8m0
+            and m > 0
+            and k == self.K
+            and self.weight_scales.dtype == torch.float32
+        )
+
     def _select_sm103_splitk(self, M: int) -> int:
         # Gate strictly to empirical SM103 winning (N, K, M) buckets:
         # - K=6144, N=5120 is 0.76x-0.97x E2E across S=2..4 so keep fp8_gemm_nt.
@@ -470,26 +485,32 @@ class CudaFp8DeepGEMMLinear(LinearBase):
         formats retain the existing activation + Linear path.
         """
         if (
-            not self.scale_ue8m0
+            not gate_up.is_cuda
             or gate_up.dtype != torch.bfloat16
             or gate_up.dim() != 2
             or gate_up.shape[-1] != 2 * self.K
             or not gate_up.is_contiguous()
+            or self.K % 128 != 0
+            or (gate_up.shape[0] > 0 and gate_up.data_ptr() % 16 != 0)
         ):
             return None
-        if _fused_silu_mul_quant_op is not None and self.K % 128 == 0:
-            input_fp8, input_scales = _fused_silu_mul_quant_op(gate_up, 1e-4)
-        elif self.K % 128 == 0:
-            input_fp8, input_scales = sgl_per_token_group_quant_fp8(
-                gate_up,
-                group_size=128,
-                eps=1e-4,
-                column_major_scales=True,
-                scale_tma_aligned=True,
-                scale_ue8m0=True,
-                fuse_silu_and_mul=True,
-                preserve_silu_mul_rounding=True,
-            )
-        else:
+        if self.scale_ue8m0:
+            if _fused_silu_mul_quant_op is not None:
+                input_fp8, input_scales = _fused_silu_mul_quant_op(gate_up, 1e-4)
+            else:
+                input_fp8, input_scales = sgl_per_token_group_quant_fp8(
+                    gate_up,
+                    group_size=128,
+                    eps=1e-4,
+                    column_major_scales=True,
+                    scale_tma_aligned=True,
+                    scale_ue8m0=True,
+                    fuse_silu_and_mul=True,
+                    preserve_silu_mul_rounding=True,
+                )
+            return self.forward_quantized(input_fp8, input_scales)
+
+        if _fused_silu_mul_quant_fp8_op is None:
             return None
+        input_fp8, input_scales = _fused_silu_mul_quant_fp8_op(gate_up, 1e-4, False)
         return self.forward_quantized(input_fp8, input_scales)

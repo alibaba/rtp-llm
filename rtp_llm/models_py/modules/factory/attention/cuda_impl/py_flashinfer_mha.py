@@ -18,14 +18,25 @@ from rtp_llm.models_py.modules.factory.attention.cuda_impl.flashinfer_rotary_emb
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.kv_cache_write_op import (
     KVCacheWriteOp,
 )
+from rtp_llm.models_py.modules.factory.attention.cuda_impl.sm90_fp8_prefill_fmha import (
+    SM90FP8RaggedPrefillOp,
+    should_use_sm90_fp8_prefill,
+)
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashinfer_mla import (
     check_attention_inputs,
 )
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
 from rtp_llm.models_py.utils.arch import is_sm10x, is_sm90
-from rtp_llm.ops import AttentionConfigs, KvCacheDataType, ParallelismConfig, RopeStyle
+from rtp_llm.ops import (
+    AttentionConfigs,
+    FMHAConfig,
+    KvCacheDataType,
+    ParallelismConfig,
+    RopeStyle,
+)
 from rtp_llm.ops.compute_ops import (
     FusedRopeKVCacheDecodeOp,
+    FusedRopeKVCachePrefillOpQOut,
     LayerKVCache,
     ParamsBase,
     PyAttentionInputs,
@@ -90,8 +101,25 @@ def quantize_to_fp8_if_needed(
 # alive; the default 128 MiB buffer is reused as staging while each instance is
 # planned and right-sized.
 _g_py_flashinfer_workspace_pool: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
+_g_py_flashinfer_shared_draft_workspace: dict[torch.device, torch.Tensor] = {}
 _g_py_flashinfer_min_workspace_bytes: dict[torch.device, int] = {}
 _g_py_flashinfer_pool_lock = __import__("threading").Lock()
+
+
+def _get_shared_draft_fa2_workspace_buffer(
+    device: str | torch.device = "cuda",
+) -> torch.Tensor:
+    """Return one per-device 128 MiB float workspace shared across MTP draft buckets."""
+    resolved_device = _workspace_device(device)
+    with _g_py_flashinfer_pool_lock:
+        buf = _g_py_flashinfer_shared_draft_workspace.get(resolved_device)
+        if buf is None:
+            target_bytes = _round_workspace_size(
+                DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024
+            )
+            buf = torch.zeros(target_bytes, dtype=torch.uint8, device=resolved_device)
+            _g_py_flashinfer_shared_draft_workspace[resolved_device] = buf
+        return buf
 
 
 def _round_workspace_size(size_bytes: int) -> int:
@@ -449,7 +477,19 @@ class PyFlashinferPrefillPagedAttnOp(object):
         attn_inputs: PyAttentionInputs,
         backend: str = "auto",
     ) -> None:
-        self.g_workspace_buffer = get_py_flashinfer_workspace_buffer()
+        use_shared_draft_ws = (
+            backend == "fa2"
+            and attn_inputs.is_cuda_graph
+            and bool(getattr(attn_inputs, "is_draft_extend", False))
+        )
+        if use_shared_draft_ws:
+            self.g_workspace_buffer = _get_shared_draft_fa2_workspace_buffer()
+            self._owns_workspace = False
+            self._workspace_compacted = True
+        else:
+            self.g_workspace_buffer = get_py_flashinfer_workspace_buffer()
+            self._owns_workspace = True
+            self._workspace_compacted = False
         self.local_head_num = attn_configs.head_num
         self.local_kv_head_num = attn_configs.kv_head_num
         self.head_dim_qk = attn_configs.size_per_head
@@ -462,7 +502,6 @@ class PyFlashinferPrefillPagedAttnOp(object):
         self.is_causal = attn_configs.is_causal
         self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
         self.enable_cuda_graph = attn_inputs.is_cuda_graph
-        self._workspace_compacted = False
         self.prefill_cuda_graph_copy_params = None
         self.input_lengths = None
         self.cu_seq_lens = None
@@ -479,7 +518,10 @@ class PyFlashinferPrefillPagedAttnOp(object):
         )
 
     def __del__(self):
-        release_py_flashinfer_workspace_buffer(self.g_workspace_buffer)
+        if getattr(self, "_owns_workspace", True):
+            release_py_flashinfer_workspace_buffer(
+                getattr(self, "g_workspace_buffer", None)
+            )
 
     def set_params(self, params: rtp_llm_ops.FlashInferMlaAttnParams):
         """Set the params object to be used by this op."""
@@ -766,9 +808,12 @@ class PyFlashinferPrefillPagedAttnOp(object):
             hidden_size = head_num * head_size
 
             # Pre-allocate buffers on first use (avoid per-forward GPU allocation)
+            copy_max_batch_size = min(
+                self.prefill_cuda_graph_copy_params.max_batch_size,
+                self.input_lengths.numel(),
+            )
             total_len = (
-                self.prefill_cuda_graph_copy_params.max_seq_len
-                * self.prefill_cuda_graph_copy_params.max_batch_size
+                self.prefill_cuda_graph_copy_params.max_seq_len * copy_max_batch_size
             )
             if self._aligned_q_buf is None or self._aligned_q_buf.shape != (
                 total_len,
@@ -793,7 +838,7 @@ class PyFlashinferPrefillPagedAttnOp(object):
                 q_2d,
                 self._aligned_q_buf,
                 self.prefill_cuda_graph_copy_params.cuda_graph_prefill_batch_size,
-                self.prefill_cuda_graph_copy_params.max_batch_size,
+                copy_max_batch_size,
                 self.prefill_cuda_graph_copy_params.max_seq_len,
                 self.input_lengths,
                 hidden_size,
@@ -834,7 +879,7 @@ class PyFlashinferPrefillPagedAttnOp(object):
                 result_2d,
                 self._compact_out_buf,
                 self.prefill_cuda_graph_copy_params.cuda_graph_prefill_batch_size,
-                self.prefill_cuda_graph_copy_params.max_batch_size,
+                copy_max_batch_size,
                 self.prefill_cuda_graph_copy_params.max_seq_len,
                 self.input_lengths,
                 hidden_size,
@@ -1282,17 +1327,55 @@ class PyFlashinferPrefillImplBase(FMHAImplBase):
 
 
 class PyFlashinferPagedPrefillImpl(PyFlashinferPrefillImplBase):
-    """FlashInfer prefill implementation with paged KV cache layout using MhaRotaryEmbeddingOp."""
+    """FlashInfer prefill implementation with paged KV cache layout."""
+
+    def __init__(
+        self,
+        attn_configs: AttentionConfigs,
+        attn_inputs: PyAttentionInputs,
+        parallelism_config: Optional[ParallelismConfig] = None,
+    ) -> None:
+        self._use_fused_mrope = attn_configs.rope_config.style == RopeStyle.Mrope
+        self._mrope_kvcache_impl = (
+            FusedRopeKVCachePrefillOpQOut(attn_configs)
+            if self._use_fused_mrope
+            else None
+        )
+        super().__init__(attn_configs, attn_inputs, parallelism_config)
+        self._mrope_params = (
+            self._mrope_kvcache_impl.prepare(attn_inputs)
+            if self._use_fused_mrope and self._mrope_kvcache_impl is not None
+            else None
+        )
+        if (
+            self._mrope_params is not None
+            and attn_inputs.is_cuda_graph
+            and self._mrope_params.max_prefix_length <= 0
+        ):
+            self._mrope_params.max_prefix_length = 1
 
     def _create_fmha_impl(
         self, attn_configs: AttentionConfigs, attn_inputs: PyAttentionInputs
     ) -> Any:
         """Create paged FMHA implementation."""
-        return PyFlashinferPrefillPagedAttnOp(attn_configs, attn_inputs)
+        backend = "auto"
+        if (
+            is_sm90()
+            and attn_configs.kv_cache_dtype != KvCacheDataType.FP8
+            and attn_configs.size_per_head in (64, 128, 256)
+            and getattr(attn_inputs, "is_draft_extend", False)
+        ):
+            backend = "fa2"
+        return PyFlashinferPrefillPagedAttnOp(
+            attn_configs, attn_inputs, backend=backend
+        )
 
     def _create_rope_impl(self, attn_configs: AttentionConfigs) -> Any:
         """Create RoPE implementation for paged layout."""
-        if attn_configs.rope_config.style == RopeStyle.No:
+        if (
+            attn_configs.rope_config.style == RopeStyle.No
+            or attn_configs.rope_config.style == RopeStyle.Mrope
+        ):
             return None
         return MhaRotaryEmbeddingOp(attn_configs)
 
@@ -1302,22 +1385,47 @@ class PyFlashinferPagedPrefillImpl(PyFlashinferPrefillImplBase):
         """For paged layout, only pass query (KV is already in cache)."""
         return (query,)
 
+    def forward(
+        self,
+        qkv: torch.Tensor,
+        kv_cache: Optional[LayerKVCache],
+        layer_idx: int = 0,
+    ) -> torch.Tensor:
+        if self._use_fused_mrope and self._mrope_kvcache_impl is not None:
+            if self.need_rope_kv_cache:
+                query = self._mrope_kvcache_impl.forward(
+                    qkv, kv_cache, self._mrope_params
+                ).view(-1, self.attn_configs.head_num, self.attn_configs.size_per_head)
+            else:
+                query, key, value = self._split_qkv(qkv)
+                kv_dtype = attn_kv_dtype(self.attn_configs)
+                key = quantize_to_fp8_if_needed(key, kv_dtype)
+                value = quantize_to_fp8_if_needed(value, kv_dtype)
+                self.kv_cache_write_op.forward(key, value, kv_cache)
+            common.apply_write_cache_store(
+                self.write_cache_store_impl, self.attn_inputs, kv_cache
+            )
+            query = quantize_to_fp8_if_needed(query, attn_q_dtype(self.attn_configs))
+            return self.fmha_impl.forward(query, kv_cache)
+        return super().forward(qkv, kv_cache, layer_idx)
+
+    def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs):
+        super().prepare_cuda_graph(attn_inputs)
+        if self._mrope_kvcache_impl is not None and self._mrope_params is not None:
+            new_offset = self._mrope_kvcache_impl.prepare_kv_cache_offset(attn_inputs)
+            if new_offset is not None:
+                common.copy_kv_cache_offset(
+                    self._mrope_params.kv_cache_offset, new_offset
+                )
+
     @staticmethod
     def support(attn_configs: AttentionConfigs, attn_inputs: PyAttentionInputs) -> bool:
-        """Check if paged prefill implementation is supported.
-
-        Returns True if:
-        1. Not running on SM10x datacenter Blackwell, where TRTLLMGen is preferred.
-           SM12x consumer Blackwell keeps this FlashInfer paged fallback because
-           TRTLLMGen/XQA do not have sm_120a support in this build.
-        2. The underlying paged FMHA op supports the inputs
-        3. MhaRotaryEmbeddingOp supports the inputs
-        """
-        return (
-            not is_sm10x()
-            and PyFlashinferPrefillPagedAttnOp.support(attn_inputs)
-            and attn_configs.rope_config.style != RopeStyle.Mrope
-        )
+        """Check if paged prefill implementation is supported."""
+        if not is_sm10x() and PyFlashinferPrefillPagedAttnOp.support(attn_inputs):
+            if attn_configs.rope_config.style != RopeStyle.Mrope:
+                return True
+            return attn_configs.kv_cache_dtype == KvCacheDataType.FP8 and is_sm90()
+        return False
 
     def support_cuda_graph(self) -> bool:
         return True
@@ -1393,6 +1501,49 @@ class PyFlashinferHybridPrefillImpl(PyFlashinferPrefillImplBase):
 class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
     """FlashInfer prefill implementation with ragged KV cache layout using MhaRotaryEmbeddingOp."""
 
+    accepts_fmha_config = True
+
+    def __init__(
+        self,
+        attn_configs: AttentionConfigs,
+        attn_inputs: PyAttentionInputs,
+        parallelism_config: Optional[ParallelismConfig] = None,
+        fmha_config: Optional[FMHAConfig] = None,
+    ) -> None:
+        self._sm90_fp8_op: Optional[SM90FP8RaggedPrefillOp] = None
+        if should_use_sm90_fp8_prefill(
+            attn_configs, attn_inputs, fmha_config=fmha_config
+        ):
+            self.need_rope_kv_cache = attn_configs.need_rope_kv_cache
+            self.attn_configs = attn_configs
+            self.attn_inputs = attn_inputs
+            self.fmha_impl = None
+            self.rope_impl = self._create_rope_impl(attn_configs)
+            self.kv_cache_write_op = KVCacheWriteOp(
+                num_kv_heads=attn_configs.kv_head_num,
+                head_size=attn_configs.size_per_head,
+                token_per_block=attn_configs.kernel_tokens_per_block,
+            )
+            self.create_params_for_fp8_prefill()
+            self.write_cache_store_impl = common.create_write_cache_store_impl(
+                attn_inputs
+            )
+            self._sm90_fp8_op = SM90FP8RaggedPrefillOp(attn_configs)
+            self._sm90_fp8_op.prepare(attn_inputs)
+            return
+        super().__init__(attn_configs, attn_inputs, parallelism_config)
+
+    def create_params_for_fp8_prefill(self) -> None:
+        self.fmha_params = rtp_llm_ops.FlashInferMlaAttnParams()
+        self.rope_params = self.fmha_params
+        if self.rope_impl is not None:
+            self.rope_impl.set_params(self.rope_params)
+        self.kv_cache_write_op.set_params(self.rope_params)
+
+    def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs):
+        if self.fmha_impl is not None:
+            super().prepare_cuda_graph(attn_inputs)
+
     def _create_fmha_impl(
         self, attn_configs: AttentionConfigs, attn_inputs: PyAttentionInputs
     ) -> Any:
@@ -1410,6 +1561,28 @@ class PyFlashinferPrefillImpl(PyFlashinferPrefillImplBase):
     ) -> tuple[torch.Tensor, ...]:
         """For ragged layout, pass Q/K/V directly to the ragged wrapper."""
         return query, key, value
+
+    def forward(
+        self,
+        qkv: torch.Tensor,
+        kv_cache: Optional[LayerKVCache],
+        layer_idx: int = 0,
+    ) -> torch.Tensor:
+        if self._sm90_fp8_op is not None:
+            if self.need_rope_kv_cache and self.rope_impl is not None:
+                query, key, value = self.rope_impl.forward(qkv)
+            else:
+                query, key, value = self._split_qkv(qkv)
+            kv_dtype = attn_kv_dtype(self.attn_configs)
+            key = quantize_to_fp8_if_needed(key, kv_dtype)
+            value = quantize_to_fp8_if_needed(value, kv_dtype)
+            if self.need_rope_kv_cache:
+                self.kv_cache_write_op.forward(key, value, kv_cache)
+            common.apply_write_cache_store(
+                self.write_cache_store_impl, self.attn_inputs, kv_cache
+            )
+            return self._sm90_fp8_op.forward_qkv(query, key, value)
+        return super().forward(qkv, kv_cache, layer_idx)
 
     def support_cuda_graph(self) -> bool:
         return False
@@ -1460,6 +1633,7 @@ class PyFlashinferDecodeAttnOp(object):
             self.g_workspace_buffer,
             "HND",
             use_tensor_cores=self.use_tensor_core,
+            backend="auto",
         )
         self.dtype = attn_configs.dtype
         self.kv_dtype = attn_kv_dtype(attn_configs)

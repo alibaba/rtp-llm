@@ -22,6 +22,18 @@ from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_flashinfer_linear im
 from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
     CudaFp8GEMMLinear,
 )
+from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_sm90_lmhead_splitk import (
+    is_sm90_lmhead_splitk_available,
+    is_winning_lmhead_splitk_m,
+    select_sm90_tail_split_config,
+)
+from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_sm90_smallm_splitk import (
+    is_sm90_smallm_splitk_available,
+    select_sm90_smallm_plan,
+    should_prefer_deepgemm_over_flashinfer,
+    should_use_smallm_flashinfer_out,
+)
+from rtp_llm.models_py.utils.arch import is_sm90
 from rtp_llm.test.utils.bench_util import bench
 from rtp_llm.test.utils.numeric_util import calc_diff, per_block_cast_to_fp8
 
@@ -934,13 +946,14 @@ class CudaFp8GEMMDispatchTest(CudaFp8LinearTestBase, unittest.TestCase):
 
     def test_large_m_uses_deepgemm_path(self):
         weight, weight_scales, _ = self._make_small_weight_bundle()
-        expected = torch.full((32, 128), 5.0, dtype=torch.bfloat16, device=self.device)
 
         class FakeFlashinferLinear(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.forward = mock.Mock(
-                    side_effect=AssertionError("M >= 32 should not call flashinfer")
+                    side_effect=AssertionError(
+                        "M >= threshold should not call flashinfer"
+                    )
                 )
 
         with mock.patch(
@@ -949,8 +962,14 @@ class CudaFp8GEMMDispatchTest(CudaFp8LinearTestBase, unittest.TestCase):
         ):
             linear = CudaFp8GEMMLinear(weight, weight_scales)
 
+        large_m = linear._flashinfer_m_threshold
+        expected = torch.full(
+            (large_m, 128), 5.0, dtype=torch.bfloat16, device=self.device
+        )
         linear._deepgemm_linear.forward = mock.Mock(return_value=expected)
-        input_tensor = torch.randn(32, 128, dtype=torch.bfloat16, device=self.device)
+        input_tensor = torch.randn(
+            large_m, 128, dtype=torch.bfloat16, device=self.device
+        )
         output = linear(input_tensor)
         linear._deepgemm_linear.forward.assert_called_once_with(input_tensor)
         linear._flashinfer_linear.forward.assert_not_called()
@@ -1019,7 +1038,10 @@ class CudaFp8GEMMDispatchTest(CudaFp8LinearTestBase, unittest.TestCase):
             wraps=wrapper._deepgemm_linear.forward
         )
 
-        input_tensor = torch.randn(32, 128, dtype=torch.bfloat16, device=self.device)
+        large_m = wrapper._flashinfer_m_threshold
+        input_tensor = torch.randn(
+            large_m, 128, dtype=torch.bfloat16, device=self.device
+        )
         wrapper_output = wrapper(input_tensor)
         deepgemm_output = deepgemm_linear(input_tensor)
         ref_output = (input_tensor.float() @ weight_bf16.float().t()).to(torch.bfloat16)
@@ -1028,6 +1050,88 @@ class CudaFp8GEMMDispatchTest(CudaFp8LinearTestBase, unittest.TestCase):
         wrapper._flashinfer_linear.forward.assert_not_called()
         self.assertLess(calc_diff(wrapper_output, ref_output), 0.0011)
         self.assertLess(calc_diff(wrapper_output, deepgemm_output), 1e-6)
+
+    def test_sm90_m_threshold_tiers(self):
+        weight, weight_scales, _ = self._make_small_weight_bundle()
+
+        def _make_threshold_for_n(out_features: int) -> int:
+            fake_deepgemm = mock.MagicMock(
+                weight=weight,
+                weight_scales=weight_scales,
+                bias=None,
+                K=128,
+                N=out_features,
+                scale_ue8m0=False,
+                cached_scales=None,
+                cached_scales_max_len=0,
+            )
+            with mock.patch(
+                "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.CudaFp8DeepGEMMLinear",
+                return_value=fake_deepgemm,
+            ), mock.patch.object(
+                CudaFp8GEMMLinear, "_create_flashinfer_backend", return_value=None
+            ):
+                return CudaFp8GEMMLinear(weight, weight_scales)._flashinfer_m_threshold
+
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90",
+            return_value=True,
+        ):
+            self.assertEqual(_make_threshold_for_n(4096), 129)
+            self.assertEqual(_make_threshold_for_n(8192), 65)
+            self.assertEqual(_make_threshold_for_n(32768), 32)
+            self.assertEqual(_make_threshold_for_n(62080), 32)
+
+            # Verify M=25..31 route to FlashInfer and M=32 routes to DeepGEMM at LM head N=62080.
+            fake_deepgemm = mock.MagicMock(
+                weight=weight,
+                weight_scales=weight_scales,
+                bias=None,
+                K=128,
+                N=62080,
+                scale_ue8m0=False,
+                cached_scales=None,
+                cached_scales_max_len=0,
+            )
+            with mock.patch(
+                "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.CudaFp8DeepGEMMLinear",
+                return_value=fake_deepgemm,
+            ), mock.patch.object(
+                CudaFp8GEMMLinear,
+                "_create_flashinfer_backend",
+                return_value=mock.MagicMock(),
+            ):
+                lm_head_linear = CudaFp8GEMMLinear(weight, weight_scales)
+            self.assertEqual(lm_head_linear._flashinfer_m_threshold, 32)
+            for m in (24, 25, 31):
+                x_bf16 = torch.empty((m, 128), dtype=torch.bfloat16)
+                x_fp8 = torch.empty((m, 128), dtype=torch.float8_e4m3fn)
+                s_fp32 = torch.empty((m, 1), dtype=torch.float32)
+                self.assertTrue(lm_head_linear._should_use_flashinfer(x_bf16))
+                self.assertTrue(
+                    lm_head_linear._can_use_flashinfer_quantized(
+                        x_fp8, s_fp32, None
+                    )
+                )
+            for m in (32, 33):
+                x_bf16 = torch.empty((m, 128), dtype=torch.bfloat16)
+                x_fp8 = torch.empty((m, 128), dtype=torch.float8_e4m3fn)
+                s_fp32 = torch.empty((m, 1), dtype=torch.float32)
+                self.assertFalse(lm_head_linear._should_use_flashinfer(x_bf16))
+                self.assertFalse(
+                    lm_head_linear._can_use_flashinfer_quantized(
+                        x_fp8, s_fp32, None
+                    )
+                )
+
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90",
+            return_value=False,
+        ):
+            self.assertEqual(
+                _make_threshold_for_n(32768),
+                CudaFp8GEMMLinear.FLASHINFER_M_THRESHOLD,
+            )
 
     def test_factory_prefers_fp8_gemm_wrapper(self):
         quant_config = init_quant_config("FP8_PER_BLOCK")
@@ -1044,6 +1148,853 @@ class CudaFp8GEMMDispatchTest(CudaFp8LinearTestBase, unittest.TestCase):
             self.assertIsInstance(linear._flashinfer_linear, CudaFp8FlashinferLinear)
         else:
             self.assertIsNone(linear._flashinfer_linear)
+
+
+class CudaFp8SM90LmHeadSplitKTest(unittest.TestCase):
+    """Tests for opt-in SM90 tall-N LM head tail-split FP8 GEMM."""
+
+    LM_N = 62080
+    LM_K = 5120
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.device = "cuda" if torch.cuda.is_available() else "cpu"
+        cls.can_run_lmhead_cuda = bool(
+            cls.device == "cuda"
+            and is_sm90()
+            and not is_deep_gemm_e8m0_used()
+            and is_sm90_lmhead_splitk_available()
+        )
+        if cls.can_run_lmhead_cuda:
+            torch.manual_seed(42)
+            torch.cuda.manual_seed(42)
+            cls.weight_bf16 = (
+                torch.randn(
+                    (cls.LM_N, cls.LM_K), dtype=torch.bfloat16, device=cls.device
+                )
+                * 0.05
+            )
+            weight_fp8, weight_scales = per_block_cast_to_fp8(
+                cls.weight_bf16, use_ue8m0=False
+            )
+            cls.weight_deq = (
+                (
+                    weight_fp8.float().view(cls.LM_N // 128, 128, cls.LM_K // 128, 128)
+                    * weight_scales[:, None, :, None]
+                )
+                .view(cls.LM_N, cls.LM_K)
+                .to(torch.bfloat16)
+            )
+            cls.weight_kn = weight_fp8.reshape(cls.LM_K, cls.LM_N).contiguous()
+            cls.scales_kn = weight_scales.reshape(
+                cls.LM_K // 128, cls.LM_N // 128
+            ).contiguous()
+            cls.bias_1d = (
+                torch.randn((cls.LM_N,), dtype=torch.bfloat16, device=cls.device) * 0.5
+            )
+            cls.bias_2d = cls.bias_1d.unsqueeze(0).contiguous()
+
+    def test_tail_split_geometry_and_m_ranges(self):
+        cfg = select_sm90_tail_split_config(62080, 5120, 78)
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.main_blocks, 468)
+        self.assertEqual(cfg.tail_blocks, 17)
+        self.assertEqual(cfg.tail_split, 4)
+        self.assertEqual(cfg.k_per_split, 10)
+        self.assertEqual(cfg.tail_cols, 17 * 128)
+        self.assertEqual(cfg.col_offset, 468 * 128)
+
+        # Non-tall-N or incompatible SM count returns None.
+        self.assertIsNone(select_sm90_tail_split_config(6144, 12288, 78))
+        self.assertIsNone(select_sm90_tail_split_config(62080, 5120, 132))
+        self.assertIsNone(select_sm90_tail_split_config(62080, 5120, 0))
+
+        for m in (1, 8, 31, 32, 48, 56, 65, 72, 96, 120, 129, 160, 232, 240):
+            self.assertTrue(is_winning_lmhead_splitk_m(m), f"expected winning M={m}")
+        for m in (0, 57, 64, 121, 128, 241, 256):
+            self.assertFalse(is_winning_lmhead_splitk_m(m), f"expected fallback M={m}")
+
+    def test_opt_in_dispatch_guard_and_routing(self):
+        if self.device != "cuda":
+            self.skipTest("CUDA is required for dispatch guard test")
+        w_dummy = torch.empty(
+            (self.LM_K, self.LM_N), dtype=torch.float8_e4m3fn, device=self.device
+        )
+        ws_dummy = torch.empty(
+            (self.LM_K // 128, self.LM_N // 128),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        fake_deepgemm = mock.MagicMock(
+            weight=w_dummy.view(self.LM_N, self.LM_K),
+            weight_scales=ws_dummy.view(self.LM_N // 128, self.LM_K // 128),
+            bias=None,
+            K=self.LM_K,
+            N=self.LM_N,
+            scale_ue8m0=False,
+            cached_scales=None,
+            cached_scales_max_len=0,
+        )
+        fake_deepgemm._prepare_output.side_effect = lambda inp, m, out: (
+            out
+            if out is not None
+            else torch.empty((m, self.LM_N), dtype=torch.bfloat16, device=inp.device)
+        )
+        fake_flashinfer = mock.MagicMock()
+
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.CudaFp8DeepGEMMLinear",
+            return_value=fake_deepgemm,
+        ), mock.patch.object(
+            CudaFp8GEMMLinear,
+            "_create_flashinfer_backend",
+            return_value=fake_flashinfer,
+        ), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90",
+            return_value=True,
+        ), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90_lmhead_splitk_available",
+            return_value=True,
+        ), mock.patch(
+            "torch.cuda.get_device_properties",
+            return_value=mock.Mock(multi_processor_count=78),
+        ):
+            linear = CudaFp8GEMMLinear(w_dummy, ws_dummy)
+
+        self.assertIsNotNone(linear._lmhead_splitk_config)
+
+        # When split-K config is unavailable, falls back to DeepGEMM without invoking tail-split.
+        with mock.patch.object(linear, "_lmhead_splitk_config", None), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.run_sm90_lmhead_splitk"
+        ) as run_mock:
+            x32 = torch.empty((32, self.LM_K), dtype=torch.bfloat16, device=self.device)
+            linear(x32)
+            run_mock.assert_not_called()
+            fake_deepgemm.assert_called_once_with(x32)
+            fake_deepgemm.reset_mock()
+
+        # On SM90: M=31 stays on FlashInfer, winning M use tail-split, ties fall back to DeepGEMM.
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.run_sm90_lmhead_splitk",
+            side_effect=lambda **kw: kw["output"],
+        ) as run_mock, mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.sgl_per_token_group_quant_fp8",
+            side_effect=lambda inp, **kw: (
+                torch.empty(inp.shape, dtype=torch.float8_e4m3fn, device=inp.device),
+                torch.empty(
+                    (inp.shape[0], self.LM_K // 128),
+                    dtype=torch.float32,
+                    device=inp.device,
+                ),
+            ),
+        ):
+            x31 = torch.empty((31, self.LM_K), dtype=torch.bfloat16, device=self.device)
+            linear(x31)
+            fake_flashinfer.assert_called_once_with(x31)
+            run_mock.assert_not_called()
+            fake_deepgemm.assert_not_called()
+            fake_flashinfer.reset_mock()
+
+            for m in (32, 48, 56, 72, 96, 160):
+                run_mock.reset_mock()
+                fake_deepgemm.reset_mock()
+                xm = torch.empty(
+                    (m, self.LM_K), dtype=torch.bfloat16, device=self.device
+                )
+                out_m = linear(xm)
+                self.assertEqual(out_m.shape, (m, self.LM_N))
+                run_mock.assert_called_once()
+                fake_deepgemm.assert_not_called()
+
+            for m in (64, 128, 241):
+                run_mock.reset_mock()
+                fake_deepgemm.reset_mock()
+                xm = torch.empty(
+                    (m, self.LM_K), dtype=torch.bfloat16, device=self.device
+                )
+                linear(xm)
+                run_mock.assert_not_called()
+                fake_deepgemm.assert_called_once_with(xm)
+
+            # forward_quantized & preallocated out also dispatch at winning M.
+            run_mock.reset_mock()
+            fake_deepgemm.reset_mock()
+            xf40 = torch.empty(
+                (40, self.LM_K), dtype=torch.float8_e4m3fn, device=self.device
+            )
+            xs40 = torch.empty(
+                (self.LM_K // 128, 40), dtype=torch.float32, device=self.device
+            ).T
+            pre_out = torch.empty(
+                (40, self.LM_N), dtype=torch.bfloat16, device=self.device
+            )
+            ret = linear.forward_quantized(xf40, xs40, out=pre_out)
+            self.assertIs(ret, pre_out)
+            run_mock.assert_called_once()
+            fake_deepgemm.forward_quantized.assert_not_called()
+
+    def test_lmhead_splitk_parity_and_cudagraph(self):
+        if not self.can_run_lmhead_cuda:
+            self.skipTest("Requires SM90 CUDA with FP32 block scales and NVRTC headers")
+
+        quant_config = init_quant_config("FP8_PER_BLOCK")
+        layers = [
+            (
+                "no_bias",
+                CudaFp8GEMMLinear(
+                    weight=self.weight_kn,
+                    weight_scales=self.scales_kn,
+                    bias=None,
+                    quant_config=quant_config,
+                ),
+                None,
+            ),
+            (
+                "bias_1d",
+                CudaFp8GEMMLinear(
+                    weight=self.weight_kn,
+                    weight_scales=self.scales_kn,
+                    bias=self.bias_1d,
+                    quant_config=quant_config,
+                ),
+                self.bias_1d,
+            ),
+            (
+                "bias_2d",
+                CudaFp8GEMMLinear(
+                    weight=self.weight_kn,
+                    weight_scales=self.scales_kn,
+                    bias=self.bias_2d,
+                    quant_config=quant_config,
+                ),
+                self.bias_1d,
+            ),
+        ]
+
+        # 1. Parity across single-chunk (winning and fallback M), 2-chunk, bias, out=, forward_quantized.
+        test_ms = [31, 32, 40, 48, 56, 64, 72, 96, 128, 129, 160, 232]
+        for tag, linear, b in layers:
+            ms = test_ms if tag == "no_bias" else [32, 48, 80, 144, 160]
+            for m in ms:
+                with self.subTest(tag=tag, m=m):
+                    x = torch.randn(
+                        (m, self.LM_K), dtype=torch.bfloat16, device=self.device
+                    )
+                    ref = x.float() @ self.weight_deq.float().t()
+                    if b is not None:
+                        ref = ref + b.float()
+                    ref = ref.to(torch.bfloat16)
+
+                    out = linear(x)
+                    cos = torch.nn.functional.cosine_similarity(
+                        out.float().reshape(-1), ref.float().reshape(-1), dim=0
+                    ).item()
+                    self.assertGreaterEqual(cos, 0.999)
+                    self.assertLess(calc_diff(out, ref), 0.0011)
+                    self.assertFalse(torch.isnan(out).any())
+                    self.assertFalse(torch.isinf(out).any())
+
+                    if tag == "no_bias" and m in (32, 48, 160):
+                        xf, xs = sgl_per_token_group_quant_fp8(
+                            x,
+                            group_size=128,
+                            eps=1e-4,
+                            column_major_scales=True,
+                            scale_tma_aligned=True,
+                            scale_ue8m0=False,
+                        )
+                        out_q = linear.forward_quantized(xf, xs)
+                        self.assertLess(calc_diff(out_q, out), 1e-5)
+
+                        pre_out = torch.empty(
+                            (m, self.LM_N), dtype=torch.bfloat16, device=self.device
+                        )
+                        ret_out = linear(x, out=pre_out)
+                        self.assertIs(ret_out, pre_out)
+                        self.assertLess(calc_diff(ret_out, out), 1e-5)
+
+        # 2. CUDAGraph capture & replay parity.
+        linear_b = layers[1][1]
+        for m in (32, 48, 80, 160):
+            with self.subTest(cudagraph_m=m):
+                x = torch.randn(
+                    (m, self.LM_K), dtype=torch.bfloat16, device=self.device
+                )
+                eager_out = linear_b(x).clone()
+                # Warmup before CUDAGraph capture.
+                for _ in range(3):
+                    _ = linear_b(x)
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    cg_out = linear_b(x)
+                torch.cuda.synchronize()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertLess(calc_diff(cg_out, eager_out), 1e-5)
+
+    def test_128x128_fp32_scale_lmhead_e2e_and_cudagraph(self):
+        if not self.can_run_lmhead_cuda:
+            self.skipTest("Requires SM90 CUDA with FP32 block scales and NVRTC headers")
+
+        vocab_n, hidden_k = 151936, 5120
+        cfg = select_sm90_tail_split_config(vocab_n, hidden_k, 78)
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg.main_blocks, 1170)
+        self.assertEqual(cfg.tail_blocks, 17)
+        self.assertEqual(cfg.tail_split, 4)
+        self.assertEqual(cfg.k_per_split, 10)
+        self.assertEqual(cfg.tail_cols, 2176)
+        self.assertEqual(cfg.col_offset, 149760)
+
+        torch.manual_seed(123)
+        weight_bf16 = (
+            torch.randn((vocab_n, hidden_k), dtype=torch.bfloat16, device=self.device)
+            * 0.05
+        )
+        weight_fp8, weight_scales = per_block_cast_to_fp8(
+            weight_bf16, use_ue8m0=False
+        )
+        del weight_bf16
+        weight_deq = (
+            (
+                weight_fp8.float().view(vocab_n // 128, 128, hidden_k // 128, 128)
+                * weight_scales[:, None, :, None]
+            )
+            .view(vocab_n, hidden_k)
+            .to(torch.bfloat16)
+        )
+        weight_kn = weight_fp8.reshape(hidden_k, vocab_n).contiguous()
+        scales_kn = weight_scales.reshape(
+            hidden_k // 128, vocab_n // 128
+        ).contiguous()
+        bias_1d = torch.randn((vocab_n,), dtype=torch.bfloat16, device=self.device) * 0.5
+        linear = CudaFp8GEMMLinear(
+            weight=weight_kn,
+            weight_scales=scales_kn,
+            bias=bias_1d,
+            quant_config=init_quant_config("FP8_PER_BLOCK"),
+        )
+        self.assertIsNotNone(linear._lmhead_splitk_config)
+
+        for m in (32, 48, 64, 128, 160):
+            with self.subTest(m=m):
+                x = torch.randn((m, hidden_k), dtype=torch.bfloat16, device=self.device)
+                ref = (x.float() @ weight_deq.float().t() + bias_1d.float()).to(
+                    torch.bfloat16
+                )
+                out = linear(x)
+                cos = torch.nn.functional.cosine_similarity(
+                    out.float().reshape(-1), ref.float().reshape(-1), dim=0
+                ).item()
+                self.assertGreaterEqual(cos, 0.999)
+                self.assertLess(calc_diff(out, ref), 0.0011)
+                self.assertTrue(torch.isfinite(out).all())
+
+        for m in (32, 48):
+            with self.subTest(cudagraph_m=m):
+                x = torch.randn((m, hidden_k), dtype=torch.bfloat16, device=self.device)
+                eager_out = linear(x).clone()
+                for _ in range(3):
+                    _ = linear(x)
+                torch.cuda.synchronize()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    cg_out = linear(x)
+                torch.cuda.synchronize()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertLess(calc_diff(cg_out, eager_out), 1e-5)
+
+        del linear, weight_deq, weight_fp8, weight_scales, weight_kn, scales_kn, bias_1d
+
+
+class CudaFp8SM90SmallMSplitKTest(unittest.TestCase):
+    """Tests for SM90 small-M FP8 GEMM/GEMV/Stream-K optimization."""
+
+    _QWEN35_SHAPES = (
+        (8704, 5120),
+        (5120, 4352),
+        (4096, 5120),
+        (5120, 1536),
+        (3584, 5120),
+        (5120, 10240),
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.device = "cuda" if torch.cuda.is_available() else "cpu"
+        cls.can_run_smallm_cuda = bool(
+            cls.device == "cuda"
+            and is_sm90()
+            and not is_deep_gemm_e8m0_used()
+            and is_sm90_smallm_splitk_available()
+        )
+
+    @classmethod
+    def _make_layer(
+        cls,
+        n: int,
+        k: int,
+        *,
+        bias: torch.Tensor | None = None,
+        seed: int = 42,
+    ):
+        torch.manual_seed(seed)
+        w_bf16 = torch.randn((n, k), dtype=torch.bfloat16, device=cls.device) * 0.05
+        w_fp8, w_scales = per_block_cast_to_fp8(w_bf16, use_ue8m0=False)
+        w_deq = (
+            (
+                w_fp8.float().view(n // 128, 128, k // 128, 128)
+                * w_scales[:, None, :, None]
+            )
+            .view(n, k)
+            .to(torch.bfloat16)
+        )
+        linear = CudaFp8GEMMLinear(
+            weight=w_fp8.reshape(k, n).contiguous(),
+            weight_scales=w_scales.reshape(k // 128, n // 128).contiguous(),
+            bias=bias,
+            quant_config=init_quant_config("FP8_PER_BLOCK"),
+        )
+        return linear, w_deq
+
+    def _make_mock_linear(self, n: int, k: int, *, bias: torch.Tensor | None = None):
+        dev = self.device if self.device == "cuda" else "cpu"
+        w_dummy = torch.empty((k, n), dtype=torch.float8_e4m3fn, device=dev)
+        ws_dummy = torch.empty((k // 128, n // 128), dtype=torch.float32, device=dev)
+        fake_dg = mock.MagicMock(
+            weight=w_dummy.view(n, k),
+            weight_scales=ws_dummy.view(n // 128, k // 128),
+            bias=bias,
+            K=k,
+            N=n,
+            scale_ue8m0=False,
+            cached_scales=None,
+            cached_scales_max_len=0,
+        )
+        fake_dg._prepare_output.side_effect = self._mock_prepare_output(n)
+        fake_fi = mock.MagicMock()
+        fake_fi.weight = fake_dg.weight
+        fake_fi.weight_scales = fake_dg.weight_scales
+        fake_fi._fi_runner = mock.MagicMock()
+
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.CudaFp8DeepGEMMLinear",
+            return_value=fake_dg,
+        ), mock.patch.object(
+            CudaFp8GEMMLinear,
+            "_create_flashinfer_backend",
+            return_value=fake_fi,
+        ), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90",
+            return_value=True,
+        ), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90_lmhead_splitk_available",
+            return_value=False,
+        ):
+            linear = CudaFp8GEMMLinear(w_dummy, ws_dummy, bias=bias)
+        linear._smallm_sm_count = 78
+        return linear, fake_dg, fake_fi
+
+    @staticmethod
+    def _mock_prepare_output(n: int):
+        def _prep(inp, m, out):
+            if out is None:
+                return torch.empty((m, n), dtype=torch.bfloat16, device=inp.device)
+            if tuple(out.shape) != (m, n):
+                raise ValueError(
+                    f"Output tensor shape mismatch: expected {(m, n)}, got {tuple(out.shape)}"
+                )
+            if out.dtype != torch.bfloat16:
+                raise ValueError(
+                    f"Output tensor dtype mismatch: expected bfloat16, got {out.dtype}"
+                )
+            if not out.is_contiguous():
+                raise ValueError("Output tensor must be contiguous")
+            return out
+
+        return _prep
+
+    @staticmethod
+    def _fake_quant_fp32(inp: torch.Tensor, **kwargs):
+        k = inp.shape[1]
+        m = inp.shape[0]
+        aligned_m = ((m + 3) // 4) * 4
+        scales_buf = torch.empty(
+            (k // 128, aligned_m), dtype=torch.float32, device=inp.device
+        )
+        return (
+            torch.empty((m, k), dtype=torch.float8_e4m3fn, device=inp.device),
+            scales_buf[:, :m].T,
+        )
+
+    def _assert_parity(self, out: torch.Tensor, ref: torch.Tensor, context: str):
+        self.assertFalse(torch.isnan(out).any(), f"NaN for {context}")
+        self.assertFalse(torch.isinf(out).any(), f"Inf for {context}")
+        cos = torch.nn.functional.cosine_similarity(
+            out.float().reshape(-1), ref.float().reshape(-1), dim=0
+        ).item()
+        cd = calc_diff(out, ref)
+        self.assertGreaterEqual(cos, 0.999, f"cos too low for {context}: {cos}")
+        self.assertLess(cd, 0.0011, f"calc_diff too high for {context}: {cd}")
+
+    def test_smallm_plan_selection_and_gates(self):
+        # Unsupported geometries, SM counts, or M bounds must return None.
+        self.assertIsNone(select_sm90_smallm_plan(8704, 5120, 0, 78, is_bf16=False))
+        self.assertIsNone(select_sm90_smallm_plan(8704, 5120, 161, 78, is_bf16=False))
+        self.assertIsNone(select_sm90_smallm_plan(8704, 5120, 8, 132, is_bf16=False))
+        self.assertIsNone(select_sm90_smallm_plan(62080, 5120, 8, 78, is_bf16=False))
+        self.assertIsNone(select_sm90_smallm_plan(5120, 1500, 8, 78, is_bf16=False))
+
+        # M=1 specialization: gemv_bf16 for (5120, 1536) BF16 only; gemv_u4 elsewhere.
+        self.assertEqual(
+            select_sm90_smallm_plan(5120, 1536, 1, 78, is_bf16=True).kind,
+            "gemv_bf16",
+        )
+        self.assertEqual(
+            select_sm90_smallm_plan(5120, 1536, 1, 78, is_bf16=False).kind,
+            "gemv_u4",
+        )
+        for n, k in self._QWEN35_SHAPES:
+            self.assertEqual(
+                select_sm90_smallm_plan(n, k, 1, 78, is_bf16=False).kind,
+                "gemv_u4",
+            )
+
+        # Crossover and edge guards calibrated against H20 CUDAGraph.
+        self.assertIsNone(select_sm90_smallm_plan(5120, 1536, 2, 78, is_bf16=True))
+        self.assertEqual(
+            select_sm90_smallm_plan(5120, 1536, 3, 78, is_bf16=True).kind, "mc1"
+        )
+        self.assertTrue(
+            should_use_smallm_flashinfer_out(5120, 1536, 64, 129, is_bf16=False)
+        )
+        self.assertFalse(
+            should_use_smallm_flashinfer_out(5120, 1536, 80, 129, is_bf16=False)
+        )
+        self.assertTrue(
+            should_use_smallm_flashinfer_out(5120, 1536, 80, 129, is_bf16=True)
+        )
+
+        self.assertIsNone(
+            select_sm90_smallm_plan(4096, 5120, 3, 78, is_bf16=True, has_out=False)
+        )
+        self.assertEqual(
+            select_sm90_smallm_plan(4096, 5120, 3, 78, is_bf16=True, has_out=True).kind,
+            "mc1",
+        )
+        self.assertEqual(
+            select_sm90_smallm_plan(
+                4096, 5120, 3, 78, is_bf16=False, has_out=False
+            ).kind,
+            "mc1",
+        )
+
+        self.assertTrue(should_prefer_deepgemm_over_flashinfer(3584, 5120, 48, 78))
+        self.assertFalse(should_prefer_deepgemm_over_flashinfer(3584, 5120, 40, 78))
+        self.assertFalse(should_prefer_deepgemm_over_flashinfer(3584, 5120, 48, 132))
+        self.assertEqual(
+            select_sm90_smallm_plan(5120, 10240, 80, 78, is_bf16=False).kind, "streamk"
+        )
+
+    def test_non_sm90_preserves_default_dispatch(self):
+        if self.device != "cuda":
+            self.skipTest("CUDA is required for dispatch test")
+        linear, fake_dg, fake_fi = self._make_mock_linear(8704, 5120)
+        x8 = torch.empty((8, 5120), dtype=torch.bfloat16, device=self.device)
+        out8 = torch.empty((8, 8704), dtype=torch.bfloat16, device=self.device)
+        gu8 = torch.empty((8, 2 * 5120), dtype=torch.bfloat16, device=self.device)
+        fake_fi.return_value = out8
+        fake_dg.return_value = out8
+
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90",
+            return_value=False,
+        ), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.run_sm90_smallm_fp8"
+        ) as run_fp8_mock, mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.run_sm90_smallm_gemv_bf16"
+        ) as run_gemv_mock:
+            linear(x8)
+            fake_fi.assert_called_once_with(x8)
+            run_fp8_mock.assert_not_called()
+            run_gemv_mock.assert_not_called()
+
+            fake_fi.reset_mock()
+            linear(x8, out=out8)
+            fake_dg.assert_called_once_with(x8, out=out8, input_scales=None)
+            fake_fi.assert_not_called()
+            self.assertIsNone(linear.forward_silu_and_mul_quantized(gu8))
+
+    def test_sm90_smallm_dispatch_routing_and_out_validation(self):
+        if self.device != "cuda":
+            self.skipTest("CUDA is required for dispatch test")
+        lin_out, dg_out, fi_out = self._make_mock_linear(5120, 1536)
+        lin_qkvg, dg_qkvg, _ = self._make_mock_linear(3584, 5120)
+        lin_down, dg_down, _ = self._make_mock_linear(5120, 4352)
+
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90",
+            return_value=True,
+        ), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.is_sm90_smallm_splitk_available",
+            return_value=True,
+        ), mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.run_sm90_smallm_gemv_bf16",
+            side_effect=lambda **kw: kw["output"],
+        ) as gemv_bf16_mock, mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.run_sm90_smallm_fp8",
+            side_effect=lambda **kw: kw["output"],
+        ) as smallm_fp8_mock, mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear.sgl_per_token_group_quant_fp8",
+            side_effect=self._fake_quant_fp32,
+        ):
+            # 1. M=1 BF16 gemv_bf16 vs M=1 FP8 gemv_u4 + preallocated out preservation.
+            x1 = torch.empty((1, 1536), dtype=torch.bfloat16, device=self.device)
+            pre1 = torch.empty((1, 5120), dtype=torch.bfloat16, device=self.device)
+            self.assertIs(lin_out(x1, out=pre1), pre1)
+            gemv_bf16_mock.assert_called_once()
+            smallm_fp8_mock.assert_not_called()
+
+            gemv_bf16_mock.reset_mock()
+            xf1, xs1 = self._fake_quant_fp32(x1)
+            self.assertIs(lin_out.forward_quantized(xf1, xs1, out=pre1), pre1)
+            smallm_fp8_mock.assert_called_once()
+            self.assertEqual(smallm_fp8_mock.call_args.kwargs["plan"].kind, "gemv_u4")
+
+            # 2. (5120, 1536) M=2 skips mc1: out=None -> FlashInfer; out!=None -> fi_runner directly.
+            smallm_fp8_mock.reset_mock()
+            x2 = torch.empty((2, 1536), dtype=torch.bfloat16, device=self.device)
+            lin_out(x2)
+            fi_out.assert_called_once_with(x2)
+            pre2 = torch.empty((2, 5120), dtype=torch.bfloat16, device=self.device)
+            with mock.patch(
+                "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear._get_fi_dummy_workspace",
+                return_value=torch.empty(1, dtype=torch.uint8, device=self.device),
+            ):
+                self.assertIs(lin_out(x2, out=pre2), pre2)
+            fi_out._fi_runner.run_gemm.assert_called_once()
+            dg_out.assert_not_called()
+
+            # 3. (3584, 5120) M=48 routes to DeepGEMM (preference override).
+            x48 = torch.empty((48, 5120), dtype=torch.bfloat16, device=self.device)
+            lin_qkvg(x48)
+            dg_qkvg.assert_called_once_with(x48, out=None, input_scales=None)
+
+            # 4. scale_ue8m0=True bypasses smallm path.
+            smallm_fp8_mock.reset_mock()
+            lin_out.scale_ue8m0 = True
+            lin_out(x1)
+            gemv_bf16_mock.assert_not_called()
+            smallm_fp8_mock.assert_not_called()
+            lin_out.scale_ue8m0 = False
+
+            # 5. forward_silu_and_mul_quantized routes M<=160 and falls back at M=161.
+            gu8 = torch.empty((8, 2 * 4352), dtype=torch.bfloat16, device=self.device)
+            gu161 = torch.empty(
+                (161, 2 * 4352), dtype=torch.bfloat16, device=self.device
+            )
+            with mock.patch(
+                "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear._fused_silu_mul_quant_fp8_op",
+                side_effect=lambda gu, eps, u8: self._fake_quant_fp32(gu[:, :4352]),
+            ) as silu_mock:
+                lin_down.forward_silu_and_mul_quantized(gu8)
+                silu_mock.assert_called_once()
+                dg_down.forward_silu_and_mul_quantized.reset_mock()
+                lin_down.forward_silu_and_mul_quantized(gu161)
+                dg_down.forward_silu_and_mul_quantized.assert_called_once_with(gu161)
+
+            # 6. Invalid out buffers raise ValueError even when smallm=1.
+            with self.assertRaisesRegex(ValueError, "shape"):
+                lin_out(
+                    x1,
+                    out=torch.empty(
+                        (1, 5121), dtype=torch.bfloat16, device=self.device
+                    ),
+                )
+            with self.assertRaisesRegex(ValueError, "dtype"):
+                lin_out(
+                    x1,
+                    out=torch.empty((1, 5120), dtype=torch.float32, device=self.device),
+                )
+            bad_nc = torch.empty(
+                (5120, 2), dtype=torch.bfloat16, device=self.device
+            ).t()
+            with self.assertRaisesRegex(ValueError, "contiguous"):
+                lin_out(x2, out=bad_nc)
+
+    def test_qwen35_shapes_parity_and_out_bias(self):
+        if not self.can_run_smallm_cuda:
+            self.skipTest("Requires SM90 CUDA with FP32 block scales and NVRTC headers")
+        sample_ms = (1, 2, 3, 4, 8, 16, 20, 24, 32, 40, 48, 56, 64, 80, 120, 160)
+        bias_ms = (1, 32, 80, 160)
+
+        for n, k in self._QWEN35_SHAPES:
+            torch.manual_seed(77)
+            bias_1d = (
+                torch.randn((n,), dtype=torch.bfloat16, device=self.device) * 0.25
+            )
+            bias_2d = bias_1d.unsqueeze(0).contiguous()
+            lin_nb, w_nb = self._make_layer(n, k, bias=None, seed=101)
+            lin_b1, w_b1 = self._make_layer(n, k, bias=bias_1d, seed=102)
+            lin_b2, w_b2 = self._make_layer(n, k, bias=bias_2d, seed=103)
+
+            for m in sample_ms:
+                with self.subTest(n=n, k=k, m=m):
+                    x = torch.randn(
+                        (m, k), dtype=torch.bfloat16, device=self.device
+                    )
+                    xf, xs = sgl_per_token_group_quant_fp8(
+                        x,
+                        group_size=128,
+                        eps=1e-4,
+                        column_major_scales=True,
+                        scale_tma_aligned=True,
+                        scale_ue8m0=False,
+                    )
+                    ref = (x.float() @ w_nb.float().t()).to(torch.bfloat16)
+                    out1 = torch.empty(
+                        (m, n), dtype=torch.bfloat16, device=self.device
+                    )
+                    out2 = torch.empty(
+                        (m, n), dtype=torch.bfloat16, device=self.device
+                    )
+                    ret1 = lin_nb(x, out=out1)
+                    ret2 = lin_nb.forward_quantized(xf, xs, out=out2)
+                    self.assertIs(ret1, out1)
+                    self.assertIs(ret2, out2)
+                    for got, mode in (
+                        (lin_nb(x), "bf16"),
+                        (lin_nb.forward_quantized(xf, xs), "fp8"),
+                        (ret1, "bf16_out"),
+                        (ret2, "fp8_out"),
+                    ):
+                        self._assert_parity(got, ref, f"{n}x{k} M={m} {mode}")
+
+                    if m in bias_ms:
+                        ref_b1 = (
+                            x.float() @ w_b1.float().t() + bias_1d.float()
+                        ).to(torch.bfloat16)
+                        ref_b2 = (
+                            x.float() @ w_b2.float().t() + bias_2d.float()
+                        ).to(torch.bfloat16)
+                        out_b = torch.empty(
+                            (m, n), dtype=torch.bfloat16, device=self.device
+                        )
+                        self._assert_parity(
+                            lin_b1(x), ref_b1, f"{n}x{k} M={m} b1_bf16"
+                        )
+                        self._assert_parity(
+                            lin_b1.forward_quantized(xf, xs, out=out_b),
+                            ref_b1,
+                            f"{n}x{k} M={m} b1_fp8_out",
+                        )
+                        self._assert_parity(
+                            lin_b2(x), ref_b2, f"{n}x{k} M={m} b2_bf16"
+                        )
+                        self._assert_parity(
+                            lin_b2.forward_quantized(xf, xs),
+                            ref_b2,
+                            f"{n}x{k} M={m} b2_fp8",
+                        )
+
+    def test_dense_mlp_fused_silu_quant_parity(self):
+        if not self.can_run_smallm_cuda:
+            self.skipTest("Requires SM90 CUDA with FP32 block scales and NVRTC headers")
+        n, k = 5120, 4352
+        linear, w_deq = self._make_layer(n, k, bias=None, seed=55)
+        gu8 = torch.randn((8, 2 * k), dtype=torch.bfloat16, device=self.device)
+        with mock.patch(
+            "rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear._fused_silu_mul_quant_fp8_op",
+            None,
+        ):
+            self.assertIsNone(linear.forward_silu_and_mul_quantized(gu8))
+
+        empty_gu = torch.empty((0, 2 * k), dtype=torch.bfloat16, device=self.device)
+        self.assertEqual(
+            tuple(linear.forward_silu_and_mul_quantized(empty_gu).shape), (0, n)
+        )
+        over_gu = torch.randn(
+            (161, 2 * k), dtype=torch.bfloat16, device=self.device
+        )
+        self.assertFalse(linear._can_use_sm90_smallm_fused_silu_quant(over_gu))
+        over_out = linear.forward_silu_and_mul_quantized(over_gu)
+        self.assertIsNotNone(over_out)
+        over_act = (
+            torch.nn.functional.silu(over_gu[:, :k].float())
+            * over_gu[:, k:].float()
+        )
+        over_ref = (over_act @ w_deq.float().t()).to(torch.bfloat16)
+        self._assert_parity(over_out, over_ref, "silu_quant M=161 fallback")
+
+        for m in (1, 8, 24, 32, 40, 80, 120, 160):
+            with self.subTest(m=m):
+                gu = torch.randn(
+                    (m, 2 * k), dtype=torch.bfloat16, device=self.device
+                )
+                act_ref = (
+                    torch.nn.functional.silu(gu[:, :k].float()) * gu[:, k:].float()
+                )
+                ref = (act_ref @ w_deq.float().t()).to(torch.bfloat16)
+                self.assertTrue(linear._can_use_sm90_smallm_fused_silu_quant(gu))
+                out = linear.forward_silu_and_mul_quantized(gu)
+                self.assertIsNotNone(out)
+                self._assert_parity(out, ref, f"silu_quant M={m}")
+
+    def _run_cudagraph_multi_replay_case(
+        self, linear, n: int, k: int, m: int, use_out: bool
+    ):
+        x = torch.randn((m, k), dtype=torch.bfloat16, device=self.device)
+        pre_out = (
+            torch.empty((m, n), dtype=torch.bfloat16, device=self.device)
+            if use_out
+            else None
+        )
+        for _ in range(3):
+            _ = linear(x, out=pre_out)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            cg_out = linear(x, out=pre_out)
+        torch.cuda.synchronize()
+        if use_out:
+            self.assertIs(cg_out, pre_out)
+        for step in range(3):
+            x.copy_(torch.randn((m, k), dtype=torch.bfloat16, device=self.device))
+            g.replay()
+            torch.cuda.synchronize()
+            eager = linear(x)
+            self.assertLess(
+                calc_diff(cg_out, eager),
+                1e-5,
+                f"CG replay mismatch {n}x{k} m={m} step={step}",
+            )
+
+    def test_cudagraph_capture_and_multi_replay(self):
+        if not self.can_run_smallm_cuda:
+            self.skipTest("Requires SM90 CUDA with FP32 block scales and NVRTC headers")
+        cases = (
+            (8704, 5120, (1, 16, 32, 80, 160)),
+            (5120, 4352, (1, 32, 40, 80, 160)),
+            (5120, 1536, (1, 2, 16, 32, 80)),
+            (3584, 5120, (1, 16, 40, 48)),
+            (5120, 10240, (1, 24, 32, 80, 160)),
+        )
+        for n, k, ms in cases:
+            bias_1d = (
+                torch.randn((n,), dtype=torch.bfloat16, device=self.device)
+                * 0.25
+            )
+            linear, _ = self._make_layer(n, k, bias=bias_1d, seed=303)
+            for m in ms:
+                for use_out in (False, True):
+                    with self.subTest(n=n, k=k, m=m, use_out=use_out):
+                        self._run_cudagraph_multi_replay_case(
+                            linear, n, k, m, use_out
+                        )
 
 
 CudaFp8DeepGEMMLinearTestBase = CudaFp8GEMMLinearTestBase

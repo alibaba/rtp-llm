@@ -12,6 +12,7 @@ from librtp_compute_ops import LayerKVCache, PyAttentionInputs, get_scalar_type
 from rtp_llm.ops.attention_input_utils import select_prefill_position_ids
 from libth_transformer_config import (
     AttentionConfigs,
+    KvCacheDataType,
     RopeStyle,
     check_rope_cache,
     get_rope_cache_once,
@@ -92,6 +93,30 @@ class FusedRopeKVCachePrefillOpBase:
         self.attn_configs = attn_configs
         self._graph_rope_cache: Optional[torch.Tensor] = None
         self._graph_padding_offset_zeros: Optional[torch.Tensor] = None
+        self._dummy_scale: Optional[torch.Tensor] = None
+
+    def _get_kv_scale(self, kv_cache: Optional[LayerKVCache]) -> Optional[torch.Tensor]:
+        if kv_cache is None:
+            return None
+        if kv_cache.kv_scale_base is not None:
+            return kv_cache.kv_scale_base
+        if (
+            kv_cache.kv_cache_base.dtype == torch.float8_e4m3fn
+            or self.attn_configs.kv_cache_dtype == KvCacheDataType.FP8
+        ):
+            num_pages = kv_cache.kv_cache_base.shape[0]
+            needed = (
+                2
+                * num_pages
+                * self.attn_configs.kernel_tokens_per_block
+                * self.attn_configs.kv_head_num
+            )
+            if self._dummy_scale is None or self._dummy_scale.numel() < needed:
+                self._dummy_scale = torch.ones(
+                    needed, dtype=torch.float32, device=kv_cache.kv_cache_base.device
+                )
+            return self._dummy_scale
+        return None
 
     def _prepare_graph_rope_cache(self, params: FusedRopeAttnParams) -> None:
         if self.attn_configs.rope_config.style not in (RopeStyle.Base, RopeStyle.Yarn):
@@ -269,7 +294,7 @@ class FusedRopeKVCachePrefillOpBase:
             store_cache=store_cache,
             use_paged_fmha=use_paged_fmha,
             kv_cache=None if kv_cache is None else kv_cache.kv_cache_base,
-            kv_cache_scale=None if kv_cache is None else kv_cache.kv_scale_base,
+            kv_cache_scale=self._get_kv_scale(kv_cache),
             kv_cache_offset=params.kv_cache_offset,
             kv_cache_offset_h=params.kv_cache_offset_h,
             rope_cache=rope_cache_data,
@@ -351,7 +376,10 @@ class FusedRopeKVCacheDecodeOp:
         # defensive and unreachable under normal operation.
         if kv_cache.kv_scale_base is not None:
             return kv_cache.kv_scale_base
-        if kv_cache.kv_cache_base.dtype == torch.float8_e4m3fn:
+        if (
+            kv_cache.kv_cache_base.dtype == torch.float8_e4m3fn
+            or self.attn_configs.kv_cache_dtype == KvCacheDataType.FP8
+        ):
             num_pages = kv_cache.kv_cache_base.shape[0]
             # convert_offset_to_block_array encodes K offset = page*2, V offset = page*2+1,
             # so max offset is 2*num_pages-1 and scale buffer needs 2*num_pages blocks.

@@ -1,5 +1,6 @@
 import logging
 import os
+import sys
 import unittest
 from typing import Optional
 from unittest import mock
@@ -478,7 +479,9 @@ class CudaFp4GEMMLinearTest(unittest.TestCase):
             )
             scale = 1.0 / (448.0 * 6.0 / x_3d.float().abs().nan_to_num().max())
             fp4_linear.input_scale = scale.reshape(1)
-            fp4_linear.alpha = (fp4_linear.input_scale * fp4_linear.weight_scale_2).contiguous()
+            fp4_linear.alpha = (
+                fp4_linear.input_scale * fp4_linear.weight_scale_2
+            ).contiguous()
             fp4_linear.input_scale_inv = (1.0 / fp4_linear.input_scale).contiguous()
 
             out_3d = fp4_linear(x_3d)
@@ -582,9 +585,9 @@ def _quantize_w4a8_mxfp4_mse(
     amax = w_grp.abs().amax(dim=-1)
     ratio = (amax / 6.0).clamp_min(2.0**-126)
     bits = ratio.view(torch.int32)
-    base_exp = (
-        ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
-    ).clamp(1, 254)
+    base_exp = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)).clamp(
+        1, 254
+    )
 
     best_mse = torch.full_like(amax, float("inf"))
     best_exp = base_exp.clone()
@@ -695,9 +698,7 @@ class CudaW4A8Fp4DeepGEMMLinearTest(unittest.TestCase):
                 )
 
             # 3D, M=0, and explicit out buffer
-            x_3d = torch.randn(
-                2, 8, self.k, dtype=torch.bfloat16, device=self.device
-            )
+            x_3d = torch.randn(2, 8, self.k, dtype=torch.bfloat16, device=self.device)
             out_3d = linear(x_3d)
             out_buf = torch.empty(
                 (16, self.n), dtype=torch.bfloat16, device=self.device
@@ -817,9 +818,7 @@ class CudaW4A8Fp4DeepGEMMLinearTest(unittest.TestCase):
         )
         x_buf = torch.randn(32, self.k, dtype=torch.bfloat16, device=self.device)
         out_buf = torch.empty(32, self.n, dtype=torch.bfloat16, device=self.device)
-        gu_buf = torch.randn(
-            32, 2 * self.k, dtype=torch.bfloat16, device=self.device
-        )
+        gu_buf = torch.randn(32, 2 * self.k, dtype=torch.bfloat16, device=self.device)
 
         stream = torch.cuda.Stream(device=self.device)
         with torch.cuda.stream(stream):
@@ -862,9 +861,7 @@ class CudaW4A8Fp4DeepGEMMLinearTest(unittest.TestCase):
         qweight_cpu = self.qweight.cpu().contiguous()
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "test.safetensors")
-            save_file(
-                {"w.weight": qweight_cpu, "w.weight_scale": scale_cpu}, path
-            )
+            save_file({"w.weight": qweight_cpu, "w.weight_scale": scale_cpu}, path)
             try:
                 from fastsafetensors import SafeTensorsFileLoader, SingleGroup
 
@@ -894,12 +891,15 @@ def _split_q_gate(ts, head_num: int, head_dim: int, part: int):
 
 
 class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
-    def _make_load_config(self, tp_size: int = 1, tp_rank: int = 0, exported_device=None):
+    def _make_load_config(
+        self, tp_size: int = 1, tp_rank: int = 0, exported_device=None
+    ):
         from rtp_llm.device.device_base import DeviceBase
         from rtp_llm.model_loader.load_config import LoadConfig
         from rtp_llm.utils.database import BaseDatabase
 
         if exported_device is None:
+
             class _StubDevice(DeviceBase):
                 def __init__(self):
                     pass
@@ -974,7 +974,9 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
                 )
             loaded = QuantizationConfig.load_from_ckpt(tmpdir)
             self.assertIsInstance(loaded, W4a8Mxfp4QuantConfig)
-            self.assertEqual(loaded.exclude_modules, {"lm_head*", "mtp.*", "*in_proj_a*"})
+            self.assertEqual(
+                loaded.exclude_modules, {"lm_head*", "mtp.*", "*in_proj_a*"}
+            )
 
             # Explicit mixed_attention=False overrides full_attention_interval=4 for full modelopt_fp4
             with open(os.path.join(tmpdir, "config.json"), "w") as f:
@@ -986,8 +988,16 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
                             "mixed_attention": False,
                             "config_groups": {
                                 "group_0": {
-                                    "weights": {"num_bits": 4, "type": "float", "group_size": 16},
-                                    "input_activations": {"num_bits": 4, "type": "float", "group_size": 16},
+                                    "weights": {
+                                        "num_bits": 4,
+                                        "type": "float",
+                                        "group_size": 16,
+                                    },
+                                    "input_activations": {
+                                        "num_bits": 4,
+                                        "type": "float",
+                                        "group_size": 16,
+                                    },
                                 }
                             },
                             "ignore": ["mtp.*"],
@@ -1045,9 +1055,17 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
             bits=4,
             group_size=32,
             is_quanted=True,
-            exclude_modules={"lm_head*", "mtp.*", "*in_proj_a*", "*in_proj_b*", "*conv1d*"},
+            exclude_modules={
+                "lm_head*",
+                "mtp.*",
+                "*in_proj_a*",
+                "*in_proj_b*",
+                "*conv1d*",
+            },
         )
-        attn_cfg = AttnConfig(hidden_size=256, size_per_head=64, head_num=4, head_num_kv=2)
+        attn_cfg = AttnConfig(
+            hidden_size=256, size_per_head=64, head_num=4, head_num_kv=2
+        )
         la_raw_cfg = LinearAttentionConfig()
         la_raw_cfg.linear_num_key_heads = 2
         la_raw_cfg.linear_num_value_heads = 4
@@ -1058,9 +1076,9 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
 
         def _make_raw_pair(out_dim, in_dim):
             w = torch.randint(-127, 127, (out_dim, in_dim // 2), dtype=torch.int8)
-            s = torch.randint(120, 134, (out_dim, in_dim // 32), dtype=torch.uint8).view(
-                torch.float8_e8m0fnu
-            )
+            s = torch.randint(
+                120, 134, (out_dim, in_dim // 32), dtype=torch.uint8
+            ).view(torch.float8_e8m0fnu)
             return w, s
 
         tensors = {}
@@ -1114,22 +1132,37 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
         )
         o_src = AttnAtomicWeight(
             W.attn_o_w,
-            [CkptWeightInfo("model.language_model.layers.{i}.self_attn.o_proj.weight", identity)],
+            [
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.self_attn.o_proj.weight", identity
+                )
+            ],
             process_fun=transpose,
             config=attn_cfg,
         )
         qkvz_src = LinearAttnAtomicWeight(
             W.linear_attn_qkvz_w,
             [
-                CkptWeightInfo("model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight", identity),
-                CkptWeightInfo("model.language_model.layers.{i}.linear_attn.in_proj_z.weight", identity),
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight",
+                    identity,
+                ),
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.linear_attn.in_proj_z.weight",
+                    identity,
+                ),
             ],
             identity,
             la_cfg,
         )
         la_out_src = LinearAttnAtomicWeight(
             W.linear_attn_out_w,
-            [CkptWeightInfo("model.language_model.layers.{i}.linear_attn.out_proj.weight", identity)],
+            [
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.linear_attn.out_proj.weight",
+                    identity,
+                )
+            ],
             identity,
             la_cfg,
         )
@@ -1137,17 +1170,32 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
             [
                 FfnAtomicWeight(
                     W.ffn_w1,
-                    [CkptWeightInfo("model.language_model.layers.{i}.mlp.gate_proj.weight", identity)],
+                    [
+                        CkptWeightInfo(
+                            "model.language_model.layers.{i}.mlp.gate_proj.weight",
+                            identity,
+                        )
+                    ],
                     config=ffn_cfg,
                 ),
                 FfnAtomicWeight(
                     W.ffn_w3,
-                    [CkptWeightInfo("model.language_model.layers.{i}.mlp.up_proj.weight", identity)],
+                    [
+                        CkptWeightInfo(
+                            "model.language_model.layers.{i}.mlp.up_proj.weight",
+                            identity,
+                        )
+                    ],
                     config=ffn_cfg,
                 ),
                 FfnAtomicWeight(
                     W.ffn_w2,
-                    [CkptWeightInfo("model.language_model.layers.{i}.mlp.down_proj.weight", identity)],
+                    [
+                        CkptWeightInfo(
+                            "model.language_model.layers.{i}.mlp.down_proj.weight",
+                            identity,
+                        )
+                    ],
                     config=ffn_cfg,
                 ),
             ],
@@ -1157,7 +1205,12 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
         # Verify excluded weights stay raw AtomicWeight
         excluded_ba = LinearAttnAtomicWeight(
             W.linear_attn_ba_w,
-            [CkptWeightInfo("model.language_model.layers.{i}.linear_attn.in_proj_b.weight", identity)],
+            [
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.linear_attn.in_proj_b.weight",
+                    identity,
+                )
+            ],
             identity,
             la_cfg,
         )
@@ -1253,8 +1306,12 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
             def get_database(self):
                 return None
 
-        qc = ModelOptFp4Config(bits=4, group_size=16, is_quanted=True, mixed_attention=False)
-        attn_cfg = AttnConfig(hidden_size=256, size_per_head=64, head_num=4, head_num_kv=2)
+        qc = ModelOptFp4Config(
+            bits=4, group_size=16, is_quanted=True, mixed_attention=False
+        )
+        attn_cfg = AttnConfig(
+            hidden_size=256, size_per_head=64, head_num=4, head_num_kv=2
+        )
         la_raw_cfg = LinearAttentionConfig()
         la_raw_cfg.linear_num_key_heads = 2
         la_raw_cfg.linear_num_value_heads = 4
@@ -1276,7 +1333,9 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
             "model.language_model.layers.0.mlp.up_proj": (512, 256),
             "model.language_model.layers.0.mlp.down_proj": (256, 384),
         }.items():
-            tensors[key + ".weight"] = torch.randint(0, 255, (od, idim // 2), dtype=torch.uint8)
+            tensors[key + ".weight"] = torch.randint(
+                0, 255, (od, idim // 2), dtype=torch.uint8
+            )
             tensors[key + ".weight_scale"] = torch.ones(
                 (od, idim // 16), dtype=torch.float32
             ).to(torch.float8_e4m3fn)
@@ -1315,15 +1374,26 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
         qkvz_src = LinearAttnAtomicWeight(
             W.linear_attn_qkvz_w,
             [
-                CkptWeightInfo("model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight", identity),
-                CkptWeightInfo("model.language_model.layers.{i}.linear_attn.in_proj_z.weight", identity),
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.linear_attn.in_proj_qkv.weight",
+                    identity,
+                ),
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.linear_attn.in_proj_z.weight",
+                    identity,
+                ),
             ],
             identity,
             la_cfg,
         )
         la_out_src = LinearAttnAtomicWeight(
             W.linear_attn_out_w,
-            [CkptWeightInfo("model.language_model.layers.{i}.linear_attn.out_proj.weight", identity)],
+            [
+                CkptWeightInfo(
+                    "model.language_model.layers.{i}.linear_attn.out_proj.weight",
+                    identity,
+                )
+            ],
             identity,
             la_cfg,
         )
@@ -1331,17 +1401,32 @@ class Qwen35Fp4WeightAndConfigTest(unittest.TestCase):
             [
                 FfnAtomicWeight(
                     W.ffn_w1,
-                    [CkptWeightInfo("model.language_model.layers.{i}.mlp.gate_proj.weight", identity)],
+                    [
+                        CkptWeightInfo(
+                            "model.language_model.layers.{i}.mlp.gate_proj.weight",
+                            identity,
+                        )
+                    ],
                     config=ffn_cfg,
                 ),
                 FfnAtomicWeight(
                     W.ffn_w3,
-                    [CkptWeightInfo("model.language_model.layers.{i}.mlp.up_proj.weight", identity)],
+                    [
+                        CkptWeightInfo(
+                            "model.language_model.layers.{i}.mlp.up_proj.weight",
+                            identity,
+                        )
+                    ],
                     config=ffn_cfg,
                 ),
                 FfnAtomicWeight(
                     W.ffn_w2,
-                    [CkptWeightInfo("model.language_model.layers.{i}.mlp.down_proj.weight", identity)],
+                    [
+                        CkptWeightInfo(
+                            "model.language_model.layers.{i}.mlp.down_proj.weight",
+                            identity,
+                        )
+                    ],
                     config=ffn_cfg,
                 ),
             ],
@@ -1633,6 +1718,7 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
         torch.testing.assert_close(y_hyb_fused, y_hyb_ref, atol=8e-2, rtol=8e-2)
 
     def test_qwen3_next_nvfp4_fused_resnorm_wiring_and_cuda_graph(self):
+        import rtp_llm.models_py.modules.factory.linear.impl.cuda.fp4_linear as fp4_mod
         from rtp_llm.config.model_config import ModelConfig
         from rtp_llm.models_py.model_desc.qwen3_next import (
             Qwen3NextAttention,
@@ -1642,7 +1728,6 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
         from rtp_llm.models_py.modules.base.cuda.norm import RMSResNorm
         from rtp_llm.ops import HWKernelConfig, ParallelismConfig
         from rtp_llm.utils.model_weight import W
-        import rtp_llm.models_py.modules.factory.linear.impl.cuda.fp4_linear as fp4_mod
 
         k = 512
         par = ParallelismConfig()
@@ -1935,6 +2020,10 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
             torch.testing.assert_close(y_cap, y_eager, atol=0.0, rtol=0.0)
             torch.testing.assert_close(r_live, r_eager, atol=0.0, rtol=0.0)
 
+    @unittest.skipUnless(
+        "--bench-only" in sys.argv,
+        "manual microbenchmark (pass --bench-only)",
+    )
     def test_sm103_fused_vs_unfused_nvfp4_microbench(self):
         from rtp_llm.models_py.kernels.cuda.fp4_kernel import (
             rms_res_norm_scaled_fp4_quant_wrapper,
@@ -2003,7 +2092,7 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
                 f"speedup={t_norm_unfused / max(t_norm_fused, 1e-3):.2f}x"
             )
 
-        # End-to-end DenseMLP + RMSResNorm benchmark (Qwen3.8-27B dims: 5120 -> 17408 -> 5120)
+        # End-to-end DenseMLP + RMSResNorm benchmark (Qwen3.5-27B dims: 5120 -> 17408 -> 5120)
         par = ParallelismConfig()
         par.tp_size = 1
         par.tp_rank = 0
@@ -2101,9 +2190,18 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
         hw_unfused = HWKernelConfig()
         hw_unfused.enable_fuse_kernels = False
 
-        w_gate = torch.randn(k_inter, k_hidden, dtype=torch.bfloat16, device=self.device) * 0.05
-        w_up = torch.randn(k_inter, k_hidden, dtype=torch.bfloat16, device=self.device) * 0.05
-        w_down = torch.randn(k_hidden, k_inter, dtype=torch.bfloat16, device=self.device) * 0.05
+        w_gate = (
+            torch.randn(k_inter, k_hidden, dtype=torch.bfloat16, device=self.device)
+            * 0.05
+        )
+        w_up = (
+            torch.randn(k_inter, k_hidden, dtype=torch.bfloat16, device=self.device)
+            * 0.05
+        )
+        w_down = (
+            torch.randn(k_hidden, k_inter, dtype=torch.bfloat16, device=self.device)
+            * 0.05
+        )
         w13_bf16 = torch.cat([w_gate, w_up], dim=0)
 
         w13_h_p, w13_h_s, w13_h_s2, w13_h_is = self._quantize_linear_params(
@@ -2128,7 +2226,11 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
         self.assertFalse(resolve_nvfp4_hadamard_16(qc_plain, "gate_up"))
         self.assertFalse(resolve_nvfp4_hadamard_16(qc_plain, "down_proj"))
         mlp_plain = DenseMLP(
-            ActivationType.Swiglu, par, dict(weights), qc_plain, hw_kernel_config=hw_fused
+            ActivationType.Swiglu,
+            par,
+            dict(weights),
+            qc_plain,
+            hw_kernel_config=hw_fused,
         )
         self.assertFalse(mlp_plain.nvfp4_hadamard_16)
         self.assertFalse(mlp_plain.up_proj.hadamard_16)
@@ -2145,7 +2247,9 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
         self.assertTrue(mlp_gu.up_proj.hadamard_16)
         self.assertFalse(mlp_gu.down_proj.hadamard_16)
         self.assertIsNone(
-            getattr(DEFAULT_MODELOPT_FP4_QUANT_CONFIG, "nvfp4_hadamard_block_size", None)
+            getattr(
+                DEFAULT_MODELOPT_FP4_QUANT_CONFIG, "nvfp4_hadamard_block_size", None
+            )
         )
 
         # 3. FullMLP H16 metadata hydrated from config.json
@@ -2185,7 +2289,9 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
         self.assertTrue(mlp_full.down_proj.hadamard_16)
 
         # 4. End-to-end RMSResNorm + DenseMLP parity vs BF16 reference (fused and unfused)
-        norm_w = (torch.randn(k_hidden, dtype=torch.bfloat16, device=self.device) * 0.1) + 1.0
+        norm_w = (
+            torch.randn(k_hidden, dtype=torch.bfloat16, device=self.device) * 0.1
+        ) + 1.0
         norm = RMSResNorm(norm_w, eps=1e-6, hadamard_16=mlp_full.nvfp4_hadamard_16)
 
         for m in (1, 8, 64, 512):
@@ -2209,14 +2315,16 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
                 enable_fusion=True,
             )
             norm_plain = RMSResNorm(norm_w, eps=1e-6, hadamard_16=False)
-            y_unfused, r_unfused = Qwen3NextDecoderLayer._forward_with_fused_resnorm_quant(
-                norm_plain,
-                mlp_full_unfused,
-                x_in.clone(),
-                res_in.clone(),
-                lambda q, s: mlp_full_unfused.forward_quantized_input(q, s),
-                lambda t: mlp_full_unfused(t),
-                enable_fusion=False,
+            y_unfused, r_unfused = (
+                Qwen3NextDecoderLayer._forward_with_fused_resnorm_quant(
+                    norm_plain,
+                    mlp_full_unfused,
+                    x_in.clone(),
+                    res_in.clone(),
+                    lambda q, s: mlp_full_unfused.forward_quantized_input(q, s),
+                    lambda t: mlp_full_unfused(t),
+                    enable_fusion=False,
+                )
             )
             cos_fused = F.cosine_similarity(
                 y_fused.float().reshape(-1), out_ref.float().reshape(-1), dim=0
@@ -2286,4 +2394,6 @@ class TestCudaFp4FusedKernels(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if "--bench-only" in sys.argv:
+        sys.argv = [a for a in sys.argv if a != "--bench-only"]
     unittest.main()

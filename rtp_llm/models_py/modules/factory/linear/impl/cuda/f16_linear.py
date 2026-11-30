@@ -6,7 +6,7 @@ import torch
 from torch.nn import functional as F
 
 from rtp_llm.models_py.modules.factory.linear import LinearBase
-from rtp_llm.models_py.utils.arch import get_sm, is_cuda
+from rtp_llm.models_py.utils.arch import get_sm, is_cuda, is_sm90
 from rtp_llm.ops import HWKernelConfig
 
 if is_cuda():
@@ -16,6 +16,7 @@ if is_cuda():
         _skinny_bf16_gemm = None
 else:
     _skinny_bf16_gemm = None
+
 
 class CudaF16Linear(LinearBase):
     """CUDA F16 (non-quantized) Linear"""
@@ -85,5 +86,7 @@ class CudaF16Linear(LinearBase):
             and not input.requires_grad
             and not self.weight.requires_grad
         ):
+            if is_sm90(self.weight.device):
+                return _skinny_bf16_gemm(input, self.weight, 1)
             return _skinny_bf16_gemm(input, self.weight)
         return F.linear(input, self.weight, self.bias)

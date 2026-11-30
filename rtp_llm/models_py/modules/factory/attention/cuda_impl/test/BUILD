@@ -206,6 +206,20 @@ flashinfer_attention_tests = [
 ]
 
 py_test(
+    name = "sm90_fp8_prefill_fmha_test",
+    srcs = ["sm90_fp8_prefill_fmha_test.py"],
+    main = "sm90_fp8_prefill_fmha_test.py",
+    deps = flashinfer_test_deps,
+    env = {"GPU_COUNT": "1"},
+    tags = ["H20_CU13"],
+    exec_properties = {
+        "gpu": "H20_CU13",
+        "gpu_count": "1",
+    },
+    target_compatible_with = CUDA13_X86_ONLY,
+)
+
+py_test(
     name = "test_xqa",
     srcs = [
         "attention_ref.py",

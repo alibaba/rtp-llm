@@ -1253,7 +1253,7 @@ class FusedRopeFp8KvCacheTest(TestCase):
         set_seed(2026)
 
     @staticmethod
-    def _make_qwen38_attn_config(
+    def _make_qwen35_attn_config(
         dtype: torch.dtype = torch.bfloat16,
         style: RopeStyle = RopeStyle.Mrope,
         max_seq_len: int = 8192,
@@ -1327,7 +1327,7 @@ class FusedRopeFp8KvCacheTest(TestCase):
                 uniform_q,
             ) in mode_specs.items():
                 with self.subTest(dtype=dtype, mode=mode):
-                    config = self._make_qwen38_attn_config(
+                    config = self._make_qwen35_attn_config(
                         dtype=dtype, style=style, max_seq_len=max_seq
                     )
                     num_pages = 32
@@ -1531,7 +1531,7 @@ class FusedRopeFp8KvCacheTest(TestCase):
                     )
 
     def test_trtllm_impl_fused_rope_fp8_end_to_end_and_cuda_graph(self):
-        config = self._make_qwen38_attn_config(
+        config = self._make_qwen35_attn_config(
             dtype=torch.bfloat16, style=RopeStyle.Mrope, max_seq_len=2048
         )
         num_pages = 32
@@ -2211,6 +2211,31 @@ class FlashInferTRTLLMSupportAndPrepareSyncTest(TestCase):
         self.assertEqual(params.max_seq_len, 205)
         torch.testing.assert_close(
             params.seq_lens.cpu(), torch.tensor([105, 205], dtype=torch.int32)
+        )
+
+    def test_decode_op_prepare_bs1_both_cuda_inputs(self):
+        config = self._make_config()
+        decode_op = FlashInferTRTLLMDecodeOp(config)
+        attn_inputs = PyAttentionInputs()
+        attn_inputs.is_prefill = True
+        attn_inputs.is_target_verify = True
+        attn_inputs.input_lengths = torch.tensor(
+            [4], dtype=torch.int32, device=self.device
+        )
+        attn_inputs.prefix_lengths = torch.tensor(
+            [100], dtype=torch.int32, device=self.device
+        )
+        attn_inputs.kv_cache_kernel_block_id_device = torch.zeros(
+            (1, 4), dtype=torch.int32, device=self.device
+        )
+        with patch.object(trtllm_gen, "is_blackwell", return_value=True), patch.object(
+            trtllm_gen, "is_sm12x", return_value=False
+        ):
+            self.assertTrue(decode_op.support(attn_inputs))
+            params = decode_op.prepare(attn_inputs)
+        self.assertEqual(params.max_seq_len, 104)
+        torch.testing.assert_close(
+            params.seq_lens.cpu(), torch.tensor([104], dtype=torch.int32)
         )
 
     def test_support_and_prepare_handle_inference_mode_tensors(self):
