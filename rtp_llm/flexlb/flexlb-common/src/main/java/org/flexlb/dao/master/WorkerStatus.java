@@ -381,11 +381,15 @@ public class WorkerStatus {
 
     /** Check whether this generation can accept new work with its current applied status. */
     public boolean hasFreshSchedulingStatus(long nowUs) {
-        long maximumAgeUs = statusFreshnessUs;
-        long appliedUs = lastStatusAppliedUs;
-        return !healthRetirementClaimed
+        return !healthRetirementClaimed && !reportedDead && hasRecentAppliedStatus(nowUs);
+    }
+
+    /** Distinguish an active generation awaiting a fresh status from a worker going away. */
+    public boolean isSchedulingStatusStale(long nowUs) {
+        return !retiring
+                && !healthRetirementClaimed
                 && !reportedDead
-                && (maximumAgeUs == 0L || (appliedUs != 0L && nowUs - appliedUs <= maximumAgeUs));
+                && !hasRecentAppliedStatus(nowUs);
     }
 
     /** Keep at most one queued or running state application per generation. */
@@ -675,6 +679,12 @@ public class WorkerStatus {
                 + ", pollHealth="
                 + pollHealth.get()
                 + '}';
+    }
+
+    private boolean hasRecentAppliedStatus(long nowUs) {
+        long maximumAgeUs = statusFreshnessUs;
+        long appliedUs = lastStatusAppliedUs;
+        return maximumAgeUs == 0L || (appliedUs != 0L && nowUs - appliedUs <= maximumAgeUs);
     }
 
     private static long estimateVitLoad(

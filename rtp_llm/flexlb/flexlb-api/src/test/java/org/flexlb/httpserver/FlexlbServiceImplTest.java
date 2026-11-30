@@ -268,7 +268,7 @@ class FlexlbServiceImplTest {
     }
 
     @Test
-    void scheduleKeepsOriginalNumericIdWhenStringIdDiffers() {
+    void nonBatchScheduleKeepsIdsWithoutRetainingGenerateInput() {
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         when(routeService.route(any()))
                 .thenReturn(
@@ -280,8 +280,7 @@ class FlexlbServiceImplTest {
                 FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
                         .setRequestId(123)
                         .setRequestIdStr("007")
-                        .addScheduleRoles(
-                                FlexlbScheduleProtocol.ScheduleRolePB.SCHEDULE_ROLE_ENCODER)
+                        .setGenerateInput(ByteString.copyFromUtf8("ignored in NON_BATCH"))
                         .build(),
                 mock(StreamObserver.class));
 
@@ -289,6 +288,7 @@ class FlexlbServiceImplTest {
         verify(routeService).route(context.capture());
         assertEquals("007", context.getValue().getRequestId());
         assertEquals(123L, context.getValue().getOriginalNumericRequestId());
+        assertNull(context.getValue().getGenerateInputPb());
     }
 
     @ParameterizedTest
@@ -2107,12 +2107,25 @@ class FlexlbServiceImplTest {
             verify(serverLatencyRecorder, never()).recordCompletion(any(), anyLong());
             verify(engineHealthReporter, never()).reportRequestPayload(any());
 
-            // The interceptor owns the span lifecycle; nothing is exported yet.
-            assertEquals(0, exporter.spans.size());
+            // The interceptor still owns the Schedule server span.
+            assertEquals(
+                    0,
+                    exporter.spans.stream()
+                            .filter(
+                                    data ->
+                                            data.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .count());
             org.flexlb.telemetry.FlexlbTrace.finish(serverSpan, null);
 
-            assertEquals(1, exporter.spans.size());
-            io.opentelemetry.sdk.trace.data.SpanData span = exporter.spans.get(0);
+            io.opentelemetry.sdk.trace.data.SpanData span =
+                    exporter.spans.stream()
+                            .filter(
+                                    candidate ->
+                                            candidate.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .findFirst()
+                            .orElseThrow();
             assertEquals(
                     io.opentelemetry.api.trace.StatusCode.ERROR, span.getStatus().getStatusCode());
             assertEquals(
@@ -2125,7 +2138,15 @@ class FlexlbServiceImplTest {
                             .get(
                                     io.opentelemetry.api.common.AttributeKey.longKey(
                                             "flexlb.schedule.code")));
-            assertTrue(span.getEvents().isEmpty());
+            assertEquals(
+                    List.of("flexlb.request.received", "flexlb.response.ready"),
+                    span.getEvents().stream().map(event -> event.getName()).toList());
+            assertFalse(
+                    exporter.spans.stream()
+                            .anyMatch(
+                                    data ->
+                                            data.getName()
+                                                    .equals("rtp_llm.flexlb.request.received")));
         } finally {
             org.flexlb.telemetry.FlexlbTrace.configure(null, "");
             sdk.close();
@@ -2142,7 +2163,11 @@ class FlexlbServiceImplTest {
                                 io.opentelemetry.sdk.trace.export.SimpleSpanProcessor.create(
                                         exporter))
                         .build()) {
-            var span = provider.get("test").spanBuilder("schedule").startSpan();
+            var span =
+                    provider.get("test")
+                            .spanBuilder("schedule")
+                            .setSpanKind(io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .startSpan();
             when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(true);
             when(lbStatusConsistencyService.isMaster()).thenReturn(false);
             when(grpcForwarder.forwardScheduleToMaster(any()))
@@ -2163,8 +2188,14 @@ class FlexlbServiceImplTest {
                                                     .build(),
                                             mock(StreamObserver.class)));
             org.flexlb.telemetry.FlexlbTrace.finishWithGrpcStatus(span, "OK", 0, true);
-            assertEquals(1, exporter.spans.size());
-            var data = exporter.spans.get(0);
+            var data =
+                    exporter.spans.stream()
+                            .filter(
+                                    candidate ->
+                                            candidate.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .findFirst()
+                            .orElseThrow();
             assertEquals(
                     io.opentelemetry.api.trace.StatusCode.ERROR, data.getStatus().getStatusCode());
             assertEquals(
@@ -2177,7 +2208,9 @@ class FlexlbServiceImplTest {
                             .get(
                                     io.opentelemetry.api.common.AttributeKey.longKey(
                                             "flexlb.schedule.code")));
-            assertTrue(data.getEvents().isEmpty());
+            assertFalse(
+                    data.getEvents().stream()
+                            .anyMatch(event -> event.getName().contains("rejected")));
             verify(routeService, never()).route(any());
         }
     }
@@ -2566,8 +2599,14 @@ class FlexlbServiceImplTest {
                                 }
                             })
                     .join();
-            assertEquals(1, exporter.spans.size());
-            var data = exporter.spans.getFirst();
+            var data =
+                    exporter.spans.stream()
+                            .filter(
+                                    candidate ->
+                                            candidate.getKind()
+                                                    == io.opentelemetry.api.trace.SpanKind.SERVER)
+                            .findFirst()
+                            .orElseThrow();
             assertEquals(
                     success
                             ? io.opentelemetry.api.trace.StatusCode.OK

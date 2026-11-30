@@ -138,6 +138,21 @@ class PlacementWaitQueueTest {
     }
 
     @Test
+    void stalePrefillDoesNotConsumeAnAvailablePeersGroupWakeup() {
+        var waitingForA = entry(50);
+        var waitingForGroup = entry(50);
+        queue.park(waitingForA, A, 0);
+        queue.park(waitingForGroup, new PlacementKey(RoleType.PREFILL, "g"), 0);
+
+        queue.capacityChanged(B);
+        assertEquals(List.of(waitingForGroup), drain(2));
+        assertTrue(queue.isWaiting(waitingForA));
+
+        queue.capacityChanged(A);
+        assertEquals(List.of(waitingForA), drain(2));
+    }
+
+    @Test
     void groupEventDoesNotWakeExactEndpointWaiters() {
         var exact = entry(50);
         queue.park(exact, A, 0);

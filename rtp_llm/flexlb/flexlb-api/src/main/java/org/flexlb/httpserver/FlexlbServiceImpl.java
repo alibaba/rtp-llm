@@ -144,6 +144,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         Long interceptedEntryNanos = GrpcServerTimingInterceptor.getNanos();
         serverLatencyRecorder.recordArrival(
                 interceptedEntryNanos != null ? interceptedEntryNanos : System.nanoTime());
+        FlexlbTrace.recordScheduleEvent(entryTraceContext(), "flexlb.request.received");
         AtomicBoolean completionClaimed = new AtomicBoolean(false);
         BalanceContext context = null;
         ScheduleOrigin errorOrigin = ScheduleOrigin.ENTRY_ERROR;
@@ -483,6 +484,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             return;
         }
 
+        context.setGenerateInputPb(null);
         var response = forwardResult.response();
         if (isAdmissionRequest(context)
                 && forwardResult.mayHaveSent()
@@ -927,6 +929,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             // response is the result actually delivered to this caller.
             io.opentelemetry.context.Context traceContext =
                     ctx == null ? entryTraceContext() : ctx.getTraceContext();
+            FlexlbTrace.schedulingEvent(traceContext, "flexlb.response.ready");
             FlexlbTrace.setScheduleAttribute(
                     traceContext, FlexlbTrace.SCHEDULE_CODE, (long) response.getCode());
             FlexlbTrace.setScheduleAttribute(
@@ -941,6 +944,13 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                     } else if (RoleType.DECODE.getCode().equals(server.getRole())) {
                         FlexlbTrace.setScheduleAttribute(
                                 traceContext, FlexlbTrace.DECODE_ADDRESS, address);
+                    } else if (ctx != null
+                            && ctx.getRequest().isVitRouteOnly()
+                            && RoleType.VIT.getCode().equals(server.getRole())) {
+                        FlexlbTrace.setScheduleAttribute(
+                                traceContext,
+                                FlexlbTrace.VIT_ADDRESS,
+                                server.getServerIp() + ":" + server.getGrpcPort());
                     }
                 }
             } else {
@@ -1474,10 +1484,6 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         ctx.setSchedulingMetadata(schedulingMetadata);
         if (!pb.getVitRouteOnly()) {
             requestSchedulerReporter.reportRequest(schedulingMetadata.priority());
-        }
-
-        if (!pb.getGenerateInput().isEmpty()) {
-            ctx.setGenerateInputPb(pb.getGenerateInput());
         }
 
         // Capture gRPC server entry time from interceptor context for delay metric splitting
