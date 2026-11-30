@@ -48,10 +48,12 @@ from rtp_llm.utils.base_model_datatypes import (
     GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED,
     AuxInfo,
     BatchedTerminalOutputs,
+    CacheTiming,
     GenerateConfig,
     GenerateInput,
     GenerateOutput,
     GenerateOutputs,
+    PrefillBatchInfo,
     RoleAddr,
 )
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
@@ -880,6 +882,37 @@ def multimodal_cache_keys(input_py: GenerateInput, resolved_inputs=None) -> list
 # from .utils import trans_tensor
 
 
+def _cache_timing(aux_info, field: str) -> Optional[CacheTiming]:
+    if not aux_info.HasField(field):
+        return None
+    timing = getattr(aux_info, field)
+    return CacheTiming(
+        local_cache_match_us=timing.local_cache_match_us,
+        memory_cache_load_us=timing.memory_cache_load_us,
+        disk_cache_load_us=timing.disk_cache_load_us,
+        remote_cache_match_us=timing.remote_cache_match_us,
+        remote_cache_read_us=timing.remote_cache_read_us,
+        cache_load_wait_us=timing.cache_load_wait_us,
+        cache_join_wait_us=timing.cache_join_wait_us,
+    )
+
+
+def _prefill_batch(aux_info) -> Optional[PrefillBatchInfo]:
+    if not aux_info.HasField("prefill_batch"):
+        return None
+    batch = aux_info.prefill_batch
+    return PrefillBatchInfo(
+        batch_id=batch.batch_id,
+        batch_size=batch.batch_size,
+        input_tokens=batch.input_tokens,
+        hit_tokens=batch.hit_tokens,
+        compute_tokens=batch.compute_tokens,
+        actual_ms=batch.actual_ms,
+        predicted_ms=batch.predicted_ms if batch.HasField("predicted_ms") else None,
+        gap_ms=batch.gap_ms if batch.HasField("gap_ms") else None,
+    )
+
+
 def trans_output(
     input_py: GenerateInput, outputs_pb: GenerateOutputsPB, stream_state: StreamState
 ) -> GenerateOutputs:
@@ -1060,6 +1093,14 @@ def trans_output(
                 cost_time=aux_info_pb.cost_time_us / 1000.0,
                 first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,
                 wait_time=aux_info_pb.wait_time_us / 1000.0,
+                cache_timing=_cache_timing(aux_info_pb, "cache_timing"),
+                prefill_batch=_prefill_batch(aux_info_pb),
+                decode_cache_timing=_cache_timing(aux_info_pb, "decode_cache_timing"),
+                pd_cache_load_time_us=(
+                    aux_info_pb.pd_cache_load_time_us
+                    if aux_info_pb.HasField("pd_cache_load_time_us")
+                    else None
+                ),
                 iter_count=aux_info_pb.iter_count,
                 input_len=aux_info_pb.input_len,
                 prefix_len=aux_info_pb.prefix_len,

@@ -187,6 +187,7 @@ void PrefillGenerateContext::reset() {
     // The gRPC stream keeps a raw pointer to ClientContext; destroy the stream
     // before dropping the atomically published context reference.
     client_stream.reset();
+    stat_info.pd_cache_load_time_us.reset();
     std::atomic_store(&client_context, std::shared_ptr<grpc::ClientContext>());
     grpc_stream_closed             = false;
     last_grpc_stream_closed_status = grpc::Status::OK;

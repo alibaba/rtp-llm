@@ -81,6 +81,7 @@ from rtp_llm.utils.base_model_datatypes import (
     BatchedTerminalOutputs,
     GenerateInput,
     GenerateOutputs,
+    PrefillBatchInfo,
     RequestInfo,
 )
 from rtp_llm.utils.grpc_util import trans_tensor
@@ -1388,6 +1389,36 @@ class ModelRpcClientTest(TestCase):
                     -1 if value is None else value,
                 )
 
+    def test_prefill_batch_preserves_missing_and_zero_predictions(self):
+        input_py = GenerateInput(
+            token_ids=torch.tensor([1, 2], dtype=torch.int32),
+            generate_config=GenerateConfig(aux_info=True),
+            request_id=1,
+            mm_inputs=[],
+        )
+        for predicted, gap in ((None, None), (0.0, 0.25), (1.25, -1.0)):
+            with self.subTest(predicted=predicted):
+                response = GenerateOutputsPB()
+                response.flatten_output.finished.append(True)
+                aux = response.flatten_output.aux_info.add()
+                decoded = trans_output(input_py, response, StreamState())
+                self.assertIsNone(decoded.generate_outputs[0].aux_info.prefill_batch)
+                batch = aux.prefill_batch
+                batch.batch_id = 2**35
+                batch.batch_size = 2
+                batch.input_tokens = 24
+                batch.hit_tokens = 8
+                batch.compute_tokens = 16
+                batch.actual_ms = 0.25
+                if predicted is not None:
+                    batch.predicted_ms = predicted
+                    batch.gap_ms = gap
+                decoded = trans_output(input_py, response, StreamState())
+                self.assertEqual(
+                    decoded.generate_outputs[0].aux_info.prefill_batch,
+                    PrefillBatchInfo(2**35, 2, 24, 8, 16, 0.25, predicted, gap),
+                )
+
     def test_trans_output_preserves_prefill_reuse_and_decode_diagnostics(self):
         for prefill_reuse in (343040, 0):
             for streaming in (True, False):
@@ -1418,6 +1449,12 @@ class ModelRpcClientTest(TestCase):
                     aux.prefill_memory_reuse_len = prefill_reuse
                     aux.decode_total_reuse_len = 347136
                     aux.decode_local_reuse_len = 347136
+                    if prefill_reuse:
+                        aux.cache_timing.memory_cache_load_us = 43
+                        aux.cache_timing.disk_cache_load_us = 57
+                        aux.cache_timing.remote_cache_match_us = 81
+                        aux.decode_cache_timing.remote_cache_read_us = 135
+                        aux.pd_cache_load_time_us = 0
 
                     wire_response = GenerateOutputsPB.FromString(
                         response.SerializeToString()
@@ -1438,6 +1475,18 @@ class ModelRpcClientTest(TestCase):
                     self.assertEqual(actual.decode_total_reuse_len, 347136)
                     self.assertEqual(actual.decode_local_reuse_len, 347136)
                     self.assertEqual(actual.decode_memory_reuse_len, 0)
+                    if prefill_reuse:
+                        self.assertEqual(actual.cache_timing.memory_cache_load_us, 43)
+                        self.assertEqual(actual.cache_timing.disk_cache_load_us, 57)
+                        self.assertEqual(actual.cache_timing.remote_cache_match_us, 81)
+                        self.assertEqual(
+                            actual.decode_cache_timing.remote_cache_read_us, 135
+                        )
+                        self.assertEqual(actual.pd_cache_load_time_us, 0)
+                    else:
+                        self.assertIsNone(actual.cache_timing)
+                        self.assertIsNone(actual.decode_cache_timing)
+                        self.assertIsNone(actual.pd_cache_load_time_us)
 
     def test_trans_output_generation_prefill_cuda_graph_status_compatibility(self):
         input_py = GenerateInput(

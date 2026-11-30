@@ -1,5 +1,6 @@
 """CED bounded replay over main P/D routing with CP2 prefill and TP2 decode."""
 
+import json
 import logging
 import re
 import unittest
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from rtp_llm.server.host_service import EndPoint, GroupEndPoint, ServiceRoute
 from rtp_llm.test.smoke import deepseek_v41_contract_test as contract
+from rtp_llm.test.smoke.cache_timing_checks import check_pd_cache_timing_stream
 from rtp_llm.test.utils.device_resource import get_gpu_ids
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 
@@ -147,6 +149,60 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
         self.assertTrue(
             any(int(before) > int(after) for before, after in compactions),
             f"No actual bounded CED row reduction observed on CP{self.prefill_cp_size} prefill",
+        )
+        # This request enters at prefill, so only decode is selected by the router.
+        self.assert_streaming_cache_timing(required_roles=("DECODE",))
+
+    def assert_streaming_cache_timing(self, *, required_roles=("PREFILL", "DECODE")):
+        query = {
+            "prompt": self.short_prompt,
+            "yield_generator": True,
+            "generate_config": {
+                "aux_info": True,
+                "can_use_pd_separation": True,
+                "reuse_cache": False,
+                "min_new_tokens": 8,
+                "max_new_tokens": 8,
+                "top_k": 1,
+            },
+        }
+        response = self.session.post(
+            f"http://127.0.0.1:{self.server.port}/", json=query, timeout=600
+        )
+        (self.output_dir / "cache_timing.sse").write_text(response.text)
+        response.raise_for_status()
+        frames = []
+        for line in response.text.splitlines():
+            if line.startswith("data:"):
+                data = line[5:].strip()
+                if data.lower() == "[done]":
+                    break
+                frames.append(json.loads(data))
+        check_pd_cache_timing_stream(frames)
+        prefill = frames[0]["aux_info"]
+        self.assertEqual(prefill["prefill_batch"]["batch_size"], 1)
+        self.assertEqual(prefill["prefill_batch"]["input_tokens"], prefill["input_len"])
+        aux = frames[-1]["aux_info"]
+        required_fields = {
+            "cost_time",
+            "iter_count",
+            "prefix_len",
+            "input_len",
+            "output_len",
+            "pd_sep",
+            "role_addrs",
+            "aux_string",
+            "cache_timing",
+            "decode_cache_timing",
+            "pd_cache_load_time_us",
+        }
+        self.assertEqual(
+            required_fields - aux.keys(), set(), "Missing final aux_info fields"
+        )
+        self.assertEqual(aux["output_len"], query["generate_config"]["max_new_tokens"])
+        self.assertIsInstance(aux["aux_string"], str)
+        self.assertLessEqual(
+            set(required_roles), {addr["role"] for addr in aux["role_addrs"]}
         )
 
 

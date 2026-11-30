@@ -759,6 +759,11 @@ void PrefillRpcServer::remoteLoadCacheEnd(PrefillGenerateContext& prefill_contex
     }
 
     CLIENT_GRPC_RET_IF_ERROR(prefill_context, error_code == ErrorCode::NONE_ERROR, error_code);
+    // Both timestamps come from Decode. Older peers omit them, so keep that distinct from a zero-duration load.
+    if (load_response.start_load_time() > 0 && load_response.load_done_time() >= load_response.start_load_time()) {
+        prefill_context.stat_info.pd_cache_load_time_us =
+            load_response.load_done_time() - load_response.start_load_time();
+    }
     RTP_LLM_LOG_DEBUG("request [%ld] remote load cache done", prefill_context.request_id);
 
     prefill_context.dequeueStreamFromRuntimeMeta();
@@ -833,12 +838,13 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_DEBUG("request [%ld] start to poll remote output", prefill_context.request_id);
     auto&             request_id = prefill_context.request_id;
+    const auto&       stream     = prefill_context.getStream();
     GenerateOutputsPB response;
-    auto              prefill_total_reuse_len  = prefill_context.getStream()->initialReuseLength();
-    auto              prefill_local_reuse_len  = prefill_context.getStream()->localReuseLength();
-    auto              prefill_remote_reuse_len = prefill_context.getStream()->remoteReuseLength();
-    auto              prefill_memory_reuse_len = prefill_context.getStream()->hostReuseLength();
-    auto              prefill_disk_reuse_len   = prefill_context.getStream()->diskReuseLength();
+    auto              prefill_total_reuse_len  = stream->initialReuseLength();
+    auto              prefill_local_reuse_len  = stream->localReuseLength();
+    auto              prefill_remote_reuse_len = stream->remoteReuseLength();
+    auto              prefill_memory_reuse_len = stream->hostReuseLength();
+    auto              prefill_disk_reuse_len   = stream->diskReuseLength();
     // Decode workers do not receive ViT features in PD mode, so preserve the
     // prefill-side media usage metadata when forwarding their responses.
     const auto multimodal_lengths =
@@ -846,9 +852,11 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
     // Decode-side updates use NOT_REQUESTED, so the prefill worker is the
     // authoritative source for this request-level status in PD separation.
     const std::string generation_prefill_cuda_graph_status =
-        generationPrefillCudaGraphStatusString(prefill_context.getStream()->generationPrefillCudaGraphStatus());
+        generationPrefillCudaGraphStatusString(stream->generationPrefillCudaGraphStatus());
 
-    auto first_token_rt_us = prefill_context.getStream()->getTimeInfo().first_token_rt_us;
+    const bool dump_aux_info = stream->generateConfig()->aux_info;
+    const auto cache_timing = dump_aux_info ? QueryConverter::transCacheTiming(stream->cacheTiming()) : CacheTimingPB{};
+    auto       first_token_rt_us = stream->getTimeInfo().first_token_rt_us;
     while (prefill_context.client_stream->Read(&response)) {
         if (prefill_context.isRequestCancelled()) {
             RTP_LLM_LOG_WARNING("request [%ld] cancel by user", request_id);
@@ -861,9 +869,6 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
             RTP_LLM_LOG_ERROR("request [%ld] generate output size is 0", request_id);
             break;
         }
-        for (size_t i = 0; i < response.flatten_output().aux_info_size(); i++) {
-            response.mutable_flatten_output()->mutable_aux_info(i)->set_pd_sep(true);
-        }
         mergeMultimodalLengths(response, multimodal_lengths);
         int64_t cost_time_us = currentTimeUs() - prefill_context.request_begin_time_us;
         for (size_t i = 0; i < response.flatten_output().aux_info_size(); i++) {
@@ -871,6 +876,16 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
             aux_info->set_first_token_cost_time_us(first_token_rt_us);
             aux_info->set_cost_time_us(cost_time_us);
             aux_info->set_generation_prefill_cuda_graph_status(generation_prefill_cuda_graph_status);
+            // Cache timings in the incoming row belong to decode. The prefill worker owns the other diagnostics.
+            aux_info->set_pd_sep(true);
+            aux_info->set_allocated_decode_cache_timing(aux_info->release_cache_timing());
+            if (dump_aux_info) {
+                *aux_info->mutable_cache_timing() = cache_timing;
+            }
+            aux_info->clear_prefill_batch();  // Decode peers can still send the legacy snapshot.
+            if (prefill_context.stat_info.pd_cache_load_time_us) {
+                aux_info->set_pd_cache_load_time_us(*prefill_context.stat_info.pd_cache_load_time_us);
+            }
             mergeCacheReuseInfo(*aux_info,
                                 prefill_total_reuse_len,
                                 prefill_local_reuse_len,

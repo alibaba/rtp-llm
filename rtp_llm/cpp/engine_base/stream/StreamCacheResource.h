@@ -10,6 +10,7 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/engine_base/stream/ResourceContext.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
@@ -125,6 +126,9 @@ public:
     bool enableCacheLookup() const;
     Tier insertTarget() const;
     void reportCacheReuseMetrics();
+    const CacheTiming& cacheTiming() const {
+        return cache_timing_;
+    }
 
     void holdKVCacheForPDSep();
     void releaseKVCacheForPDSep();
@@ -167,6 +171,7 @@ private:
     std::shared_ptr<AsyncContext>    allocator_load_context_;
     std::weak_ptr<AsyncContext>      notified_load_context_;
     RtpLLMCacheReuseMetricsCollector cache_reuse_metrics_;
+    CacheTiming                      cache_timing_;
     int64_t                          malloc_begin_time_us_    = 0;
     int64_t                          load_wait_begin_time_us_ = 0;
 

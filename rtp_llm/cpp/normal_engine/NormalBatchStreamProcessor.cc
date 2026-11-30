@@ -1,6 +1,10 @@
 #include "rtp_llm/cpp/models/Sampler.h"
 #include "rtp_llm/cpp/normal_engine/NormalBatchStreamProcessor.h"
 
+#include "autil/EnvUtil.h"
+#include <cinttypes>
+#include <cmath>
+
 namespace rtp_llm {
 
 NormalBatchStreamProcessor::NormalBatchStreamProcessor(
@@ -48,9 +52,82 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     model_input_gatherer_config_.enable_detail_log       = profiling_debug_logging_config.enable_detail_log;
     model_input_gatherer_config_.enable_model_inputs_log = profiling_debug_logging_config.enable_model_inputs_log;
 
+    if (!warm_up && pd_sep_config.role_type == RoleType::PREFILL) {
+        const auto expression = autil::EnvUtil::getEnv("RTP_LLM_PREFILL_FORMULA");
+        if (!expression.empty()) {
+            prefill_formula_ = PrefillTimeFormula::parse(expression);
+            RTP_LLM_CHECK_WITH_INFO(prefill_formula_.has_value(), "Invalid RTP_LLM_PREFILL_FORMULA");
+        }
+    }
+
     model_input_gatherer_   = std::make_unique<NormalModelInputGatherer>(model_input_gatherer_config_);
     sampler_input_gatherer_ = std::make_unique<NormalSamplerInputGatherer>();
     output_dispatcher_ = std::make_unique<NormalOutputDispatcher>(model_config.output_vocab_ids, async_worker_count);
+}
+
+void NormalBatchStreamProcessor::recordPrefillBatch(const StreamGroups&             streams,
+                                                    RtpLLMExecutorMetricsCollector& metrics) {
+    const auto& contexts = streams.contextStreams();
+    if (model_input_gatherer_config_.role_type != RoleType::PREFILL || model_input_gatherer_config_.warm_up
+        || contexts.empty() || !streams.decodeStreams().empty() || streams.isFakeStream()) {
+        return;
+    }
+    PrefillBatchInfo info;
+    info.batch_id   = ++next_prefill_batch_id_;
+    info.batch_size = contexts.size();
+    info.actual_ms  = metrics.model_forward_us / 1000.0;
+    std::vector<PrefillTimeFormula::Item> items;
+    if (prefill_formula_)
+        items.reserve(contexts.size());
+    for (const auto& stream : contexts) {
+        const PrefillTimeFormula::Item item{stream->seqLength(), stream->prefixLength()};
+        info.input_tokens += item.input_tokens;
+        info.hit_tokens += item.hit_tokens;
+        if (prefill_formula_)
+            items.push_back(item);
+    }
+    info.compute_tokens = info.input_tokens - info.hit_tokens;
+    if (prefill_formula_) {
+        const double predicted = prefill_formula_->predictMs(items);
+        if (std::isfinite(predicted) && predicted >= 0) {
+            info.predicted_ms            = predicted;
+            info.gap_ms                  = info.actual_ms - predicted;
+            metrics.prefill_predicted_ms = predicted;
+        }
+    }
+    for (const auto& stream : contexts) {
+        if (stream->generateConfig()->aux_info)
+            stream->setPrefillBatchInfo(info);
+    }
+    static const bool enabled = autil::EnvUtil::getEnv("RTP_LLM_PREFILL_GAP_LOG", false);
+    if (!enabled)
+        return;
+    if (!info.predicted_ms) {
+        RTP_LLM_LOG_INFO("[prefill_forward] batch_id=%" PRId64 " batch_size=%" PRId64 " compute_tokens=%" PRId64
+                         " actual_ms=%.4f",
+                         info.batch_id,
+                         info.batch_size,
+                         info.compute_tokens,
+                         info.actual_ms);
+        return;
+    }
+    std::string detail;
+    for (const auto& item : items) {
+        if (!detail.empty())
+            detail += ',';
+        detail += std::to_string(item.input_tokens) + ':' + std::to_string(item.hit_tokens);
+    }
+    RTP_LLM_LOG_INFO("[prefill_gap] batch=%zu input_tokens=%" PRId64 " hit_tokens=%" PRId64 " compute_tokens=%" PRId64
+                     " predicted_ms=%.4f actual_ms=%.4f gap_ms=%.4f seq=%s batch_id=%" PRId64,
+                     items.size(),
+                     info.input_tokens,
+                     info.hit_tokens,
+                     info.compute_tokens,
+                     *info.predicted_ms,
+                     info.actual_ms,
+                     *info.gap_ms,
+                     detail.c_str(),
+                     info.batch_id);
 }
 
 absl::Status NormalBatchStreamProcessor::dispatch(const StreamGroups& stream_groups,

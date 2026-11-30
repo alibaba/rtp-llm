@@ -4,6 +4,7 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "kmonitor/client/KMonitorFactory.h"
 #include "rtp_llm/cpp/metrics/KmonParam.h"
+#include <cmath>
 #include <string_view>
 #include <mutex>
 
@@ -510,6 +511,9 @@ bool RtpLLMExecutorMetrics::init(kmonitor::MetricsGroupManager* manager) {
 
     REGISTER_GAUGE_MUTABLE_METRIC(gather_model_input_us_metric, "rtp_llm_gather_model_input_us");
     REGISTER_GAUGE_MUTABLE_METRIC(tp_sync_input_us_metric, "rtp_llm_tp_sync_input_us");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_predicted_ms_metric, "rtp_llm_prefill_predicted_ms");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_actual_ms_metric, "rtp_llm_prefill_actual_ms");
+    REGISTER_GAUGE_MUTABLE_METRIC(prefill_predict_abs_gap_ms_metric, "rtp_llm_prefill_predict_abs_gap_ms");
     REGISTER_GAUGE_MUTABLE_METRIC(model_forward_us_metric, "rtp_llm_model_forward_us");
     REGISTER_GAUGE_MUTABLE_METRIC(sample_input_us_metric, "rtp_llm_sample_input_us");
     REGISTER_GAUGE_MUTABLE_METRIC(dispatch_output_us_metric, "rtp_llm_dispatch_output_us_metric");
@@ -532,6 +536,13 @@ void RtpLLMExecutorMetrics::report(const kmonitor::MetricsTags* tags, RtpLLMExec
     REPORT_GAUGE(gather_model_input_us);
     REPORT_GAUGE(tp_sync_input_us);
     REPORT_GAUGE(model_forward_us);
+    if (collector->prefill_predicted_ms >= 0 && collector->model_forward_us > 0) {
+        const double actual_ms = collector->model_forward_us / 1000.0;
+        REPORT_MUTABLE_METRIC(prefill_predicted_ms_metric, collector->prefill_predicted_ms);
+        REPORT_MUTABLE_METRIC(prefill_actual_ms_metric, actual_ms);
+        const double gap_ms = actual_ms - collector->prefill_predicted_ms;
+        REPORT_MUTABLE_METRIC(prefill_predict_abs_gap_ms_metric, std::abs(gap_ms));
+    }
     REPORT_GAUGE(sample_input_us);
     REPORT_GAUGE(dispatch_output_us);
 }

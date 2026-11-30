@@ -3,13 +3,11 @@
 
 #include <optional>
 
-#include <numeric>
+#include <cstring>
 #include <stdexcept>
 
-#include "RPCPool.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/model_rpc/TensorPbConvert.h"
-#include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
 #include <algorithm>
@@ -427,6 +425,18 @@ void QueryConverter::padAndStackLogprobTensorsToTensorPB(TensorPB*              
     transTensorPB(target_pb, merged.contiguous());
 }
 
+CacheTimingPB QueryConverter::transCacheTiming(const CacheTiming& timing) {
+    CacheTimingPB output;
+    output.set_local_cache_match_us(timing.local_cache_match_us);
+    output.set_memory_cache_load_us(timing.memory_cache_load_us);
+    output.set_disk_cache_load_us(timing.disk_cache_load_us);
+    output.set_remote_cache_match_us(timing.remote_cache_match_us);
+    output.set_remote_cache_read_us(timing.remote_cache_read_us);
+    output.set_cache_load_wait_us(timing.cache_load_wait_us);
+    output.set_cache_join_wait_us(timing.cache_join_wait_us);
+    return output;
+}
+
 void QueryConverter::transResponse(GenerateOutputsPB*     outputs,
                                    const GenerateOutputs* responses,
                                    bool                   dump_aux_info,
@@ -446,6 +456,20 @@ void QueryConverter::transResponse(GenerateOutputsPB*     outputs,
             aux_info->set_cost_time_us(response.aux_info.cost_time_us);
             aux_info->set_first_token_cost_time_us(response.aux_info.first_token_cost_time_us);
             aux_info->set_wait_time_us(response.aux_info.wait_time_us);
+            *aux_info->mutable_cache_timing() = transCacheTiming(response.aux_info.cache_timing);
+            if (const auto& batch = response.aux_info.prefill_batch) {
+                auto* output = aux_info->mutable_prefill_batch();
+                output->set_batch_id(batch->batch_id);
+                output->set_batch_size(batch->batch_size);
+                output->set_input_tokens(batch->input_tokens);
+                output->set_hit_tokens(batch->hit_tokens);
+                output->set_compute_tokens(batch->compute_tokens);
+                output->set_actual_ms(batch->actual_ms);
+                if (batch->predicted_ms)
+                    output->set_predicted_ms(*batch->predicted_ms);
+                if (batch->gap_ms)
+                    output->set_gap_ms(*batch->gap_ms);
+            }
             aux_info->set_iter_count(response.aux_info.iter_count);
             aux_info->set_input_len(response.aux_info.input_len);
             aux_info->set_prefix_len(response.aux_info.prefix_len);

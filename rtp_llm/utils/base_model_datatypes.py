@@ -130,6 +130,33 @@ class GenerateInput:
 
 
 @dataclass
+class CacheTiming:
+    """Request-local cache stage durations in microseconds. Stages may overlap."""
+
+    local_cache_match_us: int = 0
+    memory_cache_load_us: int = 0
+    disk_cache_load_us: int = 0
+    remote_cache_match_us: int = 0
+    remote_cache_read_us: int = 0
+    cache_load_wait_us: int = 0
+    cache_join_wait_us: int = 0
+
+
+@dataclass
+class PrefillBatchInfo:
+    """Worker-local prefill execution that produced this frame."""
+
+    batch_id: int
+    batch_size: int
+    input_tokens: int
+    hit_tokens: int
+    compute_tokens: int
+    actual_ms: float
+    predicted_ms: Optional[float] = None
+    gap_ms: Optional[float] = None
+
+
+@dataclass
 class AuxInfo:
     cost_time: float = 0
     iter_count: int = 0
@@ -174,6 +201,10 @@ class AuxInfo:
 
     role_addrs: List[RoleAddr] = field(default_factory=list)
     aux_string: str = ""
+    cache_timing: Optional[CacheTiming] = None
+    decode_cache_timing: Optional[CacheTiming] = None
+    pd_cache_load_time_us: Optional[int] = None
+    prefill_batch: Optional[PrefillBatchInfo] = None
 
 
 @dataclass

@@ -1,10 +1,8 @@
 #pragma once
 
-#include <unordered_map>
 #include <vector>
-#include <cstring>
 #include <memory>
-#include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include <string>
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 
@@ -16,6 +14,8 @@ public:
     static RequestInfo transRequestInfo(const RequestInfoPB& request_info_pb);
 
     static int resolveMaxNewTokens(const GenerateConfigPB& config_proto);
+
+    static CacheTimingPB transCacheTiming(const CacheTiming& timing);
 
     static void transResponse(GenerateOutputsPB*     outputs,
                               const GenerateOutputs* response,

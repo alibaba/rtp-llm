@@ -336,6 +336,8 @@ TEST(LoadAsyncContextTest, JoinWaitCompletesOnLastJoinedDependency) {
     ASSERT_TRUE(context->completeJoinedOne(true, join_completed, join_wait_latency_us));
     EXPECT_TRUE(join_completed);
     EXPECT_GT(join_wait_latency_us, 0);
+    EXPECT_EQ(context->loadTiming().join_wait_us, join_wait_latency_us);
+    EXPECT_EQ(context->loadTiming().memory_load_us, 0);
     EXPECT_TRUE(context->success());
     coordinator->shutdown();
 }
@@ -432,6 +434,7 @@ TEST(LoadAsyncContextTest, BackendMatchFailureRunsDeferredAllocationAndKeepsLoca
     context->startBackendMatch();
     backend->completeMatch(2);
 
+    EXPECT_EQ(context->loadTiming().backend_read_us, 0);
     EXPECT_FALSE(backend->readPending());
     EXPECT_FALSE(context->done());
     EXPECT_TRUE(context->completeTransfers(1, true, Tier::HOST));
@@ -592,9 +595,20 @@ TEST(LoadAsyncContextTest, BackendMatchClipsInvalidPrefixBeforeMaterialization) 
         return current.commit();
     });
     context->startBackendMatch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(context->loadTiming().backend_read_us, 0);
     backend->completeMatch(3);
     ASSERT_TRUE(backend->readPending());
+    const auto match_us = context->loadTiming().backend_match_us;
+    EXPECT_GT(match_us, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
     backend->completeRead();
+    const auto timing = context->loadTiming();
+    EXPECT_EQ(timing.backend_match_us, match_us);
+    EXPECT_GT(timing.backend_read_us, 0);
+    EXPECT_EQ(timing.memory_load_us, 0);
+    EXPECT_EQ(timing.disk_load_us, 0);
+    EXPECT_EQ(timing.join_wait_us, 0);
     EXPECT_EQ(backend->readKeys().size(), 1u);
     EXPECT_TRUE(context->success());
     EXPECT_EQ(context->matchedBlocks(), 1u);
@@ -835,7 +849,11 @@ TEST(LoadAsyncContextTest, QueuedMatchExpirationSkipsAllocationAndNotifiesOnce) 
     ASSERT_TRUE(backend->readPending());
     std::this_thread::sleep_for(std::chrono::milliseconds(110));
     EXPECT_TRUE(context->done());
+    const int64_t match_us = context->loadTiming().backend_match_us;
+    EXPECT_GT(match_us, 0);
     backend->completeMatch(1);
+    EXPECT_EQ(context->loadTiming().backend_match_us, match_us);
+    EXPECT_EQ(context->loadTiming().backend_read_us, 0);
     EXPECT_FALSE(context->success());
     EXPECT_EQ(context->errorInfo().code(), ErrorCode::DEADLINE_EXCEEDED);
     EXPECT_EQ(allocations, 0u);
@@ -883,7 +901,10 @@ TEST(LoadAsyncContextTest, WaitDoneExitsAtDeadlineBeforeQueuedReadRetires) {
         EXPECT_EQ(error.code(), ErrorCode::DEADLINE_EXCEEDED);
     });
     EXPECT_EQ(timeout_observations, 1u);
+    const int64_t read_us = context->loadTiming().backend_read_us;
+    EXPECT_GT(read_us, 0);
     backend->completeRead();
+    EXPECT_EQ(context->loadTiming().backend_read_us, read_us);
     EXPECT_TRUE(backend->readKeys().empty());
     EXPECT_FALSE(context->success());
     EXPECT_EQ(context->errorInfo().code(), ErrorCode::DEADLINE_EXCEEDED);

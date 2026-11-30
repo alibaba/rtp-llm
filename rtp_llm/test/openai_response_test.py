@@ -66,6 +66,7 @@ from rtp_llm.utils.base_model_datatypes import (
     GenerateInput,
     GenerateOutput,
     GenerateOutputs,
+    PrefillBatchInfo,
 )
 
 
@@ -4400,6 +4401,42 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
                 self.assertEqual(
                     result.extra_outputs.custom_output, score if with_score else None
                 )
+
+    async def test_prefill_batch_in_python_chat_responses(self):
+        _, renderer = self._create_adaptive_qwen_renderer()
+        request = ChatCompletionRequest(messages=[], aux_info=True)
+        measured = {"predicted_ms": 3.75, "gap_ms": 0.0}
+        for output_ids, prediction in (([1], {}), ([1], measured), ([1, 2], measured)):
+            batch = dict(
+                batch_id=2**35,
+                batch_size=2,
+                input_tokens=9,
+                hit_tokens=2,
+                compute_tokens=7,
+                actual_ms=3.75,
+                **prediction,
+            )
+
+            async def outputs():
+                async for result in fake_output_generator(output_ids, 128, 99, 3):
+                    aux = result.generate_outputs[0].aux_info
+                    if aux.output_len == 1:
+                        aux.prefill_batch = PrefillBatchInfo(**batch)
+                    yield result
+
+            stream = renderer.render_response_stream(
+                outputs(), request, GenerateConfig(max_new_tokens=len(output_ids))
+            )
+            generator = OpenaiEndpoint._complete_stream_response(stream, None)
+            chunks = [chunk async for chunk in generator]
+            complete = await generator.gen_complete_response_once()
+            for response in (chunks[-1], complete):
+                aux = response.model_dump(exclude_none=True)["aux_info"]
+                self.assertEqual(aux["output_len"], len(output_ids))
+                if len(output_ids) == 1:
+                    self.assertEqual(aux["prefill_batch"], batch)
+                else:
+                    self.assertNotIn("prefill_batch", aux)
 
     def test_native_chat_final_preserves_custom_output(self):
         _, renderer = self._create_adaptive_qwen_renderer()

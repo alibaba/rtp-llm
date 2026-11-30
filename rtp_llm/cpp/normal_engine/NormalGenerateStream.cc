@@ -194,6 +194,8 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             generate_output.aux_info.remote_reuse_len = remote_reuse_length_;
             generate_output.aux_info.memory_reuse_len = host_reuse_length_;
             generate_output.aux_info.disk_reuse_len   = disk_reuse_length_;
+            generate_output.aux_info.cache_timing     = streamCacheResource().cacheTiming();
+            generate_output.aux_info.prefill_batch    = prefill_batch_;
 
             generate_output.aux_info.multimodal_lengths = generate_input_->multimodalLengths();
 
@@ -345,25 +347,17 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
         }
     }
 
-    bool pd_sep_first_token = queryPdSep();
-    bool need_update        = pd_sep_first_token || isStreaming() || finished_;
-    if (!need_update) {
-        return;
+    const bool publish      = queryPdSep() || isStreaming() || finished_;
+    const bool prefill_only = update_info.num_new_tokens == 0 && generateConfig()->isPrefillOnly();
+    if (publish && (seqLength() != last_output_pos_ || prefill_only)) {
+        RTP_LLM_LOG_DEBUG("stream [%s] enqueue generate output", streamLogTag().c_str());
+        enqueueGenerateOutput(prepareGenerateOutput(update_info));
+        if (!hasErrorWithoutLock()) {
+            last_output_pos_ = seqLength();
+        }
     }
-
-    if (seqLength() - last_output_pos_ == 0
-        && !(update_info.num_new_tokens == 0 && generate_input_->generate_config->isPrefillOnly())) {
-        return;
-    }
-
-    RTP_LLM_LOG_DEBUG("stream [%s] enqueue generate output", streamLogTag().c_str());
-    enqueueGenerateOutput(prepareGenerateOutput(update_info));
-
-    if (hasErrorWithoutLock()) {
-        return;
-    }
-
-    last_output_pos_ = seqLength();
+    // A step can finish without publishing a frame (e.g. non-streaming generation).
+    prefill_batch_.reset();
 }
 
 GenerationPrefillCudaGraphStatus NormalGenerateStream::generationPrefillCudaGraphStatus() const {

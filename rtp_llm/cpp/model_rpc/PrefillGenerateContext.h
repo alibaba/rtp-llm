@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include "grpc++/grpc++.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "rtp_llm/cpp/model_rpc/RPCPool.h"
@@ -54,6 +55,8 @@ struct PrefillStatInfo {
     int64_t      remote_load_cache_end_rt_us           = 0;
     int64_t      remote_generate_rt_us                 = 0;
     int64_t      poll_remote_output_rt_us              = 0;
+    // Decode-side load duration from the acknowledgement for this attempt.
+    std::optional<int64_t> pd_cache_load_time_us;
     ExecuteStage stage                                 = start;
 
     ExecuteStage saveStage() const;

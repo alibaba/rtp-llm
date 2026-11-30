@@ -296,8 +296,7 @@ private:
 
     void collectPrefillMetrics(const StreamGroups&  stream_groups,
                                MtpMetricsCollector& metrics_collector,
-                               int64_t              schedule_time_us,
-                               int64_t              model_forward_us);
+                               int64_t              schedule_time_us);
 
     void retainDecodePublicationPages(const StreamGroups&, const GptModelInputs&, const GptModelInputs&,
                                       const speculative::SpeculativeSamplerOutput&);

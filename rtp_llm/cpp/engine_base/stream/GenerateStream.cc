@@ -1397,6 +1397,16 @@ ErrorInfo GenerateStream::statusInfoWithoutLock() const {
     return generate_status_->error_info;
 }
 
+CacheTiming GenerateStream::cacheTiming() const {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    return stream_cache_resource_->cacheTiming();
+}
+
+void GenerateStream::setPrefillBatchInfo(const PrefillBatchInfo& batch) {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    prefill_batch_ = batch;
+}
+
 bool GenerateStream::consumerFinishedWithoutLock() const {
     // Consumer completion includes pending GenerateDone, but lifecycle commit and
     // resource release remain scheduler-owned through moveToNext().
