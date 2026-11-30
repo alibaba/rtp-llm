@@ -24,8 +24,8 @@ EmbeddingEngine::EmbeddingEngine(const EngineInitParams& params, py::object hand
     }
     warmupNoBlockCopy();
     executor_.reset(new EmbeddingExecutor(params, handler));
-    scheduler_.reset(
-        new EmbeddingScheduler(model_config_, concurrency_config, params.runtime_config, metrics_reporter_));
+    scheduler_.reset(new EmbeddingScheduler(
+        model_config_, concurrency_config, params.runtime_config, metrics_reporter_, params.fmha_config));
     step_profiler_.configureFromConfig(params.profiling_debug_logging_config);
 
     (void)startLoop();
