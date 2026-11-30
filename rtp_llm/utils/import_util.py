@@ -2,10 +2,9 @@ import importlib
 import importlib.util
 import logging
 import os
-import sys
 import threading
 from functools import lru_cache
-from typing import Dict, Iterable, Optional, Sequence, Set, Union
+from typing import Dict, Iterable, Optional, Set, Union
 
 
 def load_module(module_path: str):
@@ -22,32 +21,6 @@ def load_module(module_path: str):
     else:
         raise Exception(f"ModuleSpec [{module_spec}] has no loader.")
     return imported_module
-
-
-def load_external_model_packages(
-    package_names: Optional[Sequence[str]],
-) -> None:
-    if not package_names:
-        return
-
-    loaded_packages = []
-    for package_name in package_names:
-        if package_name == "atom.plugin.rtpllm.models":
-            import torch
-
-            if not torch.version.hip:
-                raise ValueError(f"{package_name} requires a ROCm build of PyTorch")
-        logging.info("Loading external model package: %s", package_name)
-        try:
-            importlib.import_module(package_name)
-        except Exception as error:
-            raise RuntimeError(
-                f"Failed to import external model package {package_name!r}; "
-                f"module search path: {sys.path!r}"
-            ) from error
-        loaded_packages.append(package_name)
-
-    logging.info("Loaded external model packages: %s", ", ".join(loaded_packages))
 
 
 @lru_cache(maxsize=None)
