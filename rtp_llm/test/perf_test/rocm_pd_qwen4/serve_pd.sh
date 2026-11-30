@@ -39,7 +39,6 @@ mkdir -p "$LOG_PATH" "$FLYDSL_RUNTIME_CACHE_DIR"
 mkdir -p "$out/$role/intended_run"; cd "$out/$role/intended_run"
 exec "$python" -m rtp_llm.start_server \
   --checkpoint_path "$model" --tokenizer_path "$model" --model_type qwen4_exp \
-  --external_model_packages atom.plugin.rtpllm.models \
   --tp_size 2 --ep_size 2 --dp_size 1 \
   --max_seq_len 32768 --concurrency_limit 16 --max_context_batch_size 8 \
   --max_batch_tokens_size 196608 --prefill_chunk_size 0 \

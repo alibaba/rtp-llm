@@ -23,76 +23,19 @@ from rtp_llm.config.py_config_modules import (
     VitConfig,
 )
 from rtp_llm.device.device_type import is_hip
+from rtp_llm.device.rocm.common import rocm_model_type
+from rtp_llm.device.rocm.utils import configure_ssm_replay
 from rtp_llm.model_factory_register import _model_factory, ensure_model_registered
 from rtp_llm.ops import (
     DataType,
     KvCacheDataType,
-    KVCacheSpecType,
-    LinearStateLayout,
     ProfilingDebugLoggingConfig,
-    RoleType,
     SpeculativeType,
     TaskType,
     VitSeparation,
 )
-from rtp_llm.utils.import_util import load_external_model_packages
 from rtp_llm.utils.util import check_with_info
 from rtp_llm.utils.warmup import configure_warmup
-
-
-def _configure_atom_ssm_replay(model_config: ModelConfig, engine_config: EngineConfig):
-    """Select the request-owned state pool for supported ATOM MTP targets."""
-    import torch
-
-    cache = engine_config.kv_cache_config
-    parallel = engine_config.parallelism_config
-    cp = parallel.prefill_cp_config
-    sp = engine_config.sp_config
-    linear = model_config.linear_attention_config
-    role = parallel.role_type
-    if cache.linear_ssm_double_buffer:
-        # An explicit double buffer takes precedence over automatic single-state replay.
-        return
-    if not (
-        torch.version.hip
-        and (
-            role == RoleType.PDFUSION
-            or (role == RoleType.DECODE and not cache.reuse_cache)
-        )
-        and parallel.tp_size == parallel.local_world_size == 2
-        and parallel.pp_size == parallel.dp_size == 1
-        and not cp.is_enabled()
-        and not cp.is_prefill_enabled()
-        and not cp.kv_cache_sharded
-        and cp.prefill_cp_size <= 1
-        and not cache.enable_remote_cache
-        and not sp.tree_decode_config
-        and 1 <= sp.gen_num_per_cycle <= 3
-        and model_config.attn_config.tokens_per_block > sp.gen_num_per_cycle
-        and linear.ssm_state_dtype == DataType.TYPE_FP32
-        and linear.conv_state_dtype == DataType.TYPE_BF16
-        and linear.linear_key_head_dim == linear.linear_value_head_dim == 128
-        and torch.cuda.device_count() == 2
-    ):
-        return
-
-    linear_layouts = {
-        desc.linear_state_layout
-        for layer in model_config.kv_cache_spec_descs
-        for desc in layer
-        if desc.cache_type == KVCacheSpecType.LINEAR
-    }
-    if linear_layouts != {LinearStateLayout.SPLIT_EXPORT}:
-        return
-    from atom.plugin.rtpllm.utils.replay_policy import replay_mode
-
-    if replay_mode() == "1":
-        cache.linear_ssm_replay = True
-        if not cache.linear_pool_blocks:
-            cache.linear_pool_blocks = (
-                engine_config.runtime_config.max_generate_batch_size + 1
-            )
-        logging.info("ATOM MTP single SSM replay pool: %d slots", cache.linear_pool_blocks)
 
 
 class ModelFactory:
@@ -110,15 +53,25 @@ class ModelFactory:
 
     @staticmethod
     def get_weight_cls(model_type: str):
-        global _model_factory
-        if not ensure_model_registered(model_type):
-            raise KeyError(f"model type [{model_type}] is not registered")
-        model_cls = _model_factory[model_type]
-        return model_cls.get_weight_cls()
+        # Delegate so the ROCm backend table applies to weight classes too.
+        return ModelFactory.get_model_cls(model_type).get_weight_cls()
 
     @staticmethod
     def get_model_cls(model_type: str):
         global _model_factory
+        # On AMD hosts the backend table may redirect this to a vendor
+        # implementation; model_type itself is never mutated.
+        registered = rocm_model_type(model_type)
+        if registered != model_type:
+            if ensure_model_registered(registered):
+                logging.info("rocm backend table: %s -> %s", model_type, registered)
+                return _model_factory[registered]
+            logging.warning(
+                "%r is routed to %r by ROCM_BACKEND_TABLE but it is not "
+                "registered; falling back to the native implementation",
+                model_type,
+                registered,
+            )
         if not ensure_model_registered(model_type):
             raise KeyError(f"model type [{model_type}] is not registered")
         model_cls = _model_factory[model_type]
@@ -368,16 +321,17 @@ class ModelFactory:
         # Set gen_num_per_cycle on model_config so it flows to AttentionConfigs
         # for RoPE cache sizing in speculative decoding
         model_config.gen_num_per_cycle = engine_config.sp_config.gen_num_per_cycle
-        if model_config.model_type == "atom_qwen4_exp" and is_hip():
-            # ATOM's Qwen4Exp target must export the complete HC state for its
-            # one-layer MTP drafter; ordinary requests keep the mixed-only path.
+        if rocm_model_type(model_config.model_type) != model_config.model_type:
+            # The ATOM target must export its complete hybrid-cache state for
+            # the drafter; ordinary requests keep the mixed-only path.
             model_config.atom_qwen4_exp_mtp_target = (
                 engine_config.sp_config.type == SpeculativeType.MTP
                 and propose_model_config is not None
-                and propose_model_config.model_type == "atom_qwen4_exp_mtp"
+                and rocm_model_type(propose_model_config.model_type)
+                != propose_model_config.model_type
             )
             if model_config.atom_qwen4_exp_mtp_target:
-                _configure_atom_ssm_replay(model_config, engine_config)
+                configure_ssm_replay(model_config, engine_config)
 
         model = ModelFactory._create_model(
             model_config=model_config,
@@ -458,7 +412,6 @@ class ModelFactory:
         Returns:
             ModelConfig instance for the main model
         """
-        load_external_model_packages(model_args.external_model_packages)
         model_cls = ModelFactory.get_model_cls(model_args.model_type)
         model_config = model_cls._create_config(model_args.ckpt_path)
         build_model_config(
