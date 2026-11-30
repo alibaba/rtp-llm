@@ -676,7 +676,7 @@ public class MetricConstant {
             "grpc.server.executor.max.pool.size";
 
     /**
-     * gRPC server executor rejected task counter. Rejection uses AbortPolicy.
+     * Counts gRPC callbacks executed inline after the executor rejected their submission.
      */
     public static final String GRPC_SERVER_EXECUTOR_REJECTED_TASKS =
             "grpc.server.executor.caller.runs";
@@ -854,4 +854,10 @@ public class MetricConstant {
             "app.cache.cluster.recent.hit.tokens";
     public static final String CACHE_CLUSTER_RECENT_INPUT_TOKENS =
             "app.cache.cluster.recent.input.tokens";
+    public static final String NETTY_DIRECT_RESERVED_BYTES = "app.netty.direct.reserved.bytes";
+    public static final String NETTY_DIRECT_PINNED_BYTES = "app.netty.direct.pinned.bytes";
+    public static final String NETTY_MEMORY_SAMPLE_DURATION_MS =
+            "app.netty.memory.sample.duration.ms";
+    public static final String NETTY_MEMORY_SAMPLE_TIMESTAMP_MS =
+            "app.netty.memory.sample.timestamp.ms";
 }
