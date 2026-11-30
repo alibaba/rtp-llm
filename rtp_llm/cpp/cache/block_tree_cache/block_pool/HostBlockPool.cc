@@ -28,34 +28,42 @@ const HostBlockPoolConfig& HostBlockPool::config() const {
     return configAs<HostBlockPoolConfig>(BlockPoolType::HOST);
 }
 
-size_t HostBlockPool::backingBytes(size_t first_usable_offset) const {
-    const auto& cfg = config();
+size_t HostBlockRows::requiredBytes(const HostBlockPoolConfig& cfg, size_t first_offset) {
     if (!cfg.payload_bytes || cfg.stride_bytes < cfg.payload_bytes || !cfg.alignment
-        || cfg.stride_bytes % cfg.alignment || first_usable_offset % cfg.alignment) {
-        throw std::invalid_argument("Invalid Host block layout for pool " + poolName());
-    }
+        || cfg.stride_bytes % cfg.alignment || first_offset % cfg.alignment || cfg.physical_block_count <= 1)
+        throw std::invalid_argument("Invalid Host block layout for pool " + cfg.pool_name);
     const size_t usable = cfg.physical_block_count - 1;
-    if (usable > (std::numeric_limits<size_t>::max() - first_usable_offset) / cfg.stride_bytes) {
-        throw std::invalid_argument("Host block backing size overflow for pool " + poolName());
-    }
-    return first_usable_offset + usable * cfg.stride_bytes;
+    if (usable > (std::numeric_limits<size_t>::max() - first_offset) / cfg.stride_bytes)
+        throw std::invalid_argument("Host block backing size overflow for pool " + cfg.pool_name);
+    return first_offset + usable * cfg.stride_bytes;
 }
 
-bool HostBlockPool::initBacking(void* base,
-                                size_t mapped_bytes,
-                                size_t first_usable_offset,
-                                std::shared_ptr<void> owner) {
-    if (initialized()) {
-        throw std::logic_error("Host block pool is already initialized: " + poolName());
-    }
-    const size_t needed = backingBytes(first_usable_offset);
+HostBlockRows::HostBlockRows(const HostBlockPoolConfig& cfg, void* base, size_t mapped_bytes,
+                             size_t first_offset, std::shared_ptr<void> owner):
+    capacity_(cfg.physical_block_count - 1), payload_(cfg.payload_bytes), stride_(cfg.stride_bytes),
+    owner_(std::move(owner)) {
+    const auto needed = requiredBytes(cfg, first_offset);
     const auto address = reinterpret_cast<uintptr_t>(base);
-    if (!base || needed > mapped_bytes || address % config().alignment
-        || mapped_bytes > std::numeric_limits<uintptr_t>::max() - address) {
-        throw std::invalid_argument("Invalid Host backing for pool " + poolName());
-    }
-    backing_owner_ = std::move(owner);
-    first_usable_row_ = static_cast<uint8_t*>(base) + first_usable_offset;
+    if (!base || needed > mapped_bytes || address % cfg.alignment
+        || mapped_bytes > std::numeric_limits<uintptr_t>::max() - address)
+        throw std::invalid_argument("Invalid Host backing for pool " + cfg.pool_name);
+    first_ = static_cast<uint8_t*>(base) + first_offset;
+}
+
+HostBlockBuffer HostBlockRows::blockBuffer(BlockIdxType block) const {
+    if (block <= 0 || static_cast<size_t>(block) > capacity_)
+        throw std::invalid_argument("Host block is outside the worker mapping");
+    return {block, first_ + static_cast<size_t>(block - 1) * stride_, payload_, stride_};
+}
+
+bool HostBlockPool::initBacking(void* base, size_t mapped_bytes, size_t first_offset, std::shared_ptr<void> owner) {
+    return initBacking(std::make_shared<HostBlockRows>(config(), base, mapped_bytes, first_offset, std::move(owner)));
+}
+
+bool HostBlockPool::initBacking(std::shared_ptr<HostBlockRows> rows) {
+    if (!rows || initialized())
+        throw std::logic_error("Invalid local Host backing for pool " + poolName());
+    local_rows_ = std::move(rows);
     markInitialized();
     return true;
 }
@@ -68,12 +76,9 @@ void HostBlockPool::initDelegated() {
 }
 
 HostBlockBuffer HostBlockPool::blockBuffer(BlockIdxType block) const {
-    if (!first_usable_row_ || !validBlock(block)) {
-        throw std::invalid_argument("Host backing or block is unavailable in pool " + poolName());
-    }
-    const auto& cfg = config();
-    auto* row = first_usable_row_ + static_cast<size_t>(block - 1) * cfg.stride_bytes;
-    return {block, row, cfg.payload_bytes, cfg.stride_bytes};
+    if (!local_rows_)
+        throw std::invalid_argument("Host backing is unavailable in pool " + poolName());
+    return local_rows_->blockBuffer(block);
 }
 
 size_t HostBlockPool::payloadBytes() const {

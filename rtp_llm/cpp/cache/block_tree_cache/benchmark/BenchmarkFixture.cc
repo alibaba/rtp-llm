@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/AlignedHostMemory.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/benchmark/BenchmarkFixture.h"
 
 #include <algorithm>
@@ -126,7 +127,7 @@ std::shared_ptr<HostBlockPool> BenchmarkFixture::createHostPool(size_t          
     config->alignment = kPoolAlignment;
 
     auto pool = std::make_shared<HostBlockPool>(config);
-    RTP_LLM_CHECK(pool->init());
+    RTP_LLM_CHECK(pool->initBacking(allocatePinnedHostRows(*config)));
     return pool;
 }
 

@@ -7,7 +7,11 @@
 
 #include <torch/torch.h>
 
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
+
 namespace rtp_llm {
+
+std::shared_ptr<HostBlockRows> allocatePinnedHostRows(const HostBlockPoolConfig& config);
 
 class AlignedHostMemory {
 public:

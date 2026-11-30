@@ -159,9 +159,7 @@ std::shared_ptr<HostBlockPool> makePinnedHostPool(size_t usable_blocks) {
     config->alignment                      = 4096;
 
     auto pool = std::make_shared<HostBlockPool>(config);
-    if (!pool->init()) {
-        return nullptr;
-    }
+    pool->initDelegated();
     return pool;
 }
 

@@ -23,6 +23,8 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Thread
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
@@ -175,6 +177,10 @@ class RankServer:
         await self._server.wait_closed()
 
 
+class RankCommandNotSent(RuntimeError):
+    """The connection failed before this command was issued."""
+
+
 class RankClient:
     """One connection and at most one admitted command per rank."""
 
@@ -189,7 +195,7 @@ class RankClient:
 
     async def call(self, command: Message, timeout: float) -> Message:
         if self._failed:
-            raise RuntimeError("Cannot reuse a failed BTC rank RPC connection")
+            raise RankCommandNotSent("Cannot reuse a failed BTC rank RPC connection")
         host, port, token = self._endpoint
         self._sequence += 1
         message = {
@@ -239,3 +245,64 @@ class RankClient:
         if self._writer is not None:
             await _close(self._writer)
         self._reader = self._writer = None
+
+
+class RankCommandServer:
+    """Drain admitted RPCs on the SDK thread before releasing its mapping."""
+
+    def __init__(self, address, rank, execute, release):
+        self._execute = execute
+        self._release = release
+        self._ready = Future()
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="btc-pace-io"
+        )
+        self._thread = Thread(
+            target=self._run,
+            args=(address, rank),
+            name="btc-pace-rpc",
+            daemon=True,
+        )
+        self._thread.start()
+        try:
+            self.endpoint = self._ready.result()
+        except BaseException:
+            self.close()
+            raise
+
+    def _run(self, address, rank):
+        async def serve():
+            self._loop = asyncio.get_running_loop()
+            self._stop = asyncio.Event()
+            server = await RankServer.start(address, self._command, rank=rank)
+            self._ready.set_result((address, server.port, server.token))
+            try:
+                await self._stop.wait()
+            finally:
+                await server.close()
+
+        try:
+            asyncio.run(serve())
+        except BaseException as exc:
+            if not self._ready.done():
+                self._ready.set_exception(exc)
+            else:
+                raise
+
+    async def _command(self, command):
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._execute, command
+        )
+
+    def close(self):
+        if (
+            self._ready.done()
+            and self._ready.exception() is None
+            and self._thread.is_alive()
+        ):
+            self._loop.call_soon_threadsafe(self._stop.set)
+        self._thread.join()
+        try:
+            self._executor.submit(self._release).result()
+        finally:
+            self._executor.shutdown(wait=True)

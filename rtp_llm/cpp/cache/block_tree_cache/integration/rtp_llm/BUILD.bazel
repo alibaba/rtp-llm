@@ -33,12 +33,6 @@ filegroup(
     visibility = ["//rtp_llm/cpp/cache/block_tree_cache:__pkg__"],
 )
 
-filegroup(
-    name = "host_block_pool_sources",
-    srcs = ["RtpHostBlockPool.cc"],
-    visibility = ["//rtp_llm/cpp/cache/block_tree_cache:__pkg__"],
-)
-
 cc_library(
     name = "rtp_storage_backend",
     hdrs = ["RtpStorageBackend.h"],

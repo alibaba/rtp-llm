@@ -37,6 +37,9 @@ class DiskIOExecutor;
 // outlives this owner's shutdown/join; pass nullptr only for routes without Disk.
 class TransferWorkLoop {
 public:
+    using HostRows = std::vector<std::shared_ptr<HostBlockRows>>;
+    static HostRows allocateRankHostRows(const std::vector<GroupSetPtr>& groups);
+
     using BeforeCompleteCallback = std::function<void(const TransferResult&)>;
     using SubmitBatch = std::function<void(const TransferTask&, TransferAsyncContext::DoneCallback)>;
 
@@ -58,7 +61,8 @@ public:
                      std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter = nullptr,
                      int64_t                                        world_rank       = 0,
                      size_t                                         worker_index     = 0,
-                     std::shared_ptr<HostStagingBlockPool>          swa_staging      = nullptr);
+                     std::shared_ptr<HostStagingBlockPool>          swa_staging      = nullptr,
+                     HostRows                                       host_rows        = {});
     ~TransferWorkLoop();
     TransferWorkLoop(const TransferWorkLoop&)            = delete;
     TransferWorkLoop& operator=(const TransferWorkLoop&) = delete;
@@ -145,7 +149,6 @@ private:
     // the step order and completion queues belong to this work loop.
     struct RtpIo {
         bool (TransferWorkLoop::*acquire_staging)(Entry&);
-        HostBufferView (*host_buffer)(const GroupSet&, BlockIdxType);
         int (*device_index)(const GroupSet&);
         bool (TransferWorkLoop::*submit_crc)(Entry&, TransferAsyncContext::DoneCallback, TransferCrcTiming*);
         bool (TransferWorkLoop::*poll_crc)();
@@ -222,6 +225,7 @@ private:
     // ==================== Fixed configuration/handles: no WorkLoop lock ====================
     // Initialized before start(); CRC is exclusive to this owner until join.
     std::vector<GroupSetPtr>                       groups_;
+    HostRows                                       host_rows_;
     std::shared_ptr<CrcCopyExecutor>               crc_;
     DiskIOExecutor*                               disk_io_executor_{nullptr};  // Owned through shutdown/join.
     const RtpIo*                                  rtp_io_{nullptr};

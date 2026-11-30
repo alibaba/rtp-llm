@@ -3,6 +3,9 @@
 #include <cassert>
 #include <limits>
 #include <utility>
+#include <unordered_map>
+
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/AlignedHostMemory.h"
 
 #include <c10/core/DeviceGuard.h>
 #include <torch/torch.h>
@@ -30,6 +33,24 @@ TransferResult unsubmittedResult(TransferResult result) {
 
 }  // namespace
 
+TransferWorkLoop::HostRows TransferWorkLoop::allocateRankHostRows(const std::vector<GroupSetPtr>& groups) {
+    HostRows rows;
+    std::unordered_map<const HostBlockPool*, std::shared_ptr<HostBlockRows>> by_pool;
+    rows.reserve(groups.size());
+    for (const auto& group : groups) {
+        auto pool = group ? group->hostPool() : nullptr;
+        if (!pool) {
+            rows.emplace_back();
+            continue;
+        }
+        auto& backing = by_pool[pool.get()];
+        if (!backing)
+            backing = pool->localRows() ? pool->localRows() : allocatePinnedHostRows(pool->config());
+        rows.push_back(backing);
+    }
+    return rows;
+}
+
 TransferWorkLoop::TransferWorkLoop(std::vector<GroupSetPtr> groups,
                                    std::unique_ptr<CrcCopyExecutor> crc,
                                    DiskIOExecutor* disk_io_executor,
@@ -40,14 +61,11 @@ TransferWorkLoop::TransferWorkLoop(std::vector<GroupSetPtr> groups,
                                    std::shared_ptr<BlockTreeCacheMetricsReporter> metrics_reporter,
                                    int64_t world_rank,
                                    size_t worker_index,
-                                   std::shared_ptr<HostStagingBlockPool> swa_staging):
+                                   std::shared_ptr<HostStagingBlockPool> swa_staging,
+                                   HostRows host_rows):
     TransferWorkLoop(operation, batch_limit, queue_capacity, std::move(metrics_reporter), world_rank, worker_index, {}) {
     static const RtpIo io{
         &TransferWorkLoop::acquireRtpStaging,
-        [](const GroupSet& group, BlockIdxType block) -> HostBufferView {
-            const auto buffer = group.hostPool()->blockBuffer(block);
-            return {buffer.addr, buffer.payload_bytes, buffer.stride_bytes};
-        },
         [](const GroupSet& group) { return group.devicePools().front()->deviceIndex(); },
         &TransferWorkLoop::submitRtpCrc,
         &TransferWorkLoop::pollRtpCrc,
@@ -56,6 +74,7 @@ TransferWorkLoop::TransferWorkLoop(std::vector<GroupSetPtr> groups,
         &TransferWorkLoop::submitPlainDeviceCopy,
         &TransferWorkLoop::submitDisk,
     };
+    host_rows_ = host_rows.empty() ? allocateRankHostRows(groups) : std::move(host_rows);
     groups_ = std::move(groups);
     crc_ = std::move(crc);
     disk_io_executor_ = disk_io_executor;

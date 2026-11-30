@@ -218,7 +218,8 @@ createHostPool(const std::string& name, const BackingLayout& layout, size_t usab
     config->stride_bytes         = layout.pool_stride;
     config->alignment            = alignment;
     auto pool                    = std::make_shared<HostBlockPool>(config);
-    return pool->init() ? pool : nullptr;
+    pool->initDelegated();
+    return pool;
 }
 
 std::shared_ptr<BlockTreeDiskMountGuard>

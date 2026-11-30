@@ -941,7 +941,7 @@ TEST_F(BlockTreeCacheFactoryTest, HeterogeneousMtpPreservesExactGeometryAcrossCo
     if (CrcCopyWorkspace::available()) {
         // This byte lies beyond the logical 32-byte stride of the target tag.
         // Its corruption must reject the entire MTP backing, even though scatter may already have completed.
-        auto* host_data = static_cast<uint8_t*>(group_set->hostPool()->blockBuffer(*host_block).addr);
+        auto* host_data = static_cast<uint8_t*>(cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(group_set->groupSetId(), *host_block).addr);
         host_data[159] ^= 1;
         for (int layer = 0; layer < 3; ++layer) {
             writeDevicePattern(
@@ -1211,7 +1211,7 @@ TEST_F(BlockTreeCacheFactoryTest, PerRankBlockTransferEnginePreservesNonContiguo
     const auto& group_set = *group_set_it;
     ASSERT_NE(group_set->hostPool(), nullptr);
     const auto host_tensor =
-        torch::from_blob(group_set->hostPool()->blockBuffer(1).addr, {1}, torch::TensorOptions().dtype(torch::kUInt8));
+        torch::from_blob(cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(group_set->groupSetId(), 1).addr, {1}, torch::TensorOptions().dtype(torch::kUInt8));
     EXPECT_TRUE(host_tensor.is_pinned());
     ASSERT_EQ(group_set->devicePools().size(), 1u);
 
@@ -3096,7 +3096,7 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
             if (host_on) {
                 host_blocks.push_back(group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::EVICT));
                 ASSERT_NE(host_blocks.back(), NULL_BLOCK_IDX);
-                const auto buffer = group->hostPool()->blockBuffer(host_blocks.back());
+                const auto buffer = cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(group->groupSetId(), host_blocks.back());
                 EXPECT_EQ(reinterpret_cast<uintptr_t>(buffer.addr) % (direct_io ? 4096u : 16u), 0u);
                 std::memset(buffer.addr, 0xa5, buffer.stride_bytes);
                 stores.push_back(TransferDescriptor::deviceToHost(0, blocks, host_blocks.back()));
@@ -3112,8 +3112,8 @@ void verifyCrcLocalTierBudgets(int tokens_per_block = 64) {
             }
         }
         if (host_on) {
-            const auto first  = reinterpret_cast<uintptr_t>(group->hostPool()->blockBuffer(host_blocks[0]).addr);
-            const auto second = reinterpret_cast<uintptr_t>(group->hostPool()->blockBuffer(host_blocks[1]).addr);
+            const auto first  = reinterpret_cast<uintptr_t>(cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(group->groupSetId(), host_blocks[0]).addr);
+            const auto second = reinterpret_cast<uintptr_t>(cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(group->groupSetId(), host_blocks[1]).addr);
             EXPECT_EQ(std::max(first, second) - std::min(first, second), expected_stride);
         }
         const auto target_group = allocator->cacheGroups().front();
@@ -3220,7 +3220,7 @@ void verifyLocalTierIntegrityProtection() {
 
         std::vector<uint8_t> record(group->storageBytes());
         if (tier == Tier::HOST) {
-            std::memcpy(record.data(), group->hostPool()->blockBuffer(lower_block).addr, record.size());
+            std::memcpy(record.data(), cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(group->groupSetId(), lower_block).addr, record.size());
         } else {
             ASSERT_EQ(group->diskPool()->read(lower_block, record.data(), record.size()), BlockIOStatus::OK);
         }
@@ -3228,7 +3228,7 @@ void verifyLocalTierIntegrityProtection() {
         record.front() ^= 0xff;
         const auto writeRecord = [&] {
             if (tier == Tier::HOST) {
-                std::memcpy(group->hostPool()->blockBuffer(lower_block).addr, record.data(), record.size());
+                std::memcpy(cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(group->groupSetId(), lower_block).addr, record.data(), record.size());
             } else {
                 ASSERT_EQ(group->diskPool()->write(lower_block, record.data(), record.size()), BlockIOStatus::OK);
             }

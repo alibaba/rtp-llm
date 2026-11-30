@@ -32,6 +32,8 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from block_tree_cache import Operation, Work
+    from btc_vllm.torchtpu.rank_rpc import RankEndpoint
+    from btc_vllm.torchtpu.worker import BtcHostGeometry
 
 
 @dataclass
@@ -43,6 +45,8 @@ class BtcTpuMetadata(KVConnectorMetadata):
 class BtcHostHandshakeMetadata(KVConnectorHandshakeMetadata):
     rank: int
     backing: tuple[int, int, int]
+    geometry: BtcHostGeometry
+    endpoint: RankEndpoint | None
 
 
 @dataclass
@@ -161,7 +165,7 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
         self.worker.register_kv_caches(kv_caches)
 
     def get_handshake_metadata(self) -> BtcHostHandshakeMetadata:
-        return BtcHostHandshakeMetadata(self.worker.rank, self.worker.host_backing_identity())
+        return self.worker.handshake()
 
     def set_xfer_handshake_metadata_pp_aware(self, metadata):
         self.scheduler.finish_host_attachment(metadata)

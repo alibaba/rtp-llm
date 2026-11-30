@@ -186,6 +186,7 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
                                crc_groups, direction, max_descriptors_per_batch_, crc_slot_count_, world_rank) :
                             nullptr;
     };
+    host_rows_ = TransferWorkLoop::allocateRankHostRows(group_sets_);
     initializeLoops(transfer_queue_max_size, [&](TransferOperation operation, size_t worker, size_t capacity) {
         std::array<std::shared_ptr<HostStagingBlockPool>, 2> staging;
         const bool load = operation == TransferOperation::LOAD;
@@ -205,7 +206,8 @@ PerRankBlockTransferEngine::PerRankBlockTransferEngine(std::vector<GroupSetPtr> 
                                                   metrics_reporter,
                                                   world_rank,
                                                   worker,
-                                                  std::move(staging[1]));
+                                                  std::move(staging[1]),
+                                                  host_rows_);
     });
     // Warm both disk pools before owners or business producers can submit.
     if (disk_io_executor_)

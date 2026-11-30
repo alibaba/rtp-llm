@@ -57,6 +57,9 @@ public:
     const std::vector<GroupSetPtr>& groupSets() const noexcept {
         return group_sets_;
     }
+    HostBlockBuffer hostBuffer(size_t group, BlockIdxType block) const {
+        return host_rows_.at(group)->blockBuffer(block);
+    }
     void cancelPendingStagingTransfers();
     // Report outstanding batches including callbacks. Evict uses the existing background field.
     BlockTreeQueueSizes queueSizes() const;
@@ -89,6 +92,7 @@ private:
     void startLoops();
 
     std::vector<GroupSetPtr> group_sets_;
+    TransferWorkLoop::HostRows host_rows_;
     size_t                   max_descriptors_per_batch_;
 
     std::shared_ptr<DiskIOExecutor> disk_io_executor_;
