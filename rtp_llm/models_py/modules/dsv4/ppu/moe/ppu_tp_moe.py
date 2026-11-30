@@ -67,6 +67,9 @@ class PpuTPMoE(nn.Module):
             "DSV4_MOE_GATHER_SHARED_FUSED", True
         )
         self._platform_provider = platform_provider
+        self._invariant_rows = min(
+            getattr(platform_provider, "invariant_gemm_rows", 0), self.max_tokens_per_rank
+        )
         self.gate = Gate(
             layer_id,
             dim,
@@ -124,7 +127,8 @@ class PpuTPMoE(nn.Module):
         )
         self._reduce = partial(all_reduce, group=Group.TP, inplace=True) if tp_size > 1 else None
         self._shared_phases = (
-            platform_provider._bool("DSV4_PPU_PREFILL_MOE_SHARED_PHASES", True)
+            not self._invariant_rows
+            and platform_provider._bool("DSV4_PPU_PREFILL_MOE_SHARED_PHASES", True)
             and tp_size == 4
             and ep_size == 1
             and dim == 4096
@@ -213,15 +217,21 @@ class PpuTPMoE(nn.Module):
             raise ValueError("MoE input IDs and hidden token counts differ")
         if not flat.shape[0]:
             return x
-        if flat.shape[0] <= self.max_tokens_per_rank:
+        rows = self._invariant_rows or self.max_tokens_per_rank
+        if not self._invariant_rows and flat.shape[0] <= rows:
             return self._forward_local_chunk(flat, ids).view(shape)
         # One per-call result; never reuse another layer/model's global buffer.
         out = torch.empty_like(flat)
-        for start in range(0, flat.shape[0], self.max_tokens_per_rank):
-            end = min(start + self.max_tokens_per_rank, flat.shape[0])
-            out[start:end].copy_(
-                self._forward_local_chunk(flat[start:end], ids[start:end])
-            )
+        for start in range(0, flat.shape[0], rows):
+            end = min(start + rows, flat.shape[0])
+            chunk_x, chunk_ids = flat[start:end], ids[start:end]
+            if self._invariant_rows and end - start < rows:
+                from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
+
+                chunk_x = pad_token_rows(chunk_x, rows)
+                chunk_ids = pad_token_rows(chunk_ids, rows)
+            result = self._forward_local_chunk(chunk_x, chunk_ids)
+            out[start:end].copy_(result[: end - start])
         return out.view(shape)
 
 

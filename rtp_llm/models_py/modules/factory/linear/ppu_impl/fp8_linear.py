@@ -272,10 +272,12 @@ class PpuFp8Linear(nn.Module):
         share_input_quantization: bool = False,
         quantization: str = "auto",
         scale_is_prepared: bool = False,
+        invariant_rows: int = 0,
     ):
         super().__init__()
         _validate_fp8_quantization(quantization)
         self.quantization = quantization
+        self.invariant_rows = invariant_rows
         if not isinstance(share_input_quantization, bool):
             raise TypeError("share_input_quantization must be bool")
         if weight.ndim != 2:
@@ -418,6 +420,22 @@ class PpuFp8Linear(nn.Module):
     def _run_gemm(
         self, x_fp8: torch.Tensor, x_scale: torch.Tensor, output: torch.Tensor
     ) -> None:
+        if self.invariant_rows:
+            from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
+
+            for start in range(0, x_fp8.size(0), self.invariant_rows):
+                end = min(start + self.invariant_rows, x_fp8.size(0))
+                payload = pad_token_rows(x_fp8[start:end], self.invariant_rows)
+                scales = pad_token_rows(x_scale[start:end], self.invariant_rows)
+                scales = (
+                    scales.t().contiguous().t()
+                    if self.quantization == "v2_column"
+                    else scales.contiguous()
+                )
+                tile = output.new_empty((self.invariant_rows, self.n))
+                self._native_gemm(payload, scales, tile)
+                output[start:end].copy_(tile[: end - start])
+            return
         if self._decode_attention_gemm:
             from rtp_llm.models_py.kernels.ppu.attention.ppu_attention_gemm import (
                 decode_attention_gemm_config,
@@ -441,6 +459,9 @@ class PpuFp8Linear(nn.Module):
                     configs=config,
                 )
                 return
+        self._native_gemm(x_fp8, x_scale, output)
+
+    def _native_gemm(self, x_fp8, x_scale, output):
         try:
             self._gemm(
                 (x_fp8, x_scale),
@@ -473,6 +494,7 @@ def concatenate_ppu_fp8_linears(linears: Sequence[PpuFp8Linear]) -> PpuFp8Linear
             part.k != first.k
             or part.weight.device != first.weight.device
             or part.quantization != first.quantization
+            or part.invariant_rows != first.invariant_rows
         ):
             raise ValueError("FP8 projections must share K, device, quantization")
     weight = torch.cat([part.weight.view(torch.uint8) for part in linears], dim=0).view(
@@ -491,4 +513,5 @@ def concatenate_ppu_fp8_linears(linears: Sequence[PpuFp8Linear]) -> PpuFp8Linear
             part._share_input_quantization for part in linears
         ),
         quantization=first.quantization,
+        invariant_rows=first.invariant_rows,
     )

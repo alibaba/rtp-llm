@@ -22,10 +22,21 @@ def tp_local_prefill_q_dim(n_heads: int, head_dim: int, tp_size: int) -> int:
 class PpuDeepSeekV4Model(DeepSeekV4Model):
     def __init__(self, model_config, parallelism_config, weights, moe_config, max_generate_batch_size, **kwargs):
         provider = kwargs.pop("platform_provider", None)
+        batch_invariant = (
+            getattr(kwargs.get("py_hw_kernel_config"), "batch_invariant", False) is True
+        )
         if provider is None:
-            provider = build_provider(model_config, parallelism_config, moe_config, max_generate_batch_size)
+            provider = build_provider(
+                model_config,
+                parallelism_config,
+                moe_config,
+                max_generate_batch_size,
+                batch_invariant=batch_invariant,
+            )
         super().__init__(model_config, parallelism_config, weights, moe_config, max_generate_batch_size,
                          platform_provider=provider, **kwargs)
+        if batch_invariant:
+            self.batch_invariant_lm_head = provider.batch_invariant_lm_head
         self._prefill_scheduler_chunked = (getattr(model_config, "_ppu_prefill_chunk_size", 0) or 0) > 0
         cap = getattr(model_config, "moe_prefill_max_tokens_per_rank", None)
         max_seq_len = int(getattr(model_config, "max_seq_len", 0) or 0)

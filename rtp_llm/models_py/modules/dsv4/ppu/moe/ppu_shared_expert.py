@@ -166,6 +166,7 @@ class PpuTPSharedExpert(PpuSharedExpert):
         if inter_dim <= 0 or inter_dim % (128 * tp_size) or dim <= 0 or dim % 128:
             raise ValueError("Shared expert dimensions must preserve block-128 scales")
         local = inter_dim // tp_size
+        invariant_rows = getattr(platform_provider, "invariant_gemm_rows", 0)
         for name, shape in (("w13", (2 * local, dim)), ("w2", (dim, local))):
             weight, scale = expert_weights[name + "_w"], expert_weights[name + "_s"]
             if tuple(weight.shape) != shape:
@@ -179,6 +180,8 @@ class PpuTPSharedExpert(PpuSharedExpert):
                     weight,
                     scale,
                     scale_is_prepared=tp_size > 1,
+                    quantization="v2_row" if invariant_rows else "auto",
+                    invariant_rows=invariant_rows,
                     share_input_quantization=platform_provider._bool(
                         "DSV4_PPU_SHARED_QKV_QUANT", False
                     ),

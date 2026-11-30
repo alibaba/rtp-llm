@@ -117,6 +117,7 @@ def _v4_fp8_linear(w: torch.Tensor, s: torch.Tensor, *, platform_provider=None):
     return platform_provider.build_fp8_linear(_default_factory, w, s)
 
 class AttentionFP8(_BaseAttentionFP8):
+    _batch_invariant = False
     prefill_fast_protocol = "dsv4.fp8-attention.v1"
 
     def __init__(
@@ -157,6 +158,7 @@ class AttentionFP8(_BaseAttentionFP8):
         indexer."""
         super(_BaseAttentionFP8, self).__init__()
         self._platform_provider = platform_provider
+        self._batch_invariant = getattr(platform_provider, "batch_invariant", False)
         self.layer_id = layer_id
         self.dim = dim
         self.q_lora_rank = q_lora_rank
@@ -624,6 +626,11 @@ class AttentionFP8(_BaseAttentionFP8):
         swa_global = attn_metadata.swa_global_slots[:T]
         swa_topk_3d = swa_global.view(bsz, q_len, win).contiguous()
 
+        if self._batch_invariant:
+            return self._invariant_decode_attention(
+                q, swa_pool_3d, swa_topk_3d, attn_metadata,
+            )
+
         sched_meta = get_or_build_sched_meta(
             attn_metadata,
             batch_size=bsz,
@@ -850,6 +857,12 @@ class AttentionFP8(_BaseAttentionFP8):
         swa_topk_3d = swa_global.view(bsz, q_len, win).contiguous()
         cmp_topk_3d = cmp_global.view(bsz, q_len, K_cmp).contiguous()
 
+        if self._batch_invariant:
+            return self._invariant_decode_attention(
+                q, swa_pool_3d, swa_topk_3d, attn_metadata,
+                extra_kv=cmp_pool_3d, extra_indices=cmp_topk_3d,
+            )
+
         sched_meta = get_or_build_sched_meta(
             attn_metadata,
             batch_size=bsz,
@@ -891,6 +904,32 @@ class AttentionFP8(_BaseAttentionFP8):
             extra_topk_length=extra_topk_length,
             platform_provider=self._platform_provider,
         )
+
+    def _invariant_decode_attention(
+        self, q, swa_pool, indices, metadata, *, extra_kv=None, extra_indices=None
+    ):
+        from rtp_llm.models_py.kernels.ppu.attention.batch_invariant import sparse_attention
+
+        batch, q_len = q.shape[:2]
+        if q_len != 1:
+            raise ValueError("Batch-invariant PPU Decode requires one query per request")
+        extra_lengths = (
+            metadata.compressed_topk_length_by_ratio[self.compress_ratio][:batch]
+            if extra_kv is not None else None
+        )
+        return sparse_attention(
+            q, swa_pool, indices, metadata.swa_topk_length[:batch],
+            self.attn_sink, self.softmax_scale, extra_kv=extra_kv,
+            extra_indices=extra_indices, extra_lengths=extra_lengths,
+        )
+
+    def _prefill_attention_kv(self, kv_full):
+        kv = super()._prefill_attention_kv(kv_full)
+        if self._batch_invariant:
+            from rtp_llm.models_py.kernels.ppu.attention.batch_invariant import round_trip_swa_k
+
+            return round_trip_swa_k(kv)
+        return kv
 
     def _forward_prefill(
         self,
@@ -938,13 +977,16 @@ class AttentionFP8(_BaseAttentionFP8):
                 with record_function_range("dsv4.fp8.attn.prefill.path_csa_overlap"):
                     return self._forward_prefill_csa_overlapped(x, qkv, common)
 
-        # SWA pool write — every FP8 layer populates the SWA pool for
-        # downstream decode. Safe to do before attention because new K
-        # (abs pos [sp, sp+S)) and any cont-prefill prefix tail
-        # (abs pos [sp-P, sp)) target disjoint slots.
         qkv = self._ensure_prefill_kv_full(qkv, common)
-        with record_function_range("dsv4.fp8.attn.prefill.swa_write"):
-            self._prefill_write_swa_fp8_paged(common, qkv.kv_full)
+        if self._batch_invariant and common.any_cont:
+            # A 256-token page can wrap the SWA ring while early queries in
+            # this chunk still need the previous occupants. Keep a view alive
+            # through attention, which releases the original kv_full handle.
+            deferred_kv = qkv.kv_full.view_as(qkv.kv_full)
+        else:
+            deferred_kv = None
+            with record_function_range("dsv4.fp8.attn.prefill.swa_write"):
+                self._prefill_write_swa_fp8_paged(common, qkv.kv_full)
 
         if self.compress_ratio == 0:
             with record_function_range("dsv4.fp8.attn.prefill.path_swa"):
@@ -957,6 +999,9 @@ class AttentionFP8(_BaseAttentionFP8):
                 out = self._forward_prefill_hca(x, qkv, common)
         else:
             raise AssertionError(f"unknown compress_ratio={self.compress_ratio}")
+        if deferred_kv is not None:
+            with record_function_range("dsv4.fp8.attn.prefill.swa_write"):
+                self._prefill_write_swa_fp8_paged(common, deferred_kv)
         return out
 
     def _forward_prefill_csa(
@@ -1395,7 +1440,7 @@ class AttentionFP8(_BaseAttentionFP8):
             # round-trip loss on tokens we just wrote, while keeping the hot
             # path free of casts / gathers / per-request slicing.
             with record_function_range("dsv4.fp8.attn.workspace.overlay_new_k"):
-                kv_bf16 = qkv.kv_full.to(torch.bfloat16).reshape(-1, D)
+                kv_bf16 = self._prefill_attention_kv(qkv.kv_full).reshape(-1, D)
                 workspace.view(B * wm.M, D).index_copy_(
                     0, wm.new_k_slot_in_flat, kv_bf16
                 )
@@ -1802,9 +1847,12 @@ class AttentionFP8(_BaseAttentionFP8):
             int(freqs_cis.shape[0]) == s_q
         ), f"RoPE rows ({freqs_cis.shape[0]}) != Q rows ({s_q})"
 
-        from rtp_llm.models_py.utils.flash_mla_legacy import (
-            flash_mla_sparse_fwd,  # type: ignore[import-not-found]
-        )
+        if self._batch_invariant:
+            from rtp_llm.models_py.kernels.ppu.attention.batch_invariant import sparse_attention
+        else:
+            from rtp_llm.models_py.utils.flash_mla_legacy import (
+                flash_mla_sparse_fwd,  # type: ignore[import-not-found]
+            )
 
         chunk_rows = min(_FLASH_MLA_SPARSE_Q_CHUNK, s_q)
         if out is None:
@@ -1825,14 +1873,20 @@ class AttentionFP8(_BaseAttentionFP8):
         for start in range(0, s_q, chunk_rows):
             end = min(start + chunk_rows, s_q)
             with record_function_range(profile_name):
-                o_part, _, _ = flash_mla_sparse_fwd(
-                    q=q[start:end],
-                    kv=kv,
-                    indices=indices[start:end],
-                    sm_scale=self.softmax_scale,
-                    attn_sink=self.attn_sink,
-                    topk_length=topk_length[start:end],
-                )
+                if self._batch_invariant:
+                    o_part = sparse_attention(
+                        q[start:end], kv, indices[start:end], topk_length[start:end],
+                        self.attn_sink, self.softmax_scale,
+                    )
+                else:
+                    o_part, _, _ = flash_mla_sparse_fwd(
+                        q=q[start:end],
+                        kv=kv,
+                        indices=indices[start:end],
+                        sm_scale=self.softmax_scale,
+                        attn_sink=self.attn_sink,
+                        topk_length=topk_length[start:end],
+                    )
             with record_function_range("dsv4.fp8.attn.prefill.output_proj"):
                 self._prefill_output_proj_into(
                     o_part,

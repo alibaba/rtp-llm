@@ -101,7 +101,7 @@ def _gate_sqrtsoftplus_topk_kernel(
 
 @triton.jit(do_not_specialize=["N"])
 def _gate_sqrtsoftplus_hash_kernel(
-    scores_ptr,  # [N, E] bf16
+    scores_ptr,  # [N, E] bf16 or fp32
     input_ids_ptr,  # [N]
     tid2eid_ptr,  # [vocab, K]
     out_idx_ptr,  # [N, K] int64
@@ -115,6 +115,7 @@ def _gate_sqrtsoftplus_hash_kernel(
     NORM_EPS: tl.constexpr,
     ROUTE_SCALE: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    STABLE_SOFTPLUS: tl.constexpr,
 ):
     """Match the former MegaMoE hash gate-pack routing numerics."""
     row = tl.program_id(0).to(tl.int64)
@@ -138,12 +139,15 @@ def _gate_sqrtsoftplus_hash_kernel(
     row_is_finite = tl.sum((k_mask & ~selected_is_finite).to(tl.int32), axis=0) == 0
     selected = tl.where(selected_is_finite, selected, 0.0)
 
-    threshold = tl.full([1], 20.0, dtype=tl.float32)
-    softplus = tl.where(
-        selected > threshold,
-        selected,
-        tl.log(1.0 + tl.exp(selected)),
-    )
+    if STABLE_SOFTPLUS:
+        tail = tl.exp(-tl.abs(selected))
+        rounded = 1.0 + tail
+        # Correct for rounding in 1 + tail, including when it rounds to one.
+        rounded_tail = rounded - 1.0
+        log1p_tail = tl.where(rounded_tail == 0.0, tail, tl.log(rounded) * (tail / rounded_tail))
+        softplus = tl.maximum(selected, 0.0) + log1p_tail
+    else:
+        softplus = tl.where(selected > 20.0, selected, tl.log(1.0 + tl.exp(selected)))
     weights = tl.sqrt(softplus)
     denom = tl.sum(tl.where(k_mask, weights, 0.0), axis=0) + NORM_EPS
     weights = weights / denom * ROUTE_SCALE
@@ -206,19 +210,19 @@ def fused_sqrtsoftplus_gate(
 
 
 def fused_sqrtsoftplus_hash_gate(
-    scores: torch.Tensor,  # [N, E] bf16 contiguous
+    scores: torch.Tensor,  # [N, E] bf16 or fp32 contiguous
     input_ids: torch.Tensor,  # [N]
     tid2eid: torch.Tensor,  # [vocab, K]
     route_scale: float = 1.0,
     norm_eps: float = 1e-12,
+    *,
+    stable_softplus: bool = False,
 ):
     """Route hash layers with the numerics used by MegaMoE gate-pack.
 
-    Keeping the BF16 router scores and evaluating sqrt-softplus in Triton is
-    intentional: replacing this path with the eager PyTorch epilogue causes
-    small per-layer drift that can change greedy decoding after many layers.
+    Load in the router's chosen precision and evaluate sqrt-softplus in FP32.
     """
-    assert scores.dtype == torch.bfloat16 and scores.dim() == 2
+    assert scores.dtype in (torch.bfloat16, torch.float32) and scores.dim() == 2
     assert scores.is_contiguous()
     assert input_ids.dim() == 1 and input_ids.numel() == scores.size(0)
     assert tid2eid.dim() == 2
@@ -246,6 +250,7 @@ def fused_sqrtsoftplus_hash_gate(
         NORM_EPS=norm_eps,
         ROUTE_SCALE=route_scale,
         BLOCK_K=triton.next_power_of_2(K),
+        STABLE_SOFTPLUS=stable_softplus,
         num_warps=4,
     )
     return out_w, out_idx

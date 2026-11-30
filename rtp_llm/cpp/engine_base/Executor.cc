@@ -19,8 +19,11 @@ std::shared_ptr<RecordedBatch> Executor::recordBatchInputs(const GptModelInputs&
                 Json row{{"phase", std::string(phase)},
                                       {"input_len", stream->inputLength()},
                                       {"reuse_len", stream->initialReuseLength()}};
-                if (request)
+                if (request) {
                     row["request_id"] = "r" + std::to_string(request->id());
+                    // Stable across PD handoff; the recorded request ID is process-local.
+                    row["client_request_id"] = std::to_string(stream->generateInput()->request_id);
+                }
                 if (i != 0)
                     row["sequence_id"] = i;
                 if (stream->isFakeStream())

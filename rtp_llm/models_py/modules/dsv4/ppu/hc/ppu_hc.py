@@ -1,6 +1,7 @@
 """PPU HC uses the bound prenorm kernel and an explicit PDL policy."""
 
 import importlib
+from functools import partial
 
 import torch
 
@@ -19,6 +20,7 @@ class PpuHCUnit(TileLangHCUnit):
         fuse_norm=False,
         fuse_moe_sum=False,
         fuse_pre_quant=False,
+        batch_invariant=False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -29,10 +31,11 @@ class PpuHCUnit(TileLangHCUnit):
         self._fuse_pre_quant = fuse_pre_quant
         # Prefill-only defaults; explicit zero retains the original operators.
         self._prefill_quant = (
-            not allow_graph and options.get("DSV4_PPU_PREFILL_HC_QUANT", "1") == "1"
+            not batch_invariant and not allow_graph
+            and options.get("DSV4_PPU_PREFILL_HC_QUANT", "1") == "1"
         )
         self._prefill_post = (
-            not allow_graph
+            not batch_invariant and not allow_graph
             and tp_size == 4
             and options.get("DSV4_PPU_PREFILL_HC_POST", "1") == "1"
         )
@@ -74,7 +77,10 @@ class PpuHCUnit(TileLangHCUnit):
         if self._backend == "deepgemm_deterministic":
             from rtp_llm.models_py.modules.dsv4.ppu.hc.ppu_hc_prenorm import tf32_hc_prenorm_gemm
 
-            self._prenorm_gemm = tf32_hc_prenorm_gemm
+            self._prenorm_gemm = (
+                partial(tf32_hc_prenorm_gemm, batch_invariant=True)
+                if batch_invariant else tf32_hc_prenorm_gemm
+            )
         else:
             module = importlib.import_module(prefix + ".pre_big_fuse")
             self._prenorm_gemm = module._run_deepgemm_splitk_gemm

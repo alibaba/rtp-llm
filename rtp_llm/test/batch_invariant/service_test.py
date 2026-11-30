@@ -39,7 +39,10 @@ def make_prompt(tokenizer, length, lead):
     return prompt
 
 
-def start_request(stub, ids, steps, *, measure=False):
+def start_request(
+    stub, ids, steps, *, measure=False, force_continuation=True,
+    prefill_address=None, timeout=180, request_id=None,
+):
     generate = pb.GenerateConfigPB(
         max_new_tokens=steps,
         num_beams=1,
@@ -51,18 +54,24 @@ def start_request(stub, ids, steps, *, measure=False):
         ignore_eos=True,
         return_incremental=True,
         is_streaming=True,
-        timeout_ms=180_000,
+        timeout_ms=timeout * 1000,
         return_logits=measure,
         return_softmax_probs=measure,
         return_logprobs=measure,
     )
     generate.aux_info.value = measure
-    if measure:
+    if measure and force_continuation:
         generate.regex.value = CONTINUATION
-    request = pb.GenerateInputPB(
-        request_id=time.time_ns(), token_ids=ids, generate_config=generate
-    )
-    return stub.GenerateStreamCall(request, timeout=180)
+    if prefill_address is not None:
+        host, port = prefill_address.rsplit(":", maxsplit=1)
+        generate.can_use_pd_separation = True
+        generate.role_addrs.add(
+            role=pb.RoleAddrPB.PREFILL, ip=host.strip("[]"), grpc_port=int(port)
+        )
+    if request_id is None:
+        request_id = time.time_ns()
+    request = pb.GenerateInputPB(request_id=request_id, token_ids=ids, generate_config=generate)
+    return stub.GenerateStreamCall(request, timeout=timeout)
 
 
 def read_tensor(tensor, data_type, field, dtype):
@@ -72,13 +81,15 @@ def read_tensor(tensor, data_type, field, dtype):
     )
 
 
-def collect(call, steps, vocab_size):
+def collect(call, steps, vocab_size, *, require_pd=False):
     tokens, logits, softmax_probs, token_logprobs = [], [], [], []
     for response in call:
         output = response.flatten_output
         ids = read_tensor(output.output_ids, pb.TensorPB.INT32, "int32_data", "<i4")
         if not ids.size:
             continue
+        if require_pd:
+            assert output.aux_info[0].pd_sep, "request did not complete through PD handoff"
         row = read_tensor(output.logits, pb.TensorPB.FP32, "fp32_data", "<f4")
         probs = read_tensor(
             output.aux_info[0].softmax_probs, pb.TensorPB.FP32, "fp32_data", "<f4"
@@ -136,15 +147,17 @@ def compare(reference, actual, name):
     assert not first_differences, f"{name}: {differences}"
 
 
-def record_offsets(log_dir, check_graph=False):
-    paths = list(log_dir.glob("batch_schedule.*.log"))
+def record_offsets(log_dir, check_graph=False, *, recursive=False):
+    glob = log_dir.rglob if recursive else log_dir.glob
+    paths = list(glob("batch_schedule.*.log"))
     if check_graph:
-        paths.append(log_dir / "engine.log")
+        paths.extend(glob("engine.log") if recursive else [log_dir / "engine.log"])
     return {path: path.stat().st_size for path in paths}
 
 
-def read_records(log_dir, offsets):
-    for path in log_dir.glob("batch_schedule.*.log"):
+def read_records(log_dir, offsets, *, recursive=False):
+    glob = log_dir.rglob if recursive else log_dir.glob
+    for path in glob("batch_schedule.*.log"):
         with path.open("r", encoding="utf-8") as file:
             file.seek(offsets.get(path, 0))
             for line in file:

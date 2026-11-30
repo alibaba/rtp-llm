@@ -1,5 +1,7 @@
 """PPU HC head with an instance-owned chunk policy and FP32 reference math."""
 
+from math import prod
+
 import torch
 import torch.nn.functional as F
 
@@ -7,8 +9,9 @@ from rtp_llm.models_py.modules.dsv4.hc.base import HCHeadBase
 
 
 class PpuHCHead(HCHeadBase):
-    def __init__(self, *args, options, **kwargs) -> None:
+    def __init__(self, *args, options, invariant_rows=0, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._invariant_rows = invariant_rows
         try:
             self._chunk_tokens = max(int(options.get("DSV4_HC_FALLBACK_CHUNK_TOKENS", "16384")), 1)
         except (TypeError, ValueError):
@@ -20,7 +23,7 @@ class PpuHCHead(HCHeadBase):
         # ~17 GiB at 274K tokens × hc=4 × dim=4096.  Chunk along T so the fp32
         # intermediate stays per-chunk-bounded and we never ride above the
         # KV-cache headroom.
-        T = shape[0] if x.dim() == 3 else int(torch.tensor(shape[:-2]).prod().item())
+        T = prod(shape[:-2])
         chunk = self._chunk_tokens
 
         def _head_chunk(_x):
@@ -31,6 +34,17 @@ class PpuHCHead(HCHeadBase):
             _mixes = F.linear(_x_flat, self.fn) * _rsqrt
             _pre = torch.sigmoid(_mixes * self.scale + self.base) + self.hc_eps
             return torch.sum(_pre.unsqueeze(-1) * _x_flat.view(_x.shape), dim=-2)
+
+        if self._invariant_rows:
+            from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
+
+            flat = x.reshape(T, *shape[-2:])
+            result = x.new_empty((T, shape[-1]))
+            for start in range(0, T, self._invariant_rows):
+                live = flat[start : start + self._invariant_rows]
+                tile = _head_chunk(pad_token_rows(live, self._invariant_rows))
+                result[start : start + live.size(0)].copy_(tile[: live.size(0)])
+            return result.view(*shape[:-2], shape[-1])
 
         if x.dim() == 3 and T > chunk:
             y = torch.empty((T, shape[-1]), dtype=torch.float32, device=x.device)

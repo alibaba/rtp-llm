@@ -35,8 +35,10 @@ class PpuWoAFp8Linear(nn.Module):
         k_local: int,
         sglang_layout: Optional[bool] = None,
         quantization: str = "auto",
+        invariant_rows: int = 0,
     ):
         super().__init__()
+        self.invariant_rows = invariant_rows
         _validate_fp8_quantization(quantization)
         if quantization == "v2_column":
             raise ValueError("PPU wo_a fused permutation requires row-major scales")
@@ -194,6 +196,23 @@ class PpuWoAFp8Linear(nn.Module):
         if m == 0:
             return output
 
+        x_3d = x.view(m, self.groups, self.k_local)
+        output_3d = output.view(m, self.groups, self.rank)
+        if self.invariant_rows:
+            from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
+
+            for start in range(0, m, self.invariant_rows):
+                end = min(start + self.invariant_rows, m)
+                padded = pad_token_rows(x_3d[start:end], self.invariant_rows)
+                tile = output.new_empty((self.invariant_rows, self.groups, self.rank))
+                self._project(padded, tile)
+                output_3d[start:end].copy_(tile[: end - start])
+        else:
+            self._project(x_3d, output_3d)
+        return output
+
+    def _project(self, x, output_3d):
+        m = x.size(0)
         # Quantization retains the token-major arithmetic and block scales.
         x_2d = x.view(m * self.groups, self.k_local)
         x_fp8, x_scale = quantize_ppu_fp8_activation(
@@ -201,7 +220,6 @@ class PpuWoAFp8Linear(nn.Module):
         )
         x_fp8 = x_fp8.view(m, self.groups, self.k_local)
         x_scale = x_scale.view(m, self.groups, self.k_local // FP8_BLOCK_SIZE)
-        output_3d = output.view(m, self.groups, self.rank)
         if self.sglang_layout:
             from deep_gemm.jit_kernels.einsum import fp8_bmm
 
@@ -218,7 +236,7 @@ class PpuWoAFp8Linear(nn.Module):
                 output_3d,
                 configs=self._decode_config(m),
             )
-            return output
+            return
         try:
             self._einsum(
                 "bhr,hdr->bhd",
@@ -232,7 +250,6 @@ class PpuWoAFp8Linear(nn.Module):
                 "deep_gemm.fp8_einsum ABI mismatch for the M890P DSV4 "
                 "contract; expected equation, lhs_pair, rhs_pair, out, recipe"
             ) from exc
-        return output
 
 
 __all__ = ["PpuWoAFp8Linear"]

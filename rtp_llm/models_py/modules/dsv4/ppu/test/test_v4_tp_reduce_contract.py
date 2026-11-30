@@ -10,12 +10,13 @@ from rtp_llm.models_py.modules.dsv4.ppu.moe import ppu_tp_moe
 
 
 class PpuTPReduceContractTest(unittest.TestCase):
-    def model(self, capacity=3):
+    def model(self, capacity=3, invariant_rows=0):
         model = ppu_tp_moe.PpuTPMoE.__new__(ppu_tp_moe.PpuTPMoE)
         nn.Module.__init__(model)
         model.layer_id = 0
         model.dim = 2
         model.max_tokens_per_rank = capacity
+        model._invariant_rows = invariant_rows
         model.route_scale = 1.5
         model._fused_gather_shared = False
         model._shared_phases = None
@@ -80,6 +81,28 @@ class PpuTPReduceContractTest(unittest.TestCase):
             second = model(torch.zeros(7, 2, dtype=torch.bfloat16), torch.arange(7))
         torch.testing.assert_close(first, expected, rtol=0, atol=0)
         self.assertNotEqual(first.data_ptr(), second.data_ptr())
+
+    def test_invariant_short_tail_pads_inputs_and_crops_outputs(self):
+        model, _, _ = self.model(capacity=4, invariant_rows=4)
+        x = torch.arange(1, 13, dtype=torch.bfloat16).reshape(6, 2)
+        ids = torch.arange(10, 16)
+        chunks = []
+
+        def forward_chunk(data, token_ids):
+            chunks.append((data.clone(), token_ids.clone()))
+            return data * 2
+
+        with patch.object(model, "_forward_local_chunk", side_effect=forward_chunk), patch(
+            "torch.cuda.is_current_stream_capturing", return_value=False
+        ):
+            actual = model(x, ids)
+
+        self.assertEqual(len(chunks), 2)
+        torch.testing.assert_close(chunks[0][0], x[:4])
+        torch.testing.assert_close(chunks[0][1], ids[:4])
+        torch.testing.assert_close(chunks[1][0], torch.cat((x[4:], torch.zeros_like(x[:2]))))
+        torch.testing.assert_close(chunks[1][1], torch.tensor([14, 15, 0, 0]))
+        torch.testing.assert_close(actual, x * 2)
 
     def test_single_rank_returns_local_result_without_collective(self):
         model, events, combine = self.model()

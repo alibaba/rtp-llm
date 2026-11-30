@@ -52,7 +52,9 @@ def validate_cache_config(kv_cache_config):
         raise ValueError("PPU DSV4 prefix reuse requires experimental DSV4_PPU_PREFIX_REUSE=1")
 
 
-def build_provider(model_config, parallelism, moe_config, max_generate_batch_size):
+def build_provider(
+    model_config, parallelism, moe_config, max_generate_batch_size, *, batch_invariant=False
+):
     from rtp_llm.ops import KvCacheDataType
 
     role = parallelism.role_type.name
@@ -101,6 +103,8 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
     support = _check_execution_options(options, required)
     if not support.supported:
         raise ValueError(support.reason)
+    if batch_invariant and draft:
+        raise ValueError("Batch-invariant PPU Flash requires the target-only model")
     if role == "DECODE":
         from rtp_llm.models_py.modules.dsv4.ppu.ppu_decode_provider import PpuDecodeProvider
 
@@ -110,10 +114,11 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
             ep_size=parallelism.ep_size,
             tp_size=parallelism.tp_size,
             attn_profile=attn_profile,
+            batch_invariant=batch_invariant,
         )
     from rtp_llm.models_py.modules.dsv4.ppu.ppu_module_provider import PpuModuleProvider
 
-    return PpuModuleProvider(options)
+    return PpuModuleProvider(options, batch_invariant=batch_invariant)
 
 PREFILL_EXECUTION_OPTIONS = {
     "DSV4_HC_IMPL": "hybrid",

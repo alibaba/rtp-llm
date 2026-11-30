@@ -143,6 +143,7 @@ class PpuFP4Indexer(IndexerFP8):
     CACHE_ENTRY_BYTES = 68
     _request_local_scoring = True
     _batch_mtp_queries = False
+    _invariant_rows = 0
 
     def __init__(self, *args, layer_weights, **kwargs):
         super().__init__(
@@ -156,10 +157,52 @@ class PpuFP4Indexer(IndexerFP8):
         if not callable(getattr(deep_gemm, "fp8_fp4_mqa_logits", None)):
             raise RuntimeError("PPU DeepGEMM FP4 MQA is required")
         self._score = deep_gemm.fp8_fp4_mqa_logits
+        self._invariant_rows = getattr(self._platform_provider, "invariant_gemm_rows", 0)
         self.weights_proj = (
             layer_weights[W.v4_indexer_weights_proj_w].to(torch.bfloat16).contiguous()
         )
         self.weight_scale = self.softmax_scale * self.n_heads**-0.5
+
+    def _project_weights(self, x):
+        if self._invariant_rows:
+            from rtp_llm.models_py.kernels.ppu.batch_invariant import linear
+
+            return linear(
+                x, self.weights_proj, rows_per_launch=self._invariant_rows,
+                output_dtype=torch.bfloat16,
+            )
+        return F.linear(x, self.weights_proj)
+
+    def _prefill_invariant_topk(self, query, key, weights, starts, ends, out):
+        from rtp_llm.models_py.kernels.ppu.attention.ppu_bf16_radix_topk import (
+            bf16_radix_topk,
+            canonicalize_topk_indices,
+        )
+        from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
+
+        rows, width = out.size(0), key[0].size(0)
+        if not width:
+            out.fill_(-1)
+            return
+
+        query = tuple(pad_token_rows(t, self._invariant_rows) for t in query)
+        weights = pad_token_rows(weights, self._invariant_rows)
+        scores = out.new_empty((rows, width), dtype=torch.bfloat16)
+        keys_per_launch = 1024
+        # Keep both dimensions of DeepGEMM's per-head score reduction fixed.
+        # The bounds below describe logical columns within each key tile.
+        for offset in range(0, width, keys_per_launch):
+            stop = min(offset + keys_per_launch, width)
+            padded_key = tuple(pad_token_rows(t[offset:stop], keys_per_launch) for t in key)
+            tile_starts = pad_token_rows((starts - offset).clamp(0, stop - offset), self._invariant_rows)
+            tile_ends = pad_token_rows((ends - offset).clamp(0, stop - offset), self._invariant_rows)
+            tile = self._score(
+                query, padded_key, weights, tile_starts, tile_ends,
+                clean_logits=False, logits_dtype=torch.bfloat16,
+            )
+            scores[:, offset:stop].copy_(tile[:rows, : stop - offset])
+        bf16_radix_topk(scores, starts, ends, out)
+        canonicalize_topk_indices(out)
 
     def forward(
         self,
@@ -197,7 +240,7 @@ class PpuFP4Indexer(IndexerFP8):
                     (*x.shape[:-1], 0), device=x.device, dtype=torch.int32
                 )
             with record_function_range("dsv4.ppu.fp4.indexer.weights_quant_q"):
-                weights = F.linear(x.reshape(meta.M, -1), self.weights_proj)
+                weights = self._project_weights(x.reshape(meta.M, -1))
                 q, qs, weights = quantize_q(
                     q,
                     weights,
@@ -216,7 +259,7 @@ class PpuFP4Indexer(IndexerFP8):
             out = torch.empty(
                 (meta.M, self.index_topk), device=x.device, dtype=torch.int32
             )
-            chunk = self._prefill_score_chunk_rows or meta.M
+            chunk = self._invariant_rows or self._prefill_score_chunk_rows or meta.M
             # Varlen K is gathered once in request-concatenated order, but score
             # each request against only its own K slice. Besides matching the
             # per-request index contract, this avoids a B-times-wider logits
@@ -231,6 +274,13 @@ class PpuFP4Indexer(IndexerFP8):
                     end = min(q_end, start + chunk)
                     local_ks = meta.ks[start:end] - k_begin
                     local_ke = meta.ke[start:end] - k_begin
+                    if self._invariant_rows:
+                        with record_function_range("dsv4.ppu.fp4.indexer.invariant_score_topk"):
+                            self._prefill_invariant_topk(
+                                (q[start:end], qs[start:end]), (request_k, request_k_scale),
+                                weights[start:end], local_ks, local_ke, out[start:end],
+                            )
+                        continue
                     with record_function_range("dsv4.ppu.fp4.indexer.score"):
                         logits = self._score(
                             (q[start:end], qs[start:end]),
@@ -459,7 +509,7 @@ class PpuFP4Indexer(IndexerFP8):
                     .reshape(bsz, self.n_heads, 128)
                     .contiguous()
                 )
-                weights = F.linear(x.reshape(bsz, -1), self.weights_proj)
+                weights = self._project_weights(x.reshape(bsz, -1))
                 q, qs, weights = quantize_q(
                     q,
                     weights,
@@ -472,6 +522,9 @@ class PpuFP4Indexer(IndexerFP8):
                 lengths = (compressor_meta.positions + 1) // self.compress_ratio
             lengths = lengths.reshape(bsz, 1).to(torch.int32).contiguous()
             table = self._kv_block_table[:bsz].to(torch.int32).contiguous()
+            if self._invariant_rows:
+                self._decode_invariant_topk(q, qs, weights, table, lengths, out_topk_buffer)
+                return out_topk_buffer
             capacity = table.shape[1] * self._kv_eb
             width = max(32, min(capacity, self._kv_cache_t or capacity))
             logits = paged_score(
@@ -492,6 +545,32 @@ class PpuFP4Indexer(IndexerFP8):
             return out_topk_buffer
         finally:
             self._clear_nested_pool()
+
+    def _decode_invariant_topk(self, q, scales, weights, table, lengths, out):
+        from rtp_llm.models_py.kernels.ppu.batch_invariant import pad_token_rows
+
+        width = max(32, self._kv_cache_t)
+        pages = (width + self._kv_eb - 1) // self._kv_eb
+        table = table[:, :pages].contiguous()
+        if table.size(1) < pages:
+            table = F.pad(table, (0, pages - table.size(1)))
+
+        rows = self._invariant_rows
+        output = out.view(-1, self.index_topk)
+        for start in range(0, q.size(0), rows):
+            end = min(start + rows, q.size(0))
+            data, scale, route, table_rows, limits = (
+                pad_token_rows(t[start:end], rows)
+                for t in (q, scales, weights, table, lengths)
+            )
+            logits = paged_score(
+                data.view(rows, 1, self.n_heads, 64), scale.view(rows, 1, self.n_heads),
+                route, self._kv_pool_view, table_rows, limits, width,
+            )
+            topk_decode(
+                logits.reshape(rows, width)[: end - start], lengths[start:end].flatten(),
+                output[start:end], exact_ties=True,
+            )
 
 
 class PpuFP4Attention(AttentionFP8):
@@ -621,6 +700,8 @@ class PpuFP4Attention(AttentionFP8):
         )
 
     def _forward_decode_body(self, x, attn_metadata):
+        if self._batch_invariant and x.size(1) != 1:
+            raise ValueError("Batch-invariant PPU Decode requires one query per request")
         if self._decode_streams is None or (x.shape[1] != 1 and not self._decode_mtp_overlap):
             return super()._forward_decode_body(x, attn_metadata)
         from rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_decode_attention import decode_attention_overlap

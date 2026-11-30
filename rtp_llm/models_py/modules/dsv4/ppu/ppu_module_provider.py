@@ -35,11 +35,13 @@ class PpuModuleProvider:
 
     paged_indexer_query_chunk_size = 2
 
-    def __init__(self, execution_options=None):
+    def __init__(self, execution_options=None, *, batch_invariant=False):
         self.execution_options = MappingProxyType(
             dict(os.environ if execution_options is None else execution_options)
         )
         self._hca_split = False
+        self.batch_invariant = batch_invariant
+        self.invariant_gemm_rows = 128 if batch_invariant else 0
 
     def _bool(self, name, default=False):
         raw = self.execution_options.get(name)
@@ -75,7 +77,7 @@ class PpuModuleProvider:
     def run_hc_prenorm(self, *args: Any, **kwargs: Any) -> Any:
         from rtp_llm.models_py.modules.dsv4.ppu.hc.ppu_hc_prenorm import tf32_hc_prenorm_gemm
 
-        return tf32_hc_prenorm_gemm(*args, **kwargs)
+        return tf32_hc_prenorm_gemm(*args, batch_invariant=self.batch_invariant, **kwargs)
 
     def build_block(
         self, default_factory: Callable[..., Any], *args: Any, **kwargs: Any
@@ -122,9 +124,12 @@ class PpuModuleProvider:
         del default_factory
         from rtp_llm.models_py.modules.factory.linear.ppu_impl.fp8_linear import PpuFp8Linear
 
+        if self.batch_invariant:
+            kwargs.setdefault("quantization", "v2_row")
         return PpuFp8Linear(
             *args,
             share_input_quantization=self._bool("DSV4_PPU_SHARED_QKV_QUANT", False),
+            invariant_rows=self.invariant_gemm_rows,
             **kwargs,
         )
 
@@ -134,8 +139,11 @@ class PpuModuleProvider:
         del default_factory
         from rtp_llm.models_py.modules.dsv4.ppu.attention.ppu_wo_a import PpuWoAFp8Linear
 
+        if self.batch_invariant:
+            kwargs.setdefault("quantization", "v2_row")
         return PpuWoAFp8Linear(
-            *args, sglang_layout=self._bool("DSV4_PPU_SGLANG_WO_A", False), **kwargs
+            *args, sglang_layout=self._bool("DSV4_PPU_SGLANG_WO_A", False),
+            invariant_rows=self.invariant_gemm_rows, **kwargs,
         )
 
     def run_bf16_fp32_linear(
@@ -147,7 +155,21 @@ class PpuModuleProvider:
         else:
             x = kwargs["x"]
             weight = kwargs["weight"]
+        if self.batch_invariant:
+            from rtp_llm.models_py.kernels.ppu.batch_invariant import linear
+
+            return linear(x, weight, rows_per_launch=self.invariant_gemm_rows)
         return torch.mm(x, weight.t(), out_dtype=torch.float32)
+
+    def batch_invariant_lm_head(self, x, weight, bias, output_fp32):
+        from rtp_llm.models_py.kernels.ppu.batch_invariant import linear
+
+        if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or bias is not None:
+            raise ValueError("PPU invariant LM head requires a bias-free BF16 projection")
+        return linear(
+            x, weight, rows_per_launch=16,
+            output_dtype=torch.float32 if output_fp32 else torch.bfloat16,
+        )
 
     def run_fp8_mqa_logits(
         self, default_factory: Callable[..., Any], *args: Any, **kwargs: Any
@@ -207,6 +229,7 @@ class PpuModuleProvider:
             *args,
             options=self.execution_options,
             fuse_norm=norm == "fused",
+            batch_invariant=self.batch_invariant,
             **kwargs,
         )
 
@@ -214,7 +237,9 @@ class PpuModuleProvider:
         from rtp_llm.models_py.modules.dsv4.ppu.hc.ppu_hc_head import PpuHCHead
 
         tp_size, tp_rank = kwargs.pop("tp_size"), kwargs.pop("tp_rank")
-        head = PpuHCHead(*args, options=self.execution_options, **kwargs)
+        head = PpuHCHead(
+            *args, options=self.execution_options, invariant_rows=self.invariant_gemm_rows, **kwargs
+        )
         head.tp_size, head.tp_rank = tp_size, tp_rank
         return head
 

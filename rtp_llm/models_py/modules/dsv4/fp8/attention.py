@@ -5466,6 +5466,9 @@ class AttentionFP8(nn.Module):
         self._prefill_output_all_reduce(out)
         return out
 
+    def _prefill_attention_kv(self, kv_full: torch.Tensor) -> torch.Tensor:
+        return kv_full.to(torch.bfloat16)
+
     def _attn_fp8_swa_via_kv_full(
         self,
         qkv: PrefillQKV,
@@ -5518,7 +5521,7 @@ class AttentionFP8(nn.Module):
 
         out = self._flash_mla_sparse_fwd_chunked_projected(
             q=qkv.q,
-            kv=qkv.kv_full.unsqueeze(1),
+            kv=self._prefill_attention_kv(qkv.kv_full).unsqueeze(1),
             indices=indices,
             topk_length=meta.topk_length_kv_full,
             freqs_cis=common.freqs_cis,
@@ -5615,7 +5618,7 @@ class AttentionFP8(nn.Module):
                     )
 
         # 2. New K BF16 overlay.
-        kv_bf16 = qkv.kv_full.to(torch.bfloat16)
+        kv_bf16 = self._prefill_attention_kv(qkv.kv_full)
         # ``meta.slot_in_flat`` is pre-baked in ``_build_swa_prefill_meta_varlen``
         # (= ``req_id * M + min(prefix, win-1) + local_pos``). Single
         # ``index_copy_`` here — no per-layer casts / gathers / arith.

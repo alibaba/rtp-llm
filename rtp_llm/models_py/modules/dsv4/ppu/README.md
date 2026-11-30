@@ -36,3 +36,31 @@ does not patch or build that dependency during installation.
 Tests live in `test/`; automatic PPU contracts and numerical tests retain
 810E placement, while M890P-only tests remain explicitly manual. See
 [OPTIONAL_FEATURES.md](OPTIONAL_FEATURES.md) for runtime feature gates.
+
+## Batch-invariant inference
+
+Set `RTP_BATCH_INVARIANT=1` on both M890P roles for DeepSeek V4 Flash. Keep
+the FP8 KV and FP4 indexer caches with 256-token pages. The Prefill worker
+uses tensor parallelism with DP1 and EP1. The Decode worker uses TP1 with
+single-node DeepEP low latency and DP equal to EP. Start qualification with
+TP4 Prefill and EP4 Decode. Each role uses PP1 and turns off CP, speculative
+decoding and prefix reuse. Keep the default Decode attention profile, DeepEP
+capacity hint and reference metadata. Leave generation-prefill Graph buckets
+empty.
+
+The invariant providers pin the GEMM launch shapes and HC split-K reduction,
+use a per-query sparse attention reduction, and publish SWA and compressor
+state after the current chunk has consumed its prefix. Decode Graph replay
+reads the live page tables and masks padded rows before DeepEP dispatch.
+
+Use `rtp_llm/test/batch_invariant/ppu_pd_service_test.py` against the Decode and
+Prefill gRPC addresses. Enable `RTP_LLM_ENABLE_BATCH_RECORD=1` and
+`RTP_LLM_RECORD_DECODE_SAMPLE_RATE=1` on each worker and `LOG_LEVEL=DEBUG` on
+Decode. Include each role's `batch_schedule.*.log`, `batch_record` manifests
+and Decode's `engine.log` under the given log directories. Save an eager unchunked
+solo reference and reuse it with the same checkpoint and parallel sizes for
+Prefill mixing, Decode mixing and both together. Pass the second Decode DP
+address for Prefill-only mixing. The harness checks real batching per role and
+compares the raw logits, greedy tokens, probabilities and logprobs bit for
+bit. For Graph coverage, capture Decode buckets 1 and 4 and use `--graph` with
+the saved eager reference for both a solo request and a Decode mixing case.

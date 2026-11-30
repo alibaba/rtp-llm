@@ -169,6 +169,13 @@ def forward_layers(
     """
     B = attn_metadata.batch_size
     q_len = attn_metadata.q_len_per_req
+    if getattr(getattr(v4, "platform_provider", None), "batch_invariant", False):
+        # Graph padding and idle DP ranks use reserved SWA block zero. Read
+        # the live block table inside the forward so replay masks current rows.
+        table = attn_metadata.pool_block_tables[SWA_KV][:B]
+        attn_metadata.active_token_mask = (
+            (table > 0).any(dim=1, keepdim=True).expand(B, q_len).reshape(-1).contiguous()
+        )
     input_ids = input_ids.reshape(-1)
 
     if prepare_hidden_fn is None:

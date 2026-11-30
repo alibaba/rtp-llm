@@ -25,6 +25,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.device.device_type import is_ppu
+
 from rtp_llm.models_py.modules.dsv4._profiler import record_function_range
 from rtp_llm.models_py.modules.dsv4.fp8._swa_cp_byte_sliced import (
     CPByteSlicedSlotCompaction,
@@ -548,6 +550,12 @@ def dequantize_and_gather_k_cache_slots(
         if gather_lens is None
         else gather_lens.to(device=out.device, dtype=torch.int32).contiguous()
     )
+
+    if is_ppu() and torch.cuda.get_device_capability(out.device) == (8, 9):
+        from rtp_llm.models_py.kernels.ppu.attention.batch_invariant import gather_swa_k
+
+        gather_swa_k(out, k_cache, slots_i64, gather_lens_i32, offset)
+        return
 
     _launch_dequantize_and_gather_k_slots_unchecked(
         out,

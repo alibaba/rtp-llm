@@ -8,7 +8,7 @@ from rtp_llm.models_py.kernels.ppu.jit.sglang_jit import load_sglang_kernel
 
 
 @lru_cache(maxsize=None)
-def _module(kind, arch, parameter=0, canonical_topk=False):
+def _module(kind, arch, parameter=0, canonical_topk=False, exact_ties=False):
     pdl = "true" if arch[0] >= 9 else "false"
     choices = {
         "q": (
@@ -63,6 +63,8 @@ def _module(kind, arch, parameter=0, canonical_topk=False):
         if kind != "topk_decode":
             raise ValueError("In-kernel index ordering is only available for decode")
         flags += ["-DRTP_CANONICAL_TOPK=1"]
+    if exact_ties:
+        flags += ["-DRTP_EXACT_TOPK=1"]
     return load_sglang_kernel(
         f"fp4_{kind}_{parameter}", source, symbol, arch, tuple(flags)
     )
@@ -290,8 +292,8 @@ def _identity_page(device):
     return torch.zeros((1, 1), dtype=torch.int32, device=device)
 
 
-def topk_decode(scores, lengths, out, *, canonical_in_kernel=False):
-    """SG FP32 Decode selection, returning logical compressed-token indices."""
+def topk_decode(scores, lengths, out, *, canonical_in_kernel=False, exact_ties=False):
+    """Select FP32 scores and return logical indices in ascending order."""
     from rtp_llm.models_py.kernels.ppu.attention.ppu_bf16_radix_topk import (
         canonicalize_topk_indices,
     )
@@ -302,12 +304,14 @@ def topk_decode(scores, lengths, out, *, canonical_in_kernel=False):
         raise ValueError("Decode TopK requires K=512/1024 and int32 score indices")
     if not scores.shape[0]:
         return out
+    canonical_in_kernel = canonical_in_kernel or exact_ties
     pages = _identity_page(scores.device).expand(scores.shape[0], 1)
     _module(
         "topk_decode",
         torch.cuda.get_device_capability(scores.device),
         out.shape[1],
         canonical_in_kernel,
+        exact_ties,
     ).forward(scores, lengths, pages, out, 2**31, None)
     return out if canonical_in_kernel else canonicalize_topk_indices(out)
 

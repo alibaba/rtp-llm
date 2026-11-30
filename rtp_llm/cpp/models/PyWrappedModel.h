@@ -383,8 +383,12 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
     // Always initialize py_model_ so it can be used as fallback when CUDA graph cannot run
     py_model_ = py_instance;
     if (params.hw_kernel_config.batch_invariant) {
-        batch_invariant_lm_head_ =
-            py::module_::import("rtp_llm.models_py.determinism.batch_invariant").attr("batch_invariant_linear");
+        if (py::hasattr(py_model_, "batch_invariant_lm_head")) {
+            batch_invariant_lm_head_ = py_model_.attr("batch_invariant_lm_head");
+        } else {
+            batch_invariant_lm_head_ =
+                py::module_::import("rtp_llm.models_py.determinism.batch_invariant").attr("batch_invariant_linear");
+        }
     }
     // MtpExecutor passes use_spec_decoding only to its target wrapper. The
     // normal and draft wrappers may share the same Python class, but must not

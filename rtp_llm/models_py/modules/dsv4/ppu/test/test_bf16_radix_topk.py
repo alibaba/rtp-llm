@@ -5,6 +5,36 @@ from rtp_llm.models_py.kernels.ppu.attention.ppu_bf16_radix_topk import bf16_rad
 
 @unittest.skipUnless(torch.cuda.is_available(), 'requires PPU/CUDA')
 class RadixTopKTest(unittest.TestCase):
+    def test_invariant_decode_prefers_lowest_index_at_wide_cutoff(self):
+        from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import topk_decode
+
+        width, k = 65537, 512
+        scores = torch.full((4, width + 7), -1.0, device='cuda')[:, :width]
+        scores[1, 97::257] = 1.0
+        scores[1, 32768:32768 + k - 1] = 2.0
+        scores[3] = scores[1]
+        lengths = torch.tensor([0, width, 127, width], dtype=torch.int32, device='cuda')
+        expected = torch.cat((
+            torch.tensor([97], dtype=torch.int32),
+            torch.arange(32768, 32768 + k - 1, dtype=torch.int32),
+        )).cuda()
+        solo = torch.empty((1, k), dtype=torch.int32, device='cuda')
+        mixed = torch.empty((4, k), dtype=torch.int32, device='cuda')
+        topk_decode(scores[1:2], lengths[1:2], solo, exact_ties=True)
+        self.assertTrue(torch.equal(solo[0], expected))
+        topk_decode(scores, lengths, mixed, exact_ties=True)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            topk_decode(scores, lengths, mixed, exact_ties=True)
+        for _ in range(3):
+            mixed.fill_(-99)
+            graph.replay()
+            self.assertTrue(torch.equal(mixed[1], expected))
+            self.assertTrue(torch.equal(mixed[3], expected))
+            self.assertTrue(torch.all(mixed[0] == -1).item())
+            self.assertTrue(torch.all(mixed[2, 127:] == -1).item())
+
     def test_native_decode_order_is_repeatable_and_graph_safe(self):
         from rtp_llm.models_py.kernels.ppu.jit.ppu_fp4_indexer import topk_decode
 

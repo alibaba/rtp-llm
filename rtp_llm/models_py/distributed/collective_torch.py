@@ -980,7 +980,8 @@ def broadcast(tensor: torch.Tensor, src: int, group: Group) -> None:
 
 
 def all_reduce(
-    tensor: torch.Tensor, group: Group, *, inplace: bool = True
+    tensor: torch.Tensor, group: Group, *, inplace: bool = True,
+    batch_invariant_fp32: bool = False,
 ) -> torch.Tensor:
     """All-reduce a tensor across all ranks in the group.
 
@@ -1001,7 +1002,7 @@ def all_reduce(
             return rocm_rccl.capture_all_reduce(target, _get_group(group))
 
     if group == Group.TP:
-        reduce_sum = get_batch_invariant_sum(tensor)
+        reduce_sum = get_batch_invariant_sum(tensor, include_fp32=batch_invariant_fp32)
         if reduce_sum is not None:
             return reduce_sum(tensor, _get_group(group), inplace=inplace)
         if _canonical_p2p is not None and _canonical_p2p.should_use(tensor):

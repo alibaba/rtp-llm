@@ -709,8 +709,11 @@ __global__ __launch_bounds__(v3::kBlockSize, 2) void topk_512_transform_v3(const
       }
     }
   } else {
-    // Fallback to radix_topk for sequences exceeding 32K
+#ifdef RTP_EXACT_TOPK
+    rtp_topk::exact_topk<kTopK>(score_ptr, s_topk_indices, seq_len, _smem);
+#else
     radix_topk(score_ptr, s_topk_indices, seq_len);
+#endif
     __syncthreads();
 #ifdef RTP_CANONICAL_TOPK
     canonical_sort(s_topk_indices);

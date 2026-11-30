@@ -80,9 +80,9 @@ def all_reduce_batch_invariant(
     sum_gathered_ranks: Callable[[torch.Tensor, torch.Tensor, int], None],
     inplace: bool = True,
 ) -> torch.Tensor:
-    """Sum like-shaped BF16 tensors in TP group-rank order and round once per element."""
-    if tensor.dtype != torch.bfloat16 or tensor.layout != torch.strided:
-        raise ValueError("batch-invariant all-reduce requires a strided BF16 tensor")
+    """Sum like-shaped tensors in TP group-rank order using FP32 accumulation."""
+    if tensor.dtype not in (torch.bfloat16, torch.float32) or tensor.layout != torch.strided:
+        raise ValueError("batch-invariant all-reduce requires a strided BF16 or FP32 tensor")
     if group is None:
         raise ValueError("batch-invariant all-reduce requires a TP process group")
     world_size = dist.get_world_size(group)
@@ -461,8 +461,8 @@ def get_canonical_p2p():
     return _canonical_p2p
 
 
-def get_batch_invariant_sum(tensor):
-    if _batch_invariant_sum is not None and tensor.dtype == torch.bfloat16:
+def get_batch_invariant_sum(tensor, *, include_fp32=False):
+    if tensor.dtype == torch.bfloat16 or (include_fp32 and tensor.dtype == torch.float32):
         return _batch_invariant_sum
     return None
 

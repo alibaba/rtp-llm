@@ -51,9 +51,16 @@ def tp_rms_norm(
         )
 
     square_sum = x.float().square().sum(-1, keepdim=True)
-    from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
+    from rtp_llm.models_py.distributed.collective_torch import (
+        Group,
+        all_reduce,
+        get_batch_invariant_sum,
+    )
 
-    square_sum = all_reduce(square_sum, Group.TP)
+    if get_batch_invariant_sum(square_sum, include_fp32=True) is not None:
+        square_sum = all_reduce(square_sum, Group.TP, batch_invariant_fp32=True)
+    else:
+        square_sum = all_reduce(square_sum, Group.TP)
     rsqrt = torch.rsqrt(square_sum / global_dim + norm.variance_epsilon)
     return (x.float() * rsqrt * weight_shard.float()).to(x.dtype)
 

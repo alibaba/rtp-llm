@@ -83,7 +83,10 @@ class V4Transformer(_BaseV4Transformer):
             mega_request = _optional_env_bool("DSV4_MEGA")
             # SWA-only MTP/DSpark drafts share the process switch, but have no
             # Mega sublayers to initialize or require from the runtime.
-            if mega_request is not False and any(args.compress_ratios[: args.n_layers]):
+            if getattr(platform_provider, "batch_invariant", False):
+                if mega_request is True:
+                    raise ValueError("Batch-invariant PPU Flash requires DSV4_MEGA to be disabled")
+            elif mega_request is not False and any(args.compress_ratios[: args.n_layers]):
                 from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_support import (
                     mega_decode_unavailable_reason,
                 )
@@ -352,6 +355,10 @@ class V4Transformer(_BaseV4Transformer):
         h = self._norm(h.reshape(bsz * seq, dim_)).view(bsz, seq, -1)
 
         if apply_lm_head:
+            if getattr(self.platform_provider, "batch_invariant", False):
+                return self.platform_provider.batch_invariant_lm_head(
+                    h[:, -1], self.head_weight, None, True
+                )
             # Match h dtype to head_weight so F.linear works regardless of
             # load-time dtype (bf16 when enable_fp32_lm_head=False, f32
             # otherwise).  Final cast to f32 keeps logits dtype stable for

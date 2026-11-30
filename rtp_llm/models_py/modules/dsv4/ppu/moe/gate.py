@@ -47,6 +47,7 @@ class Gate(BaseGate):
         self._bf16_fp32_linear = F.linear if linear is None else linear
         self._fp32_gemm = fp32_gemm
         self._fused_gate = fused_gate
+        self._stable_hash_softplus = False
 
     def _fp32_gemm_enabled(self) -> bool:
         return (
@@ -109,6 +110,7 @@ class Gate(BaseGate):
                     self.tid2eid.contiguous(),
                     route_scale=effective_route_scale,
                     norm_eps=1e-12,
+                    stable_softplus=self._stable_hash_softplus,
                 )
             scores = scores.float()
         if (
@@ -166,14 +168,17 @@ class PpuGate(Gate):
             dst: layer_weights[src] for src, dst in keys.items() if src in layer_weights
         }
         options = platform_provider.execution_options
+        batch_invariant = getattr(platform_provider, "batch_invariant", False)
         super().__init__(
             *args,
             layer_weights=weights,
             linear=partial(platform_provider.run_bf16_fp32_linear, F.linear),
-            fp32_gemm=options.get("DSV4_GATE_FP32", "0") == "1",
-            fused_gate=options.get("DSV4_GATE_FUSED", "1") != "0",
+            fp32_gemm=not batch_invariant and options.get("DSV4_GATE_FP32", "0") == "1",
+            fused_gate=batch_invariant or options.get("DSV4_GATE_FUSED", "1") != "0",
             **kwargs,
         )
+        self.fuse_hash_gate = batch_invariant
+        self._stable_hash_softplus = batch_invariant
         self._fuse_padding = getattr(platform_provider, "_decode_fusions", False)
 
     def forward(self, x, input_ids=None, *, include_route_scale=True):

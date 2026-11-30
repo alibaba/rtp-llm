@@ -40,8 +40,10 @@ class Dsv4ConfigTest(unittest.TestCase):
         self.moe = NS(use_deepep_moe=True, use_deepep_low_latency=False,
                       use_deepep_internode=False, use_all_gather=False)
 
-    def build(self):
-        return self.module.build_provider(self.config, self.parallel, self.moe, 128)
+    def build(self, *, batch_invariant=False):
+        return self.module.build_provider(
+            self.config, self.parallel, self.moe, 128, batch_invariant=batch_invariant
+        )
 
     def test_prefill_tp(self):
         self.assertEqual(self.build().execution_options,
@@ -65,6 +67,24 @@ class Dsv4ConfigTest(unittest.TestCase):
         self.config.num_layers = 1
         self.config.attn_config.layer_compress_ratios = [0]
         self.build()
+
+    def test_batch_invariant_prefill_accepts_default_generation_cycle(self):
+        self.config.gen_num_per_cycle = 1
+        self.assertTrue(self.build(batch_invariant=True).batch_invariant)
+
+    def test_batch_invariant_decode_accepts_default_generation_cycle(self):
+        self.config.gen_num_per_cycle = 1
+        self.parallel.role_type.name = "DECODE"
+        self.parallel.tp_size = 1
+        self.parallel.dp_size = self.parallel.ep_size = 4
+        self.moe.use_deepep_low_latency = True
+        self.assertTrue(self.build(batch_invariant=True).batch_invariant)
+
+        self.config.model_type = "deepseek_v4_mtp"
+        self.config.num_layers = 1
+        self.config.attn_config.layer_compress_ratios = [0]
+        with self.assertRaisesRegex(ValueError, "requires the target-only model"):
+            self.build(batch_invariant=True)
 
     def test_decode_ep1_rejected_for_single_and_multiple_tp_ranks(self):
         self.parallel.role_type.name = "DECODE"

@@ -210,16 +210,17 @@ class CompressorFP8(_BaseCompressorFP8):
         cos_sin_cache = self._cos_sin_cache
         assert cos_sin_cache is not None
 
-        with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
-            run_save_partial_states(
-                kv_flat,
-                score_flat,
-                self.ape,
-                meta.positions,
-                self._state_pool_3d,
-                meta.state_slots,
-                compress_ratio=self.compress_ratio,
-            )
+        def save_partial_states():
+            with record_function_range("dsv4.fp8.compressor.launch.save_partial_states"):
+                run_save_partial_states(
+                    kv_flat,
+                    score_flat,
+                    self.ape,
+                    meta.positions,
+                    self._state_pool_3d,
+                    meta.state_slots,
+                    compress_ratio=self.compress_ratio,
+                )
 
         # Decode path passes seq_start=None: disable the raw branch so the
         # kernel only reads state_cache. seq_start value is then irrelevant.
@@ -232,6 +233,11 @@ class CompressorFP8(_BaseCompressorFP8):
             and meta.cu_seq_per_req is not None
         )
         raw_disabled = (seq_start is None) and not use_varlen_raw
+        defer_state_write = not is_decode and getattr(self._platform_provider, "batch_invariant", False)
+        if defer_state_write and raw_disabled:
+            raise ValueError("Batch-invariant prefill compression requires the current rows in metadata")
+        if not defer_state_write:
+            save_partial_states()
         state_cache_for_read = self._state_pool_3d
         state_block_table_for_read = self._state_block_table
         if _cp_sliced_state_read_needed(meta, self._cp_ctx, raw_disabled):
@@ -285,6 +291,10 @@ class CompressorFP8(_BaseCompressorFP8):
                 state_tokens_per_block=self._state_tokens_per_block,
                 **decode_options,
             )
+        if defer_state_write:
+            # Compression reads current rows directly, then the ring can advance
+            # without evicting prefix rows needed at the first chunk boundary.
+            save_partial_states()
 
     def start_prefill(
         self,

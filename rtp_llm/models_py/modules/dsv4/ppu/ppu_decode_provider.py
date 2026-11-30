@@ -40,9 +40,12 @@ class PpuDecodeProvider(PpuModuleProvider):
         )
 
     def __init__(
-        self, execution_options, *, ep_size=None, tp_size=None, attn_profile="auto"
+        self, execution_options, *, ep_size=None, tp_size=None, attn_profile="auto",
+        batch_invariant=False,
     ):
-        super().__init__(execution_options)
+        super().__init__(execution_options, batch_invariant=batch_invariant)
+        if batch_invariant:
+            self.invariant_gemm_rows = 16
         from rtp_llm.models_py.kernels.ppu.runtime import PpuStreamPool
 
         self._ep_size = ep_size
@@ -83,6 +86,14 @@ class PpuDecodeProvider(PpuModuleProvider):
         self._moe_backend = self.execution_options.get("DSV4_PPU_DECODE_MOE_BACKEND", "deepep")
         if self._moe_backend not in ("deepep", "megamoe"):
             raise ValueError("DSV4_PPU_DECODE_MOE_BACKEND must be deepep or megamoe")
+        if batch_invariant and (
+            self._moe_backend != "deepep" or self._moe_hint != "capacity"
+            or self._decode_fusions or self._mtp_metadata_graph or self._hca_split
+        ):
+            raise ValueError(
+                "Batch-invariant PPU Decode requires DeepEP capacity mode, the auto "
+                "attention profile, reference metadata and disabled Decode fusions"
+            )
         self._mega_resources = None
         self._mega_module_name = "deep_gemm_mega"
         if self._moe_backend == "megamoe":
@@ -155,10 +166,11 @@ class PpuDecodeProvider(PpuModuleProvider):
             *args,
             options=self.execution_options,
             allow_graph=True,
-            fuse_prenorm=True,
+            fuse_prenorm=not self.batch_invariant,
             fuse_norm=True,
             fuse_moe_sum=self._decode_fusions,
             fuse_pre_quant=self._decode_fusions,
+            batch_invariant=self.batch_invariant,
             **kwargs,
         )
 

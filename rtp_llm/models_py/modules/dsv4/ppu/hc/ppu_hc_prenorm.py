@@ -28,7 +28,9 @@ gemm_t::run(reduced, reduced_squares, m, a, b, stream, num_sms, smem_size,
 """
 
 
-def launch_geometry(m: int, k: int, n: int, *, is_ppu1v5: bool = True) -> dict:
+def launch_geometry(
+    m: int, k: int, n: int, *, is_ppu1v5: bool = True, batch_invariant: bool = False
+) -> dict:
     """Match the vendor's M890P AIU and 810E CuTe tile alignment."""
     if m <= 0 or k != 16384 or n != 24:
         raise ValueError(
@@ -39,7 +41,10 @@ def launch_geometry(m: int, k: int, n: int, *, is_ppu1v5: bool = True) -> dict:
     # but BLOCK_M=128 reads beyond a stage and BLOCK_K=128 skips half of K.
     block_k = 64
     n_alignment = 8 if is_ppu1v5 else 16
-    splits = 64 if m <= 256 else (32 if m <= 512 or m >= 8192 else 16)
+    if batch_invariant:
+        splits = 16
+    else:
+        splits = 64 if m <= 256 else (32 if m <= 512 or m >= 8192 else 16)
     return {
         "N": n,
         "K": k,
@@ -60,14 +65,13 @@ def _require_device(index: int) -> None:
     )
 
 
-def tf32_hc_prenorm_gemm(x, weight, out, sqrsum, requested_splits=None):
+def tf32_hc_prenorm_gemm(x, weight, out, sqrsum, requested_splits=None, *, batch_invariant=False):
     """Fill the existing single-plane FP32 output ABI on the current stream.
 
-    Like the vendor PPU function, actual split count is selected from M/K, not
-    requested_splits. Scratch is call-owned (no cross-stream singleton); graph
-    capture retains stable allocation addresses through the normal graph pool.
+    The invariant path keeps split boundaries and their FP32 sum order fixed.
+    Scratch is call-owned and graph capture retains addresses via the graph pool.
     """
-    config = _check_inputs(x, weight)
+    config = _check_inputs(x, weight, batch_invariant=batch_invariant)
     m, n = x.shape[0], weight.shape[0]
     tensors = (x, weight, out, sqrsum)
     if any(
@@ -82,12 +86,19 @@ def tf32_hc_prenorm_gemm(x, weight, out, sqrsum, requested_splits=None):
     if len(set(storage)) != len(storage):
         raise ValueError("HC input, weight and outputs must not alias")
     partials, squares = _launch_partials(x, weight, config)
-    torch.sum(partials, dim=0, out=out[0])
-    torch.sum(squares, dim=0, out=sqrsum[0])
+    if batch_invariant:
+        from rtp_llm.models_py.triton_kernels.peer_all_reduce import sum_gathered_ranks
+
+        splits = config["NUM_SPLITS"]
+        sum_gathered_ranks(partials, out[0], splits)
+        sum_gathered_ranks(squares, sqrsum[0], splits)
+    else:
+        torch.sum(partials, dim=0, out=out[0])
+        torch.sum(squares, dim=0, out=sqrsum[0])
     return out
 
 
-def _check_inputs(x, weight):
+def _check_inputs(x, weight, *, batch_invariant=False):
     if x.ndim != 2 or weight.ndim != 2:
         raise ValueError("HC input and weight must be matrices")
     m, k = x.shape
@@ -106,7 +117,8 @@ def _check_inputs(x, weight):
         raise ValueError("HC input and weight must not alias")
     _require_device(x.device.index)
     return launch_geometry(
-        m, k, n, is_ppu1v5=torch.cuda.get_device_capability(x.device) == (8, 9)
+        m, k, n, is_ppu1v5=torch.cuda.get_device_capability(x.device) == (8, 9),
+        batch_invariant=batch_invariant,
     )
 
 

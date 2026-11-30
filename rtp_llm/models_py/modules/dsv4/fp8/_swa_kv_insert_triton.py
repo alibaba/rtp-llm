@@ -23,6 +23,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.device.device_type import is_ppu
+
 from rtp_llm.models_py.modules.dsv4.fp8._swa_cp_byte_sliced import (
     CPByteSlicedSlotCompaction,
 )
@@ -39,6 +41,14 @@ def _trap_invalid_kv_access(TRAP_INVALID_KV_ACCESS: tl.constexpr) -> None:
             is_pure=False,
             pack=1,
         )
+
+
+@triton.jit
+def _quantize_swa_tile(x, fp8_max: tl.constexpr):
+    block_max = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-4)
+    exponent = tl.ceil(tl.log2(block_max / fp8_max))
+    scaled = tl.clamp(x / tl.exp2(exponent), -fp8_max, fp8_max)
+    return scaled.to(tl.float8e4nv), exponent
 
 
 @triton.jit(do_not_specialize=["num_tokens", "block_stride", "num_cache_blocks"])
@@ -107,19 +117,7 @@ def _quantize_and_insert_k_kernel(
 
             x = tl.load(input_row_ptr + offsets, mask=mask, other=0.0)
 
-            abs_x = tl.abs(x)
-            block_max = tl.max(abs_x, axis=0)
-            block_max = tl.maximum(block_max, 1e-4)  # match CUDA fmaxf(amax, 1e-4)
-
-            # UE8M0: scale = 2^ceil(log2(block_max / fp8_max))
-            raw_scale = block_max / fp8_max
-            log_scale = tl.log2(raw_scale)
-            exponent = tl.ceil(log_scale)
-            scale = tl.exp2(exponent)
-
-            x_scaled = x / scale
-            x_clamped = tl.clamp(x_scaled, -fp8_max, fp8_max)
-            x_fp8 = x_clamped.to(tl.float8e4nv)
+            x_fp8, exponent = _quantize_swa_tile(x, fp8_max)
             x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
 
             tl.store(token_fp8_ptr + offsets, x_uint8, mask=mask)
@@ -183,6 +181,12 @@ def quantize_and_insert_k_cache(
 
     num_tokens = int(slot_mapping.shape[0])
     if num_tokens == 0:
+        return
+
+    if is_ppu() and torch.cuda.get_device_capability(k.device) == (8, 9):
+        from rtp_llm.models_py.kernels.ppu.attention.batch_invariant import store_swa_k
+
+        store_swa_k(k, k_cache, slot_mapping)
         return
 
     block_size = int(k_cache.shape[1])
