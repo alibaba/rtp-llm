@@ -45,6 +45,7 @@ from rtp_llm.dash_sc.codec import (
     ParsedInputIds,
     SamplingParams,
 )
+from rtp_llm.dash_sc.inference.grammar_validator import GrammarCheckOverloaded
 from rtp_llm.dash_sc.inference.servicer import (
     DashScInferenceServicer,
     _dash_error_mapping_for_ft_exception,
@@ -2771,6 +2772,34 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(visitor.enqueue_called, 0)
         self.assertEqual(len(responses), 1)
         _assert_parameter_error_response(self, responses[0], "response_format")
+
+    async def test_grammar_worker_overload_returns_429_before_enqueue(self) -> None:
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        validator = MagicMock()
+        validator.validate_and_norm_response_format.side_effect = (
+            GrammarCheckOverloaded("std::bad_alloc")
+        )
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor, grammar_validator=validator
+        )
+        req = self._valid_infer_request()
+        req.parameters["response_format"].string_param = json.dumps(
+            {"type": "json_object"}
+        )
+
+        responses = await _drain(
+            servicer.ModelStreamInfer(_areq_iter([req]), _FakeGrpcContext())
+        )
+
+        self.assertEqual(visitor.enqueue_called, 0)
+        self.assertEqual(len(responses), 1)
+        _, payload = _dash_error_payload(responses[0])
+        self.assertEqual(payload["status_code"], 429)
+        self.assertEqual(payload["status_name"], "Throttling.ServiceOverloaded")
+        self.assertEqual(payload["status_message"], "Too many requests.")
+        self.assertEqual(
+            _finish_reason(responses[0]), LLMFinishReason.USE_PARAMETER_STATUS
+        )
 
     async def test_parser_type_error_is_not_masked_as_parameter_error(
         self,

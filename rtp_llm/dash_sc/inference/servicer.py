@@ -63,6 +63,7 @@ from rtp_llm.dash_sc.grpc_metrics import (
     report_frontend_rpc_done,
 )
 from rtp_llm.dash_sc.inference.grammar_validator import (
+    GrammarCheckOverloaded,
     GrammarCheckUnavailable,
     GrammarCompilationError,
     GrammarValidator,
@@ -1266,6 +1267,8 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 return None, sampling
         except GrammarCompilationError as e:
             return (DASH_ERROR_BAD_REQUEST, str(e)), sampling
+        except GrammarCheckOverloaded:
+            return (DASH_ERROR_ADMISSION_OVERLOADED, "Too many requests."), sampling
         except GrammarCheckUnavailable as e:
             return (
                 (

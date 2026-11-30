@@ -46,6 +46,13 @@ logger = logging.getLogger(__name__)
 _CRASH_CONFIRMATION_ATTEMPTS = 2
 _MAX_COMPILE_ERROR_MESSAGE_LENGTH = 4096
 _MAX_WORKER_FAULT_TRACE_BYTES = 16 * 1024
+_ADDRESS_SPACE_RETIRE_MARGIN_BYTES = 64 * 1024 * 1024
+_NATIVE_ALLOCATION_FAILURE_MARKERS = (
+    "bad_alloc",
+    "out of memory",
+    "cannot allocate memory",
+    "memoryallocation",
+)
 # Every pool slot is a spawned process carrying its own compiler, so what caps an
 # automatically sized pool is memory rather than CPU: without this, a narrow compile
 # fanout would divide the cpuset into far more workers than a host can hold. The sizing
@@ -58,16 +65,22 @@ _JSON_OBJECT_RESPONSE_SCHEMA = {"anyOf": [{"type": "object"}, {"type": "array"}]
 class _WorkerStatus(Enum):
     VALID = "valid"
     INVALID = "invalid"
-
-
-def _is_allocation_failure(error: BaseException) -> bool:
-    return isinstance(error, MemoryError) or "bad_alloc" in str(error).lower()
+    OVERLOADED = "overloaded"
+    UNAVAILABLE = "unavailable"
 
 
 def _compile_exception_reply(error: Exception) -> tuple[_WorkerStatus, bool, str]:
     """Convert a catchable xgrammar compile failure into a worker reply."""
     message = (str(error) or type(error).__name__)[:_MAX_COMPILE_ERROR_MESSAGE_LENGTH]
-    return _WorkerStatus.INVALID, _is_allocation_failure(error), message
+    # tvm-ffi exposes native allocation failures such as std::bad_alloc as RuntimeError.
+    lowered = message.lower()
+    if isinstance(error, MemoryError) or any(
+        marker in lowered for marker in _NATIVE_ALLOCATION_FAILURE_MARKERS
+    ):
+        return _WorkerStatus.OVERLOADED, True, message
+    if isinstance(error, (RuntimeError, ValueError, TypeError)):
+        return _WorkerStatus.INVALID, False, message
+    return _WorkerStatus.UNAVAILABLE, True, message
 
 
 def _format_worker_exitcode(exitcode: int | None) -> str:
@@ -202,8 +215,12 @@ class GrammarCheckUnavailable(RuntimeError):
     Callers may reject the request, but this result must not be cached as invalid."""
 
 
+class GrammarCheckOverloaded(GrammarCheckUnavailable):
+    """The sandbox has exhausted its compilation resources."""
+
+
 class GrammarCompilationError(ValueError):
-    """Any catchable xgrammar compiler error returned by a sandbox worker."""
+    """The sandbox rejected this grammar."""
 
 
 class GrammarValidator:
@@ -275,7 +292,7 @@ class GrammarValidator:
         self._ensure_pool()  # warm N workers in the background; never blocks init
 
         worker_limit_mb = max(0, self._worker_memory_limit_bytes // 1024 // 1024)
-        msg = f"GrammarValidator mode=sandbox compile_backend=on queue_timeout_s={self._queue_timeout_s:g} compile_timeout_s={self._compile_timeout_s:g} compiler_threads={self._compile_threads} compiler_cache_bytes={self._cache_limit_bytes} result_cache_max_entries={self._result_cache_max_entries} pool={self._pool_target} worker_memory_limit_mb={worker_limit_mb}"
+        msg = f"GrammarValidator mode=sandbox compile_backend=on queue_timeout_s={self._queue_timeout_s:g} compile_timeout_s={self._compile_timeout_s:g} compiler_threads={self._compile_threads} worker_compile_cache=off result_cache_max_entries={self._result_cache_max_entries} pool={self._pool_target} worker_memory_limit_mb={worker_limit_mb}"
         logger.debug(msg)
 
     # -- public entry points (shape checks first, then maybe compile) ------- #
@@ -584,7 +601,7 @@ class GrammarValidator:
     def _compile(self, kind: str, spec_str: str) -> None:
         """Trial-compile directly with xgrammar. Raises on a catchable error; may SIGSEGV
         the process on an uncatchable one (0.1.29), which is why sandbox mode exists.
-        Catchable error text is returned to the parent for the client-facing 400."""
+        The worker classifies catchable errors before replying to the parent."""
         xgr = self._xgrammar()
         any_whitespace = not self._disable_any_whitespace
         if kind == "json":
@@ -631,7 +648,9 @@ class GrammarValidator:
             return xgr.GrammarCompiler(
                 tokenizer_info,
                 max_threads=self._compile_threads,
-                cache_enabled=True,
+                # Workers return only verdicts. Retaining compiled grammars consumes
+                # their address-space headroom, and the parent already caches verdicts.
+                cache_enabled=False,
                 cache_limit_bytes=self._cache_limit_bytes,
             )
         except Exception as e:
@@ -645,9 +664,8 @@ class GrammarValidator:
         """Compile with independent checkout and execution budgets.
 
         A checked-out worker is always either returned healthy or retired. Queue/compile
-        timeouts and transport failures are transient unavailable outcomes. Catchable
-        resource-exhaustion exceptions are cacheable input rejections, but their worker is
-        retired after replying.
+        timeouts and transport failures are transient unavailable outcomes. Resource
+        exhaustion retires the worker and lets the client retry the same grammar.
         """
         checkout_deadline = time.monotonic() + self._queue_timeout_s
         queue_wait_s = 0.0
@@ -800,6 +818,18 @@ class GrammarValidator:
                         f"compile_ms={compile_ms:.3f}{error_log}"
                     )
                 )
+                if status is _WorkerStatus.OVERLOADED:
+                    retire_owned()
+                    detail = compile_error or "worker resources exhausted"
+                    raise GrammarCheckOverloaded(
+                        f"sandbox grammar compiler overloaded: {detail}"
+                    )
+                if status is _WorkerStatus.UNAVAILABLE:
+                    retire_owned()
+                    detail = compile_error or "worker runtime failure"
+                    raise GrammarCheckUnavailable(
+                        f"sandbox grammar compiler unavailable: {detail}"
+                    )
                 if retire_after_reply:
                     retire_owned()
                 else:
@@ -994,6 +1024,10 @@ class GrammarValidator:
                 status = _WorkerStatus.VALID
             except Exception as e:
                 status, exit_after_reply, compile_error = _compile_exception_reply(e)
+                if not exit_after_reply and self._sandbox_address_space_exhausted():
+                    status = _WorkerStatus.OVERLOADED
+                    exit_after_reply = True
+                    compile_error += " (sandbox worker address space exhausted)"
             try:
                 conn.send((status, exit_after_reply, compile_error))
             except (EOFError, OSError):
@@ -1008,6 +1042,19 @@ class GrammarValidator:
         """Return this process's current virtual address space (VmSize)."""
         with open("/proc/self/statm") as f:
             return int(f.read().split()[0]) * resource.getpagesize()
+
+    def _sandbox_address_space_exhausted(self) -> bool:
+        """Check how much virtual address space remains after a rejected compile."""
+        try:
+            soft, _ = resource.getrlimit(resource.RLIMIT_AS)
+            return (
+                soft != resource.RLIM_INFINITY
+                and self._current_vsz_bytes() + _ADDRESS_SPACE_RETIRE_MARGIN_BYTES
+                >= soft
+            )
+        except Exception:
+            # Keep the original compiler diagnostic if the worker cannot read its limit.
+            return False
 
     @staticmethod
     @functools.lru_cache(maxsize=1)

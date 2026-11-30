@@ -89,7 +89,7 @@ def _run_real_xgrammar_oom_probe() -> None:
     compiler = xgr.GrammarCompiler(
         tokenizer_info,
         max_threads=1,
-        cache_enabled=True,
+        cache_enabled=False,
         cache_limit_bytes=1,
     )
     _write_reply(("__ready__", True))
@@ -146,7 +146,7 @@ class GrammarValidatorCoreDumpTest(unittest.TestCase):
         self.assertEqual(os.WEXITSTATUS(status), 0)
         self.assertGreaterEqual(len(replies), 2)
         self.assertEqual(replies[0][:2], ["__ready__", True])
-        self.assertEqual(replies[-1][0], _WorkerStatus.INVALID.value)
+        self.assertEqual(replies[-1][0], _WorkerStatus.OVERLOADED.value)
         self.assertTrue(replies[-1][1])
         self.assertTrue(replies[-1][2])
 

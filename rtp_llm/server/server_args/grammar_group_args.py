@@ -116,7 +116,7 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
             "backend, so a node holds one per rank. Least-recently-used grammars are dropped first. The "
             "ceiling is soft by one entry: a grammar too large to fit under it on its own is cached anyway, "
             "because dropping it would recompile it on every request. <=0 is unlimited. The frontend "
-            "admission sandbox has its own cache, capped by --grammar_admission_compiler_cache_bytes."
+            "limits cached admission verdicts with --grammar_admission_result_cache_max_entries."
         ),
     )
     grammar_group.add_argument(
@@ -157,7 +157,11 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
         bind_to=(grammar_admission_config, "compiler_cache_bytes"),
         type=int,
         default=1024 * 1024 * 1024,
-        help="Byte cap on each admission xgrammar compiler cache; <=0 is unlimited.",
+        help=(
+            "Retained for configuration compatibility. Admission compilers run with "
+            "caching disabled. Use --grammar_admission_result_cache_max_entries to "
+            "limit the parent's cached validation results."
+        ),
     )
     grammar_group.add_argument(
         "--grammar_admission_result_cache_max_entries",
