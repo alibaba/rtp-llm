@@ -27,6 +27,23 @@ from rtp_llm.multimodal.multimodal_util import (
     get_bytes_io_from_url,
 )
 
+# Client-supplied media URLs cannot access private or reserved addresses.
+# Service RPCs use separate, explicitly configured destinations.
+_PRIVATE_MEDIA_NETWORKS = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "::/96",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+)
 
 _active_network = ContextVar("vit_native_media_network", default=None)
 
@@ -53,9 +70,7 @@ class MediaNetwork:
             or requests.certs.where()
         )
         if os.path.isdir(policy.ca):
-            raise UnsupportedMediaNetworkPolicy(
-                "the configured CA path is a directory"
-            )
+            raise UnsupportedMediaNetworkPolicy("the configured CA path is a directory")
         self._download_proxy = self._configure_internal_policy(policy)
         self._pool = native.Network(
             max(1, config.mm_preprocess_max_workers),
@@ -76,6 +91,7 @@ class MediaNetwork:
 
     @staticmethod
     def _configure_internal_policy(policy):
+        networks = set(_PRIVATE_MEDIA_NETWORKS)
         ssrf_module = "internal_source.rtp_llm.utils.ssrf_check"
         try:
             ssrf_check = import_module(ssrf_module)
@@ -84,27 +100,29 @@ class MediaNetwork:
                 error.name == ssrf_module or ssrf_module.startswith(error.name + ".")
             ):
                 raise
-            return None
+            download_proxy = None
+        else:
+            try:
+                networks.update(ssrf_check.INTRANET_CIDRS)
+                download_proxy = import_module(
+                    "internal_source.rtp_llm.utils.download_proxy"
+                )
+            except (AttributeError, ModuleNotFoundError) as error:
+                # An older internal loader still owns its URL policy.
+                raise UnsupportedMediaNetworkPolicy(
+                    "the installed internal downloader does not export its native policy"
+                ) from error
 
-        try:
-            networks = ssrf_check.INTRANET_CIDRS
-            download_proxy = import_module("internal_source.rtp_llm.utils.download_proxy")
-        except (AttributeError, ModuleNotFoundError) as error:
-            # An older internal loader still owns its URL policy. Do not switch
-            # to a native path that cannot apply the same rules.
-            raise UnsupportedMediaNetworkPolicy(
-                "the installed internal downloader does not export its native policy"
-            ) from error
+            from rtp_llm.config.oss_download import get_oss_internal_region_allowlist
 
-        from rtp_llm.config.oss_download import get_oss_internal_region_allowlist
+            policy.rewrite_oss = os.getenv("ENABLE_OSS_INTERNAL_REWRITE") != "0"
+            policy.group_hosts = ssrf_check.OSS_PUBLIC_TO_GROUP_INTERNAL
+            regions = get_oss_internal_region_allowlist()
+            policy.region_list = regions is not None
+            policy.regions = regions or set()
 
         policy.internal = True
-        policy.set_networks(networks)
-        policy.rewrite_oss = os.getenv("ENABLE_OSS_INTERNAL_REWRITE") != "0"
-        policy.group_hosts = ssrf_check.OSS_PUBLIC_TO_GROUP_INTERNAL
-        regions = get_oss_internal_region_allowlist()
-        policy.region_list = regions is not None
-        policy.regions = regions or set()
+        policy.set_networks(sorted(networks))
         return download_proxy
 
     @contextmanager

@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/media_network/ContentDecoder.h"
+#include "rtp_llm/cpp/media_network/MediaAddressPolicy.h"
 
 #include <arpa/inet.h>
 #include <ares.h>
@@ -41,26 +42,24 @@ std::string lower(std::string s) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
+struct ProxyRetryTarget {
+    std::string origin;
+    std::string address;
+};
+
 struct Failure: std::runtime_error {
     using std::runtime_error::runtime_error;
+
+    Failure(const char* reason, ProxyRetryTarget target): std::runtime_error(reason), proxy_retry(std::move(target)) {}
+
+    ProxyRetryTarget proxy_retry;
 };
 struct Policy {
-    std::unordered_set<std::string>            denied;
-    Headers                                    group_hosts;
-    std::vector<std::pair<uint32_t, uint32_t>> blocked_networks;
-    void                                       set_networks(const std::vector<std::string>& cidrs) {
-        blocked_networks.clear();
-        for (const auto& cidr : cidrs) {
-            auto slash = cidr.find('/');
-            if (slash == std::string::npos)
-                throw std::invalid_argument("invalid download CIDR");
-            auto    prefix = std::stoi(cidr.substr(slash + 1));
-            in_addr address{};
-            if (prefix < 0 || prefix > 32 || !inet_aton(cidr.substr(0, slash).c_str(), &address))
-                throw std::invalid_argument("invalid download CIDR");
-            auto mask = prefix == 0 ? 0u : UINT32_MAX << (32 - prefix);
-            blocked_networks.emplace_back(ntohl(address.s_addr) & mask, mask);
-        }
+    std::unordered_set<std::string>         denied;
+    Headers                                 group_hosts;
+    rtp_llm::media_network::BlockedNetworks blocked_networks;
+    void                                    set_networks(const std::vector<std::string>& cidrs) {
+        blocked_networks.set(cidrs);
     }
     std::unordered_set<std::string> regions;
     bool                            region_list = false;
@@ -99,12 +98,8 @@ Endpoint endpoint(const std::string& url, const Policy& policy, bool media) {
     if (media && policy.denied.count(host))
         throw Failure("blocked");
     in_addr ip{};
-    if (media && policy.internal && inet_aton(host.c_str(), &ip)) {
-        const uint32_t value = ntohl(ip.s_addr);
-        for (auto [network, mask] : policy.blocked_networks)
-            if ((value & mask) == network)
-                throw Failure("blocked");
-    }
+    if (media && policy.internal && inet_aton(host.c_str(), &ip) && policy.blocked_networks.contains(AF_INET, &ip))
+        throw Failure("blocked");
     return {lower(url.substr(0, start) + authority), host, start, spelling.size()};
 }
 bool ends(const std::string& s, const std::string& suffix) {
@@ -151,6 +146,12 @@ struct Job {
     long              status  = 0;
     bool              hit     = false;
     int               retries = 0, connect_retries = 0, proxy_attempts = 0, fallbacks = 0;
+
+    void finish() {
+        finished = Clock::now();
+        req      = Request{};
+        completed.store(true);
+    }
 };
 bool is_media_redirect(long status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
@@ -176,15 +177,6 @@ struct Transfer {
             throw Failure("too_large");
         }
         body.append(bytes);
-    }
-
-    std::string failure() const {
-        if (job.canceled.load())
-            return "cancelled";
-        auto now = Clock::now();
-        if (now >= job.deadline || now - last_io >= std::chrono::milliseconds(job.req.idle_ms))
-            return "timeout";
-        return {};
     }
 };
 size_t write_body(char* data, size_t sz, size_t n, void* ptr) noexcept {
@@ -293,34 +285,54 @@ bool safe_on_redirect(const std::string& name) {
     auto n = lower(name);
     return n == "user-agent" || n == "accept" || n == "accept-encoding" || n == "accept-language";
 }
-// A forward proxy resolves the origin itself. Preserve the internal policy's
-// local hostname check, accepting the first successful A or AAAA answer.
-void validate_proxied_media_host(const Endpoint& dest, Job& job) {
-    in_addr literal{};
-    if (dest.host.front() == '[' || inet_aton(dest.host.c_str(), &literal))
-        return;
+// c-ares owns the result until the caller takes it. Keep the callback state
+// alive while channel destruction delivers any outstanding cancellation.
+struct Lookup {
+    bool                                                         done = false;
+    std::unique_ptr<ares_addrinfo, decltype(&ares_freeaddrinfo)> result{nullptr, ares_freeaddrinfo};
+};
+
+Clock::time_point check_connect_budget(const Job& job, Clock::time_point connect_deadline) {
+    if (job.canceled.load())
+        throw Failure("cancelled");
+    const auto now = Clock::now();
+    if (now >= job.deadline)
+        throw Failure("timeout");
+    if (now >= connect_deadline)
+        throw Failure("connect_timeout");
+    return now;
+}
+
+std::vector<std::string> resolve_media_addresses(const std::string& host,
+                                                 const Policy&      policy,
+                                                 const Job&         job,
+                                                 Clock::time_point  connect_deadline) {
+    check_connect_budget(job, connect_deadline);
+    Lookup       lookup;
     ares_channel raw;
     if (ares_init(&raw) != ARES_SUCCESS)
         throw Failure("dns");
-    struct Lookup {
-        int  pending = 2;
-        bool found   = false;
-    } lookup;
-    // Destroy the channel before lookup. Destruction completes pending callbacks.
     std::unique_ptr<ares_channeldata, decltype(&ares_destroy)> channel(raw, ares_destroy);
-    auto completed = [](void* data, int status, int, struct hostent*) {
-        auto& lookup = *static_cast<Lookup*>(data);
-        lookup.found |= status == ARES_SUCCESS;
-        --lookup.pending;
-    };
-    ares_gethostbyname(raw, dest.host.c_str(), AF_INET6, completed, &lookup);
-    ares_gethostbyname(raw, dest.host.c_str(), AF_INET, completed, &lookup);
-    while (!lookup.found && lookup.pending) {
-        if (job.canceled.load())
-            throw Failure("cancelled");
-        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - Clock::now()).count();
-        if (remaining <= 0)
-            throw Failure("timeout");
+    ares_addrinfo_hints                                        hints{};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags    = ARES_AI_NOSORT;
+    ares_getaddrinfo(
+        raw,
+        host.c_str(),
+        nullptr,
+        &hints,
+        [](void* data, int status, int, ares_addrinfo* result) {
+            auto& lookup = *static_cast<Lookup*>(data);
+            lookup.result.reset(result);
+            if (status != ARES_SUCCESS)
+                lookup.result.reset();
+            lookup.done = true;
+        },
+        &lookup);
+    while (!lookup.done) {
+        const auto    now       = check_connect_budget(job, connect_deadline);
+        const auto    remaining = std::chrono::ceil<std::chrono::milliseconds>(connect_deadline - now).count();
         ares_socket_t sockets[ARES_GETSOCK_MAXNUM];
         pollfd        descriptors[ARES_GETSOCK_MAXNUM];
         int           bits  = ares_getsock(raw, sockets, ARES_GETSOCK_MAXNUM);
@@ -341,7 +353,7 @@ void validate_proxied_media_host(const Endpoint& dest, Job& job) {
             throw Failure("dns");
         if (!ready)
             ares_process_fd(raw, ARES_SOCKET_BAD, ARES_SOCKET_BAD);
-        for (int i = 0; i < count && !lookup.found && lookup.pending; ++i) {
+        for (int i = 0; i < count && !lookup.done; ++i) {
             const auto& fd = descriptors[i];
             if (fd.revents)
                 ares_process_fd(raw,
@@ -349,8 +361,141 @@ void validate_proxied_media_host(const Endpoint& dest, Job& job) {
                                 fd.revents & POLLOUT ? fd.fd : ARES_SOCKET_BAD);
         }
     }
-    if (!lookup.found)
+    check_connect_budget(job, connect_deadline);
+    std::vector<std::string> addresses;
+    for (auto* node = lookup.result ? lookup.result->nodes : nullptr; node; node = node->ai_next) {
+        const void* address;
+        if (node->ai_family == AF_INET)
+            address = &reinterpret_cast<const sockaddr_in*>(node->ai_addr)->sin_addr;
+        else if (node->ai_family == AF_INET6)
+            address = &reinterpret_cast<const sockaddr_in6*>(node->ai_addr)->sin6_addr;
+        else
+            throw Failure("dns");
+        if (policy.blocked_networks.contains(node->ai_family, address))
+            throw Failure("blocked");
+        char text[INET6_ADDRSTRLEN];
+        if (!inet_ntop(node->ai_family, address, text, sizeof(text)))
+            throw Failure("dns");
+        addresses.emplace_back(node->ai_family == AF_INET6 ? "[" + std::string(text) + "]" : text);
+    }
+    if (addresses.empty())
         throw Failure("dns");
+    return addresses;
+}
+
+bool trusted_oss_endpoint(const std::string& host, const Policy& policy) {
+    auto under = [&host](const std::string& domain) { return host == domain || ends(host, "." + domain); };
+    if (!policy.rewrite_oss)
+        return false;
+    if (policy.region_list) {
+        for (const auto& region : policy.regions)
+            if (under("oss-" + region + "-internal.aliyuncs.com") || under(region + ".oss.aliyuncs.com"))
+                return true;
+    } else {
+        for (const auto& entry : policy.group_hosts)
+            if (under(entry.second))
+                return true;
+    }
+    return false;
+}
+
+struct ConnectionState {
+    const Policy* direct_policy       = nullptr;
+    bool          ready_to_send       = false;
+    bool          blocked             = false;
+    bool          proxy_tunnel_pinned = false;
+    bool          proxy_has_alternate = false;
+    std::string   proxy_address;
+};
+
+int check_connected_peer(void* user, char* ip, char*, int, int) noexcept {
+    auto& check = *static_cast<ConnectionState*>(user);
+    // libcurl invokes this after the proxy tunnel and TLS handshake, just before
+    // sending the origin request (also for reused connections).
+    check.ready_to_send = true;
+    if (!check.direct_policy)
+        return CURL_PREREQFUNC_OK;
+    in_addr  v4{};
+    in6_addr v6{};
+    if (ip && inet_pton(AF_INET, ip, &v4) == 1)
+        check.blocked = check.direct_policy->blocked_networks.contains(AF_INET, &v4);
+    else if (ip && inet_pton(AF_INET6, ip, &v6) == 1)
+        check.blocked = check.direct_policy->blocked_networks.contains(AF_INET6, &v6);
+    else
+        check.blocked = true;
+    return check.blocked ? CURL_PREREQFUNC_ABORT : CURL_PREREQFUNC_OK;
+}
+
+// Use libcurl's exact host and effective port for the DNS cache key. Keep the
+// original URL for Host, TLS verification and signed OSS requests.
+std::string url_part(CURLU* url, CURLUPart part) {
+    char* value = nullptr;
+    if (curl_url_get(url, part, &value, CURLU_DEFAULT_PORT) != CURLUE_OK)
+        throw Failure("invalid_url");
+    std::unique_ptr<char, decltype(&curl_free)> owned(value, curl_free);
+    return owned.get();
+}
+
+void pin_media_origin(CURL*              curl,
+                      const std::string& url,
+                      const Endpoint&    dest,
+                      const Policy&      policy,
+                      Job&               job,
+                      Clock::time_point  connect_deadline,
+                      bool               proxied,
+                      std::string_view   failed_address,
+                      HeaderList&        pins,
+                      ConnectionState&   peer) {
+    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> parsed(curl_url(), curl_url_cleanup);
+    if (!parsed || curl_url_set(parsed.get(), CURLUPART_URL, url.c_str(), 0) != CURLUE_OK)
+        throw Failure("invalid_url");
+    const auto host       = url_part(parsed.get(), CURLUPART_HOST);
+    const auto port       = url_part(parsed.get(), CURLUPART_PORT);
+    auto       normalized = lower(host);
+    while (!normalized.empty() && normalized.back() == '.')
+        normalized.pop_back();
+    // Only operator-selected OSS endpoints on their standard port may use
+    // private addresses. Authorize the actual curl host again on every hop.
+    const auto standard_port = url_part(parsed.get(), CURLUPART_SCHEME) == "https" ? "443" : "80";
+    if (normalized == dest.host && port == standard_port && trusted_oss_endpoint(normalized, policy))
+        return;
+    // The multi handle also caches connections made for service requests.
+    // Check the peer even when curl reuses an already-open direct connection.
+    if (!proxied)
+        peer.direct_policy = &policy;
+    in_addr literal{};
+    if (inet_aton(host.c_str(), &literal)) {
+        if (policy.blocked_networks.contains(AF_INET, &literal))
+            throw Failure("blocked");
+        return;
+    }
+    const auto addresses = resolve_media_addresses(host, policy, job, connect_deadline);
+    if (proxied) {
+        // RESOLVE cannot constrain a forward proxy's DNS. CONNECT to the
+        // approved numeric origin while preserving the original HTTP/TLS host.
+        const auto usable  = [failed_address](std::string_view address) { return address != failed_address; };
+        auto       address = std::find_if(
+            addresses.begin(), addresses.end(), [&](const auto& s) { return s.front() != '[' && usable(s); });
+        if (address == addresses.end())
+            address = std::find_if(addresses.begin(), addresses.end(), usable);
+        if (address == addresses.end())
+            throw Failure("transport");
+        pins.append("::" + *address + ":");
+        if (curl_easy_setopt(curl, CURLOPT_CONNECT_TO, pins.head) != CURLE_OK)
+            throw Failure("transport");
+        peer.proxy_tunnel_pinned = true;
+        peer.proxy_address       = *address;
+        peer.proxy_has_alternate = std::any_of(
+            addresses.begin(), addresses.end(), [&](const auto& candidate) { return candidate != *address; });
+    } else {
+        std::string entry = "+" + host + ":" + port + ":";
+        for (const auto& address : addresses)
+            entry += address + ",";
+        entry.pop_back();
+        pins.append(entry);
+        if (curl_easy_setopt(curl, CURLOPT_RESOLVE, pins.head) != CURLE_OK)
+            throw Failure("transport");
+    }
 }
 // Only the I/O thread drives the multi handle. Workers lend it their configured
 // easy handles for one transfer; the multi handle retains connections between transfers.
@@ -439,22 +584,38 @@ private:
     std::thread                                           io_;
 };
 
-void exchange(CurlConnectionPool& connections, CURL* curl, Job& job, const Policy& policy, const std::string& proxy) {
-    auto&       req   = job.req;
+void exchange(CurlConnectionPool&     connections,
+              CURL*                   curl,
+              Job&                    job,
+              const Policy&           policy,
+              const std::string&      proxy,
+              const ProxyRetryTarget& proxy_retry) {
+    const auto& req   = job.req;
     std::string url   = req.media ? rewrite(req.url, policy) : req.url;
     const auto  first = endpoint(url, policy, req.media);
     bool        strip = false;
     for (int hop = 0; hop <= 30; ++hop) {
+        const auto now = check_connect_budget(job, job.deadline);
+        // Explicit DNS resolution and curl share a single connect timeout
+        // on each hop, bounded by the total deadline across all redirects.
+        const auto total_left = std::chrono::ceil<std::chrono::milliseconds>(job.deadline - now);
+        const auto connect_deadline =
+            req.connect_ms < total_left.count() ? now + std::chrono::milliseconds(req.connect_ms) : job.deadline;
         auto dest = endpoint(url, policy, req.media);
         strip     = strip || dest.origin != first.origin;
-        if (req.media && policy.internal && !proxy.empty())
-            validate_proxied_media_host(dest, job);
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(job.deadline - Clock::now()).count();
-        if (job.canceled.load())
-            throw Failure("cancelled");
-        if (ms <= 0)
-            throw Failure("timeout");
         curl_easy_reset(curl);
+        HeaderList      pins;
+        ConnectionState peer;
+        if (curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, check_connected_peer) != CURLE_OK
+            || curl_easy_setopt(curl, CURLOPT_PREREQDATA, &peer) != CURLE_OK)
+            throw Failure("transport");
+        if (req.media && policy.internal) {
+            std::string_view failed_address;
+            if (dest.origin == proxy_retry.origin)
+                failed_address = proxy_retry.address;
+            pin_media_origin(
+                curl, url, dest, policy, job, connect_deadline, !proxy.empty(), failed_address, pins, peer);
+        }
         Transfer   transfer{job};
         HeaderList headers;
         for (const auto& [name, value] : (proxy.empty() ? req.headers : req.proxy_headers)) {
@@ -470,7 +631,6 @@ void exchange(CurlConnectionPool& connections, CURL* curl, Job& job, const Polic
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         if (req.media) {
             curl_easy_setopt(curl, CURLOPT_HAPPY_EYEBALLS_TIMEOUT_MS, 150L);
-            curl_easy_setopt(curl, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
             // Keep origin cookies across authorized redirect hops of this job.
             curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
             // Let curl resolve the redirect, draining the body if it can reuse
@@ -480,12 +640,13 @@ void exchange(CurlConnectionPool& connections, CURL* curl, Job& job, const Polic
                 throw Failure("transport");
         }
         curl_easy_setopt(curl, CURLOPT_PROXY, proxy.c_str());
-        if (!proxy.empty())
+        if (!proxy.empty()) {
             curl_easy_setopt(curl, CURLOPT_NOPROXY, "");
+            if (curl_easy_setopt(curl, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) != CURLE_OK)
+                throw Failure("transport");
+        }
         if (!policy.ca.empty())
             curl_easy_setopt(curl, CURLOPT_CAINFO, policy.ca.c_str());
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, std::min<long>(ms, req.connect_ms));
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(ms));
         curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, req.media ? "gzip, deflate, br, zstd" : "");
         if (req.media)
             curl_easy_setopt(curl, CURLOPT_HTTP_CONTENT_DECODING, 0L);
@@ -502,7 +663,14 @@ void exchange(CurlConnectionPool& connections, CURL* curl, Job& job, const Polic
             curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req.body.data());
             curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, req.method.c_str());
         }
+        const auto before_transfer = check_connect_budget(job, connect_deadline);
+        const auto connect_ms      = std::chrono::ceil<std::chrono::milliseconds>(connect_deadline - before_transfer);
+        const auto total_ms        = std::chrono::ceil<std::chrono::milliseconds>(job.deadline - before_transfer);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(connect_ms.count()));
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(total_ms.count()));
         auto rc = connections.perform(curl);
+        if (peer.blocked)
+            throw Failure("blocked");
         if (job.canceled.load())
             throw Failure("cancelled");
         if (transfer.large)
@@ -513,32 +681,54 @@ void exchange(CurlConnectionPool& connections, CURL* curl, Job& job, const Polic
             return;
         }
         if (rc != CURLE_OK && !(req.media && rc == CURLE_TOO_MANY_REDIRECTS)) {
+            const auto now = Clock::now();
+            // Curl uses whole milliseconds. Do not start another transfer when
+            // it times out with less than one millisecond of total budget left.
+            if (job.deadline - now < std::chrono::milliseconds(1))
+                throw Failure("timeout");
             long connect_status = 0;
             if (req.media && !proxy.empty())
                 curl_easy_getinfo(curl, CURLINFO_HTTP_CONNECTCODE, &connect_status);
-            const bool received_response = transfer.received_response || connect_status >= 200;
-            auto stopped = transfer.failure();
-            if ((rc == CURLE_OPERATION_TIMEDOUT || (rc == CURLE_ABORTED_BY_CALLBACK && stopped == "timeout"))
-                && Clock::now() < job.deadline) {
-                // libcurl can stamp PRETRANSFER when an unconnected transfer
-                // jumps directly to completion. A reused TCP socket keeps its
-                // primary IP even when its connect time for this request is zero.
-                curl_off_t connected = 0;
-                char* primary_ip = nullptr;
-                curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME_T, &connected);
-                curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &primary_ip);
-                const bool unconnected = !received_response && connected == 0 && (!primary_ip || !*primary_ip);
-                throw Failure(unconnected ? "connect_timeout" : "timeout");
+            const bool idle_timeout =
+                rc == CURLE_ABORTED_BY_CALLBACK && now - transfer.last_io >= std::chrono::milliseconds(req.idle_ms);
+            if (rc == CURLE_OPERATION_TIMEDOUT || idle_timeout) {
+                if (peer.ready_to_send || transfer.received_response)
+                    throw Failure("timeout");
+                if (proxy.empty() && req.media) {
+                    // Direct TLS stalls after TCP use the caller's explicit
+                    // attempt count. Pre-TCP stalls keep the connect retry budget.
+                    curl_off_t connected  = 0;
+                    char*      primary_ip = nullptr;
+                    curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME_T, &connected);
+                    curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &primary_ip);
+                    if (connected != 0 || (primary_ip && *primary_ip))
+                        throw Failure("handshake_timeout");
+                }
+                // A timeout before the proxy accepts CONNECT is not evidence
+                // that the selected origin is unreachable.
+                if (peer.proxy_has_alternate && connect_status >= 200 && connect_status < 300)
+                    throw Failure("connect_timeout", {dest.origin, peer.proxy_address});
+                throw Failure("connect_timeout");
             }
-            if (!stopped.empty())
-                throw Failure(stopped);
-            if (rc == CURLE_OPERATION_TIMEDOUT)
-                throw Failure("timeout");
             if (rc == CURLE_URL_MALFORMAT || rc == CURLE_UNSUPPORTED_PROTOCOL)
                 throw Failure("invalid_url");
             if (rc == CURLE_COULDNT_RESOLVE_HOST && req.media && policy.internal)
                 throw Failure("dns");
-            if (received_response)
+            const bool pending_pinned_origin =
+                peer.proxy_tunnel_pinned && !peer.ready_to_send && !transfer.received_response;
+            const bool origin_connect_failed =
+                connect_status >= 200 && connect_status < 300
+                && (rc == CURLE_COULDNT_CONNECT || rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_RECV_ERROR
+                    || rc == CURLE_SEND_ERROR || rc == CURLE_GOT_NOTHING);
+            if (pending_pinned_origin && (connect_status >= 300 || origin_connect_failed)) {
+                if (peer.proxy_has_alternate
+                    && (origin_connect_failed || connect_status == 502 || connect_status == 503
+                        || connect_status == 504))
+                    throw Failure("transport", {dest.origin, peer.proxy_address});
+                // Direct fallback checks the address policy again before connecting.
+                throw Failure("transport");
+            }
+            if (transfer.received_response || connect_status >= 200)
                 throw Failure("body_transport");
             throw Failure("transport");
         }
@@ -589,12 +779,31 @@ public:
             || (req.media ? req.method != "GET" : (req.method != "GET" && req.method != "POST" && req.method != "PUT")))
             throw std::invalid_argument("invalid network request options");
         auto job      = std::make_shared<Job>();
-        job->deadline = Clock::now() + std::chrono::milliseconds(req.budget_ms);
+        job->started  = Clock::now();
+        job->deadline = job->started + std::chrono::milliseconds(req.budget_ms);
         job->req      = std::move(req);
+        bool ready;
+        try {
+            if (Clock::now() >= job->deadline)
+                throw Failure("timeout");
+            if (job->req.media)
+                endpoint(rewrite(job->req.url, policy_), policy_, true);
+            ready = cached(*job);
+        } catch (const Failure& e) {
+            job->error = e.what();
+            ready      = true;
+        }
+        if (ready)
+            job->finish();
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (closed_)
                 throw Failure("network is closed");
+            if (ready) {
+                done_.push_back(job);
+                done_cv_.notify_one();
+                return job;
+            }
             if (queue_.size() >= 4096)
                 throw Failure("network queue full");
             queue_.push_back(job);
@@ -623,6 +832,7 @@ public:
                 job->canceled = true;
         }
         cv_.notify_all();
+        backoff_cv_.notify_all();
         connections_->stop();
         for (auto& worker : workers_)
             if (worker.joinable())
@@ -661,65 +871,69 @@ private:
             lru_.pop_back();
         }
     }
-    void perform(CURL* curl, Job& job) {
-        const auto& req = job.req;
-        for (int retry = 0;; ++retry) {
-            try {
-                if (!req.proxy.empty())
-                    ++job.proxy_attempts;
-                try {
-                    exchange(*connections_, curl, job, policy_, req.proxy);
-                } catch (const Failure& e) {
-                    if (req.proxy.empty() || std::string(e.what()) != "transport")
-                        throw;
-                    ++job.fallbacks;
-                    exchange(*connections_, curl, job, policy_, "");
-                }
-                return;
-            } catch (const Failure& e) {
-                if (std::string(e.what()) != "connect_timeout")
-                    throw;
-                if (!req.media || retry >= 2 || Clock::now() >= job.deadline)
-                    throw Failure("timeout");
-                ++job.connect_retries;
-            }
-        }
-    }
-
     void run(CURL* curl, Job& job) {
-        auto& req = job.req;
-        if (job.canceled.load())
-            throw Failure("cancelled");
-        if (Clock::now() >= job.deadline)
-            throw Failure("timeout");
-        if (req.media)
-            endpoint(rewrite(req.url, policy_), policy_, true);
-        if (cached(job))
-            return;
-        for (int attempt = 0;; ++attempt) {
-            bool transient = false;
+        const auto&      req       = job.req;
+        bool             use_proxy = !req.proxy.empty();
+        ProxyRetryTarget proxy_retry;
+        // Generic media only retries connect timeouts by default. Proxy fallback
+        // and status/transport retries all consume the same transfer budget.
+        const int max_attempts = req.media ? 3 : std::max(req.attempts, use_proxy ? 2 : 1);
+        for (int attempt = 1;; ++attempt) {
+            if (job.canceled.load())
+                throw Failure("cancelled");
+            if (job.deadline - Clock::now() < std::chrono::milliseconds(1))
+                throw Failure("timeout");
+            // Another worker may have populated the LRU after submit().
+            if (attempt == 1 && cached(job))
+                return;
             try {
-                perform(curl, job);
-                transient = req.media
-                            && (job.status == 408 || job.status == 429 || job.status == 500 || job.status == 502
-                                || job.status == 503 || job.status == 504);
-                if (!transient || attempt + 1 >= req.attempts) {
+                if (use_proxy)
+                    ++job.proxy_attempts;
+                exchange(*connections_, curl, job, policy_, use_proxy ? req.proxy : "", proxy_retry);
+                const bool transient = req.media
+                                       && (job.status == 408 || job.status == 429 || job.status == 500
+                                           || job.status == 502 || job.status == 503 || job.status == 504);
+                if (!transient || attempt >= req.attempts) {
                     remember(job);
                     return;
                 }
             } catch (const Failure& e) {
-                if ((std::string(e.what()) != "transport" && std::string(e.what()) != "timeout"
-                     && std::string(e.what()) != "body_transport" && std::string(e.what()) != "dns")
-                    || attempt + 1 >= req.attempts)
+                const std::string_view reason          = e.what();
+                const bool             connect_timeout = reason == "connect_timeout";
+                if (use_proxy && attempt < max_attempts && (reason == "transport" || connect_timeout)) {
+                    if (attempt + 1 < max_attempts && !e.proxy_retry.address.empty()) {
+                        proxy_retry = e.proxy_retry;
+                    } else {
+                        use_proxy   = false;
+                        proxy_retry = {};
+                        ++job.fallbacks;
+                    }
+                    if (connect_timeout)
+                        ++job.connect_retries;
+                    continue;
+                }
+                if (req.media && (connect_timeout || reason == "handshake_timeout")) {
+                    const int limit = connect_timeout ? max_attempts : req.attempts;
+                    if (attempt >= limit)
+                        throw Failure("timeout");
+                    ++job.connect_retries;
+                    continue;
+                }
+                if (connect_timeout && attempt >= req.attempts)
+                    throw Failure("timeout");
+                if (attempt >= req.attempts
+                    || !(connect_timeout || reason == "transport" || reason == "timeout" || reason == "body_transport"
+                         || reason == "dns"))
                     throw;
             }
-            if (Clock::now() >= job.deadline)
+            if (job.deadline - Clock::now() < std::chrono::milliseconds(1))
                 throw Failure("timeout");
             ++job.retries;
             std::unique_lock<std::mutex> lock(mu_);
-            cv_.wait_until(lock,
-                           std::min(job.deadline, Clock::now() + std::chrono::milliseconds(200 * (1 << attempt))),
-                           [&job] { return job.canceled.load(); });
+            backoff_cv_.wait_until(
+                lock,
+                std::min(job.deadline, Clock::now() + std::chrono::milliseconds(200 * (1 << (attempt - 1)))),
+                [&job] { return job.canceled.load(); });
         }
     }
     void work() {
@@ -736,7 +950,6 @@ private:
                 running_.insert(job);
                 ++active_;
             }
-            job->started = Clock::now();
             try {
                 if (!curl)
                     throw Failure("curl initialization failed");
@@ -747,9 +960,7 @@ private:
             } catch (const std::exception& e) {
                 job->error = e.what();
             }
-            job->finished = Clock::now();
-            job->req      = Request{};
-            job->completed.store(true);
+            job->finish();
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 running_.erase(job);
@@ -763,7 +974,7 @@ private:
     Policy                                                      policy_;
     bool                                                        closed_ = false;
     std::mutex                                                  mu_, cache_mu_;
-    std::condition_variable                                     cv_, done_cv_;
+    std::condition_variable                                     cv_, done_cv_, backoff_cv_;
     std::deque<std::shared_ptr<Job>>                            queue_, done_;
     std::unordered_set<std::shared_ptr<Job>>                    running_;
     std::unique_ptr<CurlConnectionPool>                         connections_;

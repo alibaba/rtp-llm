@@ -922,6 +922,10 @@ class MMScheduler:
             req.next_chunk_index += 1
             self._enqueue_chunk(next_chunk)
 
+    def is_alive(self) -> bool:
+        """Return whether the scheduler can still accept embedding work."""
+        return not self._stopped.is_set() and self._executor.is_alive()
+
     def close(self, timeout: float = 10.0) -> bool:
         """Stop the scheduler. Returns True if it stopped cleanly (executor exited),
         False if an in-flight forward is still running past the join timeout.

@@ -442,7 +442,7 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
         worker_status = WorkerStatusPB()
         worker_status.role = "VIT"
         worker_status.status_version = 1
-        worker_status.alive = True
+        worker_status.alive = self.engine.is_alive()
         return worker_status
 
     def GetCacheStatus(self, request: CacheVersionPB, context):
@@ -467,8 +467,11 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
 
 
 class _VitRpcInterceptor(grpc.ServerInterceptor):
-    def __init__(self, status_executor):
-        self._status_executor = status_executor
+    def __init__(self, status_executor, lease_executor):
+        self._control_executors = {
+            "/MultimodalRpcService/GetWorkerStatus": status_executor,
+            "/MultimodalRpcService/ReleaseRdmaLease": lease_executor,
+        }
 
     def intercept_service(self, continuation, details):
         handler = continuation(details)
@@ -480,14 +483,15 @@ class _VitRpcInterceptor(grpc.ServerInterceptor):
                 request_deserializer=handler.request_deserializer,
                 response_serializer=serialize_embedding_response,
             )
-        if details.method != "/MultimodalRpcService/GetWorkerStatus":
+        executor = self._control_executors.get(details.method)
+        if executor is None:
             return handler
 
         def dispatch(request, context):
             return handler.unary_unary(request, context)
 
-        # The per-handler pool keeps health polls independent of inference.
-        dispatch.experimental_thread_pool = self._status_executor
+        # Keep health polls and lease release independent of inference.
+        dispatch.experimental_thread_pool = executor
         return grpc.unary_unary_rpc_method_handler(
             dispatch,
             request_deserializer=handler.request_deserializer,
@@ -502,10 +506,13 @@ def create_rpc_server(max_workers=200):
     status_executor = futures.ThreadPoolExecutor(
         max_workers=4, thread_name_prefix="vit-status"
     )
+    lease_executor = futures.ThreadPoolExecutor(
+        max_workers=4, thread_name_prefix="vit-lease"
+    )
     try:
         server = grpc.server(
             data_executor,
-            interceptors=[_VitRpcInterceptor(status_executor)],
+            interceptors=[_VitRpcInterceptor(status_executor, lease_executor)],
             options=[
                 ("grpc.max_send_message_length", 1024 * 1024 * 1024),
                 ("grpc.max_receive_message_length", 1024 * 1024 * 1024),
@@ -517,6 +524,7 @@ def create_rpc_server(max_workers=200):
     except BaseException:
         data_executor.shutdown(wait=False, cancel_futures=True)
         status_executor.shutdown(wait=False, cancel_futures=True)
+        lease_executor.shutdown(wait=False, cancel_futures=True)
         raise
 
     original_stop = server.stop
@@ -532,6 +540,7 @@ def create_rpc_server(max_workers=200):
             stopped.wait()
             data_executor.shutdown(wait=False)
             status_executor.shutdown(wait=False)
+            lease_executor.shutdown(wait=False)
 
         with stop_lock:
             if not cleanup_started:

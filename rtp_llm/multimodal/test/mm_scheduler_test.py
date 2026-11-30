@@ -824,8 +824,10 @@ class MMSchedulerTest(TestCase):
         time.sleep(0.2)
 
         start = time.monotonic()
+        was_alive = sched.is_alive()
         # join times out: A's forward is blocked, so close() returns early.
         sched.close(timeout=0.5)
+        alive_after_close = sched.is_alive()
         self.assertLess(time.monotonic() - start, 3.0)
         self.assertTrue(ta.is_alive(), "in-flight forward should still be running")
 
@@ -844,6 +846,8 @@ class MMSchedulerTest(TestCase):
         self.assertIsInstance(errors[1], RuntimeError)
         self.assertIn("closed before request completed", str(errors[1]))
         self.assertLess(total, 10.0)
+        self.assertTrue(was_alive)
+        self.assertFalse(alive_after_close)
 
     def test_queue_full_rejects_then_drains(self):
         """A stalled forward must not grow the queue unbounded: once the bounded

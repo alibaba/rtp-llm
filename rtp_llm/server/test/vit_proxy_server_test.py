@@ -583,6 +583,7 @@ class VitProxyRpcServerStatusTest(TestCase):
         # The stale dead probe result must not leak to subscribers either: the
         # newer forwarding success supersedes it.
         self.assertIsNone(results.get_nowait().worker_status)
+
         # Health reporting follows the load balancer's versioned verdict
         # instead of under-reporting from the stale probe result. A fresh
         # status probe observes the healthy worker again.
@@ -1497,8 +1498,17 @@ class VitProxyRpcServerForwardingTest(TestCase):
 
 
 class VitRpcControlTest(TestCase):
+    def test_worker_reports_unhealthy_when_engine_stops(self):
+        engine = MagicMock()
+        engine.is_alive.return_value = False
+        worker = MultimodalRpcServer(engine)
+
+        status = worker.GetWorkerStatus(StatusVersionPB(), FakeContext())
+
+        self.assertFalse(status.alive)
+
     @patch("rtp_llm.multimodal.transport.base.kmonitor.report")
-    def test_saturated_embedding_pool_keeps_status_responsive(self, report):
+    def test_saturated_embedding_pool_keeps_control_rpcs_responsive(self, report):
         started = threading.Event()
         release = threading.Event()
         features = torch.arange(8, dtype=torch.float32).reshape(2, 4)
@@ -1512,6 +1522,7 @@ class VitRpcControlTest(TestCase):
 
         engine = MagicMock()
         engine.get_embedding_result.side_effect = run_embedding
+        engine.is_alive.return_value = True
         worker = MultimodalRpcServer(engine)
         server = create_rpc_server(max_workers=1)
         add_MultimodalRpcServiceServicer_to_server(worker, server)
@@ -1528,6 +1539,19 @@ class VitRpcControlTest(TestCase):
                 stub = MultimodalRpcServiceStub(channel)
                 status = stub.GetWorkerStatus(StatusVersionPB(), timeout=3)
                 self.assertTrue(status.alive)
+                lease = ReleaseLeasePB(lease_id=["lease-1"])
+                lease_threads = []
+
+                def release_lease(request):
+                    lease_threads.append(threading.current_thread().name)
+
+                with patch.object(
+                    worker._transport, "release", side_effect=release_lease
+                ) as release_rpc:
+                    stub.ReleaseRdmaLease(lease, timeout=3)
+                    release_rpc.assert_called_once_with(lease)
+                self.assertEqual(len(lease_threads), 1)
+                self.assertTrue(lease_threads[0].startswith("vit-lease"))
                 self.assertFalse(pending.done())
                 release.set()
                 payload = pending.result(timeout=5)

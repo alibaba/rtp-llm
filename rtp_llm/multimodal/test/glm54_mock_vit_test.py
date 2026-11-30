@@ -19,13 +19,13 @@ from rtp_llm.multimodal.media_network import (
     read_media_source,
 )
 from rtp_llm.multimodal.mm_error_messages import MMErr
-from rtp_llm.multimodal.multimodal_mixins.glm5_3_flash.glm54_mock_vit import (
-    Glm54MockImageEmbedding,
-    Glm54MockVitMixin,
-)
 from rtp_llm.multimodal.multimodal_mixins.glm5_3_flash.glm5_3_flash_mixin import (
     Glm53FlashVisionModel,
     glm5_smart_resize,
+)
+from rtp_llm.multimodal.multimodal_mixins.glm5_3_flash.glm54_mock_vit import (
+    Glm54MockImageEmbedding,
+    Glm54MockVitMixin,
 )
 from rtp_llm.multimodal.multimodal_util import (
     _default_request_get,
@@ -113,7 +113,9 @@ class Glm54MockVitTest(unittest.TestCase):
         config.mm_preprocess_max_workers = 2
         config.url_cache_item_num = 8
         # Loopback stands in for a public image origin in this hermetic test.
-        with patch.object(MediaNetwork, "_configure_internal_policy", return_value=None):
+        with patch.object(
+            MediaNetwork, "_configure_internal_policy", return_value=None
+        ):
             network = MediaNetwork(config)
         self.addCleanup(network.close)
         url = f"http://127.0.0.1:{server.server_port}/image with space.jpg"
@@ -156,6 +158,53 @@ class Glm54MockVitTest(unittest.TestCase):
         legacy.assert_called_once()
         self.assertEqual(requests, ["red", "blue"])
 
+    def test_native_http_loader_blocks_private_urls_without_internal_policy(self):
+        with patch(
+            "rtp_llm.multimodal.media_network.import_module",
+            side_effect=ModuleNotFoundError(name="internal_source"),
+        ):
+            network = MediaNetwork(VitConfig())
+        self.addCleanup(network.close)
+
+        with (
+            network.use(time.monotonic() + 5),
+            patch("rtp_llm.multimodal.media_network.getproxies", return_value={}),
+        ):
+            with self.assertRaisesRegex(FtRuntimeException, MMErr.URL_INVALID) as error:
+                read_media_source("http://127.0.0.1:1/image.jpg", "", 8)
+        self.assertEqual(
+            error.exception.exception_type, ExceptionType.MM_WRONG_FORMAT_ERROR
+        )
+
+    def test_native_http_loader_combines_public_and_internal_address_policy(self):
+        policy = Mock()
+        group_hosts = {"test.oss.example": "internal.oss.example"}
+        ssrf = SimpleNamespace(
+            INTRANET_CIDRS=("127.0.0.0/8", "192.0.2.0/24"),
+            OSS_PUBLIC_TO_GROUP_INTERNAL=group_hosts,
+        )
+        proxy = object()
+        with (
+            patch(
+                "rtp_llm.multimodal.media_network.import_module",
+                side_effect=[ssrf, proxy],
+            ),
+            patch(
+                "rtp_llm.config.oss_download.get_oss_internal_region_allowlist",
+                return_value={"test-region"},
+            ),
+        ):
+            self.assertIs(MediaNetwork._configure_internal_policy(policy), proxy)
+
+        self.assertTrue(policy.internal)
+        self.assertEqual(policy.group_hosts, group_hosts)
+        self.assertTrue(policy.region_list)
+        self.assertEqual(policy.regions, {"test-region"})
+        (networks,) = policy.set_networks.call_args.args
+        self.assertEqual(networks.count("127.0.0.0/8"), 1)
+        self.assertIn("192.0.2.0/24", networks)
+        self.assertIn("fc00::/7", networks)
+
     def test_legacy_http_loader_checks_denylist_on_redirects(self):
         paths = []
 
@@ -168,7 +217,8 @@ class Glm54MockVitTest(unittest.TestCase):
                 if self.path == "/redirect":
                     self.send_response(302)
                     self.send_header(
-                        "Location", f"http://localhost:{self.server.server_port}/blocked"
+                        "Location",
+                        f"http://localhost:{self.server.server_port}/blocked",
                     )
                     self.send_header("Content-Length", "0")
                 else:
@@ -232,7 +282,9 @@ class Glm54MockVitTest(unittest.TestCase):
         config = VitConfig()
         config.mm_image_max_file_size_kb = 3
         url = "https://example.test/image.jpg"
-        image = MultimodalInput(url, MMUrlType.IMAGE, torch.empty(0), MMPreprocessConfig())
+        image = MultimodalInput(
+            url, MMUrlType.IMAGE, torch.empty(0), MMPreprocessConfig()
+        )
         processor_config = {
             "image_processor": {
                 "patch_size": 14,
@@ -350,12 +402,16 @@ class Glm54MockVitTest(unittest.TestCase):
                     {
                         "role": "tool",
                         "tool_call_id": "B",
-                        "content": [image_part("https://example.test/b", min_pixels=64)],
+                        "content": [
+                            image_part("https://example.test/b", min_pixels=64)
+                        ],
                     },
                     {
                         "role": "tool",
                         "tool_call_id": "A",
-                        "content": [image_part("https://example.test/a", min_pixels=128)],
+                        "content": [
+                            image_part("https://example.test/a", min_pixels=128)
+                        ],
                     },
                 ]
             }
@@ -380,8 +436,12 @@ class Glm54MockVitTest(unittest.TestCase):
         self.renderer.chat_template = (
             "{{ messages[0].content[0].text }}{{ messages[0].content[0].text }}"
         )
-        with self.assertRaisesRegex(FtRuntimeException, "repeated an image placeholder"):
-            self.renderer.render_chat(chat_request(image_part("https://example.test/a")))
+        with self.assertRaisesRegex(
+            FtRuntimeException, "repeated an image placeholder"
+        ):
+            self.renderer.render_chat(
+                chat_request(image_part("https://example.test/a"))
+            )
 
         with self.assertRaisesRegex(FtRuntimeException, "reserved for image inputs"):
             self.renderer.render_chat(
@@ -452,7 +512,9 @@ class Glm54MockVitTest(unittest.TestCase):
                     self.renderer._flush_buffer([status], [], True, [ThinkStatus()])
                 )
                 self.assertEqual(response.choices[0].delta.content, expected)
-                self.assertEqual(parser.parse_non_stream("".join(chunks)), ("", expected))
+                self.assertEqual(
+                    parser.parse_non_stream("".join(chunks)), ("", expected)
+                )
 
     def test_resize_fits_aligned_upscale_under_maximum(self):
         bounds = {

@@ -349,7 +349,9 @@ class LocalPreprocessExecutor(PreprocessExecutor):
 
         _check_preprocess_deadline(work_item.deadline)
         try:
-            result, preprocess_time, download_time, samples = self._preprocess(work_item)
+            result, preprocess_time, download_time, samples = self._preprocess(
+                work_item
+            )
             work_item.preprocess_result = result
             # 使用简单的对象模拟 future 行为
             work_item.future = _LocalResult(
@@ -1195,6 +1197,9 @@ class MMProcessEngine:
         """Get the current number of active queries."""
         with self.query_num_lock:
             return self.query_num
+
+    def is_alive(self) -> bool:
+        return not self._stopped and self._scheduler.is_alive()
 
     def report_vit_error(
         self,

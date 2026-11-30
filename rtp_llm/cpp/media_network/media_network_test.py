@@ -28,6 +28,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def do_CONNECT(self):
+        self.server.tunnels.append(self.path)
+        if getattr(self.server, "delay_connect", None) is not None:
+            self.server.delay_connect.wait(5)
+            self.close_connection = True
+            return
+        status = getattr(self.server, "rejected_tunnels", {}).get(self.path)
+        if status is not None:
+            self.reply(status, b"")
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.close_connection = self.path in getattr(self.server, "closed_tunnels", ())
+
     def do_GET(self):
         self.server.visits.append(self.path)
         if self.path in getattr(self.server, "encoded", {}):
@@ -63,12 +77,20 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.server.release_error_body.wait(10)
         elif self.path == "/early-hints":
-            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nLink: </binary>; rel=preload\r\n\r\n")
+            self.wfile.write(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </binary>; rel=preload\r\n\r\n"
+            )
             self.reply(200, b"image")
         elif self.path == "/redirect-v6":
             self.reply(302, b"", "http://[::1]/image")
+        elif self.path == "/redirect-host":
+            self.reply(302, b"", "http://localhost/image")
+        elif self.path == "/echo-host":
+            self.reply(200, self.headers["Host"].encode())
         elif self.path == "/policy":
             self.reply(302, b"", "http://denied.invalid/image")
+        elif self.path == "/busy":
+            self.reply(503, b"")
         elif self.path == "/retry" and self.server.visits.count("/retry") == 1:
             self.reply(503, b"")
         else:
@@ -84,6 +106,7 @@ class MediaNetworkTest(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.visits = []
+        self.server.tunnels = []
         self.server.gates = {
             path: (threading.Event(), threading.Event()) for path in ("/slow", "/hold")
         }
@@ -91,13 +114,15 @@ class MediaNetworkTest(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         policy = native.Policy()
+        policy.ca = requests.certs.where()
         policy.internal = True
         policy.set_networks(["192.0.2.0/24"])
         policy.denied = {"denied.invalid"}
         self.net = native.Network(2, 1, policy)
         self.addCleanup(self.net.close)
 
-    def fetch(self, path, **options):
+    def fetch(self, path, network=None, **options):
+        network = self.net if network is None else network
         req = native.Request()
         req.url = "http://127.0.0.1:%d%s" % (self.server.server_port, path)
         for name, value in options.items():
@@ -105,8 +130,8 @@ class MediaNetworkTest(unittest.TestCase):
                 req.set_body(value)
             else:
                 setattr(req, name, value)
-        job = self.net.submit(req)
-        self.assertIs(self.net.next(), job)
+        job = network.submit(req)
+        self.assertIs(network.next(), job)
         return job.result()
 
     def test_redirect_cache_limit_eviction(self):
@@ -137,7 +162,9 @@ class MediaNetworkTest(unittest.TestCase):
         for status, attempts in ((302, 1), (404, 1), (503, 2)):
             with self.subTest(status=status):
                 path = f"/stalled-status/{status}"
-                result = self.fetch(path, attempts=attempts, idle_ms=200, budget_ms=2_500)
+                result = self.fetch(
+                    path, attempts=attempts, idle_ms=200, budget_ms=2_500
+                )
                 self.assertEqual(result[:3], (status, "", b""))
                 self.assertEqual(result[4], attempts - 1)
                 self.assertEqual(self.server.visits.count(path), attempts)
@@ -214,12 +241,177 @@ class MediaNetworkTest(unittest.TestCase):
         origin = f"http://127.0.0.1:{server.server_port}"
         self.assertEqual(self.fetch("/unused", url=origin + "/warm")[0], 200)
         result = self.fetch(
-            "/unused", url=origin + "/hold", connect_ms=150, idle_ms=150, budget_ms=2_500
+            "/unused",
+            url=origin + "/hold",
+            connect_ms=150,
+            idle_ms=150,
+            budget_ms=2_500,
         )
         self.assertEqual(result[1], "timeout")
         self.assertEqual(result[5][2], 0)
         self.assertEqual(len(ports), 2)
         self.assertEqual(ports[0], ports[1])
+
+    def test_hot_url_completes_while_all_download_workers_are_busy(self):
+        self.assertFalse(self.fetch("/binary", cache_key="hot")[3])
+        slow_jobs = []
+        for path, (started, release) in self.server.gates.items():
+            self.addCleanup(release.set)
+            req = native.Request()
+            req.url = f"http://127.0.0.1:{self.server.server_port}{path}"
+            slow_jobs.append(self.net.submit(req))
+            self.assertTrue(started.wait(3))
+
+        hit = self.fetch("/binary", cache_key="hot", budget_ms=250)
+        self.assertEqual(hit[:4], (200, "", b"\x00\xffbinary", True))
+        self.assertEqual(self.server.visits.count("/binary"), 1)
+        self.assertEqual(
+            self.fetch("/binary", cache_key="hot", limit=1)[1], "too_large"
+        )
+        self.assertEqual(
+            self.fetch("/binary", cache_key="hot", budget_ms=0)[1], "timeout"
+        )
+        for _, release in self.server.gates.values():
+            release.set()
+        self.assertCountEqual([self.net.next() for _ in slow_jobs], slow_jobs)
+
+    def test_proxy_connect_timeout_uses_direct_with_remaining_attempts(self):
+        self.server.delay_connect = threading.Event()
+        self.addCleanup(self.server.delay_connect.set)
+        proxy = f"http://127.0.0.1:{self.server.server_port}"
+        for path, attempts, status, direct_visits in (
+            ("/binary", 1, 200, 1),
+            ("/busy", 3, 503, 2),
+        ):
+            with self.subTest(path=path):
+                result = self.fetch(
+                    path,
+                    url=f"http://localhost:{self.server.server_port}{path}",
+                    proxy=proxy,
+                    attempts=attempts,
+                    connect_ms=200,
+                    budget_ms=3000,
+                )
+                self.assertEqual(result[:2], (status, ""))
+                self.assertEqual(result[5], (1, 1, 1))
+                self.assertEqual(self.server.visits.count(path), direct_visits)
+        self.assertEqual(len(self.server.tunnels), 2)
+
+    def test_proxy_timeout_at_total_deadline_does_not_start_direct(self):
+        self.server.delay_connect = threading.Event()
+        self.addCleanup(self.server.delay_connect.set)
+        port = self.server.server_port
+        result = self.fetch(
+            "/binary",
+            url=f"http://localhost:{port}/binary",
+            proxy=f"http://127.0.0.1:{port}",
+            attempts=3,
+            connect_ms=2000,
+            budget_ms=200,
+        )
+        self.assertEqual(result[1], "timeout")
+        self.assertEqual(result[5], (1, 0, 0))
+        self.assertEqual(self.server.visits, [])
+
+    def test_pinned_proxy_connect_rejection_falls_back_with_policy(self):
+        port = self.server.server_port
+        proxy = f"http://127.0.0.1:{port}"
+        for status, path, expected in (
+            (403, "/binary", (200, "", b"\x00\xffbinary")),
+            (405, "/policy", (302, "blocked", b"")),
+        ):
+            with self.subTest(status=status):
+                self.server.rejected_tunnels = {f"127.0.0.1:{port}": status}
+                result = self.fetch(
+                    path, url=f"http://localhost:{port}{path}", proxy=proxy
+                )
+                self.assertEqual(result[:3], expected)
+                self.assertEqual(result[5], (1, 1, 0))
+        self.assertEqual(self.server.tunnels, [f"127.0.0.1:{port}"] * 2)
+        self.assertEqual(self.server.visits, ["/binary", "/policy"])
+
+    def test_unreachable_pinned_proxy_address_uses_another_approved_address(self):
+        port = self.server.server_port
+        addresses = socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)
+        families = {address[0] for address in addresses}
+        if not {socket.AF_INET, socket.AF_INET6}.issubset(families):
+            self.skipTest("localhost needs IPv4 and IPv6 answers")
+        self.server.rejected_tunnels = {f"127.0.0.1:{port}": 502}
+        result = self.fetch(
+            "/echo-host",
+            url=f"http://localhost:{port}/echo-host",
+            proxy=f"http://127.0.0.1:{port}",
+        )
+        self.assertEqual(result[:3], (200, "", f"localhost:{port}".encode()))
+        self.assertEqual(result[5], (2, 0, 0))
+        self.assertEqual(self.server.tunnels, [f"127.0.0.1:{port}", f"[::1]:{port}"])
+        self.assertEqual(self.server.visits, ["/echo-host"])
+
+    def test_pinned_https_tunnel_close_during_handshake_tries_approved_alternate(self):
+        port = self.server.server_port
+        addresses = socket.getaddrinfo("localhost", port, type=socket.SOCK_STREAM)
+        families = {address[0] for address in addresses}
+        if not {socket.AF_INET, socket.AF_INET6}.issubset(families):
+            self.skipTest("localhost needs IPv4 and IPv6 answers")
+        primary, alternate = f"127.0.0.1:{port}", f"[::1]:{port}"
+        self.server.closed_tunnels = {primary, alternate}
+        result = self.fetch(
+            "/binary",
+            url=f"https://localhost:{port}/binary",
+            proxy=f"http://127.0.0.1:{port}",
+            connect_ms=300,
+            idle_ms=300,
+            budget_ms=2_500,
+        )
+        self.assertNotEqual(result[1], "")
+        self.assertEqual(result[5][:2], (2, 1))
+        self.assertEqual(self.server.tunnels, [primary, alternate])
+        self.assertEqual(self.server.visits, [])
+
+    def test_direct_tls_timeouts_respect_the_explicit_attempt_budget(self):
+        # Accept TCP and hold the TLS handshake open to time out just the connect phase.
+        class PendingTLS(Handler):
+            def handle(self):
+                self.server.connections.append(self.client_address)
+                self.server.release.wait(5)
+
+        origin = ThreadingHTTPServer(("127.0.0.1", 0), PendingTLS)
+        origin.connections = []
+        origin.release = threading.Event()
+        threading.Thread(target=origin.serve_forever, daemon=True).start()
+        self.addCleanup(origin.server_close)
+        self.addCleanup(origin.shutdown)
+        self.addCleanup(origin.release.set)
+        for attempts in (2, 3):
+            with self.subTest(attempts=attempts):
+                origin.connections.clear()
+                result = self.fetch(
+                    "/binary",
+                    url=f"https://127.0.0.1:{origin.server_port}/binary",
+                    attempts=attempts,
+                    connect_ms=200,
+                    budget_ms=5000,
+                )
+                self.assertEqual(result[1], "timeout")
+                self.assertEqual(result[5], (0, 0, attempts - 1))
+                self.assertEqual(len(origin.connections), attempts)
+
+    def test_slow_image_response_does_not_fall_back_to_direct(self):
+        port = self.server.server_port
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        result = self.fetch(
+            "/slow",
+            url=f"http://localhost:{port}/slow",
+            proxy=f"http://127.0.0.1:{port}",
+            idle_ms=200,
+            budget_ms=3000,
+            attempts=1,
+        )
+        self.assertTrue(started.is_set())
+        self.assertEqual(result[1], "timeout")
+        self.assertEqual(result[5], (1, 0, 0))
+        self.assertEqual(self.server.visits.count("/slow"), 1)
 
     def test_policy_deadline_retry_and_size(self):
         self.assertEqual(self.fetch("/policy")[1], "blocked")
@@ -236,6 +428,55 @@ class MediaNetworkTest(unittest.TestCase):
         self.assertEqual(self.fetch("/binary", limit=1)[1], "too_large")
         self.assertEqual(self.fetch("/retry", attempts=2)[4], 1)
         self.assertEqual(self.server.visits.count("/retry"), 2)
+
+    def test_resolved_addresses_checked_for_each_hop_and_proxy(self):
+        policy = native.Policy()
+        policy.internal = True
+        # localhost supplies both families; reject the whole answer even if
+        # the other address and the initial redirect origin are permitted.
+        policy.set_networks(["::1/128"])
+        network = native.Network(1, 0, policy)
+        self.addCleanup(network.close)
+        proxy = f"http://127.0.0.1:{self.server.server_port}"
+        for via in ("", proxy):
+            with self.subTest(proxy=bool(via)):
+                self.assertEqual(
+                    self.fetch("/", network, url="http://localhost/image", proxy=via)[
+                        1
+                    ],
+                    "blocked",
+                )
+        self.assertEqual(self.fetch("/redirect-host", network)[1], "blocked")
+        self.assertEqual(self.server.visits, ["/redirect-host"])
+        self.assertEqual(self.server.tunnels, [])
+
+    def test_proxy_uses_checked_address_and_preserves_origin_host(self):
+        proxy = f"http://127.0.0.1:{self.server.server_port}"
+        result = self.fetch("/", url="http://localhost:8731/echo-host", proxy=proxy)
+        self.assertEqual(result[:3], (200, "", b"localhost:8731"))
+        self.assertEqual(self.server.tunnels, ["127.0.0.1:8731"])
+
+    def test_oss_exception_is_scoped_to_configured_endpoint_and_port(self):
+        policy = native.Policy()
+        policy.internal = policy.rewrite_oss = True
+        policy.group_hosts = {"media.example.test": "localhost"}
+        policy.set_networks(["127.0.0.0/8", "::1/128"])
+        network = native.Network(1, 0, policy)
+        self.addCleanup(network.close)
+        proxy = f"http://127.0.0.1:{self.server.server_port}"
+        self.assertEqual(
+            self.fetch(
+                "/", network, url="http://media.example.test/image", proxy=proxy
+            )[0],
+            200,
+        )
+        self.assertEqual(self.server.visits, ["http://localhost/image"])
+        self.assertEqual(
+            self.fetch(
+                "/", network, url="http://media.example.test:81/image", proxy=proxy
+            )[1],
+            "blocked",
+        )
 
     def test_slow_job_allows_other_transfers_and_python_threads_to_progress(self):
         slow = native.Request()
