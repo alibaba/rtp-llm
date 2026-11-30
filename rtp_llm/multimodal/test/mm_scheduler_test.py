@@ -1210,7 +1210,10 @@ class DirectForwardCompletionTest(TestCase):
             stop=lambda: self.completed.put(None),
         )
         self.encoder = SimpleNamespace(
-            workers=pool, supports=lambda *args: True, position=torch.zeros((1, 3))
+            workers=pool,
+            dynamic=False,
+            supports=lambda *args: True,
+            position=torch.zeros((1, 3)),
         )
         self.scheduler = DirectForwardScheduler(
             _FakeMMPart(),
@@ -1230,6 +1233,36 @@ class DirectForwardCompletionTest(TestCase):
         )
         item.complete_cache = mock.Mock()
         return item
+
+    def test_dynamic_batch_preserves_per_image_geometry_and_position_ids(self):
+        self.encoder.dynamic = True
+        self.encoder.model = SimpleNamespace(
+            get_position_ids=lambda grid: [grid.clone()]
+        )
+        self.encoder.dynamic_inputs = lambda pixels, grid: [pixels, grid, grid, grid]
+        self.encoder.workers.submit = lambda key, tensors: self.admitted.put(
+            (key, tensors)
+        )
+        first, second = self.item(), self.item()
+        second.preprocess_result = (torch.ones(1), torch.tensor([[1, 18, 40]]))
+        with ThreadPoolExecutor(1) as callers:
+            future = callers.submit(self.scheduler.submit_and_wait, [first, second])
+            key, tensors = self.admitted.get(timeout=3)
+            self.assertEqual(len(tensors), 8)
+            for i, item in enumerate((first, second)):
+                self.assertTrue(
+                    torch.equal(tensors[i * 4 + 1], item.preprocess_result[1])
+                )
+            self.completed.put(
+                SimpleNamespace(
+                    id=lambda: key, wait=lambda: [torch.ones(1), torch.ones(1)]
+                )
+            )
+            future.result(timeout=3)
+        for item in (first, second):
+            self.assertTrue(
+                torch.equal(item.embedding_result[1], item.preprocess_result[1])
+            )
 
     def test_event_precedes_cache_and_close_drains_claimed_job(self):
         item = self.item()

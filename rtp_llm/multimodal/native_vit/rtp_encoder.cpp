@@ -32,6 +32,8 @@ TORCH_LIBRARY(mi308x_aoti, m) {
     m.class_<rtp_vit::FixedGridWorkers>("FixedGridWorkers")
         .def(torch::init<std::string, int64_t, int64_t, std::vector<at::Tensor>>())
         .def("start", &rtp_vit::FixedGridWorkers::start)
+        .def("start_dynamic", &rtp_vit::FixedGridWorkers::start_dynamic)
+        .def("encode_dynamic", &rtp_vit::FixedGridWorkers::encode_dynamic)
         .def("submit", &rtp_vit::FixedGridWorkers::submit)
         .def("take", &rtp_vit::FixedGridWorkers::take)
         .def("stop", &rtp_vit::FixedGridWorkers::stop)

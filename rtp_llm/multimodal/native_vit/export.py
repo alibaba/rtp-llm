@@ -1,4 +1,4 @@
-"""Export a checkpoint-specific fixed-grid ROCm ViT shared library."""
+"""Export an external-weight ROCm ViT shared library."""
 
 import argparse
 import hashlib
@@ -34,51 +34,82 @@ def load_model(checkpoint):
     return tower.eval().to("cuda", torch.bfloat16)
 
 
-class Encoder(torch.nn.Module):
-    def __init__(self, tower, grid):
+class DynamicEncoder(torch.nn.Module):
+    """One patch sequence and the geometric tables for that exact image grid."""
+
+    def __init__(self, tower):
         super().__init__()
         self.patch_embed = tower.patch_embed
         self.blocks = tower.blocks
         self.merger = tower.merger
+
+    def forward(self, pixels, position, cos, sin):
+        x = (self.patch_embed(pixels) + position).unsqueeze(1)
+        for block in self.blocks:
+            x = block(x, cos, sin)
+        return self.merger(x)
+
+
+class Encoder(DynamicEncoder):
+    def __init__(self, tower, grid):
+        super().__init__(tower)
         self.register_buffer("position", tower._compute_pos_embed(grid))
         cos, sin = tower._compute_rotary_emb(grid)
         self.register_buffer("cos", cos)
         self.register_buffer("sin", sin)
 
     def forward(self, pixels):
-        x = (self.patch_embed(pixels) + self.position).unsqueeze(1)
-        for block in self.blocks:
-            x = block(x, self.cos, self.sin)
-        return self.merger(x)
+        return super().forward(pixels, self.position, self.cos, self.sin)
 
 
 @torch.no_grad()
-def export(checkpoint, output):
+def export(checkpoint, output, dynamic=False):
     tower = load_model(checkpoint)
     grid = [[1, 40, 18]]
     pixels = torch.zeros(720, 1536, device="cuda", dtype=torch.bfloat16)
-    encoder = Encoder(tower, grid).eval()
-    torch.testing.assert_close(encoder(pixels), tower(pixels, grid), rtol=0, atol=0)
-    program = torch.export.export(encoder, (pixels,), strict=True)
+    inputs = (pixels,)
+    shapes = None
+    if dynamic:
+        encoder = DynamicEncoder(tower).eval()
+        inputs += (tower._compute_pos_embed(grid), *tower._compute_rotary_emb(grid))
+        if (
+            tuple(t.shape[1] for t in inputs) != (1536, 1152, 72, 72)
+            or tower.spatial_merge_size != 2
+        ):
+            raise ValueError("Unsupported Qwen4 dynamic ViT layout")
+        # A spatial merge combines four neighboring patches into one visual token.
+        merged = torch.export.Dim("visual_tokens", min=2, max=16384)
+        shapes = tuple({0: 4 * merged} for _ in inputs)
+    else:
+        encoder = Encoder(tower, grid).eval()
+    torch.testing.assert_close(encoder(*inputs), tower(pixels, grid), rtol=0, atol=0)
+    program = torch.export.export(encoder, inputs, dynamic_shapes=shapes, strict=True)
     # Lift parameters and fixed-grid buffers into ordinary graph arguments.
     # The serving process binds these handles once from its existing ATOM tower.
     names = []
     args = []
+    user_inputs = iter(inputs)
     for spec in program.graph_signature.input_specs:
         if spec.kind == InputKind.USER_INPUT:
-            args.append(pixels)
+            args.append(next(user_inputs))
         elif spec.kind in (InputKind.PARAMETER, InputKind.BUFFER):
             names.append(spec.target)
             args.append(program.state_dict[spec.target])
         else:
-            raise ValueError(f"Unsupported fixed-grid input: {spec}")
-    if args[-1] is not pixels or len(args) != len(names) + 1:
-        raise ValueError("Expected weight inputs followed by one pixel tensor")
-    program = torch.export.export(program.graph_module, tuple(args), strict=True)
+            raise ValueError(f"Unsupported compiled ViT input: {spec}")
+    if len(args) != len(names) + len(inputs) or any(
+        a is not b for a, b in zip(args[len(names) :], inputs)
+    ):
+        raise ValueError("Expected bound weights followed by the image inputs")
+    flat_shapes = (None,) * len(names) + shapes if dynamic else None
+    # The lifted FX module has flat forward arguments (weights, then image inputs).
+    program = torch.export.export(
+        program.graph_module, tuple(args), dynamic_shapes=flat_shapes, strict=True
+    )
     if program.state_dict or any(
         s.kind != InputKind.USER_INPUT for s in program.graph_signature.input_specs
     ):
-        raise ValueError("Fixed-grid export retained model constants")
+        raise ValueError("ViT export retained model constants")
     output.mkdir(parents=True, exist_ok=True)
     package = output / "vit.pt2"
     torch._inductor.aoti_compile_and_package(
@@ -92,10 +123,15 @@ def export(checkpoint, output):
     )
     with zipfile.ZipFile(package) as archive:
         (library,) = [name for name in archive.namelist() if name.endswith(".so")]
-        graph = output / "vit-external.so"
+        graph = output / ("vit-dynamic.so" if dynamic else "vit-external.so")
         with archive.open(library) as src, graph.open("wb") as dst:
             shutil.copyfileobj(src, dst)
     manifest = {
+        **(
+            {"input_layout": "dynamic_spatial_v1", "patch_range": [8, 65536]}
+            if dynamic
+            else {}
+        ),
         "graph_sha256": hashlib.sha256(graph.read_bytes()).hexdigest(),
         "weights": [
             [name, list(tensor.shape), list(tensor.stride()), str(tensor.dtype)]
@@ -109,5 +145,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--dynamic",
+        action="store_true",
+        help="Use a shared symbolic patch dimension for still images",
+    )
     args = parser.parse_args()
-    export(args.checkpoint, args.output)
+    export(args.checkpoint, args.output, args.dynamic)

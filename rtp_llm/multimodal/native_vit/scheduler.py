@@ -1,4 +1,4 @@
-"""RTP batch admission and completion for the native fixed-grid HIP workers."""
+"""RTP batch admission and completion for the native HIP workers."""
 
 from contextlib import nullcontext
 import gc
@@ -48,7 +48,7 @@ class DirectForwardScheduler(MMScheduler):
         except BaseException:
             super().close()
             raise
-        logging.info("ViT fixed-grid dispatch uses %d native HIP lanes", streams)
+        logging.info("ViT graph dispatch uses %d native HIP lanes", streams)
 
     def _executor_loop(self):
         try:
@@ -78,10 +78,14 @@ class DirectForwardScheduler(MMScheduler):
                 super()._execute_batch(batch)
                 return
             tensor, grid = item.preprocess_result
-            pixels.append(tensor)
-            positions.append(
-                self._position_gpu if grid.is_cuda else self._encoder.position
-            )
+            if self._encoder.dynamic:
+                pixels.extend(self._encoder.dynamic_inputs(tensor, grid))
+                positions.append(self._encoder.model.get_position_ids(grid)[0])
+            else:
+                pixels.append(tensor)
+                positions.append(
+                    self._position_gpu if grid.is_cuda else self._encoder.position
+                )
 
         kmonitor.report(GaugeMetrics.VIT_EMBEDDING_BATCH_SIZE_METRIC, len(batch))
         self._report_queue_wait(batch)

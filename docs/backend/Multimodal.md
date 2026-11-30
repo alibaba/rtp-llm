@@ -116,9 +116,18 @@ readiness, so a burst of first requests can use already initialized lanes.
 Previously exported embedded graphs can still use the rebuilt bridge. Old
 bridges use the earlier Python callback path.
 
-The compiled path accepts one BF16 image grid of
-`[1, 40, 18]` per item. Other grids use ATOM eager forward. The two backends
-can produce different BF16 embedding values and feature hashes.
+The default export accepts one BF16 image grid of `[1, 40, 18]` per item.
+To export the dynamic still-image tower, add `--dynamic` to the export command
+and use `vit-dynamic.so` plus its adjacent `vit-dynamic.inputs.json` with the
+rebuilt bridge. The ViT processor supplies patches as `[N, 1536]` with
+`N = H * W` for grid `[1, H, W]`. H and W must both be positive and even.
+The graph accepts 8 through 65,536 patches in groups of four and returns
+`[N / 4, 2560]`. The runtime supplies the original ATOM position and rotary
+tables for the exact grid. Tables are cached by grid with a 256 MiB resident
+limit per ViT process. Each lane uses the execution buffers allocated by
+AOTInductor for its input. Available GPU memory bounds concurrent image sizes.
+Unsupported inputs retain the existing eager handling. The compiled and eager
+backends can produce different BF16 embeddings and feature hashes.
 
 For an inline-gRPC zone, build the optional C++ proxy with
 `rtp_llm/multimodal/native_vit/build_vit_rpc_proxy.sh "$GRPC_PREFIX" "$ARTIFACT_DIR/vit_rpc_proxy"`
