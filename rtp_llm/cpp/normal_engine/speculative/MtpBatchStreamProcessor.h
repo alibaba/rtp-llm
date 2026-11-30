@@ -191,8 +191,8 @@ protected:
     bool    dspark_sample_from_anchor_     = true;
 
     // Decode-round constants are grow-only device buffers.  Keeping them on
-    // device is required by RTP_LLM_STREAM_ASYNC: no accept-length D2H is
-    // introduced on the scheduling thread.
+    // device is required by stream async (StreamAsyncConfig.h): no accept-length
+    // D2H is introduced on the scheduling thread.
     torch::Tensor dspark_combo_cache_;
     torch::Tensor dspark_input_lengths_cache_;
     torch::Tensor dspark_lm_indexes_cache_;

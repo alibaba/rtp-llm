@@ -194,8 +194,9 @@ protected:
                         std::list<GenerateStreamPtr>&       prefill_streams,
                         std::list<GenerateStreamPtr>&       decode_streams);
 
-    // Env-gated stream-async switch. Default off unless
-    // RTP_LLM_STREAM_ASYNC=1 is exported at server start.
+    // Env-gated stream-async switch. Default off unless the backend-specific
+    // variable from StreamAsyncConfig.h (RTP_LLM_ASCEND_STREAM_ASYNC on Ascend,
+    // RTP_LLM_STREAM_ASYNC elsewhere) is set to 1 at server start.
     bool useStreamAsync() const;
 
     // Device-state feature gates. Defaults stay off; each consumer keeps its

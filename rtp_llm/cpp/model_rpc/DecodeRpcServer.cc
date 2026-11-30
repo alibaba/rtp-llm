@@ -702,7 +702,8 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
 
             generate_stream->setSPOutputBuffer(sp_output_buffer);
             // The per-step refresher (MtpExecutor's device-state publish) is gated
-            // on RTP_LLM_STREAM_ASYNC / RTP_LLM_MTP_ASYNC_DEVICE_STATE. Publishing
+            // on the backend-specific stream-async switch (StreamAsyncConfig.h) or
+            // RTP_LLM_MTP_ASYNC_DEVICE_STATE. Publishing
             // this static snapshot without those pipelines active would leave a
             // stale next_seq_len_upper_bound that overrides incrKVBlock forever (same
             // failure mode as the normal-decode grpc device state).
