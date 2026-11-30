@@ -203,7 +203,16 @@ def _horizontal_u8(
 
 
 @triton.jit(
-    do_not_specialize=["OUT_H", "OUT_W", "RESIZE_H", "RESIZE_W", "TOP", "LEFT", "TAPS"],
+    do_not_specialize=[
+        "OUT_H",
+        "OUT_W",
+        "RESIZE_H",
+        "RESIZE_W",
+        "TOP",
+        "LEFT",
+        "TAPS",
+        "OUT_STRIDE",
+    ],
     do_not_specialize_on_alignment=["SOURCE", "BOUNDS", "COEFFICIENTS"],
 )
 def _vertical_pad_patchify(
@@ -218,6 +227,7 @@ def _vertical_pad_patchify(
     RESIZE_W,
     TOP,
     LEFT,
+    OUT_STRIDE,
     PATCH: tl.constexpr,
     TAPS,
     RESAMPLE_Y: tl.constexpr,
@@ -250,7 +260,14 @@ def _vertical_pad_patchify(
         )
     pixel = tl.where(inside, value, 127)
     normalized = tl.load(LUT + pixel)
-    tl.store(OUTPUT + index, normalized, valid)
+    # OUT_STRIDE == 3*PATCH*PATCH reduces to the flat index (contiguous form);
+    # a wider stride writes only the natural-K columns of a K-pad buffer row,
+    # leaving the caller-zeroed tail untouched.
+    tl.store(
+        OUTPUT + patch * OUT_STRIDE + index % (3 * PATCH * PATCH),
+        normalized,
+        valid,
+    )
 
 
 def preprocess_rgb_u8(
@@ -276,6 +293,94 @@ def preprocess_rgb_u8(
         or tables.patch_size != patch_size
     ):
         raise ValueError("resize tables do not match the input geometry")
+    output = torch.empty(
+        (
+            target_hw[0] // patch_size * (target_hw[1] // patch_size),
+            3,
+            patch_size,
+            patch_size,
+        ),
+        dtype=torch.bfloat16,
+        device=rgb.device,
+    )
+    _preprocess_launch(rgb, target_hw, output, patch_size=patch_size, tables=tables)
+    return output
+
+
+def preprocess_rgb_u8_into(
+    rgb: torch.Tensor,
+    target_hw: tuple[int, int],
+    out: torch.Tensor,
+    *,
+    patch_size: int = 14,
+    tables: ResizeTables | None = None,
+) -> bool:
+    """Direct-write variant of preprocess_rgb_u8 into a caller-owned buffer.
+
+    ``out`` must be a CUDA BF16 tensor on the input device holding exactly
+    n_patches rows of 3 * patch_size * patch_size data columns: either
+    contiguous (n_patches * 3 * patch_size**2 elements, e.g. a row slice of a
+    persistent packed patch buffer) or a row-strided [n_patches, K] slice of a
+    wider K-pad buffer (stride (s, 1), s >= K); the kernel then writes only the
+    data columns and never touches the caller-zeroed tail. Kernels, tables and
+    rounding are identical to preprocess_rgb_u8, so results are bit-exact;
+    only the output allocation is removed. Returns False for unsupported
+    inputs/runtime so the caller keeps the original path.
+    """
+    if not is_supported(rgb, target_hw, patch_size=patch_size):
+        return False
+    if tables is not None and (
+        tables.source_hw != tuple(rgb.shape[:2])
+        or tables.target_hw != tuple(target_hw)
+        or tables.patch_size != patch_size
+    ):
+        return False
+    patches = target_hw[0] // patch_size * (target_hw[1] // patch_size)
+    k = 3 * patch_size * patch_size
+    if not (
+        isinstance(out, torch.Tensor)
+        and out.is_cuda
+        and out.dtype == torch.bfloat16
+        and out.device == rgb.device
+    ):
+        return False
+    if out.is_contiguous() and out.numel() == patches * k:
+        rows, out_stride = out.view(patches, k), k
+    elif (
+        out.ndim == 2
+        and out.shape == (patches, k)
+        and out.stride(1) == 1
+        and out.stride(0) >= k
+    ):
+        rows, out_stride = out, out.stride(0)
+    else:
+        return False
+    _preprocess_launch(
+        rgb,
+        target_hw,
+        rows,
+        patch_size=patch_size,
+        tables=tables,
+        out_stride=out_stride,
+    )
+    return True
+
+
+def _preprocess_launch(
+    rgb: torch.Tensor,
+    target_hw: tuple[int, int],
+    output: torch.Tensor,
+    *,
+    patch_size: int,
+    tables: ResizeTables | None,
+    out_stride: int | None = None,
+) -> None:
+    """Submit the unchanged resize/pad/patchify kernels into ``output``.
+
+    ``out_stride`` is the output row stride in elements; the default
+    (3 * patch_size**2) is the contiguous flat layout. A wider stride writes
+    only the data columns of each K-pad buffer row.
+    """
     in_h, in_w = rgb.shape[:2]
     out_h, out_w = target_hw
     resize_h, resize_w, top, left = resize_geometry(in_h, in_w, out_h, out_w)
@@ -328,11 +433,6 @@ def preprocess_rgb_u8(
                 tables.normalization if tables is not None else _normalization_lut(),
             ),
         )
-        output = torch.empty(
-            (out_h // patch_size * (out_w // patch_size), 3, patch_size, patch_size),
-            dtype=torch.bfloat16,
-            device=rgb.device,
-        )
         _vertical_pad_patchify[(triton.cdiv(output.numel(), block),)](
             source,
             output,
@@ -345,13 +445,13 @@ def preprocess_rgb_u8(
             resize_w,
             top,
             left,
+            3 * patch_size * patch_size if out_stride is None else out_stride,
             patch_size,
             taps,
             in_h != resize_h,
             block,
             num_warps=4,
         )
-    return output
 
 
 def warmup_preprocess(device, *, patch_size: int = 14) -> None:

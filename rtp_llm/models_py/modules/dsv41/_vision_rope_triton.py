@@ -97,6 +97,6 @@ def apply_vision_qk_rope(q, k, cos, sin):
     qk = q.as_strided((n, 32, 64), (3072, 64, 1))
     output = torch.empty((n, 32, 64), dtype=q.dtype, device=q.device)
     _vision_qk_rotary_kernel[(16, triton.cdiv(n, 8))](
-        qk, cos, sin, output, n, 3072, enable_fp_fusion=False
+        qk, cos, sin, output, n, 3072, num_warps=1, enable_fp_fusion=False
     )
     return output[:, :16], output[:, 16:]

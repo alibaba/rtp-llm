@@ -382,11 +382,33 @@ def _rgb_tensor(image: Image.Image) -> torch.Tensor:
         )
 
 
-def _preprocess_rgb_on_device(rgb, target_hw, patch_size, device, *, tables=None):
-    """Only the GPU-owning caller may enter this boundary; no D2H round trip."""
+def _patch_rows_view(out, patches, patch_size):
+    """4D patch view of a direct-write row slice (contiguous or K-pad strided)."""
+    if out.is_contiguous():
+        return out.view(patches, 3, patch_size, patch_size)
+    inner = patch_size * patch_size
+    return out.as_strided(
+        (patches, 3, patch_size, patch_size),
+        (out.stride(0), inner, patch_size, 1),
+    )
+
+
+def _preprocess_rgb_on_device(
+    rgb, target_hw, patch_size, device, *, tables=None, out=None
+):
+    """Only the GPU-owning caller may enter this boundary; no D2H round trip.
+
+    ``out`` may be a CUDA BF16 row slice of a packed patch buffer with exactly
+    n_patches rows of 3 * patch_size**2 data columns: contiguous, or row-strided
+    (stride (s, 1), s >= K) when the buffer carries K-pad zero tail columns.
+    The direct-write preprocess entry fills it with the identical kernels
+    (bit-exact); when that entry declines, the original allocation runs and
+    copies into out.
+    """
     from rtp_llm.models_py.modules.dsv41.vision_preprocess_triton import (
         is_supported_shape,
         preprocess_rgb_u8,
+        preprocess_rgb_u8_into,
     )
     from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
 
@@ -401,6 +423,17 @@ def _preprocess_rgb_on_device(rgb, target_hw, patch_size, device, *, tables=None
         if torch.cuda.is_current_stream_capturing():
             raise ValueError("V4.1 GPU preprocessing cannot run inside CUDA capture")
         pixels = rgb.to(device=device)
+        if out is not None:
+            patches = target_hw[0] // patch_size * (target_hw[1] // patch_size)
+            if preprocess_rgb_u8_into(
+                pixels, target_hw, out, patch_size=patch_size, tables=tables
+            ):
+                return _patch_rows_view(out, patches, patch_size)
+            fresh = preprocess_rgb_u8(
+                pixels, target_hw, patch_size=patch_size, tables=tables
+            )
+            out.copy_(fresh.flatten(1))
+            return _patch_rows_view(out, patches, patch_size)
         return preprocess_rgb_u8(
             pixels, target_hw, patch_size=patch_size, tables=tables
         )
