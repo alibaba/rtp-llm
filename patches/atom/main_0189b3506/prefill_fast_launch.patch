@@ -1,0 +1,989 @@
+diff --git a/aiter/ops/triton/utils/fast_launch.py b/aiter/ops/triton/utils/fast_launch.py
+new file mode 100644
+index 0000000..490abd1
+--- /dev/null
++++ b/aiter/ops/triton/utils/fast_launch.py
+@@ -0,0 +1,492 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Launch a Triton kernel without redoing the part that only depends on shapes.
++
++``JITFunction.run`` binds the arguments, specializes each one, builds a cache
++key and looks the kernel up, and it does all of that on every call. For a
++short kernel that can cost more host time than the launch itself, and an eager
++caller then waits on the host.
++
++Wrap a kernel once and call it as before::
++
++    _kernel = fast_launch(_kernel)
++    _kernel[grid](x, y, n=..., BLOCK=..., num_warps=4)
++
++The first launch of a key goes through ``kernel[grid]`` and keeps the compiled
++kernel. A later launch with the same key calls its launcher directly. The key
++holds the current device, the knobs ``JITFunction.run`` puts in its cache key
++(``runtime.debug``, ``compilation.instrumentation_mode``,
++``compilation.fpsan_homomorphic_casts`` on the Triton builds that have it), the
++``amd.use_buffer_ops`` knob the HIP backend specializes tensors on, the number
++of positional arguments, the keyword names, and for each argument:
++
++* a tensor: its dtype, whether its data pointer is 16-byte aligned, and whether
++  its storage fits in 2 GiB (``HIPBackend.get_tensor_specialization``); and,
++  for a kernel under ``@triton.autotune`` or ``@triton.heuristics``, its shape
++  and strides, which a ``@triton.heuristics`` function can read. An autotuner
++  keys on the values of its ``key`` arguments and on dtypes, which the key
++  already holds. ``fast_launch(kernel, key_shapes=False)`` leaves shapes and
++  strides out, for a kernel whose heuristics read none. A heuristic may also
++  read a tensor's dtype or 16-byte alignment; other properties (the full
++  ``data_ptr()``, ``storage_offset()``, the values) are not keyed or supported;
++* any other value: its type and value.
++
++With ``fast_launch(kernel, by_specialization=True)``, a plain ``@triton.jit``
++kernel keys its non-constexpr parameters the way Triton specializes them
++instead of by value: an int by whether it is 1, else whether it is a multiple
++of 16, and by its i32 / i64 / u64 range; a float or bool by its type. A caller
++whose sizes change on every call then hits without a miss per size.
++
++These launches go through ``kernel[grid]`` and are not cached: launches with a
++launch-enter or launch-exit hook, a pre-run hook, or a stages-inspection hook;
++launches under torch.compile tracing; launches after a global the kernel reads
++was rebound to an unequal value (Triton raises for them); launches of an
++autotuned config that has a ``pre_hook``; launches of a kernel built under
++``TRITON_INTERPRET=1``; launches with a tuple argument or with an argument that
++cannot be hashed, after which the wrapper stays on the ordinary path.
++
++A hit checks those globals by identity against the objects seen at the last
++full check, and runs Triton's equality check only after a rebind. A global
++changed in place, which Triton's own check would catch, is therefore not
++caught on a hit; that includes a list field of a Gluon layout.
++"""
++
++import contextlib
++from collections import ChainMap, OrderedDict
++from itertools import repeat
++from operator import itemgetter
++from typing import Any, NamedTuple
++
++import torch
++from triton import knobs
++from triton.compiler import CompiledKernel
++from triton.knobs import HookChain
++from triton.runtime import driver
++from triton.runtime.autotuner import Autotuner
++from triton.runtime.interpreter import InterpretedFunction
++from triton.runtime.jit import JITFunction
++
++# 2 GiB - 1: the largest storage HIPBackend.is_within_2gb allows buffer ops on;
++# with _MIN_INT32, also the i32 range Triton specializes a non-constexpr int on.
++_MAX_INT32 = 2**31 - 1
++_MIN_INT32 = -(2**31)
++
++# Entries per wrapped kernel, past which the least recently used one goes. A
++# miss is an ordinary Triton dispatch that still hits Triton's own compile cache,
++# so eviction costs the binding this file skips and never a recompile.
++_MAX_ENTRIES = 1024
++
++# Set to record every key miss, which a test uses to prove the guard is what
++# separates two shapes rather than luck.
++_MISSES: list | None = None
++
++# Set while a test wants the ordinary path, to compare this one against.
++_BYPASS = False
++
++# Not every supported Triton build has this knob, and a build without it does
++# not key on it.
++_FPSAN = "fpsan_homomorphic_casts" in knobs.compilation.knob_descriptors
++
++_MISSING = object()
++_Tensor = torch.Tensor
++
++
++@contextlib.contextmanager
++def bypassed():
++    """Route every launch the ordinary way, for tests to compare against."""
++    global _BYPASS
++    _BYPASS, was = True, _BYPASS
++    try:
++        yield
++    finally:
++        _BYPASS = was
++
++
++@contextlib.contextmanager
++def recording():
++    """Collect ``(kernel, key)`` for each key this block compiles for."""
++    global _MISSES
++    _MISSES, was = [], _MISSES
++    try:
++        yield _MISSES
++    finally:
++        _MISSES = was
++
++
++def _wide_int_spec(v: int) -> str:
++    """The class Triton specializes a non-constexpr int outside i32 on."""
++    if -(2**63) <= v < 2**63:
++        width = "i64"
++    elif 0 <= v < 2**64:
++        width = "u64"
++    else:
++        raise OverflowError("int out of range for a Triton argument")
++    return width if v & 15 else width + "D"
++
++
++def _tensor_spec(v) -> tuple:
++    """What `HIPBackend.get_tensor_specialization` reads off a tensor."""
++    return (v.dtype, v.data_ptr() % 16 == 0, v.untyped_storage().nbytes() <= _MAX_INT32)
++
++
++def _same_objects(groups) -> bool:
++    """Whether every `globals_dict[name]` is still `obj`, for
++    `groups = ((globals_dict, ((name, obj), ...)), ...)`."""
++    try:
++        for globals_dict, objs in groups:
++            for name, obj in objs:
++                if globals_dict[name] is not obj:
++                    return False
++    except KeyError:
++        return False
++    return True
++
++
++def _picker(positions):
++    """`values -> tuple(values[i] for i in positions)`."""
++    if len(positions) > 1:
++        return itemgetter(*positions)
++    if positions:
++        (i,) = positions
++        return lambda values: (values[i],)
++    return lambda values: ()
++
++
++class _Entry(NamedTuple):
++    """What a launch with a key it has seen needs."""
++
++    compiled: CompiledKernel
++    names: tuple
++    # Parameters the call site leaves out (defaults, heuristic and autotuner choices).
++    frozen: dict
++    run: Any
++    function: Any
++    metadata: Any
++    # The parameters after the call site's positional arguments.
++    rest: tuple
++
++
++class _FastLaunch:
++    """A kernel that remembers what it compiled for a given key."""
++
++    def __init__(
++        self, kernel, by_specialization: bool = False, key_shapes: bool = True
++    ):
++        self._kernel = kernel
++        self._cache = OrderedDict()
++        self._disabled = False
++        # The autotuner and any other decorator wrap the JITFunction that owns
++        # the signature, the pre-run hooks and the globals the kernel reads.
++        jit = kernel
++        autotuners = []
++        while not isinstance(jit, (JITFunction, InterpretedFunction)):
++            if isinstance(jit, Autotuner):
++                autotuners.append(jit)
++            jit = jit.fn
++        self._jit = jit
++        self._autotuners = tuple(autotuners)
++        self._wrapped = jit is not kernel
++        if by_specialization and self._wrapped:
++            raise ValueError(
++                "by_specialization needs a plain @triton.jit kernel: a config "
++                "chosen by @triton.autotune or @triton.heuristics can read the "
++                "value of any argument"
++            )
++        if isinstance(jit, InterpretedFunction):
++            # TRITON_INTERPRET=1: no compiled kernel to keep.
++            self._disabled = True
++            return
++        self._names = tuple(jit.signature.parameters)
++        self._defaults = tuple(
++            (n, () if p.kind is p.VAR_POSITIONAL else p.default)
++            for n, p in jit.signature.parameters.items()
++        )
++        self._by_spec = by_specialization
++        self._key_shapes = self._wrapped and key_shapes
++        runtime = [not p.is_constexpr for p in jit.params]
++        self._runtime_at = tuple(runtime)
++        self._runtime_named = {p.name: r for p, r in zip(jit.params, runtime)}
++        # (number of positional arguments, *keyword names) -> `_pickers`.
++        self._layouts = {}
++        # Types of the constexpr arguments of a launch, seen without a tensor.
++        self._tensorless = set()
++        # Bound on the first launch, which assumes the active driver is not
++        # swapped afterwards. The device and the stream are still asked for on
++        # every launch.
++        self._get_device = None
++        self._get_stream = None
++        # (`used_global_vals`, ((globals dict, ((name, object), ...)), ...)) as
++        # of the last full check that passed.
++        self._globals_seen = None
++
++    def __getitem__(self, grid):
++        def launch(*args, **kwargs):
++            # Before anything else: Dynamo traces this function, and branching
++            # on the hooks, the cache or any other state of this wrapper is an
++            # error under fullgraph=True.
++            if torch.compiler.is_compiling():
++                return self._kernel[grid](*args, **kwargs)
++            # The ordinary path runs the hooks. An empty HookChain is no hook.
++            runtime = knobs.runtime
++            if (
++                self._disabled
++                or _BYPASS
++                or self._jit.pre_run_hooks
++                or runtime.add_stages_inspection_hook is not None
++                or (
++                    h.calls
++                    if isinstance(h := runtime.launch_enter_hook, HookChain)
++                    else h is not None
++                )
++                or (
++                    h.calls
++                    if isinstance(h := runtime.launch_exit_hook, HookChain)
++                    else h is not None
++                )
++            ):
++                return self._kernel[grid](*args, **kwargs)
++            get_device = self._get_device
++            if get_device is None:
++                get_device = self._get_device = driver.active.get_current_device
++                self._get_stream = driver.active.get_current_stream
++            device = get_device()
++            try:
++                key = self._key(device, args, kwargs)
++                entry = self._cache.get(key)
++            except TypeError:
++                # An argument that cannot be hashed cannot be guarded, and a
++                # guard that silently omits an argument is the failure mode
++                # this whole file exists to avoid.
++                self._disabled = True
++                return self._kernel[grid](*args, **kwargs)
++
++            if entry is None or (
++                self._jit.used_global_vals and self._globals_changed()
++            ):
++                return self._capture(grid, args, kwargs, key)
++            self._cache.move_to_end(key)
++
++            compiled, names, frozen, run, function, metadata, rest = entry
++            # Rebuilt per call rather than captured: keeping the bound arguments
++            # pinned every tensor of the call that created the entry, and handed
++            # a shape-dependent grid the extents of a call already returned.
++            if type(grid) is not tuple and callable(grid):
++                g = grid(
++                    ChainMap(dict(zip(names, args)), kwargs, frozen)
++                    if args
++                    else ChainMap(kwargs, frozen)
++                )
++            else:
++                g = grid
++            run(
++                g[0],
++                g[1] if len(g) > 1 else 1,
++                g[2] if len(g) > 2 else 1,
++                # Not hoisted: capture redirects work onto its own stream, so
++                # the answer changes under torch.cuda.graph.
++                self._get_stream(device),
++                function,
++                metadata,
++                None,
++                None,
++                None,
++                *args,
++                *[kwargs[n] if n in kwargs else frozen[n] for n in rest],
++            )
++            return compiled
++
++        return launch
++
++    def _globals_changed(self) -> bool:
++        """Whether a global the kernel read at compile time was rebound to an
++        unequal value. Triton keeps deep copies, and comparing a Gluon layout
++        with its copy costs far more than the rest of a hit, so the comparison
++        runs only when a global is no longer the object seen last time."""
++        used = self._jit.used_global_vals
++        seen = self._globals_seen
++        if seen is not None and seen[0] is used and _same_objects(seen[1]):
++            return False
++        groups = {}
++        for (name, _), (val, globals_dict) in used.items():
++            obj = globals_dict.get(name, _MISSING)
++            if obj != val:
++                return True
++            groups.setdefault(id(globals_dict), (globals_dict, []))[1].append(
++                (name, obj)
++            )
++        self._globals_seen = (
++            used,
++            tuple(
++                (globals_dict, tuple(objs)) for globals_dict, objs in groups.values()
++            ),
++        )
++        return False
++
++    def _key(self, device, args, kwargs) -> tuple:
++        """Flat: a tensor adds three or five items, any other argument two (a
++        type and a value or class), so the layout is unambiguous. With
++        by_specialization the constexpr arguments come right after the header,
++        as one tuple of values (a tensor's `_tensor_spec` in place of the
++        tensor) and one of their types; the runtime arguments follow."""
++        n_args = len(args)
++        key = [
++            device,
++            knobs.runtime.debug,
++            knobs.compilation.instrumentation_mode,
++            knobs.compilation.fpsan_homomorphic_casts if _FPSAN else None,
++            knobs.amd.use_buffer_ops,
++            n_args,
++            *kwargs,
++        ]
++        append = key.append
++        values = (*args, *kwargs.values()) if kwargs else args
++        if not self._by_spec:
++            key_shapes = self._key_shapes
++            for v in values:
++                if isinstance(v, _Tensor):
++                    append(v.dtype)
++                    append(v.data_ptr() % 16 == 0)
++                    append(v.untyped_storage().nbytes() <= _MAX_INT32)
++                    if key_shapes:
++                        append(tuple(v.shape))
++                        append(v.stride())
++                    continue
++                append(type(v))
++                append(v)
++            return tuple(key)
++
++        layout = (n_args, *kwargs)
++        pickers = self._layouts.get(layout)
++        if pickers is None:
++            pickers = self._layouts[layout] = self._pickers(n_args, kwargs)
++        pick_runtime, pick_constexpr = pickers
++        constexprs = pick_constexpr(values)
++        types = tuple(map(type, constexprs))
++        if types not in self._tensorless:
++            if any(issubclass(t, _Tensor) for t in types):
++                # By value a tensor would key on its identity and stay alive in
++                # the cache.
++                constexprs = tuple(
++                    _tensor_spec(v) if isinstance(v, _Tensor) else v for v in constexprs
++                )
++            else:
++                self._tensorless.add(types)
++        append(constexprs)
++        append(types)
++        for v in pick_runtime(values):
++            if isinstance(v, _Tensor):
++                append(v.dtype)
++                append(v.data_ptr() % 16 == 0)
++                append(v.untyped_storage().nbytes() <= _MAX_INT32)
++                continue
++            cls = type(v)
++            append(cls)
++            if cls is int:
++                # The common i32 case inline: is it 1, else is it aligned.
++                if v == 1:
++                    append("1")
++                elif _MIN_INT32 <= v <= _MAX_INT32:
++                    append(not v & 15)
++                else:
++                    append(_wide_int_spec(v))
++            elif cls is float or cls is bool:
++                append(None)
++            else:
++                append(v)
++        return tuple(key)
++
++    def _pickers(self, n_args: int, kwargs) -> tuple:
++        """For a call-site layout, a picker of its runtime arguments and one of
++        its constexpr arguments."""
++        runtime = self._runtime(n_args, kwargs)
++        return (
++            _picker([i for i, r in enumerate(runtime) if r]),
++            _picker([i for i, r in enumerate(runtime) if not r]),
++        )
++
++    def _runtime(self, n_args: int, kwargs) -> tuple:
++        """Per argument of a launch, whether it is a non-constexpr parameter."""
++        at = self._runtime_at[:n_args]
++        at += (False,) * (n_args - len(at))
++        if not kwargs:
++            return at
++        return at + tuple(self._runtime_named.get(n, False) for n in kwargs)
++
++    def _capture(self, grid, args, kwargs, key):
++        """Launch the ordinary way, and keep what it worked out."""
++        if _MISSES is not None:
++            _MISSES.append((self._jit.__name__, key))
++        if any(map(isinstance, (*args, *kwargs.values()), repeat(tuple))):
++            # Triton specializes each item of a tuple, but the key holds the
++            # tuple by value, and (2,) == (2.0,).
++            self._disabled = True
++            return self._kernel[grid](*args, **kwargs)
++
++        seen = []
++
++        def hook(*a, **kw):
++            seen.append((a, kw))
++
++        self._jit.pre_run_hooks.append(hook)
++        try:
++            compiled = self._kernel[grid](*args, **kwargs)
++        finally:
++            self._jit.pre_run_hooks.remove(hook)
++        if not isinstance(compiled, CompiledKernel) or not seen:
++            return compiled
++        if self._config_pre_hook():
++            return compiled
++
++        # Autotuning launches once per candidate config; the last one is the
++        # launch that used the config it settled on.
++        _, kw = seen[-1]
++        names = self._names
++        # Defaults are fixed; autotuner and heuristic choices depend on the key
++        # (by_specialization allows neither), so omitted arguments stay constant.
++        frozen = {
++            n: kw.get(n, default)
++            for n, default in self._defaults[len(args) :]
++            if n not in kwargs
++        }
++        self._cache[key] = _Entry(
++            compiled,
++            names,
++            frozen,
++            compiled.run,
++            compiled.function,
++            compiled.packed_metadata,
++            names[len(args) :],
++        )
++        while len(self._cache) > _MAX_ENTRIES:
++            self._cache.popitem(last=False)
++        return compiled
++
++    def _config_pre_hook(self) -> bool:
++        """Whether an autotuner ran a config ``pre_hook`` the cached launch
++        would skip."""
++        return any(t.best_config.pre_hook is not None for t in self._autotuners)
++
++    def clear(self):
++        """Drop every entry, for a caller done with a device or a shape mix."""
++        self._cache.clear()
++
++
++def fast_launch(
++    kernel, *, by_specialization: bool = False, key_shapes: bool = True
++) -> _FastLaunch:
++    """Wrap ``kernel`` so ``wrapped[grid](...)`` skips Triton's per-call
++    dispatch for a key it has launched before.
++
++    ``kernel`` is a ``@triton.jit`` or ``@gluon.jit`` kernel, optionally under
++    ``@triton.autotune`` / ``@triton.heuristics``. ``by_specialization=True``
++    keys the non-constexpr arguments of a plain kernel by Triton's
++    specialization classes instead of by value; it raises ``ValueError`` for a
++    wrapped kernel. ``key_shapes=False`` leaves tensor shapes and strides out
++    of the key of a wrapped kernel; pass it only when no ``@triton.heuristics``
++    function of the kernel reads a shape or stride. A heuristic may also read a
++    tensor's dtype or 16-byte alignment; other properties (the full data pointer,
++    storage offset, values) are not keyed or supported. Launches return what
++    ``kernel[grid](...)`` returns.
++    """
++    return _FastLaunch(kernel, by_specialization, key_shapes)
+diff --git a/atom/model_ops/attention_gdn.py b/atom/model_ops/attention_gdn.py
+index ce55e0b..b9b267b 100644
+--- a/atom/model_ops/attention_gdn.py
++++ b/atom/model_ops/attention_gdn.py
+@@ -5,6 +5,7 @@ import torch
+ import triton
+ import triton.language as tl
+ from aiter.dist.parallel_state import get_tp_group
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ from einops import rearrange
+ from torch import nn
+ 
+@@ -64,6 +65,9 @@ def fused_gdn_gating_kernel(
+     )
+ 
+ 
++_fused_gdn_gating = fast_launch(fused_gdn_gating_kernel, by_specialization=True)
++
++
+ def fused_gdn_gating(
+     A_log: torch.Tensor,
+     a: torch.Tensor,
+@@ -83,7 +87,7 @@ def fused_gdn_gating(
+     grid = (batch, seq_len, triton.cdiv(num_heads, 8))
+     g = torch.empty(1, batch, num_heads, dtype=torch.float32, device=a.device)
+     beta_output = torch.empty(1, batch, num_heads, dtype=b.dtype, device=b.device)
+-    fused_gdn_gating_kernel[grid](
++    _fused_gdn_gating[grid](
+         g,
+         beta_output,
+         A_log,
+diff --git a/atom/model_ops/fla_ops/l2norm.py b/atom/model_ops/fla_ops/l2norm.py
+index ab3678a..295a8f1 100644
+--- a/atom/model_ops/fla_ops/l2norm.py
++++ b/atom/model_ops/fla_ops/l2norm.py
+@@ -10,9 +10,9 @@
+ import os
+ 
+ import torch
+-
+ import triton
+ import triton.language as tl
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ 
+ BT_LIST = [8, 16, 32, 64, 128]
+ 
+@@ -99,6 +99,9 @@ def l2norm_fwd_kernel2(X, Y, eps, M, N: tl.constexpr, MBLOCK: tl.constexpr):
+     tl.store(Y + (rindex + N * row_idx), xs * rsqrt, xmask)
+ 
+ 
++_l2norm_fwd2 = fast_launch(l2norm_fwd_kernel2, by_specialization=True)
++
++
+ def l2norm_fwd(
+     x: torch.Tensor, eps: float = 1e-6, output_dtype: torch.dtype | None = None
+ ):
+@@ -121,7 +124,7 @@ def l2norm_fwd(
+     if not USE_DEFAULT_FLA_NORM:
+         MBLOCK = 32
+         # M, N = x.shape
+-        l2norm_fwd_kernel2[(triton.cdiv(T, MBLOCK),)](
++        _l2norm_fwd2[(triton.cdiv(T, MBLOCK),)](
+             x,
+             y,
+             eps,
+diff --git a/atom/model_ops/layernorm.py b/atom/model_ops/layernorm.py
+index bd2161b..6a0d919 100644
+--- a/atom/model_ops/layernorm.py
++++ b/atom/model_ops/layernorm.py
+@@ -22,6 +22,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
+ from aiter.ops.gated_rmsnorm_fp8_group_quant import gated_rmsnorm_fp8_group_quant
+ from aiter.ops.triton.fused_add_rmsnorm_pad import fused_add_rmsnorm_pad
+ from aiter.ops.triton.quant.fused_mxfp8_quant import fused_dual_rmsnorm_mxfp8_quant
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ from torch import Tensor, nn
+ from torch.overrides import handle_torch_function, has_torch_function_unary
+ 
+@@ -1188,6 +1189,11 @@ def _fused_qk_norm_single_kernel(
+     )
+ 
+ 
++_fused_qk_norm_single = fast_launch(
++    _fused_qk_norm_single_kernel, by_specialization=True
++)
++
++
+ def fused_qk_norm(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -1232,7 +1238,7 @@ def fused_qk_norm(
+     # When q_weight is None pass k_weight as a placeholder pointer (the
+     # kernel won't load from it — Q_HAS_WEIGHT=False gates the load).
+     q_weight_arg = q_weight if q_weight is not None else k_weight
+-    _fused_qk_norm_single_kernel[((total_rows + XBLOCK - 1) // XBLOCK,)](
++    _fused_qk_norm_single[((total_rows + XBLOCK - 1) // XBLOCK,)](
+         q,
+         k,
+         q_out,
+diff --git a/atom/model_ops/mamba_ops/causal_conv1d.py b/atom/model_ops/mamba_ops/causal_conv1d.py
+index 6068025..f9a3b63 100644
+--- a/atom/model_ops/mamba_ops/causal_conv1d.py
++++ b/atom/model_ops/mamba_ops/causal_conv1d.py
+@@ -8,6 +8,7 @@
+ import torch
+ import triton
+ import triton.language as tl
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ 
+ # from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+ 
+@@ -57,6 +58,11 @@ def _causal_conv1d_metadata_kernel(
+             tl.store(token_chunk_offset_ptr + p, pad, mask=mask)
+ 
+ 
++_causal_conv1d_metadata = fast_launch(
++    _causal_conv1d_metadata_kernel, by_specialization=True
++)
++
++
+ def compute_causal_conv1d_metadata(query_start_loc_p: torch.Tensor, num_tokens: int):
+     """Program -> (sequence, chunk) map for `_causal_conv1d_fwd_kernel`, on the GPU.
+ 
+@@ -73,7 +79,7 @@ def compute_causal_conv1d_metadata(query_start_loc_p: torch.Tensor, num_tokens:
+         (2, num_programs), dtype=torch.int32, device=query_start_loc_p.device
+     )
+     batch_ptr, token_chunk_offset_ptr = out[0], out[1]
+-    _causal_conv1d_metadata_kernel[(num_seqs + 1,)](
++    _causal_conv1d_metadata[(num_seqs + 1,)](
+         query_start_loc_p,
+         batch_ptr,
+         token_chunk_offset_ptr,
+@@ -596,6 +602,9 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
+         tl.store(v_ptrs, acc, mask=mask_token & is_v_block)
+ 
+ 
++_causal_conv1d_fwd = fast_launch(_causal_conv1d_fwd_kernel, by_specialization=True)
++
++
+ def causal_conv1d_fn(
+     x: torch.Tensor,
+     weight: torch.Tensor,
+@@ -764,19 +773,16 @@ def causal_conv1d_fn(
+         else:
+             block_size_to_align = BLOCK_M
+ 
+-    def grid(META):
+-        # The kernel takes `batch_ptr` / `token_chunk_offset_ptr` directly;
+-        # only the program count comes from the map.
+-        return (
+-            nums_dict[META["BLOCK_M"]]["tot"],
+-            triton.cdiv(dim, META["BLOCK_N"]),
+-        )
++    BLOCK_N = 256
++    # The kernel takes `batch_ptr` / `token_chunk_offset_ptr` directly; only
++    # the program count comes from the map.
++    grid = (nums_dict[BLOCK_M]["tot"], triton.cdiv(dim, BLOCK_N))
+ 
+     if batch_ptr.device != x.device:
+         batch_ptr = batch_ptr.to(x.device)
+         token_chunk_offset_ptr = token_chunk_offset_ptr.to(x.device)
+ 
+-    _causal_conv1d_fwd_kernel[grid](
++    _causal_conv1d_fwd[grid](
+         # Pointers to matrices
+         x,
+         weight,
+@@ -828,7 +834,7 @@ def causal_conv1d_fn(
+         NP2_STATELEN=np2_statelen,
+         # launch_cooperative_grid=True
+         BLOCK_M=BLOCK_M,
+-        BLOCK_N=256,
++        BLOCK_N=BLOCK_N,
+         num_stages=2,
+     )
+     return query, key, value
+diff --git a/atom/model_ops/qwen4_exp/ops/gated.py b/atom/model_ops/qwen4_exp/ops/gated.py
+index 8d68bc5..4991364 100644
+--- a/atom/model_ops/qwen4_exp/ops/gated.py
++++ b/atom/model_ops/qwen4_exp/ops/gated.py
+@@ -16,6 +16,7 @@ import torch
+ import triton
+ import triton.language as tl
+ from aiter import QuantType
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ 
+ 
+ def is_per_token_fp8_linear(linear: torch.nn.Module) -> bool:
+@@ -189,13 +190,16 @@ def _gated_pointwise_kernel(
+     tl.store(out_ptr + row * WIDTH + cols, result, cols < WIDTH)
+ 
+ 
++_gated_pointwise = fast_launch(_gated_pointwise_kernel, by_specialization=True)
++
++
+ def scaled_silu(x: torch.Tensor, scale: int) -> torch.Tensor:
+     """SiLU(x / scale), retaining the intermediate activation dtype."""
+     rows, width = x.shape
+     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+     if rows:
+         block = min(1024, triton.next_power_of_2(width))
+-        _gated_pointwise_kernel[(rows, triton.cdiv(width, block))](
++        _gated_pointwise[(rows, triton.cdiv(width, block))](
+             x,
+             x,
+             x,
+@@ -227,7 +231,7 @@ def sigmoid_mul(
+     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+     if rows:
+         block = min(1024, triton.next_power_of_2(width))
+-        _gated_pointwise_kernel[(rows, triton.cdiv(width, block))](
++        _gated_pointwise[(rows, triton.cdiv(width, block))](
+             x,
+             gate,
+             residual if residual is not None else x,
+@@ -391,6 +395,11 @@ def _sigmoid_rmsnorm_quant_kernel(
+     _store_per_token_fp8(out_ptr, scale_ptr, token, offsets, mask, y, FP8_MAX)
+ 
+ 
++_sigmoid_rmsnorm_quant = fast_launch(
++    _sigmoid_rmsnorm_quant_kernel, by_specialization=True
++)
++
++
+ def sigmoid_rmsnorm_quant(
+     x: torch.Tensor,
+     gate: torch.Tensor,
+@@ -411,7 +420,7 @@ def sigmoid_rmsnorm_quant(
+     out = torch.empty((tokens, heads * dim), dtype=quant_dtype, device=x.device)
+     scale = torch.empty((tokens, 1), dtype=torch.float32, device=x.device)
+     if tokens:
+-        _sigmoid_rmsnorm_quant_kernel[(tokens,)](
++        _sigmoid_rmsnorm_quant[(tokens,)](
+             x,
+             gate,
+             weight,
+@@ -455,6 +464,9 @@ def _sigmoid_mul_quant_kernel(
+     _store_per_token_fp8(out_ptr, scale_ptr, row, row * WIDTH + cols, mask, y, FP8_MAX)
+ 
+ 
++_sigmoid_mul_quant = fast_launch(_sigmoid_mul_quant_kernel, by_specialization=True)
++
++
+ def sigmoid_mul_quant(
+     x: torch.Tensor, gate: torch.Tensor, quant_dtype: torch.dtype
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+@@ -470,7 +482,7 @@ def sigmoid_mul_quant(
+     out = torch.empty((rows, width), dtype=quant_dtype, device=x.device)
+     scale = torch.empty((rows, 1), dtype=torch.float32, device=x.device)
+     if rows:
+-        _sigmoid_mul_quant_kernel[(rows,)](
++        _sigmoid_mul_quant[(rows,)](
+             x,
+             gate,
+             out,
+diff --git a/atom/model_ops/qwen4_exp/ops/hc_fused.py b/atom/model_ops/qwen4_exp/ops/hc_fused.py
+index e80c67e..1e6e7f5 100644
+--- a/atom/model_ops/qwen4_exp/ops/hc_fused.py
++++ b/atom/model_ops/qwen4_exp/ops/hc_fused.py
+@@ -25,6 +25,7 @@ outputs and the scaled SiLU input/output are rounded to BF16 before use.
+ import torch
+ import triton
+ import triton.language as tl
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ 
+ # Batches from which the multi-row combine+norm kernel is used (prefill).
+ COMBINE_NORM_ROWS_MIN_M = 256
+@@ -296,6 +297,8 @@ def _hc_gated_mean_tiled_kernel(
+     )
+ 
+ 
++_hc_gated_mean_tiled = fast_launch(_hc_gated_mean_tiled_kernel, by_specialization=True)
++
+ def hc_gated_mean(normed: torch.Tensor, gate: torch.Tensor, hc: int) -> torch.Tensor:
+     """Tiled `mix_gated_mean` for large batches (same rounding)."""
+     m, width = normed.shape
+@@ -303,7 +306,7 @@ def hc_gated_mean(normed: torch.Tensor, gate: torch.Tensor, hc: int) -> torch.Te
+     out = torch.empty((m, hidden), dtype=normed.dtype, device=normed.device)
+     rb, bh = 4, 512
+     if m and hidden % bh == 0 and gate.stride(0) == normed.stride(0):
+-        _hc_gated_mean_tiled_kernel[(triton.cdiv(m, rb), hidden // bh)](
++        _hc_gated_mean_tiled[(triton.cdiv(m, rb), hidden // bh)](
+             normed,
+             gate,
+             out,
+@@ -359,6 +362,9 @@ def _hc_gated_mean_quant_kernel(
+     tl.store(scale_ptr + rows, scale, mask=rows < M)
+ 
+ 
++_hc_gated_mean_quant = fast_launch(_hc_gated_mean_quant_kernel, by_specialization=True)
++
++
+ def hc_gated_mean_quant(
+     normed: torch.Tensor, gate: torch.Tensor, hc: int, quant_dtype: torch.dtype
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+@@ -379,7 +385,7 @@ def hc_gated_mean_quant(
+     scale = torch.empty((m, 1), dtype=torch.float32, device=normed.device)
+     if m:
+         rb = 1
+-        _hc_gated_mean_quant_kernel[(triton.cdiv(m, rb),)](
++        _hc_gated_mean_quant[(triton.cdiv(m, rb),)](
+             normed,
+             gate,
+             out,
+@@ -437,6 +443,9 @@ def _hc_combine_norm_kernel(
+     )
+ 
+ 
++_hc_combine_norm = fast_launch(_hc_combine_norm_kernel, by_specialization=True)
++
++
+ @triton.jit
+ def _hc_cn_part(h_ptr, block_ptr, off_h, off_b, rmask, inj, COMBINE: tl.constexpr):
+     x = tl.load(h_ptr + off_h, mask=rmask, other=0.0)
+@@ -497,6 +506,11 @@ def _hc_combine_norm_rows_kernel(
+     tl.store(normed_ptr + oh + cb, (fb * rstd[:, None] * gb).to(dt), mask=rmask)
+ 
+ 
++_hc_combine_norm_rows = fast_launch(
++    _hc_combine_norm_rows_kernel, by_specialization=True
++)
++
++
+ def hc_rows(
+     h: torch.Tensor,
+     norm_weight: torch.Tensor,
+@@ -585,7 +599,7 @@ def hc_combine_norm(
+     bb = hidden - ba
+     if m >= COMBINE_NORM_ROWS_MIN_M and bb > 0 and bb & (bb - 1) == 0:
+         rb = 2
+-        _hc_combine_norm_rows_kernel[(triton.cdiv(m, rb), hc)](
++        _hc_combine_norm_rows[(triton.cdiv(m, rb), hc)](
+             h,
+             block_out if combine else h,
+             raw if combine else h,
+@@ -607,7 +621,7 @@ def hc_combine_norm(
+         )
+         return h_new, normed
+     if m:
+-        _hc_combine_norm_kernel[(m, hc)](
++        _hc_combine_norm[(m, hc)](
+             h,
+             block_out if combine else h,
+             raw if combine else h,
+diff --git a/atom/model_ops/qwen4_exp/ops/qsa.py b/atom/model_ops/qwen4_exp/ops/qsa.py
+index 652137e..140af05 100644
+--- a/atom/model_ops/qwen4_exp/ops/qsa.py
++++ b/atom/model_ops/qwen4_exp/ops/qsa.py
+@@ -30,6 +30,7 @@ import triton
+ import triton.language as tl
+ from aiter import dtypes
+ from aiter.jit.utils.chip_info import get_cu_num
++from aiter.ops.triton.utils.fast_launch import fast_launch
+ from aiter.ops.topk import top_k_per_row_prefill
+ 
+ from atom.model_ops.qwen4_exp.ops import qsa_flydsl_layout
+@@ -501,6 +502,11 @@ def _qsa_compressed_slots_kernel(
+     tl.store(out_ptr + tokens, tl.where(closes_group, slot // RATIO, -1), mask)
+ 
+ 
++_qsa_compressed_slots = fast_launch(
++    _qsa_compressed_slots_kernel, by_specialization=True
++)
++
++
+ def qsa_compressed_slots(
+     slot_mapping: torch.Tensor,
+     logical_positions: torch.Tensor,
+@@ -526,7 +532,7 @@ def qsa_compressed_slots(
+     if out.ndim != 1 or out.stride(0) != 1:
+         raise ValueError("QSA compressed slots output must be contiguous")
+     if tokens:
+-        _qsa_compressed_slots_kernel[(triton.cdiv(tokens, 256),)](
++        _qsa_compressed_slots[(triton.cdiv(tokens, 256),)](
+             slot_mapping,
+             logical_positions,
+             out,
+@@ -598,6 +604,9 @@ def _qsa_mrope_kernel(
+     tl.store(dst + dims, result, dims < HEAD_DIM)
+ 
+ 
++_qsa_mrope = fast_launch(_qsa_mrope_kernel, by_specialization=True)
++
++
+ def qsa_apply_mrope(
+     rotary_emb,
+     positions: torch.Tensor,
+@@ -637,7 +646,7 @@ def qsa_apply_mrope(
+         positions.stride(0) if positions.ndim == 2 and positions.shape[0] == 3 else 0
+     )
+     kv_heads = k.shape[1] if k is not None else 0
+-    _qsa_mrope_kernel[(tokens * (heads + kv_heads),)](
++    _qsa_mrope[(tokens * (heads + kv_heads),)](
+         q,
+         k if k is not None else q,
+         out_q,
+@@ -715,6 +724,9 @@ def _qsa_store_rows_kernel(
+     )
+ 
+ 
++_qsa_store_rows = fast_launch(_qsa_store_rows_kernel, by_specialization=True)
++
++
+ def qsa_store_rows(
+     cache: torch.Tensor,
+     slots: torch.Tensor,
+@@ -739,7 +751,7 @@ def qsa_store_rows(
+         raise ValueError("slot mapping is shorter than the value rows")
+ 
+     head_dim = values.shape[2]
+-    _qsa_store_rows_kernel[(rows, values.shape[1])](
++    _qsa_store_rows[(rows, values.shape[1])](
+         cache,
+         slots,
+         values,
+@@ -879,6 +891,9 @@ def _qsa_compress_groups_kernel(
+         )
+ 
+ 
++_qsa_compress_groups = fast_launch(_qsa_compress_groups_kernel, by_specialization=True)
++
++
+ def qsa_compress_groups(
+     raw_key_cache: torch.Tensor,
+     page_table: torch.Tensor,
+@@ -925,7 +940,7 @@ def qsa_compress_groups(
+         position_cache = raw_key_cache
+         position_strides = (0, 0, 0)
+ 
+-    _qsa_compress_groups_kernel[(rows,)](
++    _qsa_compress_groups[(rows,)](
+         raw_key_cache,
+         position_cache,
+         page_table,
+@@ -1687,6 +1702,9 @@ def _expand_selected_groups(
+     )
+ 
+ 
++_expand_selected = fast_launch(_expand_selected_groups, by_specialization=True)
++
++
+ @triton.jit
+ def _qsa_paged_mqa_logits_mfma_kernel(
+     q_ptr,
+@@ -2030,6 +2048,8 @@ def _check_vector(name: str, tensor: torch.Tensor, length: int | None = None) ->
+         raise ValueError(f"{name} must be contiguous")
+ 
+ 
++_scorer_mfma = fast_launch(_qsa_paged_mqa_logits_mfma_kernel, by_specialization=True)
++
+ def qsa_paged_mqa_logits(
+     q: torch.Tensor,
+     compressed_k_cache: torch.Tensor,
+@@ -2208,9 +2228,7 @@ def qsa_paged_mqa_logits(
+             )
+             return logits, visible_groups
+         bmt, bn = 16, 128
+-        _qsa_paged_mqa_logits_mfma_kernel[
+-            (triton.cdiv(q.shape[0], bmt), triton.cdiv(columns, bn))
+-        ](
++        _scorer_mfma[(triton.cdiv(q.shape[0], bmt), triton.cdiv(columns, bn))](
+             q,
+             compressed_k_cache,
+             scale,
+@@ -2370,7 +2388,7 @@ def qsa_expand_block_indices(
+     if block_indices.shape[0] == 0:
+         return out
+ 
+-    _expand_selected_groups[(block_indices.shape[0], triton.cdiv(output_width, 128))](
++    _expand_selected[(block_indices.shape[0], triton.cdiv(output_width, 128))](
+         block_indices,
+         context_lens,
+         query_positions,
+@@ -2760,6 +2778,9 @@ def _qsa_sparse_paged_gqa_kernel(
+ _GQA_TILES = {(True, False): (32, 4, 2, 0), (True, True): (32, 2, 2, 0)}
+ 
+ 
++_sparse_paged_gqa = fast_launch(_qsa_sparse_paged_gqa_kernel, by_specialization=True)
++
++
+ def qsa_sparse_paged_gqa(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+@@ -2847,7 +2868,7 @@ def qsa_sparse_paged_gqa(
+         target = torch.empty((*shape, q.shape[2]), device=q.device, dtype=torch.float32)
+         widths = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
+     grid_y = k_cache.shape[2] * num_head_groups
+-    _qsa_sparse_paged_gqa_kernel[(q.shape[0], grid_y, kv_splits)](
++    _sparse_paged_gqa[(q.shape[0], grid_y, kv_splits)](
+         q,
+         k_cache,
+         v_cache,
