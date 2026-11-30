@@ -272,6 +272,11 @@ class DenseMLP(nn.Module):
             "supports_forward_quantized_ue8m0", m, k
         )
 
+    def supports_forward_quantized_fp32(self, m: int, k: int) -> bool:
+        return self._up_proj_supports_quantized(
+            "supports_forward_quantized_fp32", m, k
+        )
+
     def supports_forward_quantized_nvfp4(self, m: int, k: int) -> bool:
         return self._up_proj_supports_quantized(
             "supports_forward_quantized_nvfp4", m, k

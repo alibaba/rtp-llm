@@ -14,6 +14,17 @@ py_test (
     tags = ["L20_CU13"],
 )
 
+py_test(
+    name = "embeding_cache_unit_test",
+    srcs = ["embeding_test.py"],
+    main = "embeding_test.py",
+    args = ["EmbeddingCacheUnitTest"],
+    deps = py_test_deps,
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+    timeout = "short",
+)
+
 py_test (
     name = "multimodal_embedding_test",
     srcs = ["multimodal_embedding_test.py"],

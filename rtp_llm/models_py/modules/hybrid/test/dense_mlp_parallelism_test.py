@@ -65,7 +65,7 @@ class DenseMLPParallelismTest(unittest.TestCase):
             W.ffn_w2: torch.empty(1),
         }
 
-        # K=4352 (Qwen3.8 TP=4: 17408/4), K=8704 (TP=2), K=17408 (TP=1) must fuse; 4353 must not.
+        # K=4352 (Qwen3.5 TP=4: 17408/4), K=8704 (TP=2), K=17408 (TP=1) must fuse; 4353 must not.
         for k, expected in ((4352, True), (8704, True), (17408, True), (4353, False)):
             with (
                 self.subTest(k=k),

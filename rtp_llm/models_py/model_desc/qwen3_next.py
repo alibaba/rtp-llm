@@ -9,7 +9,13 @@ from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
-from rtp_llm.models_py.distributed.collective_torch import Group, all_gather, all_reduce
+from rtp_llm.models_py.distributed.collective_torch import (
+    Group,
+    all_gather,
+    all_reduce,
+    all_reduce_residual_rmsnorm,
+    can_all_reduce_residual_rmsnorm,
+)
 from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import is_deep_gemm_e8m0_used
 from rtp_llm.models_py.model_desc.block_map import (
     get_attention_inputs_value,
@@ -83,6 +89,7 @@ from rtp_llm.models_py.triton_kernels.fla.index import (
 )
 from rtp_llm.models_py.triton_kernels.fla.l2norm import fused_scatter_qkv_l2norm
 from rtp_llm.models_py.triton_kernels.linear_replay import LinearReplay
+from rtp_llm.models_py.utils.arch import is_sm90
 from rtp_llm.models_py.utils.typed_storage_view import LinearCacheConverter
 from rtp_llm.ops import (
     AttentionConfigs,
@@ -105,6 +112,7 @@ from rtp_llm.utils.swizzle_utils import (
 from rtp_llm.utils.util import to_torch_dtype
 
 logger = logging.getLogger(__name__)
+_GDN_VERIFY_MIN_HEADS = 8
 
 
 @lru_cache(maxsize=None)
@@ -176,6 +184,19 @@ def _get_gdn_fused_recurrent_norm_quant_op():
     except Exception:
         return None
     return getattr(_rtp_llm_ops, "gdn_fused_recurrent_norm_quant", None)
+
+
+@lru_cache(maxsize=1)
+def _has_sm90_cuda_resnorm_fp32_quant() -> bool:
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        return False
+    try:
+        if not is_sm90():
+            return False
+        from rtp_llm.ops.compute_ops import rtp_llm_ops as _rtp_llm_ops
+    except Exception:
+        return False
+    return hasattr(_rtp_llm_ops, "rms_res_norm_fp8_quant")
 
 
 @lru_cache(maxsize=1)
@@ -292,6 +313,8 @@ def _resolve_gdn_fused_norm_and_consumer(
                     "quantize_input",
                     "forward_quantized",
                     "supports_forward_quantized_ue8m0",
+                    "supports_forward_quantized_fp32",
+                    "_can_use_flashinfer_quantized",
                     "_should_use_flashinfer",
                 ),
             ):
@@ -315,6 +338,32 @@ def _resolve_gdn_fused_norm_and_consumer(
                 ):
                     return None
                 fp8_consumer = consumer
+            elif (
+                callable(getattr(out_proj, "supports_forward_quantized_fp32", None))
+                and out_proj.supports_forward_quantized_fp32(m, k)
+            ):
+                consumer = out_proj._deepgemm_linear
+                if (
+                    fp8_dg_cls is None
+                    or type(consumer) is not fp8_dg_cls
+                    or not _module_has_no_hooks_or_overrides(
+                        consumer,
+                        (
+                            "forward",
+                            "forward_quantized",
+                            "supports_forward_quantized_fp32",
+                        ),
+                    )
+                    or not consumer.supports_forward_quantized_fp32(m, k)
+                    or consumer.weight.device != device
+                ):
+                    return None
+                fi_lin = getattr(out_proj, "_flashinfer_linear", None)
+                if fi_lin is not None and not _module_has_no_hooks_or_overrides(
+                    fi_lin, ("forward", "forward_quantized")
+                ):
+                    return None
+                fp8_consumer = out_proj
         elif fp8_dg_cls is not None and type(out_proj) is fp8_dg_cls:
             if not _module_has_no_hooks_or_overrides(
                 out_proj,
@@ -323,12 +372,18 @@ def _resolve_gdn_fused_norm_and_consumer(
                     "quantize_input",
                     "forward_quantized",
                     "supports_forward_quantized_ue8m0",
+                    "supports_forward_quantized_fp32",
                 ),
             ):
                 return None
-            if (
+            if out_proj.weight.device == device and (
                 out_proj.supports_forward_quantized_ue8m0(m, k)
-                and out_proj.weight.device == device
+                or (
+                    callable(
+                        getattr(out_proj, "supports_forward_quantized_fp32", None)
+                    )
+                    and out_proj.supports_forward_quantized_fp32(m, k)
+                )
             ):
                 fp8_consumer = out_proj
         elif w4a8_cls is not None and type(out_proj) is w4a8_cls:
@@ -1780,7 +1835,7 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             kv_cache.kv_cache_base.shape[0], -1
         )
         is_target_verify = self._is_target_verify(attn_inputs, attn_meta)
-        if is_target_verify and kv_cache.linear_replay is not None:
+        if is_target_verify and getattr(kv_cache, "linear_replay", None) is not None:
             if attn_inputs.linear_replay is None:
                 raise RuntimeError("target LINEAR replay requires round metadata")
             self._linear_replay = LinearReplay.bind(
@@ -2173,6 +2228,34 @@ class Qwen3NextAttention(CausalAttention):
             and gate_supports(m, k)
         )
 
+    def supports_forward_quantized_fp32(self, m: int, k: int) -> bool:
+        if self._qkv_gate_fused:
+            proj_supports = getattr(
+                self.qkv_gate_proj, "supports_forward_quantized_fp32", None
+            )
+            return bool(
+                m > 0 and callable(proj_supports) and proj_supports(m, k)
+            )
+        qkv_supports = getattr(
+            self.qkv_proj, "supports_forward_quantized_fp32", None
+        )
+        if not (m > 0 and callable(qkv_supports) and qkv_supports(m, k)):
+            return False
+        gate_supports = getattr(
+            self.gate, "supports_forward_quantized_fp32", None
+        )
+        return bool(
+            (callable(gate_supports) and gate_supports(m, k))
+            or self.needs_quantized_bf16_input
+        )
+
+    @property
+    def needs_quantized_bf16_input(self) -> bool:
+        return bool(
+            not self._qkv_gate_fused
+            and not callable(getattr(self.gate, "forward_quantized", None))
+        )
+
     def supports_forward_quantized_nvfp4(self, m: int, k: int) -> bool:
         proj = self.qkv_gate_proj if self._qkv_gate_fused else self.qkv_proj
         supports_fn = getattr(proj, "supports_forward_quantized_nvfp4", None)
@@ -2350,6 +2433,7 @@ class Qwen3NextAttention(CausalAttention):
         fmha_impl: FMHAImplBase,
         kv_cache: Optional[LayerKVCache],
         x_bf16: Optional[torch.Tensor] = None,
+        skip_allreduce: bool = False,
     ) -> torch.Tensor:
         if self._qkv_gate_fused:
             qkv_gate = self.qkv_gate_proj.forward_quantized(x_fp8, x_scales)
@@ -2385,7 +2469,7 @@ class Qwen3NextAttention(CausalAttention):
         output = fused_gate_ue8m0_quant_project(
             attn_output, gate, self.o_proj, activation="sigmoid"
         )
-        if self.tp_size > 1:
+        if not skip_allreduce and self.tp_size > 1:
             output = all_reduce(output, group=Group.TP)
         return output
 
@@ -2398,10 +2482,16 @@ class Qwen3NextAttention(CausalAttention):
         attention_inputs: Optional[PyAttentionInputs] = None,
         attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
         x_bf16: Optional[torch.Tensor] = None,
+        skip_allreduce: bool = False,
     ) -> torch.Tensor:
         """Run attention from caller-quantized UE8M0 FP8 or NVFP4 input and scales."""
         return self._forward_quantized_pair(
-            x_fp8, x_scales, fmha_impl, kv_cache, x_bf16=x_bf16
+            x_fp8,
+            x_scales,
+            fmha_impl,
+            kv_cache,
+            x_bf16=x_bf16,
+            skip_allreduce=skip_allreduce,
         )
 
     def forward(
@@ -2411,18 +2501,46 @@ class Qwen3NextAttention(CausalAttention):
         kv_cache: Optional[LayerKVCache],
         attention_inputs: Optional[PyAttentionInputs],
         attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
+        skip_allreduce: bool = False,
+        *,
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scales: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if x_fp8 is not None and x_scales is not None:
+            return self._forward_quantized_pair(
+                x_fp8,
+                x_scales,
+                fmha_impl,
+                kv_cache,
+                x_bf16=hidden_states if self.needs_quantized_bf16_input else None,
+                skip_allreduce=skip_allreduce,
+            )
         if (
             hidden_states.ndim == 2
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.is_contiguous()
-            and self.supports_forward_quantized_ue8m0(
-                hidden_states.shape[0], hidden_states.shape[1]
+            and (
+                self.supports_forward_quantized_ue8m0(
+                    hidden_states.shape[0], hidden_states.shape[1]
+                )
+                or (
+                    not self._qkv_gate_fused
+                    and self.supports_forward_quantized_fp32(
+                        hidden_states.shape[0], hidden_states.shape[1]
+                    )
+                )
             )
         ):
             proj = self.qkv_gate_proj if self._qkv_gate_fused else self.qkv_proj
             x_fp8, x_scales = proj.quantize_input(hidden_states)
-            return self._forward_quantized_pair(x_fp8, x_scales, fmha_impl, kv_cache)
+            return self._forward_quantized_pair(
+                x_fp8,
+                x_scales,
+                fmha_impl,
+                kv_cache,
+                x_bf16=hidden_states if self.needs_quantized_bf16_input else None,
+                skip_allreduce=skip_allreduce,
+            )
         if self._qkv_gate_fused:
             input_shape = hidden_states.shape[:-1]
             qkv_gate = self.qkv_gate_proj(hidden_states)
@@ -2443,13 +2561,20 @@ class Qwen3NextAttention(CausalAttention):
                         qkv = self.qk_fuse_norm(qkv)
                 attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
             attn_output = attn_output.reshape(*input_shape, -1).contiguous()
-            attn_output = fused_sigmoid_mul(attn_output, gate)
-            output = self.o_proj(attn_output)
-            if self.tp_size > 1:
+            output = fused_gate_ue8m0_quant_project(
+                attn_output, gate, self.o_proj, activation="sigmoid"
+            )
+            if not skip_allreduce and self.tp_size > 1:
                 output = all_reduce(output, group=Group.TP)
             return output
         gate = self.gate(hidden_states)
-        attn_out = super().forward(hidden_states, fmha_impl, kv_cache, gate)
+        attn_out = super().forward(
+            hidden_states,
+            fmha_impl,
+            kv_cache,
+            gate,
+            skip_allreduce=skip_allreduce,
+        )
         return attn_out
 
 
@@ -2587,7 +2712,11 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         )
 
     def _input_project(
-        self, hidden_states: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scales: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the input projection and return (projected_qkvz, projected_ba).
 
@@ -2595,6 +2724,17 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         Both branches produce tensors with identical shape/semantics; the
         fused branch slices a single GEMM output, the fallback runs two.
         """
+        if (
+            x_fp8 is not None
+            and x_scales is not None
+            and not self._qkvz_ba_fused
+            and self.in_proj_qkvz is not None
+            and self.in_proj_ba is not None
+        ):
+            return (
+                self.in_proj_qkvz.forward_quantized(x_fp8, x_scales),
+                self.in_proj_ba(hidden_states),
+            )
         if self._qkvz_ba_fused:
             fused = self.in_proj_fused(hidden_states)
             return fused[..., : self._qkvz_size], fused[..., self._qkvz_size :]
@@ -2855,8 +2995,52 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             and qkvz_supports(m, k)
         )
 
+    def can_use_replicated_ba_weight(self) -> bool:
+        if self._qkvz_ba_fused or self.in_proj_ba is None:
+            return False
+        if getattr(self.in_proj_ba, "bias", None) is not None:
+            return False
+        weight = getattr(self.in_proj_ba, "weight", None)
+        return bool(
+            isinstance(weight, torch.Tensor)
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.ndim == 2
+            and weight.shape[0] == 2 * self.local_num_v_heads
+        )
+
+    def get_replicated_ba_weight(self) -> torch.Tensor:
+        cached = getattr(self, "_w_ba_full", None)
+        if cached is not None:
+            return cached
+        w_local = self.in_proj_ba.weight.contiguous()
+        tp_size = self.parallelism_config.get_attn_tp_size()
+        if tp_size <= 1:
+            self._w_ba_full = w_local
+            return w_local
+        import torch.distributed as dist
+
+        from rtp_llm.models_py.distributed.nvlink_fused_ar import _resolve_tp_group
+
+        tp_group = _resolve_tp_group()
+        ws = dist.get_world_size(tp_group)
+        if ws <= 1:
+            self._w_ba_full = w_local
+            return w_local
+        w_full = torch.empty(
+            (ws * w_local.shape[0], w_local.shape[1]),
+            dtype=w_local.dtype,
+            device=w_local.device,
+        )
+        dist.all_gather_into_tensor(w_full, w_local, group=tp_group)
+        self._w_ba_full = w_full
+        return w_full
+
     def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
         return self._qkvz_supports_quantized("supports_forward_quantized_ue8m0", m, k)
+
+    def supports_forward_quantized_fp32(self, m: int, k: int) -> bool:
+        return self._qkvz_supports_quantized("supports_forward_quantized_fp32", m, k)
 
     def supports_forward_quantized_nvfp4(self, m: int, k: int) -> bool:
         return self._qkvz_supports_quantized("supports_forward_quantized_nvfp4", m, k)
@@ -2940,6 +3124,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             return None
 
         is_target_verify = decode_gdn._is_target_verify(attention_inputs, attn_meta)
+        if is_target_verify and getattr(kv_cache, "linear_replay", None) is not None:
+            return None
         batch, seq = decode_gdn._get_bs_from_attenion_input(
             mixed_qkv, attention_inputs, is_target_verify
         )
@@ -2948,7 +3134,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             if not (1 <= batch <= 8 and total_heads <= 384):
                 return None
         elif 2 <= seq <= 8:
-            if not (batch <= 32 and total_heads >= 256):
+            min_verify_heads = _GDN_VERIFY_MIN_HEADS if is_sm90() else 64
+            if not (batch <= 32 and total_heads >= min_verify_heads):
                 return None
         else:
             return None
@@ -3080,6 +3267,26 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         q, k, v = torch.split(
             qkv_4d, [num_k_heads, num_k_heads, num_v_heads], dim=2
         )
+        scale_is_fp32 = bool(
+            fp8_consumer is not None
+            and getattr(fp8_consumer, "scale_ue8m0", None) is False
+        )
+        op_kwargs: Dict[str, Any] = dict(
+            scale=0.0,
+            norm_eps=norm_eps,
+            is_sigmoid=is_sigmoid,
+            output_ue8m0=(fp8_consumer is not None and not scale_is_fp32),
+            use_qk_l2norm=True,
+            defer_state_commit=defer_commit,
+            stash_k=stash_k,
+            stash_v=stash_v,
+            stash_exp_g=stash_exp_g,
+            stash_beta=stash_beta,
+        )
+        if scale_is_fp32:
+            op_kwargs["output_fp32_scale"] = True
+        if is_sm90():
+            op_kwargs["sm90_split_occupancy"] = True
         y_fp8, y_scales, y_out = op(
             q,
             k,
@@ -3094,16 +3301,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             seq_lens,
             norm_w,
             kv_cache.seq_size_per_block,
-            scale=0.0,
-            norm_eps=norm_eps,
-            is_sigmoid=is_sigmoid,
-            output_ue8m0=(fp8_consumer is not None),
-            use_qk_l2norm=True,
-            defer_state_commit=defer_commit,
-            stash_k=stash_k,
-            stash_v=stash_v,
-            stash_exp_g=stash_exp_g,
-            stash_beta=stash_beta,
+            **op_kwargs,
         )
         if fp8_consumer is not None:
             return fp8_consumer.forward_quantized(y_fp8, y_scales)
@@ -3116,6 +3314,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         attention_inputs: PyAttentionInputs,
         kv_cache: Optional[LayerKVCache],
         attn_meta: Qwen3NextMetadata,
+        skip_allreduce: bool = False,
     ) -> torch.Tensor:
         mixed_qkv, z, b, a = self.fix_query_key_value_ordering(
             projected_states_qkvz, projected_states_ba
@@ -3145,7 +3344,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     attn_meta,
                 )
                 attn_output = self._output_project(attn_output, z)
-        if self.parallelism_config.get_attn_tp_size() > 1:
+        if not skip_allreduce and self.parallelism_config.get_attn_tp_size() > 1:
             reduce_output = getattr(self, "tp_all_reduce", all_reduce)
             attn_output = reduce_output(attn_output, group=Group.TP)
         return attn_output
@@ -3157,15 +3356,22 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         kv_cache: Optional[LayerKVCache],
         attention_inputs: Optional[PyAttentionInputs],
         attn_meta: Qwen3NextMetadata,
+        skip_allreduce: bool = False,
+        *,
+        x_fp8: Optional[torch.Tensor] = None,
+        x_scales: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         self._validate_forward_inputs(attention_inputs, attn_meta)
-        projected_states_qkvz, projected_states_ba = self._input_project(hidden_states)
+        projected_states_qkvz, projected_states_ba = self._input_project(
+            hidden_states, x_fp8=x_fp8, x_scales=x_scales
+        )
         return self._forward_from_projected(
             projected_states_qkvz,
             projected_states_ba,
             attention_inputs,
             kv_cache,
             attn_meta,
+            skip_allreduce=skip_allreduce,
         )
 
     def forward_quantized_input(
@@ -3177,17 +3383,30 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         attention_inputs: Optional[PyAttentionInputs] = None,
         attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
         x_bf16: Optional[torch.Tensor] = None,
+        skip_allreduce: bool = False,
+        precomputed_ba: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         self._validate_forward_inputs(attention_inputs, attn_meta)
-        assert x_bf16 is not None, "x_bf16 is required"
-        projected_states_qkvz = self.in_proj_qkvz.forward_quantized(x_fp8, x_scales)
-        projected_states_ba = self.in_proj_ba(x_bf16)
+        if precomputed_ba is not None:
+            assert (
+                not self._qkvz_ba_fused and self.in_proj_qkvz is not None
+            ), "precomputed_ba requires separate in_proj_qkvz"
+            projected_states_qkvz = self.in_proj_qkvz.forward_quantized(
+                x_fp8, x_scales
+            )
+            projected_states_ba = precomputed_ba
+        else:
+            assert x_bf16 is not None, "x_bf16 is required"
+            projected_states_qkvz, projected_states_ba = self._input_project(
+                x_bf16, x_fp8=x_fp8, x_scales=x_scales
+            )
         return self._forward_from_projected(
             projected_states_qkvz,
             projected_states_ba,
             attention_inputs,
             kv_cache,
             attn_meta,
+            skip_allreduce=skip_allreduce,
         )
 
 
@@ -3271,6 +3490,8 @@ class Qwen3NextDecoderLayer(nn.Module):
         from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 
         self._fuse_kernels_enabled = fuse_kernels_enabled(hw_kernel_config)
+        self._attn_tp_size = parallelism_config.get_attn_tp_size()
+        self._ffn_tp_size = parallelism_config.get_ffn_tp_size()
         self._build_residual_modules(config, weights)
 
     def _attention_quant_config(self, config, weights):
@@ -3364,6 +3585,23 @@ class Qwen3NextDecoderLayer(nn.Module):
                     )
                     q_out = norm_quant(hidden_states, residual, return_bf16=needs_bf16)
 
+            if q_out is None and _has_sm90_cuda_resnorm_fp32_quant():
+                norm_quant_fp32 = getattr(norm, "forward_quantized_fp32", None)
+                supports_fp32 = getattr(
+                    consumer, "supports_forward_quantized_fp32", None
+                )
+                if (
+                    callable(norm_quant_fp32)
+                    and callable(supports_fp32)
+                    and supports_fp32(m, k)
+                ):
+                    needs_bf16 = bool(
+                        getattr(consumer, "needs_quantized_bf16_input", False)
+                    )
+                    q_out = norm_quant_fp32(
+                        hidden_states, residual, return_bf16=needs_bf16
+                    )
+
             if q_out is not None:
                 if needs_bf16:
                     x_q, x_scales, x_bf16, residual = q_out
@@ -3373,6 +3611,213 @@ class Qwen3NextDecoderLayer(nn.Module):
         hidden_states, residual = norm(hidden_states, residual)
         return fallback_call(hidden_states), residual
 
+    @staticmethod
+    def _consumer_uses_norm_quant(
+        consumer: Optional[nn.Module], m: int, k: int, enable_fusion: bool
+    ) -> bool:
+        if not enable_fusion or consumer is None:
+            return False
+        if not callable(getattr(consumer, "forward_quantized_input", None)):
+            return False
+        supports_nvfp4 = getattr(consumer, "supports_forward_quantized_nvfp4", None)
+        nvfp4_scale = getattr(consumer, "nvfp4_input_global_scale", None)
+        if callable(supports_nvfp4) and nvfp4_scale is not None and supports_nvfp4(m, k):
+            return True
+        supports_ue8m0 = getattr(consumer, "supports_forward_quantized_ue8m0", None)
+        return bool(callable(supports_ue8m0) and supports_ue8m0(m, k))
+
+    @staticmethod
+    def _consumer_prefers_fp32_norm_quant(
+        norm: Optional[nn.Module],
+        consumer: Optional[nn.Module],
+        m: int,
+        k: int,
+        enable_fusion: bool,
+    ) -> bool:
+        """Return True when SM90 FP32 fused resnorm+quant should win over deferred AR."""
+        if (
+            not enable_fusion
+            or consumer is None
+            or not _has_sm90_cuda_resnorm_fp32_quant()
+            or not callable(getattr(consumer, "forward_quantized_input", None))
+        ):
+            return False
+        norm_quant_fp32 = getattr(norm, "forward_quantized_fp32", None)
+        supports_fp32 = getattr(consumer, "supports_forward_quantized_fp32", None)
+        if not (callable(norm_quant_fp32) and callable(supports_fp32)):
+            return False
+        return bool(supports_fp32(m, k))
+
+    @staticmethod
+    def _nvlink_quant_plan(
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        norm: Optional[nn.Module],
+        consumer: Optional[nn.Module],
+        tp_size: int,
+        enable_fusion: bool,
+    ) -> Optional[dict[str, Any]]:
+        from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+            prefill_sp_nccl_enabled,
+            probe_prefill_sp_nccl,
+        )
+
+        if prefill_sp_nccl_enabled(hidden_states.device):
+            sp_plan = probe_prefill_sp_nccl(
+                hidden_states, residual, norm, consumer, tp_size, enable_fusion
+            )
+            if sp_plan is not None:
+                return sp_plan
+        from rtp_llm.models_py.distributed.lamport_fused_ar_quant import (
+            lamport_fused_ar_norm_quant_enabled,
+            probe_lamport_fused_ar_quant,
+        )
+
+        if lamport_fused_ar_norm_quant_enabled(hidden_states.device):
+            return probe_lamport_fused_ar_quant(
+                hidden_states, residual, norm, consumer, tp_size, enable_fusion
+            )
+        return None
+
+    @staticmethod
+    def _try_forward_nvlink_fused_ar_quant(
+        norm: RMSResNorm,
+        consumer: nn.Module,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        quant_call: Any,
+        tp_size: int,
+        enable_fusion: bool,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        plan = Qwen3NextDecoderLayer._nvlink_quant_plan(
+            hidden_states, residual, norm, consumer, tp_size, enable_fusion
+        )
+        if plan is None:
+            return None
+        if plan["mode"] == "sp_nccl":
+            from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+                run_prefill_sp_nccl,
+            )
+
+            x_q, x_scales, ba_local, residual_out = run_prefill_sp_nccl(
+                hidden_states,
+                residual,
+                norm.weight.data,
+                norm.variance_epsilon,
+                plan,
+                consumer=consumer,
+            )
+            if plan["needs_bf16"]:
+                return quant_call(x_q, x_scales, precomputed_ba=ba_local), residual_out
+            return quant_call(x_q, x_scales), residual_out
+        from rtp_llm.models_py.distributed.lamport_fused_ar_quant import (
+            run_lamport_fused_ar_norm_quant,
+        )
+
+        x_q, x_scales, x_bf16, residual_out = run_lamport_fused_ar_norm_quant(
+            hidden_states, residual, norm.weight.data, norm.variance_epsilon, plan
+        )
+        if plan["needs_bf16"]:
+            return quant_call(x_q, x_scales, x_bf16), residual_out
+        return quant_call(x_q, x_scales), residual_out
+
+    @staticmethod
+    def can_defer_norm_allreduce(
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        norm: Optional[nn.Module],
+        consumer: Optional[nn.Module],
+        tp_size: int,
+        enable_fusion: bool,
+    ) -> bool:
+        if (
+            tp_size <= 1
+            or hidden_states.ndim != 2
+            or torch.version.hip is not None
+            or not isinstance(norm, RMSResNorm)
+        ):
+            return False
+        if consumer is not None:
+            if (
+                Qwen3NextDecoderLayer._nvlink_quant_plan(
+                    hidden_states, residual, norm, consumer, tp_size, enable_fusion
+                )
+                is not None
+            ):
+                return True
+        if residual is not None and residual.shape[0] != hidden_states.shape[0]:
+            return False
+        if Qwen3NextDecoderLayer._consumer_uses_norm_quant(
+            consumer, hidden_states.shape[0], hidden_states.shape[1], enable_fusion
+        ):
+            return False
+        if Qwen3NextDecoderLayer._consumer_prefers_fp32_norm_quant(
+            norm, consumer, hidden_states.shape[0], hidden_states.shape[1], enable_fusion
+        ):
+            return False
+        # Layer 0 enters with residual=None before input_layernorm allocates it;
+        # after input_layernorm runs, residual matches hidden_states shape/dtype.
+        probe_res = residual if residual is not None else hidden_states
+        return can_all_reduce_residual_rmsnorm(
+            hidden_states, probe_res, norm.weight.data, Group.TP
+        )
+
+    @staticmethod
+    def apply_norm_or_fused_ar(
+        norm: RMSResNorm,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        pending_allreduce: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residual is not None and residual.shape[0] != hidden_states.shape[0]:
+            from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+                maybe_materialize_sharded_residual,
+            )
+
+            residual = maybe_materialize_sharded_residual(
+                residual, hidden_states.shape[0]
+            )
+        if pending_allreduce and residual is not None:
+            return all_reduce_residual_rmsnorm(
+                hidden_states,
+                residual,
+                norm.weight.data,
+                rms_eps=norm.variance_epsilon,
+                group=Group.TP,
+            )
+        return norm(hidden_states, residual)
+
+    @staticmethod
+    def can_defer_layer_mlp_allreduce(
+        decoder_layer: nn.Module,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        next_norm: Optional[nn.Module],
+        next_consumer: Optional[nn.Module],
+        *,
+        capture_enabled: bool = False,
+        is_aux_captured: bool = False,
+    ) -> bool:
+        if (
+            capture_enabled
+            or is_aux_captured
+            or not isinstance(decoder_layer, Qwen3NextDecoderLayer)
+        ):
+            return False
+        attn_tp = getattr(decoder_layer, "_attn_tp_size", 1)
+        ffn_tp = getattr(decoder_layer, "_ffn_tp_size", 1)
+        if ffn_tp <= 1 or ffn_tp != attn_tp or not isinstance(decoder_layer.mlp, DenseMLP):
+            return False
+        enable_fusion = getattr(decoder_layer, "_fuse_kernels_enabled", True)
+        return Qwen3NextDecoderLayer.can_defer_norm_allreduce(
+            hidden_states,
+            residual,
+            next_norm,
+            next_consumer,
+            ffn_tp,
+            enable_fusion,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -3381,40 +3826,143 @@ class Qwen3NextDecoderLayer(nn.Module):
         kv_cache: Optional[LayerKVCache] = None,
         attention_inputs: Optional[PyAttentionInputs] = None,
         attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
+        pending_allreduce: bool = False,
+        defer_mlp_allreduce: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         enable_fusion = getattr(self, "_fuse_kernels_enabled", True)
-        hidden_states, residual = self._forward_with_fused_resnorm_quant(
-            self.input_layernorm,
-            self.self_attn,
-            hidden_states,
-            residual,
-            lambda x_fp8, x_scales, *extra: self.self_attn.forward_quantized_input(
-                x_fp8=x_fp8,
-                x_scales=x_scales,
-                fmha_impl=fmha_impl,
-                kv_cache=kv_cache,
-                attention_inputs=attention_inputs,
-                attn_meta=attn_meta,
-                **({"x_bf16": extra[0]} if extra else {}),
-            ),
-            lambda h: self.self_attn(
-                hidden_states=h,
-                fmha_impl=fmha_impl,
-                kv_cache=kv_cache,
-                attention_inputs=attention_inputs,
-                attn_meta=attn_meta,
-            ),
-            enable_fusion=enable_fusion,
+        attn_tp_size = getattr(self, "_attn_tp_size", 1)
+        defer_attn_types = tuple(
+            t
+            for t in (CausalAttention, Qwen3NextAttention, Qwen3NextGatedDeltaNet)
+            if isinstance(t, type)
         )
-        hidden_states, residual = self._forward_with_fused_resnorm_quant(
-            self.post_attention_layernorm,
-            self.mlp,
-            hidden_states,
-            residual,
-            lambda x_fp8, x_scales: self.mlp.forward_quantized_input(x_fp8, x_scales),
-            lambda h: self.mlp(h),
-            enable_fusion=enable_fusion,
+        skip_attn_ar = (
+            isinstance(self.self_attn, defer_attn_types)
+            and self.can_defer_norm_allreduce(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm,
+                self.mlp,
+                attn_tp_size,
+                enable_fusion,
+            )
         )
+        attn_ar_kwargs = {"skip_allreduce": True} if skip_attn_ar else {}
+        if pending_allreduce:
+            fused_attn_out = self._try_forward_nvlink_fused_ar_quant(
+                self.input_layernorm,
+                self.self_attn,
+                hidden_states,
+                residual,
+                lambda x_fp8, x_scales, *extra, precomputed_ba=None: self.self_attn.forward_quantized_input(
+                    x_fp8=x_fp8,
+                    x_scales=x_scales,
+                    fmha_impl=fmha_impl,
+                    kv_cache=kv_cache,
+                    attention_inputs=attention_inputs,
+                    attn_meta=attn_meta,
+                    **({"x_bf16": extra[0]} if extra else {}),
+                    **(
+                        {"precomputed_ba": precomputed_ba}
+                        if precomputed_ba is not None
+                        else {}
+                    ),
+                    **attn_ar_kwargs,
+                ),
+                tp_size=attn_tp_size,
+                enable_fusion=enable_fusion,
+            )
+            if fused_attn_out is not None:
+                hidden_states, residual = fused_attn_out
+            else:
+                hidden_states, residual = self.apply_norm_or_fused_ar(
+                    self.input_layernorm, hidden_states, residual, True
+                )
+                hidden_states = self.self_attn(
+                    hidden_states=hidden_states,
+                    fmha_impl=fmha_impl,
+                    kv_cache=kv_cache,
+                    attention_inputs=attention_inputs,
+                    attn_meta=attn_meta,
+                    **attn_ar_kwargs,
+                )
+        else:
+            if residual is not None and residual.shape[0] != hidden_states.shape[0]:
+                from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+                    maybe_materialize_sharded_residual,
+                )
+
+                residual = maybe_materialize_sharded_residual(
+                    residual, hidden_states.shape[0]
+                )
+            hidden_states, residual = self._forward_with_fused_resnorm_quant(
+                self.input_layernorm,
+                self.self_attn,
+                hidden_states,
+                residual,
+                lambda x_fp8, x_scales, *extra: self.self_attn.forward_quantized_input(
+                    x_fp8=x_fp8,
+                    x_scales=x_scales,
+                    fmha_impl=fmha_impl,
+                    kv_cache=kv_cache,
+                    attention_inputs=attention_inputs,
+                    attn_meta=attn_meta,
+                    **({"x_bf16": extra[0]} if extra else {}),
+                    **attn_ar_kwargs,
+                ),
+                lambda h: self.self_attn(
+                    hidden_states=h,
+                    fmha_impl=fmha_impl,
+                    kv_cache=kv_cache,
+                    attention_inputs=attention_inputs,
+                    attn_meta=attn_meta,
+                    **attn_ar_kwargs,
+                ),
+                enable_fusion=enable_fusion,
+            )
+
+        skip_mlp_ar = bool(defer_mlp_allreduce)
+        ffn_tp_size = getattr(self, "_ffn_tp_size", 1)
+        mlp_ar_kwargs = {"skip_allreduce": True} if skip_mlp_ar else {}
+        if skip_attn_ar:
+            fused_mlp_out = self._try_forward_nvlink_fused_ar_quant(
+                self.post_attention_layernorm,
+                self.mlp,
+                hidden_states,
+                residual,
+                lambda x_fp8, x_scales, *extra: self.mlp.forward_quantized_input(
+                    x_fp8, x_scales, **mlp_ar_kwargs
+                ),
+                tp_size=ffn_tp_size,
+                enable_fusion=enable_fusion,
+            )
+            if fused_mlp_out is not None:
+                hidden_states, residual = fused_mlp_out
+            else:
+                hidden_states, residual = self.apply_norm_or_fused_ar(
+                    self.post_attention_layernorm, hidden_states, residual, True
+                )
+                hidden_states = self.mlp(hidden_states, **mlp_ar_kwargs)
+        else:
+            if residual is not None and residual.shape[0] != hidden_states.shape[0]:
+                from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+                    maybe_materialize_sharded_residual,
+                )
+
+                residual = maybe_materialize_sharded_residual(
+                    residual, hidden_states.shape[0]
+                )
+            hidden_states, residual = self._forward_with_fused_resnorm_quant(
+                self.post_attention_layernorm,
+                self.mlp,
+                hidden_states,
+                residual,
+                lambda x_fp8, x_scales: self.mlp.forward_quantized_input(
+                    x_fp8, x_scales, **mlp_ar_kwargs
+                ),
+                lambda h: self.mlp(h, **mlp_ar_kwargs),
+                enable_fusion=enable_fusion,
+            )
         return hidden_states, residual
 
 
@@ -3517,7 +4065,8 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
         )
 
     def _prepare_cuda_deferred_gdn_verify(self, inputs: PyModelInputs) -> None:
-        if self.kv_cache is None or not _has_gdn_deferred_ops():
+        kv_cache = getattr(self, "kv_cache", None)
+        if kv_cache is None or not _has_gdn_deferred_ops():
             return
         if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
             return
@@ -3549,7 +4098,9 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
                 decode_gdn, "_deferred_gdn_enabled", False
             ):
                 continue
-            for cache in self.kv_cache.get_layer_cache_groups(idx):
+            for cache in kv_cache.get_layer_cache_groups(idx):
+                if getattr(cache, "linear_replay", None) is not None:
+                    continue
                 base = getattr(cache, "kv_cache_base", None)
                 if base is None:
                     continue
@@ -3865,6 +4416,13 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
                         or callable(
                             getattr(
                                 self.layers[0].input_layernorm,
+                                "forward_quantized_fp32",
+                                None,
+                            )
+                        )
+                        or callable(
+                            getattr(
+                                self.layers[0].input_layernorm,
                                 "forward_quantized_nvfp4",
                                 None,
                             )
@@ -3893,9 +4451,43 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
             )
 
         layer_ids = self.layer_ids()
+        pending_ar = False
+        num_layers = len(self.layers)
         for local_idx, decoder_layer in enumerate(self.layers):
             layer_attention_inputs = select_attention_inputs_for_layer(
                 inputs, self.kv_cache, local_idx
+            )
+            global_layer_id = layer_ids[local_idx]
+            if local_idx + 1 < num_layers:
+                next_layer = self.layers[local_idx + 1]
+                next_norm = getattr(next_layer, "input_layernorm", None)
+                next_consumer = getattr(next_layer, "self_attn", None)
+                next_accepts_pending_ar = isinstance(next_layer, Qwen3NextDecoderLayer)
+            else:
+                next_norm = self.norm
+                next_consumer = None
+                next_accepts_pending_ar = True
+            defer_mlp = (
+                next_accepts_pending_ar
+                and Qwen3NextDecoderLayer.can_defer_layer_mlp_allreduce(
+                    decoder_layer,
+                    hidden_states,
+                    residual,
+                    next_norm,
+                    next_consumer,
+                    capture_enabled=capture.enabled,
+                    is_aux_captured=(
+                        global_layer_id in self._mtp_aux_capture_layer_id_set
+                    ),
+                )
+            )
+            layer_ar_kwargs = (
+                {
+                    "pending_allreduce": pending_ar,
+                    "defer_mlp_allreduce": defer_mlp,
+                }
+                if isinstance(decoder_layer, Qwen3NextDecoderLayer)
+                else {}
             )
             hidden_states, residual = decoder_layer(
                 hidden_states,
@@ -3906,16 +4498,40 @@ class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
                 ),
                 attention_inputs=layer_attention_inputs,
                 attn_meta=attn_meta,
+                **layer_ar_kwargs,
             )
-            global_layer_id = layer_ids[local_idx]
+            pending_ar = defer_mlp
+            if (
+                global_layer_id in self._mtp_aux_capture_layer_id_set
+                or capture.enabled
+            ) and (
+                residual is not None and residual.shape[0] != hidden_states.shape[0]
+            ):
+                from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+                    maybe_materialize_sharded_residual,
+                )
+
+                residual = maybe_materialize_sharded_residual(
+                    residual, hidden_states.shape[0]
+                )
             if global_layer_id in self._mtp_aux_capture_layer_id_set:
                 self.capture_aux_hidden(global_layer_id, hidden_states, residual)
             capture.capture_layer(global_layer_id, hidden_states, residual)
         if capture_aux_hidden:
             self.finish_aux_hidden_capture()
 
+        if residual is not None and residual.shape[0] != hidden_states.shape[0]:
+            from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+                maybe_materialize_sharded_residual,
+            )
+
+            residual = maybe_materialize_sharded_residual(
+                residual, hidden_states.shape[0]
+            )
         if self.norm is not None:
-            hidden_states, residual = self.norm(hidden_states, residual)
+            hidden_states, residual = Qwen3NextDecoderLayer.apply_norm_or_fused_ar(
+                self.norm, hidden_states, residual, pending_ar
+            )
             self.capture_cp_mtp_hidden(hidden_states)
             outputs = capture.finalize(hidden_states)
             if capture_aux_hidden:

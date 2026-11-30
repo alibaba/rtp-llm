@@ -12,6 +12,8 @@ import torch
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.model_desc.qwen3_next import (
     HybridAttentionType,
+    Qwen3NextDecoderLayer,
+    Qwen3NextGatedDeltaNet,
     Qwen3NextGatedDeltaNetDecode,
     Qwen3NextMetadata,
     Qwen3NextModel,
@@ -20,6 +22,7 @@ from rtp_llm.models_py.model_desc.qwen3_next import (
     _QwenGdnGraphDelegate,
     _QwenGraphAttentionImpls,
 )
+from rtp_llm.models_py.triton_kernels.common.layernorm_gated import RmsNormGated
 
 from rtp_llm.models_py.triton_kernels.linear_replay import LinearReplay
 
@@ -101,6 +104,170 @@ class LinearReplayDispatchTest(unittest.TestCase):
                         bind.assert_not_called()
                         decode._conv1d.assert_called_once()
                         decode._fla.assert_called_once()
+
+    @unittest.skipIf(
+        torch.version.hip is not None or not torch.cuda.is_available(),
+        "CUDA linear_replay mutual-exclusion guard test",
+    )
+    def test_fused_decode_norm_quant_yields_to_linear_replay_on_target_verify(self):
+        gdn = object.__new__(Qwen3NextGatedDeltaNet)
+        torch.nn.Module.__init__(gdn)
+        decode_gdn = object.__new__(Qwen3NextGatedDeltaNetDecode)
+        torch.nn.Module.__init__(decode_gdn)
+
+        num_k_heads, num_v_heads = 2, 64
+        batch, seq = 1, 4
+        m = batch * seq
+        gdn.decode_gdn = decode_gdn
+        gdn.local_num_v_heads = num_v_heads
+        gdn.head_v_dim = 128
+        gdn.norm = RmsNormGated(
+            torch.ones(128, device="cuda", dtype=torch.bfloat16),
+            group_size=128,
+            eps=1e-6,
+            activation="sigmoid",
+        )
+        expected_out = torch.empty((m, 128), device="cuda", dtype=torch.bfloat16)
+
+        class _OutProj:
+            def __call__(self, x):
+                return expected_out
+
+        gdn.out_proj = _OutProj()
+
+        decode_gdn.head_k_dim = 128
+        decode_gdn.head_v_dim = 128
+        decode_gdn.local_num_k_heads = num_k_heads
+        decode_gdn.local_num_v_heads = num_v_heads
+        decode_gdn.alog = torch.zeros(num_v_heads, device="cuda", dtype=torch.float32)
+        decode_gdn.dt_bias = torch.zeros(
+            num_v_heads, device="cuda", dtype=torch.bfloat16
+        )
+
+        mixed_qkv = torch.zeros(
+            (m, (2 * num_k_heads + num_v_heads) * 128),
+            device="cuda",
+            dtype=torch.bfloat16,
+        )
+        z = torch.zeros((m, num_v_heads * 128), device="cuda", dtype=torch.bfloat16)
+        a = torch.zeros((m, num_v_heads), device="cuda", dtype=torch.bfloat16)
+        b = torch.zeros((m, num_v_heads), device="cuda", dtype=torch.bfloat16)
+        ssm_states = torch.zeros(
+            (2, num_v_heads, 128, 128), device="cuda", dtype=torch.float32
+        )
+        block_map = torch.ones((batch, 2), device="cuda", dtype=torch.int32)
+        seq_lens = torch.tensor([5], device="cuda", dtype=torch.int32)
+        attention_inputs = SimpleNamespace(
+            is_cuda_graph=False,
+            prefix_lengths=torch.zeros(batch, dtype=torch.int32),
+            kv_cache_kernel_block_id_device=block_map,
+            sequence_lengths_plus_1_device=seq_lens,
+        )
+        attn_meta = Qwen3NextMetadata(is_target_verify=True)
+        cache_base = torch.zeros((2, 16), device="cuda", dtype=torch.bfloat16)
+        mock_op = Mock(return_value=(None, None, z))
+
+        with patch(
+            "rtp_llm.models_py.model_desc.qwen3_next._get_gdn_fused_recurrent_norm_quant_op",
+            return_value=mock_op,
+        ), patch.object(
+            Qwen3NextGatedDeltaNetDecode, "_get_ssm_states", return_value=ssm_states
+        ), patch.object(
+            Qwen3NextGatedDeltaNetDecode,
+            "_can_use_deferred_gdn_commit",
+            return_value=False,
+        ), patch.object(
+            Qwen3NextGatedDeltaNetDecode, "_conv1d", return_value=mixed_qkv
+        ):
+            # Control: without linear_replay, fused decode norm quant intercepts.
+            cache_no_replay = SimpleNamespace(
+                kv_cache_base=cache_base,
+                seq_size_per_block=64,
+                linear_replay=None,
+            )
+            out = gdn._try_forward_fused_decode_norm_quant(
+                mixed_qkv, z, b, a, attention_inputs, cache_no_replay, attn_meta
+            )
+            self.assertIs(out, expected_out)
+            mock_op.assert_called_once()
+
+            # Under linear_replay, target verify must yield cleanly to LinearReplay.
+            mock_op.reset_mock()
+            cache_with_replay = SimpleNamespace(
+                kv_cache_base=cache_base,
+                seq_size_per_block=64,
+                linear_replay=object(),
+            )
+            out_replay = gdn._try_forward_fused_decode_norm_quant(
+                mixed_qkv, z, b, a, attention_inputs, cache_with_replay, attn_meta
+            )
+            self.assertIsNone(out_replay)
+            mock_op.assert_not_called()
+
+    @unittest.skipIf(
+        torch.version.hip is not None or not torch.cuda.is_available(),
+        "CUDA deferred GDN verify skip test",
+    )
+    def test_prepare_cuda_deferred_gdn_verify_skips_linear_replay_cache(self):
+        model = object.__new__(Qwen3NextModel)
+        torch.nn.Module.__init__(model)
+        decode_gdn = object.__new__(Qwen3NextGatedDeltaNetDecode)
+        torch.nn.Module.__init__(decode_gdn)
+        decode_gdn._deferred_gdn_enabled = True
+        decode_gdn.conv_weights = torch.empty(1, dtype=torch.bfloat16)
+        decode_gdn.conv_state_dtype = torch.bfloat16
+
+        gdn = object.__new__(Qwen3NextGatedDeltaNet)
+        torch.nn.Module.__init__(gdn)
+        gdn.decode_gdn = decode_gdn
+
+        layer = object.__new__(Qwen3NextDecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer.layer_type = HybridAttentionType.LINEAR
+        layer.self_attn = gdn
+        model.layers = torch.nn.ModuleList([layer])
+
+        inputs = SimpleNamespace(
+            input_ids=torch.zeros(4, dtype=torch.int32),
+            attention_inputs={
+                "linear": SimpleNamespace(
+                    is_target_verify=True,
+                    input_lengths=torch.ones(1, dtype=torch.int32),
+                )
+            },
+        )
+        kv_base = torch.zeros((2, 16), device="cuda", dtype=torch.bfloat16)
+
+        with patch(
+            "rtp_llm.models_py.model_desc.qwen3_next._has_gdn_deferred_ops",
+            return_value=True,
+        ), patch(
+            "torch.cuda.is_current_stream_capturing", return_value=False
+        ), patch.object(
+            Qwen3NextGatedDeltaNetDecode,
+            "_can_use_deferred_gdn_commit",
+            return_value=True,
+        ) as mock_can_use, patch.object(
+            Qwen3NextGatedDeltaNetDecode,
+            "_ensure_deferred_stash",
+        ) as mock_ensure_stash:
+            model.kv_cache = SimpleNamespace(
+                get_layer_cache_groups=lambda idx: [
+                    SimpleNamespace(kv_cache_base=kv_base, linear_replay=object())
+                ]
+            )
+            model._prepare_cuda_deferred_gdn_verify(inputs)
+            mock_can_use.assert_not_called()
+            mock_ensure_stash.assert_not_called()
+
+            model.kv_cache = SimpleNamespace(
+                get_layer_cache_groups=lambda idx: [
+                    SimpleNamespace(kv_cache_base=kv_base, linear_replay=None)
+                ]
+            )
+            model._prepare_cuda_deferred_gdn_verify(inputs)
+            mock_can_use.assert_called_once()
+            mock_ensure_stash.assert_called_once()
 
 
 class QwenGdnGraphReplayTest(unittest.TestCase):

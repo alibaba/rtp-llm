@@ -13,6 +13,8 @@ from rtp_llm.models_py.modules.base.common.norm import (  # noqa: F401
 )
 from rtp_llm.ops.compute_ops import rtp_llm_ops
 
+_rms_res_norm_fp8_quant_cuda = getattr(rtp_llm_ops, "rms_res_norm_fp8_quant", None)
+
 
 class RMSNorm(BaseNorm):
     def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
@@ -83,6 +85,95 @@ class RMSResNorm(BaseResNorm):
             self.variance_epsilon,
             return_bf16=return_bf16,
         )
+
+    def forward_quantized_fp32(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        return_bf16: bool = False,
+    ) -> Optional[Tuple[torch.Tensor, ...]]:
+        """Fuse residual add, RMSNorm, and SM90 FP32-scale FP8 group quantization."""
+        weight = self.weight.data
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.ndim != 2
+            or hidden_states.dtype != torch.bfloat16
+            or hidden_states.shape[0] <= 0
+            or hidden_states.shape[1] % 128 != 0
+            or not weight.is_cuda
+            or weight.device != hidden_states.device
+            or weight.dtype != torch.bfloat16
+            or weight.shape != (hidden_states.shape[1],)
+        ):
+            return None
+        if residual is not None and (
+            not residual.is_cuda
+            or residual.device != hidden_states.device
+            or residual.dtype != torch.bfloat16
+            or residual.shape != hidden_states.shape
+        ):
+            return None
+
+        if (
+            _rms_res_norm_fp8_quant_cuda is not None
+            and hidden_states.shape[1] <= 8192
+            and hidden_states.stride(1) == 1
+            and weight.stride(0) == 1
+            and hidden_states.stride(0) % 8 == 0
+            and hidden_states.data_ptr() % 16 == 0
+            and weight.data_ptr() % 16 == 0
+            and not hidden_states.requires_grad
+            and not weight.requires_grad
+            and (
+                residual is None
+                or (
+                    residual.stride(1) == 1
+                    and residual.stride(0) % 8 == 0
+                    and residual.data_ptr() % 16 == 0
+                    and not residual.requires_grad
+                )
+            )
+        ):
+            y_fp8, scales, y_bf16, r_out = _rms_res_norm_fp8_quant_cuda(
+                hidden_states,
+                residual,
+                weight,
+                self.variance_epsilon,
+                return_bf16,
+                False,
+            )
+            final_residual = residual if residual is not None else r_out
+            if return_bf16:
+                return y_fp8, scales, y_bf16, final_residual
+            return y_fp8, scales, final_residual
+
+        if residual is None:
+            return None
+
+        from rtp_llm.models_py.triton_kernels.common.fused_add_rmsnorm_fp8_quant import (
+            fused_add_rmsnorm_fp8_quant,
+            fused_add_rmsnorm_fp8_quant_with_bf16_output,
+        )
+
+        if return_bf16:
+            bf16_out, fp8_out, scale = fused_add_rmsnorm_fp8_quant_with_bf16_output(
+                hidden_states,
+                residual,
+                weight,
+                self.variance_epsilon,
+                group_size=128,
+                scale_ue8m0=False,
+            )
+            return fp8_out, scale, bf16_out, residual
+        fp8_out, scale = fused_add_rmsnorm_fp8_quant(
+            hidden_states,
+            residual,
+            weight,
+            self.variance_epsilon,
+            group_size=128,
+            scale_ue8m0=False,
+        )
+        return fp8_out, scale, residual
 
     def forward_quantized_nvfp4(
         self,

@@ -81,6 +81,7 @@ class CausalAttention(nn.Module):
         fmha_impl: FMHAImplBase,
         kv_cache: Optional[LayerKVCache],
         gate: Optional[torch.Tensor] = None,
+        skip_allreduce: bool = False,
     ) -> torch.Tensor:
         input_shape = hidden_states.shape[:-1]
         qkv = self.qkv_proj(hidden_states)
@@ -91,6 +92,6 @@ class CausalAttention(nn.Module):
         if gate is not None:
             attn_output = fused_sigmoid_mul(attn_output, gate)
         output = self.o_proj(attn_output)
-        if self.tp_size > 1:
+        if not skip_allreduce and self.tp_size > 1:
             output = all_reduce(output, group=Group.TP)
         return output

@@ -15,6 +15,7 @@ from rtp_llm.models.qwen3_next.qwen3_next import Qwen3Next, Qwen35Dense, Qwen35M
 from rtp_llm.models.qwen3_next.qwen3_next_mtp import (
     Qwen35DenseMTP,
     Qwen35DenseMTPWeight,
+    Qwen35MoeMTP,
 )
 from rtp_llm.multimodal.multimodal_mixin_register import get_multimodal_mixin_cls
 from rtp_llm.multimodal.multimodal_mixins.qwen3_5_moe.qwen3_5_moe_mixin import (
@@ -1105,6 +1106,67 @@ class Qwen35DenseMTPTest(unittest.TestCase):
                     sharded_lm, unpruned_tensors["lm_head.weight"][full_vocab // 2 :]
                 )
             )
+
+    def test_speculative_weight_alias_names_respects_target_globals_and_lm_head_replicated(
+        self,
+    ):
+        import torch
+        from rtp_llm.model_loader.model_weight_info import ModelWeights
+        from rtp_llm.utils.model_weight import W
+
+        target = object.__new__(Qwen35Moe)
+        target.model_config = SimpleNamespace(
+            vocab_size=248320,
+            hidden_size=2048,
+            data_type=DataType.TYPE_BF16,
+            enable_output_vocab_pruning=False,
+            lm_head_replicated=False,
+            enable_fp32_lm_head=False,
+        )
+        draft_config = SimpleNamespace(
+            vocab_size=248320,
+            input_vocab_size=0,
+            hidden_size=2048,
+            data_type=DataType.TYPE_BF16,
+            enable_output_vocab_pruning=False,
+            lm_head_replicated=False,
+            enable_fp32_lm_head=False,
+            ckpt_path=None,
+        )
+
+        # (a) Both embedding and lm_head present on target (e.g. pp_size=1).
+        weights_both = ModelWeights(1, "cpu", torch.bfloat16)
+        weights_both.set_global_weight(W.embedding, torch.empty(1))
+        weights_both.set_global_weight(W.lm_head, torch.empty(1))
+        target.weight = weights_both
+        self.assertEqual(
+            Qwen35MoeMTP.speculative_weight_alias_names(target, draft_config),
+            (W.embedding, W.lm_head),
+        )
+
+        # (b) PP stage > 1 last stage lacks W.embedding, keeping only W.lm_head.
+        weights_last_stage = ModelWeights(1, "cpu", torch.bfloat16)
+        weights_last_stage.set_global_weight(W.lm_head, torch.empty(1))
+        target.weight = weights_last_stage
+        self.assertEqual(
+            Qwen35MoeMTP.speculative_weight_alias_names(target, draft_config),
+            (W.lm_head,),
+        )
+
+        # (c) Missing both target globals returns empty alias tuple.
+        target.weight = ModelWeights(1, "cpu", torch.bfloat16)
+        self.assertEqual(
+            Qwen35MoeMTP.speculative_weight_alias_names(target, draft_config),
+            (),
+        )
+
+        # (d) Mismatched lm_head_replicated omits W.lm_head while keeping W.embedding.
+        target.weight = weights_both
+        draft_config.lm_head_replicated = True
+        self.assertEqual(
+            Qwen35MoeMTP.speculative_weight_alias_names(target, draft_config),
+            (W.embedding,),
+        )
 
 
 if __name__ == "__main__":

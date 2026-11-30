@@ -11,7 +11,12 @@ from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
 from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
 from rtp_llm.models.hybrid_kv_cache import build_hybrid_kv_cache_spec_descs
-from rtp_llm.models.qwen3_next.qwen3_next import Qwen3Next, Qwen35Dense, Qwen35Moe
+from rtp_llm.models.qwen3_next.qwen3_next import (
+    Qwen35Dense,
+    Qwen35Moe,
+    Qwen3Next,
+    Qwen3NextBase,
+)
 from rtp_llm.models.qwen3_next.qwen3_next_weight import (
     Qwen3NextWeight,
     build_qwen35_dense_ffn_weights,
@@ -398,12 +403,94 @@ class Qwen35DenseMTPWeight(Qwen35MoeMTPWeight):
         )
 
 
+def _ckpt_has_weight_key(ckpt_path: Optional[str], weight_key: str) -> bool:
+    if not ckpt_path or not os.path.isdir(ckpt_path):
+        return False
+    index_path = os.path.join(ckpt_path, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        try:
+            with open(index_path, "r", encoding="utf-8") as f:
+                weight_map = json.load(f).get("weight_map", {})
+            return weight_key in weight_map
+        except Exception:
+            return False
+    single = os.path.join(ckpt_path, "model.safetensors")
+    if os.path.isfile(single):
+        try:
+            return weight_key in _read_safetensors_header(single)
+        except Exception:
+            return False
+    return False
+
+
 class Qwen3NextMTPMixin:
     _mtp_moe_layer_index = (0,)
     _mtp_use_base_rope = False
 
     def support_pp(self) -> bool:
         return False
+
+    @classmethod
+    def speculative_weight_alias_names(
+        cls, target_model: Qwen3NextBase, draft_model_config: ModelConfig
+    ) -> tuple[str, ...]:
+        """Borrow shared target embedding and lm_head tensors when semantically compatible."""
+        if not isinstance(target_model, Qwen3NextBase) or isinstance(
+            target_model, Qwen3NextMTPMixin
+        ):
+            raise TypeError("Qwen3Next MTP requires a Qwen3NextBase target owner")
+        if target_model.weight is None:
+            return ()
+
+        target_config = target_model.model_config
+        if int(getattr(draft_model_config, "hidden_size", 0)) != int(
+            getattr(target_config, "hidden_size", -1)
+        ):
+            return ()
+        if getattr(draft_model_config, "data_type", None) != getattr(
+            target_config, "data_type", None
+        ):
+            return ()
+
+        def _target_has_global_weight(name: str) -> bool:
+            get_global = getattr(target_model.weight, "get_global_weight_or_none", None)
+            if callable(get_global):
+                return get_global(name) is not None
+            global_weights = getattr(target_model.weight, "global_weights", None)
+            if isinstance(global_weights, dict):
+                return name in global_weights
+            return True
+
+        draft_ckpt = getattr(draft_model_config, "ckpt_path", None)
+        names: list[str] = []
+        draft_input_vocab = int(
+            getattr(draft_model_config, "input_vocab_size", 0)
+            or getattr(draft_model_config, "vocab_size", 0)
+        )
+        if (
+            draft_input_vocab == int(getattr(target_config, "vocab_size", -1))
+            and _target_has_global_weight(W.embedding)
+            and not _ckpt_has_weight_key(draft_ckpt, "mtp.embed_tokens.weight")
+        ):
+            names.append(W.embedding)
+
+        if (
+            int(getattr(draft_model_config, "vocab_size", -1))
+            == int(getattr(target_config, "vocab_size", -2))
+            and not bool(getattr(target_config, "enable_output_vocab_pruning", False))
+            and not bool(
+                getattr(draft_model_config, "enable_output_vocab_pruning", False)
+            )
+            and bool(getattr(target_config, "lm_head_replicated", False))
+            == bool(getattr(draft_model_config, "lm_head_replicated", False))
+            and bool(getattr(target_config, "enable_fp32_lm_head", False))
+            == bool(getattr(draft_model_config, "enable_fp32_lm_head", False))
+            and _target_has_global_weight(W.lm_head)
+            and not _ckpt_has_weight_key(draft_ckpt, "mtp.lm_head.weight")
+        ):
+            names.append(W.lm_head)
+
+        return tuple(names)
 
     @classmethod
     def _create_config(cls, ckpt_path: str) -> ModelConfig:

@@ -5,6 +5,10 @@ from torch import nn
 
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.distributed.collective_torch import (
+    Group,
+    all_reduce_residual_rmsnorm,
+)
 from rtp_llm.models_py.model_desc.block_map import (
     get_group_tags_for_layers,
     select_attention_inputs_for_layer,
@@ -19,6 +23,7 @@ from rtp_llm.models_py.model_desc.qwen3_next import (
 )
 from rtp_llm.models_py.modules import (
     AttnImplFactory,
+    DenseMLP,
     Embedding,
     LinearFactory,
     RMSNorm,
@@ -48,8 +53,10 @@ def _build_eh_proj_linear(
         and fc_w.shape[1] % 128 == 0
     ):
         from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+            has_deep_gemm,
             is_deep_gemm_e8m0_used,
         )
+        from rtp_llm.models_py.utils.arch import is_sm90
 
         if is_deep_gemm_e8m0_used():
             from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
@@ -63,6 +70,31 @@ def _build_eh_proj_linear(
                 weight=q_w,
                 bias=None,
                 weight_scales=q_s,
+                quant_config=quant_config,
+                hw_kernel_config=hw_kernel_config,
+            )
+        if is_sm90() and has_deep_gemm():
+            # fc_w has shape [K, N]; SM90 blockwise FP8 stores [N, K] row-major
+            # viewed with shape (K, N) and FP32 scales [N//128, K//128] viewed as (K//128, N//128).
+            k_dim, n_dim = int(fc_w.shape[0]), int(fc_w.shape[1])
+            w_f32 = fc_w.t().contiguous().to(torch.float32).reshape(
+                n_dim // 128, 128, k_dim // 128, 128
+            )
+            w_scales = (
+                w_f32.abs().amax(dim=(1, 3), keepdim=True).clamp(min=1e-8) / 448.0
+            )
+            q_w = (
+                (w_f32 / w_scales)
+                .clamp(-448.0, 448.0)
+                .to(torch.float8_e4m3fn)
+                .reshape(n_dim, k_dim)
+                .contiguous()
+            )
+            q_s = w_scales.squeeze(3).squeeze(1).contiguous()
+            return LinearFactory.create_linear(
+                weight=q_w.reshape(k_dim, n_dim),
+                bias=None,
+                weight_scales=q_s.reshape(k_dim // 128, n_dim // 128),
                 quant_config=quant_config,
                 hw_kernel_config=hw_kernel_config,
             )
@@ -167,11 +199,11 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
             != self.pre_fc_norm_hidden.variance_epsilon
         ):
             return None
-        supports_fn = getattr(self.fc, "supports_forward_quantized_ue8m0", None)
+        supports_ue8m0 = getattr(self.fc, "supports_forward_quantized_ue8m0", None)
+        supports_fp32 = getattr(self.fc, "supports_forward_quantized_fp32", None)
         forward_q = getattr(self.fc, "forward_quantized", None)
         if (
-            not callable(supports_fn)
-            or not callable(forward_q)
+            not callable(forward_q)
             or last_hidden_states.ndim != 2
             or last_hidden_states.dtype != torch.bfloat16
             or not last_hidden_states.is_cuda
@@ -183,12 +215,16 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
         ):
             return None
         m, k = last_hidden_states.shape
+        if m <= 0 or k % 128 != 0 or k > 8192:
+            return None
+        if callable(supports_ue8m0) and supports_ue8m0(m, 2 * k):
+            use_ue8m0 = True
+        elif callable(supports_fp32) and supports_fp32(m, 2 * k):
+            use_ue8m0 = False
+        else:
+            return None
         if (
-            m <= 0
-            or k % 128 != 0
-            or k > 8192
-            or not supports_fn(m, 2 * k)
-            or last_hidden_states.stride(1) != 1
+            last_hidden_states.stride(1) != 1
             or last_hidden_states.stride(0) % 8 != 0
             or last_hidden_states.data_ptr() % 16 != 0
         ):
@@ -225,6 +261,12 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
                 or text_tokens_mask.dtype != torch.int32
             ):
                 return None
+        fused_kwargs = dict(
+            eps=float(self.pre_fc_norm_embedding.variance_epsilon),
+            plus_one=False,
+        )
+        if not use_ue8m0:
+            fused_kwargs["scale_ue8m0"] = False
         cat_fp8, cat_scales = fused_op(
             input_ids,
             embed_w,
@@ -232,8 +274,7 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
             e_norm_w,
             h_norm_w,
             text_tokens_mask,
-            eps=float(self.pre_fc_norm_embedding.variance_epsilon),
-            plus_one=False,
+            **fused_kwargs,
         )
         return forward_q(cat_fp8, cat_scales)
 
@@ -315,6 +356,8 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
             if self.layers
             else None
         )
+        pending_ar = False
+        num_layers = len(self.layers)
         for i, decoder_layer in enumerate(self.layers):
             layer_attention_inputs = select_attention_inputs_for_layer(
                 inputs, self.kv_cache, i
@@ -324,6 +367,20 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
                 if decoder_layer.layer_type == HybridAttentionType.LINEAR
                 else select_fmha_impl_for_layer(fmha_impl, self.kv_cache, i)
             )
+            if i + 1 < num_layers:
+                next_layer = self.layers[i + 1]
+                next_norm = next_layer.input_layernorm
+                next_consumer = next_layer.self_attn
+            else:
+                next_norm = self.norm
+                next_consumer = None
+            defer_mlp = Qwen3NextDecoderLayer.can_defer_layer_mlp_allreduce(
+                decoder_layer,
+                hidden_states,
+                residual,
+                next_norm,
+                next_consumer,
+            )
             hidden_states, residual = decoder_layer(
                 hidden_states,
                 residual,
@@ -331,7 +388,12 @@ class Qwen3NextMTPModel(CpMtpHiddenHandoff, GptModelBase):
                 kv_cache=self.kv_cache.get_layer_cache(i) if self.kv_cache else None,
                 attention_inputs=layer_attention_inputs,
                 attn_meta=attn_meta,
+                pending_allreduce=pending_ar,
+                defer_mlp_allreduce=defer_mlp,
             )
-        hidden_states, residual = self.norm(hidden_states, residual)
+            pending_ar = defer_mlp
+        hidden_states, residual = Qwen3NextDecoderLayer.apply_norm_or_fused_ar(
+            self.norm, hidden_states, residual, pending_ar
+        )
         self.capture_cp_mtp_hidden(hidden_states)
         return PyModelOutputs(hidden_states)
