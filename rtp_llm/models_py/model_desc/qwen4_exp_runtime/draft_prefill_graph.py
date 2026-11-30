@@ -197,8 +197,6 @@ class _ReplayWorkspace:
         host = self.reference_host.numpy()
         host[0] = lengths
         host[1] = prefixes
-        if transported.is_cuda:
-            self.reference.copy_(self.reference_host, non_blocking=True)
 
         table, pool_size, page_size = state_geometry
         tensors = (
@@ -219,6 +217,7 @@ class _ReplayWorkspace:
                 prepare_replay_metadata,
             )
 
+            self.reference.copy_(self.reference_host, non_blocking=True)
             verdict = prepare_replay_metadata(
                 *tensors, self.reference, self.invalid, **layout
             )
@@ -282,8 +281,8 @@ class DraftPrefillGraphReplay(Mapping):
         transported = anchor.combo_position_ids
         cu = anchor.cu_seqlens_device
         try:
-            stream = (
-                torch.cuda.current_stream(transported.device)
+            stream_handle = (
+                torch.cuda.current_stream(transported.device).cuda_stream
                 if transported.is_cuda
                 else None
             )
@@ -291,7 +290,7 @@ class DraftPrefillGraphReplay(Mapping):
                 transported.dtype,
                 transported.device,
                 tuple(cu.shape),
-                None if stream is None else stream.cuda_stream,
+                stream_handle,
             )
             if self._workspace is None or self._workspace.key != key:
                 self._workspace = _ReplayWorkspace(key)
@@ -311,15 +310,15 @@ class DraftPrefillGraphReplay(Mapping):
         anchor = groups[next(iter(self.impls))]
         lengths, prefixes = workspace.request_lengths(anchor)
         lanes = draft_graph_lanes(anchor, self.token_capacity)
-        padding_started = False
-        for length, prefix in zip(lengths, prefixes):
+        live_rows = 0
+        for row, (length, prefix) in enumerate(zip(lengths, prefixes)):
             if length == 0:
-                padding_started = True
-            elif padding_started or not 1 <= length <= lanes or prefix <= 0:
+                continue
+            if row != live_rows or not 1 <= length <= lanes or prefix <= 0:
                 raise RuntimeError(
                     "QSA draft graph requires positive live prefixes and lengths within request capacity followed by padding"
                 )
-        live_rows = lengths.index(0) if padding_started else len(lengths)
+            live_rows += 1
         # Amortize the NumPy reductions across enough live requests.
         common_end = (
             min(prefixes[row] + lengths[row] for row in range(live_rows))
@@ -337,13 +336,11 @@ class DraftPrefillGraphReplay(Mapping):
                 if common_end
                 else 0
             )
-            for row, (length, prefix) in enumerate(zip(lengths, prefixes)):
-                if not length:
-                    continue
+            for row in range(live_rows):
+                end = prefixes[row] + lengths[row]
                 if compressed:
-                    end = ((prefix + length) // 4 + page_size - 1) // page_size
-                else:
-                    end = (prefix + length + page_size - 1) // page_size
+                    end //= 4
+                end = (end + page_size - 1) // page_size
                 if end > values.shape[1]:
                     raise RuntimeError(
                         "QSA draft graph block table does not cover the visible tail"

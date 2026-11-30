@@ -168,14 +168,11 @@ def _draft_incremental_prefill_geometry(
         prefix + length for prefix, length in zip(host_prefixes, lengths)
     ]
     max_end = max(host_visible_ends)
-    if max_end > torch.iinfo(torch.int32).max:
+    int32_max = torch.iinfo(torch.int32).max
+    if sum(host_visible_ends) > int32_max:
+        field = "positions" if max_end > int32_max else "cumulative KV lengths"
         raise RuntimeError(
-            "qwen4_exp QSA draft incremental prefill positions exceed int32"
-        )
-    if sum(host_visible_ends) > torch.iinfo(torch.int32).max:
-        raise RuntimeError(
-            "qwen4_exp QSA draft incremental prefill cumulative KV lengths "
-            "exceed int32"
+            f"qwen4_exp QSA draft incremental prefill {field} exceed int32"
         )
     cu_kv_seqlens = self.main_inputs.cu_kv_seqlens_device
     if (
@@ -227,7 +224,8 @@ def _draft_incremental_prefill_geometry(
             f"match index_factor={index_factor}: got {actual} values for "
             f"{token_count} tokens"
         )
-    share_rope = not (draft or draft_prefix_reuse) and self.metadata_cache is not None
+    target_prefix_reuse = not (draft or draft_prefix_reuse)
+    share_rope = target_prefix_reuse and self.metadata_cache is not None
     current_cos, current_sin = prefill_current_rope(
         self,
         position_ids,
@@ -344,8 +342,7 @@ def _draft_incremental_prefill_geometry(
     aliased = None
     ring_entries = int(state_pool.shape[1])
     if (
-        not draft
-        and not draft_prefix_reuse
+        target_prefix_reuse
         and device.type == "cuda"
         and not self.main_inputs.is_s_padded
         and state_tokens_per_block == kv_tokens_per_block

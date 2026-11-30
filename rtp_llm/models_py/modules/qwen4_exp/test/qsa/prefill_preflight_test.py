@@ -4,7 +4,6 @@ from unittest.mock import patch
 
 import torch
 
-from rtp_llm.config.qwen4_exp_config import Qwen4ModelConfig
 from rtp_llm.models_py.kernels.cuda.qsa import paged_validation, prefill_validation
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime import prefill_preflight
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.prefill_preflight import (
@@ -74,7 +73,7 @@ class PrefillGeometryScopeTest(unittest.TestCase):
     def test_hook_checks_only_apply_to_eager_qsa(self):
         model = torch.nn.Sequential(torch.nn.Identity())
         model.kv_cache = object()
-        model.config = Qwen4ModelConfig()
+        model.config = SimpleNamespace(is_mtp=False, enable_qwen4_qsa=False)
         attn = PyAttentionInputs()
         attn.is_prefill = True
         inputs = PyModelInputs()
@@ -87,7 +86,7 @@ class PrefillGeometryScopeTest(unittest.TestCase):
         ):
             with prefill_geometry_scope(model, inputs, None) as share:
                 self.assertFalse(share)
-            model.config._qwen4_indexer_head_dim = 128
+            model.config.enable_qwen4_qsa = True
             model.config.is_mtp = True
             with prefill_geometry_scope(model, inputs, None) as share:
                 self.assertFalse(share)

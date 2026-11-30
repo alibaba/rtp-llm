@@ -148,6 +148,11 @@ class StateCacheInputsTest(unittest.TestCase):
                 torch.testing.assert_close(
                     rebound.kv_cache_block_id_device, physical[:1]
                 )
+                other_cache = _CacheGeometry({INDEXER_STATE_TAG: factor})
+                other_view = prepare_state_cache_inputs(
+                    groups, other_cache, workspace=workspace
+                )[INDEXER_STATE_TAG]
+                self.assertIsNot(other_view, rebound)
 
     def test_common_padding_width_and_strided_sources(self):
         for factor in (2, 4, 8):

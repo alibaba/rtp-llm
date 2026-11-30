@@ -78,6 +78,7 @@ def prepare_state_cache_inputs(groups, kv_cache, *, workspace=None) -> Any:
         if binding is not None and binding[2] is kv_cache:
             factor = binding[0][-1]
         else:
+            binding = None
             physical = int(kv_cache.get_seq_size_per_block(tag))
             kernel = int(kv_cache.get_kernel_seq_size_per_block(tag))
             if kernel <= 0 or physical <= 0 or physical % kernel:
@@ -95,7 +96,7 @@ def prepare_state_cache_inputs(groups, kv_cache, *, workspace=None) -> Any:
                 source.device,
                 factor,
             )
-        if binding is not None and binding[0] == layout and binding[2] is kv_cache:
+        if binding is not None and binding[0] == layout:
             view = binding[1]
             table = state_page_table(
                 source,
