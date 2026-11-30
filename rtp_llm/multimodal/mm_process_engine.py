@@ -769,6 +769,7 @@ class MMProcessEngine:
 
         self.mm_part = mm_part
         scheduler = MMScheduler
+        direct_forward = False
         native_streams = vit_config.vit_cpp_streams
         if vit_config.vit_aoti_model or vit_config.vit_aoti_bridge:
             if not (
@@ -797,9 +798,13 @@ class MMProcessEngine:
                 from rtp_llm.multimodal.native_vit.encoder import FixedGridImages
 
                 encoder = FixedGridImages(mm_part, vit_config, device)
-            scheduler = partial(
-                NativeStreamScheduler, streams=native_streams, encoder=encoder
-            )
+            direct_forward = encoder is not None and encoder.workers is not None
+            scheduler_cls = NativeStreamScheduler
+            if direct_forward:
+                from rtp_llm.multimodal.native_vit.scheduler import DirectForwardScheduler
+
+                scheduler_cls = DirectForwardScheduler
+            scheduler = partial(scheduler_cls, streams=native_streams, encoder=encoder)
 
         self._remote_embedding_cache = None
         if vit_config.mm_remote_cache_enable:
@@ -908,6 +913,8 @@ class MMProcessEngine:
 
         try:
             scheduler_args = vit_config.embedding_scheduler_args()
+            if direct_forward:
+                scheduler_args["profile_requested"] = self.profiler.wants_forward_profile
             self._scheduler = scheduler(
                 mm_part=mm_part,
                 device=self.device,

@@ -3,6 +3,8 @@
 #include <torch/custom_class.h>
 #include <torch/csrc/inductor/aoti_runner/model_container_runner_cuda.h>
 
+#include "native_forward.h"
+
 namespace {
 class FixedGridEncoder : public torch::CustomClassHolder {
  public:
@@ -24,6 +26,17 @@ class FixedGridEncoder : public torch::CustomClassHolder {
 }
 
 TORCH_LIBRARY(mi308x_aoti, m) {
+    m.class_<rtp_vit::ForwardResult>("ForwardResult")
+        .def("id", &rtp_vit::ForwardResult::id)
+        .def("wait", &rtp_vit::ForwardResult::wait);
+    m.class_<rtp_vit::FixedGridWorkers>("FixedGridWorkers")
+        .def(torch::init<std::string, int64_t, int64_t, std::vector<at::Tensor>>())
+        .def("start", &rtp_vit::FixedGridWorkers::start)
+        .def("submit", &rtp_vit::FixedGridWorkers::submit)
+        .def("take", &rtp_vit::FixedGridWorkers::take)
+        .def("stop", &rtp_vit::FixedGridWorkers::stop)
+        .def("input_spec", &rtp_vit::FixedGridWorkers::input_spec)
+        .def("encode", &rtp_vit::FixedGridWorkers::encode);
     m.class_<FixedGridEncoder>("FixedGridEncoder")
         .def(torch::init<std::string, int64_t, int64_t>())
         .def("run", &FixedGridEncoder::run);

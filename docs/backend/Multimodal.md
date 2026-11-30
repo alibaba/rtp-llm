@@ -105,8 +105,18 @@ python -m rtp_llm.multimodal.native_vit.export --checkpoint "$CHECKPOINT" --outp
 rtp_llm/multimodal/native_vit/build_encoder_bridge.sh "$ARTIFACT_DIR/rtp_encoder.so"
 ```
 
-Add `--vit_aoti_bridge "$ARTIFACT_DIR/rtp_encoder.so" --vit_aoti_model "$ARTIFACT_DIR/vit.so"`
-to the ViT command. The compiled path accepts one BF16 image grid of
+Add `--vit_aoti_bridge "$ARTIFACT_DIR/rtp_encoder.so" --vit_aoti_model "$ARTIFACT_DIR/vit-external.so"`
+to the ViT command. Deploy the adjacent `vit-external.inputs.json` with the graph.
+The graph binds its read-only inputs to the loaded ATOM tower at startup. Each
+C++ lane dequeues tensors, submits the graph on its HIP stream and records an
+event. RTP publishes embeddings to the cache and completes requests after that
+event. These lanes share one set of weights inside the worker process. Startup
+runs one forward on each worker thread and stream in sequence before advertising
+readiness, so a burst of first requests can use already initialized lanes.
+Previously exported embedded graphs can still use the rebuilt bridge. Old
+bridges use the earlier Python callback path.
+
+The compiled path accepts one BF16 image grid of
 `[1, 40, 18]` per item. Other grids use ATOM eager forward. The two backends
 can produce different BF16 embedding values and feature hashes.
 

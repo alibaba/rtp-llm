@@ -1,12 +1,14 @@
 import gc
 import json
 import os
+import queue
 import sys
 import tempfile
 import threading
 import time
 import weakref
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any, List, Optional
 from unittest import TestCase, main, mock
 
@@ -1194,6 +1196,89 @@ class BuildMultimodalOutputPbTest(TestCase):
         self.assertTrue(pb.HasField("multimodal_embedding"))
         self.assertFalse(pb.HasField("multimodal_pos_id"))
         self.assertEqual(len(pb.multimodal_extra_input), 0)
+
+
+class DirectForwardCompletionTest(TestCase):
+    def setUp(self):
+        from rtp_llm.multimodal.native_vit.scheduler import DirectForwardScheduler
+
+        self.admitted = queue.Queue()
+        self.completed = queue.Queue()
+        pool = SimpleNamespace(
+            submit=lambda key, tensors: self.admitted.put(key),
+            take=self.completed.get,
+            stop=lambda: self.completed.put(None),
+        )
+        self.encoder = SimpleNamespace(
+            workers=pool, supports=lambda *args: True, position=torch.zeros((1, 3))
+        )
+        self.scheduler = DirectForwardScheduler(
+            _FakeMMPart(),
+            streams=2,
+            device="cpu",
+            encoder=self.encoder,
+            profile_requested=lambda: False,
+            max_batch_size=1,
+            batch_wait_ms=0,
+        )
+        self.addCleanup(self.scheduler.close)
+
+    @staticmethod
+    def item():
+        item = _FakeWorkItem(
+            preprocess_result=(torch.ones(1), torch.tensor([[1, 40, 18]]))
+        )
+        item.complete_cache = mock.Mock()
+        return item
+
+    def test_event_precedes_cache_and_close_drains_claimed_job(self):
+        item = self.item()
+        waiting, ready = threading.Event(), threading.Event()
+
+        def wait_for_event():
+            waiting.set()
+            self.assertTrue(ready.wait(3))
+            return [torch.ones(1)]
+
+        with ThreadPoolExecutor(1) as callers:
+            done = callers.submit(self.scheduler.submit_and_wait, [item])
+            key = self.admitted.get(timeout=3)
+            self.completed.put(SimpleNamespace(id=lambda: key, wait=wait_for_event))
+            try:
+                self.assertTrue(waiting.wait(3))
+                self.assertFalse(self.scheduler.close(timeout=0.02))
+                item.complete_cache.assert_not_called()
+                self.assertFalse(done.done())
+            finally:
+                ready.set()
+            done.result(timeout=3)
+        self.assertTrue(self.scheduler.close())
+        item.complete_cache.assert_called_once_with(item.embedding_result)
+
+    def test_failed_job_leaves_other_lane_and_cache_consistent(self):
+        failed, succeeded = self.item(), self.item()
+        with ThreadPoolExecutor(2) as callers:
+            bad = callers.submit(self.scheduler.submit_and_wait, [failed])
+            bad_id = self.admitted.get(timeout=3)
+            good = callers.submit(self.scheduler.submit_and_wait, [succeeded])
+            good_id = self.admitted.get(timeout=3)
+            # Independent lanes may complete in the opposite order.
+            self.completed.put(
+                SimpleNamespace(id=lambda: good_id, wait=lambda: [torch.ones(1)])
+            )
+            self.completed.put(
+                SimpleNamespace(
+                    id=lambda: bad_id,
+                    wait=mock.Mock(side_effect=RuntimeError("native forward failed")),
+                )
+            )
+            good.result(timeout=3)
+            with self.assertRaisesRegex(
+                MMSchedulerExecutionError, "native forward failed"
+            ):
+                bad.result(timeout=3)
+        failed.complete_cache.assert_not_called()
+        succeeded.complete_cache.assert_called_once_with(succeeded.embedding_result)
 
 
 if __name__ == "__main__":

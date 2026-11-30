@@ -99,6 +99,10 @@ def _run_embedding(
     # VIT_EMBEDDING_RT_METRIC, reported in submit_and_wait.
     kmonitor.report(GaugeMetrics.VIT_EMBEDDING_FORWARD_RT_METRIC, route_timer.cost_ms())
 
+    _store_embedding_outputs(items, batch_outputs)
+
+
+def _store_embedding_outputs(items, batch_outputs):
     # A short/long return would silently mis-pair work items with outputs.
     if len(batch_outputs) != len(items):
         raise OutputCountMismatchError(
