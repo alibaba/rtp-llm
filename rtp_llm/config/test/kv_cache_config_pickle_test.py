@@ -82,7 +82,9 @@ class KVCacheConfigPickleTest(TestCase):
         previous = KVCacheConfig.__new__(KVCacheConfig)
         previous.__setstate__((state[0], 25, *state[2:81]))
         self.assertEqual(previous.host_cache_evict_max_pending_bytes, 123)
-        self.assertEqual(previous.__getstate__()[81:83], ("on_demand", 0))
+        restored_state = previous.__getstate__()
+        self.assertEqual(restored_state[81:83], ("on_demand", 0))
+        self.assertEqual(restored_state[83:], KVCacheConfig().__getstate__()[83:])
         self.assertEqual(previous.memory_cache_max_descriptors_per_transfer_batch, 3)
         for version, limits in ((26, (0, 5)), (27, (3, 5, 7)), (28, ())):
             with self.subTest(version=version):
