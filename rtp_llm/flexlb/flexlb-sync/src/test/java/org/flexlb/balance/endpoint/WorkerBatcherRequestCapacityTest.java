@@ -48,12 +48,13 @@ import static org.mockito.Mockito.mock;
 /** The configured limit, real worker publication lock and canonical request ledger together. */
 class WorkerBatcherRequestCapacityTest {
 
-    @Test
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
     @Timeout(10)
-    void detailOnlyNonBatchStatusReopensJustOneHardWaitingSlot() throws Exception {
+    void detailOnlyNonBatchStatusReopensJustOneHardWaitingSlot(boolean pace) throws Exception {
         FlexlbConfig config = productionConfig();
         config.setDispatcher(DispatcherConfig.nonBatch());
-        config.getDispatcher().setPredictivePrefillRefill(true);
+        config.getDispatcher().setPredictivePrefillRefill(pace);
         config.getDispatcher().setMaxInflightPerPrefillWorker(3);
         config.getDispatcher().setMaxWaitingSizePrefillWorker(2);
         config.getScheduler().setDecision(DecisionPolicyConfig.single());

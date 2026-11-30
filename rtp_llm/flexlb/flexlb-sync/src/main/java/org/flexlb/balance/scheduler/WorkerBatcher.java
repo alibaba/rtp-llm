@@ -319,7 +319,8 @@ public final class WorkerBatcher {
         this.queueScheduling = config.isQueue();
         this.singleDecision = config.isSingleDecision();
         var dispatcher = config.getDispatcher();
-        this.dispatchPacer = dispatcher.isPredictivePrefillRefill() && prefillEp.getStatus().getRole() == RoleType.PREFILL
+        boolean directPrefill = !dispatcher.requiresGenerateInput() && prefillEp.getStatus().getRole() == RoleType.PREFILL;
+        this.dispatchPacer = directPrefill && dispatcher.isPredictivePrefillRefill()
                 ? new PrefillDispatchPacer(TimeUnit.MILLISECONDS.toNanos(
                         config.getWorkerRegistry().getHealth().getStatusPollIntervalMs())) : null;
         DecisionPolicyConfig resolvedDecision = queueScheduling
@@ -348,7 +349,7 @@ public final class WorkerBatcher {
                         this::signalQueuedDecodeCapacityAvailable)
                 : PrefillActiveIndex.disabled();
         this.prefillState = new PrefillState(queueLock, activeIndex, System::currentTimeMillis,
-                capacityAvailableSignal, dispatcher.getMaxWaitingSizePrefillWorker(), dispatchPacer != null);
+                capacityAvailableSignal, dispatcher.getMaxWaitingSizePrefillWorker(), directPrefill);
         this.normalStopFailure = new CancellationException(
                 "FlexLB worker scheduling queue stopped: " + key);
         this.stopAcknowledgementFailure = new IllegalStateException(
