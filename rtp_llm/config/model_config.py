@@ -182,6 +182,7 @@ class ModelConfig(CppModelConfig):
         "normalize_lm_head_weight",
         "enable_fp32_lm_head",
         "enable_output_vocab_pruning",
+        "enable_codebook_levels",
         "has_lm_head_bias",
         "tie_word_embeddings",
         "quantization",
@@ -280,6 +281,7 @@ class ModelConfig(CppModelConfig):
         "prefix_projection",
         "reverse_e_h_norm",
         "output_vocab_ids",
+        "output_vocab_groups",
         "output_vocab_padded_size",
     }
 
@@ -796,6 +798,7 @@ class ModelConfig(CppModelConfig):
         self.normalize_lm_head_weight: bool = False
         self.enable_fp32_lm_head: bool = True
         self.enable_output_vocab_pruning: bool = False
+        self.enable_codebook_levels: bool = False
         self.has_lm_head_bias: bool = False
         self.tie_word_embeddings: bool = False
         # Model loading related fields
@@ -1331,8 +1334,10 @@ def build_model_config(
         model_config.enable_fp32_lm_head = model_args.enable_fp32_lm_head
 
     model_config.output_vocab_ids = []
+    model_config.output_vocab_groups = []
     model_config.output_vocab_padded_size = 0
     model_config.enable_output_vocab_pruning = model_args.enable_output_vocab_pruning
+    model_config.enable_codebook_levels = model_args.enable_codebook_levels
 
     # JSON model overrides are applied first; the dedicated operational switch
     # is the final override when it was explicitly supplied by CLI or env.

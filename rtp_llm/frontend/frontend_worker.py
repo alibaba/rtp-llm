@@ -19,6 +19,10 @@ from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.server.misc import format_exception
 from rtp_llm.config.generate_config import GenerateConfig
+from rtp_llm.config.output_vocab_config import (
+    load_output_vocab_config,
+    resolve_primary_eos_token_id,
+)
 from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import TokenizerFactory
 from rtp_llm.ops import ParallelismConfig, SpecialTokens, VitSeparation
@@ -82,6 +86,26 @@ class FrontendWorker:
         self.tokenizer = TokenizerFactory.create(
             model_config.ckpt_path, model_config.tokenizer_path, model_config.model_type
         )
+        self.codebook_mode = False
+        if model_config.enable_codebook_levels:
+            if not model_config.enable_output_vocab_pruning:
+                raise ValueError(
+                    "enable_codebook_levels requires output vocabulary pruning"
+                )
+            # Frontend configs do not load weights/finalize the output vocabulary.
+            # Resolve the same manifest once so text stopping agrees with the engine.
+            eos_token_id = resolve_primary_eos_token_id(
+                self.tokenizer.eos_token_id, model_config.special_tokens.eos_token_id
+            )
+            _, groups = load_output_vocab_config(
+                model_config.ckpt_path,
+                model_config.vocab_size,
+                model_config.input_vocab_size,
+                tokenizer=self.tokenizer.get_real_tokenizer(),
+                extra_token_ids=(eos_token_id,),
+                enable_codebook_levels=model_config.enable_codebook_levels,
+            )
+            self.codebook_mode = bool(groups)
 
         # Create engine_config from config (ports from server_config/distribute_config)
         engine_config = EngineConfig.create(py_env_configs, nccl_comm_config=None)
@@ -108,6 +132,7 @@ class FrontendWorker:
             master_config=py_env_configs.master_config,
             parallelism_config=engine_config.parallelism_config,
             prefill_cp_config=py_env_configs.prefill_cp_config,
+            codebook_mode=self.codebook_mode,
         )
         self.backend_rpc_server_visitor = self.pipeline.backend_rpc_server_visitor
         self.generate_env_config = py_env_configs.generate_env_config

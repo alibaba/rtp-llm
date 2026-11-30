@@ -12,6 +12,7 @@
 #endif
 #include "autil/EnvUtil.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorMetrics.h"
+#include "3rdparty/trt_beam_search/beamSearchLimits.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -20,6 +21,7 @@
 #include "rtp_llm/models_py/bindings/core/Types.h"
 #include "rtp_llm/cpp/config/ModelConfig.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
+#include "rtp_llm/cpp/models/logits_processor/CodebookLogitsProcessor.h"
 #include "rtp_llm/cpp/utils/LinearBlocksUtil.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 
@@ -31,8 +33,6 @@ constexpr int64_t kInitialLogprobsHistoryCapacity = 64;
 }  // namespace
 
 namespace {
-
-constexpr size_t kSmallBeamSearchV1MaxBeamWidth = 8;  // Keep in sync with trt_beam_search kMaxBeamWidthForV1.
 
 std::optional<std::string> validateOutputVocabRequest(GenerateConfig& config, size_t output_vocab_size) {
     if (config.repetition_penalty != 1.0f || config.presence_penalty != 0.0f || config.frequency_penalty != 0.0f) {
@@ -53,10 +53,39 @@ std::optional<std::string> validateOutputVocabRequest(GenerateConfig& config, si
         if (output_vocab_size < max_num_beams) {
             return "output vocabulary size must be at least the maximum beam width";
         }
-        if (config.variable_num_beams.empty() && max_num_beams <= kSmallBeamSearchV1MaxBeamWidth
-            && output_vocab_size <= 2 * max_num_beams) {
-            return "output vocabulary size must be greater than twice the maximum beam width for small-beam search";
+        // Small vocabularies automatically use V2; K >= max beams guarantees enough candidates.
+    }
+    return std::nullopt;
+}
+
+// Group IDs address the compact union vocabulary, never the input embedding table.
+std::optional<std::string>
+validateCodebookRequest(const GenerateConfig& config, const ModelConfig& model_config, bool model_validated) {
+    const auto& groups = model_config.output_vocab_groups;
+    if (groups.empty()) {
+        return std::nullopt;
+    }
+    const auto& ids = model_config.output_vocab_ids;
+    if (!model_validated) {
+        if (auto error =
+                CodebookLogitsProcessor::validateGroups(groups, ids, model_config.special_tokens.eos_token_id)) {
+            return error;
         }
+    }
+    const int levels = static_cast<int>(groups.size());
+    if (config.max_new_tokens != levels) {
+        return "max_new_tokens must equal the number of codebook levels";
+    }
+    size_t input_beams = 1;
+    for (size_t level = 0; level < groups.size(); ++level) {
+        const auto& group        = groups[level];
+        const int   output_beams = config.variable_num_beams.empty() ?
+                                       config.num_beams :
+                                       config.variable_num_beams[std::min(level, config.variable_num_beams.size() - 1)];
+        if (output_beams <= 0 || static_cast<size_t>(output_beams - 1) / input_beams >= group.size()) {
+            return "codebook level has fewer legal candidates than the requested output beams";
+        }
+        input_beams = static_cast<size_t>(output_beams);
     }
     return std::nullopt;
 }
@@ -78,6 +107,7 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     max_seq_len_(model_config.max_seq_len),
     vocab_size_(model_config.vocab_size),
     output_vocab_size_(model_config.output_vocab_ids.size()),
+    is_codebook_(!model_config.output_vocab_groups.empty()),
     stream_cache_resource_(std::make_shared<StreamCacheResource>(
         this, resource_context, input->need_release_resource, input->generate_config->adapter_name)),
     need_release_resource_(input->need_release_resource),
@@ -91,7 +121,27 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     hidden_size_(model_config.hidden_size) {
     RTP_LLM_PROFILE_FUNCTION();
     request_profile_.begin(input->request_id, input->begin_time_us, input->generate_config->global_request_id);
-    stream_async_reserve_ = useStreamAsyncReserveTokens();
+    stream_async_reserve_      = useStreamAsyncReserveTokens();
+    const auto& request_config = *generate_input_->generate_config;
+    const bool  invalid_variable_beams =
+        std::any_of(request_config.variable_num_beams.begin(), request_config.variable_num_beams.end(), [](int width) {
+            return !tensorrt_llm::kernels::isSupportedBeamWidth(width);
+        });
+    // A valid variable schedule overrides the proto3 default fixed width (zero).
+    const bool normalize_fixed_beam =
+        request_config.num_beams == 0 && !request_config.variable_num_beams.empty() && !invalid_variable_beams;
+    const bool invalid_beams =
+        (!tensorrt_llm::kernels::isSupportedBeamWidth(request_config.num_beams) && !normalize_fixed_beam)
+        || invalid_variable_beams;
+    if (invalid_beams || normalize_fixed_beam) {
+        // Do not mutate the caller's config; invalid dimensions must never reach allocation.
+        generate_input_                             = std::make_shared<GenerateInput>(*input);
+        generate_input_->generate_config            = std::make_shared<GenerateConfig>(request_config);
+        generate_input_->generate_config->num_beams = 1;
+        if (invalid_beams) {
+            generate_input_->generate_config->variable_num_beams.clear();
+        }
+    }
     generate_input_->generate_config->validateLogprobs();
     logprobs_content_started_->store(!generate_input_->generate_config->in_think_mode, std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();
@@ -119,7 +169,7 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     }
     complete_token_ids_ = std::make_shared<CompleteTokenIds>(
         init_batch_size, maxBatchSize(), max_seq_len_, model_config.attn_config.tokens_per_block);
-    complete_token_ids_->init(input, extra_reserve_token_num);
+    complete_token_ids_->init(generate_input_, extra_reserve_token_num);
 
     last_output_pos_                 = seqLength();
     last_frontend_metric_output_pos_ = last_output_pos_;
@@ -135,6 +185,13 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     stream_cache_resource_->init(init_batch_size);
 
     setReturnAllProbs(generate_input_->generate_config->return_all_probs);
+
+    if (invalid_beams) {
+        reportError(ErrorCode::INVALID_PARAMS,
+                    "num_beams and every variable_num_beams entry must be between 1 and "
+                        + std::to_string(tensorrt_llm::kernels::kMaxSupportedBeamWidth));
+        return;
+    }
 
     // TorchSpec target hidden-state capture publishes one result per request and cannot be split across chunks.
     const auto chunk_size = runtime_config.fifo_scheduler_config.prefill_chunk_size;
@@ -167,6 +224,14 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
         setChunkSize(static_cast<int>(chunk_size));
     }
 
+    if (!model_config.output_vocab_groups.empty()) {
+        if (auto error =
+                validateCodebookRequest(*generateConfig(), model_config, resource_context.codebook_masks.defined())) {
+            reportError(ErrorCode::INVALID_PARAMS, *error);
+            return;
+        }
+    }
+
     int64_t processor_eos_token_id = special_tokens_.eos_token_id;
     if (output_vocab_size_ > 0) {
         const auto& output_vocab_ids = model_config.output_vocab_ids;
@@ -192,7 +257,16 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                                                                             !resource_context.defer_grammar_to_pp_tail,
                                                                             output_vocab_size_ > 0);
     if (processors_result.ok()) {
-        auto processors                   = std::move(processors_result.value());
+        auto processors = std::move(processors_result.value());
+        if (!model_config.output_vocab_groups.empty()) {
+            if (resource_context.codebook_masks.defined()) {
+                processors.push_back(
+                    std::make_shared<CodebookLogitsProcessor>(resource_context.codebook_masks, init_batch_size));
+            } else {
+                processors.push_back(std::make_shared<CodebookLogitsProcessor>(
+                    model_config.output_vocab_groups, output_vocab_size_, init_batch_size));
+            }
+        }
         sampling_state_.logits_processors = std::move(processors);
     } else {
         const auto& err = processors_result.status();
@@ -1524,7 +1598,11 @@ bool GenerateStream::needFinishBySPTokens() {
 
     if (seqLength() >= generate_input_->generate_config->min_new_tokens + inputLength()) {
         matchEosToken();
-        matchStopWordsList();
+        // Codebook tokens are fixed-level IDs, even when they match configured stop words.
+        // EOS is excluded from each level; length and sequence-capacity limits still apply.
+        if (!is_codebook_) {
+            matchStopWordsList();
+        }
     }
 
     // check if all batch finished

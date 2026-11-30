@@ -1,7 +1,14 @@
 import unittest
+from tempfile import TemporaryDirectory
 
-from rtp_llm.config.model_config import ModelConfig, apply_layer_num_override
-from rtp_llm.ops import HiddenStateCaptureDtype
+from rtp_llm.config.kv_cache_config import KVCacheConfig
+from rtp_llm.config.model_args import ModelArgs
+from rtp_llm.config.model_config import (
+    ModelConfig,
+    apply_layer_num_override,
+    build_model_config,
+)
+from rtp_llm.ops import HiddenStateCaptureDtype, ProfilingDebugLoggingConfig
 
 
 class ModelConfigOverrideTest(unittest.TestCase):
@@ -14,6 +21,21 @@ class ModelConfigOverrideTest(unittest.TestCase):
         self.assertEqual(
             self.config.hidden_state_capture_dtype, HiddenStateCaptureDtype.BF16
         )
+
+    def test_codebook_levels_propagate_from_model_args(self) -> None:
+        args = ModelArgs()
+        self.assertFalse(args.enable_codebook_levels)
+        self.assertFalse(self.config.enable_codebook_levels)
+        with TemporaryDirectory() as checkpoint_path:
+            args.ckpt_path = args.tokenizer_path = checkpoint_path
+            args.enable_output_vocab_pruning = True
+            for enabled in (True, False):
+                args.enable_codebook_levels = enabled
+                build_model_config(
+                    self.config, args, KVCacheConfig(), ProfilingDebugLoggingConfig()
+                )
+                self.assertEqual(self.config.enable_codebook_levels, enabled)
+                self.assertTrue(self.config.enable_output_vocab_pruning)
 
     def test_capture_override_preserves_layer_order(self) -> None:
         self.config.apply_override_args(

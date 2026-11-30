@@ -23,7 +23,10 @@ from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.config.grammar_tokenizer_info import build_grammar_tokenizer_info_json
 from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.config.output_vocab_config import load_output_vocab_ids
+from rtp_llm.config.output_vocab_config import (
+    load_output_vocab_config,
+    resolve_primary_eos_token_id,
+)
 from rtp_llm.config.py_config_modules import ResidentWeightsConfig, VitConfig
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import (
     BaseTokenizer,
@@ -575,11 +578,9 @@ class BaseModel(object):
         self._fill_tokenizer_special_tokens()
 
     def _fill_tokenizer_special_tokens(self) -> None:
-        eos_token_id = self.tokenizer.eos_token_id
-        if isinstance(eos_token_id, (list, tuple)):
-            eos_token_id = eos_token_id[0] if eos_token_id else None
-        if eos_token_id is not None:
-            self.model_config.special_tokens.eos_token_id = int(eos_token_id)
+        self.model_config.special_tokens.eos_token_id = resolve_primary_eos_token_id(
+            self.tokenizer.eos_token_id, self.model_config.special_tokens.eos_token_id
+        )
 
     def build_grammar_tokenizer_info(self) -> str:
         # Grammar tokenizer metadata is a startup-time compatibility contract, not
@@ -620,22 +621,32 @@ class BaseModel(object):
         return ids
 
     def _finalize_output_vocab_config(self) -> None:
+        self.model_config.output_vocab_ids = []
+        self.model_config.output_vocab_groups = []
+        self.model_config.output_vocab_padded_size = 0
         if not self.model_config.enable_output_vocab_pruning:
-            self.model_config.output_vocab_ids = []
-            self.model_config.output_vocab_padded_size = 0
+            if self.model_config.enable_codebook_levels:
+                raise ValueError(
+                    "enable_codebook_levels requires output vocabulary pruning"
+                )
             return
-        if not self.model_config.has_lm_head:
-            raise ValueError("output vocabulary pruning requires a model LM head")
 
         eos_token_id = self.model_config.special_tokens.eos_token_id
-        output_vocab_ids = load_output_vocab_ids(
+        output_vocab_ids, output_vocab_groups = load_output_vocab_config(
             self.model_config.ckpt_path,
             self.model_config.vocab_size,
             self.model_config.input_vocab_size,
             tokenizer=self.tokenizer.get_real_tokenizer(),
             extra_token_ids=(eos_token_id,),
+            enable_codebook_levels=self.model_config.enable_codebook_levels,
         )
+        if not output_vocab_ids:
+            self.model_config.enable_output_vocab_pruning = False
+            return
+        if not self.model_config.has_lm_head:
+            raise ValueError("output vocabulary pruning requires a model LM head")
         self.model_config.output_vocab_ids = output_vocab_ids
+        self.model_config.output_vocab_groups = output_vocab_groups
 
         is_distributed = (
             self.parallelism_config.tp_size > 1
