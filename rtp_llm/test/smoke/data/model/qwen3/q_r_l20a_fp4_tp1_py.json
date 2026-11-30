@@ -24,7 +24,7 @@
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "Certainly! Here are several thoughtful, open-ended questions on",
+                            "content": "Certainly! Here are several thoughtful and practical questions focused on",
                             "partial": false
                         },
                         "finish_reason": "length"
@@ -34,6 +34,19 @@
                     "prompt_tokens": 16,
                     "total_tokens": 27,
                     "completion_tokens": 11
+                },
+                "model": "",
+                "aux_info": {
+                    "iter_count": 11,
+                    "input_len": 16,
+                    "output_len": 11,
+                    "step_output_len": 11,
+                    "pd_sep": false,
+                    "reuse_len": 0,
+                    "local_reuse_len": 0,
+                    "remote_reuse_len": 0,
+                    "memory_reuse_len": 0,
+                    "multimodal_lengths": {}
                 }
             }
         }
