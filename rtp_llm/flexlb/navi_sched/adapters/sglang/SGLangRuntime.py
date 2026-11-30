@@ -141,23 +141,29 @@ class SGLangRuntime:
             return
         values = dict(self.snapshot["scheduler"])
         request_ids = set(self.snapshot.get("scheduler_request_ids", ()))
-        for state in self._batches.values():
+        covered = []
+        for batch_id, state in self._batches.items():
             state.scheduler_seen.update(
                 request_id
                 for request_id in state.native.request_ids
                 if "navi_sched_" + str(request_id) in request_ids
             )
             state.scheduler_seen.update(state.stats)
-            if state.scheduler_seen != set(state.native.request_ids):
+            expected = set(state.native.request_ids)
+            observed = state.scheduler_seen & expected
+            if not observed:
+                continue
+            if observed != expected:
                 # The core keeps the complete native batch in its workload until
                 # all of that batch is represented by the scheduler snapshot.
                 self.snapshot["agent_workload_deferred_reason"] = (
-                    "native batch is still being prepared"
+                    "native batch is partially represented by the scheduler"
                 )
                 return
+            covered.append(int(batch_id))
         self.snapshot["agent_workload_deferred_reason"] = ""
-        values["covered_native_batch_ids"] = [int(key) for key in self._batches]
-        if admitted is not None:
+        values["covered_native_batch_ids"] = covered
+        if admitted is not None and int(admitted.native.batch_id) in covered:
             native = admitted.native
             values.update(
                 admitted_schedule_batch_id=int(native.schedule_batch_id),

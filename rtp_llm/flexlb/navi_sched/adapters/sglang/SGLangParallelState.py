@@ -1,5 +1,42 @@
 from __future__ import annotations
 
+PREFILL_FIELDS = (
+    "prefill_request_count",
+    "context_token_count",
+    "token_count",
+    "token_square_sum",
+    "context_remaining_prefill_token_product_sum",
+)
+
+
+def capacity_snapshot(max_running, running_count, running_prefill, waiting):
+    max_running = max(max_running, running_count)
+    available = max_running - running_count
+    inside = dict(running_prefill)
+    outside = dict.fromkeys(PREFILL_FIELDS, 0)
+    for index, (hit, miss) in enumerate(waiting):
+        target = inside if index < available else outside
+        for field, value in zip(
+            PREFILL_FIELDS, (int(miss > 0), hit, miss, miss * miss, hit * miss)
+        ):
+            target[field] += value
+    result = {
+        "max_running_request_count": max_running,
+        "running_capacity_slot_count": running_count + min(available, len(waiting)),
+    }
+    for prefix, values in [
+        ("running_capacity_", inside),
+        ("waiting_capacity_", outside),
+    ]:
+        for field, value in values.items():
+            suffix = (
+                field
+                if field.startswith(("prefill_", "context_remaining"))
+                else "prefill_" + field
+            )
+            result[prefix + suffix] = value
+    return result
+
 
 class SGLangParallelState:
     """Keep attention-DP state separate while reporting one serving node."""
@@ -10,6 +47,7 @@ class SGLangParallelState:
         self.size = size
         self.policies = {}
         self.workloads = {}
+        self.workload_capacity = {}
         self.request_ids = {}
         self.caches = {rank: [set(), set(), set()] for rank in range(size)}
         self.pending = {}
@@ -93,12 +131,16 @@ class SGLangParallelState:
             for items in (sorted(new - old), sorted(old - new))
         ]
 
-    def workload(self, rank, values, request_ids):
+    def workload(self, rank, values, request_ids, capacity=None):
         self._rank(rank)
         if len(request_ids) != len(set(request_ids)):
             raise ValueError("duplicate scheduler request IDs")
         self.workloads[rank] = dict(values)
         self.request_ids[rank] = set(request_ids)
+        if capacity is not None:
+            self.workload_capacity[rank] = capacity
+        else:
+            self.workload_capacity.pop(rank, None)
         result = {}
         for snapshot in self.workloads.values():
             for name, value in snapshot.items():
@@ -110,6 +152,26 @@ class SGLangParallelState:
                     result[name] = result.get(name, False) or value
                 elif isinstance(value, list):
                     result[name] = sorted(set(result.get(name, ())) | set(value))
+        if len(self.workload_capacity) == len(self.workloads):
+            # Native admission has one capacity pool for this serving node.
+            # Split the combined queue against that pool, not each rank's limit.
+            running = {
+                field: sum(c["running"][field] for c in self.workload_capacity.values())
+                for field in PREFILL_FIELDS
+            }
+            waiting = [
+                row
+                for rank in sorted(self.workload_capacity)
+                for row in self.workload_capacity[rank]["waiting"]
+            ]
+            result.update(
+                capacity_snapshot(
+                    result["max_running_request_count"],
+                    result["running_request_count"],
+                    running,
+                    waiting,
+                )
+            )
         return result, sorted(set().union(*self.request_ids.values()))
 
     def reserve_rank(self, rid, hashes, token_count, requested_rank=None):
@@ -203,7 +265,9 @@ class SGLangParallelState:
                 return []
             return [{"kind": "cache_ready", "values": delta}]
         if kind == "workload":
-            values, ids = self.workload(rank, message["values"], message["request_ids"])
+            values, ids = self.workload(
+                rank, message["values"], message["request_ids"], message.get("capacity")
+            )
             return (
                 []
                 if self.policy is None

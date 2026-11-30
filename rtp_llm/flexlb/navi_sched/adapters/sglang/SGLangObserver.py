@@ -8,6 +8,7 @@ import time
 import msgspec
 
 from .SGLangCache import SGLangCacheState
+from .SGLangParallelState import PREFILL_FIELDS, capacity_snapshot
 
 
 class SGLangState(msgspec.Struct, tag=True, kw_only=True, array_like=True):
@@ -15,6 +16,10 @@ class SGLangState(msgspec.Struct, tag=True, kw_only=True, array_like=True):
 
 
 def workload_snapshot(scheduler, batch=None, prefill_started=None):
+    return workload_report(scheduler, batch, prefill_started)[0]
+
+
+def workload_report(scheduler, batch=None, prefill_started=None):
     running = {
         req.rid: req for req in scheduler.running_batch.reqs if not req.finished()
     }
@@ -36,6 +41,7 @@ def workload_snapshot(scheduler, batch=None, prefill_started=None):
     def contributions(requests, *, waiting_for_prefill=False):
         context = tokens = squares = products = prefill = 0
         decode_count = decode_generated = decode_remaining = prompt_tokens = 0
+        rows = []
         for req in requests:
             prompt = len(req.origin_input_ids)
             generated = len(req.output_ids)
@@ -44,6 +50,7 @@ def workload_snapshot(scheduler, batch=None, prefill_started=None):
                 sequence_length = prompt + generated
                 hit = min(sequence_length, req.prefix_len)
                 miss = max(0, sequence_length - hit)
+                rows.append((hit, miss))
                 prefill += int(miss > 0)
                 context += hit
                 tokens += miss
@@ -65,6 +72,7 @@ def workload_snapshot(scheduler, batch=None, prefill_started=None):
             "decode_generated": decode_generated,
             "decode_remaining": decode_remaining,
             "prompt_tokens": prompt_tokens,
+            "rows": rows,
         }
 
     run = contributions(running.values())
@@ -93,20 +101,18 @@ def workload_snapshot(scheduler, batch=None, prefill_started=None):
         "admitted_pending_cache_tracked": False,
         "admitted_request_ids": [],
     }
-    for suffix in (
-        "prefill_request_count",
-        "context_token_count",
-        "token_count",
-        "token_square_sum",
-        "context_remaining_prefill_token_product_sum",
-    ):
-        name = (
-            suffix
-            if suffix.startswith("prefill_") or suffix.startswith("context_remaining")
-            else "prefill_" + suffix
+    capacity = {
+        "running": {field: run[field] for field in PREFILL_FIELDS},
+        "waiting": wait["rows"],
+    }
+    result.update(
+        capacity_snapshot(
+            scheduler.max_running_requests,
+            len(running),
+            capacity["running"],
+            capacity["waiting"],
         )
-        result["running_capacity_" + name] = run[suffix]
-        result["waiting_capacity_" + name] = wait[suffix]
+    )
     result.update(
         {
             "remaining_prefill_request_count": run["prefill_request_count"]
@@ -131,7 +137,7 @@ def workload_snapshot(scheduler, batch=None, prefill_started=None):
             + wait["context_remaining_prefill_token_product_sum"],
         }
     )
-    return result
+    return result, capacity
 
 
 class SGLangObserver:
@@ -354,12 +360,12 @@ class SGLangObserver:
         if self.scheduler.chunked_req is not None:
             requests.append(self.scheduler.chunked_req)
         requests = [req for req in requests if not req.finished()]
+        values, capacity = workload_report(self.scheduler, batch, self.prefill_started)
         self.send(
             {
                 "kind": "workload",
-                "values": workload_snapshot(
-                    self.scheduler, batch, self.prefill_started
-                ),
+                "values": values,
+                "capacity": capacity,
                 "request_ids": sorted({req.rid for req in requests}),
             }
         )

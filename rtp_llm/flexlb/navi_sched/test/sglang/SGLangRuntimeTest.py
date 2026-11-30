@@ -11,6 +11,11 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 class _Bridge:
     def __init__(self):
         self.events = []
+        self.workloads = []
+
+    def report_workload(self, **values):
+        self.workloads.append(values)
+        return True
 
     def finish_batch(self, handle, stats):
         self.events.append(("prefill", stats))
@@ -60,6 +65,83 @@ class SGLangAgentPortTest(unittest.TestCase):
 
 
 class SGLangRuntimeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_unseen_batch_keeps_native_reservation_without_blocking_reports(self):
+        with patch.object(
+            SGLangConfig, "from_env", return_value=SGLangConfig("worker", "master")
+        ):
+            runtime = SGLangRuntime(
+                SimpleNamespace(abort_request=lambda rid: None), None
+            )
+        runtime.bridge = _Bridge()
+        runtime.snapshot["scheduler"] = {
+            "request_count": 1,
+            "admitted_local_batch_id": 0,
+        }
+        runtime.snapshot["scheduler_request_ids"] = ["navi_sched_7"]
+        for batch_id, request_id in [(1, 7), (2, 8)]:
+            native = SimpleNamespace(
+                batch_id=batch_id,
+                schedule_batch_id=batch_id,
+                request_ids=[request_id],
+                pending_cache_tracked=False,
+            )
+            runtime._batches[batch_id] = _ForwardBatch(
+                native, object(), remaining={request_id}
+            )
+        try:
+            runtime._report_workload(admitted=runtime._batches[2])
+            self.assertEqual(
+                runtime.bridge.workloads[0]["covered_native_batch_ids"], [1]
+            )
+            self.assertEqual(runtime.bridge.workloads[0]["admitted_local_batch_id"], 0)
+            self.assertTrue(runtime.snapshot["agent_workload_accepted"])
+        finally:
+            runtime.close()
+
+    async def test_partially_observed_batch_is_not_handed_off(self):
+        with patch.object(
+            SGLangConfig, "from_env", return_value=SGLangConfig("worker", "master")
+        ):
+            runtime = SGLangRuntime(
+                SimpleNamespace(abort_request=lambda rid: None), None
+            )
+        runtime.bridge = _Bridge()
+        runtime.snapshot["scheduler"] = {"request_count": 1}
+        runtime.snapshot["scheduler_request_ids"] = ["navi_sched_7"]
+        native = SimpleNamespace(batch_id=1, request_ids=[7, 8])
+        runtime._batches[1] = _ForwardBatch(native, object(), remaining={7, 8})
+        try:
+            runtime._report_workload()
+            self.assertEqual(runtime.bridge.workloads, [])
+            runtime.snapshot["scheduler_request_ids"].append("navi_sched_8")
+            runtime._report_workload()
+            self.assertEqual(
+                runtime.bridge.workloads[0]["covered_native_batch_ids"], [1]
+            )
+        finally:
+            runtime.close()
+
+    async def test_cancelled_seen_request_does_not_block_remaining_batch(self):
+        with patch.object(
+            SGLangConfig, "from_env", return_value=SGLangConfig("worker", "master")
+        ):
+            runtime = SGLangRuntime(
+                SimpleNamespace(abort_request=lambda rid: None), None
+            )
+        runtime.bridge = _Bridge()
+        runtime.snapshot["scheduler"] = {"request_count": 1}
+        runtime.snapshot["scheduler_request_ids"] = ["navi_sched_8"]
+        native = SimpleNamespace(batch_id=1, request_ids=[8])
+        state = _ForwardBatch(native, object(), remaining={8}, scheduler_seen={7})
+        runtime._batches[1] = state
+        try:
+            runtime._report_workload()
+            self.assertEqual(
+                runtime.bridge.workloads[0]["covered_native_batch_ids"], [1]
+            )
+        finally:
+            runtime.close()
+
     async def test_first_token_finishes_prefill_and_last_frame_finishes_response(self):
         aborted = []
 

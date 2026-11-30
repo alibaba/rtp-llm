@@ -1,6 +1,10 @@
 import unittest
 
-from navi_sched.adapters.sglang.SGLangParallelState import SGLangParallelState
+from navi_sched.adapters.sglang.SGLangParallelState import (
+    PREFILL_FIELDS,
+    SGLangParallelState,
+    capacity_snapshot,
+)
 
 
 def policy(**kwargs):
@@ -10,11 +14,50 @@ def policy(**kwargs):
         linear_step=1,
         hybrid_tail_required=True,
         latency_fingerprint="same",
-        **kwargs
+        **kwargs,
     )
 
 
 class SGLangParallelStateTest(unittest.TestCase):
+    def test_capacity_split_preserves_all_waiting_moments(self):
+        running = dict(zip(PREFILL_FIELDS, (1, 3, 5, 25, 15)))
+        waiting = [(2, 0), (3, 7), (5, 11)]
+        for limit in (1, 2, 3, 4, 8):
+            with self.subTest(limit=limit):
+                values = capacity_snapshot(limit, 1, running, waiting)
+                self.assertEqual(values["running_capacity_slot_count"], min(4, limit))
+                expected = (3, 13, 23, 195, 91)
+                for field, total in zip(PREFILL_FIELDS, expected):
+                    suffix = (
+                        field
+                        if field.startswith(("prefill_", "context_remaining"))
+                        else "prefill_" + field
+                    )
+                    self.assertEqual(
+                        values["running_capacity_" + suffix]
+                        + values["waiting_capacity_" + suffix],
+                        total,
+                    )
+
+    def test_empty_rank_capacity_replaces_previous_overflow(self):
+        state = SGLangParallelState(2)
+        running = dict.fromkeys(PREFILL_FIELDS, 0)
+        capacity = {"running": running, "waiting": [(2, 7), (3, 11)]}
+        values = {"max_running_request_count": 1, "running_request_count": 0}
+        values.update(capacity_snapshot(1, 0, running, capacity["waiting"]))
+        state.workload(0, values, ["a", "b"], capacity)
+        idle = {"max_running_request_count": 1, "running_request_count": 0}
+        idle.update(capacity_snapshot(1, 0, running, []))
+        combined, ids = state.workload(1, idle, [], {"running": running, "waiting": []})
+        self.assertEqual(combined["running_capacity_slot_count"], 2)
+        self.assertEqual(combined["waiting_capacity_prefill_request_count"], 0)
+        self.assertEqual(combined["running_capacity_prefill_token_square_sum"], 170)
+        self.assertEqual(ids, ["a", "b"])
+        combined, ids = state.workload(0, idle, [], {"running": running, "waiting": []})
+        self.assertEqual(combined["running_capacity_slot_count"], 0)
+        self.assertEqual(combined["running_capacity_prefill_token_count"], 0)
+        self.assertEqual(ids, [])
+
     def state(self):
         state = SGLangParallelState(2)
         self.assertIsNone(state.ready(0, policy()))
