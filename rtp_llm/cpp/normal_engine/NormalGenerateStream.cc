@@ -177,18 +177,19 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             generate_output.prompt_logits = update_info.prompt_logits;
         }
 
-        generate_output.finished = isSubGenerateDoneWithoutLock(i);
+        generate_output.finished           = isSubGenerateDoneWithoutLock(i);
+        generate_output.aux_info.input_len = generate_input_->promptLength();
+        // TODO(xinfei.sxf) 提前结束的query，output len要设置正确
+        generate_output.aux_info.output_len      = seqLength() - generate_input_->inputLength();
+        generate_output.aux_info.step_output_len = output_len;
+        generate_output.aux_info.reuse_len       = initial_reuse_length_;
+        generate_output.aux_info.cache_timing    = streamCacheResource().cacheTiming();
+        generate_output.aux_info.prefill_batch   = prefill_batch_;
         if (generate_input_->generate_config->aux_info) {
-            generate_output.aux_info.iter_count   = iter_count_;
             generate_output.aux_info.cost_time_us = autil::TimeUtility::currentTimeInMicroSeconds() - begin_time_us_;
             generate_output.aux_info.first_token_cost_time_us = complete_token_ids_->firstTokenLatencyUs();
             generate_output.aux_info.wait_time_us             = wait_time_us_;
-            generate_output.aux_info.input_len                = generate_input_->promptLength();
             generate_output.aux_info.prefix_len               = generate_input_->prefix_length;
-            // TODO(xinfei.sxf) 提前结束的query，output len要设置正确
-            generate_output.aux_info.output_len       = seqLength() - generate_input_->inputLength();
-            generate_output.aux_info.step_output_len  = output_len;
-            generate_output.aux_info.reuse_len        = initial_reuse_length_;
             generate_output.aux_info.pd_sep           = queryPdSep();
             generate_output.aux_info.local_reuse_len  = local_reuse_length_;
             generate_output.aux_info.remote_reuse_len = remote_reuse_length_;
@@ -345,25 +346,17 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
         }
     }
 
-    bool pd_sep_first_token = queryPdSep();
-    bool need_update        = pd_sep_first_token || isStreaming() || finished_;
-    if (!need_update) {
-        return;
+    const bool publish      = queryPdSep() || isStreaming() || finished_;
+    const bool prefill_only = update_info.num_new_tokens == 0 && generateConfig()->isPrefillOnly();
+    if (publish && (seqLength() != last_output_pos_ || prefill_only)) {
+        RTP_LLM_LOG_DEBUG("stream [%s] enqueue generate output", streamLogTag().c_str());
+        enqueueGenerateOutput(prepareGenerateOutput(update_info));
+        if (!hasErrorWithoutLock()) {
+            last_output_pos_ = seqLength();
+        }
     }
-
-    if (seqLength() - last_output_pos_ == 0
-        && !(update_info.num_new_tokens == 0 && generate_input_->generate_config->isPrefillOnly())) {
-        return;
-    }
-
-    RTP_LLM_LOG_DEBUG("stream [%s] enqueue generate output", streamLogTag().c_str());
-    enqueueGenerateOutput(prepareGenerateOutput(update_info));
-
-    if (hasErrorWithoutLock()) {
-        return;
-    }
-
-    last_output_pos_ = seqLength();
+    // A step can finish without publishing a frame (e.g. non-streaming generation).
+    prefill_batch_.reset();
 }
 
 GenerationPrefillCudaGraphStatus NormalGenerateStream::generationPrefillCudaGraphStatus() const {

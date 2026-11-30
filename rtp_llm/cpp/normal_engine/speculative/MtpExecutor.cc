@@ -1331,8 +1331,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
 
 void MtpExecutor::collectPrefillMetrics(const StreamGroups&  stream_groups,
                                         MtpMetricsCollector& metrics_collector,
-                                        int64_t              schedule_time_us,
-                                        int64_t              model_forward_us) {
+                                        int64_t              schedule_time_us) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(collect_metrics)");
     auto& executor_collector = metrics_collector.executor_collector;
     auto& tps_collector      = metrics_collector.tps_collector;
@@ -1344,11 +1343,10 @@ void MtpExecutor::collectPrefillMetrics(const StreamGroups&  stream_groups,
     executor_collector.context_batch_size_when_has_context = executor_collector.context_batch_size;
     executor_collector.execute_token_size_when_has_context = executor_collector.execute_token_size;
     executor_collector.max_seq_len_when_has_context        = executor_collector.max_seq_len;
-    executor_collector.model_forward_us += model_forward_us;
 
     int64_t tps_execute_time_us = autil::TimeUtility::currentTimeInMicroSeconds() - schedule_time_us;
     if (tps_execute_time_us <= 0) {
-        tps_execute_time_us = model_forward_us;
+        tps_execute_time_us = executor_collector.model_forward_us;
     }
 
     tps_collector.addTokenSize(stream_groups.contextExecuteTokenSize(),
@@ -1437,7 +1435,6 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     torch::Tensor                      draft_probs;
     torch::Tensor                      draft_token_ids;
     speculative::FastTopKSamplerOutput fast_topk_sampler_output;
-    int64_t                            model_forward_us = 0;
     bool                               target_only      = false;
 
     {
@@ -1535,13 +1532,16 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         }
         model_output = std::move(model_->forward(model_input));
         maybeOverrideLastHiddenWithMtpBuffer(model_output, *model_, cp_enabled ? -1 : model_input.combo_tokens.numel());
-        model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+        executor_collector.model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
     if (target_only && !is_dspark_
         && canEarlyReturnTargetOnlyPrefill(parallelism_config_.dp_size, enable_ffn_disaggregate_)) {
+        if (isTpRank0()) {
+            batch_stream_processor_->recordPrefillBatch(stream_groups, executor_collector);
+        }
         if (metrics_reporter_) {
-            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
+            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us);
         }
         cudaSyncAndCheck();
         releaseAllModelBuffers();
@@ -1648,7 +1648,11 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         } else {
             draft_model_output = std::move(forwardModel(draft_model_.get(), model_input, ModelInputsModelRole::DRAFT));
         }
-        model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+        executor_collector.model_forward_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+    }
+
+    if (isTpRank0()) {
+        batch_stream_processor_->recordPrefillBatch(stream_groups, executor_collector);
     }
 
     const bool dspark_cache_store_ok = finishDSparkPrefillCachePublication(model_input, streams);
@@ -1665,7 +1669,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     if (auto deferred_capture_error = model_->takeDeferredHiddenStateCaptureError();
         deferred_capture_error.has_value()) {
         if (metrics_reporter_) {
-            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
+            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us);
         }
         cudaSyncAndCheck();
         releaseAllModelBuffers();
@@ -1679,7 +1683,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 
     if (target_only) {
         if (metrics_reporter_) {
-            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
+            collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us);
         }
         cudaSyncAndCheck();
         releaseAllModelBuffers();
@@ -1718,7 +1722,7 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 
     // collect metrics
     if (metrics_reporter_) {
-        collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
+        collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us);
     }
 
     // dispatch

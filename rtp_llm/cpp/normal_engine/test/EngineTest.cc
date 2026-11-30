@@ -39,6 +39,142 @@ class NormalEngineTest: public DeviceTestBase {
 public:
 };
 
+TEST(PrefillTimeFormulaTest, CompilesRawExpressionWithBatchAndItemScopes) {
+    const std::vector<PrefillTimeFormula::Item> items{{1100, 100}, {2200, 200}};
+    for (const auto& [expression, expected] : std::vector<std::pair<std::string, double>>{
+             {"0.00855*sum(computeTokens) + 1.89e-7*sum(computeTokens)*sum(computeTokens)", 27.351},
+             {"sum(computeTokens^2)", 5'000'000},
+             {"param(base, 1+2)*batchSize + maxComputeTokens", 2006},
+             {"-2^2 + 2^3^2 + min(abs(-2), sqrt(9))", 518},
+             {"sum(sum(computeTokens))", 3000}}) {
+        auto formula = PrefillTimeFormula::parse(expression);
+        ASSERT_TRUE(formula) << expression;
+        EXPECT_DOUBLE_EQ(formula->predictMs(items), expected) << expression;
+    }
+    for (const char* invalid : {"1+", "pow(2)", "sum(batchSize)", "unknown", "param(x,1)+param(x,2)"}) {
+        EXPECT_FALSE(PrefillTimeFormula::parse(invalid)) << invalid;
+    }
+}
+
+TEST_F(NormalEngineTest, ProcessFormulaUsesActualPrefillBatch) {
+    autil::EnvGuard formula("RTP_LLM_PREFILL_FORMULA",
+                            "0.00855*sum(computeTokens) + 0.000000189*sum(computeTokens)*sum(computeTokens)");
+    CustomConfig    config;
+    config.role_type       = RoleType::PREFILL;
+    auto            engine = createMockEngine(config, false);
+    autil::EnvGuard changed_after_start("RTP_LLM_PREFILL_FORMULA", "batchSize");
+    auto            input            = std::make_shared<GenerateInput>();
+    input->input_ids                 = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+    input->generate_config           = std::make_shared<GenerateConfig>();
+    input->generate_config->aux_info = false;
+    auto first                       = engine->makeStream(input);
+    auto second                      = engine->makeStream(input);
+    first->setReuseLength(2);
+    std::list<GenerateStreamPtr> batch{first, second};
+    auto&                        processor = *static_cast<NormalExecutor&>(*engine->executor_).batch_stream_processor_;
+    RtpLLMExecutorMetricsCollector metrics;
+    metrics.model_forward_us = 1250;
+    processor.recordPrefillBatch(StreamGroups(batch), metrics);
+    EXPECT_DOUBLE_EQ(metrics.prefill_predicted_ms, 0.00855 * 6 + 0.000000189 * 6 * 6);
+    const auto shared = first->prefill_batch_;
+    ASSERT_TRUE(shared);
+    EXPECT_EQ(shared->batch_size, 2);
+    processor.recordPrefillBatch(StreamGroups({first}), metrics);
+    EXPECT_DOUBLE_EQ(metrics.prefill_predicted_ms, 0.00855 * 2 + 0.000000189 * 2 * 2);
+    const auto single_batch = first->prefill_batch_;
+    ASSERT_TRUE(single_batch);
+    EXPECT_GT(single_batch->batch_id, shared->batch_id);
+    EXPECT_EQ(single_batch->batch_size, 1);
+    ASSERT_TRUE(second->prefill_batch_);
+    EXPECT_EQ(second->prefill_batch_->batch_id, shared->batch_id);
+
+    RtpLLMExecutorMetricsCollector alignment;
+    second->setIsFakeStream(true);
+    processor.recordPrefillBatch(StreamGroups(batch), alignment);
+    EXPECT_LT(alignment.prefill_predicted_ms, 0);
+    EXPECT_EQ(first->prefill_batch_->batch_id, single_batch->batch_id);
+
+    input->generate_config->max_new_tokens = 1;
+    auto single                            = engine->enqueue(input);
+    ASSERT_TRUE(engine->step().ok());
+    auto frame = single->nextOutput(1000);
+    ASSERT_TRUE(frame.ok()) << frame.status().ToString();
+    ASSERT_EQ(frame.value().generate_outputs.size(), 1u);
+    const auto& info = frame.value().generate_outputs.front().aux_info.prefill_batch;
+    ASSERT_TRUE(info);
+    EXPECT_EQ(info->batch_size, 1);
+    EXPECT_EQ(info->computeTokens(), 4);
+    EXPECT_GT(info->actual_ms, 0);
+    ASSERT_TRUE(info->predicted_ms);
+    EXPECT_DOUBLE_EQ(*info->predicted_ms, 0.00855 * 4 + 0.000000189 * 4 * 4);
+}
+
+TEST_F(NormalEngineTest, PrefillBatchSnapshotPrecedesSingleTokenOutput) {
+    CustomConfig config;
+    config.role_type   = RoleType::PREFILL;
+    int64_t request_id = 0;
+    for (bool install_formula : {false, true}) {
+        SCOPED_TRACE(install_formula);
+        autil::EnvGuard formula(
+            "RTP_LLM_PREFILL_FORMULA",
+            install_formula ? "0.00855*sum(computeTokens) + 0.000000189*sum(computeTokens)*sum(computeTokens)" : "");
+        auto engine = createMockEngine(config, false);
+        engine->metrics_reporter_.reset();
+        std::vector<GenerateStreamPtr> streams;
+        for (int length : {2, 3, 4}) {
+            auto input                                   = std::make_shared<GenerateInput>();
+            input->request_id                            = ++request_id;
+            input->input_ids                             = torch::arange(1, length + 1, torch::kInt32);
+            input->generate_config                       = std::make_shared<GenerateConfig>();
+            input->generate_config->max_new_tokens       = length == 2 ? 2 : 1;
+            input->generate_config->is_streaming         = length == 2;
+            input->generate_config->aux_info             = length != 3;
+            input->generate_config->num_return_sequences = install_formula && length == 4 ? 2 : 1;
+            streams.push_back(engine->enqueue(input));
+        }
+        constexpr int64_t expected_id = 1;
+        ASSERT_TRUE(engine->step().ok());
+        std::optional<double> actual;
+        for (const auto& stream : streams) {
+            ASSERT_TRUE(stream->hasOutput());
+            auto frame = stream->nextOutput(1000);
+            ASSERT_TRUE(frame.ok()) << frame.status().ToString();
+            ASSERT_EQ(frame.value().generate_outputs.size(), stream->generateConfig()->num_return_sequences);
+            const auto& output = frame.value().generate_outputs.front();
+            EXPECT_EQ(output.finished, stream->generateConfig()->max_new_tokens == 1);
+            const auto& batch = output.aux_info.prefill_batch;
+            ASSERT_TRUE(batch);
+            EXPECT_EQ(batch->batch_id, expected_id);
+            EXPECT_EQ(batch->batch_size, 3);
+            EXPECT_EQ(batch->input_tokens, 9);
+            EXPECT_EQ(batch->hit_tokens, 0);
+            EXPECT_EQ(batch->computeTokens(), 9);
+            for (const auto& row : frame.value().generate_outputs) {
+                ASSERT_TRUE(row.aux_info.prefill_batch);
+                EXPECT_EQ(row.aux_info.prefill_batch->batch_id, expected_id);
+                EXPECT_EQ(row.aux_info.prefill_batch->actual_ms, batch->actual_ms);
+            }
+            EXPECT_GT(batch->actual_ms, 0);
+            if (actual) {
+                EXPECT_EQ(*actual, batch->actual_ms);
+            }
+            actual = batch->actual_ms;
+            ASSERT_EQ(batch->predicted_ms.has_value(), install_formula);
+            if (install_formula) {
+                EXPECT_DOUBLE_EQ(*batch->predicted_ms, 0.00855 * 9 + 0.000000189 * 9 * 9);
+            }
+            if (!output.finished) {
+                stream->update({torch::tensor({{18}}, torch::kInt32), 1});
+                auto final_frame = stream->nextOutput(1000);
+                ASSERT_TRUE(final_frame.ok());
+                const auto& final_output = final_frame.value().generate_outputs.at(0);
+                EXPECT_TRUE(final_output.finished);
+                EXPECT_FALSE(final_output.aux_info.prefill_batch);
+            }
+        }
+    }
+}
+
 TEST_F(NormalEngineTest, testExecuteStepPersistsAcrossProfilerWindows) {
     class NoopExecutor: public Executor {
     public:
@@ -939,7 +1075,8 @@ TEST_F(NormalEngineTest, testFp8KVCache) {
 
 TEST_F(NormalEngineTest, testPrefillOnlyReturnsOneEmptyOutput) {
     CustomConfig config;
-    auto         engine = createMockEngine(config);
+    config.role_type = RoleType::PREFILL;
+    auto engine      = createMockEngine(config);
 
     auto query                             = make_shared<GenerateInput>();
     query->input_ids                       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
@@ -953,6 +1090,8 @@ TEST_F(NormalEngineTest, testPrefillOnlyReturnsOneEmptyOutput) {
     ASSERT_TRUE(output.ok());
     ASSERT_EQ(output.value().generate_outputs.size(), 1);
     EXPECT_TRUE(output.value().generate_outputs[0].finished);
+    ASSERT_TRUE(output.value().generate_outputs[0].aux_info.prefill_batch);
+    EXPECT_EQ(output.value().generate_outputs[0].aux_info.prefill_batch->computeTokens(), input_length);
     EXPECT_EQ(output.value().generate_outputs[0].output_ids.sizes(), (torch::IntArrayRef{1, 0}));
     EXPECT_EQ(stream->seqLength(), input_length);
     EXPECT_EQ(stream->outputTokenLen(), 0);

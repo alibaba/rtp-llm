@@ -201,6 +201,31 @@ public:
     }
 };
 
+// Request-local elapsed microseconds. Parallel cache operations can overlap.
+struct CacheTiming {
+    int64_t local_cache_match_us  = 0;
+    int64_t memory_cache_load_us  = 0;
+    int64_t remote_cache_match_us = 0;
+    int64_t remote_cache_read_us  = 0;
+    int64_t cache_load_wait_us    = 0;
+    int64_t cache_join_wait_us    = 0;
+    int64_t disk_cache_load_us    = 0;
+};
+
+// Physical prefill execution shared by all requests in this engine step.
+struct PrefillBatchInfo {
+    int64_t               batch_id     = 0;
+    int64_t               batch_size   = 0;
+    int64_t               input_tokens = 0;
+    int64_t               hit_tokens   = 0;
+    double                actual_ms    = 0;
+    std::optional<double> predicted_ms;
+
+    int64_t computeTokens() const {
+        return input_tokens - hit_tokens;
+    }
+};
+
 struct AuxInfo {
     int32_t                      cost_time_us             = 0;
     int32_t                      iter_count               = 0;
@@ -236,6 +261,8 @@ struct AuxInfo {
     std::optional<torch::Tensor> all_probs;
     std::optional<torch::Tensor> softmax_probs;
     std::map<int, int>           multimodal_lengths = {};
+    CacheTiming                     cache_timing;
+    std::optional<PrefillBatchInfo> prefill_batch;
 };
 
 struct PromptLogitsOutput {

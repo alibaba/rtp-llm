@@ -2,6 +2,7 @@
 
 #include <list>
 #include <memory>
+#include <optional>
 
 #include <torch/all.h>
 #include "absl/status/status.h"
@@ -13,6 +14,7 @@
 #include "rtp_llm/cpp/normal_engine/NormalModelInputGatherer.h"
 #include "rtp_llm/cpp/normal_engine/NormalOutputDispatcher.h"
 #include "rtp_llm/cpp/normal_engine/NormalSamplerInputGatherer.h"
+#include "rtp_llm/cpp/normal_engine/PrefillTimeFormula.h"
 
 namespace rtp_llm {
 
@@ -24,6 +26,8 @@ public:
                                const CacheConfig&                 cache_config,
                                bool                               warm_up,
                                int                                async_worker_count = 0);
+
+    void recordPrefillBatch(const StreamGroups& streams, RtpLLMExecutorMetricsCollector& metrics);
 
     virtual absl::Status dispatch(const StreamGroups& stream_groups, const MergedOutput& merge_outputs) const;
     virtual absl::Status dispatchPrefillOnly(
@@ -71,6 +75,10 @@ protected:
     std::unique_ptr<NormalModelInputGatherer>   model_input_gatherer_;
     std::unique_ptr<NormalSamplerInputGatherer> sampler_input_gatherer_;
     std::unique_ptr<NormalOutputDispatcher>     output_dispatcher_;
+
+private:
+    std::optional<PrefillTimeFormula> prefill_formula_;
+    int64_t                           next_prefill_batch_id_ = 0;
 };
 
 }  // namespace rtp_llm

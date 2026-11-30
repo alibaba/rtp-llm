@@ -139,6 +139,31 @@ class OpenaiComparerGraphStatusTest(unittest.TestCase):
                 )
                 self.assertTrue(any(field in item for item in diffs))
 
+    def test_cache_timings_can_vary_for_the_same_response(self):
+        expected = self._parse(self._response({}))
+        for aux in (
+            {
+                "prefill_batch": {
+                    "batch_id": 7,
+                    "batch_size": 2,
+                    "input_tokens": 81,
+                    "hit_tokens": 8,
+                    "compute_tokens": 73,
+                    "actual_ms": 12.3,
+                },
+                "cache_timing": {"memory_cache_load_us": 123},
+            },
+            {
+                "cache_timing": {"memory_cache_load_us": 123},
+                "decode_cache_timing": {"local_cache_match_us": 2},
+                "pd_cache_load_time_us": 189,
+            },
+        ):
+            actual = self._parse(self._response(aux))
+            diffs = []
+            self.comparer._compare_aux_info(expected.aux_info, actual.aux_info, diffs)
+            self.assertEqual(diffs, [])
+
 
 if __name__ == "__main__":
     unittest.main()

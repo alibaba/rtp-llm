@@ -194,6 +194,8 @@ public:
     virtual bool                         hasOutput() {
         return false;
     }
+    CacheTiming cacheTiming() const;
+    void        setPrefillBatchInfo(const PrefillBatchInfo& batch);
 
     virtual void                             updateOutput(const StreamUpdateInfo& update_info) = 0;
     virtual GenerationPrefillCudaGraphStatus generationPrefillCudaGraphStatus() const {
@@ -1077,6 +1079,8 @@ protected:
     int                                      loss_index_ = 0;
     std::shared_ptr<std::mutex>              mutex_;
     std::shared_ptr<std::condition_variable> consumer_cv_;
+    // Consumed by the output update for this prefill forward under mutex_.
+    std::optional<PrefillBatchInfo> prefill_batch_;
 
     GenerateStreamPtr propose_stream_ = nullptr;
     GenerateStreamPtr score_stream_   = nullptr;

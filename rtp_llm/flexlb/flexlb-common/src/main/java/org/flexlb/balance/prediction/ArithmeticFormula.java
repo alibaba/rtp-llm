@@ -1,6 +1,7 @@
 package org.flexlb.balance.prediction;
 
-import java.util.LinkedHashMap;
+import org.springframework.util.ConcurrentLruCache;
+
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,24 +16,26 @@ import static org.flexlb.balance.prediction.ArithmeticFormulaAst.Node;
  */
 public final class ArithmeticFormula {
 
-    // Bounded reuse also avoids one generated class per equal-model endpoint.
-    private static final int MAX_COMPILED_FORMULAS = 128;
-    private static final Map<Node, Compiled> COMPILED = new LinkedHashMap<>(MAX_COMPILED_FORMULAS, 0.75f, true);
+    private static final int FORMULA_CACHE_SIZE = 128;
+    // Equal syntax trees share bytecode even when source text or variable names differ.
+    private static final ConcurrentLruCache<Node, Compiled> COMPILED_BY_SYNTAX = new ConcurrentLruCache<>(FORMULA_CACHE_SIZE,
+            root -> new Compiled(ArithmeticFormulaCompiler.compile(root),
+                    ArithmeticFormulaCompiler.compileIncremental(root)));
+    private static final ConcurrentLruCache<ParseKey, ArithmeticFormula> PARSED_FORMULAS =
+            new ConcurrentLruCache<>(FORMULA_CACHE_SIZE, ArithmeticFormula::new);
+
+    private record ParseKey(String expression, Map<String, Integer> variables,
+                            Set<String> aggregateExcludedVariables, boolean allowAggregates) { }
+    private record Compiled(Executable full, ArithmeticFormulaCompiler.Incremental incremental) { }
 
     private final Compiled compiled;
-
-    private record Compiled(Executable full, ArithmeticFormulaCompiler.Incremental incremental) { }
     private final Set<String> referencedVariables;
 
-    private ArithmeticFormula(Node root, Set<String> referencedVariables) {
-        synchronized (COMPILED) {
-            this.compiled = COMPILED.computeIfAbsent(root, node -> new Compiled(
-                    ArithmeticFormulaCompiler.compile(node), ArithmeticFormulaCompiler.compileIncremental(node)));
-            if (COMPILED.size() > MAX_COMPILED_FORMULAS) {
-                COMPILED.remove(COMPILED.keySet().iterator().next());
-            }
-        }
-        this.referencedVariables = Set.copyOf(referencedVariables);
+    private ArithmeticFormula(ParseKey key) {
+        var parser = new ArithmeticFormulaParser(key.expression(), key.variables(),
+                key.aggregateExcludedVariables(), key.allowAggregates());
+        this.compiled = COMPILED_BY_SYNTAX.get(parser.parse());
+        this.referencedVariables = parser.referencedVariables();
     }
 
     /** Parse a scalar expression; batch aggregates are not available. */
@@ -51,9 +54,8 @@ public final class ArithmeticFormula {
         if (expression == null) {
             throw new IllegalArgumentException("Formula expression is required");
         }
-        ArithmeticFormulaParser parser = new ArithmeticFormulaParser(
-                expression, variables, aggregateExcludedVariables, allowAggregates);
-        return new ArithmeticFormula(parser.parse(), parser.referencedVariables());
+        return PARSED_FORMULAS.get(new ParseKey(expression, Map.copyOf(variables),
+                Set.copyOf(aggregateExcludedVariables), allowAggregates));
     }
 
     /** Includes variables parsed inside a {@code param()} initial value. */

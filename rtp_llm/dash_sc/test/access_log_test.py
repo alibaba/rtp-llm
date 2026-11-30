@@ -48,6 +48,7 @@ from rtp_llm.dash_sc.repetition_monitor import (
 from rtp_llm.dash_sc.status import classify_error_message, classify_rpc_exception
 from rtp_llm.metrics import AccMetrics, GaugeMetrics
 from rtp_llm.ops import RoleType
+from rtp_llm.utils.base_model_datatypes import AuxInfo, CacheTiming, PrefillBatchInfo
 
 # ---------------------------------------------------------------------------
 # Proto + context fixtures
@@ -726,6 +727,35 @@ class BuildRecordTest(TestCase):
 
 
 class EmitLogTest(TestCase):
+    def test_completion_keeps_first_prefill_measurements(self) -> None:
+        rec = _make_record()
+        empty = rec.build_record(server_id=1, rank_id=0)
+        self.assertIsNone(empty["cache_timing"])
+        self.assertIsNone(empty["prefill_batch"])
+
+        timing = CacheTiming(memory_cache_load_us=73)
+        batch = PrefillBatchInfo(
+            batch_id=7,
+            batch_size=2,
+            input_tokens=50,
+            hit_tokens=10,
+            compute_tokens=40,
+            actual_ms=2.5,
+        )
+        rec.record_aux_info(AuxInfo(cache_timing=timing))
+        rec.record_aux_info(AuxInfo(prefill_batch=batch))
+        rec.record_aux_info(AuxInfo(output_len=8))
+        rec.record_aux_info({"cache_timing": {}, "prefill_batch": {}}, overwrite=False)
+        with patch.object(
+            logging.getLogger(DASH_SC_GRPC_ACCESS_LOGGER_NAME), "info"
+        ) as info:
+            emit_access_log(rec, rank_id=0, server_id=1)
+        payload = json.loads(info.call_args.args[0])
+        self.assertEqual(payload["cache_timing"], dataclasses.asdict(timing))
+        self.assertEqual(payload["prefill_batch"], dataclasses.asdict(batch))
+        self.assertEqual(payload["aux_info"]["output_len"], 8)
+        self.assertIsNone(payload["aux_info"]["prefill_batch"])
+
     def test_query_log_arrival_breadcrumb(self) -> None:
         rec = _make_record(
             upstream_request_id="corr-xyz",

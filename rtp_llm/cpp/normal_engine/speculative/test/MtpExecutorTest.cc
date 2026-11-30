@@ -1042,6 +1042,7 @@ public:
 
         auto target_only_stream = createContextStream(
             components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3}, 0);
+        target_only_stream->generateConfig()->aux_info = true;
         EXPECT_TRUE(target_only_stream->generateConfig()->isPrefillOnly());
         EXPECT_TRUE(target_only_stream->generateConfig()->reuse_cache);
         EXPECT_FALSE(target_only_stream->reuseCache());
@@ -1133,6 +1134,13 @@ public:
             ASSERT_EQ(output.value().generate_outputs.size(), 1);
             EXPECT_TRUE(output.value().generate_outputs[0].finished);
             EXPECT_EQ(output.value().generate_outputs[0].output_ids.sizes(), (torch::IntArrayRef{1, 0}));
+            if (role_type == RoleType::PREFILL) {
+                const auto& batch = output.value().generate_outputs[0].aux_info.prefill_batch;
+                ASSERT_TRUE(batch);
+                EXPECT_EQ(batch->batch_size, 1);
+                EXPECT_EQ(batch->computeTokens(), 4);
+                EXPECT_GT(batch->actual_ms, 0);
+            }
             EXPECT_FALSE(target_only_stream->hasOutput());
         }
 
@@ -1955,8 +1963,8 @@ TEST_F(MtpExecutorTest, testTargetOnlyPrefillCollectsContextTokenAndTpsMetrics) 
 
     StreamGroups        stream_groups({stream});
     MtpMetricsCollector metrics_collector;
-    components.executor->collectPrefillMetrics(
-        stream_groups, metrics_collector, /*schedule_time_us=*/1, /*model_forward_us=*/123);
+    metrics_collector.executor_collector.model_forward_us = 123;
+    components.executor->collectPrefillMetrics(stream_groups, metrics_collector, /*schedule_time_us=*/1);
 
     const auto& executor_collector = metrics_collector.executor_collector;
     EXPECT_EQ(executor_collector.context_batch_size, 1);

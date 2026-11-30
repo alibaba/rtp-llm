@@ -6,9 +6,19 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import torch
 from pydantic import BaseModel, ValidationError
 from smoke.base_comparer import BaseComparer
+from smoke.cache_timing_checks import (
+    check_cache_timing,
+    check_prefill_batch,
+    check_required_aux_info,
+)
 from smoke.common_def import ABS_PATH, REL_PATH, QueryStatus, SmokeException
 from smoke.comparison_utils import integer_within_tolerance
-from smoke.utils import create_temporary_copy, save_hidden_states, save_logits
+from smoke.utils import (
+    create_temporary_copy,
+    no_compare,
+    save_hidden_states,
+    save_logits,
+)
 
 from rtp_llm.config.generate_config import GenerateConfig
 
@@ -154,6 +164,27 @@ class NormalComparer(BaseComparer):
                 res = json.loads(res[-2].decode("utf-8")[5:])  # data:
         else:
             res = json.loads(res)
+        required = self.qr_info.get("compare_config", {}).get("required_aux_info")
+        if required and not no_compare():
+            case = self.qr_info.get("case_name", "native response")
+            aux = res.get("aux_info")
+            try:
+                check_required_aux_info(aux, required)
+                if "cache_timing" in required:
+                    check_cache_timing(
+                        aux, expect_decode="decode_cache_timing" in required
+                    )
+                if isinstance(required.get("prefill_batch"), dict):
+                    check_prefill_batch(
+                        aux,
+                        single_request=required["prefill_batch"].get("batch_size") == 1,
+                    )
+            except AssertionError as error:
+                self._dump_actual_to_artifact(res)
+                raise SmokeException(
+                    QueryStatus.COMPARE_FAILED, f"{case}: {error}"
+                ) from error
+            logging.info("%s returned aux_info: %s", case, json.dumps(aux))
         return res
 
     # override

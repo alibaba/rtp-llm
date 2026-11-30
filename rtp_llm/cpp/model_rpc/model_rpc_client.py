@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import time
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any, AsyncGenerator, Dict, Optional, Union
 
 import grpc
@@ -48,10 +48,12 @@ from rtp_llm.utils.base_model_datatypes import (
     GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED,
     AuxInfo,
     BatchedTerminalOutputs,
+    CacheTiming,
     GenerateConfig,
     GenerateInput,
     GenerateOutput,
     GenerateOutputs,
+    PrefillBatchInfo,
     RoleAddr,
 )
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
@@ -876,8 +878,85 @@ def multimodal_cache_keys(input_py: GenerateInput, resolved_inputs=None) -> list
     return keys
 
 
-# 假设 trans_tensor 函数将 Protobuf 的 TensorPB 转换为 numpy array
-# from .utils import trans_tensor
+def _aux_snapshot(aux_pb, name, model):
+    if not aux_pb.HasField(name):
+        return None
+    snapshot = getattr(aux_pb, name)
+    # Zero is a real measurement. Only optional scalars distinguish absent from zero.
+    return model(
+        **{
+            f.name: getattr(snapshot, f.name)
+            for f in fields(model)
+            if f.default is not None or snapshot.HasField(f.name)
+        }
+    )
+
+
+def _decode_aux_info(aux_info_pb, config: GenerateConfig) -> AuxInfo:
+    basic = dict(
+        input_len=aux_info_pb.input_len,
+        output_len=aux_info_pb.output_len,
+        step_output_len=aux_info_pb.step_output_len,
+        reuse_len=aux_info_pb.total_reuse_len,
+        cache_timing=_aux_snapshot(aux_info_pb, "cache_timing", CacheTiming),
+        prefill_batch=_aux_snapshot(aux_info_pb, "prefill_batch", PrefillBatchInfo),
+    )
+    if not config.aux_info:
+        return AuxInfo(**basic)
+    aux = AuxInfo(
+        **basic,
+        cost_time=aux_info_pb.cost_time_us / 1000.0,
+        first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,
+        wait_time=aux_info_pb.wait_time_us / 1000.0,
+        decode_cache_timing=_aux_snapshot(
+            aux_info_pb, "decode_cache_timing", CacheTiming
+        ),
+        pd_cache_load_time_us=(
+            aux_info_pb.pd_cache_load_time_us
+            if aux_info_pb.HasField("pd_cache_load_time_us")
+            else None
+        ),
+        iter_count=aux_info_pb.iter_count,
+        prefix_len=aux_info_pb.prefix_len,
+        pd_sep=aux_info_pb.pd_sep,
+        xgrammar_update_timeout=aux_info_pb.xgrammar_update_timeout,
+        local_reuse_len=aux_info_pb.local_reuse_len,
+        remote_reuse_len=aux_info_pb.remote_reuse_len,
+        memory_reuse_len=aux_info_pb.memory_reuse_len,
+        disk_reuse_len=aux_info_pb.disk_reuse_len,
+        prefill_total_reuse_len=aux_info_pb.prefill_total_reuse_len,
+        prefill_local_reuse_len=aux_info_pb.prefill_local_reuse_len,
+        prefill_remote_reuse_len=aux_info_pb.prefill_remote_reuse_len,
+        prefill_memory_reuse_len=aux_info_pb.prefill_memory_reuse_len,
+        prefill_disk_reuse_len=aux_info_pb.prefill_disk_reuse_len,
+        decode_total_reuse_len=aux_info_pb.decode_total_reuse_len,
+        decode_local_reuse_len=aux_info_pb.decode_local_reuse_len,
+        decode_remote_reuse_len=aux_info_pb.decode_remote_reuse_len,
+        decode_memory_reuse_len=aux_info_pb.decode_memory_reuse_len,
+        decode_disk_reuse_len=aux_info_pb.decode_disk_reuse_len,
+        speculative_draft_rounds=aux_info_pb.speculative_draft_rounds,
+        speculative_verified_draft_tokens=(
+            aux_info_pb.speculative_verified_draft_tokens
+            if aux_info_pb.HasField("speculative_verified_draft_tokens")
+            else -1
+        ),
+        speculative_accepted_tokens_per_pos=list(
+            aux_info_pb.speculative_accepted_tokens_per_pos
+        ),
+        generation_prefill_cuda_graph_status=(
+            aux_info_pb.generation_prefill_cuda_graph_status
+            or GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED
+        ),
+        aux_string=aux_info_pb.aux_string,
+        role_addrs=config.role_addrs,
+    )
+    if aux_info_pb.HasField("cum_log_probs"):
+        aux.cum_log_probs = trans_tensor(aux_info_pb.cum_log_probs).tolist()
+    if aux_info_pb.HasField("softmax_probs"):
+        aux.softmax_probs = trans_tensor(aux_info_pb.softmax_probs).tolist()
+    if len(aux_info_pb.multimodal_lengths) > 0:
+        aux.multimodal_lengths = dict(aux_info_pb.multimodal_lengths)
+    return aux
 
 
 def trans_output(
@@ -895,7 +974,6 @@ def trans_output(
     stream_state.seen_output = True
 
     logits_index = input_py.generate_config.logits_index
-    aux_info_flag = input_py.generate_config.aux_info
 
     def trans_optional_compact_tensor(tensor_pb, dtype):
         shape = list(tensor_pb.shape)
@@ -914,12 +992,14 @@ def trans_output(
     # Keep the wire batch intact for terminal multi-sequence responses. Checking
     # both the config and actual fields prevents discarding optional outputs.
     config = input_py.generate_config
+    aux_rows = (_decode_aux_info(row, config) for row in output_pb.aux_info)
     if (
         first_output
         and not config.is_streaming
         and config.has_num_beams()
         and config.num_return_sequences > 1
-        and not aux_info_flag
+        and not config.aux_info
+        and len(output_pb.aux_info) in (0, num_outputs)
         and not stream_state.cached_logits_dict
         and all(output_pb.finished)
         and all_output_ids is not None
@@ -942,7 +1022,11 @@ def trans_output(
         )
     ):
         return GenerateOutputs(
-            BatchedTerminalOutputs(all_output_ids, input_py.token_ids.reshape(1, -1))
+            BatchedTerminalOutputs(
+                all_output_ids,
+                input_py.token_ids.reshape(1, -1),
+                tuple(aux_rows),
+            )
         )
     all_hidden_states = (
         trans_tensor(output_pb.hidden_states)
@@ -1051,67 +1135,10 @@ def trans_output(
 
     # 遍历每个 beam/output
     for i in range(num_outputs):
-        output_py = GenerateOutput()
-        output_py.finished = output_pb.finished[i]
-        current_aux_info = None
-        if aux_info_flag and len(output_pb.aux_info) > i:
-            aux_info_pb = output_pb.aux_info[i]
-            current_aux_info = AuxInfo(
-                cost_time=aux_info_pb.cost_time_us / 1000.0,
-                first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,
-                wait_time=aux_info_pb.wait_time_us / 1000.0,
-                iter_count=aux_info_pb.iter_count,
-                input_len=aux_info_pb.input_len,
-                prefix_len=aux_info_pb.prefix_len,
-                output_len=aux_info_pb.output_len,
-                step_output_len=aux_info_pb.step_output_len,
-                pd_sep=aux_info_pb.pd_sep,
-                xgrammar_update_timeout=aux_info_pb.xgrammar_update_timeout,
-                reuse_len=aux_info_pb.total_reuse_len,
-                local_reuse_len=aux_info_pb.local_reuse_len,
-                remote_reuse_len=aux_info_pb.remote_reuse_len,
-                memory_reuse_len=aux_info_pb.memory_reuse_len,
-                disk_reuse_len=aux_info_pb.disk_reuse_len,
-                prefill_total_reuse_len=aux_info_pb.prefill_total_reuse_len,
-                prefill_local_reuse_len=aux_info_pb.prefill_local_reuse_len,
-                prefill_remote_reuse_len=aux_info_pb.prefill_remote_reuse_len,
-                prefill_memory_reuse_len=aux_info_pb.prefill_memory_reuse_len,
-                prefill_disk_reuse_len=aux_info_pb.prefill_disk_reuse_len,
-                decode_total_reuse_len=aux_info_pb.decode_total_reuse_len,
-                decode_local_reuse_len=aux_info_pb.decode_local_reuse_len,
-                decode_remote_reuse_len=aux_info_pb.decode_remote_reuse_len,
-                decode_memory_reuse_len=aux_info_pb.decode_memory_reuse_len,
-                decode_disk_reuse_len=aux_info_pb.decode_disk_reuse_len,
-                speculative_draft_rounds=aux_info_pb.speculative_draft_rounds,
-                speculative_verified_draft_tokens=(
-                    aux_info_pb.speculative_verified_draft_tokens
-                    if aux_info_pb.HasField("speculative_verified_draft_tokens")
-                    else -1
-                ),
-                speculative_accepted_tokens_per_pos=list(
-                    aux_info_pb.speculative_accepted_tokens_per_pos
-                ),
-                generation_prefill_cuda_graph_status=(
-                    aux_info_pb.generation_prefill_cuda_graph_status
-                    or GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED
-                ),
-                aux_string=aux_info_pb.aux_string,
-                role_addrs=input_py.generate_config.role_addrs,
-            )
-            if aux_info_pb.HasField("cum_log_probs"):
-                current_aux_info.cum_log_probs = trans_tensor(
-                    aux_info_pb.cum_log_probs
-                ).tolist()
-            if aux_info_pb.HasField("softmax_probs"):
-                current_aux_info.softmax_probs = trans_tensor(
-                    aux_info_pb.softmax_probs
-                ).tolist()
-            if len(aux_info_pb.multimodal_lengths) > 0:
-                current_aux_info.multimodal_lengths = dict(
-                    aux_info_pb.multimodal_lengths
-                )
-
-            output_py.aux_info = current_aux_info
+        output_py = GenerateOutput(
+            finished=output_pb.finished[i],
+            aux_info=next(aux_rows, None),
+        )
 
         if all_output_ids is not None:
             output_py.output_ids = all_output_ids[i]
@@ -1182,8 +1209,9 @@ def trans_output(
         if (
             logits_index is not None
             and all_logits is not None
-            and current_aux_info
-            and current_aux_info.output_len == logits_index
+            and config.aux_info
+            and output_py.aux_info is not None
+            and output_py.aux_info.output_len == logits_index
         ):
             stream_state.cached_logits_dict[i] = output_py.logits
 

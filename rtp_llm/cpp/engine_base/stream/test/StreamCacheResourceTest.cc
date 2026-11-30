@@ -1468,6 +1468,7 @@ TEST_F(StreamCacheResourceTest, testCacheReuseMetricsKeepBlockAlignedInputLength
 
 TEST_F(StreamCacheResourceTest, testCacheLoadLatencySegmentsCoverMatchToReady) {
     prepareResource(/*reuse_cache=*/true);
+    stream_->generateConfig()->aux_info = false;
     StreamCacheResource& resource             = stream_->streamCacheResource();
     const int64_t        malloc_begin_time_us = currentTimeUs() - 400;
     MallocResult         result{true, 2};
@@ -1502,6 +1503,12 @@ TEST_F(StreamCacheResourceTest, testCacheLoadLatencySegmentsCoverMatchToReady) {
     EXPECT_EQ(metrics.load_prepare_latency_us, result.load_prepare_latency_us);
     EXPECT_GE(metrics.match_to_ready_latency_us,
               metrics.match_cost_time_us + metrics.load_prepare_latency_us + metrics.load_wait_latency_us);
+    const auto timing = resource.cacheTiming();
+    EXPECT_EQ(timing.local_cache_match_us, result.match_cost_time_us);
+    EXPECT_EQ(timing.cache_load_wait_us, metrics.load_wait_latency_us);
+    EXPECT_EQ(timing.memory_cache_load_us, 0);
+    EXPECT_EQ(timing.remote_cache_match_us, 0);
+    EXPECT_EQ(timing.remote_cache_read_us, 0);
 }
 
 TEST_F(StreamCacheResourceTest, testCacheLoadPrepareFailureHasNoWaitLatency) {
@@ -1532,6 +1539,7 @@ TEST_F(StreamCacheResourceTest, CacheLoadRetryWithoutLoadClearsPrepareFailureMet
     auto& resource = stream_->streamCacheResource();
     for (bool matched : {false, true}) {
         SCOPED_TRACE(matched);
+        const auto   previous_timing = resource.cacheTiming();
         MallocResult failed{false, 0, 100, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED};
         failed.malloc_begin_time_us    = currentTimeUs() - 400;
         failed.match_end_time_us       = failed.malloc_begin_time_us + 100;
@@ -1548,6 +1556,8 @@ TEST_F(StreamCacheResourceTest, CacheLoadRetryWithoutLoadClearsPrepareFailureMet
         retry.match_end_time_us    = matched ? retry.malloc_begin_time_us + 10 : 0;
         retry.match_cost_time_us   = matched ? 10 : 0;
         resource.recordCacheReuseMallocResult(retry);
+        EXPECT_EQ(resource.cacheTiming().local_cache_match_us,
+                  previous_timing.local_cache_match_us + failed.match_cost_time_us + retry.match_cost_time_us);
 
         const auto& metrics = resource.cache_reuse_metrics_;
         EXPECT_FALSE(metrics.load_attempted);
@@ -1670,6 +1680,12 @@ TEST_F(StreamCacheResourceTest, StorageMatchDefersReusePublicationUntilReadCompl
     context->waitDone();
     ASSERT_TRUE(context->success());
     ASSERT_TRUE(resource.loadCacheDone());
+    const auto stages = context->loadTiming();
+    const auto timing = resource.cacheTiming();
+    EXPECT_EQ(timing.remote_cache_match_us, stages.backend_match_us);
+    EXPECT_EQ(timing.remote_cache_read_us, stages.backend_read_us);
+    EXPECT_EQ(timing.memory_cache_load_us, 0);
+    EXPECT_EQ(timing.cache_join_wait_us, 0);
     EXPECT_EQ(stream_->reuseLength(), 4);
     EXPECT_EQ(stream_->localReuseLength(), 0);
     EXPECT_EQ(stream_->remoteReuseLength(), 4);

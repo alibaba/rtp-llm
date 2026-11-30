@@ -3,7 +3,6 @@ import copy
 import logging
 import queue
 import threading
-from dataclasses import asdict
 from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Tuple, Union
 
 import torch
@@ -27,7 +26,7 @@ from rtp_llm.ops import (
 )
 from rtp_llm.server.backend_rpc_server_visitor import (
     BackendRPCServerVisitor,
-    get_role_names,
+    error_aux_info,
 )
 from rtp_llm.server.request_headers import normalize_request_headers
 from rtp_llm.utils.base_model_datatypes import (
@@ -566,21 +565,7 @@ class Pipeline(object):
                 aux_info = None
                 if generate_outputs_cache.generate_outputs:
                     aux_info = generate_outputs_cache.generate_outputs[0].aux_info
-                aux_info_dict = asdict(aux_info) if aux_info is not None else {}
-                aux_info_dict.setdefault("input_len", input.prompt_length)
-                aux_info_dict.setdefault("output_len", 0)
-                aux_info_dict.setdefault("step_output_len", 0)
-                aux_info_dict.setdefault("reuse_len", 0)
-                role_addrs = input.generate_config.role_addrs or []
-                if role_addrs:
-                    aux_info_dict["role_addrs"] = [
-                        role_addr.model_dump(mode="json") for role_addr in role_addrs
-                    ]
-                    roles = get_role_names(role_addrs)
-                    aux_info_dict.setdefault(
-                        "pd_sep", {"PREFILL", "DECODE"}.issubset(roles)
-                    )
-                e.aux_info = aux_info_dict
+                e.aux_info = error_aux_info(input, aux_info)
                 raise
 
         # TODO(xinfei.sxf) add batch and stop test
@@ -646,10 +631,11 @@ class Pipeline(object):
             if generate_config.aux_info and all(
                 output.finished for output in generate_outputs_cache.generate_outputs
             ):
-                kmonitor.report(
-                    GaugeMetrics.FT_ITERATE_COUNT_METRIC,
-                    generate_outputs_cache.generate_outputs[0].aux_info.iter_count,
-                )
+                aux = generate_outputs_cache.generate_outputs[0].aux_info
+                if aux is not None:
+                    kmonitor.report(
+                        GaugeMetrics.FT_ITERATE_COUNT_METRIC, aux.iter_count
+                    )
                 if len(output_lens) > 0:
                     kmonitor.report(
                         GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC,

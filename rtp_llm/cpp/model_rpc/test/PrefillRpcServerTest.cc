@@ -1112,15 +1112,46 @@ TEST_F(PrefillRpcServerTest, mergeCacheReuseInfoReportsPrefillReuseForLongContex
     EXPECT_EQ(aux_info.input_len(), 347211);
 }
 
-TEST_F(PrefillRpcServerTest, pollRemoteOutputForwardsTokensWithoutAuxInfo) {
+enum class DecodeOutputMetadata {
+    NoAuxInfo,
+    BasicAuxInfo,
+    LegacyAuxInfo,
+    CacheTiming
+};
+
+class PollRemoteOutputTest: public PrefillRpcServerTest, public ::testing::WithParamInterface<DecodeOutputMetadata> {};
+
+TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
     class DecodeService final: public RpcService::Service {
     public:
+        explicit DecodeService(DecodeOutputMetadata metadata): metadata_(metadata) {}
         grpc::Status RemoteGenerate(grpc::ServerContext*,
                                     grpc::ServerReaderWriter<GenerateOutputsPB, GenerateRequestPB>* rpc) override {
+            GenerateOutputsPB ack;
+            if (metadata_ == DecodeOutputMetadata::CacheTiming || metadata_ == DecodeOutputMetadata::BasicAuxInfo) {
+                ack.set_start_load_time(2000);
+                ack.set_load_done_time(2300);
+            }
+            if (!rpc->Write(ack)) {
+                return grpc::Status(grpc::StatusCode::CANCELLED, "load ack write failed");
+            }
             for (int token : {11, 12}) {
                 GenerateOutputsPB response;
                 auto*             flat = response.mutable_flatten_output();
                 flat->add_finished(token == 12);
+                if (metadata_ != DecodeOutputMetadata::NoAuxInfo) {
+                    auto* aux = flat->add_aux_info();
+                    if (metadata_ == DecodeOutputMetadata::CacheTiming || metadata_ == DecodeOutputMetadata::BasicAuxInfo) {
+                        aux->mutable_cache_timing()->set_memory_cache_load_us(token);
+                        aux->mutable_prefill_batch()->set_batch_id(token);
+                        aux->set_input_len(2);
+                        aux->set_output_len(token - 9);
+                        aux->set_step_output_len(1);
+                        aux->set_total_reuse_len(2);
+                        aux->set_iter_count(token);
+                        aux->set_aux_string("decode");
+                    }
+                }
                 auto* ids = flat->mutable_output_ids();
                 ids->set_data_type(TensorPB::INT32);
                 for (int dim : {1, 1, 1}) {
@@ -1134,7 +1165,10 @@ TEST_F(PrefillRpcServerTest, pollRemoteOutputForwardsTokensWithoutAuxInfo) {
             }
             return grpc::Status::OK;
         }
-    } service;
+
+    private:
+        DecodeOutputMetadata metadata_;
+    } service{GetParam()};
     class Writer final: public grpc::internal::WriterInterface<GenerateOutputsPB> {
     public:
         bool Write(const GenerateOutputsPB& output, grpc::WriteOptions) override {
@@ -1157,32 +1191,95 @@ TEST_F(PrefillRpcServerTest, pollRemoteOutputForwardsTokensWithoutAuxInfo) {
     context->rpc_context.writer                        = &writer;
     context->generate_input                            = std::make_shared<GenerateInput>();
     context->generate_input->generate_config           = std::make_shared<GenerateConfig>();
-    context->generate_input->generate_config->aux_info = false;
+    context->generate_input->generate_config->aux_info =
+        GetParam() == DecodeOutputMetadata::CacheTiming || GetParam() == DecodeOutputMetadata::LegacyAuxInfo;
     context->generate_input->input_ids                 = torch::tensor({1, 2}, torch::kInt32);
+    context->generate_input->generate_config->is_streaming = true;
     ModelConfig model;
     model.max_seq_len = 32;
     model.vocab_size  = 128;
-    context->setStream(std::make_shared<NormalGenerateStream>(
-        context->generate_input, model, RuntimeConfig{}, ResourceContext{}, nullptr));
+    auto prefill_stream = std::make_shared<NormalGenerateStream>(
+        context->generate_input, model, RuntimeConfig{}, ResourceContext{}, nullptr);
+    context->setStream(prefill_stream);
+    prefill_stream->reportEvent(StreamEvents::NeedRemoteGenerate);
+    prefill_stream->streamCacheResource().cache_timing_.memory_cache_load_us = 91;
+    prefill_stream->setInitialReuseLength(1);
+    if (GetParam() == DecodeOutputMetadata::CacheTiming || GetParam() == DecodeOutputMetadata::BasicAuxInfo) {
+        prefill_stream->prefill_batch_ = PrefillBatchInfo{42, 3, 18, 2, 4.25, 5.25};
+    }
     auto channel  = grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
     context->stub = RpcService::NewStub(channel);
     context->client_context = std::make_shared<grpc::ClientContext>();
     context->client_context->set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
     context->client_stream = context->stub->RemoteGenerate(context->client_context.get());
     TestPrefillRpcServer server;
+    prefill_stream->update({torch::tensor({{17}}, torch::kInt32), 1});
+    server.pollLocalOutput(*context);
+    ASSERT_FALSE(context->hasError());
+    ASSERT_EQ(writer.outputs.size(), 1u);
+    ASSERT_EQ(writer.outputs.front().flatten_output().aux_info_size(), 1);
+    const auto& local = writer.outputs.front().flatten_output().aux_info(0);
+    EXPECT_EQ(local.cache_timing().memory_cache_load_us(), 91);
+    EXPECT_EQ(local.input_len(), 2);
+    EXPECT_EQ(local.output_len(), 1);
+    EXPECT_EQ(local.step_output_len(), 1);
+    EXPECT_EQ(local.total_reuse_len(), 1);
+    EXPECT_EQ(local.pd_cache_load_time_presence_case(), AuxInfoPB::PD_CACHE_LOAD_TIME_PRESENCE_NOT_SET);
+    EXPECT_EQ(local.has_prefill_batch(),
+              GetParam() == DecodeOutputMetadata::CacheTiming || GetParam() == DecodeOutputMetadata::BasicAuxInfo);
+    if (local.has_prefill_batch()) {
+        EXPECT_EQ(local.prefill_batch().batch_id(), 42);
+        EXPECT_EQ(local.prefill_batch().batch_size(), 3);
+    }
+    writer.outputs.clear();
+    server.remoteLoadCacheEnd(*context);
     server.pollRemoteOutput(*context);
     context->markRpcHandlingCompleted();
     EXPECT_FALSE(context->hasError());
     ASSERT_EQ(writer.outputs.size(), 2);
     EXPECT_FALSE(writer.outputs[0].flatten_output().finished(0));
     EXPECT_TRUE(writer.outputs[1].flatten_output().finished(0));
-    for (const auto& output : writer.outputs) {
-        EXPECT_EQ(output.flatten_output().aux_info_size(), 0);
+    for (size_t i = 0; i < writer.outputs.size(); ++i) {
+        const auto& output = writer.outputs[i];
         EXPECT_EQ(output.flatten_output().output_ids().int32_data().size(), sizeof(int32_t));
+        if (GetParam() == DecodeOutputMetadata::NoAuxInfo) {
+            EXPECT_EQ(output.flatten_output().aux_info_size(), 0);
+            continue;
+        }
+        ASSERT_EQ(output.flatten_output().aux_info_size(), 1);
+        const auto& aux = output.flatten_output().aux_info(0);
+        EXPECT_FALSE(aux.has_prefill_batch());
+        ASSERT_TRUE(aux.has_cache_timing());
+        EXPECT_EQ(aux.cache_timing().memory_cache_load_us(), 91);
+        if (GetParam() == DecodeOutputMetadata::CacheTiming) {
+            ASSERT_TRUE(aux.has_decode_cache_timing());
+            EXPECT_EQ(aux.decode_cache_timing().memory_cache_load_us(), 11 + i);
+            EXPECT_EQ(aux.pd_cache_load_time_us(), 300);
+            EXPECT_EQ(aux.iter_count(), 11 + i);
+            EXPECT_EQ(aux.aux_string(), "decode");
+        } else {
+            if (GetParam() == DecodeOutputMetadata::BasicAuxInfo) {
+                EXPECT_EQ(aux.input_len(), 2);
+                EXPECT_EQ(aux.output_len(), 2 + i);
+                EXPECT_EQ(aux.step_output_len(), 1);
+                EXPECT_EQ(aux.total_reuse_len(), 1);
+                EXPECT_EQ(aux.cost_time_us(), 0);
+                EXPECT_TRUE(aux.aux_string().empty());
+            }
+            EXPECT_FALSE(aux.has_decode_cache_timing());
+            EXPECT_EQ(aux.pd_cache_load_time_presence_case(), AuxInfoPB::PD_CACHE_LOAD_TIME_PRESENCE_NOT_SET);
+        }
     }
     decode_server->Shutdown();
     decode_server->Wait();
 }
+
+INSTANTIATE_TEST_SUITE_P(PeerCompatibility,
+                         PollRemoteOutputTest,
+                         ::testing::Values(DecodeOutputMetadata::NoAuxInfo,
+                                           DecodeOutputMetadata::BasicAuxInfo,
+                                           DecodeOutputMetadata::LegacyAuxInfo,
+                                           DecodeOutputMetadata::CacheTiming));
 
 TEST_F(PrefillRpcServerTest, multimodalProcessMarksDeterministicErrorNonRetryable) {
     GenerateInputPB request;

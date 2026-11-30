@@ -315,6 +315,31 @@ message GenerateInputPB {
     repeated PrefillImageHashesPB prefill_image_hashes = 13;
 }
 
+// Per-request wall time, in microseconds. The phases can overlap.
+message CacheTimingPB {
+    int64 local_cache_match_us = 1;
+    int64 memory_cache_load_us = 2;
+    int64 remote_cache_match_us = 3;
+    int64 remote_cache_read_us = 4;
+    int64 cache_load_wait_us = 5;
+    int64 cache_join_wait_us = 6;
+    int64 disk_cache_load_us = 7;
+}
+
+// Real prefill execution that produced this output frame.
+// batch_size counts requests in that execution, including single-request forwards.
+message PrefillBatchInfoPB {
+    int64 batch_id = 1;
+    int64 batch_size = 2;
+    int64 input_tokens = 3;
+    int64 hit_tokens = 4;
+    int64 compute_tokens = 5;
+    // The executor's rtp_llm_model_forward_us sample, in milliseconds.
+    double actual_ms = 6;
+    oneof predicted_ms_presence { double predicted_ms = 7; }
+    oneof gap_ms_presence { double gap_ms = 8; }
+}
+
 message AuxInfoPB {
     int32 cost_time_us = 1;
     int32 iter_count = 2;
@@ -355,6 +380,14 @@ message AuxInfoPB {
     oneof speculative_verified_draft_tokens_presence {
         int64 speculative_verified_draft_tokens = 35;
     }
+    // Local worker's snapshot (prefill worker for PD responses).
+    CacheTimingPB cache_timing = 36;
+    CacheTimingPB decode_cache_timing = 37;
+    // Decode-side P-to-D KV load. Unavailable before the load acknowledgement.
+    oneof pd_cache_load_time_presence {
+        int64 pd_cache_load_time_us = 38;
+    }
+    PrefillBatchInfoPB prefill_batch = 39;
 }
 
 message PromptLogitsOutputPB {

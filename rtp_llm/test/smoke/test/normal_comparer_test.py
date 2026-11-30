@@ -1,7 +1,9 @@
 import json
 import unittest
+from unittest.mock import Mock, patch
 
 from smoke.base_comparer import _asserts_cold_cache
+from smoke.cache_timing_checks import CACHE_TIMING_FIELDS
 from smoke.common_def import QueryStatus, SmokeException, Tracer
 from smoke.normal_comparer import NormalComparer, QueryInfo
 
@@ -38,6 +40,70 @@ class NormalComparerGraphStatusTest(unittest.TestCase):
             with self.subTest(status=status):
                 result = self._parse(self._response(status))
                 self.assertEqual(result.model_dump()["aux_info"][GRAPH_STATUS], status)
+
+    def test_crc_checks_the_aux_info_in_the_client_response(self):
+        self.comparer.qr_info.update(
+            case_name="crc_host_cache_load",
+            query={"prompt": "test"},
+            result={"response": "OK"},
+            compare_config={
+                "required_aux_info": {
+                    "cache_timing": {"memory_cache_load_us": {"min": 1}},
+                    "prefill_batch": {"batch_size": 1, "hit_tokens": 4},
+                }
+            },
+        )
+        timing = dict.fromkeys(CACHE_TIMING_FIELDS, 0)
+        timing["memory_cache_load_us"] = 12
+        batch = {
+            "batch_id": 11,
+            "batch_size": 1,
+            "input_tokens": 14,
+            "hit_tokens": 4,
+            "compute_tokens": 10,
+            "actual_ms": 3.75,
+        }
+        aux = {
+            "input_len": 14,
+            "cost_time": 5.0,
+            "aux_string": "worker",
+            "cache_timing": timing,
+            "prefill_batch": batch,
+        }
+        response = {"response": "OK", "aux_info": aux}
+        self.comparer.server_manager = Mock()
+        self.comparer.server_manager.visit.return_value = (True, json.dumps(response))
+        with patch.object(self.comparer, "_dump_actual_to_artifact") as dump:
+            self.comparer.run()
+            dump.assert_called_once_with(response)
+        for key in ("cache_timing", "prefill_batch"):
+            # Legacy aux_info survives, but the measurement was returned at the wrong level.
+            misplaced = {**response, key: aux[key], "aux_info": aux.copy()}
+            del misplaced["aux_info"][key]
+            with self.subTest(key=key), patch.object(
+                self.comparer, "_dump_actual_to_artifact"
+            ) as dump:
+                with self.assertRaisesRegex(SmokeException, f"aux_info.{key}"):
+                    self._parse(misplaced)
+                dump.assert_called_once_with(misplaced)
+        for key, measurement, field in (
+            (
+                "cache_timing",
+                dict(timing, memory_cache_load_us=0),
+                "memory_cache_load_us",
+            ),
+            (
+                "prefill_batch",
+                dict(batch, hit_tokens=0, compute_tokens=14),
+                "hit_tokens",
+            ),
+        ):
+            with self.subTest(field=field), self.assertRaises(SmokeException) as raised:
+                self._parse({**response, "aux_info": {**aux, key: measurement}})
+            self.assertEqual(raised.exception.error_status, QueryStatus.COMPARE_FAILED)
+            self.assertIn(
+                f"crc_host_cache_load: aux_info.{key}.{field}", raised.exception.message
+            )
 
     def test_matching_graph_status_is_accepted(self):
         for status in (REPLAYED, FALLBACK):

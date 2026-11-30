@@ -11,8 +11,7 @@
         "can_use_pd_separation": true,
         "return_input_ids": true,
         "return_output_ids": true,
-        "return_cum_log_probs": false,
-        "aux_info": true
+        "return_cum_log_probs": false
       }
     },
     "output_ids": [
@@ -59,8 +58,7 @@
         "can_use_pd_separation": true,
         "return_input_ids": true,
         "return_output_ids": true,
-        "return_cum_log_probs": false,
-        "aux_info": true
+        "return_cum_log_probs": false
       }
     },
     "output_ids": [
@@ -107,8 +105,7 @@
         "can_use_pd_separation": true,
         "return_input_ids": true,
         "return_output_ids": true,
-        "return_cum_log_probs": false,
-        "aux_info": true
+        "return_cum_log_probs": false
       }
     },
     "output_ids": [
@@ -134,8 +131,7 @@
         "can_use_pd_separation": true,
         "return_input_ids": true,
         "return_output_ids": true,
-        "return_cum_log_probs": false,
-        "aux_info": true
+        "return_cum_log_probs": false
       }
     },
     "output_ids": [
@@ -161,8 +157,7 @@
         "can_use_pd_separation": true,
         "return_input_ids": true,
         "return_output_ids": true,
-        "return_cum_log_probs": false,
-        "aux_info": true
+        "return_cum_log_probs": false
       }
     },
     "output_ids": [
@@ -200,8 +195,7 @@
         "can_use_pd_separation": true,
         "return_input_ids": true,
         "return_output_ids": true,
-        "return_cum_log_probs": false,
-        "aux_info": true
+        "return_cum_log_probs": false
       }
     },
     "output_ids": [
@@ -239,8 +233,7 @@
         "can_use_pd_separation": true,
         "return_input_ids": true,
         "return_output_ids": true,
-        "return_cum_log_probs": false,
-        "aux_info": true
+        "return_cum_log_probs": false
       }
     },
     "output_ids": [

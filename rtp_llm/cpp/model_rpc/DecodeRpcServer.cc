@@ -671,6 +671,8 @@ void DecodeRpcServer::loadCacheFromPrefill(DecodeGenerateContext& decode_context
     }
 
     GenerateOutputsPB load_response;
+    load_response.set_start_load_time(decode_context.time_info.load_begin_time_us);
+    load_response.set_load_done_time(decode_context.time_info.load_end_time_us);
     load_response.mutable_error_info()->set_error_code(transErrorCodeToRPC(error_info.code()));
     GRPC_RET_IF_ERROR(
         decode_context, grpc_stream->Write(load_response), grpc::StatusCode::INTERNAL, "send load response failed");

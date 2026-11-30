@@ -368,6 +368,10 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
+    if (tp_rank_ == 0) {
+        batch_stream_processor_->recordPrefillBatch(stream_groups, executor_collector);
+    }
+
     if (auto capture_error = model_->takeDeferredHiddenStateCaptureError(); capture_error.has_value()) {
         cudaSyncAndCheck();
         model_->releaseBuffers();

@@ -974,6 +974,7 @@ public:
     int64_t max_seq_len                          = 0;
     int64_t gather_model_input_us                = 0;
     int64_t tp_sync_input_us                     = 0;
+    double  prefill_predicted_ms                 = -1;
     int64_t model_forward_us                     = 0;
     int64_t sample_input_us                      = 0;
     int64_t dispatch_output_us                   = 0;
@@ -996,6 +997,9 @@ public:
 
     kmonitor::MutableMetric* gather_model_input_us_metric = nullptr;
     kmonitor::MutableMetric* tp_sync_input_us_metric      = nullptr;
+    kmonitor::MutableMetric* prefill_predicted_ms_metric       = nullptr;
+    kmonitor::MutableMetric* prefill_actual_ms_metric          = nullptr;
+    kmonitor::MutableMetric* prefill_predict_abs_gap_ms_metric = nullptr;
     kmonitor::MutableMetric* model_forward_us_metric      = nullptr;
     kmonitor::MutableMetric* sample_input_us_metric       = nullptr;
     kmonitor::MutableMetric* dispatch_output_us_metric    = nullptr;

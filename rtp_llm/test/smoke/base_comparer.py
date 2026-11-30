@@ -198,7 +198,7 @@ class BaseComparer(object):
                 f"curl_error, query:[{request_info}], actual_res:[{res}]",
             )
         try:
-            actual_result = self.curl_response_to_json(query_info, res)
+            response_json = self.curl_response_to_json(query_info, res)
         except:
             logging.warning(f"parse response failed: {res}")
             raise
@@ -207,12 +207,17 @@ class BaseComparer(object):
         if test_with_sleep:
             time.sleep(3600 * 100)
 
-        actual_result = self.format_result(actual_result)
+        actual_result = self.format_result(response_json)
         self.tracer.actual_result = actual_result
         expect_result: BaseModel = self.format_result(self.qr_info["result"])
         self.tracer.expect_result = expect_result
         self._maybe_rewrite_expect_result(actual_result, expect_result, query_info)
-        self._dump_actual_to_artifact(actual_result)
+        # Keep the client's aux_info even when the golden model omits dynamic fields.
+        required = self.qr_info.get("compare_config", {}).get("required_aux_info") or {}
+        if "cache_timing" in required or "prefill_batch" in required:
+            self._dump_actual_to_artifact(response_json)
+        else:
+            self._dump_actual_to_artifact(actual_result)
         if save_response():
             self.qr_info["result"] = actual_result.model_dump(exclude_defaults=True)
         if no_compare():

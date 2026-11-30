@@ -12,10 +12,13 @@ import sys
 import time
 import inspect
 from hashlib import sha1
+from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union
+from uuid import uuid4
 
 import grpc
 from pydantic import BaseModel
+from smoke.cache_timing_checks import check_dash_sc_access_aux_info
 from smoke.common_def import QueryStatus, SmokeException
 from smoke.normal_comparer import AuxInfo, NormalComparer
 from smoke.utils import no_compare, save_response
@@ -798,8 +801,14 @@ class DashScGrpcComparer(NormalComparer):
             query_info.return_input_ids
             or getattr(query_info.generate_config, "return_input_ids", False)
         )
+        check_access_aux = self.qr_info.get("compare_config", {}).get(
+            "check_access_aux_info", False
+        )
+        request_id = "smoke_dash_sc_grpc_%s" % self.qr_info.get("_query_idx", 0)
+        if check_access_aux:
+            request_id = f"{request_id}_{uuid4().hex}"
         request = _build_model_infer_request_compat(
-            request_id="smoke_dash_sc_grpc_%s" % self.qr_info.get("_query_idx", 0),
+            request_id=request_id,
             model_name="default",
             input_ids=input_ids,
             sampling=sampling,
@@ -935,3 +944,12 @@ class DashScGrpcComparer(NormalComparer):
         if no_compare():
             return
         self.compare_result(expected, actual_result)
+        if check_access_aux:
+            role_dir = Path(self.server_manager.log_file_path).parent
+            work_dir = Path(os.environ.get("MAGA_SERVER_WORK_DIR", role_dir.parent))
+            try:
+                check_dash_sc_access_aux_info(work_dir / role_dir.name, request_id)
+            except AssertionError as error:
+                raise SmokeException(
+                    QueryStatus.COMPARE_FAILED, f"{request_id}: {error}"
+                ) from error

@@ -597,6 +597,10 @@ class OpenaiComparer(BaseComparer):
                 "cost_time",
                 "wait_time",
                 "first_token_cost_time",
+                "prefill_batch",
+                "cache_timing",
+                "decode_cache_timing",
+                "pd_cache_load_time_us",
                 "role_addrs.http_port",
                 "role_addrs.grpc_port",
             ]

@@ -101,7 +101,6 @@ class DeepSeekV41ContractTest(unittest.TestCase):
                 "return_input_ids": True,
                 "return_output_ids": True,
                 "return_cum_log_probs": self.require_generation_scores,
-                "aux_info": True,
             },
         }
         if self.compare_generation_logits:

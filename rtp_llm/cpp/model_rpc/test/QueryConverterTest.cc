@@ -345,7 +345,7 @@ TEST_F(QueryConverterTest, AuxInfoRpcRoundTripPreservesOutputsAndLegacyDefault) 
                     EXPECT_EQ(row.aux_info.cum_log_probs.has_value(), aux_mode != 0);
                 }
                 GenerateOutputsPB output;
-                QueryConverter::transResponse(&output, &result.value(), input->generate_config->aux_info, "", 0);
+                QueryConverter::transResponse(&output, &result.value(), input->generate_config->aux_info, "detail", 0);
                 const auto& flat = output.flatten_output();
                 ASSERT_EQ(flat.finished_size(), 2);
                 EXPECT_TRUE(flat.finished(0));
@@ -356,7 +356,16 @@ TEST_F(QueryConverterTest, AuxInfoRpcRoundTripPreservesOutputsAndLegacyDefault) 
                 EXPECT_EQ(flat.output_ids().shape(2), 2);
                 EXPECT_EQ(flat.output_ids().int32_data(),
                           std::string(static_cast<const char*>(tokens.data_ptr()), tokens.nbytes()));
-                EXPECT_EQ(flat.aux_info_size(), aux_mode == 0 ? 0 : 2);
+                ASSERT_EQ(flat.aux_info_size(), 2);
+                for (const auto& aux : flat.aux_info()) {
+                    EXPECT_EQ(aux.input_len(), 2);
+                    EXPECT_EQ(aux.output_len(), 2);
+                    EXPECT_EQ(aux.step_output_len(), 2);
+                    EXPECT_EQ(aux.total_reuse_len(), 0);
+                    EXPECT_TRUE(aux.has_cache_timing());
+                    EXPECT_EQ(aux.aux_string(), aux_mode == 0 ? "" : "detail");
+                    EXPECT_EQ(aux.has_cum_log_probs(), aux_mode != 0);
+                }
                 if (return_all_probs) {
                     EXPECT_EQ(flat.all_probs().fp32_data(),
                               std::string(static_cast<const char*>(probs.data_ptr()), probs.nbytes()));
@@ -462,6 +471,7 @@ TEST_F(QueryConverterTest, testTransOutput) {
     res.aux_info.speculative_accepted_tokens_per_pos  = {3, 2, 1};
     res.aux_info.generation_prefill_cuda_graph_status = "replayed";
     res.aux_info.xgrammar_update_timeout              = true;
+    res.aux_info.cache_timing                         = {10, 21, 32, 43, 54, 65, 76};
     auto hidden_states_tensor                         = torch::empty({3, 2}, torch::kFloat32);
     auto hidden_states_data                           = hidden_states_tensor.data_ptr<float>();
     for (int i = 0; i < 6; ++i) {
@@ -488,6 +498,17 @@ TEST_F(QueryConverterTest, testTransOutput) {
     EXPECT_EQ(aux_info_pb.speculative_accepted_tokens_per_pos(2), 1);
     EXPECT_EQ(aux_info_pb.generation_prefill_cuda_graph_status(), "replayed");
     EXPECT_TRUE(aux_info_pb.xgrammar_update_timeout());
+    ASSERT_TRUE(aux_info_pb.has_cache_timing());
+    EXPECT_EQ(aux_info_pb.cache_timing().local_cache_match_us(), 10);
+    EXPECT_EQ(aux_info_pb.cache_timing().memory_cache_load_us(), 21);
+    EXPECT_EQ(aux_info_pb.cache_timing().remote_cache_match_us(), 32);
+    EXPECT_EQ(aux_info_pb.cache_timing().remote_cache_read_us(), 43);
+    EXPECT_EQ(aux_info_pb.cache_timing().cache_load_wait_us(), 54);
+    EXPECT_EQ(aux_info_pb.cache_timing().cache_join_wait_us(), 65);
+    EXPECT_EQ(aux_info_pb.cache_timing().disk_cache_load_us(), 76);
+    EXPECT_FALSE(aux_info_pb.has_decode_cache_timing());
+    EXPECT_FALSE(aux_info_pb.has_prefill_batch());
+    EXPECT_FALSE(aux_info_pb.has_pd_cache_load_time_us());
     auto output_ids_pb = output_pb.output_ids();
     ASSERT_EQ(output_ids_pb.data_type(), TensorPB_DataType::TensorPB_DataType_INT32);
     ASSERT_EQ(output_ids_pb.shape_size(), 3);
@@ -524,10 +545,25 @@ TEST_F(QueryConverterTest, TransResponsePreservesPrefillOnlyEmptyOutputIdsShape)
     GenerateOutput  output;
     output.output_ids = torch::empty({1, 0}, torch::kInt32);
     output.finished   = true;
+    output.aux_info.prefill_batch = PrefillBatchInfo{1LL << 35, 2, 96, 32, 4.5, 4.5};
     outputs.generate_outputs.push_back(output);
 
     GenerateOutputsPB outputs_pb;
     QueryConverter::transResponse(&outputs_pb, &outputs, true, "", 10000);
+
+    const auto& aux = outputs_pb.flatten_output().aux_info(0);
+    ASSERT_TRUE(aux.has_prefill_batch());
+    const auto& batch = aux.prefill_batch();
+    EXPECT_EQ(batch.batch_id(), 1LL << 35);
+    EXPECT_EQ(batch.batch_size(), 2);
+    EXPECT_EQ(batch.input_tokens(), 96);
+    EXPECT_EQ(batch.hit_tokens(), 32);
+    EXPECT_EQ(batch.compute_tokens(), 64);
+    EXPECT_DOUBLE_EQ(batch.actual_ms(), 4.5);
+    EXPECT_EQ(batch.predicted_ms_presence_case(), PrefillBatchInfoPB::kPredictedMs);
+    EXPECT_DOUBLE_EQ(batch.predicted_ms(), 4.5);
+    EXPECT_EQ(batch.gap_ms_presence_case(), PrefillBatchInfoPB::kGapMs);
+    EXPECT_DOUBLE_EQ(batch.gap_ms(), 0.0);
 
     const auto& output_ids_pb = outputs_pb.flatten_output().output_ids();
     EXPECT_EQ(output_ids_pb.data_type(), TensorPB::INT32);
@@ -536,6 +572,19 @@ TEST_F(QueryConverterTest, TransResponsePreservesPrefillOnlyEmptyOutputIdsShape)
     EXPECT_EQ(output_ids_pb.shape(1), 1);
     EXPECT_EQ(output_ids_pb.shape(2), 0);
     EXPECT_TRUE(output_ids_pb.int32_data().empty());
+}
+
+TEST_F(QueryConverterTest, MissingPrefillFormulaKeepsActualTime) {
+    GenerateOutputs outputs;
+    auto&           row        = outputs.generate_outputs.emplace_back();
+    row.output_ids             = torch::empty({1, 0}, torch::kInt32);
+    row.aux_info.prefill_batch = PrefillBatchInfo{7, 3, 32, 24, 0.5, {}};
+    GenerateOutputsPB pb;
+    QueryConverter::transResponse(&pb, &outputs, true, "", 10000);
+    const auto& batch = pb.flatten_output().aux_info(0).prefill_batch();
+    EXPECT_DOUBLE_EQ(batch.actual_ms(), 0.5);
+    EXPECT_EQ(batch.predicted_ms_presence_case(), PrefillBatchInfoPB::PREDICTED_MS_PRESENCE_NOT_SET);
+    EXPECT_EQ(batch.gap_ms_presence_case(), PrefillBatchInfoPB::GAP_MS_PRESENCE_NOT_SET);
 }
 
 TEST_F(QueryConverterTest, TransTensorPB_FP32) {

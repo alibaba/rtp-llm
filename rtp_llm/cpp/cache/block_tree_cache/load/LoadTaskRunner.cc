@@ -9,6 +9,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CompletionStage.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferStageState.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
 
@@ -77,8 +78,15 @@ void LoadTaskRunner::runTransfer(TaskPtr                        task,
         transfers->addBatch();
         int64_t transfer_begin   = 0;
         bool    transfer_started = false;
-        auto    complete = [this, task, transfers, &metrics_reporter, source_tier, observe_wait = workflow.enabled](
+        LoadAsyncContext::StageTime* load_time        = nullptr;
+        if (task->context) {
+            load_time = source_tier == Tier::HOST ? &task->context->memory_load_ : &task->context->disk_load_;
+        }
+        auto complete = [this, task, transfers, &metrics_reporter, source_tier, load_time, observe_wait = workflow.enabled](
                             TransferResult result, int64_t transfer_begin, bool transfer_started) {
+            if (load_time && transfer_started) {
+                load_time->finish(currentTimeUs());
+            }
             const auto& transfer = source_tier == Tier::HOST ? task->host_to_device_task : task->disk_to_device_task;
             auto        stage_context = CacheStageContext::forTransfer(metrics_reporter, transfer, "load");
             auto total = TransferStageTimer::scope(stage_context, "callback_total", "workflow_callback", result.ok());
@@ -124,6 +132,9 @@ void LoadTaskRunner::runTransfer(TaskPtr                        task,
             transfer_begin =
                 metrics_reporter.reportTransferStarted(TransferOperation::LOAD, source_tier, Tier::DEVICE);
             transfer_started = true;
+            if (load_time) {
+                load_time->begin_us.store(currentTimeUs());
+            }
             transfer_dispatcher.runTransfer(
                 transfer,
                 [complete, transfer_begin](TransferResult result) {

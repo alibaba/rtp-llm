@@ -74,6 +74,15 @@ public:
     bool   hostTransfersSucceeded() const;
     bool   needBackendMatch() const;
 
+    struct LoadTiming {
+        int64_t memory_load_us;
+        int64_t disk_load_us;
+        int64_t backend_match_us;
+        int64_t backend_read_us;
+        int64_t join_wait_us;
+    };
+    LoadTiming loadTiming() const;
+
     void setValidPrefix(std::function<bool(size_t)> valid_prefix) {
         valid_prefix_ = std::move(valid_prefix);
     }
@@ -116,6 +125,15 @@ public:
     MallocStatus mallocStatus() const;
 
 private:
+    // A business deadline may release a request before its I/O callback arrives.
+    // In that case snapshot only the time the request has actually observed.
+    struct StageTime {
+        std::atomic<int64_t> begin_us{0};
+        std::atomic<int64_t> end_us{0};
+        bool                 finish(int64_t time_us);
+        int64_t              elapsedUntil(int64_t cutoff_us) const;
+    };
+    bool recordTransfers(size_t count, bool success, Tier source_tier, bool* join_completed, int64_t* join_latency_us);
     void markAborted();
     void rebuildMatchedBlocksByTier();
     void onBackendMatch(size_t matched_blocks_num, std::shared_ptr<StorageBackendMatchMeta> match_meta, bool success);
@@ -146,7 +164,7 @@ private:
     std::function<bool(size_t)>     valid_prefix_;
     MatchCallback                   match_callback_;
     const bool                      need_backend_match_{false};
-    bool                            backend_started_{false};
+    const int64_t                   backend_deadline_us_;
     bool                            backend_pending_{false};
     // SUCCEEDED closes the remote business budget; FAILED latches its expiry.
     mutable std::atomic<State> backend_deadline_state_{State::SUCCEEDED};
@@ -161,8 +179,8 @@ private:
     mutable std::mutex                                    mutex_;
     std::condition_variable                               cv_;
     size_t                                                remaining_transfer_count_{0};
-    std::atomic<size_t>                                   remaining_join_count_{0};
-    int64_t                                               join_start_time_us_{0};
+    size_t                    remaining_join_count_{0};
+    StageTime                 memory_load_, disk_load_, backend_match_, backend_read_, join_wait_;
     bool                                                  has_local_failure_{false};
     bool                                                  has_host_failure_{false};
     bool                                                  local_load_succeeded_{false};
@@ -173,8 +191,9 @@ private:
     std::vector<DoneCallback>                             callbacks_;
 
     AsyncProfileSpan  workflow_span_, join_span_;
-    std::atomic<bool> workflow_trace_finished_{false}, join_trace_finished_{false};
+    std::atomic<bool> workflow_trace_finished_{false};
     friend class LoadContextCoordinator;
+    friend class LoadTaskRunner;
 };
 
 class LoadContextCoordinator: public std::enable_shared_from_this<LoadContextCoordinator> {

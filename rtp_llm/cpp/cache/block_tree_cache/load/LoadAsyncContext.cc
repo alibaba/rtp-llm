@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <unordered_map>
 #include <utility>
 
@@ -11,6 +12,15 @@
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
+namespace {
+
+// Match the request-stage timestamps to the transfer's monotonic deadline once.
+int64_t deadlineTimeUs(TransferTask::Clock::time_point deadline) {
+    const auto remaining = deadline - TransferTask::Clock::now();
+    return currentTimeUs() + std::chrono::duration_cast<std::chrono::microseconds>(remaining).count();
+}
+
+}  // namespace
 
 LoadAsyncContext::LoadAsyncContext(std::vector<TransferDescriptor>                load_descs,
                                    std::vector<bool>                              joined_load,
@@ -30,12 +40,14 @@ LoadAsyncContext::LoadAsyncContext(std::vector<TransferDescriptor>              
     storage_request_(std::move(storage_request)),
     backend_task_({}, storage_backend_ ? storage_backend_->timeout_ : std::chrono::milliseconds(0), request_id_),
     need_backend_match_(storage_backend_ && !storage_request_.empty()),
+    backend_deadline_us_(need_backend_match_ ? deadlineTimeUs(backend_task_.deadline()) : 0),
     backend_pending_(need_backend_match_),
     backend_deadline_state_(need_backend_match_ ? State::PENDING : State::SUCCEEDED),
     remaining_transfer_count_(std::count_if(
         load_descs_.begin(),
         load_descs_.end(),
-        [](const auto& desc) { return desc.source_tier == Tier::HOST || desc.source_tier == Tier::DISK; })) {
+        [](const auto& desc) { return desc.source_tier == Tier::HOST || desc.source_tier == Tier::DISK; })),
+    remaining_join_count_(std::count(joined_load_.begin(), joined_load_.end(), true)) {
     workflow_span_ = AsyncProfileSpan("workflow_total",
                                       request_id_.value_or(-1),
                                       0,
@@ -48,8 +60,6 @@ LoadAsyncContext::LoadAsyncContext(std::vector<TransferDescriptor>              
     if (need_backend_match_) {
         storage_request_.transfer_task = backend_task_.subtask({});
     }
-    remaining_join_count_.store(static_cast<size_t>(std::count(joined_load_.begin(), joined_load_.end(), true)),
-                                std::memory_order_relaxed);
     rebuildMatchedBlocksByTier();
 }
 
@@ -124,8 +134,31 @@ bool LoadAsyncContext::needBackendMatch() const {
     return need_backend_match_;
 }
 
+bool LoadAsyncContext::StageTime::finish(int64_t time_us) {
+    int64_t expected = 0;
+    return end_us.compare_exchange_strong(expected, time_us);
+}
+
+int64_t LoadAsyncContext::StageTime::elapsedUntil(int64_t cutoff_us) const {
+    const int64_t begin = begin_us.load();
+    const int64_t end   = end_us.load();
+    return begin ? std::max<int64_t>(0, (end ? std::min(end, cutoff_us) : cutoff_us) - begin) : 0;
+}
+
+LoadAsyncContext::LoadTiming LoadAsyncContext::loadTiming() const {
+    const int64_t completion = completionTimeUs();
+    const int64_t observed   = completion ? completion : currentTimeUs();
+    // A late callback or delayed scheduler poll cannot extend the request's business deadline.
+    const int64_t cutoff = deadlineExceeded() ? std::min(observed, backend_deadline_us_) : observed;
+    return {memory_load_.elapsedUntil(cutoff),
+            disk_load_.elapsedUntil(cutoff),
+            backend_match_.elapsedUntil(cutoff),
+            backend_read_.elapsedUntil(cutoff),
+            join_wait_.elapsedUntil(cutoff)};
+}
+
 void LoadAsyncContext::setMatchCallback(MatchCallback callback) {
-    RTP_LLM_CHECK(need_backend_match_ && callback && !match_callback_ && !backend_started_);
+    RTP_LLM_CHECK(need_backend_match_ && callback && !match_callback_);
     match_callback_ = std::move(callback);
 }
 
@@ -136,12 +169,12 @@ void LoadAsyncContext::setSettlementReadyCallback(SettlementReadyCallback callba
 }
 
 void LoadAsyncContext::startBackendMatch() {
-    RTP_LLM_CHECK(need_backend_match_ && match_callback_ && !backend_started_);
+    RTP_LLM_CHECK(need_backend_match_ && match_callback_ && backend_match_.begin_us.load() == 0);
     if (done()) {
         return;
     }
-    backend_started_                     = true;
     std::weak_ptr<LoadAsyncContext> weak = weak_from_this();
+    backend_match_.begin_us.store(currentTimeUs());
     storage_backend_->match(
         storage_request_,
         [weak](size_t matched_blocks_num, std::shared_ptr<StorageBackendMatchMeta> match_meta, bool success) {
@@ -174,6 +207,7 @@ const std::vector<std::vector<StorageBlockHandle>>& LoadAsyncContext::backendHan
 void LoadAsyncContext::onBackendMatch(size_t                                   matched_blocks_num,
                                       std::shared_ptr<StorageBackendMatchMeta> match_meta,
                                       bool                                     success) {
+    backend_match_.finish(currentTimeUs());
     if (!coordinator_->beginActiveCallback()) {
         return;
     }
@@ -229,8 +263,10 @@ void LoadAsyncContext::onBackendMatch(size_t                                   m
         return;
     }
     std::weak_ptr<LoadAsyncContext> weak = weak_from_this();
+    backend_read_.begin_us.store(currentTimeUs());
     storage_backend_->read(std::move(storage_request_), std::move(match_meta), [weak](ErrorInfo error) {
         if (auto context = weak.lock()) {
+            context->backend_read_.finish(currentTimeUs());
             context->onBackendRead(std::move(error));
         }
     });
@@ -328,10 +364,13 @@ bool LoadAsyncContext::abortPending() {
 }
 
 void LoadAsyncContext::startJoinWait(int64_t start_time_us) {
-    assert(remaining_join_count_.load(std::memory_order_relaxed) != 0);
-    assert(join_start_time_us_ == 0);
-    join_start_time_us_ = start_time_us;
-    join_span_          = AsyncProfileSpan(
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (state_.load() != State::PENDING)
+        return;
+    assert(remaining_join_count_ != 0);
+    assert(join_wait_.begin_us.load() == 0);
+    join_wait_.begin_us.store(start_time_us);
+    join_span_ = AsyncProfileSpan(
         "join_wait", request_id_.value_or(-1), 0, 0, start_time_us, -1, workflowId(), "load", AsyncProfileKind::Wait);
 }
 
@@ -341,22 +380,15 @@ bool LoadAsyncContext::completeJoinedOne(bool     success,
                                          Tier     source_tier) {
     join_completed       = false;
     join_wait_latency_us = 0;
-    if (!completeTransfers(1, success, source_tier)) {
-        return false;
-    }
-    const size_t previous_count = remaining_join_count_.fetch_sub(1, std::memory_order_acq_rel);
-    assert(previous_count != 0);
-    if (previous_count == 1) {
-        assert(join_start_time_us_ != 0);
-        if (!join_trace_finished_.exchange(true))
-            join_span_.finish();
-        join_completed       = true;
-        join_wait_latency_us = currentTimeUs() - join_start_time_us_;
-    }
-    return true;
+    return recordTransfers(1, success, source_tier, &join_completed, &join_wait_latency_us);
 }
 
 bool LoadAsyncContext::completeTransfers(size_t count, bool success, Tier source_tier) {
+    return recordTransfers(count, success, source_tier, nullptr, nullptr);
+}
+
+bool LoadAsyncContext::recordTransfers(
+    size_t count, bool success, Tier source_tier, bool* join_completed, int64_t* join_latency_us) {
     bool                    notify = false;
     SettlementReadyCallback settlement_ready_callback;
     {
@@ -364,6 +396,18 @@ bool LoadAsyncContext::completeTransfers(size_t count, bool success, Tier source
         const State                 state = state_.load();
         if (state != State::PENDING || count == 0 || count > remaining_transfer_count_) {
             return false;
+        }
+        if (join_completed) {
+            assert(remaining_join_count_ != 0);
+            if (--remaining_join_count_ == 0) {
+                assert(join_wait_.begin_us.load() != 0);
+                const int64_t end = currentTimeUs();
+                if (join_wait_.finish(end)) {
+                    join_span_.finish();
+                }
+                *join_latency_us = join_wait_.elapsedUntil(end);
+                *join_completed  = true;
+            }
         }
         has_local_failure_ = has_local_failure_ || !success;
         has_host_failure_  = has_host_failure_ || (!success && source_tier != Tier::DISK);
@@ -532,12 +576,13 @@ void LoadAsyncContext::notifyCompletion() {
         if (!workflow_trace_finished_.exchange(true))
             workflow_span_.finish();
     });
-    if (!join_trace_finished_.exchange(true))
-        join_span_.finish();
     std::vector<DoneCallback> callbacks;
     ErrorInfo                 error = ErrorInfo::OkStatus();
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (join_wait_.begin_us.load() && join_wait_.finish(currentTimeUs())) {
+            join_span_.finish();
+        }
         error = completionErrorLocked();
         callbacks.swap(callbacks_);
     }

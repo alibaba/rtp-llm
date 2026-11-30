@@ -43,9 +43,11 @@ from rtp_llm.telemetry import internal_span
 from rtp_llm.telemetry import request_event as trace_event
 from rtp_llm.telemetry import start_internal_span
 from rtp_llm.utils.base_model_datatypes import (
+    AuxInfo,
     GenerateInput,
     GenerateOutputs,
     RequestInfo,
+    response_aux_info,
 )
 from rtp_llm.utils.time_util import Timer
 
@@ -57,7 +59,23 @@ route_logger = logging.getLogger("route_logger")
 
 def get_role_names(role_addrs: List[RoleAddr]) -> Set[str]:
     """Return the set of human-readable role names from a list of RoleAddr."""
-    return {role_addr.role.name for role_addr in role_addrs}
+    return {str(getattr(addr.role, "name", addr.role)) for addr in role_addrs}
+
+
+def error_aux_info(input: GenerateInput, last_aux: Optional[AuxInfo] = None) -> dict:
+    config = input.generate_config
+    if last_aux is None:
+        info = response_aux_info(AuxInfo(input_len=input.prompt_length), full=False)
+    else:
+        info = response_aux_info(last_aux, full=config.aux_info)
+    if config.aux_info and config.role_addrs:
+        info["role_addrs"] = [
+            addr.model_dump(mode="json") for addr in config.role_addrs
+        ]
+        info.setdefault(
+            "pd_sep", {"PREFILL", "DECODE"}.issubset(get_role_names(config.role_addrs))
+        )
+    return info
 
 
 PD_ROUTE_RETRY_ON_UNAVAILABLE_ENV = "RTP_LLM_PD_ROUTE_RETRY_ON_UNAVAILABLE"
@@ -959,23 +977,7 @@ class BackendRPCServerVisitor:
         def set_aux_info(e: BaseException) -> None:
             if getattr(e, "aux_info", None):
                 return
-            aux_info = {
-                "input_len": input.prompt_length,
-                "output_len": 0,
-                "step_output_len": 0,
-                "reuse_len": 0,
-            }
-            role_addrs = input.generate_config.role_addrs or []
-            if role_addrs:
-                aux_info["role_addrs"] = [
-                    role_addr.model_dump(mode="json") for role_addr in role_addrs
-                ]
-                roles = {
-                    str(getattr(role_addr.role, "name", role_addr.role))
-                    for role_addr in role_addrs
-                }
-                aux_info["pd_sep"] = {"PREFILL", "DECODE"}.issubset(roles)
-            e.aux_info = aux_info
+            e.aux_info = error_aux_info(input)
 
         try:
             trace_event("rtp_llm.input_validation_started")

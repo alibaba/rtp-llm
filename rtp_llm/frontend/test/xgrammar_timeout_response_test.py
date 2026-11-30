@@ -50,7 +50,19 @@ class XgrammarTimeoutResponseTest(unittest.IsolatedAsyncioTestCase):
                             )
                         )
                     else:
-                        self.assertFalse(serialized_aux)
+                        rows = serialized_aux if num_sequences else [serialized_aux]
+                        self.assertEqual(
+                            rows,
+                            [
+                                {
+                                    "input_len": 0,
+                                    "output_len": 0,
+                                    "step_output_len": 0,
+                                    "reuse_len": 0,
+                                }
+                            ]
+                            * max(1, num_sequences),
+                        )
 
                 if not aux_enabled:
                     continue
@@ -63,6 +75,33 @@ class XgrammarTimeoutResponseTest(unittest.IsolatedAsyncioTestCase):
                 serialized_aux = complete.model_dump(mode="json")["aux_info"]
                 rows = serialized_aux if num_sequences else [serialized_aux]
                 self.assertTrue(all(row["xgrammar_update_timeout"] for row in rows))
+
+    def test_legacy_missing_aux_rows(self):
+        worker = object.__new__(FrontendWorker)
+        response = GenerateResponse(
+            GenerateOutputs(
+                [GenerateOutput(finished=True), GenerateOutput(finished=True)]
+            ),
+            ["a", "b"],
+        )
+        for full in (False, True):
+            config = GenerateConfig(aux_info=full, num_beams=2)
+            with self.subTest(full=full):
+                self.assertEqual(
+                    worker._format_response_new(response, config).aux_info, {}
+                )
+                config.num_return_sequences = 2
+                self.assertEqual(
+                    worker._format_response_new(response, config).aux_info, []
+                )
+                response.generate_outputs.generate_outputs[1].aux_info = AuxInfo(
+                    input_len=8
+                )
+                rows = worker._format_response_new(response, config).aux_info
+                self.assertEqual(rows[0], {})
+                self.assertEqual(rows[1]["input_len"], 8)
+                self.assertEqual("cost_time" in rows[1], full)
+                response.generate_outputs.generate_outputs[1].aux_info = None
 
     async def test_openai_stream_and_complete_response(self):
         for aux_enabled in (False, True):

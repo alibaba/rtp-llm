@@ -10,6 +10,7 @@ from rtp_llm.frontend.tokenizer_factory.tokenizers.base_tokenizer import BaseTok
 from rtp_llm.ops import PDSepConfig, SpecialTokens
 from rtp_llm.pipeline.pipeline import Pipeline
 from rtp_llm.utils.base_model_datatypes import (
+    AuxInfo,
     BatchedTerminalOutputs,
     GenerateOutput,
     GenerateOutputs,
@@ -70,10 +71,14 @@ class PipelineDecodeTest(unittest.TestCase):
 
         ids = torch.tensor([[[1, 2, 0]], [[3, 4, 5]], [[0, 0, 0]]], dtype=torch.int32)
         self.pipeline._special_tokens.eos_token_id = 0
+        aux = [AuxInfo(input_len=1, output_len=n, step_output_len=n) for n in (2, 3, 1)]
         legacy = GenerateOutputs(
-            [GenerateOutput(output_ids=row, finished=True) for row in ids]
+            [
+                GenerateOutput(output_ids=row, finished=True, aux_info=info)
+                for row, info in zip(ids, aux)
+            ]
         )
-        batch = GenerateOutputs(BatchedTerminalOutputs(ids, torch.tensor([[9]])))
+        batch = GenerateOutputs(BatchedTerminalOutputs(ids, torch.tensor([[9]]), aux))
         for ignore_eos in [False, True]:
             for print_stop_words in [False, True]:
                 config = GenerateConfig(
@@ -102,6 +107,18 @@ class PipelineDecodeTest(unittest.TestCase):
                 self.assertEqual(expected, actual)
                 self.assertTrue(response.finished)
                 self.assertEqual(response.response, expected[0])
+                self.assertEqual(
+                    response.aux_info,
+                    [
+                        {
+                            "input_len": 1,
+                            "output_len": n,
+                            "step_output_len": n,
+                            "reuse_len": 0,
+                        }
+                        for n in (2, 3, 1)
+                    ],
+                )
 
     def setUp(self):
         """Set up test fixtures"""

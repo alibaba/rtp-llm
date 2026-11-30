@@ -231,6 +231,36 @@ TEST(LoadTaskRunnerTest, CreateTaskPartitionsHostAndDiskDescriptors) {
     EXPECT_EQ(task->disk_to_device_task.descriptors().front().source_tier, Tier::DISK);
 }
 
+TEST(LoadTaskRunnerTest, RequestHostAndDiskLoadTimesStopAtTheirOwnCallbacks) {
+    const std::vector<GroupSetPtr> groups{makeTaskRunnerTestGroupSet()};
+    LoadTaskRunner                 runner(groups, 30'000, 30'000);
+    auto coordinator = std::make_shared<LoadContextCoordinator>(LoadContextCoordinator::CommitCallback{},
+                                                                LoadContextCoordinator::AbortCallback{});
+    auto context     = coordinator->create(
+        {TransferDescriptor::hostToDevice(0, 1, {1}), TransferDescriptor::diskToDevice(0, 2, {2})}, {false, false}, 2);
+    auto                          engine = std::make_shared<PendingPerRankEngine>();
+    BlockTransferDispatcher       dispatcher(engine);
+    BlockTreeCacheMetricsReporter reporter{nullptr};
+    bool                          finished = false;
+    runner.runTransfer(runner.createTask(context), dispatcher, reporter, [&](ErrorInfo) { finished = true; });
+    ASSERT_EQ(engine->contextCount(), 2u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    engine->contexts_[0]->complete(ErrorInfo::OkStatus());
+    EXPECT_FALSE(finished);
+    const auto host_us = context->loadTiming().memory_load_us;
+    EXPECT_GT(host_us, 0);
+    const auto pending_disk_us = context->loadTiming().disk_load_us;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    engine->contexts_[1]->complete(ErrorInfo::OkStatus());
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(context->loadTiming().memory_load_us, host_us);
+    const auto disk_us = context->loadTiming().disk_load_us;
+    EXPECT_GT(disk_us, pending_disk_us);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(context->loadTiming().disk_load_us, disk_us);
+    EXPECT_EQ(context->loadTiming().backend_read_us, 0);
+}
+
 TEST(LoadTaskRunnerTest, ReleaseTaskResourcesBatchesGroupsAndPreservesInstalledTargets) {
     const std::vector<GroupSetPtr>  groups{makeTaskRunnerTestGroupSet(0, false, 3),
                                           makeTaskRunnerTestGroupSet(1, false, 3)};

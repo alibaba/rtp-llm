@@ -6,6 +6,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.LinkedList;
 import java.util.Map;
@@ -18,10 +19,26 @@ import java.util.function.DoubleBinaryOperator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ArithmeticFormulaTest {
+
+    @Test
+    void reusesParsedFormulasWithTheSameBindingsAndAggregatePolicy() {
+        var variables = new HashMap<>(Map.of("x", 0));
+        var formula = ArithmeticFormula.parse("sum(x)", variables, Set.of(), true);
+        assertSame(formula, ArithmeticFormula.parse("sum(x)", Map.of("x", 0), Set.of(), true));
+        variables.put("x", 1);
+        var rebound = ArithmeticFormula.parse("sum(x)", variables, Set.of(), true);
+        var items = List.of(new double[]{2, 7});
+        assertEquals(2, formula.evaluateAsDouble(null, items));
+        assertEquals(7, rebound.evaluateAsDouble(null, items));
+        assertThrows(IllegalArgumentException.class,
+                () -> ArithmeticFormula.parse("sum(x)", Map.of("x", 0), Set.of("x"), true));
+        assertThrows(IllegalArgumentException.class, () -> ArithmeticFormula.parse("sum(x)", Map.of("x", 0)));
+    }
 
     @Test
     void evaluatesScalarVariablesWithCallerDefinedIndices() {

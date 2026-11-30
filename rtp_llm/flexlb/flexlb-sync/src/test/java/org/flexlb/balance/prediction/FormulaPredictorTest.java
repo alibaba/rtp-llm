@@ -179,6 +179,20 @@ class FormulaPredictorTest {
     // ---- predictBatchMs ----
 
     @Test
+    void prefillPolynomialSquaresTheSumOfComputeTokens() {
+        String expression = "0.00855*sum(computeTokens) +0.000000189*sum(computeTokens) *sum(computeTokens) ";
+        var predictor = new FormulaPredictor(expression);
+        var first = item(1100, 100);
+        var second = item(2200, 200);
+        assertEquals(8, predictor.estimateMs(1100, 100));  // single-request API returns whole ms
+        assertEquals(8.739, predictor.predictBatchMs(batchFeatures(first)), 1e-12);
+        assertEquals(27.351, predictor.predictBatchMs(batchFeatures(first, second)), 1e-12);
+        var prefix = predictor.newBatchPrediction();
+        assertEquals(8.739, prefix.append(1100, 100), 1e-12);
+        assertEquals(27.351, prefix.append(2200, 200), 1e-12);
+    }
+
+    @Test
     void predictBatchMsEmptyBatchReturnsZero() {
         FormulaPredictor p = new FormulaPredictor("10 + sum(computeTokens) + 5*batchSize");
         assertEquals(0, (long) p.evaluator().predictBatchMs(batchFeatures()));

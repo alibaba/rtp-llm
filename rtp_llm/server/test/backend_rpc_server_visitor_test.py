@@ -28,6 +28,8 @@ class _FakeTokenIds:
 
 
 class _FakeGenerateConfig:
+    aux_info = True
+
     def __init__(
         self,
         is_streaming=False,
@@ -651,6 +653,22 @@ class _CapacityThenBatchSloExpiredModelRpcClient:
 
 
 class BackendRPCServerVisitorRetryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_error_before_execution_has_only_basic_counters_when_aux_disabled(
+        self,
+    ):
+        visitor = self._visitor(_SuccessfulModelRpcClient([]))
+        request = _FakeInput(prompt_length=65)
+        request.generate_config.aux_info = False
+        request.generate_config.role_addrs = [MagicMock()]
+        with patch.object(
+            visitor, "_validate_input", side_effect=TimeoutError
+        ), self.assertRaises(TimeoutError) as raised:
+            await visitor.enqueue(request)
+        self.assertEqual(
+            raised.exception.aux_info,
+            {"input_len": 65, "output_len": 0, "step_output_len": 0, "reuse_len": 0},
+        )
+
     async def test_close_failure_releases_failed_request_without_cyclic_gc(self):
         class Stream:
             def __init__(self, request, partial):
