@@ -13,8 +13,10 @@ import torch.nn.functional as F
 
 from rtp_llm.config.dsv41_config import V41Config
 from rtp_llm.multimodal import mm_process_engine as process
-from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import packed_vision
-from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import deepseek_vision
+from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
+    deepseek_vision,
+    packed_vision,
+)
 from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_vision import (
     DeepSeekV41VisionEmbedding,
 )
@@ -399,7 +401,7 @@ class DefaultOptimizationsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "fused residual norm failed"):
                 norm.forward_with_residual(value, residual)
 
-    def test_only_attention_reads_model_specific_environment(self):
+    def test_only_attention_and_executor_read_model_specific_environment(self):
         from rtp_llm.multimodal.multimodal_mixins.deepseek_v41 import (
             deepseek_v41_vision,
             deepseek_vision,
@@ -419,7 +421,14 @@ class DefaultOptimizationsTest(unittest.TestCase):
                     and node.args[0].value.startswith("V41_")
                 ):
                     reads.append(node.args[0].value)
-        self.assertEqual(reads, ["V41_VISION_ATTN_BACKEND"])
+        self.assertCountEqual(
+            reads,
+            [
+                "V41_VISION_ATTN_BACKEND",
+                "V41_VISION_EXECUTOR_ISOLATION",
+                "V41_VISION_EXECUTOR_RETRY_S",
+            ],
+        )
 
     def test_attention_defaults_to_fa4_without_environment(self):
         with patch.dict(os.environ, {}, clear=True):

@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass, replace
@@ -87,8 +88,9 @@ class _PreparedVisionItem:
 
 
 class _PreparedVisionBatch:
-    def __init__(self, data_list, *, lead=None):
+    def __init__(self, data_list, *, lead=None, remote=None):
         self.lead = lead
+        self.remote = remote
         self.data_list = [
             _PreparedVisionItem(weakref.ref(self), i, data)
             for i, data in enumerate(data_list)
@@ -99,8 +101,11 @@ class _PreparedVisionBatch:
         pass
 
     def close(self):
+        remote, self.remote = self.remote, None
         self.lead = None
         self.data_list.clear()
+        if remote is not None:
+            remote.close()
 
 
 def _pack_decoded_images(images):
@@ -240,6 +245,11 @@ class V41VisionAttention(Attention):
         return super()._apply_rotary(q, k, cos, sin)
 
 
+def _executor_isolation_enabled():
+    """Run GPU preparation and execution in a persistent child when enabled."""
+    return os.environ.get("V41_VISION_EXECUTOR_ISOLATION", "0") == "1"
+
+
 class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
     strict_work_budget = True
     supports_inspection_sources = True
@@ -311,9 +321,38 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         self.image_newline = nn.Parameter(torch.empty(hidden_size))
         self.image_end = nn.Parameter(torch.empty(hidden_size))
         self.to(device=device, dtype=torch.bfloat16)
-        self._execution_stats = dict(staged_batches=0, graph_batches=0)
+        # Spawn accepts a plain-data spec; the weight loader binds its checkpoint
+        # only after successfully installing the corresponding parent weights.
+        self._isolated_executor = None
+        self._iso_start_lock = threading.RLock()
+        self._execution_stats = dict(
+            isolated_batches=0, isolation_fallbacks=0, staged_batches=0, graph_batches=0
+        )
+        self._iso_failed_at = 0.0
+        self._last_iso_ipc = None
+        self._iso_checkpoint = None
+        self._iso_spec = dict(
+            vision_params=dict(params),
+            processor=dict(
+                patch_size=self.processor_config.vision_patch_size,
+                downsample_ratio=self.processor_config.vision_downsample_ratio,
+                max_image_tokens=self.processor_config.vision_max_n_token,
+                min_pixels=self.processor_config.vision_min_pixels,
+            ),
+            hidden_size=hidden_size,
+            device=str(self._device),
+            ctor_kwargs=dict(
+                max_batch_images=max_batch_images,
+                batch_max_bytes=batch_max_bytes,
+                graph_max_entries=graph_max_entries,
+                graph_max_bytes=graph_max_bytes,
+                cache_reserved_bytes=cache_reserved_bytes,
+            ),
+        )
 
     def _apply(self, fn, recurse=True):
+        if getattr(self, "_isolated_executor", None) is not None:
+            self.close_embedding_executor()
         graph = getattr(self, "_packed_graph", None)
         if graph is not None:
             graph.clear()
@@ -327,6 +366,8 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
     def load_state_dict(self, *args, **kwargs):
         # Weight reload requires the same quiescent model lifecycle as before.
         # No old-address graph or pending job may survive replacement weights.
+        self.close_embedding_executor()
+        self._iso_checkpoint = None
         if self._packed_graph is not None:
             self._packed_graph.clear()
         self._ds_graph_clear()
@@ -616,6 +657,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                     if mapping[name] == shard:
                         state[name] = tensors.get_tensor(name)
         self.load_state_dict(state, strict=True)
+        self.set_executor_checkpoint(checkpoint)
         norms = [
             module for module in self.vision.modules() if isinstance(module, RMSNorm)
         ]
@@ -700,6 +742,10 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
         return self._rgb_uploader.stats()
 
     def prepare_embedding_batch(self, data_list, mm_types):
+        if _executor_isolation_enabled() and self._device.type == "cuda":
+            remote = self._prepare_isolated_batch(data_list, mm_types)
+            if remote is not None:
+                return _PreparedVisionBatch(data_list, remote=remote)
         lead = self.stage_next_batch(data_list, mm_types)
         if lead is not None:
             self._execution_stats["staged_batches"] += 1
@@ -1634,6 +1680,126 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
             graph_rejected=len(self._ds_graph_failed or {}),
         )
 
+    def close_embedding_executor(self):
+        with self._iso_start_lock:
+            executor, self._isolated_executor = self._isolated_executor, None
+        if executor is not None:
+            executor.close()
+
+    def set_executor_checkpoint(self, checkpoint: str | Path):
+        """Bind the checkpoint that produced the currently installed weights."""
+        self.close_embedding_executor()
+        self._iso_checkpoint = str(Path(checkpoint).resolve())
+        self._iso_failed_at = 0.0
+
+    def _executor_failure(self):
+        self._execution_stats["isolation_fallbacks"] += 1
+        self._iso_failed_at = time.monotonic()
+        self.close_embedding_executor()
+        logging.warning(
+            "ViT child failed; stopped child before in-process fallback", exc_info=True
+        )
+
+    def _prepare_isolated_batch(self, data_list, mm_types):
+        if len(data_list) != len(mm_types) or any(
+            t != MMUrlType.IMAGE for t in mm_types
+        ):
+            return None
+        groups = [self._image_group(data) for data in data_list]
+        payload = []
+        output_tokens = 0
+        for group in groups:
+            items = []
+            for image in group:
+                if not isinstance(image, (_DecodedImage, UploadedImage)):
+                    return None
+                rgb = image.rgb
+                if rgb.device.type != "cpu" or rgb.dtype != torch.uint8:
+                    return None
+                if image.resize_tables is not None:
+                    target = tuple(image.resize_tables.target_hw)
+                else:
+                    h, w = rgb.shape[:2]
+                    target = tuple(plan_image_grid(w, h, self.processor_config)[2:])
+                output_tokens += self.estimate_work(image).output_tokens
+                items.append((rgb, target))
+            payload.append(items)
+        try:
+            with self._iso_start_lock:
+                if self._isolated_executor is None:
+                    cooldown = float(
+                        os.environ.get("V41_VISION_EXECUTOR_RETRY_S", "30")
+                    )
+                    if (
+                        time.monotonic() - self._iso_failed_at < cooldown
+                        or not self._iso_checkpoint
+                    ):
+                        return None
+                    from .vision_executor_isolation import IsolatedVisionExecutor
+
+                    spec = dict(
+                        self._iso_spec,
+                        checkpoint=self._iso_checkpoint,
+                        num_threads=torch.get_num_threads(),
+                    )
+                    spec["device"] = str(
+                        torch.device(
+                            "cuda",
+                            (
+                                self._device.index
+                                if self._device.index is not None
+                                else torch.cuda.current_device()
+                            ),
+                        )
+                    )
+                    self._isolated_executor = IsolatedVisionExecutor(spec)
+                executor = self._isolated_executor
+            return executor.prepare(
+                payload, output_tokens * self.image_start.numel() * 2
+            )
+        except Exception:
+            self._executor_failure()
+            return None
+
+    def _consume_isolated_batch(self, remote, indices, data_list):
+        try:
+            executor = remote.client()
+            if executor is None:
+                raise RuntimeError("ViT child owner was released")
+            spans_per_group, ipc = executor.embed_prepared(
+                remote, indices, self._device
+            )
+            self._last_iso_ipc = ipc
+            self._execution_stats["isolated_batches"] += 1
+            return [
+                (
+                    (
+                        spans[0]
+                        if isinstance(
+                            data, (_DecodedImage, UploadedImage, _RuntimeImage)
+                        )
+                        else spans
+                    ),
+                    [],
+                    [],
+                )
+                for data, spans in zip(data_list, spans_per_group)
+            ]
+        except Exception:
+            self._executor_failure()
+            return None
+
+    def _try_isolated_batched_embedding(self, data_list, mm_types):
+        remote = self._prepare_isolated_batch(data_list, mm_types)
+        if remote is None:
+            return None
+        try:
+            return self._consume_isolated_batch(
+                remote, list(range(len(data_list))), data_list
+            )
+        finally:
+            remote.close()
+
     @torch.inference_mode()
     def batched_embedding(self, data_list, mm_types, *, lead=None, **kwargs):
         prepared_input = bool(data_list) and isinstance(
@@ -1648,12 +1814,25 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                 raise ValueError("prepared ViT batch owner mismatch")
             indices = [item.index for item in data_list]
             data_list = [item.original for item in data_list]
-            if indices == list(range(len(owner.data_list))):
+            if owner.remote is not None:
+                result = self._consume_isolated_batch(owner.remote, indices, data_list)
+                if result is not None:
+                    return result
+            elif indices == list(range(len(owner.data_list))):
                 lead = owner.lead
         if len(data_list) != len(mm_types):
             raise ValueError("V4.1 batch data/type counts differ")
         if any(mm_type != MMUrlType.IMAGE for mm_type in mm_types):
             raise ValueError("V4.1 supports IMAGE inputs only")
+        if (
+            not prepared_input
+            and lead is None
+            and _executor_isolation_enabled()
+            and self._device.type == "cuda"
+        ):
+            isolated = self._try_isolated_batched_embedding(data_list, mm_types)
+            if isolated is not None:
+                return isolated
         groups = [self._image_group(data) for data in data_list]
         flat = [image for group in groups for image in group]
         if self._ds_applies(flat):

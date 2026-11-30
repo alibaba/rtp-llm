@@ -87,6 +87,7 @@ class DeepSeekV41Mixin(BaseMultiModalMixin):
         }
         self.mm_part.load_state_dict(state, strict=True, assign=True)
         self.mm_part.eval().requires_grad_(False)
+        self.mm_part.set_executor_checkpoint(self.ckpt_path)
         self.weights.clear()
 
 

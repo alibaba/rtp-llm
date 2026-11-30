@@ -2485,7 +2485,10 @@ class MMProcessEngine:
             self._stopped = True
         self._async_compute_executor.shutdown(wait=True, cancel_futures=True)
         self.preprocess_executor.shutdown()
-        self._scheduler.close()
+        scheduler_closed = self._scheduler.close()
+        close_executor = getattr(self.mm_part, "close_embedding_executor", None)
+        if scheduler_closed and close_executor is not None:
+            close_executor()
         self._shutdown_greennet_loop()
         if getattr(self, "_media_network", None) is not None:
             self._media_network.close()
