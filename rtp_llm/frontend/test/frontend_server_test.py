@@ -1337,10 +1337,11 @@ class FrontendServerTest(TestCase):
             stream = CompleteResponseAsyncGenerator(
                 frames(), CompleteResponseAsyncGenerator.get_last_value
             )
-            async for _ in self.frontend_server.stream_response(
-                {"stream": True}, stream, {"server_id": "0"}, lambda: None
-            ):
-                pass
+            return [
+                frame async for frame in self.frontend_server.stream_response(
+                    {"stream": True}, stream, {"server_id": "0"}, lambda: None
+                )
+            ]
 
         complete = {"choices": [{}], "usage": {"completion_tokens": 5}}
         module = "rtp_llm.frontend.frontend_server"
@@ -1349,10 +1350,15 @@ class FrontendServerTest(TestCase):
             new=AsyncMock(return_value=complete),
         ), patch(module + ".time") as clock, patch(module + ".kmonitor") as reporter:
             clock.monotonic_ns.side_effect = [1, 2_000_000, 15_000_000, 22_000_000]
-            asyncio.run(run())
+            expected_frames = asyncio.run(run())
             reporter.report.assert_called_once_with(
                 GaugeMetrics.FRONTEND_REQUEST_TPOT_MS, 5.0, {"server_id": "0"}
             )
+            clock.monotonic_ns.side_effect = [1, 2_000_000, 15_000_000, 22_000_000] * 2
+            reporter.report.side_effect = RuntimeError("metric sink unavailable")
+            self.assertEqual(asyncio.run(run()), expected_frames)
+            with patch(module + "._field", side_effect=ValueError("unobservable field")):
+                self.assertEqual(asyncio.run(run()), expected_frames)
 
     def test_stream_error_response_preserves_existing_aux_info_contract(self):
         async def failing_stream():
