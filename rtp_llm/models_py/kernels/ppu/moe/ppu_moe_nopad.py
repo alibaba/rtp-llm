@@ -11,29 +11,12 @@ reference and its Apache License 2.0 text are preserved in the task evidence.
 
 from __future__ import annotations
 
-import os
 from typing import Optional, Tuple
 
 import torch
 from rtp_llm.models_py.kernels.ppu.moe.moe_scale_gather import (
     gather_scale_mn_major,
-    scale_gather_fused_enabled,
 )
-
-_COMPACTOR_ENV = "DSV4_MOE_ROUTE_COMPACTOR"
-
-
-def route_compactor_fused_enabled() -> bool:
-    """Use the fused Triton compactor by default; ``torch`` is the rollback."""
-
-    requested = os.environ.get(_COMPACTOR_ENV, "").strip().lower()
-    if requested in ("", "1", "on", "true", "yes", "fused", "triton"):
-        return True
-    if requested in ("0", "off", "false", "no", "torch", "eager"):
-        return False
-    raise ValueError(
-        f"invalid {_COMPACTOR_ENV}={requested!r}; expected fused or torch"
-    )
 
 
 def compact_mxfp4_routes_nopad(
@@ -43,6 +26,7 @@ def compact_mxfp4_routes_nopad(
     num_experts: int,
     *,
     fused_scale_gather: Optional[bool] = None,
+    fused_compactor: bool = True,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -80,7 +64,7 @@ def compact_mxfp4_routes_nopad(
         )
     topk_ids = topk_ids.contiguous()
 
-    if route_compactor_fused_enabled():
+    if fused_compactor:
         from rtp_llm.models_py.kernels.ppu.moe.ppu_moe_route_compactor import (
             compact_mxfp4_routes_nopad_triton,
         )
@@ -105,11 +89,7 @@ def compact_mxfp4_routes_nopad(
     )
 
     packed_out = torch.index_select(packed, 0, source_rows).contiguous()
-    use_fused_scale_gather = (
-        scale_gather_fused_enabled()
-        if fused_scale_gather is None
-        else fused_scale_gather
-    )
+    use_fused_scale_gather = False if fused_scale_gather is None else fused_scale_gather
     if use_fused_scale_gather:
         # index_select builds a row-major temporary that copy_ then transposes
         # into the mn-major destination; one kernel does both, bit for bit.
@@ -141,4 +121,4 @@ def compact_mxfp4_routes_nopad(
     return packed_out, scale_out, expert_ids, output_index, expert_counts
 
 
-__all__ = ["compact_mxfp4_routes_nopad", "route_compactor_fused_enabled"]
+__all__ = ["compact_mxfp4_routes_nopad"]

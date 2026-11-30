@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 from functools import lru_cache
 from typing import Dict, Tuple
 
@@ -30,8 +29,8 @@ _EXACT_GATHER_SYMBOL = (
 )
 
 
-@lru_cache(maxsize=1)
-def _log_operator_path_once(grouped_module: str) -> None:
+@lru_cache(maxsize=None)
+def _log_operator_path_once(grouped_module: str, sglang_moe: bool) -> None:
     """Emit one process-local marker for the exact callables bound by setup."""
 
     logger.info(
@@ -39,11 +38,7 @@ def _log_operator_path_once(grouped_module: str) -> None:
         "operator=%s operator_module=%s activation_mode=%s exact_gather=%s",
         _GROUPED_GEMM_SYMBOL,
         grouped_module,
-        (
-            "sglang_fused_swiglu_mxfp4"
-            if os.environ.get("DSV4_PPU_SGLANG_MOE", "0") == "1"
-            else _ACTIVATION_MODE
-        ),
+        ("sglang_fused_swiglu_mxfp4" if sglang_moe else _ACTIVATION_MODE),
         _EXACT_GATHER_SYMBOL,
     )
 
@@ -161,18 +156,16 @@ class PpuGroupedFP4Strategy(torch.nn.Module):
         sglang_moe=None,
         fused_gather=None,
         fused_scale_gather=None,
+        fused_compactor=True,
     ):
         super().__init__()
         self.cfg = cfg
-        self.sglang_moe = (
-            (os.environ.get("DSV4_PPU_SGLANG_MOE", "0") == "1")
-            if sglang_moe is None
-            else bool(sglang_moe)
-        )
+        self.sglang_moe = bool(sglang_moe)
         self.inter_local = 0
         self._grouped_gemm = None
         self._fused_gather = fused_gather
         self._fused_scale_gather = fused_scale_gather
+        self._fused_compactor = fused_compactor
 
     @classmethod
     def can_handle(cls, cfg: MoeCfg) -> bool:
@@ -254,7 +247,7 @@ class PpuGroupedFP4Strategy(torch.nn.Module):
         self._grouped_gemm = grouped_gemm
         for key in keys:
             layer_weights.pop(key)
-        _log_operator_path_once(_module_path(deep_gemm))
+        _log_operator_path_once(_module_path(deep_gemm), self.sglang_moe)
 
     def forward(
         self,
@@ -340,6 +333,7 @@ class PpuGroupedFP4Strategy(torch.nn.Module):
                 adjusted_ids,
                 experts,
                 fused_scale_gather=self._fused_scale_gather,
+                fused_compactor=self._fused_compactor,
             )
         )
 

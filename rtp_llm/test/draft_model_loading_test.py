@@ -130,6 +130,10 @@ class DraftModelLoadingTest(unittest.TestCase):
 
                 model_cls._apply_kv_cache_config.side_effect = check_draft_role
                 model_cls._post_build_model_config.side_effect = check_draft_role
+                model_args = ModelArgs()
+                model_args.dsv4_ppu_config.dsv4_ppu_decode_attn_profile = (
+                    "large_ep_full"
+                )
                 with patch.object(
                     ModelFactory, "get_model_cls", return_value=model_cls
                 ), patch(
@@ -141,12 +145,15 @@ class DraftModelLoadingTest(unittest.TestCase):
                     result = ModelFactory.create_propose_model_config(
                         engine,
                         SimpleNamespace(num_layers=7, max_seq_len=128),
-                        ModelArgs(),
+                        model_args,
                     )
 
                 self.assertIs(result, draft)
                 check_draft_role(result)
                 build_config.assert_called_once()
+                draft_args = build_config.call_args.kwargs["model_args"]
+                self.assertEqual(draft_args.dsv4_ppu_config, model_args.dsv4_ppu_config)
+                self.assertIsNot(draft_args.dsv4_ppu_config, model_args.dsv4_ppu_config)
                 model_cls._apply_kv_cache_config.assert_called_once()
                 model_cls._post_build_model_config.assert_called_once()
                 self.assertEqual(

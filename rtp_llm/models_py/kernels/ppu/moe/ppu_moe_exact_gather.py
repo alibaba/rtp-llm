@@ -8,7 +8,7 @@ SGLang reaches with ``_fwd_kernel_ep_gather``.
 
 The historical two-kernel path materialized every product into an FP32
 ``[routes, dim]`` workspace before reducing it.  It is retained behind
-``DSV4_MOE_GATHER_FUSED=0`` as the rollback arm: the workspace store/load is
+the explicit ``fused=False`` argument as the rollback arm: the workspace store/load is
 lossless FP32, so both paths agree to FP32 rounding.
 
 Both paths are asynchronous on the current stream.  This leaf performs no host
@@ -18,7 +18,6 @@ readback and contains no Python loop over experts.
 from __future__ import annotations
 
 import math
-import os
 
 import torch
 import triton
@@ -26,7 +25,6 @@ import triton.language as tl
 
 _SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
 _MAX_TOPK = 16
-_FUSED_ENV = "DSV4_MOE_GATHER_FUSED"
 # Measured on ZW-M890P at dim=4096, topk=6: the reduction is index-math
 # bound, not bandwidth bound, so a wide BLOCK_D and a
 # top-k-sized lane count matter far more than warp count.  8.46x over the
@@ -196,19 +194,6 @@ def _fused_route_gather_kernel(
         )
 
 
-def _fused_gather_enabled() -> bool:
-    """Fused reduction is the default; ``0`` selects the workspace rollback."""
-
-    requested = os.environ.get(_FUSED_ENV, "").strip().lower()
-    if requested in ("", "1", "on", "true", "yes", "fused"):
-        return True
-    if requested in ("0", "off", "false", "no", "workspace"):
-        return False
-    raise ValueError(
-        f"invalid {_FUSED_ENV}={requested!r}; expected 1 (fused) or 0 (workspace)"
-    )
-
-
 def _fused_launch_config(dim: int, topk: int) -> tuple[int, int]:
     """Return ``(BLOCK_D, MAX_TOPK)`` for the fused reduction.
 
@@ -302,7 +287,7 @@ def gather_local_loop_compatible(
     dim = down.shape[1]
     block_d = 256
     gather_grid = (tokens, triton.cdiv(dim, block_d))
-    use_fused = _fused_gather_enabled() if fused is None else fused
+    use_fused = True if fused is None else fused
     if use_fused:
         fused_block_d, fused_max_topk = _fused_launch_config(dim, topk)
         _fused_route_gather_kernel[(tokens, triton.cdiv(dim, fused_block_d))](

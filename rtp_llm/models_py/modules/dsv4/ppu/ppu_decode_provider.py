@@ -91,7 +91,13 @@ class PpuDecodeProvider(PpuModuleProvider):
                 raise ValueError("DSV4_PPU_MEGAMOE_PACKAGE must be deep_gemm_mega")
             from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_mega_moe import PpuMegaMoEResources
 
-            self._mega_resources = PpuMegaMoEResources()
+            self._mega_resources = PpuMegaMoEResources(
+                transport=self.execution_options.get(
+                    "DSV4_PPU_MEGAMOE_TRANSPORT", "collective"
+                ),
+                exact_capacity=self._bool("DSV4_PPU_EP16_EXACT_CAPACITY", False),
+                signal_only=self._bool("DSV4_PPU_MEGAMOE_SIGNAL_ONLY", False),
+            )
         self.stream_pool = PpuStreamPool()
         self._decode_attention_refs = []
 
@@ -172,14 +178,12 @@ class PpuDecodeProvider(PpuModuleProvider):
         head.tp_size, head.tp_rank = tp_size, tp_rank
         return head
 
-
     def build_mtp_input_fusion(self, enorm, hnorm, e_proj, h_proj):
         if not self._decode_fusions:
             return None
         from rtp_llm.models_py.modules.dsv4.ppu.mtp.ppu_mtp_input import PpuMtpInputFusion
 
         return PpuMtpInputFusion(enorm, hnorm, e_proj, h_proj)
-
 
     def build_decode_metadata(self, default_factory, *args, **kwargs):
         if not self._mtp_metadata_graph:

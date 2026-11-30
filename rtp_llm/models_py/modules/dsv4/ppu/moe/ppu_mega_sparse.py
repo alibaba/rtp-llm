@@ -1,6 +1,5 @@
 """Opt-in sparse GPU-initiated RDMA transport for TP1 EP32 MegaMoE."""
 import ctypes as C
-import os
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -110,14 +109,14 @@ class SignalExchange(Exchange):
 
 
 class SparseHierarchy:
-    def __init__(self, base, capacity):
+
+    def __init__(self, base, capacity, *, signal_only=False):
         self.base = base
         self.capacity, self.nodes, self.node = capacity, base.nodes, base.node
         self.dim, self.experts = base.dim, base.experts
         self.words = self.dim // 2 + 12
         self.comm = PpuMegaCommunicator(base.cross_group)
-        signal_only = (self.nodes == 4
-                       and os.environ.get('DSV4_PPU_MEGAMOE_SIGNAL_ONLY', '0') == '1')
+        signal_only = self.nodes == 4 and signal_only
         exchange = SignalExchange if signal_only else Exchange
         self.dispatch_exchange = exchange(self.comm, capacity, self.words * 4)
         self.return_exchange = exchange(self.comm, capacity, self.dim * 2)

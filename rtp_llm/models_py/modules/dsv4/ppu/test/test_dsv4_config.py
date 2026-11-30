@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
+from rtp_llm.config.dsv4_ppu_config import Dsv4PpuConfig
+
 
 class Dsv4ConfigTest(unittest.TestCase):
     def setUp(self):
@@ -29,10 +31,18 @@ class Dsv4ConfigTest(unittest.TestCase):
         self.env = patch.dict(os.environ, {}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.config = NS(hidden_size=4096, num_layers=43, model_type="deepseek_v4",
-            gen_num_per_cycle=0, lora_infos=None,
-            attn_config=NS(kv_cache_dtype="fp8", kernel_tokens_per_block=256, tokens_per_block=256),
-            eplb_config=NS(enable_eplb=lambda: False))
+        self.config = NS(
+            hidden_size=4096,
+            num_layers=43,
+            model_type="deepseek_v4",
+            dsv4_ppu_config=Dsv4PpuConfig(),
+            gen_num_per_cycle=0,
+            lora_infos=None,
+            attn_config=NS(
+                kv_cache_dtype="fp8", kernel_tokens_per_block=256, tokens_per_block=256
+            ),
+            eplb_config=NS(enable_eplb=lambda: False),
+        )
         self.parallel = NS(role_type=NS(name="PREFILL"), pp_size=1, tp_size=4,
             dp_size=1, world_size=4, ep_size=1,
             prefill_cp_config=NS(is_enabled=lambda: False),
@@ -46,6 +56,23 @@ class Dsv4ConfigTest(unittest.TestCase):
     def test_prefill_tp(self):
         self.assertEqual(self.build().execution_options,
                          self.module.PREFILL_EXECUTION_OPTIONS)
+
+    def test_prefill_shared_quantization_is_fixed_off(self):
+        with patch.dict(os.environ, {"DSV4_PPU_SHARED_QKV_QUANT": "1"}):
+            self.assertEqual(
+                self.build().execution_options["DSV4_PPU_SHARED_QKV_QUANT"], "0"
+            )
+
+    def test_environment_changes_cannot_change_model_options(self):
+        with patch.dict(
+            os.environ,
+            {"DSV4_PPU_PREFIX_REUSE": "1", "DSV4_PPU_MTP_QUERY_OVERLAP": "1"},
+        ):
+            self.assertEqual(
+                self.build().execution_options, self.module.PREFILL_EXECUTION_OPTIONS
+            )
+            with self.assertRaisesRegex(ValueError, "prefix reuse"):
+                self.module.validate_cache_config(NS(reuse_cache=True))
 
     def test_fused_role_is_rejected_before_forward(self):
         self.parallel.role_type.name = "PDFUSION"
@@ -96,16 +123,11 @@ class Dsv4ConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "DeepEP"):
             self.build()
 
-    def test_reuse_requires_explicit_opt_in(self):
+    def test_unqualified_reuse_cannot_be_enabled_by_environment(self):
         self.module.validate_cache_config(NS(reuse_cache=False))
-        with self.assertRaisesRegex(ValueError, "prefix reuse"):
-            self.module.validate_cache_config(NS(reuse_cache=True))
         with patch.dict(os.environ, {"DSV4_PPU_PREFIX_REUSE": "1"}):
-            self.module.validate_cache_config(NS(reuse_cache=True))
-        for value in ("0", "true", ""):
-            with patch.dict(os.environ, {"DSV4_PPU_PREFIX_REUSE": value}):
-                with self.assertRaisesRegex(ValueError, "prefix reuse"):
-                    self.module.validate_cache_config(NS(reuse_cache=True))
+            with self.assertRaisesRegex(ValueError, "prefix reuse is not qualified"):
+                self.module.validate_cache_config(NS(reuse_cache=True))
 
     def test_pdl_is_not_an_execution_option(self):
         # PDL is fixed off inside the HC module; a stale env entry is inert
@@ -116,24 +138,18 @@ class Dsv4ConfigTest(unittest.TestCase):
         os.environ["DSV4_MHC_POST_PDL"] = "1"
         self.build()
 
-    def test_removed_attention_switches_fail_closed(self):
-        self.parallel.role_type.name = "DECODE"
-        self.parallel.tp_size = 1
-        self.parallel.dp_size = self.parallel.world_size = self.parallel.ep_size = 16
-        self.moe.use_deepep_low_latency = True
+    def test_removed_attention_switches_are_not_registered(self):
         for removed in ("DSV4_PPU_HCA_SPLIT", "DSV4_PPU_WOA_SMALL_TILE"):
-            with self.subTest(removed=removed):
-                with patch.dict(os.environ, {removed: "1"}):
-                    with self.assertRaisesRegex(ValueError, "was removed"):
-                        self.build()
-        self.provider.assert_not_called()
+            self.assertFalse(hasattr(self.config.dsv4_ppu_config, removed.lower()))
 
     def test_decode_attn_profile_is_validated_against_topology(self):
         self.parallel.role_type.name = "DECODE"
         self.parallel.tp_size = 1
         self.parallel.dp_size = self.parallel.world_size = self.parallel.ep_size = 16
         self.moe.use_deepep_low_latency = True
-        with patch.dict(os.environ, {"DSV4_PPU_DECODE_ATTN_PROFILE": "large_ep_full"}):
+        with patch.object(
+            self.config.dsv4_ppu_config, "dsv4_ppu_decode_attn_profile", "large_ep_full"
+        ):
             provider = self.build()
         self.assertEqual(provider.attn_profile, "large_ep_full")
         self.assertEqual(provider.ep_size, 16)
@@ -141,13 +157,17 @@ class Dsv4ConfigTest(unittest.TestCase):
 
         self.parallel.ep_size = self.parallel.world_size = 8
         self.parallel.dp_size = 8
-        with patch.dict(os.environ, {"DSV4_PPU_DECODE_ATTN_PROFILE": "large_ep_full"}):
+        with patch.object(
+            self.config.dsv4_ppu_config, "dsv4_ppu_decode_attn_profile", "large_ep_full"
+        ):
             with self.assertRaisesRegex(ValueError, "requires EP16/32 with TP1"):
                 self.build()
 
         self.parallel.ep_size = self.parallel.world_size = 16
         self.parallel.dp_size = 16
-        with patch.dict(os.environ, {"DSV4_PPU_DECODE_ATTN_PROFILE": "large_ep"}):
+        with patch.object(
+            self.config.dsv4_ppu_config, "dsv4_ppu_decode_attn_profile", "large_ep"
+        ):
             with self.assertRaisesRegex(ValueError, "must be one of"):
                 self.build()
 

@@ -7,7 +7,6 @@ instance; importing it alone does not select a model implementation.
 
 from __future__ import annotations
 
-import os
 from types import MappingProxyType
 from typing import Any, Callable
 
@@ -37,7 +36,7 @@ class PpuModuleProvider:
 
     def __init__(self, execution_options=None):
         self.execution_options = MappingProxyType(
-            dict(os.environ if execution_options is None else execution_options)
+            dict({} if execution_options is None else execution_options)
         )
         self._hca_split = False
 
@@ -171,7 +170,6 @@ class PpuModuleProvider:
         return deep_gemm.fp8_mqa_logits(
             q, kv_s, weights, cu_start, cu_end, clean_logits
         )
-
 
     indexer_mode = "FP4"
     owns_runtime_buffers = True

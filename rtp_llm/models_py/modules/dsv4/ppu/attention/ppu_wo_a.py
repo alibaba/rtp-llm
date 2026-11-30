@@ -1,6 +1,5 @@
 """DeepSeek V4 grouped output projection using the common PPU FP8 ABI."""
 
-import os
 from typing import Optional
 
 import torch
@@ -41,11 +40,7 @@ class PpuWoAFp8Linear(nn.Module):
         if quantization == "v2_column":
             raise ValueError("PPU wo_a fused permutation requires row-major scales")
         self.quantization = quantization
-        self.sglang_layout = (
-            (os.environ.get("DSV4_PPU_SGLANG_WO_A", "0") == "1")
-            if sglang_layout is None
-            else bool(sglang_layout)
-        )
+        self.sglang_layout = bool(sglang_layout)
         if weight.ndim != 2:
             raise ValueError(f"wo_a weight must be 2D, got {weight.ndim}D")
         if weight.dtype != _require_dtype("float8_e4m3fn"):

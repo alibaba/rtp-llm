@@ -1,7 +1,8 @@
 """Configuration gates for the DeepSeek V4 Flash PPU implementation."""
 
-import os
 from typing import NamedTuple
+
+from rtp_llm.config.dsv4_ppu_config import Dsv4PpuConfig
 
 
 class SupportResult(NamedTuple):
@@ -18,18 +19,7 @@ def _check_execution_options(options, required):
 
 DECODE_ATTN_PROFILES = ("auto", "large_ep_full")
 
-# Kernel-level switches replaced by DSV4_PPU_DECODE_ATTN_PROFILE. Fail closed so
-# a stale deployment cannot silently lose the tiles it used to request.
-_REMOVED_ATTN_SWITCHES = ("DSV4_PPU_WOA_SMALL_TILE", "DSV4_PPU_HCA_SPLIT")
-
-
 def _resolve_decode_attn_profile(options, parallelism):
-    for removed in _REMOVED_ATTN_SWITCHES:
-        if removed in options:
-            raise ValueError(
-                f"{removed} was removed; set "
-                "DSV4_PPU_DECODE_ATTN_PROFILE=large_ep_full instead"
-            )
     profile = options.get("DSV4_PPU_DECODE_ATTN_PROFILE", "auto")
     if profile not in DECODE_ATTN_PROFILES:
         raise ValueError(
@@ -47,9 +37,8 @@ def _resolve_decode_attn_profile(options, parallelism):
 
 
 def validate_cache_config(kv_cache_config):
-    if (kv_cache_config is not None and kv_cache_config.reuse_cache
-            and os.environ.get("DSV4_PPU_PREFIX_REUSE") != "1"):
-        raise ValueError("PPU DSV4 prefix reuse requires experimental DSV4_PPU_PREFIX_REUSE=1")
+    if kv_cache_config is not None and kv_cache_config.reuse_cache:
+        raise ValueError("PPU DSV4 prefix reuse is not qualified")
 
 
 def build_provider(model_config, parallelism, moe_config, max_generate_batch_size):
@@ -97,7 +86,9 @@ def build_provider(model_config, parallelism, moe_config, max_generate_batch_siz
         raise ValueError("PPU DSV4 Decode batch capacity must be in 1..128")
     required = DECODE_EXECUTION_OPTIONS if role == "DECODE" else PREFILL_EXECUTION_OPTIONS
     options = dict(required)
-    options.update({key: value for key, value in os.environ.items() if key.startswith("DSV4_")})
+    options.update(
+        getattr(model_config, "dsv4_ppu_config", Dsv4PpuConfig()).execution_options()
+    )
     support = _check_execution_options(options, required)
     if not support.supported:
         raise ValueError(support.reason)

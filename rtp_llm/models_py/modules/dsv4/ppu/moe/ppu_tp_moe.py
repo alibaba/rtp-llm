@@ -98,6 +98,7 @@ class PpuTPMoE(nn.Module):
             cfg,
             sglang_moe=True,
             fused_gather=True,
+            fused_compactor=platform_provider._bool("DSV4_MOE_ROUTE_COMPACTOR", True),
             fused_scale_gather=platform_provider._bool(
                 "DSV4_MOE_SCALE_GATHER_FUSED", True
             ),

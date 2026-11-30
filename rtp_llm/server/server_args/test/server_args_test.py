@@ -19,6 +19,27 @@ from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
 
 
+class Dsv4PpuEnvironmentArgumentsTest(TestCase):
+    def test_setup_args_binds_model_options_without_publishing_environment(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(
+            os.environ,
+            {"DSV4_PPU_DECODE_ATTN_PROFILE": "large_ep_full"},
+            clear=True,
+        ):
+            environment = setup_args([]).model_args.dsv4_ppu_config
+            self.assertEqual(environment.dsv4_ppu_decode_attn_profile, "large_ep_full")
+            explicit = setup_args(
+                ["--dsv4_ppu_decode_attn_profile", "auto"]
+            ).model_args.dsv4_ppu_config
+            self.assertEqual(explicit.dsv4_ppu_decode_attn_profile, "auto")
+            self.assertEqual(pickle.loads(pickle.dumps(explicit)), explicit)
+            self.assertEqual(
+                os.environ["DSV4_PPU_DECODE_ATTN_PROFILE"], "large_ep_full"
+            )
+
+
 class Glm5EnvironmentArgumentsTest(TestCase):
     def test_registered_flags_cli_override_env_and_survive_pickle(self):
         from rtp_llm.server.server_args.server_args import setup_args

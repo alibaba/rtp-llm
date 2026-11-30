@@ -6,7 +6,6 @@ from rtp_llm.models_py.modules.dsv4.block import (
     _MOE_WEIGHT_NAMES,
 )
 import logging
-import os
 from typing import Callable, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
@@ -32,7 +31,7 @@ def build_baseline_moe(*, tp_size=1, tp_rank=0, platform_provider=None, **kwargs
     # PPU builders receive the untouched checkpoint dictionary and therefore
     # retain their loader-owned TP layout. Only this selected baseline packs
     # weights into the generic fused-MoE convention.
-    options = getattr(platform_provider, "execution_options", os.environ)
+    options = getattr(platform_provider, "execution_options", {})
     adapt_split_moe_weights(
         kwargs["layer_weights"],
         kwargs["moe_inter_dim"],

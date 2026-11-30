@@ -19,25 +19,11 @@ temporary.  This is pure data movement, so the result is bitwise identical.
 
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 import triton.language as tl
 
-_ENV = "DSV4_MOE_SCALE_GATHER_FUSED"
 _BLOCK_R = 256
-
-
-def scale_gather_fused_enabled() -> bool:
-    """Off by default; the deployed path is index_select plus a transposing copy."""
-
-    requested = os.environ.get(_ENV, "").strip().lower()
-    if requested in ("", "0", "off", "false", "no"):
-        return False
-    if requested in ("1", "on", "true", "yes"):
-        return True
-    raise ValueError(f"invalid {_ENV}={requested!r}; expected 1 or 0")
 
 
 @triton.jit
@@ -97,4 +83,4 @@ def gather_scale_mn_major(scale: torch.Tensor, source_rows: torch.Tensor):
     return out
 
 
-__all__ = ["gather_scale_mn_major", "scale_gather_fused_enabled"]
+__all__ = ["gather_scale_mn_major"]

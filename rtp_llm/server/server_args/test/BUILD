@@ -1,4 +1,11 @@
 py_test(
+    name = "dsv4_ppu_args_test",
+    srcs = ["dsv4_ppu_args_test.py"],
+    data = ["//rtp_llm/server"],
+    deps = ["//rtp_llm:config", "//rtp_llm/server"],
+)
+
+py_test(
     name = "server_args_test",
     srcs = ["server_args_test.py"],
     data = [

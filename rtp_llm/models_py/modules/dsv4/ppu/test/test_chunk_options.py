@@ -27,7 +27,7 @@ class FrozenChunkOptionsTest(unittest.TestCase):
     def test_empty_snapshot_uses_default_without_environment_fallback(self):
         with patch.dict(os.environ, {"DSV4_CHUNK_TOKENS": "123"}, clear=True):
             self.assertEqual(self.read(MappingProxyType({})), 16384)
-            self.assertEqual(self.read(None), 123)
+            self.assertEqual(self.read(None), 16384)
 
     def test_snapshot_retains_global_precedence_and_minimum(self):
         self.assertEqual(

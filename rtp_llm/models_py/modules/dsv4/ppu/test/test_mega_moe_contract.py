@@ -55,7 +55,7 @@ class MegaMoEContractTest(unittest.TestCase):
                  patch.object(sparse, 'Exchange') as original, \
                  patch.object(sparse, 'SignalExchange') as signal, \
                  patch.object(torch, 'empty'), patch.object(torch, 'empty_like'):
-                sparse.SparseHierarchy(base, 12)
+                sparse.SparseHierarchy(base, 12, signal_only=enabled == "1")
                 expected, unused = (signal, original) if nodes == 4 and enabled == '1' else (original, signal)
                 self.assertEqual(expected.call_count, 2)
                 unused.assert_not_called()
@@ -71,7 +71,9 @@ class MegaMoEContractTest(unittest.TestCase):
              patch.dict(sys.modules, {
                  'rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_mega_hierarchy':
                      SimpleNamespace(PpuMegaMoEHierarchy=hierarchy)}):
-            PpuMegaMoEResources().bind(self.cfg, SimpleNamespace(ll_num_max_token_per_rank=128), module)
+            PpuMegaMoEResources(signal_only=True).bind(
+                self.cfg, SimpleNamespace(ll_num_max_token_per_rank=128), module
+            )
         hierarchy.assert_not_called()
         module.get_symm_buffer_for_mega_moe.assert_called_once()
 
@@ -214,8 +216,12 @@ class MegaMoEContractTest(unittest.TestCase):
                 wrapper = SimpleNamespace(ll_num_max_token_per_rank=64,
                                           config=SimpleNamespace(ll_num_max_token=logical))
                 module = SimpleNamespace(get_symm_buffer_for_mega_moe=Mock())
-                PpuMegaMoEResources().bind(cfg, wrapper, module)
-                hierarchy.assert_called_once_with(cfg, capacity)
+                PpuMegaMoEResources(
+                    transport=transport, exact_capacity=exact == "1"
+                ).bind(cfg, wrapper, module)
+                hierarchy.assert_called_once_with(
+                    cfg, capacity, transport=transport, signal_only=False
+                )
                 module.get_symm_buffer_for_mega_moe.assert_called_once_with(
                     local_group, 256 // (size // 8), capacity * (size // 8), 8, 4096, 2048
                 )
@@ -239,7 +245,7 @@ class MegaMoEContractTest(unittest.TestCase):
             patch("torch.distributed.get_world_size", return_value=8), \
             patch("torch.distributed.get_rank", return_value=0), \
             patch("torch.cuda.is_current_stream_capturing", return_value=False):
-            resources = PpuMegaMoEResources()
+            resources = PpuMegaMoEResources(transport=transport, exact_capacity=True)
             resources.bind(self.cfg, SimpleNamespace(ll_num_max_token_per_rank=256), module)
             self.assertIsNone(resources.hierarchy)
             module.get_symm_buffer_for_mega_moe.assert_called_once_with(

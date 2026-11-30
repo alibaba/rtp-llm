@@ -16,6 +16,7 @@ from rtp_llm.server.server_args.concurrent_group_args import init_concurrent_gro
 from rtp_llm.server.server_args.device_resource_group_args import (
     init_device_resource_group_args,
 )
+from rtp_llm.server.server_args.dsv4_ppu_group_args import init_dsv4_ppu_group_args
 from rtp_llm.server.server_args.embedding_group_args import init_embedding_group_args
 from rtp_llm.server.server_args.engine_group_args import init_engine_group_args
 from rtp_llm.server.server_args.fifo_scheduler_group_args import (
@@ -476,6 +477,7 @@ def init_all_group_args(
     init_master_group_args(parser, py_env_configs.master_config)
     init_misc_group_args(parser, py_env_configs.misc_config)
     init_model_group_args(parser, py_env_configs.model_args)
+    init_dsv4_ppu_group_args(parser, py_env_configs.model_args.dsv4_ppu_config)
     init_moe_group_args(
         parser,
         py_env_configs.moe_config,

@@ -11,7 +11,6 @@ from rtp_llm.models_py.model_desc.deepseek_v4_model import (
 )
 import json
 import logging
-import os
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 import torch
@@ -46,11 +45,12 @@ from rtp_llm.ops.compute_ops import PyModelInitResources, PyModelInputs, PyModel
 from rtp_llm.models_py.model_desc.deepseek_v4_model import DeepSeekV4Model as _BaseDeepSeekV4Model
 
 
-def _env_flag_enabled(name: str, default: bool = True) -> bool:
-    raw = os.environ.get(name)
+def _option_flag_enabled(options, name: str, default: bool = True) -> bool:
+    raw = (options or {}).get(name)
     if raw is None:
         return default
     return raw.strip().lower() not in ("0", "false", "no", "off")
+
 
 class DeepSeekV4Model(_BaseDeepSeekV4Model):
     _captures_aux_hidden = True
@@ -386,7 +386,9 @@ class DeepSeekV4Model(_BaseDeepSeekV4Model):
             )
 
             if (
-                _env_flag_enabled("DSV4_INDEXER_SCORE_WARMUP", True)
+                _option_flag_enabled(
+                    self._execution_options, "DSV4_INDEXER_SCORE_WARMUP", True
+                )
                 and len(self.v4.layers) > 2
                 and self.v4.layers[2].attn.indexer is not None
             ):
@@ -432,7 +434,9 @@ class DeepSeekV4Model(_BaseDeepSeekV4Model):
                     ),
                     device=_torch.device(device_str),
                 )
-            elif not _env_flag_enabled("DSV4_INDEXER_SCORE_WARMUP", True):
+            elif not _option_flag_enabled(
+                self._execution_options, "DSV4_INDEXER_SCORE_WARMUP", True
+            ):
                 logging.info(
                     "[DeepSeekV4Model] skip DSV4IndexerScore Triton warmup: "
                     "DSV4_INDEXER_SCORE_WARMUP=0"

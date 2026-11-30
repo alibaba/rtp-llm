@@ -1,6 +1,5 @@
 """PPU routing arithmetic over the shared gate's weight and payload contract."""
 
-import os
 from functools import partial
 from rtp_llm.utils.model_weight import W
 from typing import Optional, Tuple
@@ -26,10 +25,10 @@ def _use_fused_gate(score_func: str, x_size_0: int, topk: int, *, enabled=None) 
     elementwise + topk launches per layer into one kernel, which compounds
     nicely with launch-overhead-bound regimes (small prefill, decode).
 
-    Set ``MOE_GATE_FUSED=0`` to revert to the eager epilogue for debugging.
+    Pass ``enabled=False`` to use the eager epilogue for debugging.
     """
     if enabled is None:
-        enabled = os.environ.get("MOE_GATE_FUSED", "1") != "0"
+        enabled = True
     if not enabled:
         return False
     if score_func != "sqrtsoftplus":
@@ -49,10 +48,7 @@ class Gate(BaseGate):
         self._fused_gate = fused_gate
 
     def _fp32_gemm_enabled(self) -> bool:
-        return (
-            os.environ.get("MOE_GATE_FP32", "0") == "1"
-            if self._fp32_gemm is None else self._fp32_gemm
-        )
+        return bool(self._fp32_gemm)
 
     def can_prepare_gate_payload(
         self,

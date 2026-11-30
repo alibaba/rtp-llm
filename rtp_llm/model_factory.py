@@ -513,6 +513,9 @@ class ModelFactory:
         propose_model_args.model_type = sp_config.model_type
         propose_model_args.act_type = model_args.act_type
         propose_model_args.enable_fp32_lm_head = model_args.enable_fp32_lm_head
+        propose_model_args.dsv4_ppu_config = copy.deepcopy(
+            getattr(model_args, "dsv4_ppu_config", propose_model_args.dsv4_ppu_config)
+        )
 
         # Create propose ModelConfig using _create_config
         propose_model_cls = ModelFactory.get_model_cls(sp_config.model_type)

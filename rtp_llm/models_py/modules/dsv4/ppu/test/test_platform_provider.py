@@ -63,6 +63,36 @@ class PlatformProviderTest(unittest.TestCase):
             with self.assertRaises(TypeError):
                 provider.build_attention(None, platform_provider=object())
 
+    def test_megamoe_receives_instance_transport_and_capacity_options(self):
+        resources = Mock()
+        options = dict(
+            self.manifest.DECODE_EXECUTION_OPTIONS,
+            **{
+                "DSV4_PPU_DECODE_MOE_BACKEND": "megamoe",
+                "DSV4_PPU_MEGAMOE_TRANSPORT": "sparse",
+                "DSV4_PPU_EP16_EXACT_CAPACITY": "1",
+                "DSV4_PPU_MEGAMOE_SIGNAL_ONLY": "1",
+            }
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                PREFIX
+                + ".moe.ppu_mega_moe": SimpleNamespace(PpuMegaMoEResources=resources)
+            },
+        ):
+            self.decode.PpuDecodeProvider(options)
+        resources.assert_called_once_with(
+            transport="sparse", exact_capacity=True, signal_only=True
+        )
+
+    def test_mtp_mask_gate_is_preserved(self):
+        options = dict(
+            self.manifest.DECODE_EXECUTION_OPTIONS, DSV4_PPU_MTP_MASK_INACTIVE="1"
+        )
+        with self.assertRaisesRegex(ValueError, "requires PPU metadata Graph"):
+            self.decode.PpuDecodeProvider(options)
+
     def test_prefill_and_decode_keep_metadata_and_optional_fusion_contracts(self):
         prefill = self.module.PpuModuleProvider({})
         decode = self.decode.PpuDecodeProvider(self.manifest.DECODE_EXECUTION_OPTIONS)

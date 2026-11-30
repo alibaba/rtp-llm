@@ -1,6 +1,5 @@
 """V4 Flash MXFP4 MegaMoE with model-owned symmetric workspace."""
 
-import os
 import torch
 
 from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_deepep_fp4 import PpuDeepEPFP4Strategy, take_raw_routed_mxfp4_weights
@@ -15,7 +14,12 @@ class PpuMegaMoEResources:
     Concurrent execution of two forwards of the same model is unsupported.
     """
 
-    def __init__(self):
+    def __init__(
+        self, *, transport="collective", exact_capacity=False, signal_only=False
+    ):
+        self.transport = transport
+        self.exact_capacity = exact_capacity
+        self.signal_only = signal_only
         self._key = None
         self.buffer = None
         self.hierarchy = None
@@ -43,10 +47,10 @@ class PpuMegaMoEResources:
             exact_ep16_collective = (
                 cfg.ep_size == 16
                 and cfg.tp_size == 1
-                and os.environ.get("DSV4_PPU_MEGAMOE_TRANSPORT", "collective") == "collective"
-                and os.environ.get("DSV4_PPU_EP16_EXACT_CAPACITY", "0") == "1"
+                and self.transport == "collective"
+                and self.exact_capacity
             )
-            if os.environ.get("DSV4_PPU_MEGAMOE_TRANSPORT") == "sparse" or exact_ep16_collective:
+            if self.transport == "sparse" or exact_ep16_collective:
                 capacity = min(capacity, logical_capacity)
             else:
                 capacity = min(capacity, ((logical_capacity + 15) // 16) * 16)
@@ -62,7 +66,12 @@ class PpuMegaMoEResources:
             if cfg.ep_size > 8:
                 from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_mega_hierarchy import PpuMegaMoEHierarchy
 
-                self.hierarchy = PpuMegaMoEHierarchy(cfg, capacity)
+                self.hierarchy = PpuMegaMoEHierarchy(
+                    cfg,
+                    capacity,
+                    transport=self.transport,
+                    signal_only=self.signal_only,
+                )
                 group = self.hierarchy.local_group
                 experts = self.hierarchy.experts
                 capacity *= self.hierarchy.nodes

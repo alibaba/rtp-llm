@@ -106,6 +106,7 @@ py_test(
     srcs = ["test_dsv4_config.py"],
     main = "test_dsv4_config.py",
     data = ["//rtp_llm/models_py:modules/dsv4/ppu/manifest.py"],
+    deps = ["//rtp_llm:config"],
 )
 
 py_test(

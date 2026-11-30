@@ -6,13 +6,12 @@ from rtp_llm.models_py.modules.dsv4.chunk_env import (
     DEFAULT_DSV4_CHUNK_TOKENS,
 )
 import logging
-import os
 from typing import Mapping, Optional
 
 def chunked_moe_enabled(options=None) -> bool:
     if dsv4_global_chunk_tokens_configured(options):
         return moe_chunk_tokens_from_env(options=options) > 0
-    source = os.environ if options is None else options
+    source = {} if options is None else options
     return source.get("DSV4_MOE_CHUNK_PREFILL", "1") != "0"
 
 def moe_chunk_tokens_from_env(
@@ -24,7 +23,7 @@ def moe_chunk_tokens_from_env(
     )
 
 def dsv4_global_chunk_tokens_configured(options=None) -> bool:
-    return DSV4_CHUNK_TOKENS_ENV in (os.environ if options is None else options)
+    return DSV4_CHUNK_TOKENS_ENV in ({} if options is None else options)
 
 def dsv4_chunk_tokens_from_env(
     specific_env: str,
@@ -39,7 +38,7 @@ def dsv4_chunk_tokens_from_env(
     env.  Otherwise the historical per-path env is used so existing scripts
     keep their behavior.
     """
-    source = os.environ if options is None else options
+    source = {} if options is None else options
     env_name = DSV4_CHUNK_TOKENS_ENV
     raw_value = source.get(env_name)
     if raw_value is None:

@@ -5,7 +5,6 @@ exchange padded tokens, execute their node's experts, and sum node contributions
 back to the source. No symmetric-memory pointer crosses a host boundary.
 """
 
-import os
 import socket
 
 import torch
@@ -20,7 +19,7 @@ from rtp_llm.models_py.kernels.ppu.moe.ppu_mega_transport import (
 class PpuMegaMoEHierarchy:
     LOCAL_SIZE = 8
 
-    def __init__(self, cfg, capacity):
+    def __init__(self, cfg, capacity, *, transport="collective", signal_only=False):
         self.nodes = cfg.ep_size // self.LOCAL_SIZE
         self.node = cfg.ep_rank // self.LOCAL_SIZE
         self.capacity = capacity
@@ -54,8 +53,9 @@ class PpuMegaMoEHierarchy:
         self.local_ids = torch.empty_like(self.recv_ids)
         self.local_weights = torch.empty_like(self.recv_weights)
         self.parts = torch.empty_like(self.recv_x)
-        self.reduced = torch.empty((capacity, cfg.dim), dtype=torch.bfloat16, device=device)
-        transport = os.environ.get("DSV4_PPU_MEGAMOE_TRANSPORT", "collective")
+        self.reduced = torch.empty(
+            (capacity, cfg.dim), dtype=torch.bfloat16, device=device
+        )
         if transport not in ("collective", "sparse"):
             raise ValueError("MegaMoE transport must be collective or sparse")
         self.sparse = None
@@ -64,7 +64,7 @@ class PpuMegaMoEHierarchy:
                 raise ValueError("Sparse MegaMoE transport supports TP1 EP32 only")
             from rtp_llm.models_py.modules.dsv4.ppu.moe.ppu_mega_sparse import SparseHierarchy
 
-            self.sparse = SparseHierarchy(self, capacity)
+            self.sparse = SparseHierarchy(self, capacity, signal_only=signal_only)
 
     def dispatch(self, x, weights, indices, active_token_mask):
         count = x.shape[0]

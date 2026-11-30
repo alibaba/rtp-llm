@@ -54,8 +54,9 @@ class PrefillCommunicationTest(unittest.TestCase):
         )
 
     def run_warmup(self, enabled="1"):
-        with patch.dict(os.environ, {"DSV4_PPU_TP_COMM_WARMUP": enabled}):
-            return self.module.maybe_warmup_ppu_tp_communication(self.cfg)
+        return self.module.maybe_warmup_ppu_tp_communication(
+            self.cfg, options={"DSV4_PPU_TP_COMM_WARMUP": enabled}
+        )
 
     def test_default_off_does_not_touch_cuda(self):
         with patch.dict(os.environ):

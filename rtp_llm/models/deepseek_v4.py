@@ -732,7 +732,7 @@ class DeepSeekV4(DeepSeekV2):
 
                 maybe_warmup_ppu_tp_communication(
                     self.parallelism_config,
-                    options={"DSV4_PPU_TP_COMM_WARMUP": "1", **os.environ},
+                    options={"DSV4_PPU_TP_COMM_WARMUP": "1"},
                 )
         return super().create_model_loader()
 

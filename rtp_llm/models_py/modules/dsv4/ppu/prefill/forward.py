@@ -5,13 +5,11 @@ from rtp_llm.models_py.modules.dsv4.prefill.forward import (
     _TRUE_ENV_VALUES,
     _PREFILL_FAST_LAYER_CALLS_ATTR,
     _PrefillFastLayerCall,
-    _env_flag,
     _build_positions_from_lengths,
     _resolve_prefill_cu_seqlens,
     _last_hidden_by_request,
     set_cp_info,
 )
-import os
 from collections.abc import Mapping
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
@@ -100,7 +98,8 @@ def _prefill_fast_path_enabled(
 ) -> bool:
     # Default-on production fast path. The normal path remains the source of
     # truth for debug/recording, BF16, custom-hidden, and unsupported modules.
-    if not _env_flag("DSV4_PREFILL_FAST_PATH", "1"):
+    provider = getattr(v4, "platform_provider", None)
+    if provider is not None and not provider._bool("DSV4_PREFILL_FAST_PATH", True):
         return False
     if prepare_hidden_fn is not None:
         return False

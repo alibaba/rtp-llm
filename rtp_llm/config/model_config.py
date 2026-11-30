@@ -5,6 +5,7 @@ import os
 from typing import Any, Dict, Optional
 
 import torch
+from rtp_llm.config.dsv4_ppu_config import Dsv4PpuConfig
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.config.quant_config import (
     CompressedW4A8Int4PerChannelQuantConfig,
@@ -775,6 +776,7 @@ class ModelConfig(CppModelConfig):
         self.is_mtp: bool = False
         self.is_deepseek_v41: bool = False
         self.deepseek_v41_config = None
+        self.dsv4_ppu_config = Dsv4PpuConfig()
         # DSpARK draft checkpoint metadata. Runtime proposal width comes only
         # from sp_config.gen_num_per_cycle.
         self.dspark_noise_token_id: Optional[int] = None
@@ -1268,6 +1270,9 @@ def build_model_config(
     model_config.ckpt_path = model_args.ckpt_path
     model_config.tokenizer_path = model_args.tokenizer_path
     model_config.model_type = model_args.model_type
+    model_config.dsv4_ppu_config = getattr(
+        model_args, "dsv4_ppu_config", Dsv4PpuConfig()
+    )
     if vit_config:
         model_config.extra_data_path = vit_config.extra_data_path
         model_config.local_extra_data_path = vit_config.local_extra_data_path

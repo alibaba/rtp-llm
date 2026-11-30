@@ -1,7 +1,6 @@
 """Startup-only PCCL workspace preparation for the validated TP4 prefill path."""
 
 import logging
-import os
 
 import torch
 
@@ -22,7 +21,7 @@ def maybe_warmup_ppu_tp_communication(parallelism_config, *, options=None) -> bo
     budgeting. The 256KiB message exercises the measured medium protocol. This
     is not an all-shape memory guarantee, nor permission to retry NCCL errors.
     """
-    options = os.environ if options is None else options
+    options = {} if options is None else options
     if options.get("DSV4_PPU_TP_COMM_WARMUP", "0") != "1":
         return False
     if (
