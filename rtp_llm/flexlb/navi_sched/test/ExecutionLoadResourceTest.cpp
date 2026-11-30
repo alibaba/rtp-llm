@@ -1,3 +1,5 @@
+#include "aios/navi_sched/scheduler/MasterScheduleContextKernel.h"
+#include "aios/navi_sched/resource/MasterScheduleR.h"
 #include "aios/navi_sched/debug/NaviSchedScheduleReplayJson.h"
 #include "autil/DataBuffer.h"
 #include "aios/navi_sched/resource/MasterKVReadyWorkload.h"
@@ -1824,5 +1826,70 @@ TEST(ExecutionLoadResourceTest, CompletionLatencyAndWorkMarginalUseTheirOwnConsi
     decoded.deserialize(wire);
     EXPECT_EQ(prediction.features.getCacheMissTokenCount(), decoded.features.getCacheMissTokenCount());
     EXPECT_EQ(1, decoded.features.getBatchCount());
+}
+}
+
+
+namespace navi_sched {
+TEST(ExecutionLoadResourceTest, SelectedAdmissionUsesUnifiedBacklogAndKeepsPredictionUnchanged) {
+    auto snapshot = emptyStepPackingSnapshot();
+    auto info = std::make_shared<NaviSchedNodeInfo>(*snapshot.info);
+    info->workloadFeatureSnapshotValid = true;
+    info->nativeStepPackingRequests.emplace();
+    for (uint64_t id = 1; id <= 3; ++id) {
+        info->nativeStepPackingRequests->push_back({id, {500000, 0, 0}, true, true});
+        snapshot.reportedWorkloadFeatures.appendRequest(0, 500000);
+    }
+    snapshot.workloadFeatures = snapshot.reportedWorkloadFeatures;
+    snapshot.info = info;
+    for (const bool enabled : {false, true}) {
+        NaviSchedScheduleContext context;
+        context._requests.resize(1);
+        context._scheduleNodes.emplace_back(nullptr, snapshot, 1);
+        ASSERT_TRUE(context._scheduleNodes.front().usesUnifiedLatencyPrediction());
+        ASSERT_GT(context._scheduleNodes.front().getEstimatedBacklogLatencyMs(), 6000.0);
+        context._decisions.resize(1);
+        auto &decision = context._decisions.front();
+        decision.reason = "cost_selected";
+        decision.predictedQueueLatencyMs = 0.0;
+        decision.predictedExecutionLatencyMs = 12345.0;
+        context._selectedNodeIndexes = {0};
+        context._queueOverloadAfterCost = true;
+        context._queueOverloadScheduleCycleMs = 100;
+        context._queueOverloadStartCycleMultiplier = enabled ? 40 : 0;
+        context._queueOverloadFullCycleMultiplier = 60;
+        MasterScheduleR resource;
+        MasterScheduleResultKernel::applySelectedQueueAdmission(context, resource);
+        EXPECT_EQ(enabled ? "rate_limited" : "cost_selected", decision.reason);
+        EXPECT_DOUBLE_EQ(0.0, decision.predictedQueueLatencyMs);
+        if (!enabled) {
+            EXPECT_DOUBLE_EQ(12345.0, decision.predictedExecutionLatencyMs);
+        }
+        EXPECT_GT(context._queueOverloadAdmissionPredictedLatencyMs, 6000.0);
+        EXPECT_EQ(enabled ? 1u : 0u, context._queueOverloadRejectedRequestCount);
+    }
+}
+}
+
+namespace navi_sched {
+TEST(ExecutionLoadResourceTest, SelectedAdmissionKeepsEmptyUnifiedNodeAvailable) {
+    NaviSchedScheduleContext context;
+    context._requests.resize(1);
+    context._scheduleNodes.emplace_back(nullptr, emptyStepPackingSnapshot(), 1);
+    ASSERT_TRUE(context._scheduleNodes.front().usesUnifiedLatencyPrediction());
+    EXPECT_DOUBLE_EQ(0.0, context._scheduleNodes.front().getEstimatedBacklogLatencyMs());
+    context._decisions.resize(1);
+    context._decisions.front().reason = "cost_selected";
+    context._decisions.front().predictedExecutionLatencyMs = 12345.0;
+    context._selectedNodeIndexes = {0};
+    context._queueOverloadAfterCost = true;
+    context._queueOverloadScheduleCycleMs = 100;
+    context._queueOverloadStartCycleMultiplier = 40;
+    context._queueOverloadFullCycleMultiplier = 60;
+    MasterScheduleR resource;
+    MasterScheduleResultKernel::applySelectedQueueAdmission(context, resource);
+    EXPECT_EQ("cost_selected", context._decisions.front().reason);
+    EXPECT_EQ(0u, context._queueOverloadRejectedRequestCount);
+    EXPECT_DOUBLE_EQ(12345.0, context._decisions.front().predictedExecutionLatencyMs);
 }
 }
