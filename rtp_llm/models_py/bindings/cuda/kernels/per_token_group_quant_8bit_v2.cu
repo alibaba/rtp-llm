@@ -4,12 +4,33 @@
 #include <c10/util/Float8_e4m3fn.h>
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
+#include <tuple>
 // #include <flashinfer/vec_dtypes.cuh>
 // #include "utils.h"
+#include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
+#include "rtp_llm/models_py/bindings/cuda/launch_utils.h"
 #include "vec_dtypes.cuh"
 #include "util.h"
 namespace rtp_llm {
+
+namespace {
+
+__device__ __forceinline__ void pdl_grid_dependency_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+}
+
+__device__ __forceinline__ void pdl_trigger_launch_completion() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+}  // namespace
 
 template<int THREADS_PER_SUBWARP>
 __device__ __forceinline__ float GroupReduceMax(float val, const int tid) {
@@ -189,6 +210,7 @@ struct NaiveScheduler {
                 expert_idx, token_idx, hidden_dim_group_idx, hidden_size, num_tokens_per_expert, GROUP_SIZE);
         }
 
+        pdl_grid_dependency_sync();
         fn(expert_idx, token_idx, hidden_dim_group_idx, lane_id, input_group_start_offset);
     }
 };
@@ -225,6 +247,7 @@ struct MaskedLayoutScheduler {
 
         const int64_t hidden_dim_group_idx = blockIdx.x * SUBWARPS_PER_BLOCK + subwarp_id;
 
+        pdl_grid_dependency_sync();
         const int curr_expert_token_num = masked_m[expert_idx];
 
         for (int token_idx = token_idx_start; token_idx < curr_expert_token_num;
@@ -433,6 +456,163 @@ __global__ void per_token_group_quant_8bit_kernel(const T* __restrict__ input,
                 reinterpret_cast<int4*>(output_q + offset_num_groups * GROUP_SIZE + lane_id * INPUT_PRIMARY_VEC_SIZE),
                 output_buf);
         });
+    pdl_trigger_launch_completion();
+}
+
+template<int WARPS_PER_BLOCK>
+__global__ void __launch_bounds__(WARPS_PER_BLOCK * 32)
+    fused_silu_mul_quant_fp8_ue8m0_kernel(const __nv_bfloat16* __restrict__ input,
+                                          c10::Float8_e4m3fn* __restrict__ output_q,
+                                          uint32_t* __restrict__ output_s,
+                                          const int64_t num_warps,
+                                          const int     K,
+                                          const int     scale_cols,
+                                          const int64_t aligned_M,
+                                          const float   eps) {
+    const int64_t warp_id = static_cast<int64_t>(blockIdx.x) * WARPS_PER_BLOCK + (threadIdx.x >> 5);
+    if (warp_id >= num_warps) {
+        return;
+    }
+
+    const int lane_in_warp    = threadIdx.x & 31;
+    const int subwarp_in_warp = lane_in_warp >> 3;  // 0..3: 128-element group within 512-element tile
+    const int lane_id         = lane_in_warp & 7;   // 0..7: 16-element slice within 128-element group
+
+    const int64_t token_idx = warp_id / scale_cols;
+    const int     scale_col = static_cast<int>(warp_id - token_idx * scale_cols);
+
+    const int  num_k_groups = K / 128;
+    const int  group_col    = scale_col * 4 + subwarp_in_warp;
+    const bool valid_group  = group_col < num_k_groups;
+
+    uint32_t             exp_biased = 0u;
+    int64_t              out_offset = 0;
+    __nv_bfloat162       act_bf2[8];
+    float                y_scale = 0.0f;
+
+    pdl_grid_dependency_sync();
+
+    if (valid_group) {
+        const int64_t elem_col_offset = static_cast<int64_t>(group_col) * 128 + lane_id * 16;
+        const int64_t gate_offset     = token_idx * (static_cast<int64_t>(K) * 2) + elem_col_offset;
+        const int64_t up_offset       = gate_offset + K;
+        out_offset                    = token_idx * static_cast<int64_t>(K) + elem_col_offset;
+
+        const int4* gate_ptr = reinterpret_cast<const int4*>(input + gate_offset);
+        const int4* up_ptr   = reinterpret_cast<const int4*>(input + up_offset);
+
+        int4 gate_i4[2];
+        int4 up_i4[2];
+        gate_i4[0] = ld_global_nc(gate_ptr);
+        gate_i4[1] = ld_global_nc(gate_ptr + 1);
+        up_i4[0]   = ld_global_nc(up_ptr);
+        up_i4[1]   = ld_global_nc(up_ptr + 1);
+
+        __nv_bfloat162 gate_bf2[8];
+        __nv_bfloat162 up_bf2[8];
+        static_assert(sizeof(gate_bf2) == sizeof(gate_i4));
+        static_assert(sizeof(up_bf2) == sizeof(up_i4));
+        std::memcpy(gate_bf2, gate_i4, sizeof(gate_bf2));
+        std::memcpy(up_bf2, up_i4, sizeof(up_bf2));
+
+        float local_absmax = eps;
+
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const float2 g2 = __bfloat1622float2(gate_bf2[p]);
+            const float2 u2 = __bfloat1622float2(up_bf2[p]);
+            // Match FlashInfer's FP32 SiLU * up followed by single BF16 rounding.
+            const float          a0  = (g2.x / (1.0f + __expf(-g2.x))) * u2.x;
+            const float          a1  = (g2.y / (1.0f + __expf(-g2.y))) * u2.y;
+            const __nv_bfloat162 abf = __float22bfloat162_rn(make_float2(a0, a1));
+            act_bf2[p]               = abf;
+            const float2 f2          = __bfloat1622float2(abf);
+            local_absmax             = fmaxf(local_absmax, fabsf(f2.x));
+            local_absmax             = fmaxf(local_absmax, fabsf(f2.y));
+        }
+
+        local_absmax = GroupReduceMax<8>(local_absmax, lane_id);
+
+        // Preserve exact local_absmax / 448.0f division at power-of-2 boundaries, then
+        // extract IEEE-754 ceil(log2(s_raw)) and exact power-of-2 reciprocal without SFU ops.
+        const float    s_raw  = fmaxf(local_absmax / 448.0f, 1e-10f);
+        const uint32_t s_bits = __float_as_uint(s_raw);
+        exp_biased            = ((s_bits >> 23) & 0xFFu) + ((s_bits & 0x7FFFFFu) != 0u);
+        exp_biased            = exp_biased < 254u ? exp_biased : 254u;
+
+        y_scale = __uint_as_float((254u - exp_biased) << 23);
+    }
+
+    // Pack the 4 subwarps' UE8M0 scale bytes into one uint32_t and emit one 32-bit store.
+    // Out-of-bounds subwarps keep exp_biased = 0 so trailing packed bytes are deterministically zero.
+    const uint32_t pair   = exp_biased | (__shfl_xor_sync(0xffffffff, exp_biased, 8) << 8);
+    const uint32_t packed = pair | (__shfl_xor_sync(0xffffffff, pair, 16) << 16);
+    if (lane_in_warp == 0) {
+        output_s[static_cast<int64_t>(scale_col) * aligned_M + token_idx] = packed;
+    }
+
+    if (valid_group) {
+        __nv_fp8x2_storage_t out_fp8x2[8];
+        const float2         y_scale_2 = {y_scale, y_scale};
+
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const float2 f2 = __bfloat1622float2(act_bf2[p]);
+            float2       q2 = fmul2_rn(f2, y_scale_2);
+            q2.x            = fminf(fmaxf(q2.x, -448.0f), 448.0f);
+            q2.y            = fminf(fmaxf(q2.y, -448.0f), 448.0f);
+            out_fp8x2[p]    = __nv_cvt_float2_to_fp8x2(q2, __NV_SATFINITE, __NV_E4M3);
+        }
+
+        int4 out_i4;
+        static_assert(sizeof(out_i4) == sizeof(out_fp8x2));
+        std::memcpy(&out_i4, out_fp8x2, sizeof(out_i4));
+        st_global(reinterpret_cast<int4*>(output_q + out_offset), out_i4);
+    }
+    pdl_trigger_launch_completion();
+}
+
+inline void launch_fused_silu_mul_quant_fp8_ue8m0(const __nv_bfloat16* input,
+                                                  c10::Float8_e4m3fn*  output_q,
+                                                  uint32_t*            output_s,
+                                                  int64_t              M,
+                                                  int                  K,
+                                                  int64_t              aligned_M,
+                                                  float                eps,
+                                                  cudaStream_t         stream) {
+    if (M <= 0) {
+        return;
+    }
+    const int     num_k_groups = K / 128;
+    const int     scale_cols   = (num_k_groups + 3) / 4;
+    const int64_t num_warps  = M * scale_cols;
+
+    auto launch = [&](auto warps_tag) {
+        constexpr int WARPS_PER_BLOCK = decltype(warps_tag)::value;
+        const int64_t blocks          = (num_warps + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+        TORCH_CHECK(blocks <= std::numeric_limits<int>::max(), "grid blocks exceed int32 range");
+        LAUNCH_KERNEL_WITH_PDL((fused_silu_mul_quant_fp8_ue8m0_kernel<WARPS_PER_BLOCK>),
+                               static_cast<unsigned int>(blocks),
+                               WARPS_PER_BLOCK * 32,
+                               0,
+                               stream,
+                               input,
+                               output_q,
+                               output_s,
+                               num_warps,
+                               K,
+                               scale_cols,
+                               aligned_M,
+                               eps);
+    };
+
+    if (num_warps <= 512) {
+        launch(std::integral_constant<int, 1>{});
+    } else if (num_warps <= 2048) {
+        launch(std::integral_constant<int, 2>{});
+    } else {
+        launch(std::integral_constant<int, 4>{});
+    }
 }
 
 void sgl_per_token_group_quant_8bit_v2(
@@ -481,13 +661,30 @@ void sgl_per_token_group_quant_8bit_v2(
                     "Dense SiLU quant requires BF16 [tokens, 2 * hidden] and group_size=128");
         TORCH_CHECK(dst_type == at::ScalarType::Float8_e4m3fn && output_q.dim() == 2
                         && output_q.size(0) == input.size(0) && output_q.size(1) * 2 == input.size(1)
-                        && output_q.size(1) % 512 == 0,
-                    "Dense SiLU quant requires FP8 [tokens, hidden] and hidden divisible by 512");
+                        && output_q.size(1) % 128 == 0,
+                    "Dense SiLU quant requires FP8 [tokens, hidden] and hidden divisible by 128");
         TORCH_CHECK(output_s.scalar_type() == at::ScalarType::Int && output_s.size(0) == input.size(0)
-                        && output_s.size(1) == hidden_dim_num_groups / 4 && output_s.stride(0) == 1
+                        && output_s.size(1) == (hidden_dim_num_groups + 3) / 4 && output_s.stride(0) == 1
                         && output_s.stride(1) == (input.size(0) + 3) / 4 * 4 && output_s.device() == input.device()
                         && output_q.device() == input.device(),
                     "Dense SiLU quant requires TMA-aligned packed UE8M0 scales on the input device");
+        CHECK_EQ(DtypeInfo<c10::Float8_e4m3fn>::MIN, min_8bit);
+        CHECK_EQ(DtypeInfo<c10::Float8_e4m3fn>::MAX, max_8bit);
+        TORCH_CHECK(reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16 == 0,
+                    "Dense SiLU quant requires 16-byte aligned input");
+
+        const int64_t M         = input.size(0);
+        const int     K         = static_cast<int>(output_q.size(1));
+        const int64_t aligned_M = (M + 3) / 4 * 4;
+        launch_fused_silu_mul_quant_fp8_ue8m0(static_cast<const __nv_bfloat16*>(input.data_ptr()),
+                                              static_cast<c10::Float8_e4m3fn*>(output_q.data_ptr()),
+                                              static_cast<uint32_t*>(output_s.data_ptr()),
+                                              M,
+                                              K,
+                                              aligned_M,
+                                              static_cast<float>(eps),
+                                              stream);
+        return;
     }
 
 #define LAUNCH_KERNEL_INNER(SCHEDULER, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, output_s_dtype, ...)             \
@@ -502,17 +699,21 @@ void sgl_per_token_group_quant_8bit_v2(
                                        grid,                                                                           \
                                        block);                                                                         \
                                                                                                                        \
-        per_token_group_quant_8bit_kernel<SCHEDULER, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, __VA_ARGS__>       \
-            <<<grid, block, 0, stream>>>(static_cast<T*>(input.data_ptr()),                                            \
-                                         static_cast<DST_DTYPE*>(output_q.data_ptr()),                                 \
-                                         static_cast<output_s_dtype*>(output_s.data_ptr()),                            \
-                                         static_cast<int32_t*>(masked_m.has_value() ? masked_m->data_ptr() : 0),       \
-                                         subwarps_per_block,                                                           \
-                                         hidden_dim_num_groups,                                                        \
-                                         static_cast<float>(eps),                                                      \
-                                         scale_expert_stride,                                                          \
-                                         scale_hidden_stride,                                                          \
-                                         num_tokens_per_expert);                                                       \
+        LAUNCH_KERNEL_WITH_PDL((per_token_group_quant_8bit_kernel<SCHEDULER, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, __VA_ARGS__>), \
+                               grid,                                                                                   \
+                               block,                                                                                  \
+                               0,                                                                                      \
+                               stream,                                                                                 \
+                               static_cast<T*>(input.data_ptr()),                                                      \
+                               static_cast<DST_DTYPE*>(output_q.data_ptr()),                                           \
+                               static_cast<output_s_dtype*>(output_s.data_ptr()),                                      \
+                               static_cast<int32_t*>(masked_m.has_value() ? masked_m->data_ptr() : 0),                 \
+                               subwarps_per_block,                                                                     \
+                               hidden_dim_num_groups,                                                                  \
+                               static_cast<float>(eps),                                                                \
+                               scale_expert_stride,                                                                    \
+                               scale_hidden_stride,                                                                    \
+                               num_tokens_per_expert);                                                                 \
     } while (0)
 
 #define LAUNCH_KERNEL(GROUP_SIZE, T, DST_DTYPE)                                                                        \
@@ -524,10 +725,7 @@ void sgl_per_token_group_quant_8bit_v2(
         CHECK_EQ(dst_dtype_info::MIN, min_8bit);                                                                       \
         CHECK_EQ(dst_dtype_info::MAX, max_8bit);                                                                       \
                                                                                                                        \
-        if (preserve_silu_mul_rounding) {                                                                              \
-            LAUNCH_KERNEL_INNER(                                                                                       \
-                NaiveScheduler, GROUP_SIZE, THREADS_PER_SUBWARP, T, DST_DTYPE, uint32_t, true, true, true, true);      \
-        } else if (is_column_major) {                                                                                  \
+        if (is_column_major) {                                                                                         \
             if (scale_ue8m0) {                                                                                         \
                 if (fuse_silu_and_mul) {                                                                               \
                     if (masked_layout) {                                                                               \
@@ -595,5 +793,44 @@ void sgl_per_token_group_quant_8bit_v2(
 
 #undef LAUNCH_KERNEL
 #undef LAUNCH_KERNEL_INNER
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m0_cuda(const at::Tensor& gate_up,
+                                                                                       double            eps) {
+    CHECK_INPUT(gate_up);
+    TORCH_CHECK(gate_up.scalar_type() == at::ScalarType::BFloat16 && gate_up.dim() == 2 && gate_up.size(1) > 0
+                    && gate_up.size(1) % 256 == 0,
+                "Dense SiLU quant requires contiguous CUDA BF16 [tokens, 2 * hidden] with hidden divisible by 128");
+
+    const int64_t M   = gate_up.size(0);
+    const int64_t K64 = gate_up.size(1) / 2;
+    TORCH_CHECK(K64 <= std::numeric_limits<int>::max(), "hidden size exceeds int32 range");
+    const int K = static_cast<int>(K64);
+
+    TORCH_CHECK(M == 0 || reinterpret_cast<std::uintptr_t>(gate_up.data_ptr()) % 16 == 0,
+                "Dense SiLU quant requires 16-byte aligned input");
+
+    const int     hidden_dim_num_groups = K / 128;
+    const int     scale_cols            = (hidden_dim_num_groups + 3) / 4;
+    const int64_t aligned_M             = (M + 3) / 4 * 4;
+
+    at::Tensor x_q     = at::empty({M, K}, gate_up.options().dtype(at::ScalarType::Float8_e4m3fn));
+    at::Tensor x_s_buf = at::empty({scale_cols, aligned_M}, gate_up.options().dtype(at::ScalarType::Int));
+    at::Tensor x_s     = x_s_buf.as_strided({M, scale_cols}, {1, M > 0 ? aligned_M : 1});
+
+    if (M > 0) {
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+        launch_fused_silu_mul_quant_fp8_ue8m0(static_cast<const __nv_bfloat16*>(gate_up.data_ptr()),
+                                              static_cast<c10::Float8_e4m3fn*>(x_q.data_ptr()),
+                                              static_cast<uint32_t*>(x_s_buf.data_ptr()),
+                                              M,
+                                              K,
+                                              aligned_M,
+                                              static_cast<float>(eps),
+                                              stream);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    return std::make_tuple(std::move(x_q), std::move(x_s));
 }
 }  // namespace rtp_llm

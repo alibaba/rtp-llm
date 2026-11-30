@@ -461,7 +461,7 @@ class CkptDatabase(BaseDatabase):
                 if torch.distributed.get_backend(pg) == "nccl"
                 else torch.device("cpu")
             )
-            mask = torch.tensor(needed, dtype=torch.uint8, device=mask_device)
+            mask = torch.tensor(needed, dtype=torch.int32, device=mask_device)
             torch.distributed.all_reduce(
                 mask, op=torch.distributed.ReduceOp.MAX, group=pg
             )

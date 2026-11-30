@@ -225,12 +225,12 @@ bool P2PWorkerPrefillRead::rejectLayer(int64_t request_id, int64_t request_deadl
 }
 
 bool P2PWorkerPrefillRead::writeByLayerTag(int                                  layer_id,
-                                                const std::string&                   tag,
-                                                const KVCacheResourcePtr&            resource,
-                                                int64_t                              request_id,
-                                                const std::shared_ptr<torch::Event>& event,
-                                                int64_t                              request_deadline_ms,
-                                                int                                  chunk_id) {
+                                           const std::string&                   tag,
+                                           const KVCacheResourcePtr&            resource,
+                                           int64_t                              request_id,
+                                           const std::shared_ptr<torch::Event>& event,
+                                           int64_t                              request_deadline_ms,
+                                           int                                  chunk_id) {
     if (!resource || resource->cacheKeys().size() != resource->blocksForLayer(layer_id, tag).size()) {
         return rejectLayer(request_id,
                            request_deadline_ms,
@@ -239,12 +239,12 @@ bool P2PWorkerPrefillRead::writeByLayerTag(int                                  
                                          + ": missing resource or mismatched key/block counts"));
     }
 
-    auto        layer_cache_buffer = std::make_shared<LayerCacheBuffer>(layer_id, tag, chunk_id);
+    auto layer_cache_buffer = std::make_shared<LayerCacheBuffer>(layer_id, tag, chunk_id);
     if (config_.tp_rank == 0) {
         layer_cache_buffer->setKVCacheResource(resource);
     }
-    const auto& cache_keys         = resource->cacheKeys();
-    const auto& block_ids          = resource->blocksForLayer(layer_id, tag);
+    const auto& cache_keys = resource->cacheKeys();
+    const auto& block_ids  = resource->blocksForLayer(layer_id, tag);
     for (size_t i = 0; i < cache_keys.size(); ++i) {
         if (isNullBlockIdx(block_ids[i]) || block_ids[i] < 0 || layer_cache_buffer->blockIdMap().count(cache_keys[i])) {
             return rejectLayer(request_id,
@@ -257,9 +257,94 @@ bool P2PWorkerPrefillRead::writeByLayerTag(int                                  
         }
         layer_cache_buffer->addBlockId(cache_keys[i], block_ids[i]);
     }
-    auto collector = std::make_shared<P2PConnectorMetricsCollector>();
+    return enqueueLayerCacheBuffer(layer_cache_buffer, request_id, event, request_deadline_ms);
+}
+
+bool P2PWorkerPrefillRead::writeCachedLayerTag(int                                  layer_id,
+                                               const std::string&                   tag,
+                                               const KVCacheResourcePtr&            resource,
+                                               int64_t                              request_id,
+                                               const std::shared_ptr<torch::Event>& event,
+                                               int64_t                              request_deadline_ms,
+                                               int                                  chunk_id) {
+    if (!resource) {
+        return rejectLayer(request_id,
+                           request_deadline_ms,
+                           ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                                     "layer=" + std::to_string(layer_id) + " tag=" + tag + ": missing resource"));
+    }
+
+    auto layer_cache_buffer = std::make_shared<LayerCacheBuffer>(layer_id, tag, chunk_id);
+    if (config_.tp_rank == 0) {
+        layer_cache_buffer->setKVCacheResource(resource);
+    }
+
+    bool handled_non_full_group = false;
+    if (config_.topology) {
+        try {
+            const auto& group = config_.topology->groupForLayer(layer_id, tag);
+            if (group.policy.group_type != CacheGroupType::FULL) {
+                const int  cp_size   = std::max(1, config_.cp_size);
+                const int  cp_rank   = cp_size > 1 ? static_cast<int>(config_.tp_rank % cp_size) : 0;
+                const auto converted = LayerCacheBufferUtil::convertLayerTag(
+                    *resource, group, layer_id, 0, -1, cp_rank, cp_size, config_.cache_key_tokens_per_block);
+                if (!converted.ok()) {
+                    return rejectLayer(request_id, request_deadline_ms, converted.status());
+                }
+                if (!converted.value()) {
+                    return rejectLayer(request_id,
+                                       request_deadline_ms,
+                                       ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                                                 "layer=" + std::to_string(layer_id) + " tag=" + tag
+                                                     + ": empty converted state buffer"));
+                }
+                for (const auto& [k, b] : converted.value()->blockIdMap()) {
+                    layer_cache_buffer->addBlockId(k, b);
+                }
+                handled_non_full_group = true;
+            }
+        } catch (const std::exception&) {
+            // Fall back to direct FULL validation below if layer/tag is absent from topology.
+        }
+    }
+
+    if (!handled_non_full_group) {
+        if (resource->cacheKeys().size() != resource->blocksForLayer(layer_id, tag).size()) {
+            return rejectLayer(request_id,
+                               request_deadline_ms,
+                               ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                                         "layer=" + std::to_string(layer_id) + " tag=" + tag
+                                             + ": missing resource or mismatched key/block counts"));
+        }
+        const auto& cache_keys = resource->cacheKeys();
+        const auto& block_ids  = resource->blocksForLayer(layer_id, tag);
+        for (size_t i = 0; i < cache_keys.size(); ++i) {
+            if (isNullBlockIdx(block_ids[i]) || block_ids[i] < 0
+                || layer_cache_buffer->blockIdMap().count(cache_keys[i])) {
+                return rejectLayer(request_id,
+                                   request_deadline_ms,
+                                   ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                                             "layer=" + std::to_string(layer_id) + " tag=" + tag
+                                                 + " route=<unresolved> cache_key=" + std::to_string(cache_keys[i])
+                                                 + " block_id=" + std::to_string(block_ids[i])
+                                                 + ": null/invalid block or duplicate key"));
+            }
+            layer_cache_buffer->addBlockId(cache_keys[i], block_ids[i]);
+        }
+    }
+    return enqueueLayerCacheBuffer(layer_cache_buffer, request_id, event, request_deadline_ms);
+}
+
+bool P2PWorkerPrefillRead::enqueueLayerCacheBuffer(const std::shared_ptr<LayerCacheBuffer>& layer_cache_buffer,
+                                                   int64_t                                  request_id,
+                                                   const std::shared_ptr<torch::Event>&     event,
+                                                   int64_t                                  request_deadline_ms) {
+    const int          layer_id = layer_cache_buffer->getLayerId();
+    const std::string& tag      = layer_cache_buffer->cacheTag();
+    const int          chunk_id = layer_cache_buffer->chunkId();
+    auto               collector = std::make_shared<P2PConnectorMetricsCollector>();
     // prefill_worker_store_start_time_us 是该场景的触发字段，创建时即写入。
-    collector->prefill_worker_store_start_time_us = currentTimeUs();
+    collector->prefill_worker_store_start_time_us      = currentTimeUs();
     collector->prefill_worker_store_total_block_count = layer_cache_buffer->blockIdMap().size();
 
     const int64_t now_ms = currentTimeMs();
@@ -288,7 +373,7 @@ bool P2PWorkerPrefillRead::writeByLayerTag(int                                  
         return true;
     }
     const int64_t deadline_ms = *request_horizon;
-    using PublicationStatus = ComputedLayerCacheBufferStore::PublicationStatus;
+    using PublicationStatus   = ComputedLayerCacheBufferStore::PublicationStatus;
     const auto status = computed_buffers_->registerLayerPublication(request_id, request_deadline_ms, *layer_cache_buffer);
     if (status == PublicationStatus::Inactive) {
         return true;
@@ -297,8 +382,8 @@ bool P2PWorkerPrefillRead::writeByLayerTag(int                                  
         return rejectLayer(request_id,
                            request_deadline_ms,
                            ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
-                                     "duplicate layer publication: layer=" + std::to_string(layer_id)
-                                         + " tag=" + tag + " chunk_id=" + std::to_string(chunk_id)));
+                                     "duplicate layer publication: layer=" + std::to_string(layer_id) + " tag=" + tag
+                                         + " chunk_id=" + std::to_string(chunk_id)));
     }
     store_wait_context_checker_->addContext(
         StoreWaitContext(request_id, event, layer_cache_buffer, deadline_ms, collector, request_deadline_ms));

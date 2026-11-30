@@ -11,6 +11,7 @@ import signal
 import socket
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -56,6 +57,162 @@ from rtp_llm.utils.version_info import VersionInfo
 
 # make buffer larger to avoid throw exception "RemoteProtocolError Receive buffer too long"
 MAX_INCOMPLETE_EVENT_SIZE = 1024 * 1024
+
+
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+class _GunzipRequestMiddleware:
+    """Decompresses incoming gzip-encoded HTTP request bodies with strict size bounds."""
+
+    MAX_COMPRESSED_BYTES = 64 * 1024 * 1024
+    MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def _strip_gzip_content_encoding(
+        headers: List[Tuple[bytes, bytes]], raw_len: int
+    ) -> List[Tuple[bytes, bytes]]:
+        new_headers: List[Tuple[bytes, bytes]] = []
+        for k, v in headers:
+            kl = k.lower()
+            if kl == b"content-length":
+                continue
+            if kl == b"content-encoding":
+                remaining = [
+                    p.strip()
+                    for p in v.split(b",")
+                    if p.strip() and p.strip().lower() != b"gzip"
+                ]
+                if remaining:
+                    new_headers.append((k, b", ".join(remaining)))
+                continue
+            new_headers.append((k, v))
+        new_headers.append((b"content-length", str(raw_len).encode("ascii")))
+        return new_headers
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = scope.get("headers") or []
+        is_gzip = any(
+            k.lower() == b"content-encoding"
+            and any(p.strip() == b"gzip" for p in v.lower().split(b","))
+            for k, v in headers
+        )
+        if not is_gzip:
+            await self.app(scope, receive, send)
+            return
+
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw_parts: List[bytes] = []
+        total_compressed = 0
+        total_decompressed = 0
+        saw_bytes = False
+        finished_member = False
+
+        def _feed_chunk(chunk: bytes) -> None:
+            nonlocal decomp, total_decompressed, finished_member
+            buf = chunk
+            while buf:
+                finished_member = False
+                max_out = self.MAX_DECOMPRESSED_BYTES - total_decompressed
+                # max_length=0 means unlimited in zlib, so always pass >= 1.
+                out = decomp.decompress(buf, max_out + 1)
+                total_decompressed += len(out)
+                if total_decompressed > self.MAX_DECOMPRESSED_BYTES:
+                    raise _PayloadTooLargeError("Decompressed request body too large")
+                if out:
+                    raw_parts.append(out)
+                if decomp.eof:
+                    finished_member = True
+                    tail = decomp.unused_data
+                    if not tail:
+                        break
+                    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    buf = tail
+                else:
+                    break
+
+        try:
+            while True:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    return
+                if msg_type == "http.request":
+                    body = message.get("body", b"")
+                    if body:
+                        saw_bytes = True
+                        total_compressed += len(body)
+                        if total_compressed > self.MAX_COMPRESSED_BYTES:
+                            raise _PayloadTooLargeError(
+                                "Compressed request body too large"
+                            )
+                        await asyncio.to_thread(_feed_chunk, body)
+                    if not message.get("more_body", False):
+                        break
+
+            if saw_bytes:
+                tail = await asyncio.to_thread(decomp.flush)
+                if tail:
+                    total_decompressed += len(tail)
+                    if total_decompressed > self.MAX_DECOMPRESSED_BYTES:
+                        raise _PayloadTooLargeError(
+                            "Decompressed request body too large"
+                        )
+                    raw_parts.append(tail)
+                if not finished_member:
+                    raise EOFError("Truncated gzip request body")
+            raw = b"".join(raw_parts) if raw_parts else b""
+        except _PayloadTooLargeError:
+            err = b"Request body too large"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 413,
+                    "headers": [
+                        (b"content-type", b"text/plain"),
+                        (b"content-length", str(len(err)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": err})
+            return
+        except (zlib.error, EOFError, OSError, ValueError):
+            err = b"Invalid gzip request body"
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 400,
+                    "headers": [
+                        (b"content-type", b"text/plain"),
+                        (b"content-length", str(len(err)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": err})
+            return
+
+        new_scope = dict(scope)
+        new_scope["headers"] = self._strip_gzip_content_encoding(headers, len(raw))
+
+        body_sent = False
+
+        async def gunzip_receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            return await receive()
+
+        await self.app(new_scope, gunzip_receive, send)
+
 
 STARTUP_WARMUP_HEALTH_GATE_FILE_ENV = "RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE"
 
@@ -486,6 +643,7 @@ class FrontendApp(object):
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
         logging.info(
             f"server_config.ip = {self.server_config.ip}, port = {self.server_config.server_port}, rank id = {self.server_config.rank_id}, server_id = {self.server_config.frontend_server_id}, separated_frontend = {self.separated_frontend}"
@@ -538,6 +696,7 @@ class FrontendApp(object):
 
     def create_app(self):
         middleware = [
+            Middleware(_GunzipRequestMiddleware),
             Middleware(
                 CORSMiddleware,
                 allow_origins=["*"],
@@ -952,6 +1111,14 @@ class FrontendApp(object):
         async def encode(req: Union[str, Dict[Any, Any]], request: Request):
             check_not_draining(request)
             return self.frontend_server.tokenize(req)
+
+        # example {"prompt": "abcde", "ttl_ms": 5000}
+        # or {"messages": [...], "ttl_ms": 5000}
+        # or {"token_ids": [1, 2, 3], "ttl_ms": 5000}
+        @app.post("/v1/cache/prefetch")
+        async def cache_prefetch(req: Union[str, Dict[Any, Any]], request: Request):
+            check_not_draining(request)
+            return await self.frontend_server.prefetch_cache(req)
 
         if self.frontend_server.is_embedding:
             # embedding

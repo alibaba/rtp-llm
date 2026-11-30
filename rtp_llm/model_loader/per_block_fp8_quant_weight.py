@@ -4,7 +4,13 @@ from typing import Any, Dict, List, Optional, Union
 
 import torch
 
-from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig, QuantizationConfig
+from rtp_llm.config.quant_config import (
+    Fp8BlockWiseQuantConfig,
+    ModelOptFp4Config,
+    QuantizationConfig,
+    W4a8Mxfp4QuantConfig,
+)
+from rtp_llm.model_loader.per_group_fp4_quant_weight import _is_fp4_weight_excluded
 from rtp_llm.model_loader.attn_weight import AttnAtomicWeight, MlaAttnAtomicWeight
 from rtp_llm.model_loader.ffn_weight import FfnAtomicWeight, MoeAtomicWeight
 from rtp_llm.model_loader.linear_attn_weight import (
@@ -320,19 +326,29 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
     def support(
         cls, quant_config: QuantizationConfig, src_weight_info: WeightModule
     ) -> bool:
-        if not quant_config.is_quanted() or not isinstance(
+        name = src_weight_info.name
+        if name not in cls.w8a8_weight_list or is_v4_weight(src_weight_info):
+            return False
+        if quant_config.is_quanted() and isinstance(
             quant_config, Fp8BlockWiseQuantConfig
         ):
-            return False
-        name = src_weight_info.name
-        if name not in cls.w8a8_weight_list:
-            return False
-        # V4 names are dispatched to the V4-specific subclass
-        # (V4PerBlockFp8Weight) — keep the base class out of contention so the
-        # registry's "must be exactly one match" check passes.
-        if is_v4_weight(src_weight_info):
-            return False
-        return True
+            return True
+        # Hybrid selective W4A8_MXFP4 / ModelOptFp4 checkpoints store ignored dense
+        # layers as pre-quantized FP8_PER_BLOCK tensors (.weight + .weight_scale_inv).
+        if (
+            quant_config.is_quanted()
+            and isinstance(quant_config, (W4a8Mxfp4QuantConfig, ModelOptFp4Config))
+            and getattr(quant_config, "hybrid_attn_quant_method", None)
+            == "FP8_PER_BLOCK"
+            and not getattr(quant_config, "mixed_attention", False)
+            and _is_fp4_weight_excluded(quant_config, src_weight_info)
+            and not any(
+                w.name.startswith(("mtp.", "model.mtp."))
+                for w in getattr(src_weight_info, "weights", [])
+            )
+        ):
+            return True
+        return False
 
     @staticmethod
     def _get_scale_dtype(scale_fmt: Optional[str]) -> torch.dtype:
@@ -359,7 +375,11 @@ class PerBlockFp8Weight(CompositeWeight, QuantWeight):
     ):
         kernel: WeightModule
         scale: WeightModule
-        self.group_size = quant_config.group_size()
+        self.group_size = (
+            Fp8BlockWiseQuantConfig.DEFAULT_FP8_QUANT_BLOCK_SIZE
+            if isinstance(quant_config, (W4a8Mxfp4QuantConfig, ModelOptFp4Config))
+            else quant_config.group_size()
+        )
         self.scale_dtype = self._get_scale_dtype(
             getattr(quant_config, "scale_fmt", None)
         )

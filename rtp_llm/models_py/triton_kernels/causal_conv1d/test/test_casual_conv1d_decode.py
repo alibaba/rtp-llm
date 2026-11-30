@@ -7,6 +7,9 @@ import torch
 import torch.nn.functional as F
 
 from rtp_llm.models_py.triton_kernels.causal_conv1d import causal_conv1d_update
+from rtp_llm.models_py.triton_kernels.causal_conv1d.causal_conv1d import (
+    _causal_conv1d_update_kernel,
+)
 from rtp_llm.test.utils.diff_util import compare_tensor_diff_with_ratio
 
 logging.basicConfig(
@@ -234,6 +237,185 @@ class TestCausalConv1dUpdate(unittest.TestCase):
                         abs_threshold=atol,
                         ratio=0,
                     )
+
+    def test_causal_conv1d_update_qwen38_k8_to_k15(self):
+        """Verify Qwen3.8-27B channel_last conv1d across K=8..15 verify seqlen=9..16."""
+        device = "cuda"
+        dim = 10240
+        width = 4
+        seq_size_per_block = 64
+        torch.manual_seed(2028)
+
+        for batch in (1, 2, 3, 4, 6, 8):
+            for seqlen in (1, 9, 11, 13, 16):
+                x = torch.randn(batch, seqlen, dim, device=device, dtype=torch.bfloat16) * 0.2
+                weight = torch.randn(dim, width, device=device, dtype=torch.bfloat16) * 0.2
+                sequence_lengths = torch.full(
+                    (batch,), 128, dtype=torch.int32, device=device
+                )
+                slots_per_req = 4 + seqlen
+                total_blocks = batch * slots_per_req + 4
+                block_map = torch.arange(
+                    1, batch * slots_per_req + 1, dtype=torch.int32, device=device
+                ).view(batch, slots_per_req)
+                conv_state_seed = (
+                    torch.randn(
+                        total_blocks, width - 1, dim, device=device, dtype=torch.bfloat16
+                    )
+                    * 0.1
+                )
+                conv_state = conv_state_seed.clone()
+                conv_state_base = conv_state_seed.clone()
+                out_base = torch.empty_like(x)
+                base_static = seqlen if 1 <= seqlen <= 8 else 0
+                base_nw = 2 if (batch > 8 and seqlen > 1) else 4
+                _causal_conv1d_update_kernel[(batch, (dim + 127) // 128)](
+                    x,
+                    weight,
+                    None,
+                    conv_state_base,
+                    None,
+                    block_map,
+                    block_map.stride(0),
+                    sequence_lengths,
+                    None,
+                    out_base,
+                    batch,
+                    dim,
+                    seqlen,
+                    width - 1,
+                    x.stride(0),
+                    x.stride(2),
+                    x.stride(1),
+                    weight.stride(0),
+                    weight.stride(1),
+                    conv_state_base.stride(0),
+                    conv_state_base.stride(2),
+                    conv_state_base.stride(1),
+                    out_base.stride(0),
+                    out_base.stride(2),
+                    out_base.stride(1),
+                    -1,
+                    HAS_BIAS=False,
+                    KERNEL_WIDTH=width,
+                    SILU_ACTIVATION=True,
+                    BLOCK_N=128,
+                    SEQ_SIZE_PER_BLOCK=seq_size_per_block,
+                    IS_DIM_DIVISIBLE=True,
+                    STATIC_SEQLEN=base_static,
+                    num_warps=base_nw,
+                )
+
+                with torch.inference_mode():
+                    out = causal_conv1d_update(
+                        x,
+                        conv_state,
+                        weight,
+                        bias=None,
+                        activation="silu",
+                        cache_seqlens=None,
+                        block_map=block_map,
+                        sequence_lengths=sequence_lengths,
+                        seq_size_per_block=seq_size_per_block,
+                        channel_last=True,
+                        validate_data=True,
+                    )
+                torch.cuda.synchronize()
+
+                base_o_diff = (out - out_base).abs().max().item()
+                base_o_cos = F.cosine_similarity(
+                    out.float().reshape(-1), out_base.float().reshape(-1), dim=0
+                ).item()
+                self.assertLess(base_o_diff, 1e-3)
+                self.assertGreater(base_o_cos, 0.99999)
+
+                read_ids = [
+                    int(block_map[i, (int(sl) - 2) // seq_size_per_block].item())
+                    for i, sl in enumerate(sequence_lengths.tolist())
+                ]
+                conv_state_ref = (
+                    conv_state_seed[read_ids].transpose(-1, -2).contiguous()
+                )
+                x_ref = x.transpose(-1, -2).contiguous()
+                out_refs = []
+                state_refs = []
+                for step in range(seqlen):
+                    out_refs.append(
+                        causal_conv1d_update_ref(
+                            x_ref[:, :, step : step + 1].contiguous(),
+                            conv_state_ref,
+                            weight.float(),
+                            bias=None,
+                            activation="silu",
+                            cache_seqlens=None,
+                        )
+                    )
+                    state_refs.append(conv_state_ref.detach().clone())
+
+                out_ref = torch.cat(out_refs, dim=-1).transpose(-1, -2).to(out.dtype)
+                o_diff = (out - out_ref).abs().max().item()
+                o_cos = F.cosine_similarity(
+                    out.float().reshape(-1), out_ref.float().reshape(-1), dim=0
+                ).item()
+                self.assertLess(
+                    o_diff,
+                    5e-3,
+                    f"out max diff {o_diff} >= 5e-3 at batch={batch} seqlen={seqlen}",
+                )
+                self.assertGreater(o_cos, 0.99999)
+
+                for step in range(seqlen):
+                    write_ids = [
+                        int(
+                            block_map[
+                                i, (int(sl) - 1) // seq_size_per_block + step
+                            ].item()
+                        )
+                        for i, sl in enumerate(sequence_lengths.tolist())
+                    ]
+                    actual_step = conv_state[write_ids]
+                    base_step = conv_state_base[write_ids]
+                    self.assertLess((actual_step - base_step).abs().max().item(), 1e-3)
+                    ref_step = state_refs[step].transpose(-1, -2).to(conv_state.dtype)
+                    s_diff = (actual_step - ref_step).abs().max().item()
+                    s_cos = F.cosine_similarity(
+                        actual_step.float().reshape(-1),
+                        ref_step.float().reshape(-1),
+                        dim=0,
+                    ).item()
+                    self.assertLess(
+                        s_diff,
+                        5e-3,
+                        f"state step={step} max diff {s_diff} at batch={batch} seqlen={seqlen}",
+                    )
+                    self.assertGreater(s_cos, 0.99999)
+
+        # Also check CUDA Graph capture/replay for B=4, T=11
+        x_g = torch.randn(4, 11, dim, device=device, dtype=torch.bfloat16) * 0.2
+        w_g = torch.randn(dim, width, device=device, dtype=torch.bfloat16) * 0.2
+        sl_g = torch.full((4,), 128, dtype=torch.int32, device=device)
+        bmap_g = torch.arange(1, 4 * 15 + 1, dtype=torch.int32, device=device).view(4, 15)
+        cs_seed = torch.randn(4 * 15 + 4, width - 1, dim, device=device, dtype=torch.bfloat16) * 0.1
+        cs_eager = cs_seed.clone()
+        cs_graph = cs_seed.clone()
+        with torch.inference_mode():
+            out_eager = causal_conv1d_update(
+                x_g, cs_eager, w_g, activation="silu",
+                block_map=bmap_g, sequence_lengths=sl_g,
+                seq_size_per_block=seq_size_per_block, channel_last=True,
+            )
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out_graph = causal_conv1d_update(
+                    x_g, cs_graph, w_g, activation="silu",
+                    block_map=bmap_g, sequence_lengths=sl_g,
+                    seq_size_per_block=seq_size_per_block, channel_last=True,
+                )
+            cs_graph.copy_(cs_seed)
+            g.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_graph, out_eager)
+        torch.testing.assert_close(cs_graph, cs_eager)
 
 
 if __name__ == "__main__":

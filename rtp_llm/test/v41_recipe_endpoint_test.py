@@ -96,6 +96,32 @@ class EndpointConfigTest(unittest.TestCase):
         self.endpoint = make_endpoint(self.renderer)
         self.endpoint.stop_words_str_list = ["engine_stop"]
 
+    def test_zero_temperature_normalizes_to_greedy_unless_overridden(self):
+        cfg_greedy = self.endpoint._extract_generation_config(request(temperature=0))
+        self.assertFalse(cfg_greedy.do_sample)
+        self.assertEqual(cfg_greedy.top_k, 1)
+
+        cfg_explicit_topk = self.endpoint._extract_generation_config(
+            request(temperature=0.0, top_k=4)
+        )
+        self.assertFalse(cfg_explicit_topk.do_sample)
+        self.assertEqual(cfg_explicit_topk.top_k, 4)
+
+        cfg_logprobs = self.endpoint._extract_generation_config(
+            request(temperature=0.0, logprobs=True)
+        )
+        self.assertTrue(cfg_logprobs.do_sample)
+
+        cfg_explicit_sample = self.endpoint._extract_generation_config(
+            request(temperature=0.0, extra_configs={"do_sample": True})
+        )
+        self.assertTrue(cfg_explicit_sample.do_sample)
+
+        cfg_multi_n = self.endpoint._extract_generation_config(
+            request(temperature=0.0, n=2)
+        )
+        self.assertTrue(cfg_multi_n.do_sample)
+
     def test_user_template_uses_basic_renderer_stop_and_thinking_rules(self):
         for stop in ("STOP", ["STOP"]):
             for streaming in (False, True):

@@ -524,7 +524,18 @@ class ModelFactory:
         propose_model_config.is_mtp = True
         # Ensure max_seq_len matches main model
         propose_model_config.max_seq_len = model_config.max_seq_len
-        propose_model_config.quantization = sp_config.quantization
+        tp_size = getattr(
+            getattr(engine_config, "parallelism_config", None), "tp_size", 1
+        )
+        propose_model_config.quantization = (
+            ModelFactory._resolve_propose_model_quantization(
+                sp_config=sp_config,
+                model_config=model_config,
+                model_args=propose_model_args,
+                propose_model_config=propose_model_config,
+                tp_size=tp_size,
+            )
+        )
 
         logging.info(
             f"load propose model from tokenizer_path: {propose_model_config.tokenizer_path}, "
@@ -554,6 +565,147 @@ class ModelFactory:
             )
 
         return propose_model_config
+
+    @staticmethod
+    def _can_auto_fp8_per_block_draft(
+        sp_config: Any,
+        model_config: ModelConfig,
+        model_args: ModelArgs,
+        propose_model_config: ModelConfig,
+        tp_size: int,
+    ) -> bool:
+        if getattr(sp_config, "model_type", None) != "qwen35_dense_mtp":
+            return False
+        target_quant = (
+            (getattr(model_config, "quantization", None) or "").strip().upper()
+        )
+        if not target_quant and getattr(model_config, "quant_config", None) is not None:
+            target_quant = (
+                (getattr(model_config.quant_config, "get_method", lambda: "")() or "")
+                .strip()
+                .upper()
+            )
+        if target_quant not in ("FP8_PER_BLOCK", "W4A8_MXFP4", "MODELOPT_FP4"):
+            return False
+        for attr_val in (
+            getattr(model_args, "act_type", None),
+            getattr(sp_config, "act_type", None),
+        ):
+            if attr_val is None:
+                continue
+            if attr_val == DataType.TYPE_BF16:
+                continue
+            if isinstance(attr_val, DataType):
+                return False
+            if str(attr_val).strip().lower() not in ("", "auto", "bf16", "bfloat16"):
+                return False
+        target_dtype = getattr(model_config, "data_type", None)
+        if target_dtype is not None and target_dtype != DataType.TYPE_BF16:
+            return False
+        ckpt_path = getattr(propose_model_config, "ckpt_path", None) or getattr(
+            sp_config, "checkpoint_path", None
+        )
+        if ckpt_path and os.path.isdir(ckpt_path):
+            cfg_file = os.path.join(ckpt_path, "config.json")
+            if os.path.isfile(cfg_file):
+                try:
+                    with open(cfg_file, "r", encoding="utf-8") as f:
+                        raw_cfg = json.load(f)
+                    qcfg = raw_cfg.get("quantization_config")
+                    if qcfg is not None:
+                        ignore_patterns = (
+                            qcfg.get("ignore")
+                            or qcfg.get("modules_to_not_convert")
+                            or []
+                            if isinstance(qcfg, dict)
+                            else []
+                        )
+                        if not (
+                            isinstance(ignore_patterns, list)
+                            and any(
+                                str(pat).strip().lower()
+                                in (
+                                    "mtp",
+                                    "mtp.*",
+                                    "mtp*",
+                                    "*mtp*",
+                                    "model.mtp",
+                                    "model.mtp.*",
+                                )
+                                for pat in ignore_patterns
+                            )
+                        ):
+                            return False
+                    raw_dtype = str(raw_cfg.get("torch_dtype") or "").strip().lower()
+                    act_type = (
+                        (getattr(model_args, "act_type", None) or "").strip().lower()
+                    )
+                    if act_type in ("", "auto") and raw_dtype not in (
+                        "",
+                        "bfloat16",
+                        "bf16",
+                    ):
+                        return False
+                except (OSError, ValueError):
+                    return False
+
+        hidden_size = getattr(propose_model_config, "hidden_size", 0) or 0
+        inter_size = getattr(propose_model_config, "inter_size", 0) or 0
+        attn_conf = getattr(propose_model_config, "attn_config", None)
+        head_num = getattr(attn_conf, "head_num", 0) or 0
+        kv_head_num = getattr(attn_conf, "kv_head_num", 0) or 0
+        size_per_head = getattr(attn_conf, "size_per_head", 0) or 0
+        tp = max(int(tp_size or 1), 1)
+        q_dim = (head_num * size_per_head) // tp
+        kv_dim = (kv_head_num * size_per_head) // tp
+        local_inter = inter_size // tp
+        if any(
+            dim <= 0 or dim % 128 != 0
+            for dim in (hidden_size, q_dim, kv_dim, local_inter)
+        ):
+            return False
+
+        import torch
+
+        if is_hip() or not torch.cuda.is_available():
+            return False
+        try:
+            from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import (
+                is_deep_gemm_e8m0_used,
+            )
+
+            return bool(is_deep_gemm_e8m0_used())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _resolve_propose_model_quantization(
+        sp_config: Any,
+        model_config: ModelConfig,
+        model_args: ModelArgs,
+        propose_model_config: ModelConfig,
+        tp_size: int,
+    ) -> Optional[str]:
+        raw_quant = getattr(sp_config, "quantization", None)
+        if raw_quant:
+            normalized = str(raw_quant).strip()
+            if normalized.lower() in ("bf16", "none", "off", "disabled"):
+                return ""
+            return normalized
+        if ModelFactory._can_auto_fp8_per_block_draft(
+            sp_config=sp_config,
+            model_config=model_config,
+            model_args=model_args,
+            propose_model_config=propose_model_config,
+            tp_size=tp_size,
+        ):
+            logging.info(
+                "Auto-enabled FP8_PER_BLOCK draft quantization for model_type=%s (target_quant=%s)",
+                getattr(sp_config, "model_type", ""),
+                getattr(model_config, "quantization", ""),
+            )
+            return "FP8_PER_BLOCK"
+        return raw_quant
 
     @staticmethod
     def _setup_dspark_configs(

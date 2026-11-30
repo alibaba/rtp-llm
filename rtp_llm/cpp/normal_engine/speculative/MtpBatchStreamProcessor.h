@@ -7,6 +7,10 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 
+#if USING_CUDA
+#include "rtp_llm/cpp/normal_engine/speculative/MtpDevicePrepareKernels.h"
+#endif
+
 namespace rtp_llm {
 
 class MtpBatchStreamProcessor: public NormalBatchStreamProcessor {
@@ -44,6 +48,12 @@ public:
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                 const MergedOutput&                          draft_prefill_output) const;
 
+    absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
+                                const speculative::SpeculativeSamplerOutput& spec_decode_output,
+                                const MergedOutput&                          draft_prefill_output,
+                                size_t                                       effective_propose_step,
+                                bool                                         fixed_width_hidden_rows = false) const;
+
     absl::Status dispatchPrefill(const StreamGroups&      stream_groups,
                                  const MergedOutput&      prefill_output,
                                  const MergedOutput&      propose_output,
@@ -53,11 +63,14 @@ public:
     absl::Status dispatchDecode(const StreamGroups&                          stream_groups,
                                 const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                 const MergedOutput&                          draft_prefill_output,
-                                MtpTargetLogprobs                            target_logprobs) const;
+                                MtpTargetLogprobs                            target_logprobs,
+                                size_t                                       effective_propose_step  = 0,
+                                bool                                         fixed_width_hidden_rows = false) const;
 
     void finalizeDecodeTargetLogprobs(const StreamGroups&                          stream_groups,
                                       const speculative::SpeculativeSamplerOutput& spec_decode_output,
-                                      MtpTargetLogprobs&                           target_logprobs) const;
+                                      MtpTargetLogprobs&                           target_logprobs,
+                                      size_t                                       effective_propose_step = 0) const;
 
     absl::StatusOr<GptModelInputs> gatherDecodeModelInput(const StreamGroups& stream_groups,
                                                           TensorHolder&       host_holder) const;
@@ -71,6 +84,17 @@ public:
     // linear-cache permutation used by GenerateStream::specUpdate.  FULL/SWA
     // groups are copied unchanged.  Keeping this operation tensor-native lets
     // proposal/verify overlap host bookkeeping without a per-round D2H join.
+    static void advanceLinearCacheBlockTableInPlace(torch::Tensor&                   next_table,
+                                                    const torch::Tensor&             previous_seq_lengths,
+                                                    const torch::Tensor&             accept_lengths,
+                                                    const std::vector<CacheGroupType>& group_types,
+                                                    int64_t                          seq_size_per_block);
+    static void advanceLinearCacheBlockTableInPlace(torch::Tensor&                   next_table,
+                                                    const torch::Tensor&             previous_seq_lengths,
+                                                    const torch::Tensor&             accept_lengths,
+                                                    const std::vector<CacheGroupType>& group_types,
+                                                    const std::vector<int64_t>&        group_spans);
+
     static torch::Tensor advanceLinearCacheBlockTable(const torch::Tensor&               current_table,
                                                       const torch::Tensor&               previous_seq_lengths,
                                                       const torch::Tensor&               accept_lengths,
@@ -85,7 +109,9 @@ public:
     absl::StatusOr<SamplerInputs> gatherSpecSamplerInput(const StreamGroups&                         stream_groups,
                                                          const GptModelOutputs&                      model_output,
                                                          const SpecLogitsVerifyRunner::LaunchResult& spec_logits_result,
-                                                         const torch::Tensor& draft_token_ids) const;
+                                                         const torch::Tensor& draft_token_ids,
+                                                         bool                 allow_compact_token_ids = false,
+                                                         size_t               effective_propose_step  = 0) const;
 
     void prepareDecodeDraftModelInput(const StreamGroups& stream_groups,
                                       GptModelInputs&     model_input,
@@ -138,6 +164,13 @@ public:
     // metadata; no second pre-proposal broadcast is needed.
     void expandDSparkTargetVerifyPositionIdsFromProposal(GptModelInputs& model_input) const;
 
+    // Async target preparation for non-DSpARK speculative decode expands
+    // single-token [B, factor] anchor positions into [B, propose_step + 1, factor]
+    // verify-width positions locally so CudaGraphRunner validation matches.
+    void expandDecodeTargetVerifyPositionIds(GptModelInputs& model_input,
+                                             size_t          batch_size,
+                                             size_t          effective_propose_step = 0) const;
+
     void updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
                                            const torch::Tensor& target_features,
                                            size_t               batch_size);
@@ -147,7 +180,9 @@ public:
                                          const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
                                          const size_t                                 batch_size,
                                          torch::Tensor&                               hidden_states_d_t,
-                                         TensorHolder&                                host_holder);
+                                         TensorHolder&                                host_holder,
+                                         size_t                                       effective_propose_step = 0,
+                                         const torch::Tensor&                         precomputed_lm_output_indexes = {});
 
     void updateOneStepDraftSamplerOutput(const StreamGroups& stream_groups,
                                          SamplerOutput&      draft_sampler_output,
@@ -159,7 +194,8 @@ public:
                                            torch::Tensor&              draft_token_ids_d_t,
                                            torch::Tensor&              spec_token_ids_d_t,
                                            torch::Tensor&              draft_token_probs_d_t,
-                                           std::vector<torch::Tensor>& draft_token_probs_list);
+                                           std::vector<torch::Tensor>& draft_token_probs_list,
+                                           bool                        zero_copy_greedy_slice = false);
 
 protected:
     void overlayMtpCacheSnapshots(const StreamGroups& stream_groups,
@@ -184,7 +220,9 @@ protected:
                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                      const MergedOutput&                          draft_prefill_output,
                                      MtpTargetLogprobs&                           target_logprobs,
-                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const;
+                                     std::vector<StreamSpecUpdateInfo>&           spec_update_infos,
+                                     size_t                                       effective_propose_step  = 0,
+                                     bool                                         fixed_width_hidden_rows = false) const;
 
     void gatherHiddenStates(const StreamGroups& stream_groups, GptModelInputs& model_input) const;
 
@@ -203,5 +241,8 @@ protected:
     // device is required by RTP_LLM_STREAM_ASYNC: no accept-length D2H is
     // introduced on the scheduling thread.
     mtp::DSparkProposeInputBuffers dspark_propose_input_buffers_;
+#if USING_CUDA
+    mutable mtp_device_kernels::MtpPinnedScratchPool pinned_scratch_;
+#endif
 };
 }  // namespace rtp_llm

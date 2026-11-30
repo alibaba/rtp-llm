@@ -30,6 +30,9 @@
 #include <limits>
 #include <memory>
 #include <pybind11/embed.h>
+#if USING_CUDA
+#include "c10/cuda/CUDACachingAllocator.h"
+#endif
 
 namespace py = pybind11;
 
@@ -2195,6 +2198,235 @@ TEST_F(NormalEngineTest, testAllowsUnsupportedCombosWithoutOutputVocab) {
     auto         proposal = makeLocalProposalParams(params);
     NormalEngine engine(params, std::move(proposal));
     EXPECT_NE(dynamic_cast<MtpExecutor*>(engine.executor_.get()), nullptr);
+}
+
+TEST_F(NormalEngineTest, QuantizeTargetLmHeadRowwiseFp8Matrix) {
+#if USING_CUDA && defined(ENABLE_FP8)
+    const auto orig_factory = NormalExecutor::test_model_factory;
+    struct FactoryReset {
+        NormalExecutor::ModelFactory saved;
+        ~FactoryReset() {
+            NormalExecutor::test_model_factory = std::move(saved);
+        }
+    } guard{orig_factory};
+
+    const auto opts    = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA);
+    auto       orig_lm = std::make_shared<DenseWeights>();
+    orig_lm->kernel    = torch::randn({32, 64}, opts);
+    orig_lm->bias      = torch::zeros({32}, opts);
+
+    struct CaseSpec {
+        bool     quantize_flag;
+        bool     enable_fp32;
+        RoleType role_type;
+        bool     is_propose;
+        bool     expect_quantized;
+    };
+    const std::vector<CaseSpec> cases = {
+        {true, false, RoleType::PDFUSION, false, true},
+        {true, false, RoleType::DECODE, false, true},
+        {false, false, RoleType::PDFUSION, false, false},
+        {true, true, RoleType::PDFUSION, false, false},
+        {true, false, RoleType::PREFILL, false, false},
+        {true, false, RoleType::PDFUSION, true, false},
+    };
+
+    for (const auto& c : cases) {
+        CustomConfig    custom;
+        ModelConfig     model_config;
+        RuntimeConfig   runtime_config;
+        KVCacheConfig   kv_cache_config;
+        custom.role_type = c.role_type;
+        auto params      = createEngineInitParams(custom, model_config, runtime_config, kv_cache_config);
+        params.model_config_.vocab_size            = 32;
+        params.model_config_.hidden_size           = 64;
+        params.model_config_.quantize_lm_head_fp8  = c.quantize_flag;
+        params.model_config_.enable_fp32_lm_head   = c.enable_fp32;
+        params.gpt_weights.lm_head                 = orig_lm;
+
+        std::shared_ptr<const DenseWeights> observed_lm_head;
+        bool                                observed_emit_bf16_logits = true;
+        NormalExecutor::test_model_factory = [&](const GptModelInitParams& init_params) {
+            observed_lm_head          = init_params.weights.lm_head;
+            observed_emit_bf16_logits = init_params.emit_bf16_logits;
+            return std::make_unique<MockModel>(params.model_config_.vocab_size);
+        };
+
+        NormalExecutor executor(params, nullptr, /*warm_up=*/false, c.is_propose);
+        ASSERT_NE(observed_lm_head, nullptr);
+        EXPECT_FALSE(observed_emit_bf16_logits);
+        EXPECT_EQ(orig_lm->kernel.scalar_type(), torch::kBFloat16);
+        EXPECT_FALSE(orig_lm->scales.defined());
+
+        if (c.expect_quantized) {
+            EXPECT_NE(observed_lm_head.get(), orig_lm.get());
+            EXPECT_EQ(observed_lm_head->kernel.scalar_type(), torch::kFloat8_e4m3fn);
+            EXPECT_TRUE(observed_lm_head->scales.defined());
+            EXPECT_EQ(observed_lm_head->scales.sizes(), (torch::IntArrayRef{1, 32}));
+            EXPECT_EQ(observed_lm_head->bias.data_ptr(), orig_lm->bias.data_ptr());
+        } else {
+            EXPECT_EQ(observed_lm_head.get(), orig_lm.get());
+        }
+    }
+
+    // Direct contract check: unaligned shapes (<128) cleanly leave orig untouched for UE8M0 helper,
+    // and aligned shapes return safely (without crashing) when Python DeepGEMM is uninitialized in C++ gtest.
+    auto aligned_lm    = std::make_shared<DenseWeights>();
+    aligned_lm->kernel = torch::randn({128, 512}, opts);
+    EXPECT_EQ(maybeQuantizeLmHeadBlockwiseUe8m0Fp8(orig_lm).get(), orig_lm.get());
+    auto blockwise_or_unchanged = maybeQuantizeLmHeadBlockwiseUe8m0Fp8(aligned_lm);
+    EXPECT_NE(blockwise_or_unchanged, nullptr);
+#else
+    GTEST_SKIP() << "Requires CUDA with ENABLE_FP8";
+#endif
+}
+
+TEST_F(NormalEngineTest, PrepareLmHeadWeightsBeforeKVQuantizesAndReclaimsBeforeWarmupAndKvSizing) {
+#if USING_CUDA && defined(ENABLE_FP8)
+    const auto orig_factory = NormalExecutor::test_model_factory;
+    struct FactoryReset {
+        NormalExecutor::ModelFactory saved;
+        ~FactoryReset() {
+            NormalExecutor::test_model_factory = std::move(saved);
+        }
+    } guard{orig_factory};
+
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    const auto stats_before = c10::cuda::CUDACachingAllocator::getDeviceStats(0);
+    const size_t base_alloc = stats_before.allocated_bytes[0].current;
+
+    const auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA);
+    // Use an exact 16-aligned non-128-multiple row count (4112 x 2048 -> ~16 MiB BF16) so
+    // rowwise FP8 quantizes deterministically without DeepGEMM Python dependency in C++ tests.
+    CustomConfig  custom;
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    custom.role_type                         = RoleType::DECODE;
+    auto params                              = createEngineInitParams(custom, model_config, runtime_config, kv_cache_config);
+    params.model_config_.vocab_size          = 4112;
+    params.model_config_.hidden_size         = 2048;
+    params.model_config_.quantize_lm_head_fp8 = true;
+    params.model_config_.enable_fp32_lm_head  = false;
+    params.runtime_config.warm_up            = true;
+    {
+        auto orig_lm         = std::make_shared<DenseWeights>();
+        orig_lm->kernel      = torch::randn({4112, 2048}, opts);
+        params.gpt_weights.lm_head = std::move(orig_lm);
+    }
+
+    const size_t bf16_alloc = c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].current;
+    EXPECT_GT(bf16_alloc, base_alloc);
+    const size_t bf16_bytes = bf16_alloc - base_alloc;
+
+    // 1. Pre-KV preparation replaces BF16 lm_head in params and releases BF16 storage on emptyCache().
+    const auto first_prep = NormalEngine::prepareLmHeadWeightsBeforeKV(params, /*propose_params=*/nullptr);
+    EXPECT_TRUE(first_prep.target_lm_head_replaced);
+    EXPECT_FALSE(first_prep.draft_lm_head_replaced);
+    EXPECT_TRUE(first_prep.anyReplaced());
+    ASSERT_NE(params.gpt_weights.lm_head, nullptr);
+    EXPECT_EQ(params.gpt_weights.lm_head->kernel.scalar_type(), torch::kFloat8_e4m3fn);
+    EXPECT_TRUE(params.gpt_weights.lm_head->scales.defined());
+
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    const size_t quantized_alloc = c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[0].current;
+    const size_t fp8_bytes       = quantized_alloc > base_alloc ? quantized_alloc - base_alloc : 0u;
+    EXPECT_LT(fp8_bytes, bf16_bytes);
+    EXPECT_LE(fp8_bytes, (bf16_bytes / 2) + 65536u);
+
+    // 2. Idempotent on already-quantized lm_head.
+    const auto* quantized_ptr = params.gpt_weights.lm_head.get();
+    const auto  second_prep   = NormalEngine::prepareLmHeadWeightsBeforeKV(params, /*propose_params=*/nullptr);
+    EXPECT_FALSE(second_prep.target_lm_head_replaced);
+    EXPECT_FALSE(second_prep.anyReplaced());
+    EXPECT_EQ(params.gpt_weights.lm_head.get(), quantized_ptr);
+
+    // 3. NormalEngine::NormalEngine executes warmUp and initExecutor with the same pre-quantized lm_head
+    // and also pre-quantizes inside ctor even when caller didn't pre-prepare externally.
+    std::vector<const DenseWeights*> observed_heads;
+    std::vector<torch::ScalarType>   observed_dtypes;
+    NormalExecutor::test_model_factory = [&](const GptModelInitParams& init_params) {
+        observed_heads.push_back(init_params.weights.lm_head.get());
+        if (init_params.weights.lm_head && init_params.weights.lm_head->kernel.defined()) {
+            observed_dtypes.push_back(init_params.weights.lm_head->kernel.scalar_type());
+        }
+        return std::make_unique<MockModel>(params.model_config_.vocab_size);
+    };
+
+    {
+        NormalEngine engine(params, nullptr);
+        ASSERT_EQ(observed_heads.size(), 2u);
+        EXPECT_EQ(observed_heads[0], quantized_ptr);
+        EXPECT_EQ(observed_heads[1], quantized_ptr);
+        EXPECT_EQ(observed_dtypes[0], torch::kFloat8_e4m3fn);
+        EXPECT_EQ(observed_dtypes[1], torch::kFloat8_e4m3fn);
+    }
+
+    // 4. Direct C++ NormalEngine ctor path with raw BF16 lm_head quantizes before warmUp() runs.
+    observed_heads.clear();
+    observed_dtypes.clear();
+    auto raw_lm                   = std::make_shared<DenseWeights>();
+    raw_lm->kernel                = torch::randn({64, 128}, opts);
+    params.model_config_.vocab_size  = 64;
+    params.model_config_.hidden_size = 128;
+    params.gpt_weights.lm_head       = raw_lm;
+    {
+        NormalEngine engine(params, nullptr);
+        ASSERT_EQ(observed_heads.size(), 2u);
+        EXPECT_NE(observed_heads[0], raw_lm.get());
+        EXPECT_EQ(observed_heads[0], observed_heads[1]);
+        EXPECT_EQ(observed_dtypes[0], torch::kFloat8_e4m3fn);
+        EXPECT_EQ(observed_dtypes[1], torch::kFloat8_e4m3fn);
+    }
+
+    // 5. PREFILL role leaves BF16 lm_head untouched.
+    params.pd_sep_config.role_type = RoleType::PREFILL;
+    const auto prefill_prep        = NormalEngine::prepareLmHeadWeightsBeforeKV(params, /*propose_params=*/nullptr);
+    EXPECT_FALSE(prefill_prep.anyReplaced());
+    EXPECT_EQ(params.gpt_weights.lm_head.get(), raw_lm.get());
+#else
+    GTEST_SKIP() << "Requires CUDA with ENABLE_FP8";
+#endif
+}
+
+TEST(NormalEnginePolicyTest, testNeedsDpFakeStreamSyncSkipsDenseDpWithoutCrossDpCollectives) {
+    ParallelismConfig par;
+    ModelConfig       model_cfg;
+    ModelConfig       propose_cfg;
+
+    // Single DP replica never needs cross-DP fake streams regardless of PP/MoE/FFN-TP.
+    par.dp_size          = 1;
+    par.pp_size          = 2;
+    par.tp_size          = 4;
+    par.ffn_tp_size      = 1;
+    model_cfg.expert_num = 8;
+    EXPECT_FALSE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+
+    // Dense DP>1 with symmetrical TP (e.g. Qwen3.5-27B DP2xTP4) uses Group.TP collectives only.
+    par.dp_size            = 2;
+    par.pp_size            = 1;
+    par.tp_size            = 4;
+    par.ffn_tp_size        = 4;
+    model_cfg.expert_num   = 0;
+    propose_cfg.expert_num = 0;
+    EXPECT_FALSE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, nullptr));
+    EXPECT_FALSE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+
+    // PP>1, MoE target/draft, or asymmetric FFN TP require DP fake-stream alignment.
+    par.pp_size = 2;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+    par.pp_size = 1;
+
+    model_cfg.expert_num = 8;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+    model_cfg.expert_num = 0;
+
+    propose_cfg.expert_num = 8;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
+    propose_cfg.expert_num = 0;
+
+    par.ffn_tp_size = 1;
+    EXPECT_TRUE(NormalEngine::needsDpFakeStreamSync(par, model_cfg, &propose_cfg));
 }
 
 }  // namespace rtp_llm

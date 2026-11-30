@@ -1047,6 +1047,67 @@ LocalRpcServer::GetCacheStatus(grpc::ServerContext* context, const CacheVersionP
     return grpc::Status::OK;
 }
 
+grpc::Status LocalRpcServer::PrefetchCache(grpc::ServerContext*          context,
+                                           const PrefetchCacheRequestPB* request,
+                                           PrefetchCacheResponsePB*      response) {
+    RTP_LLM_PROFILE_FUNCTION();
+    if (request == nullptr || response == nullptr) {
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "prefetch request and response must not be null");
+    }
+    if (request->ttl_ms() < 0) {
+        response->set_status(PrefetchCacheStatusPB::PREFETCH_STATUS_INVALID_ARGUMENT);
+        response->set_error_message("ttl_ms must be non-negative");
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "ttl_ms must be non-negative");
+    }
+
+    torch::Tensor tokens;
+    try {
+        tokens = QueryConverter::decodeTokenIds(request->token_ids(), request->token_ids_bytes());
+    } catch (const std::invalid_argument& e) {
+        response->set_status(PrefetchCacheStatusPB::PREFETCH_STATUS_INVALID_ARGUMENT);
+        response->set_error_message(e.what());
+        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, e.what());
+    }
+
+    if (!engine_) {
+        response->set_status(PrefetchCacheStatusPB::PREFETCH_STATUS_ERROR);
+        response->set_error_message("engine is not initialized");
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE, "engine is not initialized");
+    }
+
+    const auto tokens_cpu = tokens.contiguous().cpu().to(torch::kInt32);
+    const std::optional<int64_t> req_id =
+        request->request_id() > 0 ? std::optional<int64_t>(request->request_id()) : std::nullopt;
+    const CachePrefetchResult result =
+        engine_->prefetchCache(tokens_cpu.numel() > 0 ? tokens_cpu.data_ptr<int32_t>() : nullptr,
+                               static_cast<size_t>(tokens_cpu.numel()),
+                               request->ttl_ms(),
+                               req_id,
+                               request->lora_id());
+
+    response->set_matched_blocks(result.matched_blocks);
+    response->set_loading_blocks(result.loading_blocks);
+    response->set_total_blocks(result.total_blocks);
+    response->set_applied_ttl_ms(result.applied_ttl_ms);
+    if (!result.ok) {
+        response->set_error_message(result.error_message);
+        if (result.invalid_arg) {
+            response->set_status(PrefetchCacheStatusPB::PREFETCH_STATUS_INVALID_ARGUMENT);
+            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, result.error_message);
+        }
+        if (result.error_message.find("not supported") != std::string::npos
+            || result.error_message.find("not enabled") != std::string::npos) {
+            response->set_status(PrefetchCacheStatusPB::PREFETCH_STATUS_UNSUPPORTED);
+        } else {
+            response->set_status(PrefetchCacheStatusPB::PREFETCH_STATUS_ERROR);
+        }
+        return grpc::Status::OK;
+    }
+
+    response->set_status(PrefetchCacheStatusPB::PREFETCH_STATUS_OK);
+    return grpc::Status::OK;
+}
+
 grpc::Status LocalRpcServer::GetWorkerStatus(grpc::ServerContext*   context,
                                              const StatusVersionPB* request,
                                              WorkerStatusPB*        response) {
@@ -1226,10 +1287,70 @@ size_t LocalRpcServer::onflightRequestNum() {
 }
 
 EngineScheduleInfo LocalRpcServer::getEngineScheduleInfo(int64_t latest_finished_version) {
-    EngineScheduleInfo info               = meta_->getEngineScheduleInfo(latest_finished_version);
-    auto               last_schedule_time = engine_->getLastScheduleTime();
+    EngineScheduleInfo info = meta_->getEngineScheduleInfo(latest_finished_version);
+    if (!engine_) {
+        return info;
+    }
+    auto last_schedule_time = engine_->getLastScheduleTime();
     info.last_schedule_delta =
         std::max((int64_t)0, autil::TimeUtility::currentTimeInMilliSeconds() - last_schedule_time);
+
+    if (!engine_->hasScheduler()) {
+        return info;
+    }
+
+    const auto scheduler_tasks = engine_->getScheduler().runningTaskList();
+    if (scheduler_tasks.empty()) {
+        return info;
+    }
+
+    auto task_matches = [](const EngineScheduleInfo::TaskInfo& lhs, const EngineScheduleInfo::TaskInfo& rhs) {
+        if (lhs.request_id != rhs.request_id) {
+            return false;
+        }
+        return lhs.batch_id == rhs.batch_id || lhs.batch_id < 0 || rhs.batch_id < 0;
+    };
+
+    std::vector<bool> matched_existing(info.running_task_info_list.size(), false);
+    for (const auto& sched_task : scheduler_tasks) {
+        size_t match_idx = info.running_task_info_list.size();
+        for (size_t i = 0; i < info.running_task_info_list.size(); ++i) {
+            if (!matched_existing[i] && info.running_task_info_list[i].request_id == sched_task.request_id
+                && info.running_task_info_list[i].batch_id == sched_task.batch_id) {
+                match_idx = i;
+                break;
+            }
+        }
+        if (match_idx == info.running_task_info_list.size()) {
+            for (size_t i = 0; i < info.running_task_info_list.size(); ++i) {
+                if (!matched_existing[i] && task_matches(info.running_task_info_list[i], sched_task)) {
+                    match_idx = i;
+                    break;
+                }
+            }
+        }
+        if (match_idx < info.running_task_info_list.size()) {
+            matched_existing[match_idx] = true;
+            auto& target                = info.running_task_info_list[match_idx];
+            target.prefix_length        = sched_task.prefix_length;
+            target.input_length         = sched_task.input_length;
+            target.waiting_time_ms      = sched_task.waiting_time_ms;
+            target.iterate_count        = sched_task.iterate_count;
+            target.phase                = sched_task.phase;
+            if (target.batch_id < 0 && sched_task.batch_id >= 0) {
+                target.batch_id = sched_task.batch_id;
+            }
+            continue;
+        }
+        const bool already_finished =
+            std::any_of(info.finished_task_info_list.begin(),
+                        info.finished_task_info_list.end(),
+                        [&](const auto& finished) { return task_matches(finished, sched_task); });
+        if (!already_finished) {
+            info.running_task_info_list.push_back(sched_task);
+            matched_existing.push_back(true);
+        }
+    }
     return info;
 }
 

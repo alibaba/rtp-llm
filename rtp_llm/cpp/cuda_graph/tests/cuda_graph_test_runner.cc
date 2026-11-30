@@ -40,6 +40,36 @@ public:
                 CudaGraphRunner::captureKernelBlockTableWidth(*topology, fake_count)};
     }
 
+    static std::vector<std::vector<int64_t>> computeDecodeCaptureBucketsTest(const std::vector<uint32_t>& spans,
+                                                                           const std::vector<uint32_t>& kernel_spans,
+                                                                           const std::vector<int>&      types,
+                                                                           const std::vector<int>&      configured_buckets,
+                                                                           size_t                       max_seq_len,
+                                                                           size_t                       reserved_step,
+                                                                           size_t                       fake_count) {
+        RTP_LLM_CHECK_WITH_INFO(spans.size() == kernel_spans.size() && spans.size() == types.size(),
+                                "invalid test topology geometry");
+        std::vector<GroupBase>   groups;
+        std::vector<std::string> tags;
+        for (size_t i = 0; i < spans.size(); ++i) {
+            GroupBase group;
+            group.tag               = std::to_string(i);
+            group.spec              = std::make_shared<MHAKVCacheSpec>(group.tag, spans[i], kernel_spans[i]);
+            group.policy.group_type = static_cast<CacheGroupType>(types[i]);
+            tags.push_back(group.tag);
+            groups.push_back(std::move(group));
+        }
+        const auto topology = CacheTopology::create(std::move(groups), {{0, std::move(tags)}});
+        const auto buckets  = CudaGraphRunner::computeDecodeCaptureBuckets(
+            *topology, configured_buckets, max_seq_len, reserved_step, fake_count);
+        std::vector<std::vector<int64_t>> out;
+        out.reserve(buckets.size());
+        for (const auto& b : buckets) {
+            out.push_back({static_cast<int64_t>(b.seq_len), b.kernel_block_table_width, b.selection_block_width});
+        }
+        return out;
+    }
+
     void init_prefill(py::object                   py_instance,
                       int64_t                      max_context_batch_size,
                       int64_t                      max_seq_len,
@@ -78,7 +108,8 @@ public:
                                 int64_t    max_requests,
                                 int64_t    hidden_size,
                                 int64_t    num_tokens_per_request,
-                                int64_t    hc_mult) {
+                                int64_t    hc_mult,
+                                py::object post_forward_logits_fn) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph        = true;
@@ -92,7 +123,18 @@ public:
         params.model_data_type          = c10::ScalarType::BFloat16;
         params.position_id_len_factor   = 1;
         params.kv_cache_group_tags      = {"full"};
-        runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
+        auto runner                     = std::make_unique<CudaGraphRunner>(params, std::move(py_instance));
+        if (!post_forward_logits_fn.is_none()) {
+            CudaGraphRunner* runner_ptr = runner.get();
+            runner->setPostForwardLogitsFn([fn = std::move(post_forward_logits_fn), runner_ptr](
+                                               const torch::Tensor& hidden) -> torch::Tensor {
+                py::gil_scoped_acquire gil;
+                auto                   set_selected = py::cpp_function(
+                    [runner_ptr](const torch::Tensor& h) { runner_ptr->setActiveCaptureSelectedHidden(h); });
+                return fn(hidden, runner_ptr->activeCaptureLmOutputIndexes(), set_selected).cast<torch::Tensor>();
+            });
+        }
+        runner_ = CudaGraphRunner::initializeCapture(std::move(runner));
     }
 
     void init_generation_prefill(py::object                   py_instance,
@@ -144,7 +186,9 @@ public:
                      int64_t                  num_tokens_per_bs,
                      int64_t                  position_id_len_factor,
                      int64_t                  max_context_batch_size,
-                     int64_t                  linear_replay_group_count) {
+                     int64_t                  linear_replay_group_count,
+                     std::vector<int>         decode_capture_seq_len_buckets,
+                     py::object               post_forward_logits_fn) {
         reset_runner();
         GraphParams params;
         params.enable_cuda_graph            = true;
@@ -152,17 +196,25 @@ public:
         params.is_prefill_cuda_graph_mode   = false;
         params.max_seq_len                  = static_cast<int>(max_seq_len);
 
-        params.input_hidden_size          = static_cast<size_t>(hidden_size);
-        params.num_tokens_per_bs          = static_cast<int>(num_tokens_per_bs);
-        params.hidden_size                = static_cast<size_t>(hidden_size);
-        params.model_data_type            = c10::ScalarType::BFloat16;
-        params.max_context_batch_size     = static_cast<size_t>(max_context_batch_size);
-        params.decode_capture_batch_sizes = std::move(decode_capture_batch_sizes);
-        params.kv_cache_group_tags        = std::move(group_tags);
-        params.is_target_verify           = is_target_verify;
-        params.position_id_len_factor     = static_cast<int>(position_id_len_factor);
-        params.linear_replay_group_count  = static_cast<int>(linear_replay_group_count);
-        params.kernel_block_table_width   = kernel_block_table_width;
+        params.input_hidden_size              = static_cast<size_t>(hidden_size);
+        params.num_tokens_per_bs              = static_cast<int>(num_tokens_per_bs);
+        params.hidden_size                    = static_cast<size_t>(hidden_size);
+        params.model_data_type                = c10::ScalarType::BFloat16;
+        params.max_context_batch_size         = static_cast<size_t>(max_context_batch_size);
+        params.decode_capture_batch_sizes     = std::move(decode_capture_batch_sizes);
+        params.decode_capture_seq_len_buckets = std::move(decode_capture_seq_len_buckets);
+        params.kv_cache_group_tags            = std::move(group_tags);
+        params.is_target_verify               = is_target_verify;
+        params.position_id_len_factor         = static_cast<int>(position_id_len_factor);
+        params.linear_replay_group_count      = static_cast<int>(linear_replay_group_count);
+        params.kernel_block_table_width       = kernel_block_table_width;
+        if (!post_forward_logits_fn.is_none()) {
+            params.post_forward_logits_fn = [fn = std::move(post_forward_logits_fn)](const torch::Tensor& hidden)
+                -> torch::Tensor {
+                py::gil_scoped_acquire gil;
+                return fn(hidden).cast<torch::Tensor>();
+            };
+        }
 
         runner_ = CudaGraphRunner::initializeCapture(std::make_unique<CudaGraphRunner>(params, std::move(py_instance)));
     }
@@ -230,6 +282,24 @@ public:
         return runner_ != nullptr ? runner_->getCurrentRealGraphSize(state_) : 0;
     }
 
+    int getCurrentRealGraphSeqLen() {
+        return runner_ != nullptr ? runner_->getCurrentRealGraphSeqLen(state_) : 0;
+    }
+
+    torch::Tensor lastReplayedLogits() const {
+        return runner_ != nullptr ? runner_->lastReplayedLogits() : torch::Tensor();
+    }
+
+    torch::Tensor lastReplayedSelectedHidden() const {
+        return runner_ != nullptr ? runner_->lastReplayedSelectedHidden() : torch::Tensor();
+    }
+
+    void setActiveCaptureSelectedHidden(const torch::Tensor& hidden) {
+        if (runner_ != nullptr) {
+            runner_->setActiveCaptureSelectedHidden(hidden);
+        }
+    }
+
     bool captureSessionMayBeDirty() const {
         return runner_ != nullptr && runner_->captureSessionMayBeDirty();
     }
@@ -270,6 +340,7 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
     py::class_<CudaGraphTestRunner>(m, "CudaGraphRunner")
         .def(py::init<>())
         .def_static("topologyWidths", &CudaGraphTestRunner::topologyWidths)
+        .def_static("computeDecodeCaptureBuckets", &CudaGraphTestRunner::computeDecodeCaptureBucketsTest)
         .def("init_prefill",
              &CudaGraphTestRunner::init_prefill,
              py::arg("py_instance"),
@@ -287,7 +358,8 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("max_requests"),
              py::arg("hidden_size"),
              py::arg("num_tokens_per_request") = 4,
-             py::arg("hc_mult")                = 4)
+             py::arg("hc_mult")                = 4,
+             py::arg("post_forward_logits_fn") = py::none())
         .def("init_decode",
              &CudaGraphTestRunner::init_decode,
              py::arg("py_instance"),
@@ -295,12 +367,14 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
              py::arg("max_seq_len"),
              py::arg("kernel_block_table_width"),
              py::arg("decode_capture_batch_sizes"),
-             py::arg("group_tags")             = std::vector<std::string>{},
-             py::arg("is_target_verify")       = false,
-             py::arg("num_tokens_per_bs")      = 1,
-             py::arg("position_id_len_factor") = 0,
-             py::arg("max_context_batch_size") = 128,
-             py::arg("linear_replay_group_count") = 0)
+             py::arg("group_tags")                     = std::vector<std::string>{},
+             py::arg("is_target_verify")               = false,
+             py::arg("num_tokens_per_bs")              = 1,
+             py::arg("position_id_len_factor")         = 0,
+             py::arg("max_context_batch_size")         = 128,
+             py::arg("linear_replay_group_count")      = 0,
+             py::arg("decode_capture_seq_len_buckets") = std::vector<int>{},
+             py::arg("post_forward_logits_fn")         = py::none())
         .def("init_generation_prefill",
              &CudaGraphTestRunner::init_generation_prefill,
              py::arg("py_instance"),
@@ -326,5 +400,9 @@ PYBIND11_MODULE(libtest_cuda_graph_runner, m) {
         .def("updateBlockTables", &CudaGraphTestRunner::updateBlockTables)
         .def("getGenerationPrefillStatus", &CudaGraphTestRunner::getGenerationPrefillStatus)
         .def("getCurrentRealGraphSize", &CudaGraphTestRunner::getCurrentRealGraphSize)
+        .def("getCurrentRealGraphSeqLen", &CudaGraphTestRunner::getCurrentRealGraphSeqLen)
+        .def("last_replayed_logits", &CudaGraphTestRunner::lastReplayedLogits)
+        .def("last_replayed_selected_hidden", &CudaGraphTestRunner::lastReplayedSelectedHidden)
+        .def("set_active_capture_selected_hidden", &CudaGraphTestRunner::setActiveCaptureSelectedHidden)
         .def("captureSessionMayBeDirty", &CudaGraphTestRunner::captureSessionMayBeDirty);
 }

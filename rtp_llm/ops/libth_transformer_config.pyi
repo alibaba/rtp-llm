@@ -227,6 +227,7 @@ class CacheStoreConfig:
     p2p_rdma_staging_total_bytes: int
     p2p_prefill_sender_thread_count: int
     p2p_prefill_sender_queue_size: int
+    cache_store_cuda_ipc_mode: bool
 
     def __getstate__(self) -> tuple:
         ...
@@ -418,8 +419,11 @@ class EplbMode:
     def value(self) -> int:
         ...
 class FIFOSchedulerConfig:
+    adaptive_prefill_chunk_size: bool
     cp_force_single_prefill: bool
     decode_prefill_ratio: str
+    force_single_prefill: bool
+    max_batch_kv_len: int
     max_batch_tokens_size: int
     max_batch_tokens_without_cache: int
     max_context_batch_size: int
@@ -468,6 +472,7 @@ class FMHAConfig:
     enable_flashinfer_trt_fmha_v2: bool
     enable_open_source_fmha: bool
     enable_paged_flashinfer_trt_fmha_v2: bool
+    enable_sm90_fp8_prefill: bool
     enable_xqa: bool
     use_aiter_pa: bool
     use_asm_pa: bool
@@ -622,6 +627,7 @@ class HWKernelConfig:
     generation_prefill_cuda_graph_max_capture_tokens: typing.ClassVar[int]
     generation_prefill_cuda_graph_max_requests_limit: typing.ClassVar[int]
     decode_capture_batch_sizes: list[int]
+    decode_capture_seq_len_buckets: list[int]
     enable_decode_cascade_attention: bool
     deterministic_attn: bool
     enable_cuda_graph: bool
@@ -758,6 +764,7 @@ class KVCacheConfig:
     target_initialize_gpu_growth_bytes: int
     draft_initialize_gpu_growth_bytes: int
     reuse_cache_tail_blocks: int
+    linear_cache_checkpoint_stride: int
     linear_pool_blocks: int
     swa_pool_blocks: int
     enable_linear_cache_reclaim: bool
@@ -1079,6 +1086,7 @@ class ModelConfig:
     deepseek_mscale_all_dim: float
     deepseek_rope_mscale: float
     embedding_size: int
+    enable_fp32_lm_head: bool
     eplb_config: EPLBConfig
     kv_cache_spec_descs: list[list[KVCacheSpecDesc]]
     use_page_rr_kv_cache: bool
@@ -1099,6 +1107,7 @@ class ModelConfig:
     input_vocab_size: int
     layernorm_eps: float
     linear_attention_config: LinearAttentionConfig
+    lm_head_replicated: bool
     local_extra_data_path: str
     logit_scale: float
     lora_infos: dict[str, str]
@@ -1126,6 +1135,7 @@ class ModelConfig:
     ptuning_path: str
     qk_norm: bool
     quant_algo: QuantAlgo
+    quantize_lm_head_fp8: bool
     residual_scalar: float
     reverse_e_h_norm: bool
     routed_scaling_factor: float
@@ -1281,6 +1291,7 @@ class PDSepConfig:
     cache_store_rdma_connect_port: int
     cache_store_rdma_listen_port: int
     cache_store_rdma_mode: bool
+    cache_store_cuda_ipc_mode: bool
     load_cache_timeout_ms: int
     max_rpc_timeout_ms: int
     prefill_retry_times: int
@@ -1305,7 +1316,9 @@ class ParallelismConfig:
     ffn_tp_size: int
     local_rank: int
     local_world_size: int
+    pp_rank: int
     pp_size: int
+    pp_stage_layer_counts: list[int]
     prefill_cp_config: ...
     use_ub_comm: bool
     role_type: RoleType
@@ -1672,9 +1685,13 @@ class SpecialTokens:
         ...
 class SpeculativeExecutionConfig:
     checkpoint_path: str
+    dynamic_k_schedule: str
+    enable_merged_verify_draft_graph: bool
     gen_num_per_cycle: int
     model_type: str
     quantization: str
+    sp_dspark_mask_token_id: int
+    sp_dspark_sample_from_anchor: bool
     tree_decode_config: str
     def __getstate__(self) -> tuple:
         ...
@@ -1705,14 +1722,20 @@ class SpeculativeType:
       EAGLE
     
       DETERMINISTIC
+
+      DSPARK
+
+      DFLASH
     """
     DETERMINISTIC: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.DETERMINISTIC: 5>
+    DFLASH: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.DFLASH: 7>
+    DSPARK: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.DSPARK: 6>
     EAGLE: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.EAGLE: 4>
     EAGLE3: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.EAGLE3: 3>
     MTP: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.MTP: 2>
     NONE: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.NONE: 0>
     VANILLA: typing.ClassVar[SpeculativeType]  # value = <SpeculativeType.VANILLA: 1>
-    __members__: typing.ClassVar[dict[str, SpeculativeType]]  # value = {'NONE': <SpeculativeType.NONE: 0>, 'VANILLA': <SpeculativeType.VANILLA: 1>, 'MTP': <SpeculativeType.MTP: 2>, 'EAGLE3': <SpeculativeType.EAGLE3: 3>, 'EAGLE': <SpeculativeType.EAGLE: 4>, 'DETERMINISTIC': <SpeculativeType.DETERMINISTIC: 5>}
+    __members__: typing.ClassVar[dict[str, SpeculativeType]]  # value = {'NONE': <SpeculativeType.NONE: 0>, 'VANILLA': <SpeculativeType.VANILLA: 1>, 'MTP': <SpeculativeType.MTP: 2>, 'EAGLE3': <SpeculativeType.EAGLE3: 3>, 'EAGLE': <SpeculativeType.EAGLE: 4>, 'DETERMINISTIC': <SpeculativeType.DETERMINISTIC: 5>, 'DSPARK': <SpeculativeType.DSPARK: 6>, 'DFLASH': <SpeculativeType.DFLASH: 7>}
     def __eq__(self, other: typing.Any) -> bool:
         ...
     def __getstate__(self) -> int:

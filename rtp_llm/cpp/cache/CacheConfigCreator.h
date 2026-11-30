@@ -40,6 +40,13 @@ public:
                                           const ParallelismConfig& parallelism_config,
                                           const KVCacheConfig&     kv_cache_config,
                                           int                      gen_num_per_cycle = 0);
+    // Shared gating predicate between cache layout, CoordinatorCacheManager/GenerateStream,
+    // and MtpExecutor deferred GDN state commit so scratch linear blocks and host swaps
+    // are skipped iff CUDA deferred GDN commit is active for speculative MTP execution.
+    static bool isDeferredLinearStateCommitEligible(const ModelConfig&                model_config,
+                                                    const SpeculativeExecutionConfig& sp_config,
+                                                    const CacheConfig*                cache_config = nullptr);
+
     // Builds main and draft layouts. Capacity is computed and finalized separately.
     static CacheConfig createConfig(const ModelConfig&                               model_config,
                                     const ParallelismConfig&                         parallelism_config,

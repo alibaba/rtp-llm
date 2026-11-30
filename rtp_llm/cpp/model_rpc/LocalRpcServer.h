@@ -47,6 +47,10 @@ public:
     grpc::Status
     GetCacheStatus(grpc::ServerContext* context, const ::CacheVersionPB* request, ::CacheStatusPB* response);
 
+    grpc::Status PrefetchCache(grpc::ServerContext*           context,
+                               const ::PrefetchCacheRequestPB*  request,
+                               ::PrefetchCacheResponsePB*       response);
+
     virtual grpc::Status GenerateStreamCall(grpc::ServerContext*                   context,
                                             const GenerateInputPB*                 request,
                                             grpc::ServerWriter<GenerateOutputsPB>* writer);

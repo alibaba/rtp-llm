@@ -47,6 +47,23 @@ cc_test(
 )
 
 cc_test(
+    name = "distributed_argmax_test",
+    srcs = [
+        "DistributedArgmaxTest.cc",
+    ],
+    data = [],
+    copts = test_copts,
+    deps = test_deps + [
+        "//rtp_llm/models_py/bindings/cuda/kernels:mtp_target_verify_prepare",
+    ],
+    env = {
+        "TEST_USING_DEVICE": "CUDA",
+    },
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+cc_test(
     name = "model_inputs_logger_test",
     srcs = ["ModelInputsLoggerTest.cc"],
     copts = test_copts,

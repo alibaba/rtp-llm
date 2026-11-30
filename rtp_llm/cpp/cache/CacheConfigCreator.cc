@@ -386,7 +386,10 @@ CacheConfig CacheConfigCreator::createBasicConfig(const ModelConfig&       model
     auto config =
         createConfigFromDescs(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, range);
     RTP_LLM_CHECK_WITH_INFO(kv_cache_config.reuse_cache_tail_blocks > 0, "reuse_cache_tail_blocks must be positive");
-    config.reuse_cache_tail_blocks = kv_cache_config.reuse_cache_tail_blocks;
+    RTP_LLM_CHECK_WITH_INFO(kv_cache_config.linear_cache_checkpoint_stride > 0,
+                            "linear_cache_checkpoint_stride must be positive");
+    config.reuse_cache_tail_blocks        = kv_cache_config.reuse_cache_tail_blocks;
+    config.linear_cache_checkpoint_stride = kv_cache_config.linear_cache_checkpoint_stride;
     {
         auto groups = config.topology().groups();
         for (auto& group : groups) {
@@ -467,6 +470,45 @@ CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       mode
     return config;
 }
 
+bool CacheConfigCreator::isDeferredLinearStateCommitEligible(const ModelConfig&                model_config,
+                                                             const SpeculativeExecutionConfig& sp_config,
+                                                             const CacheConfig*                cache_config) {
+#if !USING_CUDA
+    (void)model_config;
+    (void)sp_config;
+    (void)cache_config;
+    return false;
+#else
+    if (sp_config.type != SP_TYPE_MTP) {
+        return false;
+    }
+    if (model_config.model_type == "kimi_linear") {
+        return false;
+    }
+    bool has_linear_group = false;
+    if (cache_config != nullptr) {
+        for (const auto& group : cache_config->topology().groups()) {
+            if (group.policy.group_type == CacheGroupType::LINEAR) {
+                has_linear_group = true;
+                break;
+            }
+        }
+    } else {
+        has_linear_group =
+            model_config.linear_attention_config.linear_num_value_heads > 0
+            || std::any_of(model_config.hybrid_attention_config.hybrid_attention_types.begin(),
+                           model_config.hybrid_attention_config.hybrid_attention_types.end(),
+                           [](HybridAttentionType t) { return t == HybridAttentionType::LINEAR; });
+    }
+    if (!has_linear_group) {
+        return false;
+    }
+    const auto& linear = model_config.linear_attention_config;
+    return linear.linear_conv_kernel_dim >= 2 && linear.linear_conv_kernel_dim <= 6 && linear.linear_key_head_dim > 0
+           && linear.linear_key_head_dim <= 256;
+#endif
+}
+
 CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                               model_config,
                                              const ParallelismConfig&                         parallelism_config,
                                              const KVCacheConfig&                             kv_cache_config,
@@ -498,6 +540,8 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
         }
     }
     resolvePoolBlockWeights(config, kv_cache_config.kv_cache_pool_block_weights, parallelism_config.pp_size);
+    config.defer_linear_state_commit =
+        sp_config.has_value() && isDeferredLinearStateCommitEligible(model_config, *sp_config, &config);
     return config;
 }
 
@@ -559,6 +603,7 @@ void CacheConfigCreator::configureLinearReplay(CacheConfig&                     
                                                     linear.replay_vector_gate,
                                                     linear.conv_state_dtype,
                                                     layer_count);
+    config.defer_linear_state_commit = false;
 }
 
 uint32_t CacheConfigCreator::computeLocalBlockNum(const CacheConfig&                               config,

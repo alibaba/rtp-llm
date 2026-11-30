@@ -35,6 +35,7 @@ from rtp_llm.openai.renderers.sglang_helpers.function_call.base_format_detector 
 )
 from rtp_llm.openai.renderers.sglang_helpers.reasoning_parser import ReasoningParser
 from rtp_llm.openai.renderers.sglang_helpers.token_normalizer import (
+    _MAX_UTF8_WINDOW,
     TokenNormalizer,
     expand_prev_window,
 )
@@ -512,7 +513,11 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
         # If normalizer didn't yield anything (buffered for \uFFFD resolution),
         # don't update so next iteration has full context for sliding window.
         if normalizer_yielded and new_token_ids:
-            status.last_token_length = len(new_token_ids)
+            status.last_token_length = (
+                len(new_token_ids)
+                if is_streaming
+                else min(len(new_token_ids), _MAX_UTF8_WINDOW)
+            )
             status.last_output_ids = status.output_ids
             status.last_token_length = expand_prev_window(
                 self.tokenizer, status.last_output_ids, status.last_token_length
@@ -562,9 +567,9 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
                     break
             return collected_deltas, normalizer_yielded
 
-        # Non-streaming: accumulate all text first, then process once
-        all_text = "".join(
-            normalizer.normalize_tokens(status.prev_token_id, new_token_ids)
+        # Non-streaming: decode all tokens cleanly in O(N) without O(N^2) prefix slicing
+        all_text = normalizer.normalize_tokens_joined(
+            status.prev_token_id, new_token_ids
         )
         if not all_text:
             return [], False

@@ -166,7 +166,8 @@ absl::StatusOr<SamplerInputs> NormalSamplerInputGatherer::gather(const StreamGro
 SamplerInputs NormalSamplerInputGatherer::allocateSamplerInputs(const StreamGroups& stream_groups,
                                                                 size_t              total_batch_size_in,
                                                                 size_t              total_batch_size_out,
-                                                                size_t              propose_step) const {
+                                                                size_t              propose_step,
+                                                                bool                skip_token_ids_alloc) const {
     // TODO(xinfei.sxf) don't sample for chunk stream
     SamplerInputs sampler_inputs;
     sampler_inputs.step             = stream_groups.maxSeqLen() + propose_step;
@@ -199,8 +200,10 @@ SamplerInputs NormalSamplerInputGatherer::allocateSamplerInputs(const StreamGrou
     // Without pinning, the .to(kCUDA) becomes a blocking pageable memcpy that
     // shows up as Memcpy Pageable→Device on the timeline (~33 MiB/rank/step
     // at bs=128 / step=65552).
-    sampler_inputs.token_ids =
-        torch::empty({(int64_t)total_batch_size_in, (int64_t)(sampler_inputs.step + 1)}, pinned_i32);
+    if (!skip_token_ids_alloc) {
+        sampler_inputs.token_ids =
+            torch::empty({(int64_t)total_batch_size_in, (int64_t)(sampler_inputs.step + 1)}, pinned_i32);
+    }
     sampler_inputs.generator.resize(total_batch_size_in);
     return sampler_inputs;
 }
@@ -226,7 +229,7 @@ void NormalSamplerInputGatherer::fillSamplerCommonInputs(SamplerInputs&         
     for (auto& stream : all_streams) {
         int sampler_batch_size;
         if (score_batch) {
-            sampler_batch_size = stream->scoreLen();
+            sampler_batch_size = propose_step > 0 ? static_cast<int>(propose_step + 1) : stream->scoreLen();
         } else if (stream->needTilingForSampling()) {
             sampler_batch_size = stream->nextBatchSize();
         } else {

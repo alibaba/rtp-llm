@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <array>
+#include <memory>
+#include <mutex>
 #include <vector>
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -66,7 +69,42 @@ private:
                                          const StreamGroups& stream_groups,
                                          TensorHolder&       host_holder) const;
 
-    NormalModelInputGathererConfig config_;
+    struct PinnedHostFieldPool {
+        static constexpr size_t kMaxSlots       = 8;
+        static constexpr int64_t kMaxPoolElems  = 4LL * 1024 * 1024;
+        mutable std::mutex                      mu;
+        mutable std::array<torch::Tensor, kMaxSlots> slots{};
+        mutable size_t                          cursor = 0;
+
+        torch::Tensor acquire(c10::IntArrayRef sizes, c10::ScalarType dtype, bool zero_init) const;
+    };
+
+    struct PinnedHostPools {
+        PinnedHostFieldPool combo_tokens;
+        PinnedHostFieldPool engram_token_windows;
+        PinnedHostFieldPool input_lengths;
+        PinnedHostFieldPool sequence_lengths;
+        PinnedHostFieldPool prefix_lengths;
+        PinnedHostFieldPool cache_store_publish_start_tokens;
+        PinnedHostFieldPool custom_output_indexes;
+        PinnedHostFieldPool request_id;
+        PinnedHostFieldPool request_pd_separation;
+        PinnedHostFieldPool kv_cache_kernel_block_id;
+        PinnedHostFieldPool kv_cache_block_id;
+        PinnedHostFieldPool cache_keys;
+        PinnedHostFieldPool kv_cache_group_types;
+        PinnedHostFieldPool kv_cache_update_mapping;
+        PinnedHostFieldPool kv_cache_copy_token_lengths;
+        PinnedHostFieldPool combo_position_ids;
+        PinnedHostFieldPool text_tokens_mask;
+        PinnedHostFieldPool mm_features_locs;
+        PinnedHostFieldPool mm_features_spans;
+        PinnedHostFieldPool lm_output_indexes;
+        PinnedHostFieldPool gathered_kernel_block_id;
+    };
+
+    NormalModelInputGathererConfig       config_;
+    std::unique_ptr<PinnedHostPools>     pinned_pools_;
 };
 
 }  // namespace rtp_llm

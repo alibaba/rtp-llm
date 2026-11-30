@@ -1,7 +1,10 @@
+import json
+import os
+import tempfile
 import unittest
 
 from rtp_llm.config.model_config import ModelConfig, apply_layer_num_override
-from rtp_llm.ops import HiddenStateCaptureDtype
+from rtp_llm.ops import DataType, HiddenStateCaptureDtype
 
 
 class ModelConfigOverrideTest(unittest.TestCase):
@@ -110,6 +113,28 @@ class ModelConfigOverrideTest(unittest.TestCase):
                     f"hidden_state_capture_dtype: {enum_name.lower()}\n",
                     self.config.to_string(),
                 )
+
+    def test_w4a8_mxfp4_forces_bf16_data_type(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "quantization_config": {
+                            "quant_method": "w4a8_mxfp4",
+                            "bits": 4,
+                            "group_size": 32,
+                            "hybrid_attn_quant_method": "FP8_PER_BLOCK",
+                        }
+                    },
+                    f,
+                )
+            cfg = ModelConfig()
+            cfg.ckpt_path = tmpdir
+            cfg.config_dtype = "float16"
+            cfg.init_precision_config(kv_cache_config=None, act_type=None)
+            self.assertEqual(cfg.data_type, DataType.TYPE_BF16)
+            self.assertEqual(cfg.quant_config.get_method(), "W4A8_MXFP4")
+            self.assertEqual(cfg.quant_config.hybrid_attn_quant_method, "FP8_PER_BLOCK")
 
 
 if __name__ == "__main__":

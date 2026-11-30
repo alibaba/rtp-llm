@@ -178,6 +178,29 @@ class NativeLmHeadTest(unittest.TestCase):
             torch.testing.assert_close(
                 actual["logits"], expected[selected.cuda()], rtol=1e-5, atol=1e-5
             )
+            if dtype in (torch.bfloat16, torch.float16, torch.float32):
+                runner_bf16 = make_head(weight, vocab_size=29, emit_bf16_logits=True)
+                actual_bf16 = runner_bf16(hidden, selected, need_all_logits=True)
+                self.assertEqual(actual_bf16["all_logits"].dtype, torch.bfloat16)
+                self.assertEqual(actual_bf16["logits"].dtype, torch.bfloat16)
+                torch.testing.assert_close(
+                    actual_bf16["all_logits"].float(),
+                    expected,
+                    rtol=2e-2,
+                    atol=2e-1,
+                )
+                empty_hidden = torch.empty(0, 32, device="cuda", dtype=torch.bfloat16)
+                empty_idx = indexes(0)
+                empty_bf16 = runner_bf16(empty_hidden, empty_idx, compact=True)[
+                    "logits"
+                ]
+                self.assertEqual(empty_bf16.dtype, torch.bfloat16)
+                self.assertEqual(empty_bf16.shape, (0, 32))
+                empty_trimmed = runner_bf16(
+                    empty_hidden, empty_idx, need_all_logits=True
+                )["all_logits"]
+                self.assertEqual(empty_trimmed.dtype, torch.bfloat16)
+                self.assertEqual(empty_trimmed.shape, (0, 29))
 
     def test_fp8_graph_replay_recomputes_scale_from_current_values(self):
         weight = torch.randn(128, 2560, device="cuda").to(torch.float8_e4m3fn)
@@ -202,6 +225,146 @@ class NativeLmHeadTest(unittest.TestCase):
             graph.reset()
         del runner
         gc.collect()
+
+    def test_rowwise_fp8_projection_handles_padded_and_unaligned_rows(self):
+        for vocab, width in ((32, 64), (128, 2560), (33, 32), (32, 30)):
+            weight = (torch.randn(vocab, width, device="cuda") * 0.1).to(
+                torch.float8_e4m3fn
+            )
+            scale = torch.linspace(0.01, 0.05, vocab, device="cuda").reshape(1, vocab)
+            runner = make_head(weight, scale)
+            dequant_t = (weight.float() * scale.t()).bfloat16().t()
+            for rows in (0, 1, 3, 15, 16, 17, 32):
+                hidden = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+                with self.subTest(vocab=vocab, width=width, rows=rows):
+                    actual = runner(hidden, indexes(rows), compact=True)["logits"]
+                    self.assertEqual(actual.dtype, torch.float32)
+                    self.assertEqual(actual.shape, (rows, vocab))
+                    self.assertTrue(actual.is_contiguous())
+                    expected = hidden.mm(dequant_t).float()
+                    if vocab % 16 or width % 16 or rows == 0:
+                        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    else:
+                        torch.testing.assert_close(actual, expected, rtol=0.08, atol=0.15)
+                        cos = torch.nn.functional.cosine_similarity(
+                            actual, expected, dim=-1
+                        ).min()
+                        self.assertGreater(cos.item(), 0.998)
+
+        # Verify CUDA graph replay updates outputs without stale buffer reuse.
+        weight = (torch.randn(128, 2560, device="cuda") * 0.1).to(torch.float8_e4m3fn)
+        scale = torch.linspace(0.01, 0.05, 128, device="cuda").reshape(1, 128)
+        runner = make_head(weight, scale)
+        dequant_t = (weight.float() * scale.t()).bfloat16().t()
+        for rows in (1, 3, 17):
+            hidden = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+            selected = indexes(rows)
+            for _ in range(3):
+                runner(hidden, selected, compact=True)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                actual = runner(hidden, selected, compact=True)["logits"]
+            pointer = actual.data_ptr()
+            for magnitude in (0.0, 0.05, 2.0, 50.0):
+                hidden.normal_().mul_(magnitude)
+                graph.replay()
+                expected = hidden.mm(dequant_t).float()
+                if magnitude == 0.0:
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                else:
+                    cos = torch.nn.functional.cosine_similarity(
+                        actual, expected, dim=-1
+                    ).min()
+                    self.assertGreater(cos.item(), 0.998)
+                self.assertEqual(actual.data_ptr(), pointer)
+            graph.reset()
+        del runner
+        gc.collect()
+
+    def test_emit_bf16_logits_and_rowwise_scratch_reuse(self):
+        weight = (torch.randn(128, 2560, device="cuda") * 0.1).to(torch.float8_e4m3fn)
+        scale = torch.linspace(0.01, 0.05, 128, device="cuda").reshape(1, 128)
+        runner_fp32 = make_head(weight, scale, emit_bf16_logits=False)
+        runner_bf16 = make_head(weight, scale, emit_bf16_logits=True)
+        for rows in (17, 3, 1, 32, 0, 5):
+            hidden = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+            out_fp32 = runner_fp32(hidden, indexes(rows), compact=True)["logits"]
+            out_bf16 = runner_bf16(hidden, indexes(rows), compact=True)["logits"]
+            self.assertEqual(out_fp32.dtype, torch.float32)
+            self.assertEqual(out_bf16.dtype, torch.bfloat16)
+            self.assertEqual(out_bf16.shape, (rows, 128))
+            torch.testing.assert_close(out_bf16, out_fp32.bfloat16(), rtol=0, atol=0)
+
+    def test_quantized_rowwise_fp8_target_emits_fp32_logits_eager_and_graph(self):
+        torch.manual_seed(2026)
+        weight_bf16 = torch.randn(128, 2560, device="cuda", dtype=torch.bfloat16) * 0.1
+        row_scale = (
+            weight_bf16.float().abs().amax(dim=1, keepdim=True).clamp_min(1e-8) / 448.0
+        )
+        weight_fp8 = (
+            (weight_bf16.float() / row_scale)
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+        )
+        scale_t = row_scale.t().contiguous()
+        runner = make_head(weight_fp8, scale_t, emit_bf16_logits=False)
+        for rows in (1, 5, 17):
+            hidden = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+            expected = (hidden.float() @ weight_bf16.float().t()).float()
+            eager = runner(hidden, indexes(rows), compact=True)["logits"]
+            self.assertEqual(eager.dtype, torch.float32)
+            self.assertEqual(eager.shape, (rows, 128))
+            cos = torch.nn.functional.cosine_similarity(eager, expected, dim=-1).min()
+            self.assertGreater(cos.item(), 0.998)
+
+            selected = indexes(rows)
+            for _ in range(3):
+                runner(hidden, selected, compact=True)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                graphed = runner(hidden, selected, compact=True)["logits"]
+            hidden.normal_().mul_(0.5)
+            graph.replay()
+            expected_replay = (hidden.float() @ weight_bf16.float().t()).float()
+            self.assertEqual(graphed.dtype, torch.float32)
+            cos_replay = torch.nn.functional.cosine_similarity(
+                graphed, expected_replay, dim=-1
+            ).min()
+            self.assertGreater(cos_replay.item(), 0.998)
+            graph.reset()
+        del runner
+        gc.collect()
+
+    def test_w4a8_mxfp4_lm_head_when_supported(self):
+        try:
+            from rtp_llm.models_py.modules.factory.linear.impl.cuda.w4a8_fp4_deepgemm_linear import (
+                maybe_quantize_draft_lm_head_w4a8_mxfp4,
+            )
+        except ImportError:
+            self.skipTest(
+                "W4A8_MXFP4 modules not packaged in native_lm_head_test target"
+            )
+
+        weight_bf16 = torch.randn(256, 1024, device="cuda", dtype=torch.bfloat16) * 0.1
+        quantized = maybe_quantize_draft_lm_head_w4a8_mxfp4(weight_bf16)
+        if quantized is None:
+            self.skipTest("W4A8_MXFP4 LM head requires SM100+ with DeepGEMM UE8M0")
+        packed_w, scale_gemm = quantized
+        runner_bf16 = make_head(packed_w, scale_gemm, emit_bf16_logits=True)
+        runner_fp32 = make_head(packed_w, scale_gemm, emit_bf16_logits=False)
+        for rows in (0, 1, 5, 16, 26):
+            hidden = torch.randn(rows, 1024, device="cuda", dtype=torch.bfloat16)
+            out_bf16 = runner_bf16(hidden, indexes(rows), compact=True)["logits"]
+            out_fp32 = runner_fp32(hidden, indexes(rows), compact=True)["logits"]
+            self.assertEqual(out_bf16.dtype, torch.bfloat16)
+            self.assertEqual(out_fp32.dtype, torch.float32)
+            torch.testing.assert_close(out_bf16, out_fp32.bfloat16(), rtol=0, atol=0)
+            if rows > 0:
+                ref = hidden.float() @ weight_bf16.float().t()
+                cos = torch.nn.functional.cosine_similarity(
+                    out_bf16.float(), ref, dim=-1
+                ).min()
+                self.assertGreater(cos.item(), 0.99)
 
 
 def _tp_worker(rank, rendezvous):

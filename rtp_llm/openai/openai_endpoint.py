@@ -278,6 +278,25 @@ class OpenaiEndpoint(object):
             config.top_p = request.top_p
         if request.top_k != None:
             config.top_k = request.top_k
+        explicit_do_sample = (
+            request.extra_configs is not None
+            and "do_sample" in request.extra_configs.model_fields_set
+        )
+        explicit_top_k = request.top_k is not None or (
+            request.extra_configs is not None
+            and "top_k" in request.extra_configs.model_fields_set
+        )
+        if (
+            request.temperature is not None
+            and request.temperature == 0.0
+            and not explicit_do_sample
+            and not request.logprobs
+            and request.prompt_logprobs is None
+            and (request.n is None or request.n <= 1)
+        ):
+            config.do_sample = False
+            if not explicit_top_k:
+                config.top_k = 1
         if request.n != None:
             config.num_return_sequences = request.n
         request_stop_words_list = request.stop if request.stop != None else []
@@ -369,6 +388,14 @@ class OpenaiEndpoint(object):
             config.max_new_tokens = backend_max_new_tokens
         elif request.max_tokens != None:
             config.max_new_tokens = request.max_tokens
+        max_seq_len = getattr(self, "max_seq_len", None)
+        if input_ids is not None and max_seq_len is not None and max_seq_len > 0:
+            prompt_len = len(input_ids)
+            if (
+                prompt_len < max_seq_len
+                and config.max_new_tokens > max_seq_len - prompt_len
+            ):
+                config.max_new_tokens = max_seq_len - prompt_len
         config.add_thinking_params(
             self.tokenizer,
             self.generate_env_config,

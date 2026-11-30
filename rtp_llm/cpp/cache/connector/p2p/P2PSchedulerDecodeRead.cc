@@ -95,12 +95,17 @@ bool P2PSchedulerDecodeRead::init(const std::string& process_id) {
     return true;
 }
 
-std::shared_ptr<const PlanResult> P2PSchedulerDecodeRead::planFor(int                prefill_tp_size,
-                                                                  int                prefill_cp_size,
-                                                                  const std::string& unique_key,
-                                                                  const std::string& prefill_pipeline_layout) {
+std::shared_ptr<const PlanResult> P2PSchedulerDecodeRead::planFor(int                     prefill_tp_size,
+                                                                  int                     prefill_cp_size,
+                                                                  const std::string&      unique_key,
+                                                                  const std::string&      prefill_pipeline_layout,
+                                                                  std::optional<RoleType> peer_role) {
+    const RoleType local_role = config_.role_type == RoleType::PDFUSION ? RoleType::PDFUSION : RoleType::DECODE;
+    const RoleType resolved_peer_role =
+        peer_role.value_or(local_role == RoleType::PDFUSION ? RoleType::PDFUSION : RoleType::PREFILL);
     const auto offset = KVCacheTransferPlanner::sourceReplicaOffset(unique_key, prefill_tp_size);
-    const auto key    = std::make_tuple(prefill_tp_size, prefill_cp_size, offset, prefill_pipeline_layout);
+    const auto key    = std::make_tuple(
+        prefill_tp_size, prefill_cp_size, offset, prefill_pipeline_layout, static_cast<int>(resolved_peer_role));
     {
         std::lock_guard<std::mutex> lock(plan_cache_mutex_);
         auto                        it = plan_cache_.find(key);
@@ -114,12 +119,13 @@ std::shared_ptr<const PlanResult> P2PSchedulerDecodeRead::planFor(int           
         result = std::make_shared<const PlanResult>(
             planP2PPipelineTransfer(prefill_pipeline_layout, config_.pipeline_layout, unique_key));
     } else {
+        // Decode/PDFusion uses its local topology and derives the peer layout from peer TP/CP widths.
         auto dst_layout = ShardLayoutFactory::fromTopology(
-            *config_.topology, config_.parallelism_config, RoleType::DECODE, config_.cache_key_tokens_per_block);
+            *config_.topology, config_.parallelism_config, local_role, config_.cache_key_tokens_per_block);
         dst_layout.use_group_cache_transfer_policy = config_.use_group_cache_transfer_policy;
         dst_layout.use_mla                         = config_.use_mla;
         const auto src_layout =
-            ShardLayoutFactory::peerOf(dst_layout, prefill_tp_size, prefill_cp_size > 1, RoleType::PREFILL);
+            ShardLayoutFactory::peerOf(dst_layout, prefill_tp_size, prefill_cp_size > 1, resolved_peer_role);
         result = std::make_shared<const PlanResult>(KVCacheTransferPlanner::plan(
             src_layout, dst_layout, ShardLayoutFactory::tagsOf(*config_.topology), offset));
     }
@@ -180,11 +186,12 @@ P2PSchedulerDecodeRead::buildDecodeRankRoutes(const TransferPlan&              p
                                      std::min(logical_count, window_begin + static_cast<size_t>(block_range.second)) :
                                      logical_count;
 
-    const auto layout = ShardLayoutFactory::fromTopology(*config_.topology,
-                                                         config_.parallelism_config,
-                                                         RoleType::DECODE,
-                                                         config_.cache_key_tokens_per_block,
-                                                         config_.local_full_page_rr);
+    const RoleType local_role = config_.role_type == RoleType::PDFUSION ? RoleType::PDFUSION : RoleType::DECODE;
+    const auto     layout     = ShardLayoutFactory::fromTopology(*config_.topology,
+                                                                 config_.parallelism_config,
+                                                                 local_role,
+                                                                 config_.cache_key_tokens_per_block,
+                                                                 config_.local_full_page_rr);
     for (const auto& route : plan.routes) {
         if (route.dst_rank < 0 || static_cast<size_t>(route.dst_rank) >= worker_num
             || !layout.hasGroup(route.cache_tag)) {
@@ -372,8 +379,9 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
             return report_early_failure(
                 ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED, "invalid Decode worker list"));
         }
-        const auto plan_start_us     = currentTimeUs();
-        auto       plan = planFor(prefill_tp_size, prefill_cp_size, unique_key, routing->prefill_pipeline_layout);
+        const auto plan_start_us = currentTimeUs();
+        auto       plan          = planFor(
+            prefill_tp_size, prefill_cp_size, unique_key, routing->prefill_pipeline_layout, routing->peer_role);
         collector->decode_schedule_plan_cost_time_us = currentTimeUs() - plan_start_us;
         if (!plan->ok()) {
             RTP_LLM_LOG_WARNING("asyncRead: transfer plan failed, unique_key=%s, error=%s",
@@ -418,6 +426,7 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
                                                                         request_deadline_ms,
                                                                         transfer_deadline_ms);
 
+    const bool allow_missing_first_token = !routing->require_first_token;
     const auto enqueue_time_us = currentTimeUs();
     auto       submit_result   = async_read_pool_->pushTask(
         [this,
@@ -436,6 +445,7 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
          prefill_tp_size,
          no_transfer,
          pipeline,
+         allow_missing_first_token,
          enqueue_time_us]() mutable {
             collector->decode_schedule_kickoff_queue_time_us = currentTimeUs() - enqueue_time_us;
             if (async_context->expireTransferDeadlineIfNeeded() || !async_context->beginKickoff()) {
@@ -457,7 +467,8 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
                                                        std::move(active_route_ids),
                                                        plan_digest,
                                                        pipeline,
-                                                       prefill_route_keys);
+                                                       prefill_route_keys,
+                                                       allow_missing_first_token);
                 if (!async_calls) {
                     return;
                 }
@@ -523,7 +534,8 @@ P2PSchedulerDecodeRead::startAsyncReadCalls(int64_t                             
                                             std::vector<int>                                     active_route_ids,
                                             uint64_t                                             plan_digest,
                                             bool                                                 pipeline,
-                                            const std::vector<PrefillRouteKeysPB>&               prefill_route_keys) {
+                                            const std::vector<PrefillRouteKeysPB>&               prefill_route_keys,
+                                            bool                                                 allow_missing_first_token) {
 
     const int64_t entry_us = currentTimeUs();
     RTP_LLM_LOG_DEBUG("[PD-DIAG] startAsyncReadCalls entry, unique_key=%s, prefill=%s:%u, timestamp_us=%ld",
@@ -537,18 +549,20 @@ P2PSchedulerDecodeRead::startAsyncReadCalls(int64_t                             
     // channel creation can still delay kickoff publication. Cancellation must
     // progress on the independent control pool during that delay.
     const int64_t server_load_start_us = currentTimeUs();
-    auto          server_call_result                 = server_caller_->load(request_id,
-                                                   prefill_ip,
-                                                   prefill_port,
-                                                   unique_key,
-                                                   request_deadline_ms,
-                                                   transfer_deadline_ms,
-                                                   config_.load_cache_timeout_ms,
-                                                   no_transfer,
-                                                   plan_digest,
-                                                   active_route_ids,
-                                                   pipeline && !no_transfer ? config_.pipeline_layout : std::string{},
-                                                   prefill_route_keys);
+    auto          server_call_result   = server_caller_->load(
+        request_id,
+        prefill_ip,
+        prefill_port,
+        unique_key,
+        request_deadline_ms,
+        transfer_deadline_ms,
+        config_.load_cache_timeout_ms,
+        no_transfer,
+        plan_digest,
+        active_route_ids,
+        pipeline && !no_transfer ? config_.pipeline_layout : std::string{},
+        prefill_route_keys,
+        allow_missing_first_token);
     const int64_t server_load_cost_us                = currentTimeUs() - server_load_start_us;
     collector->decode_schedule_server_submit_time_us = server_load_cost_us;
     if (server_load_cost_us >= 100000) {

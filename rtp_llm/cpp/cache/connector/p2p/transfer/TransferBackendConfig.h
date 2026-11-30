@@ -8,6 +8,7 @@ namespace transfer {
 
 struct TransferBackendConfig {
     bool    cache_store_rdma_mode               = false;
+    bool    cache_store_cuda_ipc_mode           = false;
     int     messager_io_thread_count            = 2;
     int     messager_worker_thread_count        = 16;
     int     rdma_max_block_pairs_per_connection = 0;

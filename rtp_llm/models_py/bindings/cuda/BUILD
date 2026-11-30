@@ -122,6 +122,7 @@ cc_library(
     ],
     copts = cuda_copts(),
     deps = torch_deps() + [
+        "//rtp_llm/models_py/bindings/cuda/kernels:skinny_bf16_gemm",
         "@local_config_cuda//cuda:cublas",
         "@local_config_cuda//cuda:cublas_headers",
     ],
@@ -165,7 +166,9 @@ cc_library(
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_top_k_per_row_prefill",
         "//rtp_llm/models_py/bindings/cuda/kernels:mha_paged_attn_plan",
+        "//rtp_llm/models_py/bindings/cuda/kernels:fused_rope_fp8_kvcache",
         "//rtp_llm/models_py/bindings/cuda/kernels:mla_quant_kernel",
+        "//rtp_llm/models_py/bindings/cuda/kernels:gdn_deferred_commit_ops",
         "//rtp_llm/models_py/bindings:op_defs",
         "//rtp_llm/models_py/bindings/common:common",
         "//rtp_llm/cpp/config:model_config",
@@ -182,9 +185,15 @@ cc_library(
     }) + select({
         "@//:using_cuda12_9": [
             "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp4_quant",
+            "//rtp_llm/models_py/bindings/cuda/kernels:nvfp4_fused_quant",
         ],
         "@//:using_cuda13_x86": [
             "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp4_quant",
+            "//rtp_llm/models_py/bindings/cuda/kernels:nvfp4_fused_quant",
+        ],
+        "@//:using_cuda13_arm": [
+            "//rtp_llm/models_py/bindings/cuda/kernels:scaled_fp4_quant",
+            "//rtp_llm/models_py/bindings/cuda/kernels:nvfp4_fused_quant",
         ],
         "//conditions:default": [],
     }),
@@ -199,6 +208,7 @@ cc_library(
     deps = [
         "//rtp_llm/models_py/bindings:register_ops_hdr",
         "//rtp_llm/models_py/bindings/cuda/kernels:mla_quant_kernel",
+        "//rtp_llm/models_py/bindings/cuda/kernels:fused_rope_fp8_kvcache",
         "//rtp_llm/models_py/bindings/cuda/kernels:deepselect_bf16",
         "//rtp_llm/models_py/bindings/cuda/kernels:dsv4_top_k_per_row_prefill",
         ":cuda_bindings",
@@ -231,6 +241,11 @@ cc_library(
         "//rtp_llm/models_py/bindings:register_ops_hdr",
         ":bf16_gemm_op",
         "//rtp_llm/models_py/bindings/common:common",
+        "//rtp_llm/models_py/bindings/cuda/kernels:draft_embed_norm_quant",
+        "//rtp_llm/models_py/bindings/cuda/kernels:fp8_splitk_utils",
+        "//rtp_llm/models_py/bindings/cuda/kernels:causal_conv1d_fused",
+        "//rtp_llm/models_py/bindings/cuda/kernels:fused_rope_fp8_kvcache",
+        "//rtp_llm/models_py/bindings/cuda/kernels:gdn_fused_recurrent_norm_quant",
         ":cuda_bindings_base",
         ":cuda_attn_bindings_base",
     ],

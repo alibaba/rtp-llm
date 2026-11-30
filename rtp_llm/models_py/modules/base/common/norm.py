@@ -93,8 +93,12 @@ class RMSNormTorch(BaseNorm):
 
 
 class RMSResNormTorch(BaseResNorm):
-    def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
+    def __init__(
+        self, weight: torch.Tensor, eps: float = 1e-6, hadamard_16: bool = False
+    ):
         super().__init__(weight, eps)
+        if hadamard_16:
+            raise NotImplementedError("hadamard_16 is only supported on CUDA")
         self.rmsnorm_torch = RMSNormTorch(weight, eps)
 
     def forward(

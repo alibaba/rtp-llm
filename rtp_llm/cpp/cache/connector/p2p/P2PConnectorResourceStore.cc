@@ -127,6 +127,22 @@ P2PConnectorResourceStore::requestDeadline(const std::string& unique_key, int64_
     return it->second.request_deadline_ms;
 }
 
+bool P2PConnectorResourceStore::markRequestRegistered(const std::string& unique_key, int64_t deadline_ms) {
+    if (unique_key.empty() || !validDeadline(deadline_ms) || currentTimeMs() >= deadline_ms) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(resource_map_mutex_);
+    auto                        it = findOrCreateRequestLocked(unique_key, deadline_ms);
+    if (it == request_states_.end() || it->second.terminal || currentTimeMs() >= it->second.deadlineMs()
+        || it->second.request_deadline_ms != deadline_ms) {
+        return false;
+    }
+    it->second.request_registered = true;
+    scheduleDeadlineCheckLocked(unique_key, it->second);
+    resource_cv_.notify_all();
+    return true;
+}
+
 int64_t P2PConnectorResourceStore::waitForRequestDeadline(const std::string&    unique_key,
                                                           int64_t               load_deadline_ms,
                                                           std::function<bool()> is_cancelled) {
@@ -507,6 +523,35 @@ void P2PConnectorResourceStore::reportMetrics(bool timeout, bool cancelled, int6
         collector->stream_store_stream_wait_time_us = currentTimeUs() - wait_start_time_us;
         metrics_reporter_->report<P2PConnectorMetrics, P2PConnectorMetricsCollector>(nullptr, collector.get());
     }
+}
+
+void P2PConnectorResourceStore::setLocalIpcPoolHandles(std::vector<P2PCudaIpcPoolHandle> handles) {
+    std::lock_guard<std::mutex> lock(ipc_handles_mutex_);
+    local_ipc_pool_handles_ = std::move(handles);
+}
+
+std::vector<P2PCudaIpcPoolHandle> P2PConnectorResourceStore::getLocalIpcPoolHandles() const {
+    std::lock_guard<std::mutex> lock(ipc_handles_mutex_);
+    return local_ipc_pool_handles_;
+}
+
+void P2PConnectorResourceStore::registerPeerIpcPoolHandles(const std::string&                 peer_id,
+                                                           std::vector<P2PCudaIpcPoolHandle> handles) {
+    if (peer_id.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ipc_handles_mutex_);
+    peer_ipc_pool_handles_[peer_id] = std::move(handles);
+}
+
+std::vector<P2PCudaIpcPoolHandle>
+P2PConnectorResourceStore::getPeerIpcPoolHandles(const std::string& peer_id) const {
+    std::lock_guard<std::mutex> lock(ipc_handles_mutex_);
+    auto                        it = peer_ipc_pool_handles_.find(peer_id);
+    if (it == peer_ipc_pool_handles_.end()) {
+        return {};
+    }
+    return it->second;
 }
 
 }  // namespace rtp_llm

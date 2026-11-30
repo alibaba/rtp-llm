@@ -79,7 +79,8 @@ protected:
                                      std::function<void()>          profile_step_finish = nullptr,
                                      std::shared_ptr<RecordedBatch> recorded_batch      = nullptr);
 
-    bool has_engram_ = false;
+    bool has_engram_            = false;
+    bool need_cal_position_id_  = false;
     void publishNormalDeviceState(const StreamGroups& stream_groups, const SamplerOutput& sampler_output);
     void prepareGrpcNormalDeviceState(const std::list<GenerateStreamPtr>& streams);
 
@@ -122,5 +123,19 @@ private:
     // uses this for model-input H2D staging and sampler-input staging.
     TensorHolder buffer_holder_;
 };
+
+std::shared_ptr<const DenseWeights>
+maybeQuantizeLmHeadRowwiseFp8(const std::shared_ptr<const DenseWeights>& lm_head);
+
+std::shared_ptr<const DenseWeights>
+maybeQuantizeLmHeadBlockwiseUe8m0Fp8(const std::shared_ptr<const DenseWeights>& lm_head);
+
+std::shared_ptr<const DenseWeights>
+maybeQuantizeLmHeadBlockwiseFp32Fp8(const std::shared_ptr<const DenseWeights>& lm_head);
+
+Weights maybeQuantizeTargetLmHeadWeightsRowwiseFp8(const Weights&     weights,
+                                                   const ModelConfig& model_config,
+                                                   RoleType           role_type,
+                                                   bool               is_propose = false);
 
 }  // namespace rtp_llm

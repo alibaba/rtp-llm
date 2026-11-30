@@ -1,5 +1,6 @@
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
+#include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalInputUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
@@ -9,13 +10,16 @@
 #if USING_CUDA
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include "rtp_llm/cpp/normal_engine/speculative/MtpDevicePrepareKernels.h"
 #endif
 
 namespace rtp_llm {
 namespace mtp {
 namespace {
-torch::Tensor
-shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_lengths_cpu, int32_t append_value) {
+torch::Tensor shiftedMtpTokenField(const torch::Tensor& field,
+                                   const torch::Tensor& input_lengths_cpu,
+                                   int32_t              append_value,
+                                   const torch::Tensor& append_values_cpu = torch::Tensor()) {
     if (!field.defined() || field.numel() == 0) {
         return field;
     }
@@ -25,6 +29,19 @@ shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_leng
     RTP_LLM_CHECK_WITH_INFO(input_lengths_cpu.device().is_cpu() && input_lengths_cpu.dim() == 1
                                 && input_lengths_cpu.scalar_type() == torch::kInt32,
                             "MTP input_lengths must be a CPU 1-D int32 tensor");
+    torch::Tensor  append_cpu;
+    const int32_t* append_ptr = nullptr;
+    if (append_values_cpu.defined() && append_values_cpu.numel() > 0) {
+        append_cpu = append_values_cpu.is_cuda() ? append_values_cpu.cpu() : append_values_cpu;
+        append_cpu = append_cpu.contiguous();
+        RTP_LLM_CHECK_WITH_INFO(append_cpu.scalar_type() == torch::kInt32
+                                    && append_cpu.numel() >= input_lengths_cpu.numel(),
+                                "MTP append_values must be int32 with at least %ld elements, got dtype=%s numel=%ld",
+                                input_lengths_cpu.numel(),
+                                c10::toString(append_cpu.scalar_type()),
+                                append_cpu.numel());
+        append_ptr = append_cpu.data_ptr<int32_t>();
+    }
     auto source                = field.is_cuda() ? field.cpu() : field;
     source                     = source.contiguous();
     const int64_t total_tokens = source.numel();
@@ -50,7 +67,7 @@ shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_leng
         if (length > 1) {
             std::memcpy(dst + offset, src + offset + 1, static_cast<size_t>(length - 1) * sizeof(int32_t));
         }
-        dst[offset + length - 1] = append_value;
+        dst[offset + length - 1] = append_ptr ? append_ptr[request] : append_value;
         offset += length;
     }
     return field.is_cuda() ? output.to(field.device(), /*non_blocking=*/true) : output;
@@ -185,58 +202,6 @@ torch::Tensor toCudaInt32(const torch::Tensor& tensor, TensorHolder& host_holder
     return tensor.to(torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA), /*non_blocking=*/true);
 }
 
-void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& verify_result,
-                                 torch::Tensor                               target_token_ids,
-                                 speculative::SpeculativeSamplerOutput&      accepted) {
-    auto cap_src = verify_result.spec_cap_gpu;
-    if (!cap_src.defined()) {
-        cap_src = verify_result.spec_cap_cpu;
-    }
-    if (!cap_src.defined()) {
-        return;
-    }
-    auto&      accept_tokens = accepted.accept_tokens;
-    auto&      accept_len    = accepted.accept_len;
-    const auto batch_size    = accept_tokens.size(0);
-    const auto propose_step  = accept_tokens.size(1) - 1;
-    RTP_LLM_CHECK_WITH_INFO(accept_len.defined() && accept_len.is_cuda(), "spec logits cap requires CUDA accept_len");
-
-    if (verify_result.ready_event) {
-        verify_result.ready_event->block(cuda_graph::graphGetCurrentStream());
-    }
-    if (!cap_src.is_cuda()) {
-        cap_src = cap_src.to(accept_len.device());
-    }
-#if USING_CUDA
-    c10::cuda::CUDACachingAllocator::recordStream(cap_src.storage().data_ptr(),
-                                                  at::cuda::getCurrentCUDAStream(cap_src.device().index()));
-#endif
-    auto cap_gpu      = cap_src.to(accept_len.options());
-    auto cap_plus_one = cap_gpu + 1;
-    accept_len        = torch::minimum(accept_len, cap_plus_one);
-
-    RTP_LLM_CHECK_WITH_INFO(accept_tokens.defined() && accept_tokens.is_cuda(),
-                            "spec logits cap requires CUDA accept_tokens");
-    RTP_LLM_CHECK_WITH_INFO(target_token_ids.defined(), "spec logits cap requires target sampler token_ids");
-    if (!target_token_ids.is_cuda()) {
-        target_token_ids = target_token_ids.to(accept_tokens.device(), /*non_blocking=*/true);
-    }
-    const int64_t token_stride  = target_token_ids.size(1);
-    auto          target_tokens = target_token_ids.reshape({batch_size, propose_step + 1, token_stride})
-                             .select(2, token_stride - 1)
-                             .to(accept_tokens.options());
-    auto cap_index   = cap_src.to(torch::TensorOptions().device(accept_tokens.device()).dtype(torch::kLong));
-    auto replacement = target_tokens.gather(1, cap_index.unsqueeze(1));
-
-    auto cols =
-        torch::arange(propose_step + 1, torch::TensorOptions().device(accept_tokens.device()).dtype(torch::kLong))
-            .unsqueeze(0)
-            .expand({batch_size, propose_step + 1});
-    auto replace_mask =
-        (cap_gpu < propose_step).unsqueeze(1) & (accept_len > cap_gpu).unsqueeze(1) & (cols == cap_index.unsqueeze(1));
-    accept_tokens = torch::where(replace_mask, replacement.expand({batch_size, propose_step + 1}), accept_tokens);
-}
-
 torch::Tensor compactAcceptedPositionIds(const torch::Tensor&    combo_position_ids,
                                          const std::vector<int>& accept_lens,
                                          size_t                  total_accept_len,
@@ -318,13 +283,66 @@ void maybeOverrideLastHiddenWithMtpBuffer(GptModelOutputs& model_output, ModelBa
     }
 }
 
+void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& verify_result,
+                                 torch::Tensor                               target_token_ids,
+                                 speculative::SpeculativeSamplerOutput&      accepted) {
+    auto cap_src = verify_result.spec_cap_gpu;
+    if (!cap_src.defined()) {
+        cap_src = verify_result.spec_cap_cpu;
+    }
+    if (!cap_src.defined()) {
+        return;
+    }
+    auto&      accept_tokens = accepted.accept_tokens;
+    auto&      accept_len    = accepted.accept_len;
+    const auto batch_size    = accept_tokens.size(0);
+    const auto propose_step  = accept_tokens.size(1) - 1;
+    RTP_LLM_CHECK_WITH_INFO(accept_len.defined() && accept_len.is_cuda(), "spec logits cap requires CUDA accept_len");
+
+    if (verify_result.ready_event) {
+        verify_result.ready_event->block(cuda_graph::graphGetCurrentStream());
+    }
+    if (!cap_src.is_cuda()) {
+        cap_src = cap_src.to(accept_len.device());
+    }
+#if USING_CUDA
+    c10::cuda::CUDACachingAllocator::recordStream(cap_src.storage().data_ptr(),
+                                                  at::cuda::getCurrentCUDAStream(cap_src.device().index()));
+#endif
+    auto cap_gpu      = cap_src.to(accept_len.options());
+    auto cap_plus_one = cap_gpu + 1;
+    accept_len        = torch::minimum(accept_len, cap_plus_one);
+
+    RTP_LLM_CHECK_WITH_INFO(accept_tokens.defined() && accept_tokens.is_cuda(),
+                            "spec logits cap requires CUDA accept_tokens");
+    RTP_LLM_CHECK_WITH_INFO(target_token_ids.defined(), "spec logits cap requires target sampler token_ids");
+    if (!target_token_ids.is_cuda()) {
+        target_token_ids = target_token_ids.to(accept_tokens.device(), /*non_blocking=*/true);
+    }
+    const int64_t token_stride  = target_token_ids.size(1);
+    auto          target_tokens = target_token_ids.reshape({batch_size, propose_step + 1, token_stride})
+                             .select(2, token_stride - 1)
+                             .to(accept_tokens.options());
+    auto cap_index   = cap_src.to(torch::TensorOptions().device(accept_tokens.device()).dtype(torch::kLong));
+    auto replacement = target_tokens.gather(1, cap_index.unsqueeze(1));
+
+    auto cols =
+        torch::arange(propose_step + 1, torch::TensorOptions().device(accept_tokens.device()).dtype(torch::kLong))
+            .unsqueeze(0)
+            .expand({batch_size, propose_step + 1});
+    auto replace_mask =
+        (cap_gpu < propose_step).unsqueeze(1) & (accept_len > cap_gpu).unsqueeze(1) & (cols == cap_index.unsqueeze(1));
+    accept_tokens = torch::where(replace_mask, replacement.expand({batch_size, propose_step + 1}), accept_tokens);
+}
+
 void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
                           const speculative::SpeculativeSamplingParams& params,
                           SamplerOutput&                                draft_sampler_output,
                           SamplerOutput&                                target_sampler_output,
                           const SpecLogitsVerifyRunner::LaunchResult&   verify_result,
-                          speculative::SpeculativeSamplerOutput&        output) {
-    output                  = sampler.forward(params, draft_sampler_output, target_sampler_output);
+                          speculative::SpeculativeSamplerOutput&        output,
+                          size_t                                        effective_propose_step) {
+    output = sampler.forward(params, draft_sampler_output, target_sampler_output, effective_propose_step);
     output.processor_errors = verify_result.processor_errors;
     applySpecLogitsAcceptLenCap(verify_result, target_sampler_output.token_ids, output);
     output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
@@ -352,7 +370,8 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& sampled_token_ids,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder) {
+                                           TensorHolder&        host_holder,
+                                           const torch::Tensor& next_text_tokens_mask) {
     auto to_cuda = [&host_holder](torch::Tensor tensor) {
         if (tensor.is_cuda()) {
             return tensor;
@@ -363,15 +382,23 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
     };
 
     draft_input.last_hidden_states = target_hidden_states;
+
+    const bool has_text_mask =
+        draft_input.text_tokens_mask.defined() && draft_input.text_tokens_mask.numel() > 0;
     const bool has_multimodal =
         draft_input.multimodal_features.has_value() && !draft_input.multimodal_features->empty();
-    if (has_multimodal) {
+    if (has_text_mask || has_multimodal) {
         const auto input_lengths_cpu =
             draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu() : draft_input.input_lengths;
-        draft_input.text_tokens_mask = shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1);
-        draft_input.combo_tokens_type_ids =
-            shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
-        shiftMtpMultimodalLocations(draft_input, input_lengths_cpu);
+        if (has_text_mask) {
+            draft_input.text_tokens_mask =
+                shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1, next_text_tokens_mask);
+        }
+        if (has_multimodal) {
+            draft_input.combo_tokens_type_ids =
+                shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
+            shiftMtpMultimodalLocations(draft_input, input_lengths_cpu);
+        }
     }
 
     const auto last_token_indices = draft_input.input_lengths.cumsum(0, torch::kInt64) - 1;
@@ -473,6 +500,9 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
 
         model_input.combo_tokens       = std::move(combo_tokens);
         model_input.input_lengths      = std::move(input_lengths);
+        // Same-numel rewrite (accept_lens): drop the gather-time host shadow so
+        // buildPyAttentionInputs cannot substitute stale prompt lengths here.
+        model_input.input_lengths_host.reset();
         model_input.lm_output_indexes  = std::move(lm_output_indexes);
         hidden_states_d_t              = torch::cat(hidden_states_list).contiguous();
         model_input.last_hidden_states = hidden_states_d_t;
@@ -503,20 +533,121 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
     hidden_states_d_t              = model_input.last_hidden_states;
 }
 
-void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
-                                 DraftInputLayout         layout,
-                                 const ParallelismConfig& parallelism_config) {
+void syncDraftPrefillAfterVerify(GptModelInputs&                 draft_input,
+                                 DraftInputLayout                layout,
+                                 const ParallelismConfig&        parallelism_config,
+                                 const PostRejectionSyncOptions& options) {
     if (parallelism_config.tp_size <= 1) {
         return;
     }
 
-    if (layout == DraftInputLayout::FIXED_WIDTH) {
+    if (layout != DraftInputLayout::FIXED_WIDTH) {
+        tpSyncModelInputs(draft_input, parallelism_config);
+        return;
+    }
+
+    const bool can_optimize =
+        options.optimize_broadcasts && !options.is_fake_stream && parallelism_config.pp_size <= 1
+        && !parallelism_config.prefill_cp_config.is_enabled() && draft_input.combo_tokens.defined()
+        && draft_input.combo_tokens.is_cuda() && draft_input.combo_tokens.scalar_type() == torch::kInt32
+        && draft_input.lm_output_indexes.defined() && draft_input.lm_output_indexes.is_cuda()
+        && draft_input.lm_output_indexes.scalar_type() == torch::kInt32 && draft_input.last_hidden_states.defined()
+        && draft_input.last_hidden_states.is_cuda();
+
+    if (!can_optimize) {
         execBroadcast({{draft_input.combo_tokens}, 0});
         execBroadcast({{draft_input.last_hidden_states}, 0});
         execBroadcast({{draft_input.lm_output_indexes}, 0});
-    } else {
-        tpSyncModelInputs(draft_input, parallelism_config);
+        return;
     }
+
+#if USING_CUDA
+    const bool can_reuse_accept_len =
+        options.accept_len_synced && options.verify_width > 0 && options.accept_len.defined()
+        && options.accept_len.is_cuda()
+        && (options.accept_len.scalar_type() == torch::kInt32 || options.accept_len.scalar_type() == torch::kInt64)
+        && options.accept_len.dim() == 1 && options.accept_len.numel() == draft_input.lm_output_indexes.numel()
+        && draft_input.lm_output_indexes.numel() > 0;
+    if (can_reuse_accept_len) {
+        if (!draft_input.combo_tokens.is_contiguous()) {
+            draft_input.combo_tokens = draft_input.combo_tokens.contiguous();
+        }
+        if (draft_input.combo_tokens.numel() > 0) {
+            execBroadcast({{draft_input.combo_tokens}, 0});
+        }
+        if (parallelism_config.tp_rank != 0) {
+            if (!draft_input.lm_output_indexes.is_contiguous()) {
+                draft_input.lm_output_indexes = draft_input.lm_output_indexes.contiguous();
+            }
+            const auto accept_len_c =
+                options.accept_len.is_contiguous() ? options.accept_len : options.accept_len.contiguous();
+            mtp_device_kernels::invokeMtpBuildFixedWidthDraftOutputIndexes(
+                accept_len_c, static_cast<int>(options.verify_width), draft_input.lm_output_indexes);
+        }
+        return;
+    }
+#endif
+
+    const int64_t token_numel = draft_input.combo_tokens.numel();
+    const int64_t idx_numel   = draft_input.lm_output_indexes.numel();
+    if (token_numel + idx_numel == 0) {
+        return;
+    }
+    const auto tokens_contig =
+        draft_input.combo_tokens.is_contiguous() ? draft_input.combo_tokens : draft_input.combo_tokens.contiguous();
+    const auto idx_contig = draft_input.lm_output_indexes.is_contiguous() ? draft_input.lm_output_indexes :
+                                                                            draft_input.lm_output_indexes.contiguous();
+    auto packed = torch::empty({token_numel + idx_numel},
+                               torch::TensorOptions().dtype(torch::kInt32).device(tokens_contig.device()));
+    if (parallelism_config.tp_rank == 0) {
+        if (token_numel > 0) {
+            packed.narrow(0, 0, token_numel).copy_(tokens_contig.reshape({token_numel}));
+        }
+        if (idx_numel > 0) {
+            packed.narrow(0, token_numel, idx_numel).copy_(idx_contig.reshape({idx_numel}));
+        }
+    }
+    execBroadcast({{packed}, 0});
+    if (parallelism_config.tp_rank != 0) {
+        if (token_numel > 0) {
+            auto unpacked_tokens = packed.narrow(0, 0, token_numel).reshape(draft_input.combo_tokens.sizes());
+            if (draft_input.combo_tokens.is_contiguous()) {
+                draft_input.combo_tokens.copy_(unpacked_tokens);
+            } else {
+                draft_input.combo_tokens = unpacked_tokens;
+            }
+        }
+        if (idx_numel > 0) {
+            auto unpacked_idx = packed.narrow(0, token_numel, idx_numel).reshape(draft_input.lm_output_indexes.sizes());
+            if (draft_input.lm_output_indexes.is_contiguous()) {
+                draft_input.lm_output_indexes.copy_(unpacked_idx);
+            } else {
+                draft_input.lm_output_indexes = unpacked_idx;
+            }
+        }
+    }
+}
+
+speculative::FastTopKSamplerOutput resolveDraftTop1SamplerOutput(const GptModelOutputs&        model_output,
+                                                                 const torch::Tensor&          d2t_map,
+                                                                 speculative::FastTopKSampler& fallback_sampler,
+                                                                 bool                          use_distributed_argmax,
+                                                                 int64_t                       expected_rows) {
+    const auto& token_ids = model_output.token_ids;
+    const bool  can_use_dist_tokens =
+        use_distributed_argmax && token_ids.defined() && token_ids.is_cuda() && token_ids.dim() == 2
+        && token_ids.scalar_type() == torch::kInt32 && token_ids.size(1) == 1
+        && (expected_rows < 0 || token_ids.size(0) == expected_rows);
+    if (can_use_dist_tokens) {
+        speculative::FastTopKSamplerOutput output;
+        output.token_ids = token_ids.clone().contiguous();
+        if (output.token_ids.numel() > 0 && d2t_map.defined() && d2t_map.numel() > 0) {
+            execMappingDraft2Target({output.token_ids, d2t_map, static_cast<int>(output.token_ids.size(0)), 0, 1});
+        }
+        output.token_ids_are_point_mass = true;
+        return output;
+    }
+    return fallback_sampler.forward(model_output.logits, 1);
 }
 
 void advanceDraftInput(GptModelInputs&      draft_input,
@@ -587,6 +718,9 @@ void prepareDSparkProposeInput(GptModelInputs&            draft_input,
     draft_input.last_hidden_states      = torch::Tensor();
     draft_input.prefix_lengths          = toCudaInt32(committed_ends, host_holder).contiguous();
     draft_input.input_lengths           = buffers.input_lengths.narrow(0, 0, batch_size);
+    // Same-numel rewrite (query_width): drop any gather-time host shadow so
+    // buildPyAttentionInputs cannot substitute stale prompt lengths here.
+    draft_input.input_lengths_host.reset();
     draft_input.sequence_lengths        = torch::empty({0}, cuda_i32);
     draft_input.sequence_lengths_plus_1 = torch::Tensor();
     draft_input.lm_output_indexes       = buffers.lm_output_indexes.narrow(0, 0, logits_rows);

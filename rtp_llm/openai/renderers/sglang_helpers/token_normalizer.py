@@ -126,6 +126,83 @@ class TokenNormalizer:
                 yield delta_text
                 yielded_length += len(delta_text)
 
+    def normalize_tokens_joined(
+        self, prev_token_ids: List[int], new_token_ids: List[int]
+    ) -> str:
+        """
+        Return ``"".join(self.normalize_tokens(prev_token_ids, new_token_ids))`` in linear time.
+
+        For non-streaming callers that receive all generated tokens at once, calling
+        ``normalize_tokens`` decodes every prefix ``1..N`` cleanly in streaming chunks but
+        incurs O(N^2) work on a single merged sequence.
+        """
+        if not new_token_ids:
+            return ""
+
+        prev_decoded = self.tokenizer.decode(prev_token_ids) if prev_token_ids else ""
+        if not prev_decoded.endswith("\uFFFD"):
+            decoded_all = self.tokenizer.decode(prev_token_ids + new_token_ids)
+            delta_all = decoded_all[len(prev_decoded) :]
+            if "\uFFFD" not in delta_all:
+                return delta_all
+
+            if len(new_token_ids) > _MAX_UTF8_WINDOW:
+                split = len(new_token_ids) - _MAX_UTF8_WINDOW
+                prefix_all = prev_token_ids + new_token_ids[:split]
+                prefix_decoded = self.tokenizer.decode(prefix_all)
+                prefix_delta = prefix_decoded[len(prev_decoded) :]
+                if "\uFFFD" not in prefix_delta:
+                    tail_prev_len = expand_prev_window(
+                        self.tokenizer,
+                        prefix_all,
+                        min(len(prefix_all), _MAX_UTF8_WINDOW),
+                    )
+                    tail_prev = prefix_all[-tail_prev_len:] if tail_prev_len > 0 else []
+                    return prefix_delta + "".join(
+                        self.normalize_tokens(tail_prev, new_token_ids[split:])
+                    )
+
+        chunk_size = 64
+        if len(new_token_ids) <= chunk_size:
+            return "".join(self.normalize_tokens(prev_token_ids, new_token_ids))
+
+        parts: List[str] = []
+        idx = 0
+        n = len(new_token_ids)
+        cur_prev = list(prev_token_ids)
+        while idx < n:
+            end = min(idx + chunk_size, n)
+            if end < n:
+                # Keep split multi-byte UTF-8 sequences inside the same chunk when possible.
+                for lookahead in range(_MAX_UTF8_WINDOW + 1):
+                    if end + lookahead > n:
+                        break
+                    cand_dec = self.tokenizer.decode(
+                        cur_prev + new_token_ids[idx : end + lookahead]
+                    )
+                    if not cand_dec.endswith("\uFFFD"):
+                        end = end + lookahead
+                        break
+            chunk = new_token_ids[idx:end]
+            cur_prev_dec = self.tokenizer.decode(cur_prev) if cur_prev else ""
+            emitted_chunk = None
+            if not cur_prev_dec.endswith("\uFFFD"):
+                chunk_all_dec = self.tokenizer.decode(cur_prev + chunk)
+                chunk_delta = chunk_all_dec[len(cur_prev_dec) :]
+                if "\uFFFD" not in chunk_delta:
+                    emitted_chunk = chunk_delta
+            if emitted_chunk is None:
+                emitted_chunk = "".join(self.normalize_tokens(cur_prev, chunk))
+            if emitted_chunk:
+                parts.append(emitted_chunk)
+            idx = end
+            all_seen = prev_token_ids + new_token_ids[:idx]
+            win_len = expand_prev_window(
+                self.tokenizer, all_seen, min(len(all_seen), _MAX_UTF8_WINDOW)
+            )
+            cur_prev = all_seen[-win_len:] if win_len > 0 else []
+        return "".join(parts)
+
     def _calculate_yielded_length(self, prev_token_ids: List[int]) -> int:
         """
         Calculate the decoded offset of text handled in the previous pass.

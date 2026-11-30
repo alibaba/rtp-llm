@@ -60,6 +60,14 @@ public:
         return task_store_;
     }
 
+    /// Register an additional RPC service (such as CudaIpcTransferService) on the
+    /// underlying TcpServer before `init()` starts listening.
+    void addExtraService(RPCService* service) {
+        if (service != nullptr) {
+            extra_services_.push_back(service);
+        }
+    }
+
 private:
     /// @brief Test-only: bypass createRdmaClient() and inject a pre-built IRdmaClient.
     bool initForTest(uint32_t                            listen_port,
@@ -79,9 +87,10 @@ private:
     std::shared_ptr<IRdmaClient>         rdma_client_;
     std::shared_ptr<IRdmaMemoryManager>  rdma_memory_manager_;
     std::shared_ptr<TransferTaskStore>   task_store_;
-    std::shared_ptr<RdmaTransferService> transfer_service_;
+    std::shared_ptr<RdmaTransferService>   transfer_service_;
     std::shared_ptr<RdmaStagingBufferPool> staging_pool_;
-    kmonitor::MetricsReporterPtr         metrics_reporter_;
+    std::vector<RPCService*>               extra_services_;
+    kmonitor::MetricsReporterPtr           metrics_reporter_;
 };
 
 }  // namespace barex_rdma

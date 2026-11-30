@@ -90,6 +90,7 @@ protected:
         model_config.max_seq_len = 8192;
         RuntimeConfig runtime_config;
         runtime_config.max_generate_batch_size                     = max_generate_batch_size;
+        runtime_config.fifo_scheduler_config.max_context_batch_size = static_cast<int64_t>(max_generate_batch_size);
         runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
         PDSepConfig pd_sep_config;
         pd_sep_config.role_type = RoleType::PDFUSION;
@@ -1024,6 +1025,72 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testPDFusionPendingAllocatorLoadsCountToward
     ASSERT_EQ(scheduler->waitingStreamsSize(), 1);
     ASSERT_EQ(scheduler->pendingDecodeStreamsSize(), 0);
     ASSERT_EQ(initial_malloc_calls_, 2);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, testRunningTaskListIncludesLoadingCacheStreamsWithWaitPhase) {
+    for (bool use_pdfusion : {false, true}) {
+        SCOPED_TRACE(use_pdfusion ? "PDFusionRatioScheduler" : "FIFOScheduler");
+        if (real_allocator_) {
+            cache_manager_->coordinator_manager_ = real_allocator_;
+            real_allocator_.reset();
+        }
+        std::shared_ptr<FIFOSchedulerBase> scheduler =
+            use_pdfusion ?
+                std::static_pointer_cast<FIFOSchedulerBase>(
+                    createPDFusionRatioScheduler(/*max_generate_batch_size=*/1)) :
+                std::static_pointer_cast<FIFOSchedulerBase>(createScheduler(/*max_generate_batch_size=*/1));
+
+        const int64_t now_us         = autil::TimeUtility::currentTimeInMicroSeconds();
+        auto          loading_stream = createStream({1, 2, 3}, /*reuse_cache=*/true);
+        loading_stream->generate_input_->request_id    = 101;
+        loading_stream->generate_input_->begin_time_us = now_us - 40000;
+        loading_stream->resetBeginTime(now_us - 40000);
+
+        auto waiting_stream = createStream({4, 5, 6}, /*reuse_cache=*/false);
+        waiting_stream->generate_input_->request_id    = 102;
+        waiting_stream->generate_input_->begin_time_us = now_us - 25000;
+        waiting_stream->resetBeginTime(now_us - 25000);
+
+        auto context = makeControlledAllocatorContext();
+        ASSERT_TRUE(scheduler->enqueue(loading_stream).ok());
+        ASSERT_TRUE(scheduler->enqueue(waiting_stream).ok());
+        installReadinessAllocator([context](const MallocInfo&) { return context; });
+
+        auto scheduled = scheduler->schedule();
+        ASSERT_TRUE(scheduled.ok());
+        EXPECT_TRUE(scheduled->streams.empty());
+        ASSERT_EQ(scheduler->loading_cache_streams_.size(), 1u);
+        ASSERT_EQ(scheduler->waiting_streams_.size(), 1u);
+
+        const auto tasks = scheduler->runningTaskList();
+        ASSERT_EQ(tasks.size(), 2u);
+
+        const auto find_task = [&](int64_t req_id) -> const EngineScheduleInfo::TaskInfo* {
+            for (const auto& t : tasks) {
+                if (t.request_id == req_id) {
+                    return &t;
+                }
+            }
+            return nullptr;
+        };
+
+        const auto* loading_task = find_task(101);
+        ASSERT_NE(loading_task, nullptr);
+        EXPECT_EQ(loading_task->phase, TaskPhase::KV_ALLOCATED);
+        EXPECT_EQ(loading_task->iterate_count, 0);
+        EXPECT_GE(loading_task->waiting_time_ms, 20);
+
+        const auto* waiting_task = find_task(102);
+        ASSERT_NE(waiting_task, nullptr);
+        EXPECT_EQ(waiting_task->phase, TaskPhase::RECEIVED);
+        EXPECT_EQ(waiting_task->iterate_count, 0);
+        EXPECT_GE(waiting_task->waiting_time_ms, 10);
+
+        EXPECT_TRUE(context->completeTransfers(1, true));
+        loading_stream->reportEvent(StreamEvents::GenerateDone);
+        waiting_stream->reportEvent(StreamEvents::GenerateDone);
+        (void)scheduler->stop();
+    }
 }
 
 }  // namespace rtp_llm

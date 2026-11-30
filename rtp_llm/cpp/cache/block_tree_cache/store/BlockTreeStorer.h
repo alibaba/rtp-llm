@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -16,12 +18,21 @@ namespace rtp_llm {
 
 class BlockTreeStorer {
 public:
-    // Invoked with the shared cache mutex held.
+    using PreOffloadHook = std::function<void()>;
+
     BlockTreeStorer(BlockTree*                      tree,
                     BlockTreeEvictor&               evictor,
                     BlockTreeCacheMetricsReporter&  metrics_reporter,
                     std::shared_ptr<StorageBackend> storage_backend,
                     std::function<void()>           schedule_capacity_check);
+
+    // Thread-safe registration for out-of-band device-state producers (e.g.
+    // async GDN commit side-stream) that must settle before linear blocks are
+    // published for D2H eviction or remote StorageBackend offload.
+    static uint64_t registerPreOffloadHook(PreOffloadHook hook);
+    static void     unregisterPreOffloadHook(uint64_t handle);
+
+    void setPreOffloadHook(PreOffloadHook hook);
 
     StorageWriteTask storeLocked(const CacheKeysType&                              cache_keys,
                                  const std::vector<std::vector<GroupSetResource>>& resources,
@@ -33,6 +44,7 @@ public:
                                  size_t                                            remote_reuse_end   = 0);
 
 private:
+    void           invokePreOffloadHooks();
     void           publishDeviceLocked(const CacheKeysType&                              cache_keys,
                                        const std::vector<std::vector<GroupSetResource>>& resources,
                                        bool                                              is_resident,
@@ -48,6 +60,9 @@ private:
     BlockTreeCacheMetricsReporter&  metrics_reporter_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::function<void()>           schedule_capacity_check_;
+    bool                            has_linear_group_{false};
+    mutable std::mutex              pre_offload_hook_mutex_;
+    PreOffloadHook                  pre_offload_hook_;
 };
 
 }  // namespace rtp_llm

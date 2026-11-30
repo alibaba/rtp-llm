@@ -156,6 +156,8 @@ void BlockTreeEvictor::onInserted(const BlockTreeInsertResult& result) {
             resource.candidate_meta.tier_last_hit_time_us = 0;
             resource.candidate_meta.last_access_time_us   = insert_time_us;
             resource.candidate_meta.tier_enter_time_us    = insert_time_us;
+            suspendCandidate(adopted.first, group_set_id, Tier::HOST);
+            suspendCandidate(adopted.first, group_set_id, Tier::DISK);
             admitCandidate(adopted.first, group_set_id, resource.getTopTier());
             updateFullCandidate(adopted.first->parent, group_set_id);
         }

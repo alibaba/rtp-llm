@@ -1,5 +1,7 @@
 """Qwen4 SM120 prefill admission and engine cache adaptation."""
 
+from typing import Optional
+
 import torch
 import triton
 
@@ -15,19 +17,15 @@ from rtp_llm.models_py.triton_kernels.fla.block import (
 
 
 class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
-    def _fla(
+    def _supports_sm120_prefill_basic(
         self,
-        mixed_qkv,
-        b,
-        a,
-        kv_cache_tensor,
-        seq_size_per_block,
+        mixed_qkv: torch.Tensor,
+        seq_size_per_block: int,
         attn_inputs,
-        attn_meta,
-    ):
+    ) -> bool:
         host_lengths = attn_inputs.input_lengths
         host_prefixes = attn_inputs.prefix_lengths
-        supported = (
+        return (
             mixed_qkv.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(mixed_qkv.device) == (12, 0)
@@ -40,6 +38,40 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
             and host_prefixes.device.type == "cpu"
             and sm120_dsl_available()
         )
+
+    def _try_forward_fused_conv1d_qkv(
+        self,
+        mixed_qkv: torch.Tensor,
+        kv_cache_tensor: Optional[torch.Tensor],
+        seq_size_per_block: int,
+        attn_inputs,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        if self._supports_sm120_prefill_basic(
+            mixed_qkv, seq_size_per_block, attn_inputs
+        ):
+            return None
+        return super()._try_forward_fused_conv1d_qkv(
+            mixed_qkv, kv_cache_tensor, seq_size_per_block, attn_inputs
+        )
+
+    def _fla(
+        self,
+        mixed_qkv,
+        b,
+        a,
+        kv_cache_tensor,
+        seq_size_per_block,
+        attn_inputs,
+        attn_meta,
+        precomputed_qkv: Optional[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None,
+    ):
+        host_lengths = attn_inputs.input_lengths
+        host_prefixes = attn_inputs.prefix_lengths
+        supported = precomputed_qkv is None and self._supports_sm120_prefill_basic(
+            mixed_qkv, seq_size_per_block, attn_inputs
+        )
         if not supported:
             return super()._fla(
                 mixed_qkv,
@@ -49,6 +81,7 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
                 seq_size_per_block,
                 attn_inputs,
                 attn_meta,
+                precomputed_qkv=precomputed_qkv,
             )
         lengths = tuple(int(n) for n in host_lengths.tolist())
         prefixes = tuple(int(n) for n in host_prefixes.tolist())
@@ -61,6 +94,7 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
                 seq_size_per_block,
                 attn_inputs,
                 attn_meta,
+                precomputed_qkv=precomputed_qkv,
             )
         from rtp_llm.models_py.triton_kernels.fla.gdn_prefill_prepare import (
             is_supported as preparation_supported,
@@ -83,6 +117,7 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
                 seq_size_per_block,
                 attn_inputs,
                 attn_meta,
+                precomputed_qkv=precomputed_qkv,
             )
         states = (
             self._get_ssm_states(kv_cache_tensor)

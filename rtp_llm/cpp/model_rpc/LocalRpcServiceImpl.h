@@ -82,6 +82,12 @@ public:
         return local_server_->GetCacheStatus(context, request, response);
     }
 
+    ::grpc::Status PrefetchCache(::grpc::ServerContext*          context,
+                                 const PrefetchCacheRequestPB*  request,
+                                 PrefetchCacheResponsePB*       response) override {
+        return local_server_->PrefetchCache(context, request, response);
+    }
+
     ::grpc::Status UpdateSchedulerInfo(::grpc::ServerContext*              context,
                                        const UpdateSchedulerInfoRequestPB* request,
                                        EmptyPB*                            response) override {

@@ -64,3 +64,22 @@ def init_speculative_decoding_group_args(parser, sp_config):
         default=1,
         help="每一轮 speculative execution（推测式生成）中，最多生成多少个 token。",
     )
+
+    speculative_decoding_group.add_argument(
+        "--sp_dynamic_k_schedule",
+        env_name="SP_DYNAMIC_K_SCHEDULE",
+        bind_to=(sp_config, "dynamic_k_schedule"),
+        type=str,
+        default="",
+        help='按 batch size 自适应调整每轮 draft 步数 K 的分层调度配置（如 "4:12,8:8,48:4"），'
+        "其中每档 K 需不超过 --gen_num_per_cycle。",
+    )
+
+    speculative_decoding_group.add_argument(
+        "--enable_merged_verify_draft_graph",
+        env_name="ENABLE_MERGED_VERIFY_DRAFT_GRAPH",
+        bind_to=(sp_config, "enable_merged_verify_draft_graph"),
+        type=str2bool,
+        default=True,
+        help="是否启用贪心模式下 Target Verify + Prepare + Draft Prefill 融合执行 / 合并 CUDA Graph 路径。",
+    )

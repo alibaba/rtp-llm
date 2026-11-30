@@ -70,7 +70,11 @@ public:
     bool enable_linear_cache_reclaim = false;
     // Reusable tail retention (main #1574): number of trailing blocks kept
     // reusable per group; replaces the old linear_step field.
-    int reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+    int reuse_cache_tail_blocks        = std::numeric_limits<int>::max();
+    int linear_cache_checkpoint_stride = 1;
+    // When true, deferred CUDA GDN state commit writes directly into canonical
+    // linear blocks, avoiding speculative scratch block allocation and swapLinearBlocks.
+    bool defer_linear_state_commit = false;
     // Deployment sizing only; never part of a cache Spec or group policy identity.
     std::map<std::string, uint32_t> pool_block_weights;
 

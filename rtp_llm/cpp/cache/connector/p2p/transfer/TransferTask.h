@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -71,6 +72,26 @@ public:
         return total_cost_time_us_;
     }
 
+    struct KeySpanRun {
+        int64_t   start_key  = 0;
+        uint64_t  count      = 0;
+        int64_t   key_step   = 0;
+        uintptr_t start_addr = 0;
+        int64_t   addr_step  = 0;
+        size_t    len        = 0;
+        int32_t   dev        = 0;
+        bool      is_cuda    = false;
+    };
+
+    /// Build a compact sorted run index of `block_infos_` when it contains <= 64
+    /// constant-stride runs (no-op for small or scattered tasks).
+    void preindexCudaIpcRuns();
+
+    std::shared_ptr<const std::vector<KeySpanRun>> cudaIpcRuns() const {
+        std::shared_lock<std::shared_mutex> lock(mutex_);
+        return preindexed_runs_;
+    }
+
 private:
     void completeTransfer(TransferErrorCode           error_code,
                           const std::string&          error_msg,
@@ -94,6 +115,7 @@ private:
     std::function<void()>     done_callback_;
     std::map<size_t, std::function<void()>> cancel_callbacks_;
     size_t next_cancel_callback_id_{1};
+    std::shared_ptr<const std::vector<KeySpanRun>> preindexed_runs_;
 };
 
 /// @brief 内部 task store，被 TcpKVCacheReceiver / RdmaKVCacheReceiver 私有持有

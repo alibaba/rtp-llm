@@ -79,6 +79,26 @@ py_test(
 )
 
 py_test(
+    name = "bench_gdn_decode_sm103",
+    srcs = [
+        "test_gdn_decode.py",
+    ],
+    main = "test_gdn_decode.py",
+    deps = [
+        "//rtp_llm/models_py/triton_kernels:fla",
+    ] + [
+        ":einops",
+        ":numpy",
+        ":packaging",
+        ":torch",
+        ":triton",
+    ],
+    visibility = ["//visibility:public"],
+    exec_properties = {"gpu": "SM103_CU13"},
+    tags = ["SM103_CU13", "manual"],
+)
+
+py_test(
     name = "test_gdn_block_prefill_rocm",
     srcs = ["test_gdn_block_prefill.py"],
     main = "test_gdn_block_prefill.py",
@@ -295,4 +315,37 @@ py_test(
     visibility = ["//visibility:public"],
     tags = ["rocm"],
     exec_properties = {"gpu": "MI308X-ROCM7"},
+)
+
+py_test(
+    name = "test_gdn_prefill_dispatch",
+    srcs = ["test_gdn_prefill_dispatch.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    visibility = ["//visibility:public"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "test_gdn_deferred_commit",
+    srcs = ["test_gdn_deferred_commit.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    visibility = ["//visibility:public"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+py_test(
+    name = "bench_gdn_prefill_sm103",
+    srcs = ["bench_gdn_prefill_sm103.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:py_standalone_testlib",
+    ],
+    visibility = ["//visibility:public"],
+    exec_properties = {"gpu": "SM103_CU13"},
+    tags = ["SM103_CU13", "manual"],
 )

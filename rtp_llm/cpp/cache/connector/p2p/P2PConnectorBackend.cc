@@ -1,7 +1,6 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorBackend.h"
 
 #include "rtp_llm/cpp/utils/Logger.h"
-#include <cstdlib>
 #include <exception>
 
 namespace rtp_llm::p2p_internal {
@@ -16,27 +15,28 @@ transfer::TransferBackendPair createAndRegisterTransferBackend(
         return {};
     }
 
-    const bool rdma_mode = config.transfer_backend_config.cache_store_rdma_mode;
-    auto       backend   = rdma_mode ? transfer::TransferBackend::kBarexRdma : transfer::TransferBackend::kTcp;
-    const char* env_raw  = std::getenv("CACHE_STORE_RDMA_MODE");
+    const bool cuda_ipc_mode = config.transfer_backend_config.cache_store_cuda_ipc_mode;
+    const bool rdma_mode     = config.transfer_backend_config.cache_store_rdma_mode;
+    auto       backend       = cuda_ipc_mode ? transfer::TransferBackend::kCudaIpc :
+                               (rdma_mode ? transfer::TransferBackend::kBarexRdma : transfer::TransferBackend::kTcp);
+    const char* backend_name = cuda_ipc_mode ? "kCudaIpc" : (rdma_mode ? "kBarexRdma" : "kTcp");
     RTP_LLM_LOG_INFO(
-        "P2PConnectorWorker init: effective_cache_store_rdma_mode=%d -> TransferBackend=%s, "
-        "env CACHE_STORE_RDMA_MODE=%s",
+        "P2PConnectorWorker init: effective_cache_store_rdma_mode=%d cuda_ipc_mode=%d -> TransferBackend=%s",
         rdma_mode ? 1 : 0,
-        rdma_mode ? "kBarexRdma" : "kTcp",
-        env_raw ? env_raw : "(unset)");
+        cuda_ipc_mode ? 1 : 0,
+        backend_name);
 
     transfer::TransferBackendPair backend_pair;
     try {
         backend_pair = transfer::createTransferBackend(backend, config.transfer_backend_config, role, metrics_reporter);
     } catch (const std::exception& e) {
         RTP_LLM_LOG_ERROR("init failed: createTransferBackend threw for backend=%s, error=%s",
-                          rdma_mode ? "kBarexRdma" : "kTcp",
+                          backend_name,
                           e.what());
         return {};
     } catch (...) {
         RTP_LLM_LOG_ERROR("init failed: createTransferBackend threw unknown exception for backend=%s",
-                          rdma_mode ? "kBarexRdma" : "kTcp");
+                          backend_name);
         return {};
     }
 
@@ -44,7 +44,7 @@ transfer::TransferBackendPair createAndRegisterTransferBackend(
     if ((role == transfer::TransferBackendRole::kSender && !sender)
         || (role == transfer::TransferBackendRole::kReceiver && !receiver)) {
         RTP_LLM_LOG_ERROR("init failed: createTransferBackend failed for backend=%s",
-                          rdma_mode ? "kBarexRdma" : "kTcp");
+                          backend_name);
         return {};
     }
 
@@ -62,7 +62,9 @@ transfer::TransferBackendPair createAndRegisterTransferBackend(
                 return {};
             }
             RTP_LLM_LOG_WARNING(
-                "receiver regMem failed, addr: %p, size: %ld (non-fatal for TCP mode)", block_info.addr, size);
+                "receiver regMem failed, addr: %p, size: %ld (non-fatal for TCP/CUDA-IPC mode)",
+                block_info.addr,
+                size);
         }
     }
     return backend_pair;

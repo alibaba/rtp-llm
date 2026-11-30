@@ -21,6 +21,7 @@
 
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
+#include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
 #include "rtp_llm/cpp/model_rpc/RpcServerRuntimeMeta.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
@@ -1653,6 +1654,314 @@ TEST(LocalRpcServerTest, TerminalRpcPackingIsOutsideStreamLockAndCancellationSto
             EXPECT_EQ(output.output_ids().int32_data(), std::string("\x07\0\0\0", 4));
         }
     }
+}
+
+namespace {
+
+class WorkerStatusTestScheduler final: public SchedulerBase {
+public:
+    absl::Status enqueue(const GenerateStreamPtr&) override {
+        return absl::OkStatus();
+    }
+    std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
+    enqueueGroup(const std::vector<GenerateStreamPtr>& streams) override {
+        return {std::vector<bool>(streams.size(), true), streams};
+    }
+    absl::StatusOr<ScheduleOutput> schedule() override {
+        return ScheduleOutput{};
+    }
+    absl::Status stop() override {
+        return absl::OkStatus();
+    }
+    bool empty() override {
+        return tasks.empty();
+    }
+    int64_t lastScheduleTime() override {
+        return 0;
+    }
+    int64_t onflightStreams() override {
+        return static_cast<int64_t>(tasks.size());
+    }
+    std::vector<EngineScheduleInfo::TaskInfo> runningTaskList() override {
+        return tasks;
+    }
+
+    std::vector<EngineScheduleInfo::TaskInfo> tasks;
+};
+
+class WorkerStatusTestEngine final: public EngineBase {
+public:
+    explicit WorkerStatusTestEngine(const EngineInitParams& params = EngineInitParams{}): EngineBase(params) {
+        auto scheduler = std::make_unique<WorkerStatusTestScheduler>();
+        scheduler_raw_ = scheduler.get();
+        scheduler_     = std::move(scheduler);
+    }
+
+    GenerateStreamPtr enqueue(const std::shared_ptr<GenerateInput>&) override {
+        return nullptr;
+    }
+    void enqueue(GenerateStreamPtr&) override {}
+    absl::Status stop() override {
+        return absl::OkStatus();
+    }
+    absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>&, preRunMode) override {
+        return absl::UnimplementedError("unused in worker status test");
+    }
+    KVCacheInfo getCacheStatusInfo(int64_t, bool) override {
+        return {};
+    }
+
+    WorkerStatusTestScheduler& testScheduler() {
+        return *scheduler_raw_;
+    }
+
+private:
+    WorkerStatusTestScheduler* scheduler_raw_{nullptr};
+};
+
+GenerateStreamPtr createWorkerStatusStream(int64_t request_id, int64_t batch_id = -1) {
+    auto input             = std::make_shared<GenerateInput>();
+    input->request_id      = request_id;
+    input->group_id        = batch_id;
+    input->begin_time_us   = autil::TimeUtility::currentTimeInMicroSeconds();
+    input->input_ids       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+    input->generate_config = std::make_shared<GenerateConfig>();
+    ModelConfig model_config;
+    model_config.max_seq_len = 16;
+    model_config.vocab_size  = 32;
+    return std::make_shared<NormalGenerateStream>(input, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+}
+
+}  // namespace
+
+TEST(LocalRpcServerTest, GetWorkerStatusExposesWaitingLoadingAndLiveDecodeIterateCount) {
+    TestLocalRpcServer server;
+    server.meta_                                 = std::make_shared<RpcServerRuntimeMeta>();
+    server.maga_init_params_.model_config_.max_seq_len = 128;
+    auto engine                                  = std::make_shared<WorkerStatusTestEngine>();
+    server.setEngineForTest(engine);
+
+    // Enqueue decode task into meta_ (where iterate_count starts frozen at 0 as under stream=False)
+    // and publish live scheduler task info with iterate_count=3 and RUNNING phase.
+    auto decode_stream = createWorkerStatusStream(/*request_id=*/201, /*batch_id=*/5);
+    server.meta_->enqueue(201, decode_stream);
+
+    EngineScheduleInfo::TaskInfo decode_sched{};
+    decode_sched.request_id      = 201;
+    decode_sched.batch_id        = 5;
+    decode_sched.prefix_length   = 8;
+    decode_sched.input_length    = 16;
+    decode_sched.waiting_time_ms = 12;
+    decode_sched.iterate_count   = 3;
+    decode_sched.phase           = TaskPhase::RUNNING;
+
+    // Waiting and loading tasks present in scheduler (e.g., queued prefills / BatchGenerateCall).
+    EngineScheduleInfo::TaskInfo loading_sched{};
+    loading_sched.request_id      = 202;
+    loading_sched.batch_id        = -1;
+    loading_sched.prefix_length   = 12;
+    loading_sched.input_length    = 20;
+    loading_sched.waiting_time_ms = 27;
+    loading_sched.iterate_count   = 0;
+    loading_sched.phase           = TaskPhase::KV_ALLOCATED;
+
+    EngineScheduleInfo::TaskInfo waiting_sched{};
+    waiting_sched.request_id      = 203;
+    waiting_sched.batch_id        = 9;
+    waiting_sched.prefix_length   = 0;
+    waiting_sched.input_length    = 24;
+    waiting_sched.waiting_time_ms = 42;
+    waiting_sched.iterate_count   = 0;
+    waiting_sched.phase           = TaskPhase::RECEIVED;
+
+    engine->testScheduler().tasks = {decode_sched, loading_sched, waiting_sched};
+
+    grpc::ServerContext context;
+    StatusVersionPB     request;
+    request.set_latest_finished_version(-1);
+    WorkerStatusPB response;
+    ASSERT_TRUE(server.GetWorkerStatus(&context, &request, &response).ok());
+
+    ASSERT_EQ(response.running_task_info_size(), 3);
+    const auto find_pb = [&](int64_t req_id) -> const TaskInfoPB* {
+        for (const auto& t : response.running_task_info()) {
+            if (t.request_id() == req_id) {
+                return &t;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto* pb_decode = find_pb(201);
+    ASSERT_NE(pb_decode, nullptr);
+    EXPECT_EQ(pb_decode->phase(), ::TASK_PHASE_RUNNING);
+    EXPECT_FALSE(pb_decode->is_waiting());
+    EXPECT_EQ(pb_decode->iterate_count(), 3);
+    EXPECT_EQ(pb_decode->waiting_time_ms(), 12);
+    EXPECT_EQ(pb_decode->prefix_length(), 8);
+    EXPECT_EQ(pb_decode->input_length(), 16);
+    EXPECT_EQ(pb_decode->batch_id(), 5);
+
+    const auto* pb_loading = find_pb(202);
+    ASSERT_NE(pb_loading, nullptr);
+    EXPECT_EQ(pb_loading->phase(), ::TASK_PHASE_KV_ALLOCATED);
+    EXPECT_TRUE(pb_loading->is_waiting());
+    EXPECT_EQ(pb_loading->iterate_count(), 0);
+    EXPECT_EQ(pb_loading->waiting_time_ms(), 27);
+    EXPECT_EQ(pb_loading->prefix_length(), 12);
+
+    const auto* pb_waiting = find_pb(203);
+    ASSERT_NE(pb_waiting, nullptr);
+    EXPECT_EQ(pb_waiting->phase(), ::TASK_PHASE_RECEIVED);
+    EXPECT_TRUE(pb_waiting->is_waiting());
+    EXPECT_EQ(pb_waiting->iterate_count(), 0);
+    EXPECT_EQ(pb_waiting->waiting_time_ms(), 42);
+    EXPECT_EQ(pb_waiting->batch_id(), 9);
+}
+
+TEST(LocalRpcServerTest, GetWorkerStatusPreservesPreemptionOverlayAndDeduplicatesFinishedTasks) {
+    TestLocalRpcServer server;
+    server.meta_ = std::make_shared<RpcServerRuntimeMeta>();
+    auto engine  = std::make_shared<WorkerStatusTestEngine>();
+    server.setEngineForTest(engine);
+
+    auto preempted_stream = createWorkerStatusStream(/*request_id=*/301, /*batch_id=*/2);
+    server.meta_->enqueue(301, preempted_stream);
+    server.meta_->markPriorityPreemptionCanceling(TaskIdentity{301, 2});
+
+    auto finished_stream = createWorkerStatusStream(/*request_id=*/302, /*batch_id=*/3);
+    server.meta_->enqueue(302, finished_stream);
+    server.meta_->dequeue(302, finished_stream);
+
+    EngineScheduleInfo::TaskInfo preempted_sched{};
+    preempted_sched.request_id      = 301;
+    preempted_sched.batch_id        = 2;
+    preempted_sched.input_length    = 10;
+    preempted_sched.waiting_time_ms = 5;
+    preempted_sched.iterate_count   = 2;
+    preempted_sched.phase           = TaskPhase::RUNNING;
+
+    EngineScheduleInfo::TaskInfo stale_finished_sched{};
+    stale_finished_sched.request_id    = 302;
+    stale_finished_sched.batch_id      = 3;
+    stale_finished_sched.input_length  = 10;
+    stale_finished_sched.iterate_count = 4;
+    stale_finished_sched.phase         = TaskPhase::RUNNING;
+
+    engine->testScheduler().tasks = {preempted_sched, stale_finished_sched};
+
+    grpc::ServerContext context;
+    StatusVersionPB     request;
+    request.set_latest_finished_version(-1);
+    WorkerStatusPB response;
+    ASSERT_TRUE(server.GetWorkerStatus(&context, &request, &response).ok());
+
+    ASSERT_EQ(response.running_task_info_size(), 1);
+    EXPECT_EQ(response.running_task_info(0).request_id(), 301);
+    EXPECT_EQ(response.running_task_info(0).iterate_count(), 2);
+    EXPECT_EQ(response.running_task_info(0).priority_preemption_progress(), ::PRIORITY_PREEMPTION_CANCELING);
+
+    ASSERT_EQ(response.finished_task_list_size(), 1);
+    EXPECT_EQ(response.finished_task_list(0).request_id(), 302);
+}
+
+namespace {
+
+class PrefetchTestEngine: public EngineBase {
+public:
+    PrefetchTestEngine(): EngineBase(EngineInitParams()) {}
+
+    std::shared_ptr<GenerateStream> enqueue(const std::shared_ptr<GenerateInput>&) override {
+        return nullptr;
+    }
+    void enqueue(std::shared_ptr<GenerateStream>&) override {}
+    absl::Status stop() override {
+        return absl::OkStatus();
+    }
+    absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>&, preRunMode) override {
+        return absl::UnimplementedError("unused");
+    }
+    KVCacheInfo getCacheStatusInfo(int64_t, bool) override {
+        return {};
+    }
+
+    CachePrefetchResult prefetchCache(const int32_t*         token_ids,
+                                      size_t                 num_tokens,
+                                      int64_t                ttl_ms,
+                                      std::optional<int64_t> request_id,
+                                      const std::string&     lora_id) override {
+        last_tokens.assign(token_ids, token_ids + num_tokens);
+        last_ttl_ms     = ttl_ms;
+        last_request_id = request_id;
+        last_lora_id    = lora_id;
+        return next_result;
+    }
+
+    std::vector<int32_t>   last_tokens;
+    int64_t                last_ttl_ms{0};
+    std::optional<int64_t> last_request_id;
+    std::string            last_lora_id;
+    CachePrefetchResult    next_result{true, false, "", 3, 1, 8, 2500};
+};
+
+}  // namespace
+
+TEST(LocalRpcServerTest, PrefetchCacheValidatesAndForwardsToEngine) {
+    TestLocalRpcServer server;
+    auto               engine = std::make_shared<PrefetchTestEngine>();
+    server.setEngineForTest(engine);
+
+    grpc::ServerContext   context;
+    PrefetchCacheRequestPB req;
+    req.set_request_id(77);
+    req.set_ttl_ms(2500);
+    req.set_lora_id("adapter-a");
+    std::vector<int32_t> big_tokens(2048);
+    for (size_t i = 0; i < big_tokens.size(); ++i) {
+        big_tokens[i] = static_cast<int32_t>(i + 10);
+    }
+    QueryConverter::encodeTokenIds(
+        big_tokens.data(), big_tokens.size(), req.mutable_token_ids(), req.mutable_token_ids_bytes());
+    ASSERT_TRUE(req.token_ids().empty());
+    ASSERT_FALSE(req.token_ids_bytes().empty());
+
+    PrefetchCacheResponsePB resp;
+    ASSERT_TRUE(server.PrefetchCache(&context, &req, &resp).ok());
+    EXPECT_EQ(resp.status(), PrefetchCacheStatusPB::PREFETCH_STATUS_OK);
+    EXPECT_EQ(resp.matched_blocks(), 3);
+    EXPECT_EQ(resp.loading_blocks(), 1);
+    EXPECT_EQ(resp.total_blocks(), 8);
+    EXPECT_EQ(resp.applied_ttl_ms(), 2500);
+    EXPECT_EQ(engine->last_tokens, big_tokens);
+    EXPECT_EQ(engine->last_ttl_ms, 2500);
+    EXPECT_EQ(engine->last_request_id, std::optional<int64_t>(77));
+    EXPECT_EQ(engine->last_lora_id, "adapter-a");
+
+    // Negative ttl_ms rejected with INVALID_ARGUMENT
+    PrefetchCacheRequestPB bad_ttl;
+    bad_ttl.set_ttl_ms(-1);
+    PrefetchCacheResponsePB bad_ttl_resp;
+    auto                    status = server.PrefetchCache(&context, &bad_ttl, &bad_ttl_resp);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(bad_ttl_resp.status(), PrefetchCacheStatusPB::PREFETCH_STATUS_INVALID_ARGUMENT);
+
+    // Malformed token_ids_bytes rejected with INVALID_ARGUMENT
+    PrefetchCacheRequestPB malformed;
+    malformed.set_token_ids_bytes("abc");
+    PrefetchCacheResponsePB malformed_resp;
+    status = server.PrefetchCache(&context, &malformed, &malformed_resp);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(malformed_resp.status(), PrefetchCacheStatusPB::PREFETCH_STATUS_INVALID_ARGUMENT);
+
+    // Unsupported engine returns PREFETCH_STATUS_UNSUPPORTED
+    auto unsupported_engine = std::make_shared<WorkerStatusTestEngine>();
+    server.setEngineForTest(unsupported_engine);
+    PrefetchCacheRequestPB simple_req;
+    simple_req.add_token_ids(1);
+    simple_req.add_token_ids(2);
+    PrefetchCacheResponsePB unsupported_resp;
+    ASSERT_TRUE(server.PrefetchCache(&context, &simple_req, &unsupported_resp).ok());
+    EXPECT_EQ(unsupported_resp.status(), PrefetchCacheStatusPB::PREFETCH_STATUS_UNSUPPORTED);
 }
 
 }  // namespace rtp_llm

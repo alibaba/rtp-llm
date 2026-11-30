@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/cuda_graph/cuda_graph_base.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
 #include "rtp_llm/models_py/bindings/core/TensorHolder.h"
 #include <array>
@@ -49,6 +50,7 @@ struct GptModelDescription {
     // description produced by Executor::genModelDescription so every model
     // construction path receives the same fail-closed eligibility inputs.
     MoeConfig moe_runtime_config;
+    bool      lm_head_replicated = false;
 };
 
 enum class MtpIndexerRole : int32_t {
@@ -85,6 +87,14 @@ struct GptModelInitParams {
 
     // Warmup wrappers borrow the Python model later used by the real executor.
     bool owns_py_model = true;
+
+    std::vector<DecodeCaptureLengthBucket> decode_capture_buckets;
+
+    // Emit BF16 logits directly from quantized LM heads (FP8 / W4A8_MXFP4)
+    // when downstream sampling consumes raw logits without FP32 softmax.
+    bool emit_bf16_logits = false;
+
+    bool enable_distributed_argmax = true;
 };
 
 enum GptModelInputIndex : size_t {
@@ -191,9 +201,10 @@ enum GptModelInputControlFlag : uint32_t {
     kControlTargetVerify        = 1u << 6,
     kControlPdSeparation        = 1u << 7,
     kControlOpaqueKvCacheStore  = 1u << 9,
-    kControlShutdown            = 1u << 10,
-    kControlMiddleChunkOnly     = 1u << 11,
-    kControlDraftExtend         = 1u << 12,
+    kControlShutdown                = 1u << 10,
+    kControlMiddleChunkOnly         = 1u << 11,
+    kControlDraftExtend             = 1u << 12,
+    kControlPreferDistributedArgmax = 1u << 13,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -208,6 +219,28 @@ public:
     virtual ~ModelBase() = default;
     /** Runs this model instance; a partitioned target executes only its local stage. */
     virtual GptModelOutputs forward(const GptModelInputs& inputs) = 0;
+    /** Runs a fast decode continuation step reusing the previous step's CUDA graph attention state. */
+    virtual GptModelOutputs forwardDecodeContinuation(const GptModelInputs& inputs) {
+        return forward(inputs);
+    }
+    /** Returns true when a direct zero-GIL target-verify graph replay is ready for `(batch_size, tokens_per_bs)`. */
+    virtual bool supportsDirectTargetVerifyReplay(size_t /*batch_size*/, size_t /*tokens_per_bs*/) const {
+        return false;
+    }
+    /** Returns true when a direct zero-GIL draft-prefill graph replay is ready for `(batch_size, tokens_per_bs)`. */
+    virtual bool supportsDirectDraftPrefillReplay(size_t /*batch_size*/, size_t /*tokens_per_bs*/) const {
+        return false;
+    }
+    /** Returns true when any target-verify CUDA graph (direct or standard) is captured for `(batch_size,
+     * tokens_per_bs)`. */
+    virtual bool supportsTargetVerifyCudaGraph(size_t batch_size, size_t tokens_per_bs) const {
+        return supportsDirectTargetVerifyReplay(batch_size, tokens_per_bs);
+    }
+    /** Returns true when any draft-prefill CUDA graph (direct or standard) is captured for `(batch_size,
+     * tokens_per_bs)`. */
+    virtual bool supportsDraftPrefillCudaGraph(size_t batch_size, size_t tokens_per_bs) const {
+        return supportsDirectDraftPrefillReplay(batch_size, tokens_per_bs);
+    }
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}

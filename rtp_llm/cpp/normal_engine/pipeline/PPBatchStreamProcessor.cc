@@ -390,6 +390,9 @@ void PPBatchStreamProcessor::fillTargetVerifyModelInput(const std::list<Generate
     model_input.prefix_lengths     = model_input.sequence_lengths.clone();
     model_input.sequence_lengths   = torch::empty({0}, model_input.sequence_lengths.options());
     model_input.input_lengths      = torch::full({stream_count}, score_len, model_input.input_lengths.options());
+    // Same-numel in-place rewrite: drop the gather-time host shadow so
+    // buildPyAttentionInputs cannot substitute stale prompt lengths here.
+    model_input.input_lengths_host.reset();
     model_input.lm_output_indexes  = torch::arange(stream_count * score_len, model_input.input_lengths.options());
     model_input.is_target_verify   = true;
 }

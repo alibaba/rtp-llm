@@ -3,6 +3,12 @@
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 #include <algorithm>
+#include <c10/cuda/CUDAGuard.h>
+#include <climits>
+#include <cmath>
+#include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <limits>
 #include <math_constants.h>
 
@@ -41,14 +47,11 @@ __global__ void mtpSpecDecodeMetadataPrepareKernel(int32_t* __restrict__ input_l
     }
 }
 
-__global__ void mtpSpecDecodeTokensMetadataPrepareKernel(const int32_t* __restrict__ token0,
-                                                         const int32_t* __restrict__ token1,
-                                                         const int32_t* __restrict__ token2,
-                                                         const int32_t* __restrict__ token3,
-                                                         const int32_t* __restrict__ token4,
-                                                         const int32_t* __restrict__ token5,
-                                                         const int32_t* __restrict__ token6,
-                                                         const int32_t* __restrict__ token7,
+struct SpecDecodeTokenColumns {
+    const int32_t* ptr[kMaxSpecDecodeTokenColumns];
+};
+
+__global__ void mtpSpecDecodeTokensMetadataPrepareKernel(SpecDecodeTokenColumns columns,
                                                          int32_t* __restrict__ spec_tokens,
                                                          int32_t* __restrict__ input_lengths,
                                                          int32_t* __restrict__ lm_output_indexes,
@@ -60,37 +63,10 @@ __global__ void mtpSpecDecodeTokensMetadataPrepareKernel(const int32_t* __restri
         return;
     }
 
-    const int32_t  batch_idx = idx / tokens_per_batch;
-    const int32_t  token_idx = idx - batch_idx * tokens_per_batch;
-    const int32_t* src       = nullptr;
-    switch (token_idx) {
-        case 0:
-            src = token0;
-            break;
-        case 1:
-            src = token1;
-            break;
-        case 2:
-            src = token2;
-            break;
-        case 3:
-            src = token3;
-            break;
-        case 4:
-            src = token4;
-            break;
-        case 5:
-            src = token5;
-            break;
-        case 6:
-            src = token6;
-            break;
-        case 7:
-            src = token7;
-            break;
-    }
+    const int32_t batch_idx = idx / tokens_per_batch;
+    const int32_t token_idx = idx - batch_idx * tokens_per_batch;
 
-    spec_tokens[idx]       = src[batch_idx];
+    spec_tokens[idx]       = columns.ptr[token_idx][batch_idx];
     lm_output_indexes[idx] = idx;
     if (token_idx == 0) {
         input_lengths[batch_idx] = tokens_per_batch;
@@ -164,7 +140,10 @@ void invokeMtpSpecDecodeTokensMetadataPrepare(const std::vector<torch::Tensor>& 
                                               int32_t                           tokens_per_batch,
                                               cudaStream_t                      stream) {
     RTP_LLM_CHECK_WITH_INFO(tokens_per_batch > 0, "tokens_per_batch must be positive");
-    RTP_LLM_CHECK_WITH_INFO(tokens_per_batch <= 8, "tokens_per_batch %d exceeds fused kernel max 8", tokens_per_batch);
+    RTP_LLM_CHECK_WITH_INFO(tokens_per_batch <= kMaxSpecDecodeTokenColumns,
+                            "tokens_per_batch %d exceeds fused kernel max %d",
+                            tokens_per_batch,
+                            kMaxSpecDecodeTokenColumns);
     RTP_LLM_CHECK_WITH_INFO(static_cast<int32_t>(token_columns.size()) == tokens_per_batch,
                             "token_columns size %ld must equal tokens_per_batch %d",
                             token_columns.size(),
@@ -175,6 +154,7 @@ void invokeMtpSpecDecodeTokensMetadataPrepare(const std::vector<torch::Tensor>& 
         return;
     }
     const int64_t total_tokens = batch_size * tokens_per_batch;
+    RTP_LLM_CHECK_WITH_INFO(total_tokens <= INT32_MAX, "total_tokens %ld exceeds int32 range", total_tokens);
     checkCudaI32Vector(spec_tokens, "spec_tokens", total_tokens);
     checkCudaI32Vector(input_lengths, "input_lengths", batch_size);
     checkCudaI32Vector(lm_output_indexes, "lm_output_indexes", total_tokens);
@@ -182,22 +162,15 @@ void invokeMtpSpecDecodeTokensMetadataPrepare(const std::vector<torch::Tensor>& 
         checkCudaI32Vector(token_columns[i], "token_columns", batch_size);
     }
 
-    const int32_t* ptrs[8] = {};
+    SpecDecodeTokenColumns columns{};
     for (size_t i = 0; i < token_columns.size(); ++i) {
-        ptrs[i] = token_columns[i].data_ptr<int32_t>();
+        columns.ptr[i] = token_columns[i].data_ptr<int32_t>();
     }
 
     constexpr int block_size = 256;
     const int     grid_size  = static_cast<int>((total_tokens + block_size - 1) / block_size);
     mtpSpecDecodeTokensMetadataPrepareKernel<<<grid_size, block_size, 0, stream>>>(
-        ptrs[0],
-        ptrs[1],
-        ptrs[2],
-        ptrs[3],
-        ptrs[4],
-        ptrs[5],
-        ptrs[6],
-        ptrs[7],
+        columns,
         spec_tokens.data_ptr<int32_t>(),
         input_lengths.data_ptr<int32_t>(),
         lm_output_indexes.data_ptr<int32_t>(),
@@ -740,6 +713,401 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
         default:
             RTP_LLM_CHECK_WITH_INFO(false, "unsupported MTP logits dtype %s", c10::toString(logits.scalar_type()));
     }
+}
+
+__global__ void mtpAdvanceLinearCacheBlockTableKernel(int32_t* __restrict__ next_table,
+                                                      const int32_t* __restrict__ previous_seq_lengths,
+                                                      const int32_t* __restrict__ accept_lengths,
+                                                      uint64_t linear_group_mask,
+                                                      int64_t  group_count,
+                                                      int64_t  batch_size,
+                                                      int64_t  block_count,
+                                                      int64_t  seq_size_per_block) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= group_count * batch_size) {
+        return;
+    }
+    const int64_t group_id  = idx / batch_size;
+    const int64_t batch_idx = idx - group_id * batch_size;
+    if (((linear_group_mask >> group_id) & 1ULL) == 0ULL) {
+        return;
+    }
+    const int32_t accept   = accept_lengths[batch_idx];
+    const int32_t prev_seq = previous_seq_lengths[batch_idx];
+    if (accept <= 1 || prev_seq < 1) {
+        return;
+    }
+    const int64_t current_cached = static_cast<int64_t>(prev_seq) - 1;
+    const int64_t next_cached    = current_cached + static_cast<int64_t>(accept);
+    int32_t*      row            = next_table + idx * block_count;
+    const bool    cached_swap_needed =
+        ((current_cached + 1) % seq_size_per_block) > ((next_cached + seq_size_per_block - 1) % seq_size_per_block);
+    if (cached_swap_needed) {
+        const int64_t src =
+            (current_cached / seq_size_per_block) + (seq_size_per_block - (current_cached % seq_size_per_block) - 1);
+        const int64_t dst = (next_cached / seq_size_per_block) - 1;
+        const int32_t tmp = row[src];
+        row[src]          = row[dst];
+        row[dst]          = tmp;
+    }
+    {
+        const int64_t src = (current_cached / seq_size_per_block) + static_cast<int64_t>(accept) - 1;
+        const int64_t dst = (next_cached - 1) / seq_size_per_block;
+        const int32_t tmp = row[src];
+        row[src]          = row[dst];
+        row[dst]          = tmp;
+    }
+}
+
+void invokeMtpAdvanceLinearCacheBlockTable(torch::Tensor&       next_table,
+                                           const torch::Tensor& previous_seq_lengths,
+                                           const torch::Tensor& accept_lengths,
+                                           uint64_t             linear_group_mask,
+                                           int64_t              seq_size_per_block,
+                                           cudaStream_t         stream) {
+    RTP_LLM_CHECK_WITH_INFO(next_table.defined() && next_table.is_cuda() && next_table.scalar_type() == torch::kInt32
+                                && next_table.dim() == 3 && next_table.is_contiguous(),
+                            "next_table must be contiguous CUDA int32 [group,batch,blocks]");
+    const int64_t group_count = next_table.size(0);
+    const int64_t batch_size  = next_table.size(1);
+    const int64_t block_count = next_table.size(2);
+    RTP_LLM_CHECK_WITH_INFO(group_count <= 64, "linear_group_mask supports at most 64 groups, got %ld", group_count);
+    RTP_LLM_CHECK_WITH_INFO(seq_size_per_block > 0, "seq_size_per_block must be positive");
+    if (group_count == 0 || batch_size == 0 || block_count == 0 || linear_group_mask == 0ULL) {
+        return;
+    }
+    RTP_LLM_CHECK_WITH_INFO(previous_seq_lengths.dim() == 1 && previous_seq_lengths.numel() == batch_size,
+                            "previous_seq_lengths shape mismatch");
+    RTP_LLM_CHECK_WITH_INFO(
+        accept_lengths.dim() == 1 && accept_lengths.numel() == batch_size, "accept_lengths shape mismatch");
+    checkCudaI32Vector(previous_seq_lengths, "previous_seq_lengths", batch_size);
+    checkCudaI32Vector(accept_lengths, "accept_lengths", batch_size);
+
+    constexpr int block_size = 256;
+    const int64_t total      = group_count * batch_size;
+    const int     grid_size  = static_cast<int>((total + block_size - 1) / block_size);
+    mtpAdvanceLinearCacheBlockTableKernel<<<grid_size, block_size, 0, stream>>>(
+        next_table.data_ptr<int32_t>(),
+        previous_seq_lengths.data_ptr<int32_t>(),
+        accept_lengths.data_ptr<int32_t>(),
+        linear_group_mask,
+        group_count,
+        batch_size,
+        block_count,
+        seq_size_per_block);
+}
+
+namespace {
+
+template<typename T>
+__device__ __forceinline__ float toFloatVal(T val);
+
+template<>
+__device__ __forceinline__ float toFloatVal<__nv_bfloat16>(__nv_bfloat16 val) {
+    return __bfloat162float(val);
+}
+
+template<>
+__device__ __forceinline__ float toFloatVal<__half>(__half val) {
+    return __half2float(val);
+}
+
+template<>
+__device__ __forceinline__ float toFloatVal<float>(float val) {
+    return val;
+}
+
+__device__ __forceinline__ bool isBetterArgmaxCandidate(float cand_val, int32_t cand_idx, float best_val, int32_t best_idx) {
+    if (cand_idx == INT32_MAX) {
+        return false;
+    }
+    if (best_idx == INT32_MAX) {
+        return true;
+    }
+    const bool cand_nan = isnan(cand_val);
+    const bool best_nan = isnan(best_val);
+    if (cand_nan != best_nan) {
+        return cand_nan;
+    }
+    if (cand_nan && best_nan) {
+        return cand_idx < best_idx;
+    }
+    return (cand_val > best_val) || (cand_val == best_val && cand_idx < best_idx);
+}
+
+template<int BLOCK_THREADS>
+__device__ __forceinline__ void blockReduceArgmax(float val, int32_t idx, float& out_val, int32_t& out_idx) {
+    constexpr int kWarps = BLOCK_THREADS / 32;
+    const int     lane   = static_cast<int>(threadIdx.x & 31);
+    const int     warp   = static_cast<int>(threadIdx.x >> 5);
+
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float   other_val = __shfl_down_sync(0xffffffff, val, offset);
+        const int32_t other_idx = __shfl_down_sync(0xffffffff, idx, offset);
+        if (isBetterArgmaxCandidate(other_val, other_idx, val, idx)) {
+            val = other_val;
+            idx = other_idx;
+        }
+    }
+
+    __shared__ float   smem_val[kWarps];
+    __shared__ int32_t smem_idx[kWarps];
+    if (lane == 0) {
+        smem_val[warp] = val;
+        smem_idx[warp] = idx;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        val = (lane < kWarps) ? smem_val[lane] : 0.0f;
+        idx = (lane < kWarps) ? smem_idx[lane] : INT32_MAX;
+        for (int offset = kWarps >> 1; offset > 0; offset >>= 1) {
+            const float   other_val = __shfl_down_sync(0xffffffff, val, offset);
+            const int32_t other_idx = __shfl_down_sync(0xffffffff, idx, offset);
+            if (isBetterArgmaxCandidate(other_val, other_idx, val, idx)) {
+                val = other_val;
+                idx = other_idx;
+            }
+        }
+        if (lane == 0) {
+            out_val = val;
+            out_idx = idx;
+        }
+    }
+}
+
+template<typename T>
+__global__ void fastArgmaxStage1Kernel(const T* __restrict__ logits,
+                                       int64_t row_stride,
+                                       int32_t vocab_size,
+                                       int32_t chunks_per_row,
+                                       float* __restrict__ chunk_vals,
+                                       int32_t* __restrict__ chunk_idxs,
+                                       int32_t* __restrict__ final_idxs,
+                                       const int64_t* __restrict__ d2t_map,
+                                       int32_t d2t_size) {
+    constexpr int kVecElems = static_cast<int>(sizeof(uint4) / sizeof(T));
+    const int32_t row       = static_cast<int32_t>(blockIdx.y);
+    const int32_t chunk     = static_cast<int32_t>(blockIdx.x);
+    const T*      row_ptr   = logits + static_cast<int64_t>(row) * row_stride;
+
+    float   best_val = 0.0f;
+    int32_t best_idx = INT32_MAX;
+
+    if ((reinterpret_cast<uintptr_t>(row_ptr) & 15) == 0) {
+        const int32_t vec_count  = vocab_size / kVecElems;
+        const int32_t chunk_vecs = (vec_count + chunks_per_row - 1) / chunks_per_row;
+        const int32_t vec_start  = chunk * chunk_vecs;
+        const int32_t vec_end    = min(vec_count, vec_start + chunk_vecs);
+        const uint4*  vec_ptr    = reinterpret_cast<const uint4*>(row_ptr);
+
+        for (int32_t v = vec_start + static_cast<int32_t>(threadIdx.x); v < vec_end; v += blockDim.x) {
+            const uint4   raw   = vec_ptr[v];
+            const T*      elems = reinterpret_cast<const T*>(&raw);
+            const int32_t base  = v * kVecElems;
+#pragma unroll
+            for (int j = 0; j < kVecElems; ++j) {
+                const float val = toFloatVal<T>(elems[j]);
+                if (isBetterArgmaxCandidate(val, base + j, best_val, best_idx)) {
+                    best_val = val;
+                    best_idx = base + j;
+                }
+            }
+        }
+        if (chunk == 0) {
+            const int32_t tail_idx = vec_count * kVecElems + static_cast<int32_t>(threadIdx.x);
+            if (tail_idx < vocab_size) {
+                const float val = toFloatVal<T>(row_ptr[tail_idx]);
+                if (isBetterArgmaxCandidate(val, tail_idx, best_val, best_idx)) {
+                    best_val = val;
+                    best_idx = tail_idx;
+                }
+            }
+        }
+    } else {
+        const int32_t chunk_elems = (vocab_size + chunks_per_row - 1) / chunks_per_row;
+        const int32_t start       = chunk * chunk_elems;
+        const int32_t end         = min(vocab_size, start + chunk_elems);
+        for (int32_t idx = start + static_cast<int32_t>(threadIdx.x); idx < end; idx += blockDim.x) {
+            const float val = toFloatVal<T>(row_ptr[idx]);
+            if (isBetterArgmaxCandidate(val, idx, best_val, best_idx)) {
+                best_val = val;
+                best_idx = idx;
+            }
+        }
+    }
+
+    float   block_val = 0.0f;
+    int32_t block_idx = INT32_MAX;
+    blockReduceArgmax<256>(best_val, best_idx, block_val, block_idx);
+
+    if (threadIdx.x == 0) {
+        if (chunks_per_row == 1) {
+            if (d2t_map != nullptr && block_idx >= 0 && block_idx < d2t_size) {
+                block_idx = static_cast<int32_t>(d2t_map[block_idx]);
+            }
+            final_idxs[row] = block_idx;
+        } else {
+            const int64_t out_off = static_cast<int64_t>(row) * chunks_per_row + chunk;
+            chunk_vals[out_off]   = block_val;
+            chunk_idxs[out_off]   = block_idx;
+        }
+    }
+}
+
+__global__ void fastArgmaxStage2Kernel(const float* __restrict__ chunk_vals,
+                                       const int32_t* __restrict__ chunk_idxs,
+                                       int32_t chunks_per_row,
+                                       int32_t* __restrict__ final_idxs,
+                                       const int64_t* __restrict__ d2t_map,
+                                       int32_t d2t_size) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    float         val = 0.0f;
+    int32_t       idx = INT32_MAX;
+    if (static_cast<int32_t>(threadIdx.x) < chunks_per_row) {
+        const int64_t off = static_cast<int64_t>(row) * chunks_per_row + static_cast<int32_t>(threadIdx.x);
+        val               = chunk_vals[off];
+        idx               = chunk_idxs[off];
+    }
+    float   final_val = 0.0f;
+    int32_t final_idx = INT32_MAX;
+    blockReduceArgmax<64>(val, idx, final_val, final_idx);
+    if (threadIdx.x == 0) {
+        if (d2t_map != nullptr && final_idx >= 0 && final_idx < d2t_size) {
+            final_idx = static_cast<int32_t>(d2t_map[final_idx]);
+        }
+        final_idxs[row] = final_idx;
+    }
+}
+
+template<typename T>
+void launchFastArgmax(const T*     logits_ptr,
+                      int64_t      row_stride,
+                      int32_t      batch_size,
+                      int32_t      vocab_size,
+                      int32_t      chunks_per_row,
+                      float*       chunk_vals,
+                      int32_t*     chunk_idxs,
+                      int32_t*     final_idxs,
+                      const int64_t* d2t_map,
+                      int32_t      d2t_size,
+                      cudaStream_t stream) {
+    const dim3 grid(chunks_per_row, batch_size);
+    fastArgmaxStage1Kernel<T><<<grid, 256, 0, stream>>>(
+        logits_ptr, row_stride, vocab_size, chunks_per_row, chunk_vals, chunk_idxs, final_idxs, d2t_map, d2t_size);
+    if (chunks_per_row > 1) {
+        fastArgmaxStage2Kernel<<<batch_size, 64, 0, stream>>>(
+            chunk_vals, chunk_idxs, chunks_per_row, final_idxs, d2t_map, d2t_size);
+    }
+}
+
+}  // namespace
+
+void invokeFastArgmaxInt32Into(const torch::Tensor& logits,
+                                int64_t              vocab_limit,
+                                torch::Tensor&       out_token_ids,
+                                torch::Tensor&       workspace,
+                                cudaStream_t         stream,
+                                const int64_t*       d2t_map_ptr,
+                                int64_t              d2t_map_size) {
+    RTP_LLM_CHECK_WITH_INFO(logits.defined() && logits.is_cuda() && logits.dim() == 2 && logits.size(1) > 0,
+                            "invokeFastArgmaxInt32Into expects a non-empty 2D CUDA logits tensor");
+    const int64_t eff_vocab = (vocab_limit > 0 && vocab_limit < logits.size(1)) ? vocab_limit : logits.size(1);
+    RTP_LLM_CHECK_WITH_INFO(logits.size(0) <= INT32_MAX && eff_vocab <= INT32_MAX,
+                            "invokeFastArgmaxInt32Into shape exceeds int32 range: [%ld, %ld]",
+                            logits.size(0),
+                            eff_vocab);
+    const auto batch_size = static_cast<int32_t>(logits.size(0));
+    const auto vocab_size = static_cast<int32_t>(eff_vocab);
+    RTP_LLM_CHECK_WITH_INFO(out_token_ids.defined() && out_token_ids.is_cuda() && out_token_ids.is_contiguous()
+                                && out_token_ids.scalar_type() == torch::kInt32 && out_token_ids.numel() >= batch_size,
+                            "invokeFastArgmaxInt32Into expects contiguous CUDA int32 output >= batch_size");
+    if (batch_size == 0) {
+        return;
+    }
+
+    c10::cuda::CUDAGuard device_guard(logits.device());
+    // Avoid copying when narrowed over columns (stride(1) == 1); only materialize if inner stride != 1.
+    const bool    can_read_strided = (logits.stride(1) == 1 && logits.stride(0) >= eff_vocab);
+    torch::Tensor src              = can_read_strided ? logits : logits.narrow(1, 0, eff_vocab).contiguous();
+    const int64_t row_stride       = src.stride(0);
+
+    constexpr int32_t kElemsPerChunk = 2048;
+    constexpr int32_t kMaxChunks     = 64;
+    const int32_t     chunks_per_row =
+        vocab_size <= 4096 ?
+            1 :
+            std::min(kMaxChunks, std::max<int32_t>(2, (vocab_size + kElemsPerChunk - 1) / kElemsPerChunk));
+
+    float*   chunk_vals = nullptr;
+    int32_t* chunk_idxs = nullptr;
+    if (chunks_per_row > 1) {
+        const int64_t needed_per_half = static_cast<int64_t>(batch_size) * chunks_per_row;
+        if (!workspace.defined() || !workspace.is_cuda() || !workspace.is_contiguous()
+            || workspace.scalar_type() != torch::kInt32 || workspace.numel() < 2 * needed_per_half) {
+            workspace = torch::empty({2, batch_size, chunks_per_row},
+                                     torch::TensorOptions().dtype(torch::kInt32).device(logits.device()));
+        }
+        chunk_vals = reinterpret_cast<float*>(workspace.data_ptr<int32_t>());
+        chunk_idxs = workspace.data_ptr<int32_t>() + needed_per_half;
+    }
+
+    auto*         out_ptr      = out_token_ids.data_ptr<int32_t>();
+    const int32_t d2t_size_i32 = static_cast<int32_t>(std::min<int64_t>(d2t_map_size, INT32_MAX));
+    switch (src.scalar_type()) {
+        case torch::kBFloat16:
+            launchFastArgmax(reinterpret_cast<const __nv_bfloat16*>(src.data_ptr<at::BFloat16>()),
+                             row_stride,
+                             batch_size,
+                             vocab_size,
+                             chunks_per_row,
+                             chunk_vals,
+                             chunk_idxs,
+                             out_ptr,
+                             d2t_map_ptr,
+                             d2t_size_i32,
+                             stream);
+            break;
+        case torch::kHalf:
+            launchFastArgmax(reinterpret_cast<const __half*>(src.data_ptr<at::Half>()),
+                             row_stride,
+                             batch_size,
+                             vocab_size,
+                             chunks_per_row,
+                             chunk_vals,
+                             chunk_idxs,
+                             out_ptr,
+                             d2t_map_ptr,
+                             d2t_size_i32,
+                             stream);
+            break;
+        case torch::kFloat32:
+            launchFastArgmax(src.data_ptr<float>(),
+                             row_stride,
+                             batch_size,
+                             vocab_size,
+                             chunks_per_row,
+                             chunk_vals,
+                             chunk_idxs,
+                             out_ptr,
+                             d2t_map_ptr,
+                             d2t_size_i32,
+                             stream);
+            break;
+        default:
+            RTP_LLM_CHECK_WITH_INFO(false, "invokeFastArgmaxInt32 supports only BF16, FP16, or FP32 logits");
+    }
+}
+
+torch::Tensor invokeFastArgmaxInt32(const torch::Tensor& logits, cudaStream_t stream) {
+    RTP_LLM_CHECK_WITH_INFO(logits.defined() && logits.is_cuda() && logits.dim() == 2 && logits.size(1) > 0,
+                            "invokeFastArgmaxInt32 expects a non-empty 2D CUDA logits tensor");
+    auto out_opts = torch::TensorOptions().dtype(torch::kInt32).device(logits.device());
+    auto out      = torch::empty({logits.size(0), 1}, out_opts);
+    torch::Tensor workspace;
+    invokeFastArgmaxInt32Into(logits, logits.size(1), out, workspace, stream);
+    return out;
 }
 
 }  // namespace rtp_llm

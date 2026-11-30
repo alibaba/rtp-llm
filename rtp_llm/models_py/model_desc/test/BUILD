@@ -205,7 +205,11 @@ py_test(
 py_test(
     name = "cp_mtp_hidden_handoff_test",
     srcs = ["cp_mtp_hidden_handoff_test.py"],
-    data = ["//rtp_llm/models_py:model_desc/cp_mtp_hidden_handoff.py"],
+    data = [
+        "//rtp_llm/models_py:model_desc/cp_mtp_hidden_handoff.py",
+        "//rtp_llm/models_py:model_desc/qwen3_next.py",
+        "//rtp_llm/models_py:model_desc/qwen3_next_mtp.py",
+    ],
     deps = ["//rtp_llm:torch"],
 )
 
@@ -223,4 +227,36 @@ py_test(
     exec_properties = {"gpu": "L20_CU13"},
     srcs = ["glm5_mtp_indexer_state_test.py"],
     deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+)
+
+py_test(
+    name = "qwen3_next_hybrid_quant_test",
+    srcs = ["qwen3_next_hybrid_quant_test.py"],
+    deps = [
+        "//rtp_llm/models_py/standalone:auto_model",
+    ],
+    env = {"GPU_COUNT": "1"},
+    # Mock-based routing/weight-binding test on CPU tensors; needs a CUDA worker
+    # solely to import librtp_compute_ops/modules, matching attention_input_routing_test.
+    exec_properties = {
+        "gpu": "L20_CU13",
+        "gpu_count": "1",
+    },
+    tags = ["L20_CU13"],
+)
+
+# Regression test: MTP draft must survive multimodal-expanded input_ids
+# carrying feature hashes masked out by text_tokens_mask == 0.
+py_test(
+    name = "qwen3_next_mtp_mm_mask_test",
+    srcs = ["qwen3_next_mtp_mm_mask_test.py"],
+    deps = [
+        "//rtp_llm:testlib",
+    ],
+    env = {"GPU_COUNT": "1"},
+    tags = ["L20_CU13"],
+    exec_properties = {
+        "gpu": "L20_CU13",
+        "gpu_count": "1",
+    },
 )

@@ -404,6 +404,9 @@ struct PyModelInputs {
     /** PP boundary tensors received from the upstream stage; empty under pp_size=1. */
     PPIntermediates pp_intermediates;
 
+    /** Optional selected-row indices for in-graph MTP draft prefill logits. */
+    torch::Tensor lm_output_indexes;
+
     bool hasAttentionInputsByTag() const {
         return !attention_inputs_by_tag.empty();
     }

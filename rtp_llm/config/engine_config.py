@@ -396,6 +396,14 @@ def setup_pd_sep_config(
 
     if pd_sep_config.role_type in (RoleType.PREFILL, RoleType.DECODE):
         pd_sep_config.cache_store_rdma_mode = cache_store_config.cache_store_rdma_mode
+    if pd_sep_config.role_type in [
+        RoleType.PREFILL,
+        RoleType.DECODE,
+        RoleType.PDFUSION,
+    ]:
+        pd_sep_config.cache_store_cuda_ipc_mode = (
+            cache_store_config.cache_store_cuda_ipc_mode
+        )
 
 
 

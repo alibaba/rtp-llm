@@ -64,10 +64,16 @@ public:
 
     bool isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const;
 
+    void   configureLinearAncestorPruning(size_t linear_checkpoint_stride, size_t cp_scale_override = 0);
+    size_t linearCheckpointStride() const {
+        return linear_checkpoint_stride_;
+    }
+
     BlockTreeInsertResult insertNode(const CacheKeysType&                              cache_keys,
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
-                                     bool                                              is_resident);
+                                     bool                                              is_resident,
+                                     bool protect_incoming_linear_nodes = false);
 
     void      referenceNodeForNonOwnerTransfer(TreeNode* node);
     bool      isRemovable(TreeNode* node) const;
@@ -91,6 +97,10 @@ public:
     int64_t keyVersion() const {
         return key_version_;
     }
+    CacheKeysType deviceCacheKeys() const;
+    int64_t       deviceKeyVersion() const {
+        return device_key_version_;
+    }
 
     // Diagnostic-only bounded walk over node_pool_[cursor, min(cycle_end_index, size())).
     // The caller must hold BlockTreeCache::mutex_
@@ -107,17 +117,33 @@ public:
 
 private:
     void                               removePublishedKey(CacheKeyType key);
+    bool                               hasDeviceResidentBlocks(const TreeNode* node) const;
+    void                               updateDeviceKeyState(const TreeNode* node);
+    void                               removeDeviceKey(const TreeNode* node);
     KVCacheEventPublisherPtr           event_publisher_;
     std::vector<ReusableGroupLocation> publication_groups_;
     std::unordered_map<CacheKeyType, std::vector<size_t>> published_groups_;
     int64_t                            publication_version_{-1};
+    // Parallel swap-and-pop storage for keys currently resident on Tier::DEVICE.
+    std::vector<const TreeNode*>                device_nodes_;
+    CacheKeysType                               device_cache_keys_;
+    std::unordered_map<const TreeNode*, size_t> device_key_indices_;
+    int64_t                                     device_key_version_{-1};
 
     friend class BlockTreeEvictor;
 
     BlockTreeInsertResult insertNodeImpl(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
-                                         bool                                              is_resident);
+                                         bool                                              is_resident,
+                                         bool protect_incoming_linear_nodes);
+    bool                  isLinearCheckpointStrideAligned(size_t depth, size_t group_set_id) const;
+    void                  pruneUnbranchedNonStrideLinearAncestors(
+                         const std::vector<TreeNode*>&                     visited_path,
+                         size_t                                            tip_index,
+                         const std::vector<std::vector<GroupSetResource>>& incoming_resources,
+                         bool                                              protect_incoming_linear_nodes,
+                         std::vector<BlockTreeReplacedCandidate>&          pruned_candidates);
 
     bool      canReleaseNode(TreeNode* node) const;
     void      removeNode(TreeNode* node);
@@ -125,6 +151,8 @@ private:
     void      releaseNode(TreeNode* node);
 
     std::vector<GroupSetPtr>              group_sets_;
+    std::vector<size_t>                   linear_cp_scales_;
+    size_t                                linear_checkpoint_stride_{1};
     ReusableGroupLocations                reusable_group_locations_;
     std::unique_ptr<TreeNode>             root_;
     std::deque<std::unique_ptr<TreeNode>> node_pool_;

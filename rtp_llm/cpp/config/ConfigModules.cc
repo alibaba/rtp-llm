@@ -105,6 +105,7 @@ std::string FMHAConfig::to_string() const {
         << "use_aiter_pa: " << use_aiter_pa << "\n"
         << "use_asm_pa: " << use_asm_pa << "\n"
         << "use_triton_pa: " << use_triton_pa << "\n"
+        << "enable_sm90_fp8_prefill: " << enable_sm90_fp8_prefill << "\n"
         << "absorb_opt_len: " << absorb_opt_len << "\n"
         << "deterministic_gemm: " << deterministic_gemm << "\n";
     return oss.str();
@@ -152,6 +153,7 @@ std::string KVCacheConfig::to_string() const {
         << "block_tree_disk_evict_low_watermark_ratio: " << block_tree_disk_evict_low_watermark_ratio << "\n"
         << "block_tree_disk_evict_high_watermark_ratio: " << block_tree_disk_evict_high_watermark_ratio << "\n"
         << "reuse_cache_tail_blocks: " << reuse_cache_tail_blocks << "\n"
+        << "linear_cache_checkpoint_stride: " << linear_cache_checkpoint_stride << "\n"
         << "linear_pool_blocks: " << linear_pool_blocks << "\n"
         << "swa_pool_blocks: " << swa_pool_blocks << "\n"
         << "enable_linear_cache_reclaim: " << enable_linear_cache_reclaim << "\n"
@@ -241,6 +243,7 @@ std::string HWKernelConfig::to_string() const {
         << "generation_prefill_capture_token_buckets size: " << generation_prefill_capture_token_buckets.size() << "\n"
         << "prefill_capture_seq_lens size: " << prefill_capture_seq_lens.size() << "\n"
         << "decode_capture_batch_sizes size: " << decode_capture_batch_sizes.size() << "\n"
+        << "decode_capture_seq_len_buckets size: " << decode_capture_seq_len_buckets.size() << "\n"
         << "enable_decode_cascade_attention: " << enable_decode_cascade_attention << "\n"
         << "disable_dpc_random: " << disable_dpc_random << "\n"
         << "rocm_disable_custom_ag: " << rocm_disable_custom_ag << "\n"
@@ -284,6 +287,88 @@ size_t SpeculativeExecutionConfig::speculativeReserveStep() const {
     }
     RTP_LLM_CHECK_WITH_INFO(gamma < limit, "gen_num_per_cycle is too large: %ld", gamma);
     return static_cast<size_t>(gamma + 1);
+}
+
+std::vector<SpeculativeExecutionConfig::DynamicKTier> SpeculativeExecutionConfig::parseDynamicKSchedule() const {
+    auto trim = [](const std::string& s) -> std::string {
+        size_t first = 0;
+        while (first < s.size() && std::isspace(static_cast<unsigned char>(s[first]))) {
+            ++first;
+        }
+        size_t last = s.size();
+        while (last > first && std::isspace(static_cast<unsigned char>(s[last - 1]))) {
+            --last;
+        }
+        return s.substr(first, last - first);
+    };
+    const std::string trimmed = trim(dynamic_k_schedule);
+    if (trimmed.empty()) {
+        return {};
+    }
+
+    auto parse_pos_size = [](const std::string& text, const char* label, const std::string& raw) -> size_t {
+        RTP_LLM_CHECK_WITH_INFO(!text.empty(), "empty %s in dynamic_k_schedule=%s", label, raw.c_str());
+        for (char ch : text) {
+            RTP_LLM_CHECK_WITH_INFO(std::isdigit(static_cast<unsigned char>(ch)),
+                                    "non-numeric %s '%s' in dynamic_k_schedule=%s",
+                                    label,
+                                    text.c_str(),
+                                    raw.c_str());
+        }
+        size_t val = static_cast<size_t>(std::stoull(text));
+        RTP_LLM_CHECK_WITH_INFO(val > 0, "%s must be positive in dynamic_k_schedule=%s", label, raw.c_str());
+        return val;
+    };
+
+    std::vector<DynamicKTier> tiers;
+    std::stringstream         ss(trimmed);
+    std::string               item;
+    size_t                    prev_max_bs = 0;
+    while (std::getline(ss, item, ',')) {
+        const std::string entry = trim(item);
+        RTP_LLM_CHECK_WITH_INFO(!entry.empty(), "empty tier in dynamic_k_schedule=%s", dynamic_k_schedule.c_str());
+        const size_t colon = entry.find(':');
+        RTP_LLM_CHECK_WITH_INFO(colon != std::string::npos && entry.find(':', colon + 1) == std::string::npos,
+                                "invalid dynamic_k_schedule tier '%s' (expected 'max_bs:k')",
+                                entry.c_str());
+        const size_t max_bs = parse_pos_size(trim(entry.substr(0, colon)), "max_bs", dynamic_k_schedule);
+        const size_t k      = parse_pos_size(trim(entry.substr(colon + 1)), "k", dynamic_k_schedule);
+        RTP_LLM_CHECK_WITH_INFO(max_bs > prev_max_bs,
+                                "dynamic_k_schedule max_bs must be strictly increasing (%zu <= %zu) in %s",
+                                max_bs,
+                                prev_max_bs,
+                                dynamic_k_schedule.c_str());
+        if (gen_num_per_cycle > 0) {
+            RTP_LLM_CHECK_WITH_INFO(k <= static_cast<size_t>(gen_num_per_cycle),
+                                    "dynamic_k_schedule tier k=%zu exceeds gen_num_per_cycle=%ld in %s",
+                                    k,
+                                    gen_num_per_cycle,
+                                    dynamic_k_schedule.c_str());
+            if (gen_num_per_cycle > 1) {
+                RTP_LLM_CHECK_WITH_INFO(k >= 2,
+                                        "dynamic_k_schedule tier k=%zu must be >= 2 when gen_num_per_cycle=%ld > 1",
+                                        k,
+                                        gen_num_per_cycle);
+            }
+        }
+        tiers.push_back(DynamicKTier{max_bs, k});
+        prev_max_bs = max_bs;
+    }
+    return tiers;
+}
+
+size_t SpeculativeExecutionConfig::resolveProposeStepForBatchSize(size_t batch_size) const {
+    const size_t fallback = gen_num_per_cycle > 0 ? static_cast<size_t>(gen_num_per_cycle) : 1;
+    const auto   tiers    = parseDynamicKSchedule();
+    if (tiers.empty()) {
+        return fallback;
+    }
+    for (const auto& tier : tiers) {
+        if (batch_size <= tier.max_bs) {
+            return tier.k;
+        }
+    }
+    return tiers.back().k;
 }
 
 SpeculativeType SpeculativeExecutionConfig::from_string(const std::string& str) {
@@ -339,8 +424,10 @@ std::string SpeculativeExecutionConfig::to_string() const {
         << "gen_num_per_cycle: " << gen_num_per_cycle << "\n"
         << "quantization: " << quantization << "\n"
         << "checkpoint_path: " << checkpoint_path << "\n"
+        << "dynamic_k_schedule: " << dynamic_k_schedule << "\n"
         << "sp_dspark_mask_token_id: " << sp_dspark_mask_token_id << ", "
-        << "sp_dspark_sample_from_anchor: " << sp_dspark_sample_from_anchor;
+        << "sp_dspark_sample_from_anchor: " << sp_dspark_sample_from_anchor << ", "
+        << "enable_merged_verify_draft_graph: " << enable_merged_verify_draft_graph;
     return oss.str();
 }
 
@@ -390,7 +477,8 @@ std::string CacheStoreConfig::to_string() const {
         << "p2p_rdma_enable_h2d_copy: " << p2p_rdma_enable_h2d_copy << "\n"
         << "p2p_rdma_staging_total_bytes: " << p2p_rdma_staging_total_bytes << "\n"
         << "p2p_prefill_sender_thread_count: " << p2p_prefill_sender_thread_count << "\n"
-        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n";
+        << "p2p_prefill_sender_queue_size: " << p2p_prefill_sender_queue_size << "\n"
+        << "cache_store_cuda_ipc_mode: " << cache_store_cuda_ipc_mode << "\n";
     return oss.str();
 }
 
@@ -431,7 +519,8 @@ std::string FIFOSchedulerConfig::to_string() const {
         << "force_single_prefill: " << force_single_prefill << "\n"
         << "max_inited_kv_cache_streams: " << max_inited_kv_cache_streams << "\n"
         << "max_batch_tokens_without_cache: " << max_batch_tokens_without_cache << "\n"
-        << "prefill_chunk_size: " << prefill_chunk_size;
+        << "prefill_chunk_size: " << prefill_chunk_size << "\n"
+        << "adaptive_prefill_chunk_size: " << adaptive_prefill_chunk_size;
     return oss.str();
 }
 
@@ -600,6 +689,7 @@ std::string PDSepConfig::to_string() const {
     std::ostringstream oss;
     oss << "role_type: " << roleTypeToString(role_type) << "\n"
         << "cache_store_rdma_mode: " << cache_store_rdma_mode << "\n"
+        << "cache_store_cuda_ipc_mode: " << cache_store_cuda_ipc_mode << "\n"
         << "cache_store_listen_port: " << cache_store_listen_port << "\n"
         << "cache_store_connect_port: " << cache_store_connect_port << "\n"
         << "cache_store_rdma_listen_port: " << cache_store_rdma_listen_port << "\n"

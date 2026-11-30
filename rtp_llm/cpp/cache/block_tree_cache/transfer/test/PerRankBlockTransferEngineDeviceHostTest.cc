@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <future>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -194,6 +199,334 @@ protected:
     std::vector<BlockIdxType>                   device_blocks_;
     GroupSetPtr                                 group_set_;
 };
+
+class CopyBoundsTest: public PerRankBlockTransferEngineTest {
+protected:
+    void SetUp() override {
+        PerRankBlockTransferEngineTest::SetUp();
+    }
+};
+
+TEST_F(CopyBoundsTest, InvalidStagedParametersAllowFallbackBeforeCudaAccess) {
+    StagedMemoryCopyParams params;
+    params.device_index = 0;
+    params.host_base    = reinterpret_cast<void*>(0x1000);
+    params.host_bytes   = 32;
+    params.tiles.push_back({reinterpret_cast<void*>(0x2000), 16, 32});
+    EXPECT_FALSE(execStagedMemoryCopy(params));
+    params.tiles[0] = {nullptr, 0, 32};
+    EXPECT_THROW(execStagedMemoryCopy(params), std::invalid_argument);
+    params.tiles[0] = {reinterpret_cast<void*>(0x2000), 0, 0};
+    EXPECT_THROW(execStagedMemoryCopy(params), std::invalid_argument);
+    params.host_base = nullptr;
+    EXPECT_THROW(execStagedMemoryCopy(params), std::invalid_argument);
+}
+
+TEST_F(PerRankBlockTransferEngineTest, DirectionStreamsAreDistinctAndSharedForDevice) {
+    const int device = device_pool_->deviceIndex();
+    auto      first  = acquireDeviceHostCopyStreams(device);
+    auto      second = acquireDeviceHostCopyStreams(device);
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(first.get(), second.get());
+    ASSERT_NE(first->h2d_stream, 0u);
+    ASSERT_NE(first->d2h_stream, 0u);
+    EXPECT_NE(first->h2d_stream, first->d2h_stream);
+    unsigned int flags = 0;
+    ASSERT_EQ(cudaStreamGetFlags(reinterpret_cast<cudaStream_t>(first->h2d_stream), &flags), cudaSuccess);
+    EXPECT_EQ(flags & cudaStreamNonBlocking, cudaStreamNonBlocking);
+    ASSERT_EQ(cudaStreamGetFlags(reinterpret_cast<cudaStream_t>(first->d2h_stream), &flags), cudaSuccess);
+    EXPECT_EQ(flags & cudaStreamNonBlocking, cudaStreamNonBlocking);
+}
+
+// A blocked predecessor on the selected stream distinguishes actual backend
+// submission from an accidental worker-local TLS stream.
+class CopyStreamGate {
+public:
+    explicit CopyStreamGate(cudaStream_t target) {
+        RTP_LLM_CHECK(cudaStreamCreateWithFlags(&producer_, cudaStreamNonBlocking) == cudaSuccess);
+        RTP_LLM_CHECK(cudaEventCreateWithFlags(&event_, cudaEventDisableTiming) == cudaSuccess);
+        RTP_LLM_CHECK(cudaLaunchHostFunc(
+                          producer_,
+                          [](void* arg) {
+                              auto*                        gate = static_cast<CopyStreamGate*>(arg);
+                              std::unique_lock<std::mutex> lock(gate->mutex_);
+                              gate->cv_.wait(lock, [gate] { return gate->released_; });
+                          },
+                          this)
+                      == cudaSuccess);
+        RTP_LLM_CHECK(cudaEventRecord(event_, producer_) == cudaSuccess);
+        RTP_LLM_CHECK(cudaStreamWaitEvent(target, event_, 0) == cudaSuccess);
+    }
+
+    ~CopyStreamGate() {
+        release();
+        cudaStreamSynchronize(producer_);
+        cudaEventDestroy(event_);
+        cudaStreamDestroy(producer_);
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+private:
+    cudaStream_t            producer_{nullptr};
+    cudaEvent_t             event_{nullptr};
+    std::mutex              mutex_;
+    std::condition_variable cv_;
+    bool                    released_{false};
+};
+
+TEST_F(PerRankBlockTransferEngineTest, BatchAndGenericSubmitToSelectedDirectionStreams) {
+    const int          device        = device_pool_->deviceIndex();
+    auto               pair          = acquireDeviceHostCopyStreams(device);
+    const auto         device_buffer = device_pool_->convertIndexToBuffer(0, device_block_)[0];
+    const BlockIdxType host_block    = poolMalloc(*host_pool_);
+    ASSERT_NE(host_block, NULL_BLOCK_IDX);
+    auto             host  = host_pool_->blockBuffer(host_block);
+    constexpr size_t bytes = 64;
+    ASSERT_GE(device_buffer.size_bytes, bytes);
+    ASSERT_GE(host.payload_bytes, bytes);
+    ASSERT_EQ(cudaMemset(device_buffer.addr, 0x5A, bytes), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    DeviceHostCopyExecutionContext d2h{pair, DeviceHostCopyDirection::D2H};
+    BatchedMemoryCopyParams batch{{{host.addr, device_buffer.addr, bytes}}, device, DeviceHostCopyDirection::D2H};
+    {
+        CopyStreamGate gate(reinterpret_cast<cudaStream_t>(d2h.stream()));
+        auto           copy    = std::async(std::launch::async, [&] { return execBatchedMemoryCopy(batch, d2h); });
+        const auto     blocked = copy.wait_for(std::chrono::milliseconds(150));
+        gate.release();
+        EXPECT_EQ(blocked, std::future_status::timeout);
+        EXPECT_EQ(copy.get(), BatchedMemoryCopyStatus::SUCCESS);
+    }
+    for (size_t i = 0; i < bytes; ++i) {
+        EXPECT_EQ(static_cast<uint8_t*>(host.addr)[i], 0x5A);
+    }
+
+    std::memset(host.addr, 0xA6, bytes);
+    auto            cpu_tensor = torch::from_blob(host.addr, {static_cast<int64_t>(bytes)}, torch::kUInt8);
+    auto            gpu_tensor = makePoolByteTensor(device_buffer.addr, bytes);
+    MultiCopyParams generic{{gpu_tensor}, {cpu_tensor}};
+    DeviceHostCopyExecutionContext h2d{pair, DeviceHostCopyDirection::H2D};
+    {
+        CopyStreamGate gate(reinterpret_cast<cudaStream_t>(h2d.stream()));
+        auto           copy    = std::async(std::launch::async, [&] { execNoBlockCopy(generic, h2d); });
+        const auto     blocked = copy.wait_for(std::chrono::milliseconds(150));
+        gate.release();
+        EXPECT_EQ(blocked, std::future_status::timeout);
+        EXPECT_NO_THROW(copy.get());
+    }
+    const auto readback = gpu_tensor.cpu();
+    for (size_t i = 0; i < bytes; ++i) {
+        EXPECT_EQ(readback.data_ptr<uint8_t>()[i], 0xA6);
+    }
+    releasePoolBlock(*host_pool_, host_block);
+}
+
+TEST_F(PerRankBlockTransferEngineTest, ConcurrentSameDirectionBatchesPreserveIndependentPayloads) {
+    constexpr size_t               count  = 4;
+    constexpr size_t               bytes  = 256;
+    const int                      device = device_pool_->deviceIndex();
+    auto                           pair   = acquireDeviceHostCopyStreams(device);
+    DeviceHostCopyExecutionContext h2d{pair, DeviceHostCopyDirection::H2D};
+
+    std::array<void*, count> hosts{};
+    std::array<void*, count> devices{};
+    for (size_t i = 0; i < count; ++i) {
+        ASSERT_EQ(cudaMallocHost(&hosts[i], bytes), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&devices[i], bytes), cudaSuccess);
+        std::memset(hosts[i], static_cast<int>(0x20 + i), bytes);
+    }
+
+    std::mutex                                              start_mutex;
+    std::condition_variable                                 start_cv;
+    size_t                                                  ready = 0;
+    bool                                                    go    = false;
+    std::array<std::future<BatchedMemoryCopyStatus>, count> copies;
+    {
+        CopyStreamGate gate(reinterpret_cast<cudaStream_t>(h2d.stream()));
+        for (size_t i = 0; i < count; ++i) {
+            copies[i] = std::async(std::launch::async, [&, i] {
+                {
+                    std::unique_lock<std::mutex> lock(start_mutex);
+                    ++ready;
+                    start_cv.notify_all();
+                    start_cv.wait(lock, [&] { return go; });
+                }
+                BatchedMemoryCopyParams params{{{devices[i], hosts[i], bytes}}, device, DeviceHostCopyDirection::H2D};
+                return execBatchedMemoryCopy(params, h2d);
+            });
+        }
+        {
+            std::unique_lock<std::mutex> lock(start_mutex);
+            const bool all_ready = start_cv.wait_for(lock, std::chrono::seconds(5), [&] { return ready == count; });
+            go                   = true;
+            start_cv.notify_all();
+            EXPECT_TRUE(all_ready);
+        }
+        const auto blocked = copies[0].wait_for(std::chrono::milliseconds(150));
+        gate.release();
+        EXPECT_EQ(blocked, std::future_status::timeout);
+        for (auto& copy : copies) {
+            EXPECT_EQ(copy.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+            EXPECT_EQ(copy.get(), BatchedMemoryCopyStatus::SUCCESS);
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        std::array<uint8_t, bytes> output{};
+        ASSERT_EQ(cudaMemcpy(output.data(), devices[i], bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        for (uint8_t value : output) {
+            EXPECT_EQ(value, static_cast<uint8_t>(0x20 + i));
+        }
+        cudaFree(devices[i]);
+        cudaFreeHost(hosts[i]);
+    }
+}
+
+namespace {
+
+class EventOrderingCopyStreams final: public DeviceHostCopyStreams {
+public:
+    explicit EventOrderingCopyStreams(std::shared_ptr<DeviceHostCopyStreams> real):
+        DeviceHostCopyStreams(real->device_index, real->h2d_stream, real->d2h_stream), real_(std::move(real)) {}
+
+    uintptr_t recordStreamEvent(DeviceHostCopyDirection direction, int* error_code = nullptr) override {
+        const uintptr_t handle = real_->recordStreamEvent(direction, error_code);
+        if (!notified_.exchange(true)) {
+            recorded_promise_.set_value();
+        }
+        return handle;
+    }
+
+    int waitAndReleaseStreamEvent(uintptr_t event_handle) override {
+        return real_->waitAndReleaseStreamEvent(event_handle);
+    }
+
+    std::future<void> recordedFuture() {
+        return recorded_promise_.get_future();
+    }
+
+private:
+    std::shared_ptr<DeviceHostCopyStreams> real_;
+    std::atomic<bool>                      notified_{false};
+    std::promise<void>                     recorded_promise_;
+};
+
+}  // namespace
+
+TEST_F(PerRankBlockTransferEngineTest, BatchedAndGenericCopyWaitOnRecordedEventsWithoutStreamConvoy) {
+    const int        device   = device_pool_->deviceIndex();
+    auto             real     = acquireDeviceHostCopyStreams(device);
+    auto             h2d_raw  = reinterpret_cast<cudaStream_t>(real->h2d_stream);
+    constexpr size_t bytes    = 256;
+
+    // 1. Verify execBatchedMemoryCopy syncs via its recorded CUDA event instead of
+    // blocking behind a later CopyStreamGate + Batch B queued on the shared stream.
+    if (execBatchedMemoryCopy(
+            BatchedMemoryCopyParams{{}, device, DeviceHostCopyDirection::H2D}, {real, DeviceHostCopyDirection::H2D})
+        == BatchedMemoryCopyStatus::SUCCESS) {
+        void* dev_a  = nullptr;
+        void* dev_b  = nullptr;
+        void* host_a = nullptr;
+        void* host_b = nullptr;
+        ASSERT_EQ(cudaMalloc(&dev_a, bytes), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&dev_b, bytes), cudaSuccess);
+        ASSERT_EQ(cudaMallocHost(&host_a, bytes), cudaSuccess);
+        ASSERT_EQ(cudaMallocHost(&host_b, bytes), cudaSuccess);
+        std::memset(host_a, 0x31, bytes);
+        std::memset(host_b, 0x32, bytes);
+
+        auto                           ordered_a = std::make_shared<EventOrderingCopyStreams>(real);
+        auto                           recorded  = ordered_a->recordedFuture();
+        DeviceHostCopyExecutionContext ctx_a{ordered_a, DeviceHostCopyDirection::H2D};
+        DeviceHostCopyExecutionContext ctx_b{real, DeviceHostCopyDirection::H2D};
+
+        CopyStreamGate gate1(h2d_raw);
+        auto           future_a = std::async(std::launch::async, [&] {
+            return execBatchedMemoryCopy(BatchedMemoryCopyParams{{{dev_a, host_a, bytes}}, device, DeviceHostCopyDirection::H2D}, ctx_a);
+        });
+        ASSERT_EQ(recorded.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+        CopyStreamGate gate2(h2d_raw);
+        auto           future_b = std::async(std::launch::async, [&] {
+            return execBatchedMemoryCopy(BatchedMemoryCopyParams{{{dev_b, host_b, bytes}}, device, DeviceHostCopyDirection::H2D}, ctx_b);
+        });
+
+        // Release gate1 while gate2 keeps h2d_stream blocked for Batch B.
+        gate1.release();
+        EXPECT_EQ(future_a.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(future_a.get(), BatchedMemoryCopyStatus::SUCCESS);
+        EXPECT_EQ(future_b.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+        std::array<uint8_t, bytes> out_a{};
+        ASSERT_EQ(cudaMemcpy(out_a.data(), dev_a, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        for (uint8_t v : out_a) {
+            EXPECT_EQ(v, 0x31);
+        }
+
+        gate2.release();
+        EXPECT_EQ(future_b.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(future_b.get(), BatchedMemoryCopyStatus::SUCCESS);
+        std::array<uint8_t, bytes> out_b{};
+        ASSERT_EQ(cudaMemcpy(out_b.data(), dev_b, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+        for (uint8_t v : out_b) {
+            EXPECT_EQ(v, 0x32);
+        }
+
+        cudaFree(dev_a);
+        cudaFree(dev_b);
+        cudaFreeHost(host_a);
+        cudaFreeHost(host_b);
+    }
+
+    // 2. Verify execNoBlockCopy (generic multi-copy fallback) likewise syncs via its
+    // recorded event rather than cudaStreamSynchronize behind later work.
+    {
+        auto dev_opts  = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device);
+        auto host_opts = torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(true);
+        auto dev_a     = torch::zeros({static_cast<int64_t>(bytes)}, dev_opts);
+        auto dev_b     = torch::zeros({static_cast<int64_t>(bytes)}, dev_opts);
+        auto host_a    = torch::full({static_cast<int64_t>(bytes)}, 0x41, host_opts);
+        auto host_b    = torch::full({static_cast<int64_t>(bytes)}, 0x42, host_opts);
+
+        auto                           ordered_a = std::make_shared<EventOrderingCopyStreams>(real);
+        auto                           recorded  = ordered_a->recordedFuture();
+        DeviceHostCopyExecutionContext ctx_a{ordered_a, DeviceHostCopyDirection::H2D};
+        DeviceHostCopyExecutionContext ctx_b{real, DeviceHostCopyDirection::H2D};
+
+        CopyStreamGate gate1(h2d_raw);
+        auto           future_a = std::async(std::launch::async, [&] {
+            MultiCopyParams params;
+            params.multi_dst = {dev_a};
+            params.multi_src = {host_a};
+            execNoBlockCopy(params, ctx_a);
+        });
+        ASSERT_EQ(recorded.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+        CopyStreamGate gate2(h2d_raw);
+        auto           future_b = std::async(std::launch::async, [&] {
+            MultiCopyParams params;
+            params.multi_dst = {dev_b};
+            params.multi_src = {host_b};
+            execNoBlockCopy(params, ctx_b);
+        });
+
+        gate1.release();
+        EXPECT_EQ(future_a.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        future_a.get();
+        EXPECT_EQ(future_b.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+        EXPECT_TRUE(torch::equal(dev_a.cpu(), host_a));
+
+        gate2.release();
+        EXPECT_EQ(future_b.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        future_b.get();
+        EXPECT_TRUE(torch::equal(dev_b.cpu(), host_b));
+    }
+}
 
 TEST_F(PerRankBlockTransferEngineTest, SubmitDeviceHostRoundTripPreservesLayout) {
     fillDeviceLayerSequential(device_pool_, 0, device_block_);

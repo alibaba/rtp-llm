@@ -688,6 +688,274 @@ TEST_F(DeviceLinearCacheManagerTest, SmallPrefillTailPreservesActiveBlocksThroug
     group.unreference(blocks.blocks());
 }
 
+TEST_F(DeviceLinearCacheManagerTest, CheckpointStrideMaterializesOnlyStridedCheckpointsAndActiveTail) {
+    auto pool = createDeviceBlockPool();
+    ASSERT_TRUE(pool->init());
+    ASSERT_EQ(pool->freeBlocksNum(), 9u);
+
+    auto policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+    DeviceLinearCacheManager group(
+        {}, makeLinearSpec(4), pool, /*group_id=*/0, /*tail_blocks=*/128, policy, /*checkpoint_stride=*/4);
+    ASSERT_TRUE(group.init());
+    EXPECT_EQ(group.checkpointStride(), 4);
+
+    // seq_len=32 (8 slots, tail=128, stride=4): checkpoints at pos 3 and 7 (pos 7 is also active_tail).
+    {
+        BlockIds blocks;
+        ASSERT_TRUE(group.malloc(blocks, /*seq_len=*/32, /*enable_reuse_cache=*/true));
+        ASSERT_EQ(blocks.blocksNum(), 8u);
+        for (int pos = 0; pos < 8; ++pos) {
+            EXPECT_EQ(!isNullBlockIdx(blocks.blocks()[pos]), pos == 3 || pos == 7) << "pos=" << pos;
+        }
+        EXPECT_EQ(pool->referencedBlocksNum(), 2u);
+        EXPECT_EQ(pool->freeBlocksNum(), 7u);
+        EXPECT_EQ(group.getNeedBlocks(32, 32, 0, 0, true).common_blocks, 2);
+        EXPECT_EQ(group.estimatePeakNeedBlocks(32, blocks.blocks(), 0, 0, true), 0);
+        EXPECT_EQ(group.estimateInitialBatchPeakNeedBlocks(32, 32, 0, 0, true, 1), 2);
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(pool->freeBlocksNum(), 9u);
+    }
+
+    // seq_len=24 (6 slots, stride=4): pos 3 (checkpoint) + pos 5 (active_tail) materialized.
+    {
+        BlockIds blocks;
+        ASSERT_TRUE(group.malloc(blocks, /*seq_len=*/24, /*enable_reuse_cache=*/true));
+        ASSERT_EQ(blocks.blocksNum(), 6u);
+        for (int pos = 0; pos < 6; ++pos) {
+            EXPECT_EQ(!isNullBlockIdx(blocks.blocks()[pos]), pos == 3 || pos == 5) << "pos=" << pos;
+        }
+        EXPECT_EQ(group.getNeedBlocks(24, 24, 0, 0, true).common_blocks, 2);
+
+        // Unaligned chunk boundary backfill via required_positions={1} allocates pos=1 as well.
+        BlockIds            chunked_blocks;
+        std::vector<size_t> backfilled;
+        ASSERT_TRUE(group.malloc(chunked_blocks, /*seq_len=*/8, /*enable_reuse_cache=*/true));
+        ASSERT_TRUE(group.malloc(
+            chunked_blocks, /*seq_len=*/24, /*enable_reuse_cache=*/true, /*reserve_step=*/0, &backfilled, {1}));
+        EXPECT_FALSE(isNullBlockIdx(chunked_blocks.blocks()[1]));
+        EXPECT_FALSE(isNullBlockIdx(chunked_blocks.blocks()[3]));
+        EXPECT_FALSE(isNullBlockIdx(chunked_blocks.blocks()[5]));
+        EXPECT_EQ(pool->referencedBlocksNum(), 5u);
+        group.unreference(blocks.blocks());
+        group.unreference(chunked_blocks.blocks());
+        EXPECT_EQ(pool->freeBlocksNum(), 9u);
+    }
+
+    // Non-reuse requests ignore checkpoint stride and allocate only active_tail.
+    {
+        BlockIds blocks;
+        ASSERT_TRUE(group.malloc(blocks, /*seq_len=*/32, /*enable_reuse_cache=*/false));
+        ASSERT_EQ(blocks.blocksNum(), 8u);
+        for (int pos = 0; pos < 7; ++pos) {
+            EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[pos]));
+        }
+        EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[7]));
+        EXPECT_EQ(pool->referencedBlocksNum(), 1u);
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(pool->freeBlocksNum(), 9u);
+    }
+}
+
+TEST_F(DeviceLinearCacheManagerTest, CheckpointStrideMaterializesLastCompletePromptBlock) {
+    auto pool = createDeviceBlockPool();
+    ASSERT_TRUE(pool->init());
+    ASSERT_EQ(pool->freeBlocksNum(), 9u);
+
+    auto policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+    DeviceLinearCacheManager group(
+        {}, makeLinearSpec(4), pool, /*group_id=*/0, /*tail_blocks=*/128, policy, /*checkpoint_stride=*/4);
+    ASSERT_TRUE(group.init());
+
+    // seq_len=25 (7 slots, block_size=4): last complete prompt block is pos=5 ((25/4)-1),
+    // which is not a multiple of stride=4 and not active_tail (pos=6).
+    {
+        BlockIds blocks;
+        ASSERT_TRUE(group.malloc(blocks, /*seq_len=*/25, /*enable_reuse_cache=*/true));
+        ASSERT_EQ(blocks.blocksNum(), 7u);
+        for (int pos = 0; pos < 7; ++pos) {
+            EXPECT_EQ(!isNullBlockIdx(blocks.blocks()[pos]), pos == 3 || pos == 5 || pos == 6) << "pos=" << pos;
+        }
+        EXPECT_EQ(pool->referencedBlocksNum(), 3u);
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(pool->freeBlocksNum(), 9u);
+    }
+
+    // Non-reuse requests still materialize only active_tail even with stride > 1.
+    {
+        BlockIds blocks;
+        ASSERT_TRUE(group.malloc(blocks, /*seq_len=*/25, /*enable_reuse_cache=*/false));
+        ASSERT_EQ(blocks.blocksNum(), 7u);
+        for (int pos = 0; pos < 6; ++pos) {
+            EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[pos]));
+        }
+        EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[6]));
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(pool->freeBlocksNum(), 9u);
+    }
+}
+
+TEST_F(DeviceLinearCacheManagerTest, DecodeCleanupProtectsPromptCheckpointOnlyWhenReuseEnabled) {
+    for (const bool reuse : {false, true}) {
+        auto pool = createDeviceBlockPool();
+        ASSERT_TRUE(pool->init());
+        ASSERT_EQ(pool->freeBlocksNum(), 9u);
+
+        DeviceLinearCacheManager group({}, makeLinearSpec(4), pool, /*group_id=*/0, /*tail_blocks=*/128);
+        ASSERT_TRUE(group.init());
+
+        auto allocated = pool->malloc(6).value();
+        ASSERT_EQ(allocated.size(), 6u);
+        pool->incRef(allocated);
+        BlockIds blocks;
+        blocks.assign(allocated);
+
+        const size_t free_before = pool->freeBlocksNum();
+        group.removeSkippedBlocks(blocks, reuse, /*reserve_step=*/0, /*protected_block_pos=*/1);
+
+        ASSERT_EQ(blocks.blocksNum(), 6u);
+        EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[0]));
+        EXPECT_EQ(!isNullBlockIdx(blocks.blocks()[1]), reuse);
+        EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[2]));
+        EXPECT_TRUE(isNullBlockIdx(blocks.blocks()[3]));
+        EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[4]));
+        EXPECT_FALSE(isNullBlockIdx(blocks.blocks()[5]));
+        EXPECT_EQ(pool->freeBlocksNum(), free_before + (reuse ? 3u : 4u));
+
+        group.unreference(blocks.blocks());
+        EXPECT_EQ(pool->freeBlocksNum(), 9u);
+    }
+}
+
+TEST_F(DeviceLinearCacheManagerTest, EstimatePeakNeedBlocksAccountsForRetainedPromptCheckpointInDecode) {
+    auto pool = createDeviceBlockPool();
+    ASSERT_TRUE(pool->init());
+
+    DeviceLinearCacheManager group({}, makeLinearSpec(4), pool, /*group_id=*/0, /*tail_blocks=*/128);
+    ASSERT_TRUE(group.init());
+
+    // Decode at seq_len=21 (6 slots) already retains prompt checkpoint at pos=1 plus active tail pos=4,5.
+    const BlockIndicesType decode_blocks = {NULL_BLOCK_IDX, 1, NULL_BLOCK_IDX, NULL_BLOCK_IDX, 2, 3};
+    EXPECT_EQ(group.estimatePeakNeedBlocks(21, decode_blocks, /*remaining_tokens=*/1, /*reserve_step=*/0, true), 0);
+    EXPECT_EQ(group.estimatePeakNeedBlocks(21, decode_blocks, /*remaining_tokens=*/4, /*reserve_step=*/0, true), 1);
+    EXPECT_EQ(group.estimatePeakNeedBlocks(21, decode_blocks, /*remaining_tokens=*/100, /*reserve_step=*/0, true), 1);
+    EXPECT_EQ(group.estimatePeakNeedBlocks(21, decode_blocks, /*remaining_tokens=*/100, /*reserve_step=*/0, false), 0);
+}
+
+TEST_F(DeviceLinearCacheManagerTest, DeferredStateCommitEliminatesSpeculativeScratchBlocks) {
+    createDevice();
+    constexpr int32_t  kBatch         = 8;
+    constexpr int32_t  kReserveStep   = 9;  // K=8 drafts + 1 bonus token
+    constexpr uint32_t kSeqPerBlock   = 64;
+    constexpr uint32_t kPoolBlockNum  = 128;
+
+    auto make_pool = [&]() {
+        CacheConfig pool_cfg = makeSimpleLinearCacheConfig(1, kPoolBlockNum, kSeqPerBlock, DataType::TYPE_FP16, 1, 1);
+        test::setGroupBlockLayout(pool_cfg, {"linear"}, {kPoolBlockNum}, {1024}, {0});
+        auto pool_cfg_val = DeviceBlockPoolConfigHelper::createConfigForGroup(
+            pool_cfg, pool_cfg.topology().groups().front());
+        auto mutable_cfg = std::make_shared<DeviceBlockPoolConfig>(std::move(pool_cfg_val));
+        mutable_cfg->use_device_malloc_backing = true;
+        return std::make_shared<DeviceBlockPool>(mutable_cfg);
+    };
+
+    auto spec = makeLinearSpec(kSeqPerBlock);
+
+    // 1) Baseline (defer_state_commit=false) allocates (reserve_step - 1) = 8 speculative scratch blocks per stream.
+    auto baseline_pool = make_pool();
+    ASSERT_TRUE(baseline_pool->init());
+    const size_t base_free_before = baseline_pool->freeBlocksNum();
+    DeviceLinearCacheManager baseline_group(
+        /*layer_ids=*/{},
+        spec,
+        baseline_pool,
+        /*group_id=*/0,
+        /*tail_blocks=*/2,
+        defaultCacheGroupPolicy(CacheGroupType::LINEAR),
+        /*checkpoint_stride=*/1,
+        /*defer_state_commit=*/false);
+    ASSERT_TRUE(baseline_group.init());
+
+    // 2) Deferred E1 (defer_state_commit=true) eliminates speculative scratch blocks.
+    auto deferred_pool = make_pool();
+    ASSERT_TRUE(deferred_pool->init());
+    const size_t def_free_before = deferred_pool->freeBlocksNum();
+    DeviceLinearCacheManager deferred_group(
+        /*layer_ids=*/{},
+        spec,
+        deferred_pool,
+        /*group_id=*/0,
+        /*tail_blocks=*/2,
+        defaultCacheGroupPolicy(CacheGroupType::LINEAR),
+        /*checkpoint_stride=*/1,
+        /*defer_state_commit=*/true);
+    ASSERT_TRUE(deferred_group.init());
+
+    std::vector<BlockIds> base_seqs(kBatch);
+    std::vector<BlockIds> def_seqs(kBatch);
+    const int             seq_len = 65;  // 2 logical slots: [0..63], [64]
+    for (int i = 0; i < kBatch; ++i) {
+        ASSERT_TRUE(baseline_group.malloc(base_seqs[i], seq_len, /*enable_reuse_cache=*/false));
+        ASSERT_TRUE(deferred_group.malloc(def_seqs[i], seq_len, /*enable_reuse_cache=*/false));
+        // Inside same 64-token block ([65..72] stay within slot 1 for reserve_step=8): zero scratch blocks needed!
+        EXPECT_EQ(baseline_group.needBlocksNum(seq_len, static_cast<int>(base_seqs[i].blocksNum()), 8), 7);
+        EXPECT_EQ(deferred_group.needBlocksNum(seq_len, static_cast<int>(def_seqs[i].blocksNum()), 8), 0);
+
+        ASSERT_TRUE(baseline_group.mallocForDecode(base_seqs[i], seq_len, /*enable_reuse_cache=*/false, kReserveStep));
+        ASSERT_TRUE(deferred_group.mallocForDecode(def_seqs[i], seq_len, /*enable_reuse_cache=*/false, kReserveStep));
+        EXPECT_EQ(base_seqs[i].blocksNum(), 10u);  // 2 canonical + 8 speculative scratch slots
+        EXPECT_EQ(def_seqs[i].blocksNum(), 2u);    // only 2 canonical slots for seq_len + 9 <= 128
+    }
+
+    const size_t baseline_used = base_free_before - baseline_pool->freeBlocksNum();
+    const size_t deferred_used = def_free_before - deferred_pool->freeBlocksNum();
+    EXPECT_EQ(baseline_used, 72u);  // 8 streams * (1 active + 8 speculative scratch) = 72
+    EXPECT_EQ(deferred_used, 8u);   // 8 streams * 1 active canonical slot = 8 (64 scratch blocks saved!)
+    EXPECT_EQ(baseline_used - deferred_used, static_cast<size_t>(kBatch * (kReserveStep - 1)));
+
+    // 3) Verify boundary crossing when seq_len + reserve_step crosses next block (125 + 9 = 134 -> slot 2).
+    EXPECT_EQ(deferred_group.needBlocksNum(125, 2, kReserveStep), 1);
+    EXPECT_EQ(baseline_group.needBlocksNum(125, 2, kReserveStep), 8);
+
+    // 4) Verify decode cleanup and peak-need estimation reflect deferred commitment cleanly.
+    const BlockIndicesType decode_blocks = {NULL_BLOCK_IDX, 5};
+    EXPECT_EQ(
+        deferred_group.estimatePeakNeedBlocks(65, decode_blocks, /*remaining_tokens=*/16, kReserveStep, false), 0);
+    EXPECT_EQ(
+        baseline_group.estimatePeakNeedBlocks(65, decode_blocks, /*remaining_tokens=*/16, kReserveStep, false), 8);
+    EXPECT_EQ(
+        deferred_group.estimatePeakNeedBlocks(65, decode_blocks, /*remaining_tokens=*/64, kReserveStep, false), 1);
+    EXPECT_EQ(
+        baseline_group.estimatePeakNeedBlocks(65, decode_blocks, /*remaining_tokens=*/64, kReserveStep, false), 9);
+
+    const int initial_def_peak =
+        deferred_group.estimateInitialBatchPeakNeedBlocks(65, 0, /*remaining_tokens=*/16, kReserveStep, false, 4);
+    const int initial_base_peak =
+        baseline_group.estimateInitialBatchPeakNeedBlocks(65, 0, /*remaining_tokens=*/16, kReserveStep, false, 4);
+    EXPECT_LT(initial_def_peak, initial_base_peak);
+    EXPECT_EQ(initial_base_peak - initial_def_peak, 4 * (kReserveStep - 1));
+
+    // Prune step on a 4-block deferred sequence keeps active_tail + 1 span block instead of active_tail + 9.
+    auto prune_alloc = deferred_pool->malloc(4).value();
+    deferred_pool->incRef(prune_alloc);
+    BlockIds prune_blocks;
+    prune_blocks.assign(prune_alloc);
+    deferred_group.removeSkippedBlocks(prune_blocks, /*enable_reuse_cache=*/false, kReserveStep);
+    EXPECT_TRUE(isNullBlockIdx(prune_blocks.blocks()[0]));
+    EXPECT_FALSE(isNullBlockIdx(prune_blocks.blocks()[1]));
+    EXPECT_FALSE(isNullBlockIdx(prune_blocks.blocks()[2]));
+    EXPECT_FALSE(isNullBlockIdx(prune_blocks.blocks()[3]));
+
+    for (auto& b : base_seqs) {
+        baseline_group.unreference(b.blocks());
+    }
+    for (auto& b : def_seqs) {
+        deferred_group.unreference(b.blocks());
+    }
+    deferred_group.unreference(prune_blocks.blocks());
+    EXPECT_EQ(baseline_pool->referencedBlocksNum(), 0u);
+    EXPECT_EQ(deferred_pool->referencedBlocksNum(), 0u);
+}
+
 }  // namespace test
 }  // namespace rtp_llm
 

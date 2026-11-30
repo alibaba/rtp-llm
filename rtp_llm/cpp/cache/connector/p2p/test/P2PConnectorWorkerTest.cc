@@ -2945,5 +2945,76 @@ TEST_F(P2PConnectorWorkerTest, InvalidLayerPublishesErrorUsingInstalledLocalHori
     }
 }
 
+TEST_F(P2PConnectorWorkerTest, WriteByLayerTagDoesNotDoubleProjectAlreadyProjectedSwaBlocks) {
+    worker_config_.tp_size                    = 2;
+    worker_config_.tp_rank                    = 0;
+    worker_config_.cp_size                    = 2;
+    worker_config_.layer_all_num              = 1;
+    worker_config_.cache_key_tokens_per_block = 256;
+    worker_config_.topology                   = makeTestCacheTopology(/*group_num=*/1,
+                                                  /*layer_num=*/1,
+                                                  {{0}},
+                                                  /*kernel_blocks_per_kv_block=*/512,
+                                                  {CacheGroupType::SWA});
+    prefill_.reset();
+    prefill_ =
+        std::make_unique<P2PWorkerPrefillRead>(worker_config_, mock_layer_block_converter_, nullptr, mock_sender_);
+    ASSERT_TRUE(prefill_->init());
+    computed_buffers_ = prefill_->getComputedBuffersStore();
+
+    auto resource = std::make_shared<KVCacheResource>();
+    resource->initGroups(worker_config_.topology);
+    // Already-projected tail resource from ExecOps: 2 logical SWA blocks covering keys {101, 102}.
+    // Double projection with seqSizePerBlock=512 and cache_key_tokens_per_block=256 would compute
+    // span=2, slots=1, and drop key 101 while remapping key 102 to block 10.
+    resource->cacheKeys() = {101, 102};
+    resource->mutableBlockIds("group0").assign({10, 11});
+
+    const int64_t request_id  = 9600;
+    const int64_t deadline_ms = currentTimeMs() + 5000;
+    ASSERT_TRUE(prefill_->writeByLayerTag(0, "group0", resource, request_id, nullptr, deadline_ms));
+
+    const auto                                wait_end = currentTimeMs() + 5000;
+    std::shared_ptr<ComputedLayerCacheBuffer> computed;
+    while (!(computed = computed_buffers_->getBuffer(request_id, deadline_ms)) && currentTimeMs() < wait_end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(computed, nullptr);
+    ASSERT_TRUE(computed->error().ok()) << computed->error().ToString();
+
+    const auto inventory = computed->getBuffers({"0:group0"});
+    EXPECT_EQ(inventory.first, 1);
+    ASSERT_EQ(inventory.second.size(), 1u);
+    const auto& block_map = inventory.second.front()->blockIdMap();
+    EXPECT_EQ(block_map.size(), 2u);
+    EXPECT_EQ(block_map.at(101), 10);
+    EXPECT_EQ(block_map.at(102), 11);
+
+    prefill_->finishPublication(request_id, deadline_ms);
+    mock_sender_->setShouldSucceed(true);
+    mock_sender_->setAsyncCallback(false);
+    mock_sender_->setCallbackDelayMs(0);
+
+    P2PWorkerRoutePlan plan;
+    P2PWorkerRoute     route;
+    route.route_id           = 0;
+    route.cache_tag          = "group0";
+    route.partition          = {1, 0};
+    route.dst_ip             = "127.0.0.1";
+    route.dst_port           = 12345;
+    route.prefill_cache_keys = {101, 102};
+    plan.routes.push_back(std::move(route));
+
+    const ErrorInfo result =
+        prefill_->sendKVCache(request_id, "swa-no-double-projection", deadline_ms, plan, deadline_ms);
+    ASSERT_TRUE(result.ok()) << result.ToString();
+
+    const auto calls = mock_sender_->getTransferCalls();
+    ASSERT_EQ(calls.size(), 1u);
+    ASSERT_EQ(calls.front().block_info.size(), 2u);
+    EXPECT_NE(calls.front().block_info.find(101), calls.front().block_info.end());
+    EXPECT_NE(calls.front().block_info.find(102), calls.front().block_info.end());
+}
+
 }  // namespace test
 }  // namespace rtp_llm

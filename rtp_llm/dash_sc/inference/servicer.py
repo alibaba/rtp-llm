@@ -1199,6 +1199,13 @@ async def iter_real_model_stream_infer(
         max_id = runtime.max_token_id
         term_id = runtime.terminate_token_id
         think_close_token_id = runtime.close_token_id
+        if (
+            max_seq_len is not None
+            and max_seq_len > 0
+            and prompt_length < max_seq_len
+            and generate_config.max_new_tokens > max_seq_len - prompt_length
+        ):
+            generate_config.max_new_tokens = max_seq_len - prompt_length
         max_new_tokens = int(generate_config.max_new_tokens or 0)
         # ``runtime.phase2_enabled`` is the init-time gate (model_type + empty_tokens
         # availability). ``in_think_mode`` is per-request — ``add_thinking_params``
@@ -1546,6 +1553,13 @@ async def iter_real_model_stream_infer(
                     token_types=v41_inputs.token_types[:prefix_length]
                     + (TEXT,) * len(runtime.empty_tokens),
                 )
+            if (
+                max_seq_len is not None
+                and max_seq_len > 0
+                and len(phase2_input_ids) < max_seq_len
+                and phase2_config.max_new_tokens > max_seq_len - len(phase2_input_ids)
+            ):
+                phase2_config.max_new_tokens = max_seq_len - len(phase2_input_ids)
             phase2_request_id = (
                 phase2_request_id_factory()
                 if phase2_request_id_factory is not None

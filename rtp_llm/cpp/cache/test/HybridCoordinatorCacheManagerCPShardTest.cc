@@ -497,6 +497,205 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, InflightReservationKeepsPageRou
     }
 }
 
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, CheckpointStridePreservesPromptAndDecodeEndWithSparseLogicalCP) {
+    auto config                           = makeCPHybridConfig();
+    config.reuse_cache_tail_blocks        = 128;
+    config.linear_cache_checkpoint_stride = 4;
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    KVCacheConfig tree_config;
+    tree_config.block_tree_device_evict_low_watermark_ratio  = 0.99;
+    tree_config.block_tree_device_evict_high_watermark_ratio = 1.0;
+    allocator->setBlockTreeCacheConfigForTest(tree_config);
+    ASSERT_TRUE(allocator->init());
+    allocator->setReserveBlocksNum(0);
+    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4));
+
+    const auto& pools       = allocator->groupBlockPools();
+    const auto& topology    = config.topology();
+    const auto  linear_pool = pools[topology.groupIdForTag("linear")];
+    const auto  full_pool   = pools[topology.groupIdForTag("full")];
+    const size_t initial_free_linear = linear_pool->freeBlocksNum();
+
+    size_t      linear_group_set_id = 0;
+    const auto& group_sets          = allocator->blockTreeCacheOwner()->groupSets();
+    for (size_t i = 0; i < group_sets.size(); ++i) {
+        if (group_sets[i]->groupType() == CacheGroupType::LINEAR) {
+            linear_group_set_id = i;
+            break;
+        }
+    }
+
+    // cp_size=2, block_size=4 => unit_tokens=8.
+    // prompt_len=17 => prompt_checkpoint_pos = (17 / 8) * 2 - 1 = 3 (non-stride).
+    // Full sequence has 10 logical blocks [0..9] => canonical keys map to positions {1, 3, 5, 7, 9}.
+    constexpr int kPromptLen = 17;
+    CacheKeysType full_keys{500, 501, 502, 503, 504, 505, 506, 507, 508, 509};
+    auto          res    = makeBatchRes(1, config, full_keys);
+    auto          tokens = makeTokens(1, 40, 4);
+
+    auto lin_blocks  = linear_pool->malloc(5);
+    auto full_blocks = full_pool->malloc(5);
+    ASSERT_TRUE(lin_blocks.has_value());
+    ASSERT_TRUE(full_blocks.has_value());
+    linear_pool->incRef(*lin_blocks);
+    full_pool->incRef(*full_blocks);
+
+    // Populate pos=1 (transient chunk bridge), pos=3 (prompt_checkpoint_pos), pos=5 (intermediate non-stride),
+    // pos=7 (stride-aligned), and pos=9 (decode_end_checkpoint_pos, non-stride).
+    res->mutableBlockIds(0, "linear")
+        .assign({NULL_BLOCK_IDX,
+                 (*lin_blocks)[0],
+                 NULL_BLOCK_IDX,
+                 (*lin_blocks)[1],
+                 NULL_BLOCK_IDX,
+                 (*lin_blocks)[2],
+                 NULL_BLOCK_IDX,
+                 (*lin_blocks)[3],
+                 NULL_BLOCK_IDX,
+                 (*lin_blocks)[4]});
+    res->mutableBlockIds(0, "full").assign(*full_blocks);
+
+    size_t resident_prefix_length = 0;
+    allocator->insertIntoCache(
+        InsertInfo{res, tokens, /*is_resident=*/false, Tier::DEVICE, /*request_id=*/std::nullopt, kPromptLen},
+        resident_prefix_length);
+    allocator->free({res, tokens});
+
+    // Only pos=3 (prompt), pos=7 (stride), and pos=9 (decode_end) remain pinned; pos=1 and pos=5 return immediately.
+    EXPECT_EQ(linear_pool->freeBlocksNum(), initial_free_linear - 3u);
+
+    const auto path = allocator->blockTreeCacheOwner()->tree()->findNode({501, 503, 505, 507, 509});
+    ASSERT_EQ(path.size(), 5u);
+    EXPECT_TRUE(path[0]->group_set_resources[linear_group_set_id].is_empty());
+    EXPECT_FALSE(path[1]->group_set_resources[linear_group_set_id].is_empty());
+    EXPECT_TRUE(path[2]->group_set_resources[linear_group_set_id].is_empty());
+    EXPECT_FALSE(path[3]->group_set_resources[linear_group_set_id].is_empty());
+    EXPECT_FALSE(path[4]->group_set_resources[linear_group_set_id].is_empty());
+
+    // Turn 2 matching through pos=9 reuses all 40 tokens (canonical pos=9).
+    {
+        auto res_t2 =
+            makeBatchRes(1, config, CacheKeysType{500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511});
+        auto tokens_t2 = makeTokens(1, 48, 4);
+        MallocInfo info_t2{res_t2, tokens_t2};
+        info_t2.reuse_cache = true;
+        const auto match_t2 = allocator->malloc(info_t2);
+        ASSERT_TRUE(match_t2.success);
+        EXPECT_EQ(match_t2.reuse_len, 40);
+        allocator->free({res_t2, tokens_t2});
+    }
+
+    // Turn 3 diverging after pos=5 falls back to prompt_checkpoint_pos=3 (16 tokens).
+    {
+        auto res_t3    = makeBatchRes(1, config, CacheKeysType{500, 501, 502, 503, 504, 505, 906, 907, 908, 909});
+        auto tokens_t3 = makeTokens(1, 40, 4);
+        MallocInfo info_t3{res_t3, tokens_t3};
+        info_t3.reuse_cache = true;
+        const auto match_t3 = allocator->malloc(info_t3);
+        ASSERT_TRUE(match_t3.success);
+        EXPECT_EQ(match_t3.reuse_len, 16);
+        allocator->free({res_t3, tokens_t3});
+    }
+
+    // Turn 4 diverging after pos=1 gets 0 reuse because transient chunk bridge pos=1 was skipped.
+    {
+        auto res_t4    = makeBatchRes(1, config, CacheKeysType{500, 501, 902, 903});
+        auto tokens_t4 = makeTokens(1, 16, 4);
+        MallocInfo info_t4{res_t4, tokens_t4};
+        info_t4.reuse_cache = true;
+        const auto match_t4 = allocator->malloc(info_t4);
+        ASSERT_TRUE(match_t4.success);
+        EXPECT_EQ(match_t4.reuse_len, 0);
+        allocator->free({res_t4, tokens_t4});
+    }
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, CpShardedMultiTurnPrunesNonStrideAndPreservesCpStride) {
+    auto config                               = makeCPHybridConfig();
+    config.linear_cache_checkpoint_stride     = 4;
+    config.reuse_cache_tail_blocks            = 32;
+    auto groups                               = config.topology().groups();
+    groups[0].block_num                       = 16;
+    groups[1].block_num                       = 16;
+    config.setTopology(groups, config.topology().layers());
+
+    auto          allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    KVCacheConfig tree_config;
+    tree_config.block_tree_device_evict_low_watermark_ratio  = 0.99;
+    tree_config.block_tree_device_evict_high_watermark_ratio = 1.0;
+    allocator->setBlockTreeCacheConfigForTest(tree_config);
+    ASSERT_TRUE(allocator->init());
+    allocator->setReserveBlocksNum(0);
+    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4));
+
+    const auto& pools             = allocator->groupBlockPools();
+    const auto& topology          = config.topology();
+    const auto  linear_pool       = pools[topology.groupIdForTag("linear")];
+    const auto  full_pool         = pools[topology.groupIdForTag("full")];
+    const size_t initial_free_lin = linear_pool->freeBlocksNum();
+
+    size_t      linear_gs_id = 0;
+    const auto& group_sets   = allocator->blockTreeCacheOwner()->groupSets();
+    for (size_t i = 0; i < group_sets.size(); ++i) {
+        if (group_sets[i]->groupType() == CacheGroupType::LINEAR) {
+            linear_gs_id = i;
+            break;
+        }
+    }
+
+    // Turn 1: canonical keys {501 (pos=1 non-stride), 503 (pos=3 CP stride), 505 (pos=5 non-stride, tip)}.
+    // Full CP-sharded pos=3 has depth=2, cp_scale=2 => 2*2 % 4 == 0 (kept!), while pos=5 has depth=3 => non-stride.
+    {
+        auto res = makeBatchRes(1, config, CacheKeysType{500, 501, 502, 503, 504, 505});
+        auto tok = makeTokens(1, 24, 4);
+        auto lin = linear_pool->malloc(2).value();
+        auto ful = full_pool->malloc(3).value();
+        linear_pool->incRef(lin);
+        full_pool->incRef(ful);
+        res->mutableBlockIds(0, "linear")
+            .assign({NULL_BLOCK_IDX, NULL_BLOCK_IDX, NULL_BLOCK_IDX, lin[0], NULL_BLOCK_IDX, lin[1]});
+        res->mutableBlockIds(0, "full").assign(ful);
+
+        size_t resident_len = 0;
+        allocator->insertIntoCache(
+            InsertInfo{res, tok, false, Tier::DEVICE, std::nullopt, /*prompt_len=*/24}, resident_len);
+        allocator->free({res, tok});
+        EXPECT_EQ(linear_pool->freeBlocksNum(), initial_free_lin - 2u);
+    }
+
+    // Turn 2: extends canonical path to {501, 503, 505, 507 (pos=7 CP stride)}.
+    // Unbranched CP non-stride tip pos=5 must be pruned while CP stride pos=3 & pos=7 are retained.
+    {
+        auto res = makeBatchRes(1, config, CacheKeysType{500, 501, 502, 503, 504, 505, 506, 507});
+        auto tok = makeTokens(1, 32, 4);
+        auto lin = linear_pool->malloc(1).value();
+        auto ful = full_pool->malloc(4).value();
+        linear_pool->incRef(lin);
+        full_pool->incRef(ful);
+        res->mutableBlockIds(0, "linear")
+            .assign({NULL_BLOCK_IDX,
+                     NULL_BLOCK_IDX,
+                     NULL_BLOCK_IDX,
+                     NULL_BLOCK_IDX,
+                     NULL_BLOCK_IDX,
+                     NULL_BLOCK_IDX,
+                     NULL_BLOCK_IDX,
+                     lin[0]});
+        res->mutableBlockIds(0, "full").assign(ful);
+
+        size_t resident_len = 0;
+        allocator->insertIntoCache(
+            InsertInfo{res, tok, false, Tier::DEVICE, std::nullopt, /*prompt_len=*/32}, resident_len);
+        allocator->free({res, tok});
+
+        EXPECT_EQ(linear_pool->freeBlocksNum(), initial_free_lin - 2u);
+        const auto path = allocator->blockTreeCacheOwner()->tree()->findNode({501, 503, 505, 507});
+        ASSERT_EQ(path.size(), 4u);
+        EXPECT_FALSE(path[1]->group_set_resources[linear_gs_id].is_empty());  // pos=3 CP stride kept
+        EXPECT_TRUE(path[2]->group_set_resources[linear_gs_id].is_empty());   // pos=5 CP non-stride pruned
+        EXPECT_FALSE(path[3]->group_set_resources[linear_gs_id].is_empty());  // pos=7 CP stride kept
+    }
+}
 }  // namespace test
 }  // namespace rtp_llm
 

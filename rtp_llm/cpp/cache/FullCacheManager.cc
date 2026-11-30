@@ -121,7 +121,9 @@ bool FullCacheManager::malloc(BlockIds&            block_ids,
     return true;
 }
 
-void FullCacheManager::removeSkippedBlocks(BlockIds& /*block_ids*/, bool /*enable_reuse_cache*/, int /*reserve_step*/) {
-}
+void FullCacheManager::removeSkippedBlocks(BlockIds& /*block_ids*/,
+                                           bool /*enable_reuse_cache*/,
+                                           int /*reserve_step*/,
+                                           int /*protected_block_pos*/) {}
 
 }  // namespace rtp_llm

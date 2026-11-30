@@ -4089,8 +4089,10 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsBudgetIncludesScalesDraftSegmentsAn
     for (const bool host : {false, true}) {
         auto target                       = makeCreationModel(2, 2);
         auto draft                        = makeCreationModel(2, 4);
-        target.attn_config.kv_cache_dtype = KvCacheDataType::FP8;
-        draft.attn_config.kv_cache_dtype  = KvCacheDataType::FP8;
+        target.attn_config.kv_cache_dtype      = KvCacheDataType::FP8;
+        draft.attn_config.kv_cache_dtype       = KvCacheDataType::FP8;
+        target.attn_config.use_sparse_gqa_fmha = true;
+        draft.attn_config.use_sparse_gqa_fmha  = true;
         addCreationFixedPool(target, host);
         KVCacheConfig options;
         options.kv_cache_mem_mb             = 1;

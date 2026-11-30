@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstdint>
+#include <limits>
 #include <list>
 #include <memory>
 #include <string>
+#include <unordered_set>
 
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
@@ -32,6 +35,12 @@ public:
     using FIFOSchedulerBase::waitingStreamsSize;
     int64_t pendingDecodeStreamsSize();
     int64_t decodeSincePrefillForTest();
+    int64_t effectivePrefillChunkSizeForTest() const {
+        return effectivePrefillChunkSize();
+    }
+    int64_t effectiveDecodePrefillStepForTest() const {
+        return effectiveDecodePrefillStep();
+    }
 
 private:
     enum class RoundType {
@@ -42,11 +51,14 @@ private:
     const char* schedulerName() const override {
         return "PDFusionRatioScheduler";
     }
+    int64_t   effectivePrefillChunkSize() const override;
+    int64_t   effectiveDecodePrefillStep() const;
     bool      evaluateRunningMemory(const std::list<GenerateStreamPtr>& streams,
                                     const GenerateStreamPtr&            new_stream) override;
     bool      waitPredicate() override;
     void      cancelExtraStreams() override;
     int64_t   extraOnflightStreams() const override;
+    size_t    extraInitedKVCacheStreams() const override;
     void      fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector) const override;
     void      appendExtraRunningTaskList(std::vector<EngineScheduleInfo::TaskInfo>& task_list) const override;
     bool      classifyActivePrefillBatch();
@@ -68,19 +80,24 @@ private:
 private:
     // new_streams_ keeps the admitted prefill cohort across chunks. The flag marks that the cohort
     // returned by the previous schedule round must be classified before it can be scheduled again.
-    bool                         has_unclassified_prefill_batch_ = false;
-    std::list<GenerateStreamPtr> pending_decode_streams_;
+    bool                                      has_unclassified_prefill_batch_ = false;
+    std::unordered_set<const GenerateStream*> last_dispatched_prefill_streams_;
+    std::list<GenerateStreamPtr>              pending_decode_streams_;
     // Per-prefill-round scratch state, guarded by the scheduler lock.
     std::unique_ptr<AdmissionPeakState> admission_peak_state_;
-    int64_t                             decode_prefill_step_  = 1;
-    int64_t                             decode_since_prefill_ = 0;
-    int64_t                             prefill_since_decode_ = 0;
+    int64_t                             max_context_batch_size_      = 1;
+    int64_t                             decode_prefill_step_         = 1;
+    bool                                adaptive_prefill_chunk_size_ = true;
+    int64_t                             decode_since_prefill_        = 0;
+    int64_t                             prefill_since_decode_        = 0;
     // Only the explicit force_single_prefill flag gates this scheduler. The
     // FIFO path additionally gates on prefill-CP's cp_force_single_prefill
     // (default true), but main's PDFusion path had no such gate; inheriting
     // it through FIFOSchedulerBase would silently change PDFUSION+prefill-CP
     // batching, so the CP component is intentionally left out here.
-    bool explicit_force_single_prefill_ = false;
+    bool                             explicit_force_single_prefill_ = false;
+    int64_t                          cached_key_version_            = std::numeric_limits<int64_t>::min();
+    std::unordered_set<CacheKeyType> cached_keys_set_;
 };
 
 }  // namespace rtp_llm

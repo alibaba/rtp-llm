@@ -1,11 +1,14 @@
+import array
 import asyncio
 import functools
 import json
 import logging
 import math
+import struct
+import sys
 import time
 from dataclasses import replace
-from typing import Any, AsyncGenerator, Dict, Optional, Union
+from typing import Any, AsyncGenerator, Dict, Optional, Sequence, Union
 
 import grpc
 import torch
@@ -27,6 +30,8 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     GenerateOutputsPB,
     MultimodalInputPB,
     MultimodalInputsPB,
+    PrefetchCacheRequestPB,
+    PrefetchCacheStatusPB,
     RoleAddrPB,
 )
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import (
@@ -704,6 +709,69 @@ def _trans_jsonable_options(
     )
 
 
+TOKEN_IDS_BYTES_THRESHOLD = 1024
+
+
+def _pack_token_ids_bytes(token_ids: Any) -> bytes:
+    """Serialize int32 token IDs into raw little-endian bytes without protobuf varints."""
+    if hasattr(token_ids, "detach") and hasattr(token_ids, "numpy"):
+        tensor = token_ids.detach().cpu().reshape(-1).int().contiguous()
+        np_arr = tensor.numpy()
+        if sys.byteorder != "little" or np_arr.dtype.byteorder == ">":
+            np_arr = np_arr.astype("<i4")
+        return np_arr.tobytes()
+    if (
+        hasattr(token_ids, "dtype")
+        and hasattr(token_ids, "tobytes")
+        and not isinstance(token_ids, (bytes, bytearray))
+    ):
+        np_arr = token_ids.reshape(-1).astype("<i4", copy=False)
+        return np_arr.tobytes(order="C")
+    if array.array("i").itemsize == 4:
+        arr = array.array("i", token_ids)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return arr.tobytes()
+    seq = list(token_ids)
+    return struct.pack(f"<{len(seq)}i", *seq)
+
+
+def _encode_token_ids_into_pb(
+    pb: Any,
+    token_ids: Any,
+    threshold: int = TOKEN_IDS_BYTES_THRESHOLD,
+) -> None:
+    """Populate token_ids_bytes for large sequences (>= threshold) or repeated token_ids."""
+    if hasattr(token_ids, "numel") and callable(token_ids.numel):
+        num_tokens = int(token_ids.numel())
+        if (
+            num_tokens >= threshold
+            and hasattr(token_ids, "detach")
+            and hasattr(token_ids, "numpy")
+        ):
+            pb.token_ids_bytes = _pack_token_ids_bytes(token_ids)
+            return
+        flat_list = token_ids.reshape(-1).tolist()
+        if len(flat_list) >= threshold:
+            pb.token_ids_bytes = _pack_token_ids_bytes(flat_list)
+        else:
+            pb.token_ids.extend(flat_list)
+        return
+
+    if isinstance(token_ids, (list, tuple)):
+        if len(token_ids) >= threshold:
+            pb.token_ids_bytes = _pack_token_ids_bytes(token_ids)
+        else:
+            pb.token_ids.extend(token_ids)
+        return
+
+    seq = list(token_ids)
+    if len(seq) >= threshold:
+        pb.token_ids_bytes = _pack_token_ids_bytes(seq)
+    else:
+        pb.token_ids.extend(seq)
+
+
 def trans_input(input_py: GenerateInput):
     input_pb = GenerateInputPB()
     input_pb.request_id = input_py.request_id
@@ -712,12 +780,34 @@ def trans_input(input_py: GenerateInput):
     )
     expansion = input_py.mm_token_expansion
     if expansion is not None:
-        input_pb.token_ids.extend(expansion.token_ids)
+        _encode_token_ids_into_pb(input_pb, expansion.token_ids)
         input_pb.multimodal_token_layout.SetInParent()
         for offset, length in expansion.spans:
             input_pb.multimodal_token_layout.spans.add(offset=offset, length=length)
     else:
-        input_pb.token_ids.extend(input_py.token_ids.reshape(-1).tolist())
+        raw_tokens = input_py.token_ids
+        if (
+            hasattr(raw_tokens, "numel")
+            and callable(raw_tokens.numel)
+            and int(raw_tokens.numel()) >= TOKEN_IDS_BYTES_THRESHOLD
+            and hasattr(raw_tokens, "detach")
+            and hasattr(raw_tokens, "numpy")
+        ):
+            input_pb.token_ids_bytes = _pack_token_ids_bytes(raw_tokens)
+        elif isinstance(input_py, GenerateInput):
+            token_ids_list = input_py.get_token_ids_list()
+            try:
+                _encode_token_ids_into_pb(input_pb, token_ids_list)
+            except TypeError:
+                _encode_token_ids_into_pb(input_pb, raw_tokens.reshape(-1).tolist())
+        elif (
+            hasattr(raw_tokens, "numel")
+            and hasattr(raw_tokens, "detach")
+            and hasattr(raw_tokens, "numpy")
+        ):
+            _encode_token_ids_into_pb(input_pb, raw_tokens)
+        else:
+            _encode_token_ids_into_pb(input_pb, raw_tokens.reshape(-1).tolist())
     prepared = getattr(input_py, "v41_inputs", None)
     if prepared is not None:
         typed = input_pb.v41_inputs
@@ -2292,6 +2382,98 @@ class ModelRpcClient(object):
                     f"greennet verdict unavailable: {e.code()}: {e.details()}",
                 )
             break
+
+    async def prefetch_cache(
+        self,
+        token_ids: Any,
+        ttl_ms: int = 5000,
+        request_id: int = 0,
+        lora_id: str = "",
+        target_addresses: Optional[list[str]] = None,
+        timeout_s: float = 2.0,
+    ) -> Dict[str, Any]:
+        """Send non-blocking unary PrefetchCache RPC to target backend workers."""
+        addresses = (
+            [addr for addr in target_addresses if addr]
+            if target_addresses is not None
+            else [addr for addr in self._addresses if addr]
+        )
+        if not addresses:
+            return {
+                "status": "error",
+                "error": "No backend address available for prefetch_cache",
+                "matched_blocks": 0,
+                "loading_blocks": 0,
+                "total_blocks": 0,
+                "applied_ttl_ms": 0,
+                "results": [],
+            }
+
+        request_pb = PrefetchCacheRequestPB(
+            request_id=int(request_id or 0),
+            ttl_ms=int(ttl_ms),
+            lora_id=lora_id or "",
+        )
+        _encode_token_ids_into_pb(request_pb, token_ids)
+
+        status_map = {
+            PrefetchCacheStatusPB.PREFETCH_STATUS_OK: "ok",
+            PrefetchCacheStatusPB.PREFETCH_STATUS_UNSUPPORTED: "unsupported",
+            PrefetchCacheStatusPB.PREFETCH_STATUS_INVALID_ARGUMENT: "invalid_argument",
+            PrefetchCacheStatusPB.PREFETCH_STATUS_ERROR: "error",
+        }
+
+        async def _send_one(address: str) -> Dict[str, Any]:
+            try:
+                channel = await self._channel_pool.get(address)
+                stub = RpcServiceStub(channel)
+                resp = await stub.PrefetchCache(request_pb, timeout=timeout_s)
+                return {
+                    "address": address,
+                    "status": status_map.get(resp.status, "error"),
+                    "matched_blocks": int(resp.matched_blocks),
+                    "loading_blocks": int(resp.loading_blocks),
+                    "total_blocks": int(resp.total_blocks),
+                    "applied_ttl_ms": int(resp.applied_ttl_ms),
+                    "error": resp.error_message,
+                }
+            except grpc.RpcError as exc:
+                code = exc.code()
+                status_str = (
+                    "timeout"
+                    if code == StatusCode.DEADLINE_EXCEEDED
+                    else (
+                        "invalid_argument"
+                        if code == StatusCode.INVALID_ARGUMENT
+                        else "error"
+                    )
+                )
+                return {
+                    "address": address,
+                    "status": status_str,
+                    "grpc_code": str(code),
+                    "error": exc.details() or str(exc),
+                    "matched_blocks": 0,
+                    "loading_blocks": 0,
+                    "total_blocks": 0,
+                    "applied_ttl_ms": 0,
+                }
+            except Exception as exc:
+                return {
+                    "address": address,
+                    "status": "error",
+                    "error": str(exc),
+                    "matched_blocks": 0,
+                    "loading_blocks": 0,
+                    "total_blocks": 0,
+                    "applied_ttl_ms": 0,
+                }
+
+        results = await asyncio.gather(*(_send_one(addr) for addr in addresses))
+        merged = dict(results[0])
+        merged["results"] = results
+        merged["dp_size"] = len(results)
+        return merged
 
     async def batch_enqueue(
         self, inputs: list[GenerateInput]

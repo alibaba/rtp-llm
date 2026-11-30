@@ -90,3 +90,24 @@ py_test(
         "//rtp_llm:testlib",
     ],
 )
+
+py_test(
+    name = "frontend_prefetch_test",
+    srcs = ["frontend_prefetch_test.py"],
+    deps = [
+        "//rtp_llm:fastapi",
+        "//rtp_llm:frontend",
+        "//rtp_llm:testlib",
+        "//rtp_llm:uvicorn",
+        "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_py_proto",
+    ],
+)
+
+py_test(
+    name = "gunzip_request_middleware_test",
+    srcs = ["gunzip_request_middleware_test.py"],
+    deps = [
+        "//rtp_llm:frontend",
+        "//rtp_llm:testlib",
+    ],
+)

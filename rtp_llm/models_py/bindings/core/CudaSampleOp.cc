@@ -441,7 +441,7 @@ static GreedyOutput flashinferSampleGreedy(const GreedyParams& params, const tor
 }
 
 GreedyOutput sampleGreedy(const GreedyParams& params) {
-    auto device_tokens = params.token_ids.to(torch::kCUDA, true);
+    auto device_tokens = params.token_ids.is_cuda() ? params.token_ids : params.token_ids.to(torch::kCUDA, true);
     // Compact output staging depends only on the token buffer layout. Build
     // transposed history lazily when a repetition/presence/frequency penalty consumes it.
     auto transposed_tokens =
@@ -474,12 +474,22 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     auto         samples_t = transposed_tokens.defined() ? transposed_tokens.select(0, transposed_tokens.size(0) - 1) :
                                                            device_tokens.select(1, device_tokens.size(1) - 1).contiguous();
     GreedyOutput output;
-    // fast path for topk = 1
-    // TODO: Support output_all_probs and cum_log_probs in this fast path.
-    auto top_k_ptr = params.top_k.data_ptr<int32_t>();
-    if (std::all_of(top_k_ptr, top_k_ptr + batch_size, [&](auto t) { return t == 1; })
-        && !params.output_all_probs.has_value() && !params.cum_log_probs.has_value()) {
-        samples_t.copy_(torch::argmax(params.logits, -1, /*keepdim=*/false), true);
+    // fast path for topk = 1 (and pure-greedy do_sample=false one-hot output_all_probs)
+    auto       top_k_ptr     = params.top_k.data_ptr<int32_t>();
+    const bool all_top_k_one = std::all_of(top_k_ptr, top_k_ptr + batch_size, [&](auto t) { return t == 1; });
+    const bool can_write_one_hot_probs =
+        !params.output_all_probs.has_value()
+        || (!need_do_sample && !params.return_original_all_probs && params.output_all_probs.value().defined()
+            && params.output_all_probs.value().size(0) == batch_size
+            && params.output_all_probs.value().size(1) == params.logits.size(1));
+    if (all_top_k_one && can_write_one_hot_probs && !params.cum_log_probs.has_value()) {
+        auto selected_tokens = torch::argmax(params.logits, -1, /*keepdim=*/false);
+        samples_t.copy_(selected_tokens, true);
+        if (params.output_all_probs.has_value()) {
+            auto out_probs = params.output_all_probs.value();
+            out_probs.zero_();
+            out_probs.scatter_(1, selected_tokens.unsqueeze(1), 1.0f);
+        }
     } else {
         output = flashinferSampleGreedy(params, samples_t);
     }

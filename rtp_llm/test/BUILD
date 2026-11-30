@@ -511,6 +511,13 @@ py_test(
 )
 
 py_test(
+    name = "qwen35_prefix_cache_test",
+    srcs = ["qwen35_prefix_cache_test.py"],
+    env = {"GPU_COUNT": "0"},
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "draft_model_loading_test",
     srcs = ["draft_model_loading_test.py"],
     deps = [

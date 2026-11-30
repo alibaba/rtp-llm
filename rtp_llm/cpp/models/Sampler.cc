@@ -130,7 +130,9 @@ SamplerOutput Sampler::forward(const SamplerInputs& inputs) {
     auto inputs_token_ids_cuda = inputs.token_ids.to(torch::kCUDA);
 #else
     torch::Tensor inputs_token_ids_cuda;
-    {
+    if (inputs.token_ids.is_cuda()) {
+        inputs_token_ids_cuda = inputs.token_ids;
+    } else {
         auto main_stream     = cuda_graph::graphGetCurrentStream();
         auto copy_done_event = cuda_graph::makeGraphEvent();
         {

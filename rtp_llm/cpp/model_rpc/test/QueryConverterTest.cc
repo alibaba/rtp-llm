@@ -908,4 +908,79 @@ TEST_F(QueryConverterTest, CompactTerminalMatchesLegacyProtocolIncludingAuxAndSc
     }
 }
 
+TEST_F(QueryConverterTest, TokenIdsBytesRoundTrip64K) {
+    constexpr size_t kNumTokens = 65536;
+    std::vector<int32_t> expected_tokens(kNumTokens);
+    for (size_t i = 0; i < kNumTokens; ++i) {
+        expected_tokens[i] = static_cast<int32_t>((i * 131 + 7) % 151936);
+    }
+
+    GenerateInputPB request;
+    request.set_request_id(1001);
+    QueryConverter::encodeTokenIds(expected_tokens.data(),
+                                   expected_tokens.size(),
+                                   request.mutable_token_ids(),
+                                   request.mutable_token_ids_bytes());
+    EXPECT_EQ(request.token_ids_size(), 0);
+    EXPECT_EQ(request.token_ids_bytes().size(), kNumTokens * sizeof(int32_t));
+
+    GenerateInputPB wire;
+    ASSERT_TRUE(wire.ParseFromString(request.SerializeAsString()));
+    auto generate_input = QueryConverter::transQuery(&wire);
+    ASSERT_EQ(generate_input->input_ids.scalar_type(), torch::kInt32);
+    ASSERT_EQ(generate_input->input_ids.numel(), static_cast<int64_t>(kNumTokens));
+    const auto* decoded_ptr = generate_input->input_ids.data_ptr<int32_t>();
+    for (size_t i = 0; i < kNumTokens; ++i) {
+        ASSERT_EQ(decoded_ptr[i], expected_tokens[i]) << "mismatch at i=" << i;
+    }
+}
+
+TEST_F(QueryConverterTest, TokenIdsBytesLegacyFallbackAndPrecedence) {
+    GenerateInputPB legacy;
+    legacy.add_token_ids(11);
+    legacy.add_token_ids(22);
+    legacy.add_token_ids(33);
+    auto legacy_input = QueryConverter::transQuery(&legacy);
+    ASSERT_EQ(legacy_input->input_ids.numel(), 3);
+    EXPECT_EQ(legacy_input->input_ids.data_ptr<int32_t>()[0], 11);
+    EXPECT_EQ(legacy_input->input_ids.data_ptr<int32_t>()[1], 22);
+    EXPECT_EQ(legacy_input->input_ids.data_ptr<int32_t>()[2], 33);
+
+    // When token_ids_bytes is populated, it takes precedence over repeated token_ids.
+    GenerateInputPB binary_wins;
+    binary_wins.add_token_ids(999);
+    const std::array<int32_t, 2> raw_tokens{42, 84};
+    QueryConverter::encodeTokenIds(raw_tokens.data(),
+                                   raw_tokens.size(),
+                                   nullptr,
+                                   binary_wins.mutable_token_ids_bytes(),
+                                   /*binary_threshold=*/1);
+    auto binary_input = QueryConverter::transQuery(&binary_wins);
+    ASSERT_EQ(binary_input->input_ids.numel(), 2);
+    EXPECT_EQ(binary_input->input_ids.data_ptr<int32_t>()[0], 42);
+    EXPECT_EQ(binary_input->input_ids.data_ptr<int32_t>()[1], 84);
+}
+
+TEST_F(QueryConverterTest, TokenIdsBytesMalformedLengthRejected) {
+    GenerateInputPB malformed;
+    malformed.set_token_ids_bytes("12345");
+    EXPECT_THROW(QueryConverter::transQuery(&malformed), std::invalid_argument);
+}
+
+TEST_F(QueryConverterTest, EncodeTokenIdsThresholdSplit) {
+    GenerateInputPB small_pb;
+    std::vector<int32_t> small_tokens(1023, 7);
+    QueryConverter::encodeTokenIds(
+        small_tokens.data(), small_tokens.size(), small_pb.mutable_token_ids(), small_pb.mutable_token_ids_bytes());
+    EXPECT_EQ(small_pb.token_ids_size(), 1023);
+    EXPECT_TRUE(small_pb.token_ids_bytes().empty());
+
+    GenerateInputPB large_pb;
+    std::vector<int32_t> large_tokens(1024, 9);
+    QueryConverter::encodeTokenIds(
+        large_tokens.data(), large_tokens.size(), large_pb.mutable_token_ids(), large_pb.mutable_token_ids_bytes());
+    EXPECT_EQ(large_pb.token_ids_size(), 0);
+    EXPECT_EQ(large_pb.token_ids_bytes().size(), 1024u * sizeof(int32_t));
+}
+
 }  // namespace rtp_llm

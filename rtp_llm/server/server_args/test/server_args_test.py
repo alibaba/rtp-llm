@@ -13,7 +13,14 @@ from unittest.mock import patch
 from rtp_llm.config.collective_config import CollectiveConfig
 from rtp_llm.config.engine_config import EngineConfig
 from rtp_llm.config.test.kv_cache_event_test_values import KV_CACHE_EVENT_ENV_CASES
-from rtp_llm.ops import CPAllGatherImpl, HWKernelConfig, RoleType, RuntimeConfig, TaskType
+from rtp_llm.ops import (
+    CPAllGatherImpl,
+    HWKernelConfig,
+    ParallelismConfig,
+    RoleType,
+    RuntimeConfig,
+    TaskType,
+)
 from rtp_llm.server.server_args.util import str2_cp_all_gather_impl
 from rtp_llm.utils import backend_registry
 from rtp_llm.utils.backend_registry import register_backend_hook
@@ -175,6 +182,119 @@ class AllReduceArgumentsTest(TestCase):
         with patch.dict(os.environ, {}, clear=True), patch("sys.stderr", io.StringIO()):
             with self.assertRaises(SystemExit):
                 server_args.setup_args(["--all_reduce_backend", "invalid"])
+
+    def test_flashinfer_backend_cli_env_and_topology_validation(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(
+            os.environ,
+            {
+                "RTP_LLM_ALL_REDUCE_BACKEND": "flashinfer",
+                "TP_SIZE": "4",
+                "WORLD_SIZE": "4",
+                "LOCAL_WORLD_SIZE": "4",
+            },
+            clear=True,
+        ):
+            env_configs = server_args.setup_args([])
+            self.assertEqual(env_configs.all_reduce_backend, "flashinfer")
+            self.assertEqual(
+                EngineConfig.create(env_configs).collective_config,
+                CollectiveConfig("flashinfer", None),
+            )
+
+            cli_configs = server_args.setup_args(["--all_reduce_backend", "flashinfer"])
+            self.assertEqual(cli_configs.all_reduce_backend, "flashinfer")
+            self.assertEqual(
+                EngineConfig.create(cli_configs).collective_config,
+                CollectiveConfig("flashinfer", None),
+            )
+
+        policy = CollectiveConfig("flashinfer", None)
+        for valid_kwargs in (
+            {
+                "tp_size": 2,
+                "world_size": 2,
+                "local_world_size": 2,
+                "dp_size": 1,
+                "pp_size": 1,
+            },
+            {
+                "tp_size": 4,
+                "world_size": 4,
+                "local_world_size": 4,
+                "dp_size": 1,
+                "pp_size": 1,
+            },
+            {
+                "tp_size": 8,
+                "world_size": 8,
+                "local_world_size": 8,
+                "dp_size": 1,
+                "pp_size": 1,
+            },
+            {
+                "tp_size": 4,
+                "world_size": 8,
+                "local_world_size": 8,
+                "dp_size": 2,
+                "pp_size": 1,
+            },
+            {
+                "tp_size": 4,
+                "world_size": 8,
+                "local_world_size": 4,
+                "dp_size": 2,
+                "pp_size": 1,
+            },
+        ):
+            with self.subTest(valid_kwargs=valid_kwargs):
+                pc = ParallelismConfig()
+                for attr, val in valid_kwargs.items():
+                    setattr(pc, attr, val)
+                policy.validate_topology(pc)
+
+        for bad_kwargs in (
+            {
+                "tp_size": 1,
+                "world_size": 1,
+                "local_world_size": 1,
+                "dp_size": 1,
+                "pp_size": 1,
+            },
+            {
+                "tp_size": 4,
+                "world_size": 8,
+                "local_world_size": 6,
+                "dp_size": 2,
+                "pp_size": 1,
+            },
+            {
+                "tp_size": 4,
+                "world_size": 8,
+                "local_world_size": 4,
+                "dp_size": 1,
+                "pp_size": 2,
+            },
+            {
+                "tp_size": 4,
+                "world_size": 4,
+                "local_world_size": 2,
+                "dp_size": 1,
+                "pp_size": 1,
+            },
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                pc = ParallelismConfig()
+                for attr, val in bad_kwargs.items():
+                    setattr(pc, attr, val)
+                with self.assertRaisesRegex(ValueError, "flashinfer requires"):
+                    policy.validate_topology(pc)
+
+        with self.assertRaisesRegex(
+            ValueError, "large-prefill requires auto or sm120_ipc"
+        ):
+            CollectiveConfig("flashinfer", True)
 
 
 class PipelinePartitionArgumentsTest(TestCase):
@@ -1084,6 +1204,22 @@ class DecodeGraphCapacityArgumentsTest(TestCase):
         for value in ("0", "1,-1", "1,0", "abc", "1,", "2147483647"):
             with self.subTest(value=value), self.assertRaises(SystemExit):
                 self.create_engine(["--decode_capture_config", value])
+            with self.subTest(seq_len_value=value), self.assertRaises(SystemExit):
+                self.create_engine(["--decode_capture_seq_len_buckets", value])
+
+    def test_decode_capture_seq_len_buckets_cli_and_env(self):
+        cfg = self.create_engine(
+            ["--decode_capture_seq_len_buckets", "32768,8192,32768"]
+        )
+        self.assertEqual(
+            cfg.hw_kernel_config.decode_capture_seq_len_buckets, [8192, 32768]
+        )
+        cfg_env = self.create_engine(
+            [], {"DECODE_CAPTURE_SEQ_LEN_BUCKETS": "131072,16384"}
+        )
+        self.assertEqual(
+            cfg_env.hw_kernel_config.decode_capture_seq_len_buckets, [16384, 131072]
+        )
 
     def test_decode_capacity_option_remains_removed(self):
         with self.assertRaises(SystemExit):
@@ -1396,6 +1532,7 @@ class ServerArgsSetTest(TestCase):
         os.environ["MAX_BATCH_KV_LEN"] = "16384"
         os.environ["CP_FORCE_SINGLE_PREFILL"] = "0"
         os.environ["PREFILL_CHUNK_SIZE"] = "256"
+        os.environ["ADAPTIVE_PREFILL_CHUNK_SIZE"] = "0"
         os.environ["WARM_UP"] = "1"
         os.environ["MAX_SEQ_LEN"] = "4096"
         os.environ["REMOTE_JIT_DIR"] = "dfs://bucket/jit/cache"
@@ -1463,6 +1600,10 @@ class ServerArgsSetTest(TestCase):
             256,
         )
         self.assertEqual(
+            py_env_configs.runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size,
+            False,
+        )
+        self.assertEqual(
             py_env_configs.runtime_config.fifo_scheduler_config.cp_force_single_prefill,
             False,
         )
@@ -1476,6 +1617,7 @@ class ServerArgsSetTest(TestCase):
             16384,
         )
         self.assertEqual(restored_fifo_config.max_batch_kv_len, 16384)
+        self.assertEqual(restored_fifo_config.adaptive_prefill_chunk_size, False)
         # Old pickles carry only the two original slots; every field added later
         # must fall back to its default instead of raising.
         fifo_config_type = type(py_env_configs.runtime_config.fifo_scheduler_config)
@@ -1485,25 +1627,31 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(legacy_fifo_config.max_batch_tokens_size, 8192)
         self.assertEqual(legacy_fifo_config.max_inited_kv_cache_streams, 0)
         self.assertEqual(legacy_fifo_config.max_batch_tokens_without_cache, 0)
+        self.assertEqual(legacy_fifo_config.adaptive_prefill_chunk_size, True)
         seven_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
         seven_slot_fifo_config.__setstate__((32, 8192, "ratio", "2", False, 16, 2048))
         self.assertEqual(seven_slot_fifo_config.max_batch_tokens_without_cache, 2048)
         self.assertEqual(seven_slot_fifo_config.prefill_chunk_size, 0)
         self.assertEqual(seven_slot_fifo_config.max_batch_kv_len, 0)
+        self.assertEqual(seven_slot_fifo_config.adaptive_prefill_chunk_size, True)
         eight_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
         eight_slot_fifo_config.__setstate__(
             (32, 8192, "ratio", "2", False, 16, 2048, 256)
         )
         self.assertEqual(eight_slot_fifo_config.prefill_chunk_size, 256)
         self.assertEqual(eight_slot_fifo_config.max_batch_kv_len, 0)
+        self.assertEqual(eight_slot_fifo_config.adaptive_prefill_chunk_size, True)
 
         for single_prefill in (False, True):
-            current_fifo_config = fifo_config_type()
-            current_fifo_config.force_single_prefill = single_prefill
-            current_fifo_config.max_batch_kv_len = 16384
-            restored = pickle.loads(pickle.dumps(current_fifo_config))
-            self.assertEqual(restored.force_single_prefill, single_prefill)
-            self.assertEqual(restored.max_batch_kv_len, 16384)
+            for adaptive_chunk in (False, True):
+                current_fifo_config = fifo_config_type()
+                current_fifo_config.force_single_prefill = single_prefill
+                current_fifo_config.max_batch_kv_len = 16384
+                current_fifo_config.adaptive_prefill_chunk_size = adaptive_chunk
+                restored = pickle.loads(pickle.dumps(current_fifo_config))
+                self.assertEqual(restored.force_single_prefill, single_prefill)
+                self.assertEqual(restored.max_batch_kv_len, 16384)
+                self.assertEqual(restored.adaptive_prefill_chunk_size, adaptive_chunk)
         for slot, single_prefill, kv_limit in (
             (False, False, 0),
             (True, True, 0),
@@ -1518,6 +1666,14 @@ class ServerArgsSetTest(TestCase):
                 )
                 self.assertEqual(restored.force_single_prefill, single_prefill)
                 self.assertEqual(restored.max_batch_kv_len, kv_limit)
+                self.assertEqual(restored.adaptive_prefill_chunk_size, True)
+        ten_slot_fifo_config = fifo_config_type.__new__(fifo_config_type)
+        ten_slot_fifo_config.__setstate__(
+            (32, 8192, "ratio", "2", False, 16, 2048, 256, True, 16384)
+        )
+        self.assertEqual(ten_slot_fifo_config.force_single_prefill, True)
+        self.assertEqual(ten_slot_fifo_config.max_batch_kv_len, 16384)
+        self.assertEqual(ten_slot_fifo_config.adaptive_prefill_chunk_size, True)
 
         # Verify frontend and DashSc pre-stop windows are configured independently.
         self.assertEqual(
@@ -1601,6 +1757,8 @@ class ServerArgsSetTest(TestCase):
             "32768",
             "--prefill_chunk_size",
             "512",
+            "--adaptive_prefill_chunk_size",
+            "false",
             "--cp_force_single_prefill",
             "false",
             "--max_inited_kv_cache_streams",
@@ -1665,6 +1823,10 @@ class ServerArgsSetTest(TestCase):
         self.assertEqual(
             py_env_configs.runtime_config.fifo_scheduler_config.prefill_chunk_size,
             512,
+        )
+        self.assertEqual(
+            py_env_configs.runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size,
+            False,
         )
         self.assertEqual(
             py_env_configs.runtime_config.fifo_scheduler_config.cp_force_single_prefill,
@@ -2939,6 +3101,29 @@ class CacheStoreArgumentsTest(TestCase):
         self.assertEqual(config.p2p_transfer_not_done_resource_hold_ms, 10000)
         self.assertEqual(config.p2p_lease_query_timeout_ms, 500)
 
+    def test_cuda_ipc_defaults_env_and_cli_overrides(self):
+        default_cfg = self.parse_config([], {})
+        self.assertFalse(default_cfg.cache_store_cuda_ipc_mode)
+
+        env_cfg = self.parse_config(
+            [],
+            {
+                "CACHE_STORE_CUDA_IPC_MODE": "1",
+            },
+        )
+        self.assertTrue(env_cfg.cache_store_cuda_ipc_mode)
+
+        cli_cfg = self.parse_config(
+            [
+                "--cache_store_cuda_ipc_mode",
+                "0",
+            ],
+            {
+                "CACHE_STORE_CUDA_IPC_MODE": "1",
+            },
+        )
+        self.assertFalse(cli_cfg.cache_store_cuda_ipc_mode)
+
 
 class ResidentWeightsArgsTest(TestCase):
     """--resident_weights_mode / --verify_resident_weights bind to the nested
@@ -3075,6 +3260,176 @@ class ResidentWeightsArgsTest(TestCase):
         ).resident_weights_config
         with self.assertRaises(ValueError):
             bad_min_gb.store_host_reserve()
+
+
+class QuantizeLmHeadFp8ArgumentsTest(TestCase):
+    def test_default_env_cli_and_model_config_propagation(self):
+        from rtp_llm.config.model_args import ModelArgs
+        from rtp_llm.config.model_config import ModelConfig, build_model_config
+        from rtp_llm.config.py_config_modules import (
+            EmbeddingConfig,
+            KVCacheConfig,
+            ProfilingDebugLoggingConfig,
+            QuantizationConfig,
+            VitConfig,
+        )
+        from rtp_llm.ops import DataType
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            default_cfg = setup_args([])
+            self.assertFalse(default_cfg.quantization_config.quantize_lm_head_fp8)
+            self.assertIn(
+                "quantize_lm_head_fp8: False",
+                default_cfg.quantization_config.to_string(),
+            )
+
+        with patch.dict(os.environ, {"QUANTIZE_LM_HEAD_FP8": "1"}, clear=True):
+            env_cfg = setup_args([])
+            self.assertTrue(env_cfg.quantization_config.quantize_lm_head_fp8)
+
+            cli_off_cfg = setup_args(["--quantize_lm_head_fp8", "0"])
+            self.assertFalse(cli_off_cfg.quantization_config.quantize_lm_head_fp8)
+
+        with patch.dict(os.environ, {}, clear=True):
+            cli_on_cfg = setup_args(["--quantize_lm_head_fp8", "1"])
+            self.assertTrue(cli_on_cfg.quantization_config.quantize_lm_head_fp8)
+
+        base_cpp = ModelConfig()
+        self.assertFalse(base_cpp.quantize_lm_head_fp8)
+        self.assertTrue(base_cpp.enable_fp32_lm_head)
+
+        for flag_val, fp32_val in ((False, True), (True, False), (True, True)):
+            with (
+                self.subTest(flag_val=flag_val, fp32_val=fp32_val),
+                patch.object(ModelConfig, "init_precision_config"),
+                patch(
+                    "rtp_llm.config.model_config.get_task_type_from_ckpt_path",
+                    return_value=TaskType.LANGUAGE_MODEL,
+                ),
+                patch(
+                    "rtp_llm.config.model_config.resolve_ssm_state_dtype",
+                    return_value=DataType.TYPE_BF16,
+                ),
+            ):
+                mc = ModelConfig()
+                mc.num_layers = 1
+                mc.hidden_size = 64
+                ma = ModelArgs()
+                ma.enable_fp32_lm_head = fp32_val
+                qc = QuantizationConfig()
+                qc.quantize_lm_head_fp8 = flag_val
+                build_model_config(
+                    model_config=mc,
+                    model_args=ma,
+                    kv_cache_config=KVCacheConfig(),
+                    profiling_debug_logging_config=ProfilingDebugLoggingConfig(),
+                    embedding_config=EmbeddingConfig(),
+                    quantization_config=qc,
+                    vit_config=VitConfig(),
+                )
+                self.assertEqual(mc.quantize_lm_head_fp8, flag_val)
+                self.assertEqual(mc.enable_fp32_lm_head, fp32_val)
+
+
+class SpeculativeDecodingNewFlagsArgumentsTest(TestCase):
+    def test_defaults_env_and_cli_overrides(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            defaults = setup_args([])
+            self.assertEqual(defaults.sp_config.dynamic_k_schedule, "")
+            self.assertTrue(defaults.sp_config.enable_merged_verify_draft_graph)
+
+        env = {
+            "SP_DYNAMIC_K_SCHEDULE": "4:8,8:4",
+            "ENABLE_MERGED_VERIFY_DRAFT_GRAPH": "0",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            env_cfg = setup_args([])
+            self.assertEqual(env_cfg.sp_config.dynamic_k_schedule, "4:8,8:4")
+            self.assertFalse(env_cfg.sp_config.enable_merged_verify_draft_graph)
+
+            cli_cfg = setup_args(
+                [
+                    "--sp_dynamic_k_schedule",
+                    "2:6",
+                    "--enable_merged_verify_draft_graph",
+                    "1",
+                ]
+            )
+            self.assertEqual(cli_cfg.sp_config.dynamic_k_schedule, "2:6")
+            self.assertTrue(cli_cfg.sp_config.enable_merged_verify_draft_graph)
+
+    def test_sys_argv_and_dynamic_k_schedule_cli_reset(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with (
+            patch.dict(os.environ, {"SP_DYNAMIC_K_SCHEDULE": "4:8,8:4"}, clear=True),
+            patch.object(sys, "argv", ["prog", "--sp_dynamic_k_schedule", ""]),
+        ):
+            cfg = setup_args()
+            self.assertEqual(cfg.sp_config.dynamic_k_schedule, "")
+
+
+class RuntimeOptimizationArgumentsTest(TestCase):
+    def test_defaults_env_and_cli_overrides(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            defaults = setup_args([])
+            self.assertFalse(defaults.fmha_config.enable_sm90_fp8_prefill)
+            self.assertFalse(defaults.vit_config.enable_vit_fp8)
+            self.assertIsNone(defaults.vit_config.enable_vit_tp_dp)
+
+        env = {
+            "RTP_LLM_SM90_FMHA_FP8_PREFILL": "1",
+            "RTP_LLM_VIT_FP8": "1",
+            "RTP_LLM_VIT_TP_DP": "0",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            env_cfg = setup_args([])
+            self.assertTrue(env_cfg.fmha_config.enable_sm90_fp8_prefill)
+            self.assertTrue(env_cfg.vit_config.enable_vit_fp8)
+            self.assertFalse(env_cfg.vit_config.enable_vit_tp_dp)
+
+            cli_cfg = setup_args(
+                [
+                    "--enable_sm90_fp8_prefill",
+                    "0",
+                    "--enable_vit_fp8",
+                    "0",
+                    "--enable_vit_tp_dp",
+                    "1",
+                ]
+            )
+            self.assertFalse(cli_cfg.fmha_config.enable_sm90_fp8_prefill)
+            self.assertFalse(cli_cfg.vit_config.enable_vit_fp8)
+            self.assertTrue(cli_cfg.vit_config.enable_vit_tp_dp)
+
+    def test_sys_argv_no_explicit_args(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "prog",
+                    "--enable_sm90_fp8_prefill",
+                    "1",
+                    "--enable_vit_fp8",
+                    "1",
+                    "--enable_vit_tp_dp",
+                    "0",
+                ],
+            ),
+        ):
+            cfg = setup_args()
+            self.assertTrue(cfg.fmha_config.enable_sm90_fp8_prefill)
+            self.assertTrue(cfg.vit_config.enable_vit_fp8)
+            self.assertFalse(cfg.vit_config.enable_vit_tp_dp)
 
 
 if __name__ == "__main__":

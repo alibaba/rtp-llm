@@ -5,6 +5,7 @@
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.grpc.pb.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 #include "rtp_llm/cpp/cache/connector/p2p/LayerCacheBuffer.h"
+#include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorResourceStore.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include <grpc++/grpc++.h>
@@ -44,6 +45,7 @@ struct P2PSideChannelPayload {
     int64_t                             frontend_context_token_num_with_cache       = 0;
     int64_t                             frontend_context_execute_time_us            = 0;
     int64_t                             frontend_context_execute_time_with_cache_us = 0;
+    std::vector<P2PCudaIpcPoolHandle>   peer_ipc_pool_handles;
     bool                 has_data = false;
 };
 
@@ -130,11 +132,12 @@ public:
                                  int64_t                                request_deadline_ms,
                                  int64_t                                transfer_deadline_ms,
                                  int64_t                                load_timeout_ms,
-                                 bool                                   no_transfer            = false,
-                                 uint64_t                               plan_digest            = 0,
-                                 const std::vector<int>&                active_route_ids       = {},
-                                 const std::string&                     decode_pipeline_layout = {},
-                                 const std::vector<PrefillRouteKeysPB>& prefill_route_keys     = {});
+                                 bool                                   no_transfer               = false,
+                                 uint64_t                               plan_digest               = 0,
+                                 const std::vector<int>&                active_route_ids          = {},
+                                 const std::string&                     decode_pipeline_layout    = {},
+                                 const std::vector<PrefillRouteKeysPB>& prefill_route_keys        = {},
+                                 bool                                   allow_missing_first_token = false);
 
 private:
     bool buildAndStartAsyncRpc(const std::shared_ptr<Result>&         result,
@@ -147,7 +150,8 @@ private:
                                uint64_t                               plan_digest,
                                const std::vector<int>&                active_route_ids,
                                const std::string&                     decode_pipeline_layout,
-                               const std::vector<PrefillRouteKeysPB>& prefill_route_keys);
+                               const std::vector<PrefillRouteKeysPB>& prefill_route_keys,
+                               bool                                   allow_missing_first_token = false);
 
     std::vector<std::string>    worker_addrs_;
     const int                   decode_tp_size_;

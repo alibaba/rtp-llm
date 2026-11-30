@@ -160,3 +160,56 @@ cc_test(
     exec_properties = {"gpu": "L20_CU13"},
     tags = ["L20_CU13"],
 )
+
+cc_test(
+    name = "p2p_connector_bidirectional_test",
+    srcs = [
+        "P2PConnectorBidirectionalTest.cc",
+        "main.cc",
+    ],
+    deps = [
+        ":mock_generate_stream",
+        "//rtp_llm/cpp/cache:coordinator_cache_manager",
+        "//rtp_llm/cpp/cache/connector/p2p:components",
+        "//rtp_llm/cpp/cache/connector/p2p:connector",
+        "//rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc:cuda_ipc_region_manager",
+        "//rtp_llm/cpp/cache/test:cache_config_test_utils",
+        "//rtp_llm/cpp/metrics:metrics",
+        "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_cc_proto",
+        "//rtp_llm/cpp/testing:device_test_utils",
+        "//rtp_llm/cpp/utils:time_util",
+        "@com_google_googletest//:gtest",
+    ] + device_impl_target() + select({
+        "//:using_cuda": ["//3rdparty:cuda_driver"],
+        "//conditions:default": [],
+    }),
+    copts = test_copts,
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)
+
+cc_binary(
+    name = "p2p_nvlink_benchmark",
+    srcs = [
+        "P2PNvlinkBenchmarkMain.cc",
+    ],
+    deps = [
+        ":mock_generate_stream",
+        "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/cache:coordinator_cache_manager",
+        "//rtp_llm/cpp/cache/connector/p2p:components",
+        "//rtp_llm/cpp/cache/connector/p2p:connector",
+        "//rtp_llm/cpp/cache/connector/p2p/transfer:backend_factory",
+        "//rtp_llm/cpp/cache/connector/p2p/transfer:basic_types",
+        "//rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc:cuda_ipc_backend",
+        "//rtp_llm/cpp/cache/test:cache_config_test_utils",
+        "//rtp_llm/cpp/metrics:metrics",
+        "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_cc_proto",
+        "//rtp_llm/cpp/utils:time_util",
+        "//rtp_llm/models_py/bindings/core:exec_ops_test_lib",
+    ] + device_impl_target() + select({
+        "//:using_cuda": ["//3rdparty:cuda_driver"],
+        "//conditions:default": [],
+    }),
+    copts = test_copts,
+)

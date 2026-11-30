@@ -74,8 +74,8 @@ std::shared_ptr<AsyncContext> P2PConnectorDecode::read(const KVCacheResourcePtr&
                                                        const std::shared_ptr<Meta>& meta,
                                                        int                          start_read_block_index,
                                                        int                          read_block_num) {
-    if (!meta || !resource || !meta->generateStream()) {
-        RTP_LLM_LOG_WARNING("asyncRead failed, meta, resource, or generate_stream is null");
+    if (!meta || !resource || (!meta->generateStream() && !meta->p2pRouting())) {
+        RTP_LLM_LOG_WARNING("asyncRead failed, meta, resource, or routing/generate_stream is null");
         return nullptr;
     }
 

@@ -194,3 +194,11 @@ def init_cache_store_group_args(parser, cache_store_config):
         default=10000,
         help="P2P Prefill 异步发送线程池的队列容量，必须大于 0。",
     )
+    cache_store_group.add_argument(
+        "--cache_store_cuda_ipc_mode",
+        env_name="CACHE_STORE_CUDA_IPC_MODE",
+        bind_to=(cache_store_config, "cache_store_cuda_ipc_mode"),
+        type=str2bool,
+        default=False,
+        help="控制 P2P cache store 在同机 NVLink/P2P 场景下是否启用 CUDA IPC 直传模式。",
+    )

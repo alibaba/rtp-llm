@@ -34,6 +34,20 @@ def _reuse_tail_blocks(value):
     return count
 
 
+def _linear_checkpoint_stride(value):
+    try:
+        stride = int(value)
+    except (TypeError, ValueError) as error:
+        raise argparse.ArgumentTypeError(
+            "linear_cache_checkpoint_stride must be an integer"
+        ) from error
+    if not 0 < stride <= 2147483647:
+        raise argparse.ArgumentTypeError(
+            "linear_cache_checkpoint_stride must be in [1, 2147483647]"
+        )
+    return stride
+
+
 def _pool_blocks(value):
     try:
         count = int(value)
@@ -236,6 +250,14 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         help="参与 reuse cache 的 Linear/SWA group 在 prefill 分配的尾部 block 数，至少保留该组 active_tail_blocks，再按实际 block 数截断；命中的复用状态单独保留；默认全保留。未参与复用的 group 和 decode 使用原有 active tail 策略。",
     )
     kv_cache_group.add_argument(
+        "--linear_cache_checkpoint_stride",
+        env_name="LINEAR_CACHE_CHECKPOINT_STRIDE",
+        bind_to=(kv_cache_config, "linear_cache_checkpoint_stride"),
+        type=_linear_checkpoint_stride,
+        default=1,
+        help="参与 reuse cache 的 Linear group 在 prefill 与前缀缓存中保留 checkpoint Linear 状态的 block 步长；默认 1（每个 block 均保留），设为 N 时每 N 个 block 保留 1 个 checkpoint，前缀命中会回退到最近的 checkpoint block。",
+    )
+    kv_cache_group.add_argument(
         "--linear_pool_blocks",
         env_name="LINEAR_POOL_BLOCKS",
         bind_to=(kv_cache_config, "linear_pool_blocks"),
@@ -272,7 +294,7 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         default="",
         help=(
             "按 cache group tag 设置 pool block 数量权重的 JSON 对象，权重为正整数；"
-            "例如 {\"full\":8,\"linear\":1}。权重表示 block 数量比例而非显存比例，"
+            '例如 {"full":8,"linear":1}。权重表示 block 数量比例而非显存比例，'
             "PP>1 时各 stage 只需包含本 stage 拥有的 tag，其余 tag 自动忽略；"
             "空字符串保持默认分配策略。"
         ),
@@ -282,11 +304,11 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         env_name="SSM_STATE_DTYPE",
         bind_to=(kv_cache_config, "ssm_state_dtype"),
         type=str,
-        choices=["auto", "bf16", "fp32"],
+        choices=["auto", "bf16", "fp16", "fp32"],
         default="auto",
         help=(
             "线性注意力 SSM state 的数据类型。默认 auto，优先采用模型配置；"
-            "模型未声明或 remote cache 需要连续共享池时使用 bf16，也可显式指定 fp32 或 bf16。"
+            "模型未声明或 remote cache 需要连续共享池时使用 bf16，也可显式指定 fp32、fp16 或 bf16。"
         ),
     )
     kv_cache_group.add_argument(

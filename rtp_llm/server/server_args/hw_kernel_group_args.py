@@ -185,7 +185,7 @@ def init_hw_kernel_group_args(parser, hw_kernel_config):
         "--all_reduce_backend",
         env_name="RTP_LLM_ALL_REDUCE_BACKEND",
         bind_to="all_reduce_backend",
-        choices=("auto", "nccl", "sm120_ipc", "sm120_p2p"),
+        choices=("auto", "nccl", "sm120_ipc", "sm120_p2p", "flashinfer"),
         default="auto",
         help="Automatically select a supported TP AllReduce backend, or override it.",
     )
@@ -274,6 +274,18 @@ def init_hw_kernel_group_args(parser, hw_kernel_config):
         help="Enable GLM5 CMP when model and hardware support it.",
     )
 
+    hw_kernel_group.add_argument(
+        "--decode_capture_seq_len_buckets",
+        env_name="DECODE_CAPTURE_SEQ_LEN_BUCKETS",
+        type=_parse_decode_capture_seq_len_buckets,
+        default="",
+        bind_to=(hw_kernel_config, "decode_capture_seq_len_buckets"),
+        help=(
+            "Optional decode/target-verify CUDA Graph context-length buckets, e.g., "
+            "'8192,32768,131072,262144'. Each bucket shrinks captured FMHA max_seq_len "
+            "and block-table width; max_seq_len is appended automatically if omitted."
+        ),
+    )
 
 def _parse_comma_separated_ints(
     config: str, config_name: str, item_name: str, raise_on_empty: bool = True
@@ -525,6 +537,16 @@ def _parse_generation_prefill_capture_config(config: str) -> List[int]:
     )
 
 
+def _parse_positive_int_bucket_list(config: str, label: str) -> List[int]:
+    if not config:
+        return []
+    config = config.strip()
+    if not config:
+        return []
+    buckets = [_positive_int(item.strip(), label) for item in config.split(",")]
+    return sorted(set(buckets))
+
+
 def _parse_decode_capture_config(config: str) -> List[int]:
     """
     Parse decode capture batch sizes configuration string.
@@ -538,16 +560,11 @@ def _parse_decode_capture_config(config: str) -> List[int]:
     Returns:
         List of positive integers (batch sizes), or empty list if config is empty
     """
-    if not config:
-        # Return empty list to use default logic
-        return []
+    return _parse_positive_int_bucket_list(config, "DECODE_CAPTURE_CONFIG bucket")
 
-    config = config.strip()
-    if not config:
-        return []
 
-    buckets = [
-        _positive_int(item.strip(), "DECODE_CAPTURE_CONFIG bucket")
-        for item in config.split(",")
-    ]
-    return sorted(set(buckets))
+def _parse_decode_capture_seq_len_buckets(config: str) -> List[int]:
+    """Parse decode capture sequence length buckets configuration string."""
+    return _parse_positive_int_bucket_list(
+        config, "DECODE_CAPTURE_SEQ_LEN_BUCKETS bucket"
+    )

@@ -152,7 +152,11 @@ public:
     size_t      availableTokensNum() const;
     size_t      totalBlocksNum() const;
     size_t      maxAvailableTokensNum() const;
-    KVCacheInfo getKVCacheInfo(int64_t latest_version, bool need_cache_keys) const;
+    KVCacheInfo         getKVCacheInfo(int64_t latest_version, bool need_cache_keys) const;
+    CachePrefetchResult prefetchCache(const int32_t*         token_ids,
+                                      size_t                 num_tokens,
+                                      int64_t                ttl_ms     = 0,
+                                      std::optional<int64_t> request_id = std::nullopt);
 
     // 系统资源管理
     void regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store = nullptr);

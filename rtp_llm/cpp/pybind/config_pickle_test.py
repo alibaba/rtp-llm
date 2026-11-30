@@ -2,12 +2,15 @@ import pickle
 import unittest
 
 from rtp_llm.ops import (
+    CacheStoreConfig,
+    FMHAConfig,
     GrammarConfig,
     HWKernelConfig,
     MoeConfig,
     PDSepConfig,
     RoleType,
     RuntimeConfig,
+    SpeculativeExecutionConfig,
 )
 
 
@@ -15,10 +18,12 @@ class DecodeGraphConfigPickleTest(unittest.TestCase):
     def test_capture_config_and_explicit_prefill_capacity_round_trip(self):
         config = HWKernelConfig()
         config.decode_capture_batch_sizes = [128, 2048, 256]
+        config.decode_capture_seq_len_buckets = [8192, 32768]
         config.generation_prefill_cuda_graph_max_requests = 3
         config.enable_decode_cascade_attention = True
         result = pickle.loads(pickle.dumps(config))
         self.assertEqual(result.decode_capture_batch_sizes, [128, 2048, 256])
+        self.assertEqual(result.decode_capture_seq_len_buckets, [8192, 32768])
         self.assertEqual(result.generation_prefill_cuda_graph_max_requests, 3)
         self.assertTrue(result.enable_decode_cascade_attention)
 
@@ -36,6 +41,7 @@ class DecodeGraphConfigPickleTest(unittest.TestCase):
             result.__setstate__(legacy)
             self.assertFalse(result.enable_decode_cascade_attention)
             self.assertEqual(result.decode_capture_batch_sizes, [])
+            self.assertEqual(result.decode_capture_seq_len_buckets, [])
             self.assertEqual(result.generation_prefill_cuda_graph_max_requests, 1)
         # The retired independent decode capacity is ignored when reading an
         # older in-flight bootstrap; the Cascade flag still round-trips.
@@ -44,6 +50,7 @@ class DecodeGraphConfigPickleTest(unittest.TestCase):
         result.__setstate__(previous)
         self.assertTrue(result.enable_decode_cascade_attention)
         self.assertEqual(result.decode_capture_batch_sizes, [])
+        self.assertEqual(result.decode_capture_seq_len_buckets, [])
 
 
 def _new_grammar_config():
@@ -154,11 +161,22 @@ class PDSepConfigPickleTest(unittest.TestCase):
         config = PDSepConfig()
         config.load_cache_timeout_ms = 118
         config.max_rpc_timeout_ms = 119
+        config.decode_linear_tail_only = True
+        config.cache_store_cuda_ipc_mode = True
 
         restored = pickle.loads(pickle.dumps(config))
 
         self.assertEqual(restored.load_cache_timeout_ms, 118)
         self.assertEqual(restored.max_rpc_timeout_ms, 119)
+        self.assertTrue(restored.decode_linear_tail_only)
+        self.assertTrue(restored.cache_store_cuda_ipc_mode)
+
+        state = config.__getstate__()
+        self.assertEqual(len(state), 14)
+        legacy = PDSepConfig.__new__(PDSepConfig)
+        legacy.__setstate__(state[:13])
+        self.assertTrue(legacy.decode_linear_tail_only)
+        self.assertFalse(legacy.cache_store_cuda_ipc_mode)
 
     def test_previous_nineteen_field_layout_preserves_active_fields(self):
         config = PDSepConfig()
@@ -166,7 +184,7 @@ class PDSepConfigPickleTest(unittest.TestCase):
         config.max_rpc_timeout_ms = 119
         config.worker_port_offset = 120
         state = config.__getstate__()
-        self.assertEqual(len(state), 13)
+        self.assertEqual(len(state), 14)
         state = state[:12]
         previous = state[:9] + (True, 4096, False, 7) + state[9:] + (False, 8, True)
         self.assertEqual(len(previous), 19)
@@ -177,9 +195,9 @@ class PDSepConfigPickleTest(unittest.TestCase):
         self.assertEqual(restored.worker_port_offset, 120)
 
     def test_rejects_invalid_state_length(self):
-        for size in (9, 10, 11, 14, 17, 18, 21, 22):
+        for size in (9, 10, 11, 15, 16, 17, 18, 21, 22):
             with self.subTest(size=size), self.assertRaisesRegex(
-                RuntimeError, "expected 12, 13, 19 or 20 fields"
+                RuntimeError, "expected 12, 13, 14, 19 or 20 fields"
             ):
                 pickle.loads(pickle.dumps(_MalformedPDSepConfig(size)))
 
@@ -203,6 +221,34 @@ class PDSepConfigPickleTest(unittest.TestCase):
     def test_rejects_invalid_state_type_with_context(self):
         with self.assertRaisesRegex(RuntimeError, "PDSepConfig unpickle error"):
             pickle.loads(pickle.dumps(_InvalidTypePDSepConfig()))
+
+
+class CacheStoreConfigPickleTest(unittest.TestCase):
+    def test_current_and_legacy_round_trip(self):
+        config = CacheStoreConfig()
+        config.cache_store_cuda_ipc_mode = True
+
+        restored = pickle.loads(pickle.dumps(config))
+        self.assertTrue(restored.cache_store_cuda_ipc_mode)
+
+        state = config.__getstate__()
+        self.assertEqual(len(state), 23)
+        for size in (18, 22):
+            legacy = CacheStoreConfig.__new__(CacheStoreConfig)
+            legacy.__setstate__(state[:size])
+            self.assertFalse(legacy.cache_store_cuda_ipc_mode)
+
+        legacy_ipc = CacheStoreConfig.__new__(CacheStoreConfig)
+        legacy_ipc.__setstate__(state[:18] + (True,))
+        self.assertTrue(legacy_ipc.cache_store_cuda_ipc_mode)
+
+        for bad_size in (21, 25):
+            with self.subTest(bad_size=bad_size):
+                bad = CacheStoreConfig.__new__(CacheStoreConfig)
+                with self.assertRaisesRegex(
+                    RuntimeError, "Invalid CacheStoreConfig state"
+                ):
+                    bad.__setstate__(tuple(range(bad_size)))
 
 
 class GrammarConfigPickleTest(unittest.TestCase):
@@ -380,7 +426,7 @@ class HWKernelConfigPickleTest(unittest.TestCase):
                 self.assertFalse(restored.enable_dynamic_decode_backend)
 
     def test_unsupported_tuple_sizes_are_rejected(self):
-        for size in (6, 14, 16, 19, 20):
+        for size in (6, 14, 17, 19, 20):
             with self.subTest(size=size), self.assertRaisesRegex(
                 RuntimeError, "Invalid state"
             ):
@@ -423,6 +469,77 @@ class RuntimeConfigPickleTest(unittest.TestCase):
                 restored.__setstate__(state[:size])
                 self.assertEqual(restored.output_dispatcher_worker_count, 0)
                 self.assertEqual(restored.model_warm_up, size == 12)
+
+
+class SpeculativeExecutionConfigPickleTest(unittest.TestCase):
+    def test_dynamic_k_and_merged_graph_round_trip_and_legacy_layouts(self):
+        config = SpeculativeExecutionConfig()
+        config.model_type = "qwen3_next_mtp"
+        config.type = "mtp"
+        config.gen_num_per_cycle = 8
+        config.dynamic_k_schedule = "4:8,8:4"
+        config.enable_merged_verify_draft_graph = False
+
+        restored = pickle.loads(pickle.dumps(config))
+        self.assertEqual(restored.model_type, "qwen3_next_mtp")
+        self.assertEqual(restored.gen_num_per_cycle, 8)
+        self.assertEqual(restored.dynamic_k_schedule, "4:8,8:4")
+        self.assertFalse(restored.enable_merged_verify_draft_graph)
+
+        state = config.__getstate__()
+        self.assertEqual(len(state), 10)
+        for size in (6, 7, 8, 9, 10):
+            with self.subTest(size=size):
+                legacy = SpeculativeExecutionConfig.__new__(SpeculativeExecutionConfig)
+                legacy.__setstate__(state[:size])
+                if size < 9:
+                    self.assertEqual(legacy.dynamic_k_schedule, "")
+                else:
+                    self.assertEqual(legacy.dynamic_k_schedule, "4:8,8:4")
+                if size < 10:
+                    self.assertTrue(legacy.enable_merged_verify_draft_graph)
+                else:
+                    self.assertFalse(legacy.enable_merged_verify_draft_graph)
+
+        for bad_size in (5, 11, 16):
+            with self.subTest(bad_size=bad_size):
+                bad = SpeculativeExecutionConfig.__new__(SpeculativeExecutionConfig)
+                with self.assertRaisesRegex(RuntimeError, "Invalid state!"):
+                    bad.__setstate__(tuple(range(bad_size)))
+
+
+class FMHAConfigPickleTest(unittest.TestCase):
+    def test_fmha_config_13_tuple_round_trip_and_legacy_layouts(self):
+        config = FMHAConfig()
+        config.enable_sm90_fp8_prefill = True
+        config.deterministic_gemm = True
+
+        state = config.__getstate__()
+        self.assertEqual(len(state), 13)
+        self.assertTrue(state[12])
+        self.assertTrue(state[11])
+
+        restored = pickle.loads(pickle.dumps(config))
+        self.assertTrue(restored.enable_sm90_fp8_prefill)
+        self.assertTrue(restored.deterministic_gemm)
+
+        default_fp8 = FMHAConfig().enable_sm90_fp8_prefill
+        self.assertFalse(default_fp8)
+        for size in (11, 12):
+            with self.subTest(size=size):
+                legacy = FMHAConfig.__new__(FMHAConfig)
+                legacy.__setstate__(state[:size])
+                self.assertEqual(legacy.enable_sm90_fp8_prefill, default_fp8)
+                self.assertEqual(legacy.deterministic_gemm, size >= 12)
+
+        for bad_state in (state[:10], state + (True,)):
+            with self.subTest(bad_len=len(bad_state)):
+                bad = FMHAConfig.__new__(FMHAConfig)
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"FMHAConfig: expected 11-, 12-, or 13-element state, got",
+                ):
+                    bad.__setstate__(bad_state)
 
 
 if __name__ == "__main__":

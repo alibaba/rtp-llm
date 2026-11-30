@@ -3,8 +3,18 @@ import inspect
 import logging
 import os
 import time
+import zlib
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, List, Optional, Set
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncGenerator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Set,
+)
 
 import torch
 
@@ -189,6 +199,8 @@ class BackendRPCServerVisitor:
         self.frontend_recent_cache_key_window = RecentCacheKeyWindow()
         self.pd_route_retry_on_unavailable = self._pd_route_retry_on_unavailable()
         self.request_id_factory: Optional[Callable[[], int]] = None
+        self._decode_inflight: dict[tuple[str, int], int] = {}
+        self._decode_inflight_tokens: dict[tuple[str, int], int] = {}
 
     @staticmethod
     def _pd_route_retry_on_unavailable() -> int:
@@ -309,11 +321,17 @@ class BackendRPCServerVisitor:
         """
         input.mm_token_expansion = None
         token_expansion = None
-        token_ids = (
-            input.token_ids.tolist()[0]
-            if len(input.token_ids.shape) == 2
-            else input.token_ids.tolist()
-        )
+        if isinstance(input, GenerateInput) and (
+            input.token_ids.dim() == 1
+            or (input.token_ids.dim() == 2 and input.token_ids.shape[0] == 1)
+        ):
+            token_ids = input.get_token_ids_list()
+        else:
+            token_ids = (
+                input.token_ids.tolist()[0]
+                if len(input.token_ids.shape) == 2
+                else input.token_ids.tolist()
+            )
         route_args = {}
         selected_vit = None
         prepared = getattr(input, "v41_inputs", None)
@@ -740,6 +758,116 @@ class BackendRPCServerVisitor:
             return self.seq_size_per_block * self._page_rr_cp_size
         return self.seq_size_per_block
 
+    @staticmethod
+    def _compute_decode_routing_key(input: GenerateInput) -> Optional[int]:
+        token_ids = getattr(input, "token_ids", None)
+        if not isinstance(token_ids, torch.Tensor):
+            return None
+        if token_ids.dim() == 2 and token_ids.size(0) != 1:
+            return None
+        if token_ids.numel() < 512:
+            return None
+        prefix = (
+            token_ids.detach()
+            .cpu()
+            .reshape(-1)[:4096]
+            .to(dtype=torch.int32)
+            .contiguous()
+        )
+        return zlib.crc32(prefix.numpy().tobytes())
+
+    def _rebalance_decode_role_addr(
+        self, role_addrs: List[RoleAddr]
+    ) -> List[RoleAddr]:
+        role_vip_map = getattr(self.host_service, "role_vip_map", None)
+        decode_vip = role_vip_map.get(RoleType.DECODE) if role_vip_map else None
+        if decode_vip is None:
+            return role_addrs
+        hosts = decode_vip.get_hosts()
+        if not hosts or len(hosts) <= 1:
+            return role_addrs
+        inflight = getattr(self, "_decode_inflight", None)
+        if not inflight:
+            return role_addrs
+        inflight_tokens = getattr(self, "_decode_inflight_tokens", {})
+        for idx, addr in enumerate(role_addrs):
+            if getattr(addr, "role", None) != RoleType.DECODE:
+                continue
+            home_key = (addr.ip, int(addr.http_port))
+            home_count = inflight.get(home_key, 0)
+            home_tokens = inflight_tokens.get(home_key, 0)
+            best_host = min(
+                hosts,
+                key=lambda h: (
+                    inflight.get((h.ip, int(h.port)), 0),
+                    inflight_tokens.get((h.ip, int(h.port)), 0),
+                    0 if (h.ip, int(h.port)) == home_key else 1,
+                ),
+            )
+            best_key = (best_host.ip, int(best_host.port))
+            if best_key == home_key:
+                continue
+            best_count = inflight.get(best_key, 0)
+            best_tokens = inflight_tokens.get(best_key, 0)
+            if (home_count - best_count >= 2) or (
+                home_count > best_count and (home_tokens - best_tokens) >= 32768
+            ):
+                new_addrs = list(role_addrs)
+                new_addrs[idx] = RoleAddr(
+                    role=RoleType.DECODE,
+                    ip=best_host.ip,
+                    grpc_port=int(best_host.port) + 1,
+                    http_port=int(best_host.port),
+                )
+                return new_addrs
+        return role_addrs
+
+    def _acquire_decode_load(
+        self, input: GenerateInput
+    ) -> tuple[Optional[tuple[str, int]], int]:
+        generate_config = getattr(input, "generate_config", None)
+        addrs = getattr(generate_config, "role_addrs", None) or []
+        for addr in addrs:
+            if getattr(addr, "role", None) == RoleType.DECODE:
+                ip = getattr(addr, "ip", None)
+                port = getattr(addr, "http_port", None)
+                if ip is None or port is None:
+                    continue
+                key = (str(ip), int(port))
+                inflight = getattr(self, "_decode_inflight", None)
+                if inflight is None:
+                    inflight = {}
+                    self._decode_inflight = inflight
+                inflight_tokens = getattr(self, "_decode_inflight_tokens", None)
+                if inflight_tokens is None:
+                    inflight_tokens = {}
+                    self._decode_inflight_tokens = inflight_tokens
+                tokens = max(0, int(getattr(input, "prompt_length", 0) or 0))
+                inflight[key] = inflight.get(key, 0) + 1
+                inflight_tokens[key] = inflight_tokens.get(key, 0) + tokens
+                return key, tokens
+        return None, 0
+
+    def _release_decode_load(
+        self, key: Optional[tuple[str, int]], tokens: int
+    ) -> None:
+        if key is None:
+            return
+        inflight = getattr(self, "_decode_inflight", None)
+        if inflight is not None:
+            remaining = inflight.get(key, 0) - 1
+            if remaining > 0:
+                inflight[key] = remaining
+            else:
+                inflight.pop(key, None)
+        inflight_tokens = getattr(self, "_decode_inflight_tokens", None)
+        if inflight_tokens is not None:
+            remaining_tokens = inflight_tokens.get(key, 0) - tokens
+            if remaining_tokens > 0:
+                inflight_tokens[key] = remaining_tokens
+            else:
+                inflight_tokens.pop(key, None)
+
     async def get_domain_route_addrs(self, input: GenerateInput):
         specified_roles = {addr.role for addr in input.generate_config.role_addrs}
         missing_roles = [
@@ -747,10 +875,25 @@ class BackendRPCServerVisitor:
         ]
         if not missing_roles:
             return
-        role_addrs: List[RoleAddr] = self.host_service.get_backend_role_addrs(
-            missing_roles
+        need_routing_key = (
+            RoleType.DECODE in missing_roles or RoleType.PREFILL in missing_roles
         )
+        routing_key = (
+            self._compute_decode_routing_key(input) if need_routing_key else None
+        )
+        decode_routing_key = routing_key if RoleType.DECODE in missing_roles else None
+        prefill_routing_key = routing_key if RoleType.PREFILL in missing_roles else None
+        if decode_routing_key is not None or prefill_routing_key is not None:
+            role_addrs: List[RoleAddr] = self.host_service.get_backend_role_addrs(
+                missing_roles,
+                decode_routing_key=decode_routing_key,
+                prefill_routing_key=prefill_routing_key,
+            )
+        else:
+            role_addrs = self.host_service.get_backend_role_addrs(missing_roles)
         if role_addrs:
+            if decode_routing_key is not None:
+                role_addrs = self._rebalance_decode_role_addr(role_addrs)
             input.generate_config.role_addrs.extend(role_addrs)
             route_logger.warning(
                 "fallback to host service, request_id=%s, addrs=%s",
@@ -1182,8 +1325,13 @@ class BackendRPCServerVisitor:
             while True:
                 yielded_output = False
                 stream = None
+                decode_load_key: Optional[tuple[str, int]] = None
+                decode_load_tokens = 0
                 try:
                     stream = await route_and_enqueue(attempt_input)
+                    decode_load_key, decode_load_tokens = self._acquire_decode_load(
+                        attempt_input
+                    )
                     try:
                         if is_streaming:
                             async for output in stream:
@@ -1278,6 +1426,9 @@ class BackendRPCServerVisitor:
                         e,
                     )
                     await asyncio.sleep(min(0.2, 0.05 * attempt))
+                finally:
+                    if decode_load_key is not None:
+                        self._release_decode_load(decode_load_key, decode_load_tokens)
 
         return stream_with_aux_info()
 
@@ -1372,6 +1523,67 @@ class BackendRPCServerVisitor:
         ]
         indexed_outputs.sort(key=lambda item: item[0])
         return [output for _, output in indexed_outputs]
+
+    async def prefetch_cache(
+        self,
+        token_ids: Any,
+        ttl_ms: int = 5000,
+        request_id: int = 0,
+        lora_id: str = "",
+        timeout_s: float = 2.0,
+    ) -> Dict[str, Any]:
+        target_addresses: Optional[List[str]] = None
+        if self.host_service.service_available:
+            target_roles = [
+                role
+                for role in (RoleType.PREFILL, RoleType.PDFUSION)
+                if role in self.backend_role_list
+                and self.host_service.role_vip_map.get(role) is not None
+            ]
+            if target_roles:
+                routing_key: Optional[int] = None
+                try:
+                    n = (
+                        int(token_ids.numel())
+                        if hasattr(token_ids, "numel")
+                        else len(token_ids)
+                    )
+                    if n >= 512:
+                        if isinstance(token_ids, torch.Tensor):
+                            prefix_bytes = (
+                                token_ids.detach()
+                                .cpu()
+                                .reshape(-1)[:4096]
+                                .to(dtype=torch.int32)
+                                .contiguous()
+                                .numpy()
+                                .tobytes()
+                            )
+                        else:
+                            import array
+
+                            prefix_seq = list(token_ids)[:4096]
+                            arr = array.array("i", prefix_seq)
+                            prefix_bytes = arr.tobytes()
+                        routing_key = zlib.crc32(prefix_bytes)
+                except Exception:
+                    routing_key = None
+                roles = self.host_service.get_backend_role_addrs(
+                    target_roles[:1],
+                    refresh=False,
+                    prefill_routing_key=routing_key,
+                )
+                if roles:
+                    target_addresses = [f"{addr.ip}:{addr.grpc_port}" for addr in roles]
+
+        return await self.model_rpc_client.prefetch_cache(
+            token_ids=token_ids,
+            ttl_ms=ttl_ms,
+            request_id=request_id,
+            lora_id=lora_id,
+            target_addresses=target_addresses,
+            timeout_s=timeout_s,
+        )
 
     def is_backend_service_ready(self, refresh: bool = False) -> bool:
         roles: List[RoleAddr] = self.host_service.get_backend_role_addrs(

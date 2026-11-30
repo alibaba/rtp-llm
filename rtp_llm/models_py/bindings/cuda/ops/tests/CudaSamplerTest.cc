@@ -859,9 +859,6 @@ TEST_F(CudaSamplerTest, testTopPOneCategoricalPreservesPublicOutputsAndRngReserv
     }
 }
 
-
-
-
 TEST_F(CudaSamplerTest, testCompactGreedyOutputAcrossVocabulariesAndBatchSizes) {
     auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
     for (int64_t batch : {1, 2, 32, 33, 64}) {
@@ -1006,4 +1003,45 @@ TEST_F(CudaSamplerTest, testCompactOutputPreservesTokensProbabilitiesRngAndPenal
             }
         }
     }
+}
+
+TEST_F(CudaSamplerTest, testPureGreedyDoSampleFalseWritesOneHotAllProbs) {
+    auto logits_t           = cudaTensor({0.1f, 2.5f, -0.3f, 1.2f, 0.4f, 0.2f, 3.1f, 0.9f}, {2, 4});
+    auto output_token_ids_t = torch::zeros({2, 2}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
+    auto sequence_lengths_t = cudaIntTensor({1, 1}, {2});
+    auto input_lengths_t    = cudaIntTensor({1, 1}, {2});
+    auto top_k_t            = pinnedIntTensor({1, 1});
+    auto top_p_t            = pinnedFloatTensor({1.0f, 1.0f});
+    auto temperature_t      = pinnedFloatTensor({1.0f, 1.0f});
+    auto do_sample_t        = torch::zeros({2}, torch::kBool).pin_memory();
+    auto output_all_probs_t = torch::full({2, 4}, -1.0f, torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA));
+    std::vector<at::Generator> generator(2);
+
+    GreedyParams params({logits_t,
+                         input_lengths_t,
+                         sequence_lengths_t,
+                         output_token_ids_t,
+                         1,
+                         top_k_t,
+                         top_p_t,
+                         temperature_t,
+                         nullopt,
+                         nullopt,
+                         nullopt,
+                         nullopt,
+                         false,
+                         output_all_probs_t,
+                         nullopt,
+                         nullopt,
+                         do_sample_t,
+                         generator});
+    execSampleGreedy(params);
+    check_cuda_error();
+
+    auto tokens_host = toHostInt(output_token_ids_t);
+    ASSERT_EQ(tokens_host[1], 1);
+    ASSERT_EQ(tokens_host[3], 2);
+
+    auto probs_host = toHostFloat(output_all_probs_t);
+    ASSERT_VECTOR_NEAR(probs_host, std::vector<float>({0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f}), 1e-6);
 }

@@ -9,7 +9,7 @@ import librtp_compute_ops
 import libth_transformer_config
 import torch
 import typing
-__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'concat_and_cache_mla', 'cpu_status_break', 'cpu_status_initialize', 'cpu_status_reduce', 'cpu_status_size', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_indexer_k_quant_cache', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'debug_kernel', 'dispose_communicator', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_qk_rmsnorm', 'indexer_k_quant_and_cache', 'init_communicator', 'layernorm', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
+__all__: list[str] = ['FlashInferMlaAttnParams', 'GroupTopKOp', 'SelectTopkOp', 'SparseMlaParams', 'allocate_shared_buffer', 'causal_conv1d_silu_scatter_l2norm', 'concat_and_cache_mla', 'cp_gather_and_upconvert_fp8_kv_cache', 'cp_gather_indexer_k_quant_cache', 'cpu_status_break', 'cpu_status_initialize', 'cpu_status_reduce', 'cpu_status_size', 'cublas_gemm_bf16_bf16_fp32', 'cuda_graph_copy_large2small', 'cuda_graph_copy_small2large', 'debug_kernel', 'dispose_communicator', 'draft_embed_dual_norm_ue8m0_quant', 'dsv4_top_k_per_row_prefill', 'embedding', 'embedding_bert', 'fast_topk_transform_fused', 'fast_topk_transform_ragged_fused', 'fast_topk_v2', 'fast_topk_v2_variable', 'fill_mla_params', 'fused_add_layernorm', 'fused_qk_rmsnorm', 'fused_rope_fp8_kvcache', 'fused_rope_qk_rmsnorm_fp8_kvcache', 'gdn_fused_recurrent_norm_quant', 'indexer_k_quant_and_cache', 'init_communicator', 'layernorm', 'mla_k_merge', 'moe_post_reorder', 'moe_pre_reorder', 'moe_topk_softmax', 'open_ipc_handle', 'per_tensor_quant_fp8', 'per_token_group_quant_fp8', 'per_token_group_quant_fp8_v2', 'per_token_group_quant_int8', 'per_token_quant_fp8', 'prepare_sparse_mla_params', 'register_buffer_to_communicator', 'reuse_kv_cache_indexed_batched', 'rms_norm_gated_ue8m0_quant', 'rms_res_norm_scaled_fp4_quant', 'rms_res_norm_ue8m0_quant', 'scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_experts_quant', 'silu_and_mul_scaled_fp4_quant', 'skinny_bf16_gemm', 'splitk_bf16_reduce', 'splitk_repack_ue8m0_scales', 'trt_fp8_quantize_128', 'trt_fp8_quantize_128_inplace', 'userbuffers_recv', 'userbuffers_ring_all_gather', 'userbuffers_send']
 
 
 class FlashInferMlaAttnParams(librtp_compute_ops.ParamsBase):
@@ -335,10 +335,30 @@ def reuse_kv_cache_indexed_batched(final_compressed_kv: torch.Tensor, final_k_pe
     """
     Reuse KV cache indexed batched kernel
     """
+def rms_norm_gated_ue8m0_quant(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor | None = None, eps: float = 1e-6, has_norm: bool = True, is_sigmoid: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Fused RMSNorm + gated activation + UE8M0 blockwise FP8 quantization
+    """
+def rms_res_norm_scaled_fp4_quant(hidden_states: torch.Tensor, residual: torch.Tensor | None = None, weight: torch.Tensor = ..., input_global_scale: torch.Tensor = ..., eps: float = 1e-6, return_bf16: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """
+    Fused residual add + RMSNorm + NVFP4 scaled quantization
+    """
+def rms_res_norm_ue8m0_quant(hidden_states: torch.Tensor, residual: torch.Tensor | None = None, weight: torch.Tensor = ..., eps: float = 1e-6, return_bf16: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """
+    Fused residual add + RMSNorm + UE8M0 blockwise FP8 quantization
+    """
 def scaled_fp4_experts_quant(output: torch.Tensor, output_scale: torch.Tensor, input: torch.Tensor, input_global_scale: torch.Tensor, input_offset_by_experts: torch.Tensor, output_scale_offset_by_experts: torch.Tensor) -> None:
     ...
 def silu_and_mul_scaled_fp4_experts_quant(output: torch.Tensor, output_scale: torch.Tensor, input: torch.Tensor, input_global_scale: torch.Tensor, mask: torch.Tensor, use_silu_and_mul: bool) -> None:
     ...
+def silu_and_mul_scaled_fp4_quant(gate_up: torch.Tensor, input_global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Fused SiLU+mul and NVFP4 scaled quantization with 128x4 swizzled scales
+    """
+def skinny_bf16_gemm(input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """
+    Split-K MMA skinny-N BF16 GEMM
+    """
 def trt_fp8_quantize_128(input: torch.Tensor, col_major_scale: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Quantize BF16 weight matrix to FP8 format using 128-element block processing
@@ -397,3 +417,137 @@ class TrtllmArFusionHandle:
         """
         AllReduce kernel
         """
+def fused_rope_fp8_kvcache(
+    qkv: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    rope_cache: torch.Tensor | None,
+    head_num: int,
+    kv_head_num: int,
+    head_dim: int,
+    page_size: int,
+    is_prefill: bool,
+    uniform_q_len: int = 1,
+    rope_style: int = 1,
+    rope_dim: int = 64,
+    rope_base: float = 10000.0,
+    rope_scale: float = 1.0,
+    rope_offset: int = 0,
+    rope_index_factor: int = 1,
+    rope_mrope_dim1: int = 0,
+    rope_mrope_dim2: int = 0,
+    rope_mrope_dim3: int = 0,
+    mrope_interleaved: bool = True,
+) -> torch.Tensor:
+    """
+    Fused RoPE, paged FP8 HND KV cache store, and direct FP8 Q cast
+    """
+def fused_rope_qk_rmsnorm_fp8_kvcache(
+    qkv: torch.Tensor,
+    kv_cache: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    rope_cache: torch.Tensor | None = None,
+    q_ln_gamma: torch.Tensor | None = None,
+    k_ln_gamma: torch.Tensor | None = None,
+    qk_norm_eps: float = 1e-6,
+    qk_norm_plus_one: bool = False,
+    head_num: int = ...,
+    kv_head_num: int = ...,
+    head_dim: int = ...,
+    page_size: int = ...,
+    is_prefill: bool = ...,
+    uniform_q_len: int = 1,
+    rope_style: int = 1,
+    rope_dim: int = 64,
+    rope_base: float = 10000.0,
+    rope_scale: float = 1.0,
+    rope_offset: int = 0,
+    rope_index_factor: int = 1,
+    rope_mrope_dim1: int = 0,
+    rope_mrope_dim2: int = 0,
+    rope_mrope_dim3: int = 0,
+    mrope_interleaved: bool = True,
+) -> torch.Tensor:
+    """
+    Fused Q/K RMSNorm, RoPE, paged FP8 HND KV cache store, and direct FP8 Q cast
+    """
+def draft_embed_dual_norm_ue8m0_quant(
+    input_ids: torch.Tensor,
+    embed_weight: torch.Tensor,
+    hidden_states: torch.Tensor,
+    embed_norm_weight: torch.Tensor,
+    hidden_norm_weight: torch.Tensor,
+    text_tokens_mask: torch.Tensor | None = None,
+    eps: float = 1e-6,
+    plus_one: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Fused MTP embedding lookup + dual RMSNorm + UE8M0 group quantization
+    """
+def splitk_repack_ue8m0_scales(
+    x_scales: torch.Tensor,
+    split_k: int,
+    num_groups_total: int,
+) -> torch.Tensor:
+    """
+    Repack UE8M0 col-major activation scales for DeepGEMM split-K fp8_einsum
+    """
+def splitk_bf16_reduce(
+    partials: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Vectorized FP32-accumulated BF16 reduction over split-K GEMM partials
+    """
+def causal_conv1d_silu_scatter_l2norm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    conv_states: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor = ...,
+    block_map: torch.Tensor | None = None,
+    prefix_lengths: torch.Tensor | None = None,
+    seq_size_per_block: int = 0,
+    num_k_heads: int = ...,
+    num_v_heads: int = ...,
+    head_k_dim: int = ...,
+    head_v_dim: int = ...,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Single-pass fused prefill causal_conv1d + SiLU + Q/K/V scatter + Q/K L2Norm
+    """
+def gdn_fused_recurrent_norm_quant(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    z: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    block_map: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    norm_weight: torch.Tensor,
+    seq_size_per_block: int,
+    scale: float = 0.0,
+    norm_eps: float = 1e-6,
+    is_sigmoid: bool = False,
+    output_ue8m0: bool = True,
+    use_qk_l2norm: bool = True,
+    defer_state_commit: bool = False,
+    stash_k: torch.Tensor | None = None,
+    stash_v: torch.Tensor | None = None,
+    stash_exp_g: torch.Tensor | None = None,
+    stash_beta: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """
+    Cooperative 16-warp GDN decode recurrence + gated RMSNorm + optional UE8M0 quant
+    """

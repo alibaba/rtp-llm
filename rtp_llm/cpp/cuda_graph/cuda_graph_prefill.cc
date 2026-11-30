@@ -5,9 +5,9 @@
 namespace rtp_llm {
 void CudaGraphRunner::capturePrefill() {
     RTP_LLM_LOG_INFO("Capture Prefill Start");
-    // Pre-initialize all graph instances with keep_graph based on debug mode
+    // Pre-initialize all graph instances with keep_graph based on debug/merged-graph mode
     for (int seq_len : capture_range_) {
-        graph_instances_.try_emplace(seq_len, enable_cuda_graph_debug_mode_);
+        graph_instances_.try_emplace(seq_len, shouldKeepRawCudaGraph());
     }
     int capture_range_size = capture_range_.size();
     for (int i = capture_range_size - 1; i >= 0; i--) {
@@ -125,6 +125,8 @@ void CudaGraphRunner::capturePrefill() {
         graph_instances_[seq_len].mem_hold_ = createCaptureMemoryHold(inputs, output_capacity);
         graph_instances_[seq_len].mem_hold_.attn_pyobj_ =
             prepareFmhaImpl(graph_instances_[seq_len].mem_hold_.py_model_inputs_, true);
+        graph_instances_[seq_len].mem_hold_.requires_host_mirrors_ =
+            computeRequiresHostMirrors(graph_instances_[seq_len].mem_hold_.attn_pyobj_);
         // Fixed-lane MTP draft prefill keeps its output at fixed graph capacity.
         // Other paths produce the real flattened seq_len and must keep their
         // metadata shapes aligned.
@@ -135,6 +137,7 @@ void CudaGraphRunner::capturePrefill() {
         capturePrefillOneSeqLen(seq_len);
         cuda_graph::finish_capture_session();
         replayAndSyncCheck(seq_len, "seq len");
+        initDirectMultiToken(graph_instances_[seq_len].mem_hold_);
         // Generation-prefill capture uses a discarded sentinel sequence whose
         // logical KV pages intentionally alias reserved block 0. For prompts
         // longer than one block, concurrent writes make that dummy output an
@@ -151,8 +154,26 @@ void CudaGraphRunner::capturePrefill() {
 }
 
 std::vector<int> CudaGraphRunner::getPrefillSequenceLengthsToCapture() {
-    // MTP draft prefill: capture at multiples of num_tokens_per_bs_
+    // MTP draft prefill: use tier-filtered sequence lengths when explicitly provided,
+    // otherwise capture every multiple 1..max_bs_ of num_tokens_per_bs_.
     if (isMtpDraftPrefillCudaGraph()) {
+        if (!prefill_capture_seq_lens_.empty()) {
+            std::vector<int> result = prefill_capture_seq_lens_;
+            std::sort(result.begin(), result.end());
+            result.erase(std::unique(result.begin(), result.end()), result.end());
+            RTP_LLM_CHECK_WITH_INFO(
+                result.front() > 0 && result.back() <= static_cast<int>(max_bs_) * num_tokens_per_bs_,
+                "MTP draft prefill capture seq_lens out of [1, %d]: got min=%d max=%d",
+                static_cast<int>(max_bs_) * num_tokens_per_bs_,
+                result.front(),
+                result.back());
+            RTP_LLM_LOG_INFO(
+                "Draft model prefill: capture %zu tier seq_lens (max_bs=%d, num_tokens_per_bs=%d)",
+                result.size(),
+                max_bs_,
+                num_tokens_per_bs_);
+            return result;
+        }
         std::vector<int> result;
         for (int i = 1; i <= max_bs_; ++i) {
             result.push_back(i * num_tokens_per_bs_);

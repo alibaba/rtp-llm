@@ -1,4 +1,5 @@
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <numeric>
 #include <future>
 #include <string>
+#include <thread>
 #include "torch/all.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
@@ -78,6 +80,7 @@ protected:
         resources.resource_context.reuse_cache                               = true;
         resources.resource_context.enable_memory_cache                       = true;
         resources.runtime_config.max_generate_batch_size                     = batch_limit;
+        resources.runtime_config.fifo_scheduler_config.max_context_batch_size = batch_limit;
         resources.runtime_config.fifo_scheduler_config.max_batch_tokens_size = token_budget;
         if (role_type == RoleType::PDFUSION) {
             resources.runtime_config.fifo_scheduler_config.decode_prefill_ratio = "0";
@@ -263,11 +266,13 @@ static testing::AssertionResult expectPrefillBatch(const absl::StatusOr<Schedule
 }
 
 struct ChunkSchedulerTestConfig {
-    RoleType    role_type             = RoleType::PREFILL;
-    int         block_num             = 64;
-    int         seq_size_per_block    = 4;
-    int         max_batch_tokens_size = 1024;
-    int         prefill_chunk_size    = 16;
+    RoleType    role_type                   = RoleType::PREFILL;
+    int         block_num                   = 64;
+    int         seq_size_per_block          = 4;
+    int         max_context_batch_size      = 16;
+    int         max_batch_tokens_size       = 1024;
+    int         prefill_chunk_size          = 16;
+    bool        adaptive_prefill_chunk_size = false;
     std::string decode_prefill_ratio;
 };
 
@@ -285,9 +290,11 @@ public:
         model_config.max_seq_len = 128;
         model_config.vocab_size  = 2048;
 
-        runtime_config.max_generate_batch_size                     = 16;
-        runtime_config.fifo_scheduler_config.max_batch_tokens_size = config.max_batch_tokens_size;
-        runtime_config.fifo_scheduler_config.prefill_chunk_size    = config.prefill_chunk_size;
+        runtime_config.max_generate_batch_size                             = 16;
+        runtime_config.fifo_scheduler_config.max_context_batch_size        = config.max_context_batch_size;
+        runtime_config.fifo_scheduler_config.max_batch_tokens_size         = config.max_batch_tokens_size;
+        runtime_config.fifo_scheduler_config.prefill_chunk_size            = config.prefill_chunk_size;
+        runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size   = config.adaptive_prefill_chunk_size;
         if (!config.decode_prefill_ratio.empty()) {
             runtime_config.fifo_scheduler_config.decode_prefill_ratio = config.decode_prefill_ratio;
         }
@@ -472,21 +479,33 @@ TEST_F(FIFOSchedulerTest, testRejectInputWithoutSpeculativeReserveSpace) {
         return stream;
     };
 
-    auto invalid_stream = make_stream(17);
+    auto clamped_stream = make_stream(17);
+    ASSERT_TRUE(scheduler.enqueue(clamped_stream).ok());
+    ASSERT_FALSE(clamped_stream->hasError());
+    EXPECT_EQ(clamped_stream->reserveStep(), 3u);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 1);
+
+    auto clamped_last = make_stream(19);
+    ASSERT_TRUE(scheduler.enqueue(clamped_last).ok());
+    ASSERT_FALSE(clamped_last->hasError());
+    EXPECT_EQ(clamped_last->reserveStep(), 1u);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 2);
+
+    auto invalid_stream = make_stream(20);
     ASSERT_FALSE(scheduler.enqueue(invalid_stream).ok());
     ASSERT_TRUE(invalid_stream->hasError());
     ASSERT_EQ(invalid_stream->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
     ASSERT_NE(invalid_stream->stopReason().find("reserve_step 4"), std::string::npos);
-    ASSERT_EQ(scheduler.waitingStreamsSize(), 0);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 2);
 
     auto valid_stream                          = make_stream(16);
-    auto invalid_stream2                       = make_stream(17);
+    auto invalid_stream2                       = make_stream(20);
     auto [enqueue_successes, enqueued_streams] = scheduler.enqueueGroup({invalid_stream2, valid_stream});
     ASSERT_EQ(enqueue_successes, std::vector<bool>({false, true}));
     ASSERT_EQ(enqueued_streams, std::vector<GenerateStreamPtr>({invalid_stream2, valid_stream}));
     ASSERT_TRUE(invalid_stream2->hasError());
     ASSERT_EQ(invalid_stream2->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
-    ASSERT_EQ(scheduler.waitingStreamsSize(), 1);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 3);
 }
 
 TEST_F(FIFOSchedulerTest, testRejectSpeculativeTailWithoutReserveSpace) {
@@ -519,16 +538,27 @@ TEST_F(FIFOSchedulerTest, testRejectSpeculativeTailWithoutReserveSpace) {
 
     auto valid_stream = make_stream(508);
     ASSERT_TRUE(scheduler.enqueue(valid_stream).ok());
+    EXPECT_EQ(valid_stream->reserveStep(), 4u);
     ASSERT_EQ(scheduler.waitingStreamsSize(), 1);
 
-    auto invalid_stream = make_stream(509);
+    auto clamped_stream = make_stream(509);
+    ASSERT_TRUE(scheduler.enqueue(clamped_stream).ok());
+    EXPECT_EQ(clamped_stream->reserveStep(), 3u);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 2);
+
+    auto tail_stream = make_stream(511);
+    ASSERT_TRUE(scheduler.enqueue(tail_stream).ok());
+    EXPECT_EQ(tail_stream->reserveStep(), 1u);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 3);
+
+    auto invalid_stream = make_stream(512);
     ASSERT_FALSE(scheduler.enqueue(invalid_stream).ok());
     ASSERT_TRUE(invalid_stream->hasError());
     ASSERT_EQ(invalid_stream->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
     ASSERT_NE(invalid_stream->stopReason().find("reserve_step 4"), std::string::npos);
     ASSERT_NE(invalid_stream->stopReason().find("allowed max input len for speculative decoding is 508"),
               std::string::npos);
-    ASSERT_EQ(scheduler.waitingStreamsSize(), 1);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 3);
 }
 
 TEST_F(FIFOSchedulerTest, testDSparkGammaThreeReservesThreeWindows) {
@@ -561,16 +591,91 @@ TEST_F(FIFOSchedulerTest, testDSparkGammaThreeReservesThreeWindows) {
 
     auto valid_stream = make_stream(503);
     ASSERT_TRUE(scheduler.enqueue(valid_stream).ok());
+    EXPECT_EQ(valid_stream->reserveStep(), 9u);
     ASSERT_EQ(scheduler.waitingStreamsSize(), 1);
 
-    auto invalid_stream = make_stream(504);
+    auto clamped_stream = make_stream(504);
+    ASSERT_TRUE(scheduler.enqueue(clamped_stream).ok());
+    EXPECT_EQ(clamped_stream->reserveStep(), 8u);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 2);
+
+    auto invalid_stream = make_stream(512);
     ASSERT_FALSE(scheduler.enqueue(invalid_stream).ok());
     ASSERT_TRUE(invalid_stream->hasError());
     ASSERT_EQ(invalid_stream->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
     ASSERT_NE(invalid_stream->stopReason().find("reserve_step 9"), std::string::npos);
     ASSERT_NE(invalid_stream->stopReason().find("allowed max input len for speculative decoding is 503"),
               std::string::npos);
-    ASSERT_EQ(scheduler.waitingStreamsSize(), 1);
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 2);
+}
+
+TEST_F(FIFOSchedulerTest, testDynamicReserveStepFallbackTailWindow262136To262144) {
+    constexpr size_t kMaxSeqLen  = 262144;
+    constexpr size_t kBlockSize  = 512;
+    constexpr size_t kReserveStep = 8;
+    // 600 blocks leaves >512 blocks free even after CoordinatorCacheManager's 5% block reserve.
+    CacheConfig cache_config = makeMhaCacheConfig(1, 600, 1, 1, kBlockSize, rtp_llm::DataType::TYPE_FP16);
+    std::shared_ptr<KVCacheManager> cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = kMaxSeqLen;
+    model_config.vocab_size                   = 1024;
+    model_config.special_tokens.eos_token_id  = 999;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                     = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size = 524288;
+    PDSepConfig       pd_sep_config;
+    ParallelismConfig parallelism_config;
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+
+    auto make_tail_stream = [&](size_t input_len, int max_new_tokens) {
+        auto query                             = make_shared<GenerateInput>();
+        query->input_ids                       = torch::full({static_cast<int64_t>(input_len)}, 1, torch::kInt32);
+        query->generate_config                 = make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = max_new_tokens;
+        auto stream = make_shared<NormalGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
+        stream->setReserveStep(kReserveStep);
+        return stream;
+    };
+
+    // Exactly at max_seq_len - reserve_step keeps the full reserve_step.
+    auto boundary = make_tail_stream(262136, 1);
+    ASSERT_TRUE(scheduler.enqueue(boundary).ok());
+    EXPECT_EQ(boundary->reserveStep(), 8u);
+
+    // Every length inside [262137 .. 262143] dynamically clamps reserve_step to max_seq_len - input_len.
+    for (size_t len = 262137; len <= 262143; ++len) {
+        auto tail = make_tail_stream(len, 1);
+        ASSERT_TRUE(scheduler.enqueue(tail).ok()) << "unexpected reject at len=" << len;
+        EXPECT_FALSE(tail->hasError()) << "unexpected error at len=" << len;
+        EXPECT_EQ(tail->reserveStep(), kMaxSeqLen - len);
+    }
+
+    // Prompts >= max_seq_len still reject with LONG_PROMPT_ERROR.
+    auto too_long = make_tail_stream(262144, 1);
+    ASSERT_FALSE(scheduler.enqueue(too_long).ok()) << "expected reject at len=262144";
+    ASSERT_TRUE(too_long->hasError());
+    EXPECT_EQ(too_long->statusInfo().code(), ErrorCode::LONG_PROMPT_ERROR);
+
+    // input_len == 262138 schedules cleanly with minimal output budget (K=0 / 1 output token) and finishes.
+    PDFusionRatioScheduler exec_scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+    auto edge_262138 = make_tail_stream(262138, 1);
+    ASSERT_TRUE(exec_scheduler.enqueue(edge_262138).ok());
+    EXPECT_EQ(edge_262138->reserveStep(), 6u);
+    auto prefill_sched = exec_scheduler.schedule();
+    ASSERT_TRUE(prefill_sched.ok());
+    ASSERT_EQ(prefill_sched.value().streams.size(), 1u);
+    EXPECT_EQ(prefill_sched.value().streams.front().get(), edge_262138.get());
+    edge_262138->update(makeSingleTokenUpdate(42));
+    auto done_sched = exec_scheduler.schedule();
+    ASSERT_TRUE(done_sched.ok());
+    EXPECT_TRUE(edge_262138->isFinished());
+    EXPECT_FALSE(edge_262138->hasError());
 }
 
 TEST_F(FIFOSchedulerTest, testIncrKVCacheLackMem) {
@@ -2435,6 +2540,7 @@ TEST_F(FIFOSchedulerTest, testPDFusionPrefillModeIgnoresRunningDecodeForComplete
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -2887,6 +2993,7 @@ TEST_F(FIFOSchedulerTest, testZeroRatioTriesPrefillBeforeDecode) {
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -2925,6 +3032,7 @@ TEST_F(FIFOSchedulerTest, testConcurrencyCapCountsPending) {
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 2;  // cap = 2 in-flight
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 2;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/100";  // very prefill-heavy
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -2967,6 +3075,7 @@ TEST_F(FIFOSchedulerTest, testZeroRatioFallsBackToDecodeWhenKvAdmissionRejectsAl
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3044,6 +3153,7 @@ TEST_F(FIFOSchedulerTest, testKvGatedAdmission) {
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/100";  // prefill-heavy
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3079,6 +3189,7 @@ TEST_F(FIFOSchedulerTest, testMultiBlockPromptPromotesWithIncrementalKv) {
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3157,6 +3268,7 @@ TEST_F(FIFOSchedulerTest, testPrefillAdmissionAccountsFanOutAtShortLifetimePeak)
     model_config.attn_config.tokens_per_block = kTokensPerBlock;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3262,6 +3374,7 @@ TEST_F(FIFOSchedulerTest, testMultiSequenceAdmissionMatchesPhysicalFreeBlockWate
     model_config.attn_config.tokens_per_block = kTokensPerBlock;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3334,6 +3447,7 @@ TEST_F(FIFOSchedulerTest, testHybridAdmissionUsesTailOnlyLinearPeak) {
     model_config.attn_config.tokens_per_block = 1;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
@@ -3381,6 +3495,7 @@ TEST_F(FIFOSchedulerTest, testKVAdmissionCostAcrossStreamCounts) {
     model_config.attn_config.tokens_per_block = kTokensPerBlock;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 1024;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 1024;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 1 << 20;
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
     ParallelismConfig      parallelism_config;
@@ -3470,6 +3585,7 @@ TEST_F(FIFOSchedulerTest, testScheduleBatchKVAdmissionCostAcrossWaitingCounts) {
         model_config.attn_config.tokens_per_block = kTokensPerBlock;
         RuntimeConfig runtime_config;
         runtime_config.max_generate_batch_size                     = 1024;
+        runtime_config.fifo_scheduler_config.max_context_batch_size = 1024;
         runtime_config.fifo_scheduler_config.max_batch_tokens_size = 1 << 20;
         PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
         ParallelismConfig      parallelism_config;
@@ -3527,6 +3643,7 @@ TEST_F(FIFOSchedulerTest, testReserveOnlyLimitsInitialAllocationNotLifecycleGrow
     model_config.attn_config.tokens_per_block = 1;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3596,6 +3713,7 @@ TEST_F(FIFOSchedulerTest, testMaxNewTokensOneDoesNotReserveFinalTokenKVBlock) {
     model_config.vocab_size                   = 32;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3670,6 +3788,7 @@ TEST_F(FIFOSchedulerTest, testSinglePrefillDefersReserveCapacityFailureToAllocat
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3714,6 +3833,7 @@ TEST_F(FIFOSchedulerTest, testPrefillAdmissionUsesMaxTokenNumRemainingTokens) {
     model_config.max_seq_len = 10;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "0";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3758,6 +3878,7 @@ TEST_F(FIFOSchedulerTest, testPendingDecodePromotionMallocFailureFinishes) {
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3791,6 +3912,7 @@ TEST_F(FIFOSchedulerTest, testPendingDecodePromotionMallocFailureDoesNotSpin) {
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1";
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3833,6 +3955,7 @@ TEST_F(FIFOSchedulerTest, testNoIncrKvBlockOnPrefillRounds) {
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/3";  // P P P D
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -3882,6 +4005,7 @@ TEST_F(FIFOSchedulerTest, testPrefillRoundDoesNotAccountHeldDecodeAsBatchedWithP
     model_config.max_seq_len = 8192;
     RuntimeConfig runtime_config;
     runtime_config.max_generate_batch_size                     = 100;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 100;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8192;
     runtime_config.fifo_scheduler_config.decode_prefill_ratio  = "1/3";  // P P P D
     PDSepConfig            pd_sep_config                       = makePDFusionPDSepConfig();
@@ -6898,6 +7022,1131 @@ TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetValidatesFanoutReuseAndShortFinal
     ASSERT_TRUE(unaligned_stream->hasError());
     ASSERT_TRUE(unaligned_stream->isFinished());
     ASSERT_EQ(short_stream->currentBatchSize(), 8);
+}
+
+TEST_F(FIFOSchedulerTest, testSRTFChunkedPrefillPromotesCachedDeltaAheadOfColdHead) {
+    const auto verify = [](auto& env) {
+        ASSERT_TRUE(env.init());
+        auto& scheduler = env.scheduler();
+
+        // block_size=4, prefill_chunk_size=16 (4 blocks).
+        // cold_stream needs 16 blocks (64 tokens, reuse=0); delta_1/delta_2 each need 1 block
+        // after a 1-block cache hit (8 tokens total, reuse=4, remaining=4).
+        std::vector<int> cold_ids(64);
+        std::iota(cold_ids.begin(), cold_ids.end(), 1);
+        auto cold_stream = env.makeStream(cold_ids);
+
+        auto delta_1 = env.makeStream({100, 101, 102, 103, 104, 105, 106, 107});
+        ASSERT_TRUE(delta_1->initKVBlock().ok());
+        delta_1->reportEvent(StreamEvents::LoadInitiated);
+        delta_1->setReuseLength(4);
+
+        auto delta_2 = env.makeStream({200, 201, 202, 203, 204, 205, 206, 207});
+        ASSERT_TRUE(delta_2->initKVBlock().ok());
+        delta_2->reportEvent(StreamEvents::LoadInitiated);
+        delta_2->setReuseLength(4);
+
+        ASSERT_TRUE(scheduler.enqueue(cold_stream).ok());
+        ASSERT_TRUE(scheduler.enqueue(delta_1).ok());
+        ASSERT_TRUE(scheduler.enqueue(delta_2).ok());
+
+        // Round 1: both cached-delta streams finish in 1 round and cold_stream packs the
+        // remaining 8 tokens of the 16-token chunk budget.
+        auto round1 = scheduler.schedule();
+        ASSERT_TRUE(expectPrefillBatch(round1, {delta_1, delta_2, cold_stream}, {4, 4, 8}));
+        delta_1->update(makeSingleTokenUpdate(1001));
+        delta_2->update(makeSingleTokenUpdate(1002));
+        cold_stream->update(makeSingleTokenUpdate(1003));
+        ASSERT_FALSE(delta_1->isContextStream());
+        ASSERT_FALSE(delta_2->isContextStream());
+        ASSERT_TRUE(cold_stream->isContextStream());
+        ASSERT_EQ(cold_stream->reuseLength(), 8);
+
+        for (const int expected_chunk : {16, 16, 16, 8}) {
+            auto round = scheduler.schedule();
+            ASSERT_TRUE(expectPrefillBatch(round, {cold_stream}, {expected_chunk}));
+            cold_stream->update(makeSingleTokenUpdate(1004));
+        }
+        ASSERT_FALSE(cold_stream->isContextStream());
+
+        auto decode = scheduler.schedule();
+        ASSERT_TRUE(decode.ok());
+        ASSERT_EQ(decode->streams.size(), 3u);
+        for (const auto& stream : decode->streams) {
+            EXPECT_FALSE(stream->isContextStream());
+        }
+    };
+
+    ChunkSchedulerTestConfig config;
+    config.seq_size_per_block = 4;
+    config.prefill_chunk_size = 16;
+
+    config.role_type = RoleType::PREFILL;
+    ChunkSchedulerTestEnv<FIFOScheduler> fifo(config);
+    verify(fifo);
+
+    config.role_type            = RoleType::PDFUSION;
+    config.decode_prefill_ratio = "1/100";
+    ChunkSchedulerTestEnv<PDFusionRatioScheduler> pdfusion(config);
+    verify(pdfusion);
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionBuildAdmissionPeakStateJoinsPendingBookkeeping) {
+    ChunkSchedulerTestConfig config;
+    config.role_type            = RoleType::PDFUSION;
+    config.block_num            = 32;
+    config.seq_size_per_block   = 4;
+    config.prefill_chunk_size   = 16;
+    config.decode_prefill_ratio = "1";
+    ChunkSchedulerTestEnv<PDFusionRatioScheduler> env(config);
+    ASSERT_TRUE(env.init());
+    auto& scheduler = env.scheduler();
+
+    auto decode_stream = env.makeStream({1, 2});
+    ASSERT_TRUE(scheduler.enqueue(decode_stream).ok());
+    auto prefill_round = scheduler.schedule();
+    ASSERT_TRUE(expectPrefillBatch(prefill_round, {decode_stream}, {2}));
+    decode_stream->update(makeSingleTokenUpdate(101));
+    ASSERT_FALSE(decode_stream->isContextStream());
+
+    // Promote decode_stream from new_streams_ into running_streams_.
+    auto promote_round = scheduler.schedule();
+    ASSERT_TRUE(promote_round.ok());
+    ASSERT_EQ(promote_round->streams.size(), 1u);
+
+    // Publish device state length so DECODE rounds can advance without joining
+    // in-flight async bookkeeping (mirrors NormalExecutor async decode path).
+    GenerateStream::NormalAsyncDeviceState async_state;
+    async_state.last_real_seq_len = decode_stream->seqLength();
+    async_state.next_real_seq_len = decode_stream->seqLength() + 1;
+    decode_stream->setNormalAsyncDeviceState(std::move(async_state));
+    decode_stream->incPendingAsyncBookkeeping();
+    auto pending_guard = std::shared_ptr<void>(nullptr, [decode_stream](void*) {
+        while (decode_stream->hasPendingAsyncBookkeeping()) {
+            decode_stream->decPendingAsyncBookkeepingAndMaybeRelease();
+        }
+    });
+
+    // Decode-only rounds must not stall waiting for in-flight async bookkeeping.
+    auto decode_round = scheduler.schedule();
+    ASSERT_TRUE(decode_round.ok());
+    ASSERT_EQ(decode_round->streams.size(), 1u);
+    EXPECT_EQ(decode_round->streams.front().get(), decode_stream.get());
+    EXPECT_TRUE(decode_stream->hasPendingAsyncBookkeeping());
+
+    // Enqueue a waiting prefill: chooseRound() selects PREFILL, so buildAdmissionPeakState()
+    // must join decode_stream's pending async bookkeeping before reading its seqLength/blocks.
+    auto waiting_prefill = env.makeStream({10, 11, 12});
+    ASSERT_TRUE(scheduler.enqueue(waiting_prefill).ok());
+
+    std::promise<void> schedule_started;
+    auto               prefill_future = std::async(std::launch::async, [&]() {
+        schedule_started.set_value();
+        return scheduler.schedule();
+    });
+    schedule_started.get_future().wait();
+    EXPECT_EQ(prefill_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    decode_stream->update(makeSingleTokenUpdate(102));
+    decode_stream->decPendingAsyncBookkeepingAndMaybeRelease();
+
+    auto admitted_round = prefill_future.get();
+    ASSERT_TRUE(expectPrefillBatch(admitted_round, {waiting_prefill}, {3}));
+    EXPECT_FALSE(decode_stream->hasPendingAsyncBookkeeping());
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionAdmitsSmallCachedWaitersDuringActiveChunkedPrefill) {
+    ChunkSchedulerTestConfig config;
+    config.role_type            = RoleType::PDFUSION;
+    config.block_num            = 64;
+    config.seq_size_per_block   = 4;
+    config.prefill_chunk_size   = 8;
+    config.decode_prefill_ratio = "1/100";
+    ChunkSchedulerTestEnv<PDFusionRatioScheduler> env(config);
+    env.resource_context.reuse_cache = true;
+    ASSERT_TRUE(env.init());
+    auto& scheduler = env.scheduler();
+
+    // Seed prefix cache with [1..8].
+    auto seed = env.makeStream({1, 2, 3, 4, 5, 6, 7, 8}, 2);
+    ASSERT_TRUE(scheduler.enqueue(seed).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {seed}, {8}));
+    seed->update(makeSingleTokenUpdate(901));
+    auto seed_decode = scheduler.schedule();
+    ASSERT_TRUE(seed_decode.ok());
+    ASSERT_EQ(seed_decode->streams.size(), 1u);
+    seed->update(makeSingleTokenUpdate(902));
+    auto reap = scheduler.schedule();
+    ASSERT_TRUE(reap.ok());
+    ASSERT_TRUE(reap->streams.empty());
+    ASSERT_TRUE(seed->isFinished());
+
+    // Start a 24-token cold chunked prefill (chunk 1 = 8 tokens, 16 remaining in new_streams_).
+    std::vector<int> cold_ids(24);
+    std::iota(cold_ids.begin(), cold_ids.end(), 101);
+    auto long_stream = env.makeStream(cold_ids, 2);
+    ASSERT_TRUE(scheduler.enqueue(long_stream).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {long_stream}, {8}));
+    long_stream->update(makeSingleTokenUpdate(910));
+    ASSERT_TRUE(long_stream->isContextStream());
+
+    // Enqueue a small waiter with an 8-token cached prefix and 2-token delta while
+    // long_stream is actively chunking in new_streams_.
+    auto small_cached = env.makeStream({1, 2, 3, 4, 5, 6, 7, 8, 301, 302}, 2);
+    ASSERT_TRUE(scheduler.enqueue(small_cached).ok());
+
+    auto batch2 = scheduler.schedule();
+    ASSERT_TRUE(batch2.ok());
+    ASSERT_EQ(scheduler.waitingStreamsSize(), 0u);
+    ASSERT_EQ(small_cached->reuseLength(), 8);
+    ASSERT_GE(batch2->streams.size(), 1u);
+    ASSERT_EQ(batch2->streams.front().get(), small_cached.get());
+    ASSERT_EQ(small_cached->currentChunkLen(), 2);
+
+    for (const auto& s : batch2->streams) {
+        s->update(makeSingleTokenUpdate(911));
+    }
+    ASSERT_FALSE(small_cached->isContextStream());
+}
+
+TEST_F(FIFOSchedulerTest, testSRTFChunkedPrefillDoesNotStarveColdHeadUnderContinuousDeltas) {
+    const auto verify = [](auto& env, bool enqueue_delta2_late) {
+        env.resource_context.reuse_cache = true;
+        ASSERT_TRUE(env.init());
+        auto& scheduler = env.scheduler();
+
+        // Seed prefix cache with [1..8].
+        auto seed = env.makeStream({1, 2, 3, 4, 5, 6, 7, 8}, 2);
+        ASSERT_TRUE(scheduler.enqueue(seed).ok());
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {seed}, {8}));
+        seed->update(makeSingleTokenUpdate(901));
+        ASSERT_TRUE(scheduler.schedule().ok());
+        seed->update(makeSingleTokenUpdate(902));
+        auto reap = scheduler.schedule();
+        ASSERT_TRUE(reap.ok());
+        ASSERT_TRUE(reap->streams.empty());
+        ASSERT_TRUE(seed->isFinished());
+
+        std::vector<int> cold_ids(24);
+        std::iota(cold_ids.begin(), cold_ids.end(), 101);
+        auto cold_head = env.makeStream(cold_ids, 2);
+        auto delta1    = env.makeStream({1, 2, 3, 4, 5, 6, 7, 8, 201, 202, 203, 204, 205, 206, 207, 208}, 2);
+        auto delta2    = env.makeStream({1, 2, 3, 4, 5, 6, 7, 8, 301, 302, 303, 304, 305, 306, 307, 308}, 2);
+        ASSERT_TRUE(scheduler.enqueue(cold_head).ok());
+        ASSERT_TRUE(scheduler.enqueue(delta1).ok());
+        if (!enqueue_delta2_late) {
+            ASSERT_TRUE(scheduler.enqueue(delta2).ok());
+        }
+
+        // Round 1: cold_head defers once so cached delta1 (8 delta tokens) runs ahead.
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {delta1}, {8}));
+        ASSERT_EQ(cold_head->prefillDeferRounds(), 1);
+        delta1->update(makeSingleTokenUpdate(911));
+
+        // Ensure another full-budget cached delta is waiting before Round 2. Because
+        // cold_head reached the 1-round deferral bound, cold_head must make progress now.
+        if (enqueue_delta2_late) {
+            ASSERT_TRUE(scheduler.enqueue(delta2).ok());
+        }
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {cold_head}, {8}));
+        ASSERT_EQ(cold_head->prefillDeferRounds(), 0);
+        cold_head->update(makeSingleTokenUpdate(912));
+
+        // Round 3: delta2 runs after cold_head reset its deferral count.
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {delta2}, {8}));
+        delta2->update(makeSingleTokenUpdate(913));
+    };
+
+    ChunkSchedulerTestConfig config;
+    config.block_num          = 64;
+    config.seq_size_per_block = 4;
+    config.prefill_chunk_size = 8;
+
+    config.role_type = RoleType::PREFILL;
+    ChunkSchedulerTestEnv<FIFOScheduler> fifo(config);
+    verify(fifo, /*enqueue_delta2_late=*/false);
+
+    config.role_type            = RoleType::PDFUSION;
+    config.decode_prefill_ratio = "1/100";
+    ChunkSchedulerTestEnv<PDFusionRatioScheduler> pdfusion_upfront(config);
+    verify(pdfusion_upfront, /*enqueue_delta2_late=*/false);
+
+    ChunkSchedulerTestEnv<PDFusionRatioScheduler> pdfusion_late(config);
+    verify(pdfusion_late, /*enqueue_delta2_late=*/true);
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionChunkedPrefillAccountsNewStreamsAndDecodeCadence) {
+    // Part A: new_streams_ must be counted toward max_generate_batch_size during
+    // waiting-queue admission while chunked prefill is in progress.
+    {
+        ChunkSchedulerTestConfig config;
+        config.role_type            = RoleType::PDFUSION;
+        config.block_num            = 64;
+        config.seq_size_per_block   = 4;
+        config.prefill_chunk_size   = 8;
+        config.decode_prefill_ratio = "1/100";
+        ChunkSchedulerTestEnv<PDFusionRatioScheduler> env(config);
+        env.runtime_config.max_generate_batch_size = 1;
+        ASSERT_TRUE(env.init());
+        auto& scheduler = env.scheduler();
+
+        std::vector<int> long_ids(16);
+        std::iota(long_ids.begin(), long_ids.end(), 1);
+        auto long_stream    = env.makeStream(long_ids, 2);
+        auto second_stream  = env.makeStream({101, 102, 103, 104}, 2);
+        ASSERT_TRUE(scheduler.enqueue(long_stream).ok());
+        ASSERT_TRUE(scheduler.enqueue(second_stream).ok());
+
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {long_stream}, {8}));
+        ASSERT_EQ(scheduler.waitingStreamsSize(), 1u);
+        long_stream->update(makeSingleTokenUpdate(901));
+
+        // long_stream is now in new_streams_ (still chunking), so second_stream must stay
+        // queued in waiting_streams_ instead of violating max_generate_batch_size == 1.
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {long_stream}, {8}));
+        ASSERT_EQ(scheduler.waitingStreamsSize(), 1u);
+        long_stream->update(makeSingleTokenUpdate(902));
+
+        // Finish long_stream decode and reap it; then second_stream is admitted.
+        auto dec = scheduler.schedule();
+        ASSERT_TRUE(dec.ok());
+        ASSERT_EQ(dec->streams.size(), 1u);
+        ASSERT_FALSE(dec->streams.front()->isContextStream());
+        long_stream->update(makeSingleTokenUpdate(903));
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {second_stream}, {4}));
+        ASSERT_EQ(scheduler.waitingStreamsSize(), 0u);
+    }
+
+    // Part B: decode_prefill_ratio="1" interleaves decode steps between remaining
+    // prefill chunks rather than letting chunked prefill starve pending decode streams.
+    {
+        ChunkSchedulerTestConfig config;
+        config.role_type            = RoleType::PDFUSION;
+        config.block_num            = 64;
+        config.seq_size_per_block   = 4;
+        config.prefill_chunk_size   = 8;
+        config.decode_prefill_ratio = "1";
+        ChunkSchedulerTestEnv<PDFusionRatioScheduler> env(config);
+        ASSERT_TRUE(env.init());
+        auto& scheduler = env.scheduler();
+
+        auto             short_stream = env.makeStream({1, 2, 3, 4}, 4);
+        std::vector<int> long_ids(20);
+        std::iota(long_ids.begin(), long_ids.end(), 10);
+        auto long_stream = env.makeStream(long_ids, 2);
+        ASSERT_TRUE(scheduler.enqueue(short_stream).ok());
+        ASSERT_TRUE(scheduler.enqueue(long_stream).ok());
+
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {short_stream, long_stream}, {4, 4}));
+        short_stream->update(makeSingleTokenUpdate(901));
+        long_stream->update(makeSingleTokenUpdate(902));
+        ASSERT_FALSE(short_stream->isContextStream());
+        ASSERT_TRUE(long_stream->isContextStream());
+
+        auto step2 = scheduler.schedule();
+        ASSERT_TRUE(step2.ok());
+        ASSERT_EQ(step2->streams.size(), 1u);
+        ASSERT_EQ(step2->streams.front().get(), short_stream.get());
+        ASSERT_FALSE(step2->streams.front()->isContextStream());
+        short_stream->update(makeSingleTokenUpdate(903));
+
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {long_stream}, {8}));
+        long_stream->update(makeSingleTokenUpdate(904));
+
+        auto step4 = scheduler.schedule();
+        ASSERT_TRUE(step4.ok());
+        ASSERT_EQ(step4->streams.size(), 1u);
+        ASSERT_EQ(step4->streams.front().get(), short_stream.get());
+        ASSERT_FALSE(step4->streams.front()->isContextStream());
+        short_stream->update(makeSingleTokenUpdate(905));
+
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {long_stream}, {8}));
+        long_stream->update(makeSingleTokenUpdate(906));
+
+        auto step6 = scheduler.schedule();
+        ASSERT_TRUE(step6.ok());
+        ASSERT_EQ(step6->streams.size(), 2u);
+        for (const auto& s : step6->streams) {
+            ASSERT_FALSE(s->isContextStream());
+        }
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testRunningTaskListExposesWaitingStreamsWithLiveWaitTimeAndPhase) {
+    for (bool use_pdfusion : {false, true}) {
+        SCOPED_TRACE(use_pdfusion ? "PDFusionRatioScheduler" : "FIFOScheduler");
+        CacheConfig cache_config = makeMhaCacheConfig(1, 32, 1, 4, 4, rtp_llm::DataType::TYPE_FP16);
+        auto        cache_manager = std::make_shared<KVCacheManager>(cache_config);
+        ASSERT_TRUE(cache_manager->init());
+        ResourceContext resource_context;
+        resource_context.cache_manager = cache_manager;
+
+        ModelConfig model_config;
+        model_config.max_seq_len                  = 128;
+        model_config.attn_config.tokens_per_block = 4;
+        RuntimeConfig runtime_config;
+        runtime_config.max_generate_batch_size                     = 1;
+        runtime_config.fifo_scheduler_config.max_context_batch_size = 1;
+        runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 128;
+        runtime_config.fifo_scheduler_config.decode_prefill_ratio   = "3";
+        PDSepConfig pd_sep_config = use_pdfusion ? makePDFusionPDSepConfig() : PDSepConfig{};
+        ParallelismConfig parallelism_config;
+
+        std::unique_ptr<FIFOSchedulerBase> scheduler =
+            use_pdfusion ?
+                std::unique_ptr<FIFOSchedulerBase>(std::make_unique<PDFusionRatioScheduler>(
+                    runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager)) :
+                std::unique_ptr<FIFOSchedulerBase>(std::make_unique<FIFOScheduler>(
+                    runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager));
+
+        const int64_t now_us  = autil::TimeUtility::currentTimeInMicroSeconds();
+        auto          running = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 4);
+        running->generateInput()->request_id = 1001;
+        running->resetBeginTime(now_us - 10000);
+        ASSERT_TRUE(scheduler->enqueue(running).ok());
+        ASSERT_TRUE(scheduler->schedule().ok());
+        running->step();
+        running->setIsContextStream(false);
+        if (use_pdfusion) {
+            running->step();
+            ASSERT_TRUE(scheduler->schedule().ok());  // promote pending decode -> running
+        }
+
+        auto waiting = makeStream({5, 6, 7, 8}, model_config, runtime_config, resource_context, 4);
+        waiting->generateInput()->request_id = 1002;
+        waiting->generateInput()->group_id   = 77;
+        waiting->resetBeginTime(now_us - 50000);
+        ASSERT_TRUE(scheduler->enqueue(waiting).ok());
+
+        const auto tasks = scheduler->runningTaskList();
+        ASSERT_EQ(tasks.size(), 2u);
+
+        const EngineScheduleInfo::TaskInfo* running_task = nullptr;
+        const EngineScheduleInfo::TaskInfo* waiting_task = nullptr;
+        for (const auto& t : tasks) {
+            if (t.request_id == 1001) {
+                running_task = &t;
+            } else if (t.request_id == 1002) {
+                waiting_task = &t;
+            }
+        }
+        ASSERT_NE(running_task, nullptr);
+        EXPECT_EQ(running_task->phase, TaskPhase::RUNNING);
+        EXPECT_GT(running_task->iterate_count, 0);
+
+        ASSERT_NE(waiting_task, nullptr);
+        EXPECT_EQ(waiting_task->phase, TaskPhase::RECEIVED);
+        EXPECT_NE(waiting_task->phase, TaskPhase::RUNNING);
+        EXPECT_EQ(waiting_task->iterate_count, 0);
+        EXPECT_EQ(waiting_task->batch_id, 77);
+        EXPECT_GE(waiting_task->waiting_time_ms, 30);
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionEnforcesMaxContextBatchSize) {
+    CacheConfig cache_config  = makeMhaCacheConfig(1, 64, 1, 4, 4, rtp_llm::DataType::TYPE_FP16);
+    auto        cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 1024;
+    model_config.attn_config.tokens_per_block = 4;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                      = 16;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 32768;
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio   = "0";
+    PDSepConfig            pd_sep_config                        = makePDFusionPDSepConfig();
+    ParallelismConfig      parallelism_config;
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+
+    std::vector<GenerateStreamPtr> waiting;
+    for (int i = 0; i < 6; ++i) {
+        auto s = makeStream({i * 10 + 1, i * 10 + 2}, model_config, runtime_config, resource_context, 2);
+        waiting.push_back(s);
+        ASSERT_TRUE(scheduler.enqueue(s).ok());
+    }
+
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    EXPECT_EQ(batch->streams.size(), 4u);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 2);
+    EXPECT_EQ(scheduler.pendingDecodeStreamsSize(), 4);
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionReuseAwareMultiRequestPrefillAdmission) {
+    // 16 usable blocks (total=17 with slot 0 reserved); block_size=4.
+    // A 40-token prefix occupies 10 device cache blocks; 6 blocks remain free.
+    // Four concurrent requests sharing those 40 cached tokens plus 1 new delta token
+    // (11 blocks each = 44 cold blocks total) would fail cold admission (only 1 fits),
+    // but require only 10 (shared once) + 4 * 1 (new delta) = 14 initial blocks.
+    constexpr int kTokensPerBlock = 4;
+    CacheConfig   cache_config    = makeMhaCacheConfig(1, 17, 1, 4, kTokensPerBlock, rtp_llm::DataType::TYPE_FP16);
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.block_tree_device_evict_low_watermark_ratio  = 0.99;
+    kv_cache_config.block_tree_device_evict_high_watermark_ratio = 1.0;
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config, false, nullptr, kv_cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ASSERT_EQ(cache_manager->freeBlocksNum(), 16u);
+
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+    resource_context.reuse_cache   = true;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 1024;
+    model_config.vocab_size                   = 2048;
+    model_config.attn_config.tokens_per_block = kTokensPerBlock;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                      = 8;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 32768;
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio   = "0";
+    PDSepConfig            pd_sep_config                        = makePDFusionPDSepConfig();
+    ParallelismConfig      parallelism_config;
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+
+    std::vector<int> prefix(40);
+    std::iota(prefix.begin(), prefix.end(), 1);
+    auto seed = makeStream(prefix, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
+    seed->generateConfig()->reuse_cache = true;
+    ASSERT_TRUE(scheduler.enqueue(seed).ok());
+    auto seed_prefill = scheduler.schedule();
+    ASSERT_TRUE(seed_prefill.ok());
+    ASSERT_EQ(seed_prefill->streams.size(), 1u);
+    seed->update(makeSingleTokenUpdate(999));
+    ASSERT_FALSE(seed->hasError());
+    auto seed_reap = scheduler.schedule();
+    ASSERT_TRUE(seed_reap.ok());
+    ASSERT_TRUE(seed_reap->streams.empty());
+    ASSERT_TRUE(seed->isFinished());
+    ASSERT_FALSE(seed->hasError());
+    ASSERT_EQ(cache_manager->availableBlocksNum(), 16u);
+
+    std::vector<GenerateStreamPtr> cohort;
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int> tokens = prefix;
+        tokens.push_back(1000 + i);
+        auto req = makeStream(tokens, model_config, runtime_config, resource_context, /*max_new_tokens=*/1);
+        req->generateConfig()->reuse_cache = true;
+        cohort.push_back(req);
+        ASSERT_TRUE(scheduler.enqueue(req).ok());
+    }
+
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    EXPECT_EQ(batch->streams.size(), 4u);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
+    for (const auto& req : cohort) {
+        EXPECT_FALSE(req->hasError());
+        EXPECT_EQ(req->initialReuseLength(), 40);
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionReuseAwareAdmissionPreventsEvictionOOM) {
+    // 17 usable blocks (total=18 with slot 0 reserved, so 16 cached blocks stay below the
+    // 100% watermark trigger at 18/18), block_size=4:
+    // 8 blocks in chain K [1..32], 8 blocks in unrelated chain U [101..132], 1 block free.
+    constexpr int kTokensPerBlock = 4;
+    CacheConfig   cache_config    = makeMhaCacheConfig(1, 18, 1, 4, kTokensPerBlock, rtp_llm::DataType::TYPE_FP16);
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.block_tree_device_evict_low_watermark_ratio  = 0.99;
+    kv_cache_config.block_tree_device_evict_high_watermark_ratio = 1.0;
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config, false, nullptr, kv_cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ASSERT_EQ(cache_manager->freeBlocksNum(), 17u);
+
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+    resource_context.reuse_cache   = true;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 1024;
+    model_config.vocab_size                   = 2048;
+    model_config.attn_config.tokens_per_block = kTokensPerBlock;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                      = 8;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 32768;
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio   = "0";
+    PDSepConfig            pd_sep_config                        = makePDFusionPDSepConfig();
+    ParallelismConfig      parallelism_config;
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+
+    const auto seed_chain = [&](int base) {
+        std::vector<int> ids(32);
+        std::iota(ids.begin(), ids.end(), base);
+        auto s = makeStream(ids, model_config, runtime_config, resource_context, 1);
+        s->generateConfig()->reuse_cache = true;
+        ASSERT_TRUE(scheduler.enqueue(s).ok());
+        ASSERT_TRUE(scheduler.schedule().ok());
+        s->update(makeSingleTokenUpdate(900 + base));
+        ASSERT_FALSE(s->hasError());
+        ASSERT_TRUE(scheduler.schedule().ok());
+        ASSERT_TRUE(s->isFinished());
+        ASSERT_FALSE(s->hasError());
+    };
+    seed_chain(1);
+    seed_chain(101);
+    ASSERT_EQ(cache_manager->freeBlocksNum(), 1u);
+    ASSERT_EQ(cache_manager->availableBlocksNum(), 17u);
+
+    // Cold request (28 tokens = 7 new blocks -> forces 6 evictions with free=1) followed by
+    // two requests sharing [1..32] (8 blocks) + 1 delta block each. Even if cold evicts up to 6
+    // tail blocks of [1..32] before w1/w2 run initKVBlock(), conservative eviction haircut prevents
+    // over-admitting w2 into MALLOC_FAILED.
+    std::vector<int> cold_ids(28);
+    std::iota(cold_ids.begin(), cold_ids.end(), 501);
+    auto cold = makeStream(cold_ids, model_config, runtime_config, resource_context, 1);
+    cold->generateConfig()->reuse_cache = false;
+
+    std::vector<int> warm_ids(32);
+    std::iota(warm_ids.begin(), warm_ids.end(), 1);
+    warm_ids.push_back(777);
+    auto w1 = makeStream(warm_ids, model_config, runtime_config, resource_context, 1);
+    w1->generateConfig()->reuse_cache = true;
+    auto w2 = makeStream(warm_ids, model_config, runtime_config, resource_context, 1);
+    w2->generateConfig()->reuse_cache = true;
+
+    ASSERT_TRUE(scheduler.enqueue(cold).ok());
+    ASSERT_TRUE(scheduler.enqueue(w1).ok());
+    ASSERT_TRUE(scheduler.enqueue(w2).ok());
+
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    EXPECT_EQ(batch->streams.size(), 2u);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
+    for (const auto& admitted : batch->streams) {
+        EXPECT_FALSE(admitted->hasError());
+    }
+    EXPECT_FALSE(w1->hasError());
+    EXPECT_FALSE(w2->hasError());
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionHostAndDeviceCacheDiscountsDeviceResidentPrefixReuse) {
+    // 16 usable device blocks (total=17), block_size=4, Host+Device cache enabled.
+    // A 40-token prefix stays resident on Tier::DEVICE (10 blocks, 6 free).
+    // Four concurrent requests sharing those 40 cached tokens + 1 delta token each
+    // (44 cold blocks total; 14 initial with device reuse) must all be admitted in one batch.
+    constexpr int kTokensPerBlock = 4;
+    CacheConfig   cache_config    = makeMhaCacheConfig(1, 17, 1, 4, kTokensPerBlock, rtp_llm::DataType::TYPE_FP16);
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.enable_memory_cache                          = true;
+    kv_cache_config.memory_cache_size_mb                         = 4;
+    kv_cache_config.block_tree_device_evict_low_watermark_ratio  = 0.99;
+    kv_cache_config.block_tree_device_evict_high_watermark_ratio = 1.0;
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config, false, nullptr, kv_cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ASSERT_NE(cache_manager->blockTreeCache(), nullptr);
+    ASSERT_TRUE(cache_manager->blockTreeCache()->isHostCacheEnabled());
+    ASSERT_EQ(cache_manager->freeBlocksNum(), 16u);
+
+    ResourceContext resource_context;
+    resource_context.cache_manager       = cache_manager;
+    resource_context.reuse_cache         = true;
+    resource_context.enable_memory_cache = false;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 1024;
+    model_config.vocab_size                   = 2048;
+    model_config.attn_config.tokens_per_block = kTokensPerBlock;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                      = 8;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 32768;
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio   = "0";
+    PDSepConfig            pd_sep_config                        = makePDFusionPDSepConfig();
+    ParallelismConfig      parallelism_config;
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+
+    std::vector<int> prefix(40);
+    std::iota(prefix.begin(), prefix.end(), 1);
+    auto seed                         = makeStream(prefix, model_config, runtime_config, resource_context, 1);
+    seed->generateConfig()->reuse_cache = true;
+    ASSERT_TRUE(scheduler.enqueue(seed).ok());
+    ASSERT_TRUE(scheduler.schedule().ok());
+    seed->update(makeSingleTokenUpdate(999));
+    ASSERT_TRUE(scheduler.schedule().ok());
+    ASSERT_TRUE(seed->isFinished());
+    ASSERT_EQ(cache_manager->blockTreeCache()->getDeviceKeySnapshot().keys.size(), 10u);
+
+    std::vector<GenerateStreamPtr> cohort;
+    for (int i = 0; i < 4; ++i) {
+        std::vector<int> tokens = prefix;
+        tokens.push_back(1000 + i);
+        auto req                               = makeStream(tokens, model_config, runtime_config, resource_context, 1);
+        req->generateConfig()->reuse_cache     = true;
+        req->generateConfig()->enable_memory_cache = false;
+        cohort.push_back(req);
+        ASSERT_TRUE(scheduler.enqueue(req).ok());
+    }
+
+    auto batch = scheduler.schedule();
+    ASSERT_TRUE(batch.ok());
+    EXPECT_EQ(batch->streams.size(), 4u);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
+    for (const auto& req : cohort) {
+        EXPECT_FALSE(req->hasError());
+        EXPECT_EQ(req->initialReuseLength(), 40);
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionHostOnlyCacheKeysExcludedFromAdmissionDiscount) {
+    // 16 usable device blocks (total=17), block_size=4, Host+Device cache enabled.
+    // Phase 1: Seed 32-token prefix A (8 blocks) on Tier::DEVICE and verify two concurrent
+    // warm requests sharing A + 4 delta tokens (9 blocks each = 18 cold > 16, 10 reused <= 16)
+    // both get admitted, populating scheduler's cached_keys_set_ & cached_key_version_.
+    // Phase 2: Seed cold stream C (20 tokens = 5 blocks) pushing device usage past 85%
+    // watermark (ceil(17*0.85)=15) so BlockTree evicts all device blocks to Tier::HOST. Verify
+    // A's keys stay in BlockTree (getKeySnapshot) while getDeviceKeySnapshot becomes empty.
+    // Phase 3: Two requests sharing host-only prefix A + 1 delta token (9 blocks each,
+    // 18 cold > 16) must NOT receive a reuse discount; only 1 is admitted per round.
+    constexpr int kTokensPerBlock = 4;
+    CacheConfig   cache_config    = makeMhaCacheConfig(1, 17, 1, 4, kTokensPerBlock, rtp_llm::DataType::TYPE_FP16);
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.enable_memory_cache                          = true;
+    kv_cache_config.memory_cache_size_mb                         = 4;
+    kv_cache_config.block_tree_device_evict_low_watermark_ratio  = 0.001;
+    kv_cache_config.block_tree_device_evict_high_watermark_ratio = 0.85;
+    kv_cache_config.block_tree_memory_evict_low_watermark_ratio  = 0.99;
+    kv_cache_config.block_tree_memory_evict_high_watermark_ratio = 1.0;
+    auto cache_manager = std::make_shared<KVCacheManager>(cache_config, false, nullptr, kv_cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ASSERT_NE(cache_manager->blockTreeCache(), nullptr);
+    ASSERT_TRUE(cache_manager->blockTreeCache()->isHostCacheEnabled());
+
+    ResourceContext resource_context;
+    resource_context.cache_manager       = cache_manager;
+    resource_context.reuse_cache         = true;
+    resource_context.enable_memory_cache = false;
+
+    ModelConfig model_config;
+    model_config.max_seq_len                  = 1024;
+    model_config.vocab_size                   = 8192;
+    model_config.attn_config.tokens_per_block = kTokensPerBlock;
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                      = 8;
+    runtime_config.fifo_scheduler_config.max_context_batch_size = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size  = 32768;
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio   = "0";
+    PDSepConfig            pd_sep_config                        = makePDFusionPDSepConfig();
+    ParallelismConfig      parallelism_config;
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+
+    const auto finish_stream = [&](const std::vector<int>& tokens, int finish_token) {
+        auto s = makeStream(tokens, model_config, runtime_config, resource_context, 1);
+        s->generateConfig()->reuse_cache         = true;
+        s->generateConfig()->enable_memory_cache = false;
+        EXPECT_TRUE(scheduler.enqueue(s).ok());
+        auto b = scheduler.schedule();
+        EXPECT_TRUE(b.ok());
+        EXPECT_EQ(b->streams.size(), 1u);
+        s->update(makeSingleTokenUpdate(finish_token));
+        EXPECT_FALSE(s->hasError());
+        EXPECT_TRUE(scheduler.schedule().ok());
+        EXPECT_TRUE(s->isFinished());
+        EXPECT_FALSE(s->hasError());
+        return s;
+    };
+
+    std::vector<int> prefix(32);
+    std::iota(prefix.begin(), prefix.end(), 1);
+    finish_stream(prefix, 999);
+    ASSERT_EQ(cache_manager->blockTreeCache()->getDeviceKeySnapshot().keys.size(), 8u);
+
+    std::vector<GenerateStreamPtr> warm_pair;
+    for (int i = 0; i < 2; ++i) {
+        std::vector<int> tokens = prefix;
+        for (int j = 0; j < kTokensPerBlock; ++j) {
+            tokens.push_back(1000 + i * 10 + j);
+        }
+        auto req = makeStream(tokens, model_config, runtime_config, resource_context, 1);
+        req->generateConfig()->reuse_cache         = true;
+        req->generateConfig()->enable_memory_cache = false;
+        warm_pair.push_back(req);
+        ASSERT_TRUE(scheduler.enqueue(req).ok());
+    }
+    auto warm_batch = scheduler.schedule();
+    ASSERT_TRUE(warm_batch.ok());
+    EXPECT_EQ(warm_batch->streams.size(), 2u);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
+    for (size_t i = 0; i < warm_pair.size(); ++i) {
+        warm_pair[i]->update(makeSingleTokenUpdate(1100 + static_cast<int>(i)));
+    }
+    ASSERT_TRUE(scheduler.schedule().ok());
+    for (const auto& req : warm_pair) {
+        ASSERT_TRUE(req->isFinished());
+    }
+    // 10 device blocks (8 shared + 2 deltas) remain below ceil(17 * 0.85) = 15.
+    const auto before_evict = cache_manager->blockTreeCache()->getDeviceKeySnapshot();
+    ASSERT_EQ(before_evict.keys.size(), 10u);
+
+    // Phase 2: Trigger device watermark eviction to Tier::HOST using cold stream C (20 tokens = 5 blocks).
+    std::vector<int> cold_tokens(20);
+    std::iota(cold_tokens.begin(), cold_tokens.end(), 2001);
+    finish_stream(cold_tokens, 2999);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto dev_snap = cache_manager->blockTreeCache()->getDeviceKeySnapshot();
+        if (dev_snap.keys.empty() && cache_manager->freeBlocksNum() == 16u) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto after_evict = cache_manager->blockTreeCache()->getDeviceKeySnapshot();
+    EXPECT_GT(after_evict.version, before_evict.version);
+    EXPECT_TRUE(after_evict.keys.empty());
+    EXPECT_GE(cache_manager->blockTreeCache()->getKeySnapshot().keys.size(), 10u);
+    ASSERT_EQ(cache_manager->freeBlocksNum(), 16u);
+
+    // Phase 3: Host-only keys must NOT yield a device-tier discount in PDFusionRatioScheduler.
+    std::vector<GenerateStreamPtr> host_only_pair;
+    for (int i = 0; i < 2; ++i) {
+        std::vector<int> tokens = prefix;
+        tokens.push_back(3000 + i);
+        auto req = makeStream(tokens, model_config, runtime_config, resource_context, 1);
+        req->generateConfig()->reuse_cache         = true;
+        req->generateConfig()->enable_memory_cache = false;
+        host_only_pair.push_back(req);
+        ASSERT_TRUE(scheduler.enqueue(req).ok());
+    }
+    auto host_only_batch = scheduler.schedule();
+    ASSERT_TRUE(host_only_batch.ok());
+    // Host-only prefix triggers async HOST->DEVICE load for the single admitted request (h0),
+    // while h1 stays WAITING because host-only keys yield zero device-tier admission discount.
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
+    EXPECT_EQ(host_only_pair[0]->getStatus(), StreamState::LOADING_CACHE);
+    EXPECT_EQ(host_only_pair[1]->getStatus(), StreamState::WAITING);
+    EXPECT_FALSE(host_only_pair[0]->hasError());
+    EXPECT_FALSE(host_only_pair[1]->hasError());
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionAdaptiveChunkSizeAcrossDecodeBatchSizes) {
+    constexpr int kSeqSizePerBlock = 64;
+    CacheConfig cache_config =
+        makeMhaCacheConfig(1, 2048, 1, 1, kSeqSizePerBlock, rtp_llm::DataType::TYPE_FP16);
+    std::shared_ptr<KVCacheManager> cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    ASSERT_TRUE(cache_manager->init());
+    ResourceContext resource_context;
+    resource_context.cache_manager = cache_manager;
+    resource_context.role_type     = RoleType::PDFUSION;
+
+    ModelConfig model_config;
+    model_config.max_seq_len = 65536;
+    model_config.vocab_size  = 2048;
+
+    RuntimeConfig runtime_config;
+    runtime_config.max_generate_batch_size                            = 32;
+    runtime_config.fifo_scheduler_config.max_context_batch_size       = 16;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size        = 65536;
+    runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode      = "ratio";
+    runtime_config.fifo_scheduler_config.decode_prefill_ratio         = "1";
+    runtime_config.fifo_scheduler_config.prefill_chunk_size           = 8192;
+    runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size  = true;
+
+    PDSepConfig pd_sep_config;
+    pd_sep_config.role_type = RoleType::PDFUSION;
+    ParallelismConfig parallelism_config;
+
+    PDFusionRatioScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+
+    auto make_len_stream = [&](int len, int max_new_tokens = 8) {
+        return makeStream(std::vector<int>(len, 1), model_config, runtime_config, resource_context, max_new_tokens);
+    };
+
+    // 1) B_dec == 0 expands chunk budget to 32768 and dispatches a 32768-token first chunk.
+    EXPECT_EQ(scheduler.effectivePrefillChunkSizeForTest(), 32768);
+    EXPECT_EQ(scheduler.effectiveDecodePrefillStepForTest(), 1);
+    auto large_prefill = make_len_stream(40000);
+    ASSERT_TRUE(scheduler.enqueue(large_prefill).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {large_prefill}, {32768}));
+    large_prefill->reportEvent(StreamEvents::GenerateDone);
+    ASSERT_TRUE(scheduler.schedule().ok());
+
+    auto make_running_decode = [&](int count) -> std::vector<GenerateStreamPtr> {
+        std::vector<GenerateStreamPtr> decodes;
+        for (int i = 0; i < count; ++i) {
+            auto s = make_len_stream(64, 64);
+            EXPECT_TRUE(scheduler.enqueue(s).ok());
+            bool prefilled = false;
+            for (int step = 0; step < 16; ++step) {
+                auto res = scheduler.schedule();
+                EXPECT_TRUE(res.ok());
+                if (!res.ok()) {
+                    return {};
+                }
+                if (res.value().streams.size() == 1 && res.value().streams.front().get() == s.get()
+                    && s->isContextStream()) {
+                    prefilled = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(prefilled) << "failed to schedule decode setup stream " << i;
+            if (!prefilled) {
+                return {};
+            }
+            s->update(makeSingleTokenUpdate(100 + i));
+            decodes.push_back(s);
+            for (int step = 0; step < 4; ++step) {
+                auto promote_round = scheduler.schedule();
+                EXPECT_TRUE(promote_round.ok());
+                if (scheduler.pendingDecodeStreamsSize() == 0) {
+                    break;
+                }
+            }
+            EXPECT_EQ(scheduler.pendingDecodeStreamsSize(), 0);
+        }
+        return decodes;
+    };
+
+    // 2) B_dec = 2 (in [1..3]) -> min(base_chunk=8192, 8192) = 8192.
+    auto decodes_2 = make_running_decode(2);
+    ASSERT_EQ(scheduler.runningStreamsSize(), 2);
+    EXPECT_EQ(scheduler.effectivePrefillChunkSizeForTest(), 8192);
+    EXPECT_EQ(scheduler.effectiveDecodePrefillStepForTest(), 1);
+
+    // 3) B_dec = 5 (in [4..7]) -> min(base_chunk=8192, 4096) = 4096.
+    auto decodes_3 = make_running_decode(3);
+    ASSERT_EQ(scheduler.runningStreamsSize(), 5);
+    EXPECT_EQ(scheduler.effectivePrefillChunkSizeForTest(), 4096);
+    EXPECT_EQ(scheduler.effectiveDecodePrefillStepForTest(), 1);
+    auto prefill_b5 = make_len_stream(10000);
+    ASSERT_TRUE(scheduler.enqueue(prefill_b5).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {prefill_b5}, {4096}));
+    prefill_b5->reportEvent(StreamEvents::GenerateDone);
+    ASSERT_TRUE(scheduler.schedule().ok());
+
+    // 4) B_dec = 10 (>= 8) -> min(base_chunk=8192, 2048) = 2048 + scales effective decode ratio to 4.
+    auto decodes_5 = make_running_decode(5);
+    ASSERT_EQ(scheduler.runningStreamsSize(), 10);
+    EXPECT_EQ(scheduler.effectivePrefillChunkSizeForTest(), 2048);
+    EXPECT_EQ(scheduler.effectiveDecodePrefillStepForTest(), 4);
+
+    auto prefill_b10 = make_len_stream(10000);
+    ASSERT_TRUE(scheduler.enqueue(prefill_b10).ok());
+    // First schedule after idle-prefill counter may decode once until decode_since_prefill >= 4,
+    // verify prefill grant is capped at 2048 and then 4 consecutive decode rounds precede the next prefill.
+    bool saw_prefill = false;
+    for (int step = 0; step < 5; ++step) {
+        auto out = scheduler.schedule();
+        ASSERT_TRUE(out.ok());
+        if (!out.value().streams.empty() && out.value().streams.front().get() == prefill_b10.get()) {
+            EXPECT_EQ(prefill_b10->currentChunkLen(), 2048);
+            saw_prefill = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(saw_prefill);
+    for (int dec = 0; dec < 4; ++dec) {
+        auto out = scheduler.schedule();
+        ASSERT_TRUE(out.ok());
+        ASSERT_EQ(out.value().streams.size(), 10u);
+        EXPECT_FALSE(out.value().streams.front()->isContextStream()) << "expected decode round " << dec;
+    }
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {prefill_b10}, {2048}));
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionAdaptiveChunkClampingAndFallback) {
+    auto run_effective_check = [](int64_t base_chunk,
+                                  int64_t seq_size_per_block,
+                                  size_t  max_batch_tokens_size,
+                                  size_t  max_generate_batch_size,
+                                  size_t  max_seq_len,
+                                  bool    adaptive_enabled,
+                                  std::string ratio,
+                                  size_t  running_count) {
+        CacheConfig cache_config =
+            makeMhaCacheConfig(1, 64, 1, 1, seq_size_per_block, rtp_llm::DataType::TYPE_FP16);
+        auto cache_manager = std::make_shared<KVCacheManager>(cache_config);
+        EXPECT_TRUE(cache_manager->init());
+        ModelConfig model_config;
+        model_config.max_seq_len = max_seq_len;
+        RuntimeConfig runtime_config;
+        runtime_config.max_generate_batch_size                           = max_generate_batch_size;
+        runtime_config.fifo_scheduler_config.max_context_batch_size      = 16;
+        runtime_config.fifo_scheduler_config.max_batch_tokens_size       = max_batch_tokens_size;
+        runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode     = "ratio";
+        runtime_config.fifo_scheduler_config.decode_prefill_ratio        = std::move(ratio);
+        runtime_config.fifo_scheduler_config.prefill_chunk_size          = base_chunk;
+        runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size = adaptive_enabled;
+        PDSepConfig pd_sep_config;
+        pd_sep_config.role_type = RoleType::PDFUSION;
+        ParallelismConfig parallelism_config;
+        PDFusionRatioScheduler scheduler(
+            runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+        ResourceContext resource_context;
+        resource_context.cache_manager = cache_manager;
+        for (size_t i = 0; i < running_count; ++i) {
+            auto s = makeStream({1}, model_config, runtime_config, resource_context, 4);
+            scheduler.running_streams_.push_back(s);
+        }
+        return std::make_pair(scheduler.effectivePrefillChunkSizeForTest(),
+                              scheduler.effectiveDecodePrefillStepForTest());
+    };
+
+    // Disabled config or disabled toggle leaves base_chunk and ratio untouched.
+    EXPECT_EQ(run_effective_check(0, 64, 65536, 16, 65536, true, "1", 0).first, 0);
+    EXPECT_EQ(run_effective_check(0, 64, 65536, 16, 65536, true, "1", 10), (std::make_pair<int64_t, int64_t>(0, 1)));
+    EXPECT_EQ(run_effective_check(8192, 64, 65536, 16, 65536, false, "1", 10),
+              (std::make_pair<int64_t, int64_t>(8192, 1)));
+
+    // B_dec=0 clamping by max_batch_tokens_size, max_generate_batch_size * max_seq_len, and seq_size_per_block.
+    EXPECT_EQ(run_effective_check(8192, 64, 16384, 16, 65536, true, "1", 0).first, 16384);
+    EXPECT_EQ(run_effective_check(8192, 64, 65536, 1, 4096, true, "1", 0).first, 4096);
+    EXPECT_EQ(run_effective_check(8192, 128, 65536, 16, 65536, true, "1", 10).first, 2048);
+
+    // Block alignment floors non-aligned caps while preserving >= seq_size_per_block when permitted.
+    EXPECT_EQ(run_effective_check(5000, 128, 65536, 16, 65536, true, "1", 2).first, 4992);
+    EXPECT_EQ(run_effective_check(8192, 4096, 65536, 16, 65536, true, "1", 10).first, 4096);
+    // "0" (prefill-first sentinel) remains 0 even at B_dec >= 8, while positive ratios scale >= 4.
+    EXPECT_EQ(run_effective_check(8192, 64, 65536, 16, 65536, true, "0", 10),
+              (std::make_pair<int64_t, int64_t>(2048, 0)));
+    EXPECT_EQ(run_effective_check(8192, 64, 65536, 16, 65536, true, "6", 10),
+              (std::make_pair<int64_t, int64_t>(2048, 6)));
+}
+
+TEST_F(FIFOSchedulerTest, testPDFusionAdaptiveChunkRespectsLinearCheckpointStride) {
+    auto run_hybrid_effective_check = [](int64_t base_chunk,
+                                          int64_t seq_size_per_block,
+                                          int     stride,
+                                          size_t  max_batch_tokens_size,
+                                          size_t  running_count) {
+        CacheConfig cache_config =
+            test::makeSimpleHybridMhaCacheConfig(4, 16, static_cast<size_t>(seq_size_per_block), rtp_llm::DataType::TYPE_FP16);
+        cache_config.linear_cache_checkpoint_stride = stride;
+        cache_config.reuse_cache_tail_blocks        = 128;
+        auto cache_manager                          = std::make_shared<KVCacheManager>(cache_config);
+        EXPECT_TRUE(cache_manager->init());
+
+        ModelConfig model_config;
+        model_config.max_seq_len = 65536;
+        RuntimeConfig runtime_config;
+        runtime_config.max_generate_batch_size                           = 32;
+        runtime_config.fifo_scheduler_config.max_context_batch_size      = 16;
+        runtime_config.fifo_scheduler_config.max_batch_tokens_size       = max_batch_tokens_size;
+        runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode     = "ratio";
+        runtime_config.fifo_scheduler_config.decode_prefill_ratio        = "2";
+        runtime_config.fifo_scheduler_config.prefill_chunk_size          = base_chunk;
+        runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size = true;
+        PDSepConfig pd_sep_config;
+        pd_sep_config.role_type = RoleType::PDFUSION;
+        ParallelismConfig parallelism_config;
+        PDFusionRatioScheduler scheduler(
+            runtime_config, model_config, pd_sep_config, parallelism_config, cache_manager);
+        ResourceContext resource_context;
+        resource_context.cache_manager = cache_manager;
+        for (size_t i = 0; i < running_count; ++i) {
+            auto s = makeStream({1}, model_config, runtime_config, resource_context, 4);
+            scheduler.running_streams_.push_back(s);
+        }
+        return std::make_pair(scheduler.effectivePrefillChunkSizeForTest(),
+                              scheduler.effectiveDecodePrefillStepForTest());
+    };
+
+    // Small-block hybrid layout: stride * block_size = 16; adaptive chunk stays >= 16 at B_dec=4,8,
+    // B_dec=0 remains capped by max_batch_tokens_size (<= 32768), and decode ratio still scales at B_dec=8.
+    EXPECT_EQ(run_hybrid_effective_check(32, 4, 4, 65536, 0), (std::make_pair<int64_t, int64_t>(32768, 2)));
+    EXPECT_EQ(run_hybrid_effective_check(32, 4, 4, 65536, 4), (std::make_pair<int64_t, int64_t>(32, 2)));
+    EXPECT_EQ(run_hybrid_effective_check(32, 4, 4, 65536, 8), (std::make_pair<int64_t, int64_t>(32, 4)));
+
+    // Production Qwen3.5 shape (block_size=2048, stride=4 -> align_unit=8192): B_dec=4 and B_dec=8
+    // clamp up to 8192 instead of shrinking to unmaterialized 4096 / 2048 chunks.
+    EXPECT_EQ(run_hybrid_effective_check(16384, 2048, 4, 65536, 0), (std::make_pair<int64_t, int64_t>(32768, 2)));
+    EXPECT_EQ(run_hybrid_effective_check(16384, 2048, 4, 65536, 2), (std::make_pair<int64_t, int64_t>(8192, 2)));
+    EXPECT_EQ(run_hybrid_effective_check(16384, 2048, 4, 65536, 4), (std::make_pair<int64_t, int64_t>(8192, 2)));
+    EXPECT_EQ(run_hybrid_effective_check(16384, 2048, 4, 65536, 8), (std::make_pair<int64_t, int64_t>(8192, 4)));
+}
+
+TEST_F(FIFOSchedulerTest, testSelectPrefillPrefixAlignsToMaterializedLinearCheckpoints) {
+    auto make_hybrid_env = [](int64_t prefill_chunk_size) {
+        auto cache_config = test::makeSimpleHybridMhaCacheConfig(4, 64, 64, rtp_llm::DataType::TYPE_FP16);
+        cache_config.linear_cache_checkpoint_stride = 4;
+        cache_config.reuse_cache_tail_blocks        = 128;
+
+        ChunkSchedulerTestConfig cfg;
+        cfg.role_type                   = RoleType::PDFUSION;
+        cfg.seq_size_per_block          = 64;
+        cfg.max_context_batch_size      = 16;
+        cfg.max_batch_tokens_size       = 1024;
+        cfg.prefill_chunk_size          = prefill_chunk_size;
+        cfg.adaptive_prefill_chunk_size = false;
+        cfg.decode_prefill_ratio        = "0";
+        auto env                        = std::make_unique<ChunkSchedulerTestEnv<PDFusionRatioScheduler>>(cfg, &cache_config);
+        env->model_config.max_seq_len   = 4096;
+        EXPECT_TRUE(env->init());
+        env->resource_context.reuse_cache = true;
+        return env;
+    };
+
+    // 1) Leftover Pass 2 budget (128) does not issue a partial chunk landing on unmaterialized LINEAR pos 1;
+    //    cold stream defers until full budget (256) lands on materialized pos 3.
+    {
+        auto env = make_hybrid_env(/*prefill_chunk_size=*/256);
+        auto& scheduler = env->scheduler();
+
+        auto short_done = env->makeStream(std::vector<int>(128, 1));
+        auto cold       = env->makeStream(std::vector<int>(576, 2));
+        ASSERT_TRUE(scheduler.enqueue(short_done).ok());
+        ASSERT_TRUE(scheduler.enqueue(cold).ok());
+
+        auto round1 = scheduler.schedule();
+        ASSERT_TRUE(expectPrefillBatch(round1, {short_done}, {128}));
+        short_done->reportEvent(StreamEvents::GenerateDone);
+
+        auto round2 = scheduler.schedule();
+        ASSERT_TRUE(expectPrefillBatch(round2, {cold}, {256}));
+        cold->reportEvent(StreamEvents::GenerateDone);
+        ASSERT_TRUE(scheduler.schedule().ok());
+    }
+
+    // 2) Non-stride prompt-boundary reuse_len=192 (pos 2) with remaining=512 and budget=256:
+    //    blocks[3] is materialized while blocks[4..6] are NULL_BLOCK_IDX, so grant aligns down
+    //    to 64 (ending at 256, pos 3) rather than 256 (ending at 448, unmaterialized pos 6), then advances to 256.
+    {
+        auto env = make_hybrid_env(/*prefill_chunk_size=*/256);
+        auto& scheduler = env->scheduler();
+
+        auto s_non_stride = env->makeStream(std::vector<int>(704, 3));
+        ASSERT_TRUE(s_non_stride->initKVBlock().ok());
+        s_non_stride->reportEvent(StreamEvents::LoadInitiated);
+        s_non_stride->setReuseLength(192);
+        ASSERT_TRUE(scheduler.enqueue(s_non_stride).ok());
+
+        auto round1 = scheduler.schedule();
+        ASSERT_TRUE(expectPrefillBatch(round1, {s_non_stride}, {64}));
+        s_non_stride->advanceChunk();
+        ASSERT_EQ(s_non_stride->reuseLength(), 256);
+
+        auto round2 = scheduler.schedule();
+        ASSERT_TRUE(expectPrefillBatch(round2, {s_non_stride}, {256}));
+        s_non_stride->reportEvent(StreamEvents::GenerateDone);
+        ASSERT_TRUE(scheduler.schedule().ok());
+    }
+
+    // 3) Misconfigured prefill_chunk_size=128 (< stride * block_size = 256) on cold len=576:
+    //    head stream safely advances to first materialized LINEAR pos 3 (grant=256) without rejection.
+    {
+        auto env = make_hybrid_env(/*prefill_chunk_size=*/128);
+        auto& scheduler = env->scheduler();
+
+        auto cold = env->makeStream(std::vector<int>(576, 4));
+        ASSERT_TRUE(scheduler.enqueue(cold).ok());
+
+        auto round1 = scheduler.schedule();
+        ASSERT_TRUE(expectPrefillBatch(round1, {cold}, {256}));
+        ASSERT_FALSE(cold->hasError());
+        cold->reportEvent(StreamEvents::GenerateDone);
+        ASSERT_TRUE(scheduler.schedule().ok());
+    }
 }
 
 }  // namespace rtp_llm

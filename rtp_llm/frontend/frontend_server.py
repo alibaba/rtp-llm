@@ -325,6 +325,47 @@ class FrontendServer(object):
             timestamp_ms=slot >> 12,
         )
 
+    def _access_logger_needs_full_request(self, request: ChatCompletionRequest) -> bool:
+        if request.private_request:
+            return False
+        access_logger = getattr(self, "_access_logger", None)
+        if access_logger is None:
+            return False
+        return (
+            getattr(access_logger, "logger", None) is not None
+            or getattr(access_logger, "query_logger", None) is not None
+        )
+
+    @staticmethod
+    def _build_chat_request_metadata_dict(
+        request: ChatCompletionRequest, request_id: int
+    ) -> Dict[str, Any]:
+        # Avoid deep-copying large messages/tools when access logging will not
+        # serialize the full request payload.
+        request_dict: Dict[str, Any] = {
+            request_id_field_name: request_id,
+            "aux_info": request.aux_info
+            and (request.extra_configs is None or request.extra_configs.aux_info),
+            "private_request": request.private_request,
+        }
+        if request.stream is not None:
+            request_dict["stream"] = request.stream
+        extra = getattr(request, "model_extra", None)
+        if isinstance(extra, dict):
+            for key in (
+                "source",
+                "yield_generator",
+                "generate_config",
+                "generation_config",
+            ):
+                if key in extra and extra[key] is not None:
+                    request_dict[key] = extra[key]
+        if "source" not in request_dict:
+            source = getattr(request, "source", None)
+            if source is not None:
+                request_dict["source"] = source
+        return request_dict
+
     def _request_metric_tags(self, request: Any, headers=None) -> Dict[str, str]:
         request = request if isinstance(request, dict) else {}
         normalized = extract_request_headers(headers)
@@ -712,13 +753,18 @@ class FrontendServer(object):
             return response
 
         try:
-            request_dict = request.model_dump(exclude_none=True)
-            # Preserve the client's explicit Optional[bool] intent after the
-            # backend-only copy above forces AuxInfo collection on.
-            request_dict["aux_info"] = request.aux_info and (
-                request.extra_configs is None or request.extra_configs.aux_info
-            )
-            request_dict[request_id_field_name] = request_id
+            if self._access_logger_needs_full_request(request):
+                request_dict = request.model_dump(exclude_none=True)
+                # Preserve the client's explicit Optional[bool] intent after the
+                # backend-only copy above forces AuxInfo collection on.
+                request_dict["aux_info"] = request.aux_info and (
+                    request.extra_configs is None or request.extra_configs.aux_info
+                )
+                request_dict[request_id_field_name] = request_id
+            else:
+                request_dict = self._build_chat_request_metadata_dict(
+                    request, request_id
+                )
             rep = await self._infer_wrap(request_dict, raw_request, generate_call)
         except BaseException as e:
             if trace_state is not None:
@@ -1192,6 +1238,168 @@ class FrontendServer(object):
         except Exception as e:
             logging.exception("tokenize failed")
             return ORJSONResponse(format_client_exception(e), status_code=500)
+
+    async def prefetch_cache(self, req: Union[str, Dict[Any, Any]]):
+        if isinstance(req, str):
+            try:
+                req = json.loads(req)
+            except Exception as e:
+                return ORJSONResponse({"error": f"invalid json: {e}"}, status_code=400)
+        if not isinstance(req, dict):
+            return ORJSONResponse(
+                {"error": "request body must be a JSON object"}, status_code=400
+            )
+
+        raw_token_ids = req.get("token_ids")
+        raw_messages = req.get("messages")
+        raw_prompt = req.get("prompt")
+        source_count = (
+            int(raw_token_ids is not None)
+            + int(raw_messages is not None)
+            + int(raw_prompt is not None)
+        )
+        if source_count == 0:
+            return ORJSONResponse(
+                {"error": "one of 'token_ids', 'messages', or 'prompt' is required"},
+                status_code=400,
+            )
+        if source_count > 1:
+            return ORJSONResponse(
+                {
+                    "error": (
+                        "specify at most one of 'token_ids', 'messages', or 'prompt'"
+                    )
+                },
+                status_code=400,
+            )
+
+        ttl_ms = req.get("ttl_ms", 5000)
+        if not isinstance(ttl_ms, int) or isinstance(ttl_ms, bool) or ttl_ms < 0:
+            return ORJSONResponse(
+                {"error": "'ttl_ms' must be a non-negative integer"}, status_code=400
+            )
+
+        request_id = req.get("request_id", 0)
+        if (
+            not isinstance(request_id, int)
+            or isinstance(request_id, bool)
+            or request_id < 0
+        ):
+            return ORJSONResponse(
+                {"error": "'request_id' must be a non-negative integer"},
+                status_code=400,
+            )
+
+        lora_id = req.get("lora_id", "")
+        if lora_id is None:
+            lora_id = ""
+        if not isinstance(lora_id, str):
+            return ORJSONResponse(
+                {"error": "'lora_id' must be a string"}, status_code=400
+            )
+
+        timeout_ms = req.get("timeout_ms", 2000)
+        if (
+            not isinstance(timeout_ms, (int, float))
+            or isinstance(timeout_ms, bool)
+            or timeout_ms <= 0
+            or timeout_ms > 10000
+        ):
+            return ORJSONResponse(
+                {"error": "'timeout_ms' must be within (0, 10000]"}, status_code=400
+            )
+        timeout_s = float(timeout_ms) / 1000.0
+
+        token_ids: list[int]
+        if raw_token_ids is not None:
+            if not isinstance(raw_token_ids, list) or any(
+                not isinstance(tid, int) or isinstance(tid, bool)
+                for tid in raw_token_ids
+            ):
+                return ORJSONResponse(
+                    {"error": "'token_ids' must be a list of integers"},
+                    status_code=400,
+                )
+            token_ids = raw_token_ids
+        elif raw_messages is not None:
+            if not isinstance(raw_messages, list) or len(raw_messages) == 0:
+                return ORJSONResponse(
+                    {"error": "'messages' must be a non-empty list"}, status_code=400
+                )
+            if self._openai_endpoint is None:
+                return ORJSONResponse(
+                    {"error": "openai endpoint is not initialized"}, status_code=503
+                )
+            try:
+                chat_payload: Dict[str, Any] = {"messages": raw_messages}
+                if req.get("model") is not None:
+                    chat_payload["model"] = req["model"]
+                if req.get("tools") is not None:
+                    chat_payload["tools"] = req["tools"]
+                if req.get("chat_template_kwargs") is not None:
+                    chat_payload["chat_template_kwargs"] = req["chat_template_kwargs"]
+                chat_request = ChatCompletionRequest(**chat_payload)
+                rendered = await self._openai_endpoint.render_chat_async(chat_request)
+                token_ids = [int(t) for t in rendered.input_ids]
+            except Exception as e:
+                return ORJSONResponse(
+                    {"error": f"failed to render messages: {e}"}, status_code=400
+                )
+        else:
+            if not isinstance(raw_prompt, str):
+                return ORJSONResponse(
+                    {"error": "'prompt' must be a string"}, status_code=400
+                )
+            if self._frontend_worker is None:
+                return ORJSONResponse(
+                    {"error": "frontend worker is not initialized"}, status_code=503
+                )
+            try:
+                if len(raw_prompt) >= 4096:
+                    encoded = await asyncio.to_thread(
+                        self._frontend_worker.pipeline.encode, raw_prompt
+                    )
+                else:
+                    encoded = self._frontend_worker.pipeline.encode(raw_prompt)
+                token_ids = [int(t) for t in encoded]
+            except Exception as e:
+                return ORJSONResponse(
+                    {"error": f"failed to tokenize prompt: {e}"}, status_code=400
+                )
+
+        if self._frontend_worker is None:
+            return ORJSONResponse(
+                {"error": "frontend worker is not initialized"}, status_code=503
+            )
+
+        result = await self._frontend_worker.prefetch_cache(
+            token_ids=token_ids,
+            ttl_ms=ttl_ms,
+            request_id=request_id,
+            lora_id=lora_id,
+            timeout_s=timeout_s,
+        )
+        payload = {
+            "status": result.get("status", "error"),
+            "matched_blocks": int(result.get("matched_blocks", 0)),
+            "loading_blocks": int(result.get("loading_blocks", 0)),
+            "total_blocks": int(result.get("total_blocks", 0)),
+            "token_count": len(token_ids),
+            "applied_ttl_ms": int(result.get("applied_ttl_ms", 0)),
+        }
+        if result.get("error"):
+            payload["error"] = result["error"]
+        if "results" in result:
+            payload["results"] = result["results"]
+
+        rpc_status = payload["status"]
+        if rpc_status in ("ok", "unsupported"):
+            return ORJSONResponse(payload, status_code=202)
+        if rpc_status == "invalid_argument":
+            return ORJSONResponse(payload, status_code=400)
+        if rpc_status == "timeout":
+            return ORJSONResponse(payload, status_code=504)
+        return ORJSONResponse(payload, status_code=503)
 
     def tokenizer_encode(self, req: Union[str, Dict[Any, Any]]):
         try:

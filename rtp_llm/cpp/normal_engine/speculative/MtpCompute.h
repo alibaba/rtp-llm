@@ -25,12 +25,17 @@ torch::Tensor makeEngramVerifyWindows(const torch::Tensor& anchor, const torch::
  * Target verify passes its combo row count because graph replay does not advance Python's row counter. */
 void maybeOverrideLastHiddenWithMtpBuffer(GptModelOutputs& model_output, ModelBase& source, int64_t hidden_rows = 0);
 
+void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& verify_result,
+                                 torch::Tensor                               target_token_ids,
+                                 speculative::SpeculativeSamplerOutput&      accepted);
+
 void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
                           const speculative::SpeculativeSamplingParams& params,
                           SamplerOutput&                                draft_sampler_output,
                           SamplerOutput&                                target_sampler_output,
                           const SpecLogitsVerifyRunner::LaunchResult&   verify_result,
-                          speculative::SpeculativeSamplerOutput&        output);
+                          speculative::SpeculativeSamplerOutput&        output,
+                          size_t                                        effective_propose_step = 0);
 
 struct AcceptedTokens {
     torch::Tensor token_ids;
@@ -57,7 +62,8 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
                                            const torch::Tensor& sampled_token_ids,
                                            const torch::Tensor& next_position_ids,
                                            size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder);
+                                           TensorHolder&        host_holder,
+                                           const torch::Tensor& next_text_tokens_mask = torch::Tensor());
 
 /** Prepare draft KV prefill for tokens accepted by target verification.
  * accept_tokens: [batch_size, propose_step + 1]; accept_len includes any retained correction/bonus token.
@@ -74,13 +80,33 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
                                     torch::Tensor&                               hidden_states_d_t,
                                     TensorHolder&                                host_holder);
 
+struct PostRejectionSyncOptions {
+    bool          optimize_broadcasts = false;
+    int64_t       verify_width        = 0;
+    torch::Tensor accept_len;
+    bool          accept_len_synced = false;
+    bool          is_fake_stream    = false;
+};
+
 /** Synchronize prepared draft inputs from TP rank 0.
  * COMPACT syncs shapes and data because compaction changes input sizes.
- * FIXED_WIDTH broadcasts only tokens, hidden states and output indexes into matching CUDA buffers;
- * the remaining input fields must already agree across ranks. */
-void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
-                                 DraftInputLayout         layout,
-                                 const ParallelismConfig& parallelism_config);
+ * FIXED_WIDTH preserves rank-0 tokens, hidden states and output indexes into matching CUDA buffers:
+ * by default (optimize_broadcasts=false) it broadcasts all three tensors; when optimize_broadcasts=true
+ * and target hidden states are already TP-replicated (pp_size <= 1 and no prefill CP), it skips the
+ * hidden-state broadcast and either derives lm_output_indexes locally from already-synced accept_len or
+ * coalesces combo_tokens and lm_output_indexes into one int32 broadcast. */
+void syncDraftPrefillAfterVerify(GptModelInputs&                 draft_input,
+                                 DraftInputLayout                layout,
+                                 const ParallelismConfig&        parallelism_config,
+                                 const PostRejectionSyncOptions& options = {});
+
+/** Resolve top-1 draft token IDs from an in-graph distributed argmax output when enabled and valid,
+ * mapping raw draft vocab IDs through d2t_map when provided; otherwise fall back to fallback_sampler. */
+speculative::FastTopKSamplerOutput resolveDraftTop1SamplerOutput(const GptModelOutputs&        model_output,
+                                                                 const torch::Tensor&          d2t_map,
+                                                                 speculative::FastTopKSampler& fallback_sampler,
+                                                                 bool                          use_distributed_argmax,
+                                                                 int64_t                       expected_rows = -1);
 
 /** Advance lengths and positions out of place to preserve tensors shared with the previous input.
  * Keep their devices unchanged and CPU positions pinned; the caller handles transfers. */

@@ -243,8 +243,9 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
                             mm_features.size(),
                             stream->streamId());
 
-    auto*     mm_locs_data = mm_locs.data_ptr<int32_t>();
-    const int reuse_length = stream->reuseLength();
+    auto*         mm_locs_data = mm_locs.data_ptr<int32_t>();
+    const int64_t reuse_length = stream->reuseLength();
+    const int64_t chunk_end    = reuse_length + stream->contextLength();
     if (mm_locs.numel() > 1) {
         RTP_LLM_CHECK_WITH_INFO(std::is_sorted(mm_locs_data, mm_locs_data + mm_locs.numel()),
                                 "mm_locs must be sorted in ascending order for reuse handling");
@@ -254,16 +255,17 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         const int64_t feature_len = mm_feature.size(0);
         const int64_t feature_loc = mm_locs_data[i];
         const int64_t feature_end = feature_loc + feature_len;
-        if (reuse_length >= feature_end) {
+        if (reuse_length >= feature_end || feature_loc >= chunk_end) {
             continue;
         }
 
-        // ViT still runs on and caches the complete image. Only the rows already
-        // represented by the reused KV prefix are omitted from this model input.
-        // This gatherer owns prefix slicing; downstream injectors receive sliced
-        // features with non-negative local locations only.
+        // ViT still runs on and caches the complete image. Only the rows within
+        // the current [reuse_length, chunk_end) window are materialized into this
+        // model input. This gatherer owns window slicing; downstream injectors
+        // receive sliced features with non-negative local locations only.
         const int64_t token_offset    = std::max<int64_t>(reuse_length - feature_loc, 0);
-        auto          current_feature = mm_feature.slice(0, token_offset, feature_len).contiguous();
+        const int64_t slice_end       = std::min<int64_t>(feature_end, chunk_end) - feature_loc;
+        auto          current_feature = mm_feature.slice(0, token_offset, slice_end).contiguous();
         if (!current_feature.is_cuda()) {
             host_holder.hold_host(current_feature);
             gathered_mm_features.emplace_back(current_feature.to(torch::kCUDA, /*non_blocking=*/true));
@@ -274,13 +276,13 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         ctx.mm_features_locs[ctx.mm_feature_index] =
             ctx.token_idx + static_cast<int>(std::max<int64_t>(feature_loc - reuse_length, 0));
         ctx.mm_features_spans[ctx.mm_feature_index * 3]     = ctx.batch_idx - ctx.total_decode_batch_size;
-        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 1] = feature_loc;
-        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 2] = feature_end;
+        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 1] = std::max<int64_t>(feature_loc, reuse_length);
+        ctx.mm_features_spans[ctx.mm_feature_index * 3 + 2] = std::min<int64_t>(feature_end, chunk_end);
         ctx.mm_feature_index++;
 
         if (!mm_extra_input.empty()) {
             auto current_extra_input =
-                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, feature_len);
+                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, slice_end);
             if (!current_extra_input.is_cuda()) {
                 host_holder.hold_host(current_extra_input);
                 gathered_mm_extra_input.emplace_back(current_extra_input.to(torch::kCUDA, /*non_blocking=*/true));
@@ -290,7 +292,9 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         }
     }
     auto text_token_mask = stream->textTokensMask();
-    memcpy(ctx.merged_text_mask + ctx.token_idx, text_token_mask.data(), text_token_mask.size() * sizeof(int));
+    if (!text_token_mask.empty()) {
+        memcpy(ctx.merged_text_mask + ctx.token_idx, text_token_mask.data(), text_token_mask.size() * sizeof(int));
+    }
 }
 
 void addCacheUpdateCopy(GatherModelInputContext&              ctx,
@@ -403,7 +407,52 @@ void publishModelInputCoreTensorsToCuda(GptModelInputs& model_input, TensorHolde
 
 }  // anonymous namespace
 
-NormalModelInputGatherer::NormalModelInputGatherer(const NormalModelInputGathererConfig& config): config_(config) {}
+torch::Tensor NormalModelInputGatherer::PinnedHostFieldPool::acquire(c10::IntArrayRef sizes,
+                                                                   c10::ScalarType  dtype,
+                                                                   bool             zero_init) const {
+    int64_t total_elems = 1;
+    bool    poolable    = true;
+    for (const int64_t d : sizes) {
+        if (d <= 0 || d > kMaxPoolElems / total_elems) {
+            poolable = false;
+            break;
+        }
+        total_elems *= d;
+    }
+    const auto opts = torch::TensorOptions().dtype(dtype).device(torch::kCPU).pinned_memory(true);
+    if (!poolable) {
+        return zero_init ? torch::zeros(sizes, opts) : torch::empty(sizes, opts);
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    torch::Tensor*              chosen = nullptr;
+    for (size_t i = 0; i < kMaxSlots; ++i) {
+        const size_t idx  = (cursor + i) % kMaxSlots;
+        auto&        cand = slots[idx];
+        // Only reuse storage when no caller or TensorHolder holds a live view.
+        if (!cand.defined() || !cand.has_storage() || cand.storage().use_count() == 1) {
+            chosen = &cand;
+            cursor = (idx + 1) % kMaxSlots;
+            break;
+        }
+    }
+    if (chosen == nullptr) {
+        return zero_init ? torch::zeros(sizes, opts) : torch::empty(sizes, opts);
+    }
+    if (!chosen->defined() || !chosen->has_storage() || chosen->scalar_type() != dtype
+        || chosen->numel() < total_elems) {
+        const int64_t prev_cap = (chosen->defined() && chosen->scalar_type() == dtype) ? chosen->numel() : 0;
+        const int64_t cap      = std::min<int64_t>(kMaxPoolElems, std::max<int64_t>(total_elems, prev_cap * 2));
+        *chosen                = torch::empty({std::max<int64_t>(cap, total_elems)}, opts);
+    }
+    auto view = chosen->narrow(0, 0, total_elems).reshape(sizes);
+    if (zero_init) {
+        view.zero_();
+    }
+    return view;
+}
+
+NormalModelInputGatherer::NormalModelInputGatherer(const NormalModelInputGathererConfig& config):
+    config_(config), pinned_pools_(std::make_unique<PinnedHostPools>()) {}
 
 StreamGroups::NormalDeviceStates
 NormalModelInputGatherer::prepareDeviceStateInputs(const std::list<GenerateStreamPtr>& streams) const {
@@ -486,63 +535,79 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
                     stream_groups.contextStreams().end(),
                     [](const auto& stream) { return stream->generateInput()->custom_output_token_position >= 0; });
 
-    static const auto pinned_i32  = torch::TensorOptions(torch::kInt32).pinned_memory(true);
-    static const auto pinned_i64  = torch::TensorOptions(torch::kInt64).pinned_memory(true);
-    static const auto pinned_bool = torch::TensorOptions(torch::kBool).pinned_memory(true);
-
     GptModelInputs model_input;
-    model_input.combo_tokens = torch::empty({(int64_t)current_tokens_size}, pinned_i32);
+    model_input.combo_tokens = pinned_pools_->combo_tokens.acquire({(int64_t)current_tokens_size}, torch::kInt32, false);
     if (config_.has_engram) {
-        model_input.engram_token_windows = torch::full({(int64_t)current_tokens_size, 4}, -1, pinned_i32);
+        model_input.engram_token_windows =
+            pinned_pools_->engram_token_windows.acquire({(int64_t)current_tokens_size, 4}, torch::kInt32, false);
+        model_input.engram_token_windows.fill_(-1);
     }
-    model_input.input_lengths    = torch::empty({(int64_t)total_batch_size}, pinned_i32);
-    model_input.sequence_lengths = torch::empty({(int64_t)total_decode_batch_size}, pinned_i32);
-    model_input.prefix_lengths   = torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
+    model_input.input_lengths =
+        pinned_pools_->input_lengths.acquire({(int64_t)total_batch_size}, torch::kInt32, false);
+    model_input.sequence_lengths =
+        pinned_pools_->sequence_lengths.acquire({(int64_t)total_decode_batch_size}, torch::kInt32, false);
+    model_input.prefix_lengths =
+        pinned_pools_->prefix_lengths.acquire({(int64_t)total_context_batch_size}, torch::kInt32, false);
     model_input.cache_store_publish_start_tokens =
-        torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
+        pinned_pools_->cache_store_publish_start_tokens.acquire({(int64_t)total_context_batch_size}, torch::kInt32, false);
     if (config_.role_type == RoleType::PREFILL) {
-        model_input.p2p_final_prefill = torch::empty({(int64_t)total_context_batch_size}, pinned_bool);
+        model_input.p2p_final_prefill = torch::empty(
+            {(int64_t)total_context_batch_size}, torch::TensorOptions().dtype(torch::kBool).pinned_memory(true));
     }
     if (needs_custom_output_indexes) {
-        model_input.custom_output_indexes = torch::empty({(int64_t)total_context_batch_size}, pinned_i64);
+        model_input.custom_output_indexes =
+            pinned_pools_->custom_output_indexes.acquire({(int64_t)total_context_batch_size}, torch::kInt64, false);
     }
-    model_input.request_id            = torch::empty({(int64_t)total_context_batch_size}, pinned_i64);
-    model_input.request_pd_separation = torch::empty({(int64_t)total_context_batch_size}, pinned_bool);
+    model_input.request_id =
+        pinned_pools_->request_id.acquire({(int64_t)total_context_batch_size}, torch::kInt64, false);
+    model_input.request_pd_separation =
+        pinned_pools_->request_pd_separation.acquire({(int64_t)total_context_batch_size}, torch::kBool, false);
     // Per-context-request absolute business deadline (ms since epoch). Used by
     // P2P prefill to set ComputedLayerCacheBuffer lifetime aligned with the
     // request's own deadline. INT64_MAX denotes an absent business deadline;
     // P2P workers reject that value because layer publication requires a finite deadline.
-    model_input.request_deadline_ms = torch::empty({(int64_t)total_context_batch_size}, pinned_i64);
+    model_input.request_deadline_ms = torch::empty(
+        {(int64_t)total_context_batch_size}, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
 
     if (max_blocks_num || kernel_width) {
-        model_input.kv_cache_kernel_block_id = torch::zeros(
-            {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width}, pinned_i32);
-        model_input.kv_cache_block_id = torch::zeros(
-            {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)max_blocks_num}, pinned_i32);
+        model_input.kv_cache_kernel_block_id = pinned_pools_->kv_cache_kernel_block_id.acquire(
+            {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width},
+            torch::kInt32,
+            true);
+        model_input.kv_cache_block_id = pinned_pools_->kv_cache_block_id.acquire(
+            {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)max_blocks_num},
+            torch::kInt32,
+            true);
     }
     if (max_blocks_num || kernel_width || max_cache_keys_num) {
         // CP-sharded group block tables can be narrower than the global cache-key
         // namespace. Keep cache_keys independently sized so PD writer and reader
         // derive identical keys from the complete token sequence.
-        model_input.cache_keys =
-            torch::zeros({(int64_t)total_context_batch_size, (int64_t)max_cache_keys_num}, pinned_i64);
+        model_input.cache_keys = pinned_pools_->cache_keys.acquire(
+            {(int64_t)total_context_batch_size, (int64_t)max_cache_keys_num}, torch::kInt64, true);
     }
     if (config_.kv_cache_group_nums > 0) {
-        model_input.kv_cache_group_types = torch::empty({(int64_t)config_.kv_cache_group_nums}, pinned_i32);
+        model_input.kv_cache_group_types =
+            pinned_pools_->kv_cache_group_types.acquire({(int64_t)config_.kv_cache_group_nums}, torch::kInt32, false);
     }
     if (total_block_copy_num > 0) {
-        model_input.kv_cache_update_mapping     = torch::empty({(int64_t)total_block_copy_num, 3}, pinned_i32);
-        model_input.kv_cache_copy_token_lengths = torch::empty({(int64_t)total_block_copy_num}, pinned_i32);
+        model_input.kv_cache_update_mapping =
+            pinned_pools_->kv_cache_update_mapping.acquire({(int64_t)total_block_copy_num, 3}, torch::kInt32, false);
+        model_input.kv_cache_copy_token_lengths =
+            pinned_pools_->kv_cache_copy_token_lengths.acquire({(int64_t)total_block_copy_num}, torch::kInt32, false);
     }
 
     if (need_cal_position_id) {
-        model_input.combo_position_ids =
-            torch::empty({(int64_t)(current_tokens_size * config_.position_id_len_factor)}, pinned_i32);
+        model_input.combo_position_ids = pinned_pools_->combo_position_ids.acquire(
+            {(int64_t)(current_tokens_size * config_.position_id_len_factor)}, torch::kInt32, false);
     }
     if (has_multimodal_input) {
-        model_input.text_tokens_mask  = torch::empty({(int64_t)current_tokens_size}, pinned_i32);
-        model_input.mm_features_locs  = torch::empty({(int64_t)multimodal_features_len}, pinned_i32);
-        model_input.mm_features_spans = torch::empty({(int64_t)multimodal_features_len, 3}, pinned_i64);
+        model_input.text_tokens_mask =
+            pinned_pools_->text_tokens_mask.acquire({(int64_t)current_tokens_size}, torch::kInt32, false);
+        model_input.mm_features_locs =
+            pinned_pools_->mm_features_locs.acquire({(int64_t)multimodal_features_len}, torch::kInt32, false);
+        model_input.mm_features_spans =
+            pinned_pools_->mm_features_spans.acquire({(int64_t)multimodal_features_len, 3}, torch::kInt64, false);
     }
 
     model_input.kv_block_stride_bytes     = config_.block_stride_bytes;
@@ -625,9 +690,15 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
         if (config_.has_engram && !use_mtp_cache_snapshot && !use_normal_device_state) {
             stream->waitPendingAsyncBookkeeping();
         }
-        const auto current_batch_size      =
-            use_mtp_cache_snapshot || use_normal_device_state ? 1 : stream->currentBatchSize();
-        if (use_mtp_cache_snapshot) {
+        const bool has_pending_bookkeeping = stream->hasPendingAsyncBookkeeping();
+        model_input.has_pending_async_bookkeeping =
+            model_input.has_pending_async_bookkeeping || has_pending_bookkeeping;
+        const bool use_mtp_device_snapshot =
+            use_mtp_cache_snapshot
+            || (!use_normal_device_state && has_pending_bookkeeping && stream->getMtpAsyncDeviceState().epoch > 0);
+        const auto current_batch_size =
+            (use_mtp_device_snapshot || use_normal_device_state) ? 1 : stream->currentBatchSize();
+        if (use_mtp_device_snapshot) {
             RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
                                     "MTP cache snapshots require one non-beam sequence per stream, stream=%ld",
                                     stream->streamId());
@@ -643,7 +714,7 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
 
         for (auto i = 0; i < current_batch_size; ++i) {
             model_input.trace_ids.push_back(stream->traceId());
-            if (use_mtp_cache_snapshot) {
+            if (use_mtp_device_snapshot) {
                 // MtpBatchStreamProcessor replaces every model-semantic field
                 // below from the immutable per-round device state. Populate
                 // only shape-safe sentinels here; reading token history,
@@ -905,6 +976,9 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
         model_input.mm_features_locs  = model_input.mm_features_locs.slice(0, 0, ctx.mm_feature_index);
         model_input.mm_features_spans = model_input.mm_features_spans.slice(0, 0, ctx.mm_feature_index);
     }
+    if (context_batch_size > 0) {
+        model_input.prefix_lengths_host = prefix_lengths_host;
+    }
     model_input.prefix_lengths =
         deviceInputEnabled() ? publishInt32ToCuda(prefix_lengths_host, host_holder) : prefix_lengths_host;
     if (model_input.custom_output_indexes.defined()) {
@@ -934,9 +1008,10 @@ absl::StatusOr<torch::Tensor> NormalModelInputGatherer::gatherKvCacheKernelBlock
         return torch::Tensor{};
     }
 
-    static const auto pinned_i32  = torch::TensorOptions(torch::kInt32).pinned_memory(true);
-    auto              host_tensor = torch::zeros(
-        {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width}, pinned_i32);
+    auto host_tensor = pinned_pools_->gathered_kernel_block_id.acquire(
+        {(int64_t)config_.kv_cache_group_nums, (int64_t)total_batch_size, (int64_t)kernel_width},
+        torch::kInt32,
+        true);
 
     const size_t per_batch_stride = kernel_width;
     int32_t*     dst_base         = host_tensor.data_ptr<int32_t>();
@@ -1068,6 +1143,9 @@ absl::StatusOr<GptModelInputs> NormalModelInputGatherer::gather(const StreamGrou
     initializeKvCacheMetadata(model_input);
     RETURN_IF_STATUS_ERROR(processDecodeStreams(model_input, stream_groups));
     RETURN_IF_STATUS_ERROR(processContextStreams(model_input, stream_groups, host_holder));
+    if (model_input.input_lengths.defined() && model_input.input_lengths.is_cpu()) {
+        model_input.input_lengths_host = model_input.input_lengths;
+    }
     // No host mirrors are kept for ModelInputsLogger: it snapshots every tensor
     // in place (device-side clone + per-device c10::Event) and only pays the D2H
     // on its own worker thread, so it reads post-publish CUDA members directly.

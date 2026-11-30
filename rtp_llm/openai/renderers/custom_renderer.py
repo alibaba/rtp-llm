@@ -522,7 +522,11 @@ class CustomChatRenderer:
     ) -> AsyncGenerator[StreamResponseObject, None]:
 
         token_type_ids = []
-        input_id_tensor = torch.Tensor(input_ids).int().unsqueeze(0)
+        input_id_tensor = (
+            input_ids.to(dtype=torch.int32).unsqueeze(0)
+            if isinstance(input_ids, torch.Tensor)
+            else torch.tensor(input_ids, dtype=torch.int32).unsqueeze(0)
+        )
         # Ask the backend for private counter progress frames while preserving the
         # public is_streaming flag, retry behavior, and renderer semantics.
         backend_generate_config = _make_frontend_metric_generate_config(
@@ -542,21 +546,23 @@ class CustomChatRenderer:
                 context_batch_size,
             )
 
+        generate_input = GenerateInput(
+            request_id=request_id,
+            token_ids=input_id_tensor,
+            mm_inputs=mm_inputs,
+            v41_inputs=v41_inputs,
+            generate_config=backend_generate_config,
+            tokenizer=self.tokenizer,
+            token_type_ids=token_type_ids,
+            headers=normalize_request_headers(headers),
+            frontend_metric_tags=dict(frontend_metric_tags or {}),
+            frontend_metric_observer=raw_metric_observer,
+        )
+        if isinstance(input_ids, list):
+            generate_input.cache_token_ids_list(input_ids)
+
         output_generator: AsyncGenerator[GenerateOutputs, None] = (
-            await backend_rpc_server_visitor.enqueue(
-                GenerateInput(
-                    request_id=request_id,
-                    token_ids=input_id_tensor,
-                    mm_inputs=mm_inputs,
-                    v41_inputs=v41_inputs,
-                    generate_config=backend_generate_config,
-                    tokenizer=self.tokenizer,
-                    token_type_ids=token_type_ids,
-                    headers=normalize_request_headers(headers),
-                    frontend_metric_tags=dict(frontend_metric_tags or {}),
-                    frontend_metric_observer=raw_metric_observer,
-                )
-            )
+            await backend_rpc_server_visitor.enqueue(generate_input)
         )
 
         backend_output_generator = output_generator

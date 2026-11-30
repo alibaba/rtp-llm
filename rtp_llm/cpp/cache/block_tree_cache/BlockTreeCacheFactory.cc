@@ -692,6 +692,9 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     const bool owns_mutable_block_tree =
         parallelism_config.tp_rank == 0;
     config.full_prefix_scan_interval_ms = owns_mutable_block_tree ? configured_scan_interval_ms : 0;
+    RTP_LLM_CHECK_WITH_INFO(kv_cache_config.linear_cache_checkpoint_stride > 0,
+                            "linear_cache_checkpoint_stride must be positive");
+    config.linear_cache_checkpoint_stride = kv_cache_config.linear_cache_checkpoint_stride;
 
     auto cache_metrics_reporter = std::make_shared<BlockTreeCacheMetricsReporter>(std::move(metrics_reporter));
     auto reclaimer = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);

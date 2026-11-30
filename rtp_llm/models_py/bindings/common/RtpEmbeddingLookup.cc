@@ -32,6 +32,12 @@ void embedding(at::Tensor&               output,
     auto       tensor_data_or_null = [](const std::optional<at::Tensor>& t) -> const int* {
         return (t.has_value() && t.value().defined() && t.value().numel() > 0) ? t.value().data_ptr<int>() : nullptr;
     };
+    // MM hardening: image positions of multimodal-expanded input_ids carry
+    // feature hashes, not token ids; consumers must pass text_tokens_mask. A
+    // mask shorter than the token rows would silently read OOB in the kernel.
+    if (text_tokens_mask.has_value() && text_tokens_mask->defined() && text_tokens_mask->numel() > 0) {
+        CHECK_EQ(text_tokens_mask->numel(), input.size(0));  // mask must cover every token row
+    }
     auto* pos_ptr  = tensor_data_or_null(position_ids);
     auto* type_ptr = tensor_data_or_null(token_type_ids);
     auto* mask_ptr = tensor_data_or_null(text_tokens_mask);

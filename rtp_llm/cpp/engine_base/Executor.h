@@ -119,7 +119,8 @@ public:
                 model_config.input_embedding_scalar,
                 model_config.residual_scalar,
                 model_config.reverse_e_h_norm,
-                moe_config};
+                moe_config,
+                model_config.lm_head_replicated};
     }
 
     virtual ~Executor() {};

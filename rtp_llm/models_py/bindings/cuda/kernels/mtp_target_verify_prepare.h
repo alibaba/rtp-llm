@@ -6,6 +6,8 @@
 
 namespace rtp_llm {
 
+inline constexpr int32_t kMaxSpecDecodeTokenColumns = 16;
+
 void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
                                   torch::Tensor&       input_lengths,
                                   torch::Tensor&       prefix_lengths,
@@ -61,4 +63,25 @@ void invokeMtpSelectedRowLogProbs(const torch::Tensor& logits,
                                   int64_t              top_k,
                                   cudaStream_t         stream);
 
+void invokeMtpAdvanceLinearCacheBlockTable(torch::Tensor&       next_table,
+                                           const torch::Tensor& previous_seq_lengths,
+                                           const torch::Tensor& accept_lengths,
+                                           uint64_t             linear_group_mask,
+                                           int64_t              seq_size_per_block,
+                                           cudaStream_t         stream);
+
+// Fast CUDA greedy argmax on 2D [batch_size, vocab_size] logits (BF16/FP16/FP32),
+// returning contiguous CUDA int32 [batch_size, 1] token IDs with smallest-index tie breaking.
+// Reads leading `vocab_limit` columns per row without copying padded tail columns when stride(1)==1.
+torch::Tensor invokeFastArgmaxInt32(const torch::Tensor& logits, cudaStream_t stream);
+
+// Capture-safe zero-allocation variant writing into pre-allocated CUDA `out_token_ids [B, 1]`
+// and `workspace [2, B, 64]` (int32), optionally fusing `d2t_map` lookup when non-null.
+void invokeFastArgmaxInt32Into(const torch::Tensor& logits,
+                                int64_t              vocab_limit,
+                                torch::Tensor&       out_token_ids,
+                                torch::Tensor&       workspace,
+                                cudaStream_t         stream,
+                                const int64_t*       d2t_map_ptr  = nullptr,
+                                int64_t              d2t_map_size = 0);
 }  // namespace rtp_llm

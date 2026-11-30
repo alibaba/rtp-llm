@@ -477,11 +477,13 @@ inline KVCacheSpecPtr makeMhaSpec(const std::string& tag,
                                   size_t             tokens_per_block,
                                   rtp_llm::DataType  dtype,
                                   uint32_t           local_head_num_kv,
-                                  uint32_t           size_per_head) {
+                                  uint32_t           size_per_head,
+                                  bool               use_sparse_gqa_fmha = false) {
     AttentionConfigs attn_config;
-    attn_config.kv_head_num      = local_head_num_kv;
-    attn_config.size_per_head    = size_per_head;
-    attn_config.tokens_per_block = static_cast<uint32_t>(tokens_per_block);
+    attn_config.kv_head_num         = local_head_num_kv;
+    attn_config.size_per_head       = size_per_head;
+    attn_config.tokens_per_block    = static_cast<uint32_t>(tokens_per_block);
+    attn_config.use_sparse_gqa_fmha = use_sparse_gqa_fmha;
 
     ParallelismConfig parallelism_config;
     parallelism_config.tp_size = 1;
@@ -551,9 +553,10 @@ inline CacheConfig makeSimpleMhaCacheConfig(int               layer_num,
                                             int               block_num,
                                             size_t            tokens_per_block,
                                             rtp_llm::DataType dtype,
-                                            uint32_t          local_head_num_kv = 1,
-                                            uint32_t          size_per_head     = 1) {
-    auto spec = makeMhaSpec("default", tokens_per_block, dtype, local_head_num_kv, size_per_head);
+                                            uint32_t          local_head_num_kv   = 1,
+                                            uint32_t          size_per_head       = 1,
+                                            bool              use_sparse_gqa_fmha = false) {
+    auto spec = makeMhaSpec("default", tokens_per_block, dtype, local_head_num_kv, size_per_head, use_sparse_gqa_fmha);
     return makeSingleGroupCacheConfig(std::move(spec), CacheGroupType::FULL, layer_num, block_num);
 }
 

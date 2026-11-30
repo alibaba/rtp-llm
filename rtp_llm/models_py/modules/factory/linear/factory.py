@@ -255,7 +255,12 @@ class LinearFactory:
             "FP8_PER_TENSOR_COMPRESSED",
             "FP8_PER_BLOCK_QUARK",
         ]
-        if quant_method not in fp8_methods:
+        is_hybrid_fp8 = (
+            quant_method in ("modelopt_fp4", "W4A8_MXFP4")
+            and getattr(quant_config, "hybrid_attn_quant_method", None)
+            == "FP8_PER_BLOCK"
+        )
+        if quant_method not in fp8_methods and not is_hybrid_fp8:
             return False
 
         # Check if weight is FP8 format
@@ -281,13 +286,14 @@ class LinearFactory:
         fp4_methods = [
             "FP4",
             "modelopt_fp4",
+            "W4A8_MXFP4",
         ]
         if quant_method not in fp4_methods:
             return False
 
-        # Check if weight is FP8 format
+        # Check if weight is FP4 format
         weight = weights.get(weight_key)
         if weight is None:
             return False
 
-        return weight.dtype == torch.uint8
+        return weight.dtype in (torch.uint8, torch.int8)

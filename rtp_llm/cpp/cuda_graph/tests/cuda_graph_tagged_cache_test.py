@@ -1289,7 +1289,7 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     prefix = "cuda_graph.prepareAttentionInputs("
                     self.assertEqual(
                         prefix + "wait_forward_event)" in scopes,
-                        role != "generation" and (not skip_sync or not stream_async),
+                        role != "generation",
                     )
                     for event in (
                         "generation_prefill_wait_staging_event)",
@@ -1297,6 +1297,60 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     ):
                         self.assertEqual(prefix + event in scopes, role == "generation")
                     torch.cuda.synchronize()
+
+    def test_prepare_sync_policy_respects_need_host_mirrors_under_stream_async(self) -> None:
+        import subprocess
+        import sys
+        import textwrap
+
+        script = textwrap.dedent(
+            """
+            import torch
+            from rtp_llm.cpp.cuda_graph.tests.libtest_cuda_graph_runner import CudaGraphRunner
+            from rtp_llm.cpp.cuda_graph.tests.cuda_graph_tagged_cache_test import (
+                GROUP_TAGS,
+                HIDDEN_SIZE,
+                KERNEL_BLOCK_TABLE_WIDTH,
+                TOKENS_PER_BLOCK,
+                TaggedBlockTableModel,
+                _build_decode_inputs,
+            )
+
+            class DeviceOnlyPrepare:
+                requires_host_mirrors = False
+                def prepare_cuda_graph(self, inputs):
+                    pass
+
+            class DeviceOnlyModel(TaggedBlockTableModel):
+                def __init__(self):
+                    self.impls = {tag: DeviceOnlyPrepare() for tag in GROUP_TAGS}
+                def prepare_fmha_impl(self, inputs, is_cuda_graph=False, cuda_graph_selection_mode=None):
+                    return self.impls
+
+            for model_cls, expect_wait in ((TaggedBlockTableModel, True), (DeviceOnlyModel, False)):
+                runner = CudaGraphRunner()
+                runner.init_decode(
+                    model_cls(),
+                    HIDDEN_SIZE,
+                    TOKENS_PER_BLOCK,
+                    KERNEL_BLOCK_TABLE_WIDTH,
+                    [2],
+                    GROUP_TAGS,
+                    False,
+                    1,
+                )
+                inputs = _build_decode_inputs(GROUP_TAGS, {"full": 1, "aux": 2})
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+                    assert runner.prepare(inputs, skip_forward_event_sync=True)
+                scopes = {event.key for event in prof.key_averages()}
+                has_wait = "cuda_graph.prepareAttentionInputs(wait_forward_event)" in scopes
+                assert has_wait == expect_wait, f"{model_cls.__name__}: {scopes}"
+                torch.cuda.synchronize()
+            """
+        )
+        env = dict(os.environ)
+        env["RTP_LLM_STREAM_ASYNC"] = "1"
+        subprocess.run([sys.executable, "-c", script], env=env, check=True)
 
     def test_decode_tag_validation_and_replay_updates(self) -> None:
         runner = CudaGraphRunner()
@@ -2414,6 +2468,639 @@ class TestCudaGraphTaggedCache(unittest.TestCase):
                     tuple(output.mtp_target_hidden_states.shape),
                 )
                 torch.testing.assert_close(output.mtp_target_hidden_states, expected)
+
+    def test_compute_decode_capture_buckets_hybrid_topology(self) -> None:
+        # LINEAR = 0, FULL = 1. Realistic Qwen3.5 hybrid topology (FULL=64, LINEAR=max_seq_len)
+        # gives FULL-driven bucket & selection widths.
+        buckets = CudaGraphRunner.computeDecodeCaptureBuckets(
+            [64, 262144],
+            [64, 262144],
+            [1, 0],
+            [32768, 65536, 131072, 262144],
+            262144,
+            4,
+            4,
+        )
+        self.assertEqual(
+            buckets,
+            [
+                [32768, 513, 512],
+                [65536, 1025, 1024],
+                [131072, 2049, 2048],
+                [262144, 4097, 4097],
+            ],
+        )
+
+        # Even if an auxiliary LINEAR group uses a smaller span, selection_width still scales with FULL.
+        het_buckets = CudaGraphRunner.computeDecodeCaptureBuckets(
+            [64, 16],
+            [64, 16],
+            [1, 0],
+            [32768, 65536, 131072, 262144],
+            262144,
+            4,
+            4,
+        )
+        self.assertEqual(
+            het_buckets,
+            [
+                [32768, 2051, 512],
+                [65536, 4099, 1024],
+                [131072, 8195, 2048],
+                [262144, 16387, 16387],
+            ],
+        )
+
+    def test_decode_length_bucket_selection_and_replay_parity(self) -> None:
+        captured_records: list[tuple[int, int, int, int]] = []
+
+        class BucketInspectModel:
+            def prepare_fmha_impl(
+                self,
+                inputs: PyModelInputs,
+                is_cuda_graph: bool = False,
+                cuda_graph_selection_mode: Optional[str] = None,
+            ):
+                return None
+
+            def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+                full_inputs = inputs.attention_inputs["full"]
+                bt = full_inputs.kv_cache_kernel_block_id_device
+                if torch.cuda.is_current_stream_capturing():
+                    captured_records.append(
+                        (
+                            int(bt.shape[0]),
+                            int(bt.shape[1]),
+                            int(full_inputs.sequence_lengths.data_ptr()),
+                            int(full_inputs.sequence_lengths_plus_1_device.data_ptr()),
+                        )
+                    )
+                sig = (
+                    bt.sum(dim=1, keepdim=True)
+                    + 100 * bt[:, -1:]
+                    + full_inputs.sequence_lengths_plus_1_device.unsqueeze(1)
+                ).to(inputs.input_hiddens.dtype)
+                return PyModelOutputs(inputs.input_hiddens + sig)
+
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            BucketInspectModel(),
+            HIDDEN_SIZE,
+            64,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 4],
+            GROUP_TAGS,
+            decode_capture_seq_len_buckets=[16, 32, 64],
+        )
+
+        # Should capture 2 batch sizes x 3 seq_len buckets = 6 graphs,
+        # each with bucket-specific block-table width [2, 4, 8] and distinct length ptrs.
+        self.assertEqual(len(captured_records), 6)
+        widths_by_bs: dict[int, list[int]] = {}
+        seq_ptrs_by_bs: dict[int, set[int]] = {}
+        dev_ptrs_by_bs: dict[int, set[int]] = {}
+        for bs, width, seq_ptr, dev_ptr in captured_records:
+            widths_by_bs.setdefault(bs, []).append(width)
+            seq_ptrs_by_bs.setdefault(bs, set()).add(seq_ptr)
+            dev_ptrs_by_bs.setdefault(bs, set()).add(dev_ptr)
+        self.assertEqual(widths_by_bs, {4: [8, 4, 2], 1: [8, 4, 2]})
+        self.assertEqual(len(seq_ptrs_by_bs[1]), 3)
+        self.assertEqual(len(dev_ptrs_by_bs[1]), 3)
+        self.assertEqual(len(seq_ptrs_by_bs[4]), 3)
+        self.assertEqual(len(dev_ptrs_by_bs[4]), 3)
+
+        # First pollute the full-width [4, 8] bucket's trailing block column.
+        full_inputs = _build_decode_inputs(
+            GROUP_TAGS, {"full": 1, "aux": 1}, batch_size=4, block_count=8
+        )
+        d = full_inputs.attention_inputs
+        d["full"].kv_cache_kernel_block_id[:, -1] = 9
+        d["full"].kv_cache_kernel_block_id_device[:, -1] = 9
+        d["full"].sequence_lengths.fill_(40)
+        d["full"].sequence_lengths_plus_1_device.fill_(41)
+        self.assertTrue(runner.canRun(full_inputs))
+        self.assertEqual(runner.getCurrentRealGraphSize(), 4)
+        self.assertEqual(runner.getCurrentRealGraphSeqLen(), 64)
+        full_out = runner.forward(full_inputs)
+        torch.cuda.synchronize()
+        expected_full = torch.full_like(
+            full_out.hidden_states, (1 * 7 + 9) + 100 * 9 + 41
+        )
+        torch.testing.assert_close(full_out.hidden_states, expected_full)
+
+        # Host-length routing to smallest bucket (seq_len=16, block_width=2) with zero-padded tail check.
+        short_inputs = _build_decode_inputs(
+            GROUP_TAGS, {"full": 3, "aux": 1}, batch_size=1, block_count=1
+        )
+        short_inputs.attention_inputs["full"].sequence_lengths.fill_(10)
+        short_inputs.attention_inputs["full"].sequence_lengths_plus_1_device.fill_(11)
+        self.assertTrue(runner.canRun(short_inputs))
+        self.assertEqual(runner.getCurrentRealGraphSize(), 1)
+        self.assertEqual(runner.getCurrentRealGraphSeqLen(), 16)
+        short_out = runner.forward(short_inputs)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            short_out.hidden_states,
+            torch.full_like(short_out.hidden_states, 3 + 0 + 11),
+        )
+
+        # GPU-resident sequence_lengths -> zero-sync selection by live block_count.
+        for block_count, expected_seq_bucket in ((2, 16), (3, 32), (4, 32), (6, 64)):
+            gpu_inputs = _build_decode_inputs(
+                GROUP_TAGS, {"full": 2, "aux": 1}, batch_size=3, block_count=block_count
+            )
+            d = gpu_inputs.attention_inputs
+            seq_cuda = torch.full((3,), 5, dtype=torch.int32, device="cuda")
+            for tag_attn in d.values():
+                tag_attn.sequence_lengths = seq_cuda
+                tag_attn.sequence_lengths_plus_1_device.fill_(6)
+            gpu_inputs.attention_inputs = d
+            self.assertTrue(runner.canRun(gpu_inputs))
+            self.assertEqual(runner.getCurrentRealGraphSize(), 4)
+            self.assertEqual(runner.getCurrentRealGraphSeqLen(), expected_seq_bucket)
+            gpu_out = runner.forward(gpu_inputs)
+            torch.cuda.synchronize()
+            last_col = 2 if block_count == expected_seq_bucket * 8 // 64 else 0
+            expected_val = 2 * block_count + 100 * last_col + 6
+            torch.testing.assert_close(
+                gpu_out.hidden_states,
+                torch.full_like(gpu_out.hidden_states, expected_val),
+            )
+
+        # Overflow falls back instead of truncating.
+        overflow_inputs = _build_decode_inputs(
+            GROUP_TAGS, {"full": 1, "aux": 1}, batch_size=1, block_count=8
+        )
+        overflow_inputs.attention_inputs["full"].sequence_lengths.fill_(64)
+        self.assertFalse(runner.canRun(overflow_inputs))
+
+    def test_target_verify_length_buckets_and_update_block_tables(self) -> None:
+        class VerifyLengthModel:
+            def prepare_fmha_impl(
+                self,
+                inputs: PyModelInputs,
+                is_cuda_graph: bool = False,
+                cuda_graph_selection_mode: Optional[str] = None,
+            ):
+                return None
+
+            def forward(self, inputs: PyModelInputs, fmha_impl=None) -> PyModelOutputs:
+                full_inputs = inputs.attention_inputs["full"]
+                bt = full_inputs.kv_cache_kernel_block_id_device
+                per_req = (
+                    bt.sum(dim=1)
+                    + full_inputs.prefix_lengths_device
+                    + full_inputs.input_lengths_device
+                )
+                sig = (
+                    per_req.repeat_interleave(4)
+                    .unsqueeze(1)
+                    .to(inputs.input_hiddens.dtype)
+                )
+                return PyModelOutputs(inputs.input_hiddens + sig)
+
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            VerifyLengthModel(),
+            HIDDEN_SIZE,
+            64,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 2],
+            GROUP_TAGS,
+            is_target_verify=True,
+            num_tokens_per_bs=4,
+            decode_capture_seq_len_buckets=[16, 32, 64],
+        )
+
+        # Replay at bucket 16 (prefix=8, q=4 -> 12) and bucket 32 (prefix=20, q=4 -> 24).
+        for bs, prefix_len, expected_bucket in ((1, 8, 16), (2, 20, 32)):
+            inputs = _build_target_verify_inputs(
+                GROUP_TAGS,
+                {"full": 2, "aux": 1},
+                batch_size=bs,
+                query_len=4,
+                prefix_len=prefix_len,
+            )
+            self.assertTrue(runner.canRun(inputs))
+            self.assertEqual(runner.getCurrentRealGraphSeqLen(), expected_bucket)
+            out = runner.forward(inputs)
+            torch.cuda.synchronize()
+            block_count = (prefix_len + 4 + TOKENS_PER_BLOCK - 1) // TOKENS_PER_BLOCK
+            expected_sig = 2 * block_count + prefix_len + 4
+            torch.testing.assert_close(
+                out.hidden_states, torch.full_like(out.hidden_states, expected_sig)
+            )
+
+        # Async prepare in bucket 16 (GPU-resident lengths -> block_count=2),
+        # then updateBlockTables promotes block_count to 4 -> bucket 32 safely.
+        prep_inputs = _build_target_verify_inputs(
+            GROUP_TAGS, {"full": 3, "aux": 1}, batch_size=1, query_len=4, prefix_len=8
+        )
+        d = prep_inputs.attention_inputs
+        prefix_cuda = torch.tensor([8], dtype=torch.int32, device="cuda")
+        input_cuda = torch.tensor([4], dtype=torch.int32, device="cuda")
+        for tag_attn in d.values():
+            tag_attn.prefix_lengths = prefix_cuda
+            tag_attn.input_lengths = input_cuda
+        prep_inputs.attention_inputs = d
+        self.assertTrue(runner.prepare(prep_inputs, skip_forward_event_sync=True))
+        self.assertEqual(runner.getCurrentRealGraphSeqLen(), 16)
+
+        d = prep_inputs.attention_inputs
+        bt_cpu = torch.full((1, 4), 5, dtype=torch.int32).pin_memory()
+        bt_cuda = bt_cpu.cuda()
+        d["full"].kv_cache_kernel_block_id = bt_cpu
+        d["full"].kv_cache_kernel_block_id_device = bt_cuda
+        prep_inputs.attention_inputs = d
+        self.assertTrue(runner.canPrepare(prep_inputs))
+        self.assertEqual(runner.getCurrentRealGraphSeqLen(), 32)
+        runner.updateBlockTables(prep_inputs)
+        promoted_out = runner.forward(prep_inputs)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            promoted_out.hidden_states,
+            torch.full_like(promoted_out.hidden_states, 5 * 4 + 8 + 4),
+        )
+
+    def test_post_capture_warmup_preserves_multi_bs_replay_parity(self) -> None:
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            TaggedBlockTableModel(),
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 2, 4, 5, 8],
+            GROUP_TAGS,
+        )
+        # Transition across multiple batch sizes after warmUpCapturedGraphs()
+        # and verify every bucket produces fresh live outputs with zero bleed.
+        for bs, full_val in ((3, 2), (5, 7), (2, 11), (1, 19), (7, 23), (5, 29)):
+            with self.subTest(bs=bs, full_val=full_val):
+                inputs = _build_decode_inputs(
+                    GROUP_TAGS, {"full": full_val, "aux": 1}, batch_size=bs
+                )
+                self._assert_replay_signature(runner, inputs, full_val + 16)
+
+    def test_target_verify_k5_k6_capture_and_replay(self) -> None:
+        for query_len in (6, 7):  # gen_num_per_cycle = 5 and 6
+            with self.subTest(query_len=query_len):
+                runner = CudaGraphRunner()
+                runner.init_decode(
+                    TaggedBlockTableModel(),
+                    HIDDEN_SIZE,
+                    64,
+                    KERNEL_BLOCK_TABLE_WIDTH,
+                    [1, 2, 4],
+                    GROUP_TAGS,
+                    is_target_verify=True,
+                    num_tokens_per_bs=query_len,
+                )
+                for bs, full_val in ((1, 3), (2, 5), (3, 9), (4, 13)):
+                    inputs = _build_target_verify_inputs(
+                        GROUP_TAGS,
+                        {"full": full_val, "aux": 1},
+                        batch_size=bs,
+                        query_len=query_len,
+                        prefix_len=8,
+                        is_prefill=True,
+                    )
+                    self.assertTrue(runner.canRun(inputs))
+                    expected_bucket = 4 if bs == 3 else bs
+                    self.assertEqual(runner.getCurrentRealGraphSize(), expected_bucket)
+                    output = runner.forward(inputs)
+                    torch.cuda.synchronize()
+                    self.assertEqual(
+                        tuple(output.hidden_states.shape),
+                        (bs * query_len, HIDDEN_SIZE),
+                    )
+                    torch.testing.assert_close(
+                        output.hidden_states,
+                        torch.full_like(output.hidden_states, full_val + 16),
+                    )
+
+    def test_mtp_draft_prefill_k5_k6_capture_and_replay(self) -> None:
+        def _primary_attn(inputs: PyModelInputs):
+            attn = inputs.attention_inputs
+            return attn["full"] if isinstance(attn, dict) else attn
+
+        class PackedDraftKModel:
+            def __init__(self, lanes: int):
+                self.lanes = lanes
+
+            def cuda_graph_draft_prefill_uses_request_lanes(self) -> bool:
+                return True
+
+            def prepare_fmha_impl(self, inputs, is_cuda_graph: bool = False):
+                return None
+
+            def forward(self, inputs, fmha_impl=None) -> PyModelOutputs:
+                rows = inputs.input_ids.numel()
+                meta = _primary_attn(inputs)
+                assert rows == meta.input_lengths_device.numel() * self.lanes
+                return PyModelOutputs(
+                    inputs.input_hiddens
+                    + inputs.input_ids.to(inputs.input_hiddens.dtype)[:, None]
+                )
+
+        for lanes in (6, 7):  # gen_num_per_cycle = 5 and 6
+            with self.subTest(lanes=lanes):
+                runner = CudaGraphRunner()
+                runner.init_mtp_draft_prefill(
+                    PackedDraftKModel(lanes), 4, HIDDEN_SIZE, lanes, 1
+                )
+                for lengths in ([lanes] * 4, [1, lanes, max(1, lanes - 1)], [1]):
+                    rows = sum(lengths)
+                    inputs = _build_prefill_inputs(["full"], {"full": 1}, lengths)
+                    inputs.attention_inputs = _primary_attn(inputs)
+                    inputs.input_hiddens = (
+                        torch.arange(
+                            rows * HIDDEN_SIZE,
+                            device="cuda",
+                            dtype=torch.float32,
+                        )
+                        .remainder(17)
+                        .reshape(rows, HIDDEN_SIZE)
+                        .to(torch.bfloat16)
+                    )
+                    inputs.combo_position_ids = torch.arange(
+                        rows, device="cuda", dtype=torch.int32
+                    )
+                    expected = (
+                        inputs.input_hiddens
+                        + inputs.input_ids.to(inputs.input_hiddens.dtype)[:, None]
+                    )
+                    self.assertTrue(runner.canRun(inputs))
+                    self.assertEqual(
+                        runner.getCurrentRealGraphSize(), lanes * len(lengths)
+                    )
+                    output = runner.forward(inputs).hidden_states.clone()
+                    torch.cuda.synchronize()
+                    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+    def test_post_forward_logits_fn_graph_capture_and_replay_recomputes_logits(
+        self,
+    ) -> None:
+        torch.manual_seed(7)
+        proj_weight = (
+            torch.randn((32, HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16) * 0.1
+        )
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            AuxiliaryOutputModel(),
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 2, 4],
+            GROUP_TAGS,
+            post_forward_logits_fn=lambda hidden: torch.matmul(hidden, proj_weight.t()),
+        )
+        for step, bs in enumerate((2, 1, 4, 2, 3)):
+            with self.subTest(step=step, bs=bs):
+                inputs = _build_decode_inputs(
+                    GROUP_TAGS, {"full": 2, "aux": 1}, batch_size=bs
+                )
+                inputs.input_hiddens.copy_(
+                    (
+                        torch.arange(
+                            bs * HIDDEN_SIZE,
+                            dtype=torch.float32,
+                            device="cuda",
+                        ).reshape(bs, HIDDEN_SIZE)
+                        + step * 0.5
+                    ).to(torch.bfloat16)
+                )
+                self.assertTrue(runner.canRun(inputs))
+                output = runner.forward(inputs)
+                logits = runner.last_replayed_logits()
+                torch.cuda.synchronize()
+                expected_hidden = inputs.input_hiddens + 1
+                expected_logits = torch.matmul(expected_hidden, proj_weight.t())
+                torch.testing.assert_close(output.hidden_states, expected_hidden)
+                self.assertEqual(tuple(logits.shape), (bs, 32))
+                torch.testing.assert_close(logits, expected_logits)
+
+    def test_post_forward_logits_fn_target_verify_and_shared_buffer_reuse(
+        self,
+    ) -> None:
+        torch.manual_seed(11)
+        query_len = 5
+        proj_weight = (
+            torch.randn((32, HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16) * 0.1
+        )
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            AuxiliaryOutputModel(),
+            HIDDEN_SIZE,
+            TOKENS_PER_BLOCK,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 2, 4],
+            GROUP_TAGS,
+            is_target_verify=True,
+            num_tokens_per_bs=query_len,
+            post_forward_logits_fn=lambda hidden: torch.matmul(hidden, proj_weight.t()),
+        )
+        storage_ptrs: set[int] = set()
+        retained_logits: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for step, bs in enumerate((2, 1, 4, 3)):
+            with self.subTest(step=step, bs=bs):
+                inputs = _build_target_verify_inputs(
+                    GROUP_TAGS,
+                    {"full": 2, "aux": 1},
+                    batch_size=bs,
+                    query_len=query_len,
+                )
+                rows = bs * query_len
+                inputs.input_hiddens.copy_(
+                    (
+                        torch.arange(
+                            rows * HIDDEN_SIZE,
+                            dtype=torch.float32,
+                            device="cuda",
+                        ).reshape(rows, HIDDEN_SIZE)
+                        + step * 0.25
+                    ).to(torch.bfloat16)
+                )
+                self.assertTrue(runner.canRun(inputs))
+                output = runner.forward(inputs)
+                logits_view = runner.last_replayed_logits()
+                logits_clone = logits_view.clone()
+                storage_ptrs.add(logits_view.untyped_storage().data_ptr())
+                torch.cuda.synchronize()
+                expected_hidden = inputs.input_hiddens + 1
+                expected_logits = torch.matmul(expected_hidden, proj_weight.t())
+                torch.testing.assert_close(output.hidden_states, expected_hidden)
+                self.assertEqual(tuple(logits_clone.shape), (rows, 32))
+                torch.testing.assert_close(logits_clone, expected_logits)
+                retained_logits.append((logits_clone, expected_logits))
+        # Every bucket shares the single runner-level lm_head_logits_ allocation.
+        self.assertEqual(len(storage_ptrs), 1)
+        for logits_clone, expected_logits in retained_logits:
+            torch.testing.assert_close(logits_clone, expected_logits)
+
+    def test_post_forward_logits_fn_mtp_draft_prefill_in_graph_select_and_replay(
+        self,
+    ) -> None:
+        def _primary_attn(inputs: PyModelInputs):
+            attn = inputs.attention_inputs
+            return attn["full"] if isinstance(attn, dict) else attn
+
+        class PackedDraftKModel:
+            def __init__(self, lanes: int):
+                self.lanes = lanes
+
+            def cuda_graph_draft_prefill_uses_request_lanes(self) -> bool:
+                return True
+
+            def prepare_fmha_impl(self, inputs, is_cuda_graph: bool = False):
+                return None
+
+            def forward(self, inputs, fmha_impl=None) -> PyModelOutputs:
+                rows = inputs.input_ids.numel()
+                meta = _primary_attn(inputs)
+                assert rows == meta.input_lengths_device.numel() * self.lanes
+                return PyModelOutputs(
+                    inputs.input_hiddens
+                    + inputs.input_ids.to(inputs.input_hiddens.dtype)[:, None]
+                )
+
+        torch.manual_seed(17)
+        lanes = 5
+        proj_weight = (
+            torch.randn((32, HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16) * 0.1
+        )
+        runner = CudaGraphRunner()
+
+        def _in_graph_select_and_logits(
+            hidden: torch.Tensor, indexes: torch.Tensor, set_selected_hidden
+        ) -> torch.Tensor:
+            selected = torch.index_select(hidden, 0, indexes.to(torch.int64))
+            set_selected_hidden(selected)
+            return torch.matmul(selected, proj_weight.t())
+
+        runner.init_mtp_draft_prefill(
+            PackedDraftKModel(lanes),
+            4,
+            HIDDEN_SIZE,
+            lanes,
+            1,
+            post_forward_logits_fn=_in_graph_select_and_logits,
+        )
+
+        # Missing lm_output_indexes must cleanly fall back (canRun returns False).
+        missing_idx_inputs = _build_prefill_inputs(
+            ["full"], {"full": 1}, [lanes, lanes]
+        )
+        missing_idx_inputs.attention_inputs = _primary_attn(missing_idx_inputs)
+        self.assertFalse(runner.canRun(missing_idx_inputs))
+
+        logits_storage_ptrs: set[int] = set()
+        selected_storage_ptrs: set[int] = set()
+        cases = [
+            ([lanes, lanes], [2, 7], True),
+            ([lanes], [4], False),
+            ([lanes, lanes, lanes, lanes], [0, 6, 12, 19], True),
+            ([3, lanes, 4], [2, 9, 10], True),
+        ]
+        for step, (lengths, lm_indexes, pre_prepare_with_stale) in enumerate(cases):
+            with self.subTest(step=step, lengths=lengths, lm_indexes=lm_indexes):
+                rows = sum(lengths)
+                inputs = _build_prefill_inputs(["full"], {"full": 1}, lengths)
+                inputs.attention_inputs = _primary_attn(inputs)
+                inputs.input_hiddens = (
+                    torch.arange(
+                        rows * HIDDEN_SIZE,
+                        device="cuda",
+                        dtype=torch.float32,
+                    )
+                    .remainder(19)
+                    .reshape(rows, HIDDEN_SIZE)
+                    .to(torch.bfloat16)
+                    + step * 0.125
+                )
+                inputs.combo_position_ids = torch.arange(
+                    rows, device="cuda", dtype=torch.int32
+                )
+                if pre_prepare_with_stale:
+                    # Simulate pre-rejection prepareAttentionInputs caching stale indices
+                    # before updateDecodePostDraftModelInput supplies the final ones.
+                    stale = PyModelInputs()
+                    stale.attention_inputs = inputs.attention_inputs
+                    stale.combo_position_ids = inputs.combo_position_ids
+                    stale.lm_output_indexes = torch.zeros(
+                        len(lengths), dtype=torch.int32, device="cuda"
+                    )
+                    self.assertTrue(runner.prepare(stale, skip_forward_event_sync=True))
+
+                inputs.lm_output_indexes = torch.tensor(
+                    lm_indexes, dtype=torch.int32, device="cuda"
+                )
+                expected_all_hidden = (
+                    inputs.input_hiddens
+                    + inputs.input_ids.to(inputs.input_hiddens.dtype)[:, None]
+                )
+                expected_selected_hidden = torch.index_select(
+                    expected_all_hidden, 0, inputs.lm_output_indexes.to(torch.int64)
+                )
+                expected_logits = torch.matmul(
+                    expected_selected_hidden, proj_weight.t()
+                )
+
+                self.assertTrue(runner.canRun(inputs))
+                output = runner.forward(inputs)
+                logits_view = runner.last_replayed_logits()
+                selected_view = runner.last_replayed_selected_hidden()
+                logits_storage_ptrs.add(logits_view.untyped_storage().data_ptr())
+                selected_storage_ptrs.add(selected_view.untyped_storage().data_ptr())
+                torch.cuda.synchronize()
+                torch.testing.assert_close(output.hidden_states, expected_all_hidden)
+                self.assertEqual(
+                    tuple(selected_view.shape), (len(lengths), HIDDEN_SIZE)
+                )
+                torch.testing.assert_close(selected_view, expected_selected_hidden)
+                self.assertEqual(tuple(logits_view.shape), (len(lengths), 32))
+                torch.testing.assert_close(logits_view, expected_logits)
+        self.assertEqual(len(logits_storage_ptrs), 1)
+        self.assertEqual(len(selected_storage_ptrs), 1)
+
+    def test_target_verify_token_width_mismatch_returns_false(self) -> None:
+        runner = CudaGraphRunner()
+        runner.init_decode(
+            TaggedBlockTableModel(),
+            HIDDEN_SIZE,
+            64,
+            KERNEL_BLOCK_TABLE_WIDTH,
+            [1, 2],
+            GROUP_TAGS,
+            is_target_verify=True,
+            num_tokens_per_bs=5,
+        )
+
+        ok_inputs = _build_target_verify_inputs(
+            GROUP_TAGS,
+            {"full": 2, "aux": 1},
+            batch_size=1,
+            query_len=5,
+        )
+        self.assertTrue(runner.canRun(ok_inputs))
+
+        mismatch_inputs = _build_target_verify_inputs(
+            GROUP_TAGS,
+            {"full": 2, "aux": 1},
+            batch_size=1,
+            query_len=3,
+        )
+        self.assertFalse(runner.canRun(mismatch_inputs))
+
+        bad_hidden_inputs = _build_target_verify_inputs(
+            GROUP_TAGS,
+            {"full": 2, "aux": 1},
+            batch_size=1,
+            query_len=5,
+        )
+        bad_hidden_inputs.input_hiddens = torch.zeros(
+            (3, HIDDEN_SIZE), dtype=torch.bfloat16, device="cuda"
+        )
+        self.assertFalse(runner.canRun(bad_hidden_inputs))
 
 
 if __name__ == "__main__":

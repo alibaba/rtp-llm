@@ -1,0 +1,74 @@
+syntax = "proto2";
+
+import "arpc/proto/rpc_extensions.proto";
+option cc_generic_services = true;
+
+package cuda_ipc_transfer;
+
+enum CudaIpcTransferErrorCodePB {
+    CUDA_IPC_TRANSFER_NONE_ERROR        = 0;
+    CUDA_IPC_TRANSFER_UNKNOWN_ERROR     = 1;
+    CUDA_IPC_TRANSFER_PEER_NOT_LOCAL    = 2;
+    CUDA_IPC_TRANSFER_PEER_UNSUPPORTED  = 3;
+    CUDA_IPC_TRANSFER_BUFFER_MISMATCH   = 4;
+    CUDA_IPC_TRANSFER_CONTEXT_TIMEOUT   = 5;
+    CUDA_IPC_TRANSFER_TASK_CANCELLED    = 6;
+    CUDA_IPC_TRANSFER_NOT_INITIALIZED   = 7;
+    CUDA_IPC_TRANSFER_QUEUE_REJECTED    = 8;
+    CUDA_IPC_TRANSFER_CONTEXT_DESTROYED = 9;
+    CUDA_IPC_TRANSFER_COPY_FAILED       = 10;
+}
+
+message CudaIpcRegionInfoPB {
+    optional uint64 region_id      = 1;
+    optional int32  device_index   = 2;
+    optional uint64 region_size    = 3;
+    optional bytes  ipc_handle     = 4;
+}
+
+message CudaIpcBlockSpanPB {
+    optional uint64 region_id    = 1;
+    optional uint64 offset_bytes = 2;
+    optional uint32 len          = 3;
+    optional int32  device_index = 4;
+}
+
+message CudaIpcCacheKeyBlocksPB {
+    optional int64 key = 1;
+    repeated CudaIpcBlockSpanPB blocks = 2;
+}
+
+message CudaIpcLayerBlockTransferRequest {
+    repeated CudaIpcRegionInfoPB     regions        = 1;
+    repeated CudaIpcCacheKeyBlocksPB blocks         = 2;
+    optional string                  unique_key     = 3;
+    optional string                  sender_host_id = 4;
+    optional uint64                  sender_pid     = 5;
+    optional int64                   timeout_ms     = 6;
+    // Fast packed columnar run-length encoding when every key holds a single block span.
+    repeated int64  flat_run_start_keys     = 7 [packed = true];
+    repeated uint64 flat_run_counts         = 8 [packed = true];
+    repeated int64  flat_run_key_steps      = 9 [packed = true];
+    repeated uint64 flat_run_region_ids     = 10 [packed = true];
+    repeated uint64 flat_run_start_offsets  = 11 [packed = true];
+    repeated int64  flat_run_offset_steps   = 12 [packed = true];
+    repeated uint32 flat_run_lens           = 13 [packed = true];
+    repeated int32  flat_run_device_indices = 14 [packed = true];
+    optional fixed64 sender_instance_id     = 15;
+}
+
+message CudaIpcLayerBlockTransferResponse {
+    optional CudaIpcTransferErrorCodePB error_code    = 1;
+    optional string                     error_message = 2;
+}
+
+// Routing IDs: legacy cache_store=10000, rdma=10011/10012, tcp=10013/10014.
+// CUDA IPC uses 10015/10016 so TcpTransferService / RdmaTransferService and
+// CudaIpcTransferService can coexist on the same TcpServer port.
+service CudaIpcTransferService {
+    option (arpc.global_service_id) = 10015;
+
+    rpc transfer(CudaIpcLayerBlockTransferRequest) returns (CudaIpcLayerBlockTransferResponse) {
+        option (arpc.local_method_id) = 10016;
+    }
+}

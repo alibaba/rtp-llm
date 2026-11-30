@@ -84,12 +84,14 @@ class FusedRopeAttnParams:
     context_total_kv_length: int
     decode_plan: bool
     attn_type: torch.dtype
+    prefix_lengths_device: Optional[torch.Tensor] = None
 
 
 class FusedRopeKVCachePrefillOpBase:
     def __init__(self, attn_configs: AttentionConfigs) -> None:
         self.attn_configs = attn_configs
         self._graph_rope_cache: Optional[torch.Tensor] = None
+        self._graph_padding_offset_zeros: Optional[torch.Tensor] = None
 
     def _prepare_graph_rope_cache(self, params: FusedRopeAttnParams) -> None:
         if self.attn_configs.rope_config.style not in (RopeStyle.Base, RopeStyle.Yarn):
@@ -144,10 +146,75 @@ class FusedRopeKVCachePrefillOpBase:
         # shuffle indices are only a fallback for models without position IDs.
         position_ids = select_prefill_position_ids(attn_inputs)
 
+        cu_seqlens_dev = getattr(attn_inputs, "cu_seqlens_device", None)
+        cuda_device = (
+            cu_seqlens_dev.device
+            if cu_seqlens_dev is not None and cu_seqlens_dev.is_cuda
+            else None
+        )
+        padding_offset = attn_inputs.padding_offset
+        is_target_verify = getattr(attn_inputs, "is_target_verify", False)
+        is_uniform_draft_extend = False
+        if (
+            not is_target_verify
+            and getattr(attn_inputs, "is_draft_extend", False)
+            and attn_inputs.is_cuda_graph
+            and padding_offset is not None
+            and not padding_offset.is_cuda
+        ):
+            in_lens = getattr(attn_inputs, "input_lengths", None)
+            if in_lens is not None and in_lens.numel() > 0:
+                pos_lens = in_lens[in_lens > 0]
+                if (
+                    pos_lens.numel() > 0
+                    and int(pos_lens.min().item()) == int(in_lens.max().item())
+                    and bool(torch.all(padding_offset == 0).item())
+                ):
+                    is_uniform_draft_extend = True
+        if (
+            attn_inputs.is_cuda_graph
+            and (is_target_verify or is_uniform_draft_extend)
+            and padding_offset is not None
+            and not padding_offset.is_cuda
+            and cuda_device is not None
+        ):
+            # Target-verify graphs have uniform q_len per request (zero padding)
+            # and keep padding_offset all-zero on pinned host memory; keep a
+            # CUDA mirror so captured prefill RoPE/KV kernels avoid PCIe reads.
+            if (
+                self._graph_padding_offset_zeros is None
+                or self._graph_padding_offset_zeros.shape != padding_offset.shape
+                or self._graph_padding_offset_zeros.dtype != padding_offset.dtype
+                or self._graph_padding_offset_zeros.device != cuda_device
+            ):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "allocate graph padding_offset on device before graph capture"
+                    )
+                self._graph_padding_offset_zeros = torch.zeros(
+                    padding_offset.shape,
+                    dtype=padding_offset.dtype,
+                    device=cuda_device,
+                )
+            padding_offset = self._graph_padding_offset_zeros
+
+        raw_prefix_dev = getattr(attn_inputs, "prefix_lengths_device", None)
+        prefix_lengths_device = (
+            raw_prefix_dev
+            if (
+                attn_inputs.is_cuda_graph
+                and raw_prefix_dev is not None
+                and raw_prefix_dev.is_cuda
+                and attn_inputs.prefix_lengths is not None
+                and raw_prefix_dev.shape == attn_inputs.prefix_lengths.shape
+            )
+            else None
+        )
+
         params = FusedRopeAttnParams(
             kv_cache_offset,
             kv_cache_offset_h,
-            attn_inputs.padding_offset,
+            padding_offset,
             position_ids,
             attn_inputs.cu_seqlens_device,
             attn_inputs.cu_kv_seqlens_device,
@@ -159,6 +226,7 @@ class FusedRopeKVCachePrefillOpBase:
             attn_inputs.context_total_kv_length,
             False,
             get_scalar_type(attn_inputs.dtype),
+            prefix_lengths_device=prefix_lengths_device,
         )
         if attn_inputs.is_cuda_graph:
             self._prepare_graph_rope_cache(params)
@@ -222,7 +290,11 @@ class FusedRopeKVCachePrefillOpBase:
             rope_mrope_dim1=rope_config.mrope_dim1,
             rope_mrope_dim2=rope_config.mrope_dim2,
             rope_mrope_dim3=rope_config.mrope_dim3,
-            prefix_prompt_lengths=params.prefix_lengths,
+            prefix_prompt_lengths=(
+                params.prefix_lengths_device
+                if params.prefix_lengths_device is not None
+                else params.prefix_lengths
+            ),
             max_prefix_length=params.max_prefix_length,
             count_length=params.max_prefix_length > 0,
         )
@@ -283,9 +355,16 @@ class FusedRopeKVCacheDecodeOp:
             num_pages = kv_cache.kv_cache_base.shape[0]
             # convert_offset_to_block_array encodes K offset = page*2, V offset = page*2+1,
             # so max offset is 2*num_pages-1 and scale buffer needs 2*num_pages blocks.
-            needed = 2 * num_pages * self.attn_configs.kernel_tokens_per_block * self.attn_configs.kv_head_num
+            needed = (
+                2
+                * num_pages
+                * self.attn_configs.kernel_tokens_per_block
+                * self.attn_configs.kv_head_num
+            )
             if self._dummy_scale is None or self._dummy_scale.numel() < needed:
-                self._dummy_scale = torch.ones(needed, dtype=torch.float32, device=kv_cache.kv_cache_base.device)
+                self._dummy_scale = torch.ones(
+                    needed, dtype=torch.float32, device=kv_cache.kv_cache_base.device
+                )
             return self._dummy_scale
         return None
 
@@ -332,9 +411,7 @@ class FusedRopeKVCacheDecodeOp:
             elif sequence_lengths.is_cuda:
                 device = sequence_lengths.device
             else:
-                sequence_lengths_plus_1 = (
-                    attn_inputs.sequence_lengths_plus_1_device
-                )
+                sequence_lengths_plus_1 = attn_inputs.sequence_lengths_plus_1_device
                 if (
                     sequence_lengths_plus_1 is None
                     or not sequence_lengths_plus_1.is_cuda
@@ -358,9 +435,8 @@ class FusedRopeKVCacheDecodeOp:
             or self._sequence_lengths_device.device != device
         )
         if needs_allocation:
-            if (
-                self._sequence_lengths_device is not None
-                and (forbid_reallocation or attn_inputs.is_cuda_graph)
+            if self._sequence_lengths_device is not None and (
+                forbid_reallocation or attn_inputs.is_cuda_graph
             ):
                 raise DecodeRopeContractError(
                     "CUDA graph replay cannot resize or move the captured sequence_lengths buffer"

@@ -19,6 +19,8 @@ from rtp_llm.models_py.modules.factory.attention.cuda_cp_impl.prefill_mha.cp_uti
 )
 from rtp_llm.models_py.modules.factory.attention.cuda_impl.py_flashinfer_mha import (
     get_py_flashinfer_workspace_buffer,
+    plan_flashinfer_wrapper_with_workspace_growth,
+    release_py_flashinfer_workspace_buffer,
 )
 from rtp_llm.ops import AttentionConfigs, ParallelismConfig
 from rtp_llm.ops.compute_ops import (
@@ -52,6 +54,7 @@ class PCPAll2AllAttnOp:
             kv_layout: KV cache layout ("NHD" or "HND")
         """
         super().__init__()
+        self.workspace_buffer: Optional[torch.Tensor] = None
         self.attn_inputs = attn_inputs
         self.attn_configs = attn_configs
         self.num_qo_heads = attn_configs.head_num
@@ -106,6 +109,17 @@ class PCPAll2AllAttnOp:
         self.ub_communicator = get_user_buffers_communicator()
         self.use_ub = self.ub_communicator is not None
 
+    def __del__(self):
+        if getattr(self, "workspace_buffer", None) is not None:
+            release_py_flashinfer_workspace_buffer(self.workspace_buffer)
+            self.workspace_buffer = None
+
+    def _all_wrappers(self):
+        return (
+            *self.prefill_wrappers.values(),
+            self.prefix_paged_wrapper,
+        )
+
     def support(self, attention_inputs: PyAttentionInputs) -> bool:
         return attention_inputs.is_prefill
 
@@ -148,7 +162,13 @@ class PCPAll2AllAttnOp:
         ]
         for config in configs:
             wrapper_name = config.pop("wrapper_name")
-            self.prefill_wrappers[wrapper_name].plan(**config, **common_params)
+            wrapper = self.prefill_wrappers[wrapper_name]
+            self.workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+                wrapper,
+                self.workspace_buffer,
+                lambda w=wrapper, cfg=config: w.plan(**cfg, **common_params),
+                sibling_wrappers=self._all_wrappers(),
+            )
 
         half_q_indices = generate_half_q_indices(prefill_cp_chunk_lengths)
         half_kv_indices = generate_half_kv_indices(prefill_cp_chunk_lengths)
@@ -186,16 +206,21 @@ class PCPAll2AllAttnOp:
 
         self.has_prefix = self.attn_inputs.prefix_lengths.any().item()
         if self.has_prefix:
-            plan_prefix_paged_attention(
+            self.workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
                 self.prefix_paged_wrapper,
-                cu_seqlens,
-                attention_inputs.prefix_lengths,
-                params,
-                num_qo_heads=self.num_qo_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_dim,
-                page_size=self.seq_size_per_block,
-                device=self.device,
+                self.workspace_buffer,
+                lambda w=self.prefix_paged_wrapper: plan_prefix_paged_attention(
+                    w,
+                    cu_seqlens,
+                    attention_inputs.prefix_lengths,
+                    params,
+                    num_qo_heads=self.num_qo_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    page_size=self.seq_size_per_block,
+                    device=self.device,
+                ),
+                sibling_wrappers=self._all_wrappers(),
             )
 
         return params

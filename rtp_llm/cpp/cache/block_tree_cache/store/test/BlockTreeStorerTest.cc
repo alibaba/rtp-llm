@@ -14,6 +14,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/group_set/LinearGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BoundedThreadTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
@@ -815,6 +816,108 @@ TEST(BlockTreeStorerTest, StorageHandlesUseTopologyGroupsAndResolveGpuBuffers) {
                                   pool_a->convertIndexToBuffer(0, holder[0][1]).front().addr}));
     releaseDeviceBlocks(*cache, pool_z, {holder[0][0]});
     releaseDeviceBlocks(*cache, pool_a, {holder[0][1]});
+}
+
+TEST(BlockTreeStorerTest, PrunesHistoricalNonStrideLinearAncestorAndEvictsHeapAfterRemoteWriteCompletes) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    auto make_group = [](std::string tag, CacheGroupType type, int layer) {
+        auto group_config = block_transfer_engine_test::makeTestGroupBase(defaultCacheGroupPolicy(type), {layer});
+        auto group        = std::move(group_config.group);
+        auto spec         = group.spec->clone();
+        spec->tag         = tag;
+        group.tag         = std::move(tag);
+        group.spec        = std::move(spec);
+        return group;
+    };
+    auto topology = CacheTopology::create(
+        {make_group("full_group", CacheGroupType::FULL, 0), make_group("linear_group", CacheGroupType::LINEAR, 1)},
+        {{0, {"full_group"}}, {1, {"linear_group"}}});
+    auto pool_full   = makeDevicePool({{16, 0}}, 16, "e5_storer_full");
+    auto pool_linear = makeDevicePool({{16, 0}}, 8, "e5_storer_linear");
+    auto gs_full     = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_full}, nullptr, nullptr);
+    auto gs_linear   = std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{pool_linear}, nullptr, nullptr);
+    gs_full->initialize(0, topology, {"full_group"}, {}, 0);
+    gs_linear->initialize(1, topology, {"linear_group"}, {}, 0);
+
+    auto                 backend = std::make_shared<PendingWriteBackend>();
+    BlockTreeCacheConfig config;
+    config.enable_device_cache            = true;
+    config.enable_remote_cache            = true;
+    config.linear_cache_checkpoint_stride = 4;
+    auto cache = makeBlockTreeCacheForTest({gs_full, gs_linear}, std::move(config), backend);
+    backend->setCache(cache.get());
+
+    const size_t initial_free_linear = pool_linear->freeBlocksNum();
+
+    // Turn 1: commits FULL on {100, 101} and non-stride LINEAR on 101 (depth 2).
+    // PendingWriteBackend keeps REMOTE_CONNECTOR ref on Turn 1 blocks until finishWrite().
+    auto full_t1   = allocateDeviceBlocksForTest(*gs_full, 2);
+    auto linear_t1 = allocateDeviceBlocksForTest(*gs_linear, 1);
+    std::vector<std::vector<GroupSetResource>> res_t1(2, std::vector<GroupSetResource>(2));
+    res_t1[0][0].device_blocks = full_t1[0];
+    res_t1[1][0].device_blocks = full_t1[1];
+    res_t1[1][1].device_blocks = linear_t1[0];
+    cache->insert({100, 101}, res_t1, Tier::DEVICE);
+    releaseDeviceBlocks(*cache, pool_full, {full_t1[0][0], full_t1[1][0]});
+    releaseDeviceBlocks(*cache, pool_linear, {linear_t1[0][0]});
+    ASSERT_EQ(pool_linear->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 1u);
+
+    // Turn 2: commits non-stride LINEAR on 102 (depth 3) while Turn 1 write is still in-flight.
+    // 101 must NOT be pruned yet because its REMOTE_CONNECTOR ref is active!
+    auto full_t2   = allocateDeviceBlocksForTest(*gs_full, 1);
+    auto linear_t2 = allocateDeviceBlocksForTest(*gs_linear, 1);
+    std::vector<std::vector<GroupSetResource>> res_t2(3, std::vector<GroupSetResource>(2));
+    res_t2[2][0].device_blocks = full_t2[0];
+    res_t2[2][1].device_blocks = linear_t2[0];
+    cache->insert({100, 101, 102}, res_t2, Tier::DEVICE);
+    releaseDeviceBlocks(*cache, pool_full, {full_t2[0][0]});
+    releaseDeviceBlocks(*cache, pool_linear, {linear_t2[0][0]});
+
+    const auto path_during_write = cache->tree()->findNode({100, 101, 102});
+    ASSERT_EQ(path_during_write.size(), 3u);
+    EXPECT_FALSE(path_during_write[1]->group_set_resources[1].is_empty());
+    EXPECT_FALSE(path_during_write[2]->group_set_resources[1].is_empty());
+
+    // Complete Turn 1 & Turn 2 pending remote writes (releasing REMOTE_CONNECTOR refs).
+    backend->finishWrite();
+    EXPECT_EQ(pool_linear->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u);
+
+    // Turn 3: commits stride LINEAR on 103 (depth 4). Both unbranched non-stride ancestors 101 & 102
+    // must be pruned, their blocks returned to pool_linear, and their entries erased from the eviction heap.
+    auto full_t3   = allocateDeviceBlocksForTest(*gs_full, 1);
+    auto linear_t3 = allocateDeviceBlocksForTest(*gs_linear, 1);
+    std::vector<std::vector<GroupSetResource>> res_t3(4, std::vector<GroupSetResource>(2));
+    res_t3[3][0].device_blocks = full_t3[0];
+    res_t3[3][1].device_blocks = linear_t3[0];
+    cache->insert({100, 101, 102, 103}, res_t3, Tier::DEVICE);
+    backend->finishWrite();
+    releaseDeviceBlocks(*cache, pool_full, {full_t3[0][0]});
+    releaseDeviceBlocks(*cache, pool_linear, {linear_t3[0][0]});
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
+
+    const auto path_after_prune = cache->tree()->findNode({100, 101, 102, 103});
+    ASSERT_EQ(path_after_prune.size(), 4u);
+    EXPECT_TRUE(path_after_prune[1]->group_set_resources[1].is_empty());
+    EXPECT_TRUE(path_after_prune[2]->group_set_resources[1].is_empty());
+    EXPECT_FALSE(path_after_prune[3]->group_set_resources[1].is_empty());
+    for (size_t idx = 0; idx < 4; ++idx) {
+        EXPECT_FALSE(path_after_prune[idx]->group_set_resources[0].is_empty()) << "FULL lost at idx=" << idx;
+    }
+    EXPECT_EQ(pool_linear->freeBlocksNum(), initial_free_linear - 1u);
+
+    const EvictionHeap* linear_heap = cache->evictor_.heapFor(/*group_set_id=*/1, Tier::DEVICE);
+    ASSERT_NE(linear_heap, nullptr);
+    EXPECT_FALSE(linear_heap->contains(path_after_prune[1]));
+    EXPECT_FALSE(linear_heap->contains(path_after_prune[2]));
+    EXPECT_TRUE(linear_heap->contains(path_after_prune[3]));
+    EXPECT_EQ(linear_heap->size(), 1u);
+
+    // Subsequent eviction of the remaining linear block must succeed without hitting invalid heap entries.
+    EXPECT_EQ(cache->evictForGroup("linear_group", 1), 1);
+    EXPECT_EQ(pool_linear->freeBlocksNum(), initial_free_linear);
+    EXPECT_EQ(linear_heap->size(), 0u);
 }
 
 }  // namespace

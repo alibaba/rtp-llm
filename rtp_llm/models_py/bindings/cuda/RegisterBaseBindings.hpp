@@ -9,6 +9,7 @@
 #include "rtp_llm/models_py/bindings/cuda/GroupTopKOp.h"
 // RtpProcessGroup is deprecated, use rtp_llm.distribute.collective_torch instead
 // #include "rtp_llm/models_py/bindings/common/RtpProcessGroup.h"
+#include "rtp_llm/models_py/bindings/cuda/NormUe8m0QuantOp.h"
 #include "rtp_llm/models_py/bindings/cuda/PerTokenGroupQuantFp8.h"
 #include "rtp_llm/models_py/bindings/cuda/TrtFp8QuantOp.h"
 #include "rtp_llm/models_py/bindings/cuda/ReuseKVCacheOp.h"
@@ -19,6 +20,7 @@
 #include "rtp_llm/models_py/bindings/cuda/FakeBalanceExpertOp.h"
 
 #include "rtp_llm/models_py/bindings/cuda/kernels/mla_quant_kernel.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/fused_rope_fp8_kvcache.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/dsv4_persistent_topk.h"
 #ifndef USE_PPU
 #include "rtp_llm/models_py/bindings/cuda/kernels/topk_v3.h"
@@ -113,6 +115,31 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("fuse_silu_and_mul"),
                   py::arg("masked_m"),
                   py::arg("preserve_silu_mul_rounding") = false);
+
+    rtp_ops_m.def("fused_silu_mul_per_token_group_quant_fp8_ue8m0",
+                  &fused_silu_mul_per_token_group_quant_fp8_ue8m0,
+                  "Fused SiLU+mul and UE8M0 blockwise FP8 quantization",
+                  py::arg("gate_up"),
+                  py::arg("eps") = 1e-4);
+
+    rtp_ops_m.def("rms_res_norm_ue8m0_quant",
+                  &torch_ext::rms_res_norm_ue8m0_quant,
+                  "Fused residual add + RMSNorm + UE8M0 blockwise FP8 quantization",
+                  py::arg("hidden_states"),
+                  py::arg("residual")    = py::none(),
+                  py::arg("weight"),
+                  py::arg("eps")         = 1e-6,
+                  py::arg("return_bf16") = false);
+
+    rtp_ops_m.def("rms_norm_gated_ue8m0_quant",
+                  &torch_ext::rms_norm_gated_ue8m0_quant,
+                  "Fused RMSNorm + gated activation + UE8M0 blockwise FP8 quantization",
+                  py::arg("x"),
+                  py::arg("gate"),
+                  py::arg("weight")     = py::none(),
+                  py::arg("eps")        = 1e-6,
+                  py::arg("has_norm")   = true,
+                  py::arg("is_sigmoid") = false);
 
     rtp_ops_m.def("embedding",
                   &embedding,
@@ -332,6 +359,33 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("slot_mapping"),
                   py::arg("kv_cache_dtype"),
                   py::arg("scale"));
+
+    rtp_ops_m.def("fused_rope_fp8_kvcache",
+                  &rtp_llm::fused_rope_fp8_kvcache,
+                  "Fused RoPE, paged FP8 HND KV cache store, and direct FP8 Q cast",
+                  py::arg("qkv"),
+                  py::arg("kv_cache"),
+                  py::arg("block_tables"),
+                  py::arg("seq_lens"),
+                  py::arg("cu_seqlens"),
+                  py::arg("position_ids"),
+                  py::arg("rope_cache"),
+                  py::arg("head_num"),
+                  py::arg("kv_head_num"),
+                  py::arg("head_dim"),
+                  py::arg("page_size"),
+                  py::arg("is_prefill"),
+                  py::arg("uniform_q_len")     = 1,
+                  py::arg("rope_style")        = 1,
+                  py::arg("rope_dim")          = 64,
+                  py::arg("rope_base")         = 10000.0,
+                  py::arg("rope_scale")        = 1.0,
+                  py::arg("rope_offset")       = 0,
+                  py::arg("rope_index_factor") = 1,
+                  py::arg("rope_mrope_dim1")   = 0,
+                  py::arg("rope_mrope_dim2")   = 0,
+                  py::arg("rope_mrope_dim3")   = 0,
+                  py::arg("mrope_interleaved") = true);
 }
 
 void registerBaseCudaBindings(py::module& rtp_ops_m) {

@@ -87,6 +87,9 @@ public:
     void setDecodeNeedsCompute(bool value) {
         routing_ctx_.decode_needs_compute = value;
     }
+    void setRequireFirstToken(bool value) {
+        routing_ctx_.require_first_token = value;
+    }
     void setGenerateStream(GenerateStream* stream) {
         stream_ = stream;
     }

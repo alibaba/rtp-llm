@@ -1893,6 +1893,85 @@ class FrontendServerTest(TestCase):
             self.assertEqual(client_span.status.status_code, StatusCode.ERROR)
             self.assertEqual(client_span.attributes["error.type"], "RuntimeError")
 
+    def test_chat_completion_skips_full_model_dump_when_access_log_inactive(self):
+        captured = {}
+
+        class FakeOpenaiEndpoint:
+            model_name = "test-model"
+
+            async def chat_completion_async(
+                self, request_id, request, raw_request, **kwargs
+            ):
+                async def response_generator():
+                    if False:
+                        yield None
+
+                return CompleteResponseAsyncGenerator(
+                    response_generator(),
+                    CompleteResponseAsyncGenerator.get_last_value,
+                )
+
+        async def fake_infer_wrap(request_dict, raw_request, generate_call):
+            captured["request_dict"] = request_dict
+            await generate_call(SimpleNamespace(observe_tps=lambda response: None))
+            return ORJSONResponse({"ok": True})
+
+        server = self.frontend_server
+        orig_endpoint = server._openai_endpoint
+        orig_infer_wrap = server._infer_wrap
+        orig_access_logger = server._access_logger
+        server._openai_endpoint = FakeOpenaiEndpoint()
+        server._infer_wrap = fake_infer_wrap
+        try:
+            # 1) When access logger is disabled, model_dump is bypassed cleanly.
+            server._access_logger = SimpleNamespace(logger=None, query_logger=None)
+            req = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "hello world"}],
+                stream=True,
+                extra_configs={"aux_info": False},
+            )
+            with patch.object(
+                ChatCompletionRequest,
+                "model_dump",
+                side_effect=AssertionError("model_dump should be skipped"),
+            ):
+                rep = asyncio.run(server.chat_completion(req, FakeRawRequest()))
+            self.assertEqual(rep.status_code, 200)
+            self.assertTrue(captured["request_dict"]["stream"])
+            self.assertFalse(captured["request_dict"]["aux_info"])
+            self.assertIn(request_id_field_name, captured["request_dict"])
+
+            # 2) When access logger is active but private_request=True, model_dump is also bypassed.
+            server._access_logger = SimpleNamespace(
+                logger=object(), query_logger=object()
+            )
+            priv_req = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "secret"}],
+                private_request=True,
+            )
+            with patch.object(
+                ChatCompletionRequest,
+                "model_dump",
+                side_effect=AssertionError("model_dump should be skipped"),
+            ):
+                rep_priv = asyncio.run(
+                    server.chat_completion(priv_req, FakeRawRequest())
+                )
+            self.assertEqual(rep_priv.status_code, 200)
+            self.assertTrue(captured["request_dict"]["private_request"])
+
+            # 3) When access logger is active and public, full request dict is dumped.
+            pub_req = ChatCompletionRequest(
+                messages=[{"role": "user", "content": "public"}],
+            )
+            rep_pub = asyncio.run(server.chat_completion(pub_req, FakeRawRequest()))
+            self.assertEqual(rep_pub.status_code, 200)
+            self.assertIn("messages", captured["request_dict"])
+        finally:
+            server._openai_endpoint = orig_endpoint
+            server._infer_wrap = orig_infer_wrap
+            server._access_logger = orig_access_logger
+
 
 if __name__ == "__main__":
     main()

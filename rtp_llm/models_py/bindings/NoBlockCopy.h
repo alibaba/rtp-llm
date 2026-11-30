@@ -29,6 +29,22 @@ struct DeviceHostCopyStreams {
         device_index(device), h2d_stream(h2d), d2h_stream(d2h) {}
     virtual ~DeviceHostCopyStreams() = default;
 
+    // Acquire a pooled completion event and record it on the direction's stream
+    // while the caller holds cudaBatchSubmitMutex(device_index). Returns 0 on
+    // non-CUDA/default stream wrappers or if event creation/recording failed.
+    virtual uintptr_t recordStreamEvent(DeviceHostCopyDirection /*direction*/, int* error_code = nullptr) {
+        if (error_code != nullptr) {
+            *error_code = 0;
+        }
+        return 0;
+    }
+
+    // Wait for an event returned by recordStreamEvent() outside the submit lock
+    // and return it to the pool.
+    virtual int waitAndReleaseStreamEvent(uintptr_t /*event_handle*/) {
+        return 0;
+    }
+
     const int       device_index;
     const uintptr_t h2d_stream;
     const uintptr_t d2h_stream;

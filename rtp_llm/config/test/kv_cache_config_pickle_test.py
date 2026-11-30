@@ -15,7 +15,7 @@ EVENT_PICKLE_FIELDS = tuple(BASE_EVENT_FIELD_VALUES)
 def _version_twenty_two_state(config):
     state = config.__getstate__()
     # The former host-placement option was between pool counts and scan interval.
-    # Drop the v24 tail reclaim flag so older states keep their mainline shapes.
+    # Drop the v24-v27 tail fields so older states keep their mainline shapes.
     return (state[0], 22, *state[2:53], True, *state[53:79])
 
 
@@ -77,17 +77,19 @@ class KVCacheConfigPickleTest(TestCase):
         config.device_cache_evict_max_pending_bytes = 456
         config.memory_cache_max_descriptors_per_transfer_batch = 3
         state = config.__getstate__()
-        self.assertEqual(state[81:], ("watermark", 456))
+        self.assertEqual(state[81:83], ("watermark", 456))
+        self.assertEqual(state[83:], (1,))
         self.assertEqual(pickle.loads(pickle.dumps(config)).__getstate__(), state)
         previous = KVCacheConfig.__new__(KVCacheConfig)
         previous.__setstate__((state[0], 25, *state[2:81]))
         self.assertEqual(previous.host_cache_evict_max_pending_bytes, 123)
-        self.assertEqual(previous.__getstate__()[81:], ("on_demand", 0))
+        self.assertEqual(previous.__getstate__()[81:83], ("on_demand", 0))
+        self.assertEqual(previous.__getstate__()[83:], (1,))
         self.assertEqual(previous.memory_cache_max_descriptors_per_transfer_batch, 3)
         for version, limits in ((26, (0, 5)), (27, (3, 5, 7))):
             with self.subTest(version=version):
                 previous = KVCacheConfig.__new__(KVCacheConfig)
-                previous.__setstate__((state[0], version, *state[2:], *limits))
+                previous.__setstate__((state[0], version, *state[2:83], *limits))
                 self.assertEqual(previous.__getstate__(), state)
 
     def test_pool_block_weights_binding_defaults_empty_and_preserves_raw_json(self):
@@ -105,10 +107,13 @@ class KVCacheConfigPickleTest(TestCase):
         config.reserve_block_ratio = 9
         config.kv_cache_event_instance_group = "weighted-pools"
         state = config.__getstate__()
-        self.assertEqual(state[:2], ("KVCacheConfig", 28))
-        self.assertEqual(len(state), 83)
-        self.assertEqual(state[80], config.kv_cache_pool_block_weights)
+        self.assertEqual(state[:2], ("KVCacheConfig", 29))
+        self.assertEqual(len(state), 84)
         self.assertTrue(state[79])
+        self.assertEqual(state[80], config.kv_cache_pool_block_weights)
+        self.assertEqual(state[81], "on_demand")
+        self.assertEqual(state[82], 0)
+        self.assertEqual(state[83], 1)
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.__getstate__(), state)
@@ -169,15 +174,18 @@ class KVCacheConfigPickleTest(TestCase):
                 config.kv_cache_pool_block_weights = '{"full":7,"linear":2}'
                 state = config.__getstate__()
                 v22_state = _version_twenty_two_state(config)
-                self.assertEqual(len(state), 83)
-                self.assertEqual(state[:2], ("KVCacheConfig", 28))
+                self.assertEqual(len(state), 84)
+                self.assertEqual(state[:2], ("KVCacheConfig", 29))
                 self.assertEqual(state[63:68], tuple(BASE_EVENT_FIELD_VALUES.values()))
                 self.assertIs(state[68], enable_crc)
                 self.assertEqual(state[77], 6)
-                # v24 appends the reclaim flag and v25 the pool weights after
-                # main's v23 fields.
+                # v29 puts HEAD's reclaim/weights (79-80) and eviction (81-82)
+                # followed by linear checkpoint stride (83).
                 self.assertTrue(state[79])
                 self.assertEqual(state[80], '{"full":7,"linear":2}')
+                self.assertEqual(state[81], "on_demand")
+                self.assertEqual(state[82], 0)
+                self.assertEqual(state[83], 1)
                 # Restoring fields must not mutate the supplied tuple.
                 original_state = tuple(list(state))
                 direct = KVCacheConfig.__new__(KVCacheConfig)
@@ -188,7 +196,9 @@ class KVCacheConfigPickleTest(TestCase):
                 self.assertIs(restored.enable_crc, enable_crc)
                 self.assertEqual(restored.block_tree_task_pool_size, 6)
                 self.assertTrue(restored.enable_linear_cache_reclaim)
-                self.assertEqual(restored.kv_cache_pool_block_weights, '{"full":7,"linear":2}')
+                self.assertEqual(
+                    restored.kv_cache_pool_block_weights, '{"full":7,"linear":2}'
+                )
                 self.assertEqual(restored.block_tree_transfer_worker_count, 7)
                 self.assertEqual(
                     restored.host_cache_evict_max_pending_bytes, 80 * 1024 * 1024
@@ -356,15 +366,77 @@ class KVCacheConfigPickleTest(TestCase):
     def test_tail_and_pool_configuration_survives_worker_round_trips(self):
         config = KVCacheConfig()
         config.reuse_cache_tail_blocks = 13
+        config.linear_cache_checkpoint_stride = 4
         config.linear_pool_blocks = 31
         config.swa_pool_blocks = 17
         for _ in range(2):
             config = pickle.loads(pickle.dumps(config))
             self.assertEqual(config.reuse_cache_tail_blocks, 13)
+            self.assertEqual(config.linear_cache_checkpoint_stride, 4)
             self.assertEqual(config.linear_pool_blocks, 31)
             self.assertEqual(config.swa_pool_blocks, 17)
         self.assertFalse(hasattr(config, "linear_step"))
         self.assertFalse(hasattr(config, "linear_cache_tail_blocks"))
+
+    def test_version_nine_uses_default_linear_checkpoint_stride(self):
+        source = KVCacheConfig()
+        source.reuse_cache_tail_blocks = 13
+        source.enable_linear_cache_reclaim = True
+        source.kv_cache_pool_block_weights = '{"full":8,"linear":1}'
+        source.linear_cache_checkpoint_stride = 4
+        source.linear_pool_blocks = 31
+        state = source.__getstate__()
+        previous = (state[0], 23, *state[2:79])
+        restored = KVCacheConfig.__new__(KVCacheConfig)
+        restored.__setstate__(previous)
+        self.assertEqual(restored.reuse_cache_tail_blocks, 13)
+        self.assertEqual(restored.linear_pool_blocks, 31)
+        self.assertEqual(restored.linear_cache_checkpoint_stride, 1)
+
+        # Historical foundation v24 (int stride at slot 79) and HEAD v24/v25
+        # (bool reclaim at slot 79) remain mutually distinguishable.
+        v24 = (state[0], 24, *state[2:79], state[83])
+        restored_v24 = KVCacheConfig.__new__(KVCacheConfig)
+        restored_v24.__setstate__(v24)
+        self.assertEqual(restored_v24.linear_cache_checkpoint_stride, 4)
+
+        v25_head = (state[0], 25, *state[2:79], state[79], state[80])
+        restored_v25_head = KVCacheConfig.__new__(KVCacheConfig)
+        restored_v25_head.__setstate__(v25_head)
+        self.assertTrue(restored_v25_head.enable_linear_cache_reclaim)
+        self.assertEqual(
+            restored_v25_head.kv_cache_pool_block_weights, '{"full":8,"linear":1}'
+        )
+        self.assertEqual(restored_v25_head.linear_cache_checkpoint_stride, 1)
+
+        v26_foundation = (state[0], 26, *state[2:79], state[79], state[80], state[83])
+        restored_v26_foundation = KVCacheConfig.__new__(KVCacheConfig)
+        restored_v26_foundation.__setstate__(v26_foundation)
+        self.assertTrue(restored_v26_foundation.enable_linear_cache_reclaim)
+        self.assertEqual(
+            restored_v26_foundation.kv_cache_pool_block_weights,
+            '{"full":8,"linear":1}',
+        )
+        self.assertEqual(restored_v26_foundation.linear_cache_checkpoint_stride, 4)
+
+        v28 = (state[0], 28, *state[2:83])
+        restored_v28 = KVCacheConfig.__new__(KVCacheConfig)
+        restored_v28.__setstate__(v28)
+        self.assertTrue(restored_v28.enable_linear_cache_reclaim)
+        self.assertEqual(
+            restored_v28.kv_cache_pool_block_weights, '{"full":8,"linear":1}'
+        )
+        self.assertEqual(restored_v28.linear_cache_checkpoint_stride, 1)
+
+        invalid = (*state[:83], 0)
+        with self.assertRaisesRegex(RuntimeError, "invalid KVCacheConfig"):
+            bad = KVCacheConfig.__new__(KVCacheConfig)
+            bad.__setstate__(invalid)
+
+        invalid_bool_stride = (*state[:83], True)
+        with self.assertRaisesRegex(RuntimeError, "invalid KVCacheConfig"):
+            bad = KVCacheConfig.__new__(KVCacheConfig)
+            bad.__setstate__(invalid_bool_stride)
 
     def test_version_eight_uses_new_retention_defaults(self):
         source = KVCacheConfig()
@@ -427,8 +499,7 @@ class KVCacheConfigPickleTest(TestCase):
                 for _ in range(2):
                     config = pickle.loads(pickle.dumps(config))
                     self.assertEqual(getattr(config, name), timeout)
-                    # v25 keeps frozen timeout at index 78; the v24/v25 tail
-                    # flags follow it.
+                    # v27 keeps frozen timeout at index 78; the tail flags follow it.
                     self.assertEqual(config.__getstate__()[78], timeout)
                     self.assertIn(f"{name}: {timeout}\n", config.to_string())
         for timeout in (-1, 2**31):

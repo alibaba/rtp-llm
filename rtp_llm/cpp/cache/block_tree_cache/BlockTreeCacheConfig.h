@@ -66,6 +66,9 @@ struct BlockTreeCacheConfig {
     // The factory zeroes this on ranks that do not own a mutable BlockTree.
     int64_t full_prefix_scan_interval_ms{30000};  // 30 seconds; 0 = disabled, no thread
 
+    // ---- Linear checkpoint ancestor pruning ----
+    int linear_cache_checkpoint_stride{1};
+
     // ---- Query helpers ----
     bool isTierEnabled(Tier tier) const {
         switch (tier) {

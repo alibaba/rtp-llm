@@ -506,6 +506,1069 @@ class BlockTest(unittest.TestCase):
             use_narrow_block_map=True,
         )
 
+    def test_fused_gdn_gating_large_batch_stride_no_int32_overflow(self):
+        # 262144 rows * 8240 elements/row exceeds 2^31: a/b element offsets must
+        # be computed in int64 (linear_offset_64), otherwise the row offset
+        # wraps negative and loads land far below the tensor (unmapped -> Xid).
+        # Row 260616 is the last whose row offset still fits int32
+        # (260616 * 8240 = 2147475840 <= 2^31 - 1), 260617 is the first to
+        # overflow, and 262143 is the final row of the batch.
+        from rtp_llm.models_py.triton_kernels.fla.gdn_gating import fused_gdn_gating
+
+        batch = 262144
+        qkvz_size = 8192
+        num_heads = 24
+        stride_ab = 8240  # qkvz_size + 2 * num_heads
+
+        fused = torch.zeros((batch, stride_ab), dtype=torch.bfloat16, device="cuda")
+        rows = torch.tensor(
+            [0, 1, 260615, 260616, 260617, 262143], device="cuda", dtype=torch.long
+        )
+        # Distinct non-zero values per sampled row and head so a wrapped
+        # (wrong-row) read cannot accidentally match the reference.
+        fused[rows, qkvz_size:] = torch.linspace(
+            -1.5,
+            1.5,
+            rows.numel() * 2 * num_heads,
+            device="cuda",
+            dtype=torch.bfloat16,
+        ).reshape(rows.numel(), 2 * num_heads)
+
+        b, a = torch.split(fused[:, qkvz_size:], [num_heads, num_heads], dim=1)
+        self.assertEqual(a.stride(0), stride_ab)
+        self.assertEqual(b.stride(0), stride_ab)
+
+        A_log = torch.linspace(
+            -0.5, 0.5, num_heads, device="cuda", dtype=torch.float32
+        )
+        dt_bias = torch.linspace(
+            -1.0, 1.0, num_heads, device="cuda", dtype=torch.float32
+        )
+
+        g, beta_output = fused_gdn_gating(A_log, a, b, dt_bias)
+
+        # Verify only the deterministic boundary rows; the other ~4.3GiB of
+        # fused stays zero and is never compared row by row.
+        a_rows = fused[rows, qkvz_size + num_heads :]
+        b_rows = fused[rows, qkvz_size : qkvz_size + num_heads]
+        expected_g = -A_log.float().exp() * torch.nn.functional.softplus(
+            a_rows.float() + dt_bias.float(), beta=1.0, threshold=20.0
+        )
+        expected_beta = torch.sigmoid(b_rows.float()).to(beta_output.dtype)
+
+        torch.testing.assert_close(g[0, rows], expected_g, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(
+            beta_output[0, rows], expected_beta, rtol=1e-2, atol=1e-2
+        )
+
+        del fused, a, b, g, beta_output
+        torch.cuda.empty_cache()
+
+    def test_prepare_sm120_prefill_large_stride_no_int32_overflow(self):
+        # 262140 rows * 8256 elements/row exceeds 2^31: mixed_qkv element
+        # offsets must be computed in int64, otherwise the row offset wraps
+        # negative and loads land far below the tensor (unmapped -> Xid).
+        # Row 260111 is the last whose row offset still fits int32
+        # (260111 * 8256 = 2147476416 <= 2^31 - 1), 260112 is the first to
+        # overflow, and 262139 is the final row of the batch. 262140 is also
+        # the largest batch the kernel can launch: _prepare's grid is
+        # (key_heads, cdiv(rows, 4)) with BT=4, and cdiv(262140, 4) = 65535
+        # is the CUDA gridDim.y limit, so any larger row count fails at
+        # launch ("invalid argument") before offset math ever runs.
+        from rtp_llm.models_py.triton_kernels.fla.gdn_prefill_prepare import (
+            prepare_sm120_prefill,
+        )
+
+        rows = 262140
+        key_heads = 8
+        value_heads = 16
+        qkv_cols = (2 * key_heads + value_heads) * 128
+        xstride = 8256
+
+        backing = torch.zeros((rows, xstride), dtype=torch.bfloat16, device="cuda")
+        # Padded row view: only the first qkv_cols columns are read, but
+        # stride(0) stays xstride so element offsets are rows * 8256.
+        mixed_qkv = backing[:, :qkv_cols]
+        self.assertEqual(mixed_qkv.stride(0), xstride)
+
+        a = torch.zeros((rows, value_heads), dtype=torch.bfloat16, device="cuda")
+        b = torch.zeros_like(a)
+        alog = torch.linspace(
+            -0.5, 0.5, value_heads, device="cuda", dtype=torch.float32
+        )
+        bias = torch.linspace(
+            -1.0, 1.0, value_heads, device="cuda", dtype=torch.float32
+        )
+
+        sample_rows = torch.tensor(
+            [0, 1, 260111, 260112, 262139], device="cuda", dtype=torch.long
+        )
+        # Distinct non-zero values per sampled row and column so a wrapped
+        # (wrong-row) read cannot accidentally match the reference.
+        mixed_qkv[sample_rows] = torch.linspace(
+            -1.5,
+            1.5,
+            sample_rows.numel() * qkv_cols,
+            device="cuda",
+            dtype=torch.bfloat16,
+        ).reshape(sample_rows.numel(), qkv_cols)
+        a[sample_rows] = torch.linspace(
+            -0.5,
+            0.5,
+            sample_rows.numel() * value_heads,
+            device="cuda",
+            dtype=torch.bfloat16,
+        ).reshape(sample_rows.numel(), value_heads)
+        b[sample_rows] = torch.linspace(
+            -1.0,
+            1.0,
+            sample_rows.numel() * value_heads,
+            device="cuda",
+            dtype=torch.bfloat16,
+        ).reshape(sample_rows.numel(), value_heads)
+
+        q, k, v, alpha, beta = prepare_sm120_prefill(
+            mixed_qkv, a, b, alog, bias, key_heads, value_heads
+        )
+
+        # Verify only the deterministic boundary rows; the other ~4.3GiB of
+        # backing stays zero and is never compared row by row. The reference
+        # mirrors the kernel contract: q/k normalized by rsqrt(sum(x^2) +
+        # 1e-6), v copied bit-exactly, alpha = exp(-exp(alog) * softplus(a +
+        # bias, beta=1.0, threshold=20.0)), beta = sigmoid(b) rounded through
+        # b's dtype then widened back to fp32.
+        sampled = mixed_qkv[sample_rows]
+        q_end = key_heads * 128
+        k_end = 2 * key_heads * 128
+        q_ref = sampled[:, :q_end].float().reshape(-1, key_heads, 128)
+        k_ref = sampled[:, q_end:k_end].float().reshape(-1, key_heads, 128)
+        v_ref = sampled[:, k_end:].reshape(-1, value_heads, 128)
+        q_ref = q_ref * torch.rsqrt((q_ref * q_ref).sum(-1, keepdim=True) + 1e-6)
+        k_ref = k_ref * torch.rsqrt((k_ref * k_ref).sum(-1, keepdim=True) + 1e-6)
+        expected_g = -torch.exp(alog) * torch.nn.functional.softplus(
+            a[sample_rows].float() + bias, beta=1.0, threshold=20.0
+        )
+        expected_alpha = torch.exp(expected_g)
+        expected_beta = torch.sigmoid(b[sample_rows].float()).to(b.dtype).float()
+
+        torch.testing.assert_close(q[sample_rows].float(), q_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(k[sample_rows].float(), k_ref, rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(v[sample_rows], v_ref, rtol=0, atol=0)
+        torch.testing.assert_close(
+            alpha[sample_rows], expected_alpha, rtol=1e-4, atol=1e-4
+        )
+        torch.testing.assert_close(
+            beta[sample_rows], expected_beta, rtol=1e-2, atol=1e-2
+        )
+
+        del backing, mixed_qkv, a, b, q, k, v, alpha, beta
+        torch.cuda.empty_cache()
+
+    def test_bfloat16_chunk_state_bitwise_matches_fp32_for_bf16_ssm_cache(self):
+        from rtp_llm.models_py.triton_kernels.fla.chunk import chunk_gated_delta_rule
+
+        torch.manual_seed(17)
+        B, Hg, H, K, V = 1, 2, 4, 128, 128
+        seq_size_per_block = 128
+        cu_seqlens = torch.tensor([0, 192, 512], device="cuda", dtype=torch.int32)
+        T = int(cu_seqlens[-1])
+        N = cu_seqlens.numel() - 1
+
+        q = torch.randn((B, T, Hg, K), device="cuda", dtype=torch.bfloat16)
+        k = torch.randn((B, T, Hg, K), device="cuda", dtype=torch.bfloat16)
+        v = torch.randn((B, T, H, V), device="cuda", dtype=torch.bfloat16)
+        g = torch.nn.functional.logsigmoid(
+            torch.rand((B, T, H), device="cuda", dtype=torch.float32)
+        )
+        beta = torch.rand((B, T, H), device="cuda", dtype=torch.bfloat16).sigmoid()
+        h0 = torch.randn((N, H, V, K), device="cuda", dtype=torch.bfloat16)
+        prefix_lengths = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
+        block_map = torch.tensor(
+            [[1, 2, 0, 0], [3, 4, 5, 0]], device="cuda", dtype=torch.int32
+        )
+
+        ssm_fp32 = torch.zeros((8, H, V, K), device="cuda", dtype=torch.bfloat16)
+        ssm_bf16 = torch.zeros_like(ssm_fp32)
+
+        with torch.inference_mode():
+            out32, h32, ht32 = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=h0,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=True,
+                state_dtype=torch.float32,
+            )
+            store_ssm_state_to_block_map(
+                h32,
+                ht32,
+                prefix_lengths,
+                cu_seqlens,
+                block_map,
+                ssm_fp32,
+                seq_size_per_block,
+                chunk_size=64,
+            )
+            out16, h16, ht16 = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                initial_state=h0,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=True,
+                state_dtype=torch.bfloat16,
+            )
+            store_ssm_state_to_block_map(
+                h16,
+                ht16,
+                prefix_lengths,
+                cu_seqlens,
+                block_map,
+                ssm_bf16,
+                seq_size_per_block,
+                chunk_size=64,
+            )
+
+        self.assertEqual(h16.dtype, torch.bfloat16)
+        self.assertEqual(ht16.dtype, torch.float32)
+        self.assertTrue(torch.equal(out32, out16))
+        self.assertTrue(torch.equal(ht32, ht16))
+        self.assertTrue(torch.equal(ssm_fp32, ssm_bf16))
+
+    def _run_cuda_cache_store_parity(
+        self,
+        *,
+        Hg: int,
+        H: int,
+        K: int,
+        V: int,
+        seq_lens: List[int],
+        prefix_lengths: List[int],
+        seq_size_per_block: int,
+        ssm_state_dtype: torch.dtype,
+        use_qk_l2norm_in_kernel: bool,
+        with_initial_state: bool = False,
+        output_final_state: bool = True,
+        sparse_skip_intermediate: bool = False,
+        narrow_block_map: bool = False,
+        pad_ssm_stride: bool = False,
+    ):
+        import torch.nn.functional as F
+
+        from rtp_llm.models_py.triton_kernels.fla.chunk import (
+            chunk_gated_delta_rule,
+            chunk_gated_delta_rule_cuda_with_cache_store,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.utils import assert_close
+
+        device = torch.device("cuda")
+        N = len(seq_lens)
+        T = sum(seq_lens)
+        cu_seqlens = torch.tensor(
+            [0] + list(torch.tensor(seq_lens).cumsum(0).tolist()),
+            device=device,
+            dtype=torch.int32,
+        )
+        prefix_t = torch.tensor(prefix_lengths, device=device, dtype=torch.int32)
+
+        q = torch.randn((1, T, Hg, K), device=device, dtype=torch.bfloat16)
+        k = torch.randn((1, T, Hg, K), device=device, dtype=torch.bfloat16)
+        if not use_qk_l2norm_in_kernel:
+            q = F.normalize(q.float(), p=2, dim=-1).to(torch.bfloat16)
+            k = F.normalize(k.float(), p=2, dim=-1).to(torch.bfloat16)
+        v = torch.randn((1, T, H, V), device=device, dtype=torch.bfloat16)
+        g = F.logsigmoid(torch.rand((1, T, H), device=device, dtype=torch.float32))
+        beta = torch.rand((1, T, H), device=device, dtype=torch.bfloat16).sigmoid()
+        initial_state = (
+            torch.randn((N, H, V, K), device=device, dtype=ssm_state_dtype) * 0.1
+            if with_initial_state
+            else None
+        )
+
+        blocks_per_seq = [
+            math.ceil((prefix_lengths[i] + seq_lens[i]) / seq_size_per_block)
+            for i in range(N)
+        ]
+        max_blocks = max(blocks_per_seq)
+        map_storage_width = max_blocks + (2 if narrow_block_map else 0)
+        # Reserve block 0 as sentinel unassigned; valid block ids start at 1.
+        block_map_full = torch.zeros((N, map_storage_width), device=device, dtype=torch.int32)
+        next_block_id = 1
+        populated_blocks = []
+        for i in range(N):
+            prefix_blocks = prefix_lengths[i] // seq_size_per_block
+            for b_pos in range(blocks_per_seq[i]):
+                if sparse_skip_intermediate and b_pos < blocks_per_seq[i] - 1:
+                    # Mix 0 and -1 unallocated intermediate slots like LinearCacheManager.
+                    block_map_full[i, b_pos] = 0 if (b_pos % 2 == 0) else -1
+                else:
+                    block_map_full[i, b_pos] = next_block_id
+                    if b_pos >= prefix_blocks:
+                        populated_blocks.append(next_block_id)
+                    next_block_id += 1
+        block_map = block_map_full[:, :max_blocks] if narrow_block_map else block_map_full
+
+        total_blocks = next_block_id + 1
+        ssm_elems = H * V * K
+        pad_elems = 512 if pad_ssm_stride else 0
+        sentinel = -999.0
+        ssm_ref_backing = torch.full(
+            (total_blocks, ssm_elems + pad_elems),
+            sentinel,
+            device=device,
+            dtype=ssm_state_dtype,
+        )
+        ssm_fused_backing = ssm_ref_backing.clone()
+        ssm_ref = ssm_ref_backing[:, :ssm_elems].view(total_blocks, H, V, K)
+        ssm_fused = ssm_fused_backing[:, :ssm_elems].view(total_blocks, H, V, K)
+
+        with torch.inference_mode():
+            ref_o, ref_h, ref_ht = chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                state_dtype=torch.float32,
+            )
+            store_ssm_state_to_block_map(
+                h=ref_h,
+                final_states=ref_ht,
+                prefix_lengths=prefix_t,
+                cu_seqlens=cu_seqlens,
+                block_map=block_map,
+                ssm_states=ssm_ref,
+                seq_size_per_block=seq_size_per_block,
+                chunk_size=64,
+            )
+
+            tri_o, tri_ht = chunk_gated_delta_rule_cuda_with_cache_store(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                prefix_lengths=prefix_t,
+                block_map=block_map,
+                ssm_states=ssm_fused,
+                seq_size_per_block=seq_size_per_block,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+
+        self.assertEqual(tri_o.shape, ref_o.shape)
+        self.assertEqual(tri_o.dtype, ref_o.dtype)
+        self.assertTrue(torch.isfinite(tri_o).all())
+        assert_close("attn_out", ref_o, tri_o, 0.005)
+        if not use_qk_l2norm_in_kernel:
+            torch.testing.assert_close(tri_o, ref_o, rtol=1e-2, atol=1e-2)
+
+        if output_final_state:
+            self.assertIsNotNone(tri_ht)
+            self.assertEqual(tri_ht.dtype, torch.float32)
+            assert_close("final_state", ref_ht, tri_ht, 0.005)
+            if K > 64:
+                for label, sl in (("k_lo", slice(None, 64)), ("k_hi", slice(64, None))):
+                    ref_slice = ref_ht[..., sl]
+                    tri_slice = tri_ht[..., sl]
+                    assert_close(f"final_state[{label}]", ref_slice, tri_slice, 0.005)
+                    if ref_slice.float().norm().item() > 0:
+                        self.assertGreater(tri_slice.float().norm().item(), 0.0)
+            if not use_qk_l2norm_in_kernel:
+                torch.testing.assert_close(tri_ht, ref_ht, rtol=1e-4, atol=1e-4)
+        else:
+            self.assertIsNone(tri_ht)
+
+        # Verify exact block write set parity and populated block values.
+        expected_written_mask = torch.any(ssm_ref != sentinel, dim=(1, 2, 3))
+        actual_written_mask = torch.any(ssm_fused != sentinel, dim=(1, 2, 3))
+        self.assertTrue(
+            torch.equal(expected_written_mask, actual_written_mask),
+            f"Written block set mismatch: ref={expected_written_mask.tolist()} "
+            f"vs fused={actual_written_mask.tolist()}",
+        )
+        # Block 0 and any trailing padding must remain untouched.
+        torch.testing.assert_close(ssm_fused[0], ssm_ref[0], rtol=0, atol=0)
+        if pad_ssm_stride:
+            torch.testing.assert_close(
+                ssm_fused_backing[:, ssm_elems:],
+                ssm_ref_backing[:, ssm_elems:],
+                rtol=0,
+                atol=0,
+            )
+
+        written_indices = torch.nonzero(expected_written_mask, as_tuple=False).flatten()
+        for bi in written_indices.tolist():
+            assert_close(f"ssm_states[{bi}]", ssm_ref[bi], ssm_fused[bi], 0.005)
+            if K > 64:
+                for label, sl in (("k_lo", slice(None, 64)), ("k_hi", slice(64, None))):
+                    ref_slice = ssm_ref[bi, ..., sl]
+                    fused_slice = ssm_fused[bi, ..., sl]
+                    assert_close(
+                        f"ssm_states[{bi}][{label}]", ref_slice, fused_slice, 0.005
+                    )
+                    if ref_slice.float().norm().item() > 0:
+                        self.assertGreater(fused_slice.float().norm().item(), 0.0)
+            if not use_qk_l2norm_in_kernel and ssm_state_dtype == torch.float32:
+                torch.testing.assert_close(
+                    ssm_fused[bi], ssm_ref[bi], rtol=1e-4, atol=1e-4
+                )
+
+    @unittest.skipIf(torch.version.hip is not None, "CUDA-only fused cache-store path")
+    def test_cuda_cache_store_qwen38_shapes_and_lengths(self):
+        torch.manual_seed(123)
+        # Qwen3.8 exact shape: Hg=16, H=48, K=128, V=128, block=2048.
+        shape_kwargs = dict(Hg=16, H=48, K=128, V=128, seq_size_per_block=2048)
+
+        # All critical single-sequence boundary lengths + long sequences across both ssm dtypes.
+        for seq_len in (1, 63, 64, 65, 2047, 2048, 2049, 4096, 7000, 8192, 28761):
+            for ssm_dtype in (torch.bfloat16, torch.float32):
+                with self.subTest(
+                    seq_len=seq_len, prefix=0, ssm_dtype=ssm_dtype, l2norm=True
+                ):
+                    self._run_cuda_cache_store_parity(
+                        **shape_kwargs,
+                        seq_lens=[seq_len],
+                        prefix_lengths=[0],
+                        ssm_state_dtype=ssm_dtype,
+                        use_qk_l2norm_in_kernel=True,
+                    )
+
+        # Prefix lengths [0, 2048, 4096] across l2norm True/False and both dtypes.
+        for prefix in (0, 2048, 4096):
+            for seq_len in (64, 2047, 2048, 2049, 4096):
+                for use_l2norm in (True, False):
+                    for ssm_dtype in (torch.bfloat16, torch.float32):
+                        with self.subTest(
+                            seq_len=seq_len,
+                            prefix=prefix,
+                            ssm_dtype=ssm_dtype,
+                            l2norm=use_l2norm,
+                            with_init=prefix > 0,
+                        ):
+                            self._run_cuda_cache_store_parity(
+                                **shape_kwargs,
+                                seq_lens=[seq_len],
+                                prefix_lengths=[prefix],
+                                ssm_state_dtype=ssm_dtype,
+                                use_qk_l2norm_in_kernel=use_l2norm,
+                                with_initial_state=(prefix > 0),
+                            )
+
+        # Mixed-batch varlen with mixed prefix_lengths=[0, 2048, 4096].
+        for use_l2norm in (True, False):
+            for ssm_dtype in (torch.bfloat16, torch.float32):
+                with self.subTest(mixed_batch=True, ssm_dtype=ssm_dtype, l2norm=use_l2norm):
+                    self._run_cuda_cache_store_parity(
+                        **shape_kwargs,
+                        seq_lens=[2047, 2048, 2049],
+                        prefix_lengths=[0, 2048, 4096],
+                        ssm_state_dtype=ssm_dtype,
+                        use_qk_l2norm_in_kernel=use_l2norm,
+                        with_initial_state=True,
+                        narrow_block_map=True,
+                        pad_ssm_stride=True,
+                    )
+
+    @unittest.skipIf(torch.version.hip is not None, "CUDA-only fused cache-store path")
+    def test_cuda_cache_store_k64_sparse_and_edge_cases(self):
+        from unittest import mock
+
+        import torch.nn.functional as F
+
+        from rtp_llm.models_py.triton_kernels.fla.chunk import (
+            chunk_gated_delta_rule,
+            chunk_gated_delta_rule_cuda_with_cache_store,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.utils import assert_close
+
+        torch.manual_seed(456)
+        device = torch.device("cuda")
+
+        # 1. K <= 64 shape works cleanly for both ssm_states dtypes and l2norm modes.
+        for use_l2norm in (True, False):
+            for ssm_dtype in (torch.bfloat16, torch.float32):
+                with self.subTest(k64=True, ssm_dtype=ssm_dtype, l2norm=use_l2norm):
+                    self._run_cuda_cache_store_parity(
+                        Hg=4,
+                        H=8,
+                        K=64,
+                        V=64,
+                        seq_lens=[63, 193],
+                        prefix_lengths=[0, 128],
+                        seq_size_per_block=128,
+                        ssm_state_dtype=ssm_dtype,
+                        use_qk_l2norm_in_kernel=use_l2norm,
+                        with_initial_state=True,
+                    )
+
+        # 2. Sparse block_map skipping intermediate 0 and -1 slots + output_final_state=False.
+        with self.subTest(sparse_skip=True):
+            self._run_cuda_cache_store_parity(
+                Hg=4,
+                H=8,
+                K=128,
+                V=128,
+                seq_lens=[4096],
+                prefix_lengths=[0],
+                seq_size_per_block=2048,
+                ssm_state_dtype=torch.bfloat16,
+                use_qk_l2norm_in_kernel=True,
+                output_final_state=False,
+                sparse_skip_intermediate=True,
+                pad_ssm_stride=True,
+            )
+
+        # 2b. Non-block-aligned prefix_lengths and non-64-multiple seq_size_per_block.
+        with self.subTest(non_aligned_prefix=True):
+            self._run_cuda_cache_store_parity(
+                Hg=4,
+                H=8,
+                K=128,
+                V=128,
+                seq_lens=[128, 257],
+                prefix_lengths=[64, 192],
+                seq_size_per_block=96,
+                ssm_state_dtype=torch.bfloat16,
+                use_qk_l2norm_in_kernel=False,
+                with_initial_state=True,
+            )
+
+        # Log compiled kernel register/spills/shared stats for diagnostics.
+        from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
+            chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64,
+        )
+
+        jit_fn = getattr(
+            chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64,
+            "fn",
+            chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64,
+        )
+        device_caches = getattr(jit_fn, "device_caches", None)
+        if isinstance(device_caches, dict):
+            for dev_id, entry in device_caches.items():
+                cache_dict = entry[0] if isinstance(entry, tuple) else entry
+                if isinstance(cache_dict, dict):
+                    for key, ck in cache_dict.items():
+                        logging.info(
+                            "fused kernel stats dev=%s key=%s n_regs=%s n_spills=%s shared=%s",
+                            dev_id,
+                            key,
+                            getattr(ck, "n_regs", None),
+                            getattr(ck, "n_spills", None),
+                            getattr(getattr(ck, "metadata", None), "shared", None),
+                        )
+
+        # 3. Verify zero h / v_new materialization: chunk_gated_delta_rule_fwd_h is not called.
+        B, T, Hg, H, K, V = 2, 130, 4, 8, 128, 128
+        q = torch.randn((B, T, Hg, K), device=device, dtype=torch.bfloat16)
+        k = torch.randn((B, T, Hg, K), device=device, dtype=torch.bfloat16)
+        v = torch.randn((B, T, H, V), device=device, dtype=torch.bfloat16)
+        g = F.logsigmoid(torch.rand((B, T, H), device=device, dtype=torch.float32))
+        beta = torch.rand((B, T, H), device=device, dtype=torch.bfloat16).sigmoid()
+        h0 = torch.randn((B, H, V, K), device=device, dtype=torch.float32) * 0.1
+
+        ref_o, _, ref_ht = chunk_gated_delta_rule(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=h0,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            state_dtype=torch.float32,
+        )
+
+        with mock.patch(
+            "rtp_llm.models_py.triton_kernels.fla.chunk.chunk_gated_delta_rule_fwd_h",
+            side_effect=AssertionError("unfused fwd_h must not be called for K<=128"),
+        ), mock.patch(
+            "rtp_llm.models_py.triton_kernels.fla.chunk.chunk_fwd_o",
+            side_effect=AssertionError("unfused chunk_fwd_o must not be called for K<=128"),
+        ):
+            # Batched (cu_seqlens=None) and ssm_states=None mode.
+            tri_o, tri_ht = chunk_gated_delta_rule_cuda_with_cache_store(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=h0,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+            assert_close("batched attn_out", ref_o, tri_o, 0.005)
+            assert_close("batched final_state", ref_ht, tri_ht, 0.005)
+
+            # T=0 empty input guard.
+            q0 = torch.empty((1, 0, Hg, K), device=device, dtype=torch.bfloat16)
+            k0 = torch.empty((1, 0, Hg, K), device=device, dtype=torch.bfloat16)
+            v0 = torch.empty((1, 0, H, V), device=device, dtype=torch.bfloat16)
+            g0 = torch.empty((1, 0, H), device=device, dtype=torch.float32)
+            b0 = torch.empty((1, 0, H), device=device, dtype=torch.bfloat16)
+            h0_empty = torch.randn((1, H, V, K), device=device, dtype=torch.bfloat16)
+            o0, ht0 = chunk_gated_delta_rule_cuda_with_cache_store(
+                q=q0,
+                k=k0,
+                v=v0,
+                g=g0,
+                beta=b0,
+                initial_state=h0_empty,
+                output_final_state=True,
+                cu_seqlens=torch.tensor([0, 0], device=device, dtype=torch.int32),
+                use_qk_l2norm_in_kernel=True,
+            )
+            self.assertEqual(o0.shape, (1, 0, H, V))
+            self.assertEqual(ht0.dtype, torch.float32)
+            torch.testing.assert_close(ht0, h0_empty.float(), rtol=0, atol=0)
+
+    @unittest.skipIf(torch.version.hip is not None, "CUDA-only fused cache-store path")
+    def test_cuda_cache_store_noncontiguous_hg1_split_views(self):
+        from rtp_llm.models_py.triton_kernels.fla.chunk import (
+            chunk_gated_delta_rule,
+            chunk_gated_delta_rule_cuda_with_cache_store,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.l2norm import (
+            fused_l2norm_qk,
+            l2norm_fwd,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.utils import assert_close
+
+        torch.manual_seed(789)
+        device = torch.device("cuda")
+        Hg, H, K, V = 1, 3, 128, 128
+
+        for T in (1, 65, 128, 257):
+            with self.subTest(T=T, Hg=Hg, H=H):
+                # Emulate high-TP GDN projection output split into non-contiguous
+                # [1, T, Hg=1, K] slices along dim=-1.
+                mixed = torch.randn(
+                    (T, 2 * Hg * K + H * V + 2 * H),
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+                q_raw, k_raw, v_raw, gb_raw = torch.split(
+                    mixed, [Hg * K, Hg * K, H * V, 2 * H], dim=-1
+                )
+                q = q_raw.view(1, T, Hg, K)
+                k = k_raw.view(1, T, Hg, K)
+                v = v_raw.view(1, T, H, V)
+                if T > 1:
+                    self.assertFalse(q.is_contiguous())
+                    self.assertFalse(k.is_contiguous())
+
+                # Directly verify fused_l2norm_qk matches contiguous l2norm_fwd.
+                q_norm_fused, k_norm_fused = fused_l2norm_qk(q, k)
+                q_norm_ref = l2norm_fwd(q.contiguous())
+                k_norm_ref = l2norm_fwd(k.contiguous())
+                torch.testing.assert_close(q_norm_fused, q_norm_ref, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(k_norm_fused, k_norm_ref, rtol=1e-2, atol=1e-2)
+
+                g = -torch.rand((1, T, H), device=device, dtype=torch.float32) * 0.1
+                beta = torch.rand((1, T, H), device=device, dtype=torch.bfloat16)
+                h0 = torch.randn((1, H, V, K), device=device, dtype=torch.float32) * 0.1
+                cu_seqlens = torch.tensor([0, T], device=device, dtype=torch.int32)
+
+                ref_o, _, ref_ht = chunk_gated_delta_rule(
+                    q=q.contiguous(),
+                    k=k.contiguous(),
+                    v=v.contiguous(),
+                    g=g,
+                    beta=beta,
+                    initial_state=h0,
+                    output_final_state=True,
+                    cu_seqlens=cu_seqlens,
+                    use_qk_l2norm_in_kernel=True,
+                    state_dtype=torch.float32,
+                )
+                tri_o, tri_ht = chunk_gated_delta_rule_cuda_with_cache_store(
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    initial_state=h0,
+                    output_final_state=True,
+                    cu_seqlens=cu_seqlens,
+                    use_qk_l2norm_in_kernel=True,
+                )
+                assert_close("noncontig_hg1_o", ref_o, tri_o, 0.005)
+                assert_close("noncontig_hg1_ht", ref_ht, tri_ht, 0.005)
+                for label, sl in (("k_lo", slice(None, 64)), ("k_hi", slice(64, None))):
+                    ref_slice = ref_ht[..., sl]
+                    tri_slice = tri_ht[..., sl]
+                    assert_close(
+                        f"noncontig_hg1_ht[{label}]",
+                        ref_slice,
+                        tri_slice,
+                        0.005,
+                    )
+                    if ref_slice.float().norm().item() > 0:
+                        self.assertGreater(tri_slice.float().norm().item(), 0.0)
+
+    @unittest.skipIf(torch.version.hip is not None, "CUDA-only fused cache-store path")
+    def test_strided_checkpoint_remainder_prefill_parity(self):
+        from rtp_llm.models_py.triton_kernels.causal_conv1d.causal_conv1d import (
+            causal_conv1d_fn,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.chunk import (
+            chunk_gated_delta_rule,
+            chunk_gated_delta_rule_cuda_with_cache_store,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.utils import assert_close
+
+        torch.manual_seed(77)
+        device = torch.device("cuda")
+        block = 64
+        heads, dim = 2, 64
+        channels = 3 * heads * dim
+        total_len = 8 * block
+        ckpt_prefix = 4 * block
+
+        raw = torch.randn(total_len, channels, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(channels, 4, device=device, dtype=torch.bfloat16)
+        g = torch.nn.functional.logsigmoid(torch.rand(1, total_len, heads, device=device, dtype=torch.float32))
+        beta = torch.rand(1, total_len, heads, device=device, dtype=torch.bfloat16).sigmoid()
+
+        # Full continuous reference over [0..8*block].
+        ref_conv_pool = torch.full((2, 3, channels), -99.0, device=device, dtype=torch.bfloat16).transpose(1, 2)
+        ref_map = torch.full((1, 8), -1, device=device, dtype=torch.int32)
+        ref_map[0, 7] = 1
+        ref_mixed = causal_conv1d_fn(
+            raw.T,
+            weight,
+            None,
+            ref_conv_pool,
+            torch.tensor([0, total_len], device=device, dtype=torch.int32),
+            ref_map,
+            torch.tensor([0], device=device, dtype=torch.int32),
+            block,
+        ).T
+        rq, rk, rv = (x.reshape(1, total_len, heads, dim).contiguous() for x in ref_mixed.chunk(3, dim=-1))
+        ref_o, _, ref_ht = chunk_gated_delta_rule(
+            rq,
+            rk,
+            rv,
+            g,
+            beta,
+            output_final_state=True,
+            cu_seqlens=torch.tensor([0, total_len], device=device, dtype=torch.int32),
+            use_qk_l2norm_in_kernel=True,
+            state_dtype=torch.float32,
+        )
+
+        # Turn 1 (6 blocks) with checkpoint_stride=4 stores only pos=3 (slot 1) and active_tail pos=5 (slot 2).
+        conv_pool = torch.full((4, 3, channels), -99.0, device=device, dtype=torch.bfloat16).transpose(1, 2)
+        ssm_pool = torch.full((4, heads, dim, dim), -999.0, device=device, dtype=torch.float32)
+        turn1_len = 6 * block
+        map1 = torch.tensor([[-1, -1, -1, 1, -1, 2]], device=device, dtype=torch.int32)
+        mixed1 = causal_conv1d_fn(
+            raw[:turn1_len].T,
+            weight,
+            None,
+            conv_pool,
+            torch.tensor([0, turn1_len], device=device, dtype=torch.int32),
+            map1,
+            torch.tensor([0], device=device, dtype=torch.int32),
+            block,
+        ).T
+        q1, k1, v1 = (x.reshape(1, turn1_len, heads, dim).contiguous() for x in mixed1.chunk(3, dim=-1))
+        chunk_gated_delta_rule_cuda_with_cache_store(
+            q=q1,
+            k=k1,
+            v=v1,
+            g=g[:, :turn1_len],
+            beta=beta[:, :turn1_len],
+            prefix_lengths=torch.tensor([0], device=device, dtype=torch.int32),
+            block_map=map1,
+            ssm_states=ssm_pool,
+            seq_size_per_block=block,
+            output_final_state=True,
+            cu_seqlens=torch.tensor([0, turn1_len], device=device, dtype=torch.int32),
+            use_qk_l2norm_in_kernel=True,
+        )
+        # Sentinel slot 0 and unused slot 3 must remain untouched.
+        self.assertTrue(torch.all(ssm_pool[0] == -999.0))
+        self.assertTrue(torch.all(ssm_pool[3] == -999.0))
+
+        # Turn 2 truncates a 5-block prefix hit back to checkpoint pos=3 (ckpt_prefix=4*block),
+        # reloads state from slot 1, and recomputes [4*block..8*block] storing slot 3 at pos=7.
+        rem_len = total_len - ckpt_prefix
+        map2 = torch.tensor([[-1, -1, -1, 1, -1, -1, -1, 3]], device=device, dtype=torch.int32)
+        mixed2 = causal_conv1d_fn(
+            raw[ckpt_prefix:].T,
+            weight,
+            None,
+            conv_pool,
+            torch.tensor([0, rem_len], device=device, dtype=torch.int32),
+            map2,
+            torch.tensor([ckpt_prefix], device=device, dtype=torch.int32),
+            block,
+        ).T
+        q2, k2, v2 = (x.reshape(1, rem_len, heads, dim).contiguous() for x in mixed2.chunk(3, dim=-1))
+        init_h = torch.empty((1, heads, dim, dim), device=device, dtype=torch.float32)
+        load_initial_state_from_block_map(
+            torch.tensor([ckpt_prefix], device=device, dtype=torch.int32),
+            map2,
+            ssm_pool,
+            init_h,
+            block,
+        )
+        tri_o, tri_ht = chunk_gated_delta_rule_cuda_with_cache_store(
+            q=q2,
+            k=k2,
+            v=v2,
+            g=g[:, ckpt_prefix:],
+            beta=beta[:, ckpt_prefix:],
+            prefix_lengths=torch.tensor([ckpt_prefix], device=device, dtype=torch.int32),
+            block_map=map2,
+            ssm_states=ssm_pool,
+            seq_size_per_block=block,
+            initial_state=init_h,
+            output_final_state=True,
+            cu_seqlens=torch.tensor([0, rem_len], device=device, dtype=torch.int32),
+            use_qk_l2norm_in_kernel=True,
+        )
+        assert_close("strided remainder attn_out", ref_o[:, ckpt_prefix:], tri_o, 0.005)
+        assert_close("strided remainder final_state", ref_ht, tri_ht, 0.005)
+        assert_close("strided final conv checkpoint", ref_conv_pool[1], conv_pool[3], 0.005)
+        assert_close("strided final ssm checkpoint", ref_ht[0], ssm_pool[3], 0.005)
+
+    @unittest.skipIf(torch.version.hip is not None, "CUDA-only fused cache-store path")
+    def test_cuda_h_o_sm_aware_dispatch_and_split_intra(self):
+        from unittest import mock
+
+        from rtp_llm.models_py.triton_kernels.fla import chunk_delta_h
+
+        # Verify SM-aware dispatch plan across SM103 (148 SMs) vs H20 (78 SMs).
+        with mock.patch.object(
+            chunk_delta_h, "get_multiprocessor_count", return_value=148
+        ):
+            self.assertEqual(
+                chunk_delta_h._select_cuda_h_o_plan(
+                    1, 512, 8, 48, 128, 128, 64, 0, False
+                ),
+                (False, 16, True),
+            )
+            self.assertEqual(
+                chunk_delta_h._select_cuda_h_o_plan(
+                    1, 1536, 24, 48, 128, 128, 64, 0, False
+                ),
+                (True, 16, True),
+            )
+            self.assertEqual(
+                chunk_delta_h._select_cuda_h_o_plan(
+                    2, 4096, 64, 48, 128, 128, 64, 0, False
+                ),
+                (False, 32, False),
+            )
+            self.assertEqual(
+                chunk_delta_h._select_cuda_h_o_plan(
+                    1, 2048, 32, 12, 128, 128, 64, 0, False
+                ),
+                (True, 16, True),
+            )
+            self.assertEqual(
+                chunk_delta_h._select_cuda_h_o_plan(
+                    1, 2048, 32, 48, 64, 64, 64, 0, False
+                ),
+                (False, 16, True),
+            )
+            self.assertEqual(
+                chunk_delta_h._select_cuda_h_o_plan(
+                    1, 2048, 32, 48, 128, 128, 64, 0, True
+                ),
+                (False, 32, False),
+            )
+        with mock.patch.object(
+            chunk_delta_h, "get_multiprocessor_count", return_value=78
+        ):
+            self.assertEqual(
+                chunk_delta_h._select_cuda_h_o_plan(
+                    1, 9697, 152, 48, 128, 128, 64, 0, False
+                ),
+                (False, 32, False),
+            )
+
+        # Force SM103 SM count (148) so even L20/H20 CI workers exercise both
+        # BV=16 K-first fused (seq_len=1535) and Arch-2 split intra (seq_len>=1536).
+        torch.manual_seed(789)
+        with mock.patch.object(
+            chunk_delta_h, "get_multiprocessor_count", return_value=148
+        ):
+            for seq_len, prefix, l2norm in (
+                (1535, 0, False),
+                (1536, 2048, False),
+                (2049, 2048, True),
+            ):
+                with self.subTest(
+                    Hg=16, H=48, seq_len=seq_len, prefix=prefix, l2norm=l2norm
+                ):
+                    self._run_cuda_cache_store_parity(
+                        Hg=16,
+                        H=48,
+                        K=128,
+                        V=128,
+                        seq_lens=[seq_len],
+                        prefix_lengths=[prefix],
+                        seq_size_per_block=2048,
+                        ssm_state_dtype=torch.float32,
+                        use_qk_l2norm_in_kernel=l2norm,
+                        with_initial_state=(prefix > 0),
+                    )
+            with self.subTest(tp4=True, seq_len=2048):
+                self._run_cuda_cache_store_parity(
+                    Hg=4,
+                    H=12,
+                    K=128,
+                    V=128,
+                    seq_lens=[2048],
+                    prefix_lengths=[2048],
+                    seq_size_per_block=2048,
+                    ssm_state_dtype=torch.float32,
+                    use_qk_l2norm_in_kernel=False,
+                    with_initial_state=True,
+                )
+
+    @unittest.skipIf(torch.version.hip is not None, "CUDA-only fused cache-store path")
+    def test_cuda_h_o_cache_and_non_varlen_split_intra(self):
+        from unittest import mock
+
+        import torch.nn.functional as F
+
+        from rtp_llm.models_py.triton_kernels.fla import chunk_delta_h
+        from rtp_llm.models_py.triton_kernels.fla.chunk import (
+            chunk_gated_delta_rule,
+            chunk_gated_delta_rule_cuda_with_cache_store,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
+            chunk_gated_delta_rule_fwd_h_o_cache,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.chunk_scaled_dot_kkt import (
+            chunk_scaled_dot_kkt_fwd,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.cumsum import chunk_local_cumsum
+        from rtp_llm.models_py.triton_kernels.fla.solve_tril import solve_tril
+        from rtp_llm.models_py.triton_kernels.fla.utils import assert_close
+        from rtp_llm.models_py.triton_kernels.fla.wy_fast import recompute_w_u_fwd
+
+        torch.manual_seed(321)
+        device = torch.device("cuda")
+        with mock.patch.object(
+            chunk_delta_h, "get_multiprocessor_count", return_value=148
+        ):
+            # 1. Batched non-varlen (cu_seqlens=None, B=2) via split intra path (4*2*12=96 < 296).
+            B, T, Hg, H, K, V = 2, 2048, 4, 12, 128, 128
+            q = F.normalize(
+                torch.randn((B, T, Hg, K), device=device, dtype=torch.bfloat16).float(),
+                p=2,
+                dim=-1,
+            ).to(torch.bfloat16)
+            k = F.normalize(
+                torch.randn((B, T, Hg, K), device=device, dtype=torch.bfloat16).float(),
+                p=2,
+                dim=-1,
+            ).to(torch.bfloat16)
+            v = torch.randn((B, T, H, V), device=device, dtype=torch.bfloat16)
+            g = F.logsigmoid(torch.rand((B, T, H), device=device, dtype=torch.float32))
+            beta = torch.rand((B, T, H), device=device, dtype=torch.bfloat16).sigmoid()
+            h0 = torch.randn((B, H, V, K), device=device, dtype=torch.float32) * 0.1
+
+            ref_o, _, ref_ht = chunk_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=h0,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=False,
+                state_dtype=torch.float32,
+            )
+            tri_o, tri_ht = chunk_gated_delta_rule_cuda_with_cache_store(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                initial_state=h0,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=False,
+            )
+            assert_close("non_varlen split_intra o", ref_o, tri_o, 0.005)
+            torch.testing.assert_close(tri_ht, ref_ht, rtol=1e-4, atol=1e-4)
+
+            # 2. Direct chunk_gated_delta_rule_fwd_h_o_cache with g!=None and g=None.
+            from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
+                chunk_gated_delta_rule_fwd_h,
+            )
+            from rtp_llm.models_py.triton_kernels.fla.chunk_o import chunk_fwd_o
+
+            g_cum = chunk_local_cumsum(g, chunk_size=64)
+            A = chunk_scaled_dot_kkt_fwd(
+                k=k,
+                beta=beta,
+                g_cumsum=g_cum,
+                output_dtype=torch.float32,
+            )
+            Ai = solve_tril(A=A, output_dtype=k.dtype)
+            w, u = recompute_w_u_fwd(
+                k=k,
+                v=v,
+                beta=beta,
+                A=Ai,
+                g_cumsum=g_cum,
+                cu_seqlens=None,
+            )
+            for use_g in (True, False):
+                g_arg = g_cum if use_g else None
+                ref_h_g, ref_vn_g, ref_ht_g = chunk_gated_delta_rule_fwd_h(
+                    k=k,
+                    w=w,
+                    u=u,
+                    g=g_arg,
+                    initial_state=h0,
+                    output_final_state=True,
+                )
+                ref_o_g = chunk_fwd_o(
+                    q=q,
+                    k=k,
+                    v=ref_vn_g,
+                    h=ref_h_g,
+                    g=g_arg,
+                )
+                ho_o, ho_ht = chunk_gated_delta_rule_fwd_h_o_cache(
+                    q=q,
+                    k=k,
+                    w=w,
+                    u=u,
+                    g=g_arg,
+                    initial_state=h0,
+                    output_final_state=True,
+                )
+                assert_close(f"fwd_h_o_cache use_g={use_g} o", ref_o_g, ho_o, 0.005)
+                if use_g:
+                    torch.testing.assert_close(ho_ht, ref_ht_g, rtol=1e-4, atol=1e-4)
+                else:
+                    # Without decay gate (g=None), un-attenuated 32-chunk bf16 ULP accumulation
+                    # diverges slightly between K-first and V-first MMA summation order (~0.005 diff,
+                    # both equally close to fp64).
+                    assert_close("fwd_h_o_cache use_g=False ht", ref_ht_g, ho_ht, 0.005)
+
 
 if __name__ == "__main__":
     unittest.main()

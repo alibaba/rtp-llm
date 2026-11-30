@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -21,6 +22,17 @@
 #include "rtp_llm/cpp/cache/connector/p2p/PrefillResultStore.h"
 
 namespace rtp_llm {
+
+struct P2PCudaIpcPoolHandle {
+    uint64_t                region_id      = 0;
+    uint64_t                base_addr      = 0;
+    uint64_t                region_size    = 0;
+    int32_t                 device_index   = 0;
+    std::array<uint8_t, 64> ipc_handle{};
+    bool                    has_ipc_handle = false;
+    std::string             host_id;
+    uint64_t                pid            = 0;
+};
 
 struct P2PConnectorResourceEntry {
     int64_t            request_id;         // 请求 ID
@@ -44,6 +56,10 @@ public:
     // GenerateStream registers the local request deadline; duplicates cannot renew it
     // while the record exists. A new handoff attempt must use a new unique_key.
     int64_t requestDeadline(const std::string& unique_key, int64_t timeout_ms, ErrorInfo* error = nullptr);
+
+    // Mark a pre-computed/cached publication's exact deadline as registered so
+    // StartLoad can proceed immediately without a separate AllocateResource step.
+    bool markRequestRegistered(const std::string& unique_key, int64_t deadline_ms);
 
     // Wait for GenerateStream registration without creating request state.
     // Returns zero when the load wait expires, is cancelled, or the request is terminal.
@@ -92,6 +108,12 @@ public:
     // Move the local payload out so the Prefill handler can serialize it for Decode.
     bool takePrefillPayload(const std::string& unique_key, PrefillResultStore::SideChannelData& out_data);
     void clearPrefillPayload(const std::string& unique_key);
+
+    // CUDA IPC base pool handles exported once per worker rank for intra-node handshake exchange.
+    void                              setLocalIpcPoolHandles(std::vector<P2PCudaIpcPoolHandle> handles);
+    std::vector<P2PCudaIpcPoolHandle> getLocalIpcPoolHandles() const;
+    void registerPeerIpcPoolHandles(const std::string& peer_id, std::vector<P2PCudaIpcPoolHandle> handles);
+    std::vector<P2PCudaIpcPoolHandle> getPeerIpcPoolHandles(const std::string& peer_id) const;
 
 private:
     static constexpr int64_t kTombstoneRetentionMs = 60LL * 60 * 1000;
@@ -143,6 +165,10 @@ private:
     void notifyRequestReleased(int64_t request_id, int64_t deadline_ms);
     std::mutex callback_mutex_;
     std::function<void(int64_t, int64_t)> on_request_released_;
+
+    mutable std::mutex                                     ipc_handles_mutex_;
+    std::vector<P2PCudaIpcPoolHandle>                      local_ipc_pool_handles_;
+    std::map<std::string, std::vector<P2PCudaIpcPoolHandle>> peer_ipc_pool_handles_;
 
 public:
     // Test hook: peek whether a unique_key is terminal.

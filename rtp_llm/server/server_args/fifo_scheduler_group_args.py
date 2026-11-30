@@ -107,3 +107,12 @@ def init_fifo_scheduler_group_args(parser, fifo_scheduler_config):
         "请增大 prefill_chunk_size 或减小 num_return_sequences；预算建议至少为最大返回序列数×seq_size_per_block。"
         "使用 force_batch、beam、logits、loss、hidden_states、all_probs 或多模态输入的请求将被拒绝。",
     )
+    fifo_scheduler_group.add_argument(
+        "--adaptive_prefill_chunk_size",
+        env_name="ADAPTIVE_PREFILL_CHUNK_SIZE",
+        bind_to=[(fifo_scheduler_config, "adaptive_prefill_chunk_size")],
+        type=str2bool,
+        default=True,
+        help="是否在 pdfusion_scheduler_mode='ratio' 且 prefill_chunk_size>0 时，"
+        "根据活跃 decode batch size (B_dec) 动态缩放 prefill chunk 预算与高并发 decode:prefill 轮次比。",
+    )

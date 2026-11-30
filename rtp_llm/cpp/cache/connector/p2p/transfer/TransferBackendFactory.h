@@ -12,6 +12,7 @@ namespace transfer {
 enum class TransferBackend {
     kTcp,
     kBarexRdma,
+    kCudaIpc,
 };
 
 enum class TransferBackendRole { kSender, kReceiver };

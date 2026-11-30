@@ -11,7 +11,9 @@ from rtp_llm.ops import (
     RoleType,
     RuntimeConfig,
 )
-from rtp_llm.server.server_args.cache_store_group_args import init_cache_store_group_args
+from rtp_llm.server.server_args.cache_store_group_args import (
+    init_cache_store_group_args,
+)
 from rtp_llm.server.server_args.server_args import EnvArgumentParser
 
 
@@ -55,7 +57,9 @@ class EngineConfigTest(TestCase):
                 runtime = RuntimeConfig()
                 world = self._world_info()
                 world.members.reverse()
-                update_worker_addrs(runtime, self._parallelism_config(), world, role_type=role)
+                update_worker_addrs(
+                    runtime, self._parallelism_config(), world, role_type=role
+                )
                 self.assertEqual(runtime.worker_addrs, expected)
                 self.assertEqual(
                     runtime.worker_grpc_addrs, ["127.0.0.1:13000", "127.0.0.2:13010"]
@@ -145,22 +149,27 @@ class EngineConfigTest(TestCase):
         config.prefill_retry_times = 3
         config.prefill_retry_timeout_ms = 75
         config.decode_linear_tail_only = True
+        config.cache_store_cuda_ipc_mode = True
         state = config.__getstate__()
-        self.assertEqual(len(state), 13)
+        self.assertEqual(len(state), 14)
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.__getstate__(), state)
         self.assertEqual(restored.role_type, RoleType.DECODE)
         self.assertEqual(restored.load_cache_timeout_ms, 12345)
         self.assertEqual(restored.prefill_retry_times, 3)
         self.assertEqual(restored.prefill_retry_timeout_ms, 75)
+        self.assertTrue(restored.cache_store_cuda_ipc_mode)
         legacy = PDSepConfig.__new__(PDSepConfig)
         legacy_state = state[:9] + (600000, 1, 30, 0) + state[9:12] + (True, 2000, 0)
         legacy.__setstate__(legacy_state + (True,))
-        self.assertEqual(legacy.__getstate__(), state)
+        self.assertEqual(legacy.__getstate__(), state[:13] + (False,))
+        previous_13 = PDSepConfig.__new__(PDSepConfig)
+        previous_13.__setstate__(state[:13])
+        self.assertEqual(previous_13.__getstate__(), state[:13] + (False,))
         for previous_state in (state[:12], legacy_state):
             previous = PDSepConfig.__new__(PDSepConfig)
             previous.__setstate__(previous_state)
-            self.assertEqual(previous.__getstate__(), state[:12] + (False,))
+            self.assertEqual(previous.__getstate__(), state[:12] + (False, False))
 
     def test_cache_store_config_roundtrip_preserves_active_fields(self):
         config = CacheStoreConfig()
@@ -168,18 +177,23 @@ class EngineConfigTest(TestCase):
         self.assertEqual(config.p2p_prefill_sender_queue_size, 10000)
         config.p2p_prefill_sender_thread_count = 8
         config.p2p_prefill_sender_queue_size = 20000
+        config.cache_store_cuda_ipc_mode = True
         state = config.__getstate__()
-        self.assertEqual(len(state), 22)
+        self.assertEqual(len(state), 23)
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.__getstate__(), state)
         self.assertEqual(restored.p2p_prefill_sender_thread_count, 8)
         self.assertEqual(restored.p2p_prefill_sender_queue_size, 20000)
-        previous = CacheStoreConfig.__new__(CacheStoreConfig)
-        previous.__setstate__(state + (180000, 250, 100, 100, 100000, 300000))
-        self.assertEqual(previous.__getstate__(), state)
-        legacy = CacheStoreConfig.__new__(CacheStoreConfig)
-        legacy.__setstate__(state + (40, 45, 180000, 250, 100, 100, 100000))
-        self.assertEqual(legacy.__getstate__(), state)
+        self.assertTrue(restored.cache_store_cuda_ipc_mode)
+        default_ipc_state = state[:22] + (False,)
+        for legacy_state in (
+            state[:22],
+            state[:22] + (180000, 250, 100, 100, 100000, 300000),
+            state[:22] + (40, 45, 180000, 250, 100, 100, 100000),
+        ):
+            previous = CacheStoreConfig.__new__(CacheStoreConfig)
+            previous.__setstate__(legacy_state)
+            self.assertEqual(previous.__getstate__(), default_ipc_state)
 
     def test_cache_store_config_preserves_rdma_h2d_staging_total_bytes(self):
         config = CacheStoreConfig()

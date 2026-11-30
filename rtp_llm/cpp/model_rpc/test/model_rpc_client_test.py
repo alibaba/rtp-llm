@@ -34,7 +34,9 @@ sys.modules["rtp_llm.ops.compute_ops"] = mock_compute_ops
 sys.modules["rtp_llm.ops.comm.nccl_op"] = mock_nccl_op
 
 import logging
+import array
 import os
+import time
 import unittest
 from dataclasses import asdict
 from typing import AsyncGenerator
@@ -54,6 +56,7 @@ from rtp_llm.config.generate_config import (
 from rtp_llm.config.log_config import setup_logging
 from rtp_llm.config.response_format_compiler import ReasoningFormat
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
+    TOKEN_IDS_BYTES_THRESHOLD,
     ModelRpcClient,
     _grpc_status_details,
     StreamState,
@@ -76,6 +79,9 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     GenerateConfigPB,
     GenerateInputPB,
     GenerateOutputsPB,
+    PrefetchCacheRequestPB,
+    PrefetchCacheResponsePB,
+    PrefetchCacheStatusPB,
     RoleAddrPB,
     TensorPB,
 )
@@ -4821,6 +4827,155 @@ class PdTraceDecisionTest(unittest.TestCase):
         self.assertFalse(_selected_pd_separation(RoleType.DECODE, config, False))
         self.assertTrue(_selected_pd_separation(RoleType.DECODE, config, True))
         self.assertFalse(_selected_pd_separation(RoleType.PDFUSION, config, True))
+
+    def test_trans_input_reuses_cached_token_ids_list_and_tracks_mutations(self):
+        input_py = GenerateInput(
+            request_id=99,
+            token_ids=torch.tensor([[11, 22, 33]], dtype=torch.int32),
+            mm_inputs=[],
+            generate_config=GenerateConfig(),
+        )
+        input_py.cache_token_ids_list([11, 22, 33])
+
+        with patch.object(
+            torch.Tensor, "tolist", side_effect=AssertionError("unexpected tolist()")
+        ):
+            pb1 = trans_input(input_py)
+        self.assertEqual(list(pb1.token_ids), [11, 22, 33])
+
+        # In-place mutation invalidates cached list and reflects new tensor data.
+        input_py.token_ids[0, 1] = 88
+        pb2 = trans_input(input_py)
+        self.assertEqual(list(pb2.token_ids), [11, 88, 33])
+
+        # Tensor replacement invalidates cached list as well.
+        input_py.token_ids = torch.tensor([[44, 55]], dtype=torch.int32)
+        pb3 = trans_input(input_py)
+        self.assertEqual(list(pb3.token_ids), [44, 55])
+
+    def test_trans_input_large_prompt_uses_token_ids_bytes_without_tolist(self):
+        n = 65536
+        tokens = torch.arange(n, dtype=torch.int32)
+        input_py = GenerateInput(
+            request_id=101,
+            token_ids=tokens,
+            mm_inputs=[],
+            generate_config=GenerateConfig(),
+        )
+        with patch.object(
+            torch.Tensor, "tolist", side_effect=AssertionError("unexpected tolist()")
+        ):
+            pb = trans_input(input_py)
+        self.assertEqual(len(pb.token_ids), 0)
+        self.assertEqual(len(pb.token_ids_bytes), n * 4)
+        decoded = array.array("i")
+        decoded.frombytes(pb.token_ids_bytes)
+        if sys.byteorder != "little":
+            decoded.byteswap()
+        self.assertEqual(list(decoded), list(range(n)))
+
+    def test_trans_input_threshold_split_and_mm_expansion(self):
+        below = GenerateInput(
+            request_id=102,
+            token_ids=torch.arange(TOKEN_IDS_BYTES_THRESHOLD - 1, dtype=torch.int32),
+            mm_inputs=[],
+            generate_config=GenerateConfig(),
+        )
+        pb_below = trans_input(below)
+        self.assertEqual(len(pb_below.token_ids), TOKEN_IDS_BYTES_THRESHOLD - 1)
+        self.assertEqual(pb_below.token_ids_bytes, b"")
+
+        at_thresh = GenerateInput(
+            request_id=103,
+            token_ids=torch.arange(TOKEN_IDS_BYTES_THRESHOLD, dtype=torch.int32),
+            mm_inputs=[],
+            generate_config=GenerateConfig(),
+        )
+        pb_at = trans_input(at_thresh)
+        self.assertEqual(len(pb_at.token_ids), 0)
+        self.assertEqual(len(pb_at.token_ids_bytes), TOKEN_IDS_BYTES_THRESHOLD * 4)
+
+    def test_trans_input_64k_binary_packing_and_wire_roundtrip(self):
+        n = 65536
+        cfg = GenerateConfig()
+        for dtype, shape in (
+            (torch.int32, (n,)),
+            (torch.int32, (1, n)),
+            (torch.int64, (n,)),
+        ):
+            tokens = (torch.arange(n, dtype=dtype) + 100000).reshape(shape)
+            inp = GenerateInput(
+                request_id=1,
+                token_ids=tokens,
+                mm_inputs=[],
+                generate_config=cfg,
+            )
+            with patch.object(
+                torch.Tensor, "tolist", side_effect=AssertionError("unexpected tolist()")
+            ):
+                pb = trans_input(inp)
+
+            wire = pb.SerializeToString()
+            parsed = GenerateInputPB()
+            parsed.ParseFromString(wire)
+
+            self.assertEqual(len(parsed.token_ids), 0)
+            self.assertEqual(len(parsed.token_ids_bytes), n * 4)
+            decoded = array.array("i")
+            decoded.frombytes(parsed.token_ids_bytes)
+            if sys.byteorder != "little":
+                decoded.byteswap()
+            self.assertEqual(list(decoded), list(range(100000, 100000 + n)))
+
+    def test_prefetch_cache_packs_large_tokens_and_handles_status(self):
+        captured_requests = []
+
+        class _FakeStub:
+            def __init__(self, _channel):
+                pass
+
+            async def PrefetchCache(self, req: PrefetchCacheRequestPB, timeout: float):
+                captured_requests.append((req, timeout))
+                return PrefetchCacheResponsePB(
+                    status=PrefetchCacheStatusPB.PREFETCH_STATUS_OK,
+                    matched_blocks=4,
+                    loading_blocks=2,
+                    total_blocks=16,
+                    applied_ttl_ms=req.ttl_ms,
+                )
+
+        async def _run():
+            client = ModelRpcClient.__new__(ModelRpcClient)
+            client._addresses = ["127.0.0.1:9001"]
+            fake_pool = MagicMock()
+            fake_pool.get = AsyncMock(return_value=MagicMock())
+            client._channel_pool = fake_pool
+
+            with patch(
+                "rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub",
+                side_effect=_FakeStub,
+            ):
+                res = await client.prefetch_cache(
+                    token_ids=list(range(2048)),
+                    ttl_ms=3000,
+                    request_id=55,
+                    lora_id="lora-1",
+                    timeout_s=1.5,
+                )
+            return res
+
+        result = asyncio.run(_run())
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["matched_blocks"], 4)
+        self.assertEqual(result["loading_blocks"], 2)
+        self.assertEqual(result["total_blocks"], 16)
+        self.assertEqual(result["applied_ttl_ms"], 3000)
+        self.assertEqual(len(captured_requests), 1)
+        req_pb, timeout = captured_requests[0]
+        self.assertAlmostEqual(timeout, 1.5)
+        self.assertEqual(len(req_pb.token_ids), 0)
+        self.assertEqual(len(req_pb.token_ids_bytes), 2048 * 4)
+        self.assertEqual(req_pb.lora_id, "lora-1")
 
 
 if __name__ == "__main__":

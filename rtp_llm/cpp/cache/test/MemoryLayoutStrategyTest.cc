@@ -290,9 +290,10 @@ TEST_F(MemoryLayoutStrategyTest, MhaStorageAndHeadPartitionsIgnoreModelAttention
             const size_t tokens  = 128;
             const size_t k_bytes = heads * tokens * 256;
             AttentionConfigs attention{};
-            attention.head_num      = heads;
-            attention.kv_head_num   = heads;
-            attention.size_per_head = 256;
+            attention.head_num            = heads;
+            attention.kv_head_num         = heads;
+            attention.size_per_head       = 256;
+            attention.use_sparse_gqa_fmha = true;
             ParallelismConfig parallelism;
             parallelism.tp_size = 1;
             KVCacheSpecDesc desc;

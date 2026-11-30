@@ -508,6 +508,8 @@ class VitConfig:
         # with an overload error instead of growing unbounded. Scheduler-level
         # (like mm_timeout_ms): applies to serial and batch alike.
         self.mm_max_queue_size: int = 1024
+        self.enable_vit_fp8: bool = False
+        self.enable_vit_tp_dp: Optional[bool] = None
 
     def embedding_scheduler_args(self) -> Dict[str, int]:
         """Resolved MMScheduler kwargs, inferred from gpu_max_batch_size alone.
@@ -597,7 +599,9 @@ class VitConfig:
             f"gpu_batch_wait_ms: {self.gpu_batch_wait_ms}\n"
             f"gpu_max_batch_size: {self.gpu_max_batch_size}\n"
             f"gpu_max_batch_images: {self.gpu_max_batch_images}\n"
-            f"mm_max_queue_size: {self.mm_max_queue_size}"
+            f"mm_max_queue_size: {self.mm_max_queue_size}\n"
+            f"enable_vit_fp8: {self.enable_vit_fp8}\n"
+            f"enable_vit_tp_dp: {self.enable_vit_tp_dp}"
         )
 
 
@@ -666,12 +670,14 @@ class QuantizationConfig:
         self.int8_mode: int = 0
         self.quantization: str = ""
         self.w8a8_quant_chunk_rows: int = 1024
+        self.quantize_lm_head_fp8: bool = False
 
     def to_string(self):
         return (
             f"int8_mode: {self.int8_mode}\n"
             f"quantization: {self.quantization}\n"
-            f"w8a8_quant_chunk_rows: {self.w8a8_quant_chunk_rows}"
+            f"w8a8_quant_chunk_rows: {self.w8a8_quant_chunk_rows}\n"
+            f"quantize_lm_head_fp8: {self.quantize_lm_head_fp8}"
         )
 
     def get_quantization(self):

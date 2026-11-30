@@ -859,7 +859,8 @@ def _silu_and_mul_post_quant_dense_packed_kernel(
             ).to(output_ptr.dtype.element_ty)
             tl.store(out_base + offs_in_d, output_q, mask=mask)
             scale_bits = output_s.to(tl.int32, bitcast=True)
-            exp_bits = (scale_bits >> 23) & 0xFF
+            in_group = group_idx * BLOCK_N < size_n
+            exp_bits = tl.where(in_group, (scale_bits >> 23) & 0xFF, 0)
             packed_scale = packed_scale | (exp_bits << (g * 8))
         tl.store(scale_base, packed_scale)
     else:
@@ -953,10 +954,7 @@ def silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd(
         return output, output_scale
 
     if scale_ue8m0:
-        assert (
-            num_groups % 4 == 0
-        ), "Number of groups must be divisible by 4 for UE8M0 packing"
-        num_blocks = num_groups // 4
+        num_blocks = (num_groups + 3) // 4
     else:
         num_blocks = num_groups
 

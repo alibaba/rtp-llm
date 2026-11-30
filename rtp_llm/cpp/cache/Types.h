@@ -37,6 +37,16 @@ struct KVCacheInfo {
     int64_t                   version = -1;
 };
 
+struct CachePrefetchResult {
+    bool        ok             = true;
+    bool        invalid_arg    = false;
+    std::string error_message;
+    int32_t     matched_blocks = 0;
+    int32_t     loading_blocks = 0;
+    int32_t     total_blocks   = 0;
+    int64_t     applied_ttl_ms = 0;
+};
+
 struct BlockIdPair {
     BlockIdxType src;
     BlockIdxType dst;
@@ -110,6 +120,9 @@ struct MallocInfo {
     // pruning pages that an unfinished decode round may still use.
     bool preserve_inflight = false;
 
+    // Original prompt length in tokens (-1 = unspecified). Used to retain the
+    // prompt-boundary LINEAR checkpoint across long decode cleanup.
+    int prompt_len = -1;
     int incrSeqLen() const;
 };
 
@@ -174,9 +187,10 @@ struct InsertInfo {
     bool                    is_resident;
     Tier                    target_tier{Tier::DEVICE};
     std::optional<int64_t>  request_id{std::nullopt};
+    int                     prompt_len = -1;
     // Keep FULL insertion while excluding LINEAR blocks for a PD decode
     // handoff whose linear state is supplied by the prefill side.
-    bool pd_decode_linear_tail_only = false;
+    bool                    pd_decode_linear_tail_only = false;
 };
 
 }  // namespace rtp_llm

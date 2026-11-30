@@ -102,3 +102,11 @@ def init_fmha_group_args(parser, fmha_config):
         default=1024,
         help="控制命中reuse cache后，走absorb attn的最大q_len",
     )
+    fmha_group.add_argument(
+        "--enable_sm90_fp8_prefill",
+        env_name="RTP_LLM_SM90_FMHA_FP8_PREFILL",
+        bind_to=(fmha_config, "enable_sm90_fp8_prefill"),
+        type=str2bool,
+        default=False,
+        help="控制SM90下长序列(>=2048)无prefix prefill是否启用FP8 FA3 FMHA（损失精度，默认False关闭；设为True启用）。",
+    )

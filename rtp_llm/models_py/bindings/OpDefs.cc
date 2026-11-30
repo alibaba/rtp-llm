@@ -318,7 +318,10 @@ void registerPyOpDefs(pybind11::module& m) {
                        "Capture configured hidden states for this homogeneous target-prefill batch")
         .def_readwrite("pp_intermediates",
                        &PyModelInputs::pp_intermediates,
-                       "PP stage-boundary tensors from the upstream stage (empty under pp_size=1)");
+                       "PP stage-boundary tensors from the upstream stage (empty under pp_size=1)")
+        .def_readwrite("lm_output_indexes",
+                       &PyModelInputs::lm_output_indexes,
+                       "Optional device int32 indices for in-graph logits selection");
 
     pybind11::class_<PyModelOutputs>(m, "PyModelOutputs")
         .def(pybind11::init<>(), "Default constructor")

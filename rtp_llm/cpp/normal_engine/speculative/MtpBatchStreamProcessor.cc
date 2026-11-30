@@ -8,6 +8,9 @@
 #include "rtp_llm/cpp/utils/StringUtil.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#if USING_CUDA
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -249,6 +252,108 @@ torch::Tensor MtpBatchStreamProcessor::advanceEngramTokenWindows(const torch::Te
     return chronological.gather(1, indexes);
 }
 
+void MtpBatchStreamProcessor::advanceLinearCacheBlockTableInPlace(torch::Tensor&                   next_table,
+                                                                  const torch::Tensor&             previous_seq_lengths,
+                                                                  const torch::Tensor&             accept_lengths,
+                                                                  const std::vector<CacheGroupType>& group_types,
+                                                                  int64_t seq_size_per_block) {
+    RTP_LLM_PROFILE_SCOPE("executor.mtp.advance_linear_cache_block_table");
+    RTP_LLM_CHECK_WITH_INFO(next_table.defined() && next_table.is_cuda()
+                                && next_table.scalar_type() == torch::kInt32 && next_table.dim() == 3,
+                            "MTP cache snapshot source must be CUDA int32 [group,batch,blocks]");
+    RTP_LLM_CHECK_WITH_INFO(previous_seq_lengths.defined() && previous_seq_lengths.is_cuda()
+                                && previous_seq_lengths.scalar_type() == torch::kInt32
+                                && previous_seq_lengths.dim() == 1,
+                            "MTP cache snapshot previous_seq_lengths must be CUDA int32 [batch]");
+    RTP_LLM_CHECK_WITH_INFO(accept_lengths.defined() && accept_lengths.is_cuda()
+                                && accept_lengths.scalar_type() == torch::kInt32 && accept_lengths.dim() == 1,
+                            "MTP cache snapshot accept_lengths must be CUDA int32 [batch]");
+    RTP_LLM_CHECK_WITH_INFO(seq_size_per_block > 0, "MTP cache snapshot block size must be positive");
+
+    const int64_t group_count = next_table.size(0);
+    const int64_t batch_size  = next_table.size(1);
+    const int64_t block_count = next_table.size(2);
+    RTP_LLM_CHECK_WITH_INFO(static_cast<int64_t>(group_types.size()) == group_count,
+                            "MTP cache snapshot group count mismatch: table=%ld config=%zu",
+                            group_count,
+                            group_types.size());
+    RTP_LLM_CHECK_WITH_INFO(previous_seq_lengths.numel() == batch_size && accept_lengths.numel() == batch_size,
+                            "MTP cache snapshot batch mismatch: table=%ld previous=%ld accept=%ld",
+                            batch_size,
+                            previous_seq_lengths.numel(),
+                            accept_lengths.numel());
+    if (batch_size == 0 || block_count == 0) {
+        return;
+    }
+
+#if USING_CUDA
+    if (group_count <= 64) {
+        uint64_t linear_group_mask = 0;
+        for (int64_t group_id = 0; group_id < group_count; ++group_id) {
+            if (group_types[static_cast<size_t>(group_id)] == CacheGroupType::LINEAR) {
+                linear_group_mask |= (uint64_t{1} << group_id);
+            }
+        }
+        if (!next_table.is_contiguous()) {
+            next_table = next_table.contiguous();
+        }
+        if (linear_group_mask != 0) {
+            invokeMtpAdvanceLinearCacheBlockTable(next_table,
+                                                  previous_seq_lengths.contiguous(),
+                                                  accept_lengths.contiguous(),
+                                                  linear_group_mask,
+                                                  seq_size_per_block,
+                                                  cuda_graph::graphGetCurrentStream().stream());
+        }
+        return;
+    }
+#endif
+    next_table =
+        advanceLinearCacheBlockTable(next_table, previous_seq_lengths, accept_lengths, group_types, seq_size_per_block);
+}
+
+void MtpBatchStreamProcessor::advanceLinearCacheBlockTableInPlace(torch::Tensor&                   next_table,
+                                                                  const torch::Tensor&             previous_seq_lengths,
+                                                                  const torch::Tensor&             accept_lengths,
+                                                                  const std::vector<CacheGroupType>& group_types,
+                                                                  const std::vector<int64_t>&        group_spans) {
+#if USING_CUDA
+    const int64_t group_count = next_table.defined() && next_table.dim() == 3 ? next_table.size(0) : -1;
+    if (group_count > 0 && group_count <= 64 && static_cast<int64_t>(group_spans.size()) == group_count
+        && static_cast<int64_t>(group_types.size()) == group_count) {
+        int64_t common_span      = -1;
+        bool    has_uniform_span = true;
+        bool    has_linear       = false;
+        for (int64_t group_id = 0; group_id < group_count; ++group_id) {
+            if (group_types[static_cast<size_t>(group_id)] == CacheGroupType::LINEAR) {
+                has_linear         = true;
+                const int64_t span = group_spans[static_cast<size_t>(group_id)];
+                if (span <= 0) {
+                    has_uniform_span = false;
+                    break;
+                }
+                if (common_span < 0) {
+                    common_span = span;
+                } else if (span != common_span) {
+                    has_uniform_span = false;
+                    break;
+                }
+            }
+        }
+        if (!has_linear) {
+            common_span = 1;
+        }
+        if (has_uniform_span && common_span > 0) {
+            advanceLinearCacheBlockTableInPlace(
+                next_table, previous_seq_lengths, accept_lengths, group_types, common_span);
+            return;
+        }
+    }
+#endif
+    next_table =
+        advanceLinearCacheBlockTable(next_table, previous_seq_lengths, accept_lengths, group_types, group_spans);
+}
+
 torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch::Tensor& current_table,
                                                                     const torch::Tensor& previous_seq_lengths,
                                                                     const torch::Tensor& accept_lengths,
@@ -305,6 +410,29 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
         || std::find(group_types.begin(), group_types.end(), CacheGroupType::LINEAR) == group_types.end()) {
         return current_table.clone();
     }
+#if USING_CUDA
+    if (group_count <= 64) {
+        int64_t common_span      = -1;
+        bool    has_uniform_span = true;
+        for (int64_t group_id = 0; group_id < group_count; ++group_id) {
+            if (group_types[static_cast<size_t>(group_id)] == CacheGroupType::LINEAR) {
+                const int64_t span = group_spans[static_cast<size_t>(group_id)];
+                if (common_span < 0) {
+                    common_span = span;
+                } else if (span != common_span) {
+                    has_uniform_span = false;
+                    break;
+                }
+            }
+        }
+        if (has_uniform_span && common_span > 0) {
+            auto next_table = current_table.contiguous().clone();
+            advanceLinearCacheBlockTableInPlace(
+                next_table, previous_seq_lengths, accept_lengths, group_types, common_span);
+            return next_table;
+        }
+    }
+#endif
 
     // Vectorize LinearBlocksUtil.h's two sequential swaps over requests, in
     // each group's own block-table coordinates. The caller checks effective
@@ -353,6 +481,66 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
     }
     return next_table;
 }
+
+#if USING_CUDA
+namespace {
+
+bool collectStreamPositionOffsets(const std::list<GenerateStreamPtr>& streams,
+                                  size_t                              factor,
+                                  std::vector<int32_t>&               offsets) {
+    offsets.clear();
+    if (factor == 0 || streams.empty()) {
+        return false;
+    }
+    const size_t batch_size = streams.size();
+    offsets.resize(batch_size * factor, 0);
+    bool             any_nonzero = false;
+    int              stack_buf[16];
+    std::vector<int> heap_buf;
+    int*             buf = (factor <= 16) ? stack_buf : (heap_buf.resize(factor), heap_buf.data());
+    size_t           b   = 0;
+    for (const auto& stream : streams) {
+        const int32_t anchor = stream->generateNextPositionId(buf, stream->inputLength());
+        for (size_t d = 0; d < factor; ++d) {
+            const int32_t diff = buf[d] - anchor;
+            if (diff != 0) {
+                any_nonzero = true;
+            }
+            offsets[b * factor + d] = diff;
+        }
+        ++b;
+    }
+    return any_nonzero;
+}
+
+const void* extractLastColumnScalarPtr(const torch::Tensor&        tensor,
+                                       std::vector<torch::Tensor>& keep_alive,
+                                       uint8_t&                    is_i64) {
+    RTP_LLM_CHECK_WITH_INFO(tensor.defined() && tensor.numel() >= 1,
+                            "expected non-empty tensor for device draft token/len");
+    RTP_LLM_CHECK_WITH_INFO(tensor.scalar_type() == torch::kInt32 || tensor.scalar_type() == torch::kInt64,
+                            "expected int32/int64 tensor for device draft token/len, got %s",
+                            c10::toString(tensor.scalar_type()));
+    is_i64 = (tensor.scalar_type() == torch::kInt64) ? 1 : 0;
+    if (tensor.dim() == 0) {
+        return is_i64 ? static_cast<const void*>(tensor.data_ptr<int64_t>()) :
+                        static_cast<const void*>(tensor.data_ptr<int32_t>());
+    }
+    if (tensor.dim() >= 1 && tensor.is_contiguous() && tensor.numel() == tensor.size(-1)) {
+        const int64_t offset = tensor.numel() - 1;
+        return is_i64 ? static_cast<const void*>(tensor.data_ptr<int64_t>() + offset) :
+                        static_cast<const void*>(tensor.data_ptr<int32_t>() + offset);
+    }
+    const int64_t last_col = tensor.size(-1) - 1;
+    auto          flat     = tensor.select(-1, last_col).reshape({-1}).contiguous();
+    RTP_LLM_CHECK_WITH_INFO(flat.numel() == 1, "expected 1 element per stream in last column, got %ld", flat.numel());
+    keep_alive.push_back(flat);
+    return is_i64 ? static_cast<const void*>(flat.data_ptr<int64_t>()) :
+                    static_cast<const void*>(flat.data_ptr<int32_t>());
+}
+
+}  // namespace
+#endif
 
 void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups&  stream_groups,
                                                             GptModelInputs&      model_input,
@@ -404,6 +592,29 @@ void MtpBatchStreamProcessor::expandTargetVerifyPositionIds(const StreamGroups& 
                          torch::TensorOptions(torch::kInt32).device(authoritative_prefix_lengths.device()));
         return;
     }
+
+#if USING_CUDA
+    if (authoritative_prefix_lengths.defined()) {
+        RTP_LLM_CHECK_WITH_INFO(stream_groups.size() == batch_size,
+                                "MTP target verify position batch mismatch: streams=%zu position_rows=%zu",
+                                stream_groups.size(),
+                                batch_size);
+        std::vector<int32_t> pos_offsets;
+        const bool           any_nonzero =
+            collectStreamPositionOffsets(stream_groups.allStreams(), position_id_len_factor, pos_offsets);
+        model_input.combo_position_ids = torch::empty(
+            {static_cast<int64_t>(batch_size * target_width * position_id_len_factor)},
+            torch::TensorOptions().dtype(torch::kInt32).device(authoritative_prefix_lengths.device()));
+        mtp_device_kernels::invokeMtpExpandPositionIdsFromPrefix(authoritative_prefix_lengths,
+                                                                 any_nonzero ? &pos_offsets : nullptr,
+                                                                 static_cast<int>(target_width),
+                                                                 static_cast<int>(position_id_len_factor),
+                                                                 model_input.combo_position_ids,
+                                                                 &pinned_scratch_);
+        return;
+    }
+#endif
+
     // Device-authoritative callers expand verify steps on CUDA; only their
     // stream-derived base row needs pinned host storage and upload.
     const size_t host_steps = authoritative_prefix_lengths.defined() ? 1 : target_width;
@@ -686,6 +897,8 @@ void setVerifyPairInputs(GptModelInputs& model_input,
     model_input.last_hidden_states = torch::Tensor();
     model_input.prefix_lengths     = toCudaInt32(model_input.prefix_lengths, host_holder).contiguous();
     model_input.input_lengths      = fullInt32OnCuda({static_cast<int64_t>(batch_size)}, score_len);
+    model_input.prefix_lengths_host.reset();
+    model_input.input_lengths_host.reset();
     model_input.lm_output_indexes  = makeCudaInt32Range(static_cast<int64_t>(batch_size * score_len));
 }
 
@@ -874,19 +1087,39 @@ absl::Status MtpBatchStreamProcessor::dispatchPrefill(const StreamGroups&      s
 absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&                          stream_groups,
                                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                                      const MergedOutput& draft_prefill_output) const {
-    return dispatchDecode(stream_groups, spec_decode_output, draft_prefill_output, {});
+    return dispatchDecode(stream_groups, spec_decode_output, draft_prefill_output, MtpTargetLogprobs{}, 0, false);
 }
 
 absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&                          stream_groups,
                                                      const speculative::SpeculativeSamplerOutput& spec_decode_output,
                                                      const MergedOutput&                          draft_prefill_output,
-                                                     MtpTargetLogprobs target_logprobs) const {
+                                                     size_t effective_propose_step,
+                                                     bool   fixed_width_hidden_rows) const {
+    return dispatchDecode(stream_groups,
+                          spec_decode_output,
+                          draft_prefill_output,
+                          MtpTargetLogprobs{},
+                          effective_propose_step,
+                          fixed_width_hidden_rows);
+}
+
+absl::Status MtpBatchStreamProcessor::dispatchDecode(const StreamGroups&                          stream_groups,
+                                                     const speculative::SpeculativeSamplerOutput& spec_decode_output,
+                                                     const MergedOutput&                          draft_prefill_output,
+                                                     MtpTargetLogprobs                            target_logprobs,
+                                                     size_t effective_propose_step,
+                                                     bool   fixed_width_hidden_rows) const {
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
 
     std::vector<StreamSpecUpdateInfo> spec_update_infos;
 
-    prepareDecodeSpecUpdateInfo(
-        stream_groups, spec_decode_output, draft_prefill_output, target_logprobs, spec_update_infos);
+    prepareDecodeSpecUpdateInfo(stream_groups,
+                                spec_decode_output,
+                                draft_prefill_output,
+                                target_logprobs,
+                                spec_update_infos,
+                                effective_propose_step,
+                                fixed_width_hidden_rows);
 
     if (target_logprobs.defined()) {
         stageMtpLogprobsToCpu(spec_update_infos);
@@ -1044,6 +1277,119 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
 void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& stream_groups,
                                                        GptModelInputs&     model_input,
                                                        TensorHolder&       host_holder) const {
+#if USING_CUDA
+    std::vector<mtp_device_kernels::CacheSnapshotOverlayDesc> overlay_rows;
+    std::vector<torch::Tensor>                                 keep_alive_tables;
+    int64_t                                                    row         = 0;
+    int64_t                                                    max_src_w   = 0;
+    int64_t                                                    max_src_kw  = 0;
+    int64_t                                                    snap_phys_g = -1;
+    int64_t                                                    snap_kern_g = -1;
+    std::optional<at::Device>                                  snap_device;
+
+    for (const auto& stream : stream_groups.decodeStreams()) {
+        const auto state        = stream->getMtpAsyncDeviceState();
+        const bool use_snapshot = GenerateStream::hasMtpCacheSnapshot(state);
+        if (use_snapshot) {
+            RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
+                                    "MTP cache snapshots require one non-beam sequence per stream, stream=%ld",
+                                    stream->streamId());
+            auto physical = state.next_kv_cache_block_id_gpu;
+            auto kernel   = state.next_kv_cache_kernel_block_id_gpu;
+            RTP_LLM_CHECK_WITH_INFO(physical.defined() && physical.is_cuda() && physical.scalar_type() == torch::kInt32
+                                        && physical.dim() == 3 && physical.size(1) == 1 && kernel.defined()
+                                        && kernel.is_cuda() && kernel.scalar_type() == torch::kInt32
+                                        && kernel.dim() == 3 && kernel.size(1) == 1,
+                                    "MTP cache snapshots require CUDA int32 [group,1,blocks] physical/kernel tensors");
+            if (physical.stride(2) != 1 || (physical.size(0) > 1 && physical.stride(0) <= 0)) {
+                physical = physical.contiguous();
+            }
+            if (kernel.stride(2) != 1 || (kernel.size(0) > 1 && kernel.stride(0) <= 0)) {
+                kernel = kernel.contiguous();
+            }
+            host_holder.hold(physical);
+            host_holder.hold(kernel);
+            keep_alive_tables.push_back(physical);
+            keep_alive_tables.push_back(kernel);
+            if (!snap_device.has_value()) {
+                snap_device = physical.device();
+                snap_phys_g = physical.size(0);
+                snap_kern_g = kernel.size(0);
+            } else {
+                RTP_LLM_CHECK_WITH_INFO(physical.size(0) == snap_phys_g && kernel.size(0) == snap_kern_g,
+                                        "MTP cache snapshot group mismatch across streams");
+            }
+            max_src_w  = std::max(max_src_w, physical.size(2));
+            max_src_kw = std::max(max_src_kw, kernel.size(2));
+
+            mtp_device_kernels::CacheSnapshotOverlayDesc desc{};
+            desc.src_blocks              = physical.data_ptr<int32_t>();
+            desc.src_kernel_blocks       = kernel.data_ptr<int32_t>();
+            desc.row_b                   = static_cast<int32_t>(row);
+            desc.src_w                   = static_cast<int32_t>(physical.size(2));
+            desc.src_kw                  = static_cast<int32_t>(kernel.size(2));
+            desc.src_group_stride        = static_cast<int32_t>(physical.stride(0));
+            desc.src_kernel_group_stride = static_cast<int32_t>(kernel.stride(0));
+            overlay_rows.push_back(desc);
+        }
+        row += use_snapshot ? 1 : stream->currentBatchSize();
+    }
+
+    if (overlay_rows.empty()) {
+        return;
+    }
+
+    const int64_t total_rows   = row;
+    const bool    all_steady   = (static_cast<int64_t>(overlay_rows.size()) == total_rows);
+    const auto&   phys_in      = model_input.kv_cache_block_id;
+    const auto&   kern_in      = model_input.kv_cache_kernel_block_id;
+    RTP_LLM_CHECK_WITH_INFO(phys_in.defined() && phys_in.dim() == 3 && kern_in.defined() && kern_in.dim() == 3,
+                            "MTP cache snapshot overlay requires physical and kernel [group,batch,blocks] inputs");
+    RTP_LLM_CHECK_WITH_INFO(snap_phys_g == phys_in.size(0) && snap_kern_g == kern_in.size(0),
+                            "MTP cache snapshot group mismatch: source=(%ld,%ld) destination=(%ld,%ld)",
+                            snap_phys_g,
+                            snap_kern_g,
+                            phys_in.size(0),
+                            kern_in.size(0));
+    RTP_LLM_CHECK_WITH_INFO(max_src_w <= phys_in.size(2),
+                            "MTP cache snapshot exceeds destination width: source=%ld destination=%ld",
+                            max_src_w,
+                            phys_in.size(2));
+    RTP_LLM_CHECK_WITH_INFO(max_src_kw <= kern_in.size(2),
+                            "MTP cache snapshot exceeds destination width: source=%ld destination=%ld",
+                            max_src_kw,
+                            kern_in.size(2));
+
+    const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(*snap_device);
+    if (all_steady) {
+        // Every decode row already has a device snapshot: allocate fresh CUDA
+        // destinations and skip uploading stale pinned CPU block tables.
+        model_input.kv_cache_block_id =
+            torch::empty({phys_in.size(0), phys_in.size(1), phys_in.size(2)}, cuda_i32);
+        model_input.kv_cache_kernel_block_id =
+            torch::empty({kern_in.size(0), kern_in.size(1), kern_in.size(2)}, cuda_i32);
+    } else {
+        model_input.kv_cache_block_id        = toCudaInt32(model_input.kv_cache_block_id, host_holder);
+        model_input.kv_cache_kernel_block_id = toCudaInt32(model_input.kv_cache_kernel_block_id, host_holder);
+        if (!model_input.kv_cache_block_id.is_contiguous()) {
+            model_input.kv_cache_block_id = model_input.kv_cache_block_id.contiguous();
+        }
+        if (!model_input.kv_cache_kernel_block_id.is_contiguous()) {
+            model_input.kv_cache_kernel_block_id = model_input.kv_cache_kernel_block_id.contiguous();
+        }
+    }
+    RTP_LLM_CHECK_WITH_INFO(
+        model_input.kv_cache_block_id.defined() && model_input.kv_cache_block_id.is_cuda()
+            && model_input.kv_cache_block_id.scalar_type() == torch::kInt32 && model_input.kv_cache_block_id.dim() == 3
+            && model_input.kv_cache_kernel_block_id.defined() && model_input.kv_cache_kernel_block_id.is_cuda()
+            && model_input.kv_cache_kernel_block_id.scalar_type() == torch::kInt32
+            && model_input.kv_cache_kernel_block_id.dim() == 3,
+        "MTP cache snapshot overlay requires physical and kernel CUDA int32 destinations "
+        "[group,batch,blocks]");
+
+    mtp_device_kernels::invokeMtpOverlayCacheSnapshots(
+        overlay_rows, model_input.kv_cache_block_id, &model_input.kv_cache_kernel_block_id, &pinned_scratch_);
+#else
     struct SnapshotBucket {
         std::vector<torch::Tensor> physical_tables;
         std::vector<torch::Tensor> kernel_tables;
@@ -1067,8 +1413,6 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
                                         && kernel.dim() == 3 && kernel.size(1) == 1,
                                     "MTP cache snapshots require CUDA int32 [group,1,blocks] physical/kernel tensors");
             auto& bucket = buckets[{physical.size(2), kernel.size(2)}];
-            // Keep the immutable device snapshots alive through the asynchronous
-            // overlay copies below, without reading their mutable host rows.
             host_holder.hold(physical);
             host_holder.hold(kernel);
             bucket.physical_tables.push_back(physical);
@@ -1081,10 +1425,6 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
     if (buckets.empty()) {
         return;
     }
-    // Generic gathering produces pinned host tables. Move the complete mixed
-    // batch once, preserving freshly admitted host rows, then replace only the
-    // steady rows with their device snapshots. TensorHolder keeps the pinned
-    // sources alive until the non-blocking copies complete.
     model_input.kv_cache_block_id        = toCudaInt32(model_input.kv_cache_block_id, host_holder);
     model_input.kv_cache_kernel_block_id = toCudaInt32(model_input.kv_cache_kernel_block_id, host_holder);
     RTP_LLM_CHECK_WITH_INFO(
@@ -1125,46 +1465,64 @@ void MtpBatchStreamProcessor::overlayMtpCacheSnapshots(const StreamGroups& strea
         overlay(model_input.kv_cache_block_id, bucket.physical_tables, bucket.rows);
         overlay(model_input.kv_cache_kernel_block_id, bucket.kernel_tables, bucket.rows);
     }
+#endif
 }
 
 absl::StatusOr<SamplerInputs>
 MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&                         stream_groups,
                                                 const GptModelOutputs&                      model_output,
                                                 const SpecLogitsVerifyRunner::LaunchResult& spec_logits_result,
-                                                const torch::Tensor&                        draft_token_ids) const {
+                                                const torch::Tensor&                        draft_token_ids,
+                                                bool   allow_compact_token_ids,
+                                                size_t effective_propose_step) const {
     RTP_LLM_PROFILE_SCOPE("mtp_batch_stream_processor.gather_spec_sampler_input");
     RTP_LLM_CHECK(!stream_groups.empty());
-    auto               all_streams      = stream_groups.allStreams();
-    ReturnAllProbsMode return_all_probs = stream_groups.needReturnAllProbs();
+    const size_t       active_propose_step = effective_propose_step > 0 ? effective_propose_step : propose_step_;
+    auto               all_streams         = stream_groups.allStreams();
+    ReturnAllProbsMode return_all_probs    = stream_groups.needReturnAllProbs();
 
+    bool can_compact_tokens   = allow_compact_token_ids && model_output.logits.is_cuda();
+    bool need_preserve_logits = false;
     for (auto& stream : all_streams) {
         RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1, "stream tile num must be 1 in ScoreExecutor");
+        need_preserve_logits |= (stream->returnLogits() || stream->calculateSoftmaxProbs());
+        if (can_compact_tokens) {
+            const auto& cfg = stream->generateConfig();
+            if (cfg->repetition_penalty != 1.0f || cfg->presence_penalty != 0.0f
+                || cfg->frequency_penalty != 0.0f || cfg->no_repeat_ngram_size.value_or(0) > 0
+                || stream->currentNumBeams() > 1 || stream->nextNumBeams() > 1) {
+                can_compact_tokens = false;
+            }
+        }
     }
 
-    size_t score_len        = propose_step_ + 1;
+    size_t score_len        = active_propose_step + 1;
     size_t total_batch_size = stream_groups.size() * score_len;
 
-    SamplerInputs sampler_inputs =
-        allocateSamplerInputs(stream_groups, total_batch_size, total_batch_size, propose_step_);
-    fillSamplerCommonInputs(sampler_inputs, all_streams, true, propose_step_);
+    SamplerInputs sampler_inputs = allocateSamplerInputs(
+        stream_groups, total_batch_size, total_batch_size, active_propose_step, /*skip_token_ids_alloc=*/can_compact_tokens);
+    fillSamplerCommonInputs(sampler_inputs, all_streams, true, active_propose_step);
 
     int64_t batch_idx = 0;
     for (auto& stream : all_streams) {
-        auto complete_token_ids = stream->completeTokenIds();
-        auto seq_len            = static_cast<int64_t>(stream->seqLength());
-
-        copyScoreSamplerTokenIds(
-            sampler_inputs.token_ids, complete_token_ids, batch_idx, static_cast<int64_t>(score_len), seq_len);
+        auto seq_len = static_cast<int64_t>(stream->seqLength());
+        if (!can_compact_tokens) {
+            auto complete_token_ids = stream->completeTokenIds();
+            copyScoreSamplerTokenIds(
+                sampler_inputs.token_ids, complete_token_ids, batch_idx, static_cast<int64_t>(score_len), seq_len);
+        }
         RTP_LLM_CHECK_WITH_INFO(
-            seq_len + static_cast<int64_t>(propose_step_) <= static_cast<int64_t>(sampler_inputs.step + 1),
+            seq_len + static_cast<int64_t>(active_propose_step) <= static_cast<int64_t>(sampler_inputs.step + 1),
             "MTP verify sampler history exceeds its allocated width: seq_len=%ld gamma=%zu step=%zu",
             seq_len,
-            propose_step_,
+            active_propose_step,
             sampler_inputs.step);
         batch_idx += static_cast<int64_t>(score_len);
-        RTP_LLM_LOG_DEBUG("stream [%s], sampler inputs token ids = [%s]",
-                          stream->streamLogTag().c_str(),
-                          tensorDebugStringWithData<int32_t>(sampler_inputs.token_ids).c_str());
+        if (!can_compact_tokens) {
+            RTP_LLM_LOG_DEBUG("stream [%s], sampler inputs token ids = [%s]",
+                              stream->streamLogTag().c_str(),
+                              tensorDebugStringWithData<int32_t>(sampler_inputs.token_ids).c_str());
+        }
     }
 
     RTP_LLM_CHECK_WITH_INFO(model_output.logits.dim() == 2
@@ -1182,36 +1540,47 @@ MtpBatchStreamProcessor::gatherSpecSamplerInput(const StreamGroups&             
     }
 
     const auto batch_size = static_cast<int64_t>(stream_groups.size());
-    const auto gamma      = static_cast<int64_t>(propose_step_);
+    const auto gamma      = static_cast<int64_t>(active_propose_step);
     const auto rows       = static_cast<int64_t>(score_len);
     RTP_LLM_CHECK_WITH_INFO(draft_token_ids.defined() && draft_token_ids.scalar_type() == torch::kInt32
                                 && draft_token_ids.dim() == 2 && draft_token_ids.size(0) == batch_size
                                 && draft_token_ids.size(1) == gamma,
                             "MTP verify draft tokens must be int32 [B,gamma]");
 
-    // The sampler already needs token history on device. Fill every proposal
-    // slot once for all score rows, then let each row's sequence length expose
-    // exactly proposals [0, score_position).
-    auto token_ids_gpu = sampler_inputs.token_ids.to(torch::kCUDA, /*non_blocking=*/true);
-    auto histories     = token_ids_gpu.view({batch_size, rows, static_cast<int64_t>(sampler_inputs.step + 1)});
-    auto proposals     = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true)
-                         .contiguous()
-                         .view({batch_size, 1, gamma})
-                         .expand({batch_size, rows, gamma});
-    auto base_lengths = sampler_inputs.sequence_lengths.view({batch_size, rows})
-                            .select(1, 0)
-                            .to(torch::Device(torch::kCUDA), torch::kLong, /*non_blocking=*/true)
-                            .view({batch_size, 1, 1});
-    auto proposal_offsets =
-        torch::arange(gamma, torch::TensorOptions().dtype(torch::kLong).device(torch::Device(torch::kCUDA)))
-            .view({1, 1, gamma});
-    auto proposal_columns = (base_lengths + proposal_offsets).expand({batch_size, rows, gamma});
-    histories.scatter_(2, proposal_columns, proposals);
-    sampler_inputs.token_ids = std::move(token_ids_gpu);
+    if (can_compact_tokens) {
+        // Width 2 satisfies canUseCompactSamplerOutput (size(1) > 1); sampleGreedy
+        // writes sampled token IDs to column size(1)-1 and rejection_sampling_kernel
+        // reads column target_token_stride-1 dynamically.
+        sampler_inputs.token_ids =
+            torch::zeros({static_cast<int64_t>(total_batch_size), 2},
+                         torch::TensorOptions().dtype(torch::kInt32).device(model_output.logits.device()));
+    } else {
+        // The sampler already needs token history on device. Fill every proposal
+        // slot once for all score rows, then let each row's sequence length expose
+        // exactly proposals [0, score_position).
+        auto token_ids_gpu = sampler_inputs.token_ids.to(torch::kCUDA, /*non_blocking=*/true);
+        auto histories     = token_ids_gpu.view({batch_size, rows, static_cast<int64_t>(sampler_inputs.step + 1)});
+        auto proposals     = draft_token_ids.to(torch::kCUDA, /*non_blocking=*/true)
+                             .contiguous()
+                             .view({batch_size, 1, gamma})
+                             .expand({batch_size, rows, gamma});
+        auto base_lengths = sampler_inputs.sequence_lengths.view({batch_size, rows})
+                                .select(1, 0)
+                                .to(torch::Device(torch::kCUDA), torch::kLong, /*non_blocking=*/true)
+                                .view({batch_size, 1, 1});
+        auto proposal_offsets =
+            torch::arange(gamma, torch::TensorOptions().dtype(torch::kLong).device(torch::Device(torch::kCUDA)))
+                .view({1, 1, gamma});
+        auto proposal_columns    = (base_lengths + proposal_offsets).expand({batch_size, rows, gamma});
+        histories.scatter_(2, proposal_columns, proposals);
+        sampler_inputs.token_ids = std::move(token_ids_gpu);
+    }
 
     // lm_head shards may contain TP-alignment padding. Synthetic columns must
     // not participate in target sampling or the rejection distribution.
-    sampler_inputs.logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_)).clone();
+    auto narrowed_logits = model_output.logits.narrow(1, 0, static_cast<int64_t>(vocab_size_));
+    sampler_inputs.logits =
+        need_preserve_logits ? narrowed_logits.contiguous().clone() : narrowed_logits.contiguous();
     if (spec_logits_result.has_active_processor) {
         // The runner uploads packed masks on its own (worker) stream; order this
         // stream's mask application after the uploads, then apply on GPU.
@@ -1310,6 +1679,8 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
                                                            GptModelInputs&     model_input,
                                                            TensorHolder&       host_holder) {
     model_input.is_draft_extend = false;
+    model_input.input_lengths_host.reset();
+    model_input.prefix_lengths_host.reset();
     const size_t batch_size     = stream_groups.size();
     if (batch_size == 0) {
         model_input.combo_tokens      = emptyInt32OnCuda({0});
@@ -1321,9 +1692,171 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
     }
 
     const auto streams          = stream_groups.allStreams();
-    const bool device_positions = std::any_of(streams.begin(), streams.end(), [](const auto& stream) {
-        return stream->hasMtpCacheSnapshot() || stream->hasPendingAsyncBookkeeping();
-    });
+    const bool device_positions = model_input.has_pending_async_bookkeeping
+                                  || std::any_of(streams.begin(), streams.end(), [](const auto& stream) {
+                                         return stream->hasMtpCacheSnapshot() || stream->hasPendingAsyncBookkeeping();
+                                     });
+#if USING_CUDA
+    if (!streams.empty()) {
+        std::optional<at::Device> cuda_device;
+        bool                      has_device_row = false;
+        for (const auto& stream : streams) {
+            const auto state = stream->getMtpAsyncDeviceState();
+            if (state.propose_tokens_gpu.defined() && state.propose_tokens_gpu.is_cuda()) {
+                cuda_device    = state.propose_tokens_gpu.device();
+                has_device_row = true;
+                break;
+            }
+            if (state.next_seq_len_gpu.defined() && state.next_seq_len_gpu.is_cuda()) {
+                cuda_device    = state.next_seq_len_gpu.device();
+                has_device_row = true;
+                break;
+            }
+            if (stream->hasMtpCacheSnapshot()) {
+                has_device_row = true;
+            }
+        }
+        if (has_device_row && cuda_device.has_value()) {
+            std::vector<mtp_device_kernels::DecodeDraftRowDesc> rows;
+            std::vector<torch::Tensor>                          keep_alive;
+            rows.reserve(batch_size);
+
+            bool has_missing_seq_len = false;
+            for (const auto& stream : streams) {
+                const auto state = stream->getMtpAsyncDeviceState();
+                if (!state.propose_tokens_gpu.defined() || !state.propose_tokens_gpu.is_cuda()
+                    || !state.next_seq_len_gpu.defined() || !state.next_seq_len_gpu.is_cuda()) {
+                    has_missing_seq_len = true;
+                    break;
+                }
+            }
+
+            torch::Tensor host_seq_cpu;
+            if (has_missing_seq_len && model_input.sequence_lengths.defined()
+                && model_input.sequence_lengths.numel() >= static_cast<int64_t>(batch_size)) {
+                host_seq_cpu = model_input.sequence_lengths.is_cpu() ?
+                                   model_input.sequence_lengths.to(torch::kInt32).contiguous() :
+                                   model_input.sequence_lengths.cpu().to(torch::kInt32).contiguous();
+            }
+
+            const bool can_write_input_len =
+                model_input.input_lengths.defined() && model_input.input_lengths.is_cpu()
+                && (model_input.input_lengths.scalar_type() == torch::kInt32
+                    || model_input.input_lengths.scalar_type() == torch::kInt64)
+                && model_input.input_lengths.numel() == static_cast<int64_t>(batch_size);
+            torch::Tensor host_in_len_cpu;
+            if (can_write_input_len) {
+                host_in_len_cpu = model_input.input_lengths.contiguous();
+            }
+
+            size_t row = 0;
+            for (const auto& stream : streams) {
+                const auto                             state = stream->getMtpAsyncDeviceState();
+                mtp_device_kernels::DecodeDraftRowDesc desc{};
+                const bool                             has_dev_propose =
+                    state.propose_tokens_gpu.defined() && state.propose_tokens_gpu.is_cuda();
+                const bool has_dev_seq =
+                    state.next_seq_len_gpu.defined() && state.next_seq_len_gpu.is_cuda();
+
+                if (!has_dev_propose || !has_dev_seq) {
+                    RTP_LLM_CHECK_WITH_INFO(!stream->hasPendingAsyncBookkeeping() && !stream->hasMtpCacheSnapshot(),
+                                            "pending MTP draft requires published proposals and lengths");
+                }
+
+                if (has_dev_propose) {
+                    host_holder.hold(state.propose_tokens_gpu);
+                    keep_alive.push_back(state.propose_tokens_gpu);
+                    desc.propose_ptr =
+                        extractLastColumnScalarPtr(state.propose_tokens_gpu, keep_alive, desc.propose_is_i64);
+                } else {
+                    auto proposal = pickOneStepDraftToken(stream);
+                    RTP_LLM_CHECK_WITH_INFO(proposal.defined() && proposal.numel() >= 1,
+                                            "missing draft proposal token for MTP decode stream %ld",
+                                            stream->streamId());
+                    if (proposal.is_cuda() && proposal.device() == *cuda_device) {
+                        host_holder.hold(proposal);
+                        keep_alive.push_back(proposal);
+                        desc.propose_ptr = extractLastColumnScalarPtr(proposal, keep_alive, desc.propose_is_i64);
+                    } else {
+                        auto cpu_proposal = proposal.to(torch::kCPU, torch::kInt32).contiguous();
+                        desc.host_token   = cpu_proposal.data_ptr<int32_t>()[0];
+                    }
+                }
+
+                if (has_dev_seq) {
+                    host_holder.hold(state.next_seq_len_gpu);
+                    keep_alive.push_back(state.next_seq_len_gpu);
+                    RTP_LLM_CHECK_WITH_INFO(
+                        state.next_seq_len_gpu.numel() == 1
+                            && (state.next_seq_len_gpu.scalar_type() == torch::kInt32
+                                || state.next_seq_len_gpu.scalar_type() == torch::kInt64),
+                        "expected scalar int32/int64 next_seq_len_gpu");
+                    desc.seq_len_is_i64   = (state.next_seq_len_gpu.scalar_type() == torch::kInt64) ? 1 : 0;
+                    desc.next_seq_len_ptr = state.next_seq_len_gpu.data_ptr();
+                } else {
+                    RTP_LLM_CHECK_WITH_INFO(host_seq_cpu.defined()
+                                                && row < static_cast<size_t>(host_seq_cpu.numel()),
+                                            "missing host sequence_lengths row for idle MTP decode stream");
+                    desc.host_seq_len = host_seq_cpu.data_ptr<int32_t>()[row];
+                }
+
+                if (can_write_input_len) {
+                    desc.host_input_len = host_in_len_cpu.scalar_type() == torch::kInt64 ?
+                                              static_cast<int32_t>(host_in_len_cpu.data_ptr<int64_t>()[row]) :
+                                              host_in_len_cpu.data_ptr<int32_t>()[row];
+                }
+
+                rows.push_back(desc);
+                ++row;
+            }
+
+            const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(*cuda_device);
+            model_input.combo_tokens      = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
+            model_input.sequence_lengths  = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
+            model_input.prefix_lengths    = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
+            model_input.lm_output_indexes = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
+
+            torch::Tensor* out_input_len_ptr = nullptr;
+            if (can_write_input_len) {
+                model_input.input_lengths = torch::empty({static_cast<int64_t>(batch_size)}, cuda_i32);
+                out_input_len_ptr         = &model_input.input_lengths;
+            } else {
+                model_input.input_lengths = toCudaInt32(model_input.input_lengths, host_holder);
+            }
+
+            const size_t         factor = model_input_gatherer_config_.position_id_len_factor;
+            std::vector<int32_t> pos_offsets;
+            bool                 any_nonzero_offset = false;
+            torch::Tensor*       out_pos_ptr        = nullptr;
+            if (device_positions && model_input.combo_position_ids.defined()) {
+                RTP_LLM_CHECK_WITH_INFO(factor > 0 && model_input.combo_position_ids.numel() % factor == 0,
+                                        "MTP target verify position ids must contain complete position rows");
+                RTP_LLM_CHECK_WITH_INFO(model_input.combo_position_ids.numel() / factor == batch_size,
+                                        "MTP target verify position batch mismatch");
+                any_nonzero_offset = collectStreamPositionOffsets(streams, factor, pos_offsets);
+                model_input.combo_position_ids =
+                    torch::empty({static_cast<int64_t>(batch_size * factor)}, cuda_i32);
+                out_pos_ptr = &model_input.combo_position_ids;
+            }
+
+            for (const auto& t : keep_alive) {
+                host_holder.hold(t);
+            }
+            mtp_device_kernels::invokeMtpPrepareDecodeDraftInput(
+                rows,
+                static_cast<int>(factor),
+                any_nonzero_offset ? &pos_offsets : nullptr,
+                model_input.combo_tokens,
+                model_input.sequence_lengths,
+                model_input.prefix_lengths,
+                out_input_len_ptr,
+                model_input.lm_output_indexes,
+                out_pos_ptr,
+                &pinned_scratch_);
+            return;
+        }
+    }
+#endif
     // Fast path: consume next-step propose tokens published by dispatchDecodeAsync.
     {
         const auto                 all_streams = stream_groups.allStreams();
@@ -1550,6 +2083,34 @@ void MtpBatchStreamProcessor::updateDecodeDraftModelInput(GptModelInputs&       
                                                           TensorHolder&          host_holder) {
     /** The MTP model-input contract requires CUDA sequence lengths. */
     model_input.sequence_lengths = toCudaInt32(model_input.sequence_lengths, host_holder);
+#if USING_CUDA
+    if (model_input.sequence_lengths.defined() && model_input.sequence_lengths.is_cuda()
+        && model_input.sequence_lengths.scalar_type() == torch::kInt32 && draft_token_ids.defined()
+        && draft_token_ids.is_cuda()
+        && (!model_input.combo_position_ids.defined()
+            || (model_input.combo_position_ids.is_cuda()
+                && model_input.combo_position_ids.scalar_type() == torch::kInt32))) {
+        auto flat_tokens             = draft_token_ids.reshape({-1});
+        model_input.combo_tokens     = (flat_tokens.scalar_type() == torch::kInt32) ?
+                                           std::move(flat_tokens) :
+                                           flat_tokens.to(torch::kInt32);
+        model_input.last_hidden_states = model_output.all_hidden_states;
+        auto out_seq_len               = torch::empty_like(model_input.sequence_lengths);
+        auto out_pos                   = model_input.combo_position_ids.defined() ?
+                                             torch::empty_like(model_input.combo_position_ids) :
+                                             torch::Tensor();
+        mtp_device_kernels::invokeMtpAdvanceDraftInput(
+            model_input.sequence_lengths.contiguous(),
+            model_input.combo_position_ids.defined() ? model_input.combo_position_ids.contiguous() : torch::Tensor(),
+            out_seq_len,
+            out_pos);
+        model_input.sequence_lengths = std::move(out_seq_len);
+        if (out_pos.defined()) {
+            model_input.combo_position_ids = std::move(out_pos);
+        }
+        return;
+    }
+#endif
     mtp::advanceDraftInput(model_input, model_output.all_hidden_states, draft_token_ids);
 }
 
@@ -1583,12 +2144,19 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
     if (model_input.combo_position_ids.defined()) {
         next_position_ids = torch::empty({(int64_t)(batch_size * position_id_len_factor)}, torch::kInt32);
     }
+    torch::Tensor next_text_tokens_mask;
+    if (model_input.text_tokens_mask.defined()) {
+        next_text_tokens_mask = torch::ones({static_cast<int64_t>(batch_size)}, torch::kInt32);
+    }
     size_t row = 0;
     for (const auto& stream : all_streams) {
         const bool middle_chunk = stream->isMiddleChunk();
         for (int stream_row = 0; stream_row < stream->nextBatchSize(); ++stream_row, ++row) {
             if (middle_chunk) {
                 tail_tokens.narrow(0, row, 1).fill_(stream->nextChunkBoundaryToken());
+                if (next_text_tokens_mask.defined()) {
+                    next_text_tokens_mask.data_ptr<int32_t>()[row] = stream->nextChunkBoundaryTextTokenMask();
+                }
             }
             if (next_position_ids.defined()) {
                 auto* positions = next_position_ids.data_ptr<int>() + row * position_id_len_factor;
@@ -1596,12 +2164,27 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
             }
         }
     }
+    const bool need_host_input_lengths =
+        (model_input.text_tokens_mask.defined() && model_input.text_tokens_mask.numel() > 0)
+        || (model_input.multimodal_features.has_value() && !model_input.multimodal_features->empty());
+    const torch::Tensor saved_input_lengths = model_input.input_lengths;
+    const bool          swapped_to_host_lengths =
+        need_host_input_lengths && model_input.input_lengths.defined() && model_input.input_lengths.is_cuda()
+        && model_input.input_lengths_host.defined() && model_input.input_lengths_host.is_cpu()
+        && model_input.input_lengths_host.numel() == model_input.input_lengths.numel();
+    if (swapped_to_host_lengths) {
+        model_input.input_lengths = model_input.input_lengths_host;
+    }
     mtp::prepareDraftPrefillAfterTargetPrefill(model_input,
                                                model_output.all_hidden_states,
                                                tail_tokens,
                                                next_position_ids,
                                                position_id_len_factor,
-                                               host_holder);
+                                               host_holder,
+                                               next_text_tokens_mask);
+    if (swapped_to_host_lengths) {
+        model_input.input_lengths = saved_input_lengths;
+    }
 }
 
 void MtpBatchStreamProcessor::validatePrefillDSparkCommitInput(const GptModelInputs& model_input) const {
@@ -1637,6 +2220,8 @@ void MtpBatchStreamProcessor::prepareDSparkProposeModelInput(const mtp::DSparkRo
     if (!round_state.anchors.defined() || round_state.anchors.numel() == 0) {
         return;
     }
+    model_input.input_lengths_host.reset();
+    model_input.prefix_lengths_host.reset();
     mtp::prepareDSparkProposeInput(model_input,
                                    round_state,
                                    propose_step_,
@@ -1693,6 +2278,66 @@ void MtpBatchStreamProcessor::expandDSparkTargetVerifyPositionIdsFromProposal(Gp
     model_input.combo_position_ids = mtp::expandDSparkPositionIds(bases, propose_step_ + 1);
 }
 
+void MtpBatchStreamProcessor::expandDecodeTargetVerifyPositionIds(GptModelInputs& model_input,
+                                                                  size_t          batch_size,
+                                                                  size_t          effective_propose_step) const {
+    if (!model_input.combo_position_ids.defined() || model_input.combo_position_ids.numel() == 0) {
+        return;
+    }
+    const size_t  active_propose_step = effective_propose_step > 0 ? effective_propose_step : propose_step_;
+    const int64_t factor              = static_cast<int64_t>(model_input_gatherer_config_.position_id_len_factor);
+    const int64_t bs                  = static_cast<int64_t>(batch_size);
+    const int64_t verify_width        = static_cast<int64_t>(active_propose_step + 1);
+    if (factor <= 0 || bs <= 0 || verify_width <= 1) {
+        return;
+    }
+    if (model_input.combo_position_ids.numel() == bs * verify_width * factor) {
+        return;
+    }
+    RTP_LLM_CHECK_WITH_INFO(model_input.combo_position_ids.numel() == bs * factor,
+                            "MTP decode target-prepare position shape mismatch: got %ld, expected %ld "
+                            "(batch=%ld, factor=%ld)",
+                            model_input.combo_position_ids.numel(),
+                            bs * factor,
+                            bs,
+                            factor);
+    if (model_input.combo_position_ids.is_cuda()) {
+#if USING_CUDA
+        if (model_input.combo_position_ids.scalar_type() == torch::kInt32) {
+            auto out_pos = torch::empty(
+                {bs * verify_width * factor},
+                torch::TensorOptions().dtype(torch::kInt32).device(model_input.combo_position_ids.device()));
+            mtp_device_kernels::invokeMtpExpandPositionIdsFromStep0(
+                model_input.combo_position_ids.contiguous(),
+                static_cast<int>(bs),
+                static_cast<int>(verify_width),
+                static_cast<int>(factor),
+                out_pos);
+            model_input.combo_position_ids = std::move(out_pos);
+            return;
+        }
+#endif
+        auto bases = model_input.combo_position_ids.reshape({bs, factor});
+        model_input.combo_position_ids = mtp::expandDSparkPositionIds(bases, verify_width);
+        return;
+    }
+
+    auto src = model_input.combo_position_ids.to(torch::kInt32).contiguous();
+    auto dst = torch::empty({bs * verify_width * factor}, torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true));
+    const int32_t* src_ptr = src.data_ptr<int32_t>();
+    int32_t*       dst_ptr = dst.data_ptr<int32_t>();
+    for (int64_t b = 0; b < bs; ++b) {
+        const int32_t* base_row = src_ptr + b * factor;
+        for (int64_t step = 0; step < verify_width; ++step) {
+            int32_t* out_row = dst_ptr + (b * verify_width + step) * factor;
+            for (int64_t d = 0; d < factor; ++d) {
+                out_row[d] = base_row[d] + static_cast<int32_t>(step);
+            }
+        }
+    }
+    model_input.combo_position_ids = std::move(dst);
+}
+
 void MtpBatchStreamProcessor::updateDecodePostDSparkCommitInput(GptModelInputs&      model_input,
                                                                 const torch::Tensor& target_features,
                                                                 size_t               batch_size) {
@@ -1722,13 +2367,52 @@ void MtpBatchStreamProcessor::updateDecodePostDraftModelInput(
     const speculative::SpeculativeSamplerOutput& speculative_sampler_output,
     const size_t                                 batch_size,
     torch::Tensor&                               hidden_states_d_t,
-    TensorHolder&                                host_holder) {
+    TensorHolder&                                host_holder,
+    size_t                                       effective_propose_step,
+    const torch::Tensor&                         precomputed_lm_output_indexes) {
     model_input.is_draft_extend = true;
+    model_input.input_lengths_host.reset();
+    model_input.prefix_lengths_host.reset();
+    const size_t active_propose_step =
+        effective_propose_step > 0 ? effective_propose_step : static_cast<size_t>(propose_step_);
+#if USING_CUDA
+    const auto layout = draftInputLayout();
+    const auto& accept_len    = speculative_sampler_output.accept_len;
+    const auto& accept_tokens = speculative_sampler_output.accept_tokens;
+    const int64_t expected_rows = static_cast<int64_t>(batch_size) * (active_propose_step + 1);
+    if (layout == mtp::DraftInputLayout::FIXED_WIDTH && batch_size > 0 && accept_len.defined() && accept_len.is_cuda()
+        && accept_len.numel() == static_cast<int64_t>(batch_size) && accept_tokens.defined()
+        && accept_tokens.is_cuda() && accept_tokens.numel() == expected_rows
+        && model_output.all_hidden_states.defined() && model_input.input_lengths.defined()
+        && model_input.input_lengths.is_cuda() && model_input.prefix_lengths.defined()
+        && model_input.prefix_lengths.is_cuda()) {
+        auto flat_tokens         = accept_tokens.reshape({-1});
+        model_input.combo_tokens = (flat_tokens.scalar_type() == torch::kInt32) ?
+                                       std::move(flat_tokens) :
+                                       flat_tokens.to(torch::kInt32);
+        if (precomputed_lm_output_indexes.defined() && precomputed_lm_output_indexes.is_cuda()
+            && precomputed_lm_output_indexes.is_contiguous()
+            && precomputed_lm_output_indexes.scalar_type() == torch::kInt32
+            && precomputed_lm_output_indexes.numel() == static_cast<int64_t>(batch_size)) {
+            model_input.lm_output_indexes = precomputed_lm_output_indexes;
+        } else {
+            model_input.lm_output_indexes = torch::empty(
+                {static_cast<int64_t>(batch_size)},
+                torch::TensorOptions().dtype(torch::kInt32).device(accept_len.device()));
+            mtp_device_kernels::invokeMtpBuildFixedWidthDraftOutputIndexes(
+                accept_len.contiguous(), static_cast<int>(active_propose_step + 1), model_input.lm_output_indexes);
+        }
+        model_input.last_hidden_states = model_output.all_hidden_states;
+        hidden_states_d_t              = model_output.all_hidden_states;
+        model_input.is_target_verify   = false;
+        return;
+    }
+#endif
     mtp::prepareDraftPrefillAfterVerify(model_input,
                                         model_output.all_hidden_states,
                                         speculative_sampler_output,
                                         batch_size,
-                                        propose_step_,
+                                        static_cast<int64_t>(active_propose_step),
                                         draftInputLayout(),
                                         model_input_gatherer_config_.position_id_len_factor,
                                         hidden_states_d_t,
@@ -1744,7 +2428,9 @@ void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups
 
     std::vector<torch::Tensor> draft_token_probs_list;
     std::vector<torch::Tensor> draft_token_id_slices;
+    draft_token_probs_list.reserve(batch_size);
     draft_token_id_slices.reserve(batch_size);
+    bool any_missing_probs = false;
 
     for (const auto& stream : stream_groups.allStreams()) {
         auto sp_output_buffer = stream->getSPOutputBuffer();
@@ -1757,10 +2443,13 @@ void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups
         // worker clear because clear runs after specUpdate writes all_probs.
         const auto& dev_probs     = stream->getDraftAllProbsGpu();
         const bool  use_dev_probs = useMtpDeviceState() && dev_probs.defined();
-        RTP_LLM_CHECK_WITH_INFO(use_dev_probs || (sp_output_buffer && sp_output_buffer->all_probs.defined()),
-                                "one-step MTP draft all_probs missing for stream %ld",
-                                stream->streamId());
-        draft_token_probs_list.push_back(use_dev_probs ? dev_probs : sp_output_buffer->all_probs);
+        if (use_dev_probs) {
+            draft_token_probs_list.push_back(dev_probs);
+        } else if (sp_output_buffer && sp_output_buffer->all_probs.defined()) {
+            draft_token_probs_list.push_back(sp_output_buffer->all_probs);
+        } else {
+            any_missing_probs = true;
+        }
     }
 
     if (!draft_token_id_slices.empty()) {
@@ -1773,8 +2462,15 @@ void MtpBatchStreamProcessor::updateOneStepDraftSamplerOutput(const StreamGroups
         }
     }
 
-    draft_token_probs_d_t          = torch::stack(draft_token_probs_list, 0).contiguous();
-    draft_sampler_output.all_probs = draft_token_probs_d_t;
+    if (any_missing_probs || draft_token_probs_list.size() != batch_size) {
+        draft_token_probs_d_t                         = torch::Tensor();
+        draft_sampler_output.all_probs                = torch::Tensor();
+        draft_sampler_output.token_ids_are_point_mass = true;
+    } else {
+        draft_token_probs_d_t                         = torch::stack(draft_token_probs_list, 0).contiguous();
+        draft_sampler_output.all_probs                = draft_token_probs_d_t;
+        draft_sampler_output.token_ids_are_point_mass = false;
+    }
     draft_sampler_output.token_ids = std::move(draft_token_ids);
 }
 
@@ -1783,25 +2479,45 @@ void MtpBatchStreamProcessor::updateMultiStepDraftSamplerOutput(const StreamGrou
                                                                 torch::Tensor&              draft_token_ids_d_t,
                                                                 torch::Tensor&              spec_token_ids_d_t,
                                                                 torch::Tensor&              draft_token_probs_d_t,
-                                                                std::vector<torch::Tensor>& draft_token_probs_list) {
-    std::vector<torch::Tensor> prev_draft_token_probs_list;
-    for (const auto& stream : stream_groups.allStreams()) {
-        auto sp_output_buffer = stream->getSPOutputBuffer();
-        // Prefer device-state draft_all_probs (see comment in
-        // updateOneStepDraftSamplerOutput for the same fallback contract).
-        const auto& dev_probs = stream->getDraftAllProbsGpu();
-        prev_draft_token_probs_list.push_back(useMtpDeviceState() && dev_probs.defined() ? dev_probs :
-                                                                                           sp_output_buffer->all_probs);
+                                                                std::vector<torch::Tensor>& draft_token_probs_list,
+                                                                bool                        zero_copy_greedy_slice) {
+    if (draft_token_probs_list.empty()) {
+        draft_token_probs_d_t                         = torch::Tensor();
+        draft_sampler_output.all_probs                = torch::Tensor();
+        draft_sampler_output.token_ids_are_point_mass = true;
+    } else {
+        std::vector<torch::Tensor> prev_draft_token_probs_list;
+        bool                       missing_prev_probs = false;
+        for (const auto& stream : stream_groups.allStreams()) {
+            auto sp_output_buffer = stream->getSPOutputBuffer();
+            // Prefer device-state draft_all_probs (see comment in
+            // updateOneStepDraftSamplerOutput for the same fallback contract).
+            const auto& dev_probs = stream->getDraftAllProbsGpu();
+            if (useMtpDeviceState() && dev_probs.defined()) {
+                prev_draft_token_probs_list.push_back(dev_probs);
+            } else if (sp_output_buffer && sp_output_buffer->all_probs.defined()) {
+                prev_draft_token_probs_list.push_back(sp_output_buffer->all_probs);
+            } else {
+                missing_prev_probs = true;
+                break;
+            }
+        }
+        if (missing_prev_probs || prev_draft_token_probs_list.empty()) {
+            draft_token_probs_d_t                         = torch::Tensor();
+            draft_sampler_output.all_probs                = torch::Tensor();
+            draft_sampler_output.token_ids_are_point_mass = true;
+        } else {
+            auto pre_draft_token_probs = torch::stack(prev_draft_token_probs_list, 0).contiguous();
+            draft_token_probs_list.insert(draft_token_probs_list.begin(), pre_draft_token_probs);
+            draft_token_probs_d_t                         = torch::cat(draft_token_probs_list, 1).contiguous();
+            draft_sampler_output.all_probs                = draft_token_probs_d_t;
+            draft_sampler_output.token_ids_are_point_mass = false;
+        }
     }
 
-    auto pre_draft_token_probs = torch::stack(prev_draft_token_probs_list, 0).contiguous();
-    draft_token_probs_list.insert(draft_token_probs_list.begin(), pre_draft_token_probs);
-
-    draft_token_probs_d_t          = torch::cat(draft_token_probs_list, 1).contiguous();
-    draft_sampler_output.all_probs = draft_token_probs_d_t;
-
     // draft_token_ids_d_t = draft_token_ids_d_t[:, 1:]
-    spec_token_ids_d_t             = draft_token_ids_d_t.slice(1, 1).contiguous();
+    spec_token_ids_d_t =
+        zero_copy_greedy_slice ? draft_token_ids_d_t.slice(1, 1) : draft_token_ids_d_t.slice(1, 1).contiguous();
     draft_sampler_output.token_ids = spec_token_ids_d_t;
 }
 
@@ -1901,8 +2617,12 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
     const speculative::SpeculativeSamplerOutput& spec_decode_output,
     const MergedOutput&                          draft_prefill_output,
     MtpTargetLogprobs&                           target_logprobs,
-    std::vector<StreamSpecUpdateInfo>&           spec_update_infos) const {
-    finalizeDecodeTargetLogprobs(stream_groups, spec_decode_output, target_logprobs);
+    std::vector<StreamSpecUpdateInfo>&           spec_update_infos,
+    size_t                                       effective_propose_step,
+    bool                                         fixed_width_hidden_rows) const {
+    const size_t active_propose_step =
+        effective_propose_step > 0 ? effective_propose_step : static_cast<size_t>(propose_step_);
+    finalizeDecodeTargetLogprobs(stream_groups, spec_decode_output, target_logprobs, active_propose_step);
     const auto  accepted      = mtp::getHostAcceptedTokens(spec_decode_output);
     const auto& accept_len    = accepted.lengths;
     const auto& accept_tokens = accepted.token_ids;
@@ -1932,7 +2652,7 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
         int cur_accept_len = accept_len[batch_idx_out].item<int>();
 
         torch::Tensor last_hidden_states;
-        if (propose_step_ > 1 && !is_block_draft_) {
+        if (active_propose_step > 1 && !is_block_draft_) {
             last_hidden_states =
                 cloneHiddenSlice(draft_model_output.all_hidden_states, token_offset + cur_accept_len - 1, 1);
         }
@@ -1944,7 +2664,7 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
                                               torch::Tensor(),
                                               std::move(last_hidden_states),
                                               std::move(propose_all_probs)};
-        spec_update_info.speculative_propose_step = propose_step_;
+        spec_update_info.speculative_propose_step = static_cast<int>(active_propose_step);
         spec_update_info.accepted_draft_tokens    = std::max(0, cur_accept_len - 1);
         // Per-stream verify errors from SpecLogitsVerifyRunner ride the update
         // path so grammar/think mask failures reach the stream (main #1006).
@@ -1970,10 +2690,13 @@ void MtpBatchStreamProcessor::prepareDecodeSpecUpdateInfo(
         if (stream->generateConfig()->return_logprobs)
             target_row_offset += next_batch_size * count;
 
-        // Draft hidden layout differs per mode: the device-state path keeps a
-        // dense (propose_step_+1) rows/stream layout, while the default sync
-        // path compacts draft inputs (and thus hidden rows) to accept_len.
-        token_offset += draftInputLayout() == mtp::DraftInputLayout::FIXED_WIDTH ? (propose_step_ + 1) : cur_accept_len;
+        // Draft hidden layout differs per mode: the device-state path and F6-A
+        // merged verify+draft-prefill graph keep a dense (active_propose_step+1)
+        // rows/stream layout, while the default sync path compacts draft inputs
+        // (and thus hidden rows) to accept_len.
+        token_offset += (fixed_width_hidden_rows || draftInputLayout() == mtp::DraftInputLayout::FIXED_WIDTH) ?
+                            (active_propose_step + 1) :
+                            cur_accept_len;
         batch_idx_in += cur_batch_size;
         batch_idx_out += next_batch_size;
     }
@@ -2076,17 +2799,20 @@ void MtpBatchStreamProcessor::gatherHiddenStates(const StreamGroups& stream_grou
 void MtpBatchStreamProcessor::finalizeDecodeTargetLogprobs(
     const StreamGroups&                          stream_groups,
     const speculative::SpeculativeSamplerOutput& spec_decode_output,
-    MtpTargetLogprobs&                           target_logprobs) const {
+    MtpTargetLogprobs&                           target_logprobs,
+    size_t                                       effective_propose_step) const {
     if (!target_logprobs.defined() || target_logprobs.finalized()) {
         return;
     }
 
+    const size_t active_propose_step =
+        effective_propose_step > 0 ? effective_propose_step : static_cast<size_t>(propose_step_);
     RTP_LLM_CHECK(target_logprobs.raw_logits.defined());
     const auto accepted  = mtp::getHostAcceptedTokens(spec_decode_output);
     auto       selection = collectAcceptedMtpLogprobRows(stream_groups,
                                                    accepted.lengths,
                                                    accepted.token_ids,
-                                                   static_cast<int64_t>(propose_step_ + 1),
+                                                   static_cast<int64_t>(active_propose_step + 1),
                                                    target_logprobs.dense_row_count);
     // Decode cannot know which speculative rows become content until
     // acceptance. Recompute K from only streams that actually contributed a

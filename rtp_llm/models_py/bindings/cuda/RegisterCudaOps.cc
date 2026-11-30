@@ -5,10 +5,16 @@
 #include "rtp_llm/models_py/bindings/common/CpuTpStatus.h"
 
 #if defined(ENABLE_FP4)
+#include "rtp_llm/models_py/bindings/cuda/kernels/nvfp4_fused_quant.h"
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp4_quant.h"
 #endif
 
 #include "rtp_llm/models_py/bindings/cuda/kernels/scaled_fp8_quant.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/draft_embed_norm_quant.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/fp8_splitk_utils.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/causal_conv1d_fused.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/fused_rope_fp8_kvcache.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/gdn_fused_recurrent_norm_quant.h"
 #include "rtp_llm/models_py/bindings/common/kernels/moe/ep_utils.h"
 
 namespace rtp_llm {
@@ -35,6 +41,12 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
     rtp_ops_m.def("cublas_gemm_bf16_bf16_fp32",
                   &torch_ext::cublas_gemm_bf16_bf16_fp32,
                   "cuBLAS BF16 x BF16 GEMM with FP32 accumulation and FP32 output",
+                  py::arg("input"),
+                  py::arg("weight"));
+
+    rtp_ops_m.def("skinny_bf16_gemm",
+                  &torch_ext::skinny_bf16_gemm,
+                  "Split-K MMA skinny-N BF16 GEMM",
                   py::arg("input"),
                   py::arg("weight"));
 
@@ -68,6 +80,24 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("input_global_scale"),
                   py::arg("mask"),
                   py::arg("use_silu_and_mul"));
+
+    rtp_ops_m.def("silu_and_mul_scaled_fp4_quant",
+                  &silu_and_mul_scaled_fp4_quant_cuda,
+                  "Fused SiLU+mul and NVFP4 scaled quantization with 128x4 swizzled scales",
+                  py::arg("gate_up"),
+                  py::arg("input_global_scale"),
+                  py::arg("hadamard_16") = false);
+
+    rtp_ops_m.def("rms_res_norm_scaled_fp4_quant",
+                  &rms_res_norm_scaled_fp4_quant_cuda,
+                  "Fused residual add + RMSNorm + NVFP4 scaled quantization",
+                  py::arg("hidden_states"),
+                  py::arg("residual") = py::none(),
+                  py::arg("weight"),
+                  py::arg("input_global_scale"),
+                  py::arg("eps")         = 1e-6,
+                  py::arg("return_bf16") = false,
+                  py::arg("hadamard_16") = false);
 #endif
 
     rtp_ops_m.def("moe_pre_reorder",
@@ -95,6 +125,106 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("expert_first_token_offset") = py::none(),
                   py::arg("topk"),
                   py::arg("hidden_states"));
+
+    rtp_ops_m.def("fused_rope_qk_rmsnorm_fp8_kvcache",
+                  &rtp_llm::fused_rope_qk_rmsnorm_fp8_kvcache,
+                  "Fused Q/K RMSNorm, RoPE, paged FP8 HND KV cache store, and direct FP8 Q cast",
+                  py::arg("qkv"),
+                  py::arg("kv_cache"),
+                  py::arg("block_tables"),
+                  py::arg("seq_lens")          = py::none(),
+                  py::arg("cu_seqlens")        = py::none(),
+                  py::arg("position_ids")      = py::none(),
+                  py::arg("rope_cache")        = py::none(),
+                  py::arg("q_ln_gamma")        = py::none(),
+                  py::arg("k_ln_gamma")        = py::none(),
+                  py::arg("qk_norm_eps")       = 1e-6,
+                  py::arg("qk_norm_plus_one")  = false,
+                  py::arg("head_num"),
+                  py::arg("kv_head_num"),
+                  py::arg("head_dim"),
+                  py::arg("page_size"),
+                  py::arg("is_prefill"),
+                  py::arg("uniform_q_len")     = 1,
+                  py::arg("rope_style")        = 1,
+                  py::arg("rope_dim")          = 64,
+                  py::arg("rope_base")         = 10000.0,
+                  py::arg("rope_scale")        = 1.0,
+                  py::arg("rope_offset")       = 0,
+                  py::arg("rope_index_factor") = 1,
+                  py::arg("rope_mrope_dim1")   = 0,
+                  py::arg("rope_mrope_dim2")   = 0,
+                  py::arg("rope_mrope_dim3")   = 0,
+                  py::arg("mrope_interleaved") = true);
+
+    rtp_ops_m.def("draft_embed_dual_norm_ue8m0_quant",
+                  &rtp_llm::draft_embed_dual_norm_ue8m0_quant_cuda,
+                  "Fused MTP embedding lookup + dual RMSNorm + UE8M0 group quantization",
+                  py::arg("input_ids"),
+                  py::arg("embed_weight"),
+                  py::arg("hidden_states"),
+                  py::arg("embed_norm_weight"),
+                  py::arg("hidden_norm_weight"),
+                  py::arg("text_tokens_mask") = py::none(),
+                  py::arg("eps")              = 1e-6,
+                  py::arg("plus_one")         = false);
+
+    rtp_ops_m.def("splitk_repack_ue8m0_scales",
+                  &rtp_llm::splitk_repack_ue8m0_scales_cuda,
+                  "Repack UE8M0 col-major activation scales for DeepGEMM split-K fp8_einsum",
+                  py::arg("x_scales"),
+                  py::arg("split_k"),
+                  py::arg("num_groups_total"));
+
+    rtp_ops_m.def("splitk_bf16_reduce",
+                  &rtp_llm::splitk_bf16_reduce_cuda,
+                  "Vectorized FP32-accumulated BF16 reduction over split-K GEMM partials",
+                  py::arg("partials"),
+                  py::arg("bias") = py::none());
+
+    rtp_ops_m.def("causal_conv1d_silu_scatter_l2norm",
+                  &rtp_llm::causal_conv1d_silu_scatter_l2norm_cuda,
+                  "Single-pass fused prefill causal_conv1d + SiLU + Q/K/V scatter + Q/K L2Norm",
+                  py::arg("x"),
+                  py::arg("weight"),
+                  py::arg("bias")               = py::none(),
+                  py::arg("conv_states")        = py::none(),
+                  py::arg("query_start_loc"),
+                  py::arg("block_map")          = py::none(),
+                  py::arg("prefix_lengths")     = py::none(),
+                  py::arg("seq_size_per_block") = 0,
+                  py::arg("num_k_heads"),
+                  py::arg("num_v_heads"),
+                  py::arg("head_k_dim"),
+                  py::arg("head_v_dim"),
+                  py::arg("eps")                = 1e-6);
+
+    rtp_ops_m.def("gdn_fused_recurrent_norm_quant",
+                  &rtp_llm::gdn_fused_recurrent_norm_quant_cuda,
+                  "Cooperative 16-warp GDN decode recurrence + gated RMSNorm + optional UE8M0 quant",
+                  py::arg("q"),
+                  py::arg("k"),
+                  py::arg("v"),
+                  py::arg("z"),
+                  py::arg("a"),
+                  py::arg("b"),
+                  py::arg("a_log"),
+                  py::arg("dt_bias"),
+                  py::arg("ssm_states"),
+                  py::arg("block_map"),
+                  py::arg("sequence_lengths"),
+                  py::arg("norm_weight"),
+                  py::arg("seq_size_per_block"),
+                  py::arg("scale")              = 0.0,
+                  py::arg("norm_eps")           = 1e-6,
+                  py::arg("is_sigmoid")         = false,
+                  py::arg("output_ue8m0")       = true,
+                  py::arg("use_qk_l2norm")      = true,
+                  py::arg("defer_state_commit") = false,
+                  py::arg("stash_k")            = py::none(),
+                  py::arg("stash_v")            = py::none(),
+                  py::arg("stash_exp_g")        = py::none(),
+                  py::arg("stash_beta")         = py::none());
 
     registerBaseCudaBindings(rtp_ops_m);
     registerAttnOpBindings(rtp_ops_m);

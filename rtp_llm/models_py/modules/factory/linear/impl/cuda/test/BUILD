@@ -59,3 +59,12 @@ py_test(
     tags = ["SM100_ARM_CU13"],
     exec_properties = {"gpu": "SM100_ARM_CU13"},
 )
+
+py_test(
+    name = "fp4_gemm_linear_sm103_test",
+    srcs = ["fp4_gemm_linear_test.py"],
+    main = "fp4_gemm_linear_test.py",
+    deps = py_test_deps,
+    tags = ["SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13"},
+)

@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <numeric>
 #include <string>
 
@@ -65,7 +67,57 @@ torch::Tensor reorderCacheRows(const torch::Tensor& tensor, const std::vector<in
     if (rows.size() <= 1) {
         return tensor;
     }
-    auto result = tensor.index_select(0, torch::tensor(rows, torch::kInt64).to(tensor.device()));
+    bool is_identity = true;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] != static_cast<int64_t>(i)) {
+            is_identity = false;
+            break;
+        }
+    }
+    if (is_identity) {
+        return tensor;
+    }
+    torch::Tensor idx;
+    if (tensor.is_cuda()) {
+        struct CacheKey {
+            c10::DeviceIndex     device_index;
+            std::vector<int64_t> order;
+            bool                 operator<(const CacheKey& other) const {
+                if (device_index != other.device_index) {
+                    return device_index < other.device_index;
+                }
+                return order < other.order;
+            }
+        };
+        static std::mutex cache_mu;
+        static auto*      cuda_idx_cache = new std::map<CacheKey, torch::Tensor>();
+        const CacheKey    key{tensor.device().index(), rows};
+        {
+            std::lock_guard<std::mutex> lock(cache_mu);
+            const auto                  it = cuda_idx_cache->find(key);
+            if (it != cuda_idx_cache->end()) {
+                idx = it->second;
+            }
+        }
+        if (!idx.defined()) {
+            // Build and upload synchronously on first miss so the cached index tensor
+            // is immediately safe to consume from any subsequent CUDA stream.
+            auto cpu_idx = torch::empty({static_cast<int64_t>(rows.size())},
+                                        torch::TensorOptions().dtype(torch::kInt64).device(torch::kCPU));
+            std::memcpy(cpu_idx.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
+            auto new_idx = cpu_idx.to(tensor.device(), /*non_blocking=*/false).contiguous();
+            std::lock_guard<std::mutex> lock(cache_mu);
+            auto [it, inserted] = cuda_idx_cache->emplace(key, std::move(new_idx));
+            (void)inserted;
+            idx = it->second;
+        }
+    } else {
+        auto cpu_idx = torch::empty({static_cast<int64_t>(rows.size())},
+                                    torch::TensorOptions().dtype(torch::kInt64).device(tensor.device()));
+        std::memcpy(cpu_idx.data_ptr<int64_t>(), rows.data(), rows.size() * sizeof(int64_t));
+        idx = std::move(cpu_idx);
+    }
+    auto result = tensor.index_select(0, idx);
     return tensor.is_pinned() && !result.is_pinned() ? result.pin_memory() : result;
 }
 
@@ -87,6 +139,16 @@ torch::Tensor reorderCacheCopyRows(const torch::Tensor& mapping, const std::vect
     RTP_LLM_CHECK_WITH_INFO(
         torch::logical_and(source_rows.ge(0), source_rows.lt(static_cast<int64_t>(rows.size()))).all().item<bool>(),
         "cache copy payload row is out of range");
+    bool is_identity = true;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] != static_cast<int64_t>(i)) {
+            is_identity = false;
+            break;
+        }
+    }
+    if (is_identity) {
+        return mapping;
+    }
     const auto row_map = torch::tensor(rows, torch::TensorOptions().dtype(torch::kInt64).device(mapping.device()));
     auto       result  = mapping.clone();
     result.select(1, 0).copy_(row_map.index_select(0, source_rows).to(torch::kInt32));
@@ -208,6 +270,7 @@ GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs) {
     encode_flag(inputs.is_middle_chunk_only, GptModelInputControlFlag::kControlMiddleChunkOnly);
     encode_flag(inputs.is_target_verify, GptModelInputControlFlag::kControlTargetVerify);
     encode_flag(inputs.is_draft_extend, GptModelInputControlFlag::kControlDraftExtend);
+    encode_flag(inputs.prefer_distributed_argmax, GptModelInputControlFlag::kControlPreferDistributedArgmax);
     encode_flag(inputs.pd_separation, GptModelInputControlFlag::kControlPdSeparation);
     encode_flag(inputs.use_opaque_kv_cache_store, GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     shape_hints[GptModelInputIndex::modelControlFlags]     = static_cast<int64_t>(control_flags);
@@ -373,6 +436,7 @@ void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallel
     inputs.is_middle_chunk_only      = has_flag(GptModelInputControlFlag::kControlMiddleChunkOnly);
     inputs.is_target_verify          = has_flag(GptModelInputControlFlag::kControlTargetVerify);
     inputs.is_draft_extend           = has_flag(GptModelInputControlFlag::kControlDraftExtend);
+    inputs.prefer_distributed_argmax = has_flag(GptModelInputControlFlag::kControlPreferDistributedArgmax);
     inputs.pd_separation             = has_flag(GptModelInputControlFlag::kControlPdSeparation);
     inputs.use_opaque_kv_cache_store = has_flag(GptModelInputControlFlag::kControlOpaqueKvCacheStore);
     inputs.kv_block_stride_bytes =

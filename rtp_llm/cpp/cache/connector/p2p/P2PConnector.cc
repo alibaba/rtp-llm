@@ -2,6 +2,7 @@
 #include <limits>
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnector.h"
 
+#include "rtp_llm/cpp/cache/connector/Meta.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorDecode.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PConnectorPrefill.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
@@ -37,8 +38,9 @@ bool P2PConnector::init() {
         RTP_LLM_LOG_ERROR("init failed: p2p_cancel_broadcast_timeout_ms must be positive");
         return false;
     }
-    if (config_.role_type == RoleType::DECODE && scheduler.p2p_lease_query_timeout_ms <= 0) {
-        RTP_LLM_LOG_ERROR("init failed: p2p_lease_query_timeout_ms must be positive on Decode");
+    if ((config_.role_type == RoleType::DECODE || config_.role_type == RoleType::PDFUSION)
+        && scheduler.p2p_lease_query_timeout_ms <= 0) {
+        RTP_LLM_LOG_ERROR("init failed: p2p_lease_query_timeout_ms must be positive on Decode/PDFusion");
         return false;
     }
     if (config_.role_type == RoleType::PREFILL) {
@@ -59,9 +61,61 @@ bool P2PConnector::init() {
         return true;
     }
 
+    if (config_.role_type == RoleType::PDFUSION) {
+        prefill_ = std::make_unique<P2PConnectorPrefill>(config_, layer_block_converter_, metrics_reporter_);
+        if (!prefill_->init()) {
+            RTP_LLM_LOG_ERROR("init failed: pdfusion exporter (prefill) connector init failed");
+            prefill_.reset();
+            return false;
+        }
+        decode_ = std::make_unique<P2PConnectorDecode>(config_, layer_block_converter_, metrics_reporter_);
+        if (!decode_->init()) {
+            RTP_LLM_LOG_ERROR("init failed: pdfusion puller (decode) connector init failed");
+            decode_.reset();
+            prefill_.reset();
+            return false;
+        }
+        return true;
+    }
+
     RTP_LLM_LOG_ERROR("init failed: unsupported role type %d", config_.role_type);
     return false;
 }
+
+namespace {
+
+class MigrationPullMeta final: public Meta {
+public:
+    MigrationPullMeta(std::string unique_key, P2PRoutingContext routing):
+        unique_key_(std::move(unique_key)), trace_id_("migrate_" + unique_key_), routing_(std::move(routing)) {}
+
+    bool enableMemoryCache() const override {
+        return false;
+    }
+    bool enableRemoteCache() const override {
+        return false;
+    }
+    const std::string& trace_id() const override {
+        return trace_id_;
+    }
+    const std::string& unique_id() const override {
+        return unique_key_;
+    }
+    const std::vector<int64_t>& tokens() const override {
+        static const std::vector<int64_t> kEmpty;
+        return kEmpty;
+    }
+    std::optional<P2PRoutingContext> p2pRouting() const override {
+        return routing_;
+    }
+
+private:
+    std::string       unique_key_;
+    std::string       trace_id_;
+    P2PRoutingContext routing_;
+};
+
+}  // namespace
 
 std::shared_ptr<P2PConnectorResourceStore> P2PConnector::streamStore() const {
     return prefill_ ? prefill_->resourceStore() : nullptr;
@@ -71,6 +125,15 @@ std::shared_ptr<AsyncContext> P2PConnector::asyncRead(const KVCacheResourcePtr& 
                                                       const std::shared_ptr<Meta>& meta,
                                                       int                          start_read_block_index,
                                                       int                          read_block_num) {
+    if (config_.role_type == RoleType::PDFUSION) {
+        const auto routing = meta ? meta->p2pRouting() : std::nullopt;
+        if (routing && !routing->prefill_addr.first.empty() && decode_) {
+            return decode_->read(resource, meta, start_read_block_index, read_block_num);
+        }
+        if (prefill_) {
+            return prefill_->registerResource(resource, meta);
+        }
+    }
     if (prefill_) {
         return prefill_->registerResource(resource, meta);
     }
@@ -79,6 +142,59 @@ std::shared_ptr<AsyncContext> P2PConnector::asyncRead(const KVCacheResourcePtr& 
     }
     RTP_LLM_LOG_WARNING("asyncRead failed, connector not initialized");
     return nullptr;
+}
+
+std::shared_ptr<AsyncContext> P2PConnector::publishResource(const KVCacheResourcePtr&    resource,
+                                                            const std::shared_ptr<Meta>& meta) {
+    if (!prefill_) {
+        RTP_LLM_LOG_WARNING("publishResource failed, exporter (prefill_) is not initialized");
+        return nullptr;
+    }
+    return prefill_->registerResource(resource, meta);
+}
+
+std::shared_ptr<AsyncContext> P2PConnector::publishCachedResource(const KVCacheResourcePtr&          resource,
+                                                                  const std::shared_ptr<Meta>&       meta,
+                                                                  const std::shared_ptr<c10::Event>& ready_event) {
+    if (!prefill_) {
+        RTP_LLM_LOG_WARNING("publishCachedResource failed, exporter (prefill_) is not initialized");
+        return nullptr;
+    }
+    return prefill_->publishCachedResource(resource, meta, ready_event);
+}
+
+std::shared_ptr<AsyncContext> P2PConnector::pullCachedBlocks(const PullCachedBlocksRequest& request) {
+    if (!decode_) {
+        RTP_LLM_LOG_WARNING("pullCachedBlocks failed, puller (decode_) is not initialized");
+        return nullptr;
+    }
+    if (!request.resource) {
+        RTP_LLM_LOG_WARNING("pullCachedBlocks failed, resource is null");
+        return nullptr;
+    }
+    if (request.meta) {
+        return decode_->read(request.resource, request.meta, request.start_block_index, request.block_num);
+    }
+    if (request.unique_key.empty() || request.peer_ip.empty() || request.peer_rpc_port == 0) {
+        RTP_LLM_LOG_WARNING("pullCachedBlocks failed, invalid unique_key or peer endpoint (%s:%u)",
+                            request.peer_ip.c_str(),
+                            request.peer_rpc_port);
+        return nullptr;
+    }
+    Meta::P2PRoutingContext routing;
+    routing.request_id           = request.request_id;
+    routing.unique_key           = request.unique_key;
+    routing.deadline_ms          = request.deadline_ms > 0 ?
+                                       request.deadline_ms :
+                                       currentTimeMs() + config_.scheduler_config.load_cache_timeout_ms;
+    routing.prefill_addr         = {request.peer_ip, request.peer_rpc_port};
+    routing.prefill_tp_size      = request.peer_tp_size;
+    routing.prefill_cp_size      = request.peer_cp_size;
+    routing.decode_needs_compute = request.decode_needs_compute;
+    routing.require_first_token  = request.require_first_token;
+    routing.peer_role            = request.peer_role;
+    auto pull_meta               = std::make_shared<MigrationPullMeta>(request.unique_key, std::move(routing));
+    return decode_->read(request.resource, pull_meta, request.start_block_index, request.block_num);
 }
 
 void P2PConnector::cancelRead(const std::shared_ptr<AsyncContext>& context) {

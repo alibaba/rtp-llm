@@ -66,7 +66,9 @@ public:
     absl::Status         waitForAllocatorLoad();
     // Empty while pending; a terminal status preserves retryable materialization failures.
     std::optional<absl::Status> pollAllocatorLoad();
-    absl::Status                           incrKVBlock(int seq_len_override = -1, bool preserve_inflight = false);
+    absl::Status                           incrKVBlock(int  seq_len_override             = -1,
+                                                       bool preserve_inflight            = false,
+                                                       bool enable_remove_skipped_blocks = true);
     void                                   publishPrefillCache(int processed_length);
     std::shared_ptr<LinearReplayLease>     linearReplayLease() const {
         return linear_replay_.lease;

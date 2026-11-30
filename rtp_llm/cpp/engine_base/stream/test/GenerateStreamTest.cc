@@ -101,15 +101,17 @@ public:
     }
 
     GenerateStreamPtr createChunkedContextStream(const std::vector<int>& input_ids,
-                                                 RoleType                role_type  = RoleType::PREFILL,
-                                                 int64_t                 chunk_size = 8,
-                                                 ChunkedInputConfigurer  configure  = nullptr) {
+                                                 RoleType                role_type         = RoleType::PREFILL,
+                                                 int64_t                 chunk_size        = 8,
+                                                 ChunkedInputConfigurer  configure         = nullptr,
+                                                 bool                    enable_prefill_cp = false) {
         RuntimeConfig runtime_config                            = runtime_config_;
         runtime_config.fifo_scheduler_config.prefill_chunk_size = chunk_size;
 
         ResourceContext resource_context;
-        resource_context.cache_manager = std::make_shared<KVCacheManager>(init_config());
-        resource_context.role_type     = role_type;
+        resource_context.cache_manager     = std::make_shared<KVCacheManager>(init_config());
+        resource_context.role_type         = role_type;
+        resource_context.enable_prefill_cp = enable_prefill_cp;
         return createContextStreamImpl(input_ids, runtime_config, resource_context, configure);
     }
 
@@ -2674,10 +2676,6 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         {"return_all_probs",
          [](GenerateInput&, GenerateConfig& config) { config.return_all_probs = ReturnAllProbsMode::DEFAULT; }},
         {"custom_output", [](GenerateInput& input, GenerateConfig&) { input.custom_output_token_position = 3; }},
-        {"multimodal",
-         [](GenerateInput& input, GenerateConfig&) {
-             input.multimodal_features = std::vector<torch::Tensor>{torch::Tensor()};
-         }},
     };
     for (const auto& test_case : rejection_cases) {
         SCOPED_TRACE(test_case.name);
@@ -2686,6 +2684,19 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         EXPECT_FALSE(stream->chunkedPrefillEnabled());
         EXPECT_EQ(stream->stopReason(), "chunked prefill incompatible: " + std::string(test_case.name));
     }
+
+    auto mm_configurer = [](GenerateInput& input, GenerateConfig&) {
+        input.multimodal_features = std::vector<torch::Tensor>{torch::Tensor()};
+    };
+    auto mm_chunked_stream =
+        builder.createChunkedContextStream(input_ids, RoleType::PREFILL, /*chunk_size=*/8, mm_configurer);
+    ASSERT_TRUE(mm_chunked_stream->chunkedPrefillEnabled());
+    ASSERT_FALSE(mm_chunked_stream->hasError());
+
+    auto cp_mm_stream = builder.createChunkedContextStream(
+        input_ids, RoleType::PREFILL, /*chunk_size=*/8, mm_configurer, /*enable_prefill_cp=*/true);
+    EXPECT_FALSE(cp_mm_stream->chunkedPrefillEnabled());
+    EXPECT_EQ(cp_mm_stream->stopReason(), "chunked prefill incompatible: prefill_cp_multimodal");
 
     auto non_chunked_force_batch_stream = builder.createChunkedContextStream(input_ids,
                                                                              RoleType::PREFILL,
@@ -2920,4 +2931,80 @@ TEST_F(GenerateStreamTest, importedPrefillMetricsAddToLocalCountersBeforeFirstOu
     EXPECT_EQ(stream->frontendContextExecuteTimeWithCacheUs(), 30);
 }
 
+TEST_F(GenerateStreamTest, ChunkedTextTokensMaskAndBoundaryRespectChunkWindow) {
+    ModelConfig     model_config;
+    RuntimeConfig   runtime_config;
+    ResourceContext resource_context;
+    model_config.max_seq_len = 2048;
+    model_config.vocab_size  = 1024;
+
+    // 1. Missing text_tokens_mask safely yields empty vector and text boundary sentinel (1).
+    {
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, runtime_config, resource_context, nullptr);
+        stream->setChunkSize(2);
+        markRunning(stream);
+        EXPECT_TRUE(stream->textTokensMask().empty());
+        EXPECT_EQ(stream->nextChunkBoundaryTextTokenMask(), 1);
+    }
+
+    // 2. Active chunk window slices text_tokens_mask without overrunning and reads boundary mask at prefix + context.
+    {
+        auto input                 = std::make_shared<GenerateInput>();
+        input->input_ids           = torch::tensor({10, 11, -1, -1, -1, 15, 16, -1, -1, 19}, torch::kInt32);
+        input->generate_config     = std::make_shared<GenerateConfig>();
+        input->text_tokens_mask    = torch::tensor({1, 1, 0, 0, 0, 1, 1, 0, 0, 1}, torch::kInt32);
+        input->multimodal_features = std::vector<torch::Tensor>{
+            torch::zeros({3, 2}, torch::kFloat32),
+            torch::zeros({2, 2}, torch::kFloat32),
+        };
+        input->mm_locs = torch::tensor({2, 7}, torch::kInt32);
+
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, runtime_config, resource_context, nullptr);
+        stream->setChunkSize(4);
+        markRunning(stream);
+
+        // Chunk 0: [0, 4), boundary at index 4 (image token -> 0).
+        EXPECT_EQ(stream->textTokensMask(), (std::vector<int>{1, 1, 0, 0}));
+        EXPECT_EQ(stream->nextChunkBoundaryTextTokenMask(), 0);
+
+        // Chunk 1: [4, 8), boundary at index 8 (image token -> 0).
+        stream->advanceChunk();
+        EXPECT_EQ(stream->textTokensMask(), (std::vector<int>{0, 1, 1, 0}));
+        EXPECT_EQ(stream->nextChunkBoundaryTextTokenMask(), 0);
+
+        // Final chunk: [8, 10), boundary at index 10 == numel() -> falls back to 1.
+        stream->advanceChunk();
+        EXPECT_EQ(stream->textTokensMask(), (std::vector<int>{0, 1}));
+        EXPECT_EQ(stream->nextChunkBoundaryTextTokenMask(), 1);
+    }
+
+    // 3. Non-contiguous mask, shorter mask clamping, text boundary (1), and out-of-range reuse stay in bounds.
+    {
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::tensor({1, -1, 2, -1, 3, 4}, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        // Strided slice yields non-contiguous int32 view of length 5: {1, 0, 1, 0, 1}.
+        input->text_tokens_mask = torch::tensor({1, 9, 0, 9, 1, 9, 0, 9, 1, 9}, torch::kInt32).slice(0, 0, 10, 2);
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, runtime_config, resource_context, nullptr);
+        stream->setChunkSize(2);
+        markRunning(stream);
+
+        EXPECT_EQ(stream->textTokensMask(), (std::vector<int>{1, 0}));
+        EXPECT_EQ(stream->nextChunkBoundaryTextTokenMask(), 1);
+
+        stream->setReuseLength(4);
+        EXPECT_EQ(stream->textTokensMask(), (std::vector<int>{1}));
+        EXPECT_EQ(stream->nextChunkBoundaryTextTokenMask(), 1);
+
+        stream->setReuseLength(10);
+        EXPECT_TRUE(stream->textTokensMask().empty());
+        EXPECT_EQ(stream->nextChunkBoundaryTextTokenMask(), 1);
+    }
+}
 }  // namespace rtp_llm

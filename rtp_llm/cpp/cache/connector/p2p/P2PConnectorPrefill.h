@@ -36,6 +36,11 @@ public:
     std::shared_ptr<AsyncContext> registerResource(const KVCacheResourcePtr&    resource,
                                                    const std::shared_ptr<Meta>& meta);
 
+    /// Publish all resident KV + Linear layers in `resource` (e.g., for PDFUSION live/prefix migration).
+    std::shared_ptr<AsyncContext> publishCachedResource(const KVCacheResourcePtr&            resource,
+                                                        const std::shared_ptr<Meta>&         meta,
+                                                        const std::shared_ptr<c10::Event>&   ready_event = nullptr);
+
     void finishP2PPublication(int64_t request_id, int64_t deadline_ms, int64_t clock_offset_ms);
     bool rejectLayer(int64_t request_id, int64_t deadline_ms, int64_t clock_offset_ms, const ErrorInfo& error);
     bool writeByLayerTag(int                                layer_id,
@@ -74,6 +79,15 @@ public:
     }
 
 private:
+    bool writeCachedLayerTag(int                                layer_id,
+                             const std::string&                 tag,
+                             const KVCacheResourcePtr&          resource,
+                             int64_t                            request_id,
+                             const std::shared_ptr<c10::Event>& event,
+                             int64_t                            deadline_ms,
+                             int64_t                            deadline_clock_offset_ms,
+                             int                                  chunk_id = 0);
+
     grpc::Status waitForResourceEntry(const std::string&                          unique_key,
                                       int64_t                                     request_deadline_ms,
                                       int64_t                                     transfer_deadline_ms,
@@ -84,7 +98,8 @@ private:
     void waitPrefillPayloadAndFillResponse(const std::shared_ptr<P2PConnectorResourceEntry>& resource_entry,
                                            P2PConnectorStartLoadResponsePB&                  response,
                                            std::function<bool()>                             is_cancelled,
-                                           P2PConnectorMetricsCollector&                     collector);
+                                           P2PConnectorMetricsCollector&                     collector,
+                                           bool                                              allow_missing_first_token = false);
 
 
 private:

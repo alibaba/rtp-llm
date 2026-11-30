@@ -1,6 +1,8 @@
 import asyncio
 import unittest
 from dataclasses import dataclass, field
+
+import torch
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -18,6 +20,7 @@ from rtp_llm.server.backend_rpc_server_visitor import (
     get_role_names,
 )
 from rtp_llm.server.cache_key_routing import route_cache_keys_for_page_rr
+from rtp_llm.server.host_service import HostService, HostServiceArgs
 from rtp_llm.server.master_client import FlexlbResponse
 from rtp_llm.telemetry import attributes as trace_attrs
 from rtp_llm.utils.base_model_datatypes import AuxInfo, GenerateOutput, GenerateOutputs
@@ -1706,6 +1709,240 @@ class MixedFrontendBatchTest(unittest.IsolatedAsyncioTestCase):
         visitor.model_rpc_client.batch_enqueue.assert_any_await([inputs[0], inputs[2]])
         visitor.model_rpc_client.batch_enqueue.assert_any_await([inputs[1]])
         self.assertEqual(visitor.model_rpc_client.batch_enqueue.await_count, 2)
+
+
+class BackendRPCServerVisitorStickyDecodeRoutingTest(unittest.IsolatedAsyncioTestCase):
+    def _make_visitor(self):
+        host_service = HostService(
+            HostServiceArgs(
+                decode_domain="127.0.0.1:29100,127.0.0.1:29200", use_local=True
+            )
+        )
+        visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor.host_service = host_service
+        visitor.backend_role_list = [RoleType.DECODE]
+        return visitor
+
+    @staticmethod
+    def _chosen_port(input):
+        decode_addrs = [
+            addr for addr in input.generate_config.role_addrs if addr.role == RoleType.DECODE
+        ]
+        return decode_addrs
+
+    async def test_long_prefix_routes_stickily_across_growing_suffixes(self):
+        visitor = self._make_visitor()
+        prefix = torch.arange(100, 2148, dtype=torch.int32)
+        self.assertEqual(prefix.numel(), 2048)
+
+        with patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+            pinned = None
+            for length in (2048, 4096, 16384, 65536):
+                token_ids = torch.cat([prefix, torch.arange(length - 2048, dtype=torch.int32)])
+                inp = _FakeInput(token_ids=token_ids)
+                await visitor.get_domain_route_addrs(inp)
+                decode_addrs = self._chosen_port(inp)
+                self.assertEqual(len(decode_addrs), 1)
+                addr = decode_addrs[0]
+                self.assertIsInstance(addr, RoleAddr)
+                self.assertEqual(addr.role, RoleType.DECODE)
+                self.assertIn(addr.http_port, (29100, 29200))
+                self.assertEqual(addr.ip, "127.0.0.1")
+                key = (addr.ip, addr.http_port)
+                if pinned is None:
+                    pinned = key
+                self.assertEqual(key, pinned)
+
+            # (1, L) 2D tensor shape routes identically (sticky on the same port).
+            token_ids_2d = torch.cat(
+                [prefix, torch.arange(4096 - 2048, dtype=torch.int32)]
+            ).unsqueeze(0)
+            self.assertEqual(tuple(token_ids_2d.shape), (1, 4096))
+            inp = _FakeInput(token_ids=token_ids_2d)
+            await visitor.get_domain_route_addrs(inp)
+            decode_addrs = self._chosen_port(inp)
+            self.assertEqual(len(decode_addrs), 1)
+            self.assertEqual(
+                (decode_addrs[0].ip, decode_addrs[0].http_port), pinned
+            )
+
+            # Distinct task prefixes spread across both decode backends, and each
+            # distinct prefix is pinned to a single port across repetitions.
+            ports_by_prefix = {}
+            for k in range(32):
+                token_ids = torch.full((2048,), k, dtype=torch.int32)
+                inp = _FakeInput(token_ids=token_ids)
+                await visitor.get_domain_route_addrs(inp)
+                decode_addrs = self._chosen_port(inp)
+                self.assertEqual(len(decode_addrs), 1)
+                port = decode_addrs[0].http_port
+                ports_by_prefix[k] = port
+
+                repeat_inp = _FakeInput(token_ids=torch.full((2048,), k, dtype=torch.int32))
+                await visitor.get_domain_route_addrs(repeat_inp)
+                repeat_addrs = self._chosen_port(repeat_inp)
+                self.assertEqual(len(repeat_addrs), 1)
+                self.assertEqual(repeat_addrs[0].http_port, port)
+
+            chosen_ports = set(ports_by_prefix.values())
+            self.assertEqual(chosen_ports, {29100, 29200})
+
+    async def test_short_prompt_uses_round_robin(self):
+        visitor = self._make_visitor()
+
+        with patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+            ports = []
+            for _ in range(4):
+                inp = _FakeInput(token_ids=torch.arange(64, dtype=torch.int32))
+                await visitor.get_domain_route_addrs(inp)
+                decode_addrs = self._chosen_port(inp)
+                self.assertEqual(len(decode_addrs), 1)
+                self.assertIn(decode_addrs[0].http_port, (29100, 29200))
+                ports.append(decode_addrs[0].http_port)
+
+        self.assertEqual(set(ports), {29100, 29200})
+        self.assertNotEqual(ports[0], ports[1])
+        self.assertEqual(ports[0], ports[2])
+
+    async def test_long_prefill_and_decode_route_stickily_with_4k_prefix(self):
+        host_service = HostService(
+            HostServiceArgs(
+                prefill_domain="127.0.0.1:34100,127.0.0.1:34200",
+                decode_domain="127.0.0.1:29100,127.0.0.1:29200",
+                use_local=True,
+            )
+        )
+        visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor.host_service = host_service
+        visitor.backend_role_list = [RoleType.PREFILL, RoleType.DECODE]
+
+        system_prefix = torch.arange(100, 2148, dtype=torch.int32)
+        with patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+            prefill_ports = set()
+            for task_id in range(32):
+                # Identical 2048-token system prompt + task-specific [2048:4096] tokens
+                task_tokens = torch.full((2048,), 5000 + task_id, dtype=torch.int32)
+                base_4k = torch.cat([system_prefix, task_tokens])
+                inp1 = _FakeInput(token_ids=base_4k)
+                await visitor.get_domain_route_addrs(inp1)
+                p1 = [a.http_port for a in inp1.generate_config.role_addrs if a.role == RoleType.PREFILL]
+                d1 = [a.http_port for a in inp1.generate_config.role_addrs if a.role == RoleType.DECODE]
+                self.assertEqual(len(p1), 1)
+                self.assertEqual(len(d1), 1)
+                prefill_ports.add(p1[0])
+
+                # Multi-turn growth must pin to the exact same P and D endpoints.
+                inp2 = _FakeInput(
+                    token_ids=torch.cat([base_4k, torch.arange(4096, dtype=torch.int32)])
+                )
+                await visitor.get_domain_route_addrs(inp2)
+                p2 = [a.http_port for a in inp2.generate_config.role_addrs if a.role == RoleType.PREFILL]
+                d2 = [a.http_port for a in inp2.generate_config.role_addrs if a.role == RoleType.DECODE]
+                self.assertEqual(p2, p1)
+                self.assertEqual(d2, d1)
+            self.assertEqual(prefill_ports, {34100, 34200})
+
+
+class DecodeLoadRebalanceTest(unittest.TestCase):
+    def _make_visitor(self, hosts=None):
+        visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        if hosts is None:
+            visitor.host_service = SimpleNamespace(role_vip_map={})
+        else:
+            decode_vip = SimpleNamespace(get_hosts=lambda: list(hosts))
+            visitor.host_service = SimpleNamespace(
+                role_vip_map={RoleType.DECODE: decode_vip}
+            )
+        return visitor
+
+    def test_acquire_and_release_decode_load_lifecycle(self):
+        visitor = self._make_visitor()
+
+        # Non-DECODE and missing ip/port are ignored cleanly.
+        non_decode = _FakeInput(prompt_length=128)
+        non_decode.generate_config.role_addrs = [
+            RoleAddr(role=RoleType.PREFILL, ip="10.0.0.1", grpc_port=34101, http_port=34100),
+            SimpleNamespace(role=RoleType.DECODE, ip=None, http_port=29100),
+            SimpleNamespace(role=RoleType.DECODE, ip="10.0.0.2", http_port=None),
+        ]
+        self.assertEqual(visitor._acquire_decode_load(non_decode), (None, 0))
+        visitor._release_decode_load(None, 0)
+
+        d1 = _FakeInput(prompt_length=1024)
+        d1.generate_config.role_addrs = [
+            RoleAddr(role=RoleType.PREFILL, ip="10.0.0.1", grpc_port=34101, http_port=34100),
+            RoleAddr(role=RoleType.DECODE, ip="10.0.0.2", grpc_port=29101, http_port=29100),
+        ]
+        d2 = _FakeInput(prompt_length=-5)
+        d2.generate_config.role_addrs = [
+            RoleAddr(role=RoleType.DECODE, ip="10.0.0.2", grpc_port=29101, http_port=29100),
+        ]
+
+        k1, t1 = visitor._acquire_decode_load(d1)
+        k2, t2 = visitor._acquire_decode_load(d2)
+        self.assertEqual((k1, t1), (("10.0.0.2", 29100), 1024))
+        self.assertEqual((k2, t2), (("10.0.0.2", 29100), 0))
+        self.assertEqual(visitor._decode_inflight[("10.0.0.2", 29100)], 2)
+        self.assertEqual(visitor._decode_inflight_tokens[("10.0.0.2", 29100)], 1024)
+
+        visitor._release_decode_load(k1, t1)
+        self.assertEqual(visitor._decode_inflight[("10.0.0.2", 29100)], 1)
+        self.assertNotIn(("10.0.0.2", 29100), visitor._decode_inflight_tokens)
+
+        visitor._release_decode_load(k2, t2)
+        self.assertNotIn(("10.0.0.2", 29100), visitor._decode_inflight)
+        self.assertNotIn(("10.0.0.2", 29100), visitor._decode_inflight_tokens)
+
+    def test_rebalance_decode_role_addr_gates_and_thresholds(self):
+        prefill_addr = RoleAddr(
+            role=RoleType.PREFILL, ip="10.0.0.1", grpc_port=34101, http_port=34100
+        )
+        home_decode = RoleAddr(
+            role=RoleType.DECODE, ip="10.0.0.2", grpc_port=29101, http_port=29100
+        )
+        addrs = [prefill_addr, home_decode]
+
+        # No decode VIP or <=1 hosts or empty inflight -> unchanged.
+        visitor_one_host = self._make_visitor(
+            hosts=[SimpleNamespace(ip="10.0.0.2", port=29100)]
+        )
+        visitor_one_host._decode_inflight = {("10.0.0.2", 29100): 5}
+        self.assertIs(visitor_one_host._rebalance_decode_role_addr(addrs), addrs)
+
+        hosts = [
+            SimpleNamespace(ip="10.0.0.2", port=29100),
+            SimpleNamespace(ip="10.0.0.3", port=29200),
+        ]
+        visitor = self._make_visitor(hosts=hosts)
+        self.assertIs(visitor._rebalance_decode_role_addr(addrs), addrs)
+
+        # Below thresholds (count diff == 1, token diff < 32768) -> stays on home host.
+        visitor._decode_inflight = {("10.0.0.2", 29100): 1}
+        visitor._decode_inflight_tokens = {("10.0.0.2", 29100): 32767}
+        self.assertIs(visitor._rebalance_decode_role_addr(addrs), addrs)
+
+        # Count skew >= 2 triggers rebalance to least-loaded decode host.
+        visitor._decode_inflight = {("10.0.0.2", 29100): 2}
+        visitor._decode_inflight_tokens = {("10.0.0.2", 29100): 100}
+        rebalanced = visitor._rebalance_decode_role_addr(addrs)
+        self.assertEqual(rebalanced[0], prefill_addr)
+        self.assertEqual(rebalanced[1].role, RoleType.DECODE)
+        self.assertEqual(rebalanced[1].ip, "10.0.0.3")
+        self.assertEqual(rebalanced[1].http_port, 29200)
+        self.assertEqual(rebalanced[1].grpc_port, 29201)
+
+        # Count diff == 1 and token skew >= 32768 also triggers rebalance.
+        visitor._decode_inflight = {
+            ("10.0.0.2", 29100): 2,
+            ("10.0.0.3", 29200): 1,
+        }
+        visitor._decode_inflight_tokens = {
+            ("10.0.0.2", 29100): 33000,
+            ("10.0.0.3", 29200): 232,
+        }
+        rebalanced_tok = visitor._rebalance_decode_role_addr(addrs)
+        self.assertEqual(rebalanced_tok[1].ip, "10.0.0.3")
+        self.assertEqual(rebalanced_tok[1].http_port, 29200)
 
 
 if __name__ == "__main__":

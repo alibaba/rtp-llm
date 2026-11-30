@@ -441,10 +441,14 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                               total_blocks,
                               tierName(target_tier));
             if (target_tier != Tier::NONE) {
-                InsertInfo insert_info{
-                    batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
+                InsertInfo insert_info{batch_kv_cache_resource_,
+                                       stream_->completeTokenIdsPtr(),
+                                       false,
+                                       target_tier,
+                                       stream_->streamId(),
+                                       stream_->inputLength()};
                 insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
-                size_t resident_prefix_length = 0;
+                size_t resident_prefix_length          = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }
         } else {
@@ -548,8 +552,11 @@ absl::Status StreamCacheResource::initKVBlock() {
         malloc_info.enable_cache_lookup = enableCacheLookup();
     }
     malloc_info.enable_remove_skipped_blocks = false;
-    malloc_info.enable_storage_backend     = !skip_remote_cache_;
-    malloc_info.pd_decode_linear_tail_only  = pd_decode_linear_tail_only_;
+    malloc_info.enable_storage_backend       = !skip_remote_cache_;
+    malloc_info.pd_decode_linear_tail_only   = pd_decode_linear_tail_only_;
+    if (malloc_info.reuse_cache) {
+        malloc_info.prompt_len = stream_->inputLength();
+    }
     malloc_info.max_chunk_tokens =
         stream_->chunkedPrefillEnabled() && stream_->isContextStream() ? stream_->maxChunkSize() : 0;
 
@@ -785,7 +792,9 @@ absl::Status StreamCacheResource::waitForAllocatorLoad() {
     return finalizeAllocatorLoad();
 }
 
-absl::Status StreamCacheResource::incrKVBlock(int seq_len_override, bool preserve_inflight) {
+absl::Status StreamCacheResource::incrKVBlock(int  seq_len_override,
+                                              bool preserve_inflight,
+                                              bool enable_remove_skipped_blocks) {
     RTP_LLM_PROFILE_FUNCTION();
     // TODO(xinfei.sxf) add reserver_blocks
     if (fake_inited_) {
@@ -810,13 +819,16 @@ absl::Status StreamCacheResource::incrKVBlock(int seq_len_override, bool preserv
     malloc_info.verbose                      = malloc_failed_times_ >= 10 ? malloc_failed_times_ % 100 == 0 : true;
     malloc_info.reuse_cache                  = reuseCache();
     malloc_info.enable_cache_lookup          = enableCacheLookup();
-    malloc_info.enable_remove_skipped_blocks = !stream_->isContextStream();
+    malloc_info.enable_remove_skipped_blocks = enable_remove_skipped_blocks && !stream_->isContextStream();
     malloc_info.preserve_inflight            = preserve_inflight;
     malloc_info.incr_seq_len_override        = seq_len_override;
     malloc_info.pd_decode_linear_tail_only   = pd_decode_linear_tail_only_;
     // One predicate with the estimators: only a request that actually owns the
     // committed-watermark retirement keeps its linear history across decode.
     malloc_info.linear_cache_policy = linearCachePolicy(std::max(1, batch_kv_cache_resource_->batchSize()));
+    if (malloc_info.reuse_cache) {
+        malloc_info.prompt_len = stream_->inputLength();
+    }
 
     auto result = resource_context_.cache_manager->malloc(malloc_info);
     if (!result.success) {

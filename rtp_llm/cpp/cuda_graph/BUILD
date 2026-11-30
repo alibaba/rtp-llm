@@ -104,6 +104,7 @@ cc_library(
         "@havenask//aios/kmonitor:kmonitor_client_cpp",
     ] + select({
         "//:using_cuda": [
+            "//rtp_llm/cpp/normal_engine:mtp_device_prepare_kernels",
             "//rtp_llm/models_py/bindings/cuda:cuda",
             "//rtp_llm/models_py/bindings/cuda/kernels:cuda_graph_prepare",
         ],

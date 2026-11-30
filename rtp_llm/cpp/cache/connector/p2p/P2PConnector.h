@@ -37,8 +37,29 @@ public:
     ~P2PConnector();
 
 public:
+    struct PullCachedBlocksRequest {
+        int64_t               request_id = 0;
+        std::string           unique_key;
+        std::string           peer_ip;
+        uint32_t              peer_rpc_port        = 0;
+        int                   peer_tp_size         = 1;
+        int                   peer_cp_size         = 1;
+        RoleType              peer_role            = RoleType::PDFUSION;
+        int64_t               deadline_ms          = 0;
+        int                   start_block_index    = 0;
+        int                   block_num            = -1;
+        bool                  require_first_token  = false;
+        bool                  decode_needs_compute = true;
+        KVCacheResourcePtr    resource;
+        std::shared_ptr<Meta> meta;
+    };
+
     bool init();
     void stop();
+
+    bool isBidirectional() const {
+        return prefill_ != nullptr && decode_ != nullptr;
+    }
 
     // Expose the Prefill resource store for integration and testing.
     std::shared_ptr<P2PConnectorResourceStore> streamStore() const;
@@ -48,6 +69,19 @@ public:
                                             const std::shared_ptr<Meta>& meta,
                                             int                          start_read_block_index,
                                             int                          read_block_num);
+
+    /// Publish request/prefix KV+Linear resource explicitly on the exporter side
+    /// (required when RoleType::PDFUSION acts as both exporter and puller).
+    std::shared_ptr<AsyncContext> publishResource(const KVCacheResourcePtr&    resource,
+                                                  const std::shared_ptr<Meta>& meta);
+
+    /// Publish resident KV+Linear layers + resource handle in one stateless call.
+    std::shared_ptr<AsyncContext> publishCachedResource(const KVCacheResourcePtr&          resource,
+                                                        const std::shared_ptr<Meta>&       meta,
+                                                        const std::shared_ptr<c10::Event>& ready_event = nullptr);
+
+    /// Stateless peer block pull for live/prefix Full KV + Linear tail migration.
+    std::shared_ptr<AsyncContext> pullCachedBlocks(const PullCachedBlocksRequest& request);
 
     void finishP2PPublication(int64_t request_id, int64_t deadline_ms, int64_t clock_offset_ms);
     bool rejectLayer(int64_t request_id, int64_t deadline_ms, int64_t clock_offset_ms, const ErrorInfo& error);

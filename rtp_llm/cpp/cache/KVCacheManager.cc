@@ -30,6 +30,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/plan/PipelineLayoutCodec.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/ShardLayoutFactory.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
+#include "rtp_llm/cpp/utils/HashUtil.h"
 #include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/metrics/RpcFailureMetrics.h"
@@ -276,6 +277,10 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
 }
 
 KVCacheManager::~KVCacheManager() {
+    // Wait for coordinator prefetch reaper and allocation waiters to finish before teardown.
+    if (coordinator_manager_) {
+        coordinator_manager_->stopPrefetchReaper();
+    }
     {
         std::lock_guard<std::mutex> lock(allocation_wait_state_->mutex);
         allocation_wait_state_->stopped.store(true, std::memory_order_release);
@@ -576,7 +581,17 @@ void KVCacheManager::reclaimLinearHistory(const BatchKVCacheResourcePtr& resourc
 void KVCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
     RTP_LLM_PROFILE_FUNCTION();
     const int64_t begin_time_us = metrics_reporter_ == nullptr ? 0 : currentTimeUs();
-    dropLastPartialBlock(insert_info.batch_kv_cache_resource);
+    if (insert_info.complete_token_ids != nullptr && insert_info.prompt_len >= 0) {
+        const int raw_seq_len      = insert_info.complete_token_ids->seqLength();
+        const int computed_seq_len = raw_seq_len > insert_info.prompt_len ? raw_seq_len - 1 : raw_seq_len;
+        updateCacheKeys(insert_info.batch_kv_cache_resource,
+                        insert_info.complete_token_ids,
+                        static_cast<int>(config_.seq_size_per_block),
+                        config_.cache_key_hash_seed,
+                        computed_seq_len);
+    } else {
+        dropLastPartialBlock(insert_info.batch_kv_cache_resource);
+    }
     coordinator_manager_->insertIntoCache(insert_info, resident_prefix_length);
     reportCacheOperation(metrics_reporter_, RtpLLMCacheOperationMetricsCollector::OpType::INSERT, begin_time_us);
 }
@@ -954,6 +969,44 @@ KVCacheInfo KVCacheManager::getKVCacheInfo(int64_t latest_version, bool need_cac
     info.available_kv_cache = capacity.available_tokens;
 
     return info;
+}
+
+CachePrefetchResult KVCacheManager::prefetchCache(const int32_t*         token_ids,
+                                                  size_t                 num_tokens,
+                                                  int64_t                ttl_ms,
+                                                  std::optional<int64_t> request_id) {
+    if (ttl_ms < 0) {
+        CachePrefetchResult invalid;
+        invalid.ok            = false;
+        invalid.invalid_arg   = true;
+        invalid.error_message = "ttl_ms must be non-negative";
+        return invalid;
+    }
+    if (!coordinator_manager_) {
+        CachePrefetchResult not_ready;
+        not_ready.ok            = false;
+        not_ready.error_message = "cache manager is not initialized";
+        return not_ready;
+    }
+
+    const size_t spb = std::max<size_t>(1, config_.seq_size_per_block);
+    const size_t reuse_unit_tokens =
+        (cp_slot_mapper_ && cp_slot_mapper_->isSharded()) ?
+            static_cast<size_t>(std::max(1, cp_slot_mapper_->reuseBlockTokens(config_))) :
+            spb;
+    const size_t aligned_tokens = (num_tokens / reuse_unit_tokens) * reuse_unit_tokens;
+    const size_t full_blocks    = aligned_tokens / spb;
+    CacheKeysType cache_keys;
+    if (token_ids != nullptr && full_blocks > 0) {
+        cache_keys.reserve(full_blocks);
+        int64_t rolling_hash = config_.cache_key_hash_seed;
+        for (size_t i = 0; i < full_blocks; ++i) {
+            const size_t pos = i * spb;
+            rolling_hash     = hashInt64Array(rolling_hash, token_ids + pos, token_ids + pos + spb);
+            cache_keys.push_back(rolling_hash);
+        }
+    }
+    return coordinator_manager_->prefetchAndPin(cache_keys, ttl_ms, request_id);
 }
 
 // 系统资源管理

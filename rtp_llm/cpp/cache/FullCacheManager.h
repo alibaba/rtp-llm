@@ -25,7 +25,10 @@ public:
                 int                      reserve_step         = 0,
                 std::vector<size_t>*     backfilled_positions = nullptr,
                 const RequiredPositions& required_positions   = {}) override;
-    void removeSkippedBlocks(BlockIds& block_ids, bool enable_reuse_cache = false, int reserve_step = 0) override;
+    void removeSkippedBlocks(BlockIds& block_ids,
+                             bool      enable_reuse_cache  = false,
+                             int       reserve_step        = 0,
+                             int       protected_block_pos = -1) override;
     int  needBlocksNum(int seq_len, int current_blocks = 0, int reserve_step = 0) const override;
     int            estimatePeakNeedBlocks(int                     seq_len,
                                           const BlockIndicesType& current_block_indices,

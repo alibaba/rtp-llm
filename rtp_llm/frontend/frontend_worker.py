@@ -137,6 +137,22 @@ class FrontendWorker:
         tokens = [self.pipeline.decode(id) for id in token_ids]
         return token_ids, tokens
 
+    async def prefetch_cache(
+        self,
+        token_ids: Any,
+        ttl_ms: int = 5000,
+        request_id: int = 0,
+        lora_id: str = "",
+        timeout_s: float = 2.0,
+    ) -> Dict[str, Any]:
+        return await self.backend_rpc_server_visitor.prefetch_cache(
+            token_ids=token_ids,
+            ttl_ms=ttl_ms,
+            request_id=request_id,
+            lora_id=lora_id,
+            timeout_s=timeout_s,
+        )
+
     async def batch_infer(
         self,
         prompts: List[str],

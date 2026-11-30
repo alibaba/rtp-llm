@@ -1509,17 +1509,37 @@ py::object makeNativeLmHead(py::object                   py_model,
                             std::optional<torch::Tensor> scales,
                             int                          tp_size,
                             int                          tp_rank,
-                            size_t                       vocab_size) {
+                            size_t                       vocab_size,
+                            bool                         emit_bf16_logits) {
     if (!isRuntimeInitialized()) {
         initRuntime(kernel.get_device());
     }
-    auto                weights = convertNativeLmHead(kernel, scales.value_or(torch::Tensor()), true);
+    std::unique_ptr<Weights> weights;
+    const bool               is_rowwise_fp8 = scales.has_value() && scales->defined()
+                                && kernel.scalar_type() == torch::kFloat8_e4m3fn && scales->dim() == 2
+                                && scales->size(0) == 1 && scales->size(1) == kernel.size(0);
+    const bool is_w4a8_mxfp4 = scales.has_value() && scales->defined() && kernel.scalar_type() == torch::kInt8
+                               && scales->dim() == 2 && scales->scalar_type() == torch::kInt32;
+    const int64_t hidden_width = is_w4a8_mxfp4 ? kernel.size(1) * 2 : kernel.size(1);
+    if (is_rowwise_fp8 || is_w4a8_mxfp4) {
+        // Bypass WeightsConverter's scalar-scale check to exercise rowwise FP8 and W4A8_MXFP4 LM heads.
+        weights        = convertNativeLmHead(torch::ones({kernel.size(0), hidden_width},
+                                                  kernel.options().dtype(torch::kBFloat16)),
+                                      torch::Tensor(),
+                                      true);
+        auto head      = std::make_shared<DenseWeights>(*weights->lm_head);
+        head->kernel   = kernel;
+        head->scales   = *scales;
+        weights->lm_head = head;
+    } else {
+        weights = convertNativeLmHead(kernel, scales.value_or(torch::Tensor()), true);
+    }
     GptModelDescription description;
     description.data_type                    = DataType::TYPE_BF16;
     description.norm_type                    = NormType::rmsnorm;
     description.attention_conf.head_num      = 1;
     description.attention_conf.kv_head_num   = 1;
-    description.attention_conf.size_per_head = kernel.size(1);
+    description.attention_conf.size_per_head = hidden_width;
     description.output_vocab_size            = vocab_size;
     description.output_vocab_padded_size     = kernel.size(0) * tp_size;
     GptModelInitParams params{*weights, description, std::nullopt};
@@ -1527,6 +1547,7 @@ py::object makeNativeLmHead(py::object                   py_model,
     params.parallelism_config.tp_size    = tp_size;
     params.parallelism_config.tp_rank    = tp_rank;
     params.parallelism_config.local_rank = kernel.get_device();
+    params.emit_bf16_logits              = emit_bf16_logits;
     auto model                           = std::make_shared<PyWrappedModel>(params, std::move(py_model));
     return py::cpp_function(
         [model](const torch::Tensor& hidden, const torch::Tensor& indexes, bool compact, bool need_all_logits) {
@@ -1607,10 +1628,11 @@ PYBIND11_MODULE(libth_pywrapped_model_cache_store_integration_test, m) {
           &rtp_llm::test::makeNativeLmHead,
           py::arg("py_model"),
           py::arg("kernel"),
-          py::arg("scales")     = torch::Tensor(),
-          py::arg("tp_size")    = 1,
-          py::arg("tp_rank")    = 0,
-          py::arg("vocab_size") = 0);
+          py::arg("scales")           = torch::Tensor(),
+          py::arg("tp_size")          = 1,
+          py::arg("tp_rank")          = 0,
+          py::arg("vocab_size")       = 0,
+          py::arg("emit_bf16_logits") = false);
     m.def(
         "convert_native_lm_head",
         [](torch::Tensor kernel, std::optional<torch::Tensor> scales, bool mixed_quantization) {

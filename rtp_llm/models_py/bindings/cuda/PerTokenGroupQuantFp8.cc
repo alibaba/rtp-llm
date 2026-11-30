@@ -14,6 +14,11 @@
 using namespace std;
 namespace th = torch;
 using namespace rtp_llm;
+namespace rtp_llm {
+std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m0_cuda(const at::Tensor& gate_up,
+                                                                                       double            eps);
+}  // namespace rtp_llm
+
 namespace torch_ext {
 
 void per_token_group_quant_int8(at::Tensor& input,
@@ -60,6 +65,11 @@ void per_token_group_quant_fp8_v2(at::Tensor&                         input,
                                       fuse_silu_and_mul,
                                       masked_m,
                                       preserve_silu_mul_rounding);
+}
+
+std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m0(const at::Tensor& gate_up,
+                                                                                  double            eps) {
+    return rtp_llm::fused_silu_mul_per_token_group_quant_fp8_ue8m0_cuda(gate_up, eps);
 }
 
 }  // namespace torch_ext

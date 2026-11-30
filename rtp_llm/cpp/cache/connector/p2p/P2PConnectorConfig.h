@@ -96,6 +96,8 @@ struct P2PConnectorWorkerConfig {
         config.p2p_prefill_sender_thread_count = cache_store_config.p2p_prefill_sender_thread_count;
         config.p2p_prefill_sender_queue_size   = cache_store_config.p2p_prefill_sender_queue_size;
         config.transfer_backend_config.cache_store_rdma_mode         = pd_sep_config.cache_store_rdma_mode;
+        config.transfer_backend_config.cache_store_cuda_ipc_mode =
+            pd_sep_config.cache_store_cuda_ipc_mode || cache_store_config.cache_store_cuda_ipc_mode;
         config.transfer_backend_config.messager_io_thread_count      = cache_store_config.messager_io_thread_count;
         config.transfer_backend_config.messager_worker_thread_count  = cache_store_config.messager_worker_thread_count;
         config.transfer_backend_config.rdma_max_block_pairs_per_connection =

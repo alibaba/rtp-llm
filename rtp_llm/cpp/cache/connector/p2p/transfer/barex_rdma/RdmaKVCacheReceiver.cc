@@ -41,6 +41,12 @@ bool RdmaKVCacheReceiver::startTcpServer(uint32_t listen_port,
         RTP_LLM_LOG_WARNING("register rdma transfer service failed");
         return false;
     }
+    for (RPCService* service : extra_services_) {
+        if (service != nullptr && !tcp_server_->registerService(service)) {
+            RTP_LLM_LOG_WARNING("register extra transfer service failed");
+            return false;
+        }
+    }
     if (!tcp_server_->start()) {
         RTP_LLM_LOG_WARNING("start tcp server failed");
         return false;

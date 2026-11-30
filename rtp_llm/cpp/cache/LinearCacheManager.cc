@@ -15,7 +15,8 @@ int estimatePeakFromSlotCosts(std::vector<int> block_costs,
                               int              first_decode_tail_start,
                               int              final_slots,
                               int              new_slot_cost,
-                              int              retained_tail_blocks) {
+                              int              retained_tail_blocks,
+                              int              protected_block_pos = -1) {
     int physical_blocks = std::accumulate(block_costs.begin(), block_costs.end(), 0);
     int peak_blocks     = physical_blocks;
     for (int slot = first_decode_tail_start; slot < std::min(first_decode_slots, static_cast<int>(block_costs.size()));
@@ -35,6 +36,10 @@ int estimatePeakFromSlotCosts(std::vector<int> block_costs,
         const size_t tail_start =
             block_costs.size() - std::min(static_cast<size_t>(retained_tail_blocks), block_costs.size());
         while (next_to_release < tail_start) {
+            if (static_cast<int>(next_to_release) == protected_block_pos) {
+                ++next_to_release;
+                continue;
+            }
             physical_blocks -= block_costs[next_to_release];
             block_costs[next_to_release++] = 0;
         }
@@ -71,7 +76,13 @@ void LinearCacheManager::releaseRequestStateToDecodeTail(BlockIds& block_ids, in
 }
 
 int LinearCacheManager::retainedDecodeBlocks(int reserve_step) const {
-    return std::max(2, static_cast<int>(activeTailBlocks())) + reserve_step;
+    const int base_tail = std::max(2, static_cast<int>(activeTailBlocks()));
+    if (!defer_state_commit_) {
+        return base_tail + reserve_step;
+    }
+    const int block_size = seqSizePerBlock();
+    const int extra_span = reserve_step > 0 ? (reserve_step + block_size - 1) / block_size : 0;
+    return base_tail + extra_span;
 }
 
 void LinearCacheManager::filterValidBlocks(const BlockIndicesType& in, BlockIndicesType& out) const {
@@ -85,8 +96,11 @@ void LinearCacheManager::filterValidBlocks(const BlockIndicesType& in, BlockIndi
 }
 
 int LinearCacheManager::needBlocksNum(int seq_len, int current_blocks, int reserve_step) const {
-    int       extra_blocks = reserve_step ? reserve_step - 1 : 0;
-    const int block_size   = seqSizePerBlock();
+    const int block_size = seqSizePerBlock();
+    if (defer_state_commit_) {
+        return std::max((seq_len + reserve_step + block_size - 1) / block_size - current_blocks, 0);
+    }
+    int extra_blocks = reserve_step ? reserve_step - 1 : 0;
     return std::max((seq_len + block_size - 1) / block_size + extra_blocks - current_blocks, 0);
 }
 
@@ -110,9 +124,23 @@ size_t LinearCacheManager::historyReclaimEnd(int committed_tokens) const {
 
 bool LinearCacheManager::shouldMaterializeBlock(int pos, int seq_len, int reserve_step, bool enable_reuse_cache) const {
     (void)reserve_step;
-    const int tail_blocks = prefillTailBlocks(tail_blocks_, enable_reuse_cache);
     const int total_slots = needBlocksNum(seq_len, 0);
-    return pos >= total_slots - std::min(tail_blocks, total_slots) && pos < total_slots;
+    if (pos < 0 || pos >= total_slots) {
+        return false;
+    }
+    const int active_tail = static_cast<int>(std::max<size_t>(1, activeTailBlocks()));
+    if (pos >= total_slots - std::min(active_tail, total_slots)) {
+        return true;
+    }
+    const int tail_blocks = prefillTailBlocks(tail_blocks_, enable_reuse_cache);
+    if (pos < total_slots - std::min(tail_blocks, total_slots)) {
+        return false;
+    }
+    if (enable_reuse_cache && prefixReuseEnabled() && checkpoint_stride_ > 1 && seq_len >= seqSizePerBlock()
+        && pos == (seq_len / seqSizePerBlock()) - 1) {
+        return true;
+    }
+    return (pos + 1) % checkpoint_stride_ == 0;
 }
 
 int LinearCacheManager::estimatePeakNeedBlocks(int                     seq_len,
@@ -124,7 +152,10 @@ int LinearCacheManager::estimatePeakNeedBlocks(int                     seq_len,
     const int current_seq_slots = (seq_len + seqSizePerBlock() - 1) / seqSizePerBlock();
     const int final_seq_slots   = (seq_len + remaining_tokens + seqSizePerBlock() - 1) / seqSizePerBlock();
     const int extra_blocks      = reserve_step ? reserve_step - 1 : 0;
-    const int total_slots       = final_seq_slots + extra_blocks;
+    const int total_slots =
+        defer_state_commit_ ?
+            (seq_len + remaining_tokens + reserve_step + seqSizePerBlock() - 1) / seqSizePerBlock() :
+            final_seq_slots + extra_blocks;
 
     std::vector<int> block_costs;
     block_costs.reserve(std::max(total_slots, static_cast<int>(current_block_indices.size())));
@@ -164,6 +195,17 @@ int LinearCacheManager::estimatePeakNeedBlocks(int                     seq_len,
     if (remaining_tokens <= 0) {
         return std::accumulate(block_costs.begin(), block_costs.end(), 0) - current_physical_blocks;
     }
+    int protected_block_pos = -1;
+    if (enable_reuse_cache && prefixReuseEnabled() && seq_len >= seqSizePerBlock() && !current_block_indices.empty()) {
+        const int tail_window_start =
+            static_cast<int>(current_block_indices.size()) - retainedDecodeBlocks(reserve_step);
+        for (int i = 0; i < tail_window_start; ++i) {
+            if (!isNullBlockIdx(current_block_indices[static_cast<size_t>(i)])) {
+                protected_block_pos = i;
+                break;
+            }
+        }
+    }
     const int first_decode_slots = needBlocksNum(seq_len + 1, 0, reserve_step);
     const int first_decode_tail_start =
         std::max(needBlocksNum(seq_len + 1, 0) - static_cast<int>(std::max<size_t>(1, activeTailBlocks())), 0);
@@ -172,7 +214,8 @@ int LinearCacheManager::estimatePeakNeedBlocks(int                     seq_len,
                                                       first_decode_tail_start,
                                                       total_slots,
                                                       1,
-                                                      retainedDecodeBlocks(reserve_step));
+                                                      retainedDecodeBlocks(reserve_step),
+                                                      protected_block_pos);
     return std::max(peak_blocks - current_physical_blocks, 0);
 }
 
@@ -190,7 +233,9 @@ int LinearCacheManager::estimateInitialBatchPeakNeedBlocks(int  seq_len,
     const int        initial_slots  = seq_slots(seq_len);
     const int        reserve_blocks = reserve_step > 0 ? reserve_step - 1 : 0;
     const int        initial_total  = initial_slots;
-    const int        final_total    = seq_slots(seq_len + remaining_tokens) + reserve_blocks;
+    const int        final_total    = defer_state_commit_ ?
+                                          seq_slots(seq_len + remaining_tokens + reserve_step) :
+                                          seq_slots(seq_len + remaining_tokens) + reserve_blocks;
     std::vector<int> block_costs;
     block_costs.reserve(static_cast<size_t>(std::max(initial_total, final_total)));
 
@@ -431,17 +476,23 @@ bool LinearCacheManager::mallocImpl(BlockIds&                block_ids,
     return true;
 }
 
-void LinearCacheManager::removeSkippedBlocks(BlockIds& block_ids, bool enable_reuse_cache, int reserve_step) {
+void LinearCacheManager::removeSkippedBlocks(BlockIds& block_ids,
+                                             bool      enable_reuse_cache,
+                                             int       reserve_step,
+                                             int       protected_block_pos) {
     const auto& block_indices = block_ids.blocks();
     if (block_indices.empty()) {
         return;
     }
-    (void)enable_reuse_cache;
-    const int block_size = static_cast<int>(block_indices.size());
+    const int  block_size     = static_cast<int>(block_indices.size());
+    const bool protect_prompt = enable_reuse_cache && prefixReuseEnabled() && protected_block_pos >= 0;
 
     BlockIndicesType    blocks_to_free;
     std::vector<size_t> pos_to_remove;
     for (int i = block_size - std::min(retainedDecodeBlocks(reserve_step), block_size) - 1; i >= 0; i--) {
+        if (protect_prompt && i == protected_block_pos) {
+            continue;
+        }
         if (isNullBlockIdx(block_indices[static_cast<size_t>(i)])) {
             continue;
         }

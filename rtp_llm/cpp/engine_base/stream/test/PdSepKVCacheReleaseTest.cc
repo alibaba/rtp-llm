@@ -919,12 +919,14 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
         config.layer_num                   = main_layers;
         config.seq_size_per_block          = spb;
         config.enable_linear_cache_reclaim = true;
-        config.fromGroupedSpecs({test::makeLinearSpec("linear", spb, DataType::TYPE_BF16, 1, 4),
-                                 test::makeMhaSpec("full", spb, DataType::TYPE_FP8_E4M3, 1, 4)},
-                                          {{0, 2}, {1, 3}},
-                                          {CacheGroupType::LINEAR, CacheGroupType::FULL},
-                                          {"linear", "full"});
-        auto draft = test::makeSimpleMhaCacheConfig(mtp_layers, 1, spb, DataType::TYPE_FP8_E4M3, 1, 4);
+        config.fromGroupedSpecs(
+            {test::makeLinearSpec("linear", spb, DataType::TYPE_BF16, 1, 4),
+             test::makeMhaSpec("full", spb, DataType::TYPE_FP8_E4M3, 1, 4, /*use_sparse_gqa_fmha=*/true)},
+            {{0, 2}, {1, 3}},
+            {CacheGroupType::LINEAR, CacheGroupType::FULL},
+            {"linear", "full"});
+        auto draft = test::makeSimpleMhaCacheConfig(
+            mtp_layers, 1, spb, DataType::TYPE_FP8_E4M3, 1, 4, /*use_sparse_gqa_fmha=*/true);
         config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, main_layers));
         config.pool_block_weights = {{"full", full_weight}, {"linear", linear_weight}};
         config.finalizeBlockNums(base_blocks, RuntimeConfig{});

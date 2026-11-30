@@ -14,6 +14,7 @@
 #include "rtp_llm/cpp/cache/connector/p2p/P2PSchedulerPrefillRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/P2PWorkerPrefillRead.h"
 #include "rtp_llm/cpp/cache/connector/p2p/plan/RouteCodec.h"
+#include "rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc/CudaIpcKVCacheSender.h"
 #include "rtp_llm/cpp/metrics/RpcFailureMetrics.h"
 #include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
 #include "rtp_llm/cpp/utils/Logger.h"
@@ -86,6 +87,24 @@ bool P2PConnectorPrefill::init() {
             RTP_LLM_LOG_ERROR("prefill connector init failed: stream_store init failed");
             return false;
         }
+        if (auto* ipc_sender = dynamic_cast<transfer::cuda_ipc::CudaIpcKVCacheSender*>(sender.get())) {
+            const auto                       exported = ipc_sender->exportPoolHandles();
+            std::vector<P2PCudaIpcPoolHandle> store_handles;
+            store_handles.reserve(exported.size());
+            for (const auto& h : exported) {
+                P2PCudaIpcPoolHandle item;
+                item.region_id      = h.region_id;
+                item.base_addr      = h.base_addr;
+                item.region_size    = h.region_size;
+                item.device_index   = h.device_index;
+                item.ipc_handle     = h.ipc_handle;
+                item.has_ipc_handle = h.has_ipc_handle;
+                item.host_id        = h.host_id;
+                item.pid            = h.pid;
+                store_handles.push_back(std::move(item));
+            }
+            stream_store_->setLocalIpcPoolHandles(std::move(store_handles));
+        }
     }
     return true;
 }
@@ -96,8 +115,8 @@ std::shared_ptr<AsyncContext> P2PConnectorPrefill::registerResource(const KVCach
         RTP_LLM_LOG_WARNING("asyncRead failed, resource registration is only available on prefill tp_rank 0");
         return nullptr;
     }
-    if (!meta || !resource || !meta->generateStream()) {
-        RTP_LLM_LOG_WARNING("asyncRead failed, meta, resource, or generate_stream is null");
+    if (!meta || !resource || (!meta->generateStream() && !meta->p2pRouting())) {
+        RTP_LLM_LOG_WARNING("asyncRead failed, meta, resource, or routing/generate_stream is null");
         return nullptr;
     }
     const auto register_start_us = currentTimeUs();
@@ -110,6 +129,54 @@ std::shared_ptr<AsyncContext> P2PConnectorPrefill::registerResource(const KVCach
     if (!registered) {
         RTP_LLM_LOG_WARNING("asyncRead failed, stream_store add resource failed");
         return nullptr;
+    }
+    return std::make_shared<CompletedAsyncContext>(ErrorInfo::OkStatus());
+}
+
+std::shared_ptr<AsyncContext> P2PConnectorPrefill::publishCachedResource(
+    const KVCacheResourcePtr&          resource,
+    const std::shared_ptr<Meta>&       meta,
+    const std::shared_ptr<c10::Event>& ready_event) {
+    if (!meta || !resource || !meta->p2pRouting()) {
+        RTP_LLM_LOG_WARNING("publishCachedResource failed, meta, resource, or p2pRouting is null");
+        return nullptr;
+    }
+    const auto routing = *meta->p2pRouting();
+    if (config_.tp_rank == 0) {
+        auto reg_ctx = registerResource(resource, meta);
+        if (!reg_ctx || !reg_ctx->success()) {
+            return reg_ctx;
+        }
+    }
+    if (!config_.scheduler_config.topology) {
+        RTP_LLM_LOG_WARNING("publishCachedResource failed: topology is null, request_id=%ld", routing.request_id);
+        return std::make_shared<CompletedAsyncContext>(
+            ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED, "topology is null"));
+    }
+    for (const auto& group : config_.scheduler_config.topology->groups()) {
+        for (int layer_id : config_.scheduler_config.topology->layerIdsForGroup(group.tag)) {
+            if (!writeCachedLayerTag(
+                    layer_id, group.tag, resource, routing.request_id, ready_event, routing.deadline_ms, 0)) {
+                RTP_LLM_LOG_WARNING("publishCachedResource writeCachedLayerTag failed, layer=%d tag=%s req=%ld",
+                                    layer_id,
+                                    group.tag.c_str(),
+                                    routing.request_id);
+                return std::make_shared<CompletedAsyncContext>(ErrorInfo(
+                    ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                    "writeCachedLayerTag failed for layer=" + std::to_string(layer_id) + " tag=" + group.tag));
+            }
+        }
+    }
+    finishP2PPublication(routing.request_id, routing.deadline_ms, 0);
+    if (config_.tp_rank == 0 && stream_store_) {
+        if (!stream_store_->markRequestRegistered(routing.unique_key, routing.deadline_ms)) {
+            RTP_LLM_LOG_WARNING("publishCachedResource markRequestRegistered failed, key=%s req=%ld",
+                                routing.unique_key.c_str(),
+                                routing.request_id);
+            return std::make_shared<CompletedAsyncContext>(
+                ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_STREAM_RESOURCE_FAILED,
+                          "markRequestRegistered failed"));
+        }
     }
     return std::make_shared<CompletedAsyncContext>(ErrorInfo::OkStatus());
 }
@@ -164,6 +231,31 @@ bool P2PConnectorPrefill::writeByLayerTag(int                                lay
         return true;
     }
     return worker_->writeByLayerTag(layer_id, tag, resource, request_id, event, deadline_ms, chunk_id);
+}
+
+bool P2PConnectorPrefill::writeCachedLayerTag(int                                layer_id,
+                                              const std::string&                 tag,
+                                              const KVCacheResourcePtr&          resource,
+                                              int64_t                            request_id,
+                                              const std::shared_ptr<c10::Event>& event,
+                                              int64_t                            deadline_ms,
+                                              int64_t                            deadline_clock_offset_ms,
+                                              int                                  chunk_id) {
+    if (!worker_ || !resource) {
+        RTP_LLM_LOG_WARNING("writeCachedLayerTag failed, worker or resource is null, request_id=%ld layer_id=%d tag=%s",
+                            request_id,
+                            layer_id,
+                            tag.c_str());
+        return false;
+    }
+    if (!validPublicationDeadline(deadline_ms, deadline_clock_offset_ms)) {
+        return false;
+    }
+    const auto local_deadline_ms = deadline_ms + deadline_clock_offset_ms;
+    if (!worker_->getComputedBuffersStore()->registerRequestHorizon(request_id, local_deadline_ms, deadline_ms)) {
+        return true;
+    }
+    return worker_->writeCachedLayerTag(layer_id, tag, resource, request_id, event, deadline_ms, chunk_id);
 }
 
 void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& request,
@@ -356,7 +448,8 @@ void P2PConnectorPrefill::processRead(const P2PConnectorStartLoadRequestPB& requ
     // in the complete log; demote to DEBUG to reduce log volume.
     RTP_LLM_LOG_DEBUG(
         "[PD-DIAG] handleRead sendKVCache done, unique_key=%s, send_cost_us=%ld", unique_key.c_str(), send_cost_us);
-    waitPrefillPayloadAndFillResponse(resource_entry, response, is_cancelled, collector);
+    waitPrefillPayloadAndFillResponse(
+        resource_entry, response, is_cancelled, collector, request.allow_missing_first_token());
     // waitPrefillPayloadAndFillResponse clears the currently visible payload. Mark terminal
     // and clear once more to close the race with a notification arriving
     // between its final clear and this handler returning.
@@ -376,9 +469,44 @@ void P2PConnectorPrefill::waitPrefillPayloadAndFillResponse(
     const std::shared_ptr<P2PConnectorResourceEntry>& resource_entry,
     P2PConnectorStartLoadResponsePB&                  response,
     std::function<bool()>                             is_cancelled,
-    P2PConnectorMetricsCollector&                     collector) {
-    const auto& unique_key = resource_entry->unique_key;
+    P2PConnectorMetricsCollector&                     collector,
+    bool                                              allow_missing_first_token) {
+    const auto local_handles = stream_store_->getLocalIpcPoolHandles();
+    for (const auto& h : local_handles) {
+        auto* pb = response.add_ipc_pool_handles();
+        pb->set_region_id(h.region_id);
+        pb->set_base_addr(h.base_addr);
+        pb->set_region_size(h.region_size);
+        pb->set_device_index(h.device_index);
+        pb->set_has_ipc_handle(h.has_ipc_handle);
+        if (h.has_ipc_handle) {
+            pb->set_ipc_handle(h.ipc_handle.data(), h.ipc_handle.size());
+        }
+        pb->set_host_id(h.host_id);
+        pb->set_pid(h.pid);
+    }
+
+    const auto& unique_key    = resource_entry->unique_key;
     const auto  wait_start_us = currentTimeUs();
+    if (allow_missing_first_token) {
+        collector.prefill_scheduler_side_channel_wait_time_us = currentTimeUs() - wait_start_us;
+        PrefillResultStore::SideChannelData data;
+        if (stream_store_->takePrefillPayload(unique_key, data)) {
+            const auto   fill_start_us = currentTimeUs();
+            grpc::Status fill_status   = PrefillResultStore::fillStartLoadResponsePayload(data, response);
+            collector.prefill_scheduler_side_channel_fill_time_us = currentTimeUs() - fill_start_us;
+            if (!fill_status.ok()) {
+                stream_store_->clearPrefillPayload(unique_key);
+                response.set_error_code(transErrorCodeToRPC(ErrorCode::P2P_CONNECTOR_SCHEDULER_FILL_RESPONSE_FAILED));
+                response.set_error_message("fillStartLoadResponsePayload failed: " + fill_status.error_message());
+                return;
+            }
+        }
+        stream_store_->clearPrefillPayload(unique_key);
+        response.set_error_code(ErrorCodePB::NONE_ERROR);
+        return;
+    }
+
     const bool ready = stream_store_->waitPrefillPayloadReady(unique_key, resource_entry->deadline_ms, is_cancelled);
     collector.prefill_scheduler_side_channel_wait_time_us = currentTimeUs() - wait_start_us;
     PrefillResultStore::SideChannelData data;

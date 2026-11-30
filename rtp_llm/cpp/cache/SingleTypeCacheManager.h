@@ -63,7 +63,10 @@ public:
                                  const RequiredPositions& required_positions   = {}) {
         return malloc(block_ids, seq_len, enable_reuse_cache, reserve_step, backfilled_positions, required_positions);
     }
-    virtual void removeSkippedBlocks(BlockIds& block_ids, bool enable_reuse_cache = false, int reserve_step = 0) = 0;
+    virtual void removeSkippedBlocks(BlockIds& block_ids,
+                                     bool      enable_reuse_cache  = false,
+                                     int       reserve_step        = 0,
+                                     int       protected_block_pos = -1) = 0;
     // Collapse request-owned references down to the retained decode tail.
     // Used for tail-only handoff layouts whose sparse state never accumulates
     // history slots.

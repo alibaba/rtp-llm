@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/connector/p2p/transfer/TcpBackendFactory.h"
+#include "rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc/CudaIpcBackendFactory.h"
 
 #include <stdexcept>
 
@@ -14,6 +15,8 @@ TransferBackendPair createTransferBackend(TransferBackend                     ba
     switch (backend) {
         case TransferBackend::kTcp:
             return createTcpBackend(config, role, metrics_reporter);
+        case TransferBackend::kCudaIpc:
+            return createCudaIpcBackend(config, role, metrics_reporter);
         case TransferBackend::kBarexRdma:
             throw std::runtime_error("BarexRdma backend not supported in this build");
         default:

@@ -7,6 +7,7 @@
 #include <torch/version.h>
 
 #include <string>
+#include <vector>
 
 namespace rtp_llm {
 
@@ -26,6 +27,18 @@ public:
 
     void setMtpTargetHiddenStates(at::Tensor hidden_states) {
         mtp_target_hidden_states_ = hidden_states;
+    };
+
+    void setLmHeadLogits(at::Tensor logits) {
+        lm_head_logits_ = logits;
+    };
+
+    void setLmHeadTokenIds(at::Tensor token_ids) {
+        lm_head_token_ids_ = token_ids;
+    };
+
+    void setLmHeadSelectedHidden(at::Tensor hidden_states) {
+        lm_head_selected_hidden_ = hidden_states;
     };
 
     CaptureMemoryHold() {}
@@ -71,12 +84,92 @@ public:
         py_model_inputs_.attention_inputs.decode_cu_seqlens        = inputs.attention_inputs.decode_cu_seqlens;
         py_model_inputs_.attention_inputs.sequence_lengths_plus_1_device =
             inputs.attention_inputs.sequence_lengths_plus_1_device;
+        py_model_inputs_.lm_output_indexes = inputs.lm_output_indexes;
     }
 
 public:
     py::object               attn_pyobj_{py::none()};
+    bool                     requires_host_mirrors_{true};
+    bool                     direct_continuation_ready_{false};
+    std::vector<at::Tensor>  direct_fmha_seq_lens_buffers_;
+    std::vector<at::Tensor>  direct_rope_seq_lens_buffers_;
+    std::vector<at::Tensor>  direct_fmha_kv_offset_buffers_;
+    struct DirectStep0SeqTarget {
+        int32_t* ptr{nullptr};
+        int32_t  cg_n{0};
+        bool     is_rope_buf{false};
+    };
+    struct DirectStep0BlockTableDst {
+        std::string tag;
+        int32_t*    ptr{nullptr};
+        int32_t     rows{0};
+        int32_t     cols{0};
+    };
+    struct DirectStep0KvOffsetTarget {
+        int32_t* ptr{nullptr};
+        int32_t  block_table_idx{0};
+        int32_t  rows{0};
+        int32_t  cols{0};
+    };
+    struct DirectDecodeStep0Cache {
+        bool                                  ready{false};
+        int32_t                               captured_bs{0};
+        int32_t*                              input_ids_ptr{nullptr};
+        int32_t                               cap_input_ids{0};
+        int32_t*                              seq_plus_1_ptr{nullptr};
+        int32_t                               cap_seq_plus_1{0};
+        int32_t*                              pos_ids_ptr{nullptr};
+        int32_t                               cap_pos_ids{0};
+        bool                                  has_hiddens{false};
+        void*                                 hiddens_ptr{nullptr};
+        int64_t                               cap_hiddens_rows{0};
+        int64_t                               hiddens_cols{0};
+        int64_t                               cap_hiddens_bytes{0};
+        size_t                                hiddens_elem_size{0};
+        c10::ScalarType                       hiddens_dtype{c10::ScalarType::BFloat16};
+        c10::Device                           device{c10::DeviceType::CUDA, 0};
+        std::vector<DirectStep0SeqTarget>     seq_targets;
+        std::vector<DirectStep0BlockTableDst> block_tables;
+        std::vector<DirectStep0KvOffsetTarget> kv_offset_targets;
+    };
+    struct DirectMultiTokenCache {
+        bool                                   ready{false};
+        bool                                   is_draft_extend{false};
+        int32_t                                captured_bs{0};
+        int32_t                                tokens_per_bs{0};
+        int32_t                                cap_tokens{0};
+        int32_t*                               input_ids_ptr{nullptr};
+        int32_t                                cap_input_ids{0};
+        int32_t*                               pos_ids_ptr{nullptr};
+        int32_t                                cap_pos_ids{0};
+        bool                                   has_hiddens{false};
+        void*                                  hiddens_ptr{nullptr};
+        int64_t                                cap_hiddens_rows{0};
+        int64_t                                hiddens_cols{0};
+        int64_t                                cap_hiddens_bytes{0};
+        size_t                                 hiddens_elem_size{0};
+        c10::ScalarType                        hiddens_dtype{c10::ScalarType::BFloat16};
+        int32_t*                               prefix_lengths_ptr{nullptr};
+        int32_t*                               input_lengths_ptr{nullptr};
+        int32_t*                               cu_seqlens_ptr{nullptr};
+        int32_t*                               cu_kv_seqlens_ptr{nullptr};
+        int32_t*                               seq_plus_1_ptr{nullptr};
+        int32_t                                cap_seq_plus_1{0};
+        bool                                   has_lm_output_indexes{false};
+        int32_t*                               lm_output_indexes_ptr{nullptr};
+        int32_t                                cap_lm_output_indexes{0};
+        c10::Device                            device{c10::DeviceType::CUDA, 0};
+        std::vector<DirectStep0SeqTarget>      seq_targets;
+        std::vector<DirectStep0BlockTableDst>  block_tables;
+        std::vector<DirectStep0KvOffsetTarget> kv_offset_targets;
+    };
+    DirectDecodeStep0Cache   direct_step0_cache_;
+    DirectMultiTokenCache    direct_multi_token_cache_;
     at::Tensor               decoder_layer_hidden_states_;
     at::Tensor               mtp_target_hidden_states_;
+    at::Tensor               lm_head_logits_;
+    at::Tensor               lm_head_token_ids_;
+    at::Tensor               lm_head_selected_hidden_;
     torch_ext::PyModelInputs py_model_inputs_;
 };
 
@@ -91,6 +184,7 @@ public:
 #endif
     at::cuda::CUDAGraph graph_;
     CaptureMemoryHold   mem_hold_;
+    bool                is_captured_{false};
 };
 
 class CudaGraphStreamLife {

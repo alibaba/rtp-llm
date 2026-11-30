@@ -32,6 +32,7 @@ public:
 struct FastTopKSamplerOutput {
     torch::Tensor all_probs;
     torch::Tensor token_ids;
+    bool          token_ids_are_point_mass = false;
 };
 
 class FastTopKSampler {
@@ -39,13 +40,15 @@ public:
     // Default: no draft-to-target vocab mapping (execMappingDraft2Target
     // no-ops on an undefined map). Keeps main's ctor contract for tests.
     FastTopKSampler() = default;
-    explicit FastTopKSampler(torch::Tensor d2t_map): d2t_map_(std::move(d2t_map)) {}
+    explicit FastTopKSampler(torch::Tensor d2t_map, bool materialize_all_probs = true):
+        d2t_map_(std::move(d2t_map)), materialize_all_probs_(materialize_all_probs) {}
     virtual ~FastTopKSampler() {}
 
     virtual FastTopKSamplerOutput forward(const torch::Tensor& logits, int top_k = 1);
 
 private:
     torch::Tensor d2t_map_;
+    bool          materialize_all_probs_{true};
 };
 
 struct SpeculativeSamplingParams {
@@ -65,7 +68,27 @@ public:
 
     virtual SpeculativeSamplerOutput forward(const SpeculativeSamplingParams& params,
                                              SamplerOutput&                   draft_sampler_output,
-                                             SamplerOutput&                   target_sampler_output);
+                                             SamplerOutput&                   target_sampler_output,
+                                             size_t                           effective_propose_step = 0);
+
+    /** Pure-greedy verification without materializing or scanning target all_probs. */
+    virtual SpeculativeSamplerOutput forwardGreedyDirect(const SpeculativeSamplingParams& params,
+                                                         const torch::Tensor&             draft_token_ids,
+                                                         const torch::Tensor&             target_token_ids,
+                                                         size_t effective_propose_step = 0);
+
+    /**
+     * F6-A zero-copy + fused post-verify greedy verification:
+     * accepts row-major CUDA [B, gamma] or [B, gamma+1] `draft_token_ids` without
+     * forcing `.contiguous()` and optionally produces FIXED_WIDTH `lm_output_indexes`
+     * in the exact same `mtpGreedyAcceptKernel` launch.
+     */
+    SpeculativeSamplerOutput forwardGreedyDirectFused(const SpeculativeSamplingParams& params,
+                                                      const torch::Tensor&             draft_token_ids,
+                                                      const torch::Tensor&             target_token_ids,
+                                                      size_t                           effective_propose_step,
+                                                      bool                             prepare_fixed_width_lm_idx,
+                                                      torch::Tensor*                   out_lm_output_indexes);
 
     SamplerOutput sampleDSparkDraft(const torch::Tensor& base_logits,
                                     const torch::Tensor& anchors,
@@ -82,16 +105,20 @@ private:
     void batchSample(SpeculativeSamplerOutput&        sample_output,
                      const SpeculativeSamplingParams& params,
                      SamplerOutput&                   draft_sampler_output,
-                     SamplerOutput&                   target_sampler_output) const;
+                     SamplerOutput&                   target_sampler_output,
+                     size_t                           effective_propose_step = 0) const;
 
 protected:
     torch::Tensor        d2t_map_;
     size_t               propose_step_;
     mutable TensorHolder buffer_holder_;
 
-    // Reusable buffer for draft_probs vocab-padding when draft/target vocab sizes differ.
-    // Grow-only; reused across batchSample calls to avoid per-forward GPU allocation in hot path.
+    // Reusable buffers to avoid per-forward GPU allocations and uniform H2D
+    // transfers in batchSample(). Grow-only along batch dim.
     mutable torch::Tensor draft_probs_padding_buffer_;
+    mutable torch::Tensor cached_do_sample_false_;
+    mutable torch::Tensor cached_do_sample_true_;
+    mutable torch::Tensor cached_dummy_uniforms_;
 };
 
 }  // namespace speculative

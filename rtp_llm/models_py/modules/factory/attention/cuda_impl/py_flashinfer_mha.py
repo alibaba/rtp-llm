@@ -1,4 +1,6 @@
-from typing import Any, Optional
+import logging
+import re
+from typing import Any, Callable, Optional
 
 import torch
 from flashinfer.cascade import merge_state_in_place
@@ -35,6 +37,17 @@ from rtp_llm.ops.compute_ops import (
 DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB = 128
 _FLASHINFER_WORKSPACE_ALIGNMENT = 256
 _FLASHINFER_ACCUMULATOR_BYTES = 4
+_FLASHINFER_WORKSPACE_GROWTH_GRANULARITY_BYTES = 64 * 1024 * 1024
+_FLASHINFER_WORKSPACE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+_FLASHINFER_INT_WORKSPACE_GROWTH_GRANULARITY_BYTES = 8 * 1024 * 1024
+_FLASHINFER_INT_WORKSPACE_MAX_BYTES = 256 * 1024 * 1024
+_FLOAT_WORKSPACE_ALLOC_MARKERS = ("_tmp_v", "_tmp_s", "float_workspace")
+_FLASHINFER_ALIGNED_ALLOC_OVERFLOW_RE = re.compile(
+    r"Buffer overflow when allocating memory for\s+(?P<name>\S+)\s+"
+    r"with size\s+(?P<size>\d+)\s+and alignment\s+(?P<align>\d+),\s+"
+    r"but only\s+(?P<avail>\d+)\s+bytes available in AlignedAllocator",
+    re.IGNORECASE,
+)
 
 # FP8 KV cache uses a unit quantization scale: K/V are cast
 # directly to float8_e4m3fn and FA3 FP8 kernels run with scale_q/k/v = 1.0.
@@ -77,6 +90,7 @@ def quantize_to_fp8_if_needed(
 # alive; the default 128 MiB buffer is reused as staging while each instance is
 # planned and right-sized.
 _g_py_flashinfer_workspace_pool: dict[tuple[torch.device, int], list[torch.Tensor]] = {}
+_g_py_flashinfer_min_workspace_bytes: dict[torch.device, int] = {}
 _g_py_flashinfer_pool_lock = __import__("threading").Lock()
 
 
@@ -90,6 +104,10 @@ def _round_workspace_size(size_bytes: int) -> int:
     )
 
 
+def _round_up_to(size_bytes: int, granularity: int) -> int:
+    return ((size_bytes + granularity - 1) // granularity) * granularity
+
+
 def _workspace_device(device: str | torch.device) -> torch.device:
     resolved = torch.device(device)
     if resolved.type == "cuda" and resolved.index is None:
@@ -99,16 +117,22 @@ def _workspace_device(device: str | torch.device) -> torch.device:
 
 def get_py_flashinfer_workspace_buffer(
     device: str | torch.device = "cuda",
-    size_bytes: int = DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024,
+    size_bytes: Optional[int] = None,
 ) -> torch.Tensor:
     """Get a PyFlashInfer workspace buffer from the pool.
 
     This function manages workspace buffers to support multiple concurrent instances.
     """
     resolved_device = _workspace_device(device)
-    rounded_size = _round_workspace_size(size_bytes)
-    key = (resolved_device, rounded_size)
     with _g_py_flashinfer_pool_lock:
+        if size_bytes is None:
+            default_bytes = DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024
+            min_bytes = _g_py_flashinfer_min_workspace_bytes.get(resolved_device, 0)
+            target_bytes = max(default_bytes, min_bytes)
+        else:
+            target_bytes = size_bytes
+        rounded_size = _round_workspace_size(target_bytes)
+        key = (resolved_device, rounded_size)
         buffers = _g_py_flashinfer_workspace_pool.get(key)
         if buffers:
             return buffers.pop()
@@ -119,11 +143,164 @@ def get_py_flashinfer_workspace_buffer(
     )
 
 
-def release_py_flashinfer_workspace_buffer(buffer: torch.Tensor) -> None:
+def release_py_flashinfer_workspace_buffer(buffer: Optional[torch.Tensor]) -> None:
     """Release a PyFlashInfer workspace buffer back to the pool."""
-    key = (buffer.device, buffer.numel() * buffer.element_size())
+    if (
+        buffer is None
+        or buffer.dtype != torch.uint8
+        or buffer.numel() < _FLASHINFER_WORKSPACE_ALIGNMENT
+    ):
+        return
+    buf_bytes = buffer.numel() * buffer.element_size()
+    default_bytes = DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024
     with _g_py_flashinfer_pool_lock:
+        min_bytes = _g_py_flashinfer_min_workspace_bytes.get(buffer.device, 0)
+        if buf_bytes >= default_bytes and buf_bytes < min_bytes:
+            return
+        key = (buffer.device, buf_bytes)
         _g_py_flashinfer_workspace_pool.setdefault(key, []).append(buffer)
+
+
+def _grow_float_workspace(
+    wrapper: Any,
+    workspace: torch.Tensor,
+    sibling_wrappers: tuple[Any, ...],
+    alloc_name: str,
+    req_bytes: int,
+    avail_bytes: int,
+) -> Optional[torch.Tensor]:
+    """Allocate a larger float workspace and rebind sibling wrappers, or return None."""
+    current_bytes = workspace.numel() * workspace.element_size()
+    used_so_far = max(0, current_bytes - avail_bytes)
+    headroom = max(
+        req_bytes // 16,
+        _FLASHINFER_WORKSPACE_GROWTH_GRANULARITY_BYTES,
+    )
+    raw_target = max(
+        used_so_far + req_bytes + headroom,
+        current_bytes + _FLASHINFER_WORKSPACE_GROWTH_GRANULARITY_BYTES,
+    )
+    new_bytes = _round_up_to(raw_target, _FLASHINFER_WORKSPACE_GROWTH_GRANULARITY_BYTES)
+    if new_bytes <= current_bytes or new_bytes > _FLASHINFER_WORKSPACE_MAX_BYTES:
+        return None
+
+    new_workspace = get_py_flashinfer_workspace_buffer(workspace.device, new_bytes)
+    with _g_py_flashinfer_pool_lock:
+        prev_min = _g_py_flashinfer_min_workspace_bytes.get(new_workspace.device, 0)
+        if new_bytes > prev_min:
+            _g_py_flashinfer_min_workspace_bytes[new_workspace.device] = new_bytes
+
+    logging.info(
+        "Growing FlashInfer float workspace on %s from %d MiB to %d MiB "
+        "after %s overflow (requested=%d, avail=%d)",
+        new_workspace.device,
+        current_bytes // (1024 * 1024),
+        new_bytes // (1024 * 1024),
+        alloc_name,
+        req_bytes,
+        avail_bytes,
+    )
+    seen_ids: set[int] = set()
+    for item in (wrapper, *sibling_wrappers):
+        if item is None or id(item) in seen_ids:
+            continue
+        seen_ids.add(id(item))
+        item.reset_workspace_buffer(new_workspace, item._int_workspace_buffer)
+    return new_workspace
+
+
+def _grow_int_workspace(
+    wrapper: Any,
+    workspace: torch.Tensor,
+    alloc_name: str,
+    req_bytes: int,
+    avail_bytes: int,
+) -> bool:
+    """Allocate a larger int workspace on ``wrapper``, returning False on limit."""
+    int_buf = getattr(wrapper, "_int_workspace_buffer", None)
+    if int_buf is None:
+        return False
+    cur_int_bytes = int_buf.numel() * int_buf.element_size()
+    used_int = max(0, cur_int_bytes - avail_bytes)
+    raw_int = max(
+        used_int + req_bytes + _FLASHINFER_INT_WORKSPACE_GROWTH_GRANULARITY_BYTES,
+        cur_int_bytes * 2,
+    )
+    new_int_bytes = _round_up_to(
+        raw_int, _FLASHINFER_INT_WORKSPACE_GROWTH_GRANULARITY_BYTES
+    )
+    if (
+        new_int_bytes <= cur_int_bytes
+        or new_int_bytes > _FLASHINFER_INT_WORKSPACE_MAX_BYTES
+    ):
+        return False
+
+    logging.info(
+        "Growing FlashInfer int workspace on %s from %d MiB to %d MiB "
+        "after %s overflow (requested=%d, avail=%d)",
+        int_buf.device,
+        cur_int_bytes // (1024 * 1024),
+        new_int_bytes // (1024 * 1024),
+        alloc_name,
+        req_bytes,
+        avail_bytes,
+    )
+    new_int_buf = torch.empty(new_int_bytes, dtype=torch.uint8, device=int_buf.device)
+    wrapper.reset_workspace_buffer(workspace, new_int_buf)
+    return True
+
+
+def plan_flashinfer_wrapper_with_workspace_growth(
+    wrapper: Any,
+    workspace: torch.Tensor,
+    plan_fn: Callable[[], None],
+    sibling_wrappers: tuple[Any, ...] = (),
+    *,
+    allow_growth: bool = True,
+    max_retries: int = 3,
+) -> torch.Tensor:
+    """Run ``plan_fn()`` and automatically grow FlashInfer workspaces on overflow.
+
+    Handles both float-workspace overflows (e.g. ``batch_prefill_tmp_v`` or
+    second-allocation ``batch_prefill_tmp_s`` with zero remaining bytes) and
+    int-workspace overflows from FlashInfer's ``AlignedAllocator``. When the
+    shared float workspace grows, all sibling wrappers sharing it are rebound.
+    """
+    for attempt in range(max_retries + 1):
+        try:
+            plan_fn()
+            return workspace
+        except Exception as exc:
+            match = _FLASHINFER_ALIGNED_ALLOC_OVERFLOW_RE.search(str(exc))
+            if not allow_growth or attempt >= max_retries or match is None:
+                raise
+
+            alloc_name = match.group("name")
+            req_bytes = int(match.group("size"))
+            avail_bytes = int(match.group("avail"))
+
+            # FlashInfer plan() stages metadata via cudaMemcpyAsync from pinned
+            # host workspace; reset_workspace_buffer() replaces that pinned tensor.
+            if workspace.is_cuda:
+                torch.cuda.current_stream(workspace.device).synchronize()
+
+            if any(marker in alloc_name for marker in _FLOAT_WORKSPACE_ALLOC_MARKERS):
+                grown = _grow_float_workspace(
+                    wrapper,
+                    workspace,
+                    sibling_wrappers,
+                    alloc_name,
+                    req_bytes,
+                    avail_bytes,
+                )
+                if grown is None:
+                    raise
+                workspace = grown
+            elif not _grow_int_workspace(
+                wrapper, workspace, alloc_name, req_bytes, avail_bytes
+            ):
+                raise
+    return workspace
 
 
 def _planned_flashinfer_workspace_size(
@@ -464,7 +641,7 @@ class PyFlashinferPrefillPagedAttnOp(object):
             assert self.cu_seq_lens is not None
             qo_indptr = self.qo_indptr
 
-        self._plan_prefill_wrapper(qo_indptr)
+        self._plan_prefill_wrapper(qo_indptr, forbid_realloc=forbid_realloc)
         if self.enable_cuda_graph and not self._workspace_compacted:
             self.g_workspace_buffer = _compact_graph_workspace(
                 self.prefill_wrapper,
@@ -473,10 +650,12 @@ class PyFlashinferPrefillPagedAttnOp(object):
                 self.head_dim_vo,
             )
             self._workspace_compacted = True
-            self._plan_prefill_wrapper(qo_indptr)
+            self._plan_prefill_wrapper(qo_indptr, forbid_realloc=forbid_realloc)
         return self.fmha_params
 
-    def _plan_prefill_wrapper(self, qo_indptr: torch.Tensor) -> None:
+    def _plan_prefill_wrapper(
+        self, qo_indptr: torch.Tensor, forbid_realloc: bool = False
+    ) -> None:
         kv_indptr = self.fmha_params.decode_page_indptr_d
         last_page_len = self.fmha_params.paged_kv_last_page_len_d
         active_batch_size = last_page_len.numel()
@@ -519,19 +698,25 @@ class PyFlashinferPrefillPagedAttnOp(object):
         elif active_batch_size != batch_size:
             raise ValueError("Paged prefill query and KV batch sizes must match")
 
-        self.prefill_wrapper.plan(
-            qo_indptr,
-            kv_indptr,
-            self.fmha_params.page_indice_d,
-            last_page_len,
-            self.local_head_num,
-            self.local_kv_head_num,
-            self.head_dim_qk,
-            self.page_size,
-            causal=self.is_causal,
-            q_data_type=self.q_dtype,
-            kv_data_type=self.kv_dtype,
-            o_data_type=self.dtype,
+        self.g_workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            self.prefill_wrapper,
+            self.g_workspace_buffer,
+            lambda: self.prefill_wrapper.plan(
+                qo_indptr,
+                kv_indptr,
+                self.fmha_params.page_indice_d,
+                last_page_len,
+                self.local_head_num,
+                self.local_kv_head_num,
+                self.head_dim_qk,
+                self.page_size,
+                causal=self.is_causal,
+                q_data_type=self.q_dtype,
+                kv_data_type=self.kv_dtype,
+                o_data_type=self.dtype,
+            ),
+            allow_growth=not forbid_realloc
+            and not (self.enable_cuda_graph and self._workspace_compacted),
         )
 
     @staticmethod
@@ -725,17 +910,21 @@ class PyFlashinferPrefillAttnOp(object):
             self.page_size,
         )
 
-        self.prefill_wrapper.plan(
-            cu_seqlens,
-            cu_seqlens,
-            self.local_head_num,
-            self.local_kv_head_num,
-            self.head_dim_qk,
-            self.head_dim_vo,
-            causal=self.is_causal,
-            q_data_type=self.q_dtype,
-            kv_data_type=self.kv_dtype,
-            o_data_type=self.dtype,
+        self.g_workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            self.prefill_wrapper,
+            self.g_workspace_buffer,
+            lambda: self.prefill_wrapper.plan(
+                cu_seqlens,
+                cu_seqlens,
+                self.local_head_num,
+                self.local_kv_head_num,
+                self.head_dim_qk,
+                self.head_dim_vo,
+                causal=self.is_causal,
+                q_data_type=self.q_dtype,
+                kv_data_type=self.kv_dtype,
+                o_data_type=self.dtype,
+            ),
         )
         return self.fmha_params
 
@@ -840,17 +1029,23 @@ class PyFlashinferHybridPrefillAttnOp(object):
         batch_size = attn_inputs.input_lengths.size(0)
         qo_indptr = attn_inputs.cu_seqlens_device[: batch_size + 1]
 
-        self.ragged_wrapper.plan(
-            qo_indptr,
-            qo_indptr,
-            self.local_head_num,
-            self.local_kv_head_num,
-            self.head_dim_qk,
-            self.head_dim_vo,
-            causal=self.is_causal,
-            q_data_type=self.q_dtype,
-            kv_data_type=self.kv_dtype,
-            o_data_type=self.dtype,
+        self.g_workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            self.ragged_wrapper,
+            self.g_workspace_buffer,
+            lambda: self.ragged_wrapper.plan(
+                qo_indptr,
+                qo_indptr,
+                self.local_head_num,
+                self.local_kv_head_num,
+                self.head_dim_qk,
+                self.head_dim_vo,
+                causal=self.is_causal,
+                q_data_type=self.q_dtype,
+                kv_data_type=self.kv_dtype,
+                o_data_type=self.dtype,
+            ),
+            sibling_wrappers=(self.prefix_paged_wrapper,),
+            allow_growth=not forbid_realloc,
         )
 
         # batch_reuse_info_vec_h columns are defined in FlashInferMlaParams.cc.
@@ -870,19 +1065,25 @@ class PyFlashinferHybridPrefillAttnOp(object):
         prefix_paged_kv_indptr[-1] = self.fmha_params.reuse_cache_page_indice_h.numel()
         prefix_paged_kv_last_page_len = (prefix_lengths - 1) % self.page_size + 1
 
-        self.prefix_paged_wrapper.plan(
-            qo_indptr,
-            prefix_paged_kv_indptr,
-            self.fmha_params.reuse_cache_page_indice_d,
-            prefix_paged_kv_last_page_len,
-            self.local_head_num,
-            self.local_kv_head_num,
-            self.head_dim_qk,
-            self.page_size,
-            causal=False,
-            q_data_type=self.q_dtype,
-            kv_data_type=self.kv_dtype,
-            o_data_type=self.dtype,
+        self.g_workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            self.prefix_paged_wrapper,
+            self.g_workspace_buffer,
+            lambda: self.prefix_paged_wrapper.plan(
+                qo_indptr,
+                prefix_paged_kv_indptr,
+                self.fmha_params.reuse_cache_page_indice_d,
+                prefix_paged_kv_last_page_len,
+                self.local_head_num,
+                self.local_kv_head_num,
+                self.head_dim_qk,
+                self.page_size,
+                causal=False,
+                q_data_type=self.q_dtype,
+                kv_data_type=self.kv_dtype,
+                o_data_type=self.dtype,
+            ),
+            sibling_wrappers=(self.ragged_wrapper,),
+            allow_growth=not forbid_realloc,
         )
         return self.fmha_params
 
@@ -1312,7 +1513,9 @@ class PyFlashinferDecodeAttnOp(object):
             or self._cuda_core_cuda_graph_needs_replan()
         )
 
-    def _plan_decode_wrapper(self, attn_inputs: PyAttentionInputs) -> None:
+    def _plan_decode_wrapper(
+        self, attn_inputs: PyAttentionInputs, forbid_realloc: bool = False
+    ) -> None:
         use_cuda_core_graph_plan_cache = self._uses_cuda_core_graph_plan_cache()
         if self.use_tensor_core:
             # Tensor-core decode plans from host mirrors in both eager and graph
@@ -1341,18 +1544,24 @@ class PyFlashinferDecodeAttnOp(object):
             last_page_len = self.fmha_params.paged_kv_last_page_len_d
             plan_kwargs = {}
 
-        self.decode_wrapper.plan(
-            page_indptr,
-            page_indice,
-            last_page_len,
-            self.local_head_num,
-            self.local_kv_head_num,
-            self.head_dim_qk,
-            self.seq_size_per_block,
-            q_data_type=self.q_dtype,
-            kv_data_type=self.kv_dtype,
-            o_data_type=self.dtype,
-            **plan_kwargs,
+        self.g_workspace_buffer = plan_flashinfer_wrapper_with_workspace_growth(
+            self.decode_wrapper,
+            self.g_workspace_buffer,
+            lambda: self.decode_wrapper.plan(
+                page_indptr,
+                page_indice,
+                last_page_len,
+                self.local_head_num,
+                self.local_kv_head_num,
+                self.head_dim_qk,
+                self.seq_size_per_block,
+                q_data_type=self.q_dtype,
+                kv_data_type=self.kv_dtype,
+                o_data_type=self.dtype,
+                **plan_kwargs,
+            ),
+            allow_growth=not forbid_realloc
+            and not (self.enable_cuda_graph and self._workspace_compacted),
         )
         if use_cuda_core_graph_plan_cache:
             self._cuda_core_plan_page_indptr_h = (
@@ -1424,7 +1633,7 @@ class PyFlashinferDecodeAttnOp(object):
                     device=self.g_workspace_buffer.device,
                 )
 
-        self._plan_decode_wrapper(attn_inputs)
+        self._plan_decode_wrapper(attn_inputs, forbid_realloc=forbid_realloc)
         if self.enable_cuda_graph and not self._workspace_compacted:
             self.g_workspace_buffer = _compact_graph_workspace(
                 self.decode_wrapper,
@@ -1433,7 +1642,7 @@ class PyFlashinferDecodeAttnOp(object):
                 self.head_dim_vo,
             )
             self._workspace_compacted = True
-            self._plan_decode_wrapper(attn_inputs)
+            self._plan_decode_wrapper(attn_inputs, forbid_realloc=forbid_realloc)
         return self.fmha_params
 
     def prepare_for_cuda_graph_replay(self, attn_inputs: PyAttentionInputs) -> None:
@@ -1453,7 +1662,7 @@ class PyFlashinferDecodeAttnOp(object):
                 forbid_realloc=True,
             )
             if self._cuda_graph_replay_needs_replan():
-                self._plan_decode_wrapper(attn_inputs)
+                self._plan_decode_wrapper(attn_inputs, forbid_realloc=True)
             return
 
         # Device-metadata compatibility path inherited from the base

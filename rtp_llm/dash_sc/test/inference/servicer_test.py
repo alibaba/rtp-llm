@@ -1903,6 +1903,61 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
             10,
         )
 
+    async def test_phase2_clamps_max_new_tokens_by_max_seq_len(self) -> None:
+        req = self._minimal_request()
+        phase1 = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([10, 1], dtype=torch.int32),
+                    finished=False,
+                    aux_info=AuxInfo(input_len=2, reuse_len=0),
+                )
+            ]
+        )
+        phase2 = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([20], dtype=torch.int32),
+                    finished=True,
+                    aux_info=AuxInfo(input_len=4, reuse_len=0),
+                )
+            ]
+        )
+        visitor = _MultiStreamVisitor(
+            [_FakeAsyncStream([phase1]), _FakeAsyncStream([phase2])]
+        )
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+
+        chunks = await _drain(
+            iter_real_model_stream_infer(
+                req,
+                [1, 2],
+                SamplingParams(
+                    max_new_tokens=99999999,
+                    max_new_tokens_from_completion_alias=True,
+                ),
+                DashScRequestControls(enable_thinking=True, max_new_think_tokens=10),
+                visitor,
+                rtp_llm_request_id=100,
+                tokenizer=tok,
+                generate_env_config=env_cfg,
+                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+                phase2_request_id_factory=lambda: 200,
+                max_seq_len=32,
+            )
+        )
+
+        self.assertFalse(any(c.error_message for c in chunks))
+        self.assertEqual(visitor.enqueue_called, 2)
+        self.assertEqual(visitor.generate_inputs[0].generate_config.max_new_tokens, 30)
+        phase2_prompt_len = visitor.generate_inputs[1].token_ids.numel()
+        self.assertGreater(phase2_prompt_len, 2)
+        self.assertEqual(
+            visitor.generate_inputs[1].generate_config.max_new_tokens,
+            32 - phase2_prompt_len,
+        )
+
     async def test_phase2_completion_alias_budget_zero_does_not_enqueue_phase2(
         self,
     ) -> None:
@@ -4122,6 +4177,26 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(generate_config.max_new_tokens, 100)
         self.assertTrue(generate_config.in_think_mode)
         self.assertEqual(generate_config.max_thinking_tokens, 10)
+
+    async def test_max_completion_tokens_clamped_by_max_seq_len(self) -> None:
+        visitor = _FakeVisitor(_FakeAsyncStream([]))
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        servicer = DashScInferenceServicer(
+            backend_visitor=visitor,
+            tokenizer=tok,
+            generate_env_config=env_cfg,
+            think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+            max_seq_len=32768,
+        )
+        req = self._valid_infer_request()
+        req.parameters["max_completion_tokens"].int64_param = 99999999
+
+        await _drain(servicer.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+
+        self.assertEqual(visitor.enqueue_called, 1)
+        generate_config = visitor.last_generate_input.generate_config
+        self.assertEqual(generate_config.max_new_tokens, 32768 - 1)
 
     async def test_real_mode_request_id_matches_generate_request_id(self) -> None:
         """Backend ``GenerateInput.request_id`` follows the same snowflake scheme as HTTP path."""

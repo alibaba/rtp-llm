@@ -1,6 +1,7 @@
 load("//rtp_llm/models_py/test:defs.bzl", "models_py_test")
 
 load("//rtp_llm/test/utils:cuda13_sm100_test.bzl", "cuda13_sm100_py_test")
+load("@pip_dsv4_test//:requirements.bzl", test_requirement = "requirement")
 
 py_test_deps = [
     "//rtp_llm/models_py/standalone:py_standalone_testlib",
@@ -72,8 +73,17 @@ py_test (
 py_test (
     name = "cutlass_fp4_scaled_mm_test",
     srcs = ["cutlass_fp4_scaled_mm_test.py"],
-    deps = py_test_deps,
+    deps = py_test_deps + [test_requirement("pytest")],
     tags = ["manual"],
+)
+
+py_test (
+    name = "cutlass_fp4_scaled_mm_sm103_test",
+    srcs = ["cutlass_fp4_scaled_mm_test.py"],
+    main = "cutlass_fp4_scaled_mm_test.py",
+    deps = py_test_deps + [test_requirement("pytest")],
+    tags = ["SM103_CU13"],
+    exec_properties = {"gpu": "SM103_CU13"},
 )
 
 py_test (
@@ -120,4 +130,42 @@ models_py_test(
     name = "qwen4_mtp_norm_test",
     src = "qwen4_mtp_norm_test.py",
     gpu = "RTX_5000_PRO_CU13",
+)
+
+cuda13_sm100_py_test(
+    name = "norm_ue8m0_quant_test",
+    srcs = ["norm_ue8m0_quant_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+    ],
+)
+
+cuda13_sm100_py_test(
+    name = "skinny_bf16_gemm_test",
+    srcs = ["skinny_bf16_gemm_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py:modules",
+    ],
+)
+
+cuda13_sm100_py_test(
+    name = "sm103_kernels_fusion_bench_test",
+    srcs = ["sm103_kernels_fusion_bench_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+        "//rtp_llm:flashinfer-python",
+    ],
+)
+
+cuda13_sm100_py_test(
+    name = "gdn_fused_recurrent_norm_quant_test",
+    srcs = ["gdn_fused_recurrent_norm_quant_test.py"],
+    deps = py_test_deps + [
+        "//rtp_llm/models_py:models",
+        "//rtp_llm/models_py:modules",
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+        "//rtp_llm:flashinfer-python",
+    ],
 )

@@ -115,6 +115,18 @@ class GenerateInput:
     mm_token_expansion: Optional[MultimodalTokenExpansion] = field(
         default=None, init=False, repr=False
     )
+    _token_ids_list: Optional[List[int]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _token_ids_tensor: Optional[torch.Tensor] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _token_ids_shape: Optional[Tuple[int, ...]] = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _token_ids_version: Optional[int] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     class Config:
         arbitrary_types_allowed = True
@@ -127,8 +139,45 @@ class GenerateInput:
     def prompt_length(self):
         return self.token_ids.shape[-1] - self.prefix_length
 
+    def cache_token_ids_list(self, token_ids_list: List[int]) -> None:
+        if not isinstance(token_ids_list, list):
+            return
+        tensor = self.token_ids
+        if not isinstance(tensor, torch.Tensor):
+            return
+        if tensor.is_floating_point() or tensor.is_complex():
+            return
+        if len(token_ids_list) != tensor.numel():
+            return
+        self._token_ids_list = list(token_ids_list)
+        self._token_ids_tensor = tensor
+        self._token_ids_shape = tensor.shape
+        self._token_ids_version = getattr(tensor, "_version", None)
+
+    def get_token_ids_list(self) -> List[int]:
+        tensor = self.token_ids
+        cached = self._token_ids_list
+        if (
+            cached is not None
+            and tensor is self._token_ids_tensor
+            and tensor.shape == self._token_ids_shape
+            and getattr(tensor, "_version", None) == self._token_ids_version
+            and len(cached) == tensor.numel()
+        ):
+            return cached
+        flat = tensor.reshape(-1).tolist()
+        self._token_ids_list = flat
+        self._token_ids_tensor = tensor
+        self._token_ids_shape = tensor.shape
+        self._token_ids_version = getattr(tensor, "_version", None)
+        return flat
+
     def update_prefix(self, prefix_tokens: torch.Tensor):
         self.mm_token_expansion = None
+        self._token_ids_list = None
+        self._token_ids_tensor = None
+        self._token_ids_shape = None
+        self._token_ids_version = None
         self.token_ids = torch.concat([prefix_tokens, self.token_ids], dim=0)
         self.prefix_length = prefix_tokens.nelement()
 

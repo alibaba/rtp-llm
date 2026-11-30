@@ -21,6 +21,10 @@
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/models/models_weight/W.h"
 #include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
+#include "rtp_llm/cpp/normal_engine/NormalEngine.h"
+#if USING_CUDA
+#include "c10/cuda/CUDACachingAllocator.h"
+#endif
 
 using namespace std;
 namespace th = torch;
@@ -208,6 +212,38 @@ void RtpLLMOp::init(py::object model,
         if (params.parallelism_config.tp_rank == 0) {
             params.py_model.attr("custom_output_handler") = model.attr("custom_module").attr("handler");
         }
+    }
+
+    // Quantize lm_head and drop redundant BF16 weight references from Python global_weights
+    // before launching initRPCServer/LocalRpcServer so maga_init_params_ and KV memory evaluation
+    // never keep stale BF16 lm_head tensors alive across warmup and KV allocation.
+    const auto lm_head_prep = NormalEngine::prepareLmHeadWeightsBeforeKV(params, propose_params.get());
+    auto clearStaleLmHeadWeight = [](const py::object& py_owner) {
+        if (py_owner.is_none() || !py::hasattr(py_owner, "weight")) {
+            return;
+        }
+        py::object weight = py_owner.attr("weight");
+        if (weight.is_none() || !py::hasattr(weight, "global_weights")) {
+            return;
+        }
+        py::object gw = weight.attr("global_weights");
+        if (!gw.is_none() && py::isinstance<py::dict>(gw)) {
+            py::dict gw_dict = gw.cast<py::dict>();
+            if (gw_dict.contains("lm_head")) {
+                gw_dict.attr("pop")("lm_head");
+            }
+        }
+    };
+    if (lm_head_prep.target_lm_head_replaced) {
+        clearStaleLmHeadWeight(model);
+    }
+    if (lm_head_prep.draft_lm_head_replaced && !propose_model.is_none() && py::hasattr(propose_model, "model")) {
+        clearStaleLmHeadWeight(propose_model.attr("model"));
+    }
+    if (lm_head_prep.anyReplaced()) {
+#if USING_CUDA
+        c10::cuda::CUDACachingAllocator::emptyCache();
+#endif
     }
 
     pybind11::gil_scoped_release release;

@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
+#include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
@@ -189,12 +190,26 @@ static rtp_llm::ModelConfig makeTestModelConfig(uint32_t num_layers) {
     return m;
 }
 
-static rtp_llm::CacheConfig makeMtpCacheConfigByCreateSpConfig(uint32_t main_layers,
-                                                               int      mtp_module_num,
-                                                               uint32_t block_num,
-                                                               uint32_t mtp_module_layers = 1) {
+static rtp_llm::CacheConfig makeMtpCacheConfigByCreateSpConfig(
+    uint32_t main_layers,
+    int      mtp_module_num,
+    uint32_t block_num,
+    uint32_t mtp_module_layers = 1,
+    DataType override_dtype    = DataType::TYPE_INVALID) {
     auto score_model_config   = makeTestModelConfig(main_layers);
     auto propose_model_config = makeTestModelConfig(mtp_module_layers);
+    if (override_dtype != DataType::TYPE_INVALID) {
+        for (auto& layer_descs : score_model_config.kv_cache_spec_descs) {
+            for (auto& desc : layer_descs) {
+                desc.dtype = override_dtype;
+            }
+        }
+        for (auto& layer_descs : propose_model_config.kv_cache_spec_descs) {
+            for (auto& desc : layer_descs) {
+                desc.dtype = override_dtype;
+            }
+        }
+    }
 
     rtp_llm::ParallelismConfig parallelism_config;
     parallelism_config.tp_size = 1;
@@ -1495,44 +1510,53 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, LayerCacheBase) {
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, ManagerLayoutsPreserveSingleTypeGroupTensorsForMainAndMtp) {
-    auto config = makeMtpCacheConfigByCreateSpConfig(
-        /*main_layers=*/2, /*mtp_module_num=*/2, /*block_num=*/8, /*mtp_module_layers=*/3);
-    auto manager = std::make_shared<KVCacheManager>(config);
-    ASSERT_TRUE(manager->init());
+    for (const DataType test_dtype : {DataType::TYPE_INT8, DataType::TYPE_FP8_E4M3}) {
+        SCOPED_TRACE(::testing::Message() << "test_dtype=" << static_cast<int>(test_dtype));
+        auto config = makeMtpCacheConfigByCreateSpConfig(
+            /*main_layers=*/2, /*mtp_module_num=*/2, /*block_num=*/8, /*mtp_module_layers=*/3, test_dtype);
+        auto manager = std::make_shared<KVCacheManager>(config);
+        ASSERT_TRUE(manager->init());
 
-    const auto all_layout  = manager->allLayerCacheBase();
-    const auto main_layout = manager->getMainModelGroupedCacheLayerLayout();
-    ASSERT_EQ(all_layout.group("default").size(), 8u);
+        const auto all_layout      = manager->allLayerCacheBase();
+        const auto main_layout     = manager->getMainModelGroupedCacheLayerLayout();
+        const bool expect_scale    = config.group("default").kvScaleStrideBytes() > 0;
+        ASSERT_EQ(all_layout.group("default").size(), 8u);
 
-    auto verify_layout = [](const GroupedCacheLayerLayout& local_layout,
-                            const GroupedCacheLayerLayout& all,
-                            size_t                         global_begin) {
-        ASSERT_EQ(local_layout.topology().group("default").policy.group_type, CacheGroupType::FULL);
-        ASSERT_EQ(publishedGroupTags(local_layout.topology()), std::vector<std::string>{"default"});
-        const auto& local_group = local_layout.group("default");
-        const auto& all_group   = all.group("default");
-        for (size_t local_layer = 0; local_layer < local_group.size(); ++local_layer) {
-            const size_t global_layer = global_begin + local_layer;
-            ASSERT_TRUE(local_group.hasLayer(local_layer));
-            EXPECT_EQ(local_group.at(local_layer).kv_addr.data_ptr(), all_group.at(global_layer).kv_addr.data_ptr());
-            ASSERT_TRUE(local_group.at(local_layer).kv_scale_addr.defined());
-        }
+        auto verify_layout = [expect_scale](const GroupedCacheLayerLayout& local_layout,
+                                            const GroupedCacheLayerLayout& all,
+                                            size_t                         global_begin) {
+            ASSERT_EQ(local_layout.topology().group("default").policy.group_type, CacheGroupType::FULL);
+            ASSERT_EQ(publishedGroupTags(local_layout.topology()), std::vector<std::string>{"default"});
+            const auto& local_group = local_layout.group("default");
+            const auto& all_group   = all.group("default");
+            for (size_t local_layer = 0; local_layer < local_group.size(); ++local_layer) {
+                const size_t global_layer = global_begin + local_layer;
+                ASSERT_TRUE(local_group.hasLayer(local_layer));
+                EXPECT_EQ(
+                    local_group.at(local_layer).kv_addr.data_ptr(), all_group.at(global_layer).kv_addr.data_ptr());
+                EXPECT_EQ(local_group.at(local_layer).kv_scale_addr.defined(), expect_scale);
+                if (expect_scale) {
+                    EXPECT_EQ(local_group.at(local_layer).kv_scale_addr.data_ptr(),
+                              all_group.at(global_layer).kv_scale_addr.data_ptr());
+                }
+            }
 
-        torch_ext::KVCache kv_cache(local_layout);
+            torch_ext::KVCache kv_cache(local_layout);
 
-        const auto by_tag        = kv_cache.getLayerCache(/*idx=*/0, "default");
-        const auto by_sole_group = kv_cache.getLayerCache(/*idx=*/0);
-        EXPECT_TRUE(by_tag.kv_cache_base.defined());
-        EXPECT_TRUE(by_sole_group.kv_cache_base.defined());
-        EXPECT_EQ(by_tag.kv_cache_base.data_ptr(), local_group.at(0).kv_addr.data_ptr());
-        EXPECT_EQ(by_sole_group.kv_cache_base.data_ptr(), local_group.at(0).kv_addr.data_ptr());
-    };
+            const auto by_tag        = kv_cache.getLayerCache(/*idx=*/0, "default");
+            const auto by_sole_group = kv_cache.getLayerCache(/*idx=*/0);
+            EXPECT_TRUE(by_tag.kv_cache_base.defined());
+            EXPECT_TRUE(by_sole_group.kv_cache_base.defined());
+            EXPECT_EQ(by_tag.kv_cache_base.data_ptr(), local_group.at(0).kv_addr.data_ptr());
+            EXPECT_EQ(by_sole_group.kv_cache_base.data_ptr(), local_group.at(0).kv_addr.data_ptr());
+        };
 
-    verify_layout(main_layout, all_layout, /*global_begin=*/0);
-    verify_layout(manager->getMTPModuleGroupedCacheLayerLayout(0), all_layout, /*global_begin=*/2);
-    verify_layout(manager->getMTPModuleGroupedCacheLayerLayout(1), all_layout, /*global_begin=*/5);
-    EXPECT_THROW(manager->getMTPModuleGroupedCacheLayerLayout(-1), std::runtime_error);
-    EXPECT_THROW(manager->getMTPModuleGroupedCacheLayerLayout(2), std::runtime_error);
+        verify_layout(main_layout, all_layout, /*global_begin=*/0);
+        verify_layout(manager->getMTPModuleGroupedCacheLayerLayout(0), all_layout, /*global_begin=*/2);
+        verify_layout(manager->getMTPModuleGroupedCacheLayerLayout(1), all_layout, /*global_begin=*/5);
+        EXPECT_THROW(manager->getMTPModuleGroupedCacheLayerLayout(-1), std::runtime_error);
+        EXPECT_THROW(manager->getMTPModuleGroupedCacheLayerLayout(2), std::runtime_error);
+    }
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, ForwardBlockIdCopyMatchesRawKVAndScaleBytes) {
@@ -1732,7 +1756,8 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, BlockBatchCopyEmpty) {
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, BlockBatchCopyCopiesCompleteQuantizedMhaScaleStride) {
-    auto model_config = makeTestModelConfig(/*num_layers=*/1);
+    auto model_config                      = makeTestModelConfig(/*num_layers=*/1);
+    model_config.kv_cache_spec_descs[0][0].dtype = DataType::TYPE_INT8;
 
     ParallelismConfig parallelism_config;
     parallelism_config.tp_size = 1;
@@ -2431,6 +2456,52 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, UpdateKVBlockReleasesSharedBlocksF
     }
 
     block_pool->decRef(*shared_blocks);
+}
+
+TEST_F(SingleTypeCoordinatorCacheManagerTest, MhaFp8ScaleAllocationMatchesBackendNeeds) {
+    AttentionConfigs dense_attn{};
+    dense_attn.kv_head_num         = 4;
+    dense_attn.size_per_head       = 128;
+    dense_attn.tokens_per_block    = 64;
+    dense_attn.use_sparse_gqa_fmha = false;
+
+    ParallelismConfig parallelism;
+    parallelism.tp_size = 1;
+
+    SpecBuildContext ctx{};
+    ctx.attn_config        = &dense_attn;
+    ctx.parallelism_config = &parallelism;
+    ctx.dtype              = DataType::TYPE_FP8_E4M3;
+    ctx.seq_size_per_block = 64;
+
+    KVCacheSpecDesc desc;
+    desc.tag        = "mha_fp8";
+    desc.cache_type = KVCacheSpecType::MultiHeadAttention;
+
+    auto dense_fp8 = std::dynamic_pointer_cast<MHAKVCacheSpec>(MHAKVCacheSpec::build(desc, ctx));
+    ASSERT_NE(dense_fp8, nullptr);
+#if USING_CUDA
+    EXPECT_EQ(dense_fp8->per_token_k_scale_bytes, 0u);
+    EXPECT_EQ(dense_fp8->scale_block_size_bytes(), 0u);
+#else
+    EXPECT_EQ(dense_fp8->per_token_k_scale_bytes, 4u * sizeof(float));
+    EXPECT_EQ(dense_fp8->scale_block_size_bytes(), 2u * 4u * 64u * sizeof(float));
+#endif
+
+    AttentionConfigs qsa_attn   = dense_attn;
+    qsa_attn.use_sparse_gqa_fmha = true;
+    ctx.attn_config              = &qsa_attn;
+    auto qsa_fp8                 = std::dynamic_pointer_cast<MHAKVCacheSpec>(MHAKVCacheSpec::build(desc, ctx));
+    ASSERT_NE(qsa_fp8, nullptr);
+    EXPECT_EQ(qsa_fp8->per_token_k_scale_bytes, 4u * sizeof(float));
+    EXPECT_EQ(qsa_fp8->scale_block_size_bytes(), 2u * 4u * 64u * sizeof(float));
+
+    ctx.attn_config = &dense_attn;
+    ctx.dtype       = DataType::TYPE_INT8;
+    auto dense_int8 = std::dynamic_pointer_cast<MHAKVCacheSpec>(MHAKVCacheSpec::build(desc, ctx));
+    ASSERT_NE(dense_int8, nullptr);
+    EXPECT_EQ(dense_int8->per_token_k_scale_bytes, 4u * sizeof(float));
+    EXPECT_EQ(dense_int8->scale_block_size_bytes(), 2u * 4u * 64u * sizeof(float));
 }
 
 }  // namespace test

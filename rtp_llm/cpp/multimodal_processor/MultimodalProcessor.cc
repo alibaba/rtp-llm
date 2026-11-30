@@ -95,6 +95,13 @@ MultimodalProcessor::expandTokenIds(const std::vector<torch::Tensor>&           
         expanded_len += mm_embedding[i].sizes()[0] - locs[i].second + locs[i].first;
     }
 
+    // NOTE: expanded_ids carry int32 FEATURE HASHES (cache keys, not token
+    // ids) at image spans; text spans keep real token ids. Every embedding
+    // consumer MUST pass text_tokens_mask so the masked kernel skips the
+    // gather (an unmasked gather reads out of bounds). Id consumers that
+    // need real ids must neutralize first, e.g.
+    // torch.where(mask, ids, 0).clamp(0, vocab-1)
+    // (precedent: models_py/model_desc/deepseek_v41_base_model.py).
     auto expanded_ids = torch::empty({(int64_t)expanded_len}, torch::kInt32);
     auto token_masks  = torch::empty({(int64_t)expanded_len}, torch::kInt32);
     auto new_locs     = torch::empty({(int64_t)mm_num}, torch::kInt32);

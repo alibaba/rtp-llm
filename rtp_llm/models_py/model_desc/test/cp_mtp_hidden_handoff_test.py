@@ -1,3 +1,4 @@
+import ast
 import importlib.util
 import unittest
 from pathlib import Path
@@ -63,6 +64,33 @@ class CpMtpHiddenHandoffTest(unittest.TestCase):
         model.capture_cp_mtp_hidden(torch.ones(5, 4))
         model.initialize(_resource())
         self.assertEqual(model.get_mtp_target_hidden_states(-1).shape[0], 0)
+
+    def test_qwen3_next_target_and_mtp_wire_cp_handoff(self):
+        model_desc_dir = Path(__file__).parents[1]
+        expected_bases = {
+            "qwen3_next.py": ("Qwen3NextModel", "CpMtpHiddenHandoff"),
+            "qwen3_next_mtp.py": ("Qwen3NextMTPModel", "CpMtpHiddenHandoff"),
+        }
+        for filename, (class_name, base_name) in expected_bases.items():
+            source = (model_desc_dir / filename).read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            cls_node = next(
+                node
+                for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == class_name
+            )
+            bases = [
+                base.id if isinstance(base, ast.Name) else ast.unparse(base)
+                for base in cls_node.bases
+            ]
+            self.assertIn(base_name, bases, f"{class_name} missing {base_name}")
+            self.assertEqual(bases[0], base_name, f"{class_name} MRO order")
+            forward_node = next(
+                node
+                for node in cls_node.body
+                if isinstance(node, ast.FunctionDef) and node.name == "forward"
+            )
+            self.assertIn("capture_cp_mtp_hidden", ast.unparse(forward_node))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 import copy
 import functools
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 import torch
 
 from rtp_llm.config.quant_config import ModelOptFp4Config, MXFp4QuarkQuantConfig, QuantizationConfig
@@ -11,7 +11,11 @@ from rtp_llm.model_loader.linear_attn_weight import (
     _linear_attn_split_stratey,
 )
 from rtp_llm.model_loader.load_config import LoadConfig
-from rtp_llm.model_loader.per_group_fp4_quant_weight import _is_fp4_weight_excluded
+from rtp_llm.model_loader.per_group_fp4_quant_weight import (
+    _is_fp4_weight_excluded,
+    load_rescaled_merged_fp4_raw_tensors,
+)
+from rtp_llm.model_loader.tensor_source import TensorSource
 from rtp_llm.model_loader.weight_module import (
     AtomicWeight,
     CompositeWeight,
@@ -655,6 +659,17 @@ class MixedFp4Weight(CompositeWeight, QuantWeight):
             config=src_weight_info.config,
         )
         return [kernel, scale, scale_2, input_scale]
+
+    def _load_raw_tensor(
+        self,
+        tensor_source: TensorSource,
+        layer_id: Optional[int],
+        device: str,
+        load_config: LoadConfig,
+    ):
+        return load_rescaled_merged_fp4_raw_tensors(
+            self, tensor_source, layer_id, device, load_config
+        )
 
     def _postprocess(
         self,

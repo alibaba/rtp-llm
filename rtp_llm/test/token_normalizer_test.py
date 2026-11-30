@@ -459,6 +459,74 @@ class TestTokenNormalizerMockEdgeCases(unittest.TestCase):
             f"Space should be preserved: expected {repr(expected)}, got {repr(result)}",
         )
 
+    def test_normalize_tokens_joined_matches_streaming_and_is_linear(self):
+        """Non-streaming normalize_tokens_joined matches normalize_tokens in O(N) decode calls."""
+
+        class CountingMockTokenizer(MockTokenizer):
+            def __init__(self):
+                super().__init__()
+                self.token_map.update(
+                    {
+                        8: b"\xF0",  # 4-byte emoji byte 0 (😀)
+                        9: b"\x9F",  # byte 1
+                        10: b"\x98",  # byte 2
+                        11: b"\x80",  # byte 3
+                        12: b"\xFF",  # invalid standalone byte -> \uFFFD
+                    }
+                )
+                self.decode_calls = 0
+
+            def decode(self, token_ids):
+                self.decode_calls += 1
+                return super().decode(token_ids)
+
+        tok = CountingMockTokenizer()
+        norm = TokenNormalizer(tok)
+
+        # Clean long sequence: at most 2 decode calls for 2,000 tokens
+        long_clean = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] * 182  # 2,002 tokens
+        expected_clean = "".join(norm.normalize_tokens([], long_clean))
+        tok.decode_calls = 0
+        joined_clean = norm.normalize_tokens_joined([], long_clean)
+        self.assertEqual(joined_clean, expected_clean)
+        self.assertLessEqual(tok.decode_calls, 2)
+
+        # Edge cases: trailing incomplete UTF-8, interior invalid byte, non-empty prev context,
+        # and chunk boundary splits (> 64 tokens with interior \uFFFD).
+        cases = [
+            ([], []),
+            ([1], [2, 3, 4, 5, 6]),  # trailing incomplete 好
+            ([1, 2, 3], [4, 5, 6, 7]),  # prev ends in \uFFFD
+            ([4, 1], [1, 1]),  # leading orphan in prev
+            ([], [1] * 63 + [2, 3, 4] + [1] * 20),  # split across 64 boundary
+            ([], [1] * 30 + [12] + [1] * 40 + [2, 3, 4, 8, 9]),  # interior \uFFFD + tail split
+        ]
+        for prev_ids, new_ids in cases:
+            expected = "".join(norm.normalize_tokens(prev_ids, new_ids))
+            got = norm.normalize_tokens_joined(prev_ids, new_ids)
+            self.assertEqual(got, expected, f"mismatch for prev={prev_ids}, new={new_ids}")
+
+        long_with_bad = [1] * 70 + [12] + [1] * 150
+        expected_bad = "".join(norm.normalize_tokens([], long_with_bad))
+        tok.decode_calls = 0
+        got_bad = norm.normalize_tokens_joined([], long_with_bad)
+        self.assertEqual(got_bad, expected_bad)
+        calls_short = tok.decode_calls
+        self.assertLess(calls_short, 800)
+
+        # Adding 1,000 clean tokens adds only ~2 decode calls per 64-token chunk (linear).
+        long_with_bad_2 = long_with_bad + [1] * 1000
+        tok.decode_calls = 0
+        got_bad_2 = norm.normalize_tokens_joined([], long_with_bad_2)
+        self.assertEqual(got_bad_2, expected_bad + ("Hello " * 1000))
+        self.assertLess(tok.decode_calls - calls_short, 100)
+
+    def test_qwen35_renderer_offloads_chat_render_to_thread(self):
+        from rtp_llm.openai.renderers.qwen35_renderer import Qwen35Renderer, Qwen4Renderer
+
+        self.assertTrue(getattr(Qwen35Renderer, "render_chat_in_thread", False))
+        self.assertTrue(getattr(Qwen4Renderer, "render_chat_in_thread", False))
+
 
 if __name__ == "__main__":
     unittest.main()

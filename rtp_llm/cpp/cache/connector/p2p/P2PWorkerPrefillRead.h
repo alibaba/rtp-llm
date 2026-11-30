@@ -45,6 +45,14 @@ public:
                          int64_t                              deadline_ms,
                          int                                  chunk_id = 0);
 
+    bool writeCachedLayerTag(int                                  layer_id,
+                             const std::string&                   tag,
+                             const KVCacheResourcePtr&            resource,
+                             int64_t                              request_id,
+                             const std::shared_ptr<torch::Event>& event,
+                             int64_t                              deadline_ms,
+                             int                                  chunk_id = 0);
+
     /// @brief 按编排层下发的 route 发送。worker 不再自选目标、不再推导 partition。
     ErrorInfo sendKVCache(int64_t                   request_id,
                           const std::string&        unique_key,
@@ -68,6 +76,11 @@ public:
     bool rejectLayer(int64_t request_id, int64_t request_deadline_ms, const ErrorInfo& error);
 
 private:
+    bool enqueueLayerCacheBuffer(const std::shared_ptr<LayerCacheBuffer>& layer_cache_buffer,
+                                 int64_t                                  request_id,
+                                 const std::shared_ptr<torch::Event>&     event,
+                                 int64_t                                  request_deadline_ms);
+
     void loopCheckProc();
 
     struct SendTransferResult {

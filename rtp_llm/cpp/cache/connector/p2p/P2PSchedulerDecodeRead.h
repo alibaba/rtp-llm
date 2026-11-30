@@ -66,19 +66,21 @@ private:
                         int64_t                                              transfer_deadline_ms,
                         const std::shared_ptr<P2PConnectorMetricsCollector>& collector,
                         P2PConnectorAsyncReadContext&                        context,
-                        int                                                  prefill_tp_size    = 0,
-                        bool                                                 no_transfer        = false,
-                        P2PBroadcastClient::RankRoutes                       rank_routes        = {},
-                        std::vector<int>                                     active_route_ids   = {},
-                        uint64_t                                             plan_digest        = 0,
-                        bool                                                 pipeline           = false,
-                        const std::vector<PrefillRouteKeysPB>&               prefill_route_keys = {});
+                        int                                                  prefill_tp_size           = 0,
+                        bool                                                 no_transfer               = false,
+                        P2PBroadcastClient::RankRoutes                       rank_routes               = {},
+                        std::vector<int>                                     active_route_ids          = {},
+                        uint64_t                                             plan_digest               = 0,
+                        bool                                                 pipeline                  = false,
+                        const std::vector<PrefillRouteKeysPB>&               prefill_route_keys        = {},
+                        bool                                                 allow_missing_first_token = false);
 
     /// @brief 按两侧布局和有界副本偏移缓存计划，避免跨 Decode DP 固定选中同一源。
-    std::shared_ptr<const PlanResult> planFor(int                prefill_tp_size,
-                                              int                prefill_cp_size,
-                                              const std::string& unique_key,
-                                              const std::string& prefill_pipeline_layout = {});
+    std::shared_ptr<const PlanResult> planFor(int                     prefill_tp_size,
+                                              int                     prefill_cp_size,
+                                              const std::string&      unique_key,
+                                              const std::string&      prefill_pipeline_layout = {},
+                                              std::optional<RoleType> peer_role               = std::nullopt);
 
     /// @brief 把 plan 投影成「每个 decode worker 的 route 列表 + 具体 block」。
     ///
@@ -96,8 +98,8 @@ private:
 private:
     const P2PConnectorSchedulerConfig                    config_;
     // 每种布局最多 prefill_tp_size 个偏移，不能按 unique_key 无界缓存。
-    mutable std::mutex                                                       plan_cache_mutex_;
-    std::map<std::tuple<int, int, size_t, std::string>, std::shared_ptr<const PlanResult>> plan_cache_;
+    mutable std::mutex plan_cache_mutex_;
+    std::map<std::tuple<int, int, size_t, std::string, int>, std::shared_ptr<const PlanResult>> plan_cache_;
     kmonitor::MetricsReporterPtr                         metrics_reporter_;
     std::shared_ptr<P2PBroadcastClient>                  tp_broadcast_client_;
     std::shared_ptr<DecodeLoadHelper>                   server_caller_;

@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-
 from rtp_llm.models_py.triton_kernels.common.layernorm_gated import RmsNormGated
 from rtp_llm.models_py.triton_kernels.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
@@ -122,7 +121,7 @@ class GdnCompositionTest(unittest.TestCase):
                     dt_bias=dt,
                 )
                 owner = SimpleNamespace(
-                    _input_project=lambda *_: (None, None),
+                    _input_project=lambda *_, **__: (None, None),
                     fix_query_key_value_ordering=lambda *_: (mixed, z, b, a),
                     decode_gdn=partial(Qwen3NextGatedDeltaNetDecode.forward, decoder),
                     norm=norm,
@@ -130,6 +129,15 @@ class GdnCompositionTest(unittest.TestCase):
                     parallelism_config=SimpleNamespace(get_attn_tp_size=lambda: 1),
                     local_num_v_heads=value_heads,
                     head_v_dim=dim,
+                )
+                owner._validate_forward_inputs = partial(
+                    Qwen3NextGatedDeltaNet._validate_forward_inputs, owner
+                )
+                owner._try_forward_fused_decode_norm_quant = partial(
+                    Qwen3NextGatedDeltaNet._try_forward_fused_decode_norm_quant, owner
+                )
+                owner._forward_from_projected = partial(
+                    Qwen3NextGatedDeltaNet._forward_from_projected, owner
                 )
                 owner._output_project = partial(
                     Qwen3NextGatedDeltaNet._output_project, owner
@@ -192,6 +200,102 @@ class GdnCompositionTest(unittest.TestCase):
                         patcher.stop()
                     for handle in handles:
                         handle.remove()
+
+    def test_qwen4_sm120_gdn_prefill_handles_precomputed_qkv(self):
+        from rtp_llm.models_py.model_desc.qwen3_next import (
+            Qwen3NextGatedDeltaNetPrefill,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_adapter import (
+            Qwen4Sm120GdnPrefill,
+        )
+
+        adapter = Qwen4Sm120GdnPrefill.__new__(Qwen4Sm120GdnPrefill)
+        torch.nn.Module.__init__(adapter)
+        adapter.head_k_dim = 128
+        adapter.head_v_dim = 128
+
+        mixed_qkv = torch.zeros((4, 32), device="cuda", dtype=torch.bfloat16)
+        b = torch.zeros((4, 2), device="cuda", dtype=torch.bfloat16)
+        a = torch.zeros((4, 2), device="cuda", dtype=torch.bfloat16)
+        attn_inputs = SimpleNamespace(
+            input_lengths=torch.tensor([4], dtype=torch.int32),
+            prefix_lengths=torch.tensor([0], dtype=torch.int32),
+            is_cuda_graph=False,
+        )
+        attn_meta = SimpleNamespace()
+        expected_out = torch.ones((4, 2, 128), device="cuda", dtype=torch.bfloat16)
+        pre = (
+            torch.zeros((1, 4, 2, 128), device="cuda", dtype=torch.bfloat16),
+            torch.zeros((1, 4, 2, 128), device="cuda", dtype=torch.bfloat16),
+            torch.zeros((1, 4, 2, 128), device="cuda", dtype=torch.bfloat16),
+        )
+
+        captured_kwargs = {}
+
+        def fake_super_fla(
+            self_arg,
+            in_mixed_qkv,
+            in_b,
+            in_a,
+            kv_cache_tensor,
+            seq_size_per_block,
+            in_attn_inputs,
+            in_attn_meta,
+            **kwargs,
+        ):
+            captured_kwargs.update(kwargs)
+            return expected_out
+
+        with (
+            patch.object(adapter, "_supports_sm120_prefill_basic", return_value=True),
+            patch.object(Qwen3NextGatedDeltaNetPrefill, "_fla", fake_super_fla),
+            patch(
+                "rtp_llm.models_py.triton_kernels.fla.gdn_prefill_prepare.prepare_sm120_prefill",
+                side_effect=AssertionError(
+                    "prepare_sm120_prefill must not run when precomputed_qkv is set"
+                ),
+            ),
+        ):
+            out = adapter._fla(
+                mixed_qkv,
+                b,
+                a,
+                None,
+                128,
+                attn_inputs,
+                attn_meta,
+                precomputed_qkv=pre,
+            )
+        self.assertIs(out, expected_out)
+        self.assertIs(captured_kwargs.get("precomputed_qkv"), pre)
+
+        with (
+            patch.object(adapter, "_supports_sm120_prefill_basic", return_value=True),
+            patch.object(
+                Qwen3NextGatedDeltaNetPrefill,
+                "_try_forward_fused_conv1d_qkv",
+                side_effect=AssertionError(
+                    "fused conv1d+qkv must be suppressed on SM120 DSL path"
+                ),
+            ),
+        ):
+            self.assertIsNone(
+                adapter._try_forward_fused_conv1d_qkv(mixed_qkv, None, 128, attn_inputs)
+            )
+
+        with (
+            patch.object(adapter, "_supports_sm120_prefill_basic", return_value=False),
+            patch.object(
+                Qwen3NextGatedDeltaNetPrefill,
+                "_try_forward_fused_conv1d_qkv",
+                return_value=pre,
+            ) as mock_super_fused,
+        ):
+            fused = adapter._try_forward_fused_conv1d_qkv(
+                mixed_qkv, None, 128, attn_inputs
+            )
+            self.assertIs(fused, pre)
+            mock_super_fused.assert_called_once()
 
 
 if __name__ == "__main__":

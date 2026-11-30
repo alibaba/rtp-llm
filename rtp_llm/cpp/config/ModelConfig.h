@@ -116,6 +116,9 @@ public:
     bool   has_pre_decoder_layernorm  = false;
     bool   has_post_decoder_layernorm = true;
     bool   has_lm_head                = true;
+    bool   enable_fp32_lm_head        = true;
+    bool   quantize_lm_head_fp8       = false;
+    bool   lm_head_replicated         = false;
     bool   use_attention_linear_bias  = false;
     bool   use_fp32_to_compute_logit  = false;
     bool   add_bias_linear            = false;

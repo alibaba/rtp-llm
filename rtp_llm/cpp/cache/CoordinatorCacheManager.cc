@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
@@ -75,6 +76,23 @@ inline bool reuseEnabledForGroup(const MallocInfo& malloc_info, const CacheConfi
                                                                        LinearCachePolicy::KEEP_HISTORY);
 }
 
+int linearProtectedBlockPos(const CacheConfig&                   config,
+                            const SingleTypeCacheManager&        group,
+                            const std::shared_ptr<CPSlotMapper>& cp_mapper,
+                            int                                  prompt_len) {
+    if (!group.prefixReuseEnabled() || config.group(group.tag()).policy.group_type != CacheGroupType::LINEAR
+        || prompt_len <= 0) {
+        return -1;
+    }
+    const bool cp_active   = cp_mapper && cp_mapper->isSharded();
+    const int  cp_scale    = cp_active ? cp_mapper->cpSize() : 1;
+    const int  unit_tokens = group.seqSizePerBlock() * cp_scale;
+    if (unit_tokens <= 0 || prompt_len < unit_tokens) {
+        return -1;
+    }
+    return (prompt_len / unit_tokens) * cp_scale - 1;
+}
+
 RequiredPositions chunkCachePositions(const MallocInfo& malloc_info, const GroupBase& group, int reserve_tokens) {
     RequiredPositions positions;
     const int         seq_len = malloc_info.incrSeqLen();
@@ -146,10 +164,38 @@ void appendPoolSummary(std::ostringstream&          os,
 }  // namespace
 
 CoordinatorCacheManager::~CoordinatorCacheManager() {
+    stopPrefetchReaper();
     // Deferred matching uses this allocator without retaining its ownership.
     // Close those callbacks while every allocation member is still alive.
     if (block_tree_cache_) {
         block_tree_cache_->shutdownLoads();
+    }
+    std::vector<BatchKVCacheResourcePtr>          remaining_resources;
+    std::vector<std::shared_ptr<LoadAsyncContext>> remaining_contexts;
+    {
+        std::lock_guard<std::mutex> lock(prefetch_pins_mutex_);
+        prefetch_stopped_ = true;
+        for (auto& entry : prefetch_pins_) {
+            entry->active = false;
+            for (auto& res : entry->resources) {
+                if (res && res->curBlocksNum() > 0) {
+                    remaining_resources.push_back(std::move(res));
+                }
+            }
+            if (entry->load_context) {
+                remaining_contexts.push_back(std::move(entry->load_context));
+            }
+        }
+        prefetch_pins_.clear();
+    }
+    for (auto& ctx : remaining_contexts) {
+        if (ctx && !ctx->done()) {
+            ctx->abortPending();
+        }
+    }
+    for (auto& res : remaining_resources) {
+        FreeInfo free_info{res, nullptr};
+        free(free_info);
     }
 }
 
@@ -394,11 +440,27 @@ int CoordinatorCacheManager::estimateBatchPeakNeedBlocks(const BatchKVCacheResou
     return target_width * per_sequence_growth + tail_copy_blocks;
 }
 
+void CoordinatorCacheManager::syncLinearPruningConfig() const {
+    if (block_tree_cache_ == nullptr) {
+        return;
+    }
+    const size_t cp_scale =
+        (cp_slot_mapper_ && cp_slot_mapper_->isSharded()) ? static_cast<size_t>(cp_slot_mapper_->cpSize()) : 0;
+    block_tree_cache_->tree()->configureLinearAncestorPruning(
+        static_cast<size_t>(std::max(1, config_.linear_cache_checkpoint_stride)), cp_scale);
+}
+
+void CoordinatorCacheManager::setCPSlotMapper(std::shared_ptr<CPSlotMapper> cp_slot_mapper) {
+    cp_slot_mapper_ = std::move(cp_slot_mapper);
+    syncLinearPruningConfig();
+}
+
 void CoordinatorCacheManager::attachBlockTreeCache(BlockTreeCachePtr block_tree_cache) {
     RTP_LLM_CHECK_WITH_INFO(block_tree_cache != nullptr, "cannot attach a null BlockTreeCache");
     RTP_LLM_CHECK_WITH_INFO(block_tree_cache_ == nullptr, "BlockTreeCache has already been attached");
 
     block_tree_cache_ = std::move(block_tree_cache);
+    syncLinearPruningConfig();
     for (const auto& group : cacheGroups()) {
         const std::string tag = group->tag();
         group->setEvictCallback([cache = block_tree_cache_, tag](size_t need_blocks) {
@@ -1037,7 +1099,7 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
         }
         for (int b = 0; b < batch_size; ++b) {
             for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
-                const auto& tag = config_.groupTags()[static_cast<size_t>(group_id)];
+                const auto& tag     = config_.groupTags()[static_cast<size_t>(group_id)];
                 auto&       blocks  = kv_resource->mutableBlockIds(b, tag);
                 auto&       manager = kv_cache_groups_[static_cast<size_t>(group_id)];
                 const int   group_seq_len =
@@ -1066,8 +1128,12 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                     // the request's whole lifetime.
                     continue;
                 } else {
-                    manager->removeSkippedBlocks(
-                        blocks, reuseEnabledForGroup(malloc_info, config_, tag), group_reserve + future_slots);
+                    const bool reuse_for_group = reuseEnabledForGroup(malloc_info, config_, tag);
+                    const int  protected_pos =
+                        (reuse_for_group && !config_.isLinearReplayGroup(group_id)) ?
+                            linearProtectedBlockPos(config_, *manager, cp_mapper, malloc_info.prompt_len) :
+                            -1;
+                    manager->removeSkippedBlocks(blocks, reuse_for_group, group_reserve + future_slots, protected_pos);
                 }
                 if (malloc_info.preserve_inflight
                     && isMutableLinearReplayGroup(config_, kv_resource->cacheResource(b), group_id)) {
@@ -1292,11 +1358,45 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
                 const bool sparse_logical = cp_active
                                             && (type == CacheGroupType::LINEAR
                                                 || (type == CacheGroupType::SWA && !cpCompactSwaGroup(tag, cp_mapper)));
-                const auto& blocks = kv_cache_resource->blocks(batch_id, tag);
+                const bool strided_linear =
+                    type == CacheGroupType::LINEAR && config_.linear_cache_checkpoint_stride > 1;
+                const int prompt_checkpoint_pos =
+                    strided_linear ? linearProtectedBlockPos(config_,
+                                                             *kv_cache_groups_[static_cast<size_t>(group_id)],
+                                                             cp_mapper,
+                                                             insert_info.prompt_len) :
+                                     -1;
+                const auto&           blocks    = kv_cache_resource->blocks(batch_id, tag);
+                const size_t          cp_scale  = sparse_logical ? static_cast<size_t>(cp_mapper->cpSize()) : 1;
+                const auto            block_pos = [&](size_t key_idx) -> size_t {
+                    return sparse_logical ? (key_idx + 1) * cp_scale - 1 : key_idx;
+                };
+                std::optional<size_t> decode_end_checkpoint_pos;
+                if (strided_linear && insert_info.prompt_len >= 0) {
+                    for (size_t i = insert_keys.size(); i-- > 0;) {
+                        const size_t position = block_pos(i);
+                        if (position < blocks.size() && !isNullBlockIdx(blocks[position])
+                            && kv_cache_resource->cacheResource(batch_id).canPublishLinearReplayBlock(tag, position)) {
+                            if (prompt_checkpoint_pos < 0 || position > static_cast<size_t>(prompt_checkpoint_pos)) {
+                                decode_end_checkpoint_pos = position;
+                            }
+                            break;
+                        }
+                    }
+                }
                 for (size_t i = 0; i < insert_keys.size(); ++i) {
-                    const size_t position = sparse_logical ? (i + 1) * static_cast<size_t>(cp_mapper->cpSize()) - 1 : i;
+                    const size_t position = block_pos(i);
                     if (position >= blocks.size() || isNullBlockIdx(blocks[position])
                         || !kv_cache_resource->cacheResource(batch_id).canPublishLinearReplayBlock(tag, position)) {
+                        continue;
+                    }
+                    // When linear checkpoints are strided, skip transient non-checkpoint
+                    // tail/chunk-bridge blocks so BlockTreeCache retains 1/stride linear blocks,
+                    // while always preserving the prompt-boundary and decode-end checkpoints.
+                    if (strided_linear
+                        && (position + 1) % static_cast<size_t>(config_.linear_cache_checkpoint_stride) != 0
+                        && (prompt_checkpoint_pos < 0 || position != static_cast<size_t>(prompt_checkpoint_pos))
+                        && (!decode_end_checkpoint_pos.has_value() || position != *decode_end_checkpoint_pos)) {
                         continue;
                     }
                     resources[i][group_set_id].device_blocks[member_group_id] = blocks[position];
@@ -2031,8 +2131,13 @@ bool CoordinatorCacheManager::doInit() {
 
         SingleTypeCacheManagerPtr group;
         if (group_type == CacheGroupType::LINEAR) {
-            group = std::make_shared<LinearCacheManager>(
-                cache_group, group_pool, group_id, config_.reuse_cache_tail_blocks);
+            auto linear_group = std::make_shared<LinearCacheManager>(cache_group,
+                                                                     group_pool,
+                                                                     group_id,
+                                                                     config_.reuse_cache_tail_blocks,
+                                                                     config_.linear_cache_checkpoint_stride);
+            linear_group->setDeferStateCommit(config_.defer_linear_state_commit);
+            group = std::move(linear_group);
             linear_group_ids_.push_back(group_id);
         } else if (group_type == CacheGroupType::SWA) {
             group =
@@ -2743,6 +2848,476 @@ void CoordinatorCacheManager::logMallocFailure(const MallocInfo& malloc_info,
             config_.blockSizeBytesForGroup(group.tag),
             group.seqSizePerBlock());
     }
+}
+
+void CoordinatorCacheManager::stopPrefetchReaper() {
+    std::thread thread_to_join;
+    {
+        std::lock_guard<std::mutex> lock(prefetch_pins_mutex_);
+        prefetch_stopped_ = true;
+        thread_to_join.swap(prefetch_reaper_thread_);
+    }
+    prefetch_pins_cv_.notify_all();
+    if (thread_to_join.joinable()) {
+        thread_to_join.join();
+    }
+}
+
+size_t CoordinatorCacheManager::activePrefetchPinsCount() const {
+    std::lock_guard<std::mutex> lock(prefetch_pins_mutex_);
+    return prefetch_pins_.size();
+}
+
+void CoordinatorCacheManager::prefetchReaperLoop() {
+    while (true) {
+        std::vector<BatchKVCacheResourcePtr>          to_free;
+        std::vector<std::shared_ptr<LoadAsyncContext>> expired_contexts;
+        {
+            std::unique_lock<std::mutex> lock(prefetch_pins_mutex_);
+            while (!prefetch_stopped_) {
+                const auto                                           now = std::chrono::steady_clock::now();
+                std::optional<std::chrono::steady_clock::time_point> next_deadline;
+                for (auto it = prefetch_pins_.begin(); it != prefetch_pins_.end();) {
+                    if (!(*it)->active || (*it)->expires_at <= now) {
+                        (*it)->active = false;
+                        for (auto& res : (*it)->resources) {
+                            if (res && res->curBlocksNum() > 0) {
+                                to_free.push_back(std::move(res));
+                            }
+                        }
+                        if ((*it)->load_context) {
+                            expired_contexts.push_back(std::move((*it)->load_context));
+                        }
+                        it = prefetch_pins_.erase(it);
+                    } else {
+                        if (!next_deadline.has_value() || (*it)->expires_at < *next_deadline) {
+                            next_deadline = (*it)->expires_at;
+                        }
+                        ++it;
+                    }
+                }
+                if (!to_free.empty() || !expired_contexts.empty()) {
+                    break;
+                }
+                if (next_deadline.has_value()) {
+                    prefetch_pins_cv_.wait_until(lock, *next_deadline);
+                } else {
+                    prefetch_pins_cv_.wait(lock);
+                }
+            }
+            if (prefetch_stopped_) {
+                for (auto& entry : prefetch_pins_) {
+                    entry->active = false;
+                    for (auto& res : entry->resources) {
+                        if (res && res->curBlocksNum() > 0) {
+                            to_free.push_back(std::move(res));
+                        }
+                    }
+                    if (entry->load_context) {
+                        expired_contexts.push_back(std::move(entry->load_context));
+                    }
+                }
+                prefetch_pins_.clear();
+            }
+        }
+        for (auto& ctx : expired_contexts) {
+            if (ctx && !ctx->done()) {
+                ctx->abortPending();
+            }
+        }
+        expired_contexts.clear();
+        for (auto& res : to_free) {
+            FreeInfo free_info{res, nullptr};
+            free(free_info);
+        }
+        bool stopped_now = false;
+        {
+            std::lock_guard<std::mutex> lock(prefetch_pins_mutex_);
+            stopped_now = prefetch_stopped_;
+        }
+        if (stopped_now) {
+            break;
+        }
+    }
+}
+
+void CoordinatorCacheManager::registerPrefetchPin(const std::shared_ptr<PrefetchPinEntry>& entry) {
+    std::vector<BatchKVCacheResourcePtr>          evicted_resources;
+    std::vector<std::shared_ptr<LoadAsyncContext>> evicted_contexts;
+    {
+        std::lock_guard<std::mutex> lock(prefetch_pins_mutex_);
+        if (prefetch_stopped_) {
+            entry->active = false;
+        } else {
+            while (prefetch_pins_.size() >= kMaxActivePrefetchPins) {
+                auto oldest_it = std::min_element(
+                    prefetch_pins_.begin(),
+                    prefetch_pins_.end(),
+                    [](const auto& a, const auto& b) { return a->expires_at < b->expires_at; });
+                (*oldest_it)->active = false;
+                for (auto& res : (*oldest_it)->resources) {
+                    if (res && res->curBlocksNum() > 0) {
+                        evicted_resources.push_back(std::move(res));
+                    }
+                }
+                if ((*oldest_it)->load_context) {
+                    evicted_contexts.push_back(std::move((*oldest_it)->load_context));
+                }
+                prefetch_pins_.erase(oldest_it);
+            }
+            prefetch_pins_.push_back(entry);
+            if (!prefetch_reaper_thread_.joinable()) {
+                prefetch_reaper_thread_ = std::thread(&CoordinatorCacheManager::prefetchReaperLoop, this);
+            }
+        }
+    }
+    prefetch_pins_cv_.notify_all();
+    for (auto& ctx : evicted_contexts) {
+        if (ctx && !ctx->done()) {
+            ctx->abortPending();
+        }
+    }
+    for (auto& res : evicted_resources) {
+        FreeInfo free_info{res, nullptr};
+        free(free_info);
+    }
+    if (!entry->active) {
+        if (entry->load_context && !entry->load_context->done()) {
+            entry->load_context->abortPending();
+        }
+        for (auto& res : entry->resources) {
+            if (res && res->curBlocksNum() > 0) {
+                FreeInfo free_info{res, nullptr};
+                free(free_info);
+            }
+        }
+        entry->resources.clear();
+        entry->load_context.reset();
+    }
+}
+
+bool CoordinatorCacheManager::allocatePrefetchTargetsLocked(const BatchKVCacheResource& existing_resource,
+                                                            BatchKVCacheResource&       target_resource,
+                                                            PreparedKVCache&            prepared,
+                                                            LoadAsyncContext*           context,
+                                                            size_t                      matched_blocks) {
+    const auto& cp_mapper = cp_slot_mapper_;
+    const int   cp_scale  = cp_mapper && cp_mapper->isSharded() ? cp_mapper->cpSize() : 1;
+    prepared.required_positions.assign(kv_cache_groups_.size(), {});
+
+    auto current_block_at = [&](const std::string& tag, size_t pos) -> BlockIdxType {
+        const auto& target_blocks = target_resource.blocks(0, tag);
+        if (pos < target_blocks.size() && !isNullBlockIdx(target_blocks[pos])) {
+            return target_blocks[pos];
+        }
+        const auto& existing_blocks = existing_resource.blocks(0, tag);
+        if (pos < existing_blocks.size()) {
+            return existing_blocks[pos];
+        }
+        return NULL_BLOCK_IDX;
+    };
+
+    if (matched_blocks > 0) {
+        for (const GroupSetPtr& group_set : block_tree_cache_->groupSets()) {
+            for (const auto& tag : group_set->groupTags()) {
+                const size_t min_size  = loadTargetPosition(matched_blocks - 1, tag, cp_mapper, cp_scale) + 1;
+                auto&        block_ids = target_resource.mutableBlockIds(0, tag);
+                if (block_ids.blocksNum() < min_size) {
+                    block_ids.resize(min_size);
+                }
+            }
+        }
+    }
+
+    auto add_target = [&](size_t path, size_t group_id, const std::string& tag) {
+        const size_t pos = loadTargetPosition(path, tag, cp_mapper, cp_scale);
+        if (isNullBlockIdx(current_block_at(tag, pos))) {
+            prepared.required_positions[group_id].insert(pos);
+        }
+    };
+    if (context != nullptr) {
+        for (size_t i = 0; i < context->loadDescs().size(); ++i) {
+            const auto& desc = context->loadDescs()[i];
+            if (desc.source_tier != Tier::DEVICE && !context->joinedLoads()[i] && desc.path_index < matched_blocks) {
+                for (const auto& tag : block_tree_cache_->groupSets()[desc.group_set_id]->groupTags()) {
+                    add_target(desc.path_index, groupIdForTag(tag), tag);
+                }
+            }
+        }
+        const auto&  backend_handles = context->backendHandles();
+        const size_t handle_limit    = std::min(matched_blocks, backend_handles.size());
+        for (size_t key_index = 0; key_index < handle_limit; ++key_index) {
+            for (const StorageBlockHandle& handle : backend_handles[key_index]) {
+                add_target(key_index, groupIdForTag(handle.tag), handle.tag);
+            }
+        }
+    }
+
+    std::vector<std::vector<size_t>>     allocated_positions(kv_cache_groups_.size());
+    block_tree_cache_detail::ScopeRollback rollback([&] {
+        for (size_t g = 0; g < kv_cache_groups_.size(); ++g) {
+            const auto&      tag       = config_.groupTags()[g];
+            auto&            block_ids = target_resource.mutableBlockIds(0, tag);
+            BlockIndicesType to_free;
+            to_free.reserve(allocated_positions[g].size());
+            for (size_t pos : allocated_positions[g]) {
+                if (pos < block_ids.blocksNum() && !isNullBlockIdx(block_ids.blocks()[pos])) {
+                    to_free.push_back(block_ids.blocks()[pos]);
+                    block_ids.setAt(pos, NULL_BLOCK_IDX);
+                }
+            }
+            if (!to_free.empty()) {
+                kv_cache_groups_[g]->unreference(to_free);
+            }
+        }
+    });
+
+    for (size_t g = 0; g < kv_cache_groups_.size(); ++g) {
+        const auto& positions = prepared.required_positions[g];
+        if (positions.empty()) {
+            continue;
+        }
+        const size_t need    = positions.size();
+        auto&        group   = kv_cache_groups_[g];
+        const auto&  pool    = group->blockPool();
+        const size_t reserve = reserveBlocksForPoolMetrics(g);
+        if (need + reserve > static_cast<size_t>(std::numeric_limits<int>::max())
+            || !group->ensureFreeBlocks(static_cast<int>(need + reserve)) || pool->freeBlocksNum() < need + reserve) {
+            prepared.materialize_status = MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
+            return false;
+        }
+        auto blocks = pool->malloc(need);
+        if (!blocks || blocks->size() != need) {
+            prepared.materialize_status = MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
+            return false;
+        }
+        pool->incRef(*blocks);
+        const auto& tag       = config_.groupTags()[g];
+        auto&       block_ids = target_resource.mutableBlockIds(0, tag);
+        size_t      idx       = 0;
+        for (size_t pos : positions) {
+            if (block_ids.blocksNum() <= pos) {
+                block_ids.resize(pos + 1);
+            }
+            block_ids.setAt(pos, (*blocks)[idx++]);
+            allocated_positions[g].push_back(pos);
+        }
+    }
+
+    if (context != nullptr) {
+        for (size_t i = 0; i < context->loadDescs().size(); ++i) {
+            const auto& desc = context->loadDescs()[i];
+            if (!context->joinedLoads()[i] && desc.path_index < matched_blocks) {
+                BlockIndicesType targets;
+                for (const auto& tag : block_tree_cache_->groupSets()[desc.group_set_id]->groupTags()) {
+                    const size_t pos = loadTargetPosition(desc.path_index, tag, cp_mapper, cp_scale);
+                    targets.push_back(current_block_at(tag, pos));
+                }
+                context->setTargetBlocks(i, std::move(targets));
+            }
+        }
+        const auto&  backend_handles = context->backendHandles();
+        const size_t handle_limit    = std::min(matched_blocks, backend_handles.size());
+        for (size_t key_index = 0; key_index < handle_limit; ++key_index) {
+            for (size_t h = 0; h < backend_handles[key_index].size(); ++h) {
+                const auto&  handle = backend_handles[key_index][h];
+                const size_t pos    = loadTargetPosition(key_index, handle.tag, cp_mapper, cp_scale);
+                context->setBackendTargetBlock(key_index, h, current_block_at(handle.tag, pos));
+            }
+        }
+    }
+
+    rollback.dismiss();
+    return true;
+}
+
+CachePrefetchResult CoordinatorCacheManager::prefetchAndPin(const CacheKeysType&   full_cache_keys,
+                                                            int64_t                ttl_ms,
+                                                            std::optional<int64_t> request_id) {
+    CachePrefetchResult result;
+    if (ttl_ms < 0) {
+        result.ok            = false;
+        result.invalid_arg   = true;
+        result.error_message = "ttl_ms must be non-negative";
+        return result;
+    }
+    const int64_t effective_ttl_ms = (ttl_ms == 0) ? kDefaultPrefetchTtlMs : std::min(ttl_ms, kMaxPrefetchTtlMs);
+    result.applied_ttl_ms          = effective_ttl_ms;
+
+    if (!block_tree_cache_) {
+        result.ok            = false;
+        result.error_message = "block_tree_cache is not enabled";
+        return result;
+    }
+
+    const CacheKeysType match_keys = cpCanonicalCacheKeys(cp_slot_mapper_, full_cache_keys);
+    result.total_blocks            = static_cast<int32_t>(match_keys.size());
+    if (match_keys.empty()) {
+        return result;
+    }
+
+    auto make_resource = [this]() {
+        auto res = std::make_shared<BatchKVCacheResource>();
+        res->resetBatchSize(1);
+        res->initGroups(config_.topologyPtr());
+        return res;
+    };
+
+    std::unique_lock<std::mutex>      malloc_lock(malloc_mutex_);
+    auto                              kv_resource = make_resource();
+    PreparedKVCache                   prepared;
+    prepared.referenced_blocks.resize(kv_cache_groups_.size());
+    auto load_context = prepareKVCache(match_keys,
+                                       *kv_resource,
+                                       cp_slot_mapper_,
+                                       prepared,
+                                       /*valid_prefix=*/{},
+                                       /*enable_storage_backend=*/true,
+                                       request_id);
+
+    result.matched_blocks = static_cast<int32_t>(prepared.matched_device_blocks);
+
+    if (load_context == nullptr) {
+        malloc_lock.unlock();
+        if (kv_resource->curBlocksNum() > 0) {
+            auto pin        = std::make_shared<PrefetchPinEntry>();
+            pin->expires_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ttl_ms);
+            pin->resources.push_back(std::move(kv_resource));
+            registerPrefetchPin(pin);
+        }
+        return result;
+    }
+
+    if (load_context->needBackendMatch()) {
+        auto pin          = std::make_shared<PrefetchPinEntry>();
+        pin->expires_at   = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ttl_ms);
+        pin->load_context = load_context;
+        pin->resources.push_back(kv_resource);
+        const auto   backend_pending_blocks =
+            match_keys.size() > prepared.matched_device_blocks ? match_keys.size() - prepared.matched_device_blocks : 0;
+        result.loading_blocks = static_cast<int32_t>(backend_pending_blocks);
+
+        auto deferred_prepared = std::make_shared<PreparedKVCache>(std::move(prepared));
+        std::weak_ptr<PrefetchPinEntry> weak_pin = pin;
+        load_context->setMatchCallback(
+            [this, weak_pin, deferred_prepared, make_resource](LoadAsyncContext& context,
+                                                               size_t            matched_blocks) mutable {
+                auto pin = weak_pin.lock();
+                if (!pin) {
+                    return LoadMatchResult{false, MallocStatus::INTERNAL_ERROR};
+                }
+                auto                        invocation_prepared = std::move(deferred_prepared);
+                std::lock_guard<std::mutex> cb_malloc_lock(malloc_mutex_);
+                BatchKVCacheResourcePtr     initial_resource;
+                {
+                    std::lock_guard<std::mutex> pin_lock(prefetch_pins_mutex_);
+                    if (prefetch_stopped_ || !pin->active || pin->resources.empty()) {
+                        return LoadMatchResult{false, MallocStatus::INTERNAL_ERROR};
+                    }
+                    initial_resource = pin->resources.front();
+                }
+                auto target_resource = make_resource();
+                if (!allocatePrefetchTargetsLocked(
+                        *initial_resource, *target_resource, *invocation_prepared, &context, matched_blocks)) {
+                    const MallocStatus status = invocation_prepared->materialize_status == MallocStatus::NONE ?
+                                                    MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED :
+                                                    invocation_prepared->materialize_status;
+                    return LoadMatchResult{false, status};
+                }
+                if (target_resource->curBlocksNum() > 0) {
+                    bool cancelled = false;
+                    {
+                        std::lock_guard<std::mutex> pin_lock(prefetch_pins_mutex_);
+                        if (prefetch_stopped_ || !pin->active) {
+                            cancelled = true;
+                        } else {
+                            pin->resources.push_back(target_resource);
+                        }
+                    }
+                    if (cancelled) {
+                        FreeInfo free_info{target_resource, nullptr};
+                        free(free_info);
+                        return LoadMatchResult{false, MallocStatus::INTERNAL_ERROR};
+                    }
+                }
+                return LoadMatchResult{true, MallocStatus::NONE};
+            });
+        malloc_lock.unlock();
+        registerPrefetchPin(pin);
+        bool pin_still_active = false;
+        {
+            std::lock_guard<std::mutex> pin_lock(prefetch_pins_mutex_);
+            pin_still_active = pin->active && !prefetch_stopped_;
+        }
+        if (pin_still_active) {
+            load_context->startBackendMatch();
+        }
+        return result;
+    }
+
+    // Local HOST/DISK or joined in-flight loads (non-backend).
+    if (!allocatePrefetchTargetsLocked(
+            *kv_resource, *kv_resource, prepared, load_context.get(), prepared.total_logical_blocks)) {
+        load_context->abortPending();
+        load_context.reset();
+        FreeInfo free_info{kv_resource, nullptr};
+        free(free_info);
+        result.loading_blocks = 0;
+        if (prepared.matched_device_blocks > 0) {
+            CacheKeysType   device_only_keys(match_keys.begin(), match_keys.begin() + prepared.matched_device_blocks);
+            PreparedKVCache device_prepared;
+            device_prepared.referenced_blocks.resize(kv_cache_groups_.size());
+            auto device_res = make_resource();
+            auto device_ctx = prepareKVCache(device_only_keys,
+                                             *device_res,
+                                             cp_slot_mapper_,
+                                             device_prepared,
+                                             /*valid_prefix=*/{},
+                                             /*enable_storage_backend=*/false,
+                                             request_id);
+            if (device_ctx != nullptr) {
+                device_ctx->abortPending();
+            }
+            result.matched_blocks = static_cast<int32_t>(device_prepared.matched_device_blocks);
+            malloc_lock.unlock();
+            if (device_res->curBlocksNum() > 0) {
+                auto pin        = std::make_shared<PrefetchPinEntry>();
+                pin->expires_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ttl_ms);
+                pin->resources.push_back(std::move(device_res));
+                registerPrefetchPin(pin);
+            }
+        } else {
+            malloc_lock.unlock();
+        }
+        return result;
+    }
+
+    if (!load_context->loadDescs().empty() && !load_context->commit()) {
+        FreeInfo free_info{kv_resource, nullptr};
+        free(free_info);
+        malloc_lock.unlock();
+        result.loading_blocks = 0;
+        result.matched_blocks = 0;
+        result.ok             = false;
+        result.error_message  = "failed to commit async prefetch load";
+        return result;
+    }
+
+    result.loading_blocks = prepared.total_logical_blocks > prepared.matched_device_blocks ?
+                                static_cast<int32_t>(prepared.total_logical_blocks - prepared.matched_device_blocks) :
+                                0;
+    malloc_lock.unlock();
+
+    if (kv_resource->curBlocksNum() > 0 || (load_context && !load_context->loadDescs().empty())) {
+        auto pin          = std::make_shared<PrefetchPinEntry>();
+        pin->expires_at   = std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_ttl_ms);
+        pin->load_context = std::move(load_context);
+        if (kv_resource->curBlocksNum() > 0) {
+            pin->resources.push_back(std::move(kv_resource));
+        }
+        registerPrefetchPin(pin);
+    }
+    return result;
 }
 
 }  // namespace rtp_llm

@@ -25,9 +25,9 @@ def _prepare(
     ABSTRIDE: tl.constexpr,
     BT: tl.constexpr,
 ):
-    head = tl.program_id(0)
-    rows = tl.program_id(1) * BT + tl.arange(0, BT)
-    cols = tl.arange(0, 128)
+    head = tl.program_id(0).to(tl.int64)
+    rows = tl.program_id(1).to(tl.int64) * BT + tl.arange(0, BT).to(tl.int64)
+    cols = tl.arange(0, 128).to(tl.int64)
     mask = rows[:, None] < ROWS
     q = tl.load(
         X + rows[:, None] * XSTRIDE + head * 128 + cols[None, :], mask, other=0

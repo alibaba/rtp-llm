@@ -1,4 +1,5 @@
 import logging
+import weakref
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Dict, Optional
@@ -9,6 +10,7 @@ from torch import nn
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.distributed.collective_torch import Group, all_gather, all_reduce
+from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import is_deep_gemm_e8m0_used
 from rtp_llm.models_py.model_desc.block_map import (
     get_attention_inputs_value,
     get_group_tags_for_layers,
@@ -16,6 +18,7 @@ from rtp_llm.models_py.model_desc.block_map import (
     select_attention_inputs_for_layer,
     select_fmha_impl_for_layer,
 )
+from rtp_llm.models_py.model_desc.cp_mtp_hidden_handoff import CpMtpHiddenHandoff
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
 from rtp_llm.models_py.model_desc.module_base import GptModelBase
 from rtp_llm.models_py.modules import (
@@ -23,6 +26,7 @@ from rtp_llm.models_py.modules import (
     DenseMLP,
     Embedding,
     FMHAImplBase,
+    FusedQKRMSNorm,
     LinearFactory,
     MultimodalEmbeddingInjector,
     RMSResNorm,
@@ -33,7 +37,11 @@ from rtp_llm.models_py.triton_kernels.causal_conv1d import (
     causal_conv1d_update,
     prepare_causal_conv1d_metadata,
 )
-from rtp_llm.models_py.triton_kernels.common.layernorm_gated import RmsNormGated
+from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+    RmsNormGated,
+    fused_gate_ue8m0_quant_project,
+    fused_sigmoid_mul,
+)
 from rtp_llm.models_py.triton_kernels.common.scatter_qkv import scatter_qkv
 from rtp_llm.models_py.triton_kernels.fla.aiter_flydsl_gdn_decode import (
     AiterFlydslGdnDecodeStateMetadata,
@@ -51,10 +59,12 @@ from rtp_llm.models_py.triton_kernels.fla.aiter_flydsl_gdn_prefill import (
 )
 from rtp_llm.models_py.triton_kernels.fla.block import (
     load_initial_state_from_block_map,
+    load_initial_state_from_block_map_kernel,
     store_ssm_state_to_block_map,
 )
 from rtp_llm.models_py.triton_kernels.fla.chunk import (
     chunk_gated_delta_rule,
+    chunk_gated_delta_rule_cuda_with_cache_store,
     chunk_gated_delta_rule_flydsl_with_cache_store,
     is_flydsl_chunk_gdn_enabled,
     is_flydsl_chunk_gdn_shape_supported,
@@ -62,7 +72,16 @@ from rtp_llm.models_py.triton_kernels.fla.chunk import (
 from rtp_llm.models_py.triton_kernels.fla.fused_recurrent import (
     fused_recurrent_gated_delta_rule,
 )
-from rtp_llm.models_py.triton_kernels.fla.gdn_gating import fused_gdn_gating
+from rtp_llm.models_py.triton_kernels.fla.gdn_gating import (
+    fused_gdn_gating,
+    fused_gdn_gating_chunk_cumsum,
+)
+from rtp_llm.models_py.triton_kernels.fla.index import (
+    fast_launch_triton_kernel,
+    prepare_chunk_indices,
+    prepare_chunk_indices_from_host,
+)
+from rtp_llm.models_py.triton_kernels.fla.l2norm import fused_scatter_qkv_l2norm
 from rtp_llm.models_py.triton_kernels.linear_replay import LinearReplay
 from rtp_llm.models_py.utils.typed_storage_view import LinearCacheConverter
 from rtp_llm.ops import (
@@ -98,6 +117,247 @@ def _warn_qkvz_ba_swizzle_fallback(
         "and unswizzled ba GEMMs",
         qkvz_shape,
         ba_shape,
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_trtllm_fused_qk_rope_helpers():
+    if torch.version.hip is not None:
+        return None
+    from rtp_llm.models_py.modules.factory.attention import common as _attn_common
+    from rtp_llm.models_py.modules.factory.attention.cuda_impl.trtllm_gen import (
+        FlashInferTRTLLMDecodeImpl,
+        FlashInferTRTLLMPrefillImpl,
+        FlashInferTRTLLMSpecDecodeImpl,
+        _can_run_fused_rope_fp8_runtime,
+        _resolve_fused_rope_cache,
+        select_prefill_position_ids,
+    )
+
+    try:
+        from rtp_llm.ops.compute_ops import rtp_llm_ops as _rtp_llm_ops
+    except ImportError:
+        return None
+    if not hasattr(_rtp_llm_ops, "fused_rope_qk_rmsnorm_fp8_kvcache"):
+        return None
+    return (
+        _rtp_llm_ops.fused_rope_qk_rmsnorm_fp8_kvcache,
+        _attn_common.apply_write_cache_store,
+        FlashInferTRTLLMPrefillImpl,
+        FlashInferTRTLLMSpecDecodeImpl,
+        FlashInferTRTLLMDecodeImpl,
+        _can_run_fused_rope_fp8_runtime,
+        _resolve_fused_rope_cache,
+        select_prefill_position_ids,
+    )
+
+
+@lru_cache(maxsize=1)
+def _get_fused_conv1d_scatter_l2norm_op():
+    if torch.version.hip is not None:
+        return None
+    try:
+        from rtp_llm.ops.compute_ops import rtp_llm_ops as _rtp_llm_ops
+    except Exception:
+        return None
+    return getattr(_rtp_llm_ops, "causal_conv1d_silu_scatter_l2norm", None)
+
+
+_ORIG_RMS_NORM_GATED_FORWARD = RmsNormGated.forward
+_ORIG_RMS_NORM_GATED_FORWARD_PROJECT = RmsNormGated.forward_project
+
+
+@lru_cache(maxsize=1)
+def _get_gdn_fused_recurrent_norm_quant_op():
+    if torch.version.hip is not None:
+        return None
+    try:
+        from rtp_llm.ops.compute_ops import rtp_llm_ops as _rtp_llm_ops
+    except Exception:
+        return None
+    return getattr(_rtp_llm_ops, "gdn_fused_recurrent_norm_quant", None)
+
+
+@lru_cache(maxsize=1)
+def _get_ue8m0_linear_classes():
+    try:
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_deepgemm_linear import (
+            CudaFp8DeepGEMMLinear,
+        )
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
+            CudaFp8GEMMLinear,
+        )
+    except Exception:
+        return (None, None, None)
+    try:
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.w4a8_fp4_deepgemm_linear import (
+            CudaW4A8Fp4DeepGEMMLinear,
+        )
+    except Exception:
+        CudaW4A8Fp4DeepGEMMLinear = None
+    return (CudaFp8DeepGEMMLinear, CudaFp8GEMMLinear, CudaW4A8Fp4DeepGEMMLinear)
+
+
+@lru_cache(maxsize=1)
+def _get_qwen4_prefill_gated_norm_cls():
+    try:
+        from rtp_llm.models_py.modules.qwen4_exp.gdn_prefill_norm import (
+            Qwen4PrefillGatedNorm,
+        )
+
+        return Qwen4PrefillGatedNorm
+    except Exception:
+        return None
+
+
+def _module_has_no_hooks_or_overrides(
+    module: object, methods: tuple[str, ...]
+) -> bool:
+    if isinstance(module, nn.Module):
+        if module._forward_hooks or module._forward_pre_hooks:
+            return False
+    mod_dict = getattr(module, "__dict__", None)
+    if mod_dict is None:
+        return False
+    return all(name not in mod_dict for name in methods)
+
+
+def _resolve_gdn_fused_norm_and_consumer(
+    norm: object,
+    out_proj: object,
+    m: int,
+    k: int,
+    val_dtype: torch.dtype,
+    device: torch.device,
+) -> Optional[tuple[torch.Tensor, float, bool, Optional[object]]]:
+    if (
+        torch.nn.modules.module._global_forward_pre_hooks
+        or torch.nn.modules.module._global_forward_hooks
+    ):
+        return None
+    if (
+        RmsNormGated.forward is not _ORIG_RMS_NORM_GATED_FORWARD
+        or RmsNormGated.forward_project is not _ORIG_RMS_NORM_GATED_FORWARD_PROJECT
+    ):
+        return None
+
+    can_quant_project = True
+    if type(norm) is RmsNormGated:
+        if not _module_has_no_hooks_or_overrides(norm, ("forward", "forward_project")):
+            return None
+        native_norm = norm
+    else:
+        q4_cls = _get_qwen4_prefill_gated_norm_cls()
+        if q4_cls is None or type(norm) is not q4_cls:
+            return None
+        if not _module_has_no_hooks_or_overrides(
+            norm, ("forward", "forward_project", "_supports_prefill")
+        ):
+            return None
+        native_norm = norm.native
+        if type(native_norm) is not RmsNormGated or not _module_has_no_hooks_or_overrides(
+            native_norm, ("forward", "forward_project")
+        ):
+            return None
+        # Preserve Qwen4PrefillGatedNorm.forward_project BF16->out_proj boundary on decode.
+        can_quant_project = False
+
+    if (
+        native_norm.bias is not None
+        or native_norm.activation not in ("silu", "sigmoid")
+        or native_norm.group_size != 128
+    ):
+        return None
+
+    norm_w = native_norm.weight
+    if (
+        not norm_w.is_cuda
+        or norm_w.device != device
+        or norm_w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or norm_w.ndim != 1
+        or norm_w.stride(0) != 1
+        or norm_w.shape[0] not in (128, k)
+        or norm_w.requires_grad
+    ):
+        return None
+
+    fp8_consumer: Optional[object] = None
+    if can_quant_project and val_dtype == torch.bfloat16:
+        fp8_dg_cls, fp8_gemm_cls, w4a8_cls = _get_ue8m0_linear_classes()
+        if fp8_gemm_cls is not None and type(out_proj) is fp8_gemm_cls:
+            if not _module_has_no_hooks_or_overrides(
+                out_proj,
+                (
+                    "forward",
+                    "quantize_input",
+                    "forward_quantized",
+                    "supports_forward_quantized_ue8m0",
+                    "_should_use_flashinfer",
+                ),
+            ):
+                return None
+            if out_proj.supports_forward_quantized_ue8m0(m, k):
+                consumer = out_proj._deepgemm_linear
+                if (
+                    fp8_dg_cls is None
+                    or type(consumer) is not fp8_dg_cls
+                    or not _module_has_no_hooks_or_overrides(
+                        consumer,
+                        (
+                            "forward",
+                            "quantize_input",
+                            "forward_quantized",
+                            "supports_forward_quantized_ue8m0",
+                        ),
+                    )
+                    or not consumer.supports_forward_quantized_ue8m0(m, k)
+                    or consumer.weight.device != device
+                ):
+                    return None
+                fp8_consumer = consumer
+        elif fp8_dg_cls is not None and type(out_proj) is fp8_dg_cls:
+            if not _module_has_no_hooks_or_overrides(
+                out_proj,
+                (
+                    "forward",
+                    "quantize_input",
+                    "forward_quantized",
+                    "supports_forward_quantized_ue8m0",
+                ),
+            ):
+                return None
+            if (
+                out_proj.supports_forward_quantized_ue8m0(m, k)
+                and out_proj.weight.device == device
+            ):
+                fp8_consumer = out_proj
+        elif w4a8_cls is not None and type(out_proj) is w4a8_cls:
+            if not _module_has_no_hooks_or_overrides(
+                out_proj,
+                (
+                    "forward",
+                    "quantize_input",
+                    "forward_quantized",
+                    "supports_forward_quantized_ue8m0",
+                ),
+            ):
+                return None
+            if (
+                out_proj.supports_forward_quantized_ue8m0(m, k)
+                and out_proj.weight.device == device
+            ):
+                fp8_consumer = out_proj
+        elif callable(getattr(out_proj, "supports_forward_quantized_ue8m0", None)) or (
+            getattr(out_proj, "scale_ue8m0", False)
+            and hasattr(out_proj, "forward_quantized")
+        ):
+            return None
+
+    return (
+        norm_w,
+        float(native_norm.eps),
+        native_norm.activation == "sigmoid",
+        fp8_consumer,
     )
 
 
@@ -180,6 +440,19 @@ def _maybe_write_cp_cache_store(
 def _is_aiter_flydsl_gdn_prefill_enabled() -> bool:
     """Automatically select the complete optional ROCm backend when present."""
     return is_aiter_flydsl_gdn_prefill_available()
+
+
+def _select_chunk_state_dtype(
+    query: torch.Tensor, ssm_states: Optional[torch.Tensor]
+) -> Optional[torch.dtype]:
+    """Use query dtype for per-chunk GDN buffer h in inference when safe."""
+    if (
+        not torch.is_grad_enabled()
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and (ssm_states is None or ssm_states.dtype == query.dtype)
+    ):
+        return query.dtype
+    return None
 
 
 def _cpu_sequence_lengths(lengths: torch.Tensor) -> tuple[int, ...] | None:
@@ -522,6 +795,265 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
         ).transpose(0, 1)
         return out
 
+    def _get_cuda_prefill_state(
+        self,
+        attn_inputs: PyAttentionInputs,
+        attn_meta: Qwen3NextMetadata,
+        cu_seqlens_without_padding: torch.Tensor,
+        has_ssm_states: bool,
+        context_batch_size: int,
+        device: torch.device,
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], bool]:
+        """Cache per-forward chunk_indices and reusable initial_states across GDN layers."""
+        cache = getattr(attn_meta, "_cuda_gdn_prefill_cache", None)
+        if cache is None:
+            cache = {}
+            setattr(attn_meta, "_cuda_gdn_prefill_cache", cache)
+        prefix_lengths_dev = getattr(attn_inputs, "prefix_lengths_device", None)
+        cache_key = (
+            id(cu_seqlens_without_padding),
+            id(attn_inputs),
+            has_ssm_states,
+            context_batch_size,
+            self.local_num_v_heads,
+            self.head_v_dim,
+            self.head_k_dim,
+            self.ssm_state_dtype,
+            device.index,
+        )
+        entry = cache.get(cache_key)
+        if (
+            entry is not None
+            and entry[0] is cu_seqlens_without_padding
+            and entry[1] is attn_inputs
+            and entry[2] is prefix_lengths_dev
+        ):
+            return entry[3], entry[4], entry[5]
+
+        is_cuda_graph = getattr(attn_meta, "is_cuda_graph", False) or getattr(
+            attn_inputs, "is_cuda_graph", False
+        )
+        chunk_indices: Optional[torch.Tensor] = None
+        if cu_seqlens_without_padding.numel() > 1:
+            host_cu = getattr(attn_inputs, "cu_seqlens", None)
+            input_lengths = getattr(attn_inputs, "input_lengths", None)
+            if (
+                not is_cuda_graph
+                and isinstance(input_lengths, torch.Tensor)
+                and input_lengths.device.type == "cpu"
+                and isinstance(host_cu, torch.Tensor)
+                and host_cu.device.type == "cpu"
+                and host_cu.ndim == 1
+                and host_cu.numel() > 0
+                and host_cu.shape == cu_seqlens_without_padding.shape
+                and host_cu.dtype == cu_seqlens_without_padding.dtype
+            ):
+                chunk_indices = prepare_chunk_indices_from_host(
+                    host_cu,
+                    64,
+                    device=cu_seqlens_without_padding.device,
+                    dtype=cu_seqlens_without_padding.dtype,
+                    device_cu_seqlens=cu_seqlens_without_padding,
+                )
+            else:
+                chunk_indices = prepare_chunk_indices(cu_seqlens_without_padding, 64)
+
+        has_prefix = False
+        initial_states: Optional[torch.Tensor] = None
+        if has_ssm_states and context_batch_size > 0:
+            host_prefix = getattr(attn_inputs, "prefix_lengths", None)
+            if (
+                not is_cuda_graph
+                and isinstance(host_prefix, torch.Tensor)
+                and host_prefix.device.type == "cpu"
+                and host_prefix.numel() == context_batch_size
+            ):
+                prefix_values = (
+                    host_prefix.tolist()
+                    if host_prefix.ndim == 1
+                    else host_prefix.reshape(-1).tolist()
+                )
+                has_prefix = any(prefix_values)
+            else:
+                has_prefix = True
+            if has_prefix:
+                initial_states = torch.empty(
+                    context_batch_size,
+                    self.local_num_v_heads,
+                    self.head_v_dim,
+                    self.head_k_dim,
+                    device=device,
+                    dtype=self.ssm_state_dtype,
+                )
+
+        if len(cache) >= 8:
+            cache.clear()
+        cache[cache_key] = (
+            cu_seqlens_without_padding,
+            attn_inputs,
+            prefix_lengths_dev,
+            chunk_indices,
+            initial_states,
+            has_prefix,
+        )
+        return chunk_indices, initial_states, has_prefix
+
+    def _fla_cuda(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        kv_cache_tensor: Optional[torch.Tensor],
+        seq_size_per_block: int,
+        attn_inputs: PyAttentionInputs,
+        attn_meta: Qwen3NextMetadata,
+        precomputed_qkv: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        """CUDA fast path for prefill GDN: zero-sync host metadata and fused prep."""
+        ssm_states = (
+            self._get_ssm_states(kv_cache_tensor)
+            if kv_cache_tensor is not None
+            else None
+        )
+        context_batch_size = attn_inputs.input_lengths.shape[0]
+        cu_seqlens_without_padding = attn_inputs.cu_seqlens_device
+        chunk_indices, initial_states, has_prefix = self._get_cuda_prefill_state(
+            attn_inputs=attn_inputs,
+            attn_meta=attn_meta,
+            cu_seqlens_without_padding=cu_seqlens_without_padding,
+            has_ssm_states=ssm_states is not None,
+            context_batch_size=context_batch_size,
+            device=mixed_qkv.device,
+        )
+        if has_prefix and ssm_states is not None and initial_states is not None:
+            block_map = attn_inputs.kv_cache_kernel_block_id_device
+            batch_blocks = block_map.shape[0]
+            if batch_blocks > 0:
+                prefix_dev = attn_inputs.prefix_lengths_device
+                assert prefix_dev.shape[0] == batch_blocks
+                _, head_num, v_dim, k_dim = ssm_states.shape
+                dev_idx = (
+                    mixed_qkv.device.index
+                    if mixed_qkv.device.index is not None
+                    else torch.cuda.current_device()
+                )
+                stream = torch.cuda.current_stream(dev_idx).cuda_stream
+                token_stride_conv = ssm_states.stride(0)
+                aligned = (
+                    (
+                        prefix_dev.data_ptr()
+                        | block_map.data_ptr()
+                        | ssm_states.data_ptr()
+                        | initial_states.data_ptr()
+                    )
+                    & 15
+                ) == 0
+                fast_launch_triton_kernel(
+                    load_initial_state_from_block_map_kernel,
+                    (
+                        "load_initial_state",
+                        dev_idx,
+                        prefix_dev.dtype,
+                        block_map.dtype,
+                        ssm_states.dtype,
+                        initial_states.dtype,
+                        head_num,
+                        v_dim,
+                        k_dim,
+                        64,
+                        seq_size_per_block,
+                        token_stride_conv,
+                        aligned,
+                    ),
+                    batch_blocks,
+                    head_num,
+                    (v_dim + 63) // 64,
+                    stream,
+                    (
+                        prefix_dev,
+                        block_map,
+                        ssm_states,
+                        initial_states,
+                        block_map.stride(0),
+                        head_num,
+                        v_dim,
+                        k_dim,
+                        64,
+                        seq_size_per_block,
+                        token_stride_conv,
+                    ),
+                )
+
+        g, beta = fused_gdn_gating_chunk_cumsum(
+            self.alog,
+            a,
+            b,
+            self.dt_bias,
+            cu_seqlens=cu_seqlens_without_padding,
+            chunk_indices=chunk_indices,
+        )
+
+        if precomputed_qkv is not None:
+            query, key, value = precomputed_qkv
+            use_qk_l2norm_in_kernel = False
+        elif self.head_k_dim <= 256 and self.head_v_dim <= 256:
+            if mixed_qkv.stride(1) != 1:
+                mixed_qkv = mixed_qkv.contiguous()
+            query, key, value = fused_scatter_qkv_l2norm(
+                mixed_qkv,
+                self.local_num_k_heads,
+                self.local_num_v_heads,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
+            use_qk_l2norm_in_kernel = False
+        else:
+            query, key, value = torch.split(
+                mixed_qkv,
+                [
+                    self.local_num_k_heads * self.head_k_dim,
+                    self.local_num_k_heads * self.head_k_dim,
+                    self.local_num_v_heads * self.head_v_dim,
+                ],
+                dim=-1,
+            )
+            query = query.view(
+                1, query.shape[0], self.local_num_k_heads, self.head_k_dim
+            )
+            key = key.view(1, key.shape[0], self.local_num_k_heads, self.head_k_dim)
+            value = value.view(
+                1, value.shape[0], self.local_num_v_heads, self.head_v_dim
+            )
+            use_qk_l2norm_in_kernel = True
+
+        need_final_state = ssm_states is None
+        attn_out, _ = chunk_gated_delta_rule_cuda_with_cache_store(
+            query,
+            key,
+            value,
+            g,
+            beta,
+            prefix_lengths=(
+                attn_inputs.prefix_lengths_device if ssm_states is not None else None
+            ),
+            block_map=(
+                attn_inputs.kv_cache_kernel_block_id_device
+                if ssm_states is not None
+                else None
+            ),
+            ssm_states=ssm_states,
+            seq_size_per_block=(
+                seq_size_per_block if ssm_states is not None else None
+            ),
+            initial_state=initial_states,
+            output_final_state=need_final_state,
+            cu_seqlens=cu_seqlens_without_padding,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            chunk_indices=chunk_indices,
+            g_is_cumsum=True,
+        )
+        return attn_out.squeeze_(0)
+
     def _fla(
         self,
         mixed_qkv: torch.Tensor,
@@ -531,7 +1063,19 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
         seq_size_per_block: int,
         attn_inputs: PyAttentionInputs,
         attn_meta: Qwen3NextMetadata,
+        precomputed_qkv: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
+        if torch.version.hip is None and mixed_qkv.is_cuda:
+            return self._fla_cuda(
+                mixed_qkv,
+                b,
+                a,
+                kv_cache_tensor,
+                seq_size_per_block,
+                attn_inputs,
+                attn_meta,
+                precomputed_qkv=precomputed_qkv,
+            )
         g, beta = fused_gdn_gating(self.alog, a, b, self.dt_bias)
         ssm_states = (
             self._get_ssm_states(kv_cache_tensor)
@@ -603,6 +1147,11 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             and is_flydsl_chunk_gdn_enabled()
             and is_flydsl_chunk_gdn_shape_supported(query, key, value, beta)
         )
+        use_cuda_cache_store_gdn = (
+            torch.version.hip is None
+            and not use_aiter_flydsl_gdn
+            and not use_flydsl_chunk_gdn
+        )
         if use_aiter_flydsl_gdn:
             attn_out, h, final_state = (
                 chunk_gated_delta_rule_aiter_flydsl_with_intermediate_states(
@@ -651,6 +1200,33 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 cu_seqlens=cu_seqlens_without_padding,
                 use_qk_l2norm_in_kernel=True,
             )
+        elif use_cuda_cache_store_gdn:
+            need_final_state = ssm_states is None
+            attn_out, final_state = chunk_gated_delta_rule_cuda_with_cache_store(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                prefix_lengths=(
+                    attn_inputs.prefix_lengths_device
+                    if ssm_states is not None
+                    else None
+                ),
+                block_map=(
+                    attn_inputs.kv_cache_kernel_block_id_device
+                    if ssm_states is not None
+                    else None
+                ),
+                ssm_states=ssm_states,
+                seq_size_per_block=(
+                    seq_size_per_block if ssm_states is not None else None
+                ),
+                initial_state=initial_states,
+                output_final_state=need_final_state,
+                cu_seqlens=cu_seqlens_without_padding,
+                use_qk_l2norm_in_kernel=True,
+            )
         else:
             attn_out, h, final_state = chunk_gated_delta_rule(
                 query,
@@ -662,8 +1238,13 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 output_final_state=True,
                 cu_seqlens=cu_seqlens_without_padding,
                 use_qk_l2norm_in_kernel=True,
+                state_dtype=_select_chunk_state_dtype(query, ssm_states),
             )
-        if ssm_states is not None and not use_flydsl_chunk_gdn:
+        if (
+            ssm_states is not None
+            and not use_flydsl_chunk_gdn
+            and not use_cuda_cache_store_gdn
+        ):
             store_ssm_state_to_block_map(
                 h,
                 final_state,
@@ -675,6 +1256,94 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 chunk_size=64,
             )
         return attn_out.squeeze_(0)
+
+    def _try_forward_fused_conv1d_qkv(
+        self,
+        mixed_qkv: torch.Tensor,
+        kv_cache_tensor: Optional[torch.Tensor],
+        seq_size_per_block: int,
+        attn_inputs: PyAttentionInputs,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        op = _get_fused_conv1d_scatter_l2norm_op()
+        if op is None or torch.version.hip is not None or not mixed_qkv.is_cuda:
+            return None
+        if not (
+            2 <= self.linear_conv_kernel_dim <= 4
+            and self.head_k_dim <= 256
+            and self.head_v_dim <= 256
+            and self.head_k_dim % 8 == 0
+            and self.head_v_dim % 8 == 0
+            and mixed_qkv.dim() == 2
+            and mixed_qkv.dtype == torch.bfloat16
+            and mixed_qkv.stride(1) == 1
+            and mixed_qkv.stride(0) % 8 == 0
+            and (mixed_qkv.data_ptr() & 15) == 0
+            and self.conv_weights.is_cuda
+            and self.conv_weights.dtype in (torch.bfloat16, torch.float32)
+            and self.conv_weights.is_contiguous()
+            and self.conv_weights.shape == (self.qkv_size, self.linear_conv_kernel_dim)
+        ):
+            return None
+
+        cu_seqlens = getattr(attn_inputs, "cu_seqlens_device", None)
+        if (
+            cu_seqlens is None
+            or not cu_seqlens.is_cuda
+            or cu_seqlens.dim() != 1
+            or cu_seqlens.dtype != torch.int32
+            or not cu_seqlens.is_contiguous()
+            or cu_seqlens.numel() < 1
+        ):
+            return None
+        batch = cu_seqlens.shape[0] - 1
+
+        conv_states: Optional[torch.Tensor] = None
+        block_map: Optional[torch.Tensor] = None
+        prefix_lengths: Optional[torch.Tensor] = None
+        if kv_cache_tensor is not None:
+            conv_states = self._get_conv_states(kv_cache_tensor)
+            block_map = getattr(attn_inputs, "kv_cache_kernel_block_id_device", None)
+            prefix_lengths = getattr(attn_inputs, "prefix_lengths_device", None)
+            if (
+                seq_size_per_block <= 0
+                or block_map is None
+                or prefix_lengths is None
+                or not block_map.is_cuda
+                or block_map.dim() != 2
+                or block_map.dtype != torch.int32
+                or block_map.stride(1) != 1
+                or block_map.shape[0] != batch
+                or not prefix_lengths.is_cuda
+                or prefix_lengths.dim() != 1
+                or prefix_lengths.dtype != torch.int32
+                or not prefix_lengths.is_contiguous()
+                or prefix_lengths.shape[0] != batch
+                or conv_states.dtype != torch.bfloat16
+                or conv_states.dim() != 3
+                or conv_states.shape[1] < self.linear_conv_kernel_dim - 1
+                or conv_states.shape[2] != self.qkv_size
+                or conv_states.stride(2) != 1
+                or conv_states.stride(0) % 8 != 0
+                or conv_states.stride(1) % 8 != 0
+                or (conv_states.data_ptr() & 15) != 0
+            ):
+                return None
+
+        return op(
+            x=mixed_qkv,
+            weight=self.conv_weights,
+            bias=None,
+            conv_states=conv_states,
+            query_start_loc=cu_seqlens,
+            block_map=block_map,
+            prefix_lengths=prefix_lengths,
+            seq_size_per_block=int(seq_size_per_block),
+            num_k_heads=int(self.local_num_k_heads),
+            num_v_heads=int(self.local_num_v_heads),
+            head_k_dim=int(self.head_k_dim),
+            head_v_dim=int(self.head_v_dim),
+            eps=1e-6,
+        )
 
     def forward(
         self,
@@ -692,13 +1361,17 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
                 kv_cache.kv_cache_base.shape[0], -1
             )
             seq_size_per_block = kv_cache.seq_size_per_block
-        mixed_qkv = self._conv1d(
-            mixed_qkv,
-            kv_cache_tensor,
-            seq_size_per_block,
-            attn_inputs,
-            metadata=attn_meta.get_prefill_conv1d_meta(),
+        precomputed_qkv = self._try_forward_fused_conv1d_qkv(
+            mixed_qkv, kv_cache_tensor, seq_size_per_block, attn_inputs
         )
+        if precomputed_qkv is None:
+            mixed_qkv = self._conv1d(
+                mixed_qkv,
+                kv_cache_tensor,
+                seq_size_per_block,
+                attn_inputs,
+                metadata=attn_meta.get_prefill_conv1d_meta(),
+            )
         attn_out = self._fla(
             mixed_qkv,
             b,
@@ -707,6 +1380,7 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
             seq_size_per_block,
             attn_inputs,
             attn_meta,
+            precomputed_qkv=precomputed_qkv,
         )
         cache_store_inputs = attn_inputs.cache_store_inputs
         cache_store_writer = attn_inputs.cache_store_writer
@@ -719,7 +1393,123 @@ class Qwen3NextGatedDeltaNetPrefill(Qwen3NextGatedDeltaNetBase):
         return attn_out
 
 
+def _has_gdn_deferred_ops() -> bool:
+    try:
+        ns = getattr(torch.ops, "rtp_gdn_deferred", None)
+        return ns is not None and hasattr(ns, "ensure_layer_slot")
+    except RuntimeError:
+        return False
+
+
+def _unregister_gdn_deferred_layer(handle: int) -> None:
+    if handle >= 0 and _has_gdn_deferred_ops():
+        try:
+            torch.ops.rtp_gdn_deferred.unregister_layer(handle)
+        except Exception:
+            pass
+
+
 class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
+    def __init__(
+        self,
+        linear_attn_config: LinearAttentionConfig,
+        parallelism_config: ParallelismConfig,
+        weights: Dict[str, torch.Tensor],
+        max_verify_batch_size: int = 0,
+        max_verify_tokens: int = 0,
+    ):
+        super().__init__(linear_attn_config, parallelism_config, weights)
+        self._deferred_gdn_enabled: bool = True
+        self._deferred_handle: int = -1
+        self._deferred_cache_key: Optional[tuple] = None
+        self._deferred_cap_b: int = 0
+        self._deferred_cap_t: int = 0
+        self._deferred_max_batch: int = max(int(max_verify_batch_size), 0)
+        self._deferred_max_seq: int = max(int(max_verify_tokens), 0)
+        self._deferred_stash: Optional[tuple[torch.Tensor, ...]] = None
+        self._deferred_finalizer: Optional[weakref.finalize] = None
+
+    def _can_use_deferred_gdn_commit(
+        self,
+        is_target_verify: bool,
+        kv_cache_tensor: torch.Tensor,
+        batch: int,
+        seq: int,
+    ) -> bool:
+        if not (
+            is_target_verify
+            and getattr(self, "_deferred_gdn_enabled", False)
+            and torch.version.hip is None
+            and batch > 0
+            and seq > 0
+            and kv_cache_tensor is not None
+            and kv_cache_tensor.is_cuda
+            and kv_cache_tensor.ndim >= 2
+            and 2 <= self.linear_conv_kernel_dim <= 6
+            and self.head_k_dim <= 256
+        ):
+            return False
+        if (
+            self.linear_cache_converter.get_block_size_bytes(kv_cache_tensor)
+            < self.linear_cache_converter.block_size_bytes
+        ):
+            return False
+        return _has_gdn_deferred_ops()
+
+    def _ensure_deferred_stash(
+        self,
+        kv_cache_tensor: torch.Tensor,
+        batch: int,
+        seq: int,
+        val_dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ssm_states = self._get_ssm_states(kv_cache_tensor)
+        conv_states = self._get_conv_states(kv_cache_tensor)
+        cache_key = (
+            ssm_states.data_ptr(),
+            ssm_states.stride(0),
+            conv_states.data_ptr(),
+            conv_states.stride(0),
+            val_dtype,
+        )
+        if (
+            self._deferred_handle >= 0
+            and self._deferred_cache_key == cache_key
+            and batch <= self._deferred_cap_b
+            and seq <= self._deferred_cap_t
+            and self._deferred_stash is not None
+        ):
+            return self._deferred_stash
+
+        cap_b = max(batch, self._deferred_max_batch)
+        cap_t = max(seq, self._deferred_max_seq)
+        handle, sx, sk, sv, sg, sb = torch.ops.rtp_gdn_deferred.ensure_layer_slot(
+            self._deferred_handle,
+            ssm_states,
+            conv_states,
+            val_dtype,
+            self.local_num_k_heads,
+            self.local_num_v_heads,
+            self.head_k_dim,
+            self.head_v_dim,
+            self.qkv_size,
+            self.linear_conv_kernel_dim - 1,
+            cap_b,
+            cap_t,
+        )
+        if handle != self._deferred_handle:
+            if self._deferred_finalizer is not None:
+                self._deferred_finalizer.detach()
+            self._deferred_handle = int(handle)
+            self._deferred_finalizer = weakref.finalize(
+                self, _unregister_gdn_deferred_layer, int(handle)
+            )
+        self._deferred_cache_key = cache_key
+        self._deferred_cap_b = int(sx.shape[0])
+        self._deferred_cap_t = int(sx.shape[1])
+        self._deferred_stash = (sx, sk, sv, sg, sb)
+        return self._deferred_stash
+
     @staticmethod
     def _is_target_verify(
         attn_inputs: PyAttentionInputs, attn_meta: Qwen3NextMetadata
@@ -757,11 +1547,35 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
         is_target_verify: bool,
     ) -> torch.Tensor:
         conv_states = self._get_conv_states(kv_cache_tensor)
-        # (batch, dim) -> # (batch, dim, 1)
         batch, seq = self._get_bs_from_attenion_input(
             mixed_qkv, attn_inputs, is_target_verify
         )
         origin_shape = mixed_qkv.shape
+        if torch.version.hip is None:
+            defer_commit = self._can_use_deferred_gdn_commit(
+                is_target_verify, kv_cache_tensor, batch, seq
+            )
+            stash_x = None
+            if defer_commit:
+                stash_x = self._ensure_deferred_stash(
+                    kv_cache_tensor, batch, seq, mixed_qkv.dtype
+                )[0]
+            out = causal_conv1d_update(
+                mixed_qkv.reshape(batch, seq, -1),
+                conv_states,
+                self.conv_weights,
+                bias=None,
+                activation="silu",
+                cache_seqlens=None,
+                block_map=attn_inputs.kv_cache_kernel_block_id_device,
+                seq_size_per_block=seq_size_per_block,
+                sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
+                channel_last=True,
+                defer_state_commit=defer_commit,
+                stash_x=stash_x,
+            )
+            return out.reshape(origin_shape)
+        # (batch, dim) -> # (batch, dim, 1)
         mixed_qkv = mixed_qkv.reshape(batch, seq, -1).transpose(1, 2)
         out = causal_conv1d_update(
             mixed_qkv,
@@ -889,25 +1703,61 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
                 scale=None,
             )
         else:
-            # NVIDIA CUDA and unsupported ROCm inputs retain the original path.
-            g, beta = fused_gdn_gating(self.alog, a, b, self.dt_bias)
-            # contiguous is applied by fused_recurrent_gated_delta_rule.
-            g = g.view(batch, seq, self.local_num_v_heads)
-            beta = beta.view(batch, seq, self.local_num_v_heads)
-            core_attn_out, _ = fused_recurrent_gated_delta_rule(
-                q=query,
-                k=key,
-                v=value,
-                g=g,
-                beta=beta,
-                scale=None,
-                initial_state=ssm_states,
-                inplace_final_state=True,
-                block_map=self._get_fla_block_map(attn_inputs),
-                seq_size_per_block=seq_size_per_block,
-                sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
-                use_qk_l2norm_in_kernel=True,
-            )
+            # On NVIDIA CUDA, fuse gating inside fused_recurrent across all
+            # decode and target-verify batch sizes, avoiding a separate kernel launch.
+            if torch.version.hip is None:
+                defer_commit = self._can_use_deferred_gdn_commit(
+                    is_target_verify, kv_cache_tensor, batch, seq
+                )
+                stash_k = stash_v = stash_exp_g = stash_beta = None
+                if defer_commit:
+                    _, stash_k, stash_v, stash_exp_g, stash_beta = (
+                        self._ensure_deferred_stash(
+                            kv_cache_tensor, batch, seq, value.dtype
+                        )
+                    )
+                core_attn_out, _ = fused_recurrent_gated_delta_rule(
+                    q=query,
+                    k=key,
+                    v=value,
+                    g=None,
+                    beta=None,
+                    scale=None,
+                    initial_state=ssm_states,
+                    inplace_final_state=True,
+                    block_map=self._get_fla_block_map(attn_inputs),
+                    seq_size_per_block=seq_size_per_block,
+                    sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
+                    use_qk_l2norm_in_kernel=True,
+                    A_log=self.alog,
+                    a=a,
+                    b=b,
+                    dt_bias=self.dt_bias,
+                    defer_state_commit=defer_commit,
+                    stash_k=stash_k,
+                    stash_v=stash_v,
+                    stash_exp_g=stash_exp_g,
+                    stash_beta=stash_beta,
+                )
+            else:
+                g, beta = fused_gdn_gating(self.alog, a, b, self.dt_bias)
+                # contiguous is applied by fused_recurrent_gated_delta_rule.
+                g = g.view(batch, seq, self.local_num_v_heads)
+                beta = beta.view(batch, seq, self.local_num_v_heads)
+                core_attn_out, _ = fused_recurrent_gated_delta_rule(
+                    q=query,
+                    k=key,
+                    v=value,
+                    g=g,
+                    beta=beta,
+                    scale=None,
+                    initial_state=ssm_states,
+                    inplace_final_state=True,
+                    block_map=self._get_fla_block_map(attn_inputs),
+                    seq_size_per_block=seq_size_per_block,
+                    sequence_lengths=attn_inputs.sequence_lengths_plus_1_device,
+                    use_qk_l2norm_in_kernel=True,
+                )
         res = core_attn_out.reshape(
             [-1, core_attn_out.shape[2], core_attn_out.shape[3]]
         )
@@ -982,6 +1832,227 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
 
 
 class Qwen3NextAttention(CausalAttention):
+    @staticmethod
+    def _qkv_gate_fusion_eligible(
+        weights: Dict[str, torch.Tensor], linear_factory, quant_config=None
+    ) -> bool:
+        return (
+            (linear_factory is None or linear_factory is LinearFactory)
+            and torch.version.hip is None
+            and W.attn_qkv_w in weights
+            and W.attn_gate_w in weights
+            and weights[W.attn_qkv_w].is_cuda
+            and weights[W.attn_gate_w].is_cuda
+            and weights.get(W.attn_qkv_b) is None
+            and weights.get(W.attn_qkv_s2) is None
+            and weights.get(W.attn_qkv_i_s) is None
+            and (W.attn_qkv_w + ".fp8_storage_scale") not in weights
+            and (W.attn_gate_w + ".fp8_storage_scale") not in weights
+        )
+
+    @staticmethod
+    def _try_fuse_qkv_gate(
+        weights: Dict[str, torch.Tensor], quant_config: Optional[object] = None
+    ) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor], int, int]]:
+        """Merge qkv and gate weights when their layouts are compatible.
+
+        Returns (merged_w, merged_s, qkv_size, gate_size) or None. The merged
+        tensors are published back into the weights dict as views so later
+        weight savers keep observing the original keys.
+        """
+        qkv_w = weights[W.attn_qkv_w]
+        gate_w = weights[W.attn_gate_w]
+        qkv_s = weights.get(W.attn_qkv_s)
+        gate_s = weights.get(W.attn_gate_s)
+        if not (qkv_w.ndim == 2 and gate_w.ndim == 2):
+            return None
+
+        method = None
+        is_hybrid_fp8 = False
+        if qkv_s is not None or gate_s is not None:
+            # Quantized weights: only fuse under per-block FP8 or W4A8_MXFP4 quant.
+            if quant_config is None:
+                return None
+            get_method = getattr(quant_config, "get_method", None)
+            method = get_method() if callable(get_method) else None
+            is_hybrid_fp8 = (
+                method in ("W4A8_MXFP4", "modelopt_fp4")
+                and getattr(quant_config, "hybrid_attn_quant_method", None)
+                == "FP8_PER_BLOCK"
+            )
+            if method not in ("FP8_PER_BLOCK", "W4A8_MXFP4") and not is_hybrid_fp8:
+                return None
+        allow_fp8_fuse = method == "FP8_PER_BLOCK" or is_hybrid_fp8
+
+        def publish(merged_w, merged_s, qkv_size, gate_size, slice_qkv, slice_gate):
+            weights[W.attn_qkv_w] = slice_qkv(merged_w)
+            weights[W.attn_gate_w] = slice_gate(merged_w)
+            return merged_w, merged_s, qkv_size, gate_size
+
+        if (
+            method == "W4A8_MXFP4"
+            and qkv_w.dtype in (torch.int8, torch.uint8)
+            and qkv_s is not None
+            and gate_s is not None
+            and is_deep_gemm_e8m0_used()
+        ):
+            k_full = qkv_w.shape[1] * 2
+            scales_valid = (
+                qkv_s.ndim == 2
+                and gate_s.ndim == 2
+                and qkv_w.dtype in (torch.int8, torch.uint8)
+                and gate_w.dtype == qkv_w.dtype
+                and qkv_s.dtype in (torch.float8_e8m0fnu, torch.uint8)
+                and gate_s.dtype == qkv_s.dtype
+                and qkv_w.shape[1] == gate_w.shape[1]
+                and k_full % 128 == 0
+                and qkv_s.shape == (qkv_w.shape[0], k_full // 32)
+                and gate_s.shape == (gate_w.shape[0], k_full // 32)
+            )
+            if not scales_valid:
+                return None
+            qkv_size = qkv_w.shape[0]
+            gate_size = gate_w.shape[0]
+            merged_w = torch.cat([qkv_w, gate_w], dim=0).contiguous()
+            merged_s = (
+                torch.cat(
+                    [qkv_s.view(torch.uint8), gate_s.view(torch.uint8)], dim=0
+                )
+                .contiguous()
+                .view(qkv_s.dtype)
+            )
+            return publish(
+                merged_w,
+                merged_s,
+                qkv_size,
+                gate_size,
+                lambda w: w[:qkv_size],
+                lambda w: w[qkv_size:],
+            )
+        elif (
+            allow_fp8_fuse
+            and qkv_s is not None
+            and gate_s is not None
+            and is_deep_gemm_e8m0_used()
+        ):
+            # DeepGEMM E8M0: per-128-row scale groups along N (dim 0).
+            scales_valid = (
+                qkv_s.ndim == 2
+                and gate_s.ndim == 2
+                and qkv_w.dtype == torch.float8_e4m3fn
+                and gate_w.dtype == torch.float8_e4m3fn
+                and qkv_s.dtype == gate_s.dtype
+                and qkv_w.shape[1] == gate_w.shape[1]
+                and qkv_s.shape[1] == gate_s.shape[1]
+                and (
+                    (
+                        qkv_s.dtype == torch.int32
+                        and qkv_s.shape[0] == qkv_w.shape[0]
+                        and gate_s.shape[0] == gate_w.shape[0]
+                    )
+                    or (
+                        qkv_s.dtype == torch.float32
+                        and qkv_w.shape[0] % 128 == 0
+                        and gate_w.shape[0] % 128 == 0
+                        and qkv_s.shape[0] == qkv_w.shape[0] // 128
+                        and gate_s.shape[0] == gate_w.shape[0] // 128
+                    )
+                )
+            )
+            if not scales_valid:
+                return None
+            qkv_size = qkv_w.shape[0]
+            gate_size = gate_w.shape[0]
+            merged_w = torch.cat([qkv_w, gate_w], dim=0).contiguous()
+            if qkv_s.dtype == torch.int32:
+                # Packed E8M0 scales: keep the MN-major (column-major)
+                # TMA-aligned storage layout used by per_block_fp8_quant_weight.py.
+                import deep_gemm
+
+                total_n = qkv_size + gate_size
+                scale_k = qkv_s.shape[1]
+                aligned_mn = deep_gemm.get_tma_aligned_size(total_n, qkv_s.element_size())
+                packed_storage = torch.zeros(
+                    (scale_k, aligned_mn), dtype=qkv_s.dtype, device=qkv_s.device
+                )
+                merged_s = packed_storage.T[:total_n]
+                merged_s[:qkv_size].copy_(qkv_s)
+                merged_s[qkv_size:].copy_(gate_s)
+            else:
+                merged_s = torch.cat([qkv_s, gate_s], dim=0).contiguous()
+            return publish(
+                merged_w,
+                merged_s,
+                qkv_size,
+                gate_size,
+                lambda w: w[:qkv_size],
+                lambda w: w[qkv_size:],
+            )
+        elif (
+            allow_fp8_fuse
+            and qkv_s is not None
+            and gate_s is not None
+            and not is_deep_gemm_e8m0_used()
+        ):
+            # Column-wise per-128 scales along N (dim 1).
+            scales_valid = (
+                qkv_s.ndim == 2
+                and gate_s.ndim == 2
+                and qkv_w.dtype == torch.float8_e4m3fn
+                and gate_w.dtype == torch.float8_e4m3fn
+                and qkv_s.dtype == torch.float32
+                and gate_s.dtype == torch.float32
+                and qkv_w.shape[0] == gate_w.shape[0]
+                and qkv_s.shape[0] == gate_s.shape[0]
+                and qkv_w.shape[1] % 128 == 0
+                and gate_w.shape[1] % 128 == 0
+                and qkv_s.shape[1] == qkv_w.shape[1] // 128
+                and gate_s.shape[1] == gate_w.shape[1] // 128
+            )
+            if not scales_valid:
+                return None
+            qkv_size = qkv_w.shape[1]
+            gate_size = gate_w.shape[1]
+            # per_block_fp8_quant_weight.py stores physical [N, K] / [scale_N,
+            # scale_K] tensors wrapped via .reshape(K, N) / .reshape(scale_K,
+            # scale_N); CudaFp8DeepGEMMLinear / CudaFp8FlashinferLinear invert
+            # it via .reshape(N, K). Un-reshape to physical layout, concatenate
+            # along N, then wrap back.
+            k = qkv_w.shape[0]
+            scale_k = qkv_s.shape[0]
+            qkv_sn = qkv_s.shape[1]
+            gate_sn = gate_s.shape[1]
+            merged_nk = torch.cat(
+                [qkv_w.reshape(qkv_size, k), gate_w.reshape(gate_size, k)], dim=0
+            ).contiguous()
+            merged_w = merged_nk.reshape(k, qkv_size + gate_size)
+            merged_snk = torch.cat(
+                [qkv_s.reshape(qkv_sn, scale_k), gate_s.reshape(gate_sn, scale_k)], dim=0
+            ).contiguous()
+            merged_s = merged_snk.reshape(scale_k, qkv_sn + gate_sn)
+            weights[W.attn_qkv_w] = merged_nk[:qkv_size].reshape(k, qkv_size)
+            weights[W.attn_gate_w] = merged_nk[qkv_size:].reshape(k, gate_size)
+            return merged_w, merged_s, qkv_size, gate_size
+        elif (
+            qkv_s is None
+            and gate_s is None
+            and qkv_w.dtype in (torch.bfloat16, torch.float16)
+            and gate_w.dtype == qkv_w.dtype
+            and qkv_w.shape[0] == gate_w.shape[0]
+        ):
+            qkv_size = qkv_w.shape[1]
+            gate_size = gate_w.shape[1]
+            merged_w = torch.cat([qkv_w, gate_w], dim=1).contiguous()
+            return publish(
+                merged_w,
+                None,
+                qkv_size,
+                gate_size,
+                lambda w: w[:, :qkv_size],
+                lambda w: w[:, qkv_size:],
+            )
+        return None
+
     def __init__(
         self,
         attn_config: AttentionConfigs,
@@ -992,23 +2063,345 @@ class Qwen3NextAttention(CausalAttention):
         hw_kernel_config: Optional["HWKernelConfig"] = None,
         linear_factory=None,
     ):
-        super().__init__(
-            attn_config,
-            parallelism_config,
-            weights,
-            layernorm_eps,
-            quant_config,
-            hw_kernel_config=hw_kernel_config,
-            linear_factory=linear_factory,
+        merged = None
+        if self._qkv_gate_fusion_eligible(weights, linear_factory, quant_config):
+            merged = self._try_fuse_qkv_gate(weights, quant_config)
+        self._qkv_gate_fused = merged is not None
+        if self._qkv_gate_fused:
+            merged_w, merged_s, qkv_size, gate_size = merged
+            # Bypass CausalAttention.__init__ so no duplicate qkv_proj is
+            # created from the (now view-based) weights entries.
+            nn.Module.__init__(self)
+            self.linear_factory = linear_factory or LinearFactory
+            self.layer_idx = 0
+            self.parallelism_config = parallelism_config
+            self.tp_size = parallelism_config.get_attn_tp_size()
+            self.head_num = attn_config.head_num
+            self.num_key_value_groups = attn_config.head_num // attn_config.kv_head_num
+            self.head_dim = attn_config.size_per_head
+            self.q_size = attn_config.head_num * self.head_dim
+            self._qkv_size = qkv_size
+            self._gate_size = gate_size
+            self.qkv_gate_proj = self.linear_factory.create_linear(
+                weight=merged_w,
+                bias=None,
+                weight_scales=merged_s,
+                quant_config=quant_config,
+                hw_kernel_config=hw_kernel_config,
+            )
+            self.qkv_proj = None
+            self.gate = None
+            self.o_proj = self.linear_factory.create_linear_from_weights(
+                weights,
+                W.attn_o_w,
+                W.attn_o_s,
+                W.attn_o_b,
+                quant_config=quant_config,
+                hw_kernel_config=hw_kernel_config,
+                weight_scale_2_key=W.attn_o_s2,
+                input_scale_key=W.attn_o_i_s,
+            )
+            self.cache_scale_len = 1024
+            self.o_proj.maybe_cache_quant_scale(self.cache_scale_len)
+            self.qk_fuse_norm = None
+            if W.q_ln_gamma in weights and W.k_ln_gamma in weights:
+                self.qk_fuse_norm = FusedQKRMSNorm(
+                    weights[W.q_ln_gamma],
+                    weights[W.k_ln_gamma],
+                    attn_config.head_num,
+                    attn_config.kv_head_num,
+                    attn_config.size_per_head,
+                    layernorm_eps,
+                )
+        else:
+            super().__init__(
+                attn_config,
+                parallelism_config,
+                weights,
+                layernorm_eps,
+                quant_config,
+                hw_kernel_config=hw_kernel_config,
+                linear_factory=linear_factory,
+            )
+            self._qkv_size = 0
+            self._gate_size = 0
+            self.qkv_gate_proj = None
+            # maybe fuse gate in qkv_proj later
+            self.gate = self.linear_factory.create_linear_from_weights(
+                weights,
+                W.attn_gate_w,
+                W.attn_gate_s,
+                None,
+                quant_config,
+                hw_kernel_config=hw_kernel_config,
+                weight_scale_2_key=W.attn_gate_s2,
+                input_scale_key=W.attn_gate_i_s,
+            )
+
+        self._nvfp4_qkv_gate_shared_scale = False
+        if not self._qkv_gate_fused:
+            qkv_scale = getattr(self.qkv_proj, "input_scale_inv", None)
+            gate_scale = getattr(self.gate, "input_scale_inv", None)
+            if (
+                isinstance(qkv_scale, torch.Tensor)
+                and isinstance(gate_scale, torch.Tensor)
+                and qkv_scale.device == gate_scale.device
+            ):
+                self._nvfp4_qkv_gate_shared_scale = bool(
+                    torch.equal(qkv_scale, gate_scale)
+                )
+
+    def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
+        if self._qkv_gate_fused:
+            proj_supports = getattr(
+                self.qkv_gate_proj, "supports_forward_quantized_ue8m0", None
+            )
+            return bool(
+                m > 0 and callable(proj_supports) and proj_supports(m, k)
+            )
+        qkv_supports = getattr(
+            self.qkv_proj, "supports_forward_quantized_ue8m0", None
         )
-        # maybe fuse gate in qkv_proj later
-        self.gate = self.linear_factory.create_linear_from_weights(
-            weights,
-            W.attn_gate_w,
-            W.attn_gate_s,
-            None,
-            quant_config,
-            hw_kernel_config=hw_kernel_config,
+        gate_supports = getattr(
+            self.gate, "supports_forward_quantized_ue8m0", None
+        )
+        return bool(
+            m > 0
+            and callable(qkv_supports)
+            and callable(gate_supports)
+            and qkv_supports(m, k)
+            and gate_supports(m, k)
+        )
+
+    def supports_forward_quantized_nvfp4(self, m: int, k: int) -> bool:
+        proj = self.qkv_gate_proj if self._qkv_gate_fused else self.qkv_proj
+        supports_fn = getattr(proj, "supports_forward_quantized_nvfp4", None)
+        return bool(m > 0 and callable(supports_fn) and supports_fn(m, k))
+
+    @property
+    def nvfp4_input_global_scale(self) -> Optional[torch.Tensor]:
+        proj = self.qkv_gate_proj if self._qkv_gate_fused else self.qkv_proj
+        return getattr(proj, "input_scale_inv", None)
+
+    @property
+    def needs_quantized_bf16_input_nvfp4(self) -> bool:
+        return not self._qkv_gate_fused and not getattr(
+            self, "_nvfp4_qkv_gate_shared_scale", False
+        )
+
+    def _try_forward_fused_qk_norm_rope_fp8(
+        self,
+        raw_qkv: torch.Tensor,
+        kv_cache: Optional[LayerKVCache],
+        fmha_impl: FMHAImplBase,
+    ) -> Optional[torch.Tensor]:
+        if (
+            self.qk_fuse_norm is None
+            or not isinstance(self.qk_fuse_norm, FusedQKRMSNorm)
+            or getattr(self.qk_fuse_norm, "enable_pdl", False)
+            or raw_qkv.ndim != 2
+            or not getattr(fmha_impl, "need_rope_kv_cache", False)
+            or not getattr(fmha_impl, "_use_fused_rope_fp8", False)
+        ):
+            return None
+        helpers = _get_trtllm_fused_qk_rope_helpers()
+        if helpers is None:
+            return None
+        (
+            fused_op,
+            apply_write_cache_store,
+            prefill_cls,
+            spec_decode_cls,
+            decode_cls,
+            can_run_fn,
+            resolve_rope_cache_fn,
+            select_pos_ids_fn,
+        ) = helpers
+        if not isinstance(fmha_impl, (prefill_cls, spec_decode_cls, decode_cls)):
+            return None
+
+        attn_configs = fmha_impl.attn_configs
+        head_num = attn_configs.head_num
+        kv_head_num = attn_configs.kv_head_num
+        head_dim = attn_configs.size_per_head
+        if (
+            head_num != self.qk_fuse_norm.head_num
+            or kv_head_num != self.qk_fuse_norm.kv_head_num
+            or head_dim != self.qk_fuse_norm.size_per_head
+        ):
+            return None
+        expected_qkv_size = (head_num + 2 * kv_head_num) * head_dim
+        if raw_qkv.size(1) < expected_qkv_size or (
+            self._qkv_gate_fused and self._qkv_size != expected_qkv_size
+        ):
+            return None
+
+        q_weight = self.qk_fuse_norm.q_weight
+        k_weight = self.qk_fuse_norm.k_weight
+        if (
+            not q_weight.is_cuda
+            or not k_weight.is_cuda
+            or q_weight.device != raw_qkv.device
+            or k_weight.device != raw_qkv.device
+            or q_weight.dtype != raw_qkv.dtype
+            or k_weight.dtype != raw_qkv.dtype
+            or q_weight.ndim != 1
+            or k_weight.ndim != 1
+            or q_weight.numel() != head_dim
+            or k_weight.numel() != head_dim
+            or not q_weight.is_contiguous()
+            or not k_weight.is_contiguous()
+        ):
+            return None
+
+        if isinstance(fmha_impl, decode_cls):
+            pos_ids = fmha_impl.attn_inputs.combo_position_ids
+            seq_lens = fmha_impl._fused_decode_seq_lens
+            if seq_lens is None:
+                if fmha_impl.rope_params is None:
+                    return None
+                seq_lens = fmha_impl.rope_params.sequence_lengths
+            cu_seqlens = None
+            is_prefill = False
+            uniform_q_len = 1
+        else:
+            pos_ids = select_pos_ids_fn(fmha_impl.attn_inputs)
+            raw_pfx_dev = getattr(fmha_impl.attn_inputs, "prefix_lengths_device", None)
+            seq_lens = (
+                raw_pfx_dev
+                if (
+                    fmha_impl.attn_inputs.is_cuda_graph
+                    and raw_pfx_dev is not None
+                    and raw_pfx_dev.is_cuda
+                )
+                else fmha_impl.fmha_params.prefix_lens
+            )
+            is_prefill = True
+            if isinstance(fmha_impl, spec_decode_cls):
+                cu_seqlens = None
+                uniform_q_len = (
+                    raw_qkv.shape[0] // fmha_impl.fmha_params.batch_size
+                    if fmha_impl.fmha_params.batch_size > 0
+                    else 1
+                )
+            else:
+                cu_seqlens = fmha_impl.fmha_params.cu_seqlens
+                uniform_q_len = 0
+
+        if not can_run_fn(
+            raw_qkv, kv_cache, fmha_impl.fmha_params.block_tables, pos_ids
+        ):
+            return None
+        assert kv_cache is not None
+
+        kv_cache_5d = kv_cache.kv_cache_base.view(
+            kv_cache.kv_cache_base.shape[0],
+            2,
+            kv_head_num,
+            attn_configs.kernel_tokens_per_block,
+            head_dim,
+        )
+        kv_cache.kv_cache_base = kv_cache_5d
+        rope_cache = resolve_rope_cache_fn(
+            attn_configs,
+            getattr(fmha_impl, "_fused_rope_cache", None),
+        )
+        rope_config = attn_configs.rope_config
+        fmha_input = fused_op(
+            qkv=raw_qkv,
+            kv_cache=kv_cache_5d,
+            block_tables=fmha_impl.fmha_params.block_tables,
+            seq_lens=seq_lens,
+            cu_seqlens=cu_seqlens,
+            position_ids=pos_ids,
+            rope_cache=rope_cache,
+            q_ln_gamma=q_weight,
+            k_ln_gamma=k_weight,
+            qk_norm_eps=float(self.qk_fuse_norm.eps),
+            qk_norm_plus_one=False,
+            head_num=head_num,
+            kv_head_num=kv_head_num,
+            head_dim=head_dim,
+            page_size=attn_configs.kernel_tokens_per_block,
+            is_prefill=is_prefill,
+            uniform_q_len=uniform_q_len,
+            rope_style=int(rope_config.style),
+            rope_dim=rope_config.dim,
+            rope_base=float(rope_config.base),
+            rope_scale=float(rope_config.scale),
+            rope_offset=int(rope_config.offset),
+            rope_index_factor=int(rope_config.index_factor),
+            rope_mrope_dim1=int(rope_config.mrope_dim1),
+            rope_mrope_dim2=int(rope_config.mrope_dim2),
+            rope_mrope_dim3=int(rope_config.mrope_dim3),
+            mrope_interleaved=bool(rope_config.mrope_interleaved),
+        )
+        apply_write_cache_store(
+            fmha_impl.write_cache_store_impl, fmha_impl.attn_inputs, kv_cache
+        )
+        return fmha_impl.fmha_impl.forward(
+            fmha_input, kv_cache, fmha_impl.fmha_params, out_dtype=raw_qkv.dtype
+        )
+
+    def _forward_quantized_pair(
+        self,
+        x_fp8: torch.Tensor,
+        x_scales: torch.Tensor,
+        fmha_impl: FMHAImplBase,
+        kv_cache: Optional[LayerKVCache],
+        x_bf16: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self._qkv_gate_fused:
+            qkv_gate = self.qkv_gate_proj.forward_quantized(x_fp8, x_scales)
+            gate = qkv_gate[:, self._qkv_size :]
+            attn_output = self._try_forward_fused_qk_norm_rope_fp8(
+                qkv_gate, kv_cache, fmha_impl
+            )
+            if attn_output is None:
+                if self.qk_fuse_norm is not None and hasattr(
+                    self.qk_fuse_norm, "forward_split_qkv"
+                ):
+                    qkv = self.qk_fuse_norm.forward_split_qkv(qkv_gate, self._qkv_size)
+                else:
+                    qkv = qkv_gate[:, : self._qkv_size].contiguous()
+                    if self.qk_fuse_norm is not None:
+                        qkv = self.qk_fuse_norm(qkv)
+                attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
+        else:
+            qkv = self.qkv_proj.forward_quantized(x_fp8, x_scales)
+            gate = (
+                self.gate(x_bf16)
+                if x_bf16 is not None
+                else self.gate.forward_quantized(x_fp8, x_scales)
+            )
+            attn_output = self._try_forward_fused_qk_norm_rope_fp8(
+                qkv, kv_cache, fmha_impl
+            )
+            if attn_output is None:
+                if self.qk_fuse_norm is not None:
+                    qkv = self.qk_fuse_norm(qkv)
+                attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
+        attn_output = attn_output.reshape(x_fp8.shape[0], -1).contiguous()
+        output = fused_gate_ue8m0_quant_project(
+            attn_output, gate, self.o_proj, activation="sigmoid"
+        )
+        if self.tp_size > 1:
+            output = all_reduce(output, group=Group.TP)
+        return output
+
+    def forward_quantized_input(
+        self,
+        x_fp8: torch.Tensor,
+        x_scales: torch.Tensor,
+        fmha_impl: FMHAImplBase,
+        kv_cache: Optional[LayerKVCache],
+        attention_inputs: Optional[PyAttentionInputs] = None,
+        attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
+        x_bf16: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run attention from caller-quantized UE8M0 FP8 or NVFP4 input and scales."""
+        return self._forward_quantized_pair(
+            x_fp8, x_scales, fmha_impl, kv_cache, x_bf16=x_bf16
         )
 
     def forward(
@@ -1019,12 +2412,50 @@ class Qwen3NextAttention(CausalAttention):
         attention_inputs: Optional[PyAttentionInputs],
         attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
     ) -> torch.Tensor:
+        if (
+            hidden_states.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and self.supports_forward_quantized_ue8m0(
+                hidden_states.shape[0], hidden_states.shape[1]
+            )
+        ):
+            proj = self.qkv_gate_proj if self._qkv_gate_fused else self.qkv_proj
+            x_fp8, x_scales = proj.quantize_input(hidden_states)
+            return self._forward_quantized_pair(x_fp8, x_scales, fmha_impl, kv_cache)
+        if self._qkv_gate_fused:
+            input_shape = hidden_states.shape[:-1]
+            qkv_gate = self.qkv_gate_proj(hidden_states)
+            gate = qkv_gate[..., self._qkv_size :]
+            attn_output = self._try_forward_fused_qk_norm_rope_fp8(
+                qkv_gate, kv_cache, fmha_impl
+            )
+            if attn_output is None:
+                if (
+                    self.qk_fuse_norm is not None
+                    and qkv_gate.ndim == 2
+                    and hasattr(self.qk_fuse_norm, "forward_split_qkv")
+                ):
+                    qkv = self.qk_fuse_norm.forward_split_qkv(qkv_gate, self._qkv_size)
+                else:
+                    qkv = qkv_gate[..., : self._qkv_size].contiguous()
+                    if self.qk_fuse_norm is not None:
+                        qkv = self.qk_fuse_norm(qkv)
+                attn_output = fmha_impl.forward(qkv, kv_cache, self.layer_idx)
+            attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+            attn_output = fused_sigmoid_mul(attn_output, gate)
+            output = self.o_proj(attn_output)
+            if self.tp_size > 1:
+                output = all_reduce(output, group=Group.TP)
+            return output
         gate = self.gate(hidden_states)
         attn_out = super().forward(hidden_states, fmha_impl, kv_cache, gate)
         return attn_out
 
 
 class Qwen3NextGatedDeltaNet(nn.Module):
+    needs_quantized_bf16_input = True
+
     def __init__(
         self,
         linear_attn_config: LinearAttentionConfig,
@@ -1035,6 +2466,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         hw_kernel_config: Optional["HWKernelConfig"] = None,
         norm_activation: Optional[str] = None,
         linear_factory=None,
+        max_verify_batch_size: int = 0,
+        max_verify_tokens: int = 0,
     ):
         super().__init__()
         self.linear_factory = linear_factory or LinearFactory
@@ -1105,6 +2538,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 None,
                 quant_config,
                 hw_kernel_config=hw_kernel_config,
+                weight_scale_2_key=W.linear_attn_qkvz_s2,
+                input_scale_key=W.linear_attn_qkvz_i_s,
             )
             # BA stays BF16 when qkvz is quantized. Keep runtime dispatch paired
             # with the loader's shape-based layout decision: aligned TP-local
@@ -1120,13 +2555,19 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 quant_config,
                 hw_kernel_config=ba_hw_kernel_config,
             )
+            if hasattr(self.in_proj_ba, "enable_skinny_gemm"):
+                self.in_proj_ba.enable_skinny_gemm()
             self.in_proj_fused = None
 
         self.prefill_gdn = Qwen3NextGatedDeltaNetPrefill(
             linear_attn_config, parallelism_config, weights
         )
         self.decode_gdn = Qwen3NextGatedDeltaNetDecode(
-            linear_attn_config, parallelism_config, weights
+            linear_attn_config,
+            parallelism_config,
+            weights,
+            max_verify_batch_size=max_verify_batch_size,
+            max_verify_tokens=max_verify_tokens,
         )
         self.norm = RmsNormGated(
             weights[W.linear_attn_norm_w],
@@ -1141,6 +2582,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             None,
             quant_config,
             hw_kernel_config=hw_kernel_config,
+            weight_scale_2_key=W.linear_attn_out_s2,
+            input_scale_key=W.linear_attn_out_i_s,
         )
 
     def _input_project(
@@ -1291,9 +2734,39 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             is_flydsl_chunk_gdn_enabled()
             and is_flydsl_chunk_gdn_shape_supported(query, key, value, beta)
         )
+        use_cuda_cache_store_gdn = (
+            torch.version.hip is None and not use_flydsl_chunk_gdn
+        )
         if use_flydsl_chunk_gdn:
             need_final_state = ssm_states is None
             attn_out, final_state = chunk_gated_delta_rule_flydsl_with_cache_store(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                prefix_lengths=(
+                    attention_inputs.prefix_lengths_device
+                    if ssm_states is not None
+                    else None
+                ),
+                block_map=(
+                    attention_inputs.kv_cache_kernel_block_id_device
+                    if ssm_states is not None
+                    else None
+                ),
+                ssm_states=ssm_states,
+                seq_size_per_block=(
+                    seq_size_per_block if ssm_states is not None else None
+                ),
+                initial_state=initial_states,
+                output_final_state=need_final_state,
+                cu_seqlens=full_cu,
+                use_qk_l2norm_in_kernel=True,
+            )
+        elif use_cuda_cache_store_gdn:
+            need_final_state = ssm_states is None
+            attn_out, final_state = chunk_gated_delta_rule_cuda_with_cache_store(
                 query,
                 key,
                 value,
@@ -1329,9 +2802,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 output_final_state=True,
                 cu_seqlens=full_cu,
                 use_qk_l2norm_in_kernel=True,
+                state_dtype=_select_chunk_state_dtype(query, ssm_states),
             )
 
-        if ssm_states is not None and not use_flydsl_chunk_gdn:
+        if (
+            ssm_states is not None
+            and not use_flydsl_chunk_gdn
+            and not use_cuda_cache_store_gdn
+        ):
             store_ssm_state_to_block_map(
                 h,
                 final_state,
@@ -1366,14 +2844,38 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             return project(value, gate, self.out_proj)
         return self.out_proj(self.norm(value, gate))
 
-    def forward(
+    def _qkvz_supports_quantized(self, method_name: str, m: int, k: int) -> bool:
+        qkvz_supports = getattr(self.in_proj_qkvz, method_name, None)
+        return bool(
+            m > 0
+            and not self._qkvz_ba_fused
+            and self.in_proj_qkvz is not None
+            and self.in_proj_ba is not None
+            and callable(qkvz_supports)
+            and qkvz_supports(m, k)
+        )
+
+    def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
+        return self._qkvz_supports_quantized("supports_forward_quantized_ue8m0", m, k)
+
+    def supports_forward_quantized_nvfp4(self, m: int, k: int) -> bool:
+        return self._qkvz_supports_quantized("supports_forward_quantized_nvfp4", m, k)
+
+    @property
+    def nvfp4_input_global_scale(self) -> Optional[torch.Tensor]:
+        if self.in_proj_qkvz is None:
+            return None
+        return getattr(self.in_proj_qkvz, "input_scale_inv", None)
+
+    @property
+    def needs_quantized_bf16_input_nvfp4(self) -> bool:
+        return not self._qkvz_ba_fused
+
+    def _validate_forward_inputs(
         self,
-        hidden_states: torch.Tensor,
-        fmha_impl: FMHAImplBase,
-        kv_cache: Optional[LayerKVCache],
         attention_inputs: Optional[PyAttentionInputs],
         attn_meta: Qwen3NextMetadata,
-    ) -> torch.Tensor:
+    ) -> None:
         assert attention_inputs is not None, "attention_inputs is required"
         assert (
             attention_inputs.is_target_verify
@@ -1381,7 +2883,240 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             or attn_meta.get_prefill_conv1d_meta() is not None
             or attn_meta.is_cp_linear_attn
         ), "prefill_conv1d_meta is required for prefill"
-        projected_states_qkvz, projected_states_ba = self._input_project(hidden_states)
+
+    def _try_forward_fused_decode_norm_quant(
+        self,
+        mixed_qkv: torch.Tensor,
+        z: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        attention_inputs: PyAttentionInputs,
+        kv_cache: Optional[LayerKVCache],
+        attn_meta: Qwen3NextMetadata,
+    ) -> Optional[torch.Tensor]:
+        if torch.version.hip is not None:
+            return None
+        op = _get_gdn_fused_recurrent_norm_quant_op()
+        if op is None or kv_cache is None or kv_cache.kv_cache_base is None:
+            return None
+        if kv_cache.seq_size_per_block <= 0:
+            return None
+        if not isinstance(self, Qwen3NextGatedDeltaNet):
+            return None
+        decode_gdn = getattr(self, "decode_gdn", None)
+        if type(decode_gdn) is not Qwen3NextGatedDeltaNetDecode:
+            return None
+        if not _module_has_no_hooks_or_overrides(
+            self, ("_forward_from_projected", "_output_project")
+        ):
+            return None
+        if not _module_has_no_hooks_or_overrides(
+            decode_gdn,
+            (
+                "forward",
+                "_conv1d",
+                "_fla",
+                "_get_ssm_states",
+                "_get_conv_states",
+                "_get_fla_block_map",
+                "_can_use_deferred_gdn_commit",
+                "_ensure_deferred_stash",
+                "_is_target_verify",
+                "_get_bs_from_attenion_input",
+            ),
+        ):
+            return None
+        if decode_gdn.head_k_dim != 128 or decode_gdn.head_v_dim != 128:
+            return None
+        num_k_heads = decode_gdn.local_num_k_heads
+        num_v_heads = decode_gdn.local_num_v_heads
+        if (
+            num_k_heads <= 0
+            or num_v_heads < num_k_heads
+            or num_v_heads % num_k_heads != 0
+            or self.local_num_v_heads != num_v_heads
+            or self.head_v_dim != 128
+        ):
+            return None
+
+        is_target_verify = decode_gdn._is_target_verify(attention_inputs, attn_meta)
+        batch, seq = decode_gdn._get_bs_from_attenion_input(
+            mixed_qkv, attention_inputs, is_target_verify
+        )
+        total_heads = batch * num_v_heads
+        if seq == 1:
+            if not (1 <= batch <= 8 and total_heads <= 384):
+                return None
+        elif 2 <= seq <= 8:
+            if not (batch <= 32 and total_heads >= 256):
+                return None
+        else:
+            return None
+
+        dev = mixed_qkv.device
+        out_k = num_v_heads * 128
+        m = batch * seq
+        if (
+            not mixed_qkv.is_cuda
+            or mixed_qkv.dtype not in (torch.bfloat16, torch.float16)
+            or mixed_qkv.ndim != 2
+            or mixed_qkv.shape != (m, (2 * num_k_heads + num_v_heads) * 128)
+            or mixed_qkv.stride(-1) != 1
+            or mixed_qkv.requires_grad
+        ):
+            return None
+        if (
+            not z.is_cuda
+            or z.device != dev
+            or z.dtype != mixed_qkv.dtype
+            or z.ndim != 2
+            or z.shape != (m, out_k)
+            or z.stride(1) != 1
+            or z.requires_grad
+        ):
+            return None
+        supported_scalar_dtypes = (torch.bfloat16, torch.float16, torch.float32)
+        for gt in (a, b):
+            if (
+                not gt.is_cuda
+                or gt.device != dev
+                or gt.dtype not in supported_scalar_dtypes
+                or gt.stride(-1) != 1
+                or gt.requires_grad
+            ):
+                return None
+            if gt.ndim == 2:
+                if gt.shape != (m, num_v_heads):
+                    return None
+            elif gt.ndim == 3:
+                if gt.shape != (batch, seq, num_v_heads):
+                    return None
+            else:
+                return None
+
+        alog = decode_gdn.alog
+        dt_bias = decode_gdn.dt_bias
+        if (
+            not alog.is_cuda
+            or alog.device != dev
+            or alog.dtype not in supported_scalar_dtypes
+            or alog.ndim != 1
+            or alog.shape != (num_v_heads,)
+            or alog.stride(0) != 1
+            or not dt_bias.is_cuda
+            or dt_bias.device != dev
+            or dt_bias.dtype not in supported_scalar_dtypes
+            or dt_bias.ndim != 1
+            or dt_bias.shape != (num_v_heads,)
+            or dt_bias.stride(0) != 1
+        ):
+            return None
+
+        kv_cache_tensor = kv_cache.kv_cache_base.reshape(
+            kv_cache.kv_cache_base.shape[0], -1
+        )
+        ssm_states = decode_gdn._get_ssm_states(kv_cache_tensor)
+        if (
+            not ssm_states.is_cuda
+            or ssm_states.device != dev
+            or ssm_states.dtype not in (torch.float32, torch.bfloat16, torch.float16)
+            or ssm_states.ndim != 4
+            or ssm_states.shape[1:] != (num_v_heads, 128, 128)
+            or ssm_states.stride(3) != 1
+            or ssm_states.stride(2) != 128
+            or ssm_states.stride(1) != 128 * 128
+        ):
+            return None
+
+        block_map = decode_gdn._get_fla_block_map(attention_inputs)
+        seq_lens = attention_inputs.sequence_lengths_plus_1_device
+        if (
+            block_map is None
+            or not block_map.is_cuda
+            or block_map.device != dev
+            or block_map.dtype != torch.int32
+            or block_map.ndim != 2
+            or block_map.shape[0] < batch
+            or block_map.shape[1] < 1
+            or block_map.stride(1) != 1
+            or seq_lens is None
+            or not seq_lens.is_cuda
+            or seq_lens.device != dev
+            or seq_lens.dtype != torch.int32
+            or seq_lens.ndim != 1
+            or seq_lens.shape[0] < batch
+            or seq_lens.stride(0) != 1
+        ):
+            return None
+
+        norm_resolved = _resolve_gdn_fused_norm_and_consumer(
+            self.norm, self.out_proj, m, out_k, mixed_qkv.dtype, dev
+        )
+        if norm_resolved is None:
+            return None
+        norm_w, norm_eps, is_sigmoid, fp8_consumer = norm_resolved
+
+        defer_commit = decode_gdn._can_use_deferred_gdn_commit(
+            is_target_verify, kv_cache_tensor, batch, seq
+        )
+        stash_k = stash_v = stash_exp_g = stash_beta = None
+        if defer_commit:
+            _, stash_k, stash_v, stash_exp_g, stash_beta = (
+                decode_gdn._ensure_deferred_stash(
+                    kv_cache_tensor, batch, seq, mixed_qkv.dtype
+                )
+            )
+
+        conv_out = decode_gdn._conv1d(
+            mixed_qkv,
+            kv_cache_tensor,
+            kv_cache.seq_size_per_block,
+            attention_inputs,
+            is_target_verify,
+        )
+        if conv_out.stride(-1) != 1:
+            conv_out = conv_out.contiguous()
+        qkv_4d = conv_out.reshape(batch, seq, 2 * num_k_heads + num_v_heads, 128)
+        q, k, v = torch.split(
+            qkv_4d, [num_k_heads, num_k_heads, num_v_heads], dim=2
+        )
+        y_fp8, y_scales, y_out = op(
+            q,
+            k,
+            v,
+            z,
+            a,
+            b,
+            alog,
+            dt_bias,
+            ssm_states,
+            block_map,
+            seq_lens,
+            norm_w,
+            kv_cache.seq_size_per_block,
+            scale=0.0,
+            norm_eps=norm_eps,
+            is_sigmoid=is_sigmoid,
+            output_ue8m0=(fp8_consumer is not None),
+            use_qk_l2norm=True,
+            defer_state_commit=defer_commit,
+            stash_k=stash_k,
+            stash_v=stash_v,
+            stash_exp_g=stash_exp_g,
+            stash_beta=stash_beta,
+        )
+        if fp8_consumer is not None:
+            return fp8_consumer.forward_quantized(y_fp8, y_scales)
+        return self.out_proj(y_out)
+
+    def _forward_from_projected(
+        self,
+        projected_states_qkvz: torch.Tensor,
+        projected_states_ba: torch.Tensor,
+        attention_inputs: PyAttentionInputs,
+        kv_cache: Optional[LayerKVCache],
+        attn_meta: Qwen3NextMetadata,
+    ) -> torch.Tensor:
         mixed_qkv, z, b, a = self.fix_query_key_value_ordering(
             projected_states_qkvz, projected_states_ba
         )
@@ -1393,20 +3128,67 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             attn_output = self.prefill_gdn(
                 mixed_qkv, b, a, attention_inputs, kv_cache, attn_meta
             )
+            attn_output = self._output_project(attn_output, z)
         else:
-            attn_output = self.decode_gdn(
-                mixed_qkv,
-                b,
-                a,
-                attention_inputs,
-                kv_cache,
-                attn_meta,
+            fused_out = self._try_forward_fused_decode_norm_quant(
+                mixed_qkv, z, b, a, attention_inputs, kv_cache, attn_meta
             )
-        attn_output = self._output_project(attn_output, z)
+            if fused_out is not None:
+                attn_output = fused_out
+            else:
+                attn_output = self.decode_gdn(
+                    mixed_qkv,
+                    b,
+                    a,
+                    attention_inputs,
+                    kv_cache,
+                    attn_meta,
+                )
+                attn_output = self._output_project(attn_output, z)
         if self.parallelism_config.get_attn_tp_size() > 1:
             reduce_output = getattr(self, "tp_all_reduce", all_reduce)
             attn_output = reduce_output(attn_output, group=Group.TP)
         return attn_output
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        fmha_impl: FMHAImplBase,
+        kv_cache: Optional[LayerKVCache],
+        attention_inputs: Optional[PyAttentionInputs],
+        attn_meta: Qwen3NextMetadata,
+    ) -> torch.Tensor:
+        self._validate_forward_inputs(attention_inputs, attn_meta)
+        projected_states_qkvz, projected_states_ba = self._input_project(hidden_states)
+        return self._forward_from_projected(
+            projected_states_qkvz,
+            projected_states_ba,
+            attention_inputs,
+            kv_cache,
+            attn_meta,
+        )
+
+    def forward_quantized_input(
+        self,
+        x_fp8: torch.Tensor,
+        x_scales: torch.Tensor,
+        fmha_impl: FMHAImplBase,
+        kv_cache: Optional[LayerKVCache],
+        attention_inputs: Optional[PyAttentionInputs] = None,
+        attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
+        x_bf16: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        self._validate_forward_inputs(attention_inputs, attn_meta)
+        assert x_bf16 is not None, "x_bf16 is required"
+        projected_states_qkvz = self.in_proj_qkvz.forward_quantized(x_fp8, x_scales)
+        projected_states_ba = self.in_proj_ba(x_bf16)
+        return self._forward_from_projected(
+            projected_states_qkvz,
+            projected_states_ba,
+            attention_inputs,
+            kv_cache,
+            attn_meta,
+        )
 
 
 class Qwen3NextDecoderLayer(nn.Module):
@@ -1442,6 +3224,12 @@ class Qwen3NextDecoderLayer(nn.Module):
                 # Qwen4-Exp gates this norm with `output_gate_type` (sigmoid);
                 # Qwen3-Next checkpoints leave it unset and keep silu.
                 norm_activation=getattr(config, "linear_attn_norm_activation", None),
+                max_verify_batch_size=max(int(max_generate_batch_size), 0),
+                max_verify_tokens=(
+                    int(getattr(config, "gen_num_per_cycle", 0)) + 1
+                    if int(getattr(config, "gen_num_per_cycle", 0)) > 0
+                    else 0
+                ),
             )
         else:
             self.self_attn = self._build_full_attention(
@@ -1464,6 +3252,13 @@ class Qwen3NextDecoderLayer(nn.Module):
                 linear_factory=self._linear_factory,
             )
         elif config.moe_style == 0:
+            from rtp_llm.models_py.modules.hybrid.dense_mlp import (
+                hydrate_nvfp4_hadamard_config,
+            )
+
+            hydrate_nvfp4_hadamard_config(
+                config.quant_config, getattr(config, "ckpt_path", None)
+            )
             self.mlp = DenseMLP(
                 config.activation_type,
                 parallelism_config,
@@ -1473,6 +3268,9 @@ class Qwen3NextDecoderLayer(nn.Module):
                 linear_factory=self._linear_factory,
             )
 
+        from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
+
+        self._fuse_kernels_enabled = fuse_kernels_enabled(hw_kernel_config)
         self._build_residual_modules(config, weights)
 
     def _attention_quant_config(self, config, weights):
@@ -1502,37 +3300,125 @@ class Qwen3NextDecoderLayer(nn.Module):
         self.input_layernorm = RMSResNorm(
             weights[W.pre_ln_gamma], eps=config.layernorm_eps
         )
+        post_norm_kwargs: Dict[str, Any] = {"eps": config.layernorm_eps}
+        if bool(getattr(self.mlp, "nvfp4_hadamard_16", False)):
+            post_norm_kwargs["hadamard_16"] = True
         self.post_attention_layernorm = RMSResNorm(
-            weights[W.post_ln_gamma], eps=config.layernorm_eps
+            weights[W.post_ln_gamma],
+            **post_norm_kwargs,
         )
+
+    @staticmethod
+    def _forward_with_fused_resnorm_quant(
+        norm: nn.Module,
+        consumer: nn.Module,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        quant_call,
+        fallback_call,
+        enable_fusion: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        consumer_quant = getattr(consumer, "forward_quantized_input", None)
+        if enable_fusion and callable(consumer_quant) and hidden_states.ndim == 2:
+            m, k = hidden_states.shape
+            q_out = None
+            needs_bf16 = False
+
+            norm_nvfp4 = getattr(norm, "forward_quantized_nvfp4", None)
+            supports_nvfp4 = getattr(consumer, "supports_forward_quantized_nvfp4", None)
+            nvfp4_scale = getattr(consumer, "nvfp4_input_global_scale", None)
+            if (
+                callable(norm_nvfp4)
+                and callable(supports_nvfp4)
+                and nvfp4_scale is not None
+                and supports_nvfp4(m, k)
+            ):
+                needs_bf16 = bool(
+                    getattr(consumer, "needs_quantized_bf16_input_nvfp4", False)
+                )
+                if getattr(consumer, "nvfp4_hadamard_16", False):
+                    q_out = norm_nvfp4(
+                        hidden_states,
+                        nvfp4_scale,
+                        residual,
+                        return_bf16=needs_bf16,
+                        hadamard_16=True,
+                    )
+                else:
+                    q_out = norm_nvfp4(
+                        hidden_states, nvfp4_scale, residual, return_bf16=needs_bf16
+                    )
+
+            if q_out is None:
+                norm_quant = getattr(norm, "forward_quantized_ue8m0", None)
+                supports_ue8m0 = getattr(
+                    consumer, "supports_forward_quantized_ue8m0", None
+                )
+                if (
+                    callable(norm_quant)
+                    and callable(supports_ue8m0)
+                    and supports_ue8m0(m, k)
+                ):
+                    needs_bf16 = bool(
+                        getattr(consumer, "needs_quantized_bf16_input", False)
+                    )
+                    q_out = norm_quant(hidden_states, residual, return_bf16=needs_bf16)
+
+            if q_out is not None:
+                if needs_bf16:
+                    x_q, x_scales, x_bf16, residual = q_out
+                    return quant_call(x_q, x_scales, x_bf16), residual
+                x_q, x_scales, residual = q_out
+                return quant_call(x_q, x_scales), residual
+        hidden_states, residual = norm(hidden_states, residual)
+        return fallback_call(hidden_states), residual
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        residual: torch.Tensor,
-        fmha_impl: FMHAImplBase,
+        residual: Optional[torch.Tensor] = None,
+        fmha_impl: Optional[FMHAImplBase] = None,
         kv_cache: Optional[LayerKVCache] = None,
         attention_inputs: Optional[PyAttentionInputs] = None,
         attn_meta: Qwen3NextMetadata = Qwen3NextMetadata(),
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        hidden_states, residual = self.input_layernorm(hidden_states, residual)
-
-        hidden_states = self.self_attn(
-            hidden_states=hidden_states,
-            fmha_impl=fmha_impl,
-            kv_cache=kv_cache,
-            attention_inputs=attention_inputs,
-            attn_meta=attn_meta,
+        enable_fusion = getattr(self, "_fuse_kernels_enabled", True)
+        hidden_states, residual = self._forward_with_fused_resnorm_quant(
+            self.input_layernorm,
+            self.self_attn,
+            hidden_states,
+            residual,
+            lambda x_fp8, x_scales, *extra: self.self_attn.forward_quantized_input(
+                x_fp8=x_fp8,
+                x_scales=x_scales,
+                fmha_impl=fmha_impl,
+                kv_cache=kv_cache,
+                attention_inputs=attention_inputs,
+                attn_meta=attn_meta,
+                **({"x_bf16": extra[0]} if extra else {}),
+            ),
+            lambda h: self.self_attn(
+                hidden_states=h,
+                fmha_impl=fmha_impl,
+                kv_cache=kv_cache,
+                attention_inputs=attention_inputs,
+                attn_meta=attn_meta,
+            ),
+            enable_fusion=enable_fusion,
         )
-
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-
-        hidden_states = self.mlp(hidden_states)
-
+        hidden_states, residual = self._forward_with_fused_resnorm_quant(
+            self.post_attention_layernorm,
+            self.mlp,
+            hidden_states,
+            residual,
+            lambda x_fp8, x_scales: self.mlp.forward_quantized_input(x_fp8, x_scales),
+            lambda h: self.mlp(h),
+            enable_fusion=enable_fusion,
+        )
         return hidden_states, residual
 
 
-class Qwen3NextModel(GptModelBase):
+class Qwen3NextModel(CpMtpHiddenHandoff, GptModelBase):
     _decoder_layer_cls = Qwen3NextDecoderLayer
 
     def __init__(
@@ -1611,6 +3497,76 @@ class Qwen3NextModel(GptModelBase):
         # Forward owns final normalization, independently of capture.
         return hidden_states
 
+    def forward_final_norm_quantized_ue8m0(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        return_bf16: bool = True,
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """Run final RMSResNorm fused with UE8M0 quantization on 128-aligned hidden states."""
+        if (
+            self.norm is None
+            or not callable(getattr(self.norm, "forward_quantized_ue8m0", None))
+            or hidden_states.ndim != 2
+            or hidden_states.shape[0] <= 0
+            or hidden_states.shape[1] % 128 != 0
+        ):
+            return None
+        return self.norm.forward_quantized_ue8m0(
+            hidden_states, residual, return_bf16=return_bf16
+        )
+
+    def _prepare_cuda_deferred_gdn_verify(self, inputs: PyModelInputs) -> None:
+        if self.kv_cache is None or not _has_gdn_deferred_ops():
+            return
+        if not torch.cuda.is_available() or torch.cuda.is_current_stream_capturing():
+            return
+        attention_inputs = get_attention_inputs_value(inputs)
+        groups = (
+            [attention_inputs]
+            if isinstance(attention_inputs, PyAttentionInputs)
+            else list(attention_inputs.values())
+        )
+        verify_group = next(
+            (g for g in groups if bool(getattr(g, "is_target_verify", False))),
+            None,
+        )
+        if verify_group is None:
+            return
+        input_lengths = getattr(verify_group, "input_lengths", None)
+        batch = int(input_lengths.shape[0]) if input_lengths is not None else 0
+        total_tokens = (
+            int(inputs.input_ids.shape[0]) if inputs.input_ids is not None else 0
+        )
+        seq = max(total_tokens // batch, 1) if batch > 0 and total_tokens > 0 else 1
+        if batch <= 0:
+            return
+        for idx, layer in enumerate(self.layers):
+            if layer.layer_type != HybridAttentionType.LINEAR:
+                continue
+            decode_gdn = getattr(getattr(layer, "self_attn", None), "decode_gdn", None)
+            if decode_gdn is None or not getattr(
+                decode_gdn, "_deferred_gdn_enabled", False
+            ):
+                continue
+            for cache in self.kv_cache.get_layer_cache_groups(idx):
+                base = getattr(cache, "kv_cache_base", None)
+                if base is None:
+                    continue
+                kv_cache_tensor = base.reshape(base.shape[0], -1)
+                if decode_gdn._can_use_deferred_gdn_commit(
+                    True, kv_cache_tensor, batch, seq
+                ):
+                    val_dtype = (
+                        decode_gdn.conv_weights.dtype
+                        if getattr(decode_gdn, "conv_weights", None) is not None
+                        else decode_gdn.conv_state_dtype
+                    )
+                    decode_gdn._ensure_deferred_stash(
+                        kv_cache_tensor, batch, seq, val_dtype
+                    )
+                break
+
     def prepare_fmha_impl(
         self,
         inputs: PyModelInputs,
@@ -1621,6 +3577,7 @@ class Qwen3NextModel(GptModelBase):
             inputs, is_cuda_graph, cuda_graph_selection_mode
         )
         if torch.version.hip is None:
+            self._prepare_cuda_deferred_gdn_verify(inputs)
             return impls
         attention_inputs = get_attention_inputs_value(inputs)
         groups = (
@@ -1892,7 +3849,30 @@ class Qwen3NextModel(GptModelBase):
             fmha_impl.bind_graph_inputs(inputs)
         if self.embed_tokens is not None:
             hidden_states = self.word_embedding(inputs)
-            residual = torch.zeros_like(hidden_states)
+            residual = (
+                None
+                if (
+                    self.layers
+                    and type(self.layers[0]) is Qwen3NextDecoderLayer
+                    and (
+                        callable(
+                            getattr(
+                                self.layers[0].input_layernorm,
+                                "forward_quantized_ue8m0",
+                                None,
+                            )
+                        )
+                        or callable(
+                            getattr(
+                                self.layers[0].input_layernorm,
+                                "forward_quantized_nvfp4",
+                                None,
+                            )
+                        )
+                    )
+                )
+                else torch.zeros_like(hidden_states)
+            )
         else:
             hidden_states = inputs.pp_intermediates["hidden_states"]
             residual = inputs.pp_intermediates["residual"]
@@ -1936,6 +3916,7 @@ class Qwen3NextModel(GptModelBase):
 
         if self.norm is not None:
             hidden_states, residual = self.norm(hidden_states, residual)
+            self.capture_cp_mtp_hidden(hidden_states)
             outputs = capture.finalize(hidden_states)
             if capture_aux_hidden:
                 assert self._mtp_target_hidden_states is not None

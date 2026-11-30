@@ -68,8 +68,23 @@ public:
 
     virtual KVCacheInfo getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) = 0;
 
+    virtual CachePrefetchResult prefetchCache(const int32_t* /*token_ids*/,
+                                              size_t /*num_tokens*/,
+                                              int64_t /*ttl_ms*/,
+                                              std::optional<int64_t> /*request_id*/ = std::nullopt,
+                                              const std::string& /*lora_id*/        = "") {
+        CachePrefetchResult result;
+        result.ok            = false;
+        result.error_message = "prefetchCache is not supported by this engine";
+        return result;
+    }
+
     virtual const ResourceContext& resourceContext() const {
         return resource_context_;
+    }
+
+    virtual bool hasScheduler() const {
+        return scheduler_ != nullptr;
     }
 
     virtual SchedulerBase& getScheduler() {

@@ -3,7 +3,11 @@ import os
 import tempfile
 import unittest
 
-from rtp_llm.config.quant_config import ModelOptFp4Config, QuantizationConfig
+from rtp_llm.config.quant_config import (
+    ModelOptFp4Config,
+    QuantizationConfig,
+    W4a8Mxfp4QuantConfig,
+)
 
 
 class QuantConfigTest(unittest.TestCase):
@@ -148,6 +152,66 @@ class QuantConfigTest(unittest.TestCase):
                 del quantization_config[missing_key]
                 with self.assertRaisesRegex(ValueError, missing_key):
                     self._load_config({"quantization_config": quantization_config})
+
+    def test_w4a8_mxfp4_hybrid_attn_quant_method_parsing(self):
+        cfg = self._load_config(
+            {
+                "quantization_config": {
+                    "quant_method": "w4a8_mxfp4",
+                    "bits": 4,
+                    "group_size": 32,
+                    "hybrid_attn_quant_method": "fp8_per_block",
+                    "ignore": [
+                        "*down_proj*",
+                        "*self_attn.o_proj*",
+                        "*linear_attn.out_proj*",
+                        "mtp.*",
+                    ],
+                }
+            }
+        )
+        self.assertIsInstance(cfg, W4a8Mxfp4QuantConfig)
+        self.assertEqual(cfg.get_method(), "W4A8_MXFP4")
+        self.assertEqual(cfg.group_size(), 32)
+        self.assertTrue(cfg.is_quanted())
+        self.assertEqual(cfg.hybrid_attn_quant_method, "FP8_PER_BLOCK")
+        self.assertEqual(
+            cfg.exclude_modules,
+            {"*down_proj*", "*self_attn.o_proj*", "*linear_attn.out_proj*", "mtp.*"},
+        )
+
+        with self.assertRaisesRegex(ValueError, "hybrid_attn_quant_method"):
+            self._load_config(
+                {
+                    "quantization_config": {
+                        "quant_method": "w4a8_mxfp4",
+                        "hybrid_attn_quant_method": "INT8",
+                    }
+                }
+            )
+
+    def test_modelopt_fp4_hybrid_attn_quant_method_parsing(self):
+        for schema in (self._grouped_modelopt_config(), self._flat_modelopt_config()):
+            schema["hybrid_attn_quant_method"] = "fp8_per_block"
+            schema["mixed_attention"] = False
+            cfg = self._load_config({"quantization_config": schema})
+            self.assertIsInstance(cfg, ModelOptFp4Config)
+            self.assertFalse(cfg.mixed_attention)
+            self.assertEqual(cfg.hybrid_attn_quant_method, "FP8_PER_BLOCK")
+
+    def test_modelopt_fp4_nvfp4_hadamard_parsing(self):
+        for schema in (self._grouped_modelopt_config(), self._flat_modelopt_config()):
+            default_cfg = self._load_config({"quantization_config": dict(schema)})
+            self.assertIsInstance(default_cfg, ModelOptFp4Config)
+            self.assertIsNone(default_cfg.nvfp4_hadamard_block_size)
+            self.assertIsNone(default_cfg.nvfp4_hadamard_modules)
+
+            schema["nvfp4_hadamard_block_size"] = 16
+            schema["nvfp4_hadamard_modules"] = ["gate_up", "down_proj"]
+            cfg = self._load_config({"quantization_config": schema})
+            self.assertIsInstance(cfg, ModelOptFp4Config)
+            self.assertEqual(cfg.nvfp4_hadamard_block_size, 16)
+            self.assertEqual(cfg.nvfp4_hadamard_modules, ("gate_up", "down_proj"))
 
 
 if __name__ == "__main__":

@@ -150,8 +150,9 @@ struct FMHAConfig {
     // Default off: Triton PA on ROCm regressed vs ASM PA after the rocm_impl
     // refactor. Set to true to select Triton for decode and no-prefix prefill;
     // the latter is the ROCm generation-prefill graph-capable backend.
-    bool        use_triton_pa  = false;
-    int64_t     absorb_opt_len = 1024;
+    bool        use_triton_pa           = false;
+    bool        enable_sm90_fp8_prefill = false;
+    int64_t     absorb_opt_len          = 1024;
     std::string to_string() const;
 };
 
@@ -193,6 +194,7 @@ struct KVCacheConfig {
     double  block_tree_disk_evict_low_watermark_ratio    = kDefaultDiskLowWatermarkRatio;
     double  block_tree_disk_evict_high_watermark_ratio   = kDefaultDiskHighWatermarkRatio;
     int      reuse_cache_tail_blocks                           = std::numeric_limits<int>::max();
+    int      linear_cache_checkpoint_stride                    = 1;
     uint32_t linear_pool_blocks                                = 0;
     uint32_t swa_pool_blocks                                   = 0;
     // Opt-in request policy; only models declaring history-state reclaim support may enable it.
@@ -348,6 +350,8 @@ struct HWKernelConfig {
     // Decode CUDA Graph capture configuration
     // Comma-separated list of batch sizes, e.g., "1,2,4,8,16,32"
     std::vector<int> decode_capture_batch_sizes;
+    // Optional comma-separated list of decode/target-verify context length buckets, e.g., "8192,32768,131072,262144"
+    std::vector<int> decode_capture_seq_len_buckets;
     bool             enable_decode_cascade_attention = false;
     bool             disable_dpc_random              = false;
     bool             rocm_disable_custom_ag          = true;
@@ -390,20 +394,32 @@ inline bool isBlockDraftType(SpeculativeType type) {
 }
 
 struct SpeculativeExecutionConfig {
+    struct DynamicKTier {
+        size_t max_bs = 0;
+        size_t k      = 0;
+    };
+
     std::string     model_type         = "";
     SpeculativeType type               = SP_TYPE_NONE;
     std::string     tree_decode_config = "";
     int64_t         gen_num_per_cycle  = 1;
     std::string     quantization       = "";
     std::string     checkpoint_path    = "";
+    // Optional batch-size-adaptive K schedule, e.g. "4:12,8:8,48:4" (ascending max_bs:k).
+    // Requires every tier's k in [2, gen_num_per_cycle] when gen_num_per_cycle > 1.
+    std::string dynamic_k_schedule = "";
     // DSpARK noise/mask token used to build each fixed-width draft block.
     // Filled from the draft checkpoint by ModelFactory.
     int64_t sp_dspark_mask_token_id = -1;
     // True: gamma query rows, including the anchor prediction. False:
     // one conditioning anchor followed by gamma prediction rows.
-    bool        sp_dspark_sample_from_anchor = true;
-    std::string to_string() const;
-    size_t      speculativeReserveStep() const;
+    bool                      sp_dspark_sample_from_anchor = true;
+    // F6-A: merged Verify + GreedyAccept + DraftPrefill execution / CUDA graph path.
+    bool                      enable_merged_verify_draft_graph  = true;
+    std::string               to_string() const;
+    size_t                    speculativeReserveStep() const;
+    std::vector<DynamicKTier> parseDynamicKSchedule() const;
+    size_t                    resolveProposeStepForBatchSize(size_t batch_size) const;
 
     // Helper functions for enum conversion
     static SpeculativeType from_string(const std::string& str);
@@ -451,15 +467,16 @@ struct CacheStoreConfig {
     // decode StartLoad arrival skew so we can tell "request expired" vs
     // "request never seen". Keep ≥ business deadline upper bound.
     int64_t p2p_cancelled_keys_ttl_ms           = 3600 * 1000;
-    int     cache_store_tcp_anet_rpc_thread_num     = 3;
-    int     cache_store_tcp_anet_rpc_queue_num      = 100;
-    int     cache_store_tcp_worker_queue_size        = 500;
-    int     rdma_transfer_worker_thread_count        = 16;
-    int     rdma_transfer_worker_queue_size           = 100;
-    bool    p2p_rdma_enable_h2d_copy                  = false;
-    int64_t p2p_rdma_staging_total_bytes              = 0;
-    int     p2p_prefill_sender_thread_count          = 4;
-    int     p2p_prefill_sender_queue_size            = 10000;
+    int     cache_store_tcp_anet_rpc_thread_num = 3;
+    int     cache_store_tcp_anet_rpc_queue_num  = 100;
+    int     cache_store_tcp_worker_queue_size   = 500;
+    int     rdma_transfer_worker_thread_count   = 16;
+    int     rdma_transfer_worker_queue_size     = 100;
+    bool    p2p_rdma_enable_h2d_copy            = false;
+    int64_t p2p_rdma_staging_total_bytes        = 0;
+    int     p2p_prefill_sender_thread_count     = 4;
+    int     p2p_prefill_sender_queue_size       = 10000;
+    bool    cache_store_cuda_ipc_mode           = false;
 
     std::string to_string() const;
 };
@@ -504,6 +521,9 @@ struct FIFOSchedulerConfig {
     // Global real-context token budget per chunked-prefill forward; <=0 disables, >0 enables.
     // Config injection requires at least one seq_size_per_block and floor-aligns larger values.
     int64_t     prefill_chunk_size = 0;
+    // Under pdfusion_scheduler_mode="ratio", scale effective prefill_chunk_size and
+    // decode_prefill_ratio inversely with active decode batch size B_dec.
+    bool        adaptive_prefill_chunk_size = true;
     std::string to_string() const;
 };
 
@@ -555,6 +575,7 @@ struct RuntimeConfig {
 struct PDSepConfig {
     RoleType role_type                       = RoleType::PDFUSION;
     bool     cache_store_rdma_mode           = true;
+    bool     cache_store_cuda_ipc_mode       = false;
     int64_t  cache_store_listen_port         = 0;
     int64_t  cache_store_connect_port        = 0;
     int64_t  cache_store_rdma_listen_port    = 0;

@@ -2,14 +2,19 @@
 
 #include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "kmonitor/client/MetricsReporter.h"
@@ -93,6 +98,18 @@ public:
     MallocResult malloc(const MallocInfo& malloc_info);
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
+
+    static constexpr int64_t kDefaultPrefetchTtlMs  = 5000;
+    static constexpr int64_t kMaxPrefetchTtlMs      = 60000;
+    static constexpr size_t  kMaxActivePrefetchPins = 256;
+
+    // Warm / pin prefix cache blocks in local HBM (and trigger non-blocking
+    // lower-tier / remote load via LoadJoinRegistry) for a bounded TTL.
+    CachePrefetchResult prefetchAndPin(const CacheKeysType&   full_cache_keys,
+                                       int64_t                ttl_ms     = 0,
+                                       std::optional<int64_t> request_id = std::nullopt);
+    void                stopPrefetchReaper();
+    size_t              activePrefetchPinsCount() const;
     virtual void blockCopy(int src_block_index, int dest_block_index);
     virtual void blockBatchCopy(const std::vector<BlockIdPair>& copy_mapping);
     virtual void blockBatchCopy(const BlockIdPair* copy_mapping_begin, const BlockIdPair* copy_mapping_end);
@@ -130,9 +147,7 @@ public:
         skip_remote_reused_write_ = skip_remote_reused_write;
     }
 
-    void setCPSlotMapper(std::shared_ptr<CPSlotMapper> cp_slot_mapper) {
-        cp_slot_mapper_ = std::move(cp_slot_mapper);
-    }
+    void setCPSlotMapper(std::shared_ptr<CPSlotMapper> cp_slot_mapper);
 
     std::shared_ptr<CPSlotMapper> cpSlotMapper() const {
         return cp_slot_mapper_;
@@ -214,6 +229,7 @@ protected:
                                                      LinearCachePolicy linear_cache_policy = LinearCachePolicy::KEEP_HISTORY) const;
     virtual void  checkCPShardedMallocResult(const MallocInfo&) const;
     void          decrKVCacheRef(const KVCacheResource& kvcache_resource, DeviceBlockRefType ref_type);
+    void          syncLinearPruningConfig() const;
     size_t        logicalSeqSizePerBlockForCapacity(const std::string& tag) const;
     int           deviceCacheMetricTokensPerBlock() const;
     static size_t maxReusableMatchKeys(int seq_len, int reuse_unit_tokens) {
@@ -309,7 +325,27 @@ protected:
     std::unique_ptr<GpuBlockCopy> gpu_block_copy_;
 
 private:
+    struct PrefetchPinEntry {
+        std::chrono::steady_clock::time_point expires_at;
+        std::vector<BatchKVCacheResourcePtr>  resources;
+        std::shared_ptr<LoadAsyncContext>     load_context;
+        bool                                  active{true};
+    };
+
     size_t groupIdForTag(std::string_view tag) const;
+    bool   allocatePrefetchTargetsLocked(const BatchKVCacheResource& existing_resource,
+                                         BatchKVCacheResource&       target_resource,
+                                         PreparedKVCache&            prepared,
+                                         LoadAsyncContext*           context,
+                                         size_t                      matched_blocks);
+    void   registerPrefetchPin(const std::shared_ptr<PrefetchPinEntry>& entry);
+    void   prefetchReaperLoop();
+
+    mutable std::mutex                             prefetch_pins_mutex_;
+    std::condition_variable                        prefetch_pins_cv_;
+    std::deque<std::shared_ptr<PrefetchPinEntry>>  prefetch_pins_;
+    std::thread                                    prefetch_reaper_thread_;
+    bool                                           prefetch_stopped_{false};
 };
 
 using CoordinatorCacheManagerPtr = std::shared_ptr<CoordinatorCacheManager>;

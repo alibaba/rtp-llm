@@ -128,7 +128,8 @@ DecodeLoadHelper::load(int64_t                                request_id,
                        uint64_t                               plan_digest,
                        const std::vector<int>&                active_route_ids,
                        const std::string&                     decode_pipeline_layout,
-                       const std::vector<PrefillRouteKeysPB>& prefill_route_keys) {
+                       const std::vector<PrefillRouteKeysPB>& prefill_route_keys,
+                       bool                                   allow_missing_first_token) {
     auto result        = std::make_shared<Result>();
     result->request_id = request_id;
     result->unique_key = unique_key;
@@ -194,7 +195,8 @@ DecodeLoadHelper::load(int64_t                                request_id,
                                plan_digest,
                                active_route_ids,
                                decode_pipeline_layout,
-                               prefill_route_keys)) {
+                               prefill_route_keys,
+                               allow_missing_first_token)) {
         if (result->status.ok())
             result->status = grpcStatusFromErrorInfo(
                 ErrorInfo(ErrorCode::RPC_FINISH_FAILED,
@@ -231,11 +233,13 @@ bool DecodeLoadHelper::buildAndStartAsyncRpc(const std::shared_ptr<Result>&     
                                              uint64_t                               plan_digest,
                                              const std::vector<int>&                active_route_ids,
                                              const std::string&                     decode_pipeline_layout,
-                                             const std::vector<PrefillRouteKeysPB>& prefill_route_keys) {
+                                             const std::vector<PrefillRouteKeysPB>& prefill_route_keys,
+                                             bool                                   allow_missing_first_token) {
     result->request.set_unique_key(unique_key);
     result->request.set_no_transfer(no_transfer);
     result->request.set_plan_digest(plan_digest);
     result->request.set_decode_pipeline_layout(decode_pipeline_layout);
+    result->request.set_allow_missing_first_token(allow_missing_first_token);
     for (int route_id : active_route_ids) {
         result->request.add_active_route_ids(route_id);
     }
@@ -322,6 +326,23 @@ void DecodeLoadHelper::Result::cancel() {
 }
 
 void DecodeLoadHelper::Result::parseSideChannelPayload(P2PSideChannelPayload& side_channel_payload) {
+    if (response.ipc_pool_handles_size() > 0) {
+        side_channel_payload.peer_ipc_pool_handles.reserve(static_cast<size_t>(response.ipc_pool_handles_size()));
+        for (const auto& pb : response.ipc_pool_handles()) {
+            P2PCudaIpcPoolHandle handle;
+            handle.region_id      = pb.region_id();
+            handle.base_addr      = pb.base_addr();
+            handle.region_size    = pb.region_size();
+            handle.device_index   = pb.device_index();
+            handle.has_ipc_handle = pb.has_ipc_handle() && pb.ipc_handle().size() == handle.ipc_handle.size();
+            if (handle.has_ipc_handle) {
+                std::memcpy(handle.ipc_handle.data(), pb.ipc_handle().data(), handle.ipc_handle.size());
+            }
+            handle.host_id = pb.host_id();
+            handle.pid     = pb.pid();
+            side_channel_payload.peer_ipc_pool_handles.push_back(std::move(handle));
+        }
+    }
     if (response.has_payload()) {
         auto& payload                      = *response.mutable_payload();
         side_channel_payload.has_rng_state = payload.has_rng_state();
@@ -449,7 +470,7 @@ void DecodeLoadHelper::Result::complete(bool ok) {
             if (parse_error.hasError()) {
                 error_code    = parse_error.code();
                 error_message = parse_error.ToString();
-            } else if (!parsed_payload.has_first_token) {
+            } else if (!parsed_payload.has_first_token && !request.allow_missing_first_token()) {
                 error_message =
                     "StartLoad response is missing the required first token [location=DecodeLoadHelper::complete "
                     "observer_role=DECODE peer="

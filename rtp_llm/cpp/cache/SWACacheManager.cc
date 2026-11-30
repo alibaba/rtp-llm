@@ -340,13 +340,17 @@ bool SWACacheManager::mallocImpl(BlockIds&                block_ids,
     return true;
 }
 
-void SWACacheManager::removeSkippedBlocks(BlockIds& block_ids, bool enable_reuse_cache, int reserve_step) {
+void SWACacheManager::removeSkippedBlocks(BlockIds& block_ids,
+                                          bool      enable_reuse_cache,
+                                          int       reserve_step,
+                                          int       protected_block_pos) {
     const auto& block_indices = block_ids.blocks();
     if (block_indices.empty()) {
         checkSWATailBlockIds(block_ids, "SWACacheManager::removeSkippedBlocks");
         return;
     }
     (void)enable_reuse_cache;
+    (void)protected_block_pos;
     const int active_tail_blocks = activeTailBlockCount();
     const int block_size         = static_cast<int>(block_indices.size());
 

@@ -81,6 +81,7 @@ cc_library(
         "//rtp_llm/cpp/cache/connector/p2p/transfer/tcp:tcp_backend",
         "//rtp_llm/cpp/utils:core_utils",
     ],
+    visibility = ["//visibility:public"],
 )
 
 cc_library(
@@ -89,6 +90,7 @@ cc_library(
     deps = [
         ":transfer_backend_factory_interface",
         ":tcp_backend_factory",
+        "//rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc:cuda_ipc_backend_factory",
         "//rtp_llm/cpp/utils:core_utils",
     ],
     visibility = ["//visibility:public"],
@@ -113,6 +115,8 @@ cc_library(
             ":transfer_backend_factory_interface",
             "//rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma:rdma_interface",
             ":tcp_backend_factory",
+            "//rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc:cuda_ipc_backend",
+            "//rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc:cuda_ipc_backend_factory",
             "//rtp_llm/cpp/cache/connector/p2p/transfer/barex_rdma:rdma_backend",
             "//rtp_llm/cpp/utils:core_utils",
         ],

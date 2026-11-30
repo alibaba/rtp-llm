@@ -61,7 +61,10 @@ struct GptModelInputs {
     // Kept for ModelInputsLogger/legacy micro-batch consumers; the async
     // scheduling redesign no longer populates it (stays undefined).
     torch::Tensor lm_output_lengths;  // [total_batch_size]
-    torch::Tensor prefix_lengths;     // [context_batch_size]
+    torch::Tensor prefix_lengths;       // [context_batch_size]
+    // Optional CPU host shadow mirroring CUDA `prefix_lengths` so attention metadata
+    // setup reads prefix lengths on host without synchronous `.cpu()` / `.item()` D2H calls.
+    torch::Tensor prefix_lengths_host;  // [context_batch_size], optional
     // First token of this request's FULL cache-store write; zero on its first chunk.
     torch::Tensor p2p_final_prefill;
     torch::Tensor cache_store_publish_start_tokens;  // [context_batch_size], optional
@@ -110,7 +113,8 @@ struct GptModelInputs {
     bool   pd_separation             = false;
     bool   use_opaque_kv_cache_store = false;
 
-    bool need_all_logits = false;
+    bool need_all_logits             = false;
+    bool allow_borrowed_graph_logits = false;
     // Set when any stream requests return_all_hidden_states. Gates whether the
     // CP prefill exit must materialize the full [seq, hidden] all_hidden_states
     // (true) or may gather only the last-token rows lm_head needs (false).
@@ -123,7 +127,10 @@ struct GptModelInputs {
     bool warmup                 = false;
     bool skip_run               = false;
     bool shutdown               = false;
-    bool is_fake_stream         = false;
+    bool is_fake_stream               = false;
+    // Latched during gatherDecodeModelInput when any decode stream had in-flight async
+    // bookkeeping so downstream steps do not race a worker that finishes mid-round.
+    bool has_pending_async_bookkeeping = false;
 
     // Linear attention target verify should write draft tokens mamba states
     // to extra kv_cache blocks when normal inference only write last token mamba state.

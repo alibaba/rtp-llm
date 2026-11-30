@@ -71,6 +71,111 @@ void TransferTask::cancel() {
     invokeDoneCallback(done_callback);
 }
 
+void TransferTask::preindexCudaIpcRuns() {
+    if (on_batch_copied_ || block_infos_.size() <= 64) {
+        return;
+    }
+
+    auto safe_diff_i64 = [](__int128 a, __int128 b, int64_t* out) -> bool {
+        const __int128 d = b - a;
+        if (d < std::numeric_limits<int64_t>::min() || d > std::numeric_limits<int64_t>::max()) {
+            return false;
+        }
+        *out = static_cast<int64_t>(d);
+        return true;
+    };
+
+    struct BuildRun {
+        KeySpanRun run;
+        int64_t    last_key  = 0;
+        uintptr_t  last_addr = 0;
+    };
+    constexpr size_t      kMaxRuns = 64;
+    std::vector<BuildRun> build_runs;
+    build_runs.reserve(16);
+
+    for (const auto& [cache_key, kbi_ptr] : block_infos_) {
+        if (!kbi_ptr || kbi_ptr->blocks.size() != 1) {
+            return;
+        }
+        const auto& info = kbi_ptr->blocks.front();
+        if (!info.is_cuda || info.addr == nullptr || info.size_bytes == 0) {
+            return;
+        }
+        const uintptr_t addr_uptr = reinterpret_cast<uintptr_t>(info.addr);
+
+        if (!build_runs.empty()) {
+            auto&   b      = build_runs.back();
+            int64_t k_step = 0;
+            int64_t a_step = 0;
+            if (b.run.len == info.size_bytes && b.run.dev == info.device_index
+                && safe_diff_i64(static_cast<__int128>(b.last_key), static_cast<__int128>(cache_key), &k_step)
+                && safe_diff_i64(static_cast<__int128>(b.last_addr), static_cast<__int128>(addr_uptr), &a_step)) {
+                if (b.run.count == 1) {
+                    b.run.key_step  = k_step;
+                    b.run.addr_step = a_step;
+                    b.run.count     = 2;
+                    b.last_key      = cache_key;
+                    b.last_addr     = addr_uptr;
+                    continue;
+                }
+                if (k_step == b.run.key_step && a_step == b.run.addr_step) {
+                    ++b.run.count;
+                    b.last_key  = cache_key;
+                    b.last_addr = addr_uptr;
+                    continue;
+                }
+            }
+        }
+        if (build_runs.size() >= kMaxRuns) {
+            return;
+        }
+        BuildRun item;
+        item.run.start_key  = cache_key;
+        item.run.count      = 1;
+        item.run.key_step   = 0;
+        item.run.start_addr = addr_uptr;
+        item.run.addr_step  = 0;
+        item.run.len        = info.size_bytes;
+        item.run.dev        = info.device_index;
+        item.run.is_cuda    = true;
+        item.last_key       = cache_key;
+        item.last_addr      = addr_uptr;
+        build_runs.push_back(item);
+    }
+
+    auto runs = std::make_shared<std::vector<KeySpanRun>>();
+    runs->reserve(build_runs.size());
+    for (auto& b : build_runs) {
+        if (b.run.count > 1 && b.run.key_step < 0) {
+            // Canonicalize descending key runs into ascending key order.
+            const __int128 end_key = static_cast<__int128>(b.run.start_key)
+                                     + static_cast<__int128>(b.run.count - 1) * static_cast<__int128>(b.run.key_step);
+            const __int128 end_addr =
+                static_cast<__int128>(b.run.start_addr)
+                + static_cast<__int128>(b.run.count - 1) * static_cast<__int128>(b.run.addr_step);
+            if (end_key < std::numeric_limits<int64_t>::min() || end_key > std::numeric_limits<int64_t>::max()
+                || end_addr < 0) {
+                return;
+            }
+            b.run.start_key  = static_cast<int64_t>(end_key);
+            b.run.start_addr = static_cast<uintptr_t>(end_addr);
+            b.run.key_step   = -b.run.key_step;
+            b.run.addr_step  = -b.run.addr_step;
+        }
+        runs->push_back(b.run);
+    }
+    std::sort(runs->begin(), runs->end(), [](const KeySpanRun& a, const KeySpanRun& b) {
+        if (a.start_key != b.start_key) {
+            return a.start_key < b.start_key;
+        }
+        return a.count < b.count;
+    });
+
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    preindexed_runs_ = std::move(runs);
+}
+
 size_t TransferTask::addCancelCallback(std::function<void()> callback) {
     std::unique_lock<std::shared_mutex> lock(mutex_);
     if (done_ || cancel_requested_) {

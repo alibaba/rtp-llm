@@ -658,18 +658,187 @@ def causal_conv1d_fn(
 
 
 @triton.jit()
+def _load_x_token(
+    x_base_1d,
+    tok_idx,
+    stride_x_token: tl.constexpr,
+    mask_w,
+    IS_DIM_DIVISIBLE: tl.constexpr,
+):
+    x_ptrs_1d = x_base_1d + tok_idx * stride_x_token
+    if IS_DIM_DIVISIBLE:
+        return tl.load(x_ptrs_1d)
+    return tl.load(x_ptrs_1d, mask=mask_w, other=0.0)
+
+
+@triton.jit()
+def _load_write_block_id(
+    block_map_ptr,
+    idx_seq64,
+    stride_block_map: tl.int64,
+    base_write_offset,
+    tok_idx,
+    KERNEL_WIDTH: tl.constexpr,
+    DEFER_STATE_COMMIT: tl.constexpr,
+):
+    if KERNEL_WIDTH >= 2 and not DEFER_STATE_COMMIT:
+        return tl.load(
+            block_map_ptr
+            + idx_seq64 * stride_block_map
+            + base_write_offset
+            + tok_idx
+        ).to(tl.int64)
+    return tl.cast(-1, tl.int64)
+
+
+@triton.jit()
+def _conv1d_update_token_step(
+    x_curr,
+    write_block_id,
+    idx_token,
+    acc_preload,
+    col0,
+    col1,
+    col2,
+    col3,
+    col4,
+    w_col0,
+    w_col1,
+    w_col2,
+    w_col3,
+    w_col4,
+    w_col5,
+    conv_state_ptr,
+    o_base_1d,
+    stash_x_base_1d,
+    idx_feats,
+    mask_w,
+    stride_conv_state_seq: tl.constexpr,
+    stride_conv_state_dim: tl.constexpr,
+    stride_conv_state_tok: tl.constexpr,
+    stride_o_token: tl.constexpr,
+    stride_stash_x_tok: tl.int64,
+    KERNEL_WIDTH: tl.constexpr,
+    SILU_ACTIVATION: tl.constexpr,
+    IS_DIM_DIVISIBLE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    DEFER_STATE_COMMIT: tl.constexpr,
+    HAS_STASH_X: tl.constexpr,
+):
+    acc = acc_preload
+    if KERNEL_WIDTH == 1:
+        acc += x_curr * w_col0
+    elif KERNEL_WIDTH == 2:
+        acc += col0 * w_col0
+        acc += x_curr * w_col1
+        col0 = x_curr
+    elif KERNEL_WIDTH == 3:
+        acc += col0 * w_col0
+        acc += col1 * w_col1
+        acc += x_curr * w_col2
+        col0 = col1
+        col1 = x_curr
+    elif KERNEL_WIDTH == 4:
+        acc += col0 * w_col0
+        acc += col1 * w_col1
+        acc += col2 * w_col2
+        acc += x_curr * w_col3
+        col0 = col1
+        col1 = col2
+        col2 = x_curr
+    elif KERNEL_WIDTH == 5:
+        acc += col0 * w_col0
+        acc += col1 * w_col1
+        acc += col2 * w_col2
+        acc += col3 * w_col3
+        acc += x_curr * w_col4
+        col0 = col1
+        col1 = col2
+        col2 = col3
+        col3 = x_curr
+    elif KERNEL_WIDTH == 6:
+        acc += col0 * w_col0
+        acc += col1 * w_col1
+        acc += col2 * w_col2
+        acc += col3 * w_col3
+        acc += col4 * w_col4
+        acc += x_curr * w_col5
+        col0 = col1
+        col1 = col2
+        col2 = col3
+        col3 = col4
+        col4 = x_curr
+
+    if SILU_ACTIVATION:
+        acc = acc / (1 + tl.exp(-acc))
+
+    o_ptrs = o_base_1d + idx_token * stride_o_token
+    if IS_DIM_DIVISIBLE:
+        tl.store(o_ptrs, acc)
+    else:
+        tl.store(o_ptrs, acc, mask=mask_w)
+
+    if HAS_STASH_X:
+        sx_ptrs = stash_x_base_1d + idx_token * stride_stash_x_tok
+        if IS_DIM_DIVISIBLE:
+            tl.store(sx_ptrs, x_curr.to(stash_x_base_1d.dtype.element_ty))
+        else:
+            tl.store(sx_ptrs, x_curr.to(stash_x_base_1d.dtype.element_ty), mask=mask_w)
+
+    if KERNEL_WIDTH >= 2 and not DEFER_STATE_COMMIT:
+        valid_wb = write_block_id >= 0
+        safe_wb = tl.maximum(write_block_id, 0)
+        conv_state_base = (
+            conv_state_ptr
+            + (safe_wb * stride_conv_state_seq)
+            + (idx_feats * stride_conv_state_dim)
+        )
+        mask_wb = (
+            tl.broadcast_to(valid_wb, (BLOCK_N,))
+            if IS_DIM_DIVISIBLE
+            else (mask_w & valid_wb)
+        )
+        tl.store(conv_state_base, col0, mask=mask_wb)
+        if KERNEL_WIDTH >= 3:
+            tl.store(
+                conv_state_base + 1 * stride_conv_state_tok,
+                col1,
+                mask=mask_wb,
+            )
+        if KERNEL_WIDTH >= 4:
+            tl.store(
+                conv_state_base + 2 * stride_conv_state_tok,
+                col2,
+                mask=mask_wb,
+            )
+        if KERNEL_WIDTH >= 5:
+            tl.store(
+                conv_state_base + 3 * stride_conv_state_tok,
+                col3,
+                mask=mask_wb,
+            )
+        if KERNEL_WIDTH >= 6:
+            tl.store(
+                conv_state_base + 4 * stride_conv_state_tok,
+                col4,
+                mask=mask_wb,
+            )
+    return col0, col1, col2, col3, col4
+
+
+@triton.jit()
 def _causal_conv1d_update_kernel(
     # Pointers to matrices
-    x_ptr,  # (batch, dim, seqlen)
+    x_ptr,  # (batch, dim, seqlen) or (batch, seqlen, dim) via explicit strides
     w_ptr,  # (dim, width)
     bias_ptr,
     conv_state_ptr,
-    cache_seqlens_ptr,  # circular buffer
+    cache_seqlens_ptr,  # circular buffer (unused, kept for ABI symmetry)
     block_map_ptr,
     stride_block_map: tl.int64,
     sequence_lengths_ptr,
     query_start_loc_ptr,  # (batch + 1)
-    o_ptr,  # (batch, dim, seqlen)
+    o_ptr,  # (batch, dim, seqlen) or (batch, seqlen, dim) via explicit strides
     # Matrix dimensions
     batch: int,
     dim: tl.constexpr,
@@ -693,10 +862,16 @@ def _causal_conv1d_update_kernel(
     HAS_BIAS: tl.constexpr,
     KERNEL_WIDTH: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
-    NP2_STATELEN: tl.constexpr,
-    NP2_STATELEN_TOTAL: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SEQ_SIZE_PER_BLOCK: tl.constexpr,
+    IS_DIM_DIVISIBLE: tl.constexpr = False,
+    STATIC_SEQLEN: tl.constexpr = 0,
+    stash_x_ptr=None,  # optional [cap_batch, cap_seq, dim] verify pre-conv input stash
+    stride_stash_x_seq: tl.int64 = 0,
+    stride_stash_x_tok: tl.int64 = 0,
+    stride_stash_x_dim: tl.constexpr = 1,
+    DEFER_STATE_COMMIT: tl.constexpr = False,
+    HAS_STASH_X: tl.constexpr = False,
 ):
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
@@ -705,23 +880,11 @@ def _causal_conv1d_update_kernel(
 
     # [BLOCK_N,] elements along the feature-dimension (channel)
     idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_w = idx_feats < dim
 
-    # if IS_VARLEN:
-    #     query_start_index = tl.load(query_start_loc_ptr + idx_seq).to(tl.int64)
-    #     query_end_index = tl.load(query_start_loc_ptr + (idx_seq + 1)).to(tl.int64)
-    #     # revise state_len and seqlen
-    #     state_len = state_len - (seqlen - (query_end_index - query_start_index))
-    #     seqlen = query_end_index - query_start_index
-    #     x_offset = query_start_index * stride_x_token
-    #     o_offset = query_start_index * stride_o_token
-    # else:
-    # query_start_index = idx_seq * seqlen
-    # query_end_index = query_start_index + seqlen
-    x_offset = idx_seq * stride_x_seq
-    o_offset = idx_seq * stride_o_seq
-
-    # if query_start_index >= query_end_index:
-    #     return
+    idx_seq64 = tl.cast(idx_seq, tl.int64)
+    x_offset = idx_seq64 * stride_x_seq
+    o_offset = idx_seq64 * stride_o_seq
 
     sequence_length = tl.load(sequence_lengths_ptr + idx_seq).to(tl.int32)
     # CUDA graph replay rounds a live batch up to the next captured bucket and
@@ -730,227 +893,316 @@ def _causal_conv1d_update_kernel(
     # negative and read before the row's block-map storage.
     if sequence_length <= 0:
         return
-    read_block_offset = cal_block_idx(sequence_length - 1, SEQ_SIZE_PER_BLOCK)
+
+    dummy_col = tl.zeros((1,), dtype=conv_state_ptr.dtype.element_ty)
+    dummy_w = tl.zeros((1,), dtype=w_ptr.dtype.element_ty)
+    col0 = dummy_col
+    col1 = dummy_col
+    col2 = dummy_col
+    col3 = dummy_col
+    col4 = dummy_col
+    w_col1 = dummy_w
+    w_col2 = dummy_w
+    w_col3 = dummy_w
+    w_col4 = dummy_w
+    w_col5 = dummy_w
+
+    # STEP 1: Branchless predicated prior conv_state read (avoids CFG phi moves)
+    # Note: Triton // is truncating sdiv, so guard sequence_length >= 2 explicitly.
+    has_prior = sequence_length >= 2
+    safe_prev_offset = cal_block_idx(
+        tl.maximum(sequence_length - 1, 0), SEQ_SIZE_PER_BLOCK
+    )
     read_block_id = tl.load(
-        block_map_ptr + idx_seq * stride_block_map + read_block_offset
+        block_map_ptr + idx_seq64 * stride_block_map + safe_prev_offset,
+        mask=has_prior,
+        other=-1,
     ).to(tl.int64)
-    # STEP 1: READ init_state data
-    conv_states_base = (
+    if has_prior & (read_block_id < 0):
+        return
+    valid_prior = has_prior & (read_block_id >= 0)
+    safe_read_bid = tl.maximum(read_block_id, 0)
+    prior_tokens = (
         conv_state_ptr
-        + (read_block_id * stride_conv_state_seq)
+        + (safe_read_bid * stride_conv_state_seq)
         + (idx_feats * stride_conv_state_dim)
     )
-    mask_w = idx_feats < dim
-
-    prior_tokens = conv_states_base
+    mask_prior = (
+        tl.broadcast_to(valid_prior, (BLOCK_N,))
+        if IS_DIM_DIVISIBLE
+        else (mask_w & valid_prior)
+    )
     if KERNEL_WIDTH >= 2:
-        conv_states_ptrs = prior_tokens  # [BLOCK_N]
-        col0 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col0 = tl.load(prior_tokens, mask=mask_prior, other=0.0)
     if KERNEL_WIDTH >= 3:
-        conv_states_ptrs = prior_tokens + 1 * stride_conv_state_tok  # [BLOCK_N]
-        col1 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col1 = tl.load(prior_tokens + 1 * stride_conv_state_tok, mask=mask_prior, other=0.0)
     if KERNEL_WIDTH >= 4:
-        conv_states_ptrs = prior_tokens + 2 * stride_conv_state_tok  # [BLOCK_N]
-        col2 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col2 = tl.load(prior_tokens + 2 * stride_conv_state_tok, mask=mask_prior, other=0.0)
     if KERNEL_WIDTH >= 5:
-        conv_states_ptrs = prior_tokens + 3 * stride_conv_state_tok  # [BLOCK_N]
-        col3 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col3 = tl.load(prior_tokens + 3 * stride_conv_state_tok, mask=mask_prior, other=0.0)
     if KERNEL_WIDTH >= 6:
-        conv_states_ptrs = prior_tokens + 4 * stride_conv_state_tok  # [BLOCK_N]
-        col4 = tl.load(conv_states_ptrs, mask_w, 0.0)
+        col4 = tl.load(prior_tokens + 4 * stride_conv_state_tok, mask=mask_prior, other=0.0)
 
-    # STEP 2: assume state_len > seqlen
-    idx_tokens = tl.arange(0, NP2_STATELEN_TOTAL)  # [BLOCK_M]
-
-    # the conv_state updates works in a sliding
-    # window manner, at each forward pass, the tokens are shift by 1, so we
-    # load since idx_tokens + 1.
-    conv_state_ptrs_source = (
-        conv_state_ptr
-        + (read_block_id * stride_conv_state_seq)
-        + (idx_feats * stride_conv_state_dim)[None, :]
-        + ((idx_tokens + 1) * stride_conv_state_tok)[:, None]
-    )  # [BLOCK_M, BLOCK_N]
-    mask = ((idx_tokens + 1) < state_len)[:, None] & (idx_feats < dim)[None, :]
-    conv_state = tl.load(conv_state_ptrs_source, mask, other=0.0)
-    # without debug barrier, the final conv_state and o is not correct
-
-    VAL = state_len - 1
-    x_base = x_ptr + x_offset + (idx_feats * stride_x_dim)  # [BLOCK_N]
-
-    x_ptrs = (
-        x_base[None, :] + ((idx_tokens - VAL) * stride_x_token)[:, None]
-    )  # [BLOCK_M, BLOCK_N]
-
-    mask_x = (
-        (idx_tokens - VAL >= 0)[:, None]
-        & (idx_tokens - VAL < seqlen)[:, None]
-        & (idx_feats < dim)[None, :]
-    )  # token-index  # token-index  # feature-index
-    loaded_x = tl.load(x_ptrs, mask_x, 0.0)
-
-    tl.debug_barrier()
-
-    new_conv_state = tl.where(mask, conv_state, loaded_x)
-    # for seqLen = n, we need to write n block in sequential manner
-    for idx in tl.range(seqlen):
-        write_block_offset = (cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK)) + idx
-        write_block_id = tl.load(
-            block_map_ptr + idx_seq * stride_block_map + write_block_offset
-        ).to(tl.int64)
-
-        if write_block_id != -1:
-            conv_state_base = (
-                conv_state_ptr
-                + (write_block_id * stride_conv_state_seq)
-                + (idx_feats * stride_conv_state_dim)
-            )  # [BLOCK_N,]
-
-            # base offset
-            idx_tokens_offset = idx_tokens - idx
-
-            conv_state_ptrs_target = (
-                conv_state_base + (idx_tokens_offset * stride_conv_state_tok)[:, None]
-            )  # [BLOCK_M, BLOCK_N]
-            mask = (
-                (idx_tokens_offset >= 0)[:, None]
-                & (idx_tokens_offset < state_len)[:, None]
-                & (idx_feats < dim)[None, :]
-            )
-            tl.store(conv_state_ptrs_target, new_conv_state, mask)
-
-    # STEP 3: init accumulator
+    # STEP 2: init accumulator and preload weights
     if HAS_BIAS:
         bias = bias_ptr + idx_feats
-        mask_bias = idx_feats < dim
-        acc_preload = tl.load(bias, mask=mask_bias, other=0.0).to(
-            tl.float32
-        )  # [BLOCK_N]
+        acc_preload = (
+            tl.load(bias) if IS_DIM_DIVISIBLE else tl.load(bias, mask=mask_w, other=0.0)
+        ).to(tl.float32)  # [BLOCK_N]
     else:
         acc_preload = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
-    # STEP 4:
-    # PRE-LOAD WEIGHTS
-    # first kernel column, configured for weights to handle BLOCK_N features in range
     w_base = w_ptr + (idx_feats * stride_w_dim)  # [BLOCK_N,]
-    mask_w = idx_feats < dim
+    w_ptrs0 = w_base + (0 * stride_w_width)
+    w_col0 = tl.load(w_ptrs0) if IS_DIM_DIVISIBLE else tl.load(w_ptrs0, mask_w, other=0.0)
     if KERNEL_WIDTH >= 2:
-        w_ptrs = w_base + (0 * stride_w_width)  # [BLOCK_N] tensor
-        w_col0 = tl.load(w_ptrs, mask_w, other=0.0)
-        w_ptrs = w_base + (1 * stride_w_width)  # [BLOCK_N] tensor
-        w_col1 = tl.load(w_ptrs, mask_w, other=0.0)
+        w_ptrs1 = w_base + (1 * stride_w_width)
+        w_col1 = tl.load(w_ptrs1) if IS_DIM_DIVISIBLE else tl.load(w_ptrs1, mask_w, other=0.0)
     if KERNEL_WIDTH >= 3:
-        w_ptrs = w_base + (2 * stride_w_width)  # [BLOCK_N] tensor
-        w_col2 = tl.load(w_ptrs, mask_w, other=0.0)
+        w_ptrs2 = w_base + (2 * stride_w_width)
+        w_col2 = tl.load(w_ptrs2) if IS_DIM_DIVISIBLE else tl.load(w_ptrs2, mask_w, other=0.0)
     if KERNEL_WIDTH >= 4:
-        w_ptrs = w_base + (3 * stride_w_width)  # [BLOCK_N] tensor
-        w_col3 = tl.load(w_ptrs, mask_w, other=0.0)
+        w_ptrs3 = w_base + (3 * stride_w_width)
+        w_col3 = tl.load(w_ptrs3) if IS_DIM_DIVISIBLE else tl.load(w_ptrs3, mask_w, other=0.0)
     if KERNEL_WIDTH >= 5:
-        w_ptrs = w_base + (4 * stride_w_width)  # [BLOCK_N] tensor
-        w_col4 = tl.load(w_ptrs, mask_w, other=0.0)
+        w_ptrs4 = w_base + (4 * stride_w_width)
+        w_col4 = tl.load(w_ptrs4) if IS_DIM_DIVISIBLE else tl.load(w_ptrs4, mask_w, other=0.0)
     if KERNEL_WIDTH >= 6:
-        w_ptrs = w_base + (5 * stride_w_width)  # [BLOCK_N] tensor
-        w_col5 = tl.load(w_ptrs, mask_w, other=0.0)
+        w_ptrs5 = w_base + (5 * stride_w_width)
+        w_col5 = tl.load(w_ptrs5) if IS_DIM_DIVISIBLE else tl.load(w_ptrs5, mask_w, other=0.0)
 
-    x_base_1d = x_base  # starting of chunk [BLOCK_N]
-    mask_x_1d = idx_feats < dim
-
-    # STEP 5: compute each token
-    for idx_token in tl.range(seqlen):
-        acc = acc_preload
-
-        matrix_w = w_col0
-        matrix_x = col0
-        for j in tl.static_range(KERNEL_WIDTH):
-            if KERNEL_WIDTH == 2:
-                if j == 1:  # KERNEL_WIDTH-1:
-                    matrix_w = w_col1
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
-            elif KERNEL_WIDTH == 3:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
-            elif KERNEL_WIDTH == 4:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
-            elif KERNEL_WIDTH == 5:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    matrix_x = col3
-                elif j == 4:
-                    matrix_w = w_col4
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
-            elif KERNEL_WIDTH == 6:
-                if j == 1:
-                    matrix_w = w_col1
-                    matrix_x = col1
-                elif j == 2:
-                    matrix_w = w_col2
-                    matrix_x = col2
-                elif j == 3:
-                    matrix_w = w_col3
-                    matrix_x = col3
-                elif j == 4:
-                    matrix_w = w_col4
-                    matrix_x = col4
-                elif j == 5:
-                    matrix_w = w_col5
-                    x_ptrs_1d = x_base_1d + idx_token * stride_x_token  # [BLOCK_N]
-                    matrix_x = tl.load(x_ptrs_1d, mask=mask_x_1d)
-
-            acc += matrix_x * matrix_w  # [BLOCK_N]
-
-        if KERNEL_WIDTH == 2:
-            col0 = matrix_x
-        elif KERNEL_WIDTH == 3:
-            col0 = col1
-            col1 = matrix_x
-        elif KERNEL_WIDTH == 4:
-            col0 = col1
-            col1 = col2
-            col2 = matrix_x
-        elif KERNEL_WIDTH == 5:
-            col0 = col1
-            col1 = col2
-            col2 = col3
-            col3 = matrix_x
-        elif KERNEL_WIDTH == 6:
-            col0 = col1
-            col1 = col2
-            col2 = col3
-            col3 = col4
-            col4 = matrix_x
-
-        if SILU_ACTIVATION:
-            acc = acc / (1 + tl.exp(-acc))
-        mask_1d = (idx_token < seqlen) & (
-            idx_feats < dim
-        )  # token-index  # feature-index
-        o_ptrs = (
-            o_ptr + o_offset + idx_token * stride_o_token + (idx_feats * stride_o_dim)
+    x_base_1d = x_ptr + x_offset + (idx_feats * stride_x_dim)  # [BLOCK_N]
+    o_base_1d = o_ptr + o_offset + (idx_feats * stride_o_dim)  # [BLOCK_N]
+    if HAS_STASH_X:
+        stash_x_base_1d = (
+            stash_x_ptr
+            + (idx_seq64 * stride_stash_x_seq)
+            + (idx_feats * stride_stash_x_dim)
         )
+    else:
+        stash_x_base_1d = o_base_1d
+    base_write_offset = cal_block_idx(sequence_length, SEQ_SIZE_PER_BLOCK)
 
-        tl.store(o_ptrs, acc, mask=mask_1d)
+    # STEP 3: For small static seqlen (decode / EAGLE MTP verify), preload all x
+    # tokens and write block IDs into registers before emitting stores so every
+    # HBM load overlaps into one memory wave.
+    if STATIC_SEQLEN > 0:
+        if STATIC_SEQLEN >= 1:
+            x0 = _load_x_token(x_base_1d, 0, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb0 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 0, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 2:
+            x1 = _load_x_token(x_base_1d, 1, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb1 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 1, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 3:
+            x2 = _load_x_token(x_base_1d, 2, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb2 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 2, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 4:
+            x3 = _load_x_token(x_base_1d, 3, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb3 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 3, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 5:
+            x4 = _load_x_token(x_base_1d, 4, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb4 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 4, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 6:
+            x5 = _load_x_token(x_base_1d, 5, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb5 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 5, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 7:
+            x6 = _load_x_token(x_base_1d, 6, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb6 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 6, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 8:
+            x7 = _load_x_token(x_base_1d, 7, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb7 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 7, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 9:
+            x8 = _load_x_token(x_base_1d, 8, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb8 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 8, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 10:
+            x9 = _load_x_token(x_base_1d, 9, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb9 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 9, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 11:
+            x10 = _load_x_token(x_base_1d, 10, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb10 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 10, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 12:
+            x11 = _load_x_token(x_base_1d, 11, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb11 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 11, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 13:
+            x12 = _load_x_token(x_base_1d, 12, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb12 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 12, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 14:
+            x13 = _load_x_token(x_base_1d, 13, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb13 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 13, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 15:
+            x14 = _load_x_token(x_base_1d, 14, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb14 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 14, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+        if STATIC_SEQLEN >= 16:
+            x15 = _load_x_token(x_base_1d, 15, stride_x_token, mask_w, IS_DIM_DIVISIBLE)
+            wb15 = _load_write_block_id(block_map_ptr, idx_seq64, stride_block_map, base_write_offset, 15, KERNEL_WIDTH, DEFER_STATE_COMMIT)
+
+        if STATIC_SEQLEN >= 1:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x0, wb0, 0, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 2:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x1, wb1, 1, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 3:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x2, wb2, 2, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 4:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x3, wb3, 3, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 5:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x4, wb4, 4, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 6:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x5, wb5, 5, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 7:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x6, wb6, 6, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 8:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x7, wb7, 7, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 9:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x8, wb8, 8, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 10:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x9, wb9, 9, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 11:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x10, wb10, 10, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 12:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x11, wb11, 11, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 13:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x12, wb12, 12, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 14:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x13, wb13, 13, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 15:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x14, wb14, 14, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+        if STATIC_SEQLEN >= 16:
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x15, wb15, 15, acc_preload, col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
+    else:
+        for idx_token in tl.range(seqlen):
+            x_curr = _load_x_token(
+                x_base_1d, idx_token, stride_x_token, mask_w, IS_DIM_DIVISIBLE
+            )
+            write_block_id = _load_write_block_id(
+                block_map_ptr,
+                idx_seq64,
+                stride_block_map,
+                base_write_offset,
+                idx_token,
+                KERNEL_WIDTH,
+                DEFER_STATE_COMMIT,
+            )
+            col0, col1, col2, col3, col4 = _conv1d_update_token_step(
+                x_curr, write_block_id, idx_token, acc_preload,
+                col0, col1, col2, col3, col4,
+                w_col0, w_col1, w_col2, w_col3, w_col4, w_col5,
+                conv_state_ptr, o_base_1d, stash_x_base_1d, idx_feats, mask_w,
+                stride_conv_state_seq, stride_conv_state_dim, stride_conv_state_tok,
+                stride_o_token, stride_stash_x_tok, KERNEL_WIDTH, SILU_ACTIVATION, IS_DIM_DIVISIBLE, BLOCK_N,
+                DEFER_STATE_COMMIT, HAS_STASH_X,
+            )
 
 
 def causal_conv1d_update(
@@ -968,16 +1220,21 @@ def causal_conv1d_update(
     pad_slot_id: int = PAD_SLOT_ID,
     metadata=None,
     validate_data=False,
+    channel_last: bool = False,
+    defer_state_commit: bool = False,
+    stash_x: Optional[torch.Tensor] = None,
 ):
     """
     x: Input tensor which can take the following shapes:
 
     - `[batch, dim]` - single token prediction
-    - `[batch, dim, seqlen]` - single or multiple tokens prediction
-    - `[num_tokens, dim]` - continuous batching, where num_tokens is
-        the total tokens of all sequences in that batch
+    - `[batch, dim, seqlen]` - single or multiple tokens prediction (when `channel_last=False`)
+    - `[batch, seqlen, dim]` - single or multiple tokens prediction (when `channel_last=True`)
 
-    conv_state: (..., dim, state_len), where state_len >= width - 1
+    conv_state:
+    - `(..., dim, state_len)` when `channel_last=False`
+    - `(..., state_len, dim)` (or `(..., dim, state_len)`) when `channel_last=True`
+    where state_len >= width - 1
     weight: (dim, width)
     bias: (dim,)
     cache_seqlens: (batch,), dtype int32.
@@ -1006,7 +1263,11 @@ def causal_conv1d_update(
             for example: cache_indices = [pad_slot_id, 1 ,20 ,pad_slot_id]
             in this case, the kernel will not process entries at
             indices 0 and 3
-    out: (batch, dim) or (batch, dim, seqlen) or (num_tokens, dim), same shape as `x`
+    channel_last: bool
+            If True, accepts native channel-last `x` `[batch, seqlen, dim]` (or `[batch, dim]`)
+            and `conv_state` `[..., state_len, dim]`, returning `[batch, seqlen, dim]` (or `[batch, dim]`)
+            without `.transpose(1, 2)` view overhead.
+    out: same shape as `x`
     """
     if validate_data:
         assert (
@@ -1016,7 +1277,7 @@ def causal_conv1d_update(
             pad_slot_id is not None
         ), "pad_slot_id is required for speculative decoding"
         assert (
-            x.stride(1) == 1
+            x.stride(-1) == 1 if channel_last else x.stride(1) == 1
         ), "x is expected to be contiguous along the feature-dimension"
         assert block_map is not None, "block_map is required for speculative decoding"
         assert (
@@ -1029,51 +1290,82 @@ def causal_conv1d_update(
         assert activation in ["silu", "swish"]
 
     original_x_dtype = x.dtype
-    x = x.to(conv_state.dtype)
+    if x.dtype != conv_state.dtype:
+        x = x.to(conv_state.dtype)
     unsqueeze = query_start_loc is None and x.dim() == 2
-    if unsqueeze:
-        # make it (batch, dim, seqlen) with seqlen == 1
-        x = x.unsqueeze(-1)
-    batch, dim, seqlen = x.shape
+    if channel_last:
+        if unsqueeze:
+            x = x.unsqueeze(1)
+        batch, seqlen, dim = x.shape
+        out = torch.empty([batch, seqlen, dim], device=x.device, dtype=x.dtype)
+        stride_x_seq, stride_x_token, stride_x_dim = x.stride()
+        stride_o_seq, stride_o_token, stride_o_dim = out.stride()
+    else:
+        if unsqueeze:
+            # make it (batch, dim, seqlen) with seqlen == 1
+            x = x.unsqueeze(-1)
+        batch, dim, seqlen = x.shape
+        out = torch.empty(
+            [batch, seqlen, dim], device=x.device, dtype=x.dtype
+        ).transpose(1, 2)
+        stride_x_seq, stride_x_dim, stride_x_token = x.stride()
+        stride_o_seq, stride_o_dim, stride_o_token = out.stride()
+
     _, width = weight.shape
-    # conv_state: (..., dim, state_len), where state_len >= width - 1
-    num_cache_lines, _, state_len = conv_state.size()
+    assert 1 <= width <= 6, f"Unsupported causal_conv1d_update width={width}, expected 1..6"
+
+    if channel_last and (
+        conv_state.shape[2] == dim and conv_state.stride(2) == 1
+    ):
+        num_cache_lines, state_len_arg, cs_dim = conv_state.size()
+        stride_istate_seq, stride_istate_token, stride_istate_dim = conv_state.stride()
+    else:
+        # (..., dim, state_len), where state_len >= width - 1
+        num_cache_lines, cs_dim, state_len_arg = conv_state.size()
+        stride_istate_seq, stride_istate_dim, stride_istate_token = conv_state.stride()
 
     if validate_data:
         assert dim == weight.size(0)
         assert (
-            conv_state.stride(-2) == 1
+            stride_istate_dim == 1
         ), f"ERROR: expect contiguous along feat-dim of conv_state (currently stride={conv_state.stride()})"
-        assert state_len >= width - 1
+        assert state_len_arg >= width - 1
         # when above happens, we don't shift-left to keep any records in conv_state
-        assert dim == conv_state.size(1)
+        assert dim == cs_dim
         assert num_cache_lines >= batch
         assert weight.stride(1) == 1  # Need this
         assert cache_seqlens is None  # not needed for vLLM - circular buffer
 
-    # adopt the strategy in vLLM that overwrite on 'x' directly, rather than creating a new tensor 'o'
-    out = torch.empty([batch, seqlen, dim], device=x.device, dtype=x.dtype).transpose(
-        1, 2
-    )
     stride_w_dim, stride_w_width = weight.stride()
-
-    # X (batch, dim, seqlen)
-    stride_x_seq, stride_x_dim, stride_x_token = x.stride()
-    stride_o_seq, stride_o_dim, stride_o_token = out.stride()
-
-    stride_istate_seq, stride_istate_dim, stride_istate_token = conv_state.stride()
     state_len = width - 1
-    np2_statelen = triton.next_power_of_2(state_len)
-    # when speculative, we load (width - 2) token from conv_state and (seqlen) token from x, then store them in different block
-    np2_statelen_total = triton.next_power_of_2(state_len - 1 + seqlen)
+    if torch.version.hip is None and seqlen > 8:
+        block_n = 64
+        num_warps = 2 if batch == 1 else 1
+    else:
+        block_n = 128
+        num_warps = 2 if (batch > 8 and seqlen > 1) else 4
+    is_dim_divisible = dim % block_n == 0
+    static_seqlen = seqlen if 1 <= seqlen <= 16 else 0
 
     stride_block_map = block_map.stride(0) if block_map is not None else 0
+    has_stash_x = stash_x is not None
+    if has_stash_x:
+        assert (
+            stash_x.ndim == 3
+            and stash_x.shape[0] >= batch
+            and stash_x.shape[1] >= seqlen
+            and stash_x.shape[2] == dim
+            and stash_x.stride(2) == 1
+        ), f"Invalid stash_x shape/stride: shape={tuple(stash_x.shape)} stride={stash_x.stride()} expected >=({batch}, {seqlen}, {dim})"
+        stride_stash_x_seq = stash_x.stride(0)
+        stride_stash_x_tok = stash_x.stride(1)
+        stride_stash_x_dim = stash_x.stride(2)
+    else:
+        stride_stash_x_seq = 0
+        stride_stash_x_tok = 0
+        stride_stash_x_dim = 1
 
-    def grid(META):
-        return (
-            batch,
-            triton.cdiv(dim, META["BLOCK_N"]),
-        )
+    grid = (batch, (dim + block_n - 1) // block_n)
 
     _causal_conv1d_update_kernel[grid](
         # Pointers to matrices
@@ -1110,11 +1402,18 @@ def causal_conv1d_update(
         HAS_BIAS=bias is not None,
         KERNEL_WIDTH=width,
         SILU_ACTIVATION=activation in ["silu", "swish"],
-        NP2_STATELEN=np2_statelen,
-        NP2_STATELEN_TOTAL=np2_statelen_total,
-        BLOCK_N=256,
+        BLOCK_N=block_n,
         SEQ_SIZE_PER_BLOCK=seq_size_per_block,
+        IS_DIM_DIVISIBLE=is_dim_divisible,
+        STATIC_SEQLEN=static_seqlen,
+        stash_x_ptr=stash_x,
+        stride_stash_x_seq=stride_stash_x_seq,
+        stride_stash_x_tok=stride_stash_x_tok,
+        stride_stash_x_dim=stride_stash_x_dim,
+        DEFER_STATE_COMMIT=defer_state_commit,
+        HAS_STASH_X=has_stash_x,
+        num_warps=num_warps,
     )
     if unsqueeze:
-        out = out.squeeze(-1)
-    return out.to(original_x_dtype)
+        out = out.squeeze(1 if channel_last else -1)
+    return out if out.dtype == original_x_dtype else out.to(original_x_dtype)

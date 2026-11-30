@@ -1,5 +1,6 @@
+import functools
 import logging
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -9,6 +10,8 @@ logger = logging.getLogger(__name__)
 
 _NVFP4_READY = False
 _NVFP4_IMPORT_ERROR = None
+_SILU_AND_MUL_SCALED_FP4_QUANT_OP = None
+_RMS_RES_NORM_SCALED_FP4_QUANT_OP = None
 
 if is_cuda() and get_sm()[0] >= 10:
     try:
@@ -28,6 +31,18 @@ if is_cuda() and get_sm()[0] >= 10:
             "rtp_kernel.nvfp4 unavailable (%s); FP4 kernels will raise on use",
             exc,
         )
+
+    try:
+        from rtp_llm.ops.compute_ops import rtp_llm_ops
+
+        _SILU_AND_MUL_SCALED_FP4_QUANT_OP = getattr(
+            rtp_llm_ops, "silu_and_mul_scaled_fp4_quant", None
+        )
+        _RMS_RES_NORM_SCALED_FP4_QUANT_OP = getattr(
+            rtp_llm_ops, "rms_res_norm_scaled_fp4_quant", None
+        )
+    except ImportError as exc:
+        logging.debug("librtp_compute_ops fused NVFP4 ops unavailable: %s", exc)
 else:
     logging.info("skip import fp4 kernel from rtp_kernel.nvfp4 for non cuda platform")
 
@@ -43,6 +58,14 @@ def _require_nvfp4() -> None:
         )
     raise RuntimeError(
         "rtp_kernel.nvfp4 is only available on CUDA devices with sm >= 10"
+    )
+
+
+def is_fused_nvfp4_quant_available() -> bool:
+    """Return True when fused SM100+ NVFP4 activation/norm quant ops are bound."""
+    return (
+        _SILU_AND_MUL_SCALED_FP4_QUANT_OP is not None
+        and _RMS_RES_NORM_SCALED_FP4_QUANT_OP is not None
     )
 
 
@@ -64,3 +87,71 @@ def scaled_fp4_quant_wrapper(
     """Quantize the last dim to NVFP4 with swizzled UE4M3 scales."""
     _require_nvfp4()
     return scaled_fp4_quant(input, input_global_scale)
+
+
+@functools.lru_cache(maxsize=16)
+def hadamard_16_matrix(device_str: str, dtype: torch.dtype) -> torch.Tensor:
+    """Return normalized 16x16 Sylvester Walsh-Hadamard matrix (H_16^T = H_16, H_16^2 = I)."""
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    for _ in range(4):
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    return (h * 0.25).to(device=torch.device(device_str), dtype=dtype).contiguous()
+
+
+def apply_hadamard_16(x: torch.Tensor) -> torch.Tensor:
+    """Apply block-diagonal normalized 16-point Walsh-Hadamard transform along last dim."""
+    if x.shape[-1] % 16 != 0:
+        raise ValueError(
+            f"Last dim must be divisible by 16 for H_16 transform, got {x.shape[-1]}"
+        )
+    h = hadamard_16_matrix(str(x.device), x.dtype)
+    return (x.reshape(-1, 16) @ h).reshape_as(x)
+
+
+def silu_and_mul_scaled_fp4_quant_wrapper(
+    gate_up: torch.Tensor,
+    input_global_scale: torch.Tensor,
+    hadamard_16: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused SiLU+mul and NVFP4 quantization with 128x4 swizzled scales."""
+    if _SILU_AND_MUL_SCALED_FP4_QUANT_OP is None:
+        raise RuntimeError(
+            "silu_and_mul_scaled_fp4_quant op is only available on CUDA sm >= 10 with ENABLE_FP4"
+        )
+    if hadamard_16:
+        return _SILU_AND_MUL_SCALED_FP4_QUANT_OP(gate_up, input_global_scale, True)
+    return _SILU_AND_MUL_SCALED_FP4_QUANT_OP(gate_up, input_global_scale)
+
+
+def rms_res_norm_scaled_fp4_quant_wrapper(
+    hidden_states: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    weight: torch.Tensor,
+    input_global_scale: torch.Tensor,
+    eps: float = 1e-6,
+    return_bf16: bool = False,
+    hadamard_16: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """Fused residual add + RMSNorm + NVFP4 quantization with swizzled scales."""
+    if _RMS_RES_NORM_SCALED_FP4_QUANT_OP is None:
+        raise RuntimeError(
+            "rms_res_norm_scaled_fp4_quant op is only available on CUDA sm >= 10 with ENABLE_FP4"
+        )
+    if hadamard_16:
+        return _RMS_RES_NORM_SCALED_FP4_QUANT_OP(
+            hidden_states,
+            residual,
+            weight,
+            input_global_scale,
+            eps,
+            return_bf16,
+            True,
+        )
+    return _RMS_RES_NORM_SCALED_FP4_QUANT_OP(
+        hidden_states,
+        residual,
+        weight,
+        input_global_scale,
+        eps,
+        return_bf16,
+    )

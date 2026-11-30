@@ -29,6 +29,17 @@ public:
 
     static void transTensorPB(TensorPB* tensor_pb, const torch::Tensor& tensor);
 
+    static constexpr size_t kBinaryTokenIdsThreshold = 1024;
+
+    static torch::Tensor decodeTokenIds(const ::google::protobuf::RepeatedField<int32_t>& token_ids,
+                                        const std::string&                                token_ids_bytes);
+
+    static void encodeTokenIds(const int32_t*                              data,
+                               size_t                                      num_tokens,
+                               ::google::protobuf::RepeatedField<int32_t>* token_ids,
+                               std::string*                                token_ids_bytes,
+                               size_t                                      binary_threshold = kBinaryTokenIdsThreshold);
+
 private:
     static std::shared_ptr<GenerateConfig> transGenerateConfig(const GenerateConfigPB* config_proto);
 

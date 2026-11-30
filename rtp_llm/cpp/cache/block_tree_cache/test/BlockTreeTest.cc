@@ -943,5 +943,325 @@ TEST(BlockTreeTest, VisitNodeRangeLockedStopsAtMaxNodes) {
     EXPECT_EQ(visited, 3u);
 }
 
+DeviceBlockPoolPtr makeCpuTestDevicePool(size_t physical_block_count, const std::string& name) {
+    MemoryLayoutConfig layout;
+    layout.layer_num                  = 1;
+    layout.block_num                  = static_cast<uint32_t>(physical_block_count);
+    layout.dtype                      = TYPE_INT8;
+    layout.kv_cache_offset_bytes      = 0;
+    layout.kv_block_stride_bytes      = 1;
+    layout.kv_block_pool_size_bytes   = physical_block_count;
+    layout.block_stride_bytes         = 1;
+    layout.total_size_bytes           = layout.kv_block_pool_size_bytes;
+    layout.local_head_num_kv          = 1;
+    layout.seq_size_per_block         = 1;
+    layout.kernel_blocks_per_kv_block = 1;
+
+    auto config                       = std::make_shared<DeviceBlockPoolConfig>();
+    config->pool_type                 = BlockPoolType::DEVICE;
+    config->pool_name                 = name;
+    config->physical_block_count      = physical_block_count;
+    config->total_size_bytes          = layout.total_size_bytes;
+    config->memory_layouts            = {layout};
+    config->use_device_malloc_backing = true;
+
+    auto pool = std::make_shared<DeviceBlockPool>(config);
+    pool->markInitialized();
+    return pool;
+}
+
+TEST(BlockTreeTest, PrunesUnbranchedNonStrideLinearAncestorsWhilePreservingStrideAndFull) {
+    auto full_pool   = makeCpuTestDevicePool(32, "e5_full");
+    auto linear_pool = makeCpuTestDevicePool(16, "e5_linear");
+    auto host_linear = block_tree_cache_test::makeHostPool(1, 16);
+
+    std::vector<GroupSetPtr> group_sets{
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{full_pool}, nullptr, nullptr),
+        std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{linear_pool}, host_linear, nullptr),
+    };
+    block_tree_cache_test::prepareGroupSetsForTest(group_sets);
+
+    BlockTree tree(group_sets);
+    tree.configureLinearAncestorPruning(/*linear_checkpoint_stride=*/4);
+
+    auto make_step_resources = [&](size_t len, const std::vector<size_t>& linear_positions) {
+        std::vector<std::vector<GroupSetResource>> res(len, std::vector<GroupSetResource>(2));
+        auto                                       full_blocks = full_pool->malloc(len).value();
+        full_pool->incRef(full_blocks);
+        for (size_t i = 0; i < len; ++i) {
+            res[i][0].device_blocks = {full_blocks[i]};
+        }
+        if (!linear_positions.empty()) {
+            auto lin_blocks = linear_pool->malloc(linear_positions.size()).value();
+            linear_pool->incRef(lin_blocks);
+            for (size_t k = 0; k < linear_positions.size(); ++k) {
+                res[linear_positions[k]][1].device_blocks = {lin_blocks[k]};
+            }
+        }
+        return res;
+    };
+
+    const size_t initial_free_linear = linear_pool->freeBlocksNum();
+
+    // Turn 1: tip at non-stride depth 2 (idx=1, key=101). Release REQUEST ref before Turn 2 commits.
+    {
+        auto res1 = make_step_resources(3, {1});
+        tree.insertNode({100, 101, 102}, res1, /*collect_path=*/false, /*is_resident=*/false);
+        for (size_t i = 0; i < res1.size(); ++i) {
+            full_pool->decRef(res1[i][0].device_blocks);
+            if (!res1[i][1].device_blocks.empty()) {
+                linear_pool->decRef(res1[i][1].device_blocks);
+            }
+        }
+        EXPECT_EQ(linear_pool->freeBlocksNum(), initial_free_linear - 1u);
+    }
+
+    // Turn 2: commits linear at stride depth 4 (idx=3) and non-stride depth 6 (idx=5).
+    // Turn 1's unbranched non-stride idx=1 must be pruned while FULL KV at idx=1 remains intact.
+    {
+        std::vector<std::vector<GroupSetResource>> res2(6, std::vector<GroupSetResource>(2));
+        auto                                       full_ext = full_pool->malloc(3).value();
+        full_pool->incRef(full_ext);
+        for (size_t i = 0; i < 3; ++i) {
+            res2[3 + i][0].device_blocks = {full_ext[i]};
+        }
+        auto lin_ext = linear_pool->malloc(2).value();
+        linear_pool->incRef(lin_ext);
+        res2[3][1].device_blocks = {lin_ext[0]};
+        res2[5][1].device_blocks = {lin_ext[1]};
+
+        const auto insert_res = tree.insertNode(
+            {100, 101, 102, 103, 104, 105}, res2, /*collect_path=*/false, /*is_resident=*/false);
+        full_pool->decRef(full_ext);
+        linear_pool->decRef(lin_ext);
+
+        ASSERT_EQ(insert_res.replaced_candidates.size(), 1u);
+        EXPECT_EQ(insert_res.replaced_candidates[0].node->cache_key, 101);
+        EXPECT_EQ(insert_res.replaced_candidates[0].group_set_id, 1u);
+        EXPECT_EQ(insert_res.replaced_candidates[0].source_tier, Tier::DEVICE);
+
+        const auto path = tree.findNode({100, 101, 102, 103, 104, 105});
+        ASSERT_EQ(path.size(), 6u);
+        EXPECT_FALSE(path[1]->group_set_resources[0].is_empty());  // FULL preserved!
+        EXPECT_TRUE(path[1]->group_set_resources[1].is_empty());   // Non-stride LINEAR pruned!
+        EXPECT_FALSE(path[3]->group_set_resources[1].is_empty());  // Stride idx=3 preserved!
+        EXPECT_FALSE(path[5]->group_set_resources[1].is_empty());  // Tip idx=5 preserved!
+        EXPECT_EQ(linear_pool->freeBlocksNum(), initial_free_linear - 2u);
+    }
+
+    // Turn 3: commits stride depth 8 (idx=7); non-stride idx=5 is pruned while idx=3 and idx=7 stay.
+    {
+        std::vector<std::vector<GroupSetResource>> res3(8, std::vector<GroupSetResource>(2));
+        auto                                       full_ext = full_pool->malloc(2).value();
+        full_pool->incRef(full_ext);
+        res3[6][0].device_blocks = {full_ext[0]};
+        res3[7][0].device_blocks = {full_ext[1]};
+        auto lin_ext             = linear_pool->malloc(1).value();
+        linear_pool->incRef(lin_ext);
+        res3[7][1].device_blocks = {lin_ext[0]};
+
+        tree.insertNode(
+            {100, 101, 102, 103, 104, 105, 106, 107}, res3, /*collect_path=*/false, /*is_resident=*/false);
+        full_pool->decRef(full_ext);
+        linear_pool->decRef(lin_ext);
+
+        const auto path = tree.findNode({100, 101, 102, 103, 104, 105, 106, 107});
+        ASSERT_EQ(path.size(), 8u);
+        EXPECT_FALSE(path[3]->group_set_resources[1].is_empty());
+        EXPECT_TRUE(path[5]->group_set_resources[1].is_empty());
+        EXPECT_FALSE(path[7]->group_set_resources[1].is_empty());
+        EXPECT_EQ(linear_pool->freeBlocksNum(), initial_free_linear - 2u);
+    }
+}
+
+TEST(BlockTreeTest, StopsPruningAtBranchPointAndPreservesProtectedOrStrideDisabledAncestors) {
+    auto full_pool   = makeCpuTestDevicePool(64, "e5_branch_full");
+    auto linear_pool = makeCpuTestDevicePool(32, "e5_branch_linear");
+    auto host_linear = block_tree_cache_test::makeHostPool(1, 16);
+
+    std::vector<GroupSetPtr> group_sets{
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{full_pool}, nullptr, nullptr),
+        std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{linear_pool}, host_linear, nullptr),
+    };
+    block_tree_cache_test::prepareGroupSetsForTest(group_sets);
+
+    // Part A: Branching at non-stride node 101 (idx=1) stops upward walk and preserves 100 & 101.
+    {
+        BlockTree tree(group_sets);
+        tree.configureLinearAncestorPruning(/*linear_checkpoint_stride=*/4);
+
+        auto f0 = full_pool->malloc(2).value();
+        auto l0 = linear_pool->malloc(2).value();
+        full_pool->incRef(f0);
+        linear_pool->incRef(l0);
+        std::vector<std::vector<GroupSetResource>> base(2, std::vector<GroupSetResource>(2));
+        base[0][0].device_blocks = {f0[0]};
+        base[1][0].device_blocks = {f0[1]};
+        base[0][1].device_blocks = {l0[0]};
+        base[1][1].device_blocks = {l0[1]};
+        tree.insertNode({100, 101}, base, false, false);
+
+        // Two sibling branches diverging from 101 while base request holds 101:
+        // once both 200 and 300 exist under 101, 101->children.size() == 2.
+        for (CacheKeyType fork_key : {200, 300}) {
+            auto f = full_pool->malloc(1).value();
+            auto l = linear_pool->malloc(1).value();
+            full_pool->incRef(f);
+            linear_pool->incRef(l);
+            std::vector<std::vector<GroupSetResource>> branch(3, std::vector<GroupSetResource>(2));
+            branch[2][0].device_blocks = {f[0]};
+            branch[2][1].device_blocks = {l[0]};
+            tree.insertNode({100, 101, fork_key}, branch, false, false);
+            full_pool->decRef(f);
+            linear_pool->decRef(l);
+        }
+        full_pool->decRef(f0);
+        linear_pool->decRef(l0);
+
+        // Now extend branch {100, 101, 200} to 201 and commit linear checkpoint at 201:
+        // upward walk must stop at branch point 101 (children.size() == 2), preserving 101 AND 100!
+        auto f_ext = full_pool->malloc(1).value();
+        auto l_ext = linear_pool->malloc(1).value();
+        full_pool->incRef(f_ext);
+        linear_pool->incRef(l_ext);
+        std::vector<std::vector<GroupSetResource>> ext(4, std::vector<GroupSetResource>(2));
+        ext[3][0].device_blocks = {f_ext[0]};
+        ext[3][1].device_blocks = {l_ext[0]};
+        tree.insertNode({100, 101, 200, 201}, ext, false, false);
+        full_pool->decRef(f_ext);
+        linear_pool->decRef(l_ext);
+
+        const auto branch_path = tree.findNode({100, 101, 200, 201});
+        ASSERT_EQ(branch_path.size(), 4u);
+        EXPECT_EQ(branch_path[1]->children.size(), 2u);
+        EXPECT_FALSE(branch_path[0]->group_set_resources[1].is_empty());
+        EXPECT_FALSE(branch_path[1]->group_set_resources[1].is_empty());
+        EXPECT_FALSE(branch_path[3]->group_set_resources[1].is_empty());
+    }
+
+    // Part B: Protected blocks (REQUEST ref, REMOTE_CONNECTOR ref, transfer_state, non_owner_ref, stride <= 1
+    // disabled).
+    {
+        BlockTree tree(group_sets);
+        tree.configureLinearAncestorPruning(/*linear_checkpoint_stride=*/4);
+
+        auto f = full_pool->malloc(6).value();
+        auto l = linear_pool->malloc(5).value();
+        full_pool->incRef(f);
+        linear_pool->incRef(l);
+        std::vector<std::vector<GroupSetResource>> seed(5, std::vector<GroupSetResource>(2));
+        for (size_t i = 0; i < 5; ++i) {
+            seed[i][0].device_blocks = {f[i]};
+            seed[i][1].device_blocks = {l[i]};
+        }
+        tree.insertNode({10, 11, 12, 13, 14}, seed, false, false);
+        const auto seeded = tree.findNode({10, 11, 12, 13, 14});
+        ASSERT_EQ(seeded.size(), 5u);
+
+        // 10 (idx=0): retains REQUEST ref;
+        // 11 (idx=1): drops REQUEST ref, holds REMOTE_CONNECTOR ref;
+        // 12 (idx=2): drops REQUEST ref, holds non_owner_transfer_ref_count > 0;
+        // 13 (idx=3): drops REQUEST ref, stride-aligned;
+        // 14 (idx=4): drops REQUEST ref, unprotected non-stride.
+        linear_pool->decRef(l[1]);
+        linear_pool->incRef(l[1], DeviceBlockRefType::REMOTE_CONNECTOR);
+        linear_pool->decRef(l[2]);
+        tree.referenceNodeForNonOwnerTransfer(seeded[2]);
+        linear_pool->decRef(l[3]);
+        linear_pool->decRef(l[4]);
+
+        std::vector<std::vector<GroupSetResource>> commit(6, std::vector<GroupSetResource>(2));
+        auto l_tip = linear_pool->malloc(1).value();
+        linear_pool->incRef(l_tip);
+        commit[5][0].device_blocks = {f[5]};
+        commit[5][1].device_blocks = {l_tip[0]};
+        tree.insertNode({10, 11, 12, 13, 14, 15}, commit, false, false);
+        full_pool->decRef(f);
+        linear_pool->decRef(l_tip);
+
+        const auto after = tree.findNode({10, 11, 12, 13, 14, 15});
+        ASSERT_EQ(after.size(), 6u);
+        EXPECT_FALSE(after[0]->group_set_resources[1].is_empty());  // REQUEST ref kept
+        EXPECT_FALSE(after[1]->group_set_resources[1].is_empty());  // REMOTE_CONNECTOR kept
+        EXPECT_FALSE(after[2]->group_set_resources[1].is_empty());  // non_owner_transfer_ref kept
+        EXPECT_FALSE(after[3]->group_set_resources[1].is_empty());  // stride kept
+        EXPECT_TRUE(after[4]->group_set_resources[1].is_empty());   // unprotected non-stride pruned
+
+        linear_pool->decRef(l[0]);
+        linear_pool->decRef(l[1], DeviceBlockRefType::REMOTE_CONNECTOR);
+        tree.removePendingNodes({{after[2], 1}});
+
+        // Stride <= 1 disables pruning: commits do not prune even newly unprotected nodes 10, 11, 12.
+        tree.configureLinearAncestorPruning(/*linear_checkpoint_stride=*/1);
+        auto f2 = full_pool->malloc(1).value();
+        auto l2 = linear_pool->malloc(1).value();
+        full_pool->incRef(f2);
+        linear_pool->incRef(l2);
+        std::vector<std::vector<GroupSetResource>> commit_disabled(7, std::vector<GroupSetResource>(2));
+        commit_disabled[6][0].device_blocks = {f2[0]};
+        commit_disabled[6][1].device_blocks = {l2[0]};
+        tree.insertNode({10, 11, 12, 13, 14, 15, 16}, commit_disabled, false, false);
+        full_pool->decRef(f2);
+        linear_pool->decRef(l2);
+        EXPECT_FALSE(after[0]->group_set_resources[1].is_empty());
+        EXPECT_FALSE(after[1]->group_set_resources[1].is_empty());
+        EXPECT_FALSE(after[2]->group_set_resources[1].is_empty());
+    }
+}
+
+TEST(BlockTreeTest, PrunesHostTierLinearAncestorWhileRespectingHostLocks) {
+    auto full_pool   = makeCpuTestDevicePool(32, "e5_host_full");
+    auto linear_pool = makeCpuTestDevicePool(16, "e5_host_linear");
+    auto host_linear = block_tree_cache_test::makeHostPool(1, 8);
+
+    std::vector<GroupSetPtr> group_sets{
+        std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{full_pool}, nullptr, nullptr),
+        std::make_shared<LinearGroupSet>(std::vector<DeviceBlockPoolPtr>{linear_pool}, host_linear, nullptr),
+    };
+    block_tree_cache_test::prepareGroupSetsForTest(group_sets);
+
+    BlockTree tree(group_sets);
+    tree.configureLinearAncestorPruning(/*linear_checkpoint_stride=*/4);
+
+    const size_t initial_host_free = host_linear->freeBlocksNum();
+    const auto   host_blocks       = group_sets[1]->allocateBlocks(2, Tier::HOST, BlockTreeRefType::EVICT);
+    ASSERT_TRUE(host_blocks.has_value());
+    auto full_blocks = full_pool->malloc(2).value();
+
+    std::vector<std::vector<GroupSetResource>> seed(2, std::vector<GroupSetResource>(2));
+    seed[0][0].device_blocks = {full_blocks[0]};
+    seed[1][0].device_blocks = {full_blocks[1]};
+    seed[0][1].host_block    = (*host_blocks)[0];  // depth=1 non-stride, will freeze
+    seed[1][1].host_block    = (*host_blocks)[1];  // depth=2 non-stride, unprotected
+    tree.insertNode({500, 501}, seed, false, false);
+    host_linear->decTreeRef(*host_blocks, BlockTreeRefType::EVICT);
+    EXPECT_EQ(host_linear->freeBlocksNum(), initial_host_free - 2u);
+
+    const auto seed_path = tree.findNode({500, 501});
+    ASSERT_EQ(seed_path.size(), 2u);
+    auto release_frozen = host_linear->prepareFrozenReferenceRelease({(*host_blocks)[0]});
+    host_linear->freezeBlock((*host_blocks)[0]);
+
+    auto f2 = full_pool->malloc(2).value();
+    auto l2 = linear_pool->malloc(1).value();
+    std::vector<std::vector<GroupSetResource>> commit(4, std::vector<GroupSetResource>(2));
+    commit[2][0].device_blocks = {f2[0]};
+    commit[3][0].device_blocks = {f2[1]};
+    commit[3][1].device_blocks = {l2[0]};
+    const auto res = tree.insertNode({500, 501, 502, 503}, commit, false, false);
+
+    // 501 (HOST, unprotected) is pruned and returned to host pool; 500 (FROZEN HOST) is kept.
+    EXPECT_FALSE(seed_path[0]->group_set_resources[1].is_empty());
+    EXPECT_EQ(seed_path[0]->group_set_resources[1].getTopTier(), Tier::HOST);
+    EXPECT_TRUE(seed_path[1]->group_set_resources[1].is_empty());
+    EXPECT_FALSE(seed_path[1]->group_set_resources[0].is_empty());
+    EXPECT_EQ(host_linear->freeBlocksNum(), initial_host_free - 1u);
+    ASSERT_EQ(res.replaced_candidates.size(), 1u);
+    EXPECT_EQ(res.replaced_candidates[0].node, seed_path[1]);
+    EXPECT_EQ(res.replaced_candidates[0].source_tier, Tier::HOST);
+
+    release_frozen();
+}
+
 }  // namespace
 }  // namespace rtp_llm

@@ -61,6 +61,7 @@ BlockTreeCache::BlockTreeCache(std::unique_ptr<BlockTree>                     tr
     reclaimer_(std::move(reclaimer)),
     capacity_callback_state_(std::make_shared<CapacityCallbackState>(this)) {
     metrics_reporter_->initEvictionMetricGroupTypes(tree_->groupSets());
+    tree_->configureLinearAncestorPruning(static_cast<size_t>(std::max(1, config_.linear_cache_checkpoint_stride)));
     if (storage_backend_) {
         storage_backend_->setStageMetricsReporter(metrics_reporter_);
     }
@@ -359,6 +360,16 @@ BlockTreeKeySnapshot BlockTreeCache::getKeySnapshot(int64_t latest_version) cons
     snapshot.version = tree_->keyVersion();
     if (latest_version != snapshot.version) {
         snapshot.keys = tree_->cacheKeys();
+    }
+    return snapshot;
+}
+
+BlockTreeKeySnapshot BlockTreeCache::getDeviceKeySnapshot(int64_t latest_version) const {
+    CacheLockGuard       lock(mutex_, *metrics_reporter_, "snapshot");
+    BlockTreeKeySnapshot snapshot;
+    snapshot.version = tree_->deviceKeyVersion();
+    if (latest_version != snapshot.version) {
+        snapshot.keys = tree_->deviceCacheKeys();
     }
     return snapshot;
 }

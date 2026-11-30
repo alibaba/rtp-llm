@@ -41,7 +41,7 @@ class CudaFp8GEMMLinear(LinearBase):
         # per-block; FP4-only weights have weight_scale_2/input_scale set, so they
         # still go to the FP4 dispatch path.
         if (
-            method == "modelopt_fp4"
+            method in ("modelopt_fp4", "W4A8_MXFP4")
             and getattr(quant_config, "hybrid_attn_quant_method", None)
             == "FP8_PER_BLOCK"
             and weight_scale_2 is None
@@ -158,6 +158,33 @@ class CudaFp8GEMMLinear(LinearBase):
         if not self._should_use_flashinfer(input):
             return self._deepgemm_linear(input)
         return self._flashinfer_linear(input)
+
+    def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
+        return bool(
+            self.scale_ue8m0
+            and k == self.K
+            and (
+                self._flashinfer_linear is None
+                or m >= self.FLASHINFER_M_THRESHOLD
+            )
+        )
+
+    def quantize_input(
+        self, input: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize a 2D BF16 input once for reuse across compatible UE8M0 FP8 GEMMs."""
+        return self._deepgemm_linear.quantize_input(input)
+
+    def forward_quantized(
+        self,
+        input_fp8: torch.Tensor,
+        input_scales: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Execute DeepGEMM using caller-provided FP8 data and UE8M0 scales."""
+        return self._deepgemm_linear.forward_quantized(
+            input_fp8, input_scales, out=out
+        )
 
     def forward_silu_and_mul_quantized(
         self, gate_up: torch.Tensor

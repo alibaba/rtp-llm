@@ -109,7 +109,7 @@ bool HostBlockPool::init() {
                             "host block pool [%s] backing size overflow",
                             cfg.pool_name.c_str());
     const size_t total_bytes = cfg.physical_block_count * cfg.stride_bytes;
-    backing_.emplace(total_bytes, cfg.alignment, cfg.pool_name);
+    backing_.emplace(total_bytes, cfg.alignment, cfg.pool_name, cfg.stride_bytes);
     markHostBlockPoolDontDump(cfg.pool_name.c_str(), backing_->data(), total_bytes);
     static constexpr double kBytesPerMB = 1024.0 * 1024.0;
     RTP_LLM_LOG_INFO("backing selected: pool_name=%s payload_bytes=%zu stride_bytes=%zu "

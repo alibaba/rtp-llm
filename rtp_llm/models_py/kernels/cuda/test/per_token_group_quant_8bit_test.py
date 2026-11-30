@@ -8,12 +8,13 @@ import triton.language as tl
 from torch import dtype as _dtype
 from torch.profiler import ProfilerActivity, profile, record_function
 
-from rtp_llm.models_py.utils.arch import is_hip
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
     sgl_per_token_group_quant_fp8,
 )
+from rtp_llm.models_py.utils.arch import is_hip
 from rtp_llm.ops.compute_ops import (
+    fused_silu_mul_per_token_group_quant_fp8_ue8m0,
     per_token_group_quant_fp8,
     per_token_group_quant_fp8_v2,
     per_token_group_quant_int8,
@@ -444,6 +445,8 @@ class DenseSiluGroupQuantTest(TestCase):
 
     TARGET_TOKEN_COUNTS = (128, 256, 500, 512, 1000, 1024)
     TOKEN_COUNTS = TARGET_TOKEN_COUNTS + (131, 257, 503, 1009)
+    QWEN38_DECODE_PREFILL_TOKENS = (1, 2, 3, 5, 15, 32, 65, 512, 4096)
+    QWEN38_HIDDEN_DIM = 17408
     HIDDEN_DIM = 3072
 
     def setUp(self):
@@ -454,11 +457,15 @@ class DenseSiluGroupQuantTest(TestCase):
             sgl_per_token_group_quant_fp8,
         )
         from rtp_llm.models_py.modules.base.cuda.activation import FusedSiluAndMul
-        from rtp_llm.ops.compute_ops import per_token_group_quant_fp8_v2
+        from rtp_llm.ops.compute_ops import (
+            fused_silu_mul_per_token_group_quant_fp8_ue8m0,
+            per_token_group_quant_fp8_v2,
+        )
 
         self.make_scales = create_per_token_group_quant_fp8_output_scale
         self.quantize = sgl_per_token_group_quant_fp8
         self.quantize_v2 = per_token_group_quant_fp8_v2
+        self.fused_op = fused_silu_mul_per_token_group_quant_fp8_ue8m0
         self.silu_and_mul = FusedSiluAndMul()
 
     def _outputs(self, x):
@@ -467,19 +474,23 @@ class DenseSiluGroupQuantTest(TestCase):
         scales = self.make_scales(shape, x.device, 128, True, True, True)
         return q, scales
 
-    def _separate(self, x, activated, q, scales):
+    def _separate(self, x, activated, q, scales, eps=1e-4):
         activated.copy_(self.silu_and_mul(x))
-        per_token_group_quant_fp8(activated, q, scales, 128, 1e-4, -448.0, 448.0, True)
+        per_token_group_quant_fp8(
+            activated, q, scales, 128, eps, -448.0, 448.0, True
+        )
 
-    def _fused(self, x, q, scales):
-        self.quantize_v2(x, q, scales, 128, 1e-4, -448.0, 448.0, True, True, None, True)
+    def _fused(self, x, q, scales, eps=1e-4):
+        self.quantize_v2(
+            x, q, scales, 128, eps, -448.0, 448.0, True, True, None, True
+        )
 
-    def _assert_equal(self, x):
+    def _assert_equal(self, x, eps=1e-4, check_direct_op=True):
         expected_q, expected_scales = self._outputs(x)
         actual_q, actual_scales = self._outputs(x)
         activated = torch.empty_like(expected_q, dtype=torch.bfloat16)
-        self._separate(x, activated, expected_q, expected_scales)
-        self._fused(x, actual_q, actual_scales)
+        self._separate(x, activated, expected_q, expected_scales, eps=eps)
+        self._fused(x, actual_q, actual_scales, eps=eps)
         self.assertTrue(
             torch.equal(actual_scales, expected_scales), "UE8M0 scale mismatch"
         )
@@ -487,17 +498,33 @@ class DenseSiluGroupQuantTest(TestCase):
             torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8)),
             "FP8 output bytes differ from the separate production path",
         )
+        if check_direct_op:
+            op_q, op_scales = self.fused_op(x, eps)
+            self.assertEqual(op_q.shape, expected_q.shape)
+            self.assertEqual(op_q.stride(), expected_q.stride())
+            self.assertEqual(op_q.dtype, expected_q.dtype)
+            self.assertEqual(op_scales.shape, expected_scales.shape)
+            self.assertEqual(op_scales.stride(), expected_scales.stride())
+            self.assertEqual(op_scales.dtype, expected_scales.dtype)
+            self.assertTrue(
+                torch.equal(op_scales, expected_scales),
+                "fused op UE8M0 scale mismatch",
+            )
+            self.assertTrue(
+                torch.equal(op_q.view(torch.uint8), expected_q.view(torch.uint8)),
+                "fused op FP8 output bytes differ from the separate production path",
+            )
         return expected_q, expected_scales
 
     def test_rejects_incomplete_hidden_groups(self):
-        # These widths pass floor(hidden / 128) % 4 == 0 but contain a
-        # partial group. M=128 also passes the total-numel divisibility check.
-        # Call the raw binding to verify validation below the Python wrapper.
-        for hidden in (513, 3073):
+        # These widths contain a partial 128-element group. M=128 also passes
+        # the total-numel divisibility check. Call the raw binding to verify
+        # validation below the Python wrapper.
+        for hidden in (513, 3073, 4353):
             with self.subTest(hidden=hidden):
                 x = torch.empty((128, 2 * hidden), device="cuda", dtype=torch.bfloat16)
                 q, scales = self._outputs(x)
-                with self.assertRaisesRegex(RuntimeError, "hidden divisible by 512"):
+                with self.assertRaisesRegex(RuntimeError, "hidden divisible by 128"):
                     self._fused(x, q, scales)
 
     def test_target_and_prime_shapes(self):
@@ -614,6 +641,191 @@ class DenseSiluGroupQuantTest(TestCase):
                     torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
                 )
                 self.assertTrue(torch.equal(scales, expected_scales))
+
+    def test_qwen38_shapes_bit_exact(self):
+        for eps in (1e-4, 1e-10):
+            for tokens in self.QWEN38_DECODE_PREFILL_TOKENS:
+                with self.subTest(
+                    tokens=tokens, hidden=self.QWEN38_HIDDEN_DIM, eps=eps
+                ):
+                    generator = torch.Generator(device="cuda").manual_seed(
+                        tokens * 31 + (1 if eps == 1e-4 else 2)
+                    )
+                    x = torch.randn(
+                        (tokens, 2 * self.QWEN38_HIDDEN_DIM),
+                        generator=generator,
+                        dtype=torch.bfloat16,
+                        device="cuda",
+                    )
+                    reference_q, reference_scales = self._assert_equal(x, eps=eps)
+                    actual_q, actual_scales = self.quantize(
+                        x,
+                        128,
+                        eps=eps,
+                        column_major_scales=True,
+                        scale_tma_aligned=True,
+                        scale_ue8m0=True,
+                        fuse_silu_and_mul=True,
+                        preserve_silu_mul_rounding=True,
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            reference_q.view(torch.uint8), actual_q.view(torch.uint8)
+                        )
+                    )
+                    self.assertTrue(torch.equal(reference_scales, actual_scales))
+
+    def test_empty_tokens_fused_op(self):
+        x = torch.empty(
+            (0, 2 * self.QWEN38_HIDDEN_DIM), device="cuda", dtype=torch.bfloat16
+        )
+        expected_q, expected_scales = self._outputs(x)
+        op_q, op_scales = self.fused_op(x, 1e-4)
+        self.assertEqual(op_q.shape, expected_q.shape)
+        self.assertEqual(op_q.stride(), expected_q.stride())
+        self.assertEqual(op_q.dtype, expected_q.dtype)
+        self.assertEqual(op_scales.shape, expected_scales.shape)
+        self.assertEqual(op_scales.stride(), expected_scales.stride())
+        self.assertEqual(op_scales.dtype, expected_scales.dtype)
+
+    def test_non_512_multiple_hidden_fallback(self):
+        for hidden in (256, 384, 640, 2176, 4352):
+            for tokens in (1, 3, 5, 17):
+                with self.subTest(tokens=tokens, hidden=hidden):
+                    generator = torch.Generator(device="cuda").manual_seed(
+                        hidden * 100 + tokens
+                    )
+                    x = torch.randn(
+                        (tokens, 2 * hidden),
+                        generator=generator,
+                        dtype=torch.bfloat16,
+                        device="cuda",
+                    )
+                    expected_q, expected_scales = self._outputs(x)
+                    # Zero-init reference scale storage so trailing unused pack bytes
+                    # match the v2 fallback's deterministic zero padding.
+                    expected_scales.zero_()
+                    activated = torch.empty_like(expected_q, dtype=torch.bfloat16)
+                    self._separate(x, activated, expected_q, expected_scales, eps=1e-4)
+
+                    op_q, op_scales = self.fused_op(x, 1e-4)
+                    self.assertEqual(op_q.shape, expected_q.shape)
+                    self.assertEqual(op_scales.shape, expected_scales.shape)
+                    self.assertEqual(op_scales.stride(), expected_scales.stride())
+                    self.assertTrue(torch.equal(op_scales, expected_scales))
+                    self.assertTrue(
+                        torch.equal(
+                            op_q.view(torch.uint8), expected_q.view(torch.uint8)
+                        )
+                    )
+
+                    wrapped_q, wrapped_scales = self.quantize(
+                        x,
+                        128,
+                        eps=1e-4,
+                        column_major_scales=True,
+                        scale_tma_aligned=True,
+                        scale_ue8m0=True,
+                        fuse_silu_and_mul=True,
+                        preserve_silu_mul_rounding=True,
+                    )
+                    self.assertTrue(torch.equal(wrapped_scales, expected_scales))
+                    self.assertTrue(
+                        torch.equal(
+                            wrapped_q.view(torch.uint8), expected_q.view(torch.uint8)
+                        )
+                    )
+
+    def test_fused_op_and_triton_parity_qwen38_tp1_tp2_tp4(self):
+        from rtp_llm.models_py.triton_kernels.common.activation import (
+            silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd,
+        )
+
+        # Qwen3.8 intermediate_size = 17408 (TP=1), 8704 (TP=2), 4352 (TP=4).
+        for hidden in (4352, 8704, 17408):
+            for tokens in (1, 4, 16, 33):
+                with self.subTest(hidden=hidden, tokens=tokens):
+                    generator = torch.Generator(device="cuda").manual_seed(
+                        hidden * 10 + tokens
+                    )
+                    x = torch.randn(
+                        (tokens, 2 * hidden),
+                        generator=generator,
+                        dtype=torch.bfloat16,
+                        device="cuda",
+                    )
+                    expected_q, expected_scales = self._outputs(x)
+                    expected_scales.zero_()
+                    activated = torch.empty_like(expected_q, dtype=torch.bfloat16)
+                    self._separate(x, activated, expected_q, expected_scales, eps=1e-4)
+
+                    op_q, op_scales = self.fused_op(x, 1e-4)
+                    self.assertTrue(torch.equal(op_scales, expected_scales))
+                    self.assertTrue(
+                        torch.equal(
+                            op_q.view(torch.uint8), expected_q.view(torch.uint8)
+                        )
+                    )
+
+                    triton_q, triton_scales = (
+                        silu_and_mul_per_token_group_fp8_quant_dense_packed_fwd(
+                            x,
+                            quant_group_size=128,
+                            scale_ue8m0=True,
+                        )
+                    )
+                    self.assertTrue(torch.equal(triton_scales, expected_scales))
+                    self.assertTrue(
+                        torch.equal(
+                            triton_q.view(torch.uint8), expected_q.view(torch.uint8)
+                        )
+                    )
+
+    def test_fused_op_graph_replay_qwen38_decode(self):
+        for hidden in (4352, self.QWEN38_HIDDEN_DIM):
+            for tokens in (1, 2, 3, 5, 15, 32):
+                with self.subTest(hidden=hidden, tokens=tokens):
+                    x = torch.randn(
+                        (tokens, 2 * hidden),
+                        device="cuda",
+                        dtype=torch.bfloat16,
+                    )
+                    # Warm up before graph capture.
+                    self.fused_op(x, 1e-4)
+                    torch.cuda.synchronize()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        q, scales = self.fused_op(x, 1e-4)
+                    pointers = (x.data_ptr(), q.data_ptr(), scales.data_ptr())
+                    for seed in (41, 73, 101):
+                        generator = torch.Generator(device="cuda").manual_seed(seed)
+                        replacement = torch.randn(
+                            x.shape,
+                            generator=generator,
+                            device=x.device,
+                            dtype=x.dtype,
+                        )
+                        expected_q, expected_scales = self._outputs(replacement)
+                        expected_scales.zero_()
+                        activated = torch.empty_like(
+                            expected_q, dtype=torch.bfloat16
+                        )
+                        self._separate(
+                            replacement, activated, expected_q, expected_scales, eps=1e-4
+                        )
+                        x.copy_(replacement)
+                        graph.replay()
+                        self.assertEqual(
+                            pointers, (x.data_ptr(), q.data_ptr(), scales.data_ptr())
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                q.view(torch.uint8), expected_q.view(torch.uint8)
+                            )
+                        )
+                        self.assertTrue(torch.equal(scales, expected_scales))
+                    if hasattr(graph, "reset"):
+                        graph.reset()
 
 
 if __name__ == "__main__":

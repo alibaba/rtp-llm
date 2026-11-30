@@ -273,14 +273,18 @@ __global__ void rejection_sampling_kernel(DType*  draft_probs,
             IdType target_id = target_token_ids[(row_idx * (num_speculative_tokens + 1) + i) * target_token_stride
                                                 + target_token_stride - 1];
 
-            float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * target_vocab_size + draft_id];
-            float p = draft_probs_point_mass ?
-                          1.0f :
-                          draft_probs[(row_idx * num_speculative_tokens + i) * target_vocab_size + draft_id];
-            DType u = uniform_samples[row_idx * (num_speculative_tokens + 1) + i];
-
             bool same_token = target_id == draft_id;
-            bool accept     = (do_sample[row_idx] && u * p < q) || (!do_sample[row_idx] && same_token);
+            bool accept     = false;
+            if (!do_sample[row_idx]) {
+                accept = same_token;
+            } else {
+                float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * target_vocab_size + draft_id];
+                float p = draft_probs_point_mass ?
+                              1.0f :
+                              draft_probs[(row_idx * num_speculative_tokens + i) * target_vocab_size + draft_id];
+                DType u = uniform_samples[row_idx * (num_speculative_tokens + 1) + i];
+                accept  = u * p < q;
+            }
             if (accept) {
                 output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
             } else {

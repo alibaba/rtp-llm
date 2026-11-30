@@ -34,13 +34,28 @@ class RMSNorm(BaseNorm):
 
 
 class RMSResNorm(BaseResNorm):
-    def __init__(self, weight: torch.Tensor, eps: float = 1e-6):
+    def __init__(
+        self, weight: torch.Tensor, eps: float = 1e-6, hadamard_16: bool = False
+    ):
         super().__init__(weight, eps)
+        self.hadamard_16 = bool(hadamard_16)
 
     def forward(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         import flashinfer
+
+        if residual is None:
+            output = torch.empty_like(hidden_states)
+            flashinfer.norm.rmsnorm(
+                hidden_states,
+                self.weight.data,
+                eps=self.variance_epsilon,
+                out=output,
+            )
+            return output, hidden_states.clone()
 
         flashinfer.norm.fused_add_rmsnorm(
             hidden_states,
@@ -49,6 +64,108 @@ class RMSResNorm(BaseResNorm):
             eps=self.variance_epsilon,
         )
         return hidden_states, residual
+
+    def forward_quantized_ue8m0(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        return_bf16: bool = False,
+    ) -> Optional[Tuple[torch.Tensor, ...]]:
+        """Fuse residual add, RMSNorm, and UE8M0 group quantization; update residual in-place."""
+        from rtp_llm.models_py.triton_kernels.common.layernorm_gated import (
+            rms_res_norm_ue8m0_quant,
+        )
+
+        return rms_res_norm_ue8m0_quant(
+            hidden_states,
+            residual,
+            self.weight.data,
+            self.variance_epsilon,
+            return_bf16=return_bf16,
+        )
+
+    def forward_quantized_nvfp4(
+        self,
+        hidden_states: torch.Tensor,
+        input_global_scale: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        return_bf16: bool = False,
+        hadamard_16: Optional[bool] = None,
+    ) -> Optional[Tuple[torch.Tensor, ...]]:
+        """Fuse residual add, RMSNorm, and NVFP4 quantization; update residual in-place."""
+        from rtp_llm.models_py.kernels.cuda.fp4_kernel import (
+            is_fused_nvfp4_quant_available,
+            rms_res_norm_scaled_fp4_quant_wrapper,
+        )
+
+        if (
+            is_fused_nvfp4_quant_available is None
+            or not is_fused_nvfp4_quant_available()
+        ):
+            return None
+
+        weight = self.weight.data
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.ndim != 2
+            or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+            or hidden_states.shape[0] <= 0
+            or hidden_states.stride(1) != 1
+            or hidden_states.stride(0) % 8 != 0
+            or hidden_states.data_ptr() % 16 != 0
+        ):
+            return None
+
+        hidden_k = hidden_states.shape[1]
+        if (
+            hidden_k <= 0
+            or hidden_k > 32768
+            or hidden_k % 16 != 0
+            or not weight.is_cuda
+            or weight.device != hidden_states.device
+            or weight.dtype != hidden_states.dtype
+            or weight.shape != (hidden_k,)
+            or weight.stride(0) != 1
+            or weight.data_ptr() % 16 != 0
+        ):
+            return None
+
+        if residual is not None and (
+            not residual.is_cuda
+            or residual.device != hidden_states.device
+            or residual.dtype != hidden_states.dtype
+            or residual.shape != hidden_states.shape
+            or residual.stride(1) != 1
+            or residual.stride(0) % 8 != 0
+            or residual.data_ptr() % 16 != 0
+        ):
+            return None
+
+        if (
+            not input_global_scale.is_cuda
+            or input_global_scale.device != hidden_states.device
+            or input_global_scale.dtype != torch.float32
+            or input_global_scale.numel() != 1
+            or not input_global_scale.is_contiguous()
+        ):
+            return None
+
+        use_hadamard_16 = (
+            self.hadamard_16 if hadamard_16 is None else bool(hadamard_16)
+        )
+        y_fp4, scales, y_bf16, r_out = rms_res_norm_scaled_fp4_quant_wrapper(
+            hidden_states,
+            residual,
+            weight,
+            input_global_scale,
+            eps=self.variance_epsilon,
+            return_bf16=return_bf16,
+            hadamard_16=use_hadamard_16,
+        )
+        if return_bf16:
+            assert y_bf16 is not None
+            return y_fp4, scales, y_bf16, r_out
+        return y_fp4, scales, r_out
 
 
 class QKRMSNorm(nn.Module):
@@ -89,6 +206,12 @@ class QKRMSNorm(nn.Module):
         return output
 
 
+from rtp_llm.models_py.triton_kernels.common.qk_rmsnorm import (
+    can_use_fused_qk_rmsnorm,
+    fused_split_qk_rmsnorm,
+)
+
+
 class FusedQKRMSNorm(nn.Module):
     def __init__(
         self,
@@ -116,6 +239,8 @@ class FusedQKRMSNorm(nn.Module):
 
         assert hidden_states.dim() == 2
         m, n = hidden_states.shape
+        if m == 0:
+            return hidden_states
         qkv = hidden_states.reshape(
             m, (self.head_num + self.kv_head_num * 2), self.size_per_head
         )
@@ -128,6 +253,33 @@ class FusedQKRMSNorm(nn.Module):
             k, self.k_weight, eps=self.eps, out=k, enable_pdl=self.enable_pdl
         )
         return qkv.reshape(m, n)
+
+    def forward_split_qkv(
+        self, qkv_gate: torch.Tensor, qkv_size: int
+    ) -> torch.Tensor:
+        """Split QKV from fused qkv_gate and apply Q/K RMSNorm in a single pass."""
+        expected_qkv_size = self.q_size + 2 * self.kv_size
+        if (
+            not self.enable_pdl
+            and qkv_size == expected_qkv_size
+            and can_use_fused_qk_rmsnorm(
+                qkv_gate,
+                self.q_weight,
+                self.k_weight,
+                self.size_per_head,
+                allow_strided_rows=True,
+            )
+        ):
+            return fused_split_qk_rmsnorm(
+                qkv_gate,
+                self.q_weight,
+                self.k_weight,
+                self.head_num,
+                self.kv_head_num,
+                self.size_per_head,
+                self.eps,
+            )
+        return self.forward(qkv_gate[:, :qkv_size].contiguous())
 
 
 class AddBiasResLayerNorm(BaseAddBiasResLayerNorm):

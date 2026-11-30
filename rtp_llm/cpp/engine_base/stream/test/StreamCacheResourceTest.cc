@@ -4179,6 +4179,271 @@ TEST_F(StreamCacheResourceTest, PollAllocatorLoadCompletesOnlyAfterTransfersSett
     EXPECT_EQ(resource.allocator_load_context_, nullptr);
 }
 
+TEST_F(StreamCacheResourceTest, DecodeIncrKVBlockRetainsLinearPromptCheckpointAndInsertsOnRelease) {
+    for (const int stride : {1, 4}) {
+        SCOPED_TRACE(stride);
+        auto config                           = test::makeSimpleHybridMhaCacheConfig(4, 32, 4, DataType::TYPE_FP16, 2);
+        config.reuse_cache_tail_blocks        = 128;
+        config.linear_cache_checkpoint_stride = stride;
+        KVCacheConfig kv_cache_config;
+        kv_cache_config.enable_device_cache            = true;
+        kv_cache_config.reuse_cache_tail_blocks        = 128;
+        kv_cache_config.linear_cache_checkpoint_stride = stride;
+
+        auto cache_manager = std::make_shared<KVCacheManager>(config, /*warmup=*/false, nullptr, kv_cache_config);
+        ASSERT_TRUE(cache_manager->init());
+
+        ResourceContext resource_context;
+        resource_context.cache_manager       = cache_manager;
+        resource_context.reuse_cache         = true;
+        resource_context.enable_device_cache = true;
+        resource_context.role_type           = RoleType::PDFUSION;
+
+        ModelConfig model_config;
+        model_config.attn_config.tokens_per_block = 4;
+        model_config.max_seq_len                  = 2048;
+
+        std::vector<int32_t> prompt_tokens(21);
+        for (int32_t i = 0; i < 21; ++i) {
+            prompt_tokens[i] = i + 1;
+        }
+        auto input1             = std::make_shared<GenerateInput>();
+        input1->request_id      = 1;
+        input1->input_ids       = torch::tensor(prompt_tokens, torch::kInt32);
+        input1->generate_config = std::make_shared<GenerateConfig>();
+        input1->generate_config->num_return_sequences = 1;
+        input1->generate_config->reuse_cache          = true;
+
+        auto stream1 = std::make_shared<NormalGenerateStream>(
+            input1, model_config, RuntimeConfig{}, resource_context, nullptr);
+        stream1->generate_status_->status = StreamState::RUNNING;
+        auto& resource1                   = stream1->streamCacheResource();
+
+        ASSERT_TRUE(stream1->initKVBlock().ok());
+        ASSERT_FALSE(isNullBlockIdx(resource1.kvCache().blocks(0, "linear")[4]));
+
+        stream1->setIsContextStream(false);
+        auto* token_buf = stream1->completeTokenIdsPtr()->data(0);
+        for (int seq_len = 22; seq_len <= 44; ++seq_len) {
+            token_buf[seq_len - 1] = 1000 + seq_len;
+            stream1->setSeqLength(seq_len);
+            ASSERT_TRUE(resource1.incrKVBlock().ok()) << "seq_len=" << seq_len;
+        }
+        EXPECT_FALSE(isNullBlockIdx(resource1.kvCache().blocks(0, "linear")[4]));
+
+        stream1->generate_status_->status = StreamState::FINISHED;
+        stream1->releaseResource();
+
+        // Turn 2 shares Turn 1's 21-token prompt and diverges right after token 21 (<think> stripped).
+        std::vector<int32_t> turn2_tokens = prompt_tokens;
+        for (int32_t i = 21; i < 28; ++i) {
+            turn2_tokens.push_back(2000 + i);
+        }
+        auto input2             = std::make_shared<GenerateInput>();
+        input2->request_id      = 2;
+        input2->input_ids       = torch::tensor(turn2_tokens, torch::kInt32);
+        input2->generate_config = std::make_shared<GenerateConfig>();
+        input2->generate_config->num_return_sequences = 1;
+        input2->generate_config->reuse_cache          = true;
+
+        auto stream2 = std::make_shared<NormalGenerateStream>(
+            input2, model_config, RuntimeConfig{}, resource_context, nullptr);
+        stream2->generate_status_->status = StreamState::RUNNING;
+        ASSERT_TRUE(stream2->initKVBlock().ok());
+        EXPECT_EQ(stream2->reuseLength(), 20);
+        stream2->releaseResource();
+    }
+}
+
+TEST_F(StreamCacheResourceTest, DecodeEndFullBlockInsertedWithoutFinalIncrKVBlock) {
+    auto config                           = test::makeSimpleHybridMhaCacheConfig(4, 32, 4, DataType::TYPE_FP16, 2);
+    config.reuse_cache_tail_blocks        = 128;
+    config.linear_cache_checkpoint_stride = 4;
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.enable_device_cache            = true;
+    kv_cache_config.reuse_cache_tail_blocks        = 128;
+    kv_cache_config.linear_cache_checkpoint_stride = 4;
+
+    auto cache_manager = std::make_shared<KVCacheManager>(config, /*warmup=*/false, nullptr, kv_cache_config);
+    ASSERT_TRUE(cache_manager->init());
+
+    ResourceContext resource_context;
+    resource_context.cache_manager       = cache_manager;
+    resource_context.reuse_cache         = true;
+    resource_context.enable_device_cache = true;
+    resource_context.role_type           = RoleType::PDFUSION;
+
+    ModelConfig model_config;
+    model_config.attn_config.tokens_per_block = 4;
+    model_config.max_seq_len                  = 2048;
+
+    std::vector<int32_t> prompt_tokens{11, 12, 13};
+    auto                 input1 = std::make_shared<GenerateInput>();
+    input1->request_id          = 1;
+    input1->input_ids           = torch::tensor(prompt_tokens, torch::kInt32);
+    input1->generate_config     = std::make_shared<GenerateConfig>();
+    input1->generate_config->num_return_sequences = 1;
+    input1->generate_config->reuse_cache          = true;
+
+    auto stream1 =
+        std::make_shared<NormalGenerateStream>(input1, model_config, RuntimeConfig{}, resource_context, nullptr);
+    stream1->generate_status_->status = StreamState::RUNNING;
+    auto& resource1                   = stream1->streamCacheResource();
+
+    ASSERT_TRUE(stream1->initKVBlock().ok());
+    stream1->setIsContextStream(false);
+
+    // Lookahead allocation before crossing block 0 drops the initial partial key while cacheKeys becomes empty.
+    ASSERT_TRUE(resource1.incrKVBlock(/*seq_len_override=*/6).ok());
+    EXPECT_TRUE(resource1.cacheKeys(0).empty());
+
+    // Advance past block 0 without another incrKVBlock (as when async MTP cache snapshots skip malloc).
+    auto* token_buf = stream1->completeTokenIdsPtr()->data(0);
+    token_buf[3]    = 104;
+    token_buf[4]    = 105;
+    token_buf[5]    = 106;
+    stream1->setSeqLength(6);
+
+    stream1->generate_status_->status = StreamState::FINISHED;
+    stream1->releaseResource();
+
+    std::vector<int32_t> turn2_tokens{11, 12, 13, 104, 105, 106};
+    auto                 input2 = std::make_shared<GenerateInput>();
+    input2->request_id          = 2;
+    input2->input_ids           = torch::tensor(turn2_tokens, torch::kInt32);
+    input2->generate_config     = std::make_shared<GenerateConfig>();
+    input2->generate_config->num_return_sequences = 1;
+    input2->generate_config->reuse_cache          = true;
+
+    auto stream2 =
+        std::make_shared<NormalGenerateStream>(input2, model_config, RuntimeConfig{}, resource_context, nullptr);
+    stream2->generate_status_->status = StreamState::RUNNING;
+    ASSERT_TRUE(stream2->initKVBlock().ok());
+    EXPECT_EQ(stream2->reuseLength(), 4);
+    stream2->releaseResource();
+}
+
+TEST_F(StreamCacheResourceTest, DecodeEndExactBlockMultipleSkipsUncomputedFinalToken) {
+    auto config                           = test::makeSimpleHybridMhaCacheConfig(4, 32, 4, DataType::TYPE_FP16, 2);
+    config.reuse_cache_tail_blocks        = 128;
+    config.linear_cache_checkpoint_stride = 4;
+    KVCacheConfig kv_cache_config;
+    kv_cache_config.enable_device_cache            = true;
+    kv_cache_config.reuse_cache_tail_blocks        = 128;
+    kv_cache_config.linear_cache_checkpoint_stride = 4;
+
+    auto cache_manager = std::make_shared<KVCacheManager>(config, /*warmup=*/false, nullptr, kv_cache_config);
+    ASSERT_TRUE(cache_manager->init());
+
+    ResourceContext resource_context;
+    resource_context.cache_manager       = cache_manager;
+    resource_context.reuse_cache         = true;
+    resource_context.enable_device_cache = true;
+    resource_context.role_type           = RoleType::PDFUSION;
+
+    ModelConfig model_config;
+    model_config.attn_config.tokens_per_block = 4;
+    model_config.max_seq_len                  = 2048;
+
+    std::vector<int32_t> prompt_tokens{21, 22, 23};
+    auto                 input1 = std::make_shared<GenerateInput>();
+    input1->request_id          = 1;
+    input1->input_ids           = torch::tensor(prompt_tokens, torch::kInt32);
+    input1->generate_config     = std::make_shared<GenerateConfig>();
+    input1->generate_config->num_return_sequences = 1;
+    input1->generate_config->reuse_cache          = true;
+
+    auto stream1 =
+        std::make_shared<NormalGenerateStream>(input1, model_config, RuntimeConfig{}, resource_context, nullptr);
+    stream1->generate_status_->status = StreamState::RUNNING;
+    auto& resource1                   = stream1->streamCacheResource();
+
+    ASSERT_TRUE(stream1->initKVBlock().ok());
+    stream1->setIsContextStream(false);
+    ASSERT_TRUE(resource1.incrKVBlock(/*seq_len_override=*/6).ok());
+
+    // Final sampled token at index 3 completes length 4, but has never executed forward yet.
+    auto* token_buf = stream1->completeTokenIdsPtr()->data(0);
+    token_buf[3]    = 204;
+    stream1->setSeqLength(4);
+
+    stream1->generate_status_->status = StreamState::FINISHED;
+    stream1->releaseResource();
+
+    std::vector<int32_t> turn2_tokens{21, 22, 23, 204, 205};
+    auto                 input2 = std::make_shared<GenerateInput>();
+    input2->request_id          = 2;
+    input2->input_ids           = torch::tensor(turn2_tokens, torch::kInt32);
+    input2->generate_config     = std::make_shared<GenerateConfig>();
+    input2->generate_config->num_return_sequences = 1;
+    input2->generate_config->reuse_cache          = true;
+
+    auto stream2 =
+        std::make_shared<NormalGenerateStream>(input2, model_config, RuntimeConfig{}, resource_context, nullptr);
+    stream2->generate_status_->status = StreamState::RUNNING;
+    ASSERT_TRUE(stream2->initKVBlock().ok());
+    EXPECT_EQ(stream2->reuseLength(), 0);
+    stream2->releaseResource();
+}
+
+TEST_F(StreamCacheResourceTest, SpecUpdateSkipsSwapLinearBlocksWhenDeferredCommitEnabled) {
+    autil::EnvGuard perf_disable("PERF_TEST", "0");
+    for (const bool defer_linear_state_commit : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "defer_linear_state_commit=" << defer_linear_state_commit);
+        auto config                        = test::makeSimpleHybridMhaCacheConfig(4, 9, 4, DataType::TYPE_FP16, 2);
+        config.defer_linear_state_commit = defer_linear_state_commit;
+        ResourceContext resource_context;
+        resource_context.cache_manager = std::make_shared<KVCacheManager>(config);
+
+        ModelConfig model_config;
+        model_config.max_seq_len                  = 64;
+        model_config.vocab_size                   = 1024;
+        model_config.special_tokens.eos_token_id  = 999;
+
+        auto generate_input             = std::make_shared<GenerateInput>();
+        generate_input->input_ids       = torch::tensor(std::vector<int32_t>{1, 2, 3, 4, 5}, torch::kInt32);
+        generate_input->generate_config = std::make_shared<GenerateConfig>();
+        generate_input->generate_config->max_new_tokens = 32;
+
+        auto stream = std::make_shared<NormalGenerateStream>(
+            generate_input, model_config, RuntimeConfig{}, resource_context, nullptr);
+        auto& resource = stream->streamCacheResource();
+        resource.setNeedReleaseResource(false);
+        resource.init(1);
+        auto& batch = resource.kvCacheMutable();
+        batch.initGroups(config.topologyPtr());
+        std::string linear_tag;
+        std::string full_tag;
+        for (const auto& group : config.topology().groups()) {
+            batch.mutableBlockIds(0, group.tag).assign({10, 11, 12, 13, 14});
+            if (group.policy.group_type == CacheGroupType::LINEAR) {
+                linear_tag = group.tag;
+            } else if (group.policy.group_type == CacheGroupType::FULL) {
+                full_tag = group.tag;
+            }
+        }
+        ASSERT_FALSE(linear_tag.empty());
+        ASSERT_FALSE(full_tag.empty());
+
+        auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+        buffer->tokens = torch::zeros({1, 4}, torch::kInt32);
+        stream->setSPOutputBuffer(buffer);
+        stream->generate_status_->status.store(StreamState::RUNNING);
+
+        // cur_cached_len = 5 - 1 = 4, num_new_tokens = 3 => nxt_cached_len = 7, seq_size_per_block = 4.
+        // getFinalTokenBlockSwapIdx(4, 7, 4) = {src=3, des=1}, so baseline swaps indices 3 <-> 1.
+        auto new_tokens = torch::tensor({{6, 7, 8}}, torch::kInt32);
+        stream->specUpdate({new_tokens, 3, torch::tensor({9}, torch::kInt32), torch::Tensor(), torch::Tensor()});
+
+        EXPECT_EQ(stream->completeTokenIdsVec(0), (std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8}));
+        const BlockIndicesType expected_linear = defer_linear_state_commit ?
+                                                     BlockIndicesType{10, 11, 12, 13, 14} :
+                                                     BlockIndicesType{10, 13, 12, 11, 14};
+        EXPECT_EQ(batch.blocks(0, linear_tag), expected_linear);
+        EXPECT_EQ(batch.blocks(0, full_tag), (BlockIndicesType{10, 11, 12, 13, 14}));
+    }
+}
+
 }  // namespace rtp_llm
 
 namespace rtp_llm {

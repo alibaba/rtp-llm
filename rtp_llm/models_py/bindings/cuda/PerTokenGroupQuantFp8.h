@@ -1,3 +1,5 @@
+#include <tuple>
+
 namespace torch_ext {
 
 void per_token_group_quant_int8(at::Tensor& input,
@@ -29,4 +31,7 @@ void per_token_group_quant_fp8_v2(at::Tensor&                         input,
                                   bool                                fuse_silu_and_mul,
                                   const std::optional<torch::Tensor>& masked_m,
                                   bool                                preserve_silu_mul_rounding);
+
+std::tuple<at::Tensor, at::Tensor> fused_silu_mul_per_token_group_quant_fp8_ue8m0(const at::Tensor& gate_up,
+                                                                                  double            eps = 1e-4);
 }  // namespace torch_ext

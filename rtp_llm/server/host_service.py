@@ -93,7 +93,9 @@ class RouteSnapshot:
 
 class VipServerWrapper:
     def __init__(self, domain: str, use_local: bool = False):
-        self.cnt = 0
+        # Seed with pid so multi-process frontend workers don't all start round-robin
+        # on the same host (stagger initial index per worker).
+        self.cnt = os.getpid()
         self.use_local = use_local
         self.domain = domain
         if not self.domain:
@@ -111,7 +113,9 @@ class VipServerWrapper:
 
             self.hosts = get_host_list_by_domain(self.domain)
 
-    def get_host(self, refresh: bool = False) -> Optional[Host]:
+    def get_host(
+        self, refresh: bool = False, routing_key: Optional[int] = None
+    ) -> Optional[Host]:
         if not self.domain:
             return None
         if self.use_local:
@@ -128,6 +132,8 @@ class VipServerWrapper:
             hosts = get_hosts(self.domain)
         if not hosts:
             return None
+        if routing_key is not None:
+            return hosts[routing_key % len(hosts)]
         cur_idx = self.cnt % len(hosts)
         self.cnt += 1
         return hosts[cur_idx]
@@ -588,14 +594,24 @@ class HostService:
         return self.master_service.get_slave_addr()
 
     def get_backend_role_addrs(
-        self, role_list: List[RoleType], refresh: bool = False
+        self,
+        role_list: List[RoleType],
+        refresh: bool = False,
+        decode_routing_key: Optional[int] = None,
+        prefill_routing_key: Optional[int] = None,
     ) -> List[RoleAddr]:
         def _create_role_addr(
             role: RoleType, vip: Optional[VipServerWrapper]
         ) -> Optional[RoleAddr]:
             if vip is None:
                 return None
-            host = vip.get_host(refresh)
+            if role == RoleType.DECODE:
+                routing_key = decode_routing_key
+            elif role == RoleType.PREFILL:
+                routing_key = prefill_routing_key
+            else:
+                routing_key = None
+            host = vip.get_host(refresh, routing_key=routing_key)
             if host:
                 return RoleAddr(role=role, ip=host.ip, grpc_port=int(host.port) + 1, http_port=int(host.port))  # type: ignore
             return None

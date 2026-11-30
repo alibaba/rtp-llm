@@ -17,6 +17,32 @@ from rtp_llm.models_py.kernels.cuda.fp8_kernel import (
 )
 from rtp_llm.models_py.modules.factory.linear import LinearBase
 
+try:
+    from rtp_llm.ops.compute_ops import (
+        fused_silu_mul_per_token_group_quant_fp8_ue8m0 as _fused_silu_mul_quant_op,
+    )
+except ImportError:
+    _fused_silu_mul_quant_op = None
+
+try:
+    from rtp_llm.ops.compute_ops import (
+        splitk_bf16_reduce as _splitk_bf16_reduce_op,
+        splitk_repack_ue8m0_scales as _splitk_repack_ue8m0_scales_op,
+    )
+except ImportError:
+    _splitk_bf16_reduce_op = None
+    _splitk_repack_ue8m0_scales_op = None
+
+
+def _get_deepgemm_fp8_einsum():
+    try:
+        import deep_gemm
+
+        return getattr(deep_gemm, "fp8_einsum", None)
+    except ImportError:
+        return None
+
+
 if TYPE_CHECKING:
     from rtp_llm.ops import HWKernelConfig
 
@@ -55,7 +81,7 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             return True
         # MODELOPT_FP4 hybrid: attention/non-MoE atomic weights are FP8 per-block.
         if (
-            quant_method == "modelopt_fp4"
+            quant_method in ("modelopt_fp4", "W4A8_MXFP4")
             and getattr(quant_config, "hybrid_attn_quant_method", None)
             == "FP8_PER_BLOCK"
             and weight_scale_2 is None
@@ -287,6 +313,111 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             )
         return input_fp8, input_scales
 
+    def supports_forward_quantized_ue8m0(self, m: int, k: int) -> bool:
+        return bool(self.scale_ue8m0 and m > 0 and k == self.K)
+
+    def _select_sm103_splitk(self, M: int) -> int:
+        # Gate strictly to empirical SM103 winning (N, K, M) buckets:
+        # - K=6144, N=5120 is 0.76x-0.97x E2E across S=2..4 so keep fp8_gemm_nt.
+        # - K=17408, N=5120 beats fp8_gemm_nt across 1<=M<=72:
+        #   S=2 wins 1<=M<=16 (1.16x-1.20x), S=4 wins 32<=M<=72 (1.36x-1.39x).
+        if self.N == 5120 and self.K == 17408 and 1 <= M <= 72:
+            return 2 if M <= 16 else 4
+        return 0
+
+    def _get_splitk_weight_entry(
+        self, split_k: int
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, object]]:
+        if _splitk_repack_ue8m0_scales_op is None or _splitk_bf16_reduce_op is None:
+            return None
+        einsum_fn = _get_deepgemm_fp8_einsum()
+        if einsum_fn is None:
+            return None
+        ptrs = (self.weight.data_ptr(), self.weight_scales.data_ptr())
+        cache = getattr(self, "_splitk_weight_cache", None)
+        cache_ptrs = getattr(self, "_splitk_weight_cache_ptrs", None)
+        if cache is None or cache_ptrs != ptrs:
+            cache = {}
+            self._splitk_weight_cache = cache
+            self._splitk_weight_cache_ptrs = ptrs
+        entry = cache.get(split_k)
+        if entry is None:
+            k_slice = self.K // split_k
+            w_grp_zc = self.weight.view(self.N, split_k, k_slice).permute(1, 0, 2)
+            w_s_grp = _splitk_repack_ue8m0_scales_op(
+                self.weight_scales, split_k, self.K // 128
+            ).permute(1, 0, 2)
+            entry = (w_grp_zc, w_s_grp, einsum_fn)
+            cache[split_k] = entry
+        return entry
+
+    def _try_forward_splitk_ue8m0(
+        self,
+        input_fp8: torch.Tensor,
+        input_scales: torch.Tensor,
+        M: int,
+    ) -> Optional[torch.Tensor]:
+        split_k = self._select_sm103_splitk(M)
+        if (
+            split_k == 0
+            or not self.scale_ue8m0
+            or _splitk_repack_ue8m0_scales_op is None
+            or _splitk_bf16_reduce_op is None
+            or not has_deep_gemm()
+            or not is_deep_gemm_e8m0_used()
+        ):
+            return None
+        if not (
+            input_fp8.is_cuda
+            and input_fp8.is_contiguous()
+            and input_scales.is_cuda
+            and input_scales.dim() == 2
+            and input_scales.dtype == torch.int32
+            and input_scales.stride(0) == 1
+            and self.weight.is_cuda
+            and self.weight.dtype == torch.float8_e4m3fn
+            and self.weight.is_contiguous()
+            and self.weight_scales.is_cuda
+            and self.weight_scales.dim() == 2
+            and self.weight_scales.dtype == torch.int32
+            and self.weight_scales.stride(0) == 1
+        ):
+            return None
+
+        is_sm103 = getattr(self, "_is_sm103_splitk_device", None)
+        if is_sm103 is None:
+            is_sm103 = torch.cuda.get_device_capability(input_fp8.device) == (10, 3)
+            self._is_sm103_splitk_device = is_sm103
+        if not is_sm103:
+            return None
+
+        entry = self._get_splitk_weight_entry(split_k)
+        if entry is None:
+            return None
+        w_grp_zc, w_s_grp, einsum_fn = entry
+
+        bias_bf16: Optional[torch.Tensor] = None
+        if self.bias is not None:
+            if self.bias.dtype == torch.bfloat16 and self.bias.is_contiguous():
+                bias_bf16 = self.bias
+            else:
+                bias_bf16 = self.bias.to(torch.bfloat16).contiguous()
+
+        k_slice = self.K // split_k
+        a_ein = input_fp8.view(M, split_k, k_slice)
+        as_ein = _splitk_repack_ue8m0_scales_op(input_scales, split_k, self.K // 128)
+        d_ein = torch.empty(
+            (M, split_k, self.N), device=input_fp8.device, dtype=torch.bfloat16
+        )
+        einsum_fn(
+            "bhr,hdr->bhd",
+            (a_ein, as_ein),
+            (w_grp_zc, w_s_grp),
+            d_ein,
+            recipe=(1, 1, 128),
+        )
+        return _splitk_bf16_reduce_op(d_ein, bias_bf16)
+
     def forward_quantized(
         self,
         input_fp8: torch.Tensor,
@@ -301,6 +432,10 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             logger.error(error_msg)
             raise ValueError(error_msg)
         M, _ = self._validate_input(input_fp8)
+        if out is None:
+            splitk_out = self._try_forward_splitk_ue8m0(input_fp8, input_scales, M)
+            if splitk_out is not None:
+                return splitk_out
         output = self._prepare_output(input_fp8, M, out)
         fp8_gemm_nt(
             (input_fp8, input_scales),
@@ -339,18 +474,22 @@ class CudaFp8DeepGEMMLinear(LinearBase):
             or gate_up.dtype != torch.bfloat16
             or gate_up.dim() != 2
             or gate_up.shape[-1] != 2 * self.K
-            or self.K % 512 != 0
             or not gate_up.is_contiguous()
         ):
             return None
-        input_fp8, input_scales = sgl_per_token_group_quant_fp8(
-            gate_up,
-            group_size=128,
-            eps=1e-4,
-            column_major_scales=True,
-            scale_tma_aligned=True,
-            scale_ue8m0=True,
-            fuse_silu_and_mul=True,
-            preserve_silu_mul_rounding=True,
-        )
+        if _fused_silu_mul_quant_op is not None and self.K % 128 == 0:
+            input_fp8, input_scales = _fused_silu_mul_quant_op(gate_up, 1e-4)
+        elif self.K % 128 == 0:
+            input_fp8, input_scales = sgl_per_token_group_quant_fp8(
+                gate_up,
+                group_size=128,
+                eps=1e-4,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=True,
+                fuse_silu_and_mul=True,
+                preserve_silu_mul_rounding=True,
+            )
+        else:
+            return None
         return self.forward_quantized(input_fp8, input_scales)

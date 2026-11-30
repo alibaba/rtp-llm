@@ -87,26 +87,72 @@ __global__ void fusedStridedCopyKernel(FusedStridedCopyParams params) {
 
     const size_t nrows      = params.num_rows[copy_idx];
     const size_t rbytes     = params.row_bytes[copy_idx];
+    const size_t total_rows = (params.dst_num_rows[copy_idx] > 0) ? params.dst_num_rows[copy_idx] : nrows;
+    const size_t total_rbytes =
+        (params.dst_row_bytes[copy_idx] > 0) ? params.dst_row_bytes[copy_idx] : rbytes;
+    if (total_rows == 0 || total_rbytes == 0)
+        return;
+
     const size_t src_stride = params.src_row_stride[copy_idx];
     const size_t dst_stride = params.dst_row_stride[copy_idx];
-    const char*  src        = reinterpret_cast<const char*>(params.src[copy_idx]);
-    char*        dst        = reinterpret_cast<char*>(params.dst[copy_idx]);
+    const auto*  src        = reinterpret_cast<const uint8_t*>(params.src[copy_idx]);
+    auto*        dst        = reinterpret_cast<uint8_t*>(params.dst[copy_idx]);
 
-    const size_t total      = nrows * rbytes;
-    const size_t global_tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t stride     = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uintptr_t ptr_align =
+        (src != nullptr ? reinterpret_cast<uintptr_t>(src) : 0) | reinterpret_cast<uintptr_t>(dst);
+    const size_t dim_align = rbytes | total_rbytes | src_stride | dst_stride;
 
-    for (size_t idx = global_tid; idx < total; idx += stride) {
-        const size_t row            = idx / rbytes;
-        const size_t col            = idx % rbytes;
-        dst[row * dst_stride + col] = src[row * src_stride + col];
+    if (((ptr_align | dim_align) & 15) == 0) {
+        const size_t copy_vec  = rbytes >> 4;
+        const size_t total_vec = total_rbytes >> 4;
+        const uint4  zero4     = make_uint4(0, 0, 0, 0);
+        for (size_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
+            const size_t row_copy_vec = (row < nrows && src != nullptr) ? copy_vec : 0;
+            const auto*  src_row4     = (row_copy_vec > 0) ? reinterpret_cast<const uint4*>(src + row * src_stride) : nullptr;
+            auto*        dst_row4     = reinterpret_cast<uint4*>(dst + row * dst_stride);
+            for (size_t col = threadIdx.x; col < total_vec; col += blockDim.x) {
+                dst_row4[col] = (col < row_copy_vec) ? src_row4[col] : zero4;
+            }
+        }
+        return;
+    }
+
+    if (((ptr_align | dim_align) & 3) == 0) {
+        const size_t copy_u32  = rbytes >> 2;
+        const size_t total_u32 = total_rbytes >> 2;
+        for (size_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
+            const size_t row_copy_u32 = (row < nrows && src != nullptr) ? copy_u32 : 0;
+            const auto*  src_row4     = (row_copy_u32 > 0) ? reinterpret_cast<const uint32_t*>(src + row * src_stride) : nullptr;
+            auto*        dst_row4     = reinterpret_cast<uint32_t*>(dst + row * dst_stride);
+            for (size_t col = threadIdx.x; col < total_u32; col += blockDim.x) {
+                dst_row4[col] = (col < row_copy_u32) ? src_row4[col] : 0u;
+            }
+        }
+        return;
+    }
+
+    for (size_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
+        const size_t   row_copy_bytes = (row < nrows && src != nullptr) ? rbytes : 0;
+        const uint8_t* src_row        = (row_copy_bytes > 0) ? (src + row * src_stride) : nullptr;
+        uint8_t*       dst_row        = dst + row * dst_stride;
+        for (size_t col = threadIdx.x; col < total_rbytes; col += blockDim.x) {
+            dst_row[col] = (col < row_copy_bytes) ? src_row[col] : 0;
+        }
     }
 }
 
 void invokeFusedStridedCopy(const FusedStridedCopyParams& params, cudaStream_t stream) {
     if (params.num_copies <= 0)
         return;
-    dim3 grid(FUSED_COPY_BLOCKS_PER_TASK, params.num_copies);
+    size_t max_rows = FUSED_COPY_BLOCKS_PER_TASK;
+    for (int i = 0; i < params.num_copies; ++i) {
+        const size_t rows = (params.dst_num_rows[i] > 0) ? params.dst_num_rows[i] : params.num_rows[i];
+        if (rows > max_rows) {
+            max_rows = rows;
+        }
+    }
+    const int blocks = static_cast<int>(max_rows < 64 ? max_rows : 64);
+    dim3      grid(blocks, params.num_copies);
     fusedStridedCopyKernel<<<grid, FUSED_COPY_THREADS, 0, stream>>>(params);
 }
 

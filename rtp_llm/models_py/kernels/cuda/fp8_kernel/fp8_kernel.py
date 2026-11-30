@@ -21,6 +21,7 @@ if is_cuda():
         logging.warning("rtp_kernel is unavailable; FP8 CUTLASS MoE is disabled")
 
     from rtp_llm.ops.compute_ops import (
+        fused_silu_mul_per_token_group_quant_fp8_ue8m0,
         per_tensor_quant_fp8,
         per_token_group_quant_fp8,
         per_token_group_quant_fp8_v2,
@@ -142,15 +143,16 @@ def sgl_per_token_group_quant_fp8(
             and x.dim() == 2
             and x.dtype == torch.bfloat16
             and group_size == 128
-            and x.shape[-1] % 1024 == 0
+            and x.shape[-1] % 256 == 0
             and column_major_scales
             and scale_tma_aligned
             and scale_ue8m0
         ):
             raise ValueError(
-                "Dense SiLU quant requires BF16 [tokens, 2 * hidden], hidden divisible by 512, group 128, "
+                "Dense SiLU quant requires BF16 [tokens, 2 * hidden], hidden divisible by 128, group 128, "
                 "unmasked input, and TMA-aligned column-major UE8M0 scales"
             )
+        return fused_silu_mul_per_token_group_quant_fp8_ue8m0(x, eps)
 
     out_shape = (*x.shape[:-1], x.shape[-1] // (2 if fuse_silu_and_mul else 1))
     x_q = torch.empty(out_shape, device=x.device, dtype=fp8_dtype)

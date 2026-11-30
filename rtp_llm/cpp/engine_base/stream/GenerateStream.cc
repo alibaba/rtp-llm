@@ -156,9 +156,10 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
                              config.return_hidden_states                     ? "return_hidden_states" :
                              config.return_all_hidden_states                 ? "return_all_hidden_states" :
                              getReturnAllProbs() != ReturnAllProbsMode::NONE ? "return_all_probs" :
-                             input->custom_output_token_position >= 0        ? "custom_output" :
-                             multimodalFeaturesLength() != 0                 ? "multimodal" :
-                                                                               nullptr;
+                             input->custom_output_token_position >= 0 ? "custom_output" :
+                             (resource_context.enable_prefill_cp && multimodalFeaturesLength() != 0) ?
+                                 "prefill_cp_multimodal" :
+                                 nullptr;
         if (reason != nullptr) {
             reportEvent(
                 StreamEvents::Error, ErrorCode::INVALID_PARAMS, "chunked prefill incompatible: " + std::string(reason));
@@ -268,6 +269,31 @@ absl::Status GenerateStream::incrKVBlock() {
     RTP_LLM_PROFILE_FUNCTION();
     std::lock_guard<std::mutex> lock(*mutex_);
     return stream_cache_resource_->incrKVBlock();
+}
+
+bool GenerateStream::preReserveMtpKvBlocks(int target_seq_len, bool allow_remove_skipped_blocks) {
+    RTP_LLM_PROFILE_FUNCTION();
+    if (target_seq_len <= 0 || hasPendingAsyncBookkeeping()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (getStatus() != StreamState::RUNNING || isFakeStream() || isContextStream() || maxBatchSize() != 1
+        || hasNumBeams() || !stream_cache_resource_ || curBlocksNum() == 0) {
+        return false;
+    }
+    if (stream_cache_resource_->singleBatchNeedBlocks(target_seq_len, static_cast<int>(reserve_step_)) <= 0) {
+        return true;
+    }
+    auto status =
+        stream_cache_resource_->incrKVBlock(target_seq_len, /*preserve_inflight=*/false, allow_remove_skipped_blocks);
+    if (!status.ok()) {
+        RTP_LLM_LOG_DEBUG("preReserveMtpKvBlocks deferred to scheduler join for stream %ld target_seq_len=%d: %s",
+                          streamId(),
+                          target_seq_len,
+                          status.ToString().c_str());
+        return false;
+    }
+    return true;
 }
 
 void GenerateStream::releaseResource() {
@@ -646,6 +672,25 @@ int GenerateStream::nextChunkBoundaryToken() const {
     return complete_token_ids_->contextTokens(0, boundary_pos, 1).at(0);
 }
 
+int GenerateStream::nextChunkBoundaryTextTokenMask() const {
+    if (!generate_input_->text_tokens_mask) {
+        return 1;
+    }
+    const auto& raw_mask = generate_input_->text_tokens_mask.value();
+    if (!raw_mask.defined() || raw_mask.numel() == 0) {
+        return 1;
+    }
+    const int64_t boundary_pos = static_cast<int64_t>(prefixLength()) + static_cast<int64_t>(contextLength());
+    if (boundary_pos < 0 || boundary_pos >= raw_mask.numel()) {
+        return 1;
+    }
+    const auto mask = (raw_mask.is_cpu() && raw_mask.is_contiguous()) ? raw_mask : raw_mask.cpu().contiguous();
+    RTP_LLM_CHECK_WITH_INFO(mask.scalar_type() == torch::kInt32,
+                            "text_tokens_mask must have int32 dtype, got %s",
+                            c10::toString(mask.scalar_type()));
+    return mask.data_ptr<int>()[boundary_pos];
+}
+
 int GenerateStream::initialReuseLength() const {
     return __atomic_load_n(&initial_reuse_length_, __ATOMIC_RELAXED);
 }
@@ -806,10 +851,19 @@ vector<int> GenerateStream::textTokensMask() const {
     if (!generate_input_->text_tokens_mask) {
         return {};
     }
-    auto& mask  = generate_input_->text_tokens_mask.value();
-    auto* data  = mask.data_ptr<int>();
-    int   start = reuseLength() > 0 ? reuseLength() : 0;
-    return vector<int>(data + start, data + mask.numel());
+    const auto& raw_mask = generate_input_->text_tokens_mask.value();
+    if (!raw_mask.defined() || raw_mask.numel() == 0) {
+        return {};
+    }
+    const auto mask = (raw_mask.is_cpu() && raw_mask.is_contiguous()) ? raw_mask : raw_mask.cpu().contiguous();
+    RTP_LLM_CHECK_WITH_INFO(mask.scalar_type() == torch::kInt32,
+                            "text_tokens_mask must have int32 dtype, got %s",
+                            c10::toString(mask.scalar_type()));
+    const auto* data  = mask.data_ptr<int>();
+    const int   total = static_cast<int>(mask.numel());
+    const int   start = std::clamp(reuseLength(), 0, total);
+    const int   end   = std::min(start + std::max(contextLength(), 0), total);
+    return vector<int>(data + start, data + end);
 }
 
 torch::Tensor GenerateStream::generateContextPositionIds() {
@@ -1622,7 +1676,9 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
     if (update_info.speculative_propose_step > 0) {
         sp_iter_count_++;
         speculative_proposed_draft_tokens_ += update_info.speculative_propose_step;
-        speculative_accepted_tokens_per_pos_.resize(update_info.speculative_propose_step, 0);
+        if (speculative_accepted_tokens_per_pos_.size() < static_cast<size_t>(update_info.speculative_propose_step)) {
+            speculative_accepted_tokens_per_pos_.resize(update_info.speculative_propose_step, 0);
+        }
         const int accepted_draft_tokens =
             std::clamp(update_info.accepted_draft_tokens, 0, update_info.speculative_propose_step);
         for (int position = 0; position < accepted_draft_tokens; ++position) {
@@ -1657,8 +1713,12 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info,
         sp_output_buffer_->propose_tokens_gpu = *update_info.draft_token_gpu;
     }
 
-    // for spec-decode linear attention, we need to adjust cache blocks
-    if (accept_token_num > 1 && stream_cache_resource_) {
+    // for spec-decode linear attention, adjust cache blocks only when legacy linear groups use host swaps.
+    // When deferred GDN state commit is active, kernels write directly to canonical slot addressing.
+    const bool defer_linear_state_commit =
+        stream_cache_resource_ && stream_cache_resource_->resourceContext().cache_manager
+        && stream_cache_resource_->resourceContext().cache_manager->cacheConfig().defer_linear_state_commit;
+    if (accept_token_num > 1 && stream_cache_resource_ && !defer_linear_state_commit) {
         const auto& config   = stream_cache_resource_->resourceContext().cache_manager->cacheConfig();
         const auto& topology = config.topology();
         for (const auto& group : topology.groups()) {

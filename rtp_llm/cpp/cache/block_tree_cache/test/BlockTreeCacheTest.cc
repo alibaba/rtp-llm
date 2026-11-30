@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 #include "kmonitor/client/MetricsReporter.h"
@@ -18,6 +19,8 @@
 #include "kmonitor/client/metric/GaugeMetric.h"
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/FullPrefixInvariantScanner.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/CacheLockGuard.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/LinearGroupSet.h"
@@ -5115,6 +5118,147 @@ TEST_F(BlockTreeCacheTest, EventPublicationExcludesHostAndCancelledLoad) {
     BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*cache);
     EXPECT_TRUE(cache->logicalCacheSnapshot().block_groups.empty());
     EXPECT_TRUE(publisher->events.empty());
+}
+
+TEST_F(BlockTreeCacheTest, DeviceInsertPromotesIdleHostNodeReleasesHostBlockAndMaintainsInvariants) {
+    auto device_pool = makeStructuralDevicePool(0);
+    auto host_pool   = makeHostPool(/*payload_bytes=*/1, /*usable_count=*/4);
+    auto full        = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, nullptr);
+    BlockTreeCacheConfig config;
+    config.enable_host_cache = true;
+
+    auto cache = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full}, config);
+    ASSERT_NE(cache, nullptr);
+
+    const BlockIdxType host_source = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    ASSERT_FALSE(isNullBlockIdx(host_source));
+
+    std::vector<std::vector<GroupSetResource>> seed(2, std::vector<GroupSetResource>(1));
+    seed[0][0].device_blocks = {10};
+    seed[1][0].host_block    = host_source;
+    ASSERT_TRUE(insertGroupSetResources(*cache, {100, 200}, seed));
+    EXPECT_EQ(host_pool->usedBlocksNum(), 1u);
+    EXPECT_EQ(cache->getStats().host_heap_total_size, 1u);
+    EXPECT_EQ(cache->getStats().device_heap_total_size, 1u);
+
+    std::vector<std::vector<GroupSetResource>> device_resources(3, std::vector<GroupSetResource>(1));
+    device_resources[0][0].device_blocks = {20};
+    device_resources[1][0].device_blocks = {21};
+    device_resources[2][0].device_blocks = {22};
+    cache->insert({100, 200, 300}, device_resources, Tier::DEVICE);
+
+    EXPECT_EQ(host_pool->usedBlocksNum(), 0u);
+    EXPECT_FALSE(host_pool->isAllocated(host_source));
+    EXPECT_EQ(cache->getStats().host_heap_total_size, 0u);
+    EXPECT_EQ(cache->getStats().device_heap_total_size, 1u);
+
+    const auto path = cache->tree()->findNode({100, 200, 300});
+    ASSERT_EQ(path.size(), 3u);
+    EXPECT_EQ(path[0]->group_set_resources[0].device_blocks, (BlockIndicesType{10}));
+    EXPECT_EQ(path[1]->group_set_resources[0].device_blocks, (BlockIndicesType{21}));
+    EXPECT_EQ(path[1]->group_set_resources[0].getTopTier(), Tier::DEVICE);
+    EXPECT_EQ(path[1]->group_set_resources[0].host_block, NULL_BLOCK_IDX);
+    EXPECT_EQ(path[2]->group_set_resources[0].device_blocks, (BlockIndicesType{22}));
+
+    std::vector<FullViolationDetail> violations;
+    {
+        std::lock_guard<std::mutex> lock(cache->mutex_);
+        cache->tree()->visitNodeRangeLocked(
+            0, cache->tree()->size(), cache->tree()->size() + 1, [&](const TreeNode& node) {
+                detectNodeViolations(*cache->tree(), node, violations);
+            });
+    }
+    EXPECT_TRUE(violations.empty());
+
+    BlockTreeMatchResult match = cache->match({100, 200, 300});
+    EXPECT_EQ(match.matched_device_blocks, 3u);
+    EXPECT_EQ(cache->matchedBlocksForGroup("group0", match.matched_device_resources), (BlockIndicesType{10, 21, 22}));
+    releaseRequestRefsForTest(*cache, match.matched_device_resources);
+}
+
+TEST_F(BlockTreeCacheTest, DeviceKeySnapshotExcludesHostAndDiskOnlyKeys) {
+    const BlockTreeKeySnapshot empty = cache_->getDeviceKeySnapshot();
+    EXPECT_EQ(empty.version, -1);
+    EXPECT_TRUE(empty.keys.empty());
+
+    auto device_pool = makeStructuralDevicePool(0);
+    auto host_pool   = makeHostPool(/*payload_bytes=*/1, /*usable_count=*/4);
+    auto disk_pool   = makeDiskPool(/*payload_bytes=*/1, /*usable_count=*/4, std::make_unique<MemoryDiskBlockIO>());
+    auto full = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{device_pool}, host_pool, disk_pool);
+    BlockTreeCacheConfig config;
+    config.enable_device_cache = true;
+    config.enable_host_cache   = true;
+    config.enable_disk_cache   = true;
+
+    auto cache = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full}, config);
+    ASSERT_NE(cache, nullptr);
+
+    const BlockIdxType host_only_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType disk_only_block = full->allocateSingleBlock(Tier::DISK, BlockTreeRefType::CACHE);
+    ASSERT_FALSE(isNullBlockIdx(host_only_block));
+    ASSERT_FALSE(isNullBlockIdx(disk_only_block));
+
+    // Seed mixed tiers: 100 on DEVICE, 200 on HOST only, 300 on DISK only.
+    std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(1));
+    resources[0][0].device_blocks = {10};
+    resources[1][0].host_block    = host_only_block;
+    resources[2][0].disk_block    = disk_only_block;
+    ASSERT_TRUE(insertGroupSetResources(*cache, {100, 200, 300}, resources));
+
+    const BlockTreeKeySnapshot all_snap = cache->getKeySnapshot();
+    EXPECT_EQ(all_snap.keys, (CacheKeysType{100, 200, 300}));
+
+    const BlockTreeKeySnapshot dev_snap = cache->getDeviceKeySnapshot();
+    EXPECT_GT(dev_snap.version, empty.version);
+    EXPECT_EQ(dev_snap.keys, (CacheKeysType{100}));
+    EXPECT_TRUE(cache->getDeviceKeySnapshot(dev_snap.version).keys.empty());
+    EXPECT_EQ(cache->getDeviceKeySnapshot(-1).keys, (CacheKeysType{100}));
+
+    // Promoting 200 from HOST to DEVICE updates the device snapshot & bumps version.
+    std::vector<std::vector<GroupSetResource>> promote_resources(2, std::vector<GroupSetResource>(1));
+    promote_resources[0][0].device_blocks = {10};
+    promote_resources[1][0].device_blocks = {11};
+    cache->insert({100, 200}, promote_resources, Tier::DEVICE);
+
+    const BlockTreeKeySnapshot promoted_snap = cache->getDeviceKeySnapshot(dev_snap.version);
+    EXPECT_GT(promoted_snap.version, dev_snap.version);
+    EXPECT_EQ(std::unordered_set<CacheKeyType>(promoted_snap.keys.begin(), promoted_snap.keys.end()),
+              (std::unordered_set<CacheKeyType>{100, 200}));
+}
+
+TEST(BlockTreeCacheFinalizationTest, DeviceKeySnapshotInvalidatesAfterEvictionToHost) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+
+    FullSWAEnvironmentOptions options;
+    options.path_length          = 3;
+    options.usable_device_blocks = 8;
+    options.usable_host_blocks   = 8;
+    options.enable_disk          = false;
+    auto environment             = FullSWAEnvironment::create(options);
+    ASSERT_NE(environment, nullptr);
+    ASSERT_NE(environment->cache, nullptr);
+
+    environment->insertRequestPath();
+    environment->releaseRequestRefs();
+    ASSERT_TRUE(environment->allResourcesAtTier(Tier::DEVICE));
+
+    const BlockTreeKeySnapshot initial_device = environment->cache->getDeviceKeySnapshot();
+    EXPECT_EQ(initial_device.keys.size(), environment->keys.size());
+    EXPECT_EQ(std::unordered_set<CacheKeyType>(initial_device.keys.begin(), initial_device.keys.end()),
+              std::unordered_set<CacheKeyType>(environment->keys.begin(), environment->keys.end()));
+
+    // Evict every node from Tier::DEVICE -> Tier::HOST; keys remain in BlockTree on HOST only.
+    environment->evictAll(Tier::DEVICE);
+    BlockTreeCacheTestPeer::waitForTaskPoolIdleForTest(*environment->cache);
+    ASSERT_TRUE(environment->allResourcesAtTier(Tier::HOST));
+
+    EXPECT_EQ(environment->cache->getKeySnapshot().keys.size(), environment->keys.size());
+    const BlockTreeKeySnapshot after_evict = environment->cache->getDeviceKeySnapshot(initial_device.version);
+    EXPECT_GT(after_evict.version, initial_device.version);
+    EXPECT_TRUE(after_evict.keys.empty());
+    EXPECT_TRUE(environment->cache->getDeviceKeySnapshot(after_evict.version).keys.empty());
 }
 
 }  // namespace

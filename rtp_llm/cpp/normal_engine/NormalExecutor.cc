@@ -12,6 +12,9 @@
 #include <string>
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#if USING_CUDA && defined(ENABLE_FP8)
+#include <cuda_runtime.h>
+#endif
 #include "rtp_llm/cpp/models/ModelInputsLogger.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/PyWrappedModel.h"
@@ -55,6 +58,178 @@ void holdSamplerInputHostBuffers(TensorHolder& holder, const SamplerInputs& inpu
 
 NormalExecutor::ModelFactory NormalExecutor::test_model_factory = nullptr;
 
+std::shared_ptr<const DenseWeights> maybeQuantizeLmHeadRowwiseFp8(const std::shared_ptr<const DenseWeights>& lm_head) {
+#if USING_CUDA && defined(ENABLE_FP8)
+    if (lm_head == nullptr || !lm_head->kernel.defined() || !lm_head->kernel.is_cuda()
+        || lm_head->kernel.dim() != 2 || lm_head->kernel.scalar_type() != torch::kBFloat16
+        || lm_head->scales.defined() || lm_head->kernel.size(0) <= 0 || lm_head->kernel.size(1) <= 0
+        || lm_head->kernel.size(0) % 16 != 0 || lm_head->kernel.size(1) % 16 != 0) {
+        return lm_head;
+    }
+
+    c10::NoGradGuard  no_grad;
+    const int64_t     rows       = lm_head->kernel.size(0);
+    const int64_t     cols       = lm_head->kernel.size(1);
+    constexpr int64_t kChunkRows = 8192;
+    auto              w_fp8    = torch::empty({rows, cols}, lm_head->kernel.options().dtype(torch::kFloat8_e4m3fn));
+    auto              w_scales = torch::empty({1, rows}, lm_head->kernel.options().dtype(torch::kFloat32));
+    for (int64_t start = 0; start < rows; start += kChunkRows) {
+        const int64_t len       = std::min(kChunkRows, rows - start);
+        auto          chunk_f32 = lm_head->kernel.narrow(0, start, len).to(torch::kFloat32);
+        auto          row_scale = chunk_f32.abs().amax(1, /*keepdim=*/true).clamp_min(1e-8f) / 448.0f;
+        w_fp8.narrow(0, start, len).copy_((chunk_f32 / row_scale).clamp(-448.0f, 448.0f).to(torch::kFloat8_e4m3fn));
+        w_scales.narrow(1, start, len).copy_(row_scale.t());
+    }
+
+    auto quantized    = std::make_shared<DenseWeights>();
+    quantized->kernel = std::move(w_fp8);
+    quantized->bias   = lm_head->bias;
+    quantized->scales = std::move(w_scales);
+    quantized->zeros  = lm_head->zeros;
+    return quantized;
+#else
+    return lm_head;
+#endif
+}
+
+std::shared_ptr<const DenseWeights>
+maybeQuantizeLmHeadBlockwiseUe8m0Fp8(const std::shared_ptr<const DenseWeights>& lm_head) {
+#if USING_CUDA && defined(ENABLE_FP8)
+    if (lm_head == nullptr || !lm_head->kernel.defined() || !lm_head->kernel.is_cuda()
+        || lm_head->kernel.dim() != 2 || lm_head->kernel.scalar_type() != torch::kBFloat16
+        || lm_head->scales.defined() || lm_head->kernel.size(0) <= 0 || lm_head->kernel.size(1) <= 0
+        || lm_head->kernel.size(0) % 128 != 0 || lm_head->kernel.size(1) % 128 != 0 || !Py_IsInitialized()) {
+        return lm_head;
+    }
+
+    try {
+        c10::NoGradGuard             no_grad;
+        pybind11::gil_scoped_acquire gil;
+        auto dg_mod = pybind11::module_::import("rtp_llm.models_py.kernels.cuda.deepgemm_wrapper");
+        const bool dg_ready = dg_mod.attr("has_deep_gemm")().cast<bool>()
+                              && dg_mod.attr("is_deep_gemm_e8m0_used")().cast<bool>();
+        if (!dg_ready) {
+            return lm_head;
+        }
+        auto fp8_mod = pybind11::module_::import("rtp_llm.models_py.kernels.cuda.fp8_kernel");
+        auto pair    = fp8_mod.attr("quant_weight_ue8m0_packed")(lm_head->kernel).cast<pybind11::tuple>();
+        if (pair.size() != 2) {
+            return lm_head;
+        }
+        auto w_fp8    = pair[0].cast<torch::Tensor>();
+        auto w_scales = pair[1].cast<torch::Tensor>();
+        if (!w_fp8.defined() || !w_scales.defined() || w_fp8.scalar_type() != torch::kFloat8_e4m3fn
+            || w_scales.scalar_type() != torch::kInt32 || w_scales.dim() != 2
+            || w_scales.size(0) != lm_head->kernel.size(0)
+            || w_scales.size(1) != (lm_head->kernel.size(1) + 511) / 512) {
+            return lm_head;
+        }
+        auto quantized    = std::make_shared<DenseWeights>();
+        quantized->kernel = std::move(w_fp8);
+        quantized->bias   = lm_head->bias;
+        quantized->scales = std::move(w_scales);
+        quantized->zeros  = lm_head->zeros;
+        return quantized;
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_WARNING(
+            "[target model] 128x128 UE8M0 FP8 lm_head quantization skipped (%s), falling back to rowwise FP8",
+            e.what());
+        return lm_head;
+    }
+#else
+    return lm_head;
+#endif
+}
+
+std::shared_ptr<const DenseWeights>
+maybeQuantizeLmHeadBlockwiseFp32Fp8(const std::shared_ptr<const DenseWeights>& lm_head) {
+#if USING_CUDA && defined(ENABLE_FP8)
+    if (lm_head == nullptr || !lm_head->kernel.defined() || !lm_head->kernel.is_cuda()
+        || lm_head->kernel.dim() != 2 || lm_head->kernel.scalar_type() != torch::kBFloat16
+        || lm_head->scales.defined() || lm_head->kernel.size(0) <= 0 || lm_head->kernel.size(1) <= 0
+        || lm_head->kernel.size(0) % 128 != 0 || lm_head->kernel.size(1) % 128 != 0 || !Py_IsInitialized()) {
+        return lm_head;
+    }
+
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, lm_head->kernel.device().index()) != cudaSuccess
+        || prop.major != 9 || prop.minor != 0) {
+        return lm_head;
+    }
+
+    try {
+        {
+            pybind11::gil_scoped_acquire gil;
+            auto dg_mod = pybind11::module_::import("rtp_llm.models_py.kernels.cuda.deepgemm_wrapper");
+            if (!dg_mod.attr("has_deep_gemm")().cast<bool>() || dg_mod.attr("is_deep_gemm_e8m0_used")().cast<bool>()) {
+                return lm_head;
+            }
+        }
+        c10::NoGradGuard  no_grad;
+        const int64_t     rows       = lm_head->kernel.size(0);
+        const int64_t     cols       = lm_head->kernel.size(1);
+        const int64_t     scale_rows = rows / 128;
+        const int64_t     scale_cols = cols / 128;
+        constexpr int64_t kChunkRows = 8192;
+        auto w_fp8    = torch::empty({rows, cols}, lm_head->kernel.options().dtype(torch::kFloat8_e4m3fn));
+        auto w_scales = torch::empty({scale_rows, scale_cols}, lm_head->kernel.options().dtype(torch::kFloat32));
+        for (int64_t start = 0; start < rows; start += kChunkRows) {
+            const int64_t len       = std::min(kChunkRows, rows - start);
+            const int64_t blk_rows  = len / 128;
+            auto          chunk_f32 = lm_head->kernel.narrow(0, start, len)
+                                 .to(torch::kFloat32)
+                                 .reshape({blk_rows, 128, scale_cols, 128});
+            auto blk_scale = chunk_f32.abs().amax(3, /*keepdim=*/true).amax(1, /*keepdim=*/true).clamp_min(1e-8f) / 448.0f;
+            w_fp8.narrow(0, start, len)
+                .copy_((chunk_f32 / blk_scale).clamp(-448.0f, 448.0f).to(torch::kFloat8_e4m3fn).reshape({len, cols}));
+            w_scales.narrow(0, start / 128, blk_rows).copy_(blk_scale.squeeze(3).squeeze(1));
+        }
+
+        auto quantized    = std::make_shared<DenseWeights>();
+        quantized->kernel = std::move(w_fp8);
+        quantized->bias   = lm_head->bias;
+        quantized->scales = std::move(w_scales);
+        quantized->zeros  = lm_head->zeros;
+        return quantized;
+    } catch (const std::exception& e) {
+        RTP_LLM_LOG_WARNING(
+            "[lm_head] SM90 128x128 FP32-scale FP8 quantization skipped (%s), falling back to rowwise FP8",
+            e.what());
+        return lm_head;
+    }
+#else
+    return lm_head;
+#endif
+}
+
+Weights maybeQuantizeTargetLmHeadWeightsRowwiseFp8(const Weights&     weights,
+                                                   const ModelConfig& model_config,
+                                                   RoleType           role_type,
+                                                   bool               is_propose) {
+    Weights target_weights = weights;
+    if (!is_propose && model_config.quantize_lm_head_fp8 && !model_config.enable_fp32_lm_head
+        && role_type != RoleType::PREFILL) {
+        const auto orig_lm_head = target_weights.lm_head;
+        auto       quantized    = maybeQuantizeLmHeadBlockwiseUe8m0Fp8(orig_lm_head);
+        if (quantized != orig_lm_head) {
+            target_weights.lm_head = std::move(quantized);
+            RTP_LLM_LOG_INFO("[target model] quantized target lm_head to 128x128 UE8M0 DeepGEMM FP8");
+        } else {
+            quantized = maybeQuantizeLmHeadBlockwiseFp32Fp8(orig_lm_head);
+            if (quantized != orig_lm_head) {
+                target_weights.lm_head = std::move(quantized);
+                RTP_LLM_LOG_INFO("[target model] quantized target lm_head to 128x128 FP32-scale FP8");
+            } else {
+                target_weights.lm_head = maybeQuantizeLmHeadRowwiseFp8(orig_lm_head);
+                if (target_weights.lm_head != orig_lm_head) {
+                    RTP_LLM_LOG_INFO("[target model] quantized target lm_head to rowwise FP8");
+                }
+            }
+        }
+    }
+    return target_weights;
+}
+
 NormalExecutor::~NormalExecutor() {
     cudaProfilerEnd();
 }
@@ -84,7 +259,11 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     profile_step_start_(std::move(profile_step_start)),
     profile_step_finish_(std::move(profile_step_finish)),
     dispatch_runner_(cuda_graph::graphGetStreamFromPool(true)) {
-    has_engram_        = !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
+    has_engram_ = !params.model_config_.attn_config.v41_kv_source_layer_ids.empty();
+    need_cal_position_id_ =
+        (static_cast<PositionIdsStyle>(params.model_config_.mm_model_config.mm_position_ids_style)
+         != PositionIdsStyle::DEFAULT)
+        || params.model_config_.has_positional_encoding;
     enable_detail_log_ = params.profiling_debug_logging_config.enable_detail_log;
     // Defensively clamp values arriving outside the arg parser (direct C++
     // construction or older pickles use the config default).
@@ -157,7 +336,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     sampler_.reset(new Sampler(SamplerInitParams{initial_sampler_batch_size, false}));
 
     GptModelInitParams model_init_params(
-        {params.gpt_weights,
+        {maybeQuantizeTargetLmHeadWeightsRowwiseFp8(params.gpt_weights, params.model_config_, role_type_, is_propose_),
          genModelDescription(params.model_config_, params.parallelism_config, params.eplb_config, params.moe_config),
          cache_manager ?
              std::make_optional(is_propose_ ? cache_manager->getMTPModuleGroupedCacheLayerLayout(propose_model_index_) :
@@ -176,6 +355,7 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
          is_propose_ ? std::make_optional(propose_model_index_) : std::nullopt,
          params.model_config_.hc_mult});
     model_init_params.owns_py_model                  = !warm_up_ && !accuracy_check_mode_;
+    model_init_params.enable_distributed_argmax      = false;
     model_init_params.metrics_reporter               = metrics_reporter_;
     model_init_params.hidden_state_capture_layer_ids = selectHiddenStateCaptureLayerIds(
         is_propose_ ? HiddenStateCaptureModelRole::DRAFT : HiddenStateCaptureModelRole::TARGET,
@@ -215,6 +395,12 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
         RTP_LLM_CHECK_WITH_INFO(std::max(real_width, fake_width) <= std::numeric_limits<int64_t>::max(),
                                 "CUDA graph kernel block table width exceeds int64 range");
         model_init_params.kernel_block_table_width = std::max(real_width, fake_width);
+        model_init_params.decode_capture_buckets =
+            CudaGraphRunner::computeDecodeCaptureBuckets(topology,
+                                                         params.hw_kernel_config.decode_capture_seq_len_buckets,
+                                                         max_seq_len,
+                                                         max_reserved_step,
+                                                         fake_count);
     }
 #endif
 
@@ -862,11 +1048,14 @@ void NormalExecutor::publishNormalDeviceState(const StreamGroups& stream_groups,
                 // The first publication (including PD admission) owns stable
                 // host history. Later rounds use the immutable GPU tail.
                 auto                 history = stream->completeTokenIdsVec(0);
-                std::vector<int32_t> tail(3, -1);
+                auto                 tail_host = torch::full(
+                    {1, 3}, -1, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+                auto* tail_ptr = tail_host.data_ptr<int32_t>();
                 for (int lag = 0; lag < 3 && lag < static_cast<int>(history.size()); ++lag) {
-                    tail[lag] = history[history.size() - 1 - lag];
+                    tail_ptr[lag] = history[history.size() - 1 - lag];
                 }
-                previous = torch::tensor(tail, cuda_i32).reshape({1, 3});
+                buffer_holder_.hold_host(tail_host);
+                previous = tail_host.to(cuda_i32, /*non_blocking=*/true);
             }
             state.engram_token_window_gpu =
                 torch::cat({state.last_sample_token_gpu.reshape({1, 1}), previous.narrow(1, 0, 3)}, 1);

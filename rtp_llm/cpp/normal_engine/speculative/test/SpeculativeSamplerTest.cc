@@ -1,7 +1,6 @@
 #include "rtp_llm/cpp/normal_engine/speculative/SpeculativeSampler.h"
 
 #include <limits>
-
 #include <gtest/gtest.h>
 #include <torch/all.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
@@ -36,6 +35,58 @@ TEST(FastTopKSamplerTest, TopKGreaterThanOneReturnsTopKIndices) {
     // softmax preserves ordering: indices 2 (5.0) then 3 (3.0).
     EXPECT_EQ(out.token_ids[0][0].item<int64_t>(), 2);
     EXPECT_EQ(out.token_ids[0][1].item<int64_t>(), 3);
+}
+
+TEST(FastTopKSamplerTest, PointMassModeSkipsAllProbsAndMatchesTorchArgmax) {
+    FastTopKSampler sampler(torch::Tensor(), /*materialize_all_probs=*/false);
+    const auto      cuda_dev = torch::kCUDA;
+
+    for (const auto dtype : {torch::kBFloat16, torch::kHalf, torch::kFloat32}) {
+        for (const int64_t rows : {0, 1, 5, 26}) {
+            for (const int64_t vocab : {7, 64, 4095, 4096, 4097, 62080}) {
+                SCOPED_TRACE(testing::Message() << "dtype=" << dtype << " rows=" << rows << " vocab=" << vocab);
+                auto logits = torch::randn({rows, vocab}, torch::TensorOptions().dtype(dtype).device(cuda_dev));
+                if (rows > 0 && vocab >= 7) {
+                    // Explicit tie-break and tail checks in row 0.
+                    logits[0][2]         = 50.0f;
+                    logits[0][5]         = 50.0f;
+                    logits[0][vocab - 1] = (rows % 2 == 1) ? 100.0f : 10.0f;
+                }
+                auto out = sampler.forward(logits, 1);
+                EXPECT_FALSE(out.all_probs.defined());
+                EXPECT_TRUE(out.token_ids_are_point_mass);
+                EXPECT_EQ(out.token_ids.scalar_type(), torch::kInt32);
+                EXPECT_TRUE(out.token_ids.is_cuda());
+                EXPECT_EQ(out.token_ids.sizes(), (torch::IntArrayRef{rows, 1}));
+                if (rows > 0) {
+                    auto expected = torch::argmax(logits, -1, true).to(torch::kInt32);
+                    EXPECT_TRUE(torch::equal(out.token_ids, expected));
+                }
+            }
+        }
+    }
+
+    // All -inf and all-negative rows must match torch::argmax.
+    auto all_ninf = torch::full({2, 8192}, -std::numeric_limits<float>::infinity(), torch::TensorOptions().dtype(torch::kBFloat16).device(cuda_dev));
+    auto ninf_out = sampler.forward(all_ninf, 1);
+    EXPECT_TRUE(torch::equal(ninf_out.token_ids.cpu(), torch::zeros({2, 1}, torch::kInt32)));
+
+    auto all_neg = torch::tensor({{-5.0f, -2.0f, -8.0f, -2.0f, -9.0f, -3.0f, -4.0f},
+                                  {-10.0f, -9.0f, -8.0f, -7.0f, -6.0f, -5.0f, -1.5f}},
+                                 torch::TensorOptions().dtype(torch::kBFloat16).device(cuda_dev));
+    auto neg_out = sampler.forward(all_neg, 1);
+    EXPECT_TRUE(torch::equal(neg_out.token_ids.cpu(), torch::tensor({{1}, {6}}, torch::kInt32)));
+
+    // Draft-to-target mapping works natively on CUDA int32 token_ids.
+    auto            d2t = torch::tensor({100, 200, 300, 400}, torch::TensorOptions().dtype(torch::kInt64).device(cuda_dev));
+    FastTopKSampler mapped_sampler(d2t, /*materialize_all_probs=*/false);
+    auto            mapped_logits = torch::tensor({{1.0f, 9.0f, 3.0f, 2.0f}, {5.0f, 5.0f, 2.0f, 1.0f}},
+                                                  torch::TensorOptions().dtype(torch::kBFloat16).device(cuda_dev));
+    auto            mapped_out    = mapped_sampler.forward(mapped_logits, 1);
+    EXPECT_FALSE(mapped_out.all_probs.defined());
+    EXPECT_TRUE(mapped_out.token_ids_are_point_mass);
+    EXPECT_EQ(mapped_out.token_ids.scalar_type(), torch::kInt32);
+    EXPECT_TRUE(torch::equal(mapped_out.token_ids.cpu(), torch::tensor({{200}, {100}}, torch::kInt32)));
 }
 
 TEST(ExecRejectionSamplingTest, FixedCandidatesUseTargetAcceptanceAndResidualDistribution) {
@@ -342,6 +393,216 @@ TEST(FastTopKSamplerTest, ReturnsInt32MappedTokensWithoutChangingProbabilities) 
     EXPECT_TRUE(torch::equal(out.all_probs, torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}})));
 }
 
+TEST(SpeculativeSamplerTest, ReusesDoSampleAndUniformBuffersAcrossGreedyStochasticAndMixedBatches) {
+    const auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    SpeculativeSampler sampler({}, 2);
+
+    auto run_step = [&](std::initializer_list<bool> do_sample_vals, bool force_all) {
+        const int64_t           batch = static_cast<int64_t>(do_sample_vals.size());
+        SpeculativeSamplingParams params;
+        params.do_sample    = torch::empty({batch}, torch::kBool);
+        params.force_accept = torch::full({batch}, force_all, torch::kBool);
+        int64_t idx         = 0;
+        for (bool v : do_sample_vals) {
+            params.do_sample.data_ptr<bool>()[idx++] = v;
+            auto gen                                 = torch::make_generator<at::CUDAGeneratorImpl>();
+            gen.set_current_seed(42 + idx);
+            params.generators.push_back(gen);
+        }
+        SamplerOutput draft;
+        draft.token_ids                = torch::tensor({1, 2}, i32).reshape({1, 2}).repeat({batch, 1});
+        draft.token_ids_are_point_mass = true;
+        SamplerOutput target;
+        target.all_probs = torch::tensor({.1f, .6f, .2f, .1f}, f32).reshape({1, 1, 4}).repeat({batch, 3, 1});
+        target.token_ids =
+            torch::tensor({1, 3, 2}, i32).reshape({1, 3, 1}).repeat({batch, 1, 1}).reshape({batch * 3, 1});
+        return sampler.forward(params, draft, target);
+    };
+
+    // 1. All-greedy batch=2: accepts token 0 (1==1), rejects token 1 (3!=2) -> accept_len = 2, tokens = {1, 3, 0}.
+    auto greedy_out = run_step({false, false}, false);
+    EXPECT_TRUE(torch::equal(greedy_out.accept_len.cpu(), torch::tensor({2, 2}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(greedy_out.accept_tokens.cpu(), torch::tensor({{1, 3, 0}, {1, 3, 0}}, torch::kInt32)));
+
+    // 2. Grow to all-stochastic batch=3, then shrink to mixed batch=2, then all-force batch=2.
+    auto stoch_out = run_step({true, true, true}, false);
+    EXPECT_EQ(stoch_out.accept_len.sizes(), (torch::IntArrayRef{3}));
+    auto mixed_out = run_step({false, true}, false);
+    EXPECT_EQ(mixed_out.accept_len[0].item<int32_t>(), 2);
+    auto forced_out = run_step({false, false}, true);
+    EXPECT_TRUE(torch::equal(forced_out.accept_len.cpu(), torch::tensor({3, 3}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(forced_out.accept_tokens.cpu(), torch::tensor({{1, 2, 2}, {1, 2, 2}}, torch::kInt32)));
+}
+
+TEST(SpeculativeSamplerTest, ForwardGreedyDirectMatchesBatchSampleAcrossShapesAndForceAccept) {
+    const auto i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto f32 = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    torch::manual_seed(2026);
+
+    for (const int64_t batch : {1, 2, 4, 7, 12}) {
+        for (const int64_t gamma : {1, 2, 4, 8, 12}) {
+            constexpr int64_t vocab = 64;
+            SpeculativeSampler sampler({}, static_cast<size_t>(gamma));
+            SpeculativeSampler reference({}, static_cast<size_t>(gamma));
+
+            auto logits = torch::randn({batch * (gamma + 1), vocab}, f32);
+            FastTopKSampler fast_argmax(torch::Tensor(), /*materialize_all_probs=*/false);
+            auto target_ids = fast_argmax.forward(logits, 1).token_ids;
+
+            auto draft_ids = torch::randint(0, vocab, {batch, gamma}, i32);
+            if (batch >= 1) {
+                // Guarantee row 0 exercises full acceptance + bonus token path.
+                draft_ids[0].copy_(target_ids.reshape({batch, gamma + 1})[0].narrow(0, 0, gamma));
+            }
+            if (batch >= 2 && gamma >= 2) {
+                // Guarantee row 1 accepts a strict prefix and rejects mid-sequence.
+                draft_ids[1].copy_(target_ids.reshape({batch, gamma + 1})[1].narrow(0, 0, gamma));
+                draft_ids[1][gamma - 1] = (draft_ids[1][gamma - 1] + 1) % vocab;
+            }
+            if (batch >= 3) {
+                // Guarantee row 2 mismatches immediately at column 0.
+                draft_ids[2][0] = (target_ids.reshape({batch, gamma + 1})[2][0] + 1) % vocab;
+            }
+
+            // Build reference rejection sampling inputs with one-hot point-mass probs.
+            SamplerOutput ref_draft;
+            ref_draft.token_ids                = draft_ids;
+            ref_draft.token_ids_are_point_mass = true;
+
+            SamplerOutput ref_target;
+            ref_target.token_ids = target_ids;
+            ref_target.all_probs = torch::zeros({batch * (gamma + 1), vocab}, f32);
+            ref_target.all_probs.scatter_(1, target_ids.to(torch::kLong), 1.0f);
+            ref_target.all_probs = ref_target.all_probs.reshape({batch, gamma + 1, vocab});
+
+            for (int force_mode : {0, 1, 2}) {
+                SpeculativeSamplingParams params;
+                params.do_sample = torch::zeros({batch}, torch::kBool);
+                if (force_mode == 0) {
+                    params.force_accept = torch::zeros({batch}, torch::kBool);
+                } else if (force_mode == 1) {
+                    params.force_accept = torch::ones({batch}, torch::kBool);
+                } else {
+                    params.force_accept = torch::zeros({batch}, torch::kBool);
+                    params.force_accept.data_ptr<bool>()[batch - 1] = true;
+                }
+
+                SCOPED_TRACE(testing::Message()
+                             << "batch=" << batch << " gamma=" << gamma << " force_mode=" << force_mode);
+                const auto actual   = sampler.forwardGreedyDirect(params, draft_ids, target_ids);
+                const auto expected = reference.forward(params, ref_draft, ref_target);
+                EXPECT_EQ(actual.accept_len.scalar_type(), torch::kInt32);
+                EXPECT_EQ(actual.accept_tokens.scalar_type(), torch::kInt32);
+                EXPECT_TRUE(torch::equal(actual.accept_len.cpu(), expected.accept_len.cpu()));
+                EXPECT_TRUE(torch::equal(actual.accept_tokens.cpu(), expected.accept_tokens.cpu()));
+            }
+        }
+    }
+
+    // Verify padding-safe negative clamping when negative target/draft tokens appear.
+    SpeculativeSampler        clamp_sampler({}, 2);
+    SpeculativeSamplingParams clamp_params;
+    clamp_params.do_sample    = torch::zeros({1}, torch::kBool);
+    clamp_params.force_accept = torch::zeros({1}, torch::kBool);
+    auto neg_draft            = torch::tensor({{5, 6}}, i32);
+    auto neg_target           = torch::tensor({{-1}, {7}, {8}}, i32);
+    auto neg_out              = clamp_sampler.forwardGreedyDirect(clamp_params, neg_draft, neg_target);
+    EXPECT_TRUE(torch::equal(neg_out.accept_len.cpu(), torch::tensor({1}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(neg_out.accept_tokens.cpu(), torch::tensor({{0, 0, 0}}, torch::kInt32)));
+
+    // Verify matching negative tokens clamp output to 0 while counting as a match,
+    // and multi-column target_token_ids reads the trailing column (stride - 1).
+    auto neg_match_draft  = torch::tensor({{-1, 6}}, i32);
+    auto neg_match_target = torch::tensor({{-1}, {7}, {8}}, i32);
+    auto neg_match_out    = clamp_sampler.forwardGreedyDirect(clamp_params, neg_match_draft, neg_match_target);
+    EXPECT_TRUE(torch::equal(neg_match_out.accept_len.cpu(), torch::tensor({2}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(neg_match_out.accept_tokens.cpu(), torch::tensor({{0, 7, 0}}, torch::kInt32)));
+
+    auto strided_draft  = torch::tensor({{5, 9}}, i32);
+    auto strided_target = torch::tensor({{10, 20, 5}, {11, 21, 9}, {12, 22, 4}}, i32);
+    auto strided_out    = clamp_sampler.forwardGreedyDirect(clamp_params, strided_draft, strided_target);
+    EXPECT_TRUE(torch::equal(strided_out.accept_len.cpu(), torch::tensor({3}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(strided_out.accept_tokens.cpu(), torch::tensor({{5, 9, 4}}, torch::kInt32)));
+}
+
+TEST(SpeculativeSamplerTest, EffectiveProposeStepOverridesConstructedProposeStep) {
+    const auto        i32   = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    const auto        f32   = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
+    constexpr int64_t vocab = 16;
+    SpeculativeSampler sampler({}, /*propose_step=*/8);
+
+    // Step 1: Shrink active step to 4 (< constructed 8), mixing greedy, stochastic, and force_accept.
+    {
+        const int64_t             batch = 3;
+        const size_t              k     = 4;
+        SpeculativeSamplingParams params;
+        params.do_sample    = torch::tensor({false, true, false}, torch::kBool);
+        params.force_accept = torch::tensor({false, false, true}, torch::kBool);
+        auto gen            = torch::make_generator<at::CUDAGeneratorImpl>();
+        gen.set_current_seed(123);
+        params.generators = {at::Generator(), gen, at::Generator()};
+
+        SamplerOutput draft;
+        draft.token_ids                = torch::tensor({{1, 2, 3, 4}, {2, 3, 4, 5}, {6, 7, 8, 9}}, i32);
+        draft.token_ids_are_point_mass = true;
+
+        SamplerOutput target;
+        target.token_ids = torch::tensor({1, 2, 10, 4, 5, 2, 3, 4, 5, 11, 0, 0, 0, 0, 12}, i32).reshape({15, 1});
+        target.all_probs = torch::zeros({batch, static_cast<int64_t>(k + 1), vocab}, f32);
+        for (int64_t b = 0; b < batch; ++b) {
+            for (int64_t pos = 0; pos <= static_cast<int64_t>(k); ++pos) {
+                const int64_t tok = target.token_ids[b * (k + 1) + pos][0].item<int64_t>();
+                target.all_probs[b][pos][tok] = 1.0f;
+            }
+        }
+
+        const auto out = sampler.forward(params, draft, target, k);
+        EXPECT_EQ(out.accept_tokens.sizes(), (torch::IntArrayRef{3, 5}));
+        EXPECT_TRUE(torch::equal(out.accept_len.cpu(), torch::tensor({3, 5, 5}, torch::kInt32)));
+        EXPECT_TRUE(torch::equal(
+            out.accept_tokens.cpu(),
+            torch::tensor({{1, 2, 10, 0, 0}, {2, 3, 4, 5, 11}, {6, 7, 8, 9, 12}}, torch::kInt32)));
+    }
+
+    // Step 2: Expand to k=8 then shrink back to k=2 with all-greedy (exercises grow-only dummy uniforms).
+    for (const size_t k : {size_t{8}, size_t{2}}) {
+        const int64_t             batch = 2;
+        SpeculativeSamplingParams params;
+        params.do_sample    = torch::zeros({batch}, torch::kBool);
+        params.force_accept = torch::tensor({false, true}, torch::kBool);
+
+        auto draft_ids  = torch::arange(1, 1 + static_cast<int64_t>(k), i32).reshape({1, static_cast<int64_t>(k)}).repeat({batch, 1});
+        auto target_ids = torch::zeros({batch, static_cast<int64_t>(k + 1), 1}, i32);
+        target_ids[0].narrow(0, 0, static_cast<int64_t>(k)).squeeze(1).copy_(draft_ids[0]);
+        target_ids[0][static_cast<int64_t>(k)][0] = 15;
+        target_ids[1][static_cast<int64_t>(k)][0] = 14;
+        auto flat_target                          = target_ids.reshape({batch * static_cast<int64_t>(k + 1), 1});
+
+        const auto greedy_out = sampler.forwardGreedyDirect(params, draft_ids, flat_target, k);
+        EXPECT_EQ(greedy_out.accept_tokens.sizes(), (torch::IntArrayRef{batch, static_cast<int64_t>(k + 1)}));
+        EXPECT_TRUE(torch::equal(
+            greedy_out.accept_len.cpu(),
+            torch::tensor({static_cast<int32_t>(k + 1), static_cast<int32_t>(k + 1)}, torch::kInt32)));
+        EXPECT_EQ(greedy_out.accept_tokens[0][static_cast<int64_t>(k)].item<int32_t>(), 15);
+        EXPECT_EQ(greedy_out.accept_tokens[1][static_cast<int64_t>(k)].item<int32_t>(), 14);
+
+        SamplerOutput ref_draft;
+        ref_draft.token_ids                = draft_ids;
+        ref_draft.token_ids_are_point_mass = true;
+        SamplerOutput ref_target;
+        ref_target.token_ids = flat_target;
+        ref_target.all_probs = torch::zeros({batch, static_cast<int64_t>(k + 1), vocab}, f32);
+        for (int64_t b = 0; b < batch; ++b) {
+            for (int64_t pos = 0; pos <= static_cast<int64_t>(k); ++pos) {
+                ref_target.all_probs[b][pos][target_ids[b][pos][0].item<int64_t>()] = 1.0f;
+            }
+        }
+        const auto batch_out = sampler.forward(params, ref_draft, ref_target, k);
+        EXPECT_TRUE(torch::equal(batch_out.accept_len.cpu(), greedy_out.accept_len.cpu()));
+        EXPECT_TRUE(torch::equal(batch_out.accept_tokens.cpu(), greedy_out.accept_tokens.cpu()));
+    }
+}
 }  // namespace
 }  // namespace speculative
 }  // namespace rtp_llm

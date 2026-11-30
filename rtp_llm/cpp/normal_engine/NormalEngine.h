@@ -37,7 +37,12 @@ public:
                                              preRunMode                            mode) override;
     absl::Status                      stop() override;
 
-    KVCacheInfo  getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) override;
+    KVCacheInfo         getCacheStatusInfo(int64_t latest_version, bool need_cache_keys) override;
+    CachePrefetchResult prefetchCache(const int32_t*         token_ids,
+                                      size_t                 num_tokens,
+                                      int64_t                ttl_ms,
+                                      std::optional<int64_t> request_id = std::nullopt,
+                                      const std::string&     lora_id    = "") override;
     absl::Status step();
     absl::Status pp_step();
     absl::Status startLoop();
@@ -49,6 +54,20 @@ public:
     }
     bool updateEplbConfig(const EPLBConfig& config) override;
     void startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) override;
+
+    struct LmHeadPreKVPrepareResult {
+        bool target_lm_head_replaced = false;
+        bool draft_lm_head_replaced  = false;
+        bool anyReplaced() const {
+            return target_lm_head_replaced || draft_lm_head_replaced;
+        }
+    };
+
+    // Quantizes target and draft lm_head weights into compact runtime representations before
+    // warmUp() and initCacheManager() evaluate remaining GPU memory for KV pool sizing.
+    // Idempotent once lm_head is non-BF16 or already defines scales.
+    static LmHeadPreKVPrepareResult prepareLmHeadWeightsBeforeKV(EngineInitParams&             params,
+                                                                   ProposeModelEngineInitParams* propose_params);
 
 private:
     static int calculateReserveStep(const EngineInitParams& params);
@@ -91,6 +110,9 @@ private:
     static size_t warmUpReservedBlockCount(size_t seq_len, size_t reserve_tokens, size_t tokens_per_block);
     static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size);
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
+    static bool   needsDpFakeStreamSync(const ParallelismConfig& parallelism_config,
+                                        const ModelConfig&       model_config,
+                                        const ModelConfig*       propose_model_config = nullptr);
     void          mayAddFakeStream(std::list<GenerateStreamPtr>& streams);
 
     void initExecutor(const EngineInitParams& params);

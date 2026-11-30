@@ -172,6 +172,7 @@ cc_library(
         "@havenask//aios/autil:thread",
         "@havenask//aios/autil:net",
         "//rtp_llm/cpp/cache/connector/p2p/transfer:backend_factory",
+        "//rtp_llm/cpp/cache/connector/p2p/transfer/cuda_ipc:cuda_ipc_backend",
     ],
     visibility = ["//visibility:public"],
 )

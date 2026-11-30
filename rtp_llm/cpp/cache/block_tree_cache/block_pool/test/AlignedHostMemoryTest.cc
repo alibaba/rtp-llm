@@ -3,11 +3,16 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 
+#include <ATen/cuda/CachingHostAllocator.h>
+// torch/cuda.h exposes torch::cuda::is_available()/synchronize() on both the CUDA and ROCm
+// (USING_ROCM) backends; the same standard API is used either way.
+#include <torch/cuda.h>
 #include <gtest/gtest.h>
 
 #if USING_CUDA
@@ -163,6 +168,99 @@ TEST(AlignedHostMemoryTest, MemfdRegisteredPinnedAllocationIsWritable) {
     memory.data()[kUsableBytes - 1] = 0x34;
     EXPECT_EQ(memory.data()[0], 0x12);
     EXPECT_EQ(memory.data()[kUsableBytes - 1], 0x34);
+}
+
+TEST(AlignedHostMemoryTest, ChunkedRegistrationSupportsMultiChunkAsyncCopyWithinEachChunk) {
+    if (!hostMemoryRegistrationSupported()) {
+        GTEST_SKIP() << "host memory registration is not supported by this device backend";
+    }
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA device is not available";
+    }
+    ScopedEnvVar pin_mode("RTP_LLM_HOST_BLOCK_POOL_PIN_MODE", "register");
+    constexpr size_t kMiB         = 1024ULL * 1024;
+    constexpr size_t kUsableBytes = 12 * kMiB;
+    constexpr size_t kAlignment   = 4096;
+    constexpr size_t kChunkBytes  = 4 * kMiB;
+    constexpr size_t kCopyBytes   = 4096;
+
+    AlignedHostMemory memory(
+        kUsableBytes, kAlignment, "chunked registered memory test", /*block_stride_bytes=*/0, kChunkBytes);
+    ASSERT_NE(memory.data(), nullptr);
+    EXPECT_TRUE(memory.isRegistered());
+    EXPECT_EQ(memory.backingBytes(), kUsableBytes + kAlignment);
+
+    auto gpu_buf = torch::empty({static_cast<int64_t>(kCopyBytes)},
+                                torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+
+    for (size_t chunk = 0; chunk < 3; ++chunk) {
+        const size_t offset = chunk * kChunkBytes + 1024;
+        for (size_t i = 0; i < kCopyBytes; ++i) {
+            memory.data()[offset + i] = static_cast<uint8_t>((chunk * 53 + i * 131 + 17) & 0xFF);
+        }
+
+        auto src_cpu = torch::from_blob(memory.data() + offset,
+                                        {static_cast<int64_t>(kCopyBytes)},
+                                        torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+
+        gpu_buf.copy_(src_cpu, /*non_blocking=*/true);
+        torch::cuda::synchronize();
+        std::memset(memory.data() + offset, 0, kCopyBytes);
+        src_cpu.copy_(gpu_buf, /*non_blocking=*/true);
+        torch::cuda::synchronize();
+
+        for (size_t i = 0; i < kCopyBytes; ++i) {
+            ASSERT_EQ(memory.data()[offset + i], static_cast<uint8_t>((chunk * 53 + i * 131 + 17) & 0xFF))
+                << "chunk " << chunk << " mismatch at byte " << i;
+        }
+    }
+}
+
+TEST(AlignedHostMemoryTest, BlockStrideAlignedChunkRegistrationNeverSplitsBlockAcrossChunks) {
+    if (!hostMemoryRegistrationSupported()) {
+        GTEST_SKIP() << "host memory registration is not supported by this device backend";
+    }
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA device is not available";
+    }
+    ScopedEnvVar pin_mode("RTP_LLM_HOST_BLOCK_POOL_PIN_MODE", "register");
+    constexpr size_t kMiB           = 1024ULL * 1024;
+    constexpr size_t kBlockStride   = 1536 * 1024;  // 1.5 MiB: intentionally does not divide 4 MiB.
+    constexpr size_t kNumBlocks     = 8;
+    constexpr size_t kUsableBytes   = kNumBlocks * kBlockStride;  // 12 MiB.
+    constexpr size_t kAlignment     = 16;  // Intentionally < 4096 to exercise lcm(alignment, page_size).
+    constexpr size_t kMaxChunkBytes = 4 * kMiB;  // Snaps chunk_step to 3 MiB (2 blocks per chunk).
+
+    AlignedHostMemory memory(
+        kUsableBytes, kAlignment, "block stride aligned chunked test", kBlockStride, kMaxChunkBytes);
+    ASSERT_NE(memory.data(), nullptr);
+    EXPECT_TRUE(memory.isRegistered());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(memory.data()) % 4096, 0u);
+
+    auto gpu_buf = torch::empty({static_cast<int64_t>(kBlockStride)},
+                                torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA));
+
+    for (size_t b = 0; b < kNumBlocks; ++b) {
+        uint8_t* block_ptr = memory.data() + b * kBlockStride;
+        for (size_t i = 0; i < kBlockStride; ++i) {
+            block_ptr[i] = static_cast<uint8_t>((b * 37 + i * 131 + 17) & 0xFF);
+        }
+
+        auto block_cpu = torch::from_blob(block_ptr,
+                                          {static_cast<int64_t>(kBlockStride)},
+                                          torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCPU));
+
+        gpu_buf.copy_(block_cpu, /*non_blocking=*/true);
+        torch::cuda::synchronize();
+        std::memset(block_ptr, 0, kBlockStride);
+        block_cpu.copy_(gpu_buf, /*non_blocking=*/true);
+        torch::cuda::synchronize();
+
+        for (size_t i = 0; i < kBlockStride; ++i) {
+            ASSERT_EQ(block_ptr[i], static_cast<uint8_t>((b * 37 + i * 131 + 17) & 0xFF))
+                << "block " << b << " mismatch at byte " << i;
+        }
+    }
 }
 
 }  // namespace

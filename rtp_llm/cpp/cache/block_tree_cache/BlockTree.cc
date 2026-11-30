@@ -4,6 +4,7 @@
 #include <array>
 #include <cassert>
 #include <map>
+#include <optional>
 #include <stdexcept>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
@@ -12,9 +13,17 @@
 
 namespace rtp_llm {
 
-BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets): group_sets_(std::move(group_sets)) {
+BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets):
+    group_sets_(std::move(group_sets)), linear_cp_scales_(group_sets_.size(), 1) {
     for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
         const auto& group_tags = group_sets_[group_set_id]->groupTags();
+        if (!group_tags.empty() && group_sets_[group_set_id]->topologyPtr() != nullptr) {
+            const auto&  group         = group_sets_[group_set_id]->group(group_tags.front());
+            const size_t seq_per_block = group.seqSizePerBlock();
+            if (seq_per_block > 0 && group.cacheKeyTokenStride() >= seq_per_block) {
+                linear_cp_scales_[group_set_id] = std::max<size_t>(1, group.cacheKeyTokenStride() / seq_per_block);
+            }
+        }
         for (size_t member_group_id = 0; member_group_id < group_tags.size(); ++member_group_id) {
             const auto& tag = group_tags[member_group_id];
             const bool  inserted =
@@ -27,6 +36,128 @@ BlockTree::BlockTree(std::vector<GroupSetPtr> group_sets): group_sets_(std::move
     root_->cache_key = 0;
     root_->parent    = nullptr;
     root_->group_set_resources.resize(group_sets_.size());
+}
+
+void BlockTree::configureLinearAncestorPruning(size_t linear_checkpoint_stride, size_t cp_scale_override) {
+    linear_checkpoint_stride_ = std::max<size_t>(1, linear_checkpoint_stride);
+    if (cp_scale_override > 0) {
+        for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
+            if (!group_sets_[group_set_id]->groupTags().empty()
+                && group_sets_[group_set_id]->groupType() == CacheGroupType::LINEAR) {
+                linear_cp_scales_[group_set_id] = cp_scale_override;
+            }
+        }
+    }
+}
+
+bool BlockTree::isLinearCheckpointStrideAligned(size_t depth, size_t group_set_id) const {
+    if (linear_checkpoint_stride_ <= 1) {
+        return true;
+    }
+    const size_t cp_scale = group_set_id < linear_cp_scales_.size() ? linear_cp_scales_[group_set_id] : 1;
+    return ((depth % linear_checkpoint_stride_) * (cp_scale % linear_checkpoint_stride_)) % linear_checkpoint_stride_
+           == 0;
+}
+
+void BlockTree::pruneUnbranchedNonStrideLinearAncestors(
+    const std::vector<TreeNode*>&                     visited_path,
+    size_t                                            tip_index,
+    const std::vector<std::vector<GroupSetResource>>& incoming_resources,
+    bool                                              protect_incoming_linear_nodes,
+    std::vector<BlockTreeReplacedCandidate>&          pruned_candidates) {
+    if (linear_checkpoint_stride_ <= 1 || tip_index == 0 || tip_index > visited_path.size()) {
+        return;
+    }
+
+    std::vector<MultiNodeResource> device_unrefs;
+    std::vector<MultiNodeResource> host_unrefs;
+    const auto ensure_unref = [&](std::vector<MultiNodeResource>& list,
+                                  size_t                          group_set_id,
+                                  Tier                            tier) -> MultiNodeResource& {
+        for (auto& entry : list) {
+            if (entry.group_set_id == group_set_id) {
+                return entry;
+            }
+        }
+        list.push_back(MultiNodeResource{group_set_id, tier, {}});
+        return list.back();
+    };
+
+    for (size_t idx = tip_index; idx-- > 0;) {
+        TreeNode* ancestor = visited_path[idx];
+        // Stop at root, resident prefixes, or branch points so shared ancestor checkpoints
+        // remain valid for sibling branches that may diverge there.
+        if (ancestor == nullptr || ancestor == root_.get() || ancestor->is_resident || ancestor->children.size() != 1) {
+            break;
+        }
+        if (ancestor->non_owner_transfer_ref_count != 0) {
+            continue;
+        }
+        const size_t depth    = idx + 1;
+        bool         modified = false;
+        for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
+            const GroupSetPtr& group_set = group_sets_[group_set_id];
+            if (group_set->groupType() != CacheGroupType::LINEAR
+                || isLinearCheckpointStrideAligned(depth, group_set_id)) {
+                continue;
+            }
+            if (protect_incoming_linear_nodes && idx < incoming_resources.size()
+                && incoming_resources[idx][group_set_id].getTopTier() != Tier::NONE) {
+                continue;
+            }
+            GroupSetResource& existing = ancestor->group_set_resources[group_set_id];
+            if (existing.is_empty() || existing.transfer_state != GroupSetTransferState::IDLE
+                || existing.transfer_detached) {
+                continue;
+            }
+            const Tier top_tier = existing.getTopTier();
+            if (top_tier == Tier::DEVICE) {
+                const auto& device_pools = group_set->devicePools();
+                if (!existing.hasCompleteDeviceValue() || existing.device_blocks.size() != device_pools.size()) {
+                    continue;
+                }
+                bool can_reclaim = true;
+                for (size_t member = 0; member < device_pools.size(); ++member) {
+                    if (!device_pools[member]->canReclaimCacheBlock(existing.device_blocks[member])) {
+                        can_reclaim = false;
+                        break;
+                    }
+                }
+                if (!can_reclaim) {
+                    continue;
+                }
+                const BlockIndicesType blocks = existing.device_blocks;
+                existing.evictFromTier(Tier::DEVICE);
+                existing.candidate_meta = {};
+                ensure_unref(device_unrefs, group_set_id, Tier::DEVICE).node_blocks.emplace_back(ancestor, blocks);
+                pruned_candidates.push_back({ancestor, group_set_id, Tier::DEVICE});
+                modified = true;
+            } else if (top_tier == Tier::HOST) {
+                const auto host_pool = group_set->hostPool();
+                if (host_pool == nullptr || isNullBlockIdx(existing.host_block)
+                    || !host_pool->canReclaimCacheBlock(existing.host_block)) {
+                    continue;
+                }
+                const BlockIdxType host_block = existing.host_block;
+                existing.evictFromTier(Tier::HOST);
+                existing.candidate_meta = {};
+                ensure_unref(host_unrefs, group_set_id, Tier::HOST)
+                    .node_blocks.emplace_back(ancestor, BlockIndicesType{host_block});
+                pruned_candidates.push_back({ancestor, group_set_id, Tier::HOST});
+                modified = true;
+            }
+        }
+        if (modified) {
+            refreshPublishedState(ancestor);
+        }
+    }
+
+    for (const auto& unref : device_unrefs) {
+        group_sets_[unref.group_set_id]->unreferenceBlocks(unref, BlockTreeRefType::CACHE);
+    }
+    for (const auto& unref : host_unrefs) {
+        group_sets_[unref.group_set_id]->unreferenceBlocks(unref, BlockTreeRefType::CACHE);
+    }
 }
 
 const ReusableGroupLocation* BlockTree::reusableGroupLocation(std::string_view group_tag) const {
@@ -139,6 +270,10 @@ CacheKeysType BlockTree::cacheKeys() const {
     return cache_keys_;
 }
 
+CacheKeysType BlockTree::deviceCacheKeys() const {
+    return device_cache_keys_;
+}
+
 bool BlockTree::isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const {
     for (const auto& [_, child] : node->children) {
         if (child->group_set_resources[group_set_id].hasTier(tier)) {
@@ -151,7 +286,8 @@ bool BlockTree::isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tie
 BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                              cache_keys,
                                             const std::vector<std::vector<GroupSetResource>>& resources,
                                             bool                                              collect_path,
-                                            bool                                              is_resident) {
+                                            bool                                              is_resident,
+                                            bool protect_incoming_linear_nodes) {
     BlockTreeInsertResult result;
     if (resources.size() != cache_keys.size()) {
         RTP_LLM_LOG_WARNING("key/resource size mismatch, keys=%zu resources=%zu", cache_keys.size(), resources.size());
@@ -178,17 +314,21 @@ BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                
         }
     }
 
-    return insertNodeImpl(cache_keys, resources, collect_path, is_resident);
+    return insertNodeImpl(cache_keys, resources, collect_path, is_resident, protect_incoming_linear_nodes);
 }
 
 BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&                              cache_keys,
                                                 const std::vector<std::vector<GroupSetResource>>& resources,
                                                 bool                                              collect_path,
-                                                bool                                              is_resident) {
+                                                bool                                              is_resident,
+                                                bool protect_incoming_linear_nodes) {
     BlockTreeInsertResult result;
     if (collect_path) {
         result.path.reserve(cache_keys.size());
     }
+    std::vector<TreeNode*> visited_path;
+    visited_path.reserve(cache_keys.size());
+    std::optional<size_t> deepest_linear_commit_index;
 
     TreeNode* current                = root_.get();
     size_t    inserted_prefix_length = 0;
@@ -304,6 +444,9 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
                 existing.candidate_meta = {};
                 ++result.accepted_resource_count;
                 adopted_group_set_ids.push_back(group_set_id);
+                if (group_sets_[group_set_id]->groupType() == CacheGroupType::LINEAR) {
+                    deepest_linear_commit_index = i;
+                }
             }
             if (!adopted_group_set_ids.empty()) {
                 result.adopted_nodes.emplace_back(current, std::move(adopted_group_set_ids));
@@ -320,6 +463,9 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
                 }
                 publishTier(current, group_set_id, resource, tier);
                 ++result.accepted_resource_count;
+                if (group_sets_[group_set_id]->groupType() == CacheGroupType::LINEAR) {
+                    deepest_linear_commit_index = i;
+                }
             }
             result.inserted_nodes.push_back(current);
         }
@@ -334,11 +480,19 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
         if (collect_path) {
             result.path.push_back(current);
         }
+        visited_path.push_back(current);
         refreshPublishedState(current);
         inserted_prefix_length = i + 1;
     }
 
     settle_references.run();
+    if (deepest_linear_commit_index.has_value()) {
+        pruneUnbranchedNonStrideLinearAncestors(visited_path,
+                                                *deepest_linear_commit_index,
+                                                resources,
+                                                protect_incoming_linear_nodes,
+                                                result.replaced_candidates);
+    }
     RTP_LLM_LOG_DEBUG("keys=%zu created=%zu adopted=%zu tree_nodes=%zu",
                       inserted_prefix_length,
                       result.inserted_nodes.size(),
@@ -372,6 +526,7 @@ void BlockTree::removeNode(TreeNode* node) {
         return;
     }
     removePublishedKey(node->cache_key);
+    removeDeviceKey(node);
     node->parent->children.erase(node->cache_key);
     node->parent            = nullptr;
     const size_t index      = node->index;
@@ -458,8 +613,72 @@ void BlockTree::removePublishedKey(CacheKeyType key) {
     }
 }
 
+bool BlockTree::hasDeviceResidentBlocks(const TreeNode* node) const {
+    if (node == nullptr || node->parent == nullptr || node->group_set_resources.size() != group_sets_.size()) {
+        return false;
+    }
+    const auto is_group_device_ready = [this, node](size_t group_set_id) {
+        const auto& resource = node->group_set_resources[group_set_id];
+        return !resource.transfer_detached
+               && resource.device_blocks.size() == group_sets_[group_set_id]->groupTags().size()
+               && resource.hasCompleteDeviceValue();
+    };
+    bool has_full_group        = false;
+    bool all_full_device_ready = true;
+    bool any_device_ready      = false;
+    for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
+        const bool ready = is_group_device_ready(group_set_id);
+        any_device_ready = any_device_ready || ready;
+        if (group_sets_[group_set_id]->groupType() == CacheGroupType::FULL) {
+            has_full_group        = true;
+            all_full_device_ready = all_full_device_ready && ready;
+        }
+    }
+    return has_full_group ? all_full_device_ready : any_device_ready;
+}
+
+void BlockTree::updateDeviceKeyState(const TreeNode* node) {
+    if (node == nullptr || node->parent == nullptr) {
+        return;
+    }
+    const bool has_device = hasDeviceResidentBlocks(node);
+    const auto it         = device_key_indices_.find(node);
+    if (has_device && it == device_key_indices_.end()) {
+        const size_t index = device_nodes_.size();
+        device_nodes_.push_back(node);
+        device_cache_keys_.push_back(node->cache_key);
+        device_key_indices_.emplace(node, index);
+        ++device_key_version_;
+    } else if (!has_device && it != device_key_indices_.end()) {
+        removeDeviceKey(node);
+    }
+}
+
+void BlockTree::removeDeviceKey(const TreeNode* node) {
+    const auto it = device_key_indices_.find(node);
+    if (it == device_key_indices_.end()) {
+        return;
+    }
+    const size_t index      = it->second;
+    const size_t last_index = device_nodes_.size() - 1;
+    if (index != last_index) {
+        const TreeNode* moved      = device_nodes_[last_index];
+        device_nodes_[index]       = moved;
+        device_cache_keys_[index]  = device_cache_keys_[last_index];
+        device_key_indices_[moved] = index;
+    }
+    device_nodes_.pop_back();
+    device_cache_keys_.pop_back();
+    device_key_indices_.erase(it);
+    ++device_key_version_;
+}
+
 void BlockTree::refreshPublishedState(const TreeNode* node) {
-    if (!event_publisher_ || node->parent == nullptr) {
+    if (node == nullptr || node->parent == nullptr) {
+        return;
+    }
+    updateDeviceKeyState(node);
+    if (!event_publisher_) {
         return;
     }
     const auto          it = published_groups_.find(node->cache_key);

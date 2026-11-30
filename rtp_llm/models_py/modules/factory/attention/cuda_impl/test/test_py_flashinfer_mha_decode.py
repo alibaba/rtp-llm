@@ -114,6 +114,202 @@ class TestPyFlashinferWorkspacePlanning(unittest.TestCase):
                 )
             )
 
+    def _clear_cpu_workspace_state(self) -> None:
+        cpu_dev = torch.device("cpu")
+        with py_flashinfer_mha._g_py_flashinfer_pool_lock:
+            py_flashinfer_mha._g_py_flashinfer_min_workspace_bytes.pop(cpu_dev, None)
+            for k in list(py_flashinfer_mha._g_py_flashinfer_workspace_pool.keys()):
+                if k[0] == cpu_dev:
+                    py_flashinfer_mha._g_py_flashinfer_workspace_pool.pop(k, None)
+
+    def test_plan_grows_float_workspace_and_updates_siblings_and_hwm(self) -> None:
+        self._clear_cpu_workspace_state()
+        try:
+            default_bytes = (
+                py_flashinfer_mha.DEFAULT_PY_FLASHINFER_WORKSPACE_SIZE_MB * 1024 * 1024
+            )
+            ws = py_flashinfer_mha.get_py_flashinfer_workspace_buffer("cpu")
+            self.assertEqual(ws.numel(), default_bytes)
+
+            class FakeWrapper:
+                def __init__(self, float_buf: torch.Tensor) -> None:
+                    self._float_workspace_buffer = float_buf
+                    self._int_workspace_buffer = torch.empty(
+                        8 * 1024 * 1024, dtype=torch.uint8, device="cpu"
+                    )
+                    self.reset_calls: List[tuple[torch.Tensor, torch.Tensor]] = []
+
+                def reset_workspace_buffer(
+                    self, float_buf: torch.Tensor, int_buf: torch.Tensor
+                ) -> None:
+                    self._float_workspace_buffer = float_buf
+                    self._int_workspace_buffer = int_buf
+                    self.reset_calls.append((float_buf, int_buf))
+
+            w1 = FakeWrapper(ws)
+            w2 = FakeWrapper(ws)
+            calls = 0
+
+            def fake_plan() -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError(
+                        "Error in function 'aligned_alloc' at flashinfer/allocator.h:49: "
+                        "Buffer overflow when allocating memory for batch_prefill_tmp_v "
+                        "with size 147849216 and alignment 16, but only 134217728 bytes "
+                        "available in AlignedAllocator. Increase the workspace buffer size."
+                    )
+
+            new_ws = py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(
+                w1, ws, fake_plan, sibling_wrappers=(w2,)
+            )
+            expected_bytes = 256 * 1024 * 1024
+            self.assertEqual(calls, 2)
+            self.assertEqual(new_ws.numel(), expected_bytes)
+            self.assertEqual(len(w1.reset_calls), 1)
+            self.assertEqual(len(w2.reset_calls), 1)
+            self.assertIs(w1._float_workspace_buffer, new_ws)
+            self.assertIs(w2._float_workspace_buffer, new_ws)
+            # Releasing old default-sized buffer must not repopulate pool below HWM.
+            py_flashinfer_mha.release_py_flashinfer_workspace_buffer(ws)
+            hwm_buf = py_flashinfer_mha.get_py_flashinfer_workspace_buffer("cpu")
+            self.assertEqual(hwm_buf.numel(), expected_bytes)
+            py_flashinfer_mha.release_py_flashinfer_workspace_buffer(hwm_buf)
+            reused = py_flashinfer_mha.get_py_flashinfer_workspace_buffer("cpu")
+            self.assertIs(reused, hwm_buf)
+        finally:
+            self._clear_cpu_workspace_state()
+
+    def test_plan_grows_float_workspace_when_tmp_s_overflows_with_zero_avail(
+        self,
+    ) -> None:
+        self._clear_cpu_workspace_state()
+        try:
+            ws = py_flashinfer_mha.get_py_flashinfer_workspace_buffer("cpu")
+
+            class FakeWrapper:
+                def __init__(self, float_buf: torch.Tensor) -> None:
+                    self._float_workspace_buffer = float_buf
+                    self._int_workspace_buffer = torch.empty(
+                        8 * 1024 * 1024, dtype=torch.uint8, device="cpu"
+                    )
+
+                def reset_workspace_buffer(
+                    self, float_buf: torch.Tensor, int_buf: torch.Tensor
+                ) -> None:
+                    self._float_workspace_buffer = float_buf
+                    self._int_workspace_buffer = int_buf
+
+            w = FakeWrapper(ws)
+            calls = 0
+
+            def fake_plan() -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError(
+                        "Error in function 'aligned_alloc': Buffer overflow when allocating "
+                        "memory for batch_prefill_tmp_s with size 524288 and alignment 16, "
+                        "but only 0 bytes available in AlignedAllocator."
+                    )
+
+            new_ws = py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(
+                w, ws, fake_plan
+            )
+            self.assertEqual(calls, 2)
+            self.assertGreaterEqual(new_ws.numel(), 192 * 1024 * 1024)
+            self.assertEqual(new_ws.numel(), 256 * 1024 * 1024)
+        finally:
+            self._clear_cpu_workspace_state()
+
+    def test_plan_grows_int_workspace_only_on_target_wrapper(self) -> None:
+        self._clear_cpu_workspace_state()
+        try:
+            ws = py_flashinfer_mha.get_py_flashinfer_workspace_buffer("cpu", 1024)
+
+            class FakeWrapper:
+                def __init__(self, float_buf: torch.Tensor) -> None:
+                    self._float_workspace_buffer = float_buf
+                    self._int_workspace_buffer = torch.empty(
+                        4 * 1024 * 1024, dtype=torch.uint8, device="cpu"
+                    )
+                    self.reset_count = 0
+
+                def reset_workspace_buffer(
+                    self, float_buf: torch.Tensor, int_buf: torch.Tensor
+                ) -> None:
+                    self._float_workspace_buffer = float_buf
+                    self._int_workspace_buffer = int_buf
+                    self.reset_count += 1
+
+            w_target = FakeWrapper(ws)
+            w_sibling = FakeWrapper(ws)
+            orig_sib_int = w_sibling._int_workspace_buffer
+            calls = 0
+
+            def fake_plan() -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError(
+                        "Buffer overflow when allocating memory for batch_prefill_merge_indptr "
+                        "with size 1048576 and alignment 16, but only 524288 bytes available in AlignedAllocator."
+                    )
+
+            ret_ws = py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(
+                w_target, ws, fake_plan, sibling_wrappers=(w_sibling,)
+            )
+            self.assertIs(ret_ws, ws)
+            self.assertEqual(calls, 2)
+            self.assertGreater(w_target._int_workspace_buffer.numel(), 4 * 1024 * 1024)
+            self.assertEqual(w_sibling.reset_count, 0)
+            self.assertIs(w_sibling._int_workspace_buffer, orig_sib_int)
+        finally:
+            self._clear_cpu_workspace_state()
+
+    def test_plan_forbids_growth_during_cuda_graph_replay(self) -> None:
+        ws = py_flashinfer_mha.get_py_flashinfer_workspace_buffer("cpu", 1024)
+
+        class FakeWrapper:
+            _float_workspace_buffer = ws
+            _int_workspace_buffer = torch.empty(1024, dtype=torch.uint8, device="cpu")
+
+            def reset_workspace_buffer(self, *args) -> None:
+                raise AssertionError("should not reset when allow_growth=False")
+
+        def fail_plan() -> None:
+            raise RuntimeError(
+                "Buffer overflow when allocating memory for batch_prefill_tmp_v "
+                "with size 147849216 and alignment 16, but only 134217728 bytes "
+                "available in AlignedAllocator."
+            )
+
+        with self.assertRaises(RuntimeError):
+            py_flashinfer_mha.plan_flashinfer_wrapper_with_workspace_growth(
+                FakeWrapper(), ws, fail_plan, allow_growth=False
+            )
+
+    def test_release_ignores_non_uint8_or_tiny_mock_buffers(self) -> None:
+        self._clear_cpu_workspace_state()
+        try:
+            py_flashinfer_mha.release_py_flashinfer_workspace_buffer(None)
+            py_flashinfer_mha.release_py_flashinfer_workspace_buffer(
+                torch.empty(1, dtype=torch.float32, device="cpu")
+            )
+            py_flashinfer_mha.release_py_flashinfer_workspace_buffer(
+                torch.empty(64, dtype=torch.uint8, device="cpu")
+            )
+            with py_flashinfer_mha._g_py_flashinfer_pool_lock:
+                cpu_keys = [
+                    k
+                    for k in py_flashinfer_mha._g_py_flashinfer_workspace_pool
+                    if k[0] == torch.device("cpu")
+                ]
+            self.assertEqual(cpu_keys, [])
+        finally:
+            self._clear_cpu_workspace_state()
+
 
 class PageMetadata(NamedTuple):
     page_indptr: List[int]

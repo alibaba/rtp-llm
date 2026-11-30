@@ -322,6 +322,9 @@ message GenerateInputPB {
     V41RequestInputsPB v41_inputs = 12;
     // Master has already admitted this request to the selected Prefill.
     bool enqueued_by_master = 13;
+    // Little-endian int32 raw token bytes for large prompts (>= 1024 tokens).
+    // Takes precedence over repeated int32 token_ids when non-empty.
+    bytes token_ids_bytes = 14;
 }
 
 message AuxInfoPB {
@@ -1008,6 +1011,8 @@ message P2PConnectorStartLoadRequestPB {
     int32 decode_tp_size = 9;
     bytes decode_pipeline_layout = 10;  // Serialized P2PPipelineLayoutPB.
     repeated PrefillRouteKeysPB prefill_route_keys = 11;
+    // Live KV+Linear block migration may omit first-token side-channel payloads.
+    bool allow_missing_first_token = 12;
 }
 
 // Side-channel tensor blob: carries named tensor data between prefill and decode
@@ -1043,6 +1048,17 @@ message SideChannelPayloadPB {
     int64 first_token_time_us = 19;
 }
 
+message CudaIpcPoolHandlePB {
+    uint64 region_id      = 1;
+    uint64 base_addr      = 2;
+    uint64 region_size    = 3;
+    int32  device_index   = 4;
+    bytes  ipc_handle     = 5;
+    bool   has_ipc_handle = 6;
+    string host_id        = 7;
+    uint64 pid            = 8;
+}
+
 message P2PConnectorStartLoadResponsePB {
     // Legacy fixed fields reserved (replaced by SideChannelPayloadPB)
     reserved 1 to 8;
@@ -1056,6 +1072,9 @@ message P2PConnectorStartLoadResponsePB {
     // New side-channel payload: all data carried as structured map + scalars
     // Field 12 avoids conflict with the error fields in the current schema.
     SideChannelPayloadPB payload = 12;
+
+    // Optional base KV/Linear pool CUDA IPC handles exported by intra-node peer.
+    repeated CudaIpcPoolHandlePB ipc_pool_handles = 13;
 }
 
 enum RemoteOpType {
@@ -1326,6 +1345,32 @@ message CancelResponsePB {
     CancelStatusPB status = 1;
 }
 
+message PrefetchCacheRequestPB {
+    int64 request_id = 1;
+    repeated int32 token_ids = 2;
+    // Little-endian int32 raw token bytes for large prompts (>= 1024 tokens).
+    // Takes precedence over repeated int32 token_ids when non-empty.
+    bytes token_ids_bytes = 3;
+    int64 ttl_ms = 4;
+    string lora_id = 5;
+}
+
+enum PrefetchCacheStatusPB {
+    PREFETCH_STATUS_OK = 0;
+    PREFETCH_STATUS_UNSUPPORTED = 1;
+    PREFETCH_STATUS_INVALID_ARGUMENT = 2;
+    PREFETCH_STATUS_ERROR = 3;
+}
+
+message PrefetchCacheResponsePB {
+    PrefetchCacheStatusPB status = 1;
+    int32 matched_blocks = 2;
+    int32 loading_blocks = 3;
+    int32 total_blocks = 4;
+    int64 applied_ttl_ms = 5;
+    string error_message = 6;
+}
+
 service RpcService {
     rpc GetWorkerStatus(StatusVersionPB) returns (WorkerStatusPB);
     rpc GetCacheStatus(CacheVersionPB) returns (CacheStatusPB);
@@ -1357,6 +1402,9 @@ service RpcService {
     // by Decode WorkerStatus after both endpoints release resources, as priority_preemption_progress=CANCELED with
     // error code 8429. The original Enqueue/Fetch path also returns 8429.
     rpc Cancel(CancelRequestPB) returns (CancelResponsePB);
+    // Warm / pin prefix cache blocks in local HBM (and kick off non-blocking
+    // lower-tier / remote prefetch) with a bounded short TTL.
+    rpc PrefetchCache(PrefetchCacheRequestPB) returns (PrefetchCacheResponsePB);
 }
 
 // Response type intentionally changed as part of multimodal refactoring — not a rolling-upgrade concern

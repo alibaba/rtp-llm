@@ -2,6 +2,7 @@
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace rtp_llm {
@@ -27,7 +28,7 @@ struct CudaGraphState {
     int                              current_batch_size{1};
     int                              current_seq_len{1};
     int                              current_real_graph_bs{1};       // for decode
-    int                              current_real_graph_seq_len{1};  // for prefill
+    int                              current_real_graph_seq_len{1};  // for prefill or decode length bucket
     int                              seq_len_sum{0};
     int                              real_request_count{0};
     int                              real_token_count{0};
@@ -35,6 +36,12 @@ struct CudaGraphState {
     int                              graph_request_capacity{0};
     int                              captured_backend_batch_size{0};
     GenerationPrefillCudaGraphStatus generation_prefill_status{GenerationPrefillCudaGraphStatus::NOT_REQUESTED};
+};
+
+struct DecodeCaptureLengthBucket {
+    int     seq_len                  = 0;
+    int64_t kernel_block_table_width = 0;
+    int64_t selection_block_width    = 0;
 };
 
 struct GraphParams {
@@ -51,9 +58,11 @@ struct GraphParams {
     size_t max_context_batch_size = 128;
     std::size_t      hidden_size           = 0;
     c10::ScalarType  model_data_type       = c10::ScalarType::Float;
-    std::vector<int> prefill_capture_seq_lens;
-    std::vector<int> decode_capture_batch_sizes;
-    int              generation_prefill_cuda_graph_max_requests = 0;
+    std::vector<int>                       prefill_capture_seq_lens;
+    std::vector<int>                       decode_capture_batch_sizes;
+    std::vector<int>                       decode_capture_seq_len_buckets;
+    std::vector<DecodeCaptureLengthBucket> decode_capture_buckets;
+    int                                    generation_prefill_cuda_graph_max_requests = 0;
     int              generation_prefill_cuda_graph_pad_token_id = 0;
     // Golden cache-group identity for CUDA graph capture/replay. A one-group
     // topology keeps the direct AttentionInputs fast path; multiple groups
@@ -78,6 +87,16 @@ struct GraphParams {
     // setting them after capture leaves the graph bound to undefined tensors.
     torch::Tensor position_encoding;
     torch::Tensor token_type_embedding;
+    // Optional hook invoked inside CUDA graph warmup and capture after model
+    // forward copies hidden states, to fuse post-layer logits computation into
+    // single-token decode graph replays.
+    std::function<at::Tensor(const at::Tensor&)> post_forward_logits_fn;
+    // Optional hook taking local post-layer logits and returning distributed greedy
+    // top-1 token IDs [rows, 1] int32 inside CUDA graph warmup/capture.
+    std::function<at::Tensor(const at::Tensor&)> post_forward_token_ids_fn;
+    // F6-A: retain raw cudaGraph_t handles during capture when merged verify+prefill graph is enabled.
+    bool   enable_merged_verify_draft_graph = true;
+    size_t world_size                       = 1;
 };
 
 class GraphBase {
@@ -86,6 +105,12 @@ public:
     virtual ~GraphBase() {}
     virtual void           initCapture()                                                 = 0;
     virtual PyModelOutputs forward(const PyModelInputs& inputs, CudaGraphState& state)   = 0;
+    virtual at::Tensor     lastReplayedLogits() const {
+        return {};
+    }
+    virtual at::Tensor     lastReplayedTokenIds() const {
+        return {};
+    }
     virtual void           setPositionEncoding(torch::Tensor position_encoding)          = 0;
     virtual void           setTokenTypeEmbedding(torch::Tensor token_type_embedding)     = 0;
     virtual void           setInputEmbeddingScalar(float input_embedding_scalar)         = 0;

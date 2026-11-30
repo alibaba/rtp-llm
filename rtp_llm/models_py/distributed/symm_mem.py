@@ -167,6 +167,7 @@ class TorchSymmMemCommunicator:
 
         self.disabled = True
         self.buffer = None
+        self._supports_multicast = False
 
         if not torch_symm_mem_available:
             # Build-level property, identical on every rank of the job, so
@@ -265,17 +266,25 @@ class TorchSymmMemCommunicator:
         # The post-rendezvous checks are local verdicts too. If they split the
         # group, some ranks would call multimem_all_reduce_ while others fall
         # back to NCCL, which diverges at request time instead of at startup.
+        # On CC 10.x (Blackwell SM100/SM103) at TP=2/4, _WORLD_SIZES_MULTIMEM
+        # uses two_shot_all_reduce_, which does not require a multicast mapping;
+        # only gate communicator admission on multicast when the world size
+        # actually selects multimem.
+        self._supports_multicast = handle.multicast_ptr != 0 and hasattr(
+            torch.ops.symm_mem, "multimem_all_gather_out"
+        )
+        requires_multicast = (
+            self.world_size in self._WORLD_SIZES_MULTIMEM[self.device_capability]
+        )
         local_ok = True
-        if handle.multicast_ptr == 0:
-            local_ok = False
-            reason = "torch symmetric memory multicast operations are not supported"
-        elif not hasattr(torch.ops.symm_mem, "multimem_all_gather_out"):
+        if requires_multicast and not self._supports_multicast:
             local_ok = False
             reason = (
-                "torch.ops.symm_mem.multimem_all_gather_out is not available in "
+                "torch symmetric memory multicast operations are not supported"
+                if handle.multicast_ptr == 0
+                else "torch.ops.symm_mem.multimem_all_gather_out is not available in "
                 "this PyTorch build"
             )
-        if not local_ok:
             logging.warning(
                 "TorchSymmMemCommunicator: %s, voting to disable for this group.",
                 reason,
@@ -284,6 +293,7 @@ class TorchSymmMemCommunicator:
         # Barrier #2: unanimous go/no-go before anyone takes the fast path.
         if not _agree_across_group(self.group, local_ok, "rendezvous"):
             self.buffer = None
+            self._supports_multicast = False
             self.disabled = True
             return
 
@@ -359,7 +369,12 @@ class TorchSymmMemCommunicator:
             (empirical heuristic from PyTorch fused_all_gather_matmul).
           - Total gathered size (shard * world_size) must fit in the buffer.
         """
-        if self.disabled or shard.dtype != self.dtype or not shard.is_contiguous():
+        if (
+            self.disabled
+            or not getattr(self, "_supports_multicast", False)
+            or shard.dtype != self.dtype
+            or not shard.is_contiguous()
+        ):
             return False
         shard_bytes = shard.numel() * shard.element_size()
         if shard_bytes % 4 != 0:

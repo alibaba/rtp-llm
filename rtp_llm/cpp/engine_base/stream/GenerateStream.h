@@ -228,6 +228,7 @@ public:
     void                 fakeInitKVBlock(size_t reserved_blocks = 0);
     virtual absl::Status initKVBlock();
     virtual absl::Status incrKVBlock();
+    bool                 preReserveMtpKvBlocks(int target_seq_len, bool allow_remove_skipped_blocks = true);
     virtual void         releaseResource();
     // Observe Engine release and Connector lease completion during cancellation.
     bool hasPendingLocalCleanup() const;
@@ -349,7 +350,19 @@ public:
     }
     // Prompt token right after the current chunk; valid only for middle chunks.
     // Used as speculative draft prefill tail instead of a sampled token.
-    int nextChunkBoundaryToken() const;
+    int     nextChunkBoundaryToken() const;
+    // Text-token mask value (1 for text, 0 for multimodal placeholder) at the
+    // prompt position right after the current chunk; defaults to 1 if unset or OOB.
+    int     nextChunkBoundaryTextTokenMask() const;
+    int64_t prefillDeferRounds() const {
+        return prefill_defer_rounds_;
+    }
+    void incPrefillDeferRounds() {
+        ++prefill_defer_rounds_;
+    }
+    void resetPrefillDeferRounds() {
+        prefill_defer_rounds_ = 0;
+    }
 
     bool                 isContextStream() const;
     const torch::Tensor& cumLogProbs() const;
@@ -1126,10 +1139,11 @@ protected:
     int                                disk_reuse_length_    = 0;
     // Chunked prefill normally gates on RUNNING so admission-time calls keep whole-segment
     // semantics. Prefill warmup explicitly opts in because it bypasses the scheduler.
-    int  chunk_size_          = 0;
-    int  max_chunk_size_      = 0;
-    bool chunk_advanced_      = false;
-    bool warmup_chunk_window_ = false;
+    int  chunk_size_           = 0;
+    int  max_chunk_size_       = 0;
+    int64_t prefill_defer_rounds_ = 0;
+    bool chunk_advanced_       = false;
+    bool warmup_chunk_window_  = false;
     // prefill reuse info (PD-sep); read/write only under output_mutex_
     bool    prefill_independent_block_pools_ = false;
     int64_t prefill_total_reuse_len_         = 0;

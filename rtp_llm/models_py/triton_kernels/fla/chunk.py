@@ -8,10 +8,18 @@ import logging
 from typing import Optional
 
 import torch
+import triton
 from einops import rearrange
 
+from rtp_llm.models_py.triton_kernels.fla.block import store_ssm_state_to_block_map
 from rtp_llm.models_py.triton_kernels.fla.chunk_delta_h import (
+    _prepare_ssm_cache_args,
+    _select_cuda_h_o_plan,
     chunk_gated_delta_rule_fwd_h,
+    chunk_gated_delta_rule_fwd_h_o_cache,
+    chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64,
+    chunk_gated_delta_rule_fwd_kernel_h_o_inter_vnew_blockdim64,
+    chunk_gated_delta_rule_fwd_kernel_o_intra_add,
 )
 from rtp_llm.models_py.triton_kernels.fla.chunk_fwd import (
     chunk_gated_delta_rule_fwd_intra,
@@ -20,19 +28,34 @@ from rtp_llm.models_py.triton_kernels.fla.chunk_fwd import (
 from rtp_llm.models_py.triton_kernels.fla.chunk_o import chunk_fwd_o
 from rtp_llm.models_py.triton_kernels.fla.chunk_scaled_dot_kkt import (
     chunk_scaled_dot_kkt_fwd,
+    chunk_scaled_dot_kkt_fwd_kernel,
 )
-from rtp_llm.models_py.triton_kernels.fla.cumsum import chunk_local_cumsum
+from rtp_llm.models_py.triton_kernels.fla.cumsum import (
+    chunk_local_cumsum,
+    chunk_local_cumsum_scalar_kernel,
+)
+from rtp_llm.models_py.triton_kernels.fla.index import (
+    fast_launch_triton_kernel,
+    prepare_chunk_indices,
+)
 from rtp_llm.models_py.triton_kernels.fla.l2norm import fused_l2norm_qk, l2norm_fwd
-from rtp_llm.models_py.triton_kernels.fla.solve_tril import solve_tril
+from rtp_llm.models_py.triton_kernels.fla.solve_tril import (
+    solve_tril,
+    solve_tril_64x64_kernel,
+)
 from rtp_llm.models_py.triton_kernels.fla.utils import (
     SUPPRESS_LEVEL,
     autocast_custom_fwd,
+    custom_device_ctx,
     env_flag,
     input_guard,
     is_amd,
     is_amd_cdna3,
 )
-from rtp_llm.models_py.triton_kernels.fla.wy_fast import recompute_w_u_fwd
+from rtp_llm.models_py.triton_kernels.fla.wy_fast import (
+    recompute_w_u_fwd,
+    recompute_w_u_fwd_kernel,
+)
 
 RCP_LN2 = 1.0 / 0.6931471805599453
 logger = logging.getLogger(__name__)
@@ -174,6 +197,7 @@ def chunk_gated_delta_rule_fwd(
     initial_state: Optional[torch.Tensor],
     output_final_state: bool,
     cu_seqlens: Optional[torch.LongTensor] = None,
+    state_dtype: Optional[torch.dtype] = None,
 ):
     # AMD: scale g to log2 domain (multiply cumsum by 1/ln2) so AMD-side
     # downstream kernels can use the single-instruction exp2.
@@ -225,6 +249,7 @@ def chunk_gated_delta_rule_fwd(
         initial_state=initial_state,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
+        state_dtype=state_dtype,
     )
     o = chunk_fwd_o(
         q=q,
@@ -387,6 +412,722 @@ def chunk_gated_delta_rule_flydsl_with_cache_store(
     return o.to(q.dtype), final_state
 
 
+def _validate_cuda_cache_store_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    beta: torch.Tensor,
+    initial_state: Optional[torch.Tensor],
+    cu_seqlens: Optional[torch.LongTensor],
+    head_first: bool,
+) -> tuple[int, int, int, int, int, int, int]:
+    """Validate inputs for chunk_gated_delta_rule_cuda_with_cache_store."""
+    if head_first:
+        raise ValueError(
+            "head_first is deprecated and is not supported by "
+            "chunk_gated_delta_rule_cuda_with_cache_store."
+        )
+    assert q.dtype == k.dtype == v.dtype
+    assert (
+        q.dtype != torch.float32
+    ), "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16."
+    assert (
+        len(beta.shape) == 3
+    ), "beta must be of shape [B, T, H] if head_first=False."
+    B, T, Hg, K = q.shape
+    _, _, H, V = v.shape
+    if cu_seqlens is not None:
+        if B != 1:
+            raise ValueError(
+                f"The batch size is expected to be 1 rather than {B} when using `cu_seqlens`."
+            )
+        N = len(cu_seqlens) - 1
+    else:
+        N = B
+    if initial_state is not None:
+        if initial_state.ndim != 4 or initial_state.shape != (N, H, V, K):
+            raise ValueError(
+                f"initial_state must have V-first shape ({N}, {H}, {V}, {K}) "
+                f"but got {tuple(initial_state.shape)}."
+            )
+    return B, T, Hg, H, K, V, N
+
+
+def _chunk_cuda_cache_store_impl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    prefix_lengths: Optional[torch.Tensor],
+    block_map: Optional[torch.Tensor],
+    ssm_states: Optional[torch.Tensor],
+    seq_size_per_block: Optional[int],
+    scale: float,
+    initial_state: Optional[torch.Tensor],
+    output_final_state: bool,
+    cu_seqlens: Optional[torch.LongTensor],
+    use_qk_l2norm_in_kernel: bool,
+    chunk_indices: Optional[torch.Tensor],
+    g_is_cumsum: bool,
+    B: int,
+    T: int,
+    Hg: int,
+    H: int,
+    K: int,
+    V: int,
+    N: int,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    v = v.contiguous()
+    g = g.contiguous()
+    beta = beta.contiguous()
+    if initial_state is not None:
+        initial_state = initial_state.contiguous()
+    if cu_seqlens is not None:
+        cu_seqlens = cu_seqlens.contiguous()
+        if chunk_indices is None:
+            chunk_indices = prepare_chunk_indices(cu_seqlens, 64)
+        else:
+            chunk_indices = chunk_indices.contiguous()
+    else:
+        chunk_indices = None
+
+    q = q.contiguous()
+    k = k.contiguous()
+    if use_qk_l2norm_in_kernel:
+        q, k = fused_l2norm_qk(q, k)
+
+    if is_amd or K > 128:
+        if not g_is_cumsum:
+            g = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu_seqlens)
+        A = chunk_scaled_dot_kkt_fwd(
+            k=k,
+            beta=beta,
+            g_cumsum=g,
+            cu_seqlens=cu_seqlens,
+            output_dtype=torch.float32,
+        )
+        A = solve_tril(A=A, cu_seqlens=cu_seqlens, output_dtype=k.dtype)
+        w, u = recompute_w_u_fwd(
+            k=k,
+            v=v,
+            beta=beta,
+            A=A,
+            g_cumsum=g,
+            cu_seqlens=cu_seqlens,
+        )
+        del A
+
+        if K <= 128:
+            o, final_state = chunk_gated_delta_rule_fwd_h_o_cache(
+                q=q,
+                k=k,
+                w=w,
+                u=u,
+                g=g,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                chunk_size=64,
+                cu_seqlens=cu_seqlens,
+                prefix_lengths=prefix_lengths,
+                block_map=block_map,
+                ssm_states=ssm_states,
+                seq_size_per_block=seq_size_per_block,
+                is_log2=False,
+            )
+        else:
+            need_final = output_final_state or (ssm_states is not None)
+            h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+                k=k,
+                w=w,
+                u=u,
+                g=g,
+                initial_state=initial_state,
+                output_final_state=need_final,
+                cu_seqlens=cu_seqlens,
+                state_dtype=(
+                    ssm_states.dtype
+                    if ssm_states is not None
+                    and ssm_states.dtype in (torch.bfloat16, torch.float16)
+                    else None
+                ),
+            )
+            o = chunk_fwd_o(
+                q=q,
+                k=k,
+                v=v_new,
+                h=h,
+                g=g,
+                scale=scale,
+                cu_seqlens=cu_seqlens,
+            )
+            if ssm_states is not None:
+                if (
+                    prefix_lengths is None
+                    or block_map is None
+                    or seq_size_per_block is None
+                ):
+                    raise ValueError(
+                        "prefix_lengths, block_map and seq_size_per_block are required "
+                        "when ssm_states is provided"
+                    )
+                cu_for_store = (
+                    cu_seqlens
+                    if cu_seqlens is not None
+                    else torch.arange(B + 1, device=q.device, dtype=torch.int32) * T
+                )
+                store_ssm_state_to_block_map(
+                    h=h,
+                    final_states=final_state,
+                    prefix_lengths=prefix_lengths,
+                    cu_seqlens=cu_for_store,
+                    block_map=block_map,
+                    ssm_states=ssm_states,
+                    seq_size_per_block=seq_size_per_block,
+                    chunk_size=64,
+                )
+            if not output_final_state:
+                final_state = None
+        return o if o.dtype == q.dtype else o.to(q.dtype), final_state
+
+    assert H % Hg == 0, f"H ({H}) must be divisible by Hg ({Hg})"
+    is_varlen = cu_seqlens is not None
+    NT = chunk_indices.shape[0] if is_varlen else (T + 63) // 64
+    dev_idx = (
+        q.device.index if q.device.index is not None else torch.cuda.current_device()
+    )
+    stream = torch.cuda.current_stream(dev_idx).cuda_stream
+    cu_dtype = cu_seqlens.dtype if is_varlen else None
+    ci_dtype = chunk_indices.dtype if is_varlen else None
+
+    (
+        prefix_lengths_p,
+        block_map_p,
+        block_map_stride_b,
+        ssm_state_stride_b,
+        seq_block_const,
+    ) = _prepare_ssm_cache_args(
+        ssm_states=ssm_states,
+        prefix_lengths=prefix_lengths,
+        block_map=block_map,
+        seq_size_per_block=seq_size_per_block,
+        N=N,
+        H=H,
+        V=V,
+        K=K,
+    )
+
+    ptr_base = q.data_ptr() | k.data_ptr() | v.data_ptr() | beta.data_ptr()
+    if is_varlen:
+        ptr_base |= cu_seqlens.data_ptr() | chunk_indices.data_ptr()
+
+    if not g_is_cumsum:
+        g_cumsum = torch.empty_like(g, dtype=torch.float32)
+        cumsum_aligned = ((ptr_base | g.data_ptr() | g_cumsum.data_ptr()) & 15) == 0
+        fast_launch_triton_kernel(
+            chunk_local_cumsum_scalar_kernel,
+            (
+                "cumsum_scalar",
+                dev_idx,
+                g.dtype,
+                g_cumsum.dtype,
+                cu_dtype,
+                ci_dtype,
+                B,
+                H,
+                is_varlen,
+                cumsum_aligned,
+            ),
+            NT,
+            B * H,
+            1,
+            stream,
+            (
+                g,
+                g_cumsum,
+                None,
+                cu_seqlens,
+                chunk_indices,
+                T,
+                B,
+                H,
+                64,
+                False,
+                False,
+                is_varlen,
+                False,
+            ),
+            num_warps=8,
+            num_stages=3,
+        )
+        g = g_cumsum
+
+    ptr_with_g = ptr_base | g.data_ptr()
+    A = torch.empty(B, T, H, 64, device=k.device, dtype=torch.float32)
+    kkt_aligned = ((ptr_with_g | A.data_ptr()) & 15) == 0
+    fast_launch_triton_kernel(
+        chunk_scaled_dot_kkt_fwd_kernel,
+        (
+            "kkt_fwd",
+            dev_idx,
+            k.dtype,
+            beta.dtype,
+            g.dtype,
+            A.dtype,
+            cu_dtype,
+            ci_dtype,
+            H,
+            Hg,
+            K,
+            is_varlen,
+            kkt_aligned,
+        ),
+        NT,
+        B * H,
+        1,
+        stream,
+        (
+            k,
+            beta,
+            g,
+            A,
+            cu_seqlens,
+            chunk_indices,
+            T,
+            H,
+            Hg,
+            K,
+            64,
+            64,
+            is_varlen,
+            True,
+            False,
+        ),
+        num_warps=2,
+        num_stages=3,
+    )
+
+    Ai = torch.empty(B, T, H, 64, device=k.device, dtype=k.dtype)
+    solve_aligned = ((ptr_with_g | A.data_ptr() | Ai.data_ptr()) & 15) == 0
+    fast_launch_triton_kernel(
+        solve_tril_64x64_kernel,
+        (
+            "solve_tril_64",
+            dev_idx,
+            A.dtype,
+            Ai.dtype,
+            cu_dtype,
+            ci_dtype,
+            H,
+            is_varlen,
+            solve_aligned,
+        ),
+        NT,
+        B * H,
+        1,
+        stream,
+        (A, Ai, cu_seqlens, chunk_indices, T, H, is_varlen),
+        num_warps=1,
+        num_stages=3,
+    )
+    del A
+
+    BK = min(128, max(64, triton.next_power_of_2(K)))
+    BV = min(128, max(64, triton.next_power_of_2(V)))
+    use_large_tile = BK >= 128 and BV >= 128
+    wu_warps = 8 if use_large_tile else 4
+    wu_stages = 1 if use_large_tile else 3
+    u = torch.empty_like(v)
+    w = k.new_empty(B, T, H, K)
+    wu_aligned = (
+        (ptr_with_g | Ai.data_ptr() | u.data_ptr() | w.data_ptr()) & 15
+    ) == 0
+    fast_launch_triton_kernel(
+        recompute_w_u_fwd_kernel,
+        (
+            "recompute_w_u",
+            dev_idx,
+            k.dtype,
+            v.dtype,
+            beta.dtype,
+            Ai.dtype,
+            g.dtype,
+            cu_dtype,
+            ci_dtype,
+            H,
+            Hg,
+            K,
+            V,
+            BK,
+            BV,
+            is_varlen,
+            wu_aligned,
+        ),
+        NT,
+        B * H,
+        1,
+        stream,
+        (
+            k,
+            v,
+            beta,
+            w,
+            u,
+            Ai,
+            g,
+            cu_seqlens,
+            chunk_indices,
+            T,
+            H,
+            Hg,
+            K,
+            V,
+            64,
+            BK,
+            BV,
+            is_varlen,
+            False,
+        ),
+        num_warps=wu_warps,
+        num_stages=wu_stages,
+    )
+    del Ai
+
+    o = torch.empty_like(u)
+    final_state = (
+        k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
+    )
+    use_split_intra, bv_ho, k_first_regs = _select_cuda_h_o_plan(
+        N=N,
+        T=T,
+        NT=NT,
+        H=H,
+        V=V,
+        K=K,
+        BT=64,
+        dev_idx=dev_idx,
+        is_log2=False,
+    )
+    ho_ptr = ptr_with_g | w.data_ptr() | u.data_ptr() | o.data_ptr()
+    if initial_state is not None:
+        ho_ptr |= initial_state.data_ptr()
+    if final_state is not None:
+        ho_ptr |= final_state.data_ptr()
+    if ssm_states is not None:
+        ho_ptr |= (
+            ssm_states.data_ptr()
+            | prefix_lengths_p.data_ptr()
+            | block_map_p.data_ptr()
+        )
+    use_init = initial_state is not None
+    store_final = final_state is not None
+    store_ssm = ssm_states is not None
+
+    if use_split_intra:
+        v_new = torch.empty_like(u)
+        ho_aligned = ((ho_ptr | v_new.data_ptr()) & 15) == 0
+        fast_launch_triton_kernel(
+            chunk_gated_delta_rule_fwd_kernel_h_o_inter_vnew_blockdim64,
+            (
+                "fwd_h_o_inter_vnew_64",
+                dev_idx,
+                q.dtype,
+                k.dtype,
+                w.dtype,
+                u.dtype,
+                g.dtype,
+                o.dtype,
+                v_new.dtype,
+                initial_state.dtype if use_init else None,
+                ssm_states.dtype if store_ssm else None,
+                cu_dtype,
+                prefix_lengths_p.dtype if prefix_lengths_p is not None else None,
+                block_map_p.dtype if block_map_p is not None else None,
+                H,
+                Hg,
+                K,
+                V,
+                bv_ho,
+                scale,
+                seq_block_const,
+                True,
+                use_init,
+                store_final,
+                store_ssm,
+                is_varlen,
+                ho_aligned,
+            ),
+            (V + bv_ho - 1) // bv_ho,
+            N * H,
+            1,
+            stream,
+            (
+                q,
+                k,
+                w,
+                u,
+                g,
+                o,
+                v_new,
+                initial_state,
+                final_state,
+                cu_seqlens,
+                prefix_lengths_p,
+                block_map_p,
+                ssm_states,
+                scale,
+                T,
+                block_map_stride_b,
+                ssm_state_stride_b,
+                H,
+                Hg,
+                K,
+                V,
+                64,
+                bv_ho,
+                seq_block_const,
+                True,
+                use_init,
+                store_final,
+                store_ssm,
+                is_varlen,
+            ),
+            num_warps=2,
+            num_stages=2,
+        )
+        BK_k2 = min(128, max(64, triton.next_power_of_2(K)))
+        BV_k2 = min(128, max(64, triton.next_power_of_2(V)))
+        k2_warps = 8 if (BK_k2 >= 128 and BV_k2 >= 128) else 4
+        k2_aligned = ((ptr_with_g | v_new.data_ptr() | o.data_ptr()) & 15) == 0
+        fast_launch_triton_kernel(
+            chunk_gated_delta_rule_fwd_kernel_o_intra_add,
+            (
+                "o_intra_add",
+                dev_idx,
+                q.dtype,
+                k.dtype,
+                v_new.dtype,
+                g.dtype,
+                o.dtype,
+                cu_dtype,
+                ci_dtype,
+                H,
+                Hg,
+                K,
+                V,
+                scale,
+                BK_k2,
+                BV_k2,
+                True,
+                is_varlen,
+                k2_aligned,
+            ),
+            (V + BV_k2 - 1) // BV_k2,
+            NT,
+            B * H,
+            stream,
+            (
+                q,
+                k,
+                v_new,
+                g,
+                o,
+                cu_seqlens,
+                chunk_indices,
+                scale,
+                T,
+                H,
+                Hg,
+                K,
+                V,
+                64,
+                BK_k2,
+                BV_k2,
+                True,
+                is_varlen,
+            ),
+            num_warps=k2_warps,
+            num_stages=2,
+        )
+        return o if o.dtype == q.dtype else o.to(q.dtype), final_state
+
+    ho_aligned = (ho_ptr & 15) == 0
+    fast_launch_triton_kernel(
+        chunk_gated_delta_rule_fwd_kernel_h_o_blockdim64,
+        (
+            "fwd_h_o_64",
+            dev_idx,
+            q.dtype,
+            k.dtype,
+            w.dtype,
+            u.dtype,
+            g.dtype,
+            o.dtype,
+            initial_state.dtype if use_init else None,
+            ssm_states.dtype if store_ssm else None,
+            cu_dtype,
+            prefix_lengths_p.dtype if prefix_lengths_p is not None else None,
+            block_map_p.dtype if block_map_p is not None else None,
+            H,
+            Hg,
+            K,
+            V,
+            bv_ho,
+            scale,
+            seq_block_const,
+            True,
+            use_init,
+            store_final,
+            store_ssm,
+            is_varlen,
+            k_first_regs,
+            ho_aligned,
+        ),
+        (V + bv_ho - 1) // bv_ho,
+        N * H,
+        1,
+        stream,
+        (
+            q,
+            k,
+            w,
+            u,
+            g,
+            o,
+            initial_state,
+            final_state,
+            cu_seqlens,
+            prefix_lengths_p,
+            block_map_p,
+            ssm_states,
+            scale,
+            T,
+            block_map_stride_b,
+            ssm_state_stride_b,
+            H,
+            Hg,
+            K,
+            V,
+            64,
+            bv_ho,
+            seq_block_const,
+            True,
+            use_init,
+            store_final,
+            store_ssm,
+            is_varlen,
+            False,
+            k_first_regs,
+        ),
+        num_warps=2,
+        num_stages=2,
+    )
+    return o if o.dtype == q.dtype else o.to(q.dtype), final_state
+
+
+@torch.compiler.disable
+def chunk_gated_delta_rule_cuda_with_cache_store(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    prefix_lengths: Optional[torch.Tensor] = None,
+    block_map: Optional[torch.Tensor] = None,
+    ssm_states: Optional[torch.Tensor] = None,
+    seq_size_per_block: Optional[int] = None,
+    scale: Optional[float] = None,
+    initial_state: Optional[torch.Tensor] = None,
+    output_final_state: bool = True,
+    cu_seqlens: Optional[torch.LongTensor] = None,
+    head_first: bool = False,
+    use_qk_l2norm_in_kernel: bool = False,
+    chunk_indices: Optional[torch.Tensor] = None,
+    g_is_cumsum: bool = False,
+):
+    """Run CUDA Chunk-GDN prefill without materializing per-chunk h or v_new.
+
+    Fuses chunk_h, chunk_o, and sparse ssm_states block-map storage into a single
+    Triton kernel when K <= 128, keeping the recurrent state in fp32 registers.
+    """
+    B, T, Hg, H, K, V, N = _validate_cuda_cache_store_inputs(
+        q=q,
+        k=k,
+        v=v,
+        beta=beta,
+        initial_state=initial_state,
+        cu_seqlens=cu_seqlens,
+        head_first=head_first,
+    )
+    if scale is None:
+        scale = K**-0.5
+
+    if T == 0 or N == 0:
+        o = torch.empty_like(v)
+        if not output_final_state:
+            final_state = None
+        elif initial_state is not None:
+            final_state = initial_state.to(torch.float32).contiguous().clone()
+        else:
+            final_state = k.new_zeros(N, H, V, K, dtype=torch.float32)
+        return o, final_state
+
+    dev_idx = q.device.index
+    if dev_idx is not None and torch.cuda.current_device() != dev_idx:
+        with custom_device_ctx(dev_idx):
+            return _chunk_cuda_cache_store_impl(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                prefix_lengths=prefix_lengths,
+                block_map=block_map,
+                ssm_states=ssm_states,
+                seq_size_per_block=seq_size_per_block,
+                scale=scale,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                cu_seqlens=cu_seqlens,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                chunk_indices=chunk_indices,
+                g_is_cumsum=g_is_cumsum,
+                B=B,
+                T=T,
+                Hg=Hg,
+                H=H,
+                K=K,
+                V=V,
+                N=N,
+            )
+    return _chunk_cuda_cache_store_impl(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        prefix_lengths=prefix_lengths,
+        block_map=block_map,
+        ssm_states=ssm_states,
+        seq_size_per_block=seq_size_per_block,
+        scale=scale,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        cu_seqlens=cu_seqlens,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        chunk_indices=chunk_indices,
+        g_is_cumsum=g_is_cumsum,
+        B=B,
+        T=T,
+        Hg=Hg,
+        H=H,
+        K=K,
+        V=V,
+        N=N,
+    )
+
+
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
 
     @staticmethod
@@ -404,6 +1145,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_final_state: bool,
         cu_seqlens: Optional[torch.LongTensor] = None,
         use_qk_l2norm_in_kernel: bool = False,
+        state_dtype: Optional[torch.dtype] = None,
     ):
         q_orig = q
         k_orig = k
@@ -427,6 +1169,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             initial_state=initial_state,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
+            state_dtype=state_dtype if not torch.is_grad_enabled() else None,
         )
         return o.to(q.dtype), h, final_state
 
@@ -444,6 +1187,7 @@ def chunk_gated_delta_rule(
     cu_seqlens: Optional[torch.LongTensor] = None,
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
+    state_dtype: Optional[torch.dtype] = None,
 ):
     r"""
     Args:
@@ -579,6 +1323,7 @@ def chunk_gated_delta_rule(
         output_final_state,
         cu_seqlens,
         use_qk_l2norm_in_kernel,
+        state_dtype,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

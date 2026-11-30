@@ -27,5 +27,14 @@ if is_cuda():
         else:
             LinearFactory.register(CudaFp4GEMMLinear)
 
+        try:
+            from .w4a8_fp4_deepgemm_linear import CudaW4A8Fp4DeepGEMMLinear
+        except ImportError as error:
+            logger.warning(
+                "Optional W4A8 MXFP4 DeepGEMM Linear backend is unavailable: %s", error
+            )
+        else:
+            LinearFactory.register(CudaW4A8Fp4DeepGEMMLinear)
+
     LinearFactory.register(CudaFp8PerTensorLinear)
     LinearFactory.register(CudaFp8GEMMLinear)

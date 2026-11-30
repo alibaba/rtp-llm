@@ -14,6 +14,7 @@ from rtp_llm.config.quant_config import (
     MXFp4QuarkQuantConfig,
     QuantizationConfig,
     W4a8Int4PerChannelQuantConfig,
+    W4a8Mxfp4QuantConfig,
     init_quant_config,
 )
 from rtp_llm.multimodal.multimodal_mixin_register import get_multimodal_mixin_cls
@@ -180,7 +181,6 @@ class ModelConfig(CppModelConfig):
         "capture_aux_hidden_layer_ids",
         "mtp_layer_offset",
         "normalize_lm_head_weight",
-        "enable_fp32_lm_head",
         "enable_output_vocab_pruning",
         "has_lm_head_bias",
         "tie_word_embeddings",
@@ -273,6 +273,9 @@ class ModelConfig(CppModelConfig):
         "has_pre_decoder_layernorm",
         "has_post_decoder_layernorm",
         "has_lm_head",
+        "enable_fp32_lm_head",
+        "quantize_lm_head_fp8",
+        "lm_head_replicated",
         "use_attention_linear_bias",
         "use_fp32_to_compute_logit",
         "add_bias_linear",
@@ -795,6 +798,7 @@ class ModelConfig(CppModelConfig):
         self.mtp_layer_offset: int = 0
         self.normalize_lm_head_weight: bool = False
         self.enable_fp32_lm_head: bool = True
+        self.quantize_lm_head_fp8: bool = False
         self.enable_output_vocab_pruning: bool = False
         self.has_lm_head_bias: bool = False
         self.tie_word_embeddings: bool = False
@@ -979,7 +983,7 @@ class ModelConfig(CppModelConfig):
                 raise ValueError(
                     f"Requested quantization is only valid for {', '.join(supported_models)}"
                 )
-            if not quant_config and requested is not None:
+            if requested is not None and (not quant_config or self.is_mtp):
                 quant_config = requested
                 logging.info(f"need_load_quant by {quant_config.get_method()}")
 
@@ -1037,6 +1041,14 @@ class ModelConfig(CppModelConfig):
                 f"Overriding data_type from {original_data_type} to {data_type} "
                 f"because MODELOPT_FP4 hybrid mode with FP8_PER_BLOCK only supports BF16"
             )
+        elif quant_config and isinstance(quant_config, W4a8Mxfp4QuantConfig):
+            if data_type != WEIGHT_TYPE.BF16:
+                original_data_type = data_type
+                data_type = WEIGHT_TYPE.BF16
+                logging.info(
+                    f"Overriding data_type from {original_data_type} to {data_type} "
+                    "because W4A8_MXFP4 quantization only supports BF16"
+                )
         elif quant_config and quant_config.get_method().lower() in [
             "smooth_quant",
             "omni_quant",
@@ -1291,6 +1303,9 @@ def build_model_config(
     if quantization_config is not None:
         model_config.quantization = quantization_config.get_quantization()
         model_config.w8a8_quant_chunk_rows = quantization_config.w8a8_quant_chunk_rows
+        model_config.quantize_lm_head_fp8 = bool(
+            getattr(quantization_config, "quantize_lm_head_fp8", False)
+        )
 
     # Initialize precision configuration (uses self.ckpt_path and self.quantization)
     # This will initialize data_type from act_type (or config_dtype), set attn_config.kv_cache_dtype

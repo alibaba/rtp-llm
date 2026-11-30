@@ -275,6 +275,50 @@ class TestCudaGraphDecodePadding(unittest.TestCase):
             self._test_single(bs)
             print(f"success for batch size: {bs}")
 
+    def test_cuda_resident_decode_padding_strided_d2h(self):
+        # Exercises F2 (CUDA-resident length D2H prefetch) + F4 (2D pitch-mismatched
+        # graphMemcpy2DAsync D2H) + F5 / cache-line-safe host tail fill at bs=3 -> graph 5.
+        batch_size = 3
+        inputs = self.build_inputs(
+            batch_size,
+            self.max_seq_len,
+            self.kernel_tokens_per_block,
+        )
+        wide_blocks = torch.full(
+            (batch_size, 4), 999, dtype=torch.int32, device=self.device
+        )
+        wide_blocks[:, 0] = inputs.attention_inputs.kv_cache_kernel_block_id_device[
+            :, 0
+        ]
+        inputs.attention_inputs.input_lengths = (
+            inputs.attention_inputs.input_lengths.cuda()
+        )
+        inputs.attention_inputs.sequence_lengths = (
+            inputs.attention_inputs.sequence_lengths.cuda()
+        )
+        inputs.attention_inputs.kv_cache_kernel_block_id = wide_blocks
+        inputs.attention_inputs.kv_cache_kernel_block_id_device = wide_blocks
+        inputs.attention_inputs.kv_cache_block_id = wide_blocks
+        inputs.attention_inputs.kv_cache_block_id_device = wide_blocks
+
+        self.assertTrue(self.op.canRun(inputs))
+        outputs1 = self.op.forward(inputs)
+        torch.cuda.synchronize()
+        real_graph_bs = self.op.getCurrentRealGraphSize()
+        self.assertEqual(real_graph_bs, 5)
+
+        inputs_full = self.build_inputs(
+            real_graph_bs,
+            self.max_seq_len,
+            self.kernel_tokens_per_block,
+        )
+        outputs_full = self.op.forward(inputs_full)
+        torch.cuda.synchronize()
+        padding_ratio = self._isclose_ratio(
+            outputs1.hidden_states, outputs_full.hidden_states, batch_size
+        )
+        self.assertGreaterEqual(padding_ratio, 0.999)
+
 
 if __name__ == "__main__":
     logging.basicConfig(level=print)

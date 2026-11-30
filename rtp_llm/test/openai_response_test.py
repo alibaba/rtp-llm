@@ -702,6 +702,40 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         ]
         return config, merge_stream_responses(chunks).choices[0].delta
 
+    async def test_extract_generation_config_clamps_max_new_tokens_to_max_seq_len(
+        self,
+    ):
+        _, renderer, endpoint = self._create_base_thinking_endpoint("disabled")
+        endpoint.max_seq_len = 32768
+        prompt_ids = [1] * 100
+
+        req_completion = ChatCompletionRequest(
+            messages=[ChatMessage(role=RoleEnum.user, content="hello")],
+            max_completion_tokens=99999999,
+        )
+        cfg_completion = endpoint._extract_generation_config(
+            req_completion, input_ids=prompt_ids, renderer=renderer
+        )
+        self.assertEqual(cfg_completion.max_new_tokens, 32768 - 100)
+
+        req_max_tokens = ChatCompletionRequest(
+            messages=[ChatMessage(role=RoleEnum.user, content="hello")],
+            max_tokens=99999999,
+        )
+        cfg_max_tokens = endpoint._extract_generation_config(
+            req_max_tokens, input_ids=prompt_ids, renderer=renderer
+        )
+        self.assertEqual(cfg_max_tokens.max_new_tokens, 32768 - 100)
+
+        req_within = ChatCompletionRequest(
+            messages=[ChatMessage(role=RoleEnum.user, content="hello")],
+            max_completion_tokens=1024,
+        )
+        cfg_within = endpoint._extract_generation_config(
+            req_within, input_ids=prompt_ids, renderer=renderer
+        )
+        self.assertEqual(cfg_within.max_new_tokens, 1024)
+
     async def test_adaptive_thinking_splits_reasoning_and_content(self):
         tokenizer, renderer = self._create_adaptive_qwen_renderer()
         start_ids = tokenizer.encode("<think>", add_special_tokens=False)

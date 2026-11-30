@@ -552,5 +552,271 @@ class TestQwen3NextQkvzBaFusion(unittest.TestCase):
         torch.testing.assert_close(qkvz_after, expected, atol=1e-2, rtol=1e-2)
 
 
+class TestQwen3NextAttentionAndGdnFusion(unittest.TestCase):
+    """Validates Qwen3NextAttention qkv+gate fusion and the fused GDN
+    gating+recurrent kernel against their unfused baselines."""
+
+    def setUp(self) -> None:
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest("CUDA is not available")
+        if hasattr(torch.version, "hip") and torch.version.hip is not None:
+            raise unittest.SkipTest("Test requires CUDA (ROCm not supported)")
+        self.device = torch.device("cuda:0")
+        torch.manual_seed(0)
+        torch.cuda.manual_seed(0)
+
+    def test_qwen3_next_attention_qkv_gate_bf16_fusion_and_fallback(self) -> None:
+        from rtp_llm.models_py.model_desc.qwen3_next import Qwen3NextAttention
+        from rtp_llm.models_py.modules import CausalAttention, LinearFactory
+        from rtp_llm.ops import AttentionConfigs, ParallelismConfig
+        from rtp_llm.utils.model_weight import W
+
+        if torch.version.hip is not None:
+            raise unittest.SkipTest("Not supported on ROCm")
+
+        attn_cfg = AttentionConfigs()
+        attn_cfg.head_num = 8
+        attn_cfg.kv_head_num = 2
+        attn_cfg.size_per_head = 64
+        par = ParallelismConfig()
+        par.tp_size = 1
+        par.tp_rank = 0
+
+        hidden_size = 512
+        qkv_dim = 768  # 512 + 128 + 128
+        gate_dim = 512
+
+        def _make_weights():
+            return {
+                W.attn_qkv_w: (
+                    torch.randn(hidden_size, qkv_dim, dtype=torch.bfloat16, device=self.device) * 0.02
+                ),
+                W.attn_gate_w: (
+                    torch.randn(hidden_size, gate_dim, dtype=torch.bfloat16, device=self.device) * 0.02
+                ),
+                W.attn_o_w: (
+                    torch.randn(hidden_size, hidden_size, dtype=torch.bfloat16, device=self.device) * 0.02
+                ),
+                W.q_ln_gamma: torch.randn(64, dtype=torch.bfloat16, device=self.device) * 0.02 + 1.0,
+                W.k_ln_gamma: torch.randn(64, dtype=torch.bfloat16, device=self.device) * 0.02 + 1.0,
+            }
+
+        # Reference path: unfused CausalAttention + separate gate linear.
+        base_weights = _make_weights()
+        ref_weights = {k: v.clone() for k, v in base_weights.items()}
+        ref_causal = CausalAttention(attn_cfg, par, ref_weights, 1e-6).to(self.device)
+        ref_gate = LinearFactory.create_linear_from_weights(
+            ref_weights, W.attn_gate_w, None, None
+        )
+
+        # Fused path.
+        weights = {k: v.clone() for k, v in base_weights.items()}
+        fused_attn = Qwen3NextAttention(attn_cfg, par, weights, 1e-6).to(self.device)
+
+        self.assertTrue(fused_attn._qkv_gate_fused)
+        self.assertIsNone(fused_attn.qkv_proj)
+        self.assertIsNone(fused_attn.gate)
+        self.assertIsNotNone(fused_attn.qkv_gate_proj)
+
+        # The fused buffer must alias the dict entries (no copy).
+        self.assertEqual(
+            weights[W.attn_qkv_w].untyped_storage().data_ptr(),
+            fused_attn.qkv_gate_proj.weight.untyped_storage().data_ptr(),
+        )
+        self.assertEqual(
+            weights[W.attn_qkv_w].untyped_storage().data_ptr(),
+            weights[W.attn_gate_w].untyped_storage().data_ptr(),
+        )
+
+        def _make_fmha(hidden):
+            return SimpleNamespace(
+                forward=lambda qkv, kv_cache, layer_idx: (
+                    self.assertTrue(qkv.is_contiguous()),
+                    qkv[:, :hidden],
+                )[1]
+            )
+
+        # Forward parity on BF16 CUDA input.
+        x = torch.randn(16, hidden_size, dtype=torch.bfloat16, device=self.device)
+        gate_ref = ref_gate(x)
+        out_ref = ref_causal(x, _make_fmha(hidden_size), None, gate=gate_ref)
+        out_fused = fused_attn(x, _make_fmha(hidden_size), None, None)
+        torch.testing.assert_close(out_fused, out_ref, atol=2e-2, rtol=2e-2)
+
+        # ---- size_per_head=32 fallback ----
+        attn_cfg32 = AttentionConfigs()
+        attn_cfg32.head_num = 8
+        attn_cfg32.kv_head_num = 2
+        attn_cfg32.size_per_head = 32
+        hidden_size32 = 256
+        qkv_dim32 = 384
+        gate_dim32 = 256
+
+        def _make_weights32():
+            return {
+                W.attn_qkv_w: (
+                    torch.randn(hidden_size32, qkv_dim32, dtype=torch.bfloat16, device=self.device) * 0.02
+                ),
+                W.attn_gate_w: (
+                    torch.randn(hidden_size32, gate_dim32, dtype=torch.bfloat16, device=self.device) * 0.02
+                ),
+                W.attn_o_w: (
+                    torch.randn(hidden_size32, hidden_size32, dtype=torch.bfloat16, device=self.device) * 0.02
+                ),
+                W.q_ln_gamma: torch.randn(32, dtype=torch.bfloat16, device=self.device) * 0.02 + 1.0,
+                W.k_ln_gamma: torch.randn(32, dtype=torch.bfloat16, device=self.device) * 0.02 + 1.0,
+            }
+
+        base_weights32 = _make_weights32()
+        ref_weights32 = {k: v.clone() for k, v in base_weights32.items()}
+        ref_causal32 = CausalAttention(attn_cfg32, par, ref_weights32, 1e-6).to(self.device)
+        ref_gate32 = LinearFactory.create_linear_from_weights(
+            ref_weights32, W.attn_gate_w, None, None
+        )
+        fused_attn32 = Qwen3NextAttention(
+            attn_cfg32, par, {k: v.clone() for k, v in base_weights32.items()}, 1e-6
+        ).to(self.device)
+
+        x32 = torch.randn(16, hidden_size32, dtype=torch.bfloat16, device=self.device)
+        gate_ref32 = ref_gate32(x32)
+        fmha32 = SimpleNamespace(
+            forward=lambda qkv, kv_cache, layer_idx: (
+                self.assertTrue(qkv.is_contiguous()),
+                qkv[:, :hidden_size32],
+            )[1]
+        )
+        out_ref32 = ref_causal32(x32, fmha32, None, gate=gate_ref32)
+        out_fused32 = fused_attn32(x32, fmha32, None, None)
+        torch.testing.assert_close(out_fused32, out_ref32, atol=2e-2, rtol=2e-2)
+
+        # ---- custom linear_factory fallback (no create_linear) ----
+        class CustomFactory:
+            @staticmethod
+            def create_linear_from_weights(*args, **kwargs):
+                return LinearFactory.create_linear_from_weights(*args, **kwargs)
+
+        fused_custom = Qwen3NextAttention(
+            attn_cfg, par, _make_weights(), 1e-6, linear_factory=CustomFactory
+        ).to(self.device)
+        self.assertFalse(fused_custom._qkv_gate_fused)
+        self.assertIsNotNone(fused_custom.qkv_proj)
+        self.assertIsNotNone(fused_custom.gate)
+
+    def test_gdn_recurrent_bv16_tile_parity(self) -> None:
+        from rtp_llm.models_py.triton_kernels.fla.fused_recurrent import (
+            fused_recurrent_gated_delta_rule,
+            fused_recurrent_gated_delta_rule_fwd_kernel,
+        )
+        from rtp_llm.models_py.triton_kernels.fla.gdn_gating import fused_gdn_gating
+
+        if torch.version.hip is not None:
+            raise unittest.SkipTest("Not supported on ROCm")
+
+        for T in (1, 5):
+            B, H, HV, K, V = 5, 4, 8, 128, 128
+            dtype = torch.bfloat16
+
+            q = torch.randn(B, T, H, K, dtype=dtype, device=self.device) * 0.1
+            k = torch.randn(B, T, H, K, dtype=dtype, device=self.device) * 0.1
+            v = torch.randn(B, T, HV, V, dtype=dtype, device=self.device) * 0.1
+            alog = torch.empty(HV, dtype=torch.float32, device=self.device).uniform_(
+                -3.0, 0.0
+            )
+            dt_bias = torch.randn(HV, dtype=dtype, device=self.device) * 0.1
+            a = torch.randn(B * T, HV, dtype=dtype, device=self.device) * 0.2
+            b = torch.randn(B * T, HV, dtype=dtype, device=self.device) * 0.2
+
+            state_ref = torch.randn(20, HV, V, K, dtype=dtype, device=self.device) * 0.1
+            state_bv16 = state_ref.clone()
+
+            block_map = torch.arange(
+                1, 21, dtype=torch.int32, device=self.device
+            ).reshape(5, 4)
+            block_map[3, :] = 0
+            sequence_lengths = torch.tensor(
+                [1, 2048, 2049, 1, 0], dtype=torch.int32, device=self.device
+            )
+
+            g, beta = fused_gdn_gating(alog, a, b, dt_bias)
+            g = g.view(B, T, HV)
+            beta = beta.view(B, T, HV)
+
+            # Baseline (BV=8, num_stages=3) reference kernel.
+            o_ref = q.new_empty(1, *v.shape)
+            with torch.cuda.device(q.device.index):
+                fused_recurrent_gated_delta_rule_fwd_kernel[(1, V // 8, B * HV)](
+                    q=q,
+                    k=k,
+                    v=v,
+                    g=g,
+                    beta=beta,
+                    o=o_ref,
+                    h0=state_ref,
+                    ht=state_ref,
+                    cu_seqlens=None,
+                    block_map=block_map,
+                    sequence_lengths=sequence_lengths,
+                    block_map_stride_b=block_map.stride(0),
+                    scale=K**-0.5,
+                    N=B,
+                    T=T,
+                    B=B,
+                    H=H,
+                    HV=HV,
+                    K=K,
+                    V=V,
+                    BK=128,
+                    BV=8,
+                    stride_qb=q.stride(0),
+                    stride_qs=q.stride(1),
+                    stride_qh=q.stride(2),
+                    stride_kb=k.stride(0),
+                    stride_ks=k.stride(1),
+                    stride_kh=k.stride(2),
+                    stride_vb=v.stride(0),
+                    stride_vs=v.stride(1),
+                    stride_vh=v.stride(2),
+                    stride_init_state_token=state_ref.stride(0),
+                    stride_final_state_token=state_ref.stride(0),
+                    USE_INITIAL_STATE=True,
+                    INPLACE_FINAL_STATE=True,
+                    IS_BETA_HEADWISE=False,
+                    USE_QK_L2NORM_IN_KERNEL=True,
+                    IS_VARLEN=False,
+                    IS_CONTINUOUS_BATCHING=True,
+                    num_warps=1,
+                    num_stages=3,
+                    SEQ_SIZE_PER_BLOCK=2048,
+                )
+            o_ref = o_ref.squeeze(0)
+
+            # Wave 7 (BV=16, num_stages=2) path via public helper.
+            o_bv16, _ = fused_recurrent_gated_delta_rule(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=None,
+                initial_state=state_bv16,
+                inplace_final_state=True,
+                block_map=block_map,
+                seq_size_per_block=2048,
+                sequence_lengths=sequence_lengths,
+                use_qk_l2norm_in_kernel=True,
+            )
+
+            torch.testing.assert_close(o_bv16, o_ref, atol=2e-2, rtol=2e-2)
+            torch.testing.assert_close(state_bv16, state_ref, atol=2e-2, rtol=2e-2)
+            self.assertTrue(torch.equal(o_bv16[3], torch.zeros_like(o_bv16[3])))
+            self.assertTrue(torch.equal(o_bv16[4], torch.zeros_like(o_bv16[4])))
+
+            for i in (0, 1, 2):
+                of = o_bv16[i].float().flatten()
+                orf = o_ref[i].float().flatten()
+                cos = torch.nn.functional.cosine_similarity(of, orf, dim=0)
+                self.assertGreater(cos.item(), 0.9999)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,10 @@
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
 
-#include <optional>
-
+#include <cstring>
+#include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 #include "RPCPool.h"
@@ -282,9 +283,7 @@ std::shared_ptr<GenerateInput> QueryConverter::transQuery(const GenerateInputPB*
     if (generate_input->generate_config && generate_input->generate_config->trace_id.empty()) {
         generate_input->generate_config->trace_id = generate_input->request_info.trace_id;
     }
-    generate_input->input_ids =
-        torch::from_blob(const_cast<int*>(input->token_ids().data()), {(int64_t)input->token_ids_size()}, torch::kInt32)
-            .clone();
+    generate_input->input_ids = QueryConverter::decodeTokenIds(input->token_ids(), input->token_ids_bytes());
     if (input->has_v41_inputs()) {
         const auto& typed = input->v41_inputs();
         if (typed.schema_version() != 1) {
@@ -387,6 +386,80 @@ std::vector<RoleAddr> QueryConverter::getRoleAddrs(const GenerateConfigPB* confi
 
 torch::Tensor QueryConverter::transTensor(const TensorPB& tensor_pb) {
     return TensorPbConvert::pbToTorch(tensor_pb);
+}
+
+torch::Tensor QueryConverter::decodeTokenIds(const ::google::protobuf::RepeatedField<int32_t>& token_ids,
+                                             const std::string&                                token_ids_bytes) {
+    if (!token_ids_bytes.empty()) {
+        if (token_ids_bytes.size() % sizeof(int32_t) != 0) {
+            throw std::invalid_argument("token_ids_bytes size must be a multiple of 4 bytes, got "
+                                        + std::to_string(token_ids_bytes.size()));
+        }
+        const size_t num_tokens = token_ids_bytes.size() / sizeof(int32_t);
+        if (num_tokens > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+            throw std::invalid_argument("token_ids_bytes exceeds max int64 length");
+        }
+        torch::Tensor result = torch::empty({static_cast<int64_t>(num_tokens)}, torch::kInt32);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        std::memcpy(result.data_ptr<int32_t>(), token_ids_bytes.data(), token_ids_bytes.size());
+#else
+        const auto* src = reinterpret_cast<const uint8_t*>(token_ids_bytes.data());
+        auto*       dst = result.data_ptr<int32_t>();
+        for (size_t i = 0; i < num_tokens; ++i) {
+            const size_t   off = i * sizeof(int32_t);
+            const uint32_t u   = static_cast<uint32_t>(src[off]) | (static_cast<uint32_t>(src[off + 1]) << 8)
+                               | (static_cast<uint32_t>(src[off + 2]) << 16)
+                               | (static_cast<uint32_t>(src[off + 3]) << 24);
+            dst[i] = static_cast<int32_t>(u);
+        }
+#endif
+        return result;
+    }
+    if (token_ids.empty()) {
+        return torch::empty({0}, torch::kInt32);
+    }
+    return torch::from_blob(const_cast<int*>(token_ids.data()), {static_cast<int64_t>(token_ids.size())}, torch::kInt32)
+        .clone();
+}
+
+void QueryConverter::encodeTokenIds(const int32_t*                              data,
+                                    size_t                                      num_tokens,
+                                    ::google::protobuf::RepeatedField<int32_t>* token_ids,
+                                    std::string*                                token_ids_bytes,
+                                    size_t                                      binary_threshold) {
+    if (token_ids != nullptr) {
+        token_ids->Clear();
+    }
+    if (token_ids_bytes != nullptr) {
+        token_ids_bytes->clear();
+    }
+    if (num_tokens == 0 || data == nullptr) {
+        return;
+    }
+    if (token_ids_bytes != nullptr && num_tokens >= binary_threshold) {
+        const size_t total_bytes = num_tokens * sizeof(int32_t);
+        token_ids_bytes->resize(total_bytes);
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        std::memcpy(token_ids_bytes->data(), data, total_bytes);
+#else
+        auto* dst = reinterpret_cast<uint8_t*>(token_ids_bytes->data());
+        for (size_t i = 0; i < num_tokens; ++i) {
+            const uint32_t u   = static_cast<uint32_t>(data[i]);
+            const size_t   off = i * sizeof(int32_t);
+            dst[off]           = static_cast<uint8_t>(u & 0xFF);
+            dst[off + 1]       = static_cast<uint8_t>((u >> 8) & 0xFF);
+            dst[off + 2]       = static_cast<uint8_t>((u >> 16) & 0xFF);
+            dst[off + 3]       = static_cast<uint8_t>((u >> 24) & 0xFF);
+        }
+#endif
+        return;
+    }
+    if (token_ids != nullptr) {
+        token_ids->Reserve(static_cast<int>(num_tokens));
+        for (size_t i = 0; i < num_tokens; ++i) {
+            token_ids->Add(data[i]);
+        }
+    }
 }
 
 void QueryConverter::transTensorPB(TensorPB* tensor_pb, const torch::Tensor& tensor) {

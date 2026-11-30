@@ -2898,6 +2898,101 @@ TEST_F(BlockTreeEvictorTest, DeviceHostEvictionRespectsBatchLimit) {
     task_pool.shutdown();
 }
 
+TEST_F(BlockTreeEvictorTest, DeviceWatermarkPreDropsHostBlocksWhenHostFullAndDiskDisabled) {
+    device_pool_ = makeTestDevicePool(4, "device_host_predrop");
+    ASSERT_NE(device_pool_, nullptr);
+    auto host_pool = makePinnedHostPool(2);
+    ASSERT_NE(host_pool, nullptr);
+    resetGroup(host_pool, nullptr);
+
+    BlockTreeTaskPool task_pool(/*thread_count=*/1, /*queue_size=*/4, "device_host_predrop");
+    ASSERT_TRUE(task_pool.start());
+    auto evict_config              = makeEvictorConfig(8);
+    evict_config.enable_disk_cache = false;
+    evictor_                       = evictor_runtime_.make(tree_.get(), evict_config, &task_pool);
+
+    // Fill host_pool to capacity with cached blocks (free == 0, host uses ON_DEMAND since disk is disabled).
+    for (int64_t key : {10, 20}) {
+        const BlockIdxType host_block = group_->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+        ASSERT_FALSE(isNullBlockIdx(host_block));
+        auto result = insert({key}, {{makeResource(Tier::HOST, host_block)}});
+        ASSERT_NE(insertedNode(result), nullptr);
+    }
+    ASSERT_EQ(host_pool->freeBlocksNum(), 0u);
+    ASSERT_EQ(host_pool->usedBlocksNum(), 2u);
+
+    // Insert two evictable device blocks and trigger DEVICE -> HOST watermark eviction.
+    for (int64_t key : {30, 40}) {
+        const MultiNodeBlocks blocks = allocateDeviceBlocksForTest(*group_, 1, BlockTreeRefType::CACHE);
+        ASSERT_EQ(blocks.size(), 1u);
+        auto result = insert({key}, {{makeResource(Tier::DEVICE, blocks.front().front())}});
+        ASSERT_NE(insertedNode(result), nullptr);
+        unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
+    }
+    ASSERT_EQ(device_pool_->usedBlocksNum(), 2u);
+
+    const TierWatermark watermark{/*low_ratio=*/0.01, /*high_ratio=*/0.25};
+    evictor_runtime_.transferEngine()->enqueue(true);
+    evictor_->scheduleWatermarkEvictions(Tier::DEVICE, watermark);
+    task_pool.waitForIdle();
+
+    EXPECT_EQ(evictor_runtime_.transferEngine()->submittedBatchCount(), 1u);
+    EXPECT_EQ(evictor_runtime_.transferEngine()->submittedDescriptorCount(), 2u);
+    EXPECT_EQ(device_pool_->usedBlocksNum(), 0u);
+    EXPECT_EQ(host_pool->usedBlocksNum(), 2u);
+    EXPECT_TRUE(tree_->findNode({10}).empty());
+    EXPECT_TRUE(tree_->findNode({20}).empty());
+    EXPECT_EQ(tree_->findNode({30}).size(), 1u);
+    EXPECT_EQ(tree_->findNode({40}).size(), 1u);
+
+    while (auto drop_victim = evictor_->chooseVictim(/*group_set_id=*/0, Tier::HOST, /*force_drop=*/true)) {
+        evictor_->runDropTask(std::move(*drop_victim));
+    }
+    task_pool.shutdown();
+}
+
+TEST_F(BlockTreeEvictorTest, DeviceWatermarkStopsCleanlyWhenHostPoolRemainsFullAndPinned) {
+    device_pool_ = makeTestDevicePool(2, "device_host_pinned");
+    ASSERT_NE(device_pool_, nullptr);
+    auto host_pool = makePinnedHostPool(1);
+    ASSERT_NE(host_pool, nullptr);
+    resetGroup(host_pool, nullptr);
+
+    BlockTreeTaskPool task_pool(/*thread_count=*/1, /*queue_size=*/4, "device_host_pinned");
+    ASSERT_TRUE(task_pool.start());
+    auto evict_config              = makeEvictorConfig(8);
+    evict_config.enable_disk_cache = false;
+    evictor_                       = evictor_runtime_.make(tree_.get(), evict_config, &task_pool);
+
+    // Pin the only host block outside the evictor tree so batchDropLocked cannot free it.
+    const auto pinned_host = host_pool->malloc();
+    ASSERT_TRUE(pinned_host.has_value());
+    host_pool->incTreeRef(*pinned_host, BlockTreeRefType::LOAD);
+    ASSERT_EQ(host_pool->freeBlocksNum(), 0u);
+
+    for (int64_t key : {100, 200}) {
+        const MultiNodeBlocks blocks = allocateDeviceBlocksForTest(*group_, 1, BlockTreeRefType::CACHE);
+        ASSERT_EQ(blocks.size(), 1u);
+        auto result = insert({key}, {{makeResource(Tier::DEVICE, blocks.front().front())}});
+        ASSERT_NE(insertedNode(result), nullptr);
+        unreferenceDeviceBlocksForTest(*group_, blocks, BlockTreeRefType::CACHE);
+    }
+
+    const TierWatermark watermark{/*low_ratio=*/0.10, /*high_ratio=*/0.40};
+    evictor_->scheduleWatermarkEvictions(Tier::DEVICE, watermark);
+    task_pool.waitForIdle();
+
+    EXPECT_EQ(evictor_runtime_.transferEngine()->submittedBatchCount(), 0u);
+    EXPECT_EQ(device_pool_->usedBlocksNum(), 2u);
+    EXPECT_FALSE(evictor_->watermarkStrategy(Tier::DEVICE)->watermark_rounds_[0].watermark.has_value());
+
+    while (auto drop_victim = evictor_->chooseVictim(/*group_set_id=*/0, Tier::DEVICE, /*force_drop=*/true)) {
+        evictor_->runDropTask(std::move(*drop_victim));
+    }
+    host_pool->decTreeRef(*pinned_host, BlockTreeRefType::LOAD);
+    task_pool.shutdown();
+}
+
 TEST_F(BlockTreeEvictorTest, BatchDropLockedFreesTheRequestedCountWithSpaceAlreadyFree) {
     auto disk_pool = makeTestDiskPool(3, "batch_drop_disk");
     ASSERT_NE(disk_pool, nullptr);

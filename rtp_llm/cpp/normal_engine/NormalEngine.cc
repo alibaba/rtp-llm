@@ -215,6 +215,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     };
     std::unique_ptr<NormalEngine, decltype(cleanup_on_failure)> construction_guard(this, cleanup_on_failure);
     resource_context_.defer_grammar_to_pp_tail = parallelism_config.pp_size > 1 && parallelism_config.pp_rank == 0;
+    resource_context_.enable_prefill_cp = parallelism_config.prefill_cp_config.is_enabled()
+                                          || parallelism_config.prefill_cp_config.is_prefill_enabled();
     if (params.py_model && !params.py_model.is_none()) {
         py::gil_scoped_acquire gil;
         if (py::hasattr(params.py_model, "custom_output_handler")) {
@@ -283,6 +285,15 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     RTP_LLM_LOG_INFO("ROCm NormalEngine ctor: set device to %d", parallelism_config.local_rank);
 #endif
 
+    EngineInitParams               init_params = params;
+    const LmHeadPreKVPrepareResult lm_head_prep =
+        prepareLmHeadWeightsBeforeKV(init_params, propose_params_.get());
+    if (lm_head_prep.anyReplaced()) {
+#if USING_CUDA
+        c10::cuda::CUDACachingAllocator::emptyCache();
+#endif
+    }
+
     std::optional<WarmUpResult> warm_up_result = std::nullopt;
 #if USING_CUDA
     if (runtime_config.warm_up && (!model_config_.mm_model_config.is_multimodal)) {
@@ -292,7 +303,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
                          model_config_.max_seq_len,
                          int(runtime_config.warm_up_with_loss));
         ScopedKmonMetricsSuppression suppress_warmup_metrics;
-        warm_up_result = warmUp(params);
+        warm_up_result = warmUp(init_params);
         RTP_LLM_LOG_INFO(
             "warm up done, max runtime used memory: %ld bytes (%ld MiB), device reserved memory: %ld bytes (%ld MiB)",
             warm_up_result->max_used_memory,
@@ -305,8 +316,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 #else
     RTP_LLM_LOG_INFO("skip warm up on non-CUDA platform.");
 #endif
-    if (params.hw_kernel_config.enable_dynamic_decode_backend) {
-        auto gate_result = runAttentionAccuracyCheck(params);
+    if (init_params.hw_kernel_config.enable_dynamic_decode_backend) {
+        auto gate_result = runAttentionAccuracyCheck(init_params);
         if (!gate_result.ok()) {
             RTP_LLM_FAIL("dynamic decode precision gate failed: %s", gate_result.status().ToString().c_str());
         }
@@ -315,7 +326,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     initCacheManager(warm_up_result);
     RTP_LLM_LOG_INFO("create cache manager done");
 
-    initExecutor(params);
+    initExecutor(init_params);
 
     RTP_LLM_LOG_INFO("create normal executor done");
 
@@ -326,6 +337,57 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     initScheduler();
     (void)startLoop();
     (void)construction_guard.release();
+}
+
+NormalEngine::LmHeadPreKVPrepareResult
+NormalEngine::prepareLmHeadWeightsBeforeKV(EngineInitParams& params, ProposeModelEngineInitParams* propose_params) {
+    LmHeadPreKVPrepareResult result;
+
+    const auto orig_target_lm_head = params.gpt_weights.lm_head;
+    params.gpt_weights             = maybeQuantizeTargetLmHeadWeightsRowwiseFp8(
+        params.gpt_weights, params.model_config_, params.pd_sep_config.role_type, /*is_propose=*/false);
+    result.target_lm_head_replaced = (params.gpt_weights.lm_head != orig_target_lm_head);
+
+    if (propose_params == nullptr || propose_params->mtp_model_params_ == nullptr) {
+        return result;
+    }
+
+    const bool      is_dspark            = propose_params->sp_type == SP_TYPE_DSPARK;
+    const RoleType  role_type            = params.pd_sep_config.role_type;
+    const auto&     quant_algo           = params.model_config_.quant_algo;
+    const bool      draft_quant_eligible = !params.py_sp_model.is_none() && !is_dspark
+                                      && role_type != RoleType::PREFILL
+                                      && (quant_algo.isFp8() || quant_algo.isFp8PTPC() || quant_algo.isW4a8Int4PTPC()
+                                          || quant_algo.isModelOptFP4() || quant_algo.isQuarkMXFP4());
+    if (!draft_quant_eligible) {
+        return result;
+    }
+
+    for (auto& mtp_params : *propose_params->mtp_model_params_) {
+        if (!mtp_params) {
+            continue;
+        }
+        const auto orig_lm_head = mtp_params->gpt_weights.lm_head;
+        auto       quantized    = MtpExecutor::maybeQuantizeDraftLmHeadW4a8Mxfp4(orig_lm_head);
+        if (quantized != orig_lm_head) {
+            RTP_LLM_LOG_INFO("[speculative decoding] pre-KV quantized draft lm_head to W4A8_MXFP4");
+        } else {
+            quantized = maybeQuantizeLmHeadBlockwiseFp32Fp8(orig_lm_head);
+            if (quantized != orig_lm_head) {
+                RTP_LLM_LOG_INFO("[speculative decoding] pre-KV quantized draft lm_head to 128x128 FP32-scale FP8");
+            } else {
+                quantized = MtpExecutor::maybeQuantizeDraftLmHeadRowwiseFp8(orig_lm_head);
+                if (quantized != orig_lm_head) {
+                    RTP_LLM_LOG_INFO("[speculative decoding] pre-KV quantized draft lm_head to rowwise FP8");
+                }
+            }
+        }
+        if (quantized != orig_lm_head) {
+            mtp_params->gpt_weights.lm_head = std::move(quantized);
+            result.draft_lm_head_replaced   = true;
+        }
+    }
+    return result;
 }
 
 void NormalEngine::initExecutor(const EngineInitParams& params) {
@@ -1109,6 +1171,20 @@ KVCacheInfo NormalEngine::getCacheStatusInfo(int64_t latest_version, bool need_c
     return resource_context_.cache_manager->getKVCacheInfo(latest_version, need_cache_keys);
 }
 
+CachePrefetchResult NormalEngine::prefetchCache(const int32_t*         token_ids,
+                                                size_t                 num_tokens,
+                                                int64_t                ttl_ms,
+                                                std::optional<int64_t> request_id,
+                                                const std::string& /*lora_id*/) {
+    if (!resource_context_.cache_manager) {
+        CachePrefetchResult result;
+        result.ok            = false;
+        result.error_message = "cache manager is not initialized";
+        return result;
+    }
+    return resource_context_.cache_manager->prefetchCache(token_ids, num_tokens, ttl_ms, request_id);
+}
+
 absl::Status NormalEngine::startLoop() {
     if (parallelism_config.tp_rank == 0) {
         THROW_IF_STATUS_ERROR(initSystemPrompt());
@@ -1348,7 +1424,9 @@ absl::Status NormalEngine::step() try {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.schedule(reserve_step=%d)", reserve_step_);
             CHECK_AND_ASSIGN(schedule_output, scheduler_->schedule());
         }
-        if (parallelism_config.dp_size > 1) {
+        if (needsDpFakeStreamSync(parallelism_config,
+                                  model_config_,
+                                  propose_params_ ? &propose_params_->getEngineInitParams().model_config_ : nullptr)) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
         }
@@ -1437,7 +1515,9 @@ absl::Status NormalEngine::pp_step() {
         }
 
         PPExecutor::validateAndFilterStreams(streams, sp_config.type);
-        if (parallelism_config.dp_size > 1) {
+        if (needsDpFakeStreamSync(parallelism_config,
+                                  model_config_,
+                                  propose_params_ ? &propose_params_->getEngineInitParams().model_config_ : nullptr)) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.may_add_fake_stream_work");
             mayAddFakeStream(streams);
         }
@@ -1512,6 +1592,21 @@ bool NormalEngine::shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_si
 
 bool NormalEngine::shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size) {
     return !has_prefill && (!use_batch_decode_scheduler || dp_size > 1);
+}
+
+bool NormalEngine::needsDpFakeStreamSync(const ParallelismConfig& parallelism_config,
+                                         const ModelConfig&       model_config,
+                                         const ModelConfig*       propose_model_config) {
+    if (parallelism_config.dp_size <= 1) {
+        return false;
+    }
+    if (parallelism_config.pp_size > 1) {
+        return true;
+    }
+    // Dense DP replicas share no per-step collectives (Group.TP only); only MoE or
+    // asymmetric FFN-TP layouts require cross-DP fake streams for collective lockstep.
+    return model_config.expert_num > 0 || (propose_model_config != nullptr && propose_model_config->expert_num > 0)
+           || parallelism_config.ffn_tp_size != parallelism_config.tp_size;
 }
 
 void NormalEngine::mayAddFakeStream(std::list<GenerateStreamPtr>& streams) {

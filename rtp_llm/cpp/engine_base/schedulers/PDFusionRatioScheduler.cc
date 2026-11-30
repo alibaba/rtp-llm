@@ -2,11 +2,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
+#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/utils/HashUtil.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 
@@ -67,8 +72,10 @@ int64_t parseDecodePrefillRatio(const std::string& ratio) {
 namespace {
 
 struct AdmissionStreamInfo {
-    GenerateStreamPtr stream;
-    int               remaining_kv_steps;
+    GenerateStreamPtr         stream;
+    int                       remaining_kv_steps;
+    std::vector<CacheKeyType> safe_matched_keys;
+    int64_t                   reusable_blocks_per_key = 0;
 };
 
 struct AdmissionPeak {
@@ -81,6 +88,7 @@ bool longerLifetimeFirst(const AdmissionStreamInfo& lhs, const AdmissionStreamIn
 }
 
 AdmissionPeak estimateApproximatePeak(const std::vector<AdmissionStreamInfo>& streams,
+                                      const std::unordered_set<CacheKeyType>& already_pinned_keys,
                                       const std::string&                      pool_tag = {}) {
     AdmissionPeak peak;
     int64_t       peak_tokens        = -1;
@@ -118,15 +126,38 @@ AdmissionPeak estimateApproximatePeak(const std::vector<AdmissionStreamInfo>& st
     // and KV-group allocation/release boundary would avoid that conservatism, but adds disproportionate implementation
     // complexity and scheduler-lock latency. This performance-oriented scheduler therefore evaluates physical blocks
     // only at the logical-token peak.
-    for (const auto& stream : streams) {
-        if (stream.remaining_kv_steps < peak.decode_step) {
+    //
+    // Deduplicate shared device-cached prefix keys across streams alive at peak.decode_step so a shared
+    // evictable prefix is charged at most once, while prefixes already pinned before this round add 0.
+    std::unordered_set<CacheKeyType> counted_unpinned_prefix_keys;
+    for (const auto& stream_info : streams) {
+        if (stream_info.remaining_kv_steps < peak.decode_step) {
             break;
         }
-        peak.need_blocks += pool_tag.empty() ?
-                                estimateNeedBlocks(stream.stream, peak.decode_step) :
-                                std::max(stream.stream->estimatePeakNeedBlocks(peak.decode_step, pool_tag), 0);
+        int64_t stream_blocks =
+            pool_tag.empty() ?
+                estimateNeedBlocks(stream_info.stream, peak.decode_step) :
+                std::max(stream_info.stream->estimatePeakNeedBlocks(peak.decode_step, pool_tag), 0);
+        if (pool_tag.empty() && !stream_info.safe_matched_keys.empty() && stream_info.reusable_blocks_per_key > 0) {
+            const int64_t max_discount  = estimateInitialNeedBlocks(stream_info.stream);
+            int64_t       discount_keys = 0;
+            for (const auto key : stream_info.safe_matched_keys) {
+                if (already_pinned_keys.count(key) > 0 || !counted_unpinned_prefix_keys.insert(key).second) {
+                    ++discount_keys;
+                }
+            }
+            const int64_t discount =
+                std::min<int64_t>(max_discount, discount_keys * stream_info.reusable_blocks_per_key);
+            stream_blocks = std::max<int64_t>(0, stream_blocks - discount);
+        }
+        peak.need_blocks += stream_blocks;
     }
     return peak;
+}
+
+AdmissionPeak estimateApproximatePeak(const std::vector<AdmissionStreamInfo>& streams, const std::string& pool_tag) {
+    static const std::unordered_set<CacheKeyType> kEmptyKeys;
+    return estimateApproximatePeak(streams, kEmptyKeys, pool_tag);
 }
 
 }  // namespace
@@ -134,7 +165,12 @@ AdmissionPeak estimateApproximatePeak(const std::vector<AdmissionStreamInfo>& st
 struct PDFusionRatioScheduler::AdmissionPeakState {
     std::vector<AdmissionStreamInfo> streams;
     AdmissionPeak                    peak;
-    int64_t                          initial_need_blocks = 0;
+    int64_t                          initial_need_blocks           = 0;
+    int64_t                          new_uncached_blocks_committed = 0;
+    int64_t                          free_blocks                   = 0;
+    int64_t                          reusable_full_blocks_per_key  = 0;
+    std::unordered_set<CacheKeyType> already_pinned_keys;
+    std::unordered_set<CacheKeyType> round_claimed_keys;
 };
 
 PDFusionRatioScheduler::PDFusionRatioScheduler(const RuntimeConfig&                   runtime_config,
@@ -150,17 +186,24 @@ PDFusionRatioScheduler::PDFusionRatioScheduler(const RuntimeConfig&             
                       parallelism_config,
                       cache_manager,
                       metrics_reporter),
+    max_context_batch_size_(runtime_config.fifo_scheduler_config.max_context_batch_size),
     decode_prefill_step_(parseDecodePrefillRatio(runtime_config.fifo_scheduler_config.decode_prefill_ratio)),
+    adaptive_prefill_chunk_size_(runtime_config.fifo_scheduler_config.adaptive_prefill_chunk_size),
     decode_since_prefill_(0),
     prefill_since_decode_(0),
     explicit_force_single_prefill_(runtime_config.fifo_scheduler_config.force_single_prefill) {
-    RTP_LLM_LOG_INFO("max_generate_batch_size is [%zu], max_batch_tokens_size is [%zu]",
-                     max_generate_batch_size_,
-                     max_batch_tokens_size_);
-    RTP_LLM_LOG_INFO("pdfusion ratio scheduler role_type [%d], decode_prefill_ratio [%s], parsed step [%ld]",
+    RTP_LLM_LOG_INFO(
+        "max_generate_batch_size is [%zu], max_context_batch_size is [%ld], max_batch_tokens_size is [%zu]",
+        max_generate_batch_size_,
+        max_context_batch_size_,
+        max_batch_tokens_size_);
+    RTP_LLM_LOG_INFO("pdfusion ratio scheduler role_type [%d], decode_prefill_ratio [%s], parsed step [%ld], "
+                     "adaptive_prefill_chunk_size [%d], force_single_prefill [%d]",
                      static_cast<int>(pd_sep_config_.role_type),
                      runtime_config.fifo_scheduler_config.decode_prefill_ratio.c_str(),
-                     decode_prefill_step_);
+                     decode_prefill_step_,
+                     static_cast<int>(adaptive_prefill_chunk_size_),
+                     static_cast<int>(explicit_force_single_prefill_));
 }
 
 PDFusionRatioScheduler::~PDFusionRatioScheduler() {
@@ -181,7 +224,7 @@ bool PDFusionRatioScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>
     // path, main's PDFusion scheduler had no prefill-CP single-prefill gate,
     // and cp_force_single_prefill (default true) must not silently change
     // PDFUSION+prefill-CP batching.
-    if (explicit_force_single_prefill_ && !streams.empty()) {
+    if (explicit_force_single_prefill_ && (!streams.empty() || !new_streams_.empty())) {
         return false;
     }
     // The peak state is built once per prefill round and updated after every successful admission,
@@ -197,14 +240,22 @@ bool PDFusionRatioScheduler::evaluateRunningMemory(const list<GenerateStreamPtr>
         return false;
     }
 
+    const size_t active_batch_size = streams.size() + new_streams_.size();
+    if (max_context_batch_size_ > 0 && active_batch_size + 1 > static_cast<size_t>(max_context_batch_size_)) {
+        return false;
+    }
+
     size_t max_token_size = static_cast<size_t>(new_stream->contextLength());
-    if (streams.empty() && max_token_size < max_seq_len_) {
+    if (active_batch_size == 0 && max_token_size < max_seq_len_) {
         return already_in_peak || tryAdmitKVForPrefill(new_stream);
     }
-    for (auto& stream : streams) {
+    for (const auto& stream : streams) {
         max_token_size = std::max(max_token_size, static_cast<size_t>(stream->contextLength()));
     }
-    return max_token_size * (streams.size() + 1) < max_batch_tokens_size_
+    for (const auto& stream : new_streams_) {
+        max_token_size = std::max(max_token_size, static_cast<size_t>(stream->contextLength()));
+    }
+    return max_token_size * (active_batch_size + 1) < max_batch_tokens_size_
            && (already_in_peak || tryAdmitKVForPrefill(new_stream));
 }
 
@@ -245,7 +296,11 @@ absl::StatusOr<ScheduleOutput> PDFusionRatioScheduler::schedule() {
         for (const auto& stream : pending_decode_streams_) {
             stream->drainLinearHistoryForAdmission();
         }
-        if (new_streams_.empty()) {
+        // Evaluate waiting streams even when new_streams_ still holds active chunked prefills so
+        // newly arrived small/cached requests (or completed async loads) can be admitted and
+        // batch-packed/promoted by selectPrefillPrefix without starving behind all remaining chunks.
+        // Keep new_streams_ empty gate when explicit_force_single_prefill_ enforces one prefill stream.
+        if (!waiting_streams_.empty() && (!explicit_force_single_prefill_ || new_streams_.empty())) {
             const size_t prev_waiting_size = waiting_streams_.size();
             // Deterministic single-prefill rounds starve without this: see
             // prioritizeBlockHoldingWaitingStreams.
@@ -259,6 +314,7 @@ absl::StatusOr<ScheduleOutput> PDFusionRatioScheduler::schedule() {
             made_progress |= evaluateAndUpdateStreams(waiting_streams_, &admitted_streams) > 0;
             if (waiting_streams_.size() < prev_waiting_size) {
                 schedule_trigger_ = true;
+                made_progress     = true;
             }
         }
         if (!new_streams_.empty()) {
@@ -266,6 +322,10 @@ absl::StatusOr<ScheduleOutput> PDFusionRatioScheduler::schedule() {
             auto         prefill_batch      = selectPrefillPrefix(new_streams_);
             made_progress |= new_streams_.size() < active_size_before;
             if (!prefill_batch.empty()) {
+                last_dispatched_prefill_streams_.clear();
+                for (const auto& stream : prefill_batch) {
+                    last_dispatched_prefill_streams_.insert(stream.get());
+                }
                 has_unclassified_prefill_batch_ = true;
                 decode_since_prefill_          = 0;
                 prefill_since_decode_ += 1;
@@ -319,6 +379,79 @@ void PDFusionRatioScheduler::prioritizeBlockHoldingWaitingStreams() {
     waiting_streams_.splice(waiting_streams_.begin(), block_holding);
 }
 
+int64_t PDFusionRatioScheduler::effectivePrefillChunkSize() const {
+    if (prefill_chunk_size_ <= 0 || !adaptive_prefill_chunk_size_) {
+        return prefill_chunk_size_;
+    }
+
+    const size_t b_dec = running_streams_.size();
+    int64_t      cap   = prefill_chunk_size_;
+    if (b_dec == 0) {
+        cap = std::max<int64_t>(prefill_chunk_size_, 32768);
+        if (max_batch_tokens_size_ > 0) {
+            cap = std::min<int64_t>(cap, static_cast<int64_t>(max_batch_tokens_size_));
+        }
+        if (max_generate_batch_size_ > 0 && max_seq_len_ > 0
+            && max_seq_len_ <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) / max_generate_batch_size_) {
+            const int64_t batch_seq_cap = static_cast<int64_t>(max_generate_batch_size_ * max_seq_len_);
+            if (batch_seq_cap > 0) {
+                cap = std::min<int64_t>(cap, batch_seq_cap);
+            }
+        }
+    } else if (b_dec <= 3) {
+        cap = std::min<int64_t>(prefill_chunk_size_, 8192);
+    } else if (b_dec <= 7) {
+        cap = std::min<int64_t>(prefill_chunk_size_, 4096);
+    } else {
+        cap = std::min<int64_t>(prefill_chunk_size_, 2048);
+    }
+
+    const int64_t block_size =
+        cache_manager_ ? static_cast<int64_t>(cache_manager_->cacheConfig().seq_size_per_block) : 0;
+    int64_t align_unit = block_size;
+    if (cache_manager_ && cache_manager_->initialized() && block_size > 0) {
+        const auto& cache_config = cache_manager_->cacheConfig();
+        if (cache_config.linear_cache_checkpoint_stride > 1) {
+            for (const auto& group : cache_config.groups()) {
+                if (group.policy.group_type == CacheGroupType::LINEAR && group.policy.enable_prefix_reuse
+                    && !group.policy.shared_chunk_state) {
+                    align_unit = std::max<int64_t>(
+                        align_unit,
+                        static_cast<int64_t>(group.seqSizePerBlock())
+                            * static_cast<int64_t>(cache_config.linear_cache_checkpoint_stride));
+                }
+            }
+        }
+    }
+    if (align_unit > block_size && cap < align_unit) {
+        cap = std::min<int64_t>(prefill_chunk_size_, align_unit);
+        if (max_batch_tokens_size_ > 0) {
+            cap = std::min<int64_t>(cap, static_cast<int64_t>(max_batch_tokens_size_));
+        }
+    }
+    const int64_t effective_align = (align_unit > 0 && cap >= align_unit) ? align_unit : block_size;
+    if (effective_align > 0) {
+        const int64_t aligned = (cap / effective_align) * effective_align;
+        if (aligned > 0) {
+            cap = aligned;
+        } else {
+            const bool budget_allows_block =
+                max_batch_tokens_size_ == 0 || static_cast<int64_t>(max_batch_tokens_size_) >= effective_align;
+            if (prefill_chunk_size_ >= effective_align && budget_allows_block) {
+                cap = effective_align;
+            }
+        }
+    }
+    return std::max<int64_t>(cap, 1);
+}
+
+int64_t PDFusionRatioScheduler::effectiveDecodePrefillStep() const {
+    if (adaptive_prefill_chunk_size_ && prefill_chunk_size_ > 0 && running_streams_.size() >= 8
+        && decode_prefill_step_ != 0) {
+        return std::max<int64_t>(decode_prefill_step_, 4);
+    }
+    return decode_prefill_step_;
+}
 PDFusionRatioScheduler::RoundType PDFusionRatioScheduler::chooseRound() {
     if (new_streams_.empty() && waiting_streams_.empty()) {
         return RoundType::DECODE;
@@ -326,23 +459,82 @@ PDFusionRatioScheduler::RoundType PDFusionRatioScheduler::chooseRound() {
     if (running_streams_.empty() && pending_decode_streams_.empty()) {
         return RoundType::PREFILL;
     }
-    if (decode_prefill_step_ == 0) {
+    const int64_t step = effectiveDecodePrefillStep();
+    if (step == 0) {
         return RoundType::PREFILL;
     }
-    if (decode_prefill_step_ >= 1) {
-        return decode_since_prefill_ >= decode_prefill_step_ ? RoundType::PREFILL : RoundType::DECODE;
+    if (step >= 1) {
+        return decode_since_prefill_ >= step ? RoundType::PREFILL : RoundType::DECODE;
     }
-    const int64_t m = -decode_prefill_step_;
+    const int64_t m = -step;
     return prefill_since_decode_ < m ? RoundType::PREFILL : RoundType::DECODE;
 }
 
 void PDFusionRatioScheduler::buildAdmissionPeakState() {
     auto state = std::make_unique<AdmissionPeakState>();
     state->streams.reserve(loading_cache_streams_.size() + running_streams_.size() + pending_decode_streams_.size()
-                           + waiting_streams_.size());
+                           + new_streams_.size() + waiting_streams_.size());
+    int block_size = 0;
+    if (cache_manager_ && cache_manager_->initialized()) {
+        const auto& cache_config = cache_manager_->cacheConfig();
+        const auto  block_tree   = cache_manager_->blockTreeCache();
+        const auto  cp_mapper    = cache_manager_->cpSlotMapper();
+        block_size               = cache_config.seq_size_per_block;
+        if (block_tree && block_tree->isDeviceCacheEnabled() && !block_tree->isDiskCacheEnabled()
+            && !block_tree->isRemoteCacheEnabled() && (!cp_mapper || !cp_mapper->isSharded())
+            && pd_sep_config_.role_type != RoleType::DECODE && block_size > 0) {
+            int64_t full_blocks_per_key = 0;
+            for (const auto& group : cache_config.groups()) {
+                if (group.policy.group_type == CacheGroupType::FULL && group.policy.enable_prefix_reuse
+                    && group.policy.explicit_block_num == 0 && group.seqSizePerBlock() == block_size) {
+                    ++full_blocks_per_key;
+                }
+            }
+            if (full_blocks_per_key > 0) {
+                const auto snapshot = block_tree->getDeviceKeySnapshot(cached_key_version_);
+                if (snapshot.version != cached_key_version_) {
+                    cached_keys_set_.clear();
+                    cached_keys_set_.reserve(snapshot.keys.size());
+                    cached_keys_set_.insert(snapshot.keys.begin(), snapshot.keys.end());
+                    cached_key_version_ = snapshot.version;
+                }
+                if (!cached_keys_set_.empty()) {
+                    state->reusable_full_blocks_per_key = full_blocks_per_key;
+                    int64_t    min_device_free          = static_cast<int64_t>(cache_manager_->freeBlocksNum());
+                    const auto pool_snapshots           = block_tree->poolMetrics();
+                    bool       has_device_snapshot      = false;
+                    int64_t    device_pool_min_free     = std::numeric_limits<int64_t>::max();
+                    for (const auto& pool_snapshot : pool_snapshots) {
+                        if (pool_snapshot.tier == Tier::DEVICE) {
+                            has_device_snapshot = true;
+                            device_pool_min_free =
+                                std::min(device_pool_min_free, static_cast<int64_t>(pool_snapshot.free_blocks));
+                        }
+                    }
+                    if (has_device_snapshot) {
+                        min_device_free = std::min(min_device_free, device_pool_min_free);
+                    }
+                    state->free_blocks = min_device_free;
+                }
+            }
+        }
+    }
     auto append_stream = [&](const GenerateStreamPtr& s) {
-        state->streams.push_back({s, remainingKVAllocationSteps(s)});
+        if (s->hasPendingAsyncBookkeeping()) {
+            s->waitPendingAsyncBookkeeping();
+        }
+        state->streams.push_back({s, remainingKVAllocationSteps(s), {}, 0});
         state->initial_need_blocks += estimateInitialNeedBlocks(s);
+        if (state->reusable_full_blocks_per_key > 0 && block_size > 0 && s->hasCacheKeys()
+            && s->streamCacheResource().reuseCache() && s->streamCacheResource().enableDeviceCache()) {
+            const int64_t local_reuse_tokens = std::max<int64_t>(0, s->localReuseLength());
+            const size_t  pinned_blocks =
+                std::min<size_t>(static_cast<size_t>(local_reuse_tokens / block_size), s->cacheKeys(0).size());
+            const auto& keys = s->cacheKeys(0);
+            for (size_t i = 0; i < pinned_blocks; ++i) {
+                state->already_pinned_keys.insert(keys[i]);
+            }
+        }
     };
     for (const auto& s : loading_cache_streams_) {
         append_stream(s);
@@ -353,13 +545,16 @@ void PDFusionRatioScheduler::buildAdmissionPeakState() {
     for (const auto& s : pending_decode_streams_) {
         append_stream(s);
     }
+    for (const auto& s : new_streams_) {
+        append_stream(s);
+    }
     for (const auto& s : waiting_streams_) {
         if (isAdmittedWaitingStream(s)) {
             append_stream(s);
         }
     }
     std::sort(state->streams.begin(), state->streams.end(), longerLifetimeFirst);
-    state->peak           = estimateApproximatePeak(state->streams);
+    state->peak           = estimateApproximatePeak(state->streams, state->already_pinned_keys);
     admission_peak_state_ = std::move(state);
 }
 
@@ -370,9 +565,71 @@ bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr&
     const int remaining_kv_steps = remainingKVAllocationSteps(new_stream);
     // Preserve the idle fast path, where the allocator reports an impossible standalone request.
     const bool    enforce_capacity = !state.streams.empty();
-    // Device KV-cache matching happens later in the allocator. At scheduler admission time the actual prefix hit is
-    // unknown, so use the conservative no-hit estimate here.
-    const int64_t initial_delta    = estimateInitialNeedBlocks(new_stream);
+    const int64_t raw_initial      = estimateInitialNeedBlocks(new_stream);
+
+    std::vector<CacheKeyType> safe_matched_keys;
+    int64_t                   already_accounted_in_safe = 0;
+    if (state.reusable_full_blocks_per_key > 0 && !cached_keys_set_.empty() && new_stream->curBlocksNum() == 0
+        && new_stream->streamCacheResource().reuseCache() && new_stream->streamCacheResource().enableDeviceCache()) {
+        const auto& cache_config = cache_manager_->cacheConfig();
+        const auto  tokens       = new_stream->completeTokenIdsPtr();
+        if (tokens != nullptr && tokens->batchSize() > 0) {
+            const int    seq_len    = tokens->seqLength();
+            const int    block_size = cache_config.seq_size_per_block;
+            const size_t max_keys   = static_cast<size_t>(cache_config.maxPrefixReuseTokens(seq_len))
+                                    / static_cast<size_t>(std::max(1, block_size));
+            std::vector<CacheKeyType> matched_keys;
+            matched_keys.reserve(max_keys);
+            int64_t    rolling_hash = cache_config.cache_key_hash_seed;
+            const int* token_ids    = tokens->data(0);
+            for (size_t index = 0; index < max_keys; ++index) {
+                const int pos = static_cast<int>(index) * block_size;
+                rolling_hash  = hashInt64Array(rolling_hash, token_ids + pos, token_ids + pos + block_size);
+                const auto identity = tokens->imageCacheIdentity(pos, block_size);
+                if (!identity.empty()) {
+                    rolling_hash = hashInt64Array(rolling_hash, identity.data(), identity.data() + identity.size());
+                }
+                if (cached_keys_set_.find(rolling_hash) == cached_keys_set_.end()) {
+                    break;
+                }
+                matched_keys.push_back(rolling_hash);
+            }
+            while (!matched_keys.empty()
+                   && (!tokens->isValidReuseLength(static_cast<int>(matched_keys.size()) * block_size,
+                                                   cache_config.cache_min_replay_tokens)
+                       || !tokens->isValidReuseLength(static_cast<int>(matched_keys.size()) * block_size))) {
+                matched_keys.pop_back();
+            }
+
+            size_t newly_pinned_count = 0;
+            for (const auto key : matched_keys) {
+                if (state.already_pinned_keys.count(key) == 0 && state.round_claimed_keys.count(key) == 0) {
+                    ++newly_pinned_count;
+                }
+            }
+            // Device eviction in BlockTreeEvictor is leaf-first on FULL groups. If earlier streams
+            // admitted in this round exhaust free_blocks, at most evictions_before_stream tail blocks
+            // of an unpinned matched chain can be evicted before this stream runs initKVBlock().
+            const int64_t evictions_before_stream =
+                std::max<int64_t>(0, state.new_uncached_blocks_committed - state.free_blocks);
+            const size_t lost_to_eviction =
+                std::min<size_t>(newly_pinned_count, static_cast<size_t>(evictions_before_stream));
+            const size_t safe_count = matched_keys.size() - lost_to_eviction;
+            safe_matched_keys.assign(matched_keys.begin(), matched_keys.begin() + safe_count);
+            for (const auto key : safe_matched_keys) {
+                if (state.already_pinned_keys.count(key) > 0 || state.round_claimed_keys.count(key) > 0) {
+                    ++already_accounted_in_safe;
+                }
+            }
+        }
+    }
+
+    const int64_t safe_reused_blocks = std::min<int64_t>(
+        raw_initial, static_cast<int64_t>(safe_matched_keys.size()) * state.reusable_full_blocks_per_key);
+    const int64_t uncached_init_delta = raw_initial - safe_reused_blocks;
+    const int64_t already_accounted_blocks =
+        std::min<int64_t>(safe_reused_blocks, already_accounted_in_safe * state.reusable_full_blocks_per_key);
+    const int64_t initial_delta = raw_initial - already_accounted_blocks;
 
     if (enforce_capacity
         && (state.initial_need_blocks + initial_delta > initial_capacity
@@ -380,12 +637,12 @@ bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr&
         return false;
     }
 
-    const auto insert_it = std::lower_bound(state.streams.begin(),
-                                            state.streams.end(),
-                                            AdmissionStreamInfo{new_stream, remaining_kv_steps},
-                                            longerLifetimeFirst);
-    const auto candidate_it   = state.streams.insert(insert_it, {new_stream, remaining_kv_steps});
-    auto       candidate_peak = estimateApproximatePeak(state.streams);
+    AdmissionStreamInfo candidate_info{
+        new_stream, remaining_kv_steps, std::move(safe_matched_keys), state.reusable_full_blocks_per_key};
+    const auto insert_it = std::lower_bound(
+        state.streams.begin(), state.streams.end(), candidate_info, longerLifetimeFirst);
+    const auto candidate_it   = state.streams.insert(insert_it, std::move(candidate_info));
+    auto       candidate_peak = estimateApproximatePeak(state.streams, state.already_pinned_keys);
     // Adding work cannot invalidate a block requirement already sampled before this candidate.
     candidate_peak.need_blocks = std::max(candidate_peak.need_blocks, state.peak.need_blocks);
     if (enforce_capacity && candidate_peak.need_blocks > lifecycle_capacity) {
@@ -394,6 +651,8 @@ bool PDFusionRatioScheduler::tryAddToAdmissionPeakState(const GenerateStreamPtr&
     }
 
     state.initial_need_blocks += initial_delta;
+    state.new_uncached_blocks_committed += uncached_init_delta;
+    state.round_claimed_keys.insert(candidate_it->safe_matched_keys.begin(), candidate_it->safe_matched_keys.end());
     state.peak = candidate_peak;
     return true;
 }
@@ -466,15 +725,16 @@ bool PDFusionRatioScheduler::classifyActivePrefillBatch() {
         const auto& stream = *it;
         stream->checkTimeoutAndHasError();
 
-        const auto state    = stream->getStatus();
-        const bool terminal = stream->hasError() || stream->hasEvent(StreamEvents::GenerateDone);
+        const auto state          = stream->getStatus();
+        const bool terminal       = stream->hasError() || stream->hasEvent(StreamEvents::GenerateDone);
+        const bool was_dispatched = last_dispatched_prefill_streams_.count(stream.get()) > 0;
         if (state != StreamState::RUNNING || terminal) {
             if (state != StreamState::RUNNING && state != StreamState::FINISHED && !stream->hasError()) {
                 stream->reportError(ErrorCode::EXECUTION_EXCEPTION, "invalid active-prefill stream state");
             }
             stream->moveToNext();
             it = new_streams_.erase(it);
-        } else if (stream->chunkedPrefillEnabled() && stream->isContextStream()) {
+        } else if (!was_dispatched || (stream->chunkedPrefillEnabled() && stream->isContextStream())) {
             ++it;
         } else {
             // A completed non-chunk/final prefill is decode-ready, but must not grow decode KV
@@ -485,6 +745,7 @@ bool PDFusionRatioScheduler::classifyActivePrefillBatch() {
             pending_decode_streams_.splice(pending_decode_streams_.end(), new_streams_, current);
         }
     }
+    last_dispatched_prefill_streams_.clear();
     has_unclassified_prefill_batch_ = false;
     return classified;
 }
@@ -535,11 +796,25 @@ int64_t PDFusionRatioScheduler::decodeSincePrefillForTest() {
 void PDFusionRatioScheduler::cancelExtraStreams() {
     cancelStreams(pending_decode_streams_);
     has_unclassified_prefill_batch_ = false;
+    last_dispatched_prefill_streams_.clear();
     cancelStreams(new_streams_);
 }
 
 int64_t PDFusionRatioScheduler::extraOnflightStreams() const {
     return pending_decode_streams_.size() + new_streams_.size();
+}
+
+size_t PDFusionRatioScheduler::extraInitedKVCacheStreams() const {
+    const auto count_inited = [](const std::list<GenerateStreamPtr>& streams) {
+        size_t count = 0;
+        for (const auto& stream : streams) {
+            if (stream && stream->curBlocksNum() > 0) {
+                ++count;
+            }
+        }
+        return count;
+    };
+    return count_inited(pending_decode_streams_) + count_inited(new_streams_);
 }
 
 void PDFusionRatioScheduler::fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector) const {

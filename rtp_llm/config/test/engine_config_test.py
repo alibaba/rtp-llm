@@ -35,7 +35,7 @@ class EngineConfigTest(TestCase):
 
     def test_explicit_collective_topology_is_validated_on_single_rank(self):
         configs = PyEnvConfigs()
-        for backend in ("sm120_ipc", "sm120_p2p"):
+        for backend in ("sm120_ipc", "sm120_p2p", "flashinfer"):
             with self.subTest(backend=backend):
                 configs.all_reduce_backend = backend
                 with self.assertRaisesRegex(ValueError, "requires single-node"):

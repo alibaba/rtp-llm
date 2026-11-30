@@ -95,9 +95,76 @@ public:
     CudaDeviceHostCopyStreams(int device, cudaStream_t h2d, cudaStream_t d2h):
         DeviceHostCopyStreams(device, reinterpret_cast<uintptr_t>(h2d), reinterpret_cast<uintptr_t>(d2h)) {}
 
+    uintptr_t recordStreamEvent(DeviceHostCopyDirection direction, int* error_code = nullptr) override {
+        if (error_code != nullptr) {
+            *error_code = 0;
+        }
+        const uintptr_t stream_handle = direction == DeviceHostCopyDirection::H2D ? h2d_stream : d2h_stream;
+        if (stream_handle == 0) {
+            return 0;
+        }
+        c10::cuda::CUDAGuard guard(device_index);
+        cudaEvent_t          event = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(event_mutex_);
+            if (!free_events_.empty()) {
+                event = free_events_.back();
+                free_events_.pop_back();
+            } else {
+                const cudaError_t create_err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+                if (create_err != cudaSuccess) {
+                    if (error_code != nullptr) {
+                        *error_code = static_cast<int>(create_err);
+                    }
+                    return 0;
+                }
+                all_events_.push_back(event);
+            }
+        }
+        const cudaError_t record_err = cudaEventRecord(event, reinterpret_cast<cudaStream_t>(stream_handle));
+        if (record_err != cudaSuccess) {
+            std::lock_guard<std::mutex> lock(event_mutex_);
+            free_events_.push_back(event);
+            if (error_code != nullptr) {
+                *error_code = static_cast<int>(record_err);
+            }
+            return 0;
+        }
+        return reinterpret_cast<uintptr_t>(event);
+    }
+
+    int waitAndReleaseStreamEvent(uintptr_t event_handle) override {
+        if (event_handle == 0) {
+            return 0;
+        }
+        c10::cuda::CUDAGuard guard(device_index);
+        auto                 event    = reinterpret_cast<cudaEvent_t>(event_handle);
+        const cudaError_t    sync_err = cudaEventSynchronize(event);
+        if (sync_err == cudaSuccess) {
+            std::lock_guard<std::mutex> lock(event_mutex_);
+            free_events_.push_back(event);
+        }
+        return static_cast<int>(sync_err);
+    }
+
     ~CudaDeviceHostCopyStreams() override {
         try {
-            c10::cuda::CUDAGuard guard(device_index);
+            c10::cuda::CUDAGuard     guard(device_index);
+            std::vector<cudaEvent_t> events;
+            {
+                std::lock_guard<std::mutex> lock(event_mutex_);
+                events.swap(all_events_);
+                free_events_.clear();
+            }
+            for (auto event : events) {
+                const auto error = cudaEventDestroy(event);
+                if (error != cudaSuccess) {
+                    RTP_LLM_LOG_WARNING("copy event destroy failed device=%d event=%p: %s",
+                                        device_index,
+                                        static_cast<void*>(event),
+                                        cudaGetErrorString(error));
+                }
+            }
             for (auto handle : {h2d_stream, d2h_stream}) {
                 const auto error = cudaStreamDestroy(reinterpret_cast<cudaStream_t>(handle));
                 if (error != cudaSuccess) {
@@ -111,6 +178,11 @@ public:
             RTP_LLM_LOG_WARNING("copy stream teardown failed device=%d: %s", device_index, error.what());
         }
     }
+
+private:
+    std::mutex               event_mutex_;
+    std::vector<cudaEvent_t> free_events_;
+    std::vector<cudaEvent_t> all_events_;
 };
 
 bool validCopyContext(const DeviceHostCopyExecutionContext& context,
@@ -333,8 +405,9 @@ static void execNoBlockCopyImpl(const MultiCopyParams& params, const DeviceHostC
     auto stream =
         context ? reinterpret_cast<cudaStream_t>(context->stream()) : getNoBlockCopyStream(copy_device).stream();
 
-    bool submitted  = false;
-    bool split_copy = false;
+    bool      submitted    = false;
+    bool      split_copy   = false;
+    uintptr_t event_handle = 0;
     try {
         if (params.split_kv_layer_num > 0 && has_cuda_tensor) {
             // The split primitive can enqueue payload/metadata copies and stream-
@@ -362,28 +435,68 @@ static void execNoBlockCopyImpl(const MultiCopyParams& params, const DeviceHostC
             // False only rejects shape/layout before any CUDA access.
             submitted = split_copy = false;
         }
-        for (size_t i = 0; i < params.multi_src.size(); ++i) {
-            submitted = true;
-            check_cuda_value(copyCudaResult("generic_submit",
-                                            cudaMemcpyAsync(params.multi_dst[i].data_ptr(),
-                                                            params.multi_src[i].data_ptr(),
-                                                            params.multi_src[i].nbytes(),
-                                                            cudaMemcpyDefault,
-                                                            stream)));
+        if (context != nullptr) {
+            int record_error = 0;
+            {
+                std::unique_lock<std::mutex> submit_lock(cudaBatchSubmitMutex(copy_device));
+                for (size_t i = 0; i < params.multi_src.size(); ++i) {
+                    submitted = true;
+                    check_cuda_value(copyCudaResult("generic_submit",
+                                                    cudaMemcpyAsync(params.multi_dst[i].data_ptr(),
+                                                                    params.multi_src[i].data_ptr(),
+                                                                    params.multi_src[i].nbytes(),
+                                                                    cudaMemcpyDefault,
+                                                                    stream)));
+                }
+                if (submitted && context->owner) {
+                    event_handle = context->owner->recordStreamEvent(context->direction, &record_error);
+                }
+            }
+            if (event_handle != 0) {
+                check_cuda_value(static_cast<cudaError_t>(context->owner->waitAndReleaseStreamEvent(event_handle)));
+                event_handle = 0;
+            } else {
+                check_cuda_value(cudaStreamSynchronize(stream));
+                if (record_error != 0) {
+                    check_cuda_value(static_cast<cudaError_t>(record_error));
+                }
+            }
+            if (Logger::getEngineLogger().isDebugMode()) {
+                check_cuda_value(cudaGetLastError());
+            }
+        } else {
+            for (size_t i = 0; i < params.multi_src.size(); ++i) {
+                submitted = true;
+                check_cuda_value(copyCudaResult("generic_submit",
+                                                cudaMemcpyAsync(params.multi_dst[i].data_ptr(),
+                                                                params.multi_src[i].data_ptr(),
+                                                                params.multi_src[i].nbytes(),
+                                                                cudaMemcpyDefault,
+                                                                stream)));
+            }
+            check_cuda_value(cudaStreamSynchronize(stream));
+            check_cuda_error();
         }
-        check_cuda_value(cudaStreamSynchronize(stream));
-        check_cuda_error();
     } catch (...) {
-        if (submitted) {
+        if (event_handle != 0 && context != nullptr && context->owner) {
+            const auto sync_err = static_cast<cudaError_t>(context->owner->waitAndReleaseStreamEvent(event_handle));
+            if (sync_err != cudaSuccess) {
+                failCopyStreams(*context, "generic_exception_drain", params.multi_src.size(), sync_err);
+            }
+        } else if (submitted) {
             const char* phase       = split_copy ? "split_kv_exception_drain" : "generic_exception_drain";
             const auto  drain_error = copyCudaResult(phase, cudaStreamSynchronize(stream));
             if (drain_error != cudaSuccess) {
-                failCopyStreams(copy_device,
-                                params.multi_dst[0].is_cuda() ? "H2D" : "D2H",
-                                stream,
-                                phase,
-                                params.multi_src.size(),
-                                drain_error);
+                if (context != nullptr) {
+                    failCopyStreams(*context, phase, params.multi_src.size(), drain_error);
+                } else {
+                    failCopyStreams(copy_device,
+                                    params.multi_dst[0].is_cuda() ? "H2D" : "D2H",
+                                    stream,
+                                    phase,
+                                    params.multi_src.size(),
+                                    drain_error);
+                }
             }
         }
         throw;
@@ -485,6 +598,7 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t attr_idx     = 0;
     bool   buffer_safe  = true;
+    uintptr_t event_handle = 0;
     try {
 #if CUDART_VERSION < 13000
         std::vector<void*> mutable_srcs;
@@ -505,6 +619,10 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
         auto submit_error = cudaMemcpyBatchAsync(
             dsts.data(), mutable_srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, stream);
 #endif
+        int record_error = 0;
+        if (submit_error == cudaSuccess && context.owner) {
+            event_handle = context.owner->recordStreamEvent(context.direction, &record_error);
+        }
         submit_lock.unlock();
         submit_error = copyCudaResult("batch_submit", submit_error);
         if (submit_error != cudaSuccess) {
@@ -519,6 +637,7 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
             if (drain_error != cudaSuccess) {
                 failCopyStreams(context, "batch_submit_drain", dsts.size(), drain_error);
             }
+            buffer_safe = true;
             return BatchedMemoryCopyStatus::EXECUTION_FAILED;
         }
 
@@ -527,7 +646,18 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
                           static_cast<void*>(stream),
                           dsts.size());
 
-        const auto completion_error = copyCudaResult("batch_completion", cudaStreamSynchronize(stream));
+        cudaError_t completion_error = cudaSuccess;
+        if (event_handle != 0) {
+            const uintptr_t handle = event_handle;
+            event_handle           = 0;
+            completion_error       = copyCudaResult(
+                "batch_completion", static_cast<cudaError_t>(context.owner->waitAndReleaseStreamEvent(handle)));
+        } else {
+            completion_error = copyCudaResult("batch_completion", cudaStreamSynchronize(stream));
+            if (completion_error == cudaSuccess && record_error != 0) {
+                completion_error = copyCudaResult("batch_completion", static_cast<cudaError_t>(record_error));
+            }
+        }
         if (completion_error != cudaSuccess) {
             failCopyStreams(context, "batch_completion", dsts.size(), completion_error);
         }
@@ -536,15 +666,22 @@ BatchedMemoryCopyStatus execBatchedMemoryCopy(const BatchedMemoryCopyParams&    
                           params.device_index,
                           static_cast<void*>(stream),
                           dsts.size());
-        // cudaStreamSynchronize already reports deferred errors from this batch.
-        // Do not call check_cuda_error() here: in DEBUG mode it performs a
-        // device-wide synchronize and can wait on unrelated TP/NCCL work.
+        // cudaStreamSynchronize/event wait already reports deferred errors from
+        // this batch. Do not call check_cuda_error() here: in DEBUG mode it performs
+        // a device-wide synchronize and can wait on unrelated TP/NCCL work.
         if (Logger::getEngineLogger().isDebugMode()) {
             check_cuda_value(cudaGetLastError());
         }
         return BatchedMemoryCopyStatus::SUCCESS;
     } catch (...) {
-        if (!buffer_safe) {
+        if (event_handle != 0 && context.owner) {
+            const auto error = copyCudaResult(
+                "batch_exception_drain",
+                static_cast<cudaError_t>(context.owner->waitAndReleaseStreamEvent(event_handle)));
+            if (error != cudaSuccess) {
+                failCopyStreams(context, "batch_exception_drain", dsts.size(), error);
+            }
+        } else if (!buffer_safe) {
             const auto error = copyCudaResult("batch_exception_drain", cudaStreamSynchronize(stream));
             if (error != cudaSuccess)
                 failCopyStreams(context, "batch_exception_drain", dsts.size(), error);

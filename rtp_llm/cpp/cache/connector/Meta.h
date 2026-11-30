@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "rtp_llm/cpp/config/RoleTypes.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 
 namespace rtp_llm {
@@ -38,6 +39,8 @@ public:
         int                              prefill_cp_size = 0;
         bool                             decode_needs_compute = true;
         std::string                      prefill_pipeline_layout;
+        bool                             require_first_token = true;
+        std::optional<RoleType>          peer_role;
     };
 
     virtual std::optional<P2PRoutingContext> p2pRouting() const {

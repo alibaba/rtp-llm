@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <chrono>
 #include <mutex>
+#include <string_view>
 #include <unordered_set>
 #include <sstream>
 
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamCacheResource.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 
@@ -22,6 +25,81 @@ int64_t computeChunkGrant(int64_t budget, int64_t rows, int64_t remaining, int64
 
     const int64_t max_len = budget / rows;
     return remaining <= max_len ? remaining : (max_len / block_size) * block_size;
+}
+
+int64_t FIFOSchedulerBase::computeMaterializedChunkGrant(const GenerateStreamPtr& stream,
+                                                         int64_t                  budget,
+                                                         int64_t                  rows,
+                                                         int64_t                  reuse,
+                                                         int64_t                  remaining,
+                                                         int64_t                  block_size,
+                                                         bool                     allow_exceed_budget) const {
+    const int64_t raw_grant = computeChunkGrant(budget, rows, remaining, block_size);
+    if (raw_grant <= 0 || raw_grant == remaining) {
+        return raw_grant;
+    }
+    if (!cache_manager_ || !cache_manager_->initialized() || stream->isFakeStream()
+        || stream->streamCacheResource().curBlocksNum() <= 0) {
+        return raw_grant;
+    }
+    const auto cp_mapper = cache_manager_->cpSlotMapper();
+    if (cp_mapper && cp_mapper->isSharded()) {
+        return raw_grant;
+    }
+
+    const auto&                    cache_config = cache_manager_->cacheConfig();
+    const bool                     reuse_cache  = stream->streamCacheResource().reuseCache();
+    std::vector<std::string_view>  sparse_linear_tags;
+    for (const auto& group : cache_config.groups()) {
+        if (group.policy.group_type == CacheGroupType::LINEAR && !group.policy.shared_chunk_state
+            && static_cast<int64_t>(group.seqSizePerBlock()) == block_size
+            && group.chunkCacheBlockCount(stream->seqLength(),
+                                          stream->maxChunkSize(),
+                                          reuse_cache,
+                                          static_cast<int>(stream->reserveStep()))
+                   == 0) {
+            sparse_linear_tags.push_back(group.tag);
+        }
+    }
+    if (sparse_linear_tags.empty()) {
+        return raw_grant;
+    }
+
+    const auto& kv_cache        = stream->streamCacheResource().kvCache();
+    const auto  is_materialized = [&](size_t pos) -> bool {
+        for (const auto tag : sparse_linear_tags) {
+            const auto& blocks = kv_cache.blocks(0, tag);
+            if (pos >= blocks.size() || isNullBlockIdx(blocks[pos]) || blocks[pos] <= 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const size_t min_pos = static_cast<size_t>(reuse / block_size);
+    const size_t max_pos = static_cast<size_t>((reuse + raw_grant) / block_size - 1);
+    for (size_t pos = max_pos + 1; pos-- > min_pos;) {
+        if (is_materialized(pos)) {
+            return static_cast<int64_t>(pos + 1) * block_size - reuse;
+        }
+    }
+
+    if (!allow_exceed_budget) {
+        return 0;
+    }
+
+    const size_t total_full_blocks = static_cast<size_t>(stream->seqLength() / block_size);
+    int64_t      cand_grant        = remaining;
+    for (size_t pos = max_pos + 1; pos < total_full_blocks; ++pos) {
+        if (is_materialized(pos)) {
+            cand_grant = static_cast<int64_t>(pos + 1) * block_size - reuse;
+            break;
+        }
+    }
+    if (max_batch_tokens_size_ > 0 && cand_grant > static_cast<int64_t>(max_batch_tokens_size_) / rows) {
+        return 0;
+    }
+    return cand_grant;
 }
 
 FIFOSchedulerBase::FIFOSchedulerBase(const RuntimeConfig&                   runtime_config,
@@ -41,7 +119,9 @@ FIFOSchedulerBase::FIFOSchedulerBase(const RuntimeConfig&                   runt
     max_inited_kv_cache_streams_(
         std::max<int64_t>(runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams, 0)),
     prefill_chunk_size_(runtime_config.fifo_scheduler_config.prefill_chunk_size),
-    need_fill_fake_stream_(parallelism_config.dp_size > 1 && parallelism_config.tp_rank == 0),
+    need_fill_fake_stream_(parallelism_config.dp_size > 1 && parallelism_config.tp_rank == 0
+                           && (parallelism_config.pp_size > 1 || model_config.expert_num > 0
+                               || parallelism_config.ffn_tp_size != parallelism_config.tp_size)),
     metrics_reporter_(metrics_reporter) {}
 
 bool FIFOSchedulerBase::empty() {
@@ -113,17 +193,30 @@ int64_t FIFOSchedulerBase::lastScheduleTime() {
 bool FIFOSchedulerBase::checkInputLength(const GenerateStreamPtr& stream) {
     const auto input_length = static_cast<size_t>(stream->inputLength());
     const auto reserve_step = stream->reserveStep();
-    if (reserve_step > 0 && !(input_length <= max_seq_len_ && reserve_step <= max_seq_len_ - input_length)) {
-        const auto allowed_input_length = reserve_step <= max_seq_len_ ? max_seq_len_ - reserve_step : 0;
-        auto       error_info =
-            autil::StringUtil::formatString("input len %zu with speculative reserve_step %zu exceeds max seq len %zu, "
-                                            "allowed max input len for speculative decoding is %zu",
-                                            input_length,
-                                            reserve_step,
-                                            max_seq_len_,
-                                            allowed_input_length);
-        stream->reportError(ErrorCode::LONG_PROMPT_ERROR, error_info);
-        return false;
+    if (reserve_step > 0) {
+        if (input_length >= max_seq_len_) {
+            const auto allowed_input_length = reserve_step <= max_seq_len_ ? max_seq_len_ - reserve_step : 0;
+            auto       error_info           = autil::StringUtil::formatString(
+                "input len %zu with speculative reserve_step %zu exceeds max seq len %zu, "
+                          "allowed max input len for speculative decoding is %zu",
+                input_length,
+                reserve_step,
+                max_seq_len_,
+                allowed_input_length);
+            stream->reportError(ErrorCode::LONG_PROMPT_ERROR, error_info);
+            return false;
+        }
+        const size_t max_reserve_step = max_seq_len_ - input_length;
+        if (reserve_step > max_reserve_step) {
+            RTP_LLM_LOG_DEBUG("clamping stream [%ld] speculative reserve_step from %zu to %zu "
+                              "(input_length=%zu, max_seq_len=%zu)",
+                              stream->streamId(),
+                              reserve_step,
+                              max_reserve_step,
+                              input_length,
+                              max_seq_len_);
+            stream->setReserveStep(max_reserve_step);
+        }
     }
     if (stream->inputLength() > cache_manager_->maxAvailableTokensNum()) {
         stream->reportError(ErrorCode::EXCEEDS_KV_CACHE_MAX_LEN,
@@ -248,12 +341,19 @@ FIFOSchedulerBase::enqueueGroup(const vector<GenerateStreamPtr>& streams) {
 }
 
 std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<GenerateStreamPtr>& active_streams) {
-    if (prefill_chunk_size_ <= 0) {
+    const int64_t prefill_chunk_budget = effectivePrefillChunkSize();
+    if (prefill_chunk_budget <= 0) {
         return active_streams;
     }
 
-    int64_t                      budget_left = prefill_chunk_size_;
-    std::list<GenerateStreamPtr> selected;
+    struct PrefillCandidate {
+        GenerateStreamPtr stream;
+        int64_t           rows       = 0;
+        int64_t           reuse      = 0;
+        int64_t           remaining  = 0;
+        int64_t           block_size = 0;
+        bool              selected   = false;
+    };
 
     const auto finish_invalid_stream = [&active_streams](auto it, ErrorCode error_code, const std::string& reason) {
         const auto error_msg = "[chunked_prefill] scheduler rejects stream[" + std::to_string((*it)->streamId())
@@ -262,6 +362,9 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
         (*it)->moveToNext();
         return active_streams.erase(it);
     };
+
+    std::vector<PrefillCandidate> candidates;
+    candidates.reserve(active_streams.size());
 
     for (auto it = active_streams.begin(); it != active_streams.end();) {
         const auto& stream = *it;
@@ -287,29 +390,106 @@ std::list<GenerateStreamPtr> FIFOSchedulerBase::selectPrefillPrefix(std::list<Ge
             continue;
         }
 
-        const int64_t grant = computeChunkGrant(budget_left, rows, remaining, block_size);
-
-        if (grant <= 0) {
-            if (!selected.empty()) {
-                break;
-            }
+        if (computeMaterializedChunkGrant(stream, prefill_chunk_budget, rows, reuse, remaining, block_size, true)
+            <= 0) {
             it = finish_invalid_stream(it,
                                        ErrorCode::INVALID_PARAMS,
                                        "full prefill budget cannot produce a positive aligned grant (budget="
-                                           + std::to_string(prefill_chunk_size_) + ", rows=" + std::to_string(rows)
+                                           + std::to_string(prefill_chunk_budget) + ", rows=" + std::to_string(rows)
                                            + ", block_size=" + std::to_string(block_size)
                                            + ", remaining=" + std::to_string(remaining)
                                            + "); increase prefill_chunk_size or reduce num_return_sequences");
             continue;
         }
 
-        stream->setChunkSize(static_cast<int>(grant));
-        selected.push_back(stream);
-        budget_left -= grant * rows;
+        candidates.push_back(PrefillCandidate{stream, rows, reuse, remaining, block_size, false});
         ++it;
+    }
 
-        if (grant < remaining) {
-            break;
+    if (candidates.empty()) {
+        return {};
+    }
+
+    constexpr int64_t              kMaxPrefillPromotionDeferRounds = 1;
+    int64_t                        budget_left                     = prefill_chunk_budget;
+    std::list<GenerateStreamPtr>   selected;
+    bool                           blocker_seen      = false;
+    bool                           any_promoted      = false;
+    size_t                         last_promoted_idx = 0;
+
+    // Pass 1: preserve FIFO order until a stream cannot finish inside budget_left, then
+    // promote small cached-prefix delta streams (reuse > 0 and remaining <= 2 * block_size)
+    // so a large cold head stream cannot stall fast cache-hit continuations. Bound
+    // consecutive zero-progress deferrals of an aged blocker so continuous cached-delta
+    // arrivals cannot starve cold or chunked prefills indefinitely.
+    for (size_t idx = 0; idx < candidates.size(); ++idx) {
+        auto&         candidate = candidates[idx];
+        const int64_t grant     = computeMaterializedChunkGrant(
+            candidate.stream, budget_left, candidate.rows, candidate.reuse, candidate.remaining, candidate.block_size, false);
+        if (!blocker_seen) {
+            if (grant == candidate.remaining) {
+                candidate.stream->setChunkSize(static_cast<int>(grant));
+                selected.push_back(candidate.stream);
+                candidate.selected = true;
+                budget_left -= grant * candidate.rows;
+                if (budget_left <= 0) {
+                    break;
+                }
+            } else {
+                blocker_seen = true;
+                if (candidate.stream->prefillDeferRounds() >= kMaxPrefillPromotionDeferRounds) {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if (candidate.reuse > 0 && candidate.remaining <= 2 * candidate.block_size && grant == candidate.remaining) {
+            candidate.stream->setChunkSize(static_cast<int>(grant));
+            selected.push_back(candidate.stream);
+            candidate.selected = true;
+            any_promoted       = true;
+            last_promoted_idx  = idx;
+            budget_left -= grant * candidate.rows;
+            if (budget_left <= 0) {
+                break;
+            }
+        }
+    }
+
+    // Pass 2: pack remaining prefill budget in FIFO order starting from the deferred blocker.
+    if (budget_left > 0) {
+        for (auto& candidate : candidates) {
+            if (candidate.selected) {
+                continue;
+            }
+            const bool    allow_exceed = selected.empty() && budget_left == prefill_chunk_budget;
+            const int64_t grant        = computeMaterializedChunkGrant(candidate.stream,
+                                                                budget_left,
+                                                                candidate.rows,
+                                                                candidate.reuse,
+                                                                candidate.remaining,
+                                                                candidate.block_size,
+                                                                allow_exceed);
+            if (grant <= 0) {
+                break;
+            }
+            candidate.stream->setChunkSize(static_cast<int>(grant));
+            selected.push_back(candidate.stream);
+            candidate.selected = true;
+            budget_left -= grant * candidate.rows;
+            if (grant < candidate.remaining || budget_left <= 0) {
+                break;
+            }
+        }
+    }
+
+    for (size_t idx = 0; idx < candidates.size(); ++idx) {
+        auto& candidate = candidates[idx];
+        if (candidate.selected) {
+            candidate.stream->resetPrefillDeferRounds();
+        } else if (any_promoted && idx < last_promoted_idx) {
+            candidate.stream->incPrefillDeferRounds();
         }
     }
 
@@ -433,7 +613,8 @@ size_t FIFOSchedulerBase::countInitedKVCacheStreams() const {
         }
         return count;
     };
-    return count_inited(waiting_streams_) + count_inited(loading_cache_streams_) + count_inited(running_streams_);
+    return count_inited(waiting_streams_) + count_inited(loading_cache_streams_) + count_inited(running_streams_)
+           + extraInitedKVCacheStreams();
 }
 
 void FIFOSchedulerBase::addStreamToNewState(const GenerateStreamPtr& stream, StreamState new_state) {
@@ -472,14 +653,44 @@ int64_t FIFOSchedulerBase::onflightStreams() {
 }
 
 void FIFOSchedulerBase::appendTaskInfos(std::vector<EngineScheduleInfo::TaskInfo>& task_list,
-                                       const std::list<GenerateStreamPtr>&         streams) const {
+                                        const std::list<GenerateStreamPtr>&         streams) const {
+    const int64_t now_us = autil::TimeUtility::currentTimeInMicroSeconds();
     for (const auto& stream : streams) {
+        if (!stream || stream->getStatus() == StreamState::FINISHED) {
+            continue;
+        }
+        const auto                   state     = stream->getStatus();
+        const auto                   time_info = stream->getTimeInfo();
         EngineScheduleInfo::TaskInfo task_info{};
         task_info.request_id    = stream->streamId();
         task_info.prefix_length = stream->initialReuseLength();
         task_info.input_length  = stream->inputLength();
         task_info.iterate_count = stream->iterCount();
         task_info.batch_id      = stream->groupId();
+        if (state == StreamState::RUNNING) {
+            task_info.phase = TaskPhase::RUNNING;
+            if (time_info.begin_time_us > 0) {
+                if (time_info.wait_time_us > 0) {
+                    task_info.waiting_time_ms = time_info.wait_time_us / 1000;
+                } else if (time_info.running_started_time_us > time_info.begin_time_us) {
+                    task_info.waiting_time_ms = (time_info.running_started_time_us - time_info.begin_time_us) / 1000;
+                }
+            } else {
+                const int64_t enqueue_us = stream->schedulerEnqueueTimeUs();
+                if (enqueue_us > 0 && time_info.running_started_time_us > enqueue_us) {
+                    task_info.waiting_time_ms = (time_info.running_started_time_us - enqueue_us) / 1000;
+                }
+            }
+        } else {
+            task_info.phase = (state == StreamState::LOADING_CACHE || stream->curBlocksNum() > 0) ?
+                                  TaskPhase::KV_ALLOCATED :
+                                  TaskPhase::RECEIVED;
+            const int64_t wait_origin_us =
+                time_info.begin_time_us > 0 ? time_info.begin_time_us : stream->schedulerEnqueueTimeUs();
+            if (wait_origin_us > 0) {
+                task_info.waiting_time_ms = std::max<int64_t>(0, (now_us - wait_origin_us) / 1000);
+            }
+        }
         task_list.emplace_back(task_info);
     }
 }
@@ -495,9 +706,11 @@ std::vector<EngineScheduleInfo::TaskInfo> FIFOSchedulerBase::waitingTaskList() {
 std::vector<EngineScheduleInfo::TaskInfo> FIFOSchedulerBase::runningTaskList() {
     std::lock_guard<mutex> lock(lock_);
     running_task_list_.clear();
-    running_task_list_.reserve(running_streams_.size());
+    running_task_list_.reserve(running_streams_.size() + loading_cache_streams_.size() + waiting_streams_.size());
     appendTaskInfos(running_task_list_, running_streams_);
     appendExtraRunningTaskList(running_task_list_);
+    appendTaskInfos(running_task_list_, loading_cache_streams_);
+    appendTaskInfos(running_task_list_, waiting_streams_);
     return running_task_list_;
 }
 
