@@ -329,21 +329,18 @@ class PLECacheViews:
         ):
             raise RuntimeError(f"PLE cache {tag!r} physical block id exceeds its pool")
         if host_pairs:
-            device_indices = (
-                uploaded_indices.get(table.device)
-                if uploaded_indices is not None
-                else None
-            )
-            if device_indices is None:
+            if uploaded_indices is None:
+                uploaded_indices = {}
+            if table.device not in uploaded_indices:
                 host_indices = torch.empty(
                     (2, rows_l.numel()), dtype=torch.long, device="cpu", pin_memory=True
                 )
                 host_indices[0].copy_(rows_l)
                 host_indices[1].copy_(pages_l)
-                device_indices = host_indices.to(device=table.device, non_blocking=True)
-                if uploaded_indices is not None:
-                    uploaded_indices[table.device] = device_indices
-            rows_l, pages_l = device_indices.unbind(0)
+                uploaded_indices[table.device] = host_indices.to(
+                    device=table.device, non_blocking=True
+                )
+            rows_l, pages_l = uploaded_indices[table.device].unbind(0)
         blocks = table[rows_l, pages_l]
         if not use_host_table and bool((blocks >= pool_rows).any().item()):
             raise RuntimeError(f"PLE cache {tag!r} physical block id exceeds its pool")

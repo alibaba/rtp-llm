@@ -60,9 +60,11 @@ class DraftPrefillGraphTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "capacity"):
                 draft_graph_lanes(inputs, bad)
         hook, groups, delegate = self._replay()
-        groups["full"].input_lengths[1] = 5
-        with self.assertRaisesRegex(RuntimeError, "within request capacity"):
-            hook.prepare_cuda_graph(groups)
+        for lengths in ([1, 5, 0], [0, 4, 0]):
+            with self.subTest(lengths=lengths):
+                groups["full"].input_lengths.copy_(torch.tensor(lengths))
+                with self.assertRaisesRegex(RuntimeError, "within request capacity"):
+                    hook.prepare_cuda_graph(groups)
         delegate.prepare_cuda_graph.assert_not_called()
 
     def _replay(self, *, device="cpu", state_page_size=128, batch_size=3):

@@ -69,18 +69,25 @@ def _draft_rows(
     )
 
 
-def draft_rows(lengths, prefixes, cu, token_capacity):
+def _supports_request_layout(lengths, prefixes, cu, token_capacity):
     batch = lengths.numel()
-    if (
-        not is_supported(lengths, prefixes, cu)
-        or lengths.ndim != 1
-        or prefixes.shape != lengths.shape
-        or cu.shape != (batch + 1,)
-        or not 1 <= batch <= 32
-        or token_capacity % batch
-        or not 1 <= token_capacity // batch <= 4
+    return (
+        lengths.ndim == 1
+        and prefixes.shape == lengths.shape
+        and cu.shape == (batch + 1,)
+        and 1 <= batch <= 32
+        and token_capacity % batch == 0
+        and 1 <= token_capacity // batch <= 4
+    )
+
+
+def draft_rows(lengths, prefixes, cu, token_capacity):
+    if not (
+        is_supported(lengths, prefixes, cu)
+        and _supports_request_layout(lengths, prefixes, cu, token_capacity)
     ):
         return None
+    batch = lengths.numel()
     lanes = token_capacity // batch
     sources = torch.empty(token_capacity, device=cu.device, dtype=torch.int64)
     inverse = torch.empty_like(sources)
@@ -207,29 +214,19 @@ def supports_replay_metadata(
     position_factor,
 ):
     """Return whether the fused kernel can prepare this replay layout."""
-    if not is_supported(lengths, prefixes, cu, table, transported):
-        return False
-    batch = lengths.numel()
-    if (
-        lengths.ndim != 1
-        or prefixes.shape != lengths.shape
-        or cu.shape != (batch + 1,)
-        or any(t.dtype != torch.int32 for t in (lengths, prefixes, cu, table))
-        or table.ndim != 2
-        or table.shape[0] != batch
-        or table.shape[1] <= 0
-        or not 1 <= batch <= 32
-        or token_capacity % batch
-        or not 1 <= token_capacity // batch <= 4
-        or position_factor not in (1, 3)
-        or transported.numel() != token_capacity * position_factor
-        or page_size < 4
-        or page_size > 1 << 30
-        or page_size & (page_size - 1)
-        or pool_size <= 0
-    ):
-        return False
-    return True
+    return (
+        is_supported(lengths, prefixes, cu, table, transported)
+        and _supports_request_layout(lengths, prefixes, cu, token_capacity)
+        and all(t.dtype == torch.int32 for t in (lengths, prefixes, cu, table))
+        and table.ndim == 2
+        and table.shape[0] == lengths.shape[0]
+        and table.shape[1] > 0
+        and position_factor in (1, 3)
+        and transported.numel() == token_capacity * position_factor
+        and 4 <= page_size <= 1 << 30
+        and page_size & (page_size - 1) == 0
+        and pool_size > 0
+    )
 
 
 def prepare_replay_metadata(
@@ -266,10 +263,11 @@ def prepare_replay_metadata(
         return None
     batch = lengths.numel()
     if (
-        not is_supported(reference)
+        not torch.is_tensor(reference)
         or reference.device != lengths.device
         or reference.shape != (2, batch)
         or reference.dtype != torch.int64
+        or not reference.is_contiguous()
     ):
         return None
     if invalid is None:
@@ -297,7 +295,7 @@ def prepare_replay_metadata(
         token_capacity,
         position_factor,
         transported.dtype == torch.int32,
-        tr.next_power_of_2(max(batch, token_capacity * position_factor)),
+        tr.next_power_of_2(token_capacity * position_factor),
         tr.next_power_of_2(batch),
         num_warps=4,
     )

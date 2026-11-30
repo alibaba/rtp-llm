@@ -231,7 +231,7 @@ def _prepare_incremental_prefill_inputs(
         or (
             not prefix_reuse_confirmed
             and prefixes.device.type == "cpu"
-            and not self._is_prefix_reuse_prefill()
+            and not self._has_nonzero_prefill_prefix()
         )
     ):
         raise RuntimeError("qwen4_exp incremental prefill requires an explicit prefix")
@@ -253,7 +253,6 @@ def _prepare_incremental_prefill_inputs(
         )
 
     input_lengths = self.attn_inputs.input_lengths
-    prefixes = self.attn_inputs.prefix_lengths
     if input_lengths.dim() != 1 or prefixes.dim() != 1:
         raise ValueError(
             "qwen4_exp incremental prefill lengths and prefixes must be rank 1"
@@ -280,10 +279,11 @@ def _prepare_incremental_prefill_inputs(
     )
     prefixes_wide = prefixes.to(device=qkv.device, dtype=torch.int64, non_blocking=True)
     checks = DeviceChecks()
-    checks.add(
-        ~(prefixes_wide != 0).any(),
-        "qwen4_exp incremental prefill requires an explicit prefix",
-    )
+    if not prefix_reuse_confirmed and prefixes.device.type != "cpu":
+        checks.add(
+            ~(prefixes_wide != 0).any(),
+            "qwen4_exp incremental prefill requires an explicit prefix",
+        )
     checks.add(
         (lengths_device <= 0).any(),
         "qwen4_exp incremental prefill input lengths must be positive",
@@ -414,11 +414,10 @@ def _try_prepare_host_incremental_prefill(
         and cu.is_contiguous()
         and selected.ndim == 2
         and selected.shape[0] == tokens
-        and selected.shape[1] > 0
-        and selected.shape[1] <= 8192
+        and 0 < selected.shape[1] <= 8192
         and selected.dtype == torch.int32
         and selected.device == qkv.device
-        and max(batch, tokens) < 2**30
+        and tokens < 2**30
         and batch <= 256
     ):
         return None
@@ -426,7 +425,7 @@ def _try_prepare_host_incremental_prefill(
     receipt = matching_model_prefill_geometry(
         self, cache.kv_cache_base, table, prefixes, lengths, qkv.device
     )
-    if receipt is None or receipt.host_geometry is None:
+    if receipt is None:
         lens = lengths.tolist()
         prefix_host = prefixes.tolist()
         if any(x <= 0 for x in lens):

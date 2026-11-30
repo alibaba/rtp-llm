@@ -7,7 +7,7 @@ from .validation import DeviceChecks
 
 def matching_model_prefill_geometry(impl, cache, table, bases, lengths, device):
     receipts = impl._model_prefill_geometry
-    if receipts is None or cache.device != device:
+    if receipts is None:
         return None
     for receipt in receipts.get((device, cache.data_ptr()), ()):
         if receipt.matches(impl, cache, table, bases, lengths):

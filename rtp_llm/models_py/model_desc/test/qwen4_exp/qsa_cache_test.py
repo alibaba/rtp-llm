@@ -229,7 +229,7 @@ class Qwen4ExpQSACacheTest(QSARuntimeFixture, TestCase):
         model = _bare_model(layer_caches)
         nn.Module.__init__(model)
         model.kv_cache.layers = layer_caches
-        model.config = SimpleNamespace()
+        model.config = SimpleNamespace(is_mtp=False, enable_qwen4_qsa=True)
         model.ple_layers = {}
         model.parallelism_config = None
         model.weight = None

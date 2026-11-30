@@ -11,7 +11,6 @@ from typing import NamedTuple
 
 import torch
 
-from rtp_llm.config.qwen4_exp_config import Qwen4ModelConfig
 from rtp_llm.models_py.model_desc.block_map import get_primary_attention_inputs
 from rtp_llm.utils.hot_hook_runtime import runtime as hot_hook_runtime
 
@@ -217,19 +216,16 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
     ):
         return nullcontext(True)
     config = model.config
-    # The MTP draft has one layer and needs no cross-layer Prefill metadata.
-    if type(config) is Qwen4ModelConfig and (
-        config.is_mtp or not config.enable_qwen4_qsa
-    ):
-        return nullcontext(False)
+    # Only target QSA shares Prefill metadata across layers. Hooks can change
+    # inference tensors between layers without updating a version counter.
     if (
-        hot_hook_runtime().enabled
+        config.is_mtp
+        or not config.enable_qwen4_qsa
+        or hot_hook_runtime().enabled
         or torch.nn.modules.module._global_forward_hooks
         or torch.nn.modules.module._global_forward_pre_hooks
         or _has_local_forward_hooks(model)
     ):
-        # Hooks can update inference tensors without a version counter. Read
-        # QSA input metadata afresh in each layer when Python can change it.
         return nullcontext(False)
     if (
         fmha_impl is None
@@ -243,7 +239,7 @@ def prefill_geometry_scope(model, inputs, fmha_impl):
         SparseGqaFmhaImpl,
     )
 
-    if type(model) is not Qwen4ExpModel or model.config.is_mtp:
+    if type(model) is not Qwen4ExpModel:
         return nullcontext(True)
 
     entries = []

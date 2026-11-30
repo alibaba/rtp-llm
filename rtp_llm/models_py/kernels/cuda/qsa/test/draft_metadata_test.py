@@ -295,6 +295,7 @@ class DraftMetadataTest(unittest.TestCase):
             "table_dtype",
             "reference_dtype",
             "reference_shape",
+            "reference_noncontiguous",
             "output_dtype",
             "output_size",
             "invalid_dtype",
@@ -321,6 +322,8 @@ class DraftMetadataTest(unittest.TestCase):
                     inputs[5] = inputs[5].int()
                 elif defect == "reference_shape":
                     inputs[5] = inputs[5].flatten()
+                elif defect == "reference_noncontiguous":
+                    inputs[5] = inputs[5].T.contiguous().T
                 elif defect == "output_dtype":
                     inputs[4] = inputs[4].float()
                 elif defect == "output_size":
@@ -346,6 +349,7 @@ class DraftMetadataTest(unittest.TestCase):
                     in (
                         "reference_dtype",
                         "reference_shape",
+                        "reference_noncontiguous",
                         "invalid_dtype",
                         "invalid_shape",
                     ),
