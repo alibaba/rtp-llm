@@ -1,0 +1,130 @@
+diff --git a/aiter/ops/triton/utils/unified_attention_utils.py b/aiter/ops/triton/utils/unified_attention_utils.py
+--- a/aiter/ops/triton/utils/unified_attention_utils.py
++++ b/aiter/ops/triton/utils/unified_attention_utils.py
+@@ -215,17 +215,45 @@
+     }
+ 
+ 
+-def _load(op: str, backend, arch: str | None) -> tuple:
++def _config_filename(op, params, backend, arch):
++    # gfx942 also covers accelerators with different CU counts. Limit this
++    # prefill schedule to the BF16 shuffled-KV geometry it was tuned for.
++    if (
++        op == "attn_2d"
++        and backend == "triton"
++        and getattr(params, "num_sms", None) == 80
++        and params.shuffled_kv_cache
++        and params.block_size == 16
++        and params.head_size == 128
++        and getattr(params, "num_query_heads", None) == 16
++        and getattr(params, "num_kv_heads", None) == 8
++        and params.q_dtype == params.kv_cache_dtype == torch.bfloat16
++        and params.max_seqlen_q >= 256
++        and params.max_seqlen_k == params.max_seqlen_q
++        and not params.sliding_window
++        and getattr(params, "causal", False)
++        and not params.use_alibi_slopes
++        and not params.use_qq_bias
++        and not params.softcap
++        and params.sinks is None
++        and params.output_scale is None
++        and (arch or arch_info.get_arch()) == "gfx942"
++    ):
++        return "UNIFIED-ATTENTION-80CU-BF16-GQA.json"
++    return "DEFAULT.json"
++
++
++def _load(op: str, backend, arch: str | None, filename: str = "DEFAULT.json") -> tuple:
+     """Return ``(table, axes, cfg_dir)`` for one op."""
+     if arch is None:
+         arch = arch_info.get_arch()
+     cfg_dir = resolve_config_dir(
+         "attention", _CONFIG_NAME, backend=backend, arch=_ARCH_ALIAS.get(arch, arch)
+     )
+-    config = load_config_json(f"{cfg_dir}/DEFAULT.json", required=False)
++    config = load_config_json(f"{cfg_dir}/{filename}", required=False)
+     if config is None:
+         raise AssertionError(
+-            f"Required config file doesn't exist: {cfg_dir}/DEFAULT.json"
++            f"Required config file doesn't exist: {cfg_dir}/{filename}"
+         )
+ 
+     if op not in config:
+@@ -252,12 +280,13 @@
+     block_size: int,
+     backend: str,
+     arch: str | None,
++    filename: str = "DEFAULT.json",
+ ) -> dict:
+     assert op in _OPS, f"Unknown config op {op!r}, expected one of {_OPS}"
+     assert head_size > 0, "head_size must be positive"
+     assert block_size > 0, "block_size must be positive"
+ 
+-    table, axes, _ = _load(op, backend, arch)
++    table, axes, _ = _load(op, backend, arch, filename)
+     values = _axis_values(
+         head_size,
+         max_seqlen_q,
+@@ -303,6 +332,7 @@
+         params.block_size,
+         backend,
+         arch,
++        _config_filename(op, params, backend, arch),
+     )
+     # NUM_SEGMENTS is derived out here rather than in the cached lookup: it
+     # reads the launch's program count, which is not part of the cache key.
+@@ -311,7 +341,8 @@
+ 
+ def explain(op: str, params, backend: str = "triton", arch: str | None = None) -> str:
+     """Report which entry a lookup lands on, and the config it yields."""
+-    table, axes, cfg_dir = _load(op, backend, arch)
++    filename = _config_filename(op, params, backend, arch)
++    table, axes, cfg_dir = _load(op, backend, arch, filename)
+     values = _axis_values(
+         params.head_size,
+         params.max_seqlen_q,
+@@ -328,7 +359,7 @@
+     )
+ 
+     lines = [
+-        f"{_CONFIG_NAME}[{op}]  {cfg_dir}",
++        f"{_CONFIG_NAME}[{op}]  {cfg_dir}/{filename}",
+         f"  axes {list(axes)}",
+         "  " + "  ".join(f"{a}={values[a]!r}" for a in axes),
+         f"  matched: {key or '(flat config, no axes)'}",
+diff --git a/aiter/ops/triton/configs/gfx942/triton/attention/unified_attention/UNIFIED-ATTENTION-80CU-BF16-GQA.json b/aiter/ops/triton/configs/gfx942/triton/attention/unified_attention/UNIFIED-ATTENTION-80CU-BF16-GQA.json
+new file mode 100644
+--- /dev/null
++++ b/aiter/ops/triton/configs/gfx942/triton/attention/unified_attention/UNIFIED-ATTENTION-80CU-BF16-GQA.json
+@@ -0,0 +1,11 @@
++{
++  "attn_2d": {
++    "BLOCK_M": 64,
++    "TILE_SIZE": 16,
++    "num_warps": 4,
++    "num_stages": 1,
++    "waves_per_eu": 0,
++    "matrix_instr_nonkdim": 16,
++    "kpack": 1
++  }
++}
+diff --git a/amd_aiter-0.1.23.dev134+g8449f416b.dist-info/RECORD b/amd_aiter-0.1.23.dev134+g8449f416b.dist-info/RECORD
+--- a/amd_aiter-0.1.23.dev134+g8449f416b.dist-info/RECORD
++++ b/amd_aiter-0.1.23.dev134+g8449f416b.dist-info/RECORD
+@@ -1206,6 +1206,7 @@
+ aiter/ops/triton/configs/gfx942/triton/attention/mla_decode_rope/DEFAULT.json,sha256=zFZ1L6sUSVyu74sxLupAKpQBtboJJQxtRTJKUmKDQO0,347
+ aiter/ops/triton/configs/gfx942/triton/attention/sparse_mla_dsv4_train/DEFAULT.json,sha256=SlQiBxV0mBn5ymyRcM9Soa138XNntQVW_k-FnKI-JQE,234
+ aiter/ops/triton/configs/gfx942/triton/attention/unified_attention/DEFAULT.json,sha256=a4G9O__3cjci3JnSi9x1pPi9UHogDol6l9iYbPV9nS8,4021
++aiter/ops/triton/configs/gfx942/triton/attention/unified_attention/UNIFIED-ATTENTION-80CU-BF16-GQA.json,sha256=T8esZf4GWmdA2YzywrYF2H3N3XugajtlOG1Q4dRK86w,174
+ aiter/ops/triton/configs/gfx942/triton/conv/conv_1x1/DEFAULT.json,sha256=6pYTjPL-lBepNaEqKhLmnau8sXGuNUdoHPbxcL6meL8,167
+ aiter/ops/triton/configs/gfx942/triton/conv/conv_3x3_cblocked/DEFAULT.json,sha256=6pYTjPL-lBepNaEqKhLmnau8sXGuNUdoHPbxcL6meL8,167
+ aiter/ops/triton/configs/gfx942/triton/conv/conv_3x3_nhwc/DEFAULT.json,sha256=6pYTjPL-lBepNaEqKhLmnau8sXGuNUdoHPbxcL6meL8,167
+@@ -1740,7 +1741,7 @@
+ aiter/ops/triton/utils/shuffle.py,sha256=9FJGJCdO5CTxiYBDBkey75zHc5rGyl_Vq3Bce4Dz6gA,9046
+ aiter/ops/triton/utils/tuned_config_utils.py,sha256=WacnFXEbCo6xcJ86z2MraZ8AcKSIVS-0JiBnSyBtvgE,4825
+ aiter/ops/triton/utils/types.py,sha256=Mhu8DN9Sb2xwwoJN6gY59Pc2OFZidExh8TUTpPQ2E8A,2481
+-aiter/ops/triton/utils/unified_attention_utils.py,sha256=LQPZXcCDfAfZ4JxFlaRv5LICD9A9AyD0YLJB9l8uYsg,11286
++aiter/ops/triton/utils/unified_attention_utils.py,sha256=11L_dLVRtVsEPUCdjosdF3a7KpApEKl_V-kuH1Uk_9w,12600
+ aiter/ops/triton/utils/_triton/arch_info.py,sha256=8gYYr5tqqHwrT3OTnL6n2uqR_Y-aPACvBoeK4mRzA68,764
+ aiter/ops/triton/utils/_triton/gemm_tune_check.py,sha256=Bh6LtQLQ8dzJYIlLHPKPSbJvK4970Uz4PsJQ8VZeGH0,2489
+ aiter/ops/triton/utils/_triton/kernel_repr.py,sha256=xlxdjNMrPF33KjPUJucZARQCJggLG09k7Ubh5yUBEOE,2069
