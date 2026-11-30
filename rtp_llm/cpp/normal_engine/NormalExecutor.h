@@ -54,10 +54,14 @@ public:
     bool updateEplbConfig(const EPLBConfig& config) override;
 
 protected:
-    // Stream-async dispatch gate. Reuses the same env var as MtpExecutor so a
-    // single launcher knob (`RTP_LLM_STREAM_ASYNC=1`) flips both paths.
+    // Stream-async dispatch gate. Uses the backend-specific env var shared with
+    // MtpExecutor so one launcher knob flips both paths on the current device.
     // Default off — production behaviour unchanged unless explicitly enabled.
     bool useStreamAsync() const;
+
+    // Ascend defaults to async only at decode batch >= 2: batch 1 has no peer
+    // decode work to overlap and measured slower. Other backends ignore it.
+    bool useStreamAsyncForDecodeBatch(size_t decode_batch_size) const;
 
     // Skip the front-loaded previous-worker sync when DROP_BROAD_SYNC=1.
     // Host stream state may still be mutating; NormalAsyncDeviceState only

@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
 #include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
@@ -2776,7 +2777,7 @@ void MtpExecutor::draftModelDecode(GptModelInputs&             model_input,
 
 bool MtpExecutor::useStreamAsync() const {
     static const bool enabled = []() {
-        return readEnvFlagOnce("RTP_LLM_STREAM_ASYNC", "stream-async", "useStreamAsync");
+        return readEnvFlagOnce(streamAsyncEnvName(), "stream-async", "useStreamAsync");
     }();
     return enabled;
 }

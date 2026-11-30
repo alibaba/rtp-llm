@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_runner.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/cache/CacheTopology.h"
 #include "rtp_llm/cpp/cuda_graph/combo_position_ids_validation.h"
 #include "rtp_llm/cpp/cuda_graph/prepared_attention_inputs_guard.h"
@@ -118,8 +119,9 @@ private:
     std::string old_value_;
 };
 
-// The stream-async pipelines (RTP_LLM_STREAM_ASYNC / RTP_LLM_MTP_ASYNC_PREPARE
-// all set to 1 on the reference deployment) run the syncing prepare on a
+// The stream-async pipelines (the backend-specific stream-async switch from
+// StreamAsyncConfig.h plus RTP_LLM_MTP_ASYNC_PREPARE, all set to 1 on the
+// reference deployment) run the syncing prepare on a
 // dedicated worker (PyWrappedModel::prepareAttentionInputs with
 // skip_forward_event_sync=false) and keep every replay-prep mutation
 // stream-ordered, so skipping the forward-event wait there is safe. The
@@ -133,7 +135,7 @@ bool streamAsyncReplayPrepEnabled() {
             const char* value = std::getenv(name);
             return value != nullptr && std::string(value) == "1";
         };
-        return is_on("RTP_LLM_STREAM_ASYNC") || is_on("RTP_LLM_MTP_ASYNC_PREPARE");
+        return is_on(streamAsyncEnvName()) || is_on("RTP_LLM_MTP_ASYNC_PREPARE");
     }();
     return enabled;
 }

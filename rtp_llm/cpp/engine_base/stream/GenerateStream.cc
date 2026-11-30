@@ -10,6 +10,7 @@
 #endif
 #include "autil/EnvUtil.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
@@ -47,7 +48,7 @@ std::optional<std::string> validateOutputVocabRequest(GenerateConfig& config, si
 }
 
 bool useStreamAsyncReserveTokens() {
-    return autil::EnvUtil::getEnv("RTP_LLM_STREAM_ASYNC", false);
+    return autil::EnvUtil::getEnv(streamAsyncEnvName(), false);
 }
 
 }  // namespace
@@ -877,12 +878,23 @@ bool GenerateStream::needsAsyncBookkeepingJoinForKvReservation() const {
     }
 
     const auto state = getMtpAsyncDeviceState();
-    // pending_async_bookkeeping_ is shared by normal decode and MTP.  Normal
-    // decode never publishes MtpAsyncDeviceState, so it must not be forced to
-    // wait on an MTP-only cache snapshot.  MTP publishes the state before it
-    // claims the async worker, making a non-zero epoch a stable mode marker.
+    // pending_async_bookkeeping_ is shared by normal decode and MTP. Normal
+    // decode never publishes MtpAsyncDeviceState; Ascend instead records a
+    // host-only next_real_seq_len before claiming the output worker. Join only
+    // when the next decode crosses a page boundary, preserving other overlap.
     if (state.epoch == 0) {
+#if USING_ASCEND
+        const auto& normal_state            = getNormalAsyncDeviceState();
+        const int   next_seq_len_upper_bound = normal_state.next_real_seq_len;
+        if (next_seq_len_upper_bound <= 0 || stream_cache_resource_ == nullptr) {
+            return true;
+        }
+        return stream_cache_resource_->singleBatchNeedBlocks(next_seq_len_upper_bound,
+                                                             static_cast<int>(reserve_step_))
+               > 0;
+#else
         return false;
+#endif
     }
     if (!hasMtpCacheSnapshot(state) || state.next_seq_len_upper_bound <= 0 || stream_cache_resource_ == nullptr) {
         return true;

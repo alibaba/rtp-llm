@@ -10,6 +10,7 @@
 #define private public
 #define protected public
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
 #undef protected
 #undef private
@@ -47,7 +48,7 @@ class EngineStopTest: public DeviceTestBase, public ::testing::WithParamInterfac
 // Separate Bazel targets set RTP_LLM_STREAM_ASYNC before process startup because
 // NormalExecutor caches this flag. Both modes also exercise worker counts 0/2.
 TEST_P(EngineStopTest, StopWaitsForInFlightDecodeDispatch) {
-    const char* async_env = std::getenv("RTP_LLM_STREAM_ASYNC");
+    const char* async_env = std::getenv(streamAsyncEnvName());
     ASSERT_NE(async_env, nullptr);
     const bool stream_async = std::string(async_env) == "1";
 
@@ -57,6 +58,15 @@ TEST_P(EngineStopTest, StopWaitsForInFlightDecodeDispatch) {
     auto* executor                        = dynamic_cast<NormalExecutor*>(engine->executor_.get());
     ASSERT_NE(executor, nullptr);
     EXPECT_EQ(executor->useStreamAsync(), stream_async);
+    if (stream_async) {
+#if USING_ASCEND
+        EXPECT_FALSE(executor->useStreamAsyncForDecodeBatch(1));
+        EXPECT_TRUE(executor->useStreamAsyncForDecodeBatch(2));
+#else
+        // CUDA/ROCm ignore the Ascend threshold and preserve existing behavior.
+        EXPECT_TRUE(executor->useStreamAsyncForDecodeBatch(1));
+#endif
+    }
     EXPECT_EQ(executor->batch_stream_processor_->output_dispatcher_->thread_pool_ != nullptr, GetParam() > 0);
 
     auto query                             = std::make_shared<GenerateInput>();

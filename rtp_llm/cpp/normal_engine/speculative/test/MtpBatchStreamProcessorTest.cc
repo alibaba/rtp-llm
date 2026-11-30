@@ -12,6 +12,7 @@
 
 #define private public
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #undef private
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
@@ -825,7 +826,7 @@ TEST_F(MtpBatchStreamProcessorTest, testprepareDecodeDraftModelInput) {
 TEST_F(MtpBatchStreamProcessorTest, DraftCacheWritesRemainContiguousAcrossPreparationPaths) {
     // This test exercises the legacy compact post-rejection path; device-state
     // preparation below is selected by explicitly supplied stream state.
-    autil::EnvGuard             stream_async("RTP_LLM_STREAM_ASYNC", "0");
+    autil::EnvGuard             stream_async(streamAsyncEnvName(), "0");
     autil::EnvGuard             device_state("RTP_LLM_MTP_ASYNC_DEVICE_STATE", "0");
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;
@@ -1214,7 +1215,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInputShiftsCo
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInput) {
-    unsetenv("RTP_LLM_STREAM_ASYNC");
+    unsetenv(streamAsyncEnvName());
     unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
     ModelConfig                 model_config;
     RuntimeConfig               runtime_config;

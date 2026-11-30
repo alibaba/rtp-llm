@@ -5,6 +5,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
+#include "rtp_llm/cpp/engine_base/stream/StreamAsyncConfig.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
@@ -20,6 +21,14 @@
 using namespace std;
 
 namespace rtp_llm {
+
+TEST(StreamAsyncConfigTest, UsesBackendSpecificEnvironmentVariable) {
+#if USING_ASCEND
+    EXPECT_STREQ(streamAsyncEnvName(), "RTP_LLM_ASCEND_STREAM_ASYNC");
+#else
+    EXPECT_STREQ(streamAsyncEnvName(), "RTP_LLM_STREAM_ASYNC");
+#endif
+}
 
 TEST(GenerateInputTest, PrefixPreservesCustomOutputTokenIdentity) {
     GenerateInput input;
@@ -37,9 +46,9 @@ public:
         model_config_.vocab_size  = 1024;
     }
 
-    CacheConfig init_config() {
+    CacheConfig init_config(int tokens_per_block = 2) {
         return test::makeSimpleMhaCacheConfig(
-            /*layer_num=*/3, /*block_num=*/9, /*tokens_per_block=*/2, rtp_llm::DataType::TYPE_INT8);
+            /*layer_num=*/3, /*block_num=*/9, tokens_per_block, rtp_llm::DataType::TYPE_INT8);
     }
 
     GenerateStreamPtr createContextStream(std::vector<int> input_ids) {
@@ -54,10 +63,10 @@ public:
             generate_input, model_config_, runtime_config_, resource_context, nullptr);
     };
 
-    GenerateStreamPtr createComplexContextStream(std::vector<int> input_ids) {
+    GenerateStreamPtr createComplexContextStream(std::vector<int> input_ids, int tokens_per_block = 2) {
         autil::EnvGuard perf_scope("PERF_TEST", "1");
 
-        auto cache_config  = init_config();
+        auto cache_config  = init_config(tokens_per_block);
         auto cache_manager = std::make_shared<KVCacheManager>(cache_config);
         cache_manager->init();
         ResourceContext resource_context;
@@ -709,7 +718,7 @@ TEST_F(GenerateStreamTest, publicReadinessReaderIsSafeDuringPublication) {
 }
 
 TEST_F(GenerateStreamTest, testSpeculativeMaxLengthUsesGreaterConfiguredAndAsyncReserve) {
-    autil::EnvGuard stream_async("RTP_LLM_STREAM_ASYNC", "1");
+    autil::EnvGuard stream_async(streamAsyncEnvName(), "1");
     auto            builder = GenerateStreamBuilder();
     auto            stream  = builder.createContextStream({1, 2, 3, 4, 5, 6});
 
@@ -725,6 +734,44 @@ TEST_F(GenerateStreamTest, testSpeculativeMaxLengthUsesGreaterConfiguredAndAsync
     // seven-token window for gamma=3.
     stream->setReserveStep(4);
     EXPECT_EQ(stream->maxTokenNum(), 2041);
+}
+
+TEST_F(GenerateStreamTest, testNormalAsyncBookkeepingJoinAt128And512TokenBoundaries) {
+    for (const int tokens_per_block : {128, 512}) {
+        SCOPED_TRACE(testing::Message() << "tokens_per_block=" << tokens_per_block);
+        auto builder = GenerateStreamBuilder();
+        auto stream  = builder.createComplexContextStream(
+            std::vector<int>(tokens_per_block - 1, 1), tokens_per_block);
+        stream->generate_status_->status = StreamState::RUNNING;
+        stream->setIsContextStream(false);
+        ASSERT_TRUE(stream->initKVBlock().ok());
+        stream->incPendingAsyncBookkeeping();
+
+        auto publish_next_seq_len = [&](int next_seq_len) {
+            GenerateStream::NormalAsyncDeviceState state;
+            state.last_real_seq_len = next_seq_len - 1;
+            state.next_real_seq_len = next_seq_len;
+            stream->setNormalAsyncDeviceState(std::move(state));
+        };
+
+        // Filling the current page does not need another block. The following
+        // token crosses the page and must join before the scheduler reserves KV.
+        publish_next_seq_len(tokens_per_block);
+#if USING_ASCEND
+        EXPECT_FALSE(stream->needsAsyncBookkeepingJoinForKvReservation());
+        publish_next_seq_len(tokens_per_block + 1);
+        EXPECT_TRUE(stream->needsAsyncBookkeepingJoinForKvReservation());
+
+        // A missing host bound cannot prove that reservation is safe.
+        stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{});
+        EXPECT_TRUE(stream->needsAsyncBookkeepingJoinForKvReservation());
+#else
+        EXPECT_FALSE(stream->needsAsyncBookkeepingJoinForKvReservation());
+        publish_next_seq_len(tokens_per_block + 1);
+        EXPECT_FALSE(stream->needsAsyncBookkeepingJoinForKvReservation());
+#endif
+        stream->decPendingAsyncBookkeepingAndMaybeRelease();
+    }
 }
 
 // clearMtpAsyncDeviceState rejects stale epochs. A worker that
