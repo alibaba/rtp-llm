@@ -134,7 +134,7 @@ def init_vit_group_args(parser, vit_config):
         bind_to=(vit_config, "vit_cpp_proxy_bin"),
         type=str,
         default="",
-        help="Single-backend C++ gRPC proxy executable for a standalone ViT zone.",
+        help="C++ inline gRPC proxy executable. With multiple ViT processes, assign one per visible GPU in order.",
     )
     vit_group.add_argument(
         "--vit_separation",

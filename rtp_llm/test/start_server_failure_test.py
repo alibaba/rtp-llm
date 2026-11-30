@@ -296,6 +296,47 @@ class StartVitServerLifecycleTest(unittest.TestCase):
                         start_vit_server_impl(configs, _VitFakeManager())
                 make_process.assert_not_called()
 
+    def test_native_proxy_assigns_distinct_visible_devices_and_backend_ports(self):
+        configs = self._configs()
+        configs.vit_config.vit_cpp_proxy_bin = "/bin/echo"
+        configs.vit_config.vit_proxy_min_healthy_workers = 2
+        configs.vit_config.vit_proxy_load_balance_strategy = "least_connections"
+        manager = _VitFakeManager()
+        children = [_VitFakeProcess(str(i)) for i in range(4)]
+        with (
+            patch("rtp_llm.start_server.load_gpu_nic_affinity"),
+            patch("rtp_llm.start_server.torch.cuda.device_count", return_value=2),
+            patch(
+                "rtp_llm.start_server.torch.multiprocessing.Process",
+                side_effect=children,
+            ) as spawn,
+        ):
+            start_vit_server_impl(configs, manager)
+        worker0, worker1, proxy, admin = [call.kwargs for call in spawn.call_args_list]
+        self.assertEqual(
+            [w["kwargs"]["device_index"] for w in (worker0, worker1)], [0, 1]
+        )
+        base = configs.server_config.rpc_server_port
+        addresses = [f"127.0.0.1:{base + i}" for i in (1, 3)]
+        self.assertEqual(
+            proxy["args"][2:],
+            (f"0.0.0.0:{base}", "--pool", "2", "least_connections", *addresses),
+        )
+        self.assertEqual(admin["args"][1], addresses)
+        self.assertEqual(manager.processes, children)
+
+    def test_native_proxy_rejects_missing_gpu_before_any_worker_starts(self):
+        configs = self._configs()
+        configs.vit_config.vit_cpp_proxy_bin = "/bin/echo"
+        with (
+            patch("rtp_llm.start_server.load_gpu_nic_affinity"),
+            patch("rtp_llm.start_server.torch.cuda.device_count", return_value=1),
+            patch("rtp_llm.start_server.torch.multiprocessing.Process") as spawn,
+        ):
+            with self.assertRaisesRegex(ValueError, "only 1 are visible"):
+                start_vit_server_impl(configs, _VitFakeManager())
+            spawn.assert_not_called()
+
     def test_second_worker_start_failure_leaves_first_child_managed(self):
         worker0 = _VitFakeProcess("vit_worker_0")
         worker1 = _VitFakeProcess("vit_worker_1", RuntimeError("worker start failed"))

@@ -427,7 +427,10 @@ def _start_vit_server_impl(
         started_processes: successfully started children for failure cleanup
         service_draining: shared draining Event forwarded to each VIT child
     """
-    from rtp_llm.multimodal.vit_proxy_start_server import vit_proxy_start_server
+    from rtp_llm.multimodal.vit_proxy_start_server import (
+        vit_proxy_http_server,
+        vit_proxy_start_server,
+    )
     from rtp_llm.multimodal.vit_start_server import vit_start_server
     from rtp_llm.server.vit_proxy_server import resolve_min_healthy_workers
 
@@ -456,7 +459,7 @@ def _start_vit_server_impl(
     server_config = py_env_configs.server_config
     start_port = server_config.start_port
     vit_server_count = server_config.vit_server_count
-    resolve_min_healthy_workers(
+    minimum = resolve_min_healthy_workers(
         vit_server_count, py_env_configs.vit_config.vit_proxy_min_healthy_workers
     )
 
@@ -466,13 +469,18 @@ def _start_vit_server_impl(
 
     cpp_proxy = py_env_configs.vit_config.vit_cpp_proxy_bin
     if cpp_proxy:
-        if (
-            vit_server_count != 1
-            or py_env_configs.vit_config.output_transport.mode != "grpc"
-        ):
-            raise ValueError(
-                "vit_cpp_proxy_bin supports one ViT process and inline gRPC transport"
-            )
+        if py_env_configs.vit_config.output_transport.mode != "grpc":
+            raise ValueError("vit_cpp_proxy_bin requires inline gRPC transport")
+        if vit_server_count > 1:
+            device_count = torch.cuda.device_count()
+            if device_count < vit_server_count:
+                raise ValueError(
+                    f"{vit_server_count} C++ proxy ViT workers need distinct GPUs, "
+                    f"but only {device_count} are visible"
+                )
+            strategy = py_env_configs.vit_config.vit_proxy_load_balance_strategy
+            if strategy not in ("round_robin", "least_connections"):
+                raise ValueError(f"Unsupported ViT routing strategy: {strategy}")
         if not os.path.isfile(cpp_proxy) or not os.access(cpp_proxy, os.X_OK):
             raise ValueError(
                 f"ViT proxy executable is missing or not executable: {cpp_proxy}"
@@ -535,7 +543,10 @@ def _start_vit_server_impl(
                     True,  # is_proxy_mode (proxy 模式下的 worker 进程)
                     worker_rdma_port,
                 ),
-                kwargs={"service_draining": service_draining},
+                kwargs={
+                    "service_draining": service_draining,
+                    "device_index": i if cpp_proxy else None,
+                },
                 name=f"vit_worker_{i}",
             )
             start_vit_process(process)
@@ -549,21 +560,52 @@ def _start_vit_server_impl(
             f"[PROCESS_SPAWN] Start vit proxy process "
             f"(external grpc_port={external_grpc_port}, http_port={external_http_port})"
         )
-        proxy_process = torch.multiprocessing.Process(
-            target=vit_proxy_start_server,
-            args=(
-                py_env_configs,
-                worker_addresses,
-                external_grpc_port,  # grpc_port
-                external_http_port,  # http_port
-                worker_http_addresses,  # worker_http_addresses
-            ),
-            kwargs={"service_draining": service_draining},
-            name="vit_proxy",
-        )
+        if cpp_proxy:
+            proxy_process = torch.multiprocessing.Process(
+                target=os.execl,
+                args=(
+                    cpp_proxy,
+                    cpp_proxy,
+                    f"0.0.0.0:{external_grpc_port}",
+                    "--pool",
+                    str(minimum),
+                    strategy,
+                    *worker_addresses,
+                ),
+                name="vit_cpp_proxy",
+            )
+        else:
+            proxy_process = torch.multiprocessing.Process(
+                target=vit_proxy_start_server,
+                args=(
+                    py_env_configs,
+                    worker_addresses,
+                    external_grpc_port,  # grpc_port
+                    external_http_port,  # http_port
+                    worker_http_addresses,  # worker_http_addresses
+                ),
+                kwargs={"service_draining": service_draining},
+                name="vit_proxy",
+            )
         start_vit_process(proxy_process)
 
         vit_processes = [proxy_process] + worker_processes
+        if cpp_proxy:
+            # HTTP health and profile fan-out only. All inference RPCs go directly
+            # through the native listener.
+            admin = torch.multiprocessing.Process(
+                target=vit_proxy_http_server,
+                args=(
+                    py_env_configs,
+                    worker_addresses,
+                    external_grpc_port,
+                    external_http_port,
+                    worker_http_addresses,
+                ),
+                name="vit_http_admin",
+            )
+            start_vit_process(admin)
+            vit_processes.append(admin)
 
         # 健康检查：检查代理服务器的端口（代理模式只在 VIT 角色时启用）
         vit_server_port = py_env_configs.server_config.server_port

@@ -12,6 +12,7 @@ import urllib.request
 from functools import partial
 from typing import Optional
 
+import grpc
 from fastapi import FastAPI
 from fastapi import Request as RawRequest
 from fastapi.middleware import Middleware
@@ -116,6 +117,35 @@ def vit_proxy_start_server(
         logging.info("[VIT_PROXY] Proxy server stopped")
 
 
+def vit_proxy_http_server(
+    config, worker_addresses, grpc_port, http_port, worker_http_addresses
+):
+    """Expose the native proxy's quorum status and the workers' profile controls."""
+    from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import WorkerStatusPB
+
+    setproctitle("rtp_llm_vit_http_admin")
+    with grpc.insecure_channel(f"127.0.0.1:{grpc_port}") as channel:
+        get_status = channel.unary_unary(
+            "/MultimodalRpcService/GetWorkerStatus",
+            response_deserializer=WorkerStatusPB.FromString,
+        )
+
+        def native_health():
+            try:
+                if get_status(b"", timeout=2).alive:
+                    return {"status": "ok"}
+            except grpc.RpcError:
+                pass
+            return ORJSONResponse(
+                status_code=503, content={"error": "ViT proxy unavailable"}
+            )
+
+        app = create_proxy_app(
+            None, worker_addresses, worker_http_addresses, native_health
+        )
+        start_http_server(app, http_port, config, None)
+
+
 def _forward_http(addr: str, path: str, body: Optional[dict] = None) -> dict:
     """Send a single HTTP request to a worker and return the parsed JSON."""
     url = f"http://{addr}{path}"
@@ -178,9 +208,10 @@ async def _forward_to_workers(
 
 
 def create_proxy_app(
-    proxy_server: VitProxyServer,
+    proxy_server: Optional[VitProxyServer],
     worker_addresses: list[str],
     worker_http_addresses: list[str],
+    native_health=None,
 ) -> FastAPI:
     """创建 FastAPI 应用，提供 HTTP 接口"""
     middleware = [
@@ -204,6 +235,8 @@ def create_proxy_app(
 
         与 gRPC 状态查询、后台恢复共用探测和 LB 状态；等待探测时不阻塞事件循环。
         """
+        if native_health is not None:
+            return await asyncio.to_thread(native_health)
         if not worker_addresses:
             return ORJSONResponse(
                 status_code=503, content={"error": "No VIT workers configured"}
@@ -303,7 +336,7 @@ def start_http_server(
     app: FastAPI,
     http_port: int,
     py_env_configs: PyEnvConfigs,
-    proxy_server: VitProxyServer,
+    proxy_server: Optional[VitProxyServer],
 ) -> None:
     """启动 HTTP 服务器"""
     timeout_keep_alive = py_env_configs.server_config.timeout_keep_alive
@@ -336,6 +369,7 @@ def start_http_server(
         server = GracefulShutdownProxyServer(config)
         server.set_proxy_server(proxy_server)
         server.run()
-    except BaseException as e:
-        proxy_server.stop()
-        raise e
+    except BaseException:
+        if proxy_server is not None:
+            proxy_server.stop()
+        raise

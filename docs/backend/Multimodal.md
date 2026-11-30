@@ -120,10 +120,27 @@ The compiled path accepts one BF16 image grid of
 `[1, 40, 18]` per item. Other grids use ATOM eager forward. The two backends
 can produce different BF16 embedding values and feature hashes.
 
-For a single-process inline-gRPC zone, build the optional proxy with
+For an inline-gRPC zone, build the optional C++ proxy with
 `rtp_llm/multimodal/native_vit/build_vit_rpc_proxy.sh "$GRPC_PREFIX" "$ARTIFACT_DIR/vit_rpc_proxy"`
 and pass `--vit_cpp_proxy_bin "$ARTIFACT_DIR/vit_rpc_proxy"`.
-P uses the zone's normal gRPC address. The service supervisor starts the proxy
-there and the worker on the next port. The worker serves HTTP health and profiling
-on the usual HTTP port. For multiple ViT service processes use the built-in
-multi-backend proxy. Each process then owns its own cache.
+P uses the zone's normal gRPC address. With one ViT process, the supervisor
+starts the proxy there and the worker on the next port. The worker serves HTTP
+health and profiling on the usual HTTP port.
+
+For two independent MI308X replicas behind the same C++ proxy, set
+`HIP_VISIBLE_DEVICES=4,5 CUDA_VISIBLE_DEVICES=4,5` and pass
+`--tp_size 1 --vit_server_count 2 --vit_cpp_streams 2` with the same compiled
+tower, bridge and proxy options above. The supervisor assigns visible device
+ordinals 0 and 1 in order. Each worker loads its own weights on its assigned
+GPU and shares its cache and weights between that worker's two forward threads.
+
+With public gRPC port B, worker i uses gRPC B+2i+1 and HTTP B+2i+2 (i starts at
+zero). Reserve these ports as well as the public HTTP port. An HTTP management
+process serves aggregate health and fans profiling requests out to all workers.
+Inference RPCs go straight through C++. Routing defaults to round robin over
+healthy workers; `--vit_proxy_load_balance_strategy least_connections` selects
+the worker with the fewest active RPCs. The proxy probes each backend and
+readmits recovered workers. `--vit_proxy_min_healthy_workers` sets the readiness
+threshold (default one). Multi-worker cache status returns an empty directory
+because cache keys belong to individual processes. For RDMA use the existing
+Python proxy.

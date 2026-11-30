@@ -25,6 +25,7 @@ def vit_start_server(
     is_proxy_mode: bool = False,
     rdma_port: Optional[int] = None,
     service_draining=None,
+    device_index: Optional[int] = None,
 ):
     from rtp_llm.metrics import kmonitor
 
@@ -40,9 +41,18 @@ def vit_start_server(
         f"(grpc_port={grpc_port}, http_port={http_port}, is_proxy_mode={is_proxy_mode})"
     )
 
+    if device_index is not None:
+        # Workers are independent TP1 replicas. Only the process-local device
+        # changes; their distributed TP/DP ranks must remain unchanged.
+        py_env_configs.parallelism_config.local_rank = device_index
+        setup_cuda_device_and_accl_env(device_index)
+        logging.info(
+            "[VIT_SERVER_%d] assigned visible GPU ordinal %d", server_id, device_index
+        )
     engine_config = EngineConfig.create(py_env_configs)
     local_rank = engine_config.parallelism_config.local_rank
-    setup_cuda_device_and_accl_env(local_rank)
+    if device_index is None:
+        setup_cuda_device_and_accl_env(local_rank)
 
     model_config = ModelFactory.create_model_config(
         model_args=py_env_configs.model_args,
