@@ -356,6 +356,14 @@ py_test(
 )
 
 py_test(
+    name = "deepseek_v41_compute_executor_test",
+    srcs = ["deepseek_v41_compute_executor_test.py"],
+    deps = ["//rtp_llm:testlib"],
+    size = "small",
+    env = {"CUDA_VISIBLE_DEVICES": "", "GPU_COUNT": "0"},
+)
+
+py_test(
     name = "deepseek_v41_gpu_preprocess_test",
     srcs = ["deepseek_v41_gpu_preprocess_test.py"],
     deps = ["//rtp_llm:testlib"],

@@ -5,9 +5,12 @@ supported launch fails. FA4 is the model default and requires its Python package
 to be importable. The attention selector can explicitly choose SDPA instead.
 """
 
+from contextvars import ContextVar
 from functools import lru_cache
 
 import torch
+
+_tune_vision_attention = ContextVar("tune_vision_attention", default=False)
 
 
 def _supported(q, k, v):
@@ -57,10 +60,65 @@ def apply_vision_fa4(q, k, v):
 
 
 @lru_cache(maxsize=1)
+def _install_fa4_dyn_cross():
+    """Wrap flash_attn.cute.interface.select_fwd_config once per process.
+
+    Only varlen problems (packed vision attention) are re-derived; dense BSHD
+    calls keep the stock config. Per-shape results are cached; any derive or
+    validate rejection falls back to the stock config for that shape.
+    """
+    from flash_attn.cute import interface as _fi
+
+    # Older FA4 releases provide varlen attention without a tuning API.
+    orig_select = getattr(_fi, "select_fwd_config", None)
+    if orig_select is None:
+        return
+    from flash_attn.cute.config import derive_fwd_config
+
+    stats = {"tuned": 0, "fallback": 0}
+
+    @lru_cache(maxsize=1024)
+    def tuned_config(inputs):
+        cfg = orig_select(inputs)
+        try:
+            tuned = derive_fwd_config(
+                cfg,
+                inputs,
+                use_dynamic_varlen=True,
+                use_clc_scheduler=False,
+                is_static_persistent=False,
+                sm_stats_cross_stage=True,
+            )
+            stats["tuned"] += 1
+        except Exception:
+            tuned = cfg
+            stats["fallback"] += 1
+        return tuned
+
+    def select_with_dyn_cross(inputs):
+        if _tune_vision_attention.get() and inputs.has_cu_seqlens_q:
+            return tuned_config(inputs)
+        return orig_select(inputs)
+
+    _fi.select_fwd_config = select_with_dyn_cross
+    return stats
+
+
+@lru_cache(maxsize=1)
 def _fa4_varlen_forward():
     from flash_attn.cute import flash_attn_varlen_func
 
-    return flash_attn_varlen_func
+    if _install_fa4_dyn_cross() is None:
+        return flash_attn_varlen_func
+
+    def vision_varlen_forward(*args, **kwargs):
+        token = _tune_vision_attention.set(True)
+        try:
+            return flash_attn_varlen_func(*args, **kwargs)
+        finally:
+            _tune_vision_attention.reset(token)
+
+    return vision_varlen_forward
 
 
 def apply_vision_fa4_varlen(q, k, v, cu_seqlens, max_seqlen):

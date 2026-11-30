@@ -132,26 +132,57 @@ def _packed_fa4_attention(q, k, v, grids, lengths, *, cu_seqlens=None):
     return None if attended is None else attended.reshape(q.shape[0], -1)
 
 
-def forward_packed(
-    vision, aligner, patches, grids, *, rope_bhsd=True, rotary=None, cu_seqlens=None
+def _packed_patch_rows(patches):
+    """Return the concatenated [N, K] patch-projection input.
+
+    When every patch is a consecutive row slice of one shared storage with a
+    uniform row stride (the preprocess direct-write buffer), reuse that
+    storage and skip the cat copy. The returned width is the row stride: the
+    natural K for contiguous buffers (identical to the old behavior), or the
+    padded GEMM K including the zero tail for K-pad buffers. Values and
+    layout match the cat of the same rows either way; mixed or foreign
+    storage keeps the original cat.
+    """
+    rows = [part.flatten(1) for part in patches]
+    first = rows[0]
+    width = first.shape[1]
+    stride = first.stride()
+    if len(stride) != 2 or stride[1] != 1 or stride[0] < width:
+        return torch.cat(rows, dim=0)
+    row_stride = stride[0]
+    pointer = first.untyped_storage().data_ptr()
+    base = first.storage_offset()
+    expected = base
+    total = 0
+    for row in rows:
+        if (
+            row.untyped_storage().data_ptr() != pointer
+            or row.storage_offset() != expected
+            or row.shape[1] != width
+            or row.stride() != (row_stride, 1)
+        ):
+            return torch.cat(rows, dim=0)
+        expected += row.shape[0] * row_stride
+        total += row.shape[0]
+    return first.as_strided((total, row_stride), (row_stride, 1), base)
+
+
+def forward_packed_vit(
+    vision, patches, grids, *, rope_bhsd=True, rotary=None, cu_seqlens=None
 ):
-    """Return aligned tensors in original image order, without token assembly.
+    """ViT stage of forward_packed: patch projection -> blocks -> final norm.
 
-    Concatenated rows share patch projection, QKV/WO, norms, and MLP GEMMs.
-    FA4 uses cumulative image boundaries; SDPA groups compatible grid shapes.
-    Empty input returns []; a singleton uses this same packed implementation.
-    No retry after execution failure or precision tolerance is applied.
-
-    Homogeneous SDPA inputs use the BHSD rotary writer by default.
-    ``rope_bhsd=False`` is an explicit reference-path override for unit tests.
-    Unsupported rotary contracts retain the original path; launch errors surface.
+    Returns the packed hidden rows, or None for empty input. Kernels and
+    their order are exactly the first half of forward_packed; the split is
+    exposed for multi-stream scheduling (the DS pipeline runs the aligner
+    stage of chunk k on another stream while this stage runs chunk k+1).
     """
     # The production adapter supplies prepared patches and planned grids.
     # Only derive split offsets here; do not rescan model weights or metadata
     # for every forward.
     lengths = [height * width for height, width in grids]
     if not lengths:
-        return []
+        return None
     backend = (
         getattr(vision.blocks[0].attn, "_attention_backend", "sdpa")
         if vision.blocks
@@ -168,7 +199,7 @@ def forward_packed(
         from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.packed_rotary import (
             apply_packed_vision_qk_rope_bhsd,
         )
-    x = vision.patch_embed(torch.cat([part.flatten(1) for part in patches], dim=0))
+    x = vision.patch_embed(_packed_patch_rows(patches))
     if rotary is None:
         rotary = [
             _vision_cos_sin(h, w, vision.rope_dim, vision.rope_theta, str(x.device))
@@ -185,7 +216,10 @@ def forward_packed(
         else:
             x, normed = block.norm1.forward_with_residual(x, pending_mlp)
             pending_mlp = None
-        qkv = block.attn.wqkv(normed)
+        # NN-gated projection entry (item 15); foreign attention classes keep
+        # the shipped nn.Linear call.
+        qkv_proj = getattr(block.attn, "_qkv_proj", None)
+        qkv = qkv_proj(normed) if qkv_proj is not None else block.attn.wqkv(normed)
         q, k, v = [
             part.view(x.shape[0], block.attn.n_heads, block.attn.head_dim)
             for part in qkv.chunk(3, dim=-1)
@@ -202,36 +236,110 @@ def forward_packed(
             )
         else:
             attention = _packed_attention(q, k, v, grids, lengths, qk_bhsd=qk_bhsd)
-        attention_output = block.attn.wo(attention)
+        out_proj = getattr(block.attn, "_out_proj", None)
+        attention_output = (
+            out_proj(attention) if out_proj is not None else block.attn.wo(attention)
+        )
         x, normed = block.norm2.forward_with_residual(x, attention_output)
         pending_mlp = block.mlp(normed)
     if pending_mlp is None:
         x = vision.norm(x)
     else:
         _, x = vision.norm.forward_with_residual(x, pending_mlp)
+    return x
+
+
+def forward_packed_aligner(aligner, x, grids, *, merger_meta=None):
+    """Aligner stage of forward_packed: merger pack/downsample + w1/gelu/w2.
+
+    Returns aligned tensors in original image order. Identical kernels and
+    order to the second half of forward_packed; ``x`` is the packed ViT
+    output (row count must match the grids). ``merger_meta`` may carry a
+    precomputed table prepared outside CUDA graph capture; eager calls build
+    it from grids.
+    """
+    lengths = [height * width for height, width in grids]
     ratio = aligner.downsample_ratio
     from rtp_llm.models_py.modules.dsv41.vision_downsample_triton import (
         apply_vision_downsample,
     )
+    from rtp_llm.models_py.modules.dsv41.vision_merger_pack_triton import (
+        apply_fused_merger_pack,
+    )
+    from rtp_llm.models_py.modules.dsv41.vision_merger_pack_triton import (
+        merger_meta as build_merger_meta,
+    )
+    from rtp_llm.models_py.modules.dsv41.vision_merger_pack_triton import (
+        merger_output_lengths,
+    )
 
-    columns = apply_vision_downsample(x, grids, ratio)
-    if columns is None:
-        columns = []
-        for part, (height, width) in zip(x.split(lengths, dim=0), grids):
-            image = part.view(height, width, -1).permute(2, 0, 1)
-            image = F.pad(image, (0, -width % ratio, 0, -height % ratio))
-            unfolded = F.unfold(image.unsqueeze(0), ratio, stride=ratio).squeeze(0)
-            columns.append(unfolded)
-    output_lengths = [column.shape[1] for column in columns]
-    # Preserve each image's original w1 GEMM
-    # dimensions AND column-major leading dimension. Concatenating columns
-    # before w1 changes its kernel/accumulation and fails the real-weight
-    # byte-exact gate even when every preceding ViT boundary is identical.
-    per_image_hidden = []
-    for column in columns:
-        unfolded = column.transpose(0, 1)
-        per_image_hidden.append(aligner.w1(unfolded))
-    hidden = torch.cat(per_image_hidden, dim=0)
-    hidden = F.gelu(hidden)
+    # Batched merger form: one w1 GEMM over the packed [M, C*ratio^2]
+    # rows. The fused pack kernel is a pure copy + zero pad and is
+    # bit-exact against the pad/unfold/transpose + copy chain below it;
+    # the batched w1 GEMM itself changes accumulation order versus the
+    # per-image GEMMs (relL2 ~3.2e-3, not byte-exact vs that form).
+    output_lengths = merger_output_lengths(grids, ratio)
+    merged = torch.empty(
+        (sum(output_lengths), x.shape[1] * ratio * ratio),
+        dtype=x.dtype,
+        device=x.device,
+    )
+    if merger_meta is None:
+        merger_meta = build_merger_meta(grids, x.device, ratio)
+    if not apply_fused_merger_pack(x, merged, merger_meta, grids, ratio):
+        columns = apply_vision_downsample(x, grids, ratio)
+        if columns is None:
+            columns = []
+            for part, (height, width) in zip(x.split(lengths, dim=0), grids):
+                image = part.view(height, width, -1).permute(2, 0, 1)
+                image = F.pad(image, (0, -width % ratio, 0, -height % ratio))
+                unfolded = F.unfold(image.unsqueeze(0), ratio, stride=ratio).squeeze(0)
+                columns.append(unfolded)
+        offset = 0
+        for column, length in zip(columns, output_lengths):
+            merged[offset : offset + length].copy_(column.transpose(0, 1))
+            offset += length
+    hidden = F.gelu(aligner.w1(merged))
     aligned = aligner.w2(hidden)
     return list(aligned.split(output_lengths, dim=0))
+
+
+def forward_packed(
+    vision,
+    aligner,
+    patches,
+    grids,
+    *,
+    rope_bhsd=True,
+    rotary=None,
+    cu_seqlens=None,
+    merger_meta=None,
+):
+    """Return aligned tensors in original image order, without token assembly.
+
+    Concatenated rows share patch projection, QKV/WO, norms, and MLP GEMMs.
+    FA4 uses cumulative image boundaries; SDPA groups compatible grid shapes.
+    Empty input returns []; a singleton uses this same packed implementation.
+    No retry after execution failure or precision tolerance is applied.
+
+    Homogeneous SDPA inputs use the BHSD rotary writer by default.
+    ``rope_bhsd=False`` is an explicit reference-path override for unit tests.
+    Unsupported rotary contracts retain the original path; launch errors surface.
+
+    The aligner uses a packed batched w1 GEMM.
+
+    Implemented as forward_packed_vit + forward_packed_aligner (same kernels
+    and order); the DS pipeline scheduler calls the two stages separately on
+    different streams, which is scheduling-only and bit-exact vs this path.
+    """
+    x = forward_packed_vit(
+        vision,
+        patches,
+        grids,
+        rope_bhsd=rope_bhsd,
+        rotary=rotary,
+        cu_seqlens=cu_seqlens,
+    )
+    if x is None:
+        return []
+    return forward_packed_aligner(aligner, x, grids, merger_meta=merger_meta)

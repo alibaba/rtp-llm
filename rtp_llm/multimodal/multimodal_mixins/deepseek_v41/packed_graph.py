@@ -26,6 +26,22 @@ class _Entry:
     forward_owner: object = None
 
 
+def _patch_layout_ok(p):
+    """Contiguous patches, or the K-pad row-strided direct-write layout.
+
+    Row-strided views (uniform row stride >= row width, contiguous inner
+    dims) are exactly what _packed_patch_rows reuses without a copy; capture
+    reproduces them with the same strides, and replay's copy_ only writes the
+    visible natural-K columns, so the zero tail stays zero.
+    """
+    if p.is_contiguous():
+        return True
+    if p.ndim != 4:
+        return False
+    _, c, h, w = p.shape
+    return p.stride() == (p.stride(0), h * w, w, 1) and p.stride(0) >= c * h * w
+
+
 class PackedVisionGraph:
     def __init__(
         self,
@@ -111,7 +127,7 @@ class PackedVisionGraph:
             and not torch.is_grad_enabled()
             and not torch.is_autocast_enabled("cuda")
             and all(
-                p.is_cuda and p.is_contiguous() and p.device == patches[0].device
+                p.is_cuda and _patch_layout_ok(p) and p.device == patches[0].device
                 for p in patches
             )
         )
@@ -342,10 +358,19 @@ class PackedVisionGraph:
             with torch.cuda.stream(stream):
                 if prepare_forward is not None:
                     forward = prepare_forward(grids)
-                inputs = [
-                    torch.empty_strided(shape, stride, dtype=dtype, device=dev).zero_()
-                    for shape, stride, dtype, dev in specs
-                ]
+                inputs = []
+                for shape, stride, dtype, dev in specs:
+                    # Row-strided K-pad inputs need the full padded row extent:
+                    # the packed GEMM view also reads the zero tail of the LAST
+                    # row, beyond the visible-element extent. Zero the whole
+                    # flat storage; replay's copy_ only writes visible columns,
+                    # so the tail stays zero. Contiguous specs are unchanged.
+                    extent = max(
+                        sum((s - 1) * st for s, st in zip(shape, stride)) + 1,
+                        shape[0] * stride[0],
+                    )
+                    flat = torch.empty(extent, dtype=dtype, device=dev).zero_()
+                    inputs.append(flat.as_strided(shape, stride))
                 for _ in range(2):
                     warm_outputs = forward(inputs, grids)
                 del warm_outputs
