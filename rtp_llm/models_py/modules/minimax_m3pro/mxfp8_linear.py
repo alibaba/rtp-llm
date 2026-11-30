@@ -87,7 +87,7 @@ class M3ProMXFP8Linear(nn.Module):
             scale = torch.exp2(self.scale_u8.float().clamp_min(1) - 127.0)
             w = self.weight.float().reshape(self.weight.shape[0], -1, 32)
             w = (w * scale.unsqueeze(-1)).reshape(self.weight.shape)
-            return (x.float() @ w.T).to(x.dtype).reshape(*original_shape, -1)
+            return (x.float() @ w.T).to(x.dtype).reshape(*original_shape, self.weight.shape[0])
 
         if x.dtype != torch.bfloat16 or x.device != self.weight.device:
             raise ValueError("M3Pro MXFP8 CUDA input must be BF16 on the weight device")
@@ -133,4 +133,4 @@ class M3ProMXFP8Linear(nn.Module):
                     recipe_b=(1, 32),
                     disable_ue8m0_cast=True,
                 )
-        return out.reshape(*original_shape, -1)
+        return out.reshape(*original_shape, self.weight.shape[0])
