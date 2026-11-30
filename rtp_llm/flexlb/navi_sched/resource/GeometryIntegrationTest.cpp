@@ -4645,3 +4645,145 @@ TEST_F(GeometryIntegrationTest, testParallelResultKeepsNativeCacheClassification
     EXPECT_EQ(context->_decisions[0].batchId,context->_decisions[1].batchId);
 }
 } // namespace navi_sched
+
+#include "aios/navi_sched/scheduler/MasterScheduleResultGraph.h"
+#include "navi/builder/GraphBuilder.h"
+#include "navi/engine/NaviUserResult.h"
+
+namespace navi_sched {
+namespace {
+// This test-only source passes the frozen state into the real Navi worker graph.
+class CompletionResultTestSource : public navi::Kernel {
+public:
+    void def(navi::KernelDefBuilder &builder) const override
+    {
+        builder.name("navi_sched.test_completion_result_source")
+            .output("state", MASTER_SCHEDULE_RESULT_TYPE_ID);
+    }
+    navi::ErrorCode compute(navi::KernelComputeContext &ctx) override
+    {
+        return ctx.setOutput(0, std::make_shared<MasterScheduleResultData>(_input->state), true)
+                   ? navi::EC_NONE : navi::EC_ABORT;
+    }
+private:
+    KERNEL_DEPEND_DECLARE();
+    KERNEL_NAMED_DATA(MasterScheduleResultData, _input, "completion_result");
+};
+REGISTER_KERNEL(CompletionResultTestSource);
+} // namespace
+
+TEST_F(GeometryIntegrationTest, testNativeCompletionResultUsesRealNaviWorkers)
+{
+    auto context = liveCompletionContext();
+    const auto prototype = context->_requests.front();
+    context->_requests.clear();
+    for (size_t i = 0; i < 66; ++i) {
+        auto item = prototype;
+        item.request.requestId = 1000 + i;
+        item.request.promptTokenCount = 8192;
+        context->_requests.push_back(std::move(item));
+    }
+    auto prototypeNode = context->_scheduleNodes.front();
+    context->_scheduleNodes.assign(3, prototypeNode);
+    for (size_t nodeIndex = 0; nodeIndex < 3; ++nodeIndex) {
+        auto &node = context->_scheduleNodes[nodeIndex];
+        auto info = std::make_shared<NaviSchedNodeInfo>(*node._info);
+        info->bizName = "test";
+        info->serverAddress = "127.0.0.1:" + std::to_string(19010 + nodeIndex);
+        info->collectorAddress = "127.0.0.1:" + std::to_string(19110 + nodeIndex);
+        node._info = std::move(info);
+        node._prefillExecutionPolicy->asyncKVLookupEnabled = true;
+        node._prefillExecutionPolicy->asyncKVLookupHashBlockSize = 4096;
+        auto capture = std::make_shared<NaviSchedExecutionCacheInputCapture>();
+        std::vector<int64_t> hbm;
+        for (size_t i = 0; i < context->requestCount(); ++i) {
+            TPUPrefillRequestInput input{8192, 4096, 0};
+            input.externalReadTokens = i % 2 ? 4096 : 0;
+            capture->inputs.push_back(input);
+            hbm.push_back(i % 2 ? 0 : 1);
+        }
+        capture->observation.readyOnlyHbmBlockCounts = std::move(hbm);
+        node._executionCacheInputs = std::move(capture);
+        node._matchedBlockCounts = std::make_shared<const std::vector<int64_t>>(66, 1);
+        ASSERT_TRUE(node.classifiesNewRequestKVLoad());
+    }
+    const auto installed = context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(3u, installed.installed);
+    context->_selectedNodeIndexes.resize(66);
+    context->_decisions.resize(66);
+    std::vector<std::vector<size_t>> indexes(3);
+    for (size_t i = 0; i < 66; ++i) {
+        context->_selectedNodeIndexes[i] = i % 3;
+        indexes[i % 3].push_back(i);
+    }
+    const auto predictionTimeUs = context->_scheduleTimeUs + 20000;
+    std::vector<double> expected(3);
+    for (size_t node = 0; node < 3; ++node) {
+        expected[node] = context->estimateBatchExecutionLatencyMs(
+            node, indexes[node], nullptr, nullptr, predictionTimeUs);
+        ASSERT_TRUE(std::isfinite(expected[node]));
+    }
+    ASSERT_TRUE(context->beginResultPreparation(predictionTimeUs));
+    auto state = std::make_shared<MasterScheduleResultState>(context);
+    state->partition(3);
+    ASSERT_EQ(3u, state->workers.size());
+    auto input = std::make_shared<MasterScheduleResultData>(state);
+    auto master = std::make_shared<MasterStateR>();
+    navi::KernelTesterBuilder setup;
+    auto tester = setup.kernel("navi_sched.test_completion_result_source")
+                      .output("state")
+                      .namedData("completion_result", input)
+                      .enableKernel(MasterScheduleResultWorkerKernel::KERNEL_ID)
+                      .threadNum(4)
+                      .build();
+    ASSERT_TRUE(tester);
+    ASSERT_EQ(navi::EC_NONE, tester->getErrorCode()) << tester->getErrorMessage();
+    auto graph = std::make_unique<navi::GraphDef>();
+    navi::GraphBuilder builder(graph.get());
+    const auto graphId = builder.newSubGraph(setup.getTesterBizName());
+    auto source = builder.node("source").kernel("navi_sched.test_completion_result_source");
+    for (size_t i = 0; i < 3; ++i) {
+        auto worker = builder.node("worker_" + std::to_string(i))
+                          .kernel(MasterScheduleResultWorkerKernel::KERNEL_ID)
+                          .jsonAttrs("{\"phase\":3,\"worker_index\":" + std::to_string(i) + "}");
+        source.out("state").to(worker.in("state")).require(true);
+        worker.out("done").asGraphOutput("worker_" + std::to_string(i));
+    }
+    ASSERT_TRUE(builder.ok());
+    navi::RunGraphParams params;
+    params.setTimeoutMs(10000);
+    navi::NamedData named;
+    named.graphId = graphId;
+    named.name = "completion_result";
+    named.data = input;
+    ASSERT_TRUE(params.addNamedData(named));
+    navi::ResourceMap resources;
+    resources.addResource(master);
+    auto result = tester->_navi->runLocalGraph(graph.release(), params, resources);
+    ASSERT_TRUE(result);
+    size_t outputs = 0;
+    bool eof = false;
+    while (!eof) {
+        navi::NaviUserData data;
+        if (result->nextData(data, eof)) {
+            auto value = std::dynamic_pointer_cast<MasterScheduleResultData>(data.data);
+            ASSERT_TRUE(value);
+            EXPECT_EQ(state, value->state);
+            ++outputs;
+        }
+    }
+    ASSERT_EQ(navi::EC_NONE, result->getNaviResult()->getErrorCode())
+        << result->getNaviResult()->getErrorMessage();
+    ASSERT_EQ(3u, outputs);
+    for (const auto &worker : state->workers) ASSERT_TRUE(worker.success);
+    ASSERT_TRUE(context->completeResultPreparation());
+    for (size_t i = 0; i < 66; ++i) {
+        const auto &decision = context->_decisions[i];
+        ASSERT_TRUE(decision.executionLoadIncluded.has_value());
+        EXPECT_EQ(i % 2 == 0, *decision.executionLoadIncluded);
+        EXPECT_EQ(4096, decision.predictedCacheHitTokenCount);
+        EXPECT_DOUBLE_EQ(expected[i % 3], decision.predictedExecutionLatencyMs);
+        EXPECT_EQ(22, decision.expectedBatchSize);
+    }
+}
+} // namespace navi_sched
