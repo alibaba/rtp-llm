@@ -163,9 +163,8 @@ def whl_deps():
             "flash_attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1",
             "flashinfer-python==0.6.9+8c4f4dcf",
             "flashinfer-cubin==0.6.9+8c4f4dcf",
-            # Unified rtp_kernel from cuda_extension opt/gr-mixer-sm120-20261112@70c18067;
-            # NVFP4 mm and SM120 fused GR mixer.
-            "rtp-kernel==0.1.0+70c18067.cu132",
+            # SM120 fused GR, FP8 GEMM+AllReduce, SA4 and NVFP4 MoE.
+            "rtp-kernel==0.1.0+3b2b976c.cu132",
             # fastsafetensors / fast_safetensors rebuilt against torch 2.11+cu130
             # Project name `fast-safetensors`; import name
             # `fast_safetensors`.  Required by --load_method fastsafetensors smokes.

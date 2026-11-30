@@ -52,6 +52,9 @@ from rtp_llm.models_py.modules import FMHAImplBase
 from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
     ZeroCenteredFusedQKRMSNorm,
 )
+from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+    SM120_MOE_DECODE_FORWARD,
+)
 from rtp_llm.models_py.modules.hybrid.causal_attention import CausalAttention
 from rtp_llm.models_py.modules.hybrid.gated_residual import inject_into_residual
 from rtp_llm.models_py.modules.qwen4_exp.gated_residual import (
@@ -811,6 +814,11 @@ class Qwen4ExpModel(Qwen35Model):
         from rtp_llm.models_py.modules.qwen4_exp.sm120_gr import share_model_workspaces
 
         share_model_workspaces(self)
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+            share_model_nvfp4_moe_workspaces,
+        )
+
+        share_model_nvfp4_moe_workspaces(self)
         from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
             Sm120Sa4ModelWorkspaces,
         )
@@ -937,10 +945,14 @@ class Qwen4ExpModel(Qwen35Model):
         self._ple_coordinator().captured_transactions = value
 
     def prepare_inference_workspaces(self, engine_config=None) -> None:
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+            prepare_model_nvfp4_moe_workspaces,
+        )
         from rtp_llm.models_py.modules.qwen4_exp.qsa.sm120_sa4 import (
             prepare_model_sa4_workspaces,
         )
 
+        prepare_model_nvfp4_moe_workspaces(self)
         prepare_model_sa4_workspaces(self, engine_config)
 
     def resource_usage(self) -> dict[str, int]:
@@ -975,6 +987,12 @@ class Qwen4ExpModel(Qwen35Model):
             devices.update(d for d in sa4_workspaces.devices() if d.type == "cuda")
         if "_modules" in self.__dict__:
             for module in self.modules():
+                for obj in (module, getattr(module, "fused_experts", None)):
+                    moe = getattr(obj, "sm120_nvfp4_moe", None)
+                    if moe is not None and moe._workspace_pool:
+                        devices.update(
+                            d for d in moe._workspace_pool if d.type == "cuda"
+                        )
                 mixer = getattr(module, "_decode_gr", None)
                 if (
                     mixer is not None
@@ -1002,10 +1020,14 @@ class Qwen4ExpModel(Qwen35Model):
         if sa4_workspaces is not None:
             sa4_workspaces.close()
         if "_modules" in self.__dict__:
+            from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.sm120_nvfp4_moe import (
+                close_model_nvfp4_moe_workspaces,
+            )
             from rtp_llm.models_py.modules.qwen4_exp.sm120_gr import (
                 close_model_workspaces,
             )
 
+            close_model_nvfp4_moe_workspaces(self)
             close_model_workspaces(self)
         self._closed = True
 
@@ -1422,20 +1444,30 @@ class Qwen4ExpModel(Qwen35Model):
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
         if self.__dict__.get("_closed", False):
             raise RuntimeError("Qwen4 model is closed")
+        groups = get_attention_inputs_value(inputs)
+        groups_iter = groups.values() if isinstance(groups, Mapping) else (groups,)
+        is_target_verify = any(
+            bool(getattr(a, "is_target_verify", False)) for a in groups_iter
+        )
+        # MTP target verify and post-verify draft extend use prefill attention
+        # metadata, but both execute within a decode step.
+        is_decode = all(
+            not getattr(a, "is_prefill", True)
+            or getattr(a, "is_target_verify", False)
+            or getattr(a, "is_draft_extend", False)
+            for a in groups_iter
+        )
         target_reduce = self.__dict__.get("_target_reduce")
         if target_reduce is not None:
-            groups = get_attention_inputs_value(inputs)
-            groups = groups.values() if isinstance(groups, dict) else (groups,)
-            target_reduce.active = any(
-                bool(getattr(a, "is_target_verify", False)) for a in groups
-            )
+            target_reduce.active = is_target_verify
+        phase = SM120_MOE_DECODE_FORWARD.set(is_decode)
         try:
             from .qwen4_exp_runtime.prefill_preflight import prefill_geometry_scope
 
             with prefill_geometry_scope(self, inputs, fmha_impl):
-                outputs = self._forward_with_ple_prefetch(inputs, fmha_impl)
-            return outputs
+                return self._forward_with_ple_prefetch(inputs, fmha_impl)
         finally:
+            SM120_MOE_DECODE_FORWARD.reset(phase)
             if target_reduce is not None:
                 target_reduce.active = False
             for ple in self.ple_layers.values():

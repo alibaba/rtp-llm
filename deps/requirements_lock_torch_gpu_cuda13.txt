@@ -3131,8 +3131,8 @@ rpds-py==0.30.0 \
     # via
     #   jsonschema
     #   referencing
-rtp-kernel==0.1.0+70c18067.cu132 \
-    --hash=sha256:c05fa9a46e67ef552321a3ff473bef1d46e01f0737755f3926d8b3f8f74d7dd9
+rtp-kernel==0.1.0+3b2b976c.cu132 \
+    --hash=sha256:266a642b316ffc00e515e10842fb68abcc0cd626ac941c9346e4fe1ecdaea64f
     # via -r internal_source/deps/requirements_torch_gpu_cuda13.txt
 safetensors==0.7.0 \
     --hash=sha256:0071bffba4150c2f46cae1432d31995d77acfd9f8db598b5d1a2ce67e8440ad2 \
