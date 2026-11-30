@@ -4,6 +4,7 @@
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include "rtp_llm/cpp/utils/TorchCudaOom.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -59,82 +60,74 @@ bool isRecoverableGpuOomMessage(const std::string& error_msg) {
 }
 
 bool isRecoverableGpuOomException(const std::exception& e) {
-    if (dynamic_cast<const c10::OutOfMemoryError*>(&e) != nullptr) {
-        return true;
-    }
-    return isRecoverableGpuOomMessage(e.what() ? e.what() : "");
+    return isTorchCudaOom(e) || isRecoverableGpuOomMessage(e.what() ? e.what() : "");
 }
 
 bool isFatalGpuRuntimeError(const std::string& error_msg) {
     static constexpr std::array<const char*, 5> kFatalMarkers = {
-        "CUDA Driver error",
-        "CUDA error",
-        "CUDA runtime error",
-        "HIP error",
-        "HIP runtime error",
+        "cuda driver error",
+        "cuda error",
+        "cuda runtime error",
+        "hip error",
+        "hip runtime error",
     };
-    return containsAnyMarker(error_msg, kFatalMarkers.data(), kFatalMarkers.size());
+    return containsAnyMarker(toLowerCase(error_msg), kFatalMarkers.data(), kFatalMarkers.size());
 }
 
-void clearStickyGpuOomState() {
-#if defined(USING_CUDA) && USING_CUDA
+#if (defined(USING_CUDA) && USING_CUDA) || (defined(USING_ROCM) && USING_ROCM)
+template<typename ErrorT, typename GetLastErrorFn, typename SyncFn, typename ErrStrFn>
+void drainAndSyncStickyGpuOom(const char*    backend_name,
+                              ErrorT         ok_code,
+                              ErrorT         oom_code,
+                              GetLastErrorFn get_last_error,
+                              SyncFn         device_sync,
+                              ErrStrFn       get_error_str) {
     constexpr int kMaxStickyErrorsToDrain = 16;
     for (int i = 0; i < kMaxStickyErrorsToDrain; ++i) {
-        const cudaError_t err = cudaGetLastError();
-        if (err == cudaSuccess) {
+        const ErrorT err = get_last_error();
+        if (err == ok_code) {
             break;
         }
-        if (err != cudaErrorMemoryAllocation) {
-            RTP_LLM_LOG_ERROR("detect non-OOM sticky CUDA error after OOM (%d: %s), do abort",
+        if (err != oom_code) {
+            RTP_LLM_LOG_ERROR("detect non-OOM sticky %s error after OOM (%d: %s), do abort",
+                              backend_name,
                               static_cast<int>(err),
-                              cudaGetErrorString(err));
+                              get_error_str(err));
             abort();
         }
     }
-    const cudaError_t sync_err = cudaDeviceSynchronize();
-    if (sync_err == cudaErrorMemoryAllocation) {
-        (void)cudaGetLastError();
-    } else if (sync_err != cudaSuccess) {
-        RTP_LLM_LOG_ERROR("cudaDeviceSynchronize failed after OOM (%d: %s), do abort",
+    const ErrorT sync_err = device_sync();
+    if (sync_err == oom_code) {
+        (void)get_last_error();
+    } else if (sync_err != ok_code) {
+        RTP_LLM_LOG_ERROR("%sDeviceSynchronize failed after OOM (%d: %s), do abort",
+                          backend_name,
                           static_cast<int>(sync_err),
-                          cudaGetErrorString(sync_err));
+                          get_error_str(sync_err));
         abort();
     }
+}
+#endif
+
+void clearStickyGpuOomState() {
+#if defined(USING_CUDA) && USING_CUDA
+    drainAndSyncStickyGpuOom(
+        "CUDA", cudaSuccess, cudaErrorMemoryAllocation, cudaGetLastError, cudaDeviceSynchronize, cudaGetErrorString);
     try {
         c10::cuda::CUDACachingAllocator::emptyCache();
     } catch (const std::exception& cache_err) {
         RTP_LLM_LOG_WARNING("CUDACachingAllocator::emptyCache failed after OOM: %s", cache_err.what());
     }
 #elif defined(USING_ROCM) && USING_ROCM
-    constexpr int kMaxStickyErrorsToDrain = 16;
-    for (int i = 0; i < kMaxStickyErrorsToDrain; ++i) {
-        const hipError_t err = hipGetLastError();
-        if (err == hipSuccess) {
-            break;
-        }
-        if (err != hipErrorOutOfMemory) {
-            RTP_LLM_LOG_ERROR("detect non-OOM sticky HIP error after OOM (%d: %s), do abort",
-                              static_cast<int>(err),
-                              hipGetErrorString(err));
-            abort();
-        }
-    }
-    const hipError_t sync_err = hipDeviceSynchronize();
-    if (sync_err == hipErrorOutOfMemory) {
-        (void)hipGetLastError();
-    } else if (sync_err != hipSuccess) {
-        RTP_LLM_LOG_ERROR("hipDeviceSynchronize failed after OOM (%d: %s), do abort",
-                          static_cast<int>(sync_err),
-                          hipGetErrorString(sync_err));
-        abort();
-    }
+    drainAndSyncStickyGpuOom(
+        "HIP", hipSuccess, hipErrorOutOfMemory, hipGetLastError, hipDeviceSynchronize, hipGetErrorString);
 #endif
 }
 
 bool handleStepFailure(const std::list<EmbeddingStreamPtr>& streams,
                        const std::string&                   error_msg,
                        bool                                 recoverable_oom) {
-    RTP_LLM_LOG_WARNING("run engine failed, stream size: %d, error: %s", streams.size(), error_msg.c_str());
+    RTP_LLM_LOG_WARNING("run engine failed, stream size: %zu, error: %s", streams.size(), error_msg.c_str());
     for (const auto& stream : streams) {
         stream->setError(error_msg);
         RTP_LLM_LOG_WARNING("error_stream_info: length: %d", stream->inputLength());

@@ -15,6 +15,7 @@ namespace {
 // A single valid stream still runs standalone when new_streams is empty.
 constexpr uint64_t kMaxUnfusedPrefillAttentionScoresBytes = 512ULL * 1024ULL * 1024ULL;
 
+// Keep in sync with CudaDevice::init() FMHA backend selection.
 bool usesUnfusedPrefillAttention(const ModelConfig& model_config, const FMHAConfig& fmha_config) {
     if (model_config.data_type == DataType::TYPE_FP32) {
         return true;
@@ -62,6 +63,7 @@ bool exceedsMaxTokenBudget(size_t batch_size, size_t max_seq_len, unsigned __int
     return product > max_token_budget;
 }
 
+// Worst-case FP32 (4 bytes/elem) score tensor [B, H, S_max, S_max] upper bound.
 bool exceedsUnfusedAttentionScoreBudget(size_t batch_size, size_t head_num, size_t max_seq_len) {
     const size_t            effective_heads = std::max<size_t>(1, head_num);
     const unsigned __int128 bytes           = static_cast<unsigned __int128>(batch_size)

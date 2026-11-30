@@ -22,6 +22,7 @@ cc_library(
         "//rtp_llm/cpp/models:context_parallel",
         "//rtp_llm/cpp/cuda_graph:cuda_graph_base",
         "//rtp_llm/cpp/utils:profiling_scope",
+        "//rtp_llm/cpp/utils:torch_cuda_oom",
         "//rtp_llm/models_py/bindings:no_block_copy_hdr",
     ] + torch_deps() + select({
         "//:using_cuda": [
