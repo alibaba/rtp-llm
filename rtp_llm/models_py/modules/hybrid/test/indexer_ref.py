@@ -16,7 +16,7 @@ from rtp_llm.models_py.kernels.cuda.fast_topk import fast_topk_transform_ragged_
 from rtp_llm.models_py.modules import LayerNorm
 from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig
-from rtp_llm.ops.compute_ops import KVCache, PyAttentionInputs
+from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 from rtp_llm.utils.model_weight import W
 
 # These kernels are retained as implementation documentation, but the correctness
@@ -341,14 +341,20 @@ def _ref_fp8_mqa_logits(q, kv, weights):
     return (dot.relu() * weights.float().unsqueeze(-1)).sum(dim=1) * scales.reshape(-1)
 
 
-def _ref_fp8_paged_mqa_logits(q, kv_cache, weights, context_lens, block_table, max_len):
+def _ref_fp8_paged_mqa_logits(
+    q, kv_cache, weights, context_lens, block_table, max_len, slot_mapping, current_kv
+):
     batch, next_n, _, head_dim = q.shape
-    page_size = kv_cache.shape[1]
-    # Each page contains all FP8 keys followed by the FP32 scale for each slot.
-    pages = kv_cache.reshape(kv_cache.shape[0], -1)
+    page_size = kv_cache.seq_size_per_block
+    # Apply the current keys to an independent copy of the packed history.
+    pages = kv_cache.kv_cache_base.clone()
     split = page_size * head_dim
-    key_bytes = pages[:, :split].reshape(-1, page_size, head_dim)
-    scales = pages[:, split:].contiguous().view(torch.float32).reshape(-1, page_size)
+    key_bytes = pages[:, :split].view(-1, page_size, head_dim)
+    scales = pages[:, split:].view(torch.float32)
+    page_ids, offsets = slot_mapping // page_size, slot_mapping % page_size
+    keys, key_scales = current_kv
+    key_bytes[page_ids, offsets] = keys.view(torch.uint8)
+    scales[page_ids, offsets] = key_scales.flatten()
     logits = torch.full((batch * next_n, max_len), -float("inf"), device=q.device)
     for b, length in enumerate(context_lens.tolist()):
         page_ids = block_table[b, : (length + page_size - 1) // page_size].long()
@@ -708,7 +714,7 @@ class IndexerRef(torch.nn.Module):
         """Prepare indexer parameters from attention inputs"""
         self.params = prepare_indexer_params(attention_inputs, self.blocksize)
 
-    def forward(self, x: torch.Tensor, qr: torch.Tensor, kv_cache: KVCache):
+    def forward(self, x: torch.Tensor, qr: torch.Tensor, kv_cache: LayerKVCache):
         q = self.wq_b(qr)
         q = q.view(-1, self.index_n_heads, self.index_head_dim)
         q_pe, q_nope = torch.split(
@@ -737,11 +743,10 @@ class IndexerRef(torch.nn.Module):
         k_fp8, k_scale = act_quant(k, block_size, self.scale_fmt)
 
         weights = self.weights_proj(x.float()) * self.index_n_heads**-0.5
-        weights = weights.unsqueeze(-1) * q_scale * self.softmax_scale
+        weights = (weights.unsqueeze(-1) * q_scale * self.softmax_scale).squeeze(-1)
 
         if self.params.is_prefill:
             kv_fp8 = (k_fp8, k_scale)
-            weights = weights.squeeze(-1)
             ref_logits = _ref_fp8_mqa_logits(q_fp8, kv_fp8, weights)
 
             # _ref_torch_transform_ragged_impl只支持expanded_seq_lens中所有len相同的情况
@@ -761,25 +766,17 @@ class IndexerRef(torch.nn.Module):
             #     row_starts=self.params.ks,
             # )
         else:
-            block_kv = self.blocksize
-            num_heads_kv = 1
-            head_dim_with_sf = 132
-            kv_cache_fp8 = kv_cache.kv_scale_base.view(
-                kv_cache.kv_scale_base.shape[0],
-                block_kv,
-                num_heads_kv,
-                head_dim_with_sf,
-            ).view(dtype=torch.uint8)
-            # len of k
             max_seq_len = self.params.block_table.shape[1] * self.blocksize
             # clean_logits has done in topk
             ref_logits = _ref_fp8_paged_mqa_logits(
                 q_fp8.unsqueeze(1),
-                kv_cache_fp8.view(dtype=torch.uint8),
+                kv_cache,
                 weights,
                 self.params.seq_lens,
                 self.params.block_table,
                 max_seq_len,
+                self.params.slot_mapping,
+                (k_fp8, k_scale),
             )
             topk_indices = _ref_torch_transform_decode_impl(
                 score=ref_logits,

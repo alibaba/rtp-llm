@@ -35,7 +35,7 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models_py.modules.base.cuda import indexer_op as indexer_op_module
 
 try:
-    from rtp_llm.ops.compute_ops import PyAttentionInputs, rtp_llm_ops
+    from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs, rtp_llm_ops
 except ImportError as e:
     pytest.skip(f"CUDA-only: {e}", allow_module_level=True)
 from rtp_llm.utils.model_weight import W
@@ -192,42 +192,15 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
         self.assertEqual(indexer_op_module._paged_mqa_context_lens_dim, 2)
 
 
-class MockKVCache:
-    """Mock KVCache for testing."""
-
-    def __init__(
-        self,
-        batch_size: int,
-        max_seq_len: int,
-        kv_lora_rank: int,
-        rope_head_dim: int,
-        tokens_per_block: int,
-        device: str = "cuda",
-    ):
-        self.batch_size = batch_size
-        self.max_seq_len = max_seq_len
-        self.kv_lora_rank = kv_lora_rank
-        self.rope_head_dim = rope_head_dim
-        self.tokens_per_block = tokens_per_block
-        self.device = device
-
-        # Calculate indexer size (matches implementation)
-        index_head_dim = 128
-        # TODO: 确认为啥？
-        indexer_size = index_head_dim + 4
-
-        # Create mock kv_cache_base
-        num_blocks = (max_seq_len + tokens_per_block - 1) // tokens_per_block
-        total_tokens = num_blocks * batch_size
-        cache_dim = indexer_size
-
-        self.kv_scale_base = torch.randn(
-            total_tokens,
-            tokens_per_block,
-            cache_dim,
-            dtype=torch.bfloat16,
-            device=device,
-        ).to(torch.float8_e4m3fn)
+def _make_indexer_cache(batch_size, max_seq_len, page_size, head_dim, device):
+    pages = batch_size * ((max_seq_len + page_size - 1) // page_size)
+    keys = torch.randn(pages, page_size * head_dim, device=device).to(
+        torch.float8_e4m3fn
+    )
+    scales = torch.ones(pages, page_size, dtype=torch.float32, device=device)
+    # Each kernel page stores all FP8 keys followed by one FP32 scale per token.
+    data = torch.cat((keys.view(torch.uint8), scales.view(torch.uint8)), dim=1)
+    return LayerKVCache(data, page_size)
 
 
 @skipIf(not CUDA_VERSION_OK, SKIP_REASON)
@@ -451,12 +424,11 @@ class IndexerTest(TestCase):
         indexer_ref.prepare(attn_inputs)
 
         # Create KV cache
-        kv_cache = MockKVCache(
+        kv_cache = _make_indexer_cache(
             batch_size=batch_size,
             max_seq_len=cache_seq_len,
-            kv_lora_rank=config.attn_config.kv_lora_rank,
-            rope_head_dim=config.attn_config.rope_head_dim,
-            tokens_per_block=config.attn_config.tokens_per_block,
+            page_size=config.attn_config.tokens_per_block,
+            head_dim=config.attn_config.indexer_head_dim,
             device=device,
         )
 
