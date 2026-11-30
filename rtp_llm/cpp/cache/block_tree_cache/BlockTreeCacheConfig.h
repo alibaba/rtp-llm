@@ -54,8 +54,7 @@ struct BlockTreeCacheConfig {
     int disk_to_device_timeout_ms{3000};
     int host_to_disk_timeout_ms{3000};
 
-    // Async: blocks per load/evict pair, split by direction and shared by groups.
-    // Legacy: rank-wide byte budget measured in maximum-stride blocks.
+    // Default blocks per active cache group type on this rank, divided among load workers.
     size_t               device_disk_staging_block_count{128};
     size_t               max_descriptors_per_transfer_batch{32};
     size_t               device_evict_max_pending_bytes{0};
