@@ -28,14 +28,16 @@ public:
                                           int                     remaining_tokens,
                                           int                     reserve_step,
                                           bool                    enable_reuse_cache,
-                                          bool                    reclaim_history = false) const override;
+                                          bool                    reclaim_history = false,
+                                          int                     extra_tail_blocks = 0) const override;
     int            estimateInitialBatchPeakNeedBlocks(int  seq_len,
                                                       int  common_seq_len,
                                                       int  remaining_tokens,
                                                       int  reserve_step,
                                                       bool enable_reuse_cache,
                                                       int  target_batch_size,
-                                                      bool reclaim_history = false) const override;
+                                                      bool reclaim_history = false,
+                                                      int  extra_tail_blocks = 0) const override;
     NeedBlocksInfo getNeedBlocks(int                      common_seq_len,
                                  int                      seq_len,
                                  int                      reserve_step,
