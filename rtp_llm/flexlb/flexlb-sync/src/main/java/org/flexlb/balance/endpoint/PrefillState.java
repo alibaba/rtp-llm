@@ -637,6 +637,7 @@ public final class PrefillState {
     private WorkCapture committedWorkCapture;
     private long unknownEngineRequestCount;
     private final int maxWaitingSizePrefillWorker;
+    private final boolean inferWorkerActivityFromTasks;
     /** OPEN request permits and committed requests not yet acknowledged by this Engine. */
     private long unobservedDispatches;
     private volatile boolean waitingCapacityAvailable;
@@ -876,7 +877,13 @@ public final class PrefillState {
 
     public PrefillState(ReentrantLock lock, PrefillActiveIndex activeIndex,
                         LongSupplier clock, Runnable capacityAvailable, int maxWaitingSizePrefillWorker) {
+        this(lock, activeIndex, clock, capacityAvailable, maxWaitingSizePrefillWorker, false);
+    }
+
+    public PrefillState(ReentrantLock lock, PrefillActiveIndex activeIndex, LongSupplier clock,
+                        Runnable capacityAvailable, int maxWaitingSizePrefillWorker, boolean inferWorkerActivityFromTasks) {
         this.maxWaitingSizePrefillWorker = maxWaitingSizePrefillWorker;
+        this.inferWorkerActivityFromTasks = inferWorkerActivityFromTasks;
         this.waitingCapacityAvailable = maxWaitingSizePrefillWorker == -1;
         this.lock = Objects.requireNonNull(lock, "lock");
         this.activeIndex = Objects.requireNonNull(activeIndex, "activeIndex");
@@ -1186,10 +1193,21 @@ public final class PrefillState {
         requireLock();
         if (!waitingCapacityAvailable) { return Stage.PREFILL_WAITING_AND_IN_TRANSIT; }
         if (maximum == 0L) { return null; }
-        if (routeLeasesInUse >= maximum || unknownEngineRequestCount >= maximum - routeLeasesInUse) {
+        if (!routeInflightAvailableUnderLock(maximum)) {
             return Stage.PREFILL_INFLIGHT;
         }
         return engineQueueAdmissionAvailableUnderLock() ? null : Stage.PREFILL_ENGINE_WAITING;
+    }
+
+    /** Refresh is worthwhile when the current snapshot's waiting gate is the only Prefill blocker. */
+    public boolean waitingCapacityRefreshNeededUnderLock(long maximum) {
+        requireLock();
+        return latestActivity != null && latestActivity.reportedWaiting >= 0L && !waitingCapacityAvailable
+                && routeInflightAvailableUnderLock(maximum) && engineQueueAdmissionAvailableUnderLock();
+    }
+
+    private boolean routeInflightAvailableUnderLock(long maximum) {
+        return routeLeasesInUse < maximum && unknownEngineRequestCount < maximum - routeLeasesInUse;
     }
 
     private void publishWaitingCapacityUnderLock() {
@@ -1230,7 +1248,7 @@ public final class PrefillState {
      * admission gate and report whether the gate reopened, releasing wakeups.
      */
     private boolean observeEngineQueueReleaseUnderLock(
-            WorkerStatus.EngineObservation engine,
+            long waitingCount,
             Long statusVersion,
             long nowMs) {
         requireLock();
@@ -1240,7 +1258,7 @@ public final class PrefillState {
         }
         boolean blockedBefore = engineQueueAdmissionBlockedUnderLock();
         long waiting = statusVersion == null || statusVersion < 0L
-                ? -1L : Math.max(0L, engine.waitingQueryLen());
+                ? -1L : Math.max(0L, waitingCount);
         admission.observe(waiting, nowMs);
         return blockedBefore && !engineQueueAdmissionBlockedUnderLock();
     }
@@ -1581,7 +1599,7 @@ public final class PrefillState {
             unknownEngineRequestCount = nextUnknown;
             capacityReleased |= publishActivityUnderLock(activity);
             capacityReleased |= observeEngineQueueReleaseUnderLock(
-                    engine, observation.statusVersion(), nowMs);
+                    activity.reportedWaiting, observation.statusVersion(), nowMs);
             if (schedulingInputsChanged) {
                 committedWorkCapture = null;
                 recordMutationUnderLock();
@@ -1713,8 +1731,18 @@ public final class PrefillState {
         requireLock();
         Map<Long, WorkerStatus.TaskObservation> unknownDetailed = new HashMap<>();
         Map<Long, WorkerStatus.TaskObservation> knownObserved = new HashMap<>();
+        Map<Long, Long> finishedBatches = Map.of();
+        if (inferWorkerActivityFromTasks && !finishedTasks.isEmpty()) {
+            finishedBatches = new HashMap<>();
+            for (var finished : finishedTasks.values()) {
+                finishedBatches.put(finished.requestId(), finished.batchId());
+            }
+        }
         for (WorkerStatus.TaskObservation task : engine.runningTaskList().values()) {
-            if (terminals.containsKey(task.requestId())) {
+            boolean finishedInSnapshot = inferWorkerActivityFromTasks
+                    && Objects.equals(finishedBatches.get(task.requestId()), task.batchId());
+            if (terminals.containsKey(task.requestId()) || finishedInSnapshot
+                    || inferWorkerActivityFromTasks && task.isPriorityCancelOverlayOnly()) {
                 continue;
             }
             RequestEntry entry = requests.get(task.requestId());
@@ -1744,8 +1772,16 @@ public final class PrefillState {
                         PrefillState::strongerEnginePhase);
             }
         }
-        long reportedActive = saturatedAdd(Math.max(0L, engine.waitingQueryLen()),
-                Math.max(0L, engine.runningQueryLen()));
+        long waiting = engine.waitingQueryLen();
+        long running = engine.runningQueryLen();
+        if (inferWorkerActivityFromTasks) {
+            long detailedRunning = knownObserved.values().stream().filter(task -> task.phase() == TaskPhase.RUNNING).count()
+                    + unknownDetailed.values().stream().filter(task -> task.phase() == TaskPhase.RUNNING).count();
+            long detailedWaiting = (long) knownObserved.size() + unknownDetailed.size() - detailedRunning;
+            waiting = Math.max(waiting, detailedWaiting);
+            running = Math.max(running, detailedRunning);
+        }
+        long reportedActive = saturatedAdd(Math.max(0L, waiting), Math.max(0L, running));
         long unknownCount = Math.max(unknownDetailed.size(), reportedActive - knownObserved.size());
         // A finished delta can overlap the same poll's active list. Ignore that exact attempt
         // for queue estimates, including when another Master admitted it.
@@ -1757,8 +1793,7 @@ public final class PrefillState {
                 }
             }
         }
-        return new ActiveObservations(unknownCount, engine.waitingQueryLen(), engine.runningQueryLen(),
-                knownObserved, unknownDetailed);
+        return new ActiveObservations(unknownCount, waiting, running, knownObserved, unknownDetailed);
     }
 
     private StatusReconciliation reconcileEngineStatus(
@@ -1841,7 +1876,7 @@ public final class PrefillState {
             unknownEngineRequestCount = nextUnknown;
             capacityReleased |= publishActivityUnderLock(activity);
             capacityReleased |= observeEngineQueueReleaseUnderLock(
-                    engine, statusVersion, nowMs);
+                    activity.reportedWaiting, statusVersion, nowMs);
             // Status reduction changes counts after invalidating the old work revision.
             publishRequestCountUnderLock();
             try {

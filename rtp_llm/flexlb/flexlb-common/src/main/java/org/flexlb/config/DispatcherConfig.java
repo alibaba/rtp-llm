@@ -24,7 +24,7 @@ public final class DispatcherConfig {
     /** Engine waiting requests plus local dispatches awaiting Engine acknowledgement. */
     @JsonAlias("maxRunningSizePrefillWorker")
     private int maxWaitingSizePrefillWorker = -1;
-    /** BATCH only: send a group in response to a one-shot refill grant from Prefill. */
+    /** QUEUE only: use a Worker grant for BATCH or refresh waiting capacity early for NON_BATCH. */
     private boolean predictivePrefillRefill;
     /** BATCH only: engine wait for FetchResponse attachment, not generation duration. */
     private int fetchAttachTimeoutMs = DEFAULT_FETCH_ATTACH_TIMEOUT_MS;
@@ -50,8 +50,8 @@ public final class DispatcherConfig {
         if (type == Type.BATCH && scheduler.getType() == SchedulerConfig.Type.DIRECT) {
             throw new ConfigValidationException("dispatcher.type", "DIRECT requires NON_BATCH");
         }
-        if (predictivePrefillRefill && type != Type.BATCH) {
-            throw new ConfigValidationException("dispatcher.predictivePrefillRefill", "requires BATCH");
+        if (predictivePrefillRefill && scheduler.getType() != SchedulerConfig.Type.QUEUE) {
+            throw new ConfigValidationException("dispatcher.predictivePrefillRefill", "requires QUEUE");
         }
         if (maxInflightPerPrefillWorker <= 0) {
             throw new ConfigValidationException("dispatcher.maxInflightPerPrefillWorker",

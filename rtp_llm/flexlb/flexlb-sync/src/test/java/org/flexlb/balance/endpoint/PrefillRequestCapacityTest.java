@@ -132,6 +132,37 @@ class PrefillRequestCapacityTest {
     }
 
     @Test
+    void detailOnlyWorkerStatusAccountsForWaitingAndRunningWithoutTerminalOrOverlayEntries() {
+        var inferred = new PrefillState(lock,
+                PrefillActiveIndex.ordered(16, Comparator.comparingLong(ScheduledRequest::requestId)),
+                System::currentTimeMillis, () -> { }, 3, true);
+        var pending = observed(1, TaskPhase.PENDING, PriorityPreemptionProgress.NONE);
+        var received = waiting(2L, 0L);
+        var allocated = observed(3, TaskPhase.KV_ALLOCATED, PriorityPreemptionProgress.NONE);
+        var running = observed(4);
+        var overlay = observed(5, TaskPhase.PENDING, PriorityPreemptionProgress.CANCELING);
+        var finished = waiting(6L, 0L);
+        heartbeat(inferred, Map.of("pending", pending, "received", received, "allocated", allocated,
+                "running", running, "running duplicate", running, "overlay", overlay, "finished", finished),
+                Map.of("finished attempt", finished), 0L, 0L);
+
+        assertEquals(4L, inferred.observedRequestCount());
+        assertFalse(inferred.routeAvailability(8L, schedulingWorker).isAvailable());
+        lock.lock();
+        try {
+            assertTrue(inferred.waitingCapacityRefreshNeededUnderLock(8L));
+            assertFalse(inferred.waitingCapacityRefreshNeededUnderLock(4L));
+        } finally {
+            lock.unlock();
+        }
+
+        heartbeat(inferred, Map.of("received", received, "running", running), Map.of(), 2L, 3L);
+        assertEquals(5L, inferred.observedRequestCount(), "aggregate counts retain unidentified worker work");
+        assertFalse(inferred.routeAvailability(5L, schedulingWorker).isAvailable());
+        assertTrue(inferred.routeAvailability(6L, schedulingWorker).isAvailable());
+    }
+
+    @Test
     void changingLimitCannotReleaseExistingOwners() {
         var first = reserve(item(1), 2L).reservation();
         var second = reserve(item(2), 2L).reservation();
@@ -421,6 +452,12 @@ class PrefillRequestCapacityTest {
     }
 
     private void heartbeat(Map<String, WorkerStatus.TaskObservation> tasks, long reportedWaiting, long reportedRunning) {
+        heartbeat(state, tasks, Map.of(), reportedWaiting, reportedRunning);
+    }
+
+    private static void heartbeat(PrefillState target, Map<String, WorkerStatus.TaskObservation> tasks,
+                                  Map<String, WorkerStatus.TaskObservation> finished,
+                                  long reportedWaiting, long reportedRunning) {
         var observation = mock(WorkerStatus.StatusObservation.class);
         var engine = mock(WorkerStatus.EngineObservation.class);
         when(engine.runningTaskList()).thenReturn(tasks);
@@ -428,12 +465,17 @@ class PrefillRequestCapacityTest {
         when(engine.runningQueryLen()).thenReturn(reportedRunning);
         when(observation.engine()).thenReturn(engine);
         when(observation.runningTasks()).thenReturn(tasks);
-        state.reconcileHeartbeat(observation);
+        when(observation.finishedTasks()).thenReturn(finished);
+        target.reconcileHeartbeat(observation);
     }
 
     private static WorkerStatus.TaskObservation observed(long id) {
+        return observed(id, TaskPhase.RUNNING, PriorityPreemptionProgress.NONE);
+    }
+
+    private static WorkerStatus.TaskObservation observed(long id, TaskPhase phase, PriorityPreemptionProgress progress) {
         return new WorkerStatus.TaskObservation(id, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, "", 0L,
-                TaskPhase.RUNNING, 0L, PriorityPreemptionProgress.NONE);
+                phase, 0L, progress);
     }
 
     private static WorkerStatus.TaskObservation waiting(long id, long prefix) {

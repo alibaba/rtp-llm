@@ -102,6 +102,8 @@ public class PrefillEndpoint extends WorkerEndpoint {
     private final BatchSchedulerReporter reporter;
     private final PlacementAvailability placementAvailability;
     private final boolean predictiveRefill;
+    private final PrefillReleaseForecast directRefillForecast;
+    private final long statusPollIntervalNanos;
     private final int maxWaitingStreams;
     private final Object refillWatchLock = new Object();
     private volatile EngineGrpcService refillClient;
@@ -133,8 +135,14 @@ public class PrefillEndpoint extends WorkerEndpoint {
         this.placementAvailability = java.util.Objects.requireNonNull(
                 placementAvailability, "placementAvailability");
         this.predictor = createPredictor(config);
-        this.predictiveRefill = status.getRole() == RoleType.PREFILL
+        boolean refillEnabled = status.getRole() == RoleType.PREFILL
                 && config.getDispatcher().isPredictivePrefillRefill();
+        this.predictiveRefill = refillEnabled && config.getDispatcher().requiresGenerateInput();
+        this.directRefillForecast = refillEnabled && !predictiveRefill
+                ? new PrefillReleaseForecast() : null;
+        this.statusPollIntervalNanos = directRefillForecast == null ? 0L
+                : TimeUnit.MILLISECONDS.toNanos(
+                        config.getWorkerRegistry().getHealth().getStatusPollIntervalMs());
         this.maxWaitingStreams = config.getDispatcher().getMaxWaitingSizePrefillWorker();
         this.inflightRequestLimit = config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH
                 ? config.getDispatcher().getMaxInflightPerPrefillWorker() : 0L;
@@ -243,6 +251,23 @@ public class PrefillEndpoint extends WorkerEndpoint {
 
     public int queuedRequestCount() {
         return runtime.queueSize();
+    }
+
+    /** A forecast may request a fresher status, never change the admission limit. */
+    public long nextDirectRefillStatusDelayNanos(
+            WorkerStatus.EngineObservation observation, long rpcStartedNanos) {
+        if (directRefillForecast == null || !getStatus().isActiveGeneration()) {
+            return -1L;
+        }
+        return directRefillForecast.nextProbeDelayNanos(
+                observation, rpcStartedNanos, statusPollIntervalNanos, predictor,
+                runtime.needsDirectRefillStatusRefresh());
+    }
+
+    public boolean shouldRefreshDirectRefillStatus(WorkerStatus.EngineObservation observation) {
+        return directRefillForecast != null && getStatus().isActiveGeneration()
+                && directRefillForecast.isCurrent(observation)
+                && runtime.needsDirectRefillStatusRefresh();
     }
 
     /** Start or recover the worker's independent grant stream once discovery knows this generation. */

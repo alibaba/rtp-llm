@@ -45,6 +45,56 @@ import static org.mockito.Mockito.mock;
 /** The configured limit, real worker publication lock and canonical request ledger together. */
 class WorkerBatcherRequestCapacityTest {
 
+    @Test
+    @Timeout(10)
+    void detailOnlyNonBatchStatusReopensJustOneHardWaitingSlot() throws Exception {
+        FlexlbConfig config = productionConfig();
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.getDispatcher().setPredictivePrefillRefill(true);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(3);
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(2);
+        config.getScheduler().setDecision(DecisionPolicyConfig.single());
+        Semaphore delivered = new Semaphore(0);
+        var runtime = new EndpointTestSupport.TestRequestRuntime() {
+            @Override
+            void onCompleted(DeliveryClaim claim, DeliveryResult result) {
+                delivered.release();
+            }
+        };
+        try (Fixture fixture = fixture(config, runtime)) {
+            PrefillEndpoint endpoint = fixture.endpoint;
+            DeliveryStrategy live = EndpointTestSupport.liveRouteStrategy(runtime);
+            doAnswer(call -> live.prepare(call.getArgument(0), call.getArgument(1), call.getArgument(2)))
+                    .when(fixture.delivery).prepare(anyList(), any(), any());
+            TaskInfo pending = new TaskInfo();
+            pending.setRequestId(901L);
+            pending.setPhase(TaskPhase.PENDING);
+            TaskInfo allocated = new TaskInfo();
+            allocated.setRequestId(902L);
+            allocated.setPhase(TaskPhase.KV_ALLOCATED);
+            WorkerStatusResponse report = new WorkerStatusResponse();
+            report.setRunningTaskInfo(Map.of("901", pending, "902", allocated));
+            EndpointTestSupport.applyStatus(endpoint, report).run();
+            ScheduledRequest first = item(config, endpoint, 1L);
+            assertTrue(EndpointTestSupport.offer(endpoint, first));
+            assertTrue(EndpointTestSupport.offer(endpoint, item(config, endpoint, 2L)));
+            assertFalse(endpoint.routeAdmissionAvailability().isAvailable());
+            assertFalse(delivered.tryAcquire(100L, TimeUnit.MILLISECONDS));
+
+            pending.setPhase(TaskPhase.RUNNING);
+            EndpointTestSupport.applyHeartbeat(endpoint, report);
+            assertTrue(delivered.tryAcquire(2, TimeUnit.SECONDS));
+            assertFalse(delivered.tryAcquire(100L, TimeUnit.MILLISECONDS));
+            assertEquals(1, endpoint.queuedRequestCount());
+            assertFalse(endpoint.routeAdmissionAvailability().isAvailable());
+
+            // An authoritative release also removes the first route's in-transit charge.
+            assertTrue(endpoint.releaseCommittedItem(first.execution()));
+            assertTrue(delivered.tryAcquire(2, TimeUnit.SECONDS));
+            assertEquals(0, endpoint.queuedRequestCount());
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"false", "true"})
     @Timeout(10)

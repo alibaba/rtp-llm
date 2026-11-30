@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 
 public class GrpcWorkerStatusRunner implements Runnable {
 
@@ -140,6 +141,8 @@ public class GrpcWorkerStatusRunner implements Runnable {
                 }
                 try {
                     callbackExecutor.execute(() -> {
+                        WorkerStatus.StatusObservation observation;
+                        WorkerEndpoint appliedEndpoint;
                         try {
                             pollTrace.record(Stage.CALLBACK_STARTED);
                             if (!workerDirectory.isCurrentStatus(roleType, ipPort, workerStatus)
@@ -147,14 +150,25 @@ public class GrpcWorkerStatusRunner implements Runnable {
                                 pollTrace.record(Stage.RESPONSE_DISCARDED, "GENERATION_UNAVAILABLE");
                                 return;
                             }
-                            handleStatusResponse(convertStatusResponse(response), startTime);
+                            observation = convertStatusResponse(response);
+                            appliedEndpoint = handleStatusResponse(observation, startTime);
                         } catch (RuntimeException | Error localFailure) {
                             pollTrace.record(Stage.CALLBACK_FAILED, localFailure);
                             logger.error("Worker status local processing failed for {}", ipPort, localFailure);
                             reportFailure(localFailure);
+                            return;
                         } finally {
                             workerStatus.finishStatusApplication(pollLease);
                             pollTrace.record(Stage.CALLBACK_ENDED);
+                        }
+                        if (appliedEndpoint instanceof PrefillEndpoint prefill) {
+                            try {
+                                scheduleDirectRefillStatusRefresh(prefill, observation.engine(), startTime);
+                            } catch (RuntimeException refreshFailure) {
+                                // A forecast failure cannot invalidate the accepted status.
+                                logger.debug("Could not schedule Prefill refill status refresh for {}",
+                                        ipPort, refreshFailure);
+                            }
                         }
                     });
                 } catch (RuntimeException | Error rejected) {
@@ -198,7 +212,7 @@ public class GrpcWorkerStatusRunner implements Runnable {
         }
     }
 
-    private void handleStatusResponse(
+    private WorkerEndpoint handleStatusResponse(
             WorkerStatus.StatusObservation observation,
             long startTime) {
         try {
@@ -217,14 +231,14 @@ public class GrpcWorkerStatusRunner implements Runnable {
                     logger.debug(
                             "Ignore stale worker status callback for {}, role: {}",
                             ipPort, roleType);
-                    return;
+                    return null;
                 }
                 if (!workerStatus.isActiveGeneration() || workerStatus.retirementReason() != null) {
                     pollLease.pollTrace().record(Stage.RESPONSE_DISCARDED, "UNAVAILABLE_OR_RETIRING");
                     logger.debug(
                             "Ignore callback for retiring WorkerStatus generation {} at {}",
                             workerStatus.getGenerationId(), ipPort);
-                    return;
+                    return null;
                 }
                 Long responseVersion = observation.statusVersion();
                 if (responseVersion == null || responseVersion <= 0L) {
@@ -333,13 +347,44 @@ public class GrpcWorkerStatusRunner implements Runnable {
                     ep);
 
             logWorkerStatusUpdate(startTime, workerStatus);
+            return ep;
 
         } catch (Throwable e) {
             pollLease.pollTrace().record(Stage.STATUS_RESPONSE_FAILED, e);
             logger.error("Worker status response handling failed after callback for {}",
                     ipPort, e);
             reportFailure(e);
+            return null;
         }
+    }
+
+    private void scheduleDirectRefillStatusRefresh(
+            PrefillEndpoint prefill, WorkerStatus.EngineObservation observation, long startedUs) {
+        long delayNanos = prefill.nextDirectRefillStatusDelayNanos(
+                observation, TimeUnit.MICROSECONDS.toNanos(startedUs));
+        if (delayNanos < 0L) {
+            return;
+        }
+        long syncCycleId = pollLease.pollTrace().syncCycleId();
+        CompletableFuture.delayedExecutor(delayNanos, TimeUnit.NANOSECONDS, callbackExecutor)
+                .execute(() -> {
+                    if (workerDirectory.exactEndpoint(roleType, ipPort, workerStatus) != prefill
+                            || !prefill.shouldRefreshDirectRefillStatus(observation)) {
+                        return;
+                    }
+                    WorkerStatus.PollLease refresh = workerStatus.tryBeginStatusPoll(syncCycleId);
+                    if (refresh != null) {
+                        try {
+                            logger.debug("Refreshing Prefill status at predicted release for {}", ipPort);
+                            new GrpcWorkerStatusRunner(modelName, ipPort, roleType, workerStatus,
+                                    refresh, workerDirectory, engineHealthReporter, engineGrpcService,
+                                    syncRequestTimeoutMs, cacheAwareService, callbackExecutor).run();
+                        } catch (RuntimeException failure) {
+                            refresh.close();
+                            logger.warn("Prefill refill status refresh failed for {}", ipPort, failure);
+                        }
+                    }
+                });
     }
 
     private EndpointRegistry.EndpointPublication applyNewStatusVersion(

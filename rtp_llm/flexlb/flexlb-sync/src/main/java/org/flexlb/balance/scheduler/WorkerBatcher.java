@@ -299,6 +299,7 @@ public final class WorkerBatcher {
     private Throwable stopFailure;
     private volatile boolean stopped;
     private volatile boolean predictivePrefillRefill;
+    private final boolean directRefillStatusRefresh;
     /** Guarded by queueLock. Replayed grant callbacks cannot restore a consumed grant. */
     private PrefillRefillGrant prefillRefillGrant;
     private long lastPrefillRefillGrantId;
@@ -321,8 +322,11 @@ public final class WorkerBatcher {
         this.config = config;
         this.queueScheduling = config.isQueue();
         this.singleDecision = config.isSingleDecision();
-        this.predictivePrefillRefill = config.getDispatcher().isPredictivePrefillRefill()
+        var dispatcher = config.getDispatcher();
+        boolean predictiveRefill = queueScheduling && dispatcher.isPredictivePrefillRefill()
                 && prefillEp.getStatus().getRole() == RoleType.PREFILL;
+        this.predictivePrefillRefill = predictiveRefill && dispatcher.requiresGenerateInput();
+        this.directRefillStatusRefresh = predictiveRefill && !dispatcher.requiresGenerateInput();
         DecisionPolicyConfig resolvedDecision = queueScheduling
                 ? config.decisionPolicy() : null;
         this.fixedWindowDecision = resolvedDecision != null
@@ -349,7 +353,7 @@ public final class WorkerBatcher {
                         this::signalQueuedDecodeCapacityAvailable)
                 : PrefillActiveIndex.disabled();
         this.prefillState = new PrefillState(queueLock, activeIndex, System::currentTimeMillis,
-                capacityAvailableSignal, config.getDispatcher().getMaxWaitingSizePrefillWorker());
+                capacityAvailableSignal, dispatcher.getMaxWaitingSizePrefillWorker(), directRefillStatusRefresh);
         this.normalStopFailure = new CancellationException(
                 "FlexLB worker scheduling queue stopped: " + key);
         this.stopAcknowledgementFailure = new IllegalStateException(
@@ -475,6 +479,25 @@ public final class WorkerBatcher {
         try {
             return predictivePrefillRefill && !stopped && !activeIndex.isEmpty()
                     && !prefillState.prefillBatchIdleUnderLock() && activePrefillRefillGrantUnderLock() == null;
+        } finally {
+            queueLock.unlock();
+        }
+    }
+
+    /** An early ordinary status poll may reopen an existing route slot. */
+    public boolean needsDirectRefillStatusRefresh() {
+        if (!directRefillStatusRefresh) {
+            return false;
+        }
+        queueLock.lock();
+        try {
+            if (stopped || activeIndex.isEmpty() || !prefillState.waitingCapacityRefreshNeededUnderLock(
+                    config.getDispatcher().getMaxInflightPerPrefillWorker())) {
+                return false;
+            }
+            ScheduledRequest head = dispatchHeadUnderLock();
+            return !head.requestExpired(now()) && head.decodeReadyForDispatch()
+                    && GroupPlanner.Shape.empty().add(head.seqLen()).fitsKv(batchCapacitySnapshot().batchKvCapacity());
         } finally {
             queueLock.unlock();
         }

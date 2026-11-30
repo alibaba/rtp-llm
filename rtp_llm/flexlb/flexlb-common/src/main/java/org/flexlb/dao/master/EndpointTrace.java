@@ -418,6 +418,10 @@ public final class EndpointTrace {
             return atNanos == 0L ? -1L : TimeUnit.NANOSECONDS.toMillis(Math.max(0L, atNanos - startedNanos));
         }
 
+        public long syncCycleId() {
+            return syncCycleId;
+        }
+
     }
 
     /** Captures both poll kinds without locks; concurrent fields can describe adjacent instants. */
