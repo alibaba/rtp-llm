@@ -3,7 +3,7 @@
   "source_commit": "0189b35066e8ceac6446fac19cd8ba77671d1848",
   "wheel_sha256": "021920395fa6e95e7d3fe75631d0f8c93083c90f5c1ae3f4a4d46a93d940cbcc",
   "transformers_version": "5.2.0",
-  "patch_sha256": "f67431d87f180c54440d647b69b7403738a07d89f8c76afa805529301626b489",
+  "patch_sha256": "3d4ef636006bb21198675d893cf56cc52914a131aeea9669a848ae19eaba5281",
   "source_files_sha256": {
     "atom/model_ops/attention_gdn.py": "445af0bdfb84603faee2ec892836b56a8a2686608628db152de89d793c099cc9",
     "atom/model_ops/fla_ops/gdn_flydsl.py": "bdd7df6992d1b7541ccc769dca8ab0c156844276df6383566c85bd6b9eab7b1b",
@@ -34,7 +34,7 @@
     "atom/model_ops/moe.py": "583c6de161d380732c9526e6da49d70d7768373d70f87b733f7fcfa7396b39ea",
     "atom/model_ops/qwen38_moe_dispatch.py": "be07ed0431ccd91c3927206023b0a70a5be0863327cdd8979797471c16e649b6",
     "aiter/ops/flydsl/fused_moe_gfx942.py": "2620dbfeebca8a250c7a2a5c006502c5b00678186477879d1f93e67c1148c432",
-    "atom/model_ops/fla_ops/chunk_o.py": "8b0a3cdf328cdc05bb7d110f90353374c0c16bb1f23542ceee9238448ba50b54"
+    "atom/model_ops/fla_ops/chunk_o.py": "edade44e5a4b8a05679d6379fe0812253c52851b2d736a1623a9ae8186f29d1c"
   },
   "aiter_version": "0.1.29+rocm7.2.0.git97d2389",
   "aiter_wheel_sha256": "738225cdcb034addb8f571cbd3b4e1187128c8bfc88f8abd597f5e37de953c01"

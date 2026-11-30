@@ -641,7 +641,7 @@ diff --git a/aiter/ops/flydsl/fused_moe_gfx942.py b/aiter/ops/flydsl/fused_moe_g
 diff --git a/atom/model_ops/fla_ops/chunk_o.py b/atom/model_ops/fla_ops/chunk_o.py
 --- a/atom/model_ops/fla_ops/chunk_o.py
 +++ b/atom/model_ops/fla_ops/chunk_o.py
-@@ -228,7 +228,24 @@
+@@ -228,7 +228,21 @@
      def grid(meta):
          return (triton.cdiv(V, meta["BV"]), NT, B * H)
  
@@ -650,12 +650,9 @@ diff --git a/atom/model_ops/fla_ops/chunk_o.py b/atom/model_ops/fla_ops/chunk_o.
 +    launch = {}
 +    if head_major_vk and NT >= 480 and (Hg, H, K, V, BT) == (8, 24, 128, 128, 64):
 +        from atom.plugin.prepare import is_rtpllm
++        from atom.utils import is_mi308x
 +
-+        if (
-+            is_rtpllm()
-+            and torch.version.hip
-+            and torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0] == "gfx942"
-+        ):
++        if is_rtpllm() and is_mi308x(q.device):
 +            # The warm-up shape underestimates the BK/BV tiling cost for long prefills.
 +            # Call the same JIT kernel with the measured tile and its two heuristic flags.
 +            kernel = chunk_fwd_kernel_o.fn.fn
@@ -667,7 +664,7 @@ diff --git a/atom/model_ops/fla_ops/chunk_o.py b/atom/model_ops/fla_ops/chunk_o.
          q,
          k,
          v,
-@@ -246,5 +263,6 @@
+@@ -246,5 +260,6 @@
          BT=BT,
          HEAD_MAJOR_VK=head_major_vk,
          USE_EXP2=head_major_vk,

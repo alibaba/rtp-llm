@@ -1,24 +1,23 @@
 --- a/atom/models/qwen4_exp.py
 +++ b/atom/models/qwen4_exp.py
-@@ -718,6 +718,17 @@
+@@ -718,6 +718,16 @@
          self.pad = self.chunk * tp_size - num_tokens
          self.start = tp_rank * self.chunk
          self.group = get_tp_group()
 +        self._direct_comm = None
 +        if tp_size == 2 and torch.version.hip and not torch.compiler.is_compiling():
 +            from atom.plugin.prepare import is_rtpllm
++            from atom.utils import is_mi308x
 +
-+            if is_rtpllm() and torch.cuda.get_device_properties(
-+                torch.cuda.current_device()
-+            ).gcnArchName.split(":")[0] == "gfx942":
-+                comm = getattr(self.group.device_communicator, "pynccl_comm", None)
++            if is_rtpllm() and is_mi308x(torch.device("cuda", torch.cuda.current_device())):
++                comm = getattr(getattr(self.group, "device_communicator", None), "pynccl_comm", None)
 +                if comm is not None and not comm.disabled:
 +                    self._direct_comm = comm
 +
  
      def shard(self, x: torch.Tensor) -> torch.Tensor:
          """Replicated `[T, ...]` -> this rank's rows (a view unless padded).
-@@ -728,14 +739,22 @@
+@@ -728,14 +738,22 @@
  
      def gather(self, x: torch.Tensor) -> torch.Tensor:
          """This rank's rows -> all `[T, ...]` rows."""

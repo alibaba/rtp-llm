@@ -9,19 +9,23 @@
  import torch
  from aiter import QuantType, dtypes
  from aiter.dist.communication_op import tensor_model_parallel_all_reduce
-@@ -487,6 +489,11 @@
+@@ -487,6 +489,15 @@
      ) -> None:
          super().__init__()
          self.quantized_inputs = False
 +        self._try_joint_ba = False
 +        if torch.version.hip and os.getenv("RTP_LLM_ROCM_GDN_VERIFY_INPUT") == "1":
 +            from atom.plugin.prepare import is_rtpllm
-+            self._try_joint_ba = (is_rtpllm() and torch.cuda.is_available()
-+                                  and torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0] == "gfx942")
++            from atom.utils import is_mi308x
++
++            self._try_joint_ba = (
++                is_rtpllm() and torch.cuda.is_available()
++                and is_mi308x(torch.device("cuda", torch.cuda.current_device()))
++            )
          if quant_config is not None:
              qkv, z, b, a = (
                  quant_config.get_layer_quant_config(f"{prefix}.in_proj_{projection}")
-@@ -627,6 +634,15 @@
+@@ -627,6 +638,15 @@
              allow_aiter_flydsl=True,
          )
  
@@ -37,7 +41,7 @@
      def forward(
          self,
          hidden_states: torch.Tensor,
-@@ -637,6 +653,10 @@
+@@ -637,6 +657,10 @@
          num_tokens = hidden_states.shape[0]
          v_heads = self.num_v_heads // self.tp_size
          if self.quantized_inputs:
@@ -48,7 +52,7 @@
              qkvz = (
                  self.in_proj_qkvz(hidden_states)
                  if quantized is None
-@@ -645,7 +665,9 @@
+@@ -645,7 +669,9 @@
              mixed_qkv, z = qkvz.split(
                  [self.conv_dim // self.tp_size, self.value_dim // self.tp_size], dim=-1
              )
@@ -59,7 +63,7 @@
          else:
              projected = self.in_proj_qkvzba(hidden_states)
              mixed_qkv, z, b, a = projected.split(
-@@ -854,6 +876,9 @@
+@@ -854,6 +880,9 @@
          # `Qwen4ExpModel._sequence_parallel`) the consumer quantizes the
          # gathered rows itself, as the unsharded path does at that size.
          quant_dtype = None if sp is not None else self._attn_input_quant_dtype()
