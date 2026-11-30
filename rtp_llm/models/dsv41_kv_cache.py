@@ -170,6 +170,7 @@ def configure_v41_kv_cache(model_config, kv_cache_config=None):
         from rtp_llm.models_py.modules.dsv41.ppu.native_protocol import (
             native_cache_key_hash_seed,
         )
+        from rtp_llm.models_py.modules.dsv41.ppu.replay_policy import SharedPrefillPolicy
 
         # PPU logical/planar bytes and NV token-interleaved bytes cannot share keys.
         identity = dict(
@@ -180,3 +181,7 @@ def configure_v41_kv_cache(model_config, kv_cache_config=None):
             ),
         )
         model_config.cache_key_hash_seed = native_cache_key_hash_seed(identity)
+        if bounded:
+            model_config.cache_min_replay_tokens = SharedPrefillPolicy.from_config(
+                identity
+            ).keep_tokens

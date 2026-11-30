@@ -347,23 +347,27 @@ class _SplitCases:
                 self.assertTrue(torch.equal(residual, original))
                 self.assertEqual(receipt.events[0], ("swa", rows))
                 self.assertTrue(receipt.swa_stage["retain_prefix_tail"])
+                replay_start = PREFIX + rows - 140
+                self.assertEqual(int(receipt.reads[0][0]), replay_start)
+                self.assertEqual(int(receipt.reads[0][-1]), PREFIX + rows - 1)
+                workspace = state.shared["prefill_kv_workspace"][2]
+                indices, lengths = workspace.index_plan
+                sbase = int(workspace.row_meta[0, 2])
+                first_query = 0 if split else rows - 140
+                self.assertEqual(int(lengths[first_query]), 2)
+                self.assertEqual(int(indices[first_query, 0, 1]), sbase)
+                self.assertEqual(int(lengths[-1]), 129)
+                self.assertTrue(torch.equal(indices[-1, 0, 1:129], torch.arange(
+                    sbase + 12, sbase + 140, device=indices.device, dtype=indices.dtype,
+                )))
+                if not split:
+                    self.assertEqual(int(lengths[first_query - 1]), 1)
                 names = [name for name, _ in receipt.events]
                 if split:
                     for tag in ("global_kv_2", "indexer_kv", "csa_state"):
                         self.assertLess(names.index(tag), names.index("callback"))
                     self.assertLess(names.index("callback"), names.index("select"))
                     self.assertEqual(receipt.events[names.index("select")], ("select", 140))
-                    # L20 still reads the complete current SWA lookback, before
-                    # later layers adopt the retained-only replay start.
-                    self.assertEqual(int(receipt.reads[0][0]), PREFIX + rows - 140 - 127)
-                    self.assertEqual(int(receipt.reads[0][-1]), PREFIX + rows - 1)
-                    workspace = state.shared["prefill_kv_workspace"][2]
-                    indices, lengths = workspace.index_plan
-                    self.assertTrue(bool((lengths == 129).all()), "one global +128 current SWA keys")
-                    sbase = int(workspace.row_meta[0, 2])
-                    self.assertTrue(torch.equal(indices[0, 0, 1:129], torch.arange(
-                        sbase, sbase + 128, device=indices.device, dtype=indices.dtype,
-                    )))
                 result = {"output": output, "attn_pre": block.attn_hc.state.pre_mix,
                           "attn_post": block.attn_hc.state.post_mix, "attn_comb": block.attn_hc.state.residual_mix,
                           "ffn_pre": block.ffn_hc.state.pre_mix, "ffn_post": block.ffn_hc.state.post_mix,

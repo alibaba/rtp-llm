@@ -1824,8 +1824,6 @@ class SharedPPUAttention(PPUAttentionProjections):
             qr = None
             compact_after_producer()
             cp = state.context
-            # L20 reads exact SWA from the full writes above. The bounded SWA
-            # start from the compact context is for the subsequent layers.
             (positions, requests, cu, valid), context = _attention_rows_and_context(self, state, cp)
             frequency_table = self.runtime.freqs_for(self.layer_id)
             sg_rope_positions = (
@@ -1842,6 +1840,14 @@ class SharedPPUAttention(PPUAttentionProjections):
             compact_cp8 = True
             shape = x.shape
             route.update(rows=x.shape[0], producer_rows=route["rows"])
+        if state.prefill and self.layer_id == 20 and state.plan is not None:
+            # Keep the source writes in the full layout. Only L20's SWA read
+            # uses the replay floor, even if the query rows compact at L21.
+            starts = cp_swa_replay_starts(state.plan.context)
+            swa_starts = {
+                rid: state.query_prefixes[rid] + start
+                for rid, start in enumerate(starts)
+            }
         if self.compress_ratio and (not use_cp_workspace or self.is_index_source):
             cache.prepare_source(self.kv_source_layer_id)
         request_slices = None

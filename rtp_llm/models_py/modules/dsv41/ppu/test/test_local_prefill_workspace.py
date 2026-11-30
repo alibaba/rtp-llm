@@ -138,6 +138,14 @@ class _WorkspaceCases:
             fixture.compare(self, layer=20, cp=compact, starts={0: 22, 1: 67})
 
     @torch.inference_mode()
+    def test_l20_queries_before_replay_keep_only_compressed_kv(self):
+        with patch.dict(os.environ, {ENV: "1"}):
+            fixture = _WorkspaceFixture(self.device, queries=([17, 18],), ratio=1)
+            layout = NS(cp_size=1, chunk_lengths_per_req=fixture.chunks)
+            _, _, lengths = fixture.compare(self, layer=20, cp=layout, starts={0: 22})
+            self.assertEqual(lengths.tolist(), [3, 3])
+
+    @torch.inference_mode()
     def test_full_to_compact_rebuilds_even_without_explicit_shared_clear(self):
         with patch.dict(os.environ, {ENV: "1"}):
             fixture = _WorkspaceFixture(self.device, prefixes=(17,), lengths=(9,))

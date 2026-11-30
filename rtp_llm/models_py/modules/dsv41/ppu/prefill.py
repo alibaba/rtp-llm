@@ -93,8 +93,8 @@ def _build_reference_workspace(
     Unlike L1's ``build_sparse_workspace`` (whose SWA tail assumes the query
     rows are the request's last window — the decode/chunk-tail shape), this
     builder materializes every SWA position any query row can see:
-    ``[max(0, min_pos - (window - 1)), max_pos + 1]``, plus the request's
-    global compressed entries. Per token the combined index row is
+    ``[max(0, replay_start, min_pos - (window - 1)), max_pos + 1)``, plus
+    the request's global compressed entries. Per token the combined index row is
     ``[top-k global entries | SWA window | -1 padding]`` with the row's
     written-entry count in ``lengths`` — the flash_mla sparse layout.
     """
@@ -138,18 +138,20 @@ def _build_reference_workspace(
         max_pos = int(max(int(positions[row]) for row in row_indices))
         replay_start = int((swa_starts or {}).get(rid, 0))
         swa_first = max(0, replay_start, min_pos - (window - 1))
-        swa_positions = torch.arange(
-            swa_first, max_pos + 1, dtype=torch.int64, device=device
-        )
-        packed_swa = cache.read_swa(layer_id, rid, swa_positions)
+        swa_count = max(0, max_pos + 1 - swa_first)
         swa_decoded = torch.empty(
-            (packed_swa.shape[0], geometry.head_dim),
+            (swa_count, geometry.head_dim),
             dtype=torch.bfloat16,
             device=device,
         )
-        ops.decode_kv(
-            packed_swa, pool_tag="swa_kv", descriptor=swa_desc, out=swa_decoded
-        )
+        if swa_count:
+            swa_positions = torch.arange(
+                swa_first, max_pos + 1, dtype=torch.int64, device=device
+            )
+            packed_swa = cache.read_swa(layer_id, rid, swa_positions)
+            ops.decode_kv(
+                packed_swa, pool_tag="swa_kv", descriptor=swa_desc, out=swa_decoded
+            )
         sbase = row_total
         row_total += swa_decoded.shape[0]
         kv_rows.append(swa_decoded)
