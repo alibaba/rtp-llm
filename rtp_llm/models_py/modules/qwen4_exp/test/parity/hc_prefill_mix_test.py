@@ -32,6 +32,7 @@ class HcPrefillMixTest(unittest.TestCase):
 
     def test_fp8_large_prefill_retains_quantizer_and_consumer_boundaries(self):
         weight, scale = scaled_fp8_per_tensor_quant(self.random(10240, 320))
+        scale = scale.clone()
         for rows in (8192, 16384):
             mix = self.random(rows, 320)
             normed = torch.randn(rows, 10240, device="cuda", dtype=torch.bfloat16)
@@ -53,6 +54,7 @@ class HcPrefillMixTest(unittest.TestCase):
         mix = self.random(rows, 320)
         normed = torch.randn(rows, 10240, device="cuda", dtype=torch.bfloat16)
         weight, scale = scaled_fp8_per_tensor_quant(self.random(10240, 320))
+        scale = scale.clone()
         hc_up_mix(mix, weight, normed, scale)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -79,8 +81,11 @@ class HcPrefillMixTest(unittest.TestCase):
     def test_model_fp8_composition_is_exact_and_decode_falls_back(self):
         gamma = self.random(10240)
         down, sd = scaled_fp8_per_tensor_quant(self.random(320, 10240))
+        sd = sd.clone()
         up, su = scaled_fp8_per_tensor_quant(self.random(10240, 320))
+        su = su.clone()
         inject, si = scaled_fp8_per_tensor_quant(self.random(4, 10240))
+        si = si.clone()
         weights = (gamma, down, up, inject)
         kwargs = dict(
             hc_mult=4, norm_eps=1e-6, weight_scales=(sd, su, si), role="PREFILL"

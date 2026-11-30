@@ -4363,9 +4363,10 @@ TEST_P(MtpExecutorPositionTest, DraftModelDecodeExpandsTargetVerifyPositionIds) 
     components.executor->setDraftModel(std::move(components.fake_draft_model));
     components.executor->setFastTopKSampler(std::move(components.fake_fast_topk_sampler));
 
+    auto*                         target_model = components.fake_target_model.get();
     std::optional<GptModelInputs> geometry;
     if (prepare_geometry) {
-        components.fake_target_model->enableSpeculativeTargetCommit();
+        target_model->enableSpeculativeTargetCommit();
         components.executor->setTargetModel(std::move(components.fake_target_model));
         components.executor->target_commit_runner_.emplace(cuda_graph::graphGetStreamFromPool(false));
         geometry = components.executor->launchTargetVerifyPrepareAsync(model_input, batch_size);
@@ -4399,14 +4400,15 @@ TEST_P(MtpExecutorPositionTest, DraftModelDecodeExpandsTargetVerifyPositionIds) 
     // Multimodal decode retains a B-row mask; target verification consumes
     // B * (gamma + 1) generated text rows and must not reuse that mask.
     model_input.text_tokens_mask = torch::ones({(int64_t)batch_size}, torch::kInt32);
-    components.fake_target_model->setInputs({model_input});
-    components.fake_target_model->setOutputs(
-        {createRandomGptModelOutputs(batch_size * (propose_step + 1), vocab_size, 2)});
-    components.fake_target_model->forward_hook = [](GptModelInputs& inputs) {
+    target_model->setInputs({model_input});
+    target_model->setOutputs({createRandomGptModelOutputs(batch_size * (propose_step + 1), vocab_size, 2)});
+    target_model->forward_hook = [](GptModelInputs& inputs) {
         EXPECT_TRUE(inputs.is_target_verify);
         EXPECT_FALSE(inputs.text_tokens_mask.defined());
     };
-    components.executor->setTargetModel(std::move(components.fake_target_model));
+    if (!prepare_geometry) {
+        components.executor->setTargetModel(std::move(components.fake_target_model));
+    }
     components.executor->runTargetVerifyForward(model_input, stream_groups);
 }
 
@@ -4961,7 +4963,9 @@ TEST_F(MtpExecutorTest, OutputPublicationWaitsForTargetCommitVerdict) {
         // broken-promise exception wakes the worker instead of hanging cleanup.
         std::promise<absl::Status> verdict;
         auto                       completion = verdict.get_future().share();
-        ASSERT_TRUE(components.executor->dispatchDecodeAsync(groups, accepted, draft, ready, {next}, completion).ok());
+        ASSERT_TRUE(
+            components.executor->dispatchDecodeAsync(groups, accepted, draft, ready, {next}, MtpTargetLogprobs{}, completion)
+                .ok());
         EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
         EXPECT_FALSE(stream->hasError());
         EXPECT_EQ(stream->getCompleteTokenIds()->completeTokenIdsVec(0), (std::vector<int>{0, 1}));
@@ -5355,7 +5359,7 @@ TEST_F(MtpExecutorTest, testErroredSpecLogitsStreamDoesNotAbortExecutor) {
 TEST_F(MtpExecutorTest, ProactiveMtpKvGrowthExpandsDeviceTablesIgnoringStaleSnapshots) {
     auto cache_config = test::makeSimpleHybridMhaCacheConfig(
         /*layer_num=*/4, /*block_num=*/128, /*tokens_per_block=*/16, DataType::TYPE_FP16);
-    cache_config.linear_step                 = 1;
+    cache_config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
     cache_config.enable_linear_cache_reclaim = false;
     auto draft_config = test::makeSingleLayerCacheConfig(
         test::makeMhaSpec("full1", 16, DataType::TYPE_FP16, 1, 16), CacheGroupType::FULL, 128);

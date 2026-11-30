@@ -170,6 +170,7 @@ def prepare_tp2_p2p_allgather(parallelism_config: ParallelismConfig) -> None:
     if (
         _tp2_p2p_allgather is not None
         or parallelism_config.tp_size != 2
+        or not _initialized
         or not torch.distributed.is_initialized()
         or not _tp_group_is_single_node(parallelism_config)
     ):
@@ -917,6 +918,22 @@ def destroy_distributed_environment():
 
         destroy_user_buffers_communicator()
     _get_all_reduce_module().destroy_all_reduce()
+    try:
+        from rtp_llm.models_py.modules.qwen4_exp.moe.moe_tp_reduce import (
+            destroy_moe_communicators,
+        )
+
+        destroy_moe_communicators()
+    except ImportError:
+        pass
+    try:
+        from rtp_llm.models_py.distributed.flashinfer_all_reduce import (
+            destroy_flashinfer_allreduce,
+        )
+
+        destroy_flashinfer_allreduce()
+    except ImportError:
+        pass
 
     try:
         import librtp_compute_ops

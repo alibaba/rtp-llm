@@ -23,6 +23,7 @@ def install_target_graph_all_reduce(
 ):
     """Include the actual routed finalizer, even when shared FFN is unsharded."""
     from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
+        PureTpRouterBase,
         PureTpRouterNvfp4Cutlass,
     )
 
@@ -39,6 +40,10 @@ def install_target_graph_all_reduce(
     router = getattr(getattr(mlp, "fused_moe", None), "router", None)
     if type(router) is PureTpRouterNvfp4Cutlass:
         router.tp_all_reduce = dispatch
+    elif hopper_communicator is not None and isinstance(router, PureTpRouterBase):
+        router.tp_all_reduce = partial(
+            all_reduce_standalone, hopper_communicator=hopper_communicator
+        )
 
 
 class Qwen4TargetReduce:

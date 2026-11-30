@@ -141,7 +141,14 @@ class PrefillTritonRecompileRegressionTest(unittest.TestCase):
                 scores, lengths, compress_ratio=4, token_budget=2048
             )
             self.assertIsNotNone(actual)
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            # Native SM90 TopK leaves complete-block order unspecified; tail order is fixed.
+            torch.testing.assert_close(
+                actual[:, :2048].sort(dim=-1).values,
+                expected[:, :2048].sort(dim=-1).values,
+                atol=0,
+                rtol=0,
+            )
+            torch.testing.assert_close(actual[:, 2048:], expected[:, 2048:], atol=0, rtol=0)
 
         # Stay below the radix path while crossing two power-of-two tiles and
         # the 512-block TopK cap. Warm both integer alignment classes.
@@ -198,7 +205,7 @@ class PrefillTritonRecompileRegressionTest(unittest.TestCase):
                 torch.testing.assert_close(a, e, atol=0, rtol=0)
 
         self.assert_reuses_variants(
-            moe_align_triton, run, (7, 8, 17, 24), (9, 11, 12, 18, 19, 21, 23, 25)
+            moe_align_triton, run, (7, 8, 9, 17, 24), (11, 12, 18, 19, 21, 23, 25)
         )
 
     def test_small_l2norm_reuses_row_counts(self):

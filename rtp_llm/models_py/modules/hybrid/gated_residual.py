@@ -9,6 +9,39 @@ from rtp_llm.models_py.modules.base.common.fp8_linear import (
     dense_projection,
     make_projection,
 )
+from rtp_llm.models_py.utils.device_capability import cached_device_capability
+
+try:
+    from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
+        DeferredTp2Sublayer,
+    )
+except ImportError:
+    DeferredTp2Sublayer = ()
+
+try:
+    from rtp_llm.models_py.triton_kernels.common import (
+        gated_residual_sm90_up_mix_triton as _hc_sm90_up_mix,
+    )
+    from rtp_llm.models_py.triton_kernels.gated_residual import (
+        down as _hc_down,
+        inject as _hc_inject,
+        mix as _hc_mix,
+        norm as _hc_norm,
+        prefill_inject_norm as _hc_prefill_inject_norm,
+        prefill_up_mix as _hc_prefill_up_mix,
+        splitk_inject as _hc_splitk_inject,
+        up_mix as _hc_up_mix,
+    )
+except ImportError:
+    _hc_down = None
+    _hc_inject = None
+    _hc_mix = None
+    _hc_norm = None
+    _hc_prefill_inject_norm = None
+    _hc_prefill_up_mix = None
+    _hc_sm90_up_mix = None
+    _hc_splitk_inject = None
+    _hc_up_mix = None
 
 
 def grouped_rms_norm(
@@ -23,12 +56,8 @@ def grouped_rms_norm(
     and cost bit-exactness. So these norms deliberately do NOT take the loader's
     ``plus_one``, unlike the rest of the repo's RMSNorms.
     """
-    if x.is_cuda and torch.version.hip is None:
-        from rtp_llm.models_py.triton_kernels.gated_residual.norm import (
-            try_grouped_rms_norm,
-        )
-
-        result = try_grouped_rms_norm(x, gamma, group_size, eps)
+    if _hc_norm is not None and x.is_cuda and torch.version.hip is None:
+        result = _hc_norm.try_grouped_rms_norm(x, gamma, group_size, eps)
         if result is not None:
             return result
     out = x.float().unflatten(-1, (x.shape[-1] // group_size, group_size))
@@ -46,24 +75,17 @@ def inject_into_residual(
     ``hyper_input`` is ``[..., hc_mult * hidden]``, ``sublayer_out`` is
     ``[..., hidden]`` and ``inject_weights`` is ``[..., hc_mult]``.
     """
-    if not isinstance(sublayer_out, torch.Tensor):
-        from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
-            DeferredTp2Sublayer,
+    if not isinstance(sublayer_out, torch.Tensor) and isinstance(
+        sublayer_out, DeferredTp2Sublayer
+    ):
+        fused = sublayer_out.workspace.try_inject_only(
+            hyper_input, sublayer_out, inject_weights
         )
-
-        if isinstance(sublayer_out, DeferredTp2Sublayer):
-            fused = sublayer_out.workspace.try_inject_only(
-                hyper_input, sublayer_out, inject_weights
-            )
-            if fused is not None:
-                return fused
-            sublayer_out = sublayer_out.materialize()
-    if hyper_input.is_cuda and torch.version.hip is None:
-        from rtp_llm.models_py.triton_kernels.gated_residual.inject import (
-            try_fused_inject,
-        )
-
-        result = try_fused_inject(hyper_input, sublayer_out, inject_weights)
+        if fused is not None:
+            return fused
+        sublayer_out = sublayer_out.materialize()
+    if _hc_inject is not None and hyper_input.is_cuda and torch.version.hip is None:
+        result = _hc_inject.try_fused_inject(hyper_input, sublayer_out, inject_weights)
         if result is not None:
             return result
     injection = sublayer_out.unsqueeze(-2) * inject_weights.unsqueeze(-1)
@@ -139,7 +161,7 @@ class GatedResidual(nn.Module):
             and mix_up.dtype == torch.float8_e4m3fn
             and mix_up.is_cuda
             and torch.version.hip is None
-            and torch.cuda.get_device_capability(mix_up.device) == (9, 0)
+            and cached_device_capability(mix_up.device) == (9, 0)
         ):
             # Prepare before graph capture; preserve the original FP8 weight.
             self.bf16_fp8_up = (
@@ -182,7 +204,7 @@ class GatedResidual(nn.Module):
             and tuple(mix_down.shape) == (320, 10240)
             and mix_down.is_cuda
             and torch.version.hip is None
-            and torch.cuda.get_device_capability(mix_down.device) == (9, 0)
+            and cached_device_capability(mix_down.device) == (9, 0)
         ):
             inject_bf16 = (
                 self.inject_projection.compute_weight
@@ -275,41 +297,38 @@ class GatedResidual(nn.Module):
             and tuple(self.down_projection.weight.shape) == (320, 10240)
         )
         rows = hyper_input.numel() // self.hc_hidden_size
-        if not isinstance(sublayer_out, torch.Tensor):
-            from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
-                DeferredTp2Sublayer,
+        if not isinstance(sublayer_out, torch.Tensor) and isinstance(
+            sublayer_out, DeferredTp2Sublayer
+        ):
+            bf16_only = (
+                self.down_projection is None
+                and self.merged_down_inject is not None
             )
-
-            if isinstance(sublayer_out, DeferredTp2Sublayer):
-                bf16_only = (
-                    self.down_projection is None
-                    and self.merged_down_inject is not None
+            if (fp8_down or bf16_only) and not (
+                self._forward_pre_hooks
+                or self._forward_hooks
+                or module_hooks._global_forward_pre_hooks
+                or module_hooks._global_forward_hooks
+            ):
+                collect_scale = (
+                    fp8_down
+                    and rows <= 32768
+                    and not self._use_bf16_down_inject(hyper_input)
                 )
-                if (fp8_down or bf16_only) and not (
-                    self._forward_pre_hooks
-                    or self._forward_hooks
-                    or module_hooks._global_forward_pre_hooks
-                    or module_hooks._global_forward_hooks
-                ):
-                    collect_scale = (
-                        fp8_down
-                        and rows <= 32768
-                        and not self._use_bf16_down_inject(hyper_input)
+                fused = sublayer_out.workspace.try_inject_grouped_norm(
+                    hyper_input,
+                    sublayer_out,
+                    inject_weights,
+                    self.norm_gamma,
+                    self.norm_eps,
+                    collect_scale=collect_scale,
+                )
+                if fused is not None:
+                    residual, normed, scale = fused
+                    return self._forward_normed(
+                        residual, normed, down_input_scale=scale
                     )
-                    fused = sublayer_out.workspace.try_inject_grouped_norm(
-                        hyper_input,
-                        sublayer_out,
-                        inject_weights,
-                        self.norm_gamma,
-                        self.norm_eps,
-                        collect_scale=collect_scale,
-                    )
-                    if fused is not None:
-                        residual, normed, scale = fused
-                        return self._forward_normed(
-                            residual, normed, down_input_scale=scale
-                        )
-                sublayer_out = sublayer_out.materialize()
+            sublayer_out = sublayer_out.materialize()
         bf16_candidate = (
             (
                 (self.hc_hidden_size == 10240 and 4096 <= rows <= 32768)
@@ -320,17 +339,17 @@ class GatedResidual(nn.Module):
             )
             and hyper_input.is_cuda
             and torch.version.hip is None
-            and torch.cuda.get_device_capability(hyper_input.device) == (9, 0)
+            and cached_device_capability(hyper_input.device) == (9, 0)
         )
-        if not self._has_forward_hooks() and (fp8_down or bf16_candidate):
-            from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (
-                try_inject_grouped_norm,
-            )
-
+        if (
+            _hc_prefill_inject_norm is not None
+            and not self._has_forward_hooks()
+            and (fp8_down or bf16_candidate)
+        ):
             collect_scale = (
                 fp8_down and rows <= 32768 and not self._use_bf16_down_inject(hyper_input)
             )
-            fused = try_inject_grouped_norm(
+            fused = _hc_prefill_inject_norm.try_inject_grouped_norm(
                 hyper_input,
                 sublayer_out,
                 inject_weights,
@@ -354,17 +373,14 @@ class GatedResidual(nn.Module):
         # Wide BF16 inputs use separate projections to preserve the model's
         # down/inject rounding.
         if (
-            merged is not None
+            _hc_down is not None
+            and merged is not None
             and normed.is_contiguous()
             and normed.dtype == merged.dtype
             and normed.device == merged.device
             and (1 <= rows <= 32 or bf16_fp8_candidate)
         ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.down import (
-                down_inject_epilogue,
-            )
-
-            mix, inject_weights = down_inject_epilogue(
+            mix, inject_weights = _hc_down.down_inject_epilogue(
                 F.linear(normed, merged), self.mix_down.shape[0], self.hc_mult
             )
         else:
@@ -374,33 +390,28 @@ class GatedResidual(nn.Module):
                 else self.down_projection(normed, input_scale=down_input_scale)
             )
             fused = None
-            if (
-                self.inject_projection is not None
-                and self.inject_projection.compute_weight is not None
-            ):
-                from rtp_llm.models_py.triton_kernels.gated_residual.splitk_inject import (
-                    try_splitk_down_inject,
-                )
-
-                fused = try_splitk_down_inject(
-                    normed, self.inject_projection.compute_weight, down
+            inject_weight = (
+                self.inject_projection.compute_weight
+                if self.inject_projection is not None
+                else self.inject
+            )
+            if _hc_splitk_inject is not None and inject_weight is not None:
+                fused = _hc_splitk_inject.try_splitk_down_inject(
+                    normed, inject_weight, down
                 )
             if (
                 fused is None
+                and _hc_down is not None
                 and self.hc_mult == 4
                 and down.is_cuda
                 and torch.version.hip is None
             ):
-                from rtp_llm.models_py.triton_kernels.gated_residual.down import (
-                    separate_down_inject_epilogue,
-                )
-
                 injection = (
                     dense_projection(normed, self.inject, self.inject_projection)
                     if self.inject is not None
                     else None
                 )
-                fused = separate_down_inject_epilogue(down, injection)
+                fused = _hc_down.separate_down_inject_epilogue(down, injection)
             if fused is None:
                 mix = F.silu(down / self.hc_mult)
             else:
@@ -413,38 +424,35 @@ class GatedResidual(nn.Module):
             and mix.dtype == torch.bfloat16
             and mix.device == bf16_up.device
         )
-        if use_bf16_up and mix.is_cuda and torch.version.hip is None:
-            from rtp_llm.models_py.triton_kernels.common.gated_residual_sm90_up_mix_triton import (
-                try_sm90_bf16_up_mix,
-            )
-
-            mixed = try_sm90_bf16_up_mix(
+        if (
+            _hc_sm90_up_mix is not None
+            and use_bf16_up
+            and mix.is_cuda
+            and torch.version.hip is None
+        ):
+            mixed = _hc_sm90_up_mix.try_sm90_bf16_up_mix(
                 mix, bf16_up, normed, self.hc_mult, allow_unfused=True
             )
         if (
             mixed is None
+            and _hc_up_mix is not None
             and not use_bf16_up
             and up is not None
             and up.bias is None
             and up.role in ("DECODE", "PDFUSION")
         ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.up_mix import (
-                try_fp8_up_mix,
+            mixed = _hc_up_mix.try_fp8_up_mix(
+                mix, up.weight, up.scale, normed, self.hc_mult
             )
-
-            mixed = try_fp8_up_mix(mix, up.weight, up.scale, normed, self.hc_mult)
         if (
             mixed is None
+            and _hc_prefill_up_mix is not None
             and not use_bf16_up
             and up is not None
             and up.bias is None
             and up.role in ("PREFILL", "DECODE", "PDFUSION")
         ):
-            from rtp_llm.models_py.triton_kernels.gated_residual.prefill_up_mix import (
-                try_fp8_prefill_up_mix,
-            )
-
-            mixed = try_fp8_prefill_up_mix(
+            mixed = _hc_prefill_up_mix.try_fp8_prefill_up_mix(
                 mix, up.weight, up.scale, normed, self.hc_mult
             )
         if mixed is None:
@@ -453,12 +461,8 @@ class GatedResidual(nn.Module):
                 if use_bf16_up
                 else dense_projection(mix, self.mix_up, self.up_projection)
             )
-            if normed.is_cuda and torch.version.hip is None:
-                from rtp_llm.models_py.triton_kernels.gated_residual.mix import (
-                    try_fused_mix_reduce,
-                )
-
-                mixed = try_fused_mix_reduce(mix_logits, normed, self.hc_mult)
+            if _hc_mix is not None and normed.is_cuda and torch.version.hip is None:
+                mixed = _hc_mix.try_fused_mix_reduce(mix_logits, normed, self.hc_mult)
             if mixed is None:
                 branches = (self.hc_mult, self.hidden_size)
                 mix = torch.sigmoid(mix_logits)

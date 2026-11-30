@@ -950,7 +950,9 @@ def _build_step_writer_geometry(
     window neither form can serve keeps the legacy per-call writer (the
     bundle is not paid for nothing).
     """
-    if qsa_strict_validation_enabled():
+    if qsa_strict_validation_enabled() or bool(
+        getattr(context.main_inputs, "is_s_padded", False)
+    ):
         return None
     from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
         build_indexer_writer_geometry,
@@ -1248,7 +1250,11 @@ def build_incremental_step_plan(
         is True
     )
     try:
-        if target_mrope and any(length % ratio for length in lengths):
+        if (
+            target_mrope
+            and context.position_state_cache is None
+            and any(length % ratio for length in lengths)
+        ):
             # Ratio-aligned requests have no unfinished tail to validate, so
             # only steps with at least one ragged request pay for the check.
             position_rows = position_ids.reshape(token_count, index_factor)
@@ -1278,29 +1284,35 @@ def build_incremental_step_plan(
                     "a consecutive equal-axis text tail ending at the maximum "
                     "position",
                 )
-        current_cos, current_sin = build_qsa_rope(
-            position_ids,
-            rope_config,
-            token_count=token_count,
-            dtype=torch.bfloat16,
-            device=device,
-            # Like cold draft prefill, the prefix-hit draft consumes the
-            # shifted positions from the engine, independently of KV slots.
-            logical_positions=(
-                None if target_mrope or draft_prefix_reuse else logical_positions
-            ),
-            # Text-shaped transports (Base style, or MRoPE whose rows the
-            # logical-positions check inside build_qsa_rope proves
-            # equal-axis) engage the fused text kernel through the shared
-            # cached inv_freq tables; target MRoPE proves its rows on the
-            # host when the transport is host-resident, and multimodal or
-            # device-resident rows keep the eager builder.
-            inv_freq=None if target_mrope else cached_inv_freq(rope_config, device),
-        )
     except ValueError as error:
         raise RuntimeError(
             f"qwen4_exp QSA draft incremental prefill {error}"
         ) from error
+
+    draft_shifted_base = draft_prefix_reuse and is_qsa_rope_style(rope_config, "Base")
+    current_cos, current_sin = build_qsa_rope(
+        position_ids,
+        rope_config,
+        token_count=token_count,
+        dtype=torch.bfloat16,
+        device=device,
+        # Like cold draft prefill, a Base-RoPE prefix-hit draft consumes the
+        # shifted positions from the engine, independently of KV slots.
+        logical_positions=(
+            None
+            if target_mrope
+            or draft_shifted_base
+            or context.position_state_cache is not None
+            else logical_positions
+        ),
+        # Text-shaped transports (Base style, or MRoPE whose rows the
+        # logical-positions check inside build_qsa_rope proves
+        # equal-axis) engage the fused text kernel through the shared
+        # cached inv_freq tables; target MRoPE proves its rows on the
+        # host when the transport is host-resident, and multimodal or
+        # device-resident rows keep the eager builder.
+        inv_freq=None if target_mrope else cached_inv_freq(rope_config, device),
+    )
 
     # Page sizes were read once above for the batched prep; the legacy
     # validation keeps its exact checks and messages.
@@ -1570,6 +1582,7 @@ def build_cold_step_plan(
         ratio == 4
         and state_tokens_per_block == kv_tokens_per_block
         and device.type == "cuda"
+        and not getattr(main_inputs, "is_s_padded", False)
     )
     if not defer_cu:
         check_cu_partition()
@@ -1590,6 +1603,7 @@ def build_cold_step_plan(
     mrope_tail_failed = False
     if (
         not context.is_mtp_draft
+        and context.position_state_cache is None
         and is_qsa_rope_style(rope_config, "Mrope")
         and any(seq_len % ratio for seq_len in lengths)
     ):

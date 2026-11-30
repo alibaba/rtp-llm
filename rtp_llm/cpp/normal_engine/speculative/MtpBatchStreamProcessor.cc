@@ -1342,9 +1342,57 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
     }
 
     const auto streams          = stream_groups.allStreams();
+    const auto position_factor  = static_cast<int64_t>(model_input_gatherer_config_.position_id_len_factor);
     const bool device_positions = std::any_of(streams.begin(), streams.end(), [](const auto& stream) {
-        return stream->hasMtpCacheSnapshot() || stream->hasPendingAsyncBookkeeping();
+        const auto state = stream->getMtpAsyncDeviceState();
+        return stream->hasMtpCacheSnapshot() || stream->hasPendingAsyncBookkeeping()
+               || (state.next_position_ids_gpu.defined() && state.next_position_ids_gpu.is_cuda());
     });
+    auto apply_decode_draft_positions = [&]() {
+        if (!device_positions || !model_input.combo_position_ids.defined()) {
+            return;
+        }
+        bool any_device_pos = false;
+        bool all_device_pos = position_factor > 0;
+        for (const auto& stream : streams) {
+            const auto state = stream->getMtpAsyncDeviceState();
+            const bool valid = state.next_position_ids_gpu.defined() && state.next_position_ids_gpu.is_cuda()
+                               && state.next_position_ids_gpu.numel() == position_factor;
+            any_device_pos |= valid;
+            all_device_pos &= valid;
+        }
+        if (!any_device_pos) {
+            expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
+            return;
+        }
+        RTP_LLM_CHECK_WITH_INFO(position_factor > 0
+                                    && model_input.combo_position_ids.numel()
+                                           == static_cast<int64_t>(batch_size) * position_factor,
+                                "MTP decode position shape mismatch: numel=%ld batch=%zu factor=%ld",
+                                model_input.combo_position_ids.numel(),
+                                batch_size,
+                                position_factor);
+        torch::Tensor fallback_positions;
+        if (!all_device_pos) {
+            expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
+            fallback_positions =
+                model_input.combo_position_ids.reshape({static_cast<int64_t>(batch_size), position_factor});
+        }
+        std::vector<torch::Tensor> positions;
+        positions.reserve(batch_size);
+        int64_t row = 0;
+        for (const auto& stream : streams) {
+            const auto state = stream->getMtpAsyncDeviceState();
+            if (state.next_position_ids_gpu.defined() && state.next_position_ids_gpu.is_cuda()
+                && state.next_position_ids_gpu.numel() == position_factor) {
+                positions.push_back(state.next_position_ids_gpu.reshape({1, position_factor}));
+            } else {
+                positions.push_back(fallback_positions.narrow(0, row, 1));
+            }
+            ++row;
+        }
+        model_input.combo_position_ids = torch::cat(positions, 0).reshape({-1});
+    };
     // Fast path: consume next-step propose tokens published by dispatchDecodeAsync.
     {
         const auto                 all_streams = stream_groups.allStreams();
@@ -1364,9 +1412,7 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
             model_input.sequence_lengths = committedLenToDraftDecodePosition(committed_len, host_holder);
             model_input.prefix_lengths   = model_input.sequence_lengths;
             model_input.input_lengths    = toCudaInt32(model_input.input_lengths, host_holder);
-            if (device_positions) {
-                expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
-            }
+            apply_decode_draft_positions();
             return;
         }
     }
@@ -1404,9 +1450,7 @@ void MtpBatchStreamProcessor::prepareDecodeDraftModelInput(const StreamGroups& s
         model_input.prefix_lengths    = model_input.sequence_lengths;
         model_input.input_lengths     = toCudaInt32(model_input.input_lengths, host_holder);
         model_input.lm_output_indexes = makeCudaInt32Range(batch_size);
-        if (device_positions) {
-            expandTargetVerifyPositionIds(stream_groups, model_input, model_input.prefix_lengths, 1);
-        }
+        apply_decode_draft_positions();
         return;
     }
 

@@ -435,7 +435,7 @@ class RaggedPathSlimTest(unittest.TestCase):
                 q,
                 SimpleNamespace(kv_cache_base=cache),
                 plan,
-                validate_selected=False,
+                trusted_selected=True,
                 output_gate=gate,
             )
             ungated = SparseGqaFmhaImpl._forward_ragged_paged(
@@ -443,7 +443,7 @@ class RaggedPathSlimTest(unittest.TestCase):
                 q,
                 SimpleNamespace(kv_cache_base=cache),
                 plan,
-                validate_selected=False,
+                trusted_selected=True,
             )
         self.assertEqual(tuple(fused.shape), (5, owner.q_width))
         expected = ungated * torch.sigmoid(gate)
@@ -456,7 +456,7 @@ class RaggedPathSlimTest(unittest.TestCase):
                     q,
                     SimpleNamespace(kv_cache_base=cache),
                     plan,
-                    validate_selected=False,
+                    trusted_selected=True,
                     output_gate=gate,
                 )
             )
@@ -517,7 +517,7 @@ class RaggedPathSlimTest(unittest.TestCase):
 
         def forward():
             return SparseGqaFmhaImpl._forward_ragged_paged(
-                owner, q, cache_view, plan, validate_selected=False, output_gate=gate
+                owner, q, cache_view, plan, trusted_selected=True, output_gate=gate
             )
 
         with patch.dict(os.environ, _PRODUCTION_ENV):

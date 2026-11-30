@@ -38,9 +38,11 @@ def make_layer(seed=28000, quantized_weights=False):
         key, key_scale = scaled_fp8_per_tensor_quant(
             torch.randn(10240, 2560, **kw) * 0.02
         )
+        key_scale = key_scale.clone()
         value, value_scale = scaled_fp8_per_tensor_quant(
             torch.randn(2560, 2560, **kw) * 0.05
         )
+        value_scale = value_scale.clone()
     else:
         key = (torch.randn(10240, 2560, device="cuda") * 0.02).to(torch.float8_e4m3fn)
         value = (torch.randn(2560, 2560, device="cuda") * 0.02).to(torch.float8_e4m3fn)

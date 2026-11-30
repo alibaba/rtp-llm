@@ -14,9 +14,9 @@ from rtp_llm.models_py.model_desc.qwen4_exp import Qwen4ExpModel
 from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
     exact_head_rms_norm,
 )
-from rtp_llm.models_py.modules.hybrid.gated_residual import grouped_rms_norm
 from rtp_llm.models_py.modules.qwen4_exp.weight_views import (
     Qwen4LinearFactory as LinearFactory,
+    annotate_compute_inventory,
 )
 from rtp_llm.ops import HybridAttentionType, ParallelismConfig
 from rtp_llm.ops.compute_ops import PyModelInputs
@@ -341,6 +341,11 @@ class Qwen4ExpMTPModel(Qwen4ExpModel):
         from .qwen4_exp_runtime.draft_head_graph import DraftHeadGraph
 
         self._draft_head_graph = DraftHeadGraph(enabled=hasattr(self, "_fp8_lm_head"))
+        if hasattr(self.weight, "compute_inventory"):
+            offline_nvfp4 = bool(getattr(model_config, "_qwen4_nvfp4_source", False))
+            annotate_compute_inventory(
+                self.weight, source_format="NVFP4" if offline_nvfp4 else None
+            )
 
     def forward(self, inputs: PyModelInputs, fmha_impl=None):
         normalize_mtp_decode_positions(

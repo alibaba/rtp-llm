@@ -72,9 +72,9 @@ from rtp_llm.models_py.model_desc.qwen4_exp_runtime import (
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_context import (
     Qwen4ExpQSARuntimeContext,
 )
+from rtp_llm.models_py.kernels.cuda.qsa import indexer_paged_score
 from rtp_llm.models_py.modules.qwen4_exp.qsa import (
     fmha_inputs,
-    indexer_paged_score,
     indexer_prefill,
 )
 from rtp_llm.models_py.modules.qwen4_exp.qsa.sparse_gqa_impl import SparseGqaFmhaImpl

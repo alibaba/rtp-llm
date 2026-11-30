@@ -268,12 +268,18 @@ class Qwen4ExpAttention(Qwen3NextAttention):
         # A prefix-reuse target prefill may hand the runtime the raw query so
         # the fused preparation kernel owns the gemma norm; the runtime then
         # applies this exact norm inline whenever the fused writer declines.
-        prefix_reuse_raw = (
+        plain_target_prefill = (
             bool(qsa_runtime.main_inputs.is_prefill)
             and not bool(qsa_runtime.main_inputs.is_target_verify)
             and not bool(getattr(qsa_runtime.main_inputs, "is_cuda_graph", False))
             and not bool(getattr(self, "is_mtp_draft", False))
-            and _prefix_present(qsa_runtime.main_inputs)
+        )
+        prefill_has_prefix = (
+            _prefix_present(qsa_runtime.main_inputs) if plain_target_prefill else False
+        )
+        prefix_reuse_raw = (
+            plain_target_prefill
+            and prefill_has_prefix
             and callable(getattr(self.qsa_indexer, "project_raw", None))
             and hidden_states.is_cuda
             and torch.version.hip is None
@@ -300,11 +306,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             in (64, 128)
         )
         packed_prefill_raw = (
-            bool(qsa_runtime.main_inputs.is_prefill)
-            and not bool(qsa_runtime.main_inputs.is_target_verify)
-            and not bool(getattr(qsa_runtime.main_inputs, "is_cuda_graph", False))
-            and not bool(getattr(self, "is_mtp_draft", False))
-            and not _prefix_present(qsa_runtime.main_inputs)
+            plain_target_prefill
+            and not prefill_has_prefix
             and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
             and (
                 self.qsa_indexer.n_heads,
@@ -433,16 +436,23 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             indexer_write.get("block_keys") if isinstance(indexer_write, dict) else None
         )
         if packed_prefill_raw and _qsa_packed_prefill_mod is not None:
-            selected = _qsa_packed_prefill_mod.try_packed_prefill(
-                q,
-                prepared_keys,
-                rope_cos,
-                rope_sin,
-                qsa_runtime.main_inputs.cu_seqlens_device,
-                lengths,
-                self.qsa_indexer.q_norm_gamma,
-                self.qsa_indexer.norm_eps,
-                selected_has_count=selected_has_count,
+            cu_seqlens_device = getattr(
+                qsa_runtime.main_inputs, "cu_seqlens_device", None
+            )
+            selected = (
+                None
+                if cu_seqlens_device is None
+                else _qsa_packed_prefill_mod.try_packed_prefill(
+                    q,
+                    prepared_keys,
+                    rope_cos,
+                    rope_sin,
+                    cu_seqlens_device,
+                    lengths,
+                    self.qsa_indexer.q_norm_gamma,
+                    self.qsa_indexer.norm_eps,
+                    selected_has_count=selected_has_count,
+                )
             )
             if selected is not None:
                 return selected
@@ -1160,7 +1170,7 @@ class Qwen4ExpModel(Qwen35Model):
             if isinstance(layer, Qwen4ExpDecoderLayer):
                 layer._tp2_ar_hc = self._tp2_ar_hc
         hopper_communicator = None
-        if parallelism_config.tp_size == parallelism_config.local_world_size == 2:
+        if parallelism_config.tp_size > 1:
             from rtp_llm.models_py.distributed import collective_torch
             from rtp_llm.models_py.modules.qwen4_exp.moe.moe_tp_reduce import (
                 prepare_moe_communicator,
@@ -1168,14 +1178,18 @@ class Qwen4ExpModel(Qwen35Model):
 
             device = self.embed_tokens.weight.device
             if (
-                device.type == "cuda"
+                parallelism_config.tp_size in (2, 4, 8)
+                and collective_torch._tp_group_is_single_node(parallelism_config)
+                and device.type == "cuda"
                 and config.hidden_size == 2560
                 and torch.version.hip is None
-                and torch.cuda.get_device_capability(device) == (9, 0)
+                and cached_device_capability(device) == (9, 0)
             ):
                 hopper_communicator = prepare_moe_communicator(
                     device, max_decode_rows=512
                 )
+            if self._tp2_ar_hc is not None:
+                self._tp2_ar_hc._hopper_communicator = hopper_communicator
             collective_torch.log_comm_backend_summary(
                 tp2_ar_hc=self._tp2_ar_hc,
                 head_ipc=self._head_ipc_gather,
@@ -1328,7 +1342,8 @@ class Qwen4ExpModel(Qwen35Model):
 
     def compute_fp8_lm_head_for_tp(self, hidden):
         with record_function_range("qwen4.lm_head"):
-            cached = self._target_head_graph.take(hidden)
+            head_graph = self.__dict__.get("_target_head_graph")
+            cached = None if head_graph is None else head_graph.take(hidden)
             return self._fp8_lm_head(hidden.to(torch.bfloat16)) if cached is None else cached
 
     def compute_fp8_lm_head(self, hidden):
@@ -1539,7 +1554,9 @@ class Qwen4ExpModel(Qwen35Model):
         if not get_primary_attention_inputs(inputs).is_target_verify:
             return
         self._ple_coordinator().activate_speculative_target_graph_replay(graph_key)
-        self._target_head_graph.activate(graph_key)
+        head_graph = self.__dict__.get("_target_head_graph")
+        if head_graph is not None:
+            head_graph.activate(graph_key)
 
     def requires_speculative_target_commit(self) -> bool:
         parallelism = getattr(self, "parallelism_config", None)

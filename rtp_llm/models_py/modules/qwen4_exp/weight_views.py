@@ -125,6 +125,14 @@ class PreparedWeightDict(dict):
         super().__setitem__(name, value)
 
 
+def _storage_scale(items, name):
+    if name == W.lm_head:
+        scale = items.get(W.lm_head_s)
+        if scale is not None:
+            return scale
+    return items.get(name + FP8_STORAGE_SCALE_SUFFIX)
+
+
 def prepare_compute_weights(weights):
     view = copy.copy(weights)
     view._fp8_storage_owner = weights
@@ -132,7 +140,7 @@ def prepare_compute_weights(weights):
     def convert(items):
         result = PreparedWeightDict(items)
         for name, value in items.items():
-            scale = items.get(name + FP8_STORAGE_SCALE_SUFFIX)
+            scale = _storage_scale(items, name)
             compute = (
                 (value.float() * scale).to(torch.bfloat16)
                 if value.dtype == torch.float8_e4m3fn
@@ -170,7 +178,7 @@ def record_projection_consumer(weights, name, module):
     weights.consumer_views[name] = WeightView(
         name,
         weights._storage_owner.get(name, weights[name]),
-        weights.get(name + FP8_STORAGE_SCALE_SUFFIX),
+        _storage_scale(weights, name),
         compute,
         True,
         # A format-converted allocation is compute storage, not an alias of
@@ -195,7 +203,7 @@ def annotate_compute_inventory(weights, source_format=None):
             else WeightView(
                 name,
                 source.get(name, value),
-                source.get(name + FP8_STORAGE_SCALE_SUFFIX),
+                _storage_scale(source, name),
                 value,
                 bool(getattr(value, "_rtp_requires_restart_for_update", False)),
                 getattr(value, "_base", None),
@@ -231,7 +239,7 @@ class Qwen4LinearFactory:
         # and shared-expert projections retain their checkpoint BF16 precision.
         if getattr(quant_config, "model_recipe", None) == QWEN4_NVFP4_RECIPE:
             quant_config = None
-        storage_scale = weights.get(weight_key + FP8_STORAGE_SCALE_SUFFIX)
+        storage_scale = _storage_scale(weights, weight_key)
         if storage_scale is not None:
             module = Fp8Linear(
                 weights[weight_key].t().contiguous(),

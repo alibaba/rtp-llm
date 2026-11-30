@@ -118,7 +118,7 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=Tru
     capability = cached_device_capability(x.device) if x.is_cuda else None
     rows = x.numel() // 10240 if x.ndim >= 2 and x.shape[-1] == 10240 else 0
     if capability == (12, 0):
-        row_ok = 4093 <= rows <= 4096 or 8192 <= rows <= 12288
+        row_ok = 1 <= rows <= 32 or 4093 <= rows <= 16384
     elif capability == (9, 0):
         row_ok = 1 <= rows <= 32768
     else:
@@ -131,14 +131,6 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=Tru
         and sublayer.shape == (*x.shape[:-1], 2560)
         and gates.shape == (*x.shape[:-1], 4)
         and gamma.shape == (10240,)
-        and (
-            1 <= x.numel() // 10240 <= 32
-            or 4093 <= x.numel() // 10240 <= 16384
-            or (
-                1 <= x.numel() // 10240 <= (12288 if collect_scale else 32768)
-                and cached_device_capability(x.device) == (9, 0)
-            )
-        )
         and all(
             t.dtype == torch.bfloat16
             and t.device == x.device

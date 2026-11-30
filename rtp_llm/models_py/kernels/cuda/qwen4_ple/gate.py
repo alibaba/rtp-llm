@@ -120,9 +120,12 @@ def _ple_gate(
             writes = tl.load(StateWrites + slots, live, other=-1).to(tl.int32)
             aliased = tl.max(((slots != row) & (reads == target)).to(tl.int32), 0)
             superseded = tl.max(((slots > row) & (writes == target)).to(tl.int32), 0)
+            # Block zero belongs to the allocator, never to a padding request.
             # A direct write cannot clobber any peer's read, even if that peer
             # stages its write. Only the last request targeting a page writes it.
-            mode = tl.where(superseded != 0, 0, tl.where(aliased != 0, 2, 1))
+            mode = tl.where(
+                (target <= 0) | (superseded != 0), 0, tl.where(aliased != 0, 2, 1)
+            )
             tl.store(StateWriteMode + row, mode)
     gated, normed = _gate_branch(
         Key, Value, Hidden, GK, GQ, GC, KS, VS, row, col, hc_col, valid,

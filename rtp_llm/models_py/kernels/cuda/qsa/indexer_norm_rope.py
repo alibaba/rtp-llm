@@ -86,9 +86,9 @@ def _norm_rope_supported(q, cos, sin, gamma):
             torch.cuda.get_device_capability(q.device) == (12, 0)
             or (
                 torch.cuda.get_device_capability(q.device) == (9, 0)
-                and q.ndim == 3
-                and 1 <= q.shape[0] <= 512
-                and q.shape[1] == 4
+                and q.ndim in (3, 4)
+                and q.shape[-2] == 4
+                and 1 <= q.numel() // (q.shape[-2] * 128) <= 512
             )
         )
         and q.dtype == cos.dtype == sin.dtype == torch.bfloat16

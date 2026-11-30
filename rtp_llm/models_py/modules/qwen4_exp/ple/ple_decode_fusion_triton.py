@@ -171,13 +171,14 @@ def _commit_decode_pages(
     row = tl.program_id(0).to(tl.int64)
     if WRITE_CONTEXT:
         ctx_page = tl.load(ContextBlocks + row)
-        slots = tl.arange(0, REQUESTS)
-        live = (slots > row) & (slots < BATCH)
-        later = tl.load(ContextBlocks + slots, live, other=-1)
-        # A duplicate context destination must write a complete token pair.
-        if tl.max((live & (later == ctx_page)).to(tl.int32), 0) == 0:
-            tl.store(ContextPool + ctx_page * 2, tl.load(TokenHistory + row * 3 + 1))
-            tl.store(ContextPool + ctx_page * 2 + 1, tl.load(TokenHistory + row * 3 + 2))
+        if ctx_page > 0:
+            slots = tl.arange(0, REQUESTS)
+            live = (slots > row) & (slots < BATCH)
+            later = tl.load(ContextBlocks + slots, live, other=-1)
+            # A duplicate context destination must write a complete token pair.
+            if tl.max((live & (later == ctx_page)).to(tl.int32), 0) == 0:
+                tl.store(ContextPool + ctx_page * 2, tl.load(TokenHistory + row * 3 + 1))
+                tl.store(ContextPool + ctx_page * 2 + 1, tl.load(TokenHistory + row * 3 + 2))
     if tl.load(WriteMode + row) == 2:
         target = tl.load(WriteBlocks + row)
         for start in range(0, PAGE_ELEMENTS, BLOCK):

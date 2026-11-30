@@ -209,6 +209,9 @@ TEST_F(CudaSamplerTest, testLastColumnWritePreservesCpuAndStridedTokenStorage) {
                 at::cuda::getCurrentCUDAStream().synchronize();
                 ASSERT_TRUE(!result.success.defined() || result.success.all().item<bool>());
                 ASSERT_TRUE(torch::equal(storage.cpu(), expected.cpu()));
+            }
+        }
+    }
 }
 
 TEST_F(CudaSamplerTest, TopKOneProbabilityContracts) {

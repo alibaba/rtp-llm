@@ -34,6 +34,8 @@ class Qwen4ExpMoeTopk(nn.Module):
             topk_ids,
             topk_weights,
             STRIDE=router_logits.stride(0),
+            NATIVE_MATH=native_math,
+            PDL=pdl,
             num_warps=1,
             enable_fp_fusion=False,
             launch_pdl=pdl,

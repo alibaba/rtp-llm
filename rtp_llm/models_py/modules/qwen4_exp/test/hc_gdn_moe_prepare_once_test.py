@@ -112,7 +112,14 @@ class Sm120OnlyGuardChainTest(unittest.TestCase):
         rows = 4096
         x = torch.ones(rows, 3072, device=device, dtype=torch.bfloat16)
         gate = torch.ones_like(x)
-        self.assertFalse(module._supports_prefill(x, gate))
+        if cached_device_capability(device) == (9, 0):
+            # SM90 supports width=3072 via flat_head_norm; SM120-only widths still decline.
+            x_sm120 = torch.ones(rows, 1536, device=device, dtype=torch.bfloat16)
+            self.assertFalse(module._supports_prefill(x_sm120, torch.ones_like(x_sm120)))
+            with patch.object(torch.cuda, "get_device_capability", return_value=(8, 0)):
+                self.assertFalse(module._supports_prefill(x, gate))
+        else:
+            self.assertFalse(module._supports_prefill(x, gate))
         self.assertEqual(module.role, "PREFILL")
 
 

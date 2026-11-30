@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from rtp_llm.models_py.utils.device_capability import cached_device_capability
+
 
 def _valid_page_size(page_size) -> bool:
     """Pages are positive int multiples of 64; bool is not a legal page."""
@@ -132,6 +134,6 @@ def quantize_pages(x, key_scale, value_scale, page_size=128, *, row_scales=False
         REDUCE=triton.next_power_of_2(tiles),
         BLOCK=4096,
         ROW_SCALES=row_scales,
-        SM90_NATIVE_SCALE=torch.cuda.get_device_capability(x.device)[0] == 9,
+        SM90_NATIVE_SCALE=cached_device_capability(x.device)[0] == 9,
     )
     return quantized, (scales[0], *row_sf) if row_scales else scales

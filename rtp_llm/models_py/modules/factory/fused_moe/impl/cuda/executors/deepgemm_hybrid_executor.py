@@ -291,6 +291,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
         self.use_fp8_w8a8 = True
         self.use_block_quant = True
         self._expert_counts_pinned = None
+        self._padded_counts_pinned = None
         self._expert_counts_lock = Lock()
 
         self.masked_max_token_num = config.masked_max_token_num
@@ -1119,12 +1120,28 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
                 align_up_math(int(x), expert_alignment)
                 for x in num_recv_tokens_per_expert_cpu
             ]
-            scatter_num_tokens_per_expert = torch.tensor(
-                padded_num_tokens_per_expert,
-                dtype=torch.int32,
-                pin_memory=True,
-                device="cpu",
-            ).to(device=hidden_states_fp8_device, non_blocking=True)
+            with self._expert_counts_lock:
+                if (
+                    self._padded_counts_pinned is None
+                    or self._padded_counts_pinned.numel()
+                    != len(padded_num_tokens_per_expert)
+                ):
+                    self._padded_counts_pinned = torch.empty(
+                        len(padded_num_tokens_per_expert),
+                        dtype=torch.int32,
+                        pin_memory=True,
+                        device="cpu",
+                    )
+                self._padded_counts_pinned.copy_(
+                    torch.tensor(
+                        padded_num_tokens_per_expert,
+                        dtype=torch.int32,
+                    ),
+                    non_blocking=False,
+                )
+                scatter_num_tokens_per_expert = self._padded_counts_pinned.to(
+                    device=hidden_states_fp8_device, non_blocking=True
+                )
             scatter_alignment = 1
         # DeepGEMM on SM90 skips WGMMA when a 64-row group's first index is
         # negative. The activation needs the expert owner of padded rows.

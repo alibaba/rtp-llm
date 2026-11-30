@@ -200,6 +200,7 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceInputPlacementUsesStartupSnapsh
     } restore{had_previous, previous_value};
 
     NormalModelInputGathererConfig config;
+    config.kv_cache_group_nums = 0;
     setenv("RTP_LLM_DEVICE_INPUT", "0", 1);
     NormalModelInputGatherer host_gatherer(config);
     setenv("RTP_LLM_DEVICE_INPUT", "1", 1);
@@ -241,8 +242,9 @@ TEST_F(NormalBatchStreamProcessorTest, testNonemptyDeviceInputUsesStartupSnapsho
             SCOPED_TRACE(::testing::Message() << "device_input=" << device_input << " context=" << context);
             setenv("RTP_LLM_DEVICE_INPUT", device_input ? "1" : "0", 1);
             NormalModelInputGathererConfig config;
-            config.vocab_size       = 128;
-            config.input_vocab_size = 128;
+            config.kv_cache_group_nums = 0;
+            config.vocab_size          = 128;
+            config.input_vocab_size    = 128;
             NormalModelInputGatherer gatherer(config);
             setenv("RTP_LLM_DEVICE_INPUT", device_input ? "0" : "1", 1);
 
@@ -1889,8 +1891,10 @@ TEST_F(NormalBatchStreamProcessorTest, testDeviceStatePlanRejectsIneligibleBatch
     EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream, invalid_stream}).empty());
 
     {
-        ScopedEnvVar disabled_device_input("RTP_LLM_DEVICE_INPUT", "0");
-        EXPECT_TRUE(processor.prepareDeviceStateInputs({valid_stream}).empty());
+        ScopedEnvVar               disabled_device_input("RTP_LLM_DEVICE_INPUT", "0");
+        NormalBatchStreamProcessor disabled_processor(
+            model_config, pd_sep_config, profiling_debug_logging_config, cache_config, false);
+        EXPECT_TRUE(disabled_processor.prepareDeviceStateInputs({valid_stream}).empty());
     }
 }
 

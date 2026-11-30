@@ -63,7 +63,7 @@ class ScatterQKVL2NormSM90Test(unittest.TestCase):
     def test_guard_keeps_unqualified_geometries_on_original_path(self):
         x = self.packed(2048)
         self.assertIsNotNone(try_scatter_qkv_l2norm_sm90(x, *GEOMETRY))
-        for other in (x[:2047], x[:, :-1], x.float(), x.cpu()):
+        for other in (x[:511], x[:, :-1], x.float(), x.cpu()):
             self.assertIsNone(try_scatter_qkv_l2norm_sm90(other, *GEOMETRY))
         padded = torch.empty(2048, 1281, device=x.device, dtype=x.dtype)
         self.assertIsNone(try_scatter_qkv_l2norm_sm90(padded[:, :1280], *GEOMETRY))

@@ -3449,8 +3449,9 @@ void MtpExecutor::releaseAllModelBuffers() {
     if (draft_model_) {
         draft_model_->releaseBuffers(consumer_stream);
     }
-    if (seed_decode_draft_model_)
-        seed_decode_draft_model_->releaseBuffers();
+    if (seed_decode_draft_model_) {
+        seed_decode_draft_model_->releaseBuffers(consumer_stream);
+    }
     if (sp_prefill_draft_model_) {
         sp_prefill_draft_model_->releaseBuffers(consumer_stream);
     }

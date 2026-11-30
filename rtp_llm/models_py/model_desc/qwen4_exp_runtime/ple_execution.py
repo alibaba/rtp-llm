@@ -1,5 +1,6 @@
 """PLE page planning, embedding lookup and execution for one model."""
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
@@ -22,6 +23,24 @@ from rtp_llm.ops.compute_ops import PyAttentionInputs, PyModelInputs
 from .ple_cache_views import PLECacheViews
 from .ple_transaction import PLETransactionCoordinator
 from .step_metadata import tensor_signature
+
+_PLE_METADATA_AGREE_LIMIT = 8
+_PLE_METADATA_AGREE_CACHE: "OrderedDict[tuple, tuple[Any, Any, tuple, tuple, bool]]" = (
+    OrderedDict()
+)
+
+
+def _ple_attr_fingerprint(value: Any) -> tuple:
+    if isinstance(value, torch.Tensor):
+        return (
+            "tensor",
+            _tensor_fingerprint(value),
+            tuple(int(d) for d in value.shape),
+            tuple(int(s) for s in value.stride()),
+            value.dtype,
+            value.device,
+        )
+    return ("value", value)
 
 
 class PLEExecution:
@@ -55,6 +74,31 @@ class PLEExecution:
         paths and host pairs stay sync-free. The semantics follow
         ``same_tensor_metadata`` per name.
         """
+        cache_key = None
+        cache_fp = None
+        if not qsa_strict_validation_enabled():
+            try:
+                names_tuple = tuple(names)
+                cache_fp = tuple(
+                    (
+                        _ple_attr_fingerprint(getattr(lhs, n, None)),
+                        _ple_attr_fingerprint(getattr(rhs, n, None)),
+                    )
+                    for n in names_tuple
+                )
+                hash(cache_fp)
+                cache_key = (id(lhs), id(rhs), names_tuple)
+            except TypeError:
+                cache_key = None
+                cache_fp = None
+        if cache_key is not None:
+            cached = _PLE_METADATA_AGREE_CACHE.get(cache_key)
+            if cached is not None:
+                if cached[3] == cache_fp:
+                    _PLE_METADATA_AGREE_CACHE.move_to_end(cache_key)
+                    return cached[4]
+                del _PLE_METADATA_AGREE_CACHE[cache_key]
+
         verdicts = {}
         compared = {}
         for name in names:
@@ -97,6 +141,16 @@ class PLEExecution:
         agrees = all(bool(verdict.item()) for verdict in verdicts.values())
         if agrees and cache is not None:
             cache.update(compared)
+        if cache_key is not None and agrees:
+            _PLE_METADATA_AGREE_CACHE[cache_key] = (
+                lhs,
+                rhs,
+                cache_key[2],
+                cache_fp,
+                True,
+            )
+            while len(_PLE_METADATA_AGREE_CACHE) > _PLE_METADATA_AGREE_LIMIT:
+                _PLE_METADATA_AGREE_CACHE.popitem(last=False)
         return agrees
 
     @staticmethod
@@ -132,12 +186,10 @@ class PLEExecution:
         if (
             not ids.is_cuda
             or torch.version.hip is not None
-            or getattr(state_inputs, "is_s_padded", False)
+            or (not graph_mode and getattr(state_inputs, "is_s_padded", False))
         ):
             return None
         if graph_mode:
-            if not getattr(state_inputs, "is_exact_cuda_graph_batch", False):
-                return None
             lengths = getattr(state_inputs, "sequence_lengths_plus_1_device", None)
             if lengths is None:
                 return None

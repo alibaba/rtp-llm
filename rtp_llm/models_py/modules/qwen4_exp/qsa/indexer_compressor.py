@@ -17,6 +17,7 @@ where entries were written, so the caller can set up the actual pool views throu
 ``PoolBackedModule.set_pool_context`` and call these functions with the real tensors.
 """
 
+import itertools
 from dataclasses import dataclass
 from typing import Literal, Optional, Sequence
 
@@ -419,11 +420,22 @@ def build_indexer_writer_geometry(
         host_prefixes_tensor = torch.tensor(
             prefixes_values, dtype=torch.long, device="cpu"
         )
-        host_offsets = host_lengths_tensor.cumsum(0) - host_lengths_tensor
-        req = torch.repeat_interleave(
-            torch.arange(batch_size, dtype=torch.long, device="cpu"),
-            host_lengths_tensor,
-            output_size=token_count,
+        offsets_values = [0]
+        running = 0
+        for length in lengths_values[:-1]:
+            running += length
+            offsets_values.append(running)
+        host_offsets = torch.tensor(
+            offsets_values[:batch_size], dtype=torch.long, device="cpu"
+        )
+        req = torch.tensor(
+            list(
+                itertools.chain.from_iterable(
+                    itertools.repeat(i, n) for i, n in enumerate(lengths_values)
+                )
+            ),
+            dtype=torch.long,
+            device="cpu",
         )
         row_start = host_prefixes_tensor.index_select(0, req)
         row_len = host_lengths_tensor.index_select(0, req)
@@ -1357,7 +1369,7 @@ def _write_indexer_cache_vectorized(
         safe_columns = logical_blocks.clamp(0, max(width - 1, 0))
         blocks = table[requests, safe_columns].to(torch.long)
         out_of_pool = required & in_bounds & (blocks >= pool_blocks)
-        if qsa_strict_validation_enabled():
+        if qsa_strict_validation_enabled() or not out_of_pool.is_cuda:
             if bool(torch.any(out_of_pool).item()):
                 raise IndexError(
                     f"{tag} physical block is outside pool size {pool_blocks}"
@@ -1374,7 +1386,7 @@ def _write_indexer_cache_vectorized(
             allocated = allocated & active[requests]
         missing = required & ~allocated
         if invalid_block_policy == "raise":
-            if qsa_strict_validation_enabled():
+            if qsa_strict_validation_enabled() or not missing.is_cuda:
                 if bool(torch.any(missing).item()):
                     raise ValueError(
                         f"{tag} resolves to an unallocated logical block"

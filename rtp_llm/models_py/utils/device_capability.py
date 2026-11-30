@@ -20,7 +20,9 @@ _ORIG_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
 
 
 @lru_cache(maxsize=None)
-def _cached_device_capability_impl(device_index: int) -> tuple:
+def _cached_device_capability_impl(device_index: int | None) -> tuple | None:
+    if device_index is None:
+        return None
     return _ORIG_GET_DEVICE_CAPABILITY(torch.device("cuda", device_index))
 
 
@@ -30,11 +32,15 @@ def cached_device_capability(device) -> tuple | None:
     if not isinstance(resolved, torch.device):
         resolved = torch.device(resolved if resolved is not None else "cuda")
     if resolved.type != "cuda":
-        return None
+        return _cached_device_capability_impl(None)
     if torch.cuda.get_device_capability is not _ORIG_GET_DEVICE_CAPABILITY:
         return torch.cuda.get_device_capability(resolved)
     idx = resolved.index if resolved.index is not None else torch.cuda.current_device()
     return _cached_device_capability_impl(int(idx))
+
+
+cached_device_capability.cache_info = _cached_device_capability_impl.cache_info
+cached_device_capability.cache_clear = _cached_device_capability_impl.cache_clear
 
 
 def sm90_pdl_enabled(device) -> bool:

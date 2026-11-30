@@ -1058,7 +1058,11 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
         };
 
         if (!isGenerationPrefillCudaGraph()) {
-            copyToHostMirror(inputs.attention_inputs.cu_seqlens,
+            const auto& host_cu_seqlens   = inputs.attention_inputs.cu_seqlens;
+            const auto& cu_seqlens_source = host_cu_seqlens.defined() && host_cu_seqlens.numel() > 0 ?
+                                                host_cu_seqlens :
+                                                inputs.attention_inputs.cu_seqlens_device;
+            copyToHostMirror(cu_seqlens_source,
                              py_model_inputs_.attention_inputs.cu_seqlens,
                              (state.current_batch_size + 1) * sizeof(int));
         }

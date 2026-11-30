@@ -129,7 +129,7 @@ def select_decode_tokens(
     # The MTP draft transports the engine's absolute positions, whose
     # bookkeeping intentionally differs from the logical cache rows, so
     # only non-draft decodes can be validated against sequence_lengths.
-    decode_logical_positions = None if self.is_mtp_draft or target_mrope else sequence_lengths
+    decode_logical_positions = None if self.is_mtp_draft else sequence_lengths
     kv_tokens_per_block = int(self.indexer_kv_cache.seq_size_per_block)
     if kv_tokens_per_block <= 0 or kv_tokens_per_block % ratio:
         raise RuntimeError(

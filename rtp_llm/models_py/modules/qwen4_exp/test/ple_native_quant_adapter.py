@@ -31,6 +31,16 @@ _function = next(
     for n in _tree.body
     if isinstance(n, ast.FunctionDef) and n.name == "scaled_fp8_per_tensor_quant"
 )
+_helpers = [
+    n
+    for n in _tree.body
+    if (isinstance(n, ast.FunctionDef) and n.name == "_dynamic_scale_accumulator")
+    or (
+        isinstance(n, ast.AnnAssign)
+        and isinstance(n.target, ast.Name)
+        and n.target.id == "_dynamic_scale_accumulators"
+    )
+]
 _namespace = {
     "torch": torch,
     "Optional": Optional,
@@ -39,7 +49,9 @@ _namespace = {
     "per_tensor_quant_fp8": torch.ops.ple_component_test.per_tensor_quant_fp8,
 }
 exec(
-    compile(ast.Module(body=[_function], type_ignores=[]), str(_source), "exec"),
+    compile(
+        ast.Module(body=[*_helpers, _function], type_ignores=[]), str(_source), "exec"
+    ),
     _namespace,
 )
 scaled_fp8_per_tensor_quant = _namespace["scaled_fp8_per_tensor_quant"]

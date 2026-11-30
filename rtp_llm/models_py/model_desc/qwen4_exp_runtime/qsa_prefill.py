@@ -39,43 +39,34 @@ def write_prefill_indexer_cache(
     This path requires zero prefixes. Page-aligned prefix reuse uses
     select_prefix_reuse_prefill_tokens and its paged writer instead.
     """
-    lengths = self._validate_mode_and_metadata(expect_prefill=True)
     token_count = int(raw_keys.shape[0]) if raw_keys.dim() == 2 else -1
-    if token_count < 0 or sum(lengths) != token_count:
+    if token_count < 0:
         raise RuntimeError(
-            f"qwen4_exp QSA input_lengths={lengths} do not partition "
-            f"the {token_count} packed raw keys"
+            f"qwen4_exp QSA raw keys must be rank-2, got {tuple(raw_keys.shape)}"
         )
-    head_dim = int(indexer.head_dim)
-    ratio = int(indexer.compress_ratio)
+    step = get_cold_step_plan(
+        self,
+        indexer=indexer,
+        token_count=token_count,
+        device=raw_keys.device,
+        rope_config=rope_config,
+        rope_dtype=raw_keys.dtype,
+    )
+    lengths = step.lengths
+    head_dim = step.head_dim
+    ratio = step.ratio
     if int(raw_keys.shape[1]) != head_dim:
         raise RuntimeError(
             f"qwen4_exp QSA raw key width is {raw_keys.shape[1]}, expected {head_dim}"
         )
 
-    kv_tokens_per_block = int(self.indexer_kv_cache.seq_size_per_block)
-    if kv_tokens_per_block <= 0 or kv_tokens_per_block % ratio:
-        raise RuntimeError(
-            "qwen4_exp QSA indexer KV page size must be positive and divisible "
-            f"by ratio={ratio}, got {kv_tokens_per_block}"
-        )
-    prefix_tensor = self.main_inputs.prefix_lengths
-    if (
-        prefix_tensor is None
-        or prefix_tensor.dim() != 1
-        or int(prefix_tensor.numel()) != len(lengths)
-        or prefix_tensor.dtype != torch.int32
-    ):
-        raise RuntimeError("qwen4_exp QSA prefill requires int32 prefix_lengths [B]")
-    start_positions = prefix_tensor.to(
-        device=raw_keys.device, dtype=torch.int64, non_blocking=True
-    ).contiguous()
+    kv_tokens_per_block = step.kv_tokens_per_block
     kv_pool = _typed_2d_pool(
         self.indexer_kv_cache,
         tag=INDEXER_KV_TAG,
         storage_dtype=torch.uint8,
         payload_dtype=torch.bfloat16,
-        entries=kv_tokens_per_block // ratio,
+        entries=step.kv_entries_per_block,
         width=head_dim,
     )
     state_pool = _typed_2d_pool(
@@ -89,7 +80,7 @@ def write_prefill_indexer_cache(
     if kv_pool.device != raw_keys.device or state_pool.device != raw_keys.device:
         raise RuntimeError("qwen4_exp QSA side pools and raw keys must share a device")
 
-    batch_size = len(lengths)
+    batch_size = step.batch_size
     kv_table = _block_table(
         self.indexer_kv_inputs,
         "kv_cache_kernel_block_id_device",
@@ -114,6 +105,8 @@ def write_prefill_indexer_cache(
         raise RuntimeError("qwen4_exp QSA requires device int32 cu_seqlens [B + 1]")
 
     def check_cu_partition():
+        if step.cu_checked:
+            return
         expected_cu = torch.tensor(
             [0] + list(torch.tensor(lengths).cumsum(0).tolist()),
             dtype=torch.int32,
@@ -131,15 +124,8 @@ def write_prefill_indexer_cache(
     if not defer_cu:
         check_cu_partition()
 
-    step = get_cold_step_plan(
-        self,
-        indexer=indexer,
-        token_count=token_count,
-        device=raw_keys.device,
-        rope_config=rope_config,
-        rope_dtype=raw_keys.dtype,
-    )
     rope_cos, rope_sin = step.rope_table_cos, step.rope_table_sin
+    start_positions = step.prefixes_i64
     position_state = self.positions(ratio)
 
     if position_state is not None:

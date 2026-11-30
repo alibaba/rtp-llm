@@ -564,8 +564,8 @@ TEST_F(MtpBatchStreamProcessorTest, DecodeBookkeepingReusesCapturedContinuationH
     newer.last_hidden_states_gpu = draft.model_output.all_hidden_states.narrow(0, 0, 1);
     first->setMtpAsyncDeviceState(newer);
     second->setMtpAsyncDeviceState(newer);
-    EXPECT_ANY_THROW(processor.dispatchDecode(groups, accepted, draft, {prepared[0]}));
-    ASSERT_TRUE(processor.dispatchDecode(groups, accepted, draft, prepared).ok());
+    EXPECT_ANY_THROW(processor.dispatchDecode(groups, accepted, draft, MtpTargetLogprobs{}, {prepared[0]}));
+    ASSERT_TRUE(processor.dispatchDecode(groups, accepted, draft, MtpTargetLogprobs{}, prepared).ok());
     EXPECT_EQ(first->getCompleteTokenIds()->completeTokenIdsVec(0), (std::vector<int>{1, 2}));
     EXPECT_EQ(second->getCompleteTokenIds()->completeTokenIdsVec(0), (std::vector<int>{2, 1, 3, 4, 5, 6}));
     EXPECT_TRUE(first->getSPOutputBuffer()->hidden_states.is_same(prepared[0]));
@@ -1755,7 +1755,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInput) {
             .reshape({6, 2});
 
     processor.updateDecodePostDraftModelInput(
-        model_input, model_output, spec_decode_output, stream_groups.size(), hidden_states_d_t, holder);
+        model_input, model_output, spec_decode_output, stream_groups.size(), holder);
 
     auto        combo_tokens        = model_input.combo_tokens.cpu();
     vector<int> expect_combo_tokens = {2, 3, 1, 2};
@@ -1824,7 +1824,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInputKeepsDens
     EXPECT_EQ((vector<int>{0, 5}), toVec<int>(model_input.lm_output_indexes));
     EXPECT_TRUE(torch::equal(model_input.combo_position_ids, dense_position_ids));
     EXPECT_EQ(6, model_input.last_hidden_states.size(0));
-    EXPECT_TRUE(torch::equal(hidden_states_d_t, model_output.all_hidden_states));
+    EXPECT_TRUE(torch::equal(model_input.last_hidden_states, model_output.all_hidden_states));
     EXPECT_FALSE(model_input.is_target_verify);
     unsetenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
 }
@@ -1909,7 +1909,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdateDecodePostDraftModelInputCompactsC
                                          .reshape({9, 2});
 
     processor.updateDecodePostDraftModelInput(
-        model_input, model_output, spec_decode_output, stream_groups.size(), hidden_states_d_t, holder);
+        model_input, model_output, spec_decode_output, stream_groups.size(), holder);
 
     EXPECT_EQ((vector<int>{2, 3, 1, 2, 3, 2}), toVec<int>(model_input.combo_tokens));
     EXPECT_EQ((vector<int>{3, 2, 1}), toVec<int>(model_input.input_lengths));

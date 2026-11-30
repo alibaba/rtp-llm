@@ -289,7 +289,6 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             ratio=4,
             kv_tokens_per_block=self.page_size,
             state_tokens_per_block=self.page_size,
-            capture_undo=True,
         )
 
     def fused(self, args):
@@ -457,7 +456,7 @@ class IndexerPrefillTritonTest(unittest.TestCase):
             partner.float() * sin[0, 262140].float()
         ).bfloat16()
         torch.testing.assert_close(
-            kv[table[0, -1], 31], expected, atol=0.015625, rtol=0.008
+            kv[table[0, -1], self.page_size // 4 - 1], expected, atol=0.015625, rtol=0.008
         )
         torch.testing.assert_close(
             state[state_table[0, -1]], raw[262136:262144].float(), atol=0, rtol=0

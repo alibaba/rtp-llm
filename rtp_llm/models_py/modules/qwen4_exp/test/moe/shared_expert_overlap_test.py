@@ -304,7 +304,7 @@ class SharedExpertOverlapTest(unittest.TestCase):
         )
         layer.fake_balance_expert = None
         router = PureTpRouterFp8PerBlock.__new__(PureTpRouterFp8PerBlock)
-        router.supports_skip_tp_allreduce = True
+        self.assertTrue(router.supports_skip_tp_allreduce)
         executor = DeepGemmMaskedExecutorV2.__new__(DeepGemmMaskedExecutorV2)
         layer.fused_moe = SimpleNamespace(router=router, fused_experts=executor)
 

@@ -180,10 +180,12 @@ def begin_accepted_pair_resolution(transaction, accept_len):
     prepare plan. Returns None when the fused path does not apply; the caller
     falls back to the sequential host validation.
     """
+    from rtp_llm.models_py.utils.device_capability import cached_device_capability
+
     if not (
         torch.version.hip is None
         and accept_len.is_cuda
-        and torch.cuda.get_device_capability(accept_len.device) in ((9, 0), (12, 0))
+        and cached_device_capability(accept_len.device) in ((9, 0), (12, 0))
         and accept_len.dtype == torch.int32
         and accept_len.ndim == 1
         and accept_len.is_contiguous()
@@ -194,10 +196,13 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         return None
     stage = next(iter(transaction.stages.values()))
     tags = (PLE_STATE_TAG, PLE_NGRAM_CTX_TAG)
-    tables = [
-        PLECacheViews._resolve_block_table(inputs, tag)
-        for inputs, tag in zip((stage.state_inputs, stage.ctx_inputs), tags)
-    ]
+    try:
+        tables = [
+            PLECacheViews._resolve_block_table(inputs, tag)
+            for inputs, tag in zip((stage.state_inputs, stage.ctx_inputs), tags)
+        ]
+    except RuntimeError:
+        return None
     prefix = stage.prefixes
     if not (
         prefix.is_cuda
@@ -241,6 +246,7 @@ def begin_accepted_pair_resolution(transaction, accept_len):
     )
     pinned, event = _verdict_channel(accept_len.device)
     pinned.copy_(payload[:1], non_blocking=True)
+    event.record()
     return AcceptedPairResolution(
         payload=payload,
         batch=batch,

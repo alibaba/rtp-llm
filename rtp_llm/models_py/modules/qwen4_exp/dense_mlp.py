@@ -36,5 +36,5 @@ class Qwen4DenseMLP(DenseMLP):
         ffn_tp_size = self.parallelism_config.get_ffn_tp_size()
         output = fused_down if fused_down is not None else self.down_proj(activated)
         if not skip_allreduce and ffn_tp_size > 1:
-            output = all_reduce(output, group=Group.TP)
+            output = getattr(self, "tp_all_reduce", all_reduce)(output, group=Group.TP)
         return output

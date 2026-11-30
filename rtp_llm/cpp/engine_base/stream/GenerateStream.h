@@ -788,7 +788,6 @@ public:
         // Main-thread mirrors used when DROP_BROAD_SYNC lets the next step run
         // before worker-side specUpdate has written sp_output_buffer fields.
         torch::Tensor last_hidden_states_gpu;
-        torch::Tensor draft_all_probs_gpu;
         torch::Tensor mtp_indexer_topk_gpu;
         // Upper bound for the sequence length represented by the previous
         // round. It equals host seqLength when no worker is pending; otherwise

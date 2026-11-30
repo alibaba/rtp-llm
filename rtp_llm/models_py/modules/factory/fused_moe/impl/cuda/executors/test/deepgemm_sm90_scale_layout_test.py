@@ -198,24 +198,32 @@ class DeepGemmSM90ScaleLayoutTest(unittest.TestCase):
     def test_unqualified_rows_keep_contiguous_scales(self):
         executor = self.executor
         executor._sm90_mn_major_scales = True
-        for masked, rows_list in (
-            (True, (1, 15, 17, 31, 33, 63, 65)),
-            (False, (2048, 8193, 32769)),
-        ):
-            executor.enable_cuda_graph = masked
-            for rows in rows_list:
-                with self.subTest(masked=masked, rows=rows):
-                    payload = make_payload(rows)
-                    with patch.object(
-                        owner,
-                        "_empty_fp32_moe_scale",
-                        wraps=owner._empty_fp32_moe_scale,
-                    ) as allocation:
-                        output = invoke(executor, payload, masked)
-                    self.assertTrue(
-                        all(not c.kwargs["mn_major"] for c in allocation.call_args_list)
-                    )
-                    self.assertTrue(torch.isfinite(output).all())
+        saved_cuda_silu = executor._sm90_cuda_contiguous_silu
+        executor._sm90_cuda_contiguous_silu = False
+        try:
+            for masked, rows_list in (
+                (True, (1, 15, 17, 31, 33, 63, 65)),
+                (False, (2048, 8193, 32769)),
+            ):
+                executor.enable_cuda_graph = masked
+                for rows in rows_list:
+                    with self.subTest(masked=masked, rows=rows):
+                        payload = make_payload(rows)
+                        with patch.object(
+                            owner,
+                            "_empty_fp32_moe_scale",
+                            wraps=owner._empty_fp32_moe_scale,
+                        ) as allocation:
+                            output = invoke(executor, payload, masked)
+                        self.assertTrue(
+                            all(
+                                not c.kwargs["mn_major"]
+                                for c in allocation.call_args_list
+                            )
+                        )
+                        self.assertTrue(torch.isfinite(output).all())
+        finally:
+            executor._sm90_cuda_contiguous_silu = saved_cuda_silu
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ class Qwen4GatedResidual(GatedResidual):
         # optional FP8 scale. Other layouts keep the shared implementation.
         if (
             not self._has_forward_hooks()
+            and isinstance(sublayer_out, torch.Tensor)
             and self.down_projection is None
             and self.hc_mult == 4
         ):

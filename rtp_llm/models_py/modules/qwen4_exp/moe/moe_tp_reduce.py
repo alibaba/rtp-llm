@@ -14,6 +14,14 @@ import torch.distributed as dist
 _COMMUNICATORS = {}
 
 
+def destroy_moe_communicators() -> None:
+    for entry in list(_COMMUNICATORS.values()):
+        comm = entry[1] if isinstance(entry, tuple) else entry
+        if comm is not None:
+            comm.destroy()
+    _COMMUNICATORS.clear()
+
+
 def prepare_moe_communicator(device: torch.device, max_decode_rows: int = 128):
     from rtp_llm.models_py.distributed import collective_torch
     from rtp_llm.models_py.distributed.flashinfer_all_reduce import FlashInferAllReduce
@@ -36,11 +44,18 @@ def prepare_moe_communicator(device: torch.device, max_decode_rows: int = 128):
         group = collective_torch._get_group(collective_torch.Group.TP)
     except (RuntimeError, ValueError):
         return None
-    if dist.get_world_size(group) != 2:
+    world_size = dist.get_world_size(group)
+    if world_size not in (2, 4, 8):
         return None
     key = (id(group), device.index, max_decode_rows)
-    if key in _COMMUNICATORS:
-        return _COMMUNICATORS[key]
+    cached = _COMMUNICATORS.get(key)
+    if cached is not None:
+        cached_group, cached_comm = cached
+        if cached_group is group:
+            return cached_comm
+        if cached_comm is not None:
+            cached_comm.destroy()
+        _COMMUNICATORS.pop(key, None)
     comm = FlashInferAllReduce(
         group,
         device,
@@ -49,22 +64,24 @@ def prepare_moe_communicator(device: torch.device, max_decode_rows: int = 128):
         h20_max_num_tokens=2 * max_decode_rows,
     )
     if comm.disabled:
-        _COMMUNICATORS[key] = None
+        _COMMUNICATORS[key] = (group, None)
         return None
+    probe_rows = 2 * max_decode_rows if world_size == 2 else 1
     with torch.cuda.device(device):
         probe = torch.zeros(
-            (2 * max_decode_rows, 2560), device=device, dtype=torch.bfloat16
+            (probe_rows, 2560), device=device, dtype=torch.bfloat16
         )
         if not comm.should_use(probe):
             comm.destroy()
-            _COMMUNICATORS[key] = None
+            _COMMUNICATORS[key] = (group, None)
             return None
         comm.all_reduce(probe)  # Initialize/JIT on both ranks before capture.
-    _COMMUNICATORS[key] = comm
+    _COMMUNICATORS[key] = (group, comm)
     logging.getLogger(__name__).info(
         "MoE private custom AR ready: backend=FlashInfer/TRTLLM device=%s "
-        "packed_rows=1..%s hidden=2560; other module backends unchanged",
+        "tp=%s max_tokens=%s hidden=2560",
         device,
-        2 * max_decode_rows,
+        world_size,
+        comm._max_num_tokens,
     )
     return comm

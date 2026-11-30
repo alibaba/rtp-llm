@@ -321,6 +321,7 @@ class Qwen4NativeFp8LoaderTest(unittest.TestCase):
                     size_per_head=128,
                     moe_pure_tp_mode=True,
                     moe_pure_tp_preshard=True,
+                    moe_strategy="auto",
                     bit=8,
                     merge_lora=False,
                     compute_dtype=torch.bfloat16,

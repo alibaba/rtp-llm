@@ -89,6 +89,7 @@ class PrefillRopePaddingTailReplayReproTest(unittest.TestCase):
         prefix = torch.full((batch,), self.PREFIX, dtype=torch.int32, device="cuda")
         lengths = torch.full((batch,), self.LANES, dtype=torch.int32, device="cuda")
         attn_inputs = SimpleNamespace(
+            is_cuda_graph=True,
             input_lengths=lengths,
             prefix_lengths=prefix,
             sequence_lengths=torch.full((batch,), self.PREFIX + self.LANES, dtype=torch.int32, device="cuda"),
@@ -110,6 +111,8 @@ class PrefillRopePaddingTailReplayReproTest(unittest.TestCase):
         with torch.cuda.graph(graph):
             output = op.forward(qkv, self.cache, params)
         return SimpleNamespace(
+            op=op,
+            params=params,
             cu=cu,
             prefix=prefix,
             table=table,

@@ -126,7 +126,10 @@ class PLETransactionCoordinator:
                 "qwen4_exp PLE target verify requires int32 prefix_lengths [B]"
             )
         prefix_source = (
-            state_inputs.prefix_lengths_device if graph_capture else prefixes
+            state_inputs.prefix_lengths_device
+            if graph_capture
+            and getattr(state_inputs, "prefix_lengths_device", None) is not None
+            else prefixes
         )
         prefixes_device = prefix_source.to(
             device=hyper_states.device, dtype=torch.long, non_blocking=True

@@ -91,5 +91,5 @@ class CausalAttention(nn.Module):
             attn_output = attn_output * torch.sigmoid(gate)
         output = self.o_proj(attn_output)
         if self.tp_size > 1:
-            output = all_reduce(output, group=Group.TP)
+            output = getattr(self, "tp_all_reduce", all_reduce)(output, group=Group.TP)
         return output

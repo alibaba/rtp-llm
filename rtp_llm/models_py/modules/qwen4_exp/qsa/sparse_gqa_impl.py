@@ -245,17 +245,31 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         qkv: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         selected_indices: torch.Tensor,
+        *,
+        trusted_selected: bool = False,
     ) -> dict:
-        return fmha_inputs._prepare_paged_inputs(self, qkv, kv_cache, selected_indices)
+        return fmha_inputs._prepare_paged_inputs(
+            self,
+            qkv,
+            kv_cache,
+            selected_indices,
+            trusted_selected=trusted_selected,
+        )
 
     def _prepare_incremental_prefill_inputs(
         self,
         qkv: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         selected_indices: torch.Tensor,
+        *,
+        trusted_selected: bool = False,
     ) -> dict:
         return fmha_inputs._prepare_incremental_prefill_inputs(
-            self, qkv, kv_cache, selected_indices
+            self,
+            qkv,
+            kv_cache,
+            selected_indices,
+            trusted_selected=trusted_selected,
         )
 
     @staticmethod
@@ -536,10 +550,12 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         paged_plan = None
         if is_incremental_prefill:
             paged_plan = self._prepare_incremental_prefill_inputs(
-                qkv, kv_cache, selected_indices
+                qkv, kv_cache, selected_indices, trusted_selected=trusted_selected
             )
         elif self.is_target_verify or not self.is_prefill:
-            paged_plan = self._prepare_paged_inputs(qkv, kv_cache, selected_indices)
+            paged_plan = self._prepare_paged_inputs(
+                qkv, kv_cache, selected_indices, trusted_selected=trusted_selected
+            )
 
         writer = self.rope_kvcache_impl
         fused_writer = None
@@ -635,7 +651,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
             output = self._forward_paged(
-                qkv[:, : self.q_width], kv_cache, paged_plan, output_gate
+                qkv[:, : self.q_width],
+                kv_cache,
+                paged_plan,
+                output_gate,
+                trusted_selected=trusted_selected,
             )
             if uses_stored_selection:
                 self._selected_indices = None
@@ -676,7 +696,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             common.apply_write_cache_store(
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
-            output = self._forward_paged(qkv, kv_cache, paged_plan, output_gate)
+            output = self._forward_paged(
+                qkv,
+                kv_cache,
+                paged_plan,
+                output_gate,
+                trusted_selected=trusted_selected,
+            )
             if uses_stored_selection:
                 self._selected_indices = None
                 self._trusted_prefill_cu_seqlens = None
@@ -730,7 +756,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         owner_cu = getattr(self.attn_inputs, "cu_seqlens_device", None)
         if (
             trusted_selected
-            and self.attn_configs.indexer_topk == 512
+            and getattr(getattr(self, "attn_configs", None), "indexer_topk", None) == 512
             and selected_indices.shape[-1] != BLOCK_SELECTION_WIDTH
             and isinstance(cu, torch.Tensor)
             and isinstance(owner_cu, torch.Tensor)
@@ -763,7 +789,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             # identify the four-token compression layout.
             if (
                 trusted_selected
-                and self.attn_configs.indexer_topk == 512
+                and getattr(getattr(self, "attn_configs", None), "indexer_topk", None) == 512
                 and seq_selected.shape[-1] != BLOCK_SELECTION_WIDTH
             ):
                 seq_out = try_causal_qsa_prefill(seq_q, seq_k, seq_v, seq_selected)
@@ -799,6 +825,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         kv_cache: Optional[LayerKVCache],
         plan: PagedInputs | IncrementalPrefillInputs,
         output_gate: Optional[torch.Tensor] = None,
+        *,
+        trusted_selected: bool = False,
     ) -> torch.Tensor:
         """Run paged sparse GQA after the production decode RoPE/KV writer."""
         assert kv_cache is not None
@@ -859,6 +887,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             selected_indices.contiguous(),
             page_size=page_size,
             kv_head_num=self.kv_head_num,
+            **({"validate_selected": False} if trusted_selected else {}),
             **(
                 {
                     "output_gate": output_gate.view(
@@ -926,7 +955,9 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         block_table = plan.block_table
         page_size = int(plan.page_size)
         requests = plan.requests
-        lengths = plan.lengths_host
+        lengths = getattr(plan, "lengths_host", None)
+        if lengths is None:
+            lengths = tuple(int(r.end) - int(r.start) for r in requests)
         max_rows = max(lengths)
         batch_rows = self._is_mtp_draft and len(requests) > 1 and max_rows <= 4
         if batch_rows:
@@ -1010,7 +1041,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
         if (
             trusted_selected
-            and self.attn_configs.indexer_topk == 512
+            and getattr(getattr(self, "attn_configs", None), "indexer_topk", None) == 512
             and len(requests) > 1
         ):
             from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import (
@@ -1063,7 +1094,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             if not fused_layout:
                 request_q = request_q.contiguous()
             request_output = None
-            if trusted_selected and self.attn_configs.indexer_topk == 512:
+            if (
+                trusted_selected
+                and getattr(getattr(self, "attn_configs", None), "indexer_topk", None)
+                == 512
+            ):
                 from rtp_llm.models_py.kernels.cuda.qsa.tma_prefill import (
                     try_paged_causal_qsa_prefill,
                 )

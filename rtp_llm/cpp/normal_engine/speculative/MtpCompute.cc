@@ -235,6 +235,8 @@ void applySpecLogitsAcceptLenCap(const SpecLogitsVerifyRunner::LaunchResult& ver
     auto replace_mask =
         (cap_gpu < propose_step).unsqueeze(1) & (accept_len > cap_gpu).unsqueeze(1) & (cols == cap_index.unsqueeze(1));
     accept_tokens = torch::where(replace_mask, replacement.expand({batch_size, propose_step + 1}), accept_tokens);
+    accepted.accept_len_cpu    = torch::Tensor();
+    accepted.accept_tokens_cpu = torch::Tensor();
 }
 
 torch::Tensor compactAcceptedPositionIds(const torch::Tensor&    combo_position_ids,
@@ -327,9 +329,7 @@ void runRejectionSampling(speculative::SpeculativeSampler&              sampler,
     output                  = sampler.forward(params, draft_sampler_output, target_sampler_output);
     output.processor_errors = verify_result.processor_errors;
     applySpecLogitsAcceptLenCap(verify_result, target_sampler_output.token_ids, output);
-    output.accept_tokens_cpu = output.accept_tokens.to(torch::kCPU, /*non_blocking=*/true);
-    output.accept_len_cpu    = output.accept_len.to(torch::kCPU, /*non_blocking=*/true);
-    output.transfer_done_event->record(cuda_graph::graphGetCurrentStream());
+    output.enqueueHostTransferIfNeeded();
     if (verify_result.consumed_event) {
         verify_result.consumed_event->record(cuda_graph::graphGetCurrentStream());
     }
@@ -511,9 +511,8 @@ void syncDraftPrefillAfterVerify(GptModelInputs&          draft_input,
     }
 
     if (layout == DraftInputLayout::FIXED_WIDTH) {
-        execBroadcast({{draft_input.combo_tokens}, 0});
-        execBroadcast({{draft_input.last_hidden_states}, 0});
-        execBroadcast({{draft_input.lm_output_indexes}, 0});
+        execBroadcast(
+            {{draft_input.combo_tokens, draft_input.last_hidden_states, draft_input.lm_output_indexes}, 0});
     } else {
         tpSyncModelInputs(draft_input, parallelism_config);
     }

@@ -653,6 +653,7 @@ TEST_F(StreamCacheResourceTest, MtpLookaheadGrowthKeepsActiveLinearTailAndNextRo
     prepareLinearHistoryResource();
     auto& resource = stream_->streamCacheResource();
     stream_->setReserveStep(4);
+    stream_->setIsContextStream(false);
     ASSERT_TRUE(resource.incrKVBlock().ok());
     const auto state = publishMtpCacheSnapshot();
     commitLinearHistoryToken();
@@ -719,7 +720,7 @@ TEST_F(StreamCacheResourceTest, MtpLookaheadDoesNotExtendPastModelContext) {
 TEST_F(StreamCacheResourceTest, CoalescedMtpLookaheadGrowsOneBlockAndRespectsMaxNewTokens) {
     auto config = test::makeSimpleHybridMhaCacheConfig(
         /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
-    config.linear_step                 = 1;
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
     config.enable_linear_cache_reclaim = false;
     prepareResourceWithCacheConfig(
         config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);
@@ -769,7 +770,7 @@ TEST_F(StreamCacheResourceTest, CoalescedMtpLookaheadGrowsOneBlockAndRespectsMax
 TEST_F(StreamCacheResourceTest, CoalescedMtpLookaheadShortfallFallsBackWithoutError) {
     auto config = test::makeSimpleHybridMhaCacheConfig(
         /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
-    config.linear_step                 = 1;
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
     config.enable_linear_cache_reclaim = false;
     prepareResourceWithCacheConfig(
         config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);
@@ -798,7 +799,7 @@ TEST_F(StreamCacheResourceTest, CoalescedMtpLookaheadShortfallFallsBackWithoutEr
 TEST_F(StreamCacheResourceTest, ProactiveMtpKvGrowthDetectsNextRoundBoundaryGrowsBothGroupsAndClampsMaxNewTokens) {
     auto config = test::makeSimpleHybridMhaCacheConfig(
         /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
-    config.linear_step                 = 1;
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
     config.enable_linear_cache_reclaim = false;
     prepareResourceWithCacheConfig(
         config, {1, 2, 3, 4, 5, 6, 7, 8}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);
@@ -849,7 +850,7 @@ TEST_F(StreamCacheResourceTest, ProactiveMtpKvGrowthDetectsNextRoundBoundaryGrow
 TEST_F(StreamCacheResourceTest, ProactiveMtpKvGrowthOomIsNonFatalAndLeavesStreamHealthy) {
     auto config = test::makeSimpleHybridMhaCacheConfig(
         /*layer_num=*/4, /*block_num=*/32, /*tokens_per_block=*/16, DataType::TYPE_FP16);
-    config.linear_step                 = 1;
+    config.reuse_cache_tail_blocks     = std::numeric_limits<int>::max();
     config.enable_linear_cache_reclaim = false;
     prepareResourceWithCacheConfig(
         config, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, /*reuse_cache=*/false, RoleType::PDFUSION, {}, 1, 64);

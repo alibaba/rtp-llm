@@ -1527,7 +1527,9 @@ class StepPlanWriterGeometryIntegrationTest(unittest.TestCase):
         from rtp_llm.models_py.modules.base.common.zero_centered_rms_norm import (
             exact_head_rms_norm,
         )
-        from rtp_llm.models_py.modules.qwen4_exp.qsa import indexer_prefill_triton
+        from rtp_llm.models_py.modules.qwen4_exp.qsa import (
+            indexer_prefill as indexer_prefill_triton,
+        )
         from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
             prefix_reuse_fused_stats,
         )
@@ -1765,7 +1767,9 @@ class StepPlanWriterGeometryIntegrationTest(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_cold_fused_and_fallback_skip_unused_geometry(self):
         from rtp_llm.models_py.modules.qwen4_exp.test.qsa.indexer_prefill_triton_test import IndexerPrefillTritonTest
-        from rtp_llm.models_py.modules.qwen4_exp.qsa import indexer_prefill_triton
+        from rtp_llm.models_py.modules.qwen4_exp.qsa import (
+            indexer_prefill as indexer_prefill_triton,
+        )
 
         fixtures = IndexerPrefillTritonTest.__new__(IndexerPrefillTritonTest)
         for fallback in (False, True):

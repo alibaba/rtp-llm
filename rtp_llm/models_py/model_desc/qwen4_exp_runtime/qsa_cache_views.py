@@ -143,3 +143,31 @@ def _validate_required_blocks(
             checks.add(condition, message)
     if own_checks:
         checks.verify()
+
+
+def _required_blocks_verdict(
+    table: torch.Tensor,
+    required_columns: torch.Tensor,
+    *,
+    pool_blocks: int,
+) -> torch.Tensor:
+    """0-dim boolean verdict for the required-block invariants (True=valid)."""
+    if required_columns.dim() != 1 or int(required_columns.numel()) != int(
+        table.shape[0]
+    ):
+        raise RuntimeError("QSA block table has invalid required-column geometry")
+    required_columns = required_columns.to(device=table.device)
+    if table.is_cuda and torch.version.hip is None:
+        from rtp_llm.models_py.kernels.cuda.qsa.qsa_validation_triton import (
+            is_supported,
+            required_block_flags,
+        )
+
+        if is_supported(table, required_columns):
+            return required_block_flags(table, required_columns, pool_blocks) == 0
+    columns = torch.arange(int(table.shape[1]), device=table.device).unsqueeze(0)
+    required = columns < required_columns.unsqueeze(1)
+    negative_columns = torch.any(required_columns < 0)
+    uncovered_columns = torch.any(required_columns > int(table.shape[1]))
+    invalid_required = torch.any(required & ((table <= 0) | (table >= pool_blocks)))
+    return ~(negative_columns | uncovered_columns | invalid_required)

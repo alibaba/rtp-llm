@@ -1054,7 +1054,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testCoalescedMtpKvGrowthGrowsStaggeredPeersO
     ASSERT_TRUE(scheduler->enqueue(peer_stream).ok());
     auto admitted = scheduler->schedule();
     ASSERT_TRUE(admitted.ok());
-    ASSERT_EQ(admitted.value().size(), 2u);
+    ASSERT_EQ(admitted.value().streams.size(), 2u);
 
     auto batch = std::make_shared<MtpDecodeBatchState>();
     for (auto* s : {boundary_stream.get(), peer_stream.get()}) {
@@ -1112,7 +1112,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, testCoalescedMtpKvGrowthRespectsDisableEnvVa
     ASSERT_TRUE(scheduler->enqueue(peer_stream).ok());
     auto admitted = scheduler->schedule();
     ASSERT_TRUE(admitted.ok());
-    ASSERT_EQ(admitted.value().size(), 2u);
+    ASSERT_EQ(admitted.value().streams.size(), 2u);
 
     auto batch = std::make_shared<MtpDecodeBatchState>();
     for (int64_t row = 0; row < 2; ++row) {

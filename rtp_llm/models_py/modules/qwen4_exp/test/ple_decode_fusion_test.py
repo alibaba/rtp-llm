@@ -317,10 +317,12 @@ class PLEDecodeFusionTest(unittest.TestCase):
                 expected_pool = pool.clone()
                 expected_context = initial_context.clone()
                 next_context = torch.stack((initial_context[read_ids, 1], ids), dim=1)
-                # For colliding destinations only the final request commits.
+                # Block zero belongs to the allocator; for colliding live
+                # destinations only the final request commits.
                 for row, page in enumerate(dst):
-                    expected_pool[page].copy_(rolled[row])
-                    expected_context[page].copy_(next_context[row])
+                    if page > 0:
+                        expected_pool[page].copy_(rolled[row])
+                        expected_context[page].copy_(next_context[row])
 
                 graph.replay()
                 self.assert_exact(

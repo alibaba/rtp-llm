@@ -156,9 +156,13 @@ class Qwen4MoeLayer(GenericMoeLayer):
         self._fuse_ep_shared_gate = (
             os.environ.get("QWEN_MOE_SHARED_GATE_FUSION", "1") == "1"
         )
-        if os.environ.get("RTP_LLM_H20_COMPACT_FP8_MOE", "1") == "1":
+        if os.environ.get("RTP_LLM_H20_COMPACT_FP8_MOE", "1") == "1" and hasattr(
+            self, "_prepare_tp_fp8_shared_overlap"
+        ):
             self._prepare_tp_fp8_shared_overlap()
-        if os.environ.get("QWEN_MOE_EP_SHARED_OVERLAP", "0") == "1":
+        if os.environ.get("QWEN_MOE_EP_SHARED_OVERLAP", "0") == "1" and hasattr(
+            self, "_prepare_ep_shared_overlap"
+        ):
             self._prepare_ep_shared_overlap()
         if not getattr(self.config, "_qwen4_full_fp8_nvfp4", False):
             return

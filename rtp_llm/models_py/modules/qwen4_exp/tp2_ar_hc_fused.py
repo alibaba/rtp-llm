@@ -58,13 +58,18 @@ class DeferredTp2Sublayer:
         from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 
         tensor = self.local_tensor
+        comm = getattr(self.workspace, "_hopper_communicator", None)
         if self.packed_dual:
             # Pre-sum local routed + shared branches before TP reduction so
             # fallback halves the token count and stays within FlashInfer's
             # single-shot workspace without extra clones or copies.
             rows = tensor.shape[0] // 2
             tensor = tensor[:rows] + tensor[rows:]
+            if comm is not None and comm.should_use(tensor):
+                return comm.all_reduce(tensor)
             return all_reduce(tensor, Group.TP, inplace=None)
+        if comm is not None and comm.should_use(tensor):
+            return comm.all_reduce(tensor)
         return all_reduce(tensor, Group.TP, inplace=False)
 
 

@@ -5,9 +5,14 @@ from typing import Optional
 
 import torch
 
+from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_cache_views import (
+    qsa_assert_valid,
+    qsa_strict_validation_enabled,
+)
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_step_plan import (
     graph_decode_visible_lengths,
     host_input_mirror,
+    prefill_mirror_facts,
     prefill_step_plan_hit,
 )
 from rtp_llm.ops.compute_ops import LayerKVCache
@@ -21,11 +26,20 @@ from .fmha_plans import (
 from .fmha_validation import _validate_main_cache_layout, consume_main_geometry
 
 
+def _wait_selection_stream(self, device: torch.device) -> None:
+    ready_stream = getattr(self, "_qsa_selection_ready_stream", None)
+    if ready_stream is not None:
+        self._qsa_selection_ready_stream = None
+        torch.cuda.current_stream(device).wait_stream(ready_stream)
+
+
 def _prepare_paged_inputs(
     self,
     qkv: torch.Tensor,
     kv_cache: Optional[LayerKVCache],
     selected_indices: torch.Tensor,
+    *,
+    trusted_selected: bool = False,
 ) -> PagedInputs:
     """Validate every paged-reader invariant before the main KV writer runs."""
     if qkv.dim() != 2:
@@ -79,7 +93,9 @@ def _prepare_paged_inputs(
         raise ValueError("decode selected_indices and qkv must share one CUDA device")
 
     if self.is_target_verify:
-        input_lengths = self.attn_inputs.input_lengths
+        input_lengths = host_input_mirror(self.attn_inputs, "input_lengths")
+        if input_lengths is None:
+            input_lengths = self.attn_inputs.input_lengths
         if input_lengths.numel() != batch or bool(
             torch.any(input_lengths != query_len).item()
         ):
@@ -94,6 +110,12 @@ def _prepare_paged_inputs(
         raise RuntimeError("qwen4_exp sparse GQA Graph requires host lengths")
     if graph_paged and bool(torch.any(lengths_source < 0).item()):
         raise ValueError("qwen4_exp sparse GQA sequence lengths must be non-negative")
+    lengths_mirror = host_input_mirror(
+        self.attn_inputs,
+        "prefix_lengths" if self.is_target_verify else "sequence_lengths",
+    )
+    if lengths_mirror is None:
+        lengths_mirror = lengths_source
     cached = getattr(self, "_qsa_target_visible_lengths", None)
     self._qsa_target_visible_lengths = None
     use_cached_lengths = graph_paged and self.is_target_verify and cached is not None
@@ -129,8 +151,8 @@ def _prepare_paged_inputs(
             device=qkv.device, dtype=torch.int32, non_blocking=True
         ).contiguous()
         if not graph_paged:
-            if lengths_source.device.type == "cpu":
-                invalid_lengths = bool(torch.any(lengths_source < 0).item())
+            if lengths_mirror.device.type == "cpu":
+                invalid_lengths = bool(torch.any(lengths_mirror < 0).item())
             else:
                 invalid_lengths = bool(torch.any(sequence_lengths < 0).item())
             if invalid_lengths:
@@ -170,6 +192,44 @@ def _prepare_paged_inputs(
                 "page_size": page_size,
             }
         )
+    if trusted_selected and not qsa_strict_validation_enabled():
+        # Trusted indexer selections may still be computing on the overlapped
+        # aux stream while the main KV writer runs. Avoid touching selected
+        # contents or forcing a per-layer host sync here; main-cache geometry
+        # was already checked before projection (or guarded async below).
+        if not consume_main_geometry(
+            self, kv_cache.kv_cache_base, block_table, lengths_source, tokens
+        ):
+            required_columns = (
+                kv_lens[:, -1].to(torch.int64) + page_size - 1
+            ) // page_size
+            columns = torch.arange(
+                int(block_table.shape[1]), device=block_table.device
+            ).unsqueeze(0)
+            required = columns < required_columns.unsqueeze(1)
+            exceeds = required_columns > int(block_table.shape[1])
+            invalid = required & ((block_table <= 0) | (block_table >= cache_blocks))
+            if self.attn_inputs.is_s_padded:
+                active = block_table.ne(0).any(dim=1)
+                exceeds = exceeds & active
+                invalid = invalid & active[:, None]
+            qsa_assert_valid(
+                ~(exceeds.any() | invalid.any()),
+                "qwen4_exp sparse GQA visible KV resolves to an unallocated or "
+                "out-of-range physical block",
+            )
+        return PagedInputs(
+            **{
+                "batch": batch,
+                "query_len": query_len,
+                "tokens": tokens,
+                "selected_indices": selected_indices,
+                "kv_lens": kv_lens,
+                "block_table": block_table,
+                "page_size": page_size,
+            }
+        )
+    _wait_selection_stream(self, qkv.device)
     selected_indices = selected_indices.contiguous()
     # One host verdict for the complete plan, before the main cache writer.
     # The private FMHA consumer reuses this exact plan in the same invocation.
@@ -239,6 +299,8 @@ def _prepare_incremental_prefill_inputs(
     qkv: torch.Tensor,
     kv_cache: Optional[LayerKVCache],
     selected_indices: torch.Tensor,
+    *,
+    trusted_selected: bool = False,
 ) -> IncrementalPrefillInputs:
     """Build ragged per-request paged plans before the production writer."""
     prefixes = self.attn_inputs.prefix_lengths
@@ -274,13 +336,78 @@ def _prepare_incremental_prefill_inputs(
     batch = int(input_lengths.numel())
     if batch <= 0 or int(prefixes.numel()) != batch:
         raise ValueError("qwen4_exp incremental prefill lengths and prefixes disagree")
+    if trusted_selected and not qsa_strict_validation_enabled():
+        tokens = int(qkv.shape[0])
+        facts = prefill_mirror_facts(self.attn_inputs)
+        if facts is not None:
+            if not facts.lengths_positive:
+                raise ValueError(
+                    "qwen4_exp incremental prefill input lengths must be positive"
+                )
+            if not facts.prefixes_nonneg:
+                raise ValueError(
+                    "qwen4_exp incremental prefill prefixes must be non-negative"
+                )
+            step = prefill_step_plan_hit(
+                self.attn_inputs, tokens, device=qkv.device, batch_size=batch
+            )
+            if (
+                facts.lengths_sum == tokens
+                and step is not None
+                and step.kv_lens_rows is not None
+                and step.cu_host is not None
+                and step.prefixes_i32 is not None
+                and tuple(step.lengths) == tuple(facts.lengths)
+                and tuple(step.prefix_values) == tuple(facts.prefixes)
+            ):
+                if selected_indices.dim() != 2 or int(selected_indices.shape[0]) != tokens:
+                    raise ValueError(
+                        "qwen4_exp incremental prefill selected_indices must be packed "
+                        f"[{tokens}, K], got {tuple(selected_indices.shape)}"
+                    )
+                if selected_indices.dtype != torch.int32:
+                    raise ValueError(
+                        "qwen4_exp incremental prefill selected_indices must be int32"
+                    )
+                if selected_indices.device != qkv.device:
+                    raise ValueError(
+                        "qwen4_exp incremental prefill selection and qkv must share CUDA"
+                    )
+                block_table = self.attn_inputs.kv_cache_kernel_block_id_device
+                page_size, _ = _validate_main_cache_layout(
+                    self, kv_cache.kv_cache_base, block_table, batch, qkv.device
+                )
+                # Keep zero-copy slice views so aux-stream selection overlap
+                # does not read selected_indices before main_stream.wait_stream.
+                requests = [
+                    PrefillRequest(
+                        step.cu_host[i],
+                        step.cu_host[i + 1],
+                        step.kv_lens_rows[i],
+                        selected_indices[None, step.cu_host[i] : step.cu_host[i + 1]],
+                        step.prefix_values[i],
+                    )
+                    for i in range(batch)
+                ]
+                return IncrementalPrefillInputs(
+                    batch,
+                    tokens,
+                    block_table,
+                    page_size,
+                    requests,
+                    selected_indices,
+                    step.prefixes_i32,
+                    self.attn_inputs.cu_seqlens_device,
+                    step_plan=step,
+                )
+    _wait_selection_stream(self, qkv.device)
     plan = _try_prepare_host_incremental_prefill(
         self,
         qkv,
         kv_cache,
         selected_indices,
-        host_input_mirror(self.attn_inputs, "input_lengths"),
-        host_input_mirror(self.attn_inputs, "prefix_lengths"),
+        input_lengths,
+        prefixes,
     )
     if plan is not None:
         step = prefill_step_plan_hit(
