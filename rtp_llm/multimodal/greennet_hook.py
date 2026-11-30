@@ -21,6 +21,7 @@ Lifetime contract:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
@@ -126,8 +127,14 @@ def get_greennet_provider() -> GreenNetProvider:
             provider_module = "internal_source.rtp_llm.multimodal.greennet.provider"
             import torch
 
-            if not torch.version.hip or not exc.name or (
-                exc.name != provider_module and not provider_module.startswith(exc.name + ".")
+            inspection_required = os.getenv("ENABLE_SAFETY_INSPECTION", "").lower() in (
+                "1", "true", "yes", "y", "on"
+            )
+            if (
+                inspection_required
+                or not torch.version.hip
+                or not exc.name
+                or not (exc.name == provider_module or provider_module.startswith(exc.name + "."))
             ):
                 raise
             _PROVIDER = NoopGreenNetProvider()
