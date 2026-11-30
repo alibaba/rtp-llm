@@ -94,7 +94,10 @@ class NaviSchedScheduleNode {
 public:
     double getExecutionUtilization() const;
     double getExecutionBusyUtilization() const;
-    int32_t getExecutionRunningRequests() const { return _workload.runningRequestCount; }
+    int32_t getExecutionRunningRequests() const {
+        return _workload.admissionRunningRequestCount >= 0
+            ? _workload.admissionRunningRequestCount : _workload.runningRequestCount;
+    }
     int32_t getExecutionWaitingRequests() const;
     uint64_t getAgentIdHash() const;
     const std::string &getAgentId() const;

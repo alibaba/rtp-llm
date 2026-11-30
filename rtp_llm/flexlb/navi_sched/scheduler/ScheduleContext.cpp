@@ -208,7 +208,8 @@ int32_t NaviSchedScheduleNode::getExecutionWaitingRequests() const
     const auto readyQueued = _info->pdSeparated && !_unifiedLatencyPrediction
         ? _queuedBatchRequests : 0;
     return static_cast<int32_t>(std::min<int64_t>(std::numeric_limits<int32_t>::max(),
-        int64_t(_workload.waitingRequestCount) + readyQueued));
+        int64_t(_workload.admissionWaitingRequestCount >= 0
+            ? _workload.admissionWaitingRequestCount : _workload.waitingRequestCount) + readyQueued));
 }
 
 bool NaviSchedScheduleNode::hasLatencyModel() const { return bool(_latencyModel); }

@@ -252,6 +252,9 @@ public:
     bool beginBatchExecution(int64_t batchId);
     struct ExecutionUtilizationSnapshot {
         double busyWindow = 0.0;
+        double admissionBusyWindow = 0.0;
+        double admissionExecutionCapacity = 0.0;
+        int32_t admissionRunningRequests = -1;
         int64_t windowBusyUs = 0;
         int64_t windowElapsedUs = 0;
         int64_t windowSampleMonoUs = 0;
@@ -272,7 +275,7 @@ public:
     }
     const std::shared_ptr<std::atomic<double>> &getExecutionBusyUtilizationSource() const
     {
-        return _backendExecutionUtilization;
+        return _admissionExecutionUtilization;
     }
     GraphRecoveryState getGraphRecoveryState() const;
     bool setBatchTimeoutMs(int64_t batchTimeoutMs);
@@ -305,6 +308,9 @@ public:
     int64_t getExecutionBusyTimeUs(int64_t currentTimeUs) const;
     bool setBackendExecutionPipelineStages(size_t stages);
     size_t getBackendExecutionPipelineStages() const;
+    void updateAdmissionExecutionShare(int32_t running, int32_t waiting,
+                                       int32_t managedRunning, int32_t managedWaiting,
+                                       int64_t nowMonoUs = 0);
     bool beginBackendExecution(int64_t eventTimeUs = 0, int32_t requestCount = 0);
     void updateBackendWaitingRequests(
         int32_t requestCount, int32_t runningRequests = 0,
@@ -440,6 +446,15 @@ private:
     int32_t _utilizationRunningRequests = 0;
     std::shared_ptr<std::atomic<double>> _executionUtilization =
         std::make_shared<std::atomic<double>>(0.0);
+    void advanceAdmissionBusyLocked(int64_t nowMonoUs);
+    ExecutionUtilizationWindow _admissionExecutionWindow;
+    std::shared_ptr<std::atomic<double>> _admissionExecutionUtilization =
+        std::make_shared<std::atomic<double>>(0.0);
+    long double _admissionBusyTimeUs = 0.0;
+    int64_t _admissionLastBackendBusyUs = 0;
+    double _admissionExecutionShare = 1.0;
+    std::atomic<int32_t> _admissionRunningRequests{-1};
+    std::atomic<double> _admissionExecutionCapacity{0.0};
     mutable autil::ThreadMutex _backendExecutionLock;
     int64_t _backendExecutionBusyTimeUs = 0;
     int64_t _backendExecutionBusyStartTimeUs = 0;

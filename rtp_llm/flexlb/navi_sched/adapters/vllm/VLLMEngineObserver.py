@@ -799,6 +799,9 @@ class _ObservedWorkload:
         default_factory=_PrefillWorkloadSlice
     )
 
+    admission_running_requests: int = -1
+    admission_waiting_requests: int = -1
+    admission_waiting_request_ids: tuple[int, ...] = ()
     waiting_request_ids: tuple[int, ...] | None = field(
         default=None, compare=False, repr=False
     )
@@ -3736,6 +3739,14 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             return replace(
                 workload,
                 native_handoff_batch_ids=native_handoff_batch_ids,
+                admission_running_requests=base.admission_running_requests,
+                admission_waiting_requests=(
+                    base.admission_waiting_requests + pending_request_count
+                    if base.admission_waiting_requests >= 0 else -1
+                ),
+                admission_waiting_request_ids=tuple(sorted(
+                    set(base.admission_waiting_request_ids) | set(pending_waiting_request_ids)
+                )),
                 waiting_request_ids=tuple(
                     sorted(
                         set(base.waiting_request_ids or ())
@@ -4049,11 +4060,15 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         self._audit_stalled_running_requests(
             scheduler, running, inflight_scheduled_tokens, now_ns
         )
+        admission_running_requests = 0
         running_prefill_request_ids = set()
         running_decode_request_count = 0
         running_decode_generated_tokens = 0
         running_decode_remaining_token_budget = 0
         for request in running:
+            admission_running_requests += not bool(
+                getattr(request, "navi_sched_local_fallback", False)
+            )
             output_tokens = max(0, int(getattr(request, "num_output_tokens", 0)))
             running_decode_generated_tokens += output_tokens
             if output_tokens > 0:
@@ -4083,12 +4098,21 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             waiting = ()
         waiting_request_count = len(waiting)
         waiting_request_ids = set()
+        admission_waiting_request_ids = set()
+        admission_waiting_requests = 0
         for value in waiting:
             request = (
                 value if hasattr(value, "request_id") else requests.get(str(value))
             )
-            if request is not None:
-                waiting_request_ids.add(self._navi_request_id(request))
+            canonical_id = self._navi_request_id(request) if request is not None else None
+            if canonical_id is not None:
+                waiting_request_ids.add(canonical_id)
+            if request is None or not bool(
+                getattr(request, "navi_sched_local_fallback", False)
+            ):
+                admission_waiting_requests += 1
+                if canonical_id is not None:
+                    admission_waiting_request_ids.add(canonical_id)
         (
             max_running_request_count,
             running_capacity_slot_count,
@@ -4113,7 +4137,12 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             scheduler_running_prefill,
             scheduler_waiting_prefill,
         )
-        return replace(workload, waiting_request_ids=tuple(sorted(waiting_request_ids)))
+        return replace(
+            workload, waiting_request_ids=tuple(sorted(waiting_request_ids)),
+            admission_running_requests=admission_running_requests,
+            admission_waiting_requests=admission_waiting_requests,
+            admission_waiting_request_ids=tuple(sorted(admission_waiting_request_ids)),
+        )
 
     def _audit_stalled_running_requests(
         self, scheduler, running, inflight_scheduled_tokens, now_ns
@@ -4406,6 +4435,13 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             waiting_request_options["waiting_request_ids"] = list(
                 workload.waiting_request_ids or ()
             )
+        if getattr(naviSchedModule(), "VLLM_ADMISSION_WORKLOAD_VERSION", 0) >= 1:
+            waiting_request_options["admission_running_requests"] = workload.admission_running_requests
+            waiting_request_options["admission_waiting_requests"] = workload.admission_waiting_requests
+            if workload.admission_waiting_requests >= 0:
+                waiting_request_options["waiting_request_ids"] = list(
+                    workload.admission_waiting_request_ids
+                )
         if timing is not None:
             waiting_request_options["record_timing"] = True
             timing.mark("prepare_report")

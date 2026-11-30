@@ -200,6 +200,7 @@ navi::ErrorCode MasterUpdateKernel::compute(navi::KernelComputeContext &ctx)
         return navi::EC_ABORT;
     }
     if (update && (update->version == NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION ||
+                   update->version == NAVI_SCHED_AGENT_UPDATE_PREVIOUS_BATCH_VERSION ||
                    update->version == NAVI_SCHED_AGENT_UPDATE_LEGACY_BATCH_VERSION)) {
         if (!update->validEnvelope()) {
             NAVI_KERNEL_LOG(ERROR, "invalid ordered Agent update batch");

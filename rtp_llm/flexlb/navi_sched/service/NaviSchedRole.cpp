@@ -356,7 +356,7 @@ uint64_t NaviSchedRole::reportCounterQpsMetricAt(const std::string &name, uint64
     const auto delta = total >= it->second.total ? total - it->second.total : total;
     const auto elapsedUs = reportTimeUs - it->second.reportTimeUs;
     it->second = {total, reportTimeUs};
-    if (_metricsReporter && delta > 0 && elapsedUs > 0) {
+    if (_metricsReporter && elapsedUs > 0) {
         const auto qps =
             static_cast<double>(delta) * 1000000.0 / static_cast<double>(elapsedUs);
         _metricsReporter->report(qps, name, kmonitor::MetricType::GAUGE, nullptr,

@@ -1613,6 +1613,31 @@ size_t AgentBatchR::getBackendExecutionPipelineStages() const
     return _backendPipelineOccupancy.stages();
 }
 
+void AgentBatchR::advanceAdmissionBusyLocked(int64_t nowMonoUs)
+{
+    const auto busyUs = _backendPipelineOccupancy.busyTimeUs(
+        nowMonoUs, _activeBackendExecutionCount);
+    _admissionBusyTimeUs += std::max<int64_t>(0, busyUs - _admissionLastBackendBusyUs) *
+                            static_cast<long double>(_admissionExecutionShare);
+    _admissionLastBackendBusyUs = std::max(_admissionLastBackendBusyUs, busyUs);
+}
+
+void AgentBatchR::updateAdmissionExecutionShare(
+    int32_t running, int32_t waiting, int32_t managedRunning, int32_t managedWaiting,
+    int64_t nowMonoUs)
+{
+    autil::ScopedLock lock(_backendExecutionLock);
+    if (nowMonoUs <= 0) nowMonoUs = autil::TimeUtility::monotonicTimeUs();
+    advanceAdmissionBusyLocked(nowMonoUs);
+    _admissionRunningRequests = managedRunning;
+    // Batch execution is shared. Attribute physical busy time by the running
+    // request share, including decode; a fallback-only batch contributes zero.
+    const bool hasFallback = managedRunning >= 0 &&
+        (managedRunning < running || managedWaiting < waiting);
+    _admissionExecutionShare = !hasFallback ? 1.0 :
+        (running > 0 ? static_cast<double>(managedRunning) / running : 0.0);
+}
+
 bool AgentBatchR::beginBackendExecution(int64_t eventTimeUs, int32_t requestCount)
 {
     if (eventTimeUs <= 0) {
@@ -1623,6 +1648,14 @@ bool AgentBatchR::beginBackendExecution(int64_t eventTimeUs, int32_t requestCoun
         const auto previous = _backendExecutionCapacity.load(std::memory_order_relaxed);
         _backendExecutionCapacity.store(
             previous > 0 ? previous + 0.1 * (requestCount - previous) : requestCount,
+            std::memory_order_relaxed);
+    }
+    const auto managedCount = static_cast<int32_t>(std::llround(
+        std::max(0, requestCount) * _admissionExecutionShare));
+    if (managedCount > 0) {
+        const auto previous = _admissionExecutionCapacity.load(std::memory_order_relaxed);
+        _admissionExecutionCapacity.store(
+            previous > 0 ? previous + 0.1 * (managedCount - previous) : managedCount,
             std::memory_order_relaxed);
     }
     _backendPipelineOccupancy.advance(eventTimeUs, _activeBackendExecutionCount);
@@ -1661,7 +1694,12 @@ bool AgentBatchR::sampleBackendExecutionUtilization(int64_t nowMonoUs)
     if (nowMonoUs <= 0) nowMonoUs = autil::TimeUtility::monotonicTimeUs();
     const auto busyUs =
         _backendPipelineOccupancy.busyTimeUs(nowMonoUs, _activeBackendExecutionCount);
-    if (!_executionUtilizationWindow.sample(nowMonoUs, busyUs)) return false;
+    advanceAdmissionBusyLocked(nowMonoUs);
+    const auto sampled = _executionUtilizationWindow.sample(nowMonoUs, busyUs);
+    _admissionExecutionWindow.sample(nowMonoUs, static_cast<int64_t>(_admissionBusyTimeUs));
+    if (!sampled) return false;
+    _admissionExecutionUtilization->store(_admissionExecutionWindow.value(),
+                                         std::memory_order_relaxed);
     _backendExecutionUtilization->store(_executionUtilizationWindow.value(),
                                         std::memory_order_relaxed);
     refreshExecutionUtilizationLocked();
@@ -2082,6 +2120,9 @@ AgentBatchR::ExecutionUtilizationSnapshot AgentBatchR::getExecutionUtilizationSn
     autil::ScopedLock backendLock(_backendExecutionLock);
     ExecutionUtilizationSnapshot snapshot;
     snapshot.busyWindow = _executionUtilizationWindow.value();
+    snapshot.admissionBusyWindow = _admissionExecutionWindow.value();
+    snapshot.admissionExecutionCapacity = _admissionExecutionCapacity.load(std::memory_order_relaxed);
+    snapshot.admissionRunningRequests = _admissionRunningRequests.load(std::memory_order_relaxed);
     snapshot.windowBusyUs = _executionUtilizationWindow.busyUs();
     snapshot.windowElapsedUs = _executionUtilizationWindow.elapsedUs();
     snapshot.windowSampleMonoUs = _executionUtilizationWindow.sampleMonoUs();
@@ -2132,8 +2173,12 @@ void AgentBatchR::refreshExecutionUtilizationLocked() const
     const auto waiting = getGpuReadyQueuedRequestCount();
     _executionUtilization->store(
         ExecutionUtilizationController::effectiveUtilization(
-            _backendExecutionUtilization->load(std::memory_order_relaxed),
-            _backendExecutionCapacity.load(std::memory_order_relaxed),
+            (_admissionRunningRequests.load(std::memory_order_relaxed) >= 0
+                ? _admissionExecutionUtilization : _backendExecutionUtilization)->load(
+                    std::memory_order_relaxed),
+            _admissionRunningRequests.load(std::memory_order_relaxed) >= 0
+                ? _admissionExecutionCapacity.load(std::memory_order_relaxed)
+                : _backendExecutionCapacity.load(std::memory_order_relaxed),
             waiting),
         std::memory_order_relaxed);
 }

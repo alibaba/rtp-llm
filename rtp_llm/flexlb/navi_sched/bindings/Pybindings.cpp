@@ -1185,13 +1185,16 @@ public:
         int64_t runningDecodeRemainingTokenBudget,
         const std::vector<int64_t> &coveredNativeBatchIds,
         const std::optional<std::vector<uint64_t>> &waitingRequestIds,
-        bool recordTiming) const
+        bool recordTiming, int32_t admissionRunningRequests,
+        int32_t admissionWaitingRequests) const
     {
         const WorkloadReportTimer timer(recordTiming);
         if (!_agent) {
             return false;
         }
         NaviSchedWorkloadSnapshot snapshot;
+        snapshot.admissionRunningRequestCount = admissionRunningRequests;
+        snapshot.admissionWaitingRequestCount = admissionWaitingRequests;
         snapshot.eventTimeUs = eventTimeUs;
         snapshot.batchCount = batchCount;
         snapshot.requestCount = requestCount;
@@ -1363,6 +1366,7 @@ NaviSchedBlockHashesConstPtr blockHashesFromPython(const py::iterable &values)
 void bindNaviSchedData(py::module_ &m)
 {
     m.attr("VLLM_WAITING_REQUEST_IDS_VERSION") = 1;
+    m.attr("VLLM_ADMISSION_WORKLOAD_VERSION") = 1;
     m.attr("VLLM_SHARED_EXECUTION_SAMPLES_VERSION") = 1;
     m.def("native_wire_versions", []() {
         py::dict versions;
@@ -1603,7 +1607,10 @@ void bindNaviSchedData(py::module_ &m)
              py::arg("running_decode_remaining_token_budget"),
              py::arg("covered_native_batch_ids") = std::vector<int64_t>(),
              py::arg("waiting_request_ids") = py::none(),
-             py::arg("record_timing") = false, py::call_guard<py::gil_scoped_release>())
+             py::arg("record_timing") = false,
+             py::arg("admission_running_requests") = -1,
+             py::arg("admission_waiting_requests") = -1,
+             py::call_guard<py::gil_scoped_release>())
         .def("last_workload_report_duration_ns",
              [](const VLLMAgentBridge &) { return lastWorkloadReportDurationNs; })
         .def("report_cache_inserted", &VLLMAgentBridge::reportCacheInserted,

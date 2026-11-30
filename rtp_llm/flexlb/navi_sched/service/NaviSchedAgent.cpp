@@ -1716,9 +1716,14 @@ bool NaviSchedAgentImpl::reportObservedWorkload(
                                               snapshot, coveredNativeBatchIds)
                                         : 0;
     if (revision > 0 && _agentBatchR) {
-        _agentBatchR->updateBackendWaitingRequests(snapshot.waitingRequestCount,
-                                                   snapshot.runningRequestCount,
-                                                   waitingRequestIds);
+        const bool filtered = snapshot.admissionRunningRequestCount >= 0;
+        _agentBatchR->updateAdmissionExecutionShare(
+            snapshot.runningRequestCount, snapshot.waitingRequestCount,
+            snapshot.admissionRunningRequestCount, snapshot.admissionWaitingRequestCount);
+        _agentBatchR->updateBackendWaitingRequests(
+            filtered ? snapshot.admissionWaitingRequestCount : snapshot.waitingRequestCount,
+            filtered ? snapshot.admissionRunningRequestCount : snapshot.runningRequestCount,
+            waitingRequestIds);
     }
     return revision > 0;
 }
@@ -2215,6 +2220,16 @@ void NaviSchedAgentImpl::reportMetrics() const
                      executionUtilization.busyWindow * 100.0);
         reportMetric("agent.execution_capacity_ema",
                      executionUtilization.executionCapacity);
+        reportMetric("agent.admission_execution_busy_window_pct",
+                     executionUtilization.admissionBusyWindow * 100.0);
+        reportMetric("agent.admission_execution_capacity_ema",
+                     executionUtilization.admissionExecutionCapacity);
+        if (executionUtilization.admissionRunningRequests >= 0) {
+            reportMetric("agent.admission_running_requests",
+                         executionUtilization.admissionRunningRequests);
+            reportMetric("agent.admission_backend_waiting_requests",
+                         executionUtilization.backendWaitingRequests);
+        }
         reportMetric("agent.gpu_ready_queued_requests",
                      executionUtilization.gpuReadyQueuedRequests);
     }

@@ -203,6 +203,10 @@ struct NaviSchedWorkloadSnapshot {
     void serialize(autil::DataBuffer &dataBuffer) const;
     void deserialize(autil::DataBuffer &dataBuffer);
 
+    // Local fields, transported by the versioned AgentUpdate extension only.
+    // -1 preserves the behavior of backends that do not distinguish fallback.
+    int32_t admissionRunningRequestCount = -1;
+    int32_t admissionWaitingRequestCount = -1;
     uint64_t revision = 0;
     int64_t eventTimeUs = 0;
     int32_t batchCount = 0;

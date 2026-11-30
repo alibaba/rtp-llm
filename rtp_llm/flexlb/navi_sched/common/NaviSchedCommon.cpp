@@ -182,7 +182,13 @@ bool NaviSchedWorkloadSnapshot::valid() const
                waitingCapacityPrefillTokenCount == 0 &&
                waitingCapacityPrefillTokenSquareSum == 0.0 &&
                waitingCapacityContextRemainingPrefillTokenProductSum == 0.0);
-    return revision > 0 && eventTimeUs > 0 && batchCount >= 0 &&
+    const bool admissionValid =
+        (admissionRunningRequestCount == -1 && admissionWaitingRequestCount == -1) ||
+        (admissionRunningRequestCount >= 0 &&
+         admissionRunningRequestCount <= runningRequestCount &&
+         admissionWaitingRequestCount >= 0 &&
+         admissionWaitingRequestCount <= waitingRequestCount);
+    return admissionValid && revision > 0 && eventTimeUs > 0 && batchCount >= 0 &&
            batchCount <= requestCount && requestCount >= 0 &&
            remainingPrefillRequestCount >= 0 &&
            remainingPrefillRequestCount <= requestCount && runningRequestCount >= 0 &&
@@ -218,7 +224,9 @@ bool NaviSchedWorkloadSnapshot::valid() const
 
 bool NaviSchedWorkloadSnapshot::sameWorkload(const NaviSchedWorkloadSnapshot &other) const
 {
-    return batchCount == other.batchCount && requestCount == other.requestCount &&
+    return admissionRunningRequestCount == other.admissionRunningRequestCount &&
+           admissionWaitingRequestCount == other.admissionWaitingRequestCount &&
+           batchCount == other.batchCount && requestCount == other.requestCount &&
            remainingPrefillRequestCount == other.remainingPrefillRequestCount &&
            runningRequestCount == other.runningRequestCount &&
            runningElapsedTimeMs == other.runningElapsedTimeMs &&
