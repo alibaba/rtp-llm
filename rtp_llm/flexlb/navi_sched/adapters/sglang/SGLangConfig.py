@@ -46,6 +46,12 @@ class SGLangConfig:
         result.validate()
         return result
 
+    def agent_grpc_port_for(self, server_port):
+        port = self.agent_grpc_port or server_port + 4
+        if not 0 < port <= 65535:
+            raise ValueError("derived agent_grpc_port must be between 1 and 65535")
+        return port
+
     def validate(self):
         if not self.target_biz or not self.master_biz or not self.client_biz:
             raise ValueError(

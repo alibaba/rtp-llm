@@ -37,6 +37,28 @@ class _Bridge:
         return True
 
 
+class SGLangAgentPortTest(unittest.TestCase):
+    def test_default_matches_whale_vllm_start_port_offset(self):
+        from navi_sched.adapters.vllm.VLLMWhaleEnvironment import build_environment
+
+        config = SGLangConfig("worker", "master")
+        for start_port in (23930, 23130, 65531):
+            vllm_env = build_environment({}, start_port, "worker", lambda: "127.0.0.1")
+            self.assertEqual(
+                config.agent_grpc_port_for(start_port),
+                int(vllm_env["VLLM_NAVI_SCHED_AGENT_GIG_PORT"]),
+            )
+
+    def test_explicit_grpc_port_overrides_default(self):
+        config = SGLangConfig("worker", "master", agent_grpc_port=25000)
+        self.assertEqual(config.agent_grpc_port_for(23930), 25000)
+
+    def test_default_rejects_port_overflow(self):
+        config = SGLangConfig("worker", "master")
+        with self.assertRaises(ValueError):
+            config.agent_grpc_port_for(65532)
+
+
 class SGLangRuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def test_first_token_finishes_prefill_and_last_frame_finishes_response(self):
         aborted = []
@@ -157,11 +179,10 @@ class SGLangRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
 class SGLangNativeWorkloadTest(unittest.TestCase):
     def test_attention_dp_workload_is_accepted_by_native_bridge(self):
+        from navi_sched import NaviSchedAgent
         from navi_sched.adapters.sglang.SGLangObserver import workload_snapshot
         from navi_sched.adapters.sglang.SGLangParallelState import SGLangParallelState
         from navi_sched.util import naviSchedModule
-
-        from navi_sched import NaviSchedAgent
 
         agent = NaviSchedAgent(
             "sglang_native_workload_contract",

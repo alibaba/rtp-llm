@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import uuid
+from contextlib import aclosing
 from dataclasses import dataclass
 
 from navi_sched.asyncio import AsyncClient
@@ -15,6 +18,10 @@ class _ResponseStream:
     queue: asyncio.Queue
     index: int
     done: asyncio.Future
+
+
+class _LocalFallbackRequired(Exception):
+    pass
 
 
 class SGLangTransport:
@@ -32,6 +39,7 @@ class SGLangTransport:
         self._streams: dict[int, _ResponseStream] = {}
         self._active_rids: set[str] = set()
         self._request_tasks: dict[str, asyncio.Task] = {}
+        self._local_requests: dict[str, str] = {}
         self._closed = False
         self._async_client = None
         self._slots = asyncio.Semaphore(config.max_inflight_requests)
@@ -69,6 +77,10 @@ class SGLangTransport:
             if abort_all or stream.rid == rid:
                 matched = True
                 self._fail_stream(request_id, stream, asyncio.CancelledError())
+        for request_rid, local_rid in tuple(self._local_requests.items()):
+            if abort_all or request_rid == rid:
+                matched = True
+                self.manager.abort_request(local_rid)
         return matched
 
     def _fail_stream(self, request_id, stream, error):
@@ -155,6 +167,8 @@ class SGLangTransport:
                     scheduled, self.config.target_biz, self.config.schedule_timeout_ms
                 )
                 if decision.target is None:
+                    if decision.reason in ("no_available_node", "master_restarting"):
+                        raise _LocalFallbackRequired(decision.reason)
                     raise RuntimeError("NaviSched rejected request: " + decision.reason)
                 self.snapshot["remote_request_count"] += 1
                 self.snapshot["last_schedule"] = {
@@ -184,6 +198,24 @@ class SGLangTransport:
                 elif not stream.done.cancelled():
                     stream.done.exception()
                 self.client.abort_forward_request(request_id)
+
+    async def _generate_locally(self, obj, request, original, index, outputs):
+        local = copy.copy(obj)
+        local.rid = "sglang_local_" + uuid.uuid4().hex
+        self._local_requests[obj.rid] = local.rid
+        try:
+            self.client.report_local_fallback()
+            self.snapshot["local_fallback_count"] += 1
+            async with aclosing(original(self.manager, local, request)) as responses:
+                async for output in responses:
+                    if "meta_info" in output:
+                        output = dict(
+                            output, meta_info=dict(output["meta_info"], id=obj.rid)
+                        )
+                    await outputs.put((index, output, None))
+        finally:
+            self._local_requests.pop(obj.rid, None)
+            self.manager.abort_request(local.rid)
 
     async def generate(self, obj, request, original):
         rids = obj.rid if isinstance(obj.rid, list) else [obj.rid]
@@ -222,7 +254,12 @@ class SGLangTransport:
             try:
                 item.sampling_params = dict(item.sampling_params or {}, n=1)
                 async with asyncio.timeout(self.config.request_timeout_ms / 1000):
-                    await self._schedule_one(item, request, index, outputs)
+                    try:
+                        await self._schedule_one(item, request, index, outputs)
+                    except _LocalFallbackRequired:
+                        await self._generate_locally(
+                            item, request, original, index, outputs
+                        )
             except asyncio.CancelledError as error:
                 if closing:
                     raise

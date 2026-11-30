@@ -65,9 +65,8 @@ class SGLangRuntime:
                 raise RuntimeError(
                     "multiple SGLang schedulers cannot share one NaviSched Agent"
                 )
-            from navi_sched.util import naviSchedModule
-
             from navi_sched import NaviSchedAgent
+            from navi_sched.util import naviSchedModule
 
             self.agent = NaviSchedAgent(
                 self.config.target_biz,
@@ -83,7 +82,11 @@ class SGLangRuntime:
                 latency_history_fingerprint=values["latency_fingerprint"],
                 latency_history_binary_fingerprint="sglang==0.5.23",
                 runtime_config=self.config.runtime,
-                gig={"grpc_port": self.config.agent_grpc_port},
+                gig={
+                    "grpc_port": self.config.agent_grpc_port_for(
+                        self.manager.server_args.port
+                    )
+                },
                 wait_no_query=False,
             )
             try:
