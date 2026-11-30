@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from block_tree_cache import PageState, Position
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     BlockHashWithGroupId,
     KVCacheBlock,
     make_block_hash_with_group_id,
@@ -31,7 +33,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
-    from block_tree_cache import Plan
+    from block_tree_cache import Plan, PlanPage
 
     from btc_vllm.scheduler import BtcScheduler
 
@@ -66,6 +68,35 @@ class _Allocation:
     full_sequence_gate: bool = False
 
 
+@dataclass
+class _SplitLoad:
+    primary_tokens: int
+    device_tokens: int
+    pages_by_frontier: dict[int, tuple[PlanPage, ...]]
+    extra_pages: dict[Position, PlanPage]
+    extra_blocks: dict[Position, KVCacheBlock] = field(default_factory=dict)
+    primary_blocks: dict[Position, KVCacheBlock] = field(default_factory=dict)
+    keys: tuple[bytes, ...] = ()
+    ready_tokens: int | None = None
+
+    @classmethod
+    def from_plan(cls, plan: Plan) -> _SplitLoad:
+        primary = {page.position for page in plan.pages}
+        extra = {
+            page.position: page
+            for page in (*plan.host_pages, *plan.ready_pages)
+            if page.position not in primary
+        }
+        return cls(
+            plan.recoverable_tokens, plan.ready_tokens, {
+                plan.ready_tokens: plan.ready_pages,
+                plan.host_tokens: plan.host_pages,
+                plan.recoverable_tokens: plan.pages,
+            },
+            extra,
+        )
+
+
 class BtcCacheIntegration:
     """Extend the cache objects owned by one BTC scheduler."""
 
@@ -76,6 +107,7 @@ class BtcCacheIntegration:
         self.pool = manager.block_pool
         self._allocation: _Allocation | None = None
         self._pending_events: set[int] = set()
+        self._split_loads: dict[str, _SplitLoad] = {}
 
         self._allocate = manager.allocate_slots
         self._count = self.coordinator.get_num_blocks_to_allocate
@@ -120,6 +152,66 @@ class BtcCacheIntegration:
         if plan is None:
             # vLLM can discard a local hit before allocating a replacement row.
             self.btc.abandon_admission(request.request_id)
+        options = dict(
+            num_new_computed_tokens=num_new_computed_tokens,
+            new_computed_blocks=new_computed_blocks,
+            num_lookahead_tokens=num_lookahead_tokens,
+            num_external_computed_tokens=num_external_computed_tokens,
+            delay_cache_blocks=delay_cache_blocks,
+            num_encoder_tokens=num_encoder_tokens,
+            full_sequence_must_fit=full_sequence_must_fit,
+            reserved_blocks=reserved_blocks,
+            has_scheduled_reqs=has_scheduled_reqs,
+            skip_zeroing_group_ids=skip_zeroing_group_ids,
+        )
+        split = _SplitLoad.from_plan(plan) if plan is not None and plan.split_load else None
+        result = None
+        bound = False
+        rid = request.request_id
+        try:
+            result = self._allocate_with_reclaim(request, num_new_tokens, options, split)
+            if result is None and split is not None:
+                assert plan is not None and delay_cache_blocks and not num_new_tokens
+                local = self.btc.local_plan(request, plan)
+                if local is None:
+                    return None
+                plan = local.plan
+                assert plan is not None
+                split = _SplitLoad.from_plan(plan)
+                options.update(
+                    new_computed_blocks=local,
+                    num_new_computed_tokens=plan.ready_tokens,
+                    num_external_computed_tokens=plan.recoverable_tokens - plan.ready_tokens,
+                )
+                # The original scheduler step still waits for the admitted transfer.
+                # A zero-length fallback needs no row or physical blocks.
+                if plan.recoverable_tokens:
+                    result = self._allocate_with_reclaim(request, num_new_tokens, options, split)
+                else:
+                    self.manager.free(request)
+                    result = self.manager.empty_kv_cache_blocks
+            if result is None or plan is None:
+                return result
+
+            assert request.num_computed_tokens == 0, "BTC binds only admission rows"
+            if split is not None:
+                self._reserve_split(request, split)
+            bound = self.btc.bind_allocated(request, plan)
+            return result if bound else None
+        finally:
+            if plan is not None and not bound:
+                try:
+                    if split is not None:
+                        self.abort_split(rid)
+                    if result is not None or split is not None:
+                        self.manager.free(request)
+                finally:
+                    self.btc.abandon_admission(rid, plan)
+
+    def _allocate_with_reclaim(
+        self, request: Request, num_new_tokens: int, options: dict, split: _SplitLoad | None,
+    ) -> KVCacheBlocks | None:
+        new_computed_blocks = options["new_computed_blocks"]
         bindings = (
             new_computed_blocks
             if isinstance(new_computed_blocks, BtcCacheBlocks)
@@ -133,6 +225,8 @@ class BtcCacheIntegration:
             if bindings is not None and bindings.load_positions is not None
             else 0
         )
+        if split is not None:
+            num_loads += sum(page.state == PageState.LOAD for page in split.extra_pages.values())
         protected = (
             {
                 block.block_id
@@ -143,29 +237,18 @@ class BtcCacheIntegration:
             if new_computed_blocks is not None
             else set()
         )
-        allocate_options = dict(
-            num_new_computed_tokens=num_new_computed_tokens,
-            new_computed_blocks=new_computed_blocks,
-            num_lookahead_tokens=num_lookahead_tokens,
-            num_external_computed_tokens=num_external_computed_tokens,
-            delay_cache_blocks=delay_cache_blocks,
-            num_encoder_tokens=num_encoder_tokens,
-            full_sequence_must_fit=full_sequence_must_fit,
-            reserved_blocks=reserved_blocks,
-            has_scheduled_reqs=has_scheduled_reqs,
-            skip_zeroing_group_ids=skip_zeroing_group_ids,
-        )
         assert self._allocation is None, "BTC allocation must run on one scheduler"
         attempt = _Allocation(request.request_id, bindings, num_loads)
         self._allocation = attempt
-        result = None
+        has_scheduled_reqs = options["has_scheduled_reqs"]
+        reserved_blocks = options["reserved_blocks"]
         try:
             while True:
                 attempt.required_blocks = None
-                result = self._allocate(request, num_new_tokens, **allocate_options)
+                result = self._allocate(request, num_new_tokens, **options)
                 required = attempt.required_blocks
                 if result is not None:
-                    break
+                    return result
                 if required is None:
                     return None
                 if (
@@ -177,11 +260,9 @@ class BtcCacheIntegration:
                 ):
                     # The full-sequence gate has passed, and this step only
                     # adopts existing slots. Headroom cannot affect the join.
-                    allocate_options.update(reserved_blocks=0, has_scheduled_reqs=False)
-                    result = self._allocate(request, num_new_tokens, **allocate_options)
-                    if result is None:
-                        return None
-                    break
+                    return self._allocate(
+                        request, num_new_tokens, **dict(options, reserved_blocks=0, has_scheduled_reqs=False)
+                    )
                 if has_scheduled_reqs and request.status in (
                     RequestStatus.WAITING,
                     RequestStatus.PREEMPTED,
@@ -198,21 +279,140 @@ class BtcCacheIntegration:
                     return None
         finally:
             self._allocation = None
-            if result is None and plan is not None:
-                self.btc.abandon_admission(request.request_id, plan)
-        if plan is None:
-            return result
-        bound = False
-        try:
-            assert request.num_computed_tokens == 0, "BTC binds only admission rows"
-            bound = self.btc.bind_allocated(request, plan)
-        finally:
-            if not bound:
-                try:
-                    self.manager.free(request)
-                finally:
-                    self.btc.abandon_admission(request.request_id, plan)
-        return result if bound else None
+
+    def _reserve_split(self, request: Request, split: _SplitLoad) -> None:
+        rid = request.request_id
+        assert rid not in self._split_loads, "BTC request already owns split-load targets"
+        self._split_loads[rid] = split
+        rows = self.manager.get_blocks(rid).blocks
+        groups = self.coordinator.single_type_managers
+        for page in split.pages_by_frontier[split.primary_tokens]:
+            position = page.position
+            group = position.group
+            split.primary_blocks[position] = rows[group][position.end_token // groups[group].block_size - 1]
+        split.keys = tuple(request.block_hashes[:split.primary_tokens // self.pool.hash_block_size])
+        pending = []
+        for position, page in split.extra_pages.items():
+            if page.state == PageState.LOAD:
+                pending.append(position)
+                continue
+            (device,) = page.pages
+            block = self.btc.device_block(device)
+            self.pool.touch([block])
+            split.extra_blocks[position] = block
+        if pending:
+            targets = self.pool.get_new_blocks(len(pending))
+            split.extra_blocks.update(zip(pending, targets, strict=True))
+
+    def extra_load_targets(self, rid: str):
+        split = self._split_loads[rid]
+        return (
+            (position, split.extra_blocks[position])
+            for position, page in split.extra_pages.items() if page.state == PageState.LOAD
+        )
+
+    def note_ready(self, rid: str, tokens: int) -> bool:
+        split = self._split_loads.get(rid)
+        if split is None:
+            return False
+        assert split.ready_tokens is None and tokens in split.pages_by_frontier, (
+            "BTC split load returned a duplicate or unexpected frontier"
+        )
+        split.ready_tokens = tokens
+        return True
+
+    def abort_split(self, rid: str) -> None:
+        split = self._split_loads.pop(rid, None)
+        if split is not None:
+            self.pool.free_blocks(split.extra_blocks.values())
+
+    def abort_all_splits(self) -> None:
+        for rid in tuple(self._split_loads):
+            self.abort_split(rid)
+
+    def has_split_loads(self) -> bool:
+        return bool(self._split_loads)
+
+    def finish_split(self, request: Request) -> bool:
+        rid = request.request_id
+        split = self._split_loads.get(rid)
+        if split is None:
+            return True
+        tokens = split.ready_tokens
+        assert tokens is not None, "BTC split load has not reached a terminal frontier"
+        verified = self._check_split_frontier(request, tokens, split)
+        if not verified:
+            tokens = 0
+        elif tokens != split.primary_tokens:
+            self._install_split_frontier(rid, tokens, split)
+        self.abort_split(rid)
+        request.num_computed_tokens = tokens
+        if request.prefill_stats is not None and request.num_preemptions <= 0:
+            device = min(tokens, split.device_tokens)
+            request.prefill_stats.set(
+                num_prompt_tokens=request.num_prompt_tokens,
+                num_local_cached_tokens=device,
+                num_external_cached_tokens=tokens - device,
+            )
+        return verified
+
+    def _check_split_frontier(self, request: Request, tokens: int, split: _SplitLoad) -> bool:
+        step = self.pool.hash_block_size
+        if tuple(request.block_hashes[:tokens // step]) != split.keys[:tokens // step]:
+            return False
+        rows = self.manager.get_blocks(request.request_id).blocks
+        groups = self.coordinator.single_type_managers
+        for page in split.pages_by_frontier[tokens]:
+            position = page.position
+            group, end = position.group, position.end_token
+            if position in split.extra_blocks:
+                block = split.extra_blocks[position]
+            else:
+                row = rows[group]
+                index = end // groups[group].block_size - 1
+                if index >= len(row) or row[index] is not split.primary_blocks[position]:
+                    return False
+                block = row[index]
+            if block.is_null or block.ref_cnt <= 0 or self.pool.blocks[block.block_id] is not block:
+                return False
+            if block.block_hash is not None:
+                key = BlockHash(split.keys[end // step - 1])
+                if (block.block_hash != make_block_hash_with_group_id(key, group)
+                        or block.block_hash_num_tokens != end):
+                    return False
+        return True
+
+    def _install_split_frontier(self, rid: str, tokens: int, split: _SplitLoad) -> None:
+        groups = self.coordinator.single_type_managers
+        next_rows = [[self.pool.null_block] * (tokens // manager.block_size) for manager in groups]
+        first_pending = [len(row) for row in next_rows]
+        previous = [manager.req_to_blocks[rid] for manager in groups]
+        retained = [set() for _ in groups]
+        for page in split.pages_by_frontier[tokens]:
+            group, end = page.position.group, page.position.end_token
+            position = end // groups[group].block_size - 1
+            if page.position in split.extra_blocks:
+                block = split.extra_blocks.pop(page.position)
+            else:
+                block = previous[group][position]
+                retained[group].add(position)
+            assert not block.is_null, "BTC selected a missing split-load block"
+            next_rows[group][position] = block
+            if page.state != PageState.READY:
+                first_pending[group] = min(first_pending[group], position)
+
+        for group, manager in enumerate(groups):
+            row = next_rows[group]
+            # Clear manager-owned checkpoint, retirement and lookahead bookkeeping.
+            manager.pop_blocks_for_free(rid)
+            if tokens:
+                manager.req_to_blocks[rid] = _BtcBoundRow(row, first_pending[group])
+                manager.num_cached_block[rid] = first_pending[group]
+            old = previous[group]
+            self.pool.free_blocks(
+                old[pos] for pos in range(len(old) - 1, -1, -1)
+                if pos not in retained[group] and not old[pos].is_null
+            )
 
     def _count_slots(
         self,

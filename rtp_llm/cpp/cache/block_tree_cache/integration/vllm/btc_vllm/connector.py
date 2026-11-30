@@ -112,6 +112,9 @@ class BtcTpuConnector(KVConnectorBase_V1, SupportsHMA):
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         self.scheduler.allocated(request, blocks, num_external_tokens)
 
+    def finish_waiting_load(self, request):
+        return self.scheduler.finish_waiting_load(request)
+
     def publish_computed_gpu_blocks(self, request, num_committed_tokens):
         self.scheduler.publish(request, num_committed_tokens)
 

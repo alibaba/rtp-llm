@@ -157,6 +157,33 @@ bool pinAdmissionPage(TreeNode* node, size_t row, const GroupSet& group,
     return true;
 }
 
+bool admissionPageMatches(TreeNode* node, const GroupSet& group, const AdmissionPage& page) {
+    if (!node || node->identity != page.node_identity) {
+        return false;
+    }
+    const auto id = group.groupSetId();
+    const auto& resource = node->group_set_resources[id];
+    if (!resource.isMatchUsable() || resource.generation != page.generation) {
+        return false;
+    }
+    if (resource.hasCompleteDeviceValue()) {
+        // A completed JOIN may have installed the same target before bind.
+        const auto& expected = page.tier == Tier::DEVICE ? page.blocks : page.joined_targets;
+        return resource.device_blocks == expected && group.canPublishDevice(resource.device_blocks);
+    }
+    if (resource.getTopTier() != page.tier || resource.getBlocks(page.tier) != page.blocks) {
+        return false;
+    }
+    if (resource.transfer_state == GroupSetTransferState::LOADING) {
+        if (!resource.load_operation) {
+            return false;
+        }
+        const auto& target = resource.load_operation->descriptor().target_blocks;
+        return (page.joined_targets.empty() || target == page.joined_targets) && group.canPublishDevice(target);
+    }
+    return true;
+}
+
 struct HostPrefetch {
     std::shared_ptr<const BlockTreeKeys> keys;
     std::vector<GroupSetPtr> groups;
@@ -189,6 +216,9 @@ struct LocalMatchAdmission::State {
     BlockTreeMatchResult local;
     AdmissionPages pages;
     PrefetchPins pins;
+    size_t max_load_pages{0};
+    size_t max_load_rows{0};
+    bool staged{false};
     bool consumed{false};
 };
 
@@ -205,6 +235,16 @@ public:
     const size_t end;
     AdmissionPages pages;
     PrefetchPins pins;
+    std::weak_ptr<HostPrefetchPreview> preview;
+};
+
+class HostPrefetchPreview {
+public:
+    HostPrefetchPreview(std::shared_ptr<HostPrefetch> staged, std::shared_ptr<HostPrefetchMatch> local):
+        staged(std::move(staged)), local(std::move(local)) {}
+
+    const std::shared_ptr<HostPrefetch> staged;
+    const std::shared_ptr<HostPrefetchMatch> local;
 };
 
 namespace {
@@ -256,6 +296,7 @@ struct BlockTreeLoader::RemotePrefetch {
     PublishHost publish;
     std::function<bool()> still_needed;
     RemotePrefetchDone on_ready;
+    RemotePrefetchPreview on_preview;
     PrefetchPins pins;
     // The last free count for each deficient pool. New physical capacity can
     // expose another FULL leaf without issuing the same failed write again.
@@ -333,6 +374,8 @@ std::shared_ptr<LocalMatchAdmission> BlockTreeLoader::prepareHostAdmissionLocked
     state.selected_groups = selected_groups;
     state.valid_prefix = valid_prefix;
     state.request_id = request_id;
+    state.max_load_pages = max_load_pages;
+    state.max_load_rows = max_load_rows;
     state.pages.resize(tree_->groupSets().size());
     state.local = matchLockedImpl(keys, valid_prefix, false, request_id, false, selected_groups,
                                   max_load_pages, stage_disk_through_host, admission.get(), max_load_rows);
@@ -359,34 +402,6 @@ std::optional<BlockTreeMatchResult> BlockTreeLoader::completeHostAdmissionLocked
     // This lookup only resolves the captured physical sources. Endpoints and
     // required group rows were selected by the initial match or remote lookup.
     const auto path = tree_->findNode(captured.keys);
-    const auto source_matches = [&](const GroupSet& group, size_t row, const AdmissionPage& page) {
-        const auto group_id = group.groupSetId();
-        if (row >= path.size() || path[row]->identity != page.node_identity) {
-            return false;
-        }
-        const auto& resource = path[row]->group_set_resources[group_id];
-        if (!resource.isMatchUsable() || resource.generation != page.generation) {
-            return false;
-        }
-        if (resource.hasCompleteDeviceValue()) {
-            const auto& device = resource.device_blocks;
-            // A concurrent successful load can settle before a waiter claims
-            // its plan. Only that exact JOIN proves the Device value.
-            const auto& expected = page.tier == Tier::DEVICE ? page.blocks : page.joined_targets;
-            return device == expected && group.canPublishDevice(device);
-        }
-        if (resource.getTopTier() != page.tier || resource.getBlocks(page.tier) != page.blocks) {
-            return false;
-        }
-        if (resource.transfer_state == GroupSetTransferState::LOADING) {
-            if (!resource.load_operation) {
-                return false;
-            }
-            const auto& target = resource.load_operation->descriptor().target_blocks;
-            return (page.joined_targets.empty() || target == page.joined_targets) && group.canPublishDevice(target);
-        }
-        return true;
-    };
 
     struct SelectedRow {
         size_t group;
@@ -410,7 +425,8 @@ std::optional<BlockTreeMatchResult> BlockTreeLoader::completeHostAdmissionLocked
                     const bool added = old == old_pages.end();
                     auto page = added ? new_pages.find(row) : old;
                     if (page == (added ? new_pages.end() : old_pages.end())
-                        || !source_matches(*group, row, page->second)) {
+                        || !admissionPageMatches(row < path.size() ? path[row] : nullptr,
+                                                *group, page->second)) {
                         return false;
                     }
                     if (!ready_only && row >= ready) {
@@ -448,22 +464,7 @@ std::optional<BlockTreeMatchResult> BlockTreeLoader::completeHostAdmissionLocked
             groups[resource.group_set_id]->unreferenceBlocks(resource);
         }
     });
-    result.matched_device_resources.reserve(groups.size());
-    for (const auto& group : groups) {
-        if (!participates(*group, false, captured.selected_groups)) {
-            continue;
-        }
-        const auto id = group->groupSetId();
-        const auto stride = group->pageTokens() / tree_->keyTokens();
-        MultiNodeResource device{id, Tier::DEVICE};
-        for (size_t row = firstPageRow(reuseBegin(*group, ready, stride), stride); row < ready; row += stride) {
-            device.node_blocks.emplace_back(nullptr, path[row]->group_set_resources[id].device_blocks);
-        }
-        if (!device.node_blocks.empty()) {
-            group->referenceBlocks(device);
-            result.matched_device_resources.push_back(std::move(device));
-        }
-    }
+    retainAdmissionReadyLocked(path, captured.selected_groups, result);
     if (!selected.empty()) {
         std::vector<TransferDescriptor> descriptors;
         std::vector<bool> joins;
@@ -492,6 +493,225 @@ std::optional<BlockTreeMatchResult> BlockTreeLoader::completeHostAdmissionLocked
     }
     release_device.dismiss();
     return result;
+}
+
+void BlockTreeLoader::retainAdmissionReadyLocked(const std::vector<TreeNode*>& path,
+                                                 const std::vector<bool>& selected_groups,
+                                                 BlockTreeMatchResult& result) {
+    const auto& groups = tree_->groupSets();
+    const auto ready = result.matched_device_blocks;
+    result.matched_device_resources.reserve(groups.size());
+    for (const auto& group : groups) {
+        if (!participates(*group, false, selected_groups)) {
+            continue;
+        }
+        const auto id = group->groupSetId();
+        const auto stride = group->pageTokens() / tree_->keyTokens();
+        MultiNodeResource device{id, Tier::DEVICE};
+        for (size_t row = firstPageRow(reuseBegin(*group, ready, stride), stride); row < ready; row += stride) {
+            device.node_blocks.emplace_back(nullptr, path[row]->group_set_resources[id].device_blocks);
+        }
+        if (!device.node_blocks.empty()) {
+            group->referenceBlocks(device);
+            result.matched_device_resources.push_back(std::move(device));
+        }
+    }
+}
+
+void BlockTreeLoader::discardAdmissionContextLocked(const std::shared_ptr<LoadAsyncContext>& context) {
+    if (context && load_context_coordinator_->forgetPendingContext(context->contextId())) {
+        abortLoadLocked(context->loadDescs(), context->joinedLoads(), context->loadOperations(),
+                        /*release_transferred_refs=*/true);
+    }
+}
+
+std::shared_ptr<LoadAsyncContext> BlockTreeLoader::createAdmissionLoadContextLocked(
+    const std::vector<TreeNode*>& path, const AdmissionLoadRows& rows, size_t end,
+    std::optional<int64_t> request_id, bool allow_join, size_t device_rows, size_t host_rows) {
+    if (rows.empty()) {
+        return {};
+    }
+    std::vector<TransferDescriptor> descriptors;
+    std::vector<bool> joins;
+    descriptors.reserve(rows.size());
+    joins.reserve(rows.size());
+    block_tree_cache_detail::ScopeRollback rollback([&] {
+        abortLoadLocked(descriptors, joins, {}, /*release_transferred_refs=*/true);
+    });
+    for (const auto& [group, row] : rows) {
+        appendLoadDescriptor(path[row], group, row, descriptors, joins, allow_join);
+    }
+    StorageRequest request;
+    request.request_id = request_id;
+    rollback.dismiss();
+    return createLoadContextLocked(descriptors, joins, end, std::move(request), false, device_rows, host_rows);
+}
+
+std::optional<StagedHostAdmission> BlockTreeLoader::stageHostAdmissionLocked(
+    LocalMatchAdmission& admission, const std::shared_ptr<HostPrefetchPreview>& preview) {
+    auto& captured = *admission.state_;
+    const auto& frozen = *preview->local;
+    const auto& staged = *preview->staged;
+    if (captured.owner.lock() != load_context_coordinator_ || frozen.owner.lock() != load_context_coordinator_) {
+        throw std::invalid_argument("Staged Host admission belongs to a different BlockTreeCache");
+    }
+    const size_t ready = captured.local.matched_device_blocks;
+    const size_t host = captured.local.matched_recoverable_blocks;
+    const size_t end = frozen.end;
+    if (captured.consumed || captured.staged || end <= host || end > captured.keys.size()
+        || end - ready > captured.max_load_rows
+        || (captured.valid_prefix && !captured.valid_prefix(end))
+        || !std::equal(staged.keys->begin(), staged.keys->end(), captured.keys.begin(),
+                       [](const BlockTreeKey& a, const BlockTreeKey& b) { return a.bytes() == b.bytes(); })) {
+        return std::nullopt;
+    }
+    const auto path = tree_->findNode(captured.keys);
+    const auto& groups = tree_->groupSets();
+    StagedHostAdmission result;
+    result.recovery_rows = end;
+    AdmissionLoadRows fallback, extension;
+    size_t targets = 0;
+    size_t remote_targets = 0;
+    for (const auto& group : groups) {
+        if (!participates(*group, false, captured.selected_groups)) {
+            continue;
+        }
+        const auto id = group->groupSetId();
+        const auto stride = group->pageTokens() / tree_->keyTokens();
+        if (end % stride) {
+            return std::nullopt;
+        }
+        const auto& original = captured.pages[id];
+        const auto& additional = frozen.pages[id];
+        const auto validate = [&](size_t row, const AdmissionPage& page) {
+            return row < path.size() && admissionPageMatches(path[row], *group, page);
+        };
+        const auto ready_begin = firstPageRow(reuseBegin(*group, ready, stride), stride);
+        for (size_t row = ready_begin; row < ready; row += stride) {
+            const auto page = original.find(row);
+            if (page == original.end() || !validate(row, page->second)) {
+                return std::nullopt;
+            }
+        }
+        const auto host_begin = firstPageRow(reuseBegin(*group, host, stride), stride);
+        const auto remote_begin = firstPageRow(reuseBegin(*group, end, stride), stride);
+        for (size_t row = std::min(host_begin, remote_begin); row < end; row += stride) {
+            const bool for_h = row >= host_begin && row < host;
+            const bool for_r = row >= remote_begin;
+            if (!for_h && !for_r) {
+                continue;
+            }
+            const auto slot = staged.resources[row][id].host_block;
+            const auto old = original.find(row);
+            if (for_r && !for_h && old == original.end() && !isNullBlockIdx(slot)) {
+                ++targets;
+                ++remote_targets;
+                result.rows.push_back({id, row, false, true, slot});
+                continue;
+            }
+            const AdmissionPage* page = old == original.end() ? nullptr : &old->second;
+            if (!for_h && !page) {
+                const auto added = additional.find(row);
+                if (added != additional.end()) {
+                    page = &added->second;
+                }
+            }
+            if (!page || !validate(row, *page)) {
+                return std::nullopt;
+            }
+            const auto& resource = path[row]->group_set_resources[id];
+            if (resource.getTopTier() == Tier::DISK) {
+                return std::nullopt;
+            }
+            result.rows.push_back({id, row, for_h, for_r});
+            if (row >= ready) {
+                (for_h ? fallback : extension).emplace_back(id, row);
+                targets += !resource.hasCompleteDeviceValue()
+                           && resource.transfer_state != GroupSetTransferState::LOADING;
+            }
+        }
+    }
+    if (targets > captured.max_load_pages || remote_targets != staged.destinations.size()) {
+        return std::nullopt;
+    }
+
+    // The original lease remains available until the scheduler binds or
+    // cancels. A refused long allocation can therefore still claim H.
+    auto& local = result.local;
+    local.matched_device_blocks = ready;
+    local.matched_device_host_blocks = host;
+    local.matched_recoverable_blocks = host;
+    local.reuse_accounting = captured.local.reuse_accounting;
+    local.reuse_time_metrics = captured.local.reuse_time_metrics;
+    block_tree_cache_detail::ScopeRollback rollback([&] {
+        discardAdmissionContextLocked(result.extension);
+        discardAdmissionContextLocked(local.async_context);
+        for (const auto& resource : local.matched_device_resources) {
+            groups[resource.group_set_id]->unreferenceBlocks(resource);
+        }
+    });
+    retainAdmissionReadyLocked(path, captured.selected_groups, local);
+    local.async_context = createAdmissionLoadContextLocked(path, fallback, host, captured.request_id, true, ready, host);
+    if (!fallback.empty() && !local.async_context) {
+        return std::nullopt;
+    }
+    result.extension = createAdmissionLoadContextLocked(path, extension, end, captured.request_id, true);
+    if (!extension.empty() && !result.extension) {
+        return std::nullopt;
+    }
+    captured.staged = true;
+    rollback.dismiss();
+    return result;
+}
+
+std::shared_ptr<LoadAsyncContext> BlockTreeLoader::prepareStagedRemoteLoadLocked(
+    const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
+    std::optional<int64_t> request_id) {
+    if (!preview || !confirmed || confirmed->preview.lock() != preview
+        || confirmed->owner.lock() != load_context_coordinator_) {
+        return {};
+    }
+    const auto& staged = *preview->staged;
+    const auto path = tree_->findNode(*staged.keys);
+    for (const auto& [row, group] : staged.destinations) {
+        if (row >= path.size()) {
+            return {};
+        }
+        const auto selected = confirmed->pages[group].find(row);
+        const auto& resource = path[row]->group_set_resources[group];
+        if (selected == confirmed->pages[group].end() || path[row]->identity != selected->second.node_identity
+            || resource.generation != selected->second.generation || !resource.isMatchUsable()) {
+            return {};
+        }
+    }
+    std::vector<TransferDescriptor> descriptors;
+    std::vector<bool> joins;
+    descriptors.reserve(staged.destinations.size());
+    joins.reserve(staged.destinations.size());
+    block_tree_cache_detail::ScopeRollback rollback([&] {
+        abortLoadLocked(descriptors, joins, {}, /*release_transferred_refs=*/true);
+    });
+    for (const auto& [row, group] : staged.destinations) {
+        auto* node = path[row];
+        const auto& resource = node->group_set_resources[group];
+        const auto slot = staged.resources[row][group].host_block;
+        // Always use the Host slot from the shared read and the caller's
+        // bound destination. Another waiter may already have copied this
+        // exact source to its own Device page.
+        if (resource.getTopTier() == Tier::HOST && resource.host_block == slot) {
+            appendLoadDescriptor(node, group, row, descriptors, joins, /*allow_join=*/false);
+            continue;
+        }
+        TransferDescriptor descriptor{node, group, row, Tier::HOST, Tier::DEVICE, {slot}, false};
+        tree_->groupSets()[group]->pools().host->incTreeRef(slot, BlockTreeRefType::LOAD);
+        tree_->referenceNodeForNonOwnerTransfer(node);
+        descriptors.push_back(std::move(descriptor));
+        joins.push_back(false);
+    }
+    StorageRequest request;
+    request.request_id = request_id;
+    rollback.dismiss();
+    return createLoadContextLocked(descriptors, joins, staged.keys->size(), std::move(request), false);
 }
 
 template<class Keys>
@@ -917,7 +1137,8 @@ bool BlockTreeLoader::prefetchRemote(const BlockTreeKeys& cache_keys,
                                      PublishHost publish,
                                      std::function<bool()> still_needed,
                                      std::function<void(bool)> notice,
-                                     RemotePrefetchDone on_ready) {
+                                     RemotePrefetchDone on_ready,
+                                     RemotePrefetchPreview on_preview) {
     if (!storage_backend_ || !storage_backend_->remoteCacheEnabled() || locally_matched_rows >= cache_keys.size()) {
         return false;
     }
@@ -940,6 +1161,7 @@ bool BlockTreeLoader::prefetchRemote(const BlockTreeKeys& cache_keys,
     attempt->publish = std::move(publish);
     attempt->still_needed = std::move(still_needed);
     attempt->on_ready = std::move(on_ready);
+    attempt->on_preview = std::move(on_preview);
     {
         std::lock_guard lock(mutex_);
         remote_prefetches_.push_back(attempt);
@@ -955,7 +1177,11 @@ bool BlockTreeLoader::prefetchRemote(const BlockTreeKeys& cache_keys,
                 return;
             }
             attempt->meta = std::move(meta);
-            attempt->matched = std::min(matched, attempt->request.cacheKeyCount());
+            const auto queried = attempt->request.cacheKeyCount();
+            // A remote-only prefix can stop at a row already held locally.
+            // The split planner checks exact local pages or returned proofs
+            // at each position across the entire query.
+            attempt->matched = attempt->on_preview ? queried : std::min(matched, queried);
             attempt->phase = RemotePrefetch::Phase::CAPACITY;
             advanceRemotePrefetchLocked(attempt);
         });
@@ -1083,6 +1309,30 @@ void BlockTreeLoader::advanceRemotePrefetchLocked(const std::shared_ptr<RemotePr
     if (end <= query.local_matched_blocks_num) {
         return;
     }
+    if (attempt->on_preview) {
+        // H-only checkpoint/window pages still occupy their original slots and
+        // must fit alongside R. Do not start a read that cannot be offered.
+        size_t total_loads = 0;
+        for (const auto& plan : plans) {
+            const auto n = end / plan.stride;
+            const auto r_begin = n - required(plan, n);
+            const auto h_end = query.local_matched_blocks_num / plan.stride;
+            const auto h_begin = h_end - required(plan, h_end);
+            const auto h_only_end = std::min(r_begin, h_end);
+            total_loads += plan.prefix[n].load - plan.prefix[r_begin].load;
+            if (h_only_end > h_begin) {
+                total_loads += plan.prefix[h_only_end].load - plan.prefix[h_begin].load;
+                demands.at(plan.group->pools().host.get()) +=
+                    plan.prefix[h_only_end].host - plan.prefix[h_begin].host;
+            }
+        }
+        if (total_loads > attempt->max_load_pages
+            || std::any_of(demands.begin(), demands.end(), [](const auto& entry) {
+                   return entry.second > entry.first->totalBlocksNum();
+               })) {
+            return;
+        }
+    }
     struct Destination {
         GroupSetPtr group;
         size_t row;
@@ -1194,8 +1444,18 @@ void BlockTreeLoader::advanceRemotePrefetchLocked(const std::shared_ptr<RemotePr
         payload.handles[dest.row].push_back({dest.group->groupTags().front(), slot, Tier::HOST});
         payload.replica_descriptors[dest.row].push_back(dest.replica);
     }
+    std::shared_ptr<HostPrefetchPreview> preview;
+    if (attempt->on_preview) {
+        auto frozen = captureWarmRows(load_context_coordinator_, end, groups,
+                                      path, staged->local_positions, {});
+        if (!frozen) {
+            return;
+        }
+        preview = std::make_shared<HostPrefetchPreview>(staged, std::move(frozen));
+    }
     attempt->phase = RemotePrefetch::Phase::READING;
-    if (!task_pool_->submitCompletion([this, attempt, staged, payload = std::move(payload)]() mutable {
+    if (!task_pool_->submitCompletion([this, attempt, staged, payload = std::move(payload),
+                                       preview_link = std::weak_ptr<HostPrefetchPreview>(preview)]() mutable {
             {
                 std::lock_guard lock(mutex_);
                 if (attempt->phase == RemotePrefetch::Phase::DONE || !attempt->live()) {
@@ -1203,7 +1463,8 @@ void BlockTreeLoader::advanceRemotePrefetchLocked(const std::shared_ptr<RemotePr
                     return;
                 }
             }
-            storage_backend_->readOwned(std::move(payload), attempt->meta, [this, attempt, staged](StorageTransferOutcome result) {
+            storage_backend_->readOwned(std::move(payload), attempt->meta,
+                                        [this, attempt, staged, preview_link](StorageTransferOutcome result) {
                 std::lock_guard lock(mutex_);
                 if (attempt->phase == RemotePrefetch::Phase::DONE) {
                     return;
@@ -1224,6 +1485,9 @@ void BlockTreeLoader::advanceRemotePrefetchLocked(const std::shared_ptr<RemotePr
                         captured = captureWarmRows(load_context_coordinator_, staged->keys->size(), tree_->groupSets(),
                                                    tree_->findNode(*staged->keys), staged->local_positions,
                                                    staged->destinations);
+                        if (captured) {
+                            captured->preview = preview_link;
+                        }
                     } catch (const std::exception& error) {
                         BTC_LOG_ERROR("failed to publish completed remote Host prefetch: %s", error.what());
                     }
@@ -1235,6 +1499,9 @@ void BlockTreeLoader::advanceRemotePrefetchLocked(const std::shared_ptr<RemotePr
         return;
     }
     fail.dismiss();
+    if (preview) {
+        attempt->on_preview(std::move(preview));
+    }
 }
 
 bool BlockTreeLoader::abortPendingLoad(const std::shared_ptr<AsyncContext>& context) {

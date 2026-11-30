@@ -25,6 +25,7 @@ enum class DiskStage { None, Retry, Pending };
 class BlockTransferDispatcher;
 class BlockTreeTaskPool;
 class HostPrefetchMatch;
+class HostPrefetchPreview;
 struct CacheStageContext;
 
 struct BlockTreeMatchResult {
@@ -35,6 +36,21 @@ struct BlockTreeMatchResult {
     std::shared_ptr<LoadAsyncContext>                   async_context;
     std::vector<BlockTreeCacheReuseTimeMetrics>         reuse_time_metrics;
     size_t                                              matched_recoverable_blocks{0};
+};
+
+struct StagedHostRow {
+    size_t group;
+    size_t row;
+    bool for_h;
+    bool for_r;
+    BlockIdxType remote_host{NULL_BLOCK_IDX};
+};
+
+struct StagedHostAdmission {
+    BlockTreeMatchResult local;
+    std::shared_ptr<LoadAsyncContext> extension;
+    size_t recovery_rows{0};
+    std::vector<StagedHostRow> rows;
 };
 
 class LocalMatchAdmission {
@@ -89,12 +105,18 @@ public:
         size_t max_load_pages, bool stage_disk_through_host, size_t max_load_rows);
     std::optional<BlockTreeMatchResult> completeHostAdmissionLocked(
         LocalMatchAdmission& admission, const std::shared_ptr<HostPrefetchMatch>& warmed);
+    std::optional<StagedHostAdmission> stageHostAdmissionLocked(
+        LocalMatchAdmission& admission, const std::shared_ptr<HostPrefetchPreview>& preview);
+    std::shared_ptr<LoadAsyncContext> prepareStagedRemoteLoadLocked(
+        const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
+        std::optional<int64_t> request_id);
     BlockIdList          matchedBlocksForGroup(std::string_view                      group_tag,
                                                const std::vector<MultiNodeResource>& matched_resources) const;
     bool                 abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     void                 shutdown();
     using PublishHost = std::function<void(const BlockTreeKeys&, const std::vector<std::vector<GroupSetResource>>&)>;
     using RemotePrefetchDone = std::function<void(bool, std::shared_ptr<HostPrefetchMatch>)>;
+    using RemotePrefetchPreview = std::function<void(std::shared_ptr<HostPrefetchPreview>)>;
     bool prefetchRemote(const BlockTreeKeys& cache_keys,
                         size_t locally_matched_rows,
                         std::function<bool(size_t)> valid_prefix,
@@ -105,7 +127,8 @@ public:
                         PublishHost publish,
                         std::function<bool()> still_needed,
                         std::function<void(bool)> notice,
-                        RemotePrefetchDone on_ready);
+                        RemotePrefetchDone on_ready,
+                        RemotePrefetchPreview on_preview = {});
     void resumeRemotePrefetchesLocked(bool capacity_changed);
     void failRemotePrefetchesLocked(const HostBlockPool& pool);
 
@@ -155,6 +178,14 @@ private:
     void                 appendLoadDescriptor(TreeNode* node, size_t group, size_t row,
                                              std::vector<TransferDescriptor>& descriptors, std::vector<bool>& joins,
                                              bool allow_join = true, LoadReferences* batched = nullptr);
+    void                 retainAdmissionReadyLocked(const std::vector<TreeNode*>& path,
+                                                      const std::vector<bool>& selected_groups,
+                                                      BlockTreeMatchResult& result);
+    void                 discardAdmissionContextLocked(const std::shared_ptr<LoadAsyncContext>& context);
+    using AdmissionLoadRows = std::vector<std::pair<size_t, size_t>>;  // group, key row
+    std::shared_ptr<LoadAsyncContext> createAdmissionLoadContextLocked(
+        const std::vector<TreeNode*>& path, const AdmissionLoadRows& rows, size_t end,
+        std::optional<int64_t> request_id, bool allow_join, size_t device_rows = 0, size_t host_rows = 0);
     std::shared_ptr<LoadAsyncContext> createLoadContextLocked(const std::vector<TransferDescriptor>& descriptors,
                                                            const std::vector<bool>& joins,
                                                            size_t matched_rows, StorageRequest request,

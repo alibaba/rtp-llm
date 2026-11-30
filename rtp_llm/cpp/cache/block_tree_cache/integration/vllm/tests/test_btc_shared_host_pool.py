@@ -43,6 +43,8 @@ def scheduler_with_host(region_geometry, remote=None):
         cache_config=SimpleNamespace(cache_dtype="test"),
     )
     scheduler = BtcScheduler(config, region_geometry)
+    # This fixture opens the Host backing directly, without an engine allocator.
+    scheduler.cache = SimpleNamespace(has_split_loads=lambda: False, abort_all_splits=lambda: None)
     scheduler.group_sizes = (8, 8)
     scheduler.last_checkpoint = (False, False)
     scheduler._groups = (Group(0, Rule.FULL, 8), Group(1, Rule.FULL, 8))

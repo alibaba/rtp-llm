@@ -120,6 +120,7 @@ def test_btc_load_publication_uses_cached_frontier_before_replay_trim():
         failed_recving_kv_req_ids=set(),
     )
     connector = SimpleNamespace(
+        finish_waiting_load=lambda _: True,
         publish_computed_gpu_blocks=lambda _req, end: publications.append(end),
     )
     BtcSchedulerAdapter(cast(Scheduler, scheduler), cast(BtcTpuConnector, connector))
@@ -132,9 +133,36 @@ def test_btc_load_publication_uses_cached_frontier_before_replay_trim():
     assert publications == [16]
 
 
+def test_invalidated_split_uses_vllm_failed_receive_path():
+    request = _Request("stale-split", num_computed_tokens=24)
+    failures = set()
+    publications = []
+
+    def finish_load(req):
+        assert req.num_computed_tokens == 0
+        failures.remove(req.request_id)
+
+    def reject_split(req):
+        req.num_computed_tokens = 0
+        return False
+
+    scheduler = SimpleNamespace(
+        update_from_output=lambda *_: {}, _handle_stopped_request=lambda _: False,
+        _handle_invalid_blocks=lambda *_: set(), _update_waiting_for_remote_kv=finish_load,
+        failed_recving_kv_req_ids=failures,
+    )
+    connector = SimpleNamespace(
+        finish_waiting_load=reject_split,
+        publish_computed_gpu_blocks=lambda _req, end: publications.append(end),
+    )
+    BtcSchedulerAdapter(cast(Scheduler, scheduler), cast(BtcTpuConnector, connector))
+    scheduler._update_waiting_for_remote_kv(request)
+    assert not failures and not publications
+
+
 def test_stale_plan_returns_entire_provisional_request_row():
     request = _Request("retry", num_computed_tokens=0)
-    pending = BtcCacheBlocks(((),), plan=cast("Plan", object()))
+    pending = BtcCacheBlocks(((),), plan=cast("Plan", SimpleNamespace(split_load=False)))
     released = []
     native_calls = []
     adapter = object.__new__(BtcCacheIntegration)
@@ -173,7 +201,7 @@ def test_stale_plan_returns_entire_provisional_request_row():
 
 def test_allocation_shortage_abandons_even_an_empty_claimed_plan():
     request = _Request("shortage", num_computed_tokens=0)
-    blocks = BtcCacheBlocks(((),), plan=cast("Plan", object()))
+    blocks = BtcCacheBlocks(((),), plan=cast("Plan", SimpleNamespace(split_load=False)))
     adapter = object.__new__(BtcCacheIntegration)
     adapter._allocation = None
     adapter._allocate = Mock(return_value=None)
@@ -204,6 +232,7 @@ def _admission_scheduler():
     scheduler = BtcScheduler(config, None)
     scheduler._native = Mock()
     scheduler._remote = Mock()
+    scheduler.cache = Mock()
     scheduler.step = 8
     scheduler.group_sizes = (8,)
     scheduler.manager = SimpleNamespace(
@@ -226,7 +255,7 @@ def test_pending_admission_polls_until_claim_and_reuses_selected_pages():
     hold = scheduler._holds[1] = Page(0, 1, 5, 5)
     native = scheduler.native
     plan = SimpleNamespace(
-        ready_tokens=8, recoverable_tokens=16, close=Mock(),
+        ready_tokens=8, recoverable_tokens=16, split_load=False, close=Mock(),
         pages=(SimpleNamespace(position=Position(0, 8), state=PageState.READY, pages=(hold,)),
                SimpleNamespace(position=Position(0, 16), state=PageState.LOAD, pages=())),
     )
@@ -246,7 +275,9 @@ def test_pending_admission_polls_until_claim_and_reuses_selected_pages():
     assert scheduler._selected_device_slots() == {1}
     assert scheduler.external(request) == (8, True)
     assert scheduler.match(request, None)[0] is blocks
-    native.match.assert_called_once_with(1, (b"a", b"b"), Limits(16, max_load_tokens=8))
+    native.match.assert_called_once_with(
+        1, (b"a", b"b"), Limits(16, max_load_tokens=8), overlap_loads=False,
+    )
     assert native.poll_match.call_args_list == [call(1), call(1)]
     scheduler.finish_request("one")
     native.cancel.assert_called_once_with(1)
@@ -286,7 +317,7 @@ def test_binding_a_local_admission_does_not_cancel_the_native_request():
 
     scheduler = _admission_scheduler()
     native = scheduler.native
-    plan = SimpleNamespace(ready_tokens=0, recoverable_tokens=0, pages=(), close=Mock())
+    plan = SimpleNamespace(ready_tokens=0, recoverable_tokens=0, pages=(), split_load=False, close=Mock())
     native.match.return_value = plan
     native.bind.return_value = Status.OK
     request = SimpleNamespace(
@@ -302,6 +333,166 @@ def test_binding_a_local_admission_does_not_cancel_the_native_request():
     native.bind.assert_called_once_with(plan, [])
     native.cancel.assert_not_called()
     plan.close.assert_called_once()
+
+
+@pytest.mark.parametrize("frontier", [8, 16, 24, None])
+def test_split_binds_the_union_once_and_installs_the_actual_group_rows(frontier):
+    from block_tree_cache import PageState, PlanPage, Position, Status
+    from btc_vllm.cache_integration import _SplitLoad
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.metrics.stats import PrefillStats
+
+    scheduler = _admission_scheduler()
+    scheduler._overlap_loads = True
+    scheduler.group_sizes = (8, 8, 8)
+    pool = scheduler.pool = BlockPool(20, enable_caching=True, hash_block_size=8)
+    null = pool.null_block
+    full_d, linear_d, swa_d = pool.get_new_blocks(3)
+    device = [
+        PlanPage(Position(group, 8), PageState.READY, (scheduler._hold(block.block_id),), 0)
+        for group, block in enumerate((full_d, linear_d, swa_d))
+    ]
+    full_h, linear_h, swa_h = (
+        PlanPage(Position(group, 16), PageState.LOAD, (), 0) for group in range(3)
+    )
+    full_r, linear_r, swa_r = (
+        PlanPage(Position(group, 24), PageState.LOAD, (), 0) for group in range(3)
+    )
+    base = SimpleNamespace(
+        split_load=True, ready_tokens=8, host_tokens=16, recoverable_tokens=24,
+        ready_pages=tuple(device),
+        host_pages=(device[0], full_h, linear_h, device[2], swa_h),
+        pages=(device[0], full_h, full_r, linear_r, swa_h, swa_r), close=Mock(),
+    )
+    scheduler._native.match.return_value = base
+    scheduler._native.bind.return_value = Status.WAITING
+    request = SimpleNamespace(
+        request_id="mixed", num_prompt_tokens=25, num_tokens=25, block_hashes=(b"a", b"b", b"c"),
+        kv_transfer_params={}, num_computed_tokens=0, num_preemptions=0, prefill_stats=PrefillStats(),
+    )
+    rid = request.request_id
+    groups = []
+    for _ in range(3):
+        rows, counts = {}, {}
+
+        def forget(key, rows=rows, counts=counts):
+            counts.pop(key)
+            return rows.pop(key)
+
+        groups.append(SimpleNamespace(
+            block_size=8, req_to_blocks=rows, num_cached_block=counts,
+            pop_blocks_for_free=Mock(side_effect=forget),
+        ))
+    manager = scheduler.manager
+    manager.get_blocks = lambda _: BtcCacheBlocks(tuple(group.req_to_blocks.get(rid, []) for group in groups))
+    adapter = scheduler.cache = object.__new__(BtcCacheIntegration)
+    adapter.manager, adapter.btc, adapter.pool = manager, scheduler, pool
+    adapter.coordinator = SimpleNamespace(single_type_managers=groups)
+    adapter._split_loads = {}
+    blocks, d = scheduler.match(request, None)
+    assert d == 8 and blocks.plan is base
+    assert scheduler.native.match.call_args.kwargs == {"overlap_loads": True}
+    assert scheduler._selected_device_slots() == {full_d.block_id, linear_d.block_id, swa_d.block_id}
+
+    pool.touch([full_d])
+    fh, fr, lr, sh, sr = pool.get_new_blocks(5)
+    for group, row in zip(groups, ([full_d, fh, fr], [null, null, lr], [null, sh, sr]), strict=True):
+        group.req_to_blocks[rid] = row
+        group.num_cached_block[rid] = 0
+    split = _SplitLoad.from_plan(base)
+    adapter._reserve_split(request, split)
+    lh = split.extra_blocks[linear_h.position]
+    assert scheduler.bind_allocated(request, base)
+    _, bindings = scheduler.native.bind.call_args.args
+    assert [entry.position for entry in bindings] == [
+        page.position for page in (full_h, full_r, linear_r, swa_h, swa_r, linear_h)
+    ]
+    assert len({entry.pages[0].slot for entry in bindings}) == 6
+    base.close.assert_called_once()
+    assert lh.ref_cnt == 2  # One vLLM reference, one native transfer hold.
+    scheduler._release(scheduler._holds[lh.block_id])
+    assert lh.ref_cnt == 1  # A valid duplicate need not become the native catalog's preferred page.
+
+    request.num_computed_tokens = 24
+    request.prefill_stats.set(num_prompt_tokens=25, num_local_cached_tokens=8, num_external_cached_tokens=16)
+    with pytest.raises(AssertionError, match="terminal frontier"):
+        adapter.finish_split(request)
+    assert adapter.note_ready(rid, frontier if frontier is not None else 16)
+    if frontier is None:
+        request.block_hashes = (b"revised", b"b", b"c")
+        assert not scheduler.finish_waiting_load(request)
+        scheduler.native.cancel.assert_called_once_with(1)
+        assert request.num_computed_tokens == request.prefill_stats.num_cached_tokens == 0
+        assert rid in scheduler._bypass and not adapter.has_split_loads()
+        assert all(not group.pop_blocks_for_free.called for group in groups)
+        return
+    assert adapter.finish_split(request)
+    expected = {
+        8: ([full_d], [linear_d], [swa_d]),
+        16: ([full_d, fh], [null, lh], [swa_d, sh]),
+        24: ([full_d, fh, fr], [null, null, lr], [null, sh, sr]),
+    }[frontier]
+    assert manager.get_blocks(rid).blocks == expected
+    assert [group.pop_blocks_for_free.call_count for group in groups] == [int(frontier < 24)] * 3
+    assert request.num_computed_tokens == request.prefill_stats.num_cached_tokens == frontier
+    assert request.prefill_stats.num_external_cached_tokens == frontier - 8
+    assert lh.ref_cnt == int(frontier == 16)
+    assert not adapter.has_split_loads()
+
+
+@pytest.mark.parametrize("shorter_fits", [True, False])
+def test_split_allocation_shortage_retries_the_same_admission_at_host_frontier(shorter_fits):
+    request = _Request("short", num_computed_tokens=0)
+    fields = dict(ready_tokens=8, host_tokens=16, ready_pages=(), host_pages=(), pages=())
+    offered = BtcCacheBlocks(((),), plan=SimpleNamespace(split_load=True, recoverable_tokens=24, **fields))
+    shorter = BtcCacheBlocks(((),), plan=SimpleNamespace(split_load=False, recoverable_tokens=16, **fields))
+    adapter = object.__new__(BtcCacheIntegration)
+    adapter._allocate_with_reclaim = Mock(side_effect=[None, shorter if shorter_fits else None])
+    adapter.manager = SimpleNamespace(free=Mock())
+    adapter.btc = SimpleNamespace(
+        local_plan=Mock(return_value=shorter), bind_allocated=Mock(return_value=True),
+        abandon_admission=Mock(),
+    )
+    adapter._reserve_split, adapter.abort_split = Mock(), Mock()
+
+    result = adapter.allocate_slots(
+        request, 0, num_new_computed_tokens=8, new_computed_blocks=offered,
+        num_external_computed_tokens=16, delay_cache_blocks=True,
+    )
+    assert result is (shorter if shorter_fits else None)
+    adapter.btc.local_plan.assert_called_once_with(request, offered.plan)
+    options = adapter._allocate_with_reclaim.call_args.args[2]
+    assert options["new_computed_blocks"] is shorter and options["num_external_computed_tokens"] == 8
+    if shorter_fits:
+        adapter.btc.bind_allocated.assert_called_once_with(request, shorter.plan)
+        adapter.btc.abandon_admission.assert_not_called()
+    else:
+        adapter.btc.bind_allocated.assert_not_called()
+        adapter.btc.abandon_admission.assert_called_once_with(request.request_id, shorter.plan)
+        adapter.manager.free.assert_called_once_with(request)
+
+
+def test_split_shortage_binds_empty_fallback_so_native_can_wake_the_waiter():
+    request = _Request("empty", num_computed_tokens=0)
+    fields = dict(ready_tokens=0, host_tokens=0, ready_pages=(), host_pages=(), pages=())
+    offered = BtcCacheBlocks(((),), plan=SimpleNamespace(split_load=True, recoverable_tokens=8, **fields))
+    shorter = BtcCacheBlocks(((),), plan=SimpleNamespace(split_load=False, recoverable_tokens=0, **fields))
+    empty = BtcCacheBlocks(((),))
+    adapter = object.__new__(BtcCacheIntegration)
+    adapter._allocate_with_reclaim = Mock(return_value=None)
+    adapter.manager = SimpleNamespace(free=Mock(), empty_kv_cache_blocks=empty)
+    adapter.btc = SimpleNamespace(
+        local_plan=Mock(return_value=shorter), bind_allocated=Mock(return_value=True),
+    )
+    adapter._reserve_split = Mock()
+
+    assert adapter.allocate_slots(
+        request, 0, new_computed_blocks=offered, num_external_computed_tokens=8,
+        delay_cache_blocks=True,
+    ) is empty
+    adapter._allocate_with_reclaim.assert_called_once()
+    adapter.btc.bind_allocated.assert_called_once_with(request, shorter.plan)
+    adapter.manager.free.assert_called_once_with(request)
 
 
 def test_ordinary_scheduler_uses_no_optional_btc_imports():

@@ -1,4 +1,5 @@
 #include "BlockTreeCacheCInternal.h"
+#include "BlockTreeCacheCOverlap.h"
 
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/CacheDiagnostics.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <set>
 #include <unordered_set>
 #include <utility>
 
@@ -73,7 +75,9 @@ btc_work_kind loadRoute(Tier source) {
     return source == Tier::HOST ? BTC_WORK_HOST_TO_DEVICE : BTC_WORK_DISK_TO_DEVICE;
 }
 
+enum class SourceLane { Local, Extension, PendingRemote };
 struct Row {
+    SourceLane lane = SourceLane::Local;
     btc_plan_page view{};
     std::vector<btc_page> members;
     std::vector<size_t> remote_handles;
@@ -134,6 +138,7 @@ private:
 
 // Native matching gives the allocator request refs for READY and JOIN
 // pages. These leases bridge the two C calls while the host allocates targets.
+struct SplitProposal;
 struct RequestState {
     explicit RequestState(const btc_cache& cache): groups(cache.native->groupSets()) {}
     ~RequestState() { abandon(); }
@@ -157,6 +162,7 @@ struct RequestState {
         }
         std::lock_guard lock(mutex);
         releaseRefs();
+        split.reset();
         return active;
     }
 
@@ -203,6 +209,7 @@ struct RequestState {
     const std::vector<GroupSetPtr> groups;
     std::shared_ptr<LoadAsyncContext> context;
     std::vector<MultiNodeResource> device_refs;
+    std::shared_ptr<SplitProposal> split;
     std::mutex mutex;
     bool submitted = false;  // written by the serial ABI thread before installing completion
     bool cancelled = false;
@@ -228,13 +235,26 @@ struct RemoteAttempt {
         const bool removed = waiters.erase(request) != 0;
         if (waiters.empty()) {
             residency.reset();
+            preview.reset();
         }
         return removed;
     }
 
-    bool pending() {
+    void reserved(btc_cache& cache, std::shared_ptr<HostPrefetchPreview> value) {
         std::lock_guard lock(mutex);
-        return !finished;
+        if (finished || waiters.empty()) return;
+        preview = std::move(value);
+        for (auto request : waiters) cache.event(request, BTC_EVENT_PROGRESS);
+    }
+
+    std::shared_ptr<HostPrefetchPreview> reservedPages() {
+        std::lock_guard lock(mutex);
+        return !finished || residency ? preview : nullptr;
+    }
+
+    bool pending(bool accept_preview = false) {
+        std::lock_guard lock(mutex);
+        return !finished && !(accept_preview && preview);
     }
 
     bool needed() {
@@ -247,7 +267,9 @@ struct RemoteAttempt {
         if (!finished || !waiters.erase(request)) {
             return {};
         }
-        return waiters.empty() ? std::move(residency) : residency;
+        if (!waiters.empty()) return residency;
+        preview.reset();
+        return std::move(residency);
     }
 
     void progress(btc_cache& cache, bool terminal, std::shared_ptr<HostPrefetchMatch> hold = {}) {
@@ -258,7 +280,9 @@ struct RemoteAttempt {
             }
             if (terminal) {
                 residency = std::move(hold);
-                if (!residency) {
+                if (!residency || waiters.empty()) {
+                    preview.reset();
+                    residency.reset();
                     waiters.clear();
                 }
                 finished = true;
@@ -270,6 +294,20 @@ struct RemoteAttempt {
     bool finished = false;
     std::unordered_set<uint64_t> waiters;
     std::shared_ptr<HostPrefetchMatch> residency;
+    std::shared_ptr<HostPrefetchPreview> preview;
+};
+
+// This ownership moves from the proposal to the bound transfer at bind.
+struct SplitProposal {
+    ~SplitProposal() {
+        if (attempt) attempt->detach(request);
+    }
+    uint64_t request = 0;
+    MatchLimits limits;
+    std::shared_ptr<LocalMatchAdmission> local;
+    std::shared_ptr<RemoteAttempt> attempt;
+    std::shared_ptr<HostPrefetchPreview> preview;
+    std::shared_ptr<RequestState> extension;
 };
 
 void cancelRequest(btc_cache& cache, uint64_t request);
@@ -285,8 +323,9 @@ struct btc_plan {
     uint64_t recoverable = 0;
     uint64_t host = 0;
     rtp_llm::BlockTreeKeys keys;
-    std::vector<rtp_llm::c_api::Row> rows, ready_rows;
-    std::vector<btc_plan_page> views, ready_views;
+    std::vector<rtp_llm::c_api::Row> rows, ready_rows, host_rows;
+    bool staged = false, signal_local = false;
+    std::vector<btc_plan_page> views, ready_views, host_views;
     std::shared_ptr<rtp_llm::c_api::RequestState> native;
 };
 
@@ -303,6 +342,7 @@ struct MatchAdmission {
     std::shared_ptr<RemoteAttempt> remote;
     std::shared_ptr<RemoteAttempt> disk;
     bool direct_query = false;
+    bool overlap = false;
 };
 
 struct RequestTable {
@@ -313,6 +353,7 @@ struct RequestTable {
         std::unique_ptr<MatchAdmission> pending;
     };
     std::unordered_map<uint64_t, Request> requests;
+    std::unordered_map<uint64_t, std::unique_ptr<BoundOverlap>> overlaps;
     uint64_t epoch = 0;
     std::mutex warm_mutex;
     std::unordered_map<std::string, std::weak_ptr<RemoteAttempt>> warming;
@@ -327,6 +368,25 @@ void cancelRequests(btc_cache& cache) {
     while (!cache.requests->requests.empty()) {
         cancelRequest(cache, cache.requests->requests.begin()->first);
     }
+}
+
+void advanceBoundOverlaps(btc_cache& cache) {
+    if (!cache.requests) return;
+    auto& transfers = cache.requests->overlaps;
+    bool submitted;
+    do {
+        submitted = false;
+        for (auto it = transfers.begin(); it != transfers.end();) {
+            submitted |= it->second->advance();
+            if (it->second->finished()) {
+                cache.requests->requests.at(it->first).running->completed = true;
+                it = transfers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (submitted) cache.task_pool->waitForIdle();
+    } while (submitted);
 }
 
 void notifyLocalCapacity(btc_cache& cache) {
@@ -370,6 +430,7 @@ void cancelRequest(btc_cache& cache, uint64_t request) {
     if (proposed_cancelled || running_cancelled || retry_cancelled || pending) {
         cache.event(request, BTC_EVENT_CANCELLED);
     }
+    cache.requests->overlaps.erase(request);
     requests.erase(found);
 }
 
@@ -401,7 +462,8 @@ bool startPrefetch(btc_cache& cache, MatchAdmission& request, const BlockTreeKey
     const auto& table = cache.requests;
     const auto& plan = *request.plan;
     const auto& limits = request.limits;
-    const auto identity = prefetchIdentity(path, local_rows, limits, request.max_load_pages);
+    auto identity = prefetchIdentity(path, local_rows, limits, request.max_load_pages);
+    identity.push_back(request.overlap);
     auto attempt = std::make_shared<RemoteAttempt>();
     {
         std::lock_guard lock(table->warm_mutex);
@@ -425,6 +487,10 @@ bool startPrefetch(btc_cache& cache, MatchAdmission& request, const BlockTreeKey
         }
     };
     block_tree_cache_detail::ScopeRollback rollback(retire);
+    BlockTreeLoader::RemotePrefetchPreview on_preview;
+    if (request.overlap) {
+        on_preview = [attempt, &cache](auto value) { attempt->reserved(cache, std::move(value)); };
+    }
     const bool started = cache.native->prefetchRemote(
         path, local_rows, limits.boundary, limits.selected, request.max_load_pages,
         static_cast<int64_t>(plan.request),
@@ -433,7 +499,7 @@ bool startPrefetch(btc_cache& cache, MatchAdmission& request, const BlockTreeKey
         [attempt, &cache, retire](bool, std::shared_ptr<HostPrefetchMatch> residency) {
             attempt->progress(cache, true, std::move(residency));
             retire();
-        });
+        }, std::move(on_preview));
     if (started) {
         request.remote = std::move(attempt);
         rollback.dismiss();
@@ -626,7 +692,10 @@ DiskStage startDiskRestore(btc_cache& cache, MatchAdmission& request, const btc_
 }
 
 bool currentRows(btc_cache& cache, const btc_plan& plan) {
-    const auto operations = cache.transfers->findLoads(joinLookups(plan.rows));
+    auto lookups = joinLookups(plan.rows);
+    const auto host_joins = joinLookups(plan.host_rows);
+    lookups.insert(lookups.end(), host_joins.begin(), host_joins.end());
+    const auto operations = cache.transfers->findLoads(lookups);
     size_t join = 0;
     bool valid = true;
     cache.native->visitTreeLocked([&](const BlockTree& tree) {
@@ -636,6 +705,7 @@ bool currentRows(btc_cache& cache, const btc_plan& plan) {
                 const auto position = row.view.position;
                 const size_t index = position.end_token / cache.key_tokens - 1;
                 const size_t group = cache.groupIndex(position.group);
+                if (row.lane == SourceLane::PendingRemote) return true;
                 if (!row.remote_handles.empty()) {
                     return index >= path.size() || !path[index]->group_set_resources[group].isMatchUsable();
                 }
@@ -650,12 +720,13 @@ bool currentRows(btc_cache& cache, const btc_plan& plan) {
                     return resource.transfer_state == GroupSetTransferState::LOADING
                            && operations[join++] == row.view.operation;
                 }
+                const auto& owner = row.lane == SourceLane::Extension ? plan.native->split->extension : plan.native;
                 const Tier tier = row.view.state == BTC_PAGE_READY ? Tier::DEVICE : resource.getTopTier();
                 if (!resource.hasTier(tier)
                     || (tier == Tier::DEVICE && !resource.hasCompleteDeviceValue())
                     || (row.view.state == BTC_PAGE_LOAD
                         && (tier == Tier::DEVICE || loadRoute(tier) != row.view.route
-                            || resource.generation != plan.native->context->loadDescs()[row.descriptor].generation))) {
+                            || resource.generation != owner->context->loadDescs()[row.descriptor].generation))) {
                     return false;
                 }
                 if (tier == Tier::DEVICE) {
@@ -669,9 +740,80 @@ bool currentRows(btc_cache& cache, const btc_plan& plan) {
                 return row.members.size() == 1 && samePage(cache.describePage(group, tier, block), row.members.front());
             });
         };
-        valid = check(plan.rows) && check(plan.ready_rows);
+        valid = check(plan.rows) && check(plan.host_rows) && check(plan.ready_rows);
     });
     return valid;
+}
+
+using Position = PreparedPages::Position;
+Position positionOf(const Row& row) {
+    return {row.view.position.group, row.view.position.end_token};
+}
+
+bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, const std::shared_ptr<HostPrefetchPreview>& preview) {
+    auto& plan = *admission.plan;
+    auto split = std::make_shared<SplitProposal>();
+    split->extension = std::make_shared<RequestState>(cache);
+    plan.native = std::make_shared<RequestState>(cache);
+    auto staged = cache.native->stageHostAdmission(admission.local, preview);
+    if (!staged) return false;
+
+    split->extension->context = std::move(staged->extension);
+    if (!snapshotMatch(cache, admission.limits, plan, std::move(staged->local))) return false;
+    if (plan.ready == plan.recoverable) plan.ready_rows = plan.rows;
+    plan.host_rows = std::move(plan.rows);
+    plan.rows.clear();
+    std::map<Position, Row> local_rows;
+    for (const auto* rows : {&plan.host_rows, &plan.ready_rows}) {
+        for (const auto& row : *rows) local_rows.emplace(positionOf(row), row);
+    }
+    if (const auto& extra = split->extension->context) {
+        const auto& descriptors = extra->loadDescs();
+        for (size_t i = 0; i < descriptors.size(); ++i) {
+            const auto& desc = descriptors[i];
+            Row row;
+            row.lane = SourceLane::Extension;
+            row.descriptor = i;
+            row.view.position = {cache.groups.at(desc.group_set_id).id, (desc.path_index + 1) * cache.key_tokens};
+            const bool joined = extra->joinedLoads()[i];
+            row.view.state = joined ? BTC_PAGE_JOIN : desc.source_tier == Tier::DEVICE ? BTC_PAGE_READY : BTC_PAGE_LOAD;
+            if (row.view.state != BTC_PAGE_READY) row.view.route = loadRoute(desc.source_tier);
+            row.members = describe(cache, desc.group_set_id, joined ? Tier::DEVICE : desc.source_tier,
+                                   joined ? desc.target_blocks : desc.source_blocks);
+            if (joined) {
+                row.view.operation = cache.transfers->findLoads({{row.view.route, row.view.position, &row.members}}).at(0);
+                if (!row.view.operation) return false;
+            }
+            local_rows.emplace(positionOf(row), std::move(row));
+        }
+    }
+    for (const auto& item : staged->rows) {
+        if (!item.for_r) continue;
+        btc_position position{cache.groups.at(item.group).id, (item.row + 1) * cache.key_tokens};
+        if (isNullBlockIdx(item.remote_host)) {
+            plan.rows.push_back(local_rows.at({position.group, position.end_token}));
+        } else {
+            Row row;
+            row.lane = SourceLane::PendingRemote;
+            row.view.position = position;
+            row.view.state = BTC_PAGE_LOAD;
+            row.view.route = BTC_WORK_HOST_TO_DEVICE;
+            row.members = {cache.describePage(item.group, Tier::HOST, item.remote_host)};
+            plan.rows.push_back(std::move(row));
+        }
+    }
+    plan.recoverable = staged->recovery_rows * cache.key_tokens;
+    plan.views = pageViews(plan.rows);
+    plan.ready_views = pageViews(plan.ready_rows);
+    plan.host_views = pageViews(plan.host_rows);
+    split->limits = admission.limits;
+    split->local = admission.local;
+    split->preview = preview;
+    split->request = plan.request;
+    split->attempt = std::move(admission.remote);
+    plan.native->split = std::move(split);
+    plan.staged = true;
+    return true;
 }
 
 // Select Device/Host once. The native admission owns the exact chosen pages
@@ -692,6 +834,19 @@ btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
                                    : startPrefetch(cache, admission, BlockTreeKeys(path.begin(), path.begin() + end), local)) {
                 return BTC_PENDING;
             }
+        }
+    }
+    if (admission.overlap && admission.remote) {
+        if (auto preview = admission.remote->reservedPages()) {
+            if (snapshotOverlap(cache, admission, preview)) return BTC_OK;
+            // The union did not fit or one of its sources changed. Use the
+            // original pinned H selection without a second match.
+            plan.native.reset();
+            plan.rows.clear();
+            plan.ready_rows.clear();
+            plan.host_rows.clear();
+            admission.remote->detach(plan.request);
+            admission.remote.reset();
         }
     }
     const auto warm = admission.remote ? admission.remote->takeResidency(plan.request) : nullptr;
@@ -776,7 +931,8 @@ btc_status advanceAdmission(btc_cache& cache, uint64_t request, btc_plan** resul
     }
     auto& record = found->second;
     auto& pending = *record.pending;
-    if ((pending.remote && pending.remote->pending()) || (pending.disk && pending.disk->pending())) {
+    if ((pending.remote && pending.remote->pending(pending.overlap))
+        || (pending.disk && pending.disk->pending())) {
         return BTC_PENDING;
     }
     const bool stage_disk = cache.transfers->supports(BTC_WORK_DISK_TO_HOST)
@@ -805,6 +961,93 @@ btc_status advanceAdmission(btc_cache& cache, uint64_t request, btc_plan** resul
     return status;
 }
 
+btc_status bindOverlap(btc_cache& cache, btc_plan& plan, PreparedPages& prepared) {
+    const auto& state = plan.native;
+    auto split = state->split;
+    std::map<Position, OverlapTarget> selected;
+    size_t required = 0;
+    std::set<std::pair<uint64_t, uint64_t>> writable_slots;
+    enum class Endpoint { Device, Host, Recovery };
+    const auto collect = [&](const std::vector<Row>& rows, Endpoint endpoint) {
+        for (const auto& row : rows) {
+            const auto position = positionOf(row);
+            const auto group = cache.groupIndex(position.first);
+            auto [it, added] = selected.try_emplace(position, OverlapTarget{
+                group, position.second / cache.key_tokens - 1, {}, false, false, false,
+                row.lane == SourceLane::PendingRemote});
+            auto& target = it->second;
+            if (endpoint == Endpoint::Device) target.ready = true;
+            if (endpoint == Endpoint::Host) target.local = true;
+            if (endpoint == Endpoint::Recovery) target.recovery = true;
+            if (!added) continue;
+            if (row.view.state == BTC_PAGE_LOAD) {
+                const auto binding = prepared.rows.find(position);
+                if (binding == prepared.rows.end()) throw std::invalid_argument("Missing split load target");
+                ++required;
+                target.blocks = binding->second;
+                target.copied = true;
+                // Each independent DMA must have an exclusive target.
+                for (const auto block : target.blocks) {
+                    const auto physical = cache.device->describe(block);
+                    if (!writable_slots.emplace(physical.pool, physical.slot).second) {
+                        throw std::invalid_argument("Split loads require distinct writable Device slots");
+                    }
+                }
+                if (!target.from_remote) {
+                    const auto& lane = row.lane == SourceLane::Extension ? split->extension : state;
+                    const auto& desc = lane->context->loadDescs()[row.descriptor];
+                    target.source_node = desc.node->identity;
+                    target.source_generation = desc.generation;
+                    lane->context->setTargetBlocks(row.descriptor, target.blocks);
+                }
+            } else {
+                for (const auto& member : row.members) {
+                    const auto blocks = cache.device->resolve(member);
+                    if (blocks.size() != 1) return false;
+                    target.blocks.push_back(blocks.front());
+                }
+            }
+        }
+        return true;
+    };
+    const auto& host = split ? plan.host_rows : plan.rows;
+    const auto& ready = plan.ready == plan.recoverable ? plan.rows : plan.ready_rows;
+    if (!collect(plan.rows, Endpoint::Recovery) || !collect(host, Endpoint::Host)
+        || !collect(ready, Endpoint::Device)) return BTC_RETRY;
+    if (prepared.rows.size() != required) throw std::invalid_argument("Unexpected split load target");
+    std::vector<OverlapTarget> targets;
+    targets.reserve(selected.size());
+    for (auto& entry : selected) targets.push_back(std::move(entry.second));
+    BoundOverlap::Collect collect_remote;
+    if (split) {
+        collect_remote = [split]() -> BoundOverlap::RemoteResult {
+            if (split->attempt->pending()) return std::nullopt;
+            return split->attempt->takeResidency(split->request);
+        };
+    }
+    auto bound = std::make_unique<BoundOverlap>(cache, plan.request, plan.keys, plan.ready, plan.host, plan.recoverable,
+        std::move(targets), state->context, split ? split->extension->context : nullptr,
+        split ? split->preview : nullptr, std::move(collect_remote));
+    auto& table = *cache.requests;
+    auto& record = table.requests.at(plan.request);
+    auto& running = table.overlaps.emplace(plan.request, std::move(bound)).first->second;
+    // All destinations and both fallback maps are owned before either copy can
+    // be dispatched. There is no caller-side rollback after this point.
+    prepared.adopt();
+    record.proposed.reset();
+    record.running = state;
+    running->start();
+    state->submitted = true;
+    state->releaseRefs();
+    if (split) {
+        split->extension->submitted = true;
+        split->extension->releaseRefs();
+        split->local.reset();
+        state->split.reset();
+    }
+    return BTC_WAITING;
+}
+
 bool sameInput(const MatchAdmission& current, const BlockTreeKeys& path, const MatchLimits& limits,
                size_t max_load_pages, size_t max_load_rows, bool allow_remote) {
     return std::equal(current.plan->keys.begin(), current.plan->keys.end(), path.begin(), path.end(),
@@ -827,7 +1070,7 @@ using namespace rtp_llm::c_api;
 namespace {
 
 btc_status beginMatch(btc_cache* cache, uint64_t request, btc_keys keys, const btc_limits* input,
-                      uint64_t max_load_tokens, btc_plan** result) {
+                      uint64_t max_load_tokens, btc_plan** result, bool overlap = false) {
     return locked(cache, [&](btc_cache& handle) -> btc_status {
         require(result) = nullptr;
         if (handle.draining) {
@@ -841,7 +1084,7 @@ btc_status beginMatch(btc_cache* cache, uint64_t request, btc_keys keys, const b
         const size_t max_rows = max_load_tokens == UINT64_MAX ? SIZE_MAX :
             static_cast<size_t>(std::min<uint64_t>(SIZE_MAX, max_load_tokens / handle.key_tokens));
         const bool allow_remote = config.allow_remote && max_rows;
-        if (max_load_tokens != UINT64_MAX && (handle.transfers->supports(BTC_WORK_DISK_TO_HOST)
+        if ((overlap || max_load_tokens != UINT64_MAX) && (handle.transfers->supports(BTC_WORK_DISK_TO_HOST)
             || (allow_remote && handle.transfers->supports(BTC_WORK_REMOTE_TO_DEVICE)
                 && !handle.transfers->supports(BTC_WORK_REMOTE_TO_HOST)))) {
             throw std::invalid_argument("A relative token budget requires Device/Host admission");
@@ -852,7 +1095,7 @@ btc_status beginMatch(btc_cache* cache, uint64_t request, btc_keys keys, const b
             if (record.running && !record.running->completed) {
                 return BTC_WAITING;
             }
-            if (record.pending && sameInput(*record.pending, path, limits, config.max_load_pages, max_rows, allow_remote)) {
+            if (record.pending && record.pending->overlap == overlap && sameInput(*record.pending, path, limits, config.max_load_pages, max_rows, allow_remote)) {
                 return advanceAdmission(handle, request, result);
             }
             if (record.pending) {
@@ -869,11 +1112,16 @@ btc_status beginMatch(btc_cache* cache, uint64_t request, btc_keys keys, const b
         record.running.reset();
         record.proposed.reset();
         record.pending = std::make_unique<MatchAdmission>(MatchAdmission{
-            std::move(plan), std::move(limits), config.max_load_pages, max_rows, allow_remote, {}, {}, {}, false});
+            std::move(plan), std::move(limits), config.max_load_pages, max_rows, allow_remote, {}, {}, {}, false, overlap});
         return advanceAdmission(handle, request, result);
     });
 }
 }  // namespace
+
+btc_status btc_match_overlap(btc_cache* cache, uint64_t request, btc_keys keys, const btc_limits* input,
+                             uint64_t max_load_tokens, btc_plan** result) {
+    return beginMatch(cache, request, keys, input, max_load_tokens, result, true);
+}
 
 btc_status btc_match_capped(btc_cache* cache, uint64_t request, btc_keys keys, const btc_limits* input,
                             uint64_t max_load_tokens, btc_plan** result) {
@@ -904,6 +1152,45 @@ btc_plan_view btc_plan_get(const btc_plan* plan) {
             ready.data(), ready.size(), plan->host};
 }
 
+int btc_plan_is_split(const btc_plan* plan) {
+    return plan && plan->staged;
+}
+
+const btc_plan_page* btc_plan_host_pages(const btc_plan* plan, size_t* count) {
+    if (!count) return nullptr;
+    *count = plan ? plan->host_views.size() : 0;
+    return plan ? plan->host_views.data() : nullptr;
+}
+
+btc_status btc_plan_use_local(btc_cache* cache, btc_plan* input, btc_plan** result) {
+    return locked(cache, [&](btc_cache& handle) -> btc_status {
+        require(result) = nullptr;
+        auto& old = require(input);
+        if (handle.draining) return BTC_CLOSED;
+        auto& records = handle.requests->requests;
+        const auto found = records.find(old.request);
+        if (old.instance != handle.instance || found == records.end() || found->second.epoch != old.epoch
+            || found->second.running || !old.native->split) return BTC_RETRY;
+        auto split = old.native->split;
+        auto plan = std::make_unique<btc_plan>();
+        plan->native = std::make_shared<RequestState>(handle);
+        plan->instance = old.instance;
+        plan->request = old.request;
+        plan->keys = old.keys;
+        plan->signal_local = true;
+        old.native->abandon();
+        split->extension->abandon();
+        block_tree_cache_detail::ScopeRollback rollback([&] { records.erase(found); });
+        auto matched = handle.native->completeHostAdmission(split->local);
+        if (!matched || !snapshotMatch(handle, split->limits, *plan, std::move(*matched))) return BTC_RETRY;
+        plan->epoch = found->second.epoch = ++handle.requests->epoch;
+        found->second.proposed = plan->native;
+        *result = plan.release();
+        rollback.dismiss();
+        return BTC_OK;
+    });
+}
+
 void btc_plan_free(btc_plan* plan) {
     delete plan;
 }
@@ -932,6 +1219,9 @@ btc_status btc_bind(btc_cache* cache, btc_plan* input, const btc_binding* bindin
         PreparedPages prepared(handle);
         if (!prepared.prepare(bindings, count, true)) {
             return BTC_RETRY;
+        }
+        if (plan.staged || plan.signal_local) {
+            return bindOverlap(handle, plan, prepared);
         }
         size_t required = 0;
         const auto& state = plan.native;

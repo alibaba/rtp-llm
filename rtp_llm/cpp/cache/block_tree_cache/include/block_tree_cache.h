@@ -265,6 +265,18 @@ BTC_API btc_status btc_match_capped(btc_cache* cache, uint64_t request, btc_keys
  * RETRY means that admission ended. Cancel on request timeout, changed input,
  * or allocator shortage to release its reservations. */
 BTC_API btc_status btc_poll_match(btc_cache* cache, uint64_t request, btc_plan** plan);
+/* Opt in to binding both paths as soon as the remote read owns its Host
+ * destinations. The original match/poll/bind contract stays available. */
+BTC_API btc_status btc_match_overlap(btc_cache* cache, uint64_t request, btc_keys keys,
+                                     const btc_limits* limits, uint64_t max_load_tokens, btc_plan** plan);
+/* On split plans bind the union of LOAD positions in pages and host_pages.
+ * The latter is a complete independent fallback at host_tokens. Use distinct
+ * writable Device slots for independent targets. */
+BTC_API int btc_plan_is_split(const btc_plan* plan);
+BTC_API const btc_plan_page* btc_plan_host_pages(const btc_plan* plan, size_t* count);
+/* Replace an unbound split proposal by its pinned local plan. The caller
+ * frees both opaque handles. Even a Device-only downgrade signals READY. */
+BTC_API btc_status btc_plan_use_local(btc_cache* cache, btc_plan* plan, btc_plan** local);
 BTC_API btc_plan_view btc_plan_get(const btc_plan* plan);
 BTC_API void btc_plan_free(btc_plan* plan);
 /* Only BTC_PAGE_LOAD entries take new ownership. READY and JOIN holds already

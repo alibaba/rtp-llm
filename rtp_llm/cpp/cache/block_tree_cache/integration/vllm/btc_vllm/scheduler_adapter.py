@@ -120,7 +120,11 @@ class BtcSchedulerAdapter:
         return skipped_ids
 
     def _update_waiting_for_remote_kv(self, request: Request) -> None:
-        failed = request.request_id in self._scheduler.failed_recving_kv_req_ids
+        failed_receives = self._scheduler.failed_recving_kv_req_ids
+        rid = request.request_id
+        if rid not in failed_receives and not self._connector.finish_waiting_load(request):
+            failed_receives.add(rid)
+        failed = rid in failed_receives
         committed = request.num_computed_tokens
         self._original_finish_load(request)
         if not failed:

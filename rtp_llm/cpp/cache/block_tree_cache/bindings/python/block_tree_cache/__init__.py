@@ -359,6 +359,10 @@ def _load_library(path, *, with_host_region=False):
         "open": (_U32, [_P(_Config), _P(_Ptr)]),
         "match": (_U32, [_Ptr, _U64, _Keys, _P(_Limits), _P(_Ptr)]),
         "match_capped": (_U32, [_Ptr, _U64, _Keys, _P(_Limits), _U64, _P(_Ptr)]),
+        "match_overlap": (_U32, [_Ptr, _U64, _Keys, _P(_Limits), _U64, _P(_Ptr)]),
+        "plan_is_split": (_c.c_int, [_Ptr]),
+        "plan_host_pages": (_P(_PlanPage), [_Ptr, _P(_Size)]),
+        "plan_use_local": (_U32, [_Ptr, _Ptr, _P(_Ptr)]),
         "poll_match": (_U32, [_Ptr, _U64, _P(_Ptr)]),
         "plan_get": (_PlanView, [_Ptr]),
         "plan_free": (None, [_Ptr]),
@@ -439,6 +443,14 @@ class Plan:
         self.ready_pages = self.pages if self.ready_tokens == self.recoverable_tokens else _decode(
             result.ready_pages, result.ready_page_count
         )
+
+        self.split_load = bool(lib.btc_plan_is_split(handle))
+        if self.split_load:
+            count = _Size()
+            pages = lib.btc_plan_host_pages(handle, _c.byref(count))
+            self.host_pages = _decode(pages, count.value)
+        else:
+            self.host_pages = self.pages if self.host_tokens == self.recoverable_tokens else ()
 
     def close(self):
         if self._handle:
@@ -521,7 +533,7 @@ class Cache:
         assert 0 <= start <= len(self._host_memory) - row.size, "HostBlockPool returned a row outside its mapping"
         return self._host_memory[start:start + row.size]
 
-    def match(self, request, keys, limits):
+    def match(self, request, keys, limits, *, overlap_loads=False):
         groups = None if limits.groups is None else _array(_U32, limits.groups)
         boundaries = None if limits.boundaries is None else _array(_U64, limits.boundaries)
         native = _Limits(limits.max_tokens, groups, len(groups) if groups is not None else 0,
@@ -530,11 +542,13 @@ class Cache:
         result = _Ptr()
         args = (self._live(), request, _keys(keys), _c.byref(native))
         cap = limits.max_load_tokens
-        if cap is None:
+        if cap is not None and (type(cap) is not int or not 0 <= cap < 2**64):
+            raise ValueError("max_load_tokens must fit an unsigned 64-bit integer")
+        if overlap_loads:
+            status = self._lib.btc_match_overlap(*args, 2**64 - 1 if cap is None else cap, _c.byref(result))
+        elif cap is None:
             status = self._lib.btc_match(*args, _c.byref(result))
         else:
-            if type(cap) is not int or not 0 <= cap < 2**64:
-                raise ValueError("max_load_tokens must fit an unsigned 64-bit integer")
             status = self._lib.btc_match_capped(*args, cap, _c.byref(result))
         self._check(status, (Status.PENDING, Status.WAITING))
         return Plan(self._lib, result) if status == Status.OK else None
@@ -544,6 +558,12 @@ class Cache:
         result = _Ptr()
         status = self._check(self._lib.btc_poll_match(self._live(), request, _c.byref(result)), (Status.PENDING,))
         return Plan(self._lib, result) if status == Status.OK else None
+
+    def local_plan(self, plan):
+        """Retrieve the shorter pinned plan before allocating or submitting copies."""
+        result = _Ptr()
+        self._check(self._lib.btc_plan_use_local(self._live(), plan._handle, _c.byref(result)))
+        return Plan(self._lib, result)
 
     def bind(self, plan, bindings=()):
         native = _bindings(bindings)

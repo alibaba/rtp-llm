@@ -77,10 +77,6 @@ public:
     size_t deviceReadyBlocks() const;
     bool   hostTransfersSucceeded() const;
     bool   needBackendMatch() const;
-    void   setLocalMatchLengths(size_t device_blocks, size_t device_host_blocks);
-    void setValidPrefix(std::function<bool(size_t)> valid_prefix) {
-        valid_prefix_ = std::move(valid_prefix);
-    }
 
     void                       setMatchCallback(MatchCallback callback);
     void                       setSettlementReadyCallback(SettlementReadyCallback callback);
@@ -157,7 +153,7 @@ private:
     size_t                                      backend_matched_blocks_{0};
     std::array<size_t, 3>                       matched_blocks_by_tier_{};
     std::unordered_map<size_t, Tier>            reuse_tier_by_path_;
-    size_t                                      matched_device_host_blocks_{0};
+    const size_t                                matched_device_host_blocks_{0};
     size_t                                      device_ready_blocks_{0};
 
     std::shared_ptr<StorageBackend> storage_backend_;
@@ -219,6 +215,7 @@ public:
                                              std::function<bool(size_t)>                 valid_prefix    = {},
                                              std::shared_ptr<StorageBackend>             storage_backend = nullptr,
                                              StorageRequest                              storage_request = {});
+    bool                              forgetPendingContext(uint64_t context_id);
     bool                              commit(uint64_t context_id);
     bool                              abort(LoadAsyncContext& context) noexcept;
     void                              shutdown();

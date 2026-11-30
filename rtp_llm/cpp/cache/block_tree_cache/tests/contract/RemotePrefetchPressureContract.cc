@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <set>
 #include <string>
 #include <thread>
@@ -27,11 +28,11 @@ void check(bool ok, const char* message) {
 
 struct Fixture {
     explicit Fixture(size_t slots = 6, std::vector<btc_group> groups = {{0, BTC_FULL, 1, 0, 1, nullptr, 0, 0}},
-                     bool release_local = true, bool writeback = true):
+                     bool release_local = true, bool writeback = true, std::vector<uint32_t> ranks = {0}):
         memory(slots, 0) {
-        const uint32_t rank = 0, storage = 4;
+        const uint32_t storage = 4;
         std::vector<btc_route> routes{
-            {BTC_WORK_DEVICE_TO_HOST, &rank, 1}, {BTC_WORK_HOST_TO_DEVICE, &rank, 1},
+            {BTC_WORK_DEVICE_TO_HOST, ranks.data(), ranks.size()}, {BTC_WORK_HOST_TO_DEVICE, ranks.data(), ranks.size()},
             {BTC_WORK_REMOTE_QUERY, &storage, 1}, {BTC_WORK_REMOTE_TO_HOST, &storage, 1}};
         if (writeback) {
             routes.push_back({BTC_WORK_HOST_TO_REMOTE, &storage, 1});
@@ -156,8 +157,7 @@ struct Fixture {
         residentPath({key}, index, group);
     }
 
-    void residentPath(const std::vector<std::string_view>& keys, uint64_t index,
-                      uint32_t group = 0, bool concurrent = false) {
+    void publishPath(const std::vector<std::string_view>& keys, uint64_t index, uint32_t group) {
         const btc_page source{1, index, 1, index};
         const btc_binding row{{group, keys.size()}, &source, 1};
         std::vector<btc_bytes> path;
@@ -165,6 +165,12 @@ struct Fixture {
             path.push_back(bytes(key));
         }
         check(btc_publish(handle, {path.data(), path.size()}, path.size(), &row, 1) == BTC_OK, "publish Device page");
+    }
+
+    void residentPath(const std::vector<std::string_view>& keys, uint64_t index,
+                      uint32_t group = 0, bool concurrent = false) {
+        const btc_page source{1, index, 1, index};
+        publishPath(keys, index, group);
         if (!concurrent) {
             check(btc_batch_get(poll().get()).work_count == 0, "publish alone leaves Device unmodified");
         }
@@ -605,6 +611,622 @@ void capped_swa_reports_the_selected_host_endpoint() {
     cache.close();
 }
 
+using Position = std::pair<uint32_t, uint64_t>;
+using TargetPages = std::map<Position, btc_page>;
+using GroupOutput = std::array<std::array<uint64_t, 3>, 2>;
+
+Position position(btc_position page) {
+    return {page.group, page.end_token};
+}
+
+enum class SplitResult {
+    RemoteSuccess, RemoteFirst, RemoteFailsFirst, RemoteFailsLast, RemoteUnsafe, RemoteCopyFailure, LocalFailure
+};
+
+struct SplitFixture {
+    Fixture cache{10, {{0, BTC_FULL, 1, 0, 1, nullptr, 0, 0},
+                       {1, BTC_LINEAR, 1, 0, 1, nullptr, 0, 0},
+                       {2, BTC_SWA, 1, 2, 1, nullptr, 0, 0}}, true, false, {0, 1}};
+    const std::array<btc_bytes, 4> keys{bytes("d"), bytes("h"), bytes("r3"), bytes("r4")};
+    const std::set<Position> local{{0, 2}, {1, 2}, {2, 2}};
+    const std::set<Position> remote{{0, 3}, {0, 4}, {1, 4}, {2, 3}, {2, 4}};
+    const std::set<Position> host_plan{{0, 1}, {0, 2}, {1, 2}, {2, 1}, {2, 2}};
+    const std::set<Position> remote_plan{{0, 1}, {0, 2}, {0, 3}, {0, 4}, {1, 4}, {2, 3}, {2, 4}};
+    TargetPages targets;
+    TargetPages staging;
+    std::vector<btc_binding> device_prefix;
+    std::array<std::map<uint64_t, uint8_t>, 2> device_bytes;
+    std::map<uint64_t, std::map<uint64_t, uint8_t>> copy_bytes;
+
+    SplitFixture() {
+        for (uint32_t group = 0; group < 3; ++group) {
+            cache.publishPath({"d"}, group + 1, group);
+        }
+        for (uint32_t group = 0; group < 3; ++group) {
+            cache.residentPath({"d", "h"}, payload({group, 2}), group);
+        }
+        uint64_t next = 101;
+        for (const auto* set : {&local, &remote}) {
+            for (const auto& key : *set) {
+                targets.emplace(key, btc_page{1, next, 1, next});
+                ++next;
+            }
+        }
+        for (uint32_t group = 0; group < 3; ++group) {
+            const uint64_t slot = group + 1;
+            const auto target = targets.emplace(Position{group, 1}, btc_page{1, slot, 1, slot});
+            device_prefix.push_back({{group, 1}, &target.first->second, 1});
+            for (auto& rank : device_bytes) {
+                rank[slot] = payload({group, 1});
+            }
+        }
+    }
+
+    static uint8_t payload(Position key) {
+        return static_cast<uint8_t>(16 + key.first * 8 + key.second);
+    }
+
+    void admit(uint64_t request) const {
+        const uint64_t boundaries[]{1, 2, 4};
+        const btc_limits limits{keys.size(), nullptr, 0, boundaries, 3, SIZE_MAX, 1};
+        btc_plan* raw = nullptr;
+        check(btc_match_overlap(cache.handle, request, {keys.data(), keys.size()}, &limits, UINT64_MAX, &raw)
+                  == BTC_PENDING && !raw,
+              "one split match waits only for the remote directory and a Host reservation");
+    }
+
+    btc_operation startRead(uint64_t request) {
+        cache.pollMatch(request, BTC_PENDING);
+        auto batch = cache.poll();
+        const auto view = btc_batch_get(batch.get());
+        check(view.work_count == 1 && view.work[0].kind == BTC_WORK_REMOTE_QUERY, "all waiters share one directory query");
+        const auto& query = view.work[0];
+        std::vector<btc_remote_object> objects;
+        for (size_t i = 0; i < query.page_count; ++i) {
+            if (remote.count(position(query.pages[i].position))) {
+                objects.push_back({query.pages[i].position, bytes("committed source")});
+            }
+        }
+        check(objects.size() == remote.size(), "remote lookup covers Full, Linear and SWA positions");
+        cache.finish(query, objects);
+        batch = cache.poll();
+        const auto& read = Fixture::only(batch, BTC_WORK_REMOTE_TO_HOST, remote.size());
+        check(cache.event(batch, request, BTC_EVENT_PROGRESS), "the uncompleted read publishes a plan-ready notification");
+        check(btc_accept(cache.handle, read.id, 4) == BTC_OK, "start the remote read but withhold its completion");
+        for (size_t i = 0; i < read.page_count; ++i) {
+            const auto& page = read.pages[i];
+            const auto key = position(page.position);
+            check(page.target_count == 1 && page.target[0].pool == BTC_HOST_POOL && remote.count(key),
+                  "reserve the exact remote Host staging rows");
+            check(staging.emplace(key, page.target[0]).second, "one Host destination per remote position");
+        }
+        return read.id;
+    }
+
+    Plan takePlan(uint64_t request) const {
+        auto plan = cache.pollMatch(request);
+        const auto view = btc_plan_get(plan.get());
+        check(btc_plan_is_split(plan.get()) && view.ready_tokens == 1 && view.host_tokens == 2
+                  && view.recoverable_tokens == 4,
+              "the early plan distinguishes Device, fallback and remote endpoints");
+        size_t host_count = 0;
+        const auto* host_pages = btc_plan_host_pages(plan.get(), &host_count);
+        std::set<Position> fallback;
+        for (size_t i = 0; i < host_count; ++i) {
+            fallback.insert(position(host_pages[i].position));
+        }
+        check(host_count == host_plan.size() && fallback == host_plan,
+              "the fallback retains its own Linear checkpoint and SWA window");
+        std::set<Position> full;
+        for (size_t i = 0; i < view.page_count; ++i) {
+            const auto& page = view.pages[i];
+            const auto key = position(page.position);
+            full.insert(key);
+            if (remote.count(key)) {
+                const auto& slot = staging.at(key);
+                check(page.state == BTC_PAGE_LOAD && page.route == BTC_WORK_HOST_TO_DEVICE && page.page_count == 1
+                          && page.pages[0].pool == BTC_HOST_POOL && page.pages[0].slot == slot.slot
+                          && page.pages[0].generation == slot.generation,
+                      "provisional loads carry exactly the reserved Remote-to-Host destination");
+            }
+        }
+        check(view.page_count == remote_plan.size() && full == remote_plan, "the remote plan has the exact group rows");
+        cache.pollMatch(request, BTC_RETRY);
+        return plan;
+    }
+
+    std::vector<btc_binding> bindings(const std::set<Position>& positions) const {
+        return bindings(positions, targets);
+    }
+
+    static std::vector<btc_binding> bindings(const std::set<Position>& positions, const TargetPages& target_pages) {
+        std::vector<btc_binding> result;
+        result.reserve(positions.size());
+        for (auto key : positions) {
+            result.push_back({{key.first, key.second}, &target_pages.at(key), 1});
+        }
+        return result;
+    }
+
+    void bind(Plan& plan, bool split) const {
+        bind(plan, split, targets);
+    }
+
+    void bind(Plan& plan, bool split, const TargetPages& target_pages) const {
+        auto positions = local;
+        if (split) {
+            positions.insert(remote.begin(), remote.end());
+        }
+        const auto rows = bindings(positions, target_pages);
+        check(btc_bind(cache.handle, plan.get(), rows.data(), rows.size()) == BTC_WAITING,
+              "bind exactly once with distinct load positions from both plans");
+        plan.reset();
+    }
+
+    std::vector<btc_operation> copies(const Batch& batch, const std::set<Position>& expected) {
+        return copies(batch, expected, targets, 0);
+    }
+
+    std::vector<btc_operation> copies(const Batch& batch, const std::set<Position>& expected,
+                                      const TargetPages& target_pages, uint64_t request) {
+        const auto view = btc_batch_get(batch.get());
+        std::vector<btc_operation> copies;
+        std::set<Position> seen;
+        for (size_t i = 0; i < view.work_count; ++i) {
+            const auto& op = view.work[i];
+            if (op.kind != BTC_WORK_HOST_TO_DEVICE || (request != 0 && op.request != request)) {
+                continue;
+            }
+            const std::array<uint32_t, 2> ranks{0, 1};
+            check(op.participant_count == ranks.size()
+                      && std::is_permutation(ranks.begin(), ranks.end(), op.participants),
+                  "both Device ranks must complete a copy");
+            copies.push_back(op.id);
+            for (size_t row = 0; row < op.page_count; ++row) {
+                const auto& page = op.pages[row];
+                const auto key = position(page.position);
+                check(expected.count(key) && seen.insert(key).second,
+                      "each phase copies only the expected unique positions");
+                check(page.target_count == 1 && page.target[0].hold == target_pages.at(key).hold && page.source_count == 1,
+                      "the transfer names the exact source tier and reserved Device target");
+                const auto source_byte = cache.host(page.position, page.source[0]);
+                check(source_byte == payload(key),
+                      "copy from the correct physical Host bytes to the reserved Device target");
+                copy_bytes[op.id.operation][page.target[0].hold] = source_byte;
+                if (remote.count(key)) {
+                    check(page.source[0].slot == staging.at(key).slot
+                              && page.source[0].generation == staging.at(key).generation,
+                          "Phase B reads the actual safely completed Host staging slot");
+                }
+            }
+        }
+        check(seen == expected, "dispatch exactly the required phase rows");
+        return copies;
+    }
+
+    void prove(const std::vector<btc_operation>& copies, uint32_t rank, btc_result result = BTC_SUCCESS) {
+        for (auto op : copies) {
+            if (result == BTC_SUCCESS) {
+                for (const auto& [target, value] : copy_bytes.at(op.operation)) {
+                    device_bytes.at(rank)[target] = value;
+                }
+            }
+            cache.complete(op, rank, result, true, false);
+        }
+    }
+
+    GroupOutput hostOutput() const {
+        // A byte-level stand-in, independent of any model. Full consumes every
+        // prefix row, Linear only its checkpoint, and SWA both window rows.
+        GroupOutput output{};
+        for (size_t rank = 0; rank < device_bytes.size(); ++rank) {
+            for (const auto& key : host_plan) {
+                auto& value = output[rank][key.first];
+                value = value * 31 + device_bytes[rank].at(targets.at(key).hold);
+            }
+        }
+        return output;
+    }
+
+    void fillRead() {
+        for (const auto& [key, page] : staging) {
+            cache.host({key.first, key.second}, page) = payload(key);
+        }
+    }
+
+    void terminal(const Batch& batch, uint64_t request, btc_event_kind kind = 0, uint64_t tokens = 0) const {
+        const auto view = btc_batch_get(batch.get());
+        size_t count = 0;
+        for (size_t i = 0; i < view.event_count; ++i) {
+            const auto& event = view.events[i];
+            if (event.request == request && event.kind != BTC_EVENT_PROGRESS) {
+                check(event.kind == kind && event.tokens == tokens, "only the proven boundary is reported");
+                ++count;
+            }
+        }
+        check(count == static_cast<size_t>(kind != 0), "publish a single terminal event after its prerequisites");
+    }
+
+    void ack(const Batch& batch) const {
+        const auto view = btc_batch_get(batch.get());
+        if (view.event_count != 0) {
+            check(btc_ack_events(cache.handle, view.events[view.event_count - 1].cursor) == BTC_OK, "acknowledge events");
+        }
+    }
+
+    void installed(const std::vector<btc_binding>& rows, bool expected) const {
+        std::vector<uint8_t> flags(rows.size());
+        check(btc_installed_device_pages(cache.handle, {keys.data(), keys.size()}, rows.data(), rows.size(), flags.data())
+                  == BTC_OK && std::all_of(flags.begin(), flags.end(), [=](uint8_t flag) { return flag == expected; }),
+              "verify exact installed Device groups, positions and allocation generations");
+    }
+
+    void checkRemoteHostSafety(const Batch& batch, bool releasable) const {
+        const auto view = btc_batch_get(batch.get());
+        size_t released = 0;
+        for (size_t i = 0; i < view.work_count; ++i) {
+            const auto& work = view.work[i];
+            if (work.kind != BTC_WORK_RELEASE) {
+                continue;
+            }
+            for (size_t p = 0; p < work.page_count; ++p) {
+                const auto& page = work.pages[p].source[0];
+                if (page.pool == BTC_HOST_POOL && std::any_of(staging.begin(), staging.end(), [&](const auto& entry) {
+                        return entry.second.slot == page.slot && entry.second.generation == page.generation;
+                    })) {
+                    ++released;
+                }
+            }
+        }
+        check(released == (releasable ? remote.size() : 0), "only a safe receipt can release remote Host generations");
+    }
+};
+
+GroupOutput direct_host_output() {
+    SplitFixture baseline;
+    auto plan = baseline.cache.match(3, {"d", "h"}, BTC_OK, false);
+    const auto view = btc_plan_get(plan.get());
+    std::set<Position> actual;
+    for (size_t i = 0; i < view.page_count; ++i) {
+        actual.insert(position(view.pages[i].position));
+    }
+    check(view.recoverable_tokens == 2 && actual == baseline.host_plan, "direct Host hit uses the mixed-group rows");
+    baseline.bind(plan, false);
+    const auto local = baseline.copies(baseline.cache.poll(), baseline.local);
+    baseline.prove(local, 0);
+    baseline.prove(local, 1);
+    baseline.terminal(baseline.cache.poll(), 3, BTC_EVENT_READY, 2);
+    const auto output = baseline.hostOutput();
+    const std::array<uint64_t, 3> expected{545, 26, 1057};
+    check(output[0] == expected && output[1] == expected, "the three group rules give distinct known byte digests");
+    baseline.cache.close();
+    return output;
+}
+
+void overlapped_copies_settle_one_verified_boundary(SplitResult result) {
+    SplitFixture split;
+    split.admit(1);
+    // The same read stays alive when one of its offered waiters cancels.
+    if (result == SplitResult::RemoteSuccess) {
+        split.admit(2);
+    }
+    const auto read = split.startRead(1);
+    if (result == SplitResult::RemoteSuccess) {
+        const auto other = split.takePlan(2);
+        check(btc_cancel(split.cache.handle, 2) == BTC_OK, "cancel one early plan without canceling the shared read");
+    }
+    auto plan = split.takePlan(1);
+    split.bind(plan, true);
+    auto batch = split.cache.poll();
+    const auto local = split.copies(batch, split.local);
+    check(Fixture::find(batch, BTC_WORK_REMOTE_TO_HOST).id.operation == read.operation,
+          "Phase A was dispatched while the original Phase B read remained incomplete");
+    split.terminal(batch, 1);
+
+    if (result == SplitResult::RemoteFailsFirst) {
+        split.cache.complete(read, 4, BTC_FAILED, true, false);
+        split.terminal(split.cache.poll(), 1);
+    }
+    if (result == SplitResult::RemoteFirst) {
+        split.fillRead();
+        split.cache.complete(read, 4, BTC_SUCCESS, true, false);
+        batch = split.cache.poll();
+        auto union_rows = split.local;
+        union_rows.insert(split.remote.begin(), split.remote.end());
+        auto in_flight = split.copies(batch, union_rows);
+        in_flight.erase(std::remove_if(in_flight.begin(), in_flight.end(), [&](auto op) {
+            return std::any_of(local.begin(), local.end(), [&](auto earlier) { return earlier.operation == op.operation; });
+        }), in_flight.end());
+        check(!in_flight.empty(), "Phase B starts as soon as the remote read is safe, before either A rank finishes");
+        split.prove(in_flight, 0);
+        split.prove(in_flight, 1);
+        split.terminal(split.cache.poll(), 1);
+    }
+    const bool local_ok = result != SplitResult::LocalFailure;
+    split.prove(local, 0, local_ok ? BTC_SUCCESS : BTC_FAILED);
+    if (local_ok) {
+        split.terminal(split.cache.poll(), 1);
+    }
+    split.prove(local, 1);
+    if (result == SplitResult::RemoteSuccess || result == SplitResult::RemoteFailsLast
+        || result == SplitResult::RemoteUnsafe || result == SplitResult::RemoteCopyFailure) {
+        batch = split.cache.poll();
+        split.terminal(batch, 1);
+        split.copies(batch, {});
+    }
+
+    if (result == SplitResult::RemoteSuccess || result == SplitResult::RemoteCopyFailure) {
+        split.fillRead();
+        split.cache.complete(read, 4, BTC_SUCCESS, true, false);
+        batch = split.cache.poll();
+        const auto remote = split.copies(batch, split.remote);
+        split.terminal(batch, 1);
+        const bool remote_copy_ok = result != SplitResult::RemoteCopyFailure;
+        split.prove(remote, 0, remote_copy_ok ? BTC_SUCCESS : BTC_FAILED);
+        if (remote_copy_ok) {
+            split.terminal(split.cache.poll(), 1);
+        }
+        split.prove(remote, 1);
+    } else if (result == SplitResult::RemoteUnsafe) {
+        split.cache.complete(read, 4, BTC_TIMEOUT, false, false);
+    } else if (result == SplitResult::RemoteFailsLast || result == SplitResult::LocalFailure) {
+        split.cache.complete(read, 4, BTC_FAILED, true, false);
+    }
+
+    batch = split.cache.poll();
+    const bool remote_ok = result == SplitResult::RemoteSuccess || result == SplitResult::RemoteFirst;
+    const uint64_t endpoint = remote_ok ? 4 : local_ok ? 2 : 1;
+    split.terminal(batch, 1, BTC_EVENT_READY, endpoint);
+    split.copies(batch, {});
+    split.installed(split.device_prefix, true);
+    split.installed(split.bindings(split.local), local_ok);
+    if (result != SplitResult::RemoteFirst) {
+        split.installed(split.bindings(split.remote), remote_ok);
+    }
+    if (result == SplitResult::RemoteFailsFirst || result == SplitResult::RemoteFailsLast) {
+        static const auto expected = direct_host_output();
+        check(split.hostOutput() == expected,
+              "both failure orders produce the same Full, Linear and SWA byte digests as the direct Host plan");
+    }
+    split.ack(batch);
+    if (result == SplitResult::RemoteUnsafe) {
+        split.checkRemoteHostSafety(batch, false);
+        split.cache.complete(read, 4, BTC_FAILED, true, false);
+        batch = split.cache.poll();
+        split.checkRemoteHostSafety(batch, true);
+        split.copies(batch, {});
+    }
+    split.terminal(split.cache.poll(), 1);
+    split.cache.close();
+}
+
+void overlap_can_use_the_same_local_admission(bool allocation_shortage) {
+    SplitFixture split;
+    split.admit(1);
+    btc_operation read{};
+    const auto rows = split.bindings(split.local);
+    Plan fallback;
+    if (allocation_shortage) {
+        read = split.startRead(1);
+        const auto original = split.takePlan(1);
+        btc_plan* raw = nullptr;
+        check(btc_plan_use_local(split.cache.handle, original.get(), &raw) == BTC_OK && raw,
+              "when Device capacity cannot fit the union, preserve the original local admission");
+        fallback.reset(raw);
+        check(btc_bind(split.cache.handle, original.get(), rows.data(), rows.size()) == BTC_RETRY,
+              "the superseded provisional plan cannot bind");
+    } else {
+        const auto batch = split.cache.poll();
+        const auto& query = Fixture::find(batch, BTC_WORK_REMOTE_QUERY);
+        split.cache.complete(query.id, 4, BTC_FAILED, true, false);
+        fallback = split.cache.pollMatch(1);
+    }
+    const auto view = btc_plan_get(fallback.get());
+    check(!btc_plan_is_split(fallback.get()) && view.request == 1 && view.recoverable_tokens == 2,
+          "downgrade or failed directory lookup selects the original Host endpoint for the same request");
+    split.bind(fallback, false);
+    auto batch = split.cache.poll();
+    const auto local = split.copies(batch, split.local);
+    split.prove(local, 0);
+    for (auto op : local) {
+        check(btc_accept(split.cache.handle, op, 1) == BTC_OK, "the second Device rank may still write");
+    }
+    split.terminal(split.cache.poll(), 1);
+    split.prove(local, 1);
+    batch = split.cache.poll();
+    split.terminal(batch, 1, BTC_EVENT_READY, 2);
+    split.installed(rows, true);
+    split.ack(batch);
+    if (allocation_shortage) {
+        split.cache.complete(read, 4, BTC_FAILED, true, false);
+    }
+    batch = split.cache.poll();
+    split.terminal(batch, 1);
+    split.copies(batch, {});
+    split.cache.close();
+}
+
+void cancelled_split_keeps_device_targets_until_late_rank_proof() {
+    SplitFixture split;
+    split.admit(1);
+    const auto read = split.startRead(1);
+    auto plan = split.takePlan(1);
+    split.bind(plan, true);
+    auto batch = split.cache.poll();
+    const auto local = split.copies(batch, split.local);
+    split.prove(local, 0);
+    check(btc_cancel(split.cache.handle, 1) == BTC_OK, "cancel while the second rank may still write Phase A");
+    batch = split.cache.poll();
+    split.terminal(batch, 1, BTC_EVENT_CANCELLED);
+    split.ack(batch);
+
+    for (auto op : local) {
+        split.cache.complete(op, 1, BTC_TIMEOUT, false, false);
+    }
+    split.cache.complete(read, 4, BTC_FAILED, true, false);
+    const auto localReleased = [&](const Batch& current) {
+        const auto view = btc_batch_get(current.get());
+        std::set<uint64_t> holds;
+        for (size_t i = 0; i < view.work_count; ++i) {
+            if (view.work[i].kind != BTC_WORK_RELEASE) {
+                continue;
+            }
+            for (size_t row = 0; row < view.work[i].page_count; ++row) {
+                holds.insert(view.work[i].pages[row].source[0].hold);
+            }
+        }
+        return std::count_if(split.local.begin(), split.local.end(), [&](auto key) {
+            return holds.count(split.targets.at(key).hold) != 0;
+        });
+    };
+    batch = split.cache.poll();
+    split.terminal(batch, 1);
+    check(localReleased(batch) == 0, "abandoning the plan cannot release Device destinations an unsafe rank owns");
+    split.prove(local, 1, BTC_FAILED);
+    batch = split.cache.poll();
+    split.copies(batch, {});
+    split.terminal(batch, 1);
+    check(static_cast<size_t>(localReleased(batch)) == split.local.size(), "late safety proof retires every Phase A target");
+    split.installed(split.bindings(split.local), false);
+    split.installed(split.bindings(split.remote), false);
+    split.cache.close();
+}
+
+void shared_remote_read_serves_two_independent_device_bindings() {
+    SplitFixture split;
+    auto second_targets = split.targets;
+    for (auto& [key, page] : second_targets) {
+        if (key.second > 1) {
+            page.slot += 100;
+            page.hold += 100;
+        }
+    }
+    split.admit(1);
+    split.admit(2);
+    const auto read = split.startRead(1);
+    auto first = split.takePlan(1);
+    auto second = split.takePlan(2);
+    split.bind(first, true);
+    split.bind(second, true, second_targets);
+
+    auto batch = split.cache.poll();
+    const auto first_local = split.copies(batch, split.local, split.targets, 1);
+    const auto second_local = split.copies(batch, split.local, second_targets, 2);
+    for (uint32_t rank : {0, 1}) {
+        split.prove(first_local, rank);
+        split.prove(second_local, rank);
+    }
+    batch = split.cache.poll();
+    const auto& shared = Fixture::find(batch, BTC_WORK_REMOTE_TO_HOST);
+    const auto waiting = btc_batch_get(batch.get());
+    check(std::count_if(waiting.work, waiting.work + waiting.work_count, [](const auto& op) {
+              return op.kind == BTC_WORK_REMOTE_TO_HOST;
+          }) == 1,
+          "both bindings still depend on one physical Remote-to-Host read");
+    check(shared.id.operation == read.operation && shared.page_count == split.remote.size(), "keep the original read");
+    split.terminal(batch, 1);
+    split.terminal(batch, 2);
+
+    split.fillRead();
+    split.cache.complete(read, 4, BTC_SUCCESS, true, false);
+    batch = split.cache.poll();
+    const auto first_remote = split.copies(batch, split.remote, split.targets, 1);
+    const auto second_remote = split.copies(batch, split.remote, second_targets, 2);
+    for (uint32_t rank : {0, 1}) {
+        split.prove(first_remote, rank);
+    }
+    batch = split.cache.poll();
+    split.terminal(batch, 1, BTC_EVENT_READY, 4);
+    split.terminal(batch, 2);
+    split.ack(batch);
+    for (uint32_t rank : {0, 1}) {
+        split.prove(second_remote, rank);
+    }
+    batch = split.cache.poll();
+    split.terminal(batch, 1);
+    split.terminal(batch, 2, BTC_EVENT_READY, 4);
+    split.cache.close();
+}
+
+void remote_plan_uses_a_local_row_beyond_the_missing_full_parent() {
+    Fixture cache(4, {{0, BTC_FULL, 1, 0, 1, nullptr, 0, 0}}, false);
+    cache.publishPath({"d"}, 1, 0);
+    cache.publishPath({"d", "h"}, 2, 0);
+    cache.publishPath({"d", "h", "remote"}, 3, 0);
+    cache.residentPath({"d", "h", "remote", "local-tail"}, 4);
+    const btc_page missing{1, 3, 1, 3};
+    check(btc_invalidate(cache.handle, &missing, 1) == BTC_OK, "remove Device row 3 while retaining the Host tail");
+    cache.release(cache.poll(), 1, 1);
+    cache.residentPath({"d", "h"}, 2);
+
+    const std::array keys{bytes("d"), bytes("h"), bytes("remote"), bytes("local-tail")};
+    const btc_limits limits{keys.size(), nullptr, 0, nullptr, 0, SIZE_MAX, 1};
+    btc_plan* raw = nullptr;
+    check(btc_match_overlap(cache.handle, 1, {keys.data(), keys.size()}, &limits, UINT64_MAX, &raw) == BTC_PENDING
+              && !raw,
+          "admit one remotely missing parent inside a Full prefix");
+    auto batch = cache.poll();
+    const auto& query = Fixture::find(batch, BTC_WORK_REMOTE_QUERY);
+    cache.finish(query, {{{0, 3}, bytes("remote parent")}});
+    batch = cache.poll();
+    const auto& read = Fixture::only(batch, BTC_WORK_REMOTE_TO_HOST, 1);
+    check(read.pages[0].position.end_token == 3, "read only the missing ancestor");
+    const auto pending = read.id;
+    check(btc_accept(cache.handle, pending, 4) == BTC_OK, "start the missing parent's remote read");
+    cache.host(read.pages[0].position, read.pages[0].target[0]) = 3;
+    auto plan = cache.pollMatch(1);
+    const auto view = btc_plan_get(plan.get());
+    check(btc_plan_is_split(plan.get()) && view.ready_tokens == 1 && view.host_tokens == 2
+              && view.recoverable_tokens == 4,
+          "the provisional remote endpoint includes the local tail beyond the gap");
+    const btc_page targets[]{{1, 21, 1, 21}, {1, 22, 1, 22}, {1, 23, 1, 23}};
+    const btc_binding rows[]{{{0, 2}, targets, 1}, {{0, 3}, targets + 1, 1}, {{0, 4}, targets + 2, 1}};
+    check(btc_bind(cache.handle, plan.get(), rows, 3) == BTC_WAITING, "bind all three Full destinations once");
+    plan.reset();
+    batch = cache.poll();
+    const auto work = btc_batch_get(batch.get());
+    std::set<uint64_t> copied;
+    for (size_t i = 0; i < work.work_count; ++i) {
+        const auto& transfer = work.work[i];
+        if (transfer.kind != BTC_WORK_HOST_TO_DEVICE) {
+            continue;
+        }
+        for (size_t p = 0; p < transfer.page_count; ++p) {
+            const auto& page = transfer.pages[p];
+            const auto row = page.position.end_token;
+            check((row == 2 || row == 4) && copied.insert(row).second && page.target_count == 1
+                      && page.target[0].hold == targets[row - 2].hold && page.source_count == 1
+                      && cache.host(page.position, page.source[0]) == row,
+                  "each Phase A copy moves the correct Host byte to its unique Device destination");
+        }
+        cache.finish(transfer);
+    }
+    check(copied == std::set<uint64_t>{2, 4}, "Phase A completes the R-only tail while its Device parent is missing");
+    uint8_t installed = 0;
+    check(btc_installed_device_pages(cache.handle, {keys.data(), keys.size()}, rows + 2, 1, &installed) == BTC_OK
+              && !installed && !cache.event(cache.poll(), 1, BTC_EVENT_READY),
+          "the physically completed tail is not yet admissible as a standalone Full cache entry");
+
+    cache.complete(pending, 4, BTC_SUCCESS, true, false);
+    batch = cache.poll();
+    const auto& parent = Fixture::find(batch, BTC_WORK_HOST_TO_DEVICE);
+    check(parent.page_count == 1 && parent.pages[0].position.end_token == 3 && parent.pages[0].target[0].hold == targets[1].hold,
+          "Phase B fills only the missing predecessor without copying the tail again");
+    cache.finish(parent);
+    batch = cache.poll();
+    const auto result = btc_batch_get(batch.get());
+    size_t completed = 0;
+    for (size_t i = 0; i < result.event_count; ++i) {
+        const auto& event = result.events[i];
+        if (event.request == 1 && event.kind != BTC_EVENT_PROGRESS) {
+            check(event.kind == BTC_EVENT_READY && event.tokens == 4, "the proved physical R-only tail remains usable");
+            ++completed;
+        }
+    }
+    check(completed == 1, "fill the Full gap and wake the request once at the remote endpoint");
+    cache.close();
+}
+
 }  // namespace
 
 int main() {
@@ -623,4 +1245,31 @@ int main() {
     run("elapsed foreground deadline", elapsed_deadline_releases_the_waiter_before_any_write_receipt);
     run("longest legal FULL/LINEAR/SWA prefix", shorten_to_the_largest_legal_prefix);
     run("capped SWA preserves Host attribution", capped_swa_reports_the_selected_host_endpoint);
+    run("overlap succeeds after both Device ranks finish each phase", [] {
+        overlapped_copies_settle_one_verified_boundary(SplitResult::RemoteSuccess);
+    });
+    run("Phase B can finish first without waking before Phase A", [] {
+        overlapped_copies_settle_one_verified_boundary(SplitResult::RemoteFirst);
+    });
+    run("remote failure before Phase A waits for Host fallback", [] {
+        overlapped_copies_settle_one_verified_boundary(SplitResult::RemoteFailsFirst);
+    });
+    run("remote failure after Phase A resumes at Host fallback", [] {
+        overlapped_copies_settle_one_verified_boundary(SplitResult::RemoteFailsLast);
+    });
+    run("an unsafe late remote rank cannot release its Host staging", [] {
+        overlapped_copies_settle_one_verified_boundary(SplitResult::RemoteUnsafe);
+    });
+    run("a failed Phase B Device rank resumes at the proved Host fallback", [] {
+        overlapped_copies_settle_one_verified_boundary(SplitResult::RemoteCopyFailure);
+    });
+    run("failed Phase A falls back to the Device prefix", [] {
+        overlapped_copies_settle_one_verified_boundary(SplitResult::LocalFailure);
+    });
+    run("allocator can downgrade to Host without a new match", [] { overlap_can_use_the_same_local_admission(true); });
+    run("failed directory lookup retains the initial Host hit", [] { overlap_can_use_the_same_local_admission(false); });
+    run("a cancelled split keeps Device targets until late rank proof",
+        cancelled_split_keeps_device_targets_until_late_rank_proof);
+    run("two waiters keep distinct Device targets for one remote read", shared_remote_read_serves_two_independent_device_bindings);
+    run("Phase A can complete a Full tail before its predecessor", remote_plan_uses_a_local_row_beyond_the_missing_full_parent);
 }

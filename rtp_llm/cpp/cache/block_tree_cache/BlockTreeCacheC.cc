@@ -1,4 +1,5 @@
 #include "BlockTreeCacheCInternal.h"
+#include "BlockTreeCacheCOverlap.h"
 #include "block_pool/DiskBlockIO.h"
 #include "block_pool/HostBlockPool.h"
 #include "group_set/FullGroupSet.h"
@@ -447,6 +448,7 @@ void btc_cache::flush() {
         native->expireRemotePrefetches();
     if (task_pool)
         task_pool->waitForIdle();
+    advanceBoundOverlaps(*this);
     queueReleases();
 }
 void btc_cache::queueReleases() {

@@ -66,6 +66,9 @@ class BtcProducerMultiConnector(TPUMultiConnector):
     def publish_computed_gpu_blocks(self, request, num_committed_tokens):
         self.cache.publish_computed_gpu_blocks(request, num_committed_tokens)
 
+    def finish_waiting_load(self, request):
+        return self.cache.finish_waiting_load(request)
+
     def prepare_scheduler_output(self, output, protected):
         btc_meta = None
         if output is not None and output.kv_connector_worker_meta is not None:

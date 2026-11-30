@@ -138,12 +138,6 @@ size_t LoadAsyncContext::matchedBlocks(Tier tier, size_t prefix) const {
     });
 }
 
-void LoadAsyncContext::setLocalMatchLengths(size_t device_blocks, size_t device_host_blocks) {
-    BTC_CHECK(device_blocks <= device_host_blocks && device_host_blocks <= local_matched_blocks_);
-    device_ready_blocks_        = device_blocks;
-    matched_device_host_blocks_ = device_host_blocks;
-}
-
 size_t LoadAsyncContext::deviceReadyBlocks() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return device_ready_blocks_;
@@ -741,6 +735,15 @@ LoadContextCoordinator::create(std::vector<TransferDescriptor>             load_
         pending_contexts_.emplace(context_id, context);
     }
     return context;
+}
+
+bool LoadContextCoordinator::forgetPendingContext(uint64_t context_id) {
+    std::lock_guard lock(mutex_);
+    const bool removed = pending_contexts_.erase(context_id) != 0;
+    if (removed && pending_contexts_.empty()) {
+        cv_.notify_all();
+    }
+    return removed;
 }
 
 bool LoadContextCoordinator::beginActiveCallback() {
