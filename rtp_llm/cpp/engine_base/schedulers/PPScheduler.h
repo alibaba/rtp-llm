@@ -27,9 +27,10 @@ public:
 private:
     /** Per-round scheduling and admission accounting. */
     struct ScheduleRuntime {
-        size_t concurrency_stream_count = 0;
-        size_t inited_kv_stream_count   = 0;
-        size_t scheduled_stream_count                    = 0;
+        size_t concurrency_stream_count                  = 0;
+        size_t inited_kv_stream_count                    = 0;
+        size_t reserved_stream_count                     = 0;  // Active prefill reservations (excludes inflight final chunks).
+        size_t scheduled_stream_count                    = 0;  // Streams progressing in this round.
         size_t scheduled_prefill_token_size_with_cache   = 0;
         size_t scheduled_prefill_max_seq_len_with_cache  = 0;
         size_t scheduled_prefill_sequence_count          = 0;
@@ -61,7 +62,12 @@ private:
         return prefill_chunk_size_ > 0;
     }
 
+    bool usesChunkedPrefillAdmission() const {
+        return pd_sep_config_.role_type == RoleType::PREFILL && chunkedPrefillConfigured();
+    }
+
     std::list<GenerateStreamPtr> evaluateRunningStreams();
+    std::list<GenerateStreamPtr> selectChunkedPrefillStreams();
     bool                         canSchedule(const GenerateStreamPtr& stream) const;
     bool                         grantChunk(const GenerateStreamPtr& stream, int64_t& budget);
     void                         moveMiddleChunksToBack(std::list<GenerateStreamPtr>& streams) const;
@@ -83,11 +89,17 @@ private:
     void updateScheduleRuntime(ScheduleRuntime&         schedule_runtime,
                                const GenerateStreamPtr& stream,
                                bool                     new_admission,
-                               bool                     new_inited_kv) const;
+                               bool                     new_inited_kv,
+                               bool                     count_progress = true) const;
+
+    ScheduleRuntime withoutReservation(const ScheduleRuntime&   schedule_runtime,
+                                       const GenerateStreamPtr& stream) const;
 
     bool fitsCurrentBatch(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& candidate) const;
 
-    bool fitsPrefillTokenLimits(const ScheduleRuntime& schedule_runtime, const GenerateStreamPtr& candidate) const;
+    bool fitsPrefillTokenLimits(const ScheduleRuntime&   schedule_runtime,
+                                const GenerateStreamPtr& candidate,
+                                bool                     continuous_prefill = false) const;
 
     size_t prefillSeqLenWithCache(const GenerateStreamPtr& stream) const;
 
@@ -95,6 +107,7 @@ private:
 
     size_t prefillTokenCostWithoutCache(const GenerateStreamPtr& stream) const;
 
+    const size_t                     max_batch_kv_len_               = 0;
     const size_t                     max_batch_tokens_without_cache_ = 0;
     const bool                       cp_force_single_prefill_;
     const size_t                     prefill_cp_size_;
