@@ -177,31 +177,31 @@ class TestEpScatter1Correctness(unittest.TestCase):
                 self.fail(f"m_indices mismatch at iteration {iteration}")
 
     def test_aligned_expert_layout(self) -> None:
-        """Each expert starts at ALIGN_M while padding remains sentinel-filled."""
+        """Check expert alignment and both DeepGEMM padding conventions."""
         counts_gpu = torch.tensor([3, 5, 2], dtype=torch.int32, device=self.device)
         alignment = 4
-        all_tokens = 16
         expert_start_loc = torch.empty(3, dtype=torch.int32, device=self.device)
-        m_indices = torch.full((all_tokens,), -1, dtype=torch.int32, device=self.device)
-
-        _fwd_kernel_ep_scatter_1[(3,)](
-            counts_gpu,
-            expert_start_loc,
-            m_indices,
-            m_indices.numel(),
-            num_experts=3,
-            num_warps=4,
-            BLOCK_E=128,
-            BLOCK_EXPERT_NUM=4,
-            ALIGN_M=alignment,
-        )
-        torch.cuda.synchronize()
-
-        self.assertEqual(expert_start_loc.cpu().tolist(), [0, 4, 12])
-        self.assertEqual(
-            m_indices.cpu().tolist(),
-            [0, 0, 0, -1, 1, 1, 1, 1, 1, -1, -1, -1, 2, 2, -1, -1],
-        )
+        active = [0, 0, 0, -1, 1, 1, 1, 1, 1, -1, -1, -1, 2, 2, -1, -1]
+        padded = [0] * 4 + [1] * 8 + [2] * 4
+        for fill_padding, expected in [(False, active), (True, padded)]:
+            with self.subTest(fill_padding=fill_padding):
+                # Four extra workspace rows lie beyond every expert's aligned region.
+                m_indices = torch.full((20,), -1, dtype=torch.int32, device=self.device)
+                _fwd_kernel_ep_scatter_1[(3,)](
+                    counts_gpu,
+                    expert_start_loc,
+                    m_indices,
+                    m_indices.numel(),
+                    num_experts=3,
+                    num_warps=4,
+                    BLOCK_E=128,
+                    BLOCK_EXPERT_NUM=4,
+                    ALIGN_M=alignment,
+                    FILL_ALIGNMENT_PADDING=fill_padding,
+                )
+                torch.cuda.synchronize()
+                self.assertEqual(expert_start_loc.cpu().tolist(), [0, 4, 12])
+                self.assertEqual(m_indices.cpu().tolist(), expected + [-1] * 4)
 
     def test_metadata_counts_cannot_write_past_workspace(self) -> None:
         """Layout follows valid top-k assignments, not inconsistent metadata."""

@@ -799,6 +799,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             scale_ue8m0=is_deep_gemm_e8m0_used(),
             align_m=scatter_alignment,
             derive_counts_from_topk=self.is_sm120 and self.enable_cuda_graph,
+            keep_padding_sentinel=self.is_sm120,
         )
         # Preserve the eager input lifetime without invalidating graph buffers.
         if not self.enable_cuda_graph:

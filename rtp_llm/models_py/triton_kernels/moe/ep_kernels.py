@@ -45,6 +45,7 @@ def _fwd_kernel_ep_scatter_1(
     BLOCK_E: tl.constexpr,
     BLOCK_EXPERT_NUM: tl.constexpr,
     ALIGN_M: tl.constexpr,
+    FILL_ALIGNMENT_PADDING: tl.constexpr = False,
 ):
     cur_expert = tl.program_id(0).to(tl.int64)
     offset_cumsum = tl.arange(0, BLOCK_EXPERT_NUM)
@@ -53,13 +54,15 @@ def _fwd_kernel_ep_scatter_1(
         mask=offset_cumsum < num_experts,
         other=0,
     )
-    tokens_per_expert = ((tokens_per_expert + ALIGN_M - 1) // ALIGN_M) * ALIGN_M
-    cumsum = tl.cumsum(tokens_per_expert) - tokens_per_expert
+    aligned_counts = ((tokens_per_expert + ALIGN_M - 1) // ALIGN_M) * ALIGN_M
+    cumsum = tl.cumsum(aligned_counts) - aligned_counts
     tl.store(expert_start_loc + offset_cumsum, cumsum, mask=offset_cumsum < num_experts)
     expert_mask = offset_cumsum == cur_expert
     cur_expert_start = tl.sum(
         tl.where(expert_mask, cumsum, tl.zeros_like(cumsum))
     ).to(tl.int64)
+    if FILL_ALIGNMENT_PADDING:
+        tokens_per_expert = aligned_counts
     cur_expert_token_num = tl.sum(
         tl.where(expert_mask, tokens_per_expert, tl.zeros_like(tokens_per_expert))
     )
@@ -166,6 +169,7 @@ def ep_scatter(
     scale_ue8m0: bool = False,
     align_m: int = 128,
     derive_counts_from_topk: bool = False,
+    keep_padding_sentinel: bool = False,
 ):
     BLOCK_E = 128  # token num of per expert is aligned to 128
     BLOCK_D = 128  # block size of quantization
@@ -213,6 +217,9 @@ def ep_scatter(
         BLOCK_E=BLOCK_E,
         BLOCK_EXPERT_NUM=triton.next_power_of_2(num_experts),
         ALIGN_M=align_m,
+        # Top-k counts describe live assignments. Older grouped GEMMs expect an
+        # expert ID across aligned rows when consuming the legacy count layout.
+        FILL_ALIGNMENT_PADDING=not (derive_counts_from_topk or keep_padding_sentinel),
     )
     grid = min(recv_topk.shape[0], 1024 * 8)
     _fwd_kernel_ep_scatter_2[(grid,)](
