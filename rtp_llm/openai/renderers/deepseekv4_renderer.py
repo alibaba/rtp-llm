@@ -3,20 +3,30 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Optional, Tuple
+from enum import Enum
+from typing import Any, List, Optional, Tuple
 
+from pydantic import BaseModel
 from typing_extensions import override
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.config.generate_config import GenerateConfig
+from rtp_llm.config.generate_config import GenerateConfig, ThinkingMode
 from rtp_llm.frontend.tokenizer_factory.tokenizers import BaseTokenizer
 from rtp_llm.openai.api_datatype import (
     ChatCompletionRequest,
+    ContentPart,
+    ContentPartTypeEnum,
     DeltaMessage,
+    RoleEnum,
+    ToolCall,
     get_tool_choice_function_name,
 )
 from rtp_llm.openai.renderer_factory_register import register_renderer
-from rtp_llm.openai.renderers.custom_renderer import OutputDelta, RendererParams
+from rtp_llm.openai.renderers.custom_renderer import (
+    OutputDelta,
+    RendererParams,
+    StreamStatus,
+)
 from rtp_llm.openai.renderers.reasoning_tool_base_renderer import (
     ReasoningToolBaseRenderer,
     ReasoningToolStreamStatus,
@@ -125,6 +135,8 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
     3. Supports thinking mode and tool calls
     """
 
+    render_chat_in_thread = True
+
     def __init__(
         self,
         tokenizer: BaseTokenizer,
@@ -199,41 +211,36 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         self.chat_template = None
 
     @override
+    def resolve_thinking_mode(self, request: ChatCompletionRequest) -> ThinkingMode:
+        """Collapse adaptive thinking onto the binary mode DeepSeek V4 templates support."""
+        mode = super().resolve_thinking_mode(request)
+        if mode == ThinkingMode.ADAPTIVE:
+            return (
+                ThinkingMode.ENABLED
+                if self.default_thinking_mode == ThinkingMode.ENABLED
+                else ThinkingMode.DISABLED
+            )
+        return mode
+
+    @override
     def in_think_mode(self, request: ChatCompletionRequest) -> bool:
         """
         Check if thinking mode is enabled.
 
-        Supports both parent class logic and per-request enable_thinking parameter.
-
-        Args:
-            request: Chat completion request
-
-        Returns:
-            True if thinking mode is enabled, False otherwise
+        Delegates to the resolved binary thinking mode so prompt rendering,
+        reasoning parsing, and GenerateConfig stay aligned.
         """
-        if request.disable_thinking():
-            return False
-        if request.enable_thinking is True:
-            return True
-
-        # Check parent class logic first
-        thinking_enabled = super().in_think_mode(request)
-
-        # Check if enable_thinking is explicitly set in request kwargs
-        chat_template_kwargs = request.get_chat_template_kwargs()
-        if chat_template_kwargs and chat_template_kwargs.get("enable_thinking") is True:
-            thinking_enabled = True
-
-        return thinking_enabled
+        return super().in_think_mode(request)
 
     def _normalize_reasoning_effort(self, effort: Any) -> Optional[str]:
         if not isinstance(effort, str) or effort == "none":
             return None
         valid_efforts = ("low", "medium", "high", "xhigh", "max")
         if effort not in valid_efforts:
-            raise ValueError(
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS,
                 "'reasoning_effort' must be one of: "
-                "'low', 'medium', 'high', 'xhigh', 'max'"
+                "'low', 'medium', 'high', 'xhigh', 'max'",
             )
         if effort in ("low", "medium"):
             return None
@@ -249,27 +256,37 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         return json.dumps(arguments, ensure_ascii=False)
 
     def _tool_choice_name(self, request: ChatCompletionRequest) -> Optional[str]:
-        return get_tool_choice_function_name(getattr(request, "tool_choice", None))
+        try:
+            return get_tool_choice_function_name(request.tool_choice)
+        except ValueError as error:
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS, str(error)
+            ) from error
 
     def _tool_choice_forces_tool(self, request: ChatCompletionRequest) -> bool:
-        tool_choice = getattr(request, "tool_choice", None)
+        tool_choice = request.tool_choice
         if tool_choice == "required":
             return True
         return self._tool_choice_name(request) is not None
 
     def _active_tools_for_request(self, request: ChatCompletionRequest):
         tools = request.tools or []
-        tool_choice = getattr(request, "tool_choice", None)
-        if not tools or tool_choice == "none":
+        tool_choice = request.tool_choice
+        if tool_choice == "none":
             return []
 
         name = self._tool_choice_name(request)
+        if not tools:
+            return []
         if name is None:
             return tools
 
         selected = [tool for tool in tools if tool.function.name == name]
         if not selected:
-            raise ValueError(f"tool_choice function {name!r} is not in tools")
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS,
+                f"tool_choice function {name!r} is not in tools",
+            )
         return selected
 
     @override
@@ -313,12 +330,18 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
 
         active_tools = self._active_tools_for_request(request)
         if not active_tools:
-            raise ValueError("tool_choice requires at least one tool")
+            raise FtRuntimeException(
+                ExceptionType.INVALID_PARAMS,
+                "tool_choice requires at least one tool",
+            )
 
         detector = DeepSeekV4Detector()
         return detector.tool_call_structural_tag(
             rtp_tools_to_sglang_tools(active_tools),
-            stop_after_first=self._tool_choice_name(request) is not None,
+            stop_after_first=(
+                self._tool_choice_name(request) is not None
+                or request.parallel_tool_calls is False
+            ),
         )
 
     def apply_chat_completion_constraints(
@@ -340,6 +363,68 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
             structural_tag, ensure_ascii=False, separators=(",", ":")
         )
 
+    @staticmethod
+    def _apply_template_kwargs(
+        encode_config: dict[str, Any], kwargs: dict[str, Any]
+    ) -> None:
+        # ChatCompletionRequest uses disabled/adaptive/enabled, while the
+        # DeepSeek encoding script uses chat/thinking. The request mode was
+        # already resolved above, so do not pass its public enum value into
+        # encode_messages as an encoding-level override.
+        encode_config.update(
+            {key: value for key, value in kwargs.items() if key != "thinking_mode"}
+        )
+        if (
+            "drop_thinking" not in kwargs
+            and "clear_thinking" in kwargs
+            and kwargs["clear_thinking"] is not None
+        ):
+            encode_config["drop_thinking"] = bool(kwargs["clear_thinking"])
+
+    @staticmethod
+    def _content_part_to_dict(part: Any) -> dict[str, Any]:
+        if isinstance(part, str):
+            return {"type": "text", "text": part}
+        if isinstance(part, dict):
+            part_type = part.get("type")
+            if isinstance(part_type, Enum):
+                part_type = part_type.value
+            normalized = dict(part)
+            if part_type is not None:
+                normalized["type"] = part_type
+            if part_type == ContentPartTypeEnum.text.value:
+                normalized["text"] = normalized.get("text") or ""
+            return normalized
+        if isinstance(part, ContentPart):
+            part_type = part.type.value
+            if part_type == ContentPartTypeEnum.text.value:
+                return {"type": "text", "text": part.text or ""}
+            dumped = part.model_dump(mode="json", exclude_none=True)
+            dumped["type"] = part_type
+            return dumped
+        if isinstance(part, BaseModel):
+            return part.model_dump(mode="json", exclude_none=True)
+        raise TypeError(f"Unsupported content part type: {type(part).__name__}")
+
+    @classmethod
+    def _normalize_message_content(cls, role: Any, content: Any) -> Any:
+        if content is None or isinstance(content, str):
+            return content
+        if not isinstance(content, list):
+            return str(content)
+        parts = [cls._content_part_to_dict(part) for part in content]
+        role_val = role.value if isinstance(role, Enum) else role
+        if role_val == RoleEnum.tool.value:
+            return parts
+        rendered_parts: List[str] = []
+        for part in parts:
+            part_type = part.get("type")
+            if part_type == "text":
+                rendered_parts.append(part.get("text") or "")
+            else:
+                rendered_parts.append(f"[Unsupported {part_type}]")
+        return "\n\n".join(rendered_parts)
+
     def _build_prompt(self, request: ChatCompletionRequest) -> str:
         """
         Build prompt string using the DeepSeek V4.0 encoding script.
@@ -353,14 +438,17 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         # Convert request messages to the format expected by encoding_dsv4
         messages = []
         for msg in request.messages:
-            message_dict = {"role": msg.role.value, "content": msg.content}
+            message_dict = {
+                "role": msg.role.value,
+                "content": self._normalize_message_content(msg.role, msg.content),
+            }
             if msg.name:
                 message_dict["name"] = msg.name
             if msg.tool_call_id:
                 message_dict["tool_call_id"] = msg.tool_call_id
 
             # Add tool_calls if present (on assistant messages)
-            if hasattr(msg, "tool_calls") and msg.tool_calls:
+            if msg.tool_calls:
                 message_dict["tool_calls"] = [
                     {
                         "type": "function",
@@ -376,7 +464,7 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
                 ]
 
             # Add reasoning_content if present
-            if hasattr(msg, "reasoning_content") and msg.reasoning_content:
+            if msg.reasoning_content:
                 message_dict["reasoning_content"] = msg.reasoning_content
 
             messages.append(message_dict)
@@ -417,9 +505,11 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         # Configure encoding
         # drop_thinking=True: Remove reasoning_content from historical assistant messages
         # add_default_bos_token=True: Always add BOS token since we encode full messages
+        clear_thinking = request.clear_thinking
+        drop_thinking = True if clear_thinking is None else bool(clear_thinking)
         encode_config = {
             "thinking_mode": thinking_mode,
-            "drop_thinking": True,
+            "drop_thinking": drop_thinking,
             "add_default_bos_token": True,
             "reasoning_effort": self._normalize_reasoning_effort(
                 request.reasoning_effort
@@ -429,29 +519,15 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         # Override with custom configs if provided
         # Note: context parameter is not used since RTP-LLM always provides full message history
         if request.chat_template_kwargs:
-            # ChatCompletionRequest uses disabled/adaptive/enabled, while the
-            # DeepSeek encoding script uses chat/thinking. The request mode was
-            # already resolved above, so do not pass its public enum value into
-            # encode_messages as an encoding-level override.
-            encode_config.update(
-                {
-                    key: value
-                    for key, value in request.chat_template_kwargs.items()
-                    if key != "thinking_mode"
-                }
-            )
+            self._apply_template_kwargs(encode_config, request.chat_template_kwargs)
 
         if (
             request.extra_configs
             and request.extra_configs.chat_template_kwargs
             and isinstance(request.extra_configs.chat_template_kwargs, dict)
         ):
-            encode_config.update(
-                {
-                    key: value
-                    for key, value in request.extra_configs.chat_template_kwargs.items()
-                    if key != "thinking_mode"
-                }
+            self._apply_template_kwargs(
+                encode_config, request.extra_configs.chat_template_kwargs
             )
         if request.disable_thinking():
             encode_config["thinking_mode"] = "chat"
@@ -520,9 +596,27 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
             # Pass the encoding module and thinking_mode to detector
             # Detector is created fresh for each request (not singleton)
             return DeepSeekV4Detector(
-                encoding_module=self.encoding_module, thinking_mode=thinking_mode
+                encoding_module=self.encoding_module,
+                thinking_mode=thinking_mode,
+                parallel_tool_calls=(request.parallel_tool_calls is not False),
             )
         return None
+
+    @staticmethod
+    def _filter_parallel_tool_calls(
+        request: ChatCompletionRequest,
+        tool_calls: Optional[List[ToolCall]],
+    ) -> Optional[List[ToolCall]]:
+        if not tool_calls or request.parallel_tool_calls is not False:
+            return tool_calls
+        filtered = [tc for tc in tool_calls if tc.index is None or tc.index == 0]
+        if not filtered:
+            return None
+        if len(filtered) > 1:
+            filtered = filtered[:1]
+        if filtered[0].index is None:
+            filtered[0].index = 0
+        return filtered
 
     def _thinking_mode_for_request(self, request: ChatCompletionRequest) -> str:
         return "thinking" if self.in_think_mode(request) else "chat"
@@ -625,6 +719,7 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
                     content,
                     is_streaming=False,
                 )
+            tool_calls = self._filter_parallel_tool_calls(status.request, tool_calls)
         except Exception as e:
             if _dsv4_renderer_debug_enabled():
                 logging.warning(
@@ -666,6 +761,91 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         )
 
     @override
+    def _filter_extracted_tool_calls(
+        self,
+        request: ChatCompletionRequest,
+        tool_calls: Optional[List[ToolCall]],
+    ) -> Optional[List[ToolCall]]:
+        return self._filter_parallel_tool_calls(request, tool_calls)
+
+    def _compute_think_tokens_at_exit(
+        self,
+        consumed_ids: List[int],
+        prev_consumed_len: int,
+        prev_buffer: str,
+        reasoning_detector: Any,
+    ) -> int:
+        if prev_consumed_len > len(consumed_ids):
+            prev_consumed_len = 0
+            prev_buffer = ""
+        think_end = reasoning_detector.think_end_token
+        lookback = max(len(prev_buffer), 1) if prev_buffer else 0
+        window_start = max(0, prev_consumed_len - lookback)
+        window = consumed_ids[window_start:]
+        for idx in range(1, len(window) + 1):
+            decoded = self.tokenizer.decode(window[:idx])
+            end_pos = decoded.find(think_end)
+            dsml_pos = decoded.find(DSML_TOOL_CALLS_MARKER)
+            if end_pos != -1 and (dsml_pos == -1 or end_pos < dsml_pos):
+                return window_start + self._count_tokens(decoded[:end_pos])
+            if dsml_pos != -1:
+                return window_start + self._count_tokens(decoded[:dsml_pos])
+        fallback_marker = (
+            think_end if reasoning_detector.after_think else DSML_TOOL_CALLS_MARKER
+        )
+        return max(0, len(consumed_ids) - self._count_tokens(fallback_marker))
+
+    @override
+    async def _update_single_status(
+        self,
+        status: StreamStatus,
+        output: GenerateOutput,
+        max_new_tokens: int,
+        stop_words_str: List[str],
+        stop_word_slice_list: List[str],
+        is_streaming: bool,
+    ) -> OutputDelta:
+        reasoning_detector = (
+            status.reasoning_parser.detector
+            if isinstance(status, ReasoningToolStreamStatus)
+            and status.reasoning_parser is not None
+            else None
+        )
+        was_in_reasoning = bool(
+            reasoning_detector is not None and reasoning_detector.in_reasoning
+        )
+        prev_consumed_len = len(status.last_output_ids)
+        prev_buffer = (
+            reasoning_detector.buffer if reasoning_detector is not None else ""
+        )
+
+        delta = await super()._update_single_status(
+            status,
+            output,
+            max_new_tokens,
+            stop_words_str,
+            stop_word_slice_list,
+            is_streaming,
+        )
+
+        if is_streaming and reasoning_detector is not None and was_in_reasoning:
+            now_in_reasoning = reasoning_detector.in_reasoning
+            consumed_ids = status.last_output_ids
+            if now_in_reasoning:
+                pending = reasoning_detector.buffer
+                delta.think_tokens = max(
+                    0, len(consumed_ids) - self._count_tokens(pending)
+                )
+            else:
+                delta.think_tokens = self._compute_think_tokens_at_exit(
+                    consumed_ids,
+                    prev_consumed_len,
+                    prev_buffer,
+                    reasoning_detector,
+                )
+        return delta
+
+    @override
     async def _process_reasoning_and_tool_calls(
         self,
         status: ReasoningToolStreamStatus,
@@ -677,48 +857,64 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
             if parsed_delta is not None:
                 return parsed_delta
 
-        return await super()._process_reasoning_and_tool_calls(
+        delta = await super()._process_reasoning_and_tool_calls(
             status, output, is_streaming
         )
+        if (
+            delta is not None
+            and isinstance(delta.output_str, DeltaMessage)
+            and delta.output_str.tool_calls
+            and status.request.parallel_tool_calls is False
+        ):
+            delta.output_str.tool_calls = self._filter_parallel_tool_calls(
+                status.request, delta.output_str.tool_calls
+            )
+            if (
+                not delta.output_str.tool_calls
+                and not delta.output_str.reasoning_content
+                and not delta.output_str.content
+            ):
+                return None
+        return delta
 
     def _extract_streaming_reasoning_content(
         self,
         reasoning_parser: ReasoningParser,
         text: str,
     ) -> Tuple[str, str]:
-        detector = getattr(reasoning_parser, "detector", None)
+        detector = reasoning_parser.detector
         if detector is None:
             return reasoning_parser.parse_stream_chunk(text)
 
-        think_start = getattr(detector, "think_start_token", "<think>")
-        think_end = getattr(detector, "think_end_token", "</think>")
+        think_start = detector.think_start_token
+        think_end = detector.think_end_token
         dsml_start = DSML_TOOL_CALLS_MARKER
 
-        detector._buffer += text
-        current_text = detector._buffer
+        detector.buffer += text
+        current_text = detector.buffer
 
-        if not getattr(detector, "stripped_think_start", False):
+        if not detector.stripped_think_start:
             if think_start in current_text:
                 current_text = current_text.replace(think_start, "", 1)
                 detector.stripped_think_start = True
-                detector._in_reasoning = True
+                detector.in_reasoning = True
 
-        if not getattr(detector, "_in_reasoning", False):
-            if getattr(detector, "_dsv4_after_think", False):
+        if not detector.in_reasoning:
+            if detector.after_think:
                 current_text = current_text.lstrip()
                 if not current_text:
-                    detector._buffer = ""
+                    detector.buffer = ""
                     return "", ""
-                detector._buffer = current_text
-                detector._dsv4_after_think = False
+                detector.buffer = current_text
+                detector.after_think = False
 
             hold_len = _longest_suffix_prefix(
                 current_text, [think_start, think_end, dsml_start]
             )
             if hold_len:
-                detector._buffer = current_text[-hold_len:]
+                detector.buffer = current_text[-hold_len:]
                 return "", current_text[:-hold_len]
-            detector._buffer = ""
+            detector.buffer = ""
             return "", current_text
 
         end_idx = current_text.find(think_end)
@@ -726,9 +922,9 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         if end_idx != -1 and (dsml_idx == -1 or end_idx < dsml_idx):
             reasoning_text = current_text[:end_idx].rstrip()
             normal_text = current_text[end_idx + len(think_end) :].lstrip()
-            detector._buffer = ""
-            detector._in_reasoning = False
-            detector._dsv4_after_think = True
+            detector.buffer = ""
+            detector.in_reasoning = False
+            detector.after_think = True
             return reasoning_text, normal_text
 
         if dsml_idx != -1:
@@ -745,18 +941,19 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
                 .strip()
             )
             normal_text = current_text[dsml_idx:]
-            detector._buffer = ""
-            detector._in_reasoning = False
+            detector.buffer = ""
+            detector.in_reasoning = False
+            detector.after_think = False
             return reasoning_text, normal_text
 
         hold_len = _longest_suffix_prefix(current_text, [think_end, dsml_start])
-        if getattr(detector, "stream_reasoning", True):
+        if detector.stream_reasoning:
             if hold_len:
                 reasoning_text = current_text[:-hold_len]
-                detector._buffer = current_text[-hold_len:]
+                detector.buffer = current_text[-hold_len:]
             else:
                 reasoning_text = current_text
-                detector._buffer = ""
+                detector.buffer = ""
             return reasoning_text, ""
 
         return "", ""
@@ -851,16 +1048,7 @@ class DeepseekV4Renderer(ReasoningToolBaseRenderer):
         """
         if not self.in_think_mode(request):
             return None
-
-        try:
-            # Check if the rendered prompt should use thinking mode
-            rendered_result = self.render_chat(request)
-            if "<think>" in rendered_result.rendered_prompt:
-                return ReasoningParser(model_type="deepseek-v3", force_reasoning=True)
-        except Exception:
-            return None
-
-        return None
+        return ReasoningParser(model_type="deepseek-v3", force_reasoning=True)
 
 
 register_renderer("deepseek_v4", DeepseekV4Renderer)
