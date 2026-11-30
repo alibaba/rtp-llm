@@ -75,6 +75,14 @@ public final class FlexlbConfigValidator {
         require(config.getRouter() != null, "router", "is required");
         require(config.getWorkerRegistry() != null, "workerRegistry", "is required");
         require(config.getObservability() != null, "observability", "is required");
+        var engineGrpc = config.getEngineGrpc();
+        require(engineGrpc != null, "engineGrpc", "is required");
+        positive(engineGrpc.getExecutorThreads(), "engineGrpc.executorThreads");
+        positive(engineGrpc.getExecutorQueueCapacity(), "engineGrpc.executorQueueCapacity");
+        positive(engineGrpc.getEventLoopThreads(), "engineGrpc.eventLoopThreads");
+        positive(
+                engineGrpc.getKvCacheMaxInboundMessageBytes(),
+                "engineGrpc.kvCacheMaxInboundMessageBytes");
         require(config.getServiceDiscovery() != null, "serviceDiscovery", "is required");
         require(config.getCacheMatching() != null, "cacheMatching", "is required");
         require(config.getOptimizer() != null, "optimizer", "is required");
@@ -389,6 +397,15 @@ public final class FlexlbConfigValidator {
                 "workerRegistry.health.statusStaleAfterMs",
                 "must be at least twice statusRpcTimeoutMs");
         require(workers.getCacheStatus() != null, "workerRegistry.cacheStatus", "is required");
+        positive(
+                workers.getCacheStatus().getDiffParallelism(),
+                "workerRegistry.cacheStatus.diffParallelism");
+        positive(
+                workers.getCacheStatus().getPollExecutorThreads(),
+                "workerRegistry.cacheStatus.pollExecutorThreads");
+        positive(
+                workers.getCacheStatus().getPollExecutorQueueCapacity(),
+                "workerRegistry.cacheStatus.pollExecutorQueueCapacity");
         positive(
                 workers.getCacheStatus().getTargetDiffSize(),
                 "workerRegistry.cacheStatus.targetDiffSize");
