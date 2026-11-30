@@ -61,11 +61,13 @@ Host 水位按实际的 `HostBlockPool` 计算，共用一个池的各组一起�
 
 ## Host 槽位与 KV 数据
 
-`block_pool/HostBlockPool.cc` 让 RTP 和 vLLM 用同一套空闲槽、引用计数、代际和行寻址。原生块号从 1 开始。在 RTP 中，`integration/rtp_llm/RtpHostBlockPool.cc` 申请锁页内存，保留第 0 行，块 1 使用第 1 行。在 vLLM 中，C 接口把块 1 导出为该池的第一个公开槽。使用全局共享池时，这就是槽 0，正好指向已有共享文件的第一行。
+RTP 和 vLLM 都用 `HostBlockPool::initDelegated()` 创建逻辑池。BTC 维护空闲槽、引用计数和分配代次，worker 负责把块号换成本机地址。RTP 的每个 rank 用锁页内存保存 KV，加载和淘汰线程共用这份内存。物理第 0 行保留，原生块 1 对应第 1 行。vLLM 的 C 接口将原生块 1 导出为该池的第一个公开槽，全局池从槽 0 开始。
 
 两种入口都直接创建 `HostBlockPool`。`BlockTreeCacheC.cc` 记录各组公开槽号的起点。启用 `release_local_pages` 时，最后一个树引用结束后，C 接口把该页放入 `RELEASE` 工作队列；执行端成功确认缓冲区安全后，池校验代际并回收。默认配置直接按原生引用计数回收。可选的本地磁盘文件由 `block_pool/DiskBlockIO.cc` 中的 `DiskFiles` 管理。
 
-普通 TPU worker 和调度器打开同一份 `SharedOffloadRegion`。调度器把已有映射、行距、每行有效字节数传给 `Cache(..., host_region=...)`。KVCM 通过 `cache.host_slot_buffer(group, slot)` 取得公共池算出的行，worker 根据收到的槽号在自己的映射中发起设备拷贝。槽还有在途读写时，缓存保持引用；关闭成功后，绑定才释放借用的内存。[C 接口](include/block_tree_cache.h) · [共享 Host 池](block_pool/HostBlockPool.cc)
+普通 TPU 的各个 TP worker 打开同一片共享内存。全部就绪后，rank 0 解绑文件名。调度器核对每个 rank 报告的文件身份、容量和布局，随后按槽号派发任务。开启 PACE 时，rank 0 通过本机 RPC 执行整行 KVCM 事务，包括原有的 F/L 对象、自定义切片和每个 rank 的校验。设备拷贝仍由各 worker 搬运自己的字节段。请求超时后，只要已派发的操作还可能接触槽位，BTC 就保留对应引用。[调度器](integration/vllm/btc_vllm/scheduler.py) · [整行 PACE 执行端](integration/vllm/btc_vllm/torchtpu/remote.py)
+
+独立 C 客户端仍可用 `btc_open_with_host_region` 显式借用自己持有的映射，再通过 `btc_host_slot_buffer` 取得行地址。[C 接口](include/block_tree_cache.h)
 
 分片部署中，调度器的同一个 `HostBlockPool` 管全局槽位，每个 rank 的 worker 和 KVCM 用该进程现有的内存文件保存自己的分片。跨进程消息携带槽号。各 rank 按本地布局解析这一槽对应的数据范围，某个组在该 rank 上可以是零字节。[普通 TPU worker](integration/vllm/btc_vllm/torchtpu/worker.py) · [分片 worker](integration/vllm/btc_vllm/torchtpu/sharded_worker.py)
 

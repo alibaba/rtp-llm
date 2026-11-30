@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/AlignedHostMemory.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
 
 #include <gtest/gtest.h>
@@ -212,7 +213,7 @@ std::shared_ptr<HostBlockPool> makeHostPool(size_t payload_bytes, size_t usable_
     config->alignment                      = 4096;
 
     auto pool = std::make_shared<HostBlockPool>(config);
-    RTP_LLM_CHECK(pool->init());
+    RTP_LLM_CHECK(pool->initBacking(allocatePinnedHostRows(*config)));
     return pool;
 }
 

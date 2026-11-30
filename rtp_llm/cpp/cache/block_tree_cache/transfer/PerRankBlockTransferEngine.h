@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheLayout.h"
@@ -56,6 +57,13 @@ public:
     const std::vector<GroupSetPtr>& groupSets() const noexcept {
         return group_sets_;
     }
+    HostBlockBuffer hostBuffer(size_t group, BlockIdxType block) const {
+        const auto& rows = host_rows_.at(group);
+        if (!rows) {
+            throw std::invalid_argument("No local Host backing for this group");
+        }
+        return rows->blockBuffer(block);
+    }
     void cancelPendingStagingTransfers();
     // Report outstanding batches including callbacks. Evict uses the existing background field.
     BlockTreeQueueSizes queueSizes() const;
@@ -88,6 +96,7 @@ private:
     void startLoops();
 
     std::vector<GroupSetPtr> group_sets_;
+    TransferWorkLoop::HostRows host_rows_;
     size_t                   max_descriptors_per_batch_;
 
     std::shared_ptr<DiskIOExecutor> disk_io_executor_;

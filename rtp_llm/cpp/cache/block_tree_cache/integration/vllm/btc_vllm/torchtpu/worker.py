@@ -107,7 +107,7 @@ class BtcTpuHostRegion(SharedOffloadRegion):
 
     def detach_name(self) -> bool:
         assert self.fd is not None
-        # Serialize the scheduler's detach with the creator's failure cleanup
+        # Serialize rank zero's detach with the creator's failure cleanup
         # on this inode. After unlink, an engine may reuse the pathname.
         fcntl.flock(self.fd, fcntl.LOCK_EX)
         try:
@@ -138,8 +138,7 @@ class BtcTpuHostRegion(SharedOffloadRegion):
 
 
 def open_tpu_host_region(geometry: BtcHostGeometry) -> BtcTpuHostRegion:
-    # Every TP process and the scheduler attach the same engine-private mapping.
-    # Only the workers DMA-map it. The scheduler detaches its name at handshake.
+    # Each TP worker maps the complete row and DMA-copies its own slice.
     return BtcTpuHostRegion(
         engine_id=geometry.engine_id,
         num_chunks=geometry.num_slots,
@@ -161,6 +160,8 @@ class BtcTpuWorker:
         self._config = kv_cache_config
         self._geometry = geometry
         self._rank = get_tensor_model_parallel_rank()
+        self._pace_config = vllm_config.kv_transfer_config.get_from_extra_config("btc_pace", None)
+        self._pace_server = None
         if not 0 <= self._rank < geometry.num_ranks:
             raise ValueError(f"TPU rank {self._rank} is outside the Host row layout")
         self._host_rows = BtcHostRows(
@@ -177,9 +178,12 @@ class BtcTpuWorker:
     def rank(self) -> int:
         return self._rank
 
-    def host_backing_identity(self) -> tuple[int, int, int]:
+    def handshake(self):
+        from btc_vllm.connector import BtcHostHandshakeMetadata
+
         assert self._region is not None, "BTC TPU buffers have not been registered"
-        return self._region.backing_identity()
+        return BtcHostHandshakeMetadata(self.rank, self._region.backing_identity(), self._geometry,
+                                        self._pace_server.endpoint if self._pace_server is not None else None)
 
     def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         from _btc_tpu_transfer import RankTransfer
@@ -224,6 +228,22 @@ class BtcTpuWorker:
         self._jobs = RankTransfers(runtime, self._rank)
         self._regions = regions
         self._tensors = tensors
+        try:
+            # All TP workers must have the same inode open before rank zero unlinks it.
+            if self._geometry.num_ranks > 1:
+                from vllm.distributed.parallel_state import get_tp_group
+
+                get_tp_group().barrier()
+            if self.rank == 0:
+                if not region.detach_name():
+                    raise RuntimeError("BTC Host rendezvous no longer names the attached backing")
+                if self._pace_config is not None:
+                    from btc_vllm.torchtpu.remote import WholeRowPaceServer
+
+                    self._pace_server = WholeRowPaceServer(self._geometry, region, self._pace_config)
+        except BaseException:
+            self.close()
+            raise
 
     def submit(
         self, job_id: int, load: bool, pages: Sequence[tuple[int, int, int]]
@@ -263,10 +283,15 @@ class BtcTpuWorker:
         return self._jobs.stats()
 
     def close(self) -> None:
+        safe_to_unmap = True
+        if self._pace_server is not None:
+            safe_to_unmap = self._pace_server.close()
+            self._pace_server = None
         if self._jobs is not None:
             self._jobs.close()
             self._jobs = None
         if self._region is not None:
-            self._region.cleanup()
+            if safe_to_unmap:
+                self._region.cleanup()
             self._region = None
         self._tensors.clear()

@@ -28,7 +28,6 @@ from block_tree_cache import (
     Error,
     EventKind,
     Group,
-    HostRegion,
     Limits,
     Operation,
     Page,
@@ -57,7 +56,7 @@ if TYPE_CHECKING:
 
     from btc_vllm.remote_executor import RemoteStorage
     from btc_vllm.connector import BtcHostHandshakeMetadata
-    from btc_vllm.torchtpu.worker import BtcHostGeometry, BtcTpuHostRegion
+    from btc_vllm.torchtpu.worker import BtcHostGeometry
 
 _DEVICE_POOL = 0
 _EXECUTOR = 0
@@ -109,8 +108,6 @@ class BtcScheduler:
         self._capacity = geometry.num_slots if geometry is not None else 0
         self._remote: RemoteExecutor | None = None
         self._native: Cache | None = None
-        self._local_host: BtcTpuHostRegion | None = None
-        self._host_region: HostRegion | None = None
         self._holds: dict[int, Page] = {}
         self._load_keys: dict[int, tuple[bytes, ...]] = {}
         self._hold_ids = count(1)
@@ -159,68 +156,36 @@ class BtcScheduler:
             )
         )
         self.cache = BtcCacheIntegration(manager, self)
-        if geometry := self._geometry:
-            self._bind_local_host(geometry)
-
-    def _bind_local_host(self, geometry: BtcHostGeometry) -> None:
-        from btc_vllm.torchtpu.worker import open_tpu_host_region
-
-        layout = (geometry.num_ranks, geometry.rank_bytes)
-        self._local_host = open_tpu_host_region(geometry)
-        try:
-            memory = self._local_host.create_kv_memoryview().cast("B")
-            self._host_region = HostRegion(
-                memory, geometry.row_bytes, geometry.num_ranks * geometry.rank_bytes
-            )
-            if self.remote_config is None:
-                self._open(layout)
-            else:
-                from btc_vllm.torchtpu.remote import BtcLocalPaceStorage
-
-                config = dict(
-                    self.remote_config, block_size=self.step, use_eagle_pop=False
-                )
-                assert self._local_host.fd is not None, "BTC Host pool needs a backing file"
-                storage = BtcLocalPaceStorage(
-                    geometry, config, self.last_checkpoint, memory=memory,
-                    memory_fd=self._local_host.fd, resolve_slot=self._host_slot_buffer,
-                )
-                self.configure_remote(storage, layout)
-        except BaseException:
-            self._close_local_host()
-            raise
-
-    def _host_slot_buffer(self, group: int, slot: int) -> memoryview:
-        # Reset replaces the cache handle, while the SDK keeps the same mapping.
-        return self.native.host_slot_buffer(group, slot)
 
     def finish_host_attachment(
         self, metadata: Mapping[tuple[int, int], BtcHostHandshakeMetadata]
     ) -> None:
         from btc_vllm.connector import BtcHostHandshakeMetadata
 
-        assert self._local_host is not None, "BTC scheduler Host storage is unbound"
-        backing = self._local_host.backing_identity()
-        reports = metadata.values()
-        if (
-            len(reports) != self._num_ranks
-            or any(not isinstance(item, BtcHostHandshakeMetadata) or item.backing != backing
+        geometry = self._geometry
+        assert geometry is not None, "ordinary TPU handshake requires whole Host rows"
+        reports = tuple(metadata.values())
+        if (len(reports) != geometry.num_ranks
+            or any(not isinstance(item, BtcHostHandshakeMetadata) or item.geometry != geometry
                    for item in reports)
-            or {item.rank for item in reports} != set(range(self._num_ranks))
-        ):
-            raise ValueError("BTC TPU workers did not all attach to the scheduler's Host backing")
-        if not self._local_host.detach_name():
-            raise RuntimeError("BTC Host rendezvous no longer names the attached backing")
+            or {item.rank for item in reports} != set(range(geometry.num_ranks))
+            or len({item.backing for item in reports}) != 1
+            or reports[0].backing[2] != geometry.num_slots * geometry.row_bytes
+            or any((item.endpoint is not None) != (self.remote_config is not None and item.rank == 0)
+                   for item in reports)):
+            raise ValueError("BTC workers disagree on Host backing, capacity, or PACE owner")
+        if self._native is not None:
+            raise RuntimeError("BTC Host layout was already registered")
+        layout = (geometry.num_ranks, geometry.rank_bytes)
+        if self.remote_config is None:
+            self._open(layout)
+        else:
+            from btc_vllm.torchtpu.remote import WholeRowPaceClient
 
-    def _close_local_host(self) -> None:
-        if self._host_region is not None:
-            memory = self._host_region.buffer
-            assert isinstance(memory, memoryview)
-            memory.release()
-            self._host_region = None
-        if self._local_host is not None:
-            self._local_host.cleanup()
-            self._local_host = None
+            endpoint = next(item.endpoint for item in reports if item.rank == 0)
+            storage = WholeRowPaceClient(endpoint, geometry.num_slots, self.remote_config,
+                                         self.step, self.last_checkpoint)
+            self.configure_remote(storage, layout)
 
     def configure_host(self, num_ranks: int, capacity: int) -> None:
         assert self._native is None, "BTC Host layout was already registered"
@@ -251,7 +216,7 @@ class BtcScheduler:
             routes.update({kind: [_EXECUTOR] for kind in _REMOTE_ROUTES})
         self._native = Cache(
             namespace, self.step, self._groups, host_slots=self._capacity, routes=routes,
-            host_region=self._host_region, tiered_eviction=True,
+            tiered_eviction=True,
         )
 
     def _hold(self, slot: int) -> Page:
@@ -711,11 +676,10 @@ class BtcScheduler:
 
     def close(self) -> None:
         if self._native is None:
-            # Startup or reset may have left a region without a cache handle.
+            # Startup or reset may have left an executor without a cache handle.
             if self._remote is not None:
                 self._remote.close()
                 self._remote = None
-            self._close_local_host()
             return
         for rid in tuple(self._admissions):
             self.abandon_admission(rid)
@@ -743,4 +707,3 @@ class BtcScheduler:
         if self._remote is not None:
             self._remote.close()
             self._remote = None
-        self._close_local_host()

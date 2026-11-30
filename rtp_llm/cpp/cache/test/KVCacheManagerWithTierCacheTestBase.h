@@ -1709,7 +1709,7 @@ protected:
         const auto bad_block = lowerBlockForTier((*before)[0][group->groupSetId()], source_tier);
         ASSERT_FALSE(isNullBlockIdx(bad_block));
         if (source_tier == Tier::HOST) {
-            auto* bytes = static_cast<uint8_t*>(group->hostPool()->blockBuffer(bad_block).addr);
+            auto* bytes = static_cast<uint8_t*>(engine->hostBuffer(group->groupSetId(), bad_block).addr);
             bytes[0] ^= 1;
         } else {
             const auto        pool = group->diskPool();

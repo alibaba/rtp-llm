@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/cache/block_tree_cache/block_pool/AlignedHostMemory.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
 
 #include <cstdint>
@@ -28,16 +29,17 @@ std::shared_ptr<HostBlockPoolConfig> makeConfig(size_t physical_block_count = 4,
 
 }  // namespace
 
-TEST(HostBlockPoolTest, InitAllocatesHostBuffersAndSkipsBlockZero) {
+TEST(HostBlockPoolTest, DelegatedSlotsSkipBlockZeroAndHaveNoLocalAddress) {
     auto          config = makeConfig();
     HostBlockPool pool(config);
 
-    ASSERT_TRUE(pool.init());
+    pool.initDelegated();
+    EXPECT_THROW(pool.blockBuffer(1), std::invalid_argument);
     EXPECT_EQ(pool.totalBlocksNum(), 3u);
     EXPECT_EQ(pool.payloadBytes(), 1024u);
     EXPECT_EQ(pool.strideBytes(), 4096u);
 
-    // block 0's slot is allocated as backing but is never handed out by malloc().
+    // Block zero is reserved in the native ID space.
     auto block = pool.malloc();
     ASSERT_TRUE(block.has_value());
     EXPECT_NE(*block, 0);
@@ -50,7 +52,7 @@ TEST(HostBlockPoolTest, RejectsSentinelOnlyPhysicalCount) {
 TEST(HostBlockPoolTest, RejectsBackingSizeMultiplicationOverflow) {
     const size_t  stride = std::numeric_limits<size_t>::max() / 4 + 1 + 4096;
     HostBlockPool pool(makeConfig(4, 64, stride));
-    EXPECT_ANY_THROW(pool.init());
+    EXPECT_ANY_THROW(pool.initBacking(allocatePinnedHostRows(pool.config())));
 }
 
 TEST(HostBlockPoolTest, InitWithDontDumpKeepsBufferUsable) {
@@ -59,7 +61,7 @@ TEST(HostBlockPoolTest, InitWithDontDumpKeepsBufferUsable) {
                              /*payload_bytes=*/64,
                              /*stride_bytes=*/4096);
     HostBlockPool pool(config);
-    ASSERT_TRUE(pool.init());
+    ASSERT_TRUE(pool.initBacking(allocatePinnedHostRows(pool.config())));
 
     auto block = pool.malloc();
     ASSERT_TRUE(block.has_value());
@@ -76,7 +78,7 @@ TEST(HostBlockPoolTest, InitWithDontDumpKeepsBufferUsable) {
 TEST(HostBlockPoolTest, BlockBufferReturnsBasePlusBlockStride) {
     auto          config = makeConfig();
     HostBlockPool pool(config);
-    ASSERT_TRUE(pool.init());
+    ASSERT_TRUE(pool.initBacking(allocatePinnedHostRows(pool.config())));
 
     auto first = pool.malloc();
     ASSERT_TRUE(first.has_value());
@@ -101,7 +103,7 @@ TEST(HostBlockPoolTest, BlockBufferReturnsBasePlusBlockStride) {
 TEST(HostBlockPoolTest, BlockBufferAcceptsValidUnallocatedBlock) {
     std::shared_ptr<HostBlockPoolConfig> config = makeConfig();
     HostBlockPool                        pool(config);
-    ASSERT_TRUE(pool.init());
+    ASSERT_TRUE(pool.initBacking(allocatePinnedHostRows(pool.config())));
 
     HostBlockBuffer buffer = pool.blockBuffer(1);
     EXPECT_EQ(buffer.block, 1);
@@ -123,7 +125,7 @@ TEST(HostBlockPoolTest, InitAllocatesPinnedMemory) {
                              /*stride_bytes=*/4096);
     HostBlockPool pool(config);
 
-    ASSERT_TRUE(pool.init());
+    ASSERT_TRUE(pool.initBacking(allocatePinnedHostRows(pool.config())));
     const auto tensor = torch::from_blob(pool.blockBuffer(1).addr, {1}, torch::TensorOptions().dtype(torch::kUInt8));
     EXPECT_TRUE(tensor.is_pinned());
 
@@ -139,7 +141,7 @@ TEST(HostBlockPoolTest, HostBufferMemoryIsUsableAndDistinct) {
                              /*stride_bytes=*/256,
                              /*alignment=*/64);
     HostBlockPool pool(config);
-    ASSERT_TRUE(pool.init());
+    ASSERT_TRUE(pool.initBacking(allocatePinnedHostRows(pool.config())));
 
     auto block_a = pool.malloc();
     auto block_b = pool.malloc();
@@ -181,7 +183,7 @@ TEST(HostBlockPoolTest, HostBufferMemoryIsUsableAndDistinct) {
 TEST(HostBlockPoolTest, LastTreeRefReleasesBlock) {
     auto          config = makeConfig();
     HostBlockPool pool(config);
-    ASSERT_TRUE(pool.init());
+    pool.initDelegated();
 
     auto block = pool.malloc();
     ASSERT_TRUE(block.has_value());

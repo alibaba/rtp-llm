@@ -228,7 +228,6 @@ cc_library(
         "block_pool/DiskBlockPool.cc",
         "block_pool/DiskMountGuard.cc",
         "block_pool/AlignedHostMemory.cc",
-        "//rtp_llm/cpp/cache/block_tree_cache/integration/rtp_llm:host_block_pool_sources",
         "block_pool/HostStagingBlockPool.cc",
     ] + select({
         "@//:using_cuda": ["block_pool/CudaHostMemoryRegistration.cc"],

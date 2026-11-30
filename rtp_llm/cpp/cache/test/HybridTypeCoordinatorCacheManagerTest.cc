@@ -37,6 +37,9 @@ public:
         PerRankBlockTransferEngine(groups) {}
 
     std::shared_ptr<TransferAsyncContext> executeBatch(TransferTask task) override {
+        // Seed Host rows through the same rank executor that later restores them.
+        if (task.descriptors().front().target_tier == Tier::HOST)
+            return PerRankBlockTransferEngine::executeBatch(std::move(task));
         {
             std::lock_guard<std::mutex> lock(mutex_);
             ++submit_count_;
@@ -1179,6 +1182,9 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, TieredJoinedLoadMapsTargetsAcrossF
 
     const auto& cache = allocator->blockTreeCacheOwner();
     ASSERT_NE(cache, nullptr);
+    auto transfer_engine = std::make_shared<PausableHybridPerRankBlockTransferEngine>(cache->groupSets());
+    cache->transfer_dispatcher_->per_rank_engine_ = transfer_engine;
+    ScopedHybridTransferRelease transfer_release(transfer_engine);
 
     const CacheKeysType                        cached_keys{100, 101};
     std::vector<std::vector<GroupSetResource>> slots(cached_keys.size(),
@@ -1193,10 +1199,6 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, TieredJoinedLoadMapsTargetsAcrossF
         }
     }
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, cached_keys, slots));
-
-    auto transfer_engine = std::make_shared<PausableHybridPerRankBlockTransferEngine>(cache->groupSets());
-    cache->transfer_dispatcher_->per_rank_engine_ = transfer_engine;
-    ScopedHybridTransferRelease transfer_release(transfer_engine);
 
     const CacheKeysType request_keys{100, 101, 102};
     auto                first_resource = makeBatchResource(/*batch_size=*/1, config, request_keys);
@@ -1327,6 +1329,9 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
 
         const auto& cache = allocator->blockTreeCacheOwner();
         ASSERT_NE(cache, nullptr);
+        auto transfer_engine = std::make_shared<PausableHybridPerRankBlockTransferEngine>(cache->groupSets());
+        cache->transfer_dispatcher_->per_rank_engine_ = transfer_engine;
+        ScopedHybridTransferRelease transfer_release(transfer_engine);
         const CacheKeysType                                                         cached_keys{100, 101};
         std::vector<std::vector<GroupSetResource>>                                  slots(cached_keys.size(),
                                                          std::vector<GroupSetResource>(cache->groupSets().size()));
@@ -1356,10 +1361,6 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
         for (const auto& [group_set, blocks] : device_resources) {
             block_tree_cache_test::unreferenceDeviceBlocksForTest(*group_set, blocks);
         }
-
-        auto transfer_engine = std::make_shared<PausableHybridPerRankBlockTransferEngine>(cache->groupSets());
-        cache->transfer_dispatcher_->per_rank_engine_ = transfer_engine;
-        ScopedHybridTransferRelease transfer_release(transfer_engine);
 
         const CacheKeysType request_keys{100, 101, 102};
         auto                request_resource = makeBatchResource(/*batch_size=*/1, config, request_keys);

@@ -273,7 +273,7 @@ TEST(LocalBufferSafetyFailureTest, UniformUnknownKeepsTargetCustodyUntilExplicit
     config->stride_bytes                   = 4096;
     config->alignment                      = 4096;
     auto pool                              = std::make_shared<HostBlockPool>(config);
-    ASSERT_TRUE(pool->init());
+    pool->initDelegated();
     auto allocated = pool->malloc(3);
     ASSERT_TRUE(allocated);
     pool->incTreeRef(*allocated, BlockTreeRefType::LOAD);

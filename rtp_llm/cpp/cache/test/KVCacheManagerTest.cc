@@ -2273,7 +2273,7 @@ protected:
             ASSERT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
             ASSERT_FALSE(resource.hasTier(Tier::DEVICE));
             ASSERT_TRUE(resource.hasTier(Tier::HOST));
-            const auto buffer = cache->groupSets()[0]->hostPool()->blockBuffer(resource.host_block);
+            const auto buffer = cache->transfer_dispatcher_->per_rank_engine_->hostBuffer(0, resource.host_block);
             size_t     offset = 0;
             for (int layer = 0; layer < 3; ++layer) {
                 for (bool scale : {false, true}) {

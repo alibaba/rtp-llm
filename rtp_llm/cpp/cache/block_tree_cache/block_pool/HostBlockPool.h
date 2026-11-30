@@ -22,18 +22,31 @@ struct HostBlockBuffer {
     size_t       stride_bytes;
 };
 
-// Native Host allocations use IBlockPool's slot and reference lifetime. A
-// local backing maps the usable slots to fixed-stride rows. A delegated pool
-// tracks the same slots while an executor in another process owns their bytes.
+// Executor-owned address space. Native block 1 names the first usable row.
+class HostBlockRows {
+public:
+    HostBlockRows(const HostBlockPoolConfig& config, void* base, size_t mapped_bytes,
+                  size_t first_offset, std::shared_ptr<void> owner = {});
+    static size_t requiredBytes(const HostBlockPoolConfig& config, size_t first_offset);
+    HostBlockBuffer blockBuffer(BlockIdxType block) const;
+
+private:
+    size_t capacity_, payload_, stride_;
+    std::shared_ptr<void> owner_;
+    uint8_t* first_;
+};
+
 class HostBlockPool: public IBlockPool {
 public:
     explicit HostBlockPool(std::shared_ptr<const HostBlockPoolConfig> config);
     ~HostBlockPool() override;
 
-    // RTP supplies the pinned backing through its native memory provider.
-    bool init();
+    // Engine schedulers allocate IDs only. In-process C clients may borrow rows.
+    bool initBacking(std::shared_ptr<HostBlockRows> rows);
     bool initBacking(void* base, size_t mapped_bytes, size_t first_usable_offset, std::shared_ptr<void> owner = {});
     void initDelegated();
+    const std::shared_ptr<HostBlockRows>& localRows() const { return local_rows_; }
+    const HostBlockPoolConfig& config() const;
 
     // Address lookup does not acquire a reference. The caller holds a lease
     // while accessing the bytes and keeps borrowed backing alive until close.
@@ -46,11 +59,7 @@ public:
     std::string debugString() const override;
 
 private:
-    const HostBlockPoolConfig& config() const;
-    size_t backingBytes(size_t first_usable_offset) const;
-
-    std::shared_ptr<void> backing_owner_;
-    uint8_t* first_usable_row_{nullptr};
+    std::shared_ptr<HostBlockRows> local_rows_;
 };
 
 }  // namespace rtp_llm

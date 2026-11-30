@@ -313,7 +313,13 @@ bool TransferWorkLoop::plan(Entry& entry) {
             return false;
     } else {
         for (const auto& descriptor : descriptors) {
-            entry.hosts.push_back(rtp_io_->host_buffer(*group(entry), descriptor.singleBlockAt(Tier::HOST)));
+            const auto& rows = host_rows_.at(descriptor.group_set_id);
+            if (!rows) {
+                fail(entry, unsubmittedResult(TransferStatus::INVALID_ARGS));
+                return false;
+            }
+            const auto buffer = rows->blockBuffer(descriptor.singleBlockAt(Tier::HOST));
+            entry.hosts.push_back({buffer.addr, buffer.payload_bytes, buffer.stride_bytes});
         }
     }
     return true;
