@@ -26,7 +26,8 @@ int RequestStateCacheManager::estimatePeakNeedBlocks(int                     seq
                                                      int                     remaining_tokens,
                                                      int /*reserve_step*/,
                                                      bool /*enable_reuse_cache*/,
-                                                     bool /*reclaim_history*/) const {
+                                                     bool /*reclaim_history*/,
+                                                     int /*extra_tail_blocks*/) const {
     const auto allocated = std::count_if(
         current_blocks.begin(), current_blocks.end(), [](BlockIdxType block) { return !isNullBlockIdx(block); });
     return needBlocksNum(std::max(seq_len, remaining_tokens), static_cast<int>(allocated));
@@ -38,7 +39,8 @@ int RequestStateCacheManager::estimateInitialBatchPeakNeedBlocks(int seq_len,
                                                                  int /*reserve_step*/,
                                                                  bool /*enable_reuse_cache*/,
                                                                  int target_batch_size,
-                                                                 bool /*reclaim_history*/) const {
+                                                                 bool /*reclaim_history*/,
+                                                                 int /*extra_tail_blocks*/) const {
     return needBlocksNum(std::max(seq_len, remaining_tokens), 0) * std::max(target_batch_size, 1);
 }
 
