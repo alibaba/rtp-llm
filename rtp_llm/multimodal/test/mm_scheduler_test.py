@@ -1198,6 +1198,31 @@ class BuildMultimodalOutputPbTest(TestCase):
         self.assertEqual(len(pb.multimodal_extra_input), 0)
 
 
+class DynamicImageGeometryTest(TestCase):
+    def test_repeated_grid_builds_and_releases_request_tables(self):
+        from rtp_llm.multimodal.native_vit.encoder import FixedGridImages
+
+        position = mock.Mock(side_effect=lambda grid: torch.zeros(8, 4))
+        tower = SimpleNamespace(
+            spatial_merge_size=2, head_dim=4, _compute_pos_embed=position
+        )
+        encoder = FixedGridImages.__new__(FixedGridImages)
+        encoder.model = SimpleNamespace(visual=tower)
+        pixels, grid = torch.zeros(8, 4), torch.tensor([[1, 2, 4]])
+        _, pos, cos, sin = encoder.dynamic_inputs(pixels, grid)
+        # Patch order traverses the first 2x2 tile before advancing in width.
+        row = torch.tensor([0, 0, 1, 1, 0, 0, 1, 1])
+        col = torch.tensor([0, 1, 0, 1, 2, 3, 2, 3])
+        angles = torch.stack((row, col, row, col), dim=1).float()
+        self.assertTrue(torch.equal(cos, angles.cos()))
+        self.assertTrue(torch.equal(sin, angles.sin()))
+        previous = [weakref.ref(t) for t in (pos, cos, sin)]
+        del pos, cos, sin
+        encoder.dynamic_inputs(pixels, grid)
+        self.assertEqual(position.call_count, 2)
+        self.assertTrue(all(ref() is None for ref in previous))
+
+
 class DirectForwardCompletionTest(TestCase):
     def setUp(self):
         from rtp_llm.multimodal.native_vit.scheduler import DirectForwardScheduler

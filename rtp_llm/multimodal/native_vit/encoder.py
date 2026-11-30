@@ -1,8 +1,6 @@
 """Compiled Qwen4 image forward with the serving model's geometry and position IDs."""
 
-from collections import OrderedDict
 import hashlib
-import threading
 import json
 import logging
 from pathlib import Path
@@ -19,9 +17,6 @@ class FixedGridImages:
         self.workers = None
         device = torch.device(device)
         self.dynamic = False
-        self._geometry = OrderedDict()
-        self._geometry_bytes = 0
-        self._geometry_lock = threading.Lock()
         if manifest_path.is_file():
             weights = self._bind_weights(graph, manifest_path, device)
         elif graph.name in ("vit-external.so", "vit-dynamic.so"):
@@ -57,14 +52,15 @@ class FixedGridImages:
                     "ViT graph input count does not match its weight bindings"
                 )
             if self.dynamic:
-                tables = self._tables((1, 40, 18))
+                tables = self._tables([[1, 40, 18]])
                 torch.cuda.current_stream(device).synchronize()
                 self.workers.start_dynamic(list(tables))
                 self.runner = self.workers.encode_dynamic
             else:
                 self.workers.start()
                 self.runner = self.workers.encode
-        self.position = model.get_position_ids(torch.tensor([[1, 40, 18]]))[0]
+        if not self.dynamic:
+            self.position = model.get_position_ids(torch.tensor([[1, 40, 18]]))[0]
 
         logging.info(
             "Loaded Qwen4 compiled ViT %s on %s", config.vit_aoti_model, device
@@ -102,34 +98,24 @@ class FixedGridImages:
 
     @torch.inference_mode()
     def _tables(self, grid):
-        # Geometry depends on H and W independently, even for equal patch counts.
-        # Keep resident tables bounded across all lanes in this process.
-        with self._geometry_lock:
-            tower = self.model.visual
-            stream = torch.cuda.current_stream(tower.device)
-            cached = self._geometry.get(grid)
-            if cached is not None:
-                tables, ready, _ = cached
-                stream.wait_event(ready)
-                self._geometry.move_to_end(grid)
-                return tables
-            shape = [list(grid)]
-            tables = tuple(
-                t.contiguous()
-                for t in (
-                    tower._compute_pos_embed(shape),
-                    *tower._compute_rotary_emb(shape),
-                )
-            )
-            size = sum(t.numel() * t.element_size() for t in tables)
-            ready = stream.record_event()
-            while self._geometry and self._geometry_bytes + size > 256 * 1024**2:
-                _, (_, _, evicted) = self._geometry.popitem(last=False)
-                self._geometry_bytes -= evicted
-            if size <= 256 * 1024**2:
-                self._geometry[grid] = tables, ready, size
-                self._geometry_bytes += size
-            return tables
+        tower = self.model.visual
+        _, height, width = grid[0]
+        position = tower._compute_pos_embed(grid).contiguous()
+        # Generate ATOM's merge-ordered RoPE coordinates for this image. Its
+        # general-purpose rot_pos_ids helper memoizes CPU tensors by resolution.
+        merge = tower.spatial_merge_size
+        index = torch.arange(height * width, device="cpu")
+        tile, offset = index // (merge * merge), index % (merge * merge)
+        row = (tile // (width // merge)) * merge + offset // merge
+        col = (tile % (width // merge)) * merge + offset % merge
+
+        rotary_dim = tower.head_dim // 2
+        channels = torch.arange(0, rotary_dim, 2, dtype=torch.float32, device="cpu")
+        inv_freq = 1.0 / (10000.0 ** (channels / rotary_dim))
+        axis = torch.arange(max(height, width), dtype=torch.float32, device="cpu")
+        frequencies = torch.outer(axis, inv_freq)
+        angles = torch.cat((frequencies[row], frequencies[col]), dim=1).repeat(1, 2)
+        return position, angles.cos().to(position), angles.sin().to(position)
 
     def supports(self, pixels, grids):
         if not self.dynamic:
@@ -156,7 +142,7 @@ class FixedGridImages:
         )
 
     def dynamic_inputs(self, pixels, grid):
-        return [pixels, *self._tables(tuple(grid.tolist()[0]))]
+        return [pixels, *self._tables(grid.tolist())]
 
     @torch.inference_mode()
     def __call__(self, inputs):
@@ -172,12 +158,6 @@ class FixedGridImages:
                 )
                 with torch.profiler.record_function("vit.aoti.forward"):
                     embedded = [self.runner(patches)]
-                    if self.dynamic:
-                        # The eager/mixed batch may evict a table before this
-                        # asynchronous launch finishes on the caller's stream.
-                        stream = torch.cuda.current_stream(self.model.visual.device)
-                        for table in patches[1:]:
-                            table.record_stream(stream)
             else:
                 embedded = self.model._encode_images(pixels, grids)
             outputs.extend(zip(embedded, self.model.get_position_ids(grids)))

@@ -122,10 +122,10 @@ and use `vit-dynamic.so` plus its adjacent `vit-dynamic.inputs.json` with the
 rebuilt bridge. The ViT processor supplies patches as `[N, 1536]` with
 `N = H * W` for grid `[1, H, W]`. H and W must both be positive and even.
 The graph accepts 8 through 65,536 patches in groups of four and returns
-`[N / 4, 2560]`. The runtime supplies the original ATOM position and rotary
-tables for the exact grid. Tables are cached by grid with a 256 MiB resident
-limit per ViT process. Each lane uses the execution buffers allocated by
-AOTInductor for its input. Available GPU memory bounds concurrent image sizes.
+`[N / 4, 2560]`. The runtime computes ATOM-compatible position and rotary tables for each image
+at execution time. A native job holds its
+tables through completion on its HIP stream, then releases them. Each lane uses the
+execution buffers allocated by AOTInductor for its input. Available GPU memory bounds concurrent image sizes.
 Unsupported inputs retain the existing eager handling. The compiled and eager
 backends can produce different BF16 embeddings and feature hashes.
 

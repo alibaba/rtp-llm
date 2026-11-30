@@ -28,9 +28,10 @@ class DirectForwardScheduler(MMScheduler):
         self._jobs = {}
         self._ids = itertools.count()
         self._profile_requested = profile_requested
-        self._position_gpu = encoder.position.to(device)
-        if self._position_gpu.is_cuda:
-            torch.cuda.current_stream(device).synchronize()
+        if not encoder.dynamic:
+            self._position_gpu = encoder.position.to(device)
+            if self._position_gpu.is_cuda:
+                torch.cuda.current_stream(device).synchronize()
         try:
             super().__init__(
                 SynchronizedForward(mm_part, torch.device(device), encoder),
@@ -130,10 +131,9 @@ class DirectForwardScheduler(MMScheduler):
                 GaugeMetrics.VIT_EMBEDDING_FORWARD_RT_METRIC,
                 (time.monotonic() - start) * 1000,
             )
-            device = self._position_gpu.device
             with (
-                torch.cuda.device(device)
-                if self._position_gpu.is_cuda
+                torch.cuda.device(embeddings[0].device)
+                if embeddings and embeddings[0].is_cuda
                 else nullcontext()
             ):
                 _store_embedding_outputs(

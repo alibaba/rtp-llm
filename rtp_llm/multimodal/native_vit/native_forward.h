@@ -75,7 +75,7 @@ private:
                         c10::hip::HIPStreamGuard guard(stream);
                         auto pixels = at::zeros({720, 1536}, at::TensorOptions()
                                 .device(at::Device(at::kCUDA, device_)).dtype(at::kBFloat16));
-                        auto warmup = tables;
+                        auto warmup = std::move(tables);  // Release warmup inputs before serving jobs.
                         warmup.insert(warmup.begin(), pixels);
                         run_image(warmup.data());
                         stream.synchronize();
