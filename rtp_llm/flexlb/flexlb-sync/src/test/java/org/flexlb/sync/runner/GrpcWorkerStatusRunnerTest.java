@@ -368,7 +368,7 @@ class GrpcWorkerStatusRunnerTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"8,8", "0,0", ",9223372036854775807"})
+    @CsvSource({"8,8", "0,0", ",0"})
     void acceptedSameVersionVitStatusReplacesLoadAtApplication(Long reported, long expected) {
         WorkerStatus status =
                 RunnerTestSupport.alive(RoleType.VIT, null, "127.0.0.1", 8080, 8081, "test-site");
@@ -396,7 +396,7 @@ class GrpcWorkerStatusRunnerTest {
         queuedApplication.get().run();
 
         assertEquals(expected, status.vitLoadEstimate(System.nanoTime(), Long.MAX_VALUE));
-        assertEquals(Long.MAX_VALUE, status.vitLoadEstimate(afterReceive + 1, 0));
+        assertEquals(0L, status.vitLoadEstimate(afterReceive + 1, 0));
     }
 
     @Test

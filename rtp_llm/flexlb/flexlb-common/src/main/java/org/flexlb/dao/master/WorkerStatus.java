@@ -690,7 +690,7 @@ public class WorkerStatus {
     private static long estimateVitLoad(
             VitLoad sample, long nowNanos, long maxAgeNanos, long observedRoutedInputs) {
         if (sample == null || nowNanos - sample.receivedNanos() > maxAgeNanos) {
-            return Long.MAX_VALUE;
+            return 0L;
         }
         // A poll published after the counter read may already cover more assignments.
         long unreported = Math.max(0L, observedRoutedInputs - sample.routedAtPollStart());

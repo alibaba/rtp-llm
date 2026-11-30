@@ -1530,7 +1530,9 @@ class MMProcessEngine:
         try:
             if not work_items:
                 return MMEmbeddingRes([])
-            embeddings, positions, extra = self._compute_embeddings(work_items)
+            embeddings, positions, extra = self._compute_embeddings(
+                work_items, report_inflight=True
+            )
             return MMEmbeddingRes(embeddings, positions, extra)
         finally:
             self.dec_query_num()
@@ -1791,6 +1793,8 @@ class MMProcessEngine:
         work_items: List[MMWorkItem],
         deadline: Optional[float] = None,
         preserve_stacked: bool = False,
+        *,
+        report_inflight: bool = False,
     ) -> Tuple[List[Any] | torch.Tensor, List[Any], List[Any]]:
         """Compute embeddings for all work items."""
         pending_items = [
@@ -1800,7 +1804,9 @@ class MMProcessEngine:
         ]
 
         if pending_items:
-            self._scheduler.submit_and_wait(pending_items, deadline=deadline)
+            self._scheduler.submit_and_wait(
+                pending_items, deadline=deadline, report_inflight=report_inflight
+            )
 
         if (
             preserve_stacked
@@ -2176,6 +2182,11 @@ class MMProcessEngine:
                 return False, self._async_admitted
             self._async_admitted += count
             return True, self._async_admitted
+
+    def get_inflight_input_count(self) -> int:
+        """Return async-admitted and synchronous scheduler-admitted media inputs."""
+        with self._async_admission_lock:
+            return self._async_admitted + self._scheduler.reported_inflight_inputs()
 
     def _release_async_slots(self, count: int = 1) -> None:
         if count <= 0:
