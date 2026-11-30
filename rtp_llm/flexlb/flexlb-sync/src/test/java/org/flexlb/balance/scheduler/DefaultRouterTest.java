@@ -245,8 +245,9 @@ class DefaultRouterTest {
         verify(decode.pin).close();
     }
 
-    @Test
-    void directRouteRollsBackDecodeWhenPrefillAdmissionIsFull() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void directRouteRollsBackDecodeWhenPrefillIsFullOrStale(boolean stale) {
         when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
         DefaultRouter router = router();
         BalanceContext context = context(8L);
@@ -260,16 +261,24 @@ class DefaultRouterTest {
                 .thenReturn(PlacementResult.success(prefill.selection));
         when(decodeSelector.select(context, DecodeBinding.capture(context), "g1"))
                 .thenReturn(PlacementResult.success(decode.selection));
-        stubPrefillCommit((PrefillEndpoint) prefill.endpoint);
         when(((DecodeEndpoint) decode.endpoint)
                         .reserve(eq(decode.pin), eq("8"), eq(32L), eq(48L), eq(50)))
                 .thenReturn(reservation);
         stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
-        when(((PrefillEndpoint) prefill.endpoint)
-                        .reserveUnqueuedRoute(eq(prefill.pin), any(ScheduledRequest.class), eq(1L)))
-                .thenReturn(
-                        new PrefillState.ReservationResult<>(
-                                PrefillState.CapacityStatus.CAPACITY_FULL, null));
+        if (stale) {
+            when(((PrefillEndpoint) prefill.endpoint).tryBeginRouteCommitAdmission())
+                    .thenReturn(
+                            new PrefillState.ReservationResult<>(
+                                    PrefillState.CapacityStatus.STATUS_STALE, null));
+        } else {
+            stubPrefillCommit((PrefillEndpoint) prefill.endpoint);
+            when(((PrefillEndpoint) prefill.endpoint)
+                            .reserveUnqueuedRoute(
+                                    eq(prefill.pin), any(ScheduledRequest.class), eq(1L)))
+                    .thenReturn(
+                            new PrefillState.ReservationResult<>(
+                                    PrefillState.CapacityStatus.CAPACITY_FULL, null));
+        }
 
         assertEquals(
                 StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
@@ -537,7 +546,7 @@ class DefaultRouterTest {
         DefaultRouter router = router();
         BalanceContext context = context(111L);
         when(prefillSelector.select(context, RoleType.PREFILL, null))
-                .thenReturn(PlacementResult.blocked(RoleType.DECODE));
+                .thenReturn(PlacementResult.blocked(PlacementKey.anyGroup(RoleType.DECODE)));
 
         PlacementResult<RouteAdmission, PlacementKey> blocked = router.select(context);
         assertEquals(PlacementResult.Status.BLOCKED, blocked.status());
@@ -714,7 +723,10 @@ class DefaultRouterTest {
         var commit = mock(PrefillEndpoint.RouteCommitAdmission.class);
         var handoff = mock(PrefillState.CommittedHandoff.class);
         when(handoff.precedingWork()).thenReturn(precedingWork);
-        when(endpoint.tryBeginRouteCommitAdmission()).thenReturn(commit);
+        when(endpoint.tryBeginRouteCommitAdmission())
+                .thenReturn(
+                        new PrefillState.ReservationResult<>(
+                                PrefillState.CapacityStatus.ACQUIRED, commit));
         when(commit.commit(any(), any())).thenReturn(handoff);
     }
 
@@ -759,7 +771,16 @@ class DefaultRouterTest {
             PlacementResult<SelectedRole, RoleType> result) {
         switch (role) {
             case PREFILL, PDFUSION ->
-                    when(prefillSelector.select(context, role, group)).thenReturn(result);
+                    when(prefillSelector.select(context, role, group))
+                            .thenReturn(
+                                    new PlacementResult<>(
+                                            result.status(),
+                                            result.value(),
+                                            result.failure(),
+                                            result.blocker() == null
+                                                    ? null
+                                                    : new PlacementKey(result.blocker(), group),
+                                            result.diagnostics()));
             case DECODE ->
                     when(decodeSelector.select(context, DecodeBinding.capture(context), group))
                             .thenReturn(result);
