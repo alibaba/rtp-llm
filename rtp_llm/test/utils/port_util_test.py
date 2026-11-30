@@ -1,7 +1,9 @@
 import shutil
+import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 
 from port_util import *
 
@@ -178,6 +180,13 @@ class TestPortsContext(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.test_dir)
+
+    def test_default_locks_are_shared_across_action_tmpdirs(self):
+        with patch.object(tempfile, "tempdir", str(self.test_dir / "action-a")):
+            manager = PortManager()
+        with patch.object(tempfile, "tempdir", str(self.test_dir / "action-b")):
+            context = PortsContext()
+        self.assertEqual(manager.lock_dir, context.manager.lock_dir)
 
     def test_simple_get_consecutive_ports(self):
         with PortsContext(self.test_dir, num_ports=2) as ports:

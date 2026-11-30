@@ -4,7 +4,6 @@ import logging
 import os
 import random
 import socket
-import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
@@ -102,6 +101,8 @@ class ExpiredLockFile:
 
 
 DEFAULT_PORT_RANGE_START = 10000
+# NativeLink actions have private TMPDIRs but share the worker's TCP ports.
+DEFAULT_PORT_LOCK_DIR = Path("/tmp/test_port_locks")
 
 
 class PortManager:
@@ -109,7 +110,7 @@ class PortManager:
         self.start_port = start_port or get_random_start_port()
         self.port_range = (self.start_port, get_linux_random_port_range()[0])
         self.ttl = ttl
-        self.lock_dir = lock_dir or Path(tempfile.gettempdir()) / "test_port_locks"
+        self.lock_dir = lock_dir or DEFAULT_PORT_LOCK_DIR
         self.lock_dir.mkdir(parents=True, exist_ok=True)
         logging.info(f"port_range: {self.port_range} lock: {self.lock_dir}")
 
@@ -199,8 +200,7 @@ class PortsContext:
     """
 
     def __init__(self, lock_dir: Path = None, num_ports: int = 1, ttl: int = 3600):
-        lock_dir = lock_dir or Path(tempfile.gettempdir()) / "test_port_locks"
-        self.manager = PortManager(lock_dir, get_random_start_port(), ttl)
+        self.manager = PortManager(lock_dir=lock_dir, ttl=ttl)
         self.num_ports = num_ports
         self.ports = None
         self.locks = None
