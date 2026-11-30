@@ -6,7 +6,11 @@ from unittest import mock
 from rtp_llm.aios.kmonitor.python_client.kmonitor.metrics.metric_factory import (
     MetricFactory,
 )
-from rtp_llm.metrics.emb_interval_metrics import EmbLatencyMetric, EmbOutcomeMetric
+from rtp_llm.metrics.emb_interval_metrics import (
+    EmbLatencyMetric,
+    EmbNativeWriteMetric,
+    EmbOutcomeMetric,
+)
 from rtp_llm.metrics.kmonitor_metric_reporter import (
     AccMetrics,
     GaugeMetrics,
@@ -367,6 +371,87 @@ class MetricReporterTest(unittest.TestCase):
         reporter.init(acc_metrics=(), gauge_metrics=())
         backend.register_acc_metric.assert_not_called()
         backend.register_gauge_metric.assert_not_called()
+
+    def test_native_write_metrics_share_python_outcome_series(self):
+        prefix = "py_rtp_vit_remote_embedding_cache_"
+        with mock.patch(
+            "rtp_llm.metrics.emb_interval_metrics.time.monotonic", return_value=0
+        ) as clock:
+            metric = EmbNativeWriteMetric(prefix + "operation_qps", {"role": "vit"})
+            source = mock.Mock()
+            source._take_native_write_metrics.return_value = (
+                2,
+                4096,
+                1,
+                (2, 1, 3),
+                (2, 1, 0, 0, 0, 1),
+                (
+                    (2, 70.0, 60.0, (1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0)),
+                    (1, 100.0, 100.0, (0,) * 11),
+                    (1, 200.0, 200.0, (0,) * 11),
+                ),
+                2048,
+            )
+            metric.track(source)
+            metric.track(source)
+            metric.report(
+                1, {"operation": "write", "stage": "total", "status": "skipped"}
+            )
+            metric.report(
+                1, {"operation": "read", "stage": "total", "status": "success"}
+            )
+            clock.return_value = 2
+            points = metric.fetch_reported_data()
+        source._take_native_write_metrics.assert_called_once_with()
+        identities = [(p.metric_name, frozenset(p.tags.items())) for p in points]
+        self.assertEqual(len(identities), len(set(identities)))
+        values = {
+            (p.metric_name, p.tags.get("status"), p.tags.get("le")): p.value
+            for p in points
+            if p.metric_name != prefix + "operation_qps"
+        }
+        self.assertEqual(values[prefix + "write_rt", "success", None], 35.0)
+        self.assertEqual(values[prefix + "write_rt_bucket", "success", "+Inf"], 2)
+        self.assertEqual(values[prefix + "write_error_qps", None, None], 0.5)
+        self.assertEqual(values[prefix + "payload_bytes_per_second", None, None], 1024)
+        write = {
+            p.tags["status"]: p.value
+            for p in points
+            if p.metric_name == prefix + "operation_qps"
+            and p.tags["operation"] == "write"
+        }
+        self.assertEqual(
+            write, {"total": 3.5, "success": 1.0, "error": 0.5, "skipped": 2.0}
+        )
+
+    def test_native_metrics_poll_failure_is_visible_and_sources_are_weak(self):
+        import gc
+        import weakref
+
+        prefix = "py_rtp_vit_remote_embedding_cache_"
+        with mock.patch(
+            "rtp_llm.metrics.emb_interval_metrics.time.monotonic", return_value=0
+        ) as clock:
+            metric = EmbNativeWriteMetric(prefix + "operation_qps", {})
+            source = mock.Mock()
+            source._take_native_write_metrics.side_effect = RuntimeError("unavailable")
+            metric.track(source)
+            clock.return_value = 1
+            points = metric.fetch_reported_data()
+            self.assertEqual(
+                next(
+                    p.value
+                    for p in points
+                    if p.metric_name == prefix + "native_write_poll_error_qps"
+                ),
+                1,
+            )
+            self.assertFalse(any(p.metric_name == prefix + "write_error_qps" for p in points))
+            owner = weakref.ref(source)
+            del source
+            gc.collect()
+            self.assertIsNone(owner())
+            self.assertEqual(len(metric._sources), 0)
 
 
 if __name__ == "__main__":

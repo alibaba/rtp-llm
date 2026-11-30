@@ -327,6 +327,8 @@ class MMScheduler:
         prefetch_batches: int = 0,
         prefetch_fill_batch: bool = False,
         allow_idle_work: bool = False,
+        low_load_batch_size: int = 0,
+        inflight_inputs: Optional[Callable[[], int]] = None,
     ):
         if batch_wait_ms < 0:
             raise ValueError(f"batch_wait_ms must be >= 0, got {batch_wait_ms}")
@@ -336,6 +338,10 @@ class MMScheduler:
             raise ValueError(f"max_batch_images must be > 0, got {max_batch_images}")
         if max_queue_size <= 0:
             raise ValueError(f"max_queue_size must be > 0, got {max_queue_size}")
+        if not 0 <= low_load_batch_size < min(max_batch_size, max_batch_images):
+            raise ValueError(
+                "low_load_batch_size must be >= 0 and below both batch limits"
+            )
 
         self._mm_part = mm_part
         self._allow_idle_work = allow_idle_work
@@ -352,6 +358,9 @@ class MMScheduler:
         self._batch_wait_ms = batch_wait_ms
         self._max_batch_size = max_batch_size
         self._max_batch_images = max_batch_images
+        self._low_load_batch_size = low_load_batch_size
+        self._inflight_inputs = inflight_inputs
+        self._batch_limit_high_watermark = min(max_batch_size, max_batch_images)
         self._max_queue_size = max_queue_size
         self._work_budget = mm_part.get_batch_work_budget(max_batch_images)
         if self._work_budget is not None and not isinstance(
@@ -420,6 +429,15 @@ class MMScheduler:
     def _report_queue_depth(self) -> None:
         kmonitor.report(
             GaugeMetrics.VIT_EMBEDDING_QUEUE_SIZE_METRIC, self._queue_depth()
+        )
+
+    def _should_expand_batch(self, collected_images: int) -> bool:
+        # Include work already collected and queued for synchronous callers
+        # that bypass asynchronous admission.
+        inflight = self._inflight_inputs() if self._inflight_inputs is not None else 0
+        return (
+            max(inflight, self._queue_depth() + collected_images)
+            >= self._batch_limit_high_watermark
         )
 
     def _enqueue_chunk(self, chunk: _EmbeddingChunk) -> None:
@@ -1085,10 +1103,28 @@ class MMScheduler:
         n_images = first.n_images
         batch_work = first.work_estimate
 
-        deadline = time.monotonic() + self._batch_wait_ms / 1000.0
+        now = time.monotonic()
+        low_limit = self._low_load_batch_size
+        batch_limit = low_limit or self._max_batch_size
+        image_limit = low_limit or self._max_batch_images
+        # Preserve the small batch for work that arrived under low pressure.
+        # Later arrivals can fill the next high-pressure batch.
+        may_expand = bool(low_limit and self._should_expand_batch(n_images))
+        deadline = now + self._batch_wait_ms / 1000.0
         reason = "capacity"
 
-        while len(batch) < self._max_batch_size and n_images < self._max_batch_images:
+        while True:
+            if len(batch) >= batch_limit or n_images >= image_limit:
+                # A prefetched batch can start during a burst and reach the
+                # soft limit after it has drained. Decide when we need room.
+                if (
+                    image_limit == self._max_batch_images
+                    or not may_expand
+                    or not self._should_expand_batch(n_images)
+                ):
+                    break
+                batch_limit, image_limit = self._max_batch_size, self._max_batch_images
+                continue
             if self._stopped.is_set():
                 reason = "stopped"
                 break
@@ -1100,7 +1136,10 @@ class MMScheduler:
                     chunk = self._waiting.get_nowait()
                 except queue.Empty:
                     remaining = deadline - time.monotonic()
-                    if demanded.is_set() and remaining <= 0:
+                    if demanded.is_set() and (
+                        remaining <= 0
+                        or (low_limit and not self._should_expand_batch(n_images))
+                    ):
                         reason = "consumer_demand"
                         break
                     timeout = _STOP_POLL_INTERVAL_S
@@ -1127,7 +1166,14 @@ class MMScheduler:
                 chunk.request.work_items = []
                 continue  # caller already timed out; don't spend budget on it
 
-            image_overflow = n_images + chunk.n_images > self._max_batch_images
+            next_images = n_images + chunk.n_images
+            if (
+                image_limit < next_images <= self._max_batch_images
+                and may_expand
+                and self._should_expand_batch(next_images)
+            ):
+                batch_limit, image_limit = self._max_batch_size, self._max_batch_images
+            image_overflow = next_images > image_limit
             work_overflow = self._would_exceed_work_budget(
                 batch_work, chunk.work_estimate
             )
@@ -1151,6 +1197,12 @@ class MMScheduler:
         )
         if VIT_PHASE_METRICS:
             report_vit_phase(AccMetrics.VIT_BATCH_SEAL_QPS_METRIC, 1, {"reason": reason})
+            if self._low_load_batch_size:
+                report_vit_phase(
+                    AccMetrics.VIT_BATCH_COLLECTION_LIMIT_QPS_METRIC,
+                    1,
+                    {"limit": str(image_limit)},
+                )
         return batch
 
     def _claim_batch(

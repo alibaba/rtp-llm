@@ -6,7 +6,7 @@ from .emb_interval_metrics import (
     EmbCacheTokensMetric,
     EmbInflightMetric,
     EmbLatencyMetric,
-    EmbOutcomeMetric,
+    EmbNativeWriteMetric,
     EmbSampleMetric,
 )
 
@@ -75,6 +75,7 @@ class AccMetrics(Enum):
     VIT_EMBEDDING_TPS_METRIC = "py_rtp_vit_embedding_tps"
     VIT_PACKED_FORWARD_WORK_QPS_METRIC = "py_rtp_vit_packed_forward_work_qps"
     VIT_BATCH_SEAL_QPS_METRIC = "py_rtp_vit_batch_seal_qps"
+    VIT_BATCH_COLLECTION_LIMIT_QPS_METRIC = "py_rtp_vit_batch_collection_limit_qps"
     VIT_URL_SOURCE_QPS_METRIC = "py_rtp_vit_url_source_qps"
     VIT_HTTP_CONNECT_RETRY_QPS_METRIC = "py_rtp_vit_http_connect_retry_qps"
     VIT_HTTP_SOURCE_RETRY_QPS_METRIC = "py_rtp_vit_http_source_retry_qps"
@@ -308,6 +309,7 @@ class GaugeMetrics(Enum):
     VIT_OUTPUT_TOKEN_COUNT_METRIC = "rtp_llm_vit_output_token_count"
     VIT_INPUT_IMAGE_COUNT_METRIC = "rtp_llm_vit_input_image_count"
     VIT_IMAGE_FETCH_RT_US_METRIC = "rtp_llm_vit_image_fetch_rt_us"
+    VIT_COMPUTE_QUEUE_RT_US_METRIC = "rtp_llm_vit_compute_queue_rt_us"
     VIT_HTTP_PHASE_RT_US_METRIC = "rtp_llm_vit_http_phase_rt_us"
     VIT_HTTP_BODY_BYTES_METRIC = "rtp_llm_vit_http_body_bytes"
     VIT_PREPROCESS_RESULT_BYTES_METRIC = "rtp_llm_vit_preprocess_result_bytes"
@@ -374,6 +376,9 @@ class MetricReporter(object):
         self.embedding_cache_tokens = EmbCacheTokensMetric(
             GaugeMetrics.VIT_EMBEDDING_CACHE_TOKENS_METRIC.value, {}
         )
+        self.native_write_metrics = EmbNativeWriteMetric(
+            AccMetrics.VIT_REMOTE_EMB_OPERATION_QPS_METRIC.value, {}
+        )
 
     def report(
         self,
@@ -402,8 +407,9 @@ class MetricReporter(object):
             self._inited = True
             for metric in AccMetrics if acc_metrics is None else acc_metrics:
                 if metric is AccMetrics.VIT_REMOTE_EMB_OPERATION_QPS_METRIC:
+                    self.native_write_metrics.tags = dict(tags or {})
                     backend = self._kmon.register_custom_metric(
-                        EmbOutcomeMetric(metric.value, tags or {})
+                        self.native_write_metrics
                     )
                 elif metric in (
                     AccMetrics.VIT_REMOTE_EMB_STAGE_QPS_METRIC,

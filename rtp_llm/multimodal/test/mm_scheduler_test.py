@@ -425,6 +425,81 @@ class MMSchedulerTest(TestCase):
         finally:
             sched.close()
 
+    def test_adaptive_batch_limit_uses_current_pressure(self):
+        load = mock.Mock(return_value=31)
+        scheduler = MMScheduler(
+            _FakeMMPart(),
+            max_batch_size=32,
+            max_batch_images=32,
+            low_load_batch_size=16,
+            inflight_inputs=load,
+        )
+        try:
+            self.assertFalse(scheduler._should_expand_batch(16))
+            load.return_value = 32
+            self.assertTrue(scheduler._should_expand_batch(16))
+            load.return_value = 24
+            self.assertFalse(scheduler._should_expand_batch(16))
+        finally:
+            scheduler.close()
+
+    def test_adaptive_prefetch_collects_to_the_selected_limit(self):
+        for inflight, count, expected in ((12, 24, [16, 8]), (48, 32, [32])):
+            with self.subTest(inflight=inflight):
+                fake = _FakeMMPart()
+                submitted = threading.Event()
+                first_collected = threading.Event()
+
+                def read_load():
+                    if not submitted.wait(2):
+                        raise TimeoutError("test did not submit work")
+                    return inflight
+
+                scheduler = MMScheduler(
+                    fake,
+                    max_batch_size=32,
+                    max_batch_images=32,
+                    prefetch_batches=1,
+                    prefetch_fill_batch=True,
+                    low_load_batch_size=16,
+                    inflight_inputs=read_load,
+                )
+                try:
+                    original_report = scheduler._report_queue_depth
+
+                    def observe_first_chunk():
+                        if (
+                            threading.current_thread().name.startswith("mm-upload")
+                            and not first_collected.is_set()
+                        ):
+                            first_collected.set()
+                            if not submitted.wait(2):
+                                raise TimeoutError("test did not submit work")
+                        original_report()
+
+                    scheduler._report_queue_depth = observe_first_chunk
+                    receipts = [scheduler.submit([_FakeWorkItem()]) for _ in range(count)]
+                    submitted.set()
+                    for receipt in receipts:
+                        scheduler.wait(receipt)
+                    self.assertEqual(fake.calls, expected)
+                finally:
+                    submitted.set()
+                    scheduler.close()
+
+    def test_adaptive_soft_limit_keeps_large_accepted_work(self):
+        fake = _FakeMMPart()
+        scheduler = MMScheduler(
+            fake, max_batch_size=32, max_batch_images=32, low_load_batch_size=16
+        )
+        try:
+            item = _FakeWorkItem(images=20)
+            scheduler.submit_and_wait([item])
+            self.assertIsNotNone(item.embedding_result)
+            self.assertEqual(fake.calls, [1])
+        finally:
+            scheduler.close()
+
     def test_timeout_cancel(self):
         """A request that outlasts its mm_timeout_ms raises TimeoutError."""
         fake = _FakeMMPart(delay=1.0)
@@ -1198,6 +1273,19 @@ class VitEmbeddingSchedulerArgsTest(TestCase):
         cfg.gpu_batch_wait_ms = -1
         with self.assertRaises(ValueError):
             cfg.embedding_scheduler_args()
+
+    def test_adaptive_batch_policy_is_opt_in(self):
+        cfg = VitConfig()
+        cfg.gpu_max_batch_size = 32
+        self.assertNotIn("low_load_batch_size", cfg.embedding_scheduler_args())
+        cfg.gpu_low_load_batch_size = 16
+        args = cfg.embedding_scheduler_args()
+        self.assertEqual(args["low_load_batch_size"], 16)
+        self.assertEqual(args["max_batch_images"], 32)
+        for invalid in (-1, 32, 33):
+            cfg.gpu_low_load_batch_size = invalid
+            with self.assertRaisesRegex(ValueError, "gpu_low_load_batch_size"):
+                cfg.embedding_scheduler_args()
 
 
 class MMWorkEstimateTest(TestCase):

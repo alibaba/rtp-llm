@@ -163,13 +163,97 @@ void setPoolStats(py::dict& output, const char* prefix, const Arena::Stats& stat
     put("wasted_bytes", 0);
     put("largest_free_block_bytes", stats.largest_free);
 }
+
+template<typename... Args>
+py::tuple mutationResult(Shard::Mutations& mutations, Args&&... args) {
+    if (mutations.snapshots.empty()) {
+        return py::make_tuple(std::forward<Args>(args)...);
+    }
+    return py::make_tuple(std::forward<Args>(args)..., std::move(mutations.snapshots));
+}
 }  // namespace
 
 void registerEmbLocalCache(pybind11::module& m) {
+    py::class_<RemoteWriteQueue, std::shared_ptr<RemoteWriteQueue>>(m, "EmbRemoteWriteQueue")
+        .def(py::init([](std::shared_ptr<EmbRegisteredArena> arena, std::optional<at::Tensor> root, py::capsule capsule,
+                        int64_t object_bytes, int64_t max_pending, int64_t max_bytes, int64_t timeout_ms,
+                        int workers, bool request_scoped) {
+            const auto* api = static_cast<const KvcmObjectNativeApiV2*>(
+                PyCapsule_GetPointer(capsule.ptr(), KVCM_OBJECT_NATIVE_API_CAPSULE_V2));
+            if (!api) {
+                throw py::error_already_set();
+            }
+            if (!validEmbNativeWriteApi(api)) {
+                throw std::invalid_argument("invalid exact-object native API");
+            }
+            return std::make_shared<RemoteWriteQueue>(std::move(arena), root.value_or(at::Tensor{}), *api, object_bytes, max_pending,
+                                                     max_bytes, timeout_ms, workers, request_scoped);
+        }), py::keep_alive<1, 4>())
+        .def("reserve_external", &RemoteWriteQueue::reserveExternal, py::call_guard<py::gil_scoped_release>())
+        .def("release_external", &RemoteWriteQueue::releaseExternal, py::call_guard<py::gil_scoped_release>())
+        .def("close", &RemoteWriteQueue::close, py::call_guard<py::gil_scoped_release>())
+        .def("submit_encoded", [](RemoteWriteQueue& writer,
+                                  const std::string& key,
+                                  const std::string& trace,
+                                  py::handle value,
+                                  const std::optional<std::tuple<bool, bool, int64_t, std::string>>& verdict,
+                                  const std::vector<std::pair<c10::DeviceIndex, c10::StreamId>>& producers) {
+            Tree tree;
+            Shard::TensorList tensors;
+            std::unordered_map<PyObject*, int64_t> seen;
+            if (!encode(value, tree, tensors, seen, 0)) {
+                withoutGil([&] { writer.skipUnsupported(); });
+                return;
+            }
+            Audit audit;
+            if (verdict) {
+                audit.verdict_present = true;
+                std::tie(audit.checked, audit.passed, audit.code, audit.message) = *verdict;
+            }
+            py::gil_scoped_release release;
+            writer.submitEncoded(key, trace, audit, tree, tensors, producers);
+        })
+        .def("stats", [](const RemoteWriteQueue& writer) {
+            const auto stats = withoutGil([&] { return writer.stats(); });
+            return py::make_tuple(stats.pending, stats.bytes, stats.success, stats.error, stats.skipped,
+                                  stats.inflight_failure);
+        })
+        .def("take_metrics", [](RemoteWriteQueue& writer) {
+            const auto [stats, metrics] = withoutGil([&] { return writer.takeMetrics(); });
+            py::list latency;
+            for (const auto& value : metrics.latency) {
+                latency.append(py::make_tuple(value.count, value.sum_ms, value.max_ms, value.buckets));
+            }
+            return py::make_tuple(stats.pending, stats.bytes, stats.inflight_failure, metrics.outcomes,
+                                  metrics.states, latency, metrics.payload_bytes);
+        });
+    m.def("lock_emb_write_capture", [](bool wait) {
+        auto& gate = RemoteWriteQueue::graphGate();
+        if (!wait) {
+            return gate.try_lock();
+        }
+        withoutGil([&] { gate.lock(); });
+        return true;
+    });
+    m.def("unlock_emb_write_capture", [] { RemoteWriteQueue::graphGate().unlock(); });
+    py::class_<Shard::Eviction>(m, "EmbLocalEviction")
+        .def("unpack", [](const Shard::Eviction& victim) {
+            py::tuple leaves(victim.tensors.size());
+            for (size_t i = 0; i < victim.tensors.size(); ++i) {
+                leaves[i] = py::cast(victim.tensors[i]);
+            }
+            const auto& audit = victim.audit;
+            return py::make_tuple(victim.key, victim.remote_key, victim.generation,
+                                  victim.tier == Tier::Cpu ? "cpu" : "gpu", decode(*victim.tree, leaves),
+                                  audit.origin, audit.verdict_present, audit.checked, audit.passed, audit.code,
+                                  audit.message);
+        });
     py::class_<Cell, std::shared_ptr<Cell>>(m, "EmbLocalGeneration")
         .def_property_readonly("generation", &Cell::generation)
         .def("set_verdict", &Cell::setVerdict)
         .def("set_origin", &Cell::setOrigin)
+        .def("set_remote_key", &Cell::setRemoteKey)
+        .def("set_audit_error", &Cell::setAuditError)
         .def("audit", [](const Cell& cell) {
             const auto audit = cell.audit();
             return py::make_tuple(audit.decided,
@@ -192,6 +276,9 @@ void registerEmbLocalCache(pybind11::module& m) {
     });
     py::class_<Shard>(m, "EmbLocalCacheShard")
         .def(py::init<int64_t, int64_t, int>())
+        .def(py::init<int64_t, int64_t, int, bool, bool, int64_t>())
+        .def(py::init<int64_t, int64_t, int, bool, bool, int64_t, std::shared_ptr<RemoteWriteQueue>>(),
+             py::keep_alive<1, 8>())
         .def("claim",
              [](Shard& shard, const std::string& key) {
                  return lookupResult(withoutGil([&] { return shard.claim(key); }));
@@ -233,7 +320,7 @@ void registerEmbLocalCache(pybind11::module& m) {
                 int64_t                                    tokens,
                 const std::vector<std::shared_ptr<Ready>>& ready,
                 uintptr_t                                  stream,
-                int                                        device) {
+                int                                        device) -> py::tuple {
                  auto                                   tree = std::make_shared<Tree>();
                  Shard::TensorList                      tensors;
                  std::unordered_map<PyObject*, int64_t> seen;
@@ -247,14 +334,14 @@ void registerEmbLocalCache(pybind11::module& m) {
                      auto                   result = shard.publish(
                          key, cell.generation(), tensors, std::move(tree), tokens, ready, streamFor(stream, device));
                      published = result.first;
-                     mutations = result.second;
+                     mutations = std::move(result.second);
                  }
                  auto       record = published ? cell.record() : nullptr;
                  const auto bytes  = record ? record->bytes[0] + record->bytes[1] : 0;
-                 return py::make_tuple(published, bytes, mutations.evicted, mutations.demoted);
+                 return mutationResult(mutations, published, bytes, mutations.evicted, mutations.demoted);
              })
         .def("read",
-             [](Shard& shard, const std::string& key, const Cell& cell, uintptr_t stream, int device) {
+             [](Shard& shard, const std::string& key, const Cell& cell, uintptr_t stream, int device) -> py::tuple {
                  auto record = cell.record();
                  if (!record) {
                      return py::make_tuple(py::object(py::none()), false, int64_t{0}, int64_t{0}, false);
@@ -271,7 +358,7 @@ void registerEmbLocalCache(pybind11::module& m) {
                          try {
                              auto promotion = shard.tryPromote(key, record, result, cuda_stream);
                              promoted       = promotion.first;
-                             mutations      = promotion.second;
+                             mutations      = std::move(promotion.second);
                          } catch (const std::exception&) {
                              // Readback is already complete and independently owned.
                              promotion_failed = true;
@@ -282,8 +369,8 @@ void registerEmbLocalCache(pybind11::module& m) {
                  for (size_t i = 0; i < result.size(); ++i) {
                      leaves[i] = py::cast(std::move(result[i]));
                  }
-                 return py::make_tuple(
-                     decode(*record->tree, leaves), promoted, mutations.evicted, mutations.demoted, promotion_failed);
+                 return mutationResult(mutations, decode(*record->tree, leaves), promoted, mutations.evicted,
+                                       mutations.demoted, promotion_failed);
              })
         .def(
             "resident_tier",
@@ -333,7 +420,7 @@ void registerEmbLocalCache(pybind11::module& m) {
                      py::gil_scoped_release release;
                      result = shard.resize(gpu, cpu, streamFor(stream, device));
                  }
-                 return py::make_tuple(result.evicted, result.demoted, result.cleared_through);
+                 return mutationResult(result, result.evicted, result.demoted, result.cleared_through);
              })
         .def("resident_charge",
              [](Shard& shard) {
@@ -355,6 +442,7 @@ void registerEmbLocalCache(pybind11::module& m) {
             out["gpu_resident_bytes"]   = snapshot.bytes[1];
             out["cpu_resident_bytes"]   = snapshot.bytes[0];
             out["pending_entries"]      = snapshot.pending;
+            out["eviction_snapshot_dropped"] = shard.droppedSnapshots();
             setPoolStats(out, "cpu_pool_", cpu);
             setPoolStats(out, "gpu_pool_", gpu);
             return out;

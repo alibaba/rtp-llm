@@ -76,6 +76,7 @@ from rtp_llm.multimodal.multimodal_util import (
 from rtp_llm.multimodal.vit_metrics import (
     HASH_FILL,
     REMOTE_EMBEDDING,
+    VIT_PHASE_METRICS,
     vit_request_source,
 )
 from rtp_llm.ops import MMPreprocessConfig, MultimodalInput, VitSeparation
@@ -274,7 +275,8 @@ class MMProcessEngine:
                 ),
             )
             logging.info(
-                "ViT shared remote cache enabled; accepted encoder results upload directly"
+                "ViT shared remote cache enabled, write_policy=%s",
+                self._remote_embedding_cache.write_policy,
             )
 
         # threading.Lock: protects gRPC-handler-thread access within this
@@ -358,6 +360,11 @@ class MMProcessEngine:
                 ),
                 # Fill the existing bounded lookahead whenever it is provisioned.
                 prefetch_fill_batch=bool(scheduler_args.get("prefetch_batches", 0)),
+                inflight_inputs=(
+                    self.get_inflight_input_count
+                    if vit_config.gpu_low_load_batch_size
+                    else None
+                ),
                 **scheduler_args,
             )
         except Exception:
@@ -401,12 +408,40 @@ class MMProcessEngine:
                 self.vit_config.mm_cache_cpu_max_bytes,
             )
             cache_shards = 8 if largest_cache >= 256 * 1024 * 1024 else 1
+        remote = self._remote_embedding_cache
+        evict_to_remote = remote is not None and remote.write_policy == "on_evict"
+        native_eviction_writer = None
+        if remote is not None and (
+            not evict_to_remote or emb_host_feature_enabled("MM_EMB_NATIVE_LOCAL_CACHE")
+        ):
+            writer = remote.enable_native_write_queue()
+            if evict_to_remote:
+                native_eviction_writer = writer
+        if remote is not None:
+            logging.info(
+                "MM_EMB_WRITE_QUEUE backend=%s policy=%s",
+                remote.write_queue_backend,
+                remote.write_policy,
+            )
+        eviction_callback = (
+            remote.submit_evicted
+            if evict_to_remote and native_eviction_writer is None
+            else None
+        )
         self._embedding_cache = ShardedMMEmbeddingCache(
             gpu_max_bytes=self.vit_config.mm_cache_gpu_max_bytes,
             cpu_max_bytes=self.vit_config.mm_cache_cpu_max_bytes,
             shards=max(1, cache_shards),
             report_metrics=True,
             async_publication=self.vit_config.mm_cache_async_publish,
+            on_cpu_evict=eviction_callback,
+            on_gpu_evict=eviction_callback,
+            eviction_snapshot_max_bytes=(
+                min(remote.max_inflight_bytes, remote.max_object_bytes)
+                if eviction_callback is not None
+                else None
+            ),
+            native_eviction_writer=native_eviction_writer,
         )
         hash_cache_class = MMHashKeyCache
         if self._embedding_cache.uses_native_index and emb_host_feature_enabled(
@@ -2220,8 +2255,15 @@ class MMProcessEngine:
         region: Optional[str] = None,
         input_inspection_enabled: Optional[bool] = None,
         fields: Optional[Dict[str, str]] = None,
+        queued_at: Optional[float] = None,
     ) -> Optional[concurrent.futures.Future]:
-        if time.monotonic() >= deadline:
+        started_at = time.monotonic()
+        if queued_at is not None:
+            _report_vit_metric(
+                GaugeMetrics.VIT_COMPUTE_QUEUE_RT_US_METRIC,
+                (started_at - queued_at) * 1_000_000,
+            )
+        if started_at >= deadline:
             error = FtRuntimeException(
                 ExceptionType.GENERATE_TIMEOUT,
                 "ViT queue wait timed out before execution",
@@ -2311,6 +2353,7 @@ class MMProcessEngine:
                         region,
                         input_inspection_enabled,
                         inspection_fields.get(),
+                        time.monotonic() if VIT_PHASE_METRICS else None,
                     )
                     self._async_tasks[entry].future = future
                     future.add_done_callback(

@@ -365,6 +365,7 @@ class VitConfig:
         # eviction/copy never blocks the request that produced the embedding.
         self.mm_cache_async_publish: bool = True
         self.mm_remote_cache_enable: bool = False
+        self.mm_remote_cache_write_policy: str = "on_encode"
         # None retains legacy env compatibility when JSON omits these switches.
         self.mm_remote_cache_gdr_enable: Optional[bool] = None
         self.mm_remote_cache_gdr_num: int = 1
@@ -409,6 +410,7 @@ class VitConfig:
         # Model-specific patch/workspace budgets may lower the effective batch.
         self.gpu_batch_wait_ms: int = 10
         self.gpu_max_batch_size: int = 1
+        self.gpu_low_load_batch_size: int = 0
         # Bounded one-batch collect/upload lookahead; never a second forward lane.
         self.gpu_prefetch_batches: int = 1
         # Model-aware workspace admission, independent of image count. Zero
@@ -437,7 +439,7 @@ class VitConfig:
         return limits["max_workers"] + limits["max_queue_size"]
 
     def embedding_scheduler_args(self) -> Dict[str, int]:
-        """Resolved MMScheduler kwargs, inferred from gpu_max_batch_size alone.
+        """Resolve MMScheduler limits for serial, fixed and adaptive batching.
 
         gpu_max_batch_size > 1 -> cross-request GPU batching with the gpu_* limits;
         the same limit caps chunks and media. Models with work estimates may
@@ -452,6 +454,10 @@ class VitConfig:
         if self.gpu_max_batch_size <= 0:
             raise ValueError(
                 f"gpu_max_batch_size must be > 0, got {self.gpu_max_batch_size}"
+            )
+        if not 0 <= self.gpu_low_load_batch_size < self.gpu_max_batch_size:
+            raise ValueError(
+                "gpu_low_load_batch_size must be >= 0 and < gpu_max_batch_size"
             )
         for name in (
             "gpu_batch_max_bytes",
@@ -478,6 +484,8 @@ class VitConfig:
         }
         if self.gpu_prefetch_batches:
             result["prefetch_batches"] = self.gpu_prefetch_batches
+        if self.gpu_low_load_batch_size:
+            result["low_load_batch_size"] = self.gpu_low_load_batch_size
         return result
 
     def to_string(self):
@@ -502,6 +510,7 @@ class VitConfig:
             f"mm_cache_cpu_max_bytes: {self.mm_cache_cpu_max_bytes}\n"
             f"mm_hash_key_cache_max_bytes: {self.mm_hash_key_cache_max_bytes}\n"
             f"mm_remote_cache_enable: {self.mm_remote_cache_enable}\n"
+            f"mm_remote_cache_write_policy: {self.mm_remote_cache_write_policy}\n"
             f"mm_remote_cache_namespace: {self.mm_remote_cache_namespace}\n"
             f"mm_remote_cache_write_timeout_ms: {self.mm_remote_cache_write_timeout_ms}\n"
             f"mm_remote_cache_max_object_bytes: {self.mm_remote_cache_max_object_bytes}\n"
@@ -546,7 +555,8 @@ class VitConfig:
             f"mm_rdma_max_slot_bytes: {rdma.max_slot_bytes}\n"
             f"mm_rdma_max_receipt_bytes: {rdma.max_receipt_bytes}\n"
             f"gpu_batch_wait_ms: {self.gpu_batch_wait_ms}\n"
-            f"gpu_max_batch_size: {self.gpu_max_batch_size}"
+            f"gpu_max_batch_size: {self.gpu_max_batch_size}\n"
+            f"gpu_low_load_batch_size: {self.gpu_low_load_batch_size}"
         )
 
 

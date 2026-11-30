@@ -154,6 +154,85 @@ class RGBBytePackingTest(unittest.TestCase):
 
 
 class BatchPipelineTest(unittest.TestCase):
+    def test_later_burst_keeps_existing_low_pressure_batch_small(self):
+        scheduler = MMScheduler.__new__(MMScheduler)
+        scheduler._stopped = threading.Event()
+        scheduler._collect_wakeup = threading.Event()
+        scheduler._collector_idle = threading.Event()
+        scheduler._waiting = queue.Queue()
+        scheduler._pending = None
+        scheduler._max_batch_size = scheduler._max_batch_images = 32
+        scheduler._low_load_batch_size = 16
+        scheduler._batch_limit_high_watermark = 32
+        pressure = [12]
+        scheduler._inflight_inputs = lambda: pressure[0]
+        scheduler._batch_wait_ms = 10
+        scheduler._work_budget = None
+        scheduler._batch_stats = Counter()
+        scheduler._batch_stats_lock = threading.Lock()
+        scheduler._report_queue_depth = lambda: None
+
+        def item():
+            return SimpleNamespace(
+                n_images=1,
+                work_estimate=None,
+                request=SimpleNamespace(cancelled=threading.Event()),
+            )
+
+        def arrive(timeout):
+            pressure[0] = 64
+            for _ in range(47):
+                scheduler._waiting.put(item())
+
+        scheduler._waiting.put(item())
+        demand = threading.Event()
+        with patch.object(scheduler._collect_wakeup, "wait", side_effect=arrive):
+            first = scheduler._collect_batch(demand)
+            second = scheduler._collect_batch(demand)
+        self.assertEqual([len(first), len(second)], [16, 32])
+        self.assertTrue(scheduler._waiting.empty())
+
+    def test_adaptive_idle_consumer_flushes_low_pressure_only(self):
+        for pressure, expected_waits in ((12, 0), (64, 1)):
+            with self.subTest(pressure=pressure):
+                scheduler = MMScheduler.__new__(MMScheduler)
+                scheduler._stopped = threading.Event()
+                scheduler._collect_wakeup = threading.Event()
+                scheduler._collector_idle = threading.Event()
+                scheduler._waiting = queue.Queue()
+                scheduler._pending = None
+                scheduler._max_batch_size = scheduler._max_batch_images = 32
+                scheduler._low_load_batch_size = 16
+                scheduler._batch_limit_high_watermark = 32
+                scheduler._inflight_inputs = lambda: pressure
+                scheduler._batch_wait_ms = 10
+                scheduler._work_budget = None
+                scheduler._batch_stats = Counter()
+                scheduler._batch_stats_lock = threading.Lock()
+                scheduler._report_queue_depth = lambda: None
+                scheduler._waiting.put(
+                    SimpleNamespace(
+                        n_images=1,
+                        work_estimate=None,
+                        request=SimpleNamespace(cancelled=threading.Event()),
+                    )
+                )
+                demanded = threading.Event()
+                demanded.set()
+                now = [0.0]
+
+                def finish_wait(timeout):
+                    now[0] += timeout + 0.001
+
+                with patch(
+                    "rtp_llm.multimodal.mm_scheduler.time.monotonic",
+                    side_effect=lambda: now[0],
+                ), patch.object(
+                    scheduler._collect_wakeup, "wait", side_effect=finish_wait
+                ) as waiting:
+                    self.assertEqual(len(scheduler._collect_batch(demanded)), 1)
+                    self.assertEqual(waiting.call_count, expected_waits)
+
     def test_ready_queue_is_drained_even_with_expired_wait_window(self):
         scheduler = MMScheduler.__new__(MMScheduler)
         scheduler._stopped = threading.Event()
@@ -163,6 +242,7 @@ class BatchPipelineTest(unittest.TestCase):
         scheduler._pending = None
         scheduler._max_batch_size = 3
         scheduler._max_batch_images = 3
+        scheduler._low_load_batch_size = 0
         scheduler._batch_wait_ms = 0
         scheduler._work_budget = None
         scheduler._batch_stats = Counter()

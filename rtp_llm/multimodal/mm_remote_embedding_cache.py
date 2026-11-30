@@ -1,7 +1,6 @@
-"""Bounded shared KVCM tier, populated by accepted encoder results.
+"""Bounded shared KVCM tier for accepted encoder results.
 
 Remote keys scope local embedding identities to an immutable model namespace.
-The local GPU/CPU scheduler and asynchronous eviction policy remain unchanged.
 """
 
 import concurrent.futures
@@ -95,6 +94,7 @@ def _log_error(marker, error, **context):
 class MMRemoteEmbeddingCache:
     _GDR_READ_SLOT_WAIT_SECONDS = 0.025
     _METADATA_RETRY_MAX_MS = 10
+    _native_staging_quarantine = []
 
     def __init__(
         self,
@@ -115,7 +115,11 @@ class MMRemoteEmbeddingCache:
         gdr_pool=None,
         audit_enabled=None,
         request_scoped_inspection=False,
+        write_policy="on_encode",
     ):
+        if write_policy not in ("on_encode", "on_evict"):
+            raise ValueError("remote.write_policy must be on_encode or on_evict")
+        self.write_policy = write_policy
         if min(
             max_object_bytes,
             max_inflight_bytes,
@@ -134,6 +138,9 @@ class MMRemoteEmbeddingCache:
             )
         self._client = client
         self._gdr_pool = gdr_pool
+        self._native_writer = None
+        self._native_staging_client = None
+        self._write_transfer_workers = write_transfer_workers
         self._direct_payload = getattr(gdr_pool, "direct_payload", False) is True
         self._fixed_gdr_client = (
             client if client is gdr_pool and client_factory is None else None
@@ -243,6 +250,9 @@ class MMRemoteEmbeddingCache:
                 from rtp_llm.multimodal.kvcm.registered_transport import (
                     RegisteredTransportPool,
                 )
+                from rtp_llm.multimodal.mm_embedding_cache import (
+                    _native_local_cache_enabled,
+                )
 
                 # Resolve discovery before allocating an arena or registering
                 # memory. A pure config/VIP failure must not quarantine an MR.
@@ -259,17 +269,34 @@ class MMRemoteEmbeddingCache:
                         prepared_config, **registration
                     )
 
+                arena_bytes = getattr(
+                    vit_config, "mm_remote_cache_gdr_arena_bytes", None
+                )
+                block_bytes = getattr(
+                    vit_config, "mm_remote_cache_gdr_min_block_bytes", None
+                )
+                if (
+                    arena_bytes is None
+                    and block_bytes is None
+                    and USE_NATIVE_EMB
+                    and (
+                        getattr(vit_config, "mm_remote_cache_write_policy", "on_encode")
+                        == "on_encode"
+                        or _native_local_cache_enabled()
+                    )
+                ):
+                    # Use the native allocator with the same slot geometry
+                    # when no explicit arena size or granularity is configured.
+                    block_bytes = (
+                        (vit_config.mm_remote_cache_max_object_bytes + 63) // 64 * 64
+                    )
                 return RegisteredTransportPool(
                     registered_factory,
                     max_object_bytes=vit_config.mm_remote_cache_max_object_bytes,
                     device=device,
                     slots=gdr_slots,
-                    arena_bytes=getattr(
-                        vit_config, "mm_remote_cache_gdr_arena_bytes", None
-                    ),
-                    min_block_bytes=getattr(
-                        vit_config, "mm_remote_cache_gdr_min_block_bytes", None
-                    ),
+                    arena_bytes=arena_bytes,
+                    min_block_bytes=block_bytes,
                     observe_stage=cls._observe_stage,
                     quarantine_ttl_seconds=getattr(
                         vit_config, "mm_remote_cache_quarantine_ttl_seconds", 300
@@ -330,6 +357,7 @@ class MMRemoteEmbeddingCache:
             gdr_pool=client if gdr_enabled else None,
             audit_enabled=vit_config.mm_remote_cache_audit,
             request_scoped_inspection=request_scoped_inspection,
+            write_policy=getattr(vit_config, "mm_remote_cache_write_policy", "on_encode"),
         )
 
     def normalize_cpp_url_input(self, item):
@@ -874,7 +902,7 @@ class MMRemoteEmbeddingCache:
             _log_error("MM_EMB_REMOTE_CLEANUP_ERROR", error, operation="close")
 
     def _retire_client(self, client, error):
-        if self._factory is None:
+        if self._factory is None or client is self._native_staging_client:
             return
         # A classified metadata failure leaves the connection and registered
         # arena usable. Rebuilding them for every conflict/RPC failure is costly.
@@ -912,12 +940,78 @@ class MMRemoteEmbeddingCache:
         with self._stats_lock:
             self._stats[name] += 1
 
+    def enable_native_write_queue(self):
+        """Bind the native writer at engine startup, before any admission."""
+        if not USE_NATIVE_EMB:
+            return None
+        if self._native_writer is not None:
+            return self._native_writer
+        import librtp_compute_ops
+
+        if not hasattr(librtp_compute_ops, "EmbRemoteWriteQueue"):
+            return None
+        limits = (
+            self.max_object_bytes,
+            self.max_pending,
+            self.max_inflight_bytes,
+            self.write_timeout_ms,
+            self._write_transfer_workers,
+            self.request_scoped_inspection,
+        )
+        if self._gdr_pool is not None:
+            self._native_writer = self._gdr_pool.enable_native_write_queue(
+                *limits
+            )
+        else:
+            from librtp_compute_ops import (
+                EmbRemoteWriteQueue,
+                lock_emb_write_capture,
+                supports_registered_emb_write,
+                unlock_emb_write_capture,
+            )
+
+            try:
+                client = self._get_client()
+                try:
+                    export = getattr(client, "native_object_api", None)
+                    capsule = export() if callable(export) else None
+                    if capsule is not None and supports_registered_emb_write(capsule):
+                        cuda_graph_gate.register_native_capture_gate(
+                            lock_emb_write_capture, unlock_emb_write_capture
+                        )
+                        self._native_writer = EmbRemoteWriteQueue(
+                            None, None, capsule, *limits
+                        )
+                        self._native_staging_client = client
+                finally:
+                    self._release_client(client)
+            except Exception as error:
+                _log_error("MM_EMB_NATIVE_WRITE_QUEUE_UNAVAILABLE", error, operation="init")
+        if self._native_writer is not None:
+            sampler = getattr(kmonitor, "native_write_metrics", None)
+            if sampler is not None:
+                sampler.track(self)
+        return self._native_writer
+
+    def _take_native_write_metrics(self):
+        return self._native_writer.take_metrics()
+
+    @property
+    def write_queue_backend(self):
+        if self._native_writer is None:
+            return "python"
+        return "native_gdr" if self._gdr_pool is not None else "native_staging"
+
     def _reserve(self, nbytes):
         with self._lock:
             if (
                 self._closed
                 or self._tasks >= self.max_pending
                 or self._bytes + nbytes > self.max_inflight_bytes
+                or (
+                    self._native_writer is not None
+                    and not self._native_writer.reserve_external(nbytes, True)
+                )
             ):
                 self._count("admission_skip")
                 return False
@@ -927,6 +1021,8 @@ class MMRemoteEmbeddingCache:
 
     def _release(self, nbytes):
         with self._lock:
+            if self._native_writer is not None:
+                self._native_writer.release_external(nbytes)
             self._tasks -= 1
             self._bytes -= nbytes
 
@@ -999,27 +1095,97 @@ class MMRemoteEmbeddingCache:
                 events.append(ready)
         return events
 
+    def submit_evicted(self, local_key, entry):
+        context = getattr(entry, "remote_cache_context", None)
+        if (
+            not context
+            or not context.get("key")
+            or entry.error is not None
+            or getattr(entry, "remote_embedding_origin", None) != "encoder"
+        ):
+            return
+        # Copy-out owns this storage independently of the retired pool block.
+        # Keep the restore placement of tensors that were demoted to CPU.
+        with entry.storage_lock:
+            if entry.pool_owners:
+                self._report_skip("write", "eviction_copy")
+                return
+            result, devices = entry.result, entry.original_devices
+            events = tuple(entry.ready_events)
+        if result is None:
+            return
+        for event in events:
+            event.synchronize()
+        self.submit_result(
+            context["key"],
+            result,
+            trace_id=context.get("trace_id"),
+            entry=entry,
+            devices=devices,
+            write_source="local_eviction",
+        )
+
     def submit_result(
-        self, key, result, *, trace_id=None, producer_streams=(), entry=None
+        self,
+        key,
+        result,
+        *,
+        trace_id=None,
+        producer_streams=(),
+        entry=None,
+        devices=None,
+        write_source="encoder_result",
     ):
         """Admit an encoder result and enqueue its owned snapshot for upload."""
-        if key is None or self._skip_quarantined("write"):
+        writer = (
+            self._native_writer
+            if self.write_policy == "on_encode" and devices is None
+            else None
+        )
+        if key is None or (writer is None and self._skip_quarantined("write")):
             return
         started = time.perf_counter()
         try:
-            inspection = None
+            verdict, checked = None, False
             if entry is not None:
-                verdict, checked = entry.greennet_snapshot()
-                if verdict is not None:
-                    if not verdict.passed:
+                if write_source == "local_eviction":
+                    inspection_state = entry.greennet_snapshot_if_valid()
+                    if inspection_state is None:
                         return
-                    inspection = dict(
-                        checked=checked,
-                        passed=verdict.passed,
-                        code=verdict.code,
-                        message=verdict.message,
-                        request_scoped=self.request_scoped_inspection,
+                else:
+                    inspection_state = entry.greennet_snapshot()
+                verdict, checked = inspection_state
+            if verdict is not None and not verdict.passed:
+                return
+            if writer is not None:
+                try:
+                    with cuda_graph_gate.operation():
+                        writer.submit_encoded(
+                            key,
+                            trace_id or "",
+                            result,
+                            (checked, verdict.passed, verdict.code, verdict.message)
+                            if verdict is not None
+                            else None,
+                            [
+                                (stream.device.index, stream.stream_id)
+                                for stream in producer_streams
+                            ],
+                        )
+                except Exception as error:
+                    _log_error(
+                        "MM_EMB_NATIVE_WRITE_QUEUE_ERROR", error, operation="submit"
                     )
+                return
+            inspection = None
+            if verdict is not None:
+                inspection = dict(
+                    checked=checked,
+                    passed=verdict.passed,
+                    code=verdict.code,
+                    message=verdict.message,
+                    request_scoped=self.request_scoped_inspection,
+                )
             with self._observe_stage("write", "plan_submit"):
                 plan = plan_object(
                     {
@@ -1030,6 +1196,11 @@ class MMRemoteEmbeddingCache:
                     },
                     max_bytes=self.max_object_bytes,
                     checksum=False,
+                    devices=(
+                        dict(version=None, result=devices, greennet=None, cache_key=None)
+                        if devices is not None
+                        else None
+                    ),
                 )
         except (ValueError, TypeError, RecursionError):
             self._count("encode_skip")
@@ -1049,7 +1220,9 @@ class MMRemoteEmbeddingCache:
                 self._pending_writes.discard(key)
             return
         self.record(
-            "encoder_result_admitted",
+            "eviction_admitted"
+            if write_source == "local_eviction"
+            else "encoder_result_admitted",
             key=key,
             trace_id=trace_id,
             nbytes=plan.nbytes,
@@ -1090,7 +1263,7 @@ class MMRemoteEmbeddingCache:
                 "store_success",
                 key=key,
                 trace_id=trace_id,
-                write_source="encoder_result",
+                write_source=write_source,
                 nbytes=nbytes,
                 tensors=tensors,
             )
@@ -1611,7 +1784,10 @@ class MMRemoteEmbeddingCache:
             with self._lock:
                 if self._closed:
                     skip_reason = "executor_closed"
-                elif self._bytes + reservation > self.max_inflight_bytes:
+                elif self._bytes + reservation > self.max_inflight_bytes or (
+                    self._native_writer is not None
+                    and not self._native_writer.reserve_external(reservation, False)
+                ):
                     skip_reason = "payload_budget"
                 else:
                     skip_reason = None
@@ -1778,9 +1954,20 @@ class MMRemoteEmbeddingCache:
 
     def stats(self):
         with self._lock, self._stats_lock:
-            return dict(
+            stats = dict(
                 self._stats, inflight_bytes=self._bytes, inflight_tasks=self._tasks
             )
+            if self._native_writer is not None:
+                tasks, nbytes, success, errors, skipped, ambiguous = (
+                    self._native_writer.stats()
+                )
+                stats["inflight_tasks"] += tasks
+                stats["inflight_bytes"] += nbytes
+                stats["native_write_success"] = success
+                stats["native_write_error"] = errors
+                stats["native_write_skip"] = skipped
+                stats["native_write_ambiguous"] = ambiguous
+            return stats
 
     def close(self):
         with self._lock:
@@ -1789,10 +1976,20 @@ class MMRemoteEmbeddingCache:
             self._closed = True
         if self._gdr_pool is not None:
             self._gdr_pool.stop_acquiring()
+        if self._native_writer is not None:
+            self._native_writer.close()
         self._write_executor.shutdown(wait=True, cancel_futures=True)
         self._transfer_executor.shutdown(wait=True, cancel_futures=True)
         with self._client_lock:
             client, self._client = self._client, None
+            if (
+                self._native_staging_client is not None
+                and self._native_writer.stats()[-1]
+            ):
+                self._native_staging_quarantine.append(
+                    (self._native_staging_client, self._native_writer)
+                )
+                client = None
             if client is not None:
                 state = self._client_users.get(id(client))
                 if state is not None:

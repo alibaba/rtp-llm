@@ -151,6 +151,154 @@ class EmbCacheTokensMetric(MetricBase):
         return [MetricDataPoint(tokens, self.tags)]
 
 
+class EmbNativeWriteMetric(EmbOutcomeMetric):
+    """Drain bounded native aggregates on the existing KMonitor flush thread."""
+
+    def __init__(self, name, tags):
+        super().__init__(name, tags)
+        self._sources = WeakSet()
+
+    def track(self, source):
+        with self._lock:
+            self._sources.add(source)
+
+    def fetch_reported_data(self):
+        with self._lock:
+            now = time.monotonic()
+            interval = now - self._last
+            if interval <= 0:
+                return []
+            self._last = now
+            sources = tuple(self._sources)
+            python_counts = self._counts
+            self._counts = defaultdict(
+                lambda: defaultdict(int),
+                ((key, defaultdict(int)) for key in python_counts),
+            )
+        if not sources:
+            return [
+                point
+                for (operation, stage), statuses in python_counts.items()
+                for point in outcome_rates(
+                    statuses,
+                    dict(self.tags, operation=operation, stage=stage),
+                    interval,
+                )
+            ]
+        counts = [0, 0, 0]
+        states = [0] * 6
+        latency = [[0, 0.0, 0.0, [0] * len(OBJECT_RT_BUCKET_LABELS)] for _ in counts]
+        pending = nbytes = ambiguous = payload = failures = 0
+        for source in sources:
+            try:
+                tasks, size, unsafe, outcomes, reasons, samples, accepted = (
+                    source._take_native_write_metrics()
+                )
+            except Exception:
+                failures += 1
+                continue
+            pending += tasks
+            nbytes += size
+            ambiguous += unsafe
+            payload += accepted
+            for i in range(3):
+                counts[i] += outcomes[i]
+                dst, src = latency[i], samples[i]
+                dst[0] += src[0]
+                dst[1] += src[1]
+                dst[2] = max(dst[2], src[2])
+                dst[3] = [a + b for a, b in zip(dst[3], src[3])]
+            states = [a + b for a, b in zip(states, reasons)]
+        if failures == len(sources):
+            # A failed sample is missing coverage, not a healthy zero stream.
+            return [
+                point
+                for (operation, stage), values in python_counts.items()
+                for point in outcome_rates(
+                    values, dict(self.tags, operation=operation, stage=stage), interval
+                )
+            ] + [MetricDataPoint(failures / interval, self.tags, PREFIX + "native_write_poll_error_qps")]
+        statuses = ("success", "error", "skipped")
+        for status, count in zip(statuses, counts):
+            python_counts["write", "total"][status] += count
+        points = [
+            point
+            for (operation, stage), values in python_counts.items()
+            for point in outcome_rates(
+                values, dict(self.tags, operation=operation, stage=stage), interval
+            )
+        ]
+        points.extend(
+            [
+                MetricDataPoint(
+                    counts[1] / interval, self.tags, PREFIX + "write_error_qps"
+                ),
+                MetricDataPoint(
+                    payload / interval,
+                    dict(self.tags, operation="write"),
+                    PREFIX + "payload_bytes_per_second",
+                ),
+                MetricDataPoint(
+                    pending,
+                    dict(self.tags, stage="write_pending"),
+                    PREFIX + "inflight_tasks",
+                ),
+                MetricDataPoint(
+                    nbytes,
+                    dict(self.tags, stage="write_pending"),
+                    PREFIX + "inflight_bytes",
+                ),
+                MetricDataPoint(
+                    ambiguous, self.tags, PREFIX + "native_write_ambiguous"
+                ),
+                MetricDataPoint(
+                    failures / interval,
+                    self.tags,
+                    PREFIX + "native_write_poll_error_qps",
+                ),
+            ]
+        )
+        for status, count, sample in zip(statuses, counts, latency):
+            tags = dict(self.tags, status=status)
+            points.append(MetricDataPoint(count / interval, tags, PREFIX + "write_qps"))
+            n, total, maximum, buckets = sample
+            if n:
+                name = PREFIX + "write_rt"
+                points.extend(
+                    [
+                        MetricDataPoint(total / n, tags, name),
+                        MetricDataPoint(n, tags, name + "_count"),
+                        MetricDataPoint(total, tags, name + "_sum"),
+                        MetricDataPoint(maximum, tags, name + "_max"),
+                    ]
+                )
+                if status == "success":
+                    running = 0
+                    for label, value in zip(OBJECT_RT_BUCKET_LABELS, buckets):
+                        running += value
+                        points.append(
+                            MetricDataPoint(
+                                running, dict(tags, le=label), name + "_bucket"
+                            )
+                        )
+        for reason, count in zip(
+            ("success", "expired", "lease_unavailable", "producer", "cuda", "sdk"),
+            states,
+        ):
+            points.append(
+                MetricDataPoint(
+                    count / interval,
+                    dict(self.tags, reason=reason),
+                    PREFIX + "native_write_outcome_qps",
+                )
+            )
+        points.append(MetricDataPoint(
+            (counts[2] - states[1] - states[2]) / interval,
+            dict(self.tags, reason="admission"), PREFIX + "native_write_outcome_qps",
+        ))
+        return points
+
+
 class EmbInflightMetric(MetricBase):
     """Record an in-process balance and its high-water mark per flush."""
 

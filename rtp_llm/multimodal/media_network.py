@@ -20,6 +20,19 @@ current_network = contextvars.ContextVar("vit_media_network", default=None)
 
 
 prepared_url_bytes = contextvars.ContextVar("vit_prepared_url_bytes", default=None)
+_NATIVE_HTTP_PHASES = (
+    "native_io_admission",
+    "native_proxy_dns_validation",
+    "native_curl_dns",
+    "native_tcp",
+    "native_tls",
+    "native_first_byte",
+    "native_body",
+    "native_retry_backoff",
+    "native_ranges",
+    "native_result_delivery_wait",
+    "native_result_copy",
+)
 
 
 def uses_url_loader(func):
@@ -92,7 +105,7 @@ class MediaNetwork:
             self.proxy_headers = download_proxy.DOWNLOAD_HEADERS
             self.report_proxy = download_proxy._report_proxy_metric
         self.config = config
-        workers = (
+        concurrency = (
             config.vit_source_download_concurrency
             or config.mm_preprocess_max_workers
             or 1
@@ -100,7 +113,9 @@ class MediaNetwork:
         ranges = config.mm_download_range_config
         if ranges["enable"]:
             policy.range_chunk_bytes = ranges["chunk_size_bytes"]
-        self.pool = native.Network(workers, max(0, config.url_cache_item_num), policy)
+        if os.getenv("MM_VIT_DOWNLOAD_FAST_PATH") == "1":
+            policy.reserve_response_body = True
+        self.pool = native.Network(concurrency, max(0, config.url_cache_item_num), policy)
         self.pending = {}
         self.lock = threading.Lock()
         self.thread = threading.Thread(
@@ -146,6 +161,8 @@ class MediaNetwork:
             url = prepared.url
         req.url = url
         req.headers = _get_http_heads(headers_text)
+        if VIT_PHASE_METRICS and hasattr(req, "observe"):
+            req.observe = True
         req.limit = max_bytes
         remaining = deadline - time.monotonic()
         req.budget_ms = max(0, int(1000 * (min(30.0, remaining) if v41 else remaining)))
@@ -169,9 +186,11 @@ class MediaNetwork:
                 return
             from rtp_llm.metrics import AccMetrics, GaugeMetrics, kmonitor
 
-            status, error, body, hit, retries, counts, _ = done.result()
+            result = done.result()
+            status, error, body, hit, retries, counts = result[:6]
+            joined = len(result) > 8 and result[8]
             proxy_attempts, fallbacks, connect_retries = counts
-            if via_proxy and not hit:
+            if via_proxy and not hit and not joined:
                 for _ in range(proxy_attempts):
                     self.report_proxy(AccMetrics.MM_DOWNLOAD_PROXY_QPS_METRIC, region)
                 for _ in range(fallbacks):
@@ -179,10 +198,28 @@ class MediaNetwork:
                         AccMetrics.MM_DOWNLOAD_PROXY_FALLBACK_QPS_METRIC, region
                     )
             if VIT_PHASE_METRICS:
+                source = "cache" if hit else "load"
+                if joined:
+                    source = "shared"
                 kmonitor.report(
-                    AccMetrics.VIT_URL_SOURCE_QPS_METRIC,
-                    tags={"source": "cache" if hit else "load"},
+                    AccMetrics.VIT_URL_SOURCE_QPS_METRIC, tags={"source": source}
                 )
+                if len(result) > 7:
+                    kmonitor.report(
+                        GaugeMetrics.VIT_HTTP_PHASE_RT_US_METRIC,
+                        result[7] * 1000,
+                        tags={"phase": "worker_queue", "source": source},
+                    )
+                if len(result) > 9:
+                    for phase, duration_us in zip(_NATIVE_HTTP_PHASES, result[9]):
+                        if duration_us:
+                            kmonitor.report(
+                                GaugeMetrics.VIT_HTTP_PHASE_RT_US_METRIC,
+                                duration_us,
+                                tags={"phase": phase, "source": source},
+                            )
+                if joined:
+                    return
                 for _ in range(connect_retries):
                     kmonitor.report(AccMetrics.VIT_HTTP_CONNECT_RETRY_QPS_METRIC)
                 for _ in range(retries):
@@ -322,10 +359,18 @@ class SourceBatch:
     def result(self):
         self.finished = time.monotonic()
         completed = [job.result() if job is not None else None for job in self.jobs]
-        self.fetch_times_us = tuple(
-            result[-1] * 1000 if result is not None else 0 for result in completed
+        # The original native result ends at worker time (index 6). Newer
+        # results also carry queue time at index 7, both in milliseconds.
+        durations_ms = [sum(result[6:8]) if result else 0.0 for result in completed]
+        self.fetch_times_us = tuple(ms * 1000 for ms in durations_ms)
+        self.network_ms = max(
+            (
+                ms
+                for ms, result in zip(durations_ms, completed)
+                if result and not result[3]
+            ),
+            default=0.0,
         )
-        self.network_ms = max((r[-1] for r in completed if r and not r[3]), default=0.0)
         return tuple(image_result(r, v41=self.v41) if r else None for r in completed)
 
     @property

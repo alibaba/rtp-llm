@@ -114,6 +114,7 @@ _EMBEDDING_CACHE_FIELDS = {
     },
     "remote": {
         "enable": ("mm_remote_cache_enable", bool, None),
+        "write_policy": ("mm_remote_cache_write_policy", str, None),
         "namespace": ("mm_remote_cache_namespace", str, None),
         "gdr_enable": ("mm_remote_cache_gdr_enable", bool, None),
         "gdr_num": ("mm_remote_cache_gdr_num", int, 1),
@@ -177,6 +178,11 @@ def parse_embedding_cache_config(value):
                     raise ValueError(f"{section}.{key} must be >= {minimum}")
                 if kind is str and not item.strip():
                     raise ValueError(f"{section}.{key} must not be blank")
+                if field == "mm_remote_cache_write_policy" and item not in (
+                    "on_encode",
+                    "on_evict",
+                ):
+                    raise ValueError("remote.write_policy must be on_encode or on_evict")
                 fields[field] = item
         return fields
     except (ValueError, TypeError) as error:
@@ -211,7 +217,11 @@ def init_vit_group_args(parser, vit_config):
         env_name="MM_EMBEDDING_CACHE_CONFIG",
         type=parse_embedding_cache_config,
         default=None,
-        help="Embedding cache JSON with local/remote sections; supplied keys override legacy options",
+        help=(
+            "Embedding cache JSON with local/remote sections. remote.write_policy "
+            "defaults to on_encode. on_evict writes when a computed embedding leaves "
+            "the last local tier. Remote reads use the same settings for both policies."
+        ),
     )
     vit_group.add_argument(
         "--vit_separation",
@@ -543,6 +553,14 @@ def init_vit_group_args(parser, vit_config):
         default=vit_config.gpu_max_batch_size,
         help="=1 保留逐请求串行模式；>1 开启合批，同一上限约束工作块数和原始媒体总数；模型工作量预算可进一步限制",
     )
+    vit_group.add_argument(
+        "--gpu_low_load_batch_size",
+        env_name="VIT_GPU_LOW_LOAD_BATCH_SIZE",
+        bind_to=(vit_config, "gpu_low_load_batch_size"),
+        type=int,
+        default=vit_config.gpu_low_load_batch_size,
+        help="低负载合批上限；0 使用固定上限。正值须小于 gpu_max_batch_size",
+    )
 
     for field, help_text in (
         (
@@ -629,7 +647,8 @@ def init_vit_group_args(parser, vit_config):
         default=0,
         help=(
             "Source download concurrency per ViT engine. On the native network path this also "
-            "sizes the shared connection cache; 0 uses the preprocessing worker count. "
+            "sizes the shared connection cache without creating one thread per download; "
+            "0 uses the preprocessing worker count. "
             "On the Python path 0 shares the default I/O pool."
         ),
     )

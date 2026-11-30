@@ -1,6 +1,7 @@
 import gzip
 import socket
 import threading
+import time
 import unittest
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,6 +53,13 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(302, b"", "http://[::1]/image")
         elif self.path == "/policy":
             self.reply(302, b"", "http://denied.invalid/image")
+        elif self.path == "/backoff":
+            times, started, release = self.server.backoff
+            if not times:
+                started.set()
+                release.wait(5)
+            times.append(time.monotonic())
+            self.reply(503 if len(times) < 3 else 200, b"image")
         elif self.path == "/retry" and self.server.visits.count("/retry") == 1:
             self.reply(503, b"")
         else:
@@ -80,7 +88,7 @@ class MediaNetworkTest(unittest.TestCase):
         self.net = native.Network(2, 1, policy)
         self.addCleanup(self.net.close)
 
-    def fetch(self, path, **options):
+    def submit(self, path, **options):
         req = native.Request()
         req.url = "http://127.0.0.1:%d%s" % (self.server.server_port, path)
         for name, value in options.items():
@@ -88,7 +96,10 @@ class MediaNetworkTest(unittest.TestCase):
                 req.set_body(value)
             else:
                 setattr(req, name, value)
-        job = self.net.submit(req)
+        return self.net.submit(req)
+
+    def fetch(self, path, **options):
+        job = self.submit(path, **options)
         self.assertIs(self.net.next(), job)
         return job.result()
 
@@ -105,6 +116,156 @@ class MediaNetworkTest(unittest.TestCase):
         self.assertEqual(self.fetch("/binary", cache_key="b")[1], "")
         self.assertFalse(self.fetch("/redirect", cache_key="a")[3])
 
+    def test_large_body_reservation_preserves_bytes_cache_and_size_limit(self):
+        body = bytes(range(256)) * 4096
+        self.server.encoded = {"/large": (None, body), "/oversize": (None, body)}
+        policy = native.Policy()
+        policy.reserve_response_body = True
+        self.net = native.Network(2, 1, policy)
+        self.addCleanup(self.net.close)
+
+        self.assertEqual(
+            self.fetch("/large", cache_key="large", limit=len(body))[:4],
+            (200, "", body, False),
+        )
+        self.assertEqual(
+            self.fetch("/large", cache_key="large", limit=len(body))[:4],
+            (200, "", body, True),
+        )
+        self.assertEqual(
+            self.fetch("/oversize", limit=len(body) - 1)[1:3], ("too_large", b"")
+        )
+
+    def test_cached_image_completes_while_all_network_workers_are_occupied(self):
+        self.fetch("/binary", cache_key="warm")
+        busy = []
+        for path, (started, release) in self.server.gates.items():
+            self.addCleanup(release.set)
+            busy.append(self.submit(path))
+            self.assertTrue(started.wait(3))
+
+        result = self.fetch("/binary", cache_key="warm")
+        self.assertEqual(result[:4], (200, "", b"\x00\xffbinary", True))
+        self.assertEqual(
+            self.fetch("/binary", cache_key="warm", limit=1)[1], "too_large"
+        )
+        self.assertEqual(
+            self.fetch("/binary", cache_key="warm", budget_ms=0)[1], "timeout"
+        )
+        self.assertEqual(self.server.visits.count("/binary"), 1)
+        for _, release in self.server.gates.values():
+            release.set()
+        self.assertCountEqual([self.net.next() for _ in busy], busy)
+
+    def test_concurrent_cold_image_uses_one_transfer(self):
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        owner = self.submit("/slow", cache_key="image")
+        self.assertTrue(started.wait(3))
+        followers = [self.submit("/slow", cache_key="image") for _ in range(4)]
+        # A different URL can use the other worker while the shared image is in flight.
+        self.assertEqual(self.fetch("/binary")[0], 200)
+        release.set()
+        jobs = [owner, *followers]
+        self.assertCountEqual([self.net.next() for _ in jobs], jobs)
+        for job in jobs:
+            self.assertEqual(job.result()[:4], (200, "", b"slow", False))
+        self.assertFalse(owner.result()[8])
+        self.assertTrue(all(job.result()[8] for job in followers))
+        self.assertEqual(self.server.visits.count("/slow"), 1)
+        self.assertTrue(self.fetch("/slow", cache_key="image")[3])
+
+    def test_zero_capacity_bypasses_resident_cache_but_shares_inflight(self):
+        self.net = native.Network(2, 0, native.Policy())
+        self.addCleanup(self.net.close)
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        first = self.submit("/slow", cache_key="image")
+        self.assertTrue(started.wait(3))
+        second = self.submit("/slow", cache_key="image")
+        release.set()
+        self.assertCountEqual([self.net.next(), self.net.next()], [first, second])
+        third = self.fetch("/slow", cache_key="image")
+        for result in (first.result(), second.result(), third):
+            self.assertEqual(result[:4], (200, "", b"slow", False))
+        self.assertFalse(first.result()[8])
+        self.assertTrue(second.result()[8])
+        self.assertFalse(third[8])
+        self.assertEqual(self.server.visits.count("/slow"), 2)
+
+    def test_cancelling_first_caller_preserves_other_image_waiters(self):
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        first = self.submit("/slow", cache_key="image")
+        self.assertTrue(started.wait(3))
+        waiter = self.submit("/slow", cache_key="image")
+        first.cancel()
+        release.set()
+        self.assertCountEqual([self.net.next(), self.net.next()], [first, waiter])
+        self.assertEqual(first.result()[1], "cancelled")
+        self.assertEqual(waiter.result()[:3], (200, "", b"slow"))
+        self.assertEqual(self.server.visits.count("/slow"), 1)
+
+    def test_expired_waiter_does_not_cancel_active_download(self):
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        first = self.submit("/slow", cache_key="image")
+        self.assertTrue(started.wait(3))
+        waiter = self.submit("/slow", cache_key="image", budget_ms=100)
+        self.assertIs(self.net.next(), waiter)
+        self.assertEqual(waiter.result()[1], "timeout")
+        release.set()
+        self.assertIs(self.net.next(), first)
+        self.assertEqual(first.result()[:3], (200, "", b"slow"))
+
+    def test_concurrent_limits_are_enforced_per_request(self):
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        small = self.submit("/slow", cache_key="image", limit=1)
+        self.assertTrue(started.wait(3))
+        large = self.submit("/slow", cache_key="image", limit=8)
+        release.set()
+        self.assertCountEqual([self.net.next(), self.net.next()], [small, large])
+        self.assertEqual(small.result()[1], "too_large")
+        self.assertEqual(large.result()[:3], (200, "", b"slow"))
+
+    def test_compatible_waiters_still_merge_after_incompatible_request(self):
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        first = self.submit("/slow", cache_key="image", limit=4)
+        self.assertTrue(started.wait(3))
+        other = self.submit("/slow", cache_key="image", limit=8)
+        waiter = self.submit("/slow", cache_key="image", limit=4)
+        release.set()
+        jobs = [first, other, waiter]
+        self.assertCountEqual([self.net.next() for _ in jobs], jobs)
+        for job in jobs:
+            self.assertEqual(job.result()[:3], (200, "", b"slow"))
+        self.assertLessEqual(self.server.visits.count("/slow"), 2)
+
+    def test_short_owner_deadline_does_not_duplicate_surviving_downloads(self):
+        started, release = self.server.gates["/slow"]
+        self.addCleanup(release.set)
+        owner = self.submit("/slow", cache_key="image", budget_ms=500)
+        self.assertTrue(started.wait(3))
+        waiters = [
+            self.submit("/slow", cache_key="image", budget_ms=5000) for _ in range(4)
+        ]
+        self.assertIs(self.net.next(), owner)
+        self.assertEqual(owner.result()[1], "timeout")
+        release.set()
+        self.assertCountEqual([self.net.next() for _ in waiters], waiters)
+        for waiter in waiters:
+            self.assertEqual(waiter.result()[:3], (200, "", b"slow"))
+        # The first transfer can expire. All survivors can share the replacement.
+        self.assertLessEqual(self.server.visits.count("/slow"), 2)
+
+    def test_failed_image_can_be_fetched_again(self):
+        self.assertEqual(self.fetch("/retry", cache_key="image", attempts=1)[0], 503)
+        self.assertEqual(self.fetch("/retry", cache_key="image")[:2], (200, ""))
+        self.assertTrue(self.fetch("/retry", cache_key="image")[3])
+        self.assertEqual(self.server.visits.count("/retry"), 2)
+
     def test_policy_deadline_retry_and_size(self):
         self.assertEqual(self.fetch("/policy")[1], "blocked")
         self.assertEqual(
@@ -120,6 +281,96 @@ class MediaNetworkTest(unittest.TestCase):
         self.assertEqual(self.fetch("/binary", limit=1)[1], "too_large")
         self.assertEqual(self.fetch("/retry", attempts=2)[4], 1)
         self.assertEqual(self.server.visits.count("/retry"), 2)
+
+    def start_retry_with_one_worker(self, **options):
+        self.net = native.Network(1, 1, native.Policy())
+        self.addCleanup(self.net.close)
+        times, started, release = self.server.backoff = (
+            [],
+            threading.Event(),
+            threading.Event(),
+        )
+        self.addCleanup(release.set)
+        job = self.submit("/backoff", cache_key="image", attempts=3, **options)
+        self.assertTrue(started.wait(3))
+        return job, times, release
+
+    def test_backoff_frees_only_worker_and_preserves_shared_retries(self):
+        owner, times, release = self.start_retry_with_one_worker()
+        follower = self.submit("/backoff", cache_key="image", attempts=3)
+        fresh = self.submit("/binary")
+        release.set()
+        self.assertIs(self.net.next(), fresh)
+        self.assertEqual(fresh.result()[:3], (200, "", b"\x00\xffbinary"))
+        self.assertCountEqual([self.net.next(), self.net.next()], [owner, follower])
+        self.assertEqual(owner.result()[:5], (200, "", b"image", False, 2))
+        self.assertEqual(follower.result()[:3], (200, "", b"image"))
+        self.assertTrue(follower.result()[8])
+        # Deliberate HTTP backoff remains source time, separate from FIFO waiting.
+        for job in (owner, follower):
+            self.assertGreaterEqual(job.result()[6], 550)
+            self.assertGreaterEqual(job.result()[7], 0)
+        self.assertEqual(
+            self.server.visits, ["/backoff", "/binary", "/backoff", "/backoff"]
+        )
+        self.assertGreaterEqual(times[1] - times[0], 0.19)
+        self.assertGreaterEqual(times[2] - times[1], 0.39)
+
+    def test_deadline_shorter_than_backoff_skips_next_attempt(self):
+        result = self.fetch("/retry", attempts=3, budget_ms=100)
+        self.assertEqual(result[1], "timeout")
+        self.assertEqual(self.server.visits, ["/retry"])
+
+    def test_retry_deadline_completes_while_only_worker_is_busy(self):
+        # The retry is eligible after 200 ms, before this caller's deadline.
+        # A second request keeps the sole worker occupied past both instants.
+        retry, _, release_first = self.start_retry_with_one_worker(budget_ms=1000)
+        busy = self.submit("/hold")
+        started, release_busy = self.server.gates["/hold"]
+        self.addCleanup(release_busy.set)
+        release_first.set()
+        self.assertTrue(started.wait(3))
+        self.assertIs(self.net.next(), retry)
+        self.assertEqual(retry.result()[1], "timeout")
+        self.assertEqual(self.server.visits, ["/backoff", "/hold"])
+        release_busy.set()
+        self.assertIs(self.net.next(), busy)
+        self.assertEqual(busy.result()[:3], (200, "", b"slow"))
+
+    def test_initial_deadline_and_cancel_complete_while_only_slot_is_busy(self):
+        self.net.close()
+        self.net = native.Network(1, 100, native.Policy())
+        started, release = threading.Event(), threading.Event()
+        self.server.gates["/slow"] = started, release
+        busy = self.submit("/slow")
+        try:
+            self.assertTrue(started.wait(2))
+            timed = self.submit("/timed", budget_ms=150)
+            cancelled = self.submit("/cancelled")
+            cancelled.cancel()
+            self.assertIs(self.net.next(), cancelled)
+            self.assertEqual(cancelled.result()[1], "cancelled")
+            self.assertIs(self.net.next(), timed)
+            self.assertEqual(timed.result()[1], "timeout")
+            self.assertEqual(self.server.visits, ["/slow"])
+        finally:
+            release.set()
+        self.assertIs(self.net.next(), busy)
+
+    def test_close_drains_backoff_and_its_waiters(self):
+        owner, _, release_retry = self.start_retry_with_one_worker()
+        follower = self.submit("/backoff", cache_key="image", attempts=3)
+        busy = self.submit("/hold")
+        started, release_busy = self.server.gates["/hold"]
+        self.addCleanup(release_busy.set)
+        release_retry.set()
+        self.assertTrue(started.wait(3))
+        self.net.close()
+        jobs = [owner, follower, busy]
+        self.assertCountEqual([self.net.next() for _ in jobs], jobs)
+        self.assertIsNone(self.net.next())
+        self.assertEqual([job.result()[1] for job in jobs], ["cancelled"] * len(jobs))
+        self.assertEqual(self.server.visits, ["/backoff", "/hold"])
 
     def test_slow_job_allows_other_transfers_and_python_threads_to_progress(self):
         slow = native.Request()
@@ -361,22 +612,35 @@ class RangeDownloadTest(unittest.TestCase):
         class Origin(Handler):
             def do_HEAD(self):
                 visits.append(("HEAD", self.path, None))
-                self.send_response(405 if self.path == "/get-only" else 200)
-                if self.path != "/no-length":
-                    self.send_header("Content-Length", str(len(data)))
-                if self.path != "/no-etag":
-                    self.send_header("ETag", '"v1"')
-                if self.path == "/no-ranges":
-                    self.send_header("Accept-Ranges", "none")
+                self.send_response(405)
                 self.end_headers()
 
             def do_GET(self):
                 interval = self.headers.get("Range")
                 visits.append(("GET", self.path, interval))
                 if not interval or self.path == "/ignore":
-                    self.reply(200, data)
+                    self.send_response(200)
+                    if self.path != "/no-length":
+                        self.send_header("Content-Length", str(len(data)))
+                    if self.path != "/no-etag":
+                        self.send_header("ETag", '"v1"')
+                    if self.path != "/no-ranges":
+                        self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(data)
+                    except OSError:
+                        pass
                     return
                 start, end = map(int, interval.removeprefix("bytes=").split("-"))
+                if self.path == "/reject-second-range":
+                    if start == 0:
+                        occupied.set()
+                        release.wait(5)
+                    else:
+                        occupied.wait(3)
+                        self.reply(412, b"")
+                        return
                 if self.path == "/hold-ranges" and start < 8:
                     barrier.wait(timeout=3)
                     occupied.set()
@@ -395,7 +659,10 @@ class RangeDownloadTest(unittest.TestCase):
                 )
                 self.send_header("ETag", '"v2"' if self.path == "/changed" else '"v1"')
                 self.end_headers()
-                self.wfile.write(part)
+                try:
+                    self.wfile.write(part)
+                except OSError:
+                    pass
 
         self.origin = ThreadingHTTPServer(("127.0.0.1", 0), Origin)
         self.base = f"http://127.0.0.1:{self.origin.server_port}"
@@ -429,8 +696,7 @@ class RangeDownloadTest(unittest.TestCase):
                 self.visits.clear()
                 result = self.fetch(self.network(size), "/small")
                 self.assertEqual(result[:3], (200, "", self.body))
-                expected = [("HEAD", "/small", None)] if size else []
-                self.assertEqual(self.visits, expected + [("GET", "/small", None)])
+                self.assertEqual(self.visits, [("GET", "/small", None)])
 
     def test_parallel_ranges_and_cache(self):
         for proxy in (False, True):
@@ -444,7 +710,7 @@ class RangeDownloadTest(unittest.TestCase):
                     (200, "", self.body, False),
                 )
                 self.assertTrue(self.fetch(net, path, proxy, cache_key="image")[3])
-                self.assertEqual(self.visits[0], ("HEAD", target, None))
+                self.assertEqual(self.visits[0], ("GET", target, None))
                 self.assertCountEqual(
                     self.visits[1:],
                     [("GET", target, f"bytes={r}") for r in ("0-3", "4-7", "8-9")],
@@ -453,7 +719,6 @@ class RangeDownloadTest(unittest.TestCase):
     def test_unsupported_metadata_and_invalid_ranges_fall_back(self):
         net = self.network(4)
         for path in (
-            "/get-only",
             "/no-length",
             "/no-etag",
             "/no-ranges",
@@ -464,12 +729,23 @@ class RangeDownloadTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.visits.clear()
                 self.assertEqual(self.fetch(net, path)[:3], (200, "", self.body))
-                self.assertEqual(self.visits[0], ("HEAD", path, None))
-                self.assertEqual(self.visits.count(("GET", path, None)), 1)
-                if path in ("/get-only", "/no-length", "/no-etag", "/no-ranges"):
-                    self.assertEqual(len(self.visits), 2)
+                self.assertEqual(self.visits[0], ("GET", path, None))
+                if path in ("/no-length", "/no-etag", "/no-ranges"):
+                    self.assertEqual(len(self.visits), 1)
                 else:
+                    self.assertEqual(self.visits.count(("GET", path, None)), 2)
                     self.assertTrue(any(interval for _, _, interval in self.visits))
+
+    def test_rejected_range_stops_a_stalled_sibling_before_fallback(self):
+        started = time.monotonic()
+        try:
+            result = self.fetch(self.network(4), "/reject-second-range", budget_ms=2000)
+            self.assertEqual(result[:3], (200, "", self.body))
+            self.assertTrue(self.occupied.is_set())
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(self.visits.count(("GET", "/reject-second-range", None)), 2)
+        finally:
+            self.release.set()
 
     def test_queued_request_keeps_its_deadline(self):
         net = self.network(4)
@@ -488,7 +764,7 @@ class RangeDownloadTest(unittest.TestCase):
     def test_size_limit_before_body(self):
         result = self.fetch(self.network(4), "/limit", limit=len(self.body) - 1)
         self.assertEqual(result[1], "too_large")
-        self.assertEqual(self.visits, [("HEAD", "/limit", None)])
+        self.assertEqual(self.visits, [("GET", "/limit", None)])
 
 
 if __name__ == "__main__":
