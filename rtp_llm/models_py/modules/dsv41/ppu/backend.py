@@ -117,8 +117,12 @@ def check_capabilities(runtime) -> None:
                 missing.append(f"{module_name}.{symbol}")
         if module_name == "gc_moe" and getattr(runtime, "cuda_graph", False):
             allocate = getattr(module, "get_symm_buffer_for_gc_moe_ppu", None)
-            if callable(allocate) and "graph_safe" not in inspect.signature(allocate).parameters:
-                missing.append("a PPU GC MoE wheel with graph_safe workspace support")
+            if callable(allocate):
+                try:
+                    # Newer wheels forward workspace keywords through **kwargs.
+                    inspect.signature(allocate).bind_partial(graph_safe=True)
+                except (TypeError, ValueError):
+                    missing.append("a PPU GC MoE wheel with graph_safe workspace support")
         if module_name == "deep_gemm":
             try:
                 check_moe_preprocess(module)
