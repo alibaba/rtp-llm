@@ -75,6 +75,41 @@ TEST_F(NormalEngineTest, AutomaticPrefillPoolSkipsDisabledCachingButExplicitRequ
         EXPECT_THAT(std::string(e.what()), ::testing::HasSubstr("requires caching to be enabled"));
     }
 }
+
+TEST_F(NormalEngineTest, AutomaticPrefillPoolSurvivesAllocatorLimitButExplicitRequestThrowsOom) {
+    namespace allocator = c10::cuda::CUDACachingAllocator;
+    if (allocator::name() != "native" || !allocator::isEnabled()) {
+        GTEST_SKIP() << "requires the native CUDA caching allocator";
+    }
+    constexpr size_t mib = 1024 * 1024;
+    size_t free_bytes, total_bytes;
+    ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
+    const auto free_mb = static_cast<int64_t>(free_bytes / mib);
+    if (free_mb < 1536) {
+        GTEST_SKIP() << "need one GiB of free device memory to exercise pool preallocation";
+    }
+    struct RestoreFraction {
+        double fraction = allocator::getMemoryFraction(0);
+        ~RestoreFraction() { allocator::setMemoryFraction(fraction, 0); }
+    } restore;
+
+    // Leave room for the one-byte probe on the first pass and exhaust the allocator budget on the second.
+    for (size_t extra_bytes : {64 * mib, size_t{0}}) {
+        SCOPED_TRACE(extra_bytes);
+        allocator::emptyCache();
+        const auto before = allocator::getDeviceStats(0);
+        allocator::setMemoryFraction(static_cast<double>(before.reserved_bytes[0].current + extra_bytes) / total_bytes,
+                                     0);
+        RuntimeConfig runtime;
+        runtime.torch_cuda_pool_prealloc_safety_mb = free_mb - 1536;
+        EXPECT_NO_THROW(NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType::PREFILL, 0, runtime));
+        EXPECT_GT(allocator::getDeviceStats(0).num_ooms, before.num_ooms);
+
+        runtime.torch_cuda_pool_prealloc_mb = 1024;
+        EXPECT_THROW(NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType::PREFILL, 0, runtime),
+                     c10::OutOfMemoryError);
+    }
+}
 #endif
 
 TEST_F(NormalEngineTest, StopRetainsScheduledResourcesUntilForwardFinishes) {

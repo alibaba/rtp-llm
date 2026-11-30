@@ -205,22 +205,31 @@ void NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType role_type, int de
         return;
     }
 
-    const auto options = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id);
-    if (c10::cuda::CUDACachingAllocator::name() == "native") {
-        // Environment overrides and the runtime allocator switch can independently bypass the native pool.
-        // Check whether an allocation actually goes through it before allocating the whole free-memory budget.
-        const auto before = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id).allocated_bytes[0].allocated;
-        auto       probe  = torch::empty({1}, options);
-        const auto after  = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id).allocated_bytes[0].allocated;
-        if (after == before) {
-            RTP_LLM_CHECK_WITH_INFO(max_mb < 0, "explicit Torch CUDA pool preallocation requires caching to be enabled");
-            RTP_LLM_LOG_INFO("skipping automatic Torch CUDA pool preallocation because caching is disabled");
-            return;
-        }
-    }
     const int64_t target_bytes = target_mb * static_cast<int64_t>(kMiB);
-    {
+    const auto    options      = torch::TensorOptions().dtype(torch::kUInt8).device(torch::kCUDA, device_id);
+    try {
+        if (c10::cuda::CUDACachingAllocator::name() == "native") {
+            // Environment overrides and the runtime allocator switch can independently bypass the native pool.
+            // Check whether an allocation actually goes through it before allocating the whole free-memory budget.
+            const auto before = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id).allocated_bytes[0].allocated;
+            auto       probe  = torch::empty({1}, options);
+            const auto after  = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id).allocated_bytes[0].allocated;
+            if (after == before) {
+                RTP_LLM_CHECK_WITH_INFO(max_mb < 0, "explicit Torch CUDA pool preallocation requires caching to be enabled");
+                RTP_LLM_LOG_INFO("skipping automatic Torch CUDA pool preallocation because caching is disabled");
+                return;
+            }
+        }
         auto buffer = torch::empty({target_bytes}, options);
+    } catch (const c10::OutOfMemoryError&) {
+        if (max_mb > 0) {
+            throw;
+        }
+        // Driver free memory can exceed this process's PyTorch allocation limit.
+        RTP_LLM_LOG_WARNING("skipping automatic Torch CUDA pool preallocation after OOM: device=%d target=%ld MiB",
+                            device_id,
+                            target_mb);
+        return;
     }
 
     const auto stats        = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id);
