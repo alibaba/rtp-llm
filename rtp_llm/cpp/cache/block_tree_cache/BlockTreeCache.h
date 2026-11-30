@@ -157,6 +157,11 @@ public:
         size_t max_load_rows = std::numeric_limits<size_t>::max());
     std::optional<BlockTreeMatchResult> completeHostAdmission(
         const std::shared_ptr<LocalMatchAdmission>& admission, const std::shared_ptr<HostPrefetchMatch>& warmed = {});
+    std::optional<StagedHostAdmission> stageHostAdmission(
+        const std::shared_ptr<LocalMatchAdmission>& admission, const std::shared_ptr<HostPrefetchPreview>& preview);
+    std::shared_ptr<LoadAsyncContext> prepareStagedRemoteLoad(
+        const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
+        std::optional<int64_t> request_id);
     bool prefetchRemote(const BlockTreeKeys& cache_keys,
                         size_t locally_matched_rows,
                         const std::function<bool(size_t)>& valid_prefix,
@@ -165,7 +170,8 @@ public:
                         std::optional<int64_t> request_id,
                         std::function<bool()> still_needed,
                         std::function<void(bool)> notice,
-                        BlockTreeLoader::RemotePrefetchDone on_ready);
+                        BlockTreeLoader::RemotePrefetchDone on_ready,
+                        BlockTreeLoader::RemotePrefetchPreview on_preview = {});
     void advanceRemotePrefetch();
     void expireRemotePrefetches();
     void notifyRemoteHostPressureFailure(const HostBlockPool& pool);

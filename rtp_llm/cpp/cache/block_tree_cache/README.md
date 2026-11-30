@@ -31,11 +31,23 @@ BlockTreeCache.cc
 
 ### 一次请求准入怎样完成匹配
 
-RTP 的 coordinator 调一次 `BlockTreeCache::match`，在远端结果回调中接着分配设备块。vLLM 的 Device/Host 路径调一次 `btc_match`。两者都由 `load/BlockTreeLoader.cc` 按组选择可复用的前缀。vLLM 通过以下步骤把结果交给自己的调度器。
+RTP 的 coordinator 调一次 `BlockTreeCache::match`，在远端结果回调中接着分配设备块。vLLM 通过 C 接口发起一次匹配，后续用同一准入编号领取结果。两端都由 `load/BlockTreeLoader.cc` 按组选择可复用的前缀。默认配置下，vLLM 按以下步骤完成准入。
 
 1. `prepareHostAdmission` 在树锁内选出本地 Device、Host 页并持有引用。需要访问 KVCM 时，C 接口保留这次准入并返回 `PENDING`。有加载 token 上限的请求在首次匹配时就传入上限，已就绪的设备前缀仍可全部复用。
 2. 调度器在后续轮次调 `btc_poll_match(request_id)`。KVCM 安全写入 Host 后，`completeHostAdmission` 按这次选中的组、位置及物理页校验原计划，补入远端查到的页。多个请求可共用一笔远端读取，各自领取自己的计划。远端读取失败或超时，可以交付仍有效的本地部分。
 3. vLLM 安装请求块表，为缺失位置分配设备页，然后调 `btc_bind`。BTC 归还已由请求接管的设备引用。各 worker 通过 PerRank、WorkLoop 和 PJRT 执行拷贝，安全回执决定何时归还搬运引用。设备池分配失败或请求取消时，适配器撤销本次准入，后续重试会创建新的准入编号。
+
+### 让本地加载与远端读取重叠
+
+给 BTC 子 connector 的 `kv_connector_extra_config` 同时配置 `btc_pace` 和 `"btc_overlap_loads": true`，可以提前绑定设备页。默认值为 `false`。RTP 的原生回调和已有 C 匹配入口继续使用原流程。
+
+例如，Device 上的状态能从第 16 个 token 继续计算，加上本地 Host 页可恢复到 32，KVCM 再命中一些页后可恢复到 64。第一次匹配持有原始页。远端目录确认、目标 Host 槽全部预留后，同一个编号即可领取长计划，同时得到 16、32 和 64 三个边界各自需要的页。
+
+- vLLM 一次分配并绑定目标。长计划和回退计划共有的位置只占一个目标块。只在回退时需要的检查点或窗口页由适配器单独持有。分配预算不足时可在绑定前选择同一准入的短计划。
+- 绑定后，TPU 可以立即将已有 Host 页搬到 Device，同时 KVCM 继续读远端页。KVCM 确认数据已安全写入 Host 后，TPU 再搬这些新页。调度器只收到一次最终结果。
+- 全部必需页成功时从 64 继续。远端失败时，等本地 32 所需页就绪，改装短块表，从 32 继续。本地搬运也失败时，先验证 16 所需的真实设备页，无法证明时交给已有的重算流程。超时而尚未停止访问的缓冲区继续由搬运任务持有。
+
+[公开 C 接口](include/block_tree_cache.h) · [搬运结算和设备页身份校验](BlockTreeCacheCOverlap.cc) · [vLLM 块表交接](integration/vllm/btc_vllm/cache_integration.py)
 
 ## vLLM 的分层迁移
 
@@ -43,9 +55,9 @@ vLLM 发布新算出的 KV 时，BTC 只在树上登记设备页。每个前缀�
 
 Host 水位按实际的 `HostBlockPool` 计算，共用一个池的各组一起参与。Host 达到 94% 时向 90% 回落。有 KVCM 时，旧页写入远端、提交成功且缓冲区安全后才归还槽位。设备和 Host 之间则要等全部参与 worker 报告成功且缓冲区安全，并重新确认页仍有效，才把树中的位置换到目标层。搬运期间两端同时占用是正常的。直接调用 C 接口的客户端仍可用 `btc_demote(..., remove_device=0)` 显式保留两份。RTP 原有的 Device 发布写 KVCM 路径由其配置决定。
 
-冷请求先查询 KVCM。若要读回 4 页而 Host 只空 1 槽，BTC 会优先为这批读安排 3 个槽的回收。已经在写回的页可以抵扣要新发的工作，真实空槽凑齐后才开始读。请求用到的页在等候期间得到保护。KVCM 到 Host 的读取完成后，调度器绑定具体的设备目标，全部搬运完成才归还 Host。设备目标失效时仍可从 Host 恢复。需求超过池容量时按所需缓存组共同允许的边界缩短前缀。
+冷请求先查询 KVCM。若要读回 4 页而 Host 只空 1 槽，BTC 会优先为这批读安排 3 个槽的回收。已经在写回的页可以抵扣要新发的工作，真实空槽凑齐后才开始读。默认配置等待读完再绑定设备目标；启用并行回载时，调度器在 Host 槽预留完成后就可以绑定。搬运任务会持有用到的页，直到相应缓冲区可以安全归还。设备目标失效时仍可从 Host 恢复。需求超过池容量时按所需缓存组共同允许的边界缩短前缀。
 
-调度端使用 C ABI 2 和 `block-tree-cache` 2.1.0。vLLM 通过 `tiered_eviction=True` 启用两层水位，并调用 `btc_balance_device` 提交设备池快照。ABI 1 调用方需要随绑定一起升级。逐 rank worker 接口仍为版本 1。
+调度端使用 C ABI 2 和 `block-tree-cache` 2.2.0，对应的 TPU 适配包为 `btc-tpu-transfer` 0.7.0。vLLM 通过 `tiered_eviction=True` 启用两层水位，并调用 `btc_balance_device` 提交设备池快照。ABI 1 调用方需要随绑定一起升级。逐 rank worker 接口仍为版本 1。
 
 ## Host 槽位与 KV 数据
 

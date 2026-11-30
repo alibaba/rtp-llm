@@ -199,6 +199,7 @@ public:
                                              std::shared_ptr<StorageBackend> storage_backend = nullptr,
                                              StorageRequest                  storage_request = {});
     bool                              registerContext(const std::shared_ptr<LoadAsyncContext>& context);
+    bool                              forgetPendingContext(uint64_t context_id);
     bool                              commit(uint64_t context_id);
     bool                              abort(LoadAsyncContext& context) noexcept;
     void                              shutdown();

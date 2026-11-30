@@ -100,6 +100,9 @@ class BtcScheduler:
         if "btc_v6d" in extra or "btc_tree_library" in extra:
             raise ValueError("Use btc_pace and the standalone block-tree-cache wheel")
         self.remote_config = extra.get("btc_pace")
+        self._overlap_loads = extra.get("btc_overlap_loads", False)
+        if type(self._overlap_loads) is not bool or self._overlap_loads and self.remote_config is None:
+            raise ValueError("btc_overlap_loads must be a boolean and requires btc_pace when enabled")
         self._model_identity = (
             config.model_config.model,
             config.cache_config.cache_dtype,
@@ -262,6 +265,10 @@ class BtcScheduler:
         self._holds[slot] = page
         return page
 
+    def device_block(self, page: Page):
+        assert self._holds.get(page.slot) == page, "BTC matched a stale device hold"
+        return self.pool.blocks[page.slot]
+
     def _release(self, page: Page, *, evict_hash: bool = False) -> None:
         assert self._holds.pop(page.slot) == page, "BTC released a stale device hold"
         self._load_keys.pop(page.hold, None)
@@ -366,7 +373,7 @@ class BtcScheduler:
                 self._requests[rid] = request_id
                 self._request_names[request_id] = rid
                 admission = self._admissions[rid] = _Admission(keys, limits)
-                admission.plan = self.native.match(request_id, keys, limits)
+                admission.plan = self.native.match(request_id, keys, limits, overlap_loads=self._overlap_loads)
             elif admission.plan is None:
                 admission.plan = self.native.poll_match(self._requests[rid])
         except Error as error:
@@ -382,19 +389,46 @@ class BtcScheduler:
             return empty, 0
         if admission.blocks is None:
             try:
-                admission.blocks = self._project_admission(request, plan)
-                admission.selected_slots = frozenset(
-                    block.block_id for row in admission.blocks.blocks for block in row if not block.is_null
-                )
+                self._set_projection(request, admission, plan)
             except BaseException:
                 self.abandon_admission(rid)
                 raise
         return admission.blocks, plan.ready_tokens
 
-    def _project_admission(self, request: Request, plan: Plan) -> BtcCacheBlocks:
+    def _set_projection(
+        self, request: Request, admission: _Admission, plan: Plan, *, report: bool = True,
+    ) -> BtcCacheBlocks:
+        blocks = self._project_admission(request, plan, report=report)
+        pages = plan.pages
+        if plan.split_load:
+            pages = (*pages, *plan.host_pages, *plan.ready_pages)
+        admission.selected_slots = frozenset(
+            page.slot for entry in pages if entry.state != PageState.LOAD for page in entry.pages
+        )
+        admission.blocks = blocks
+        return blocks
+
+    def local_plan(self, request: Request, plan: Plan) -> BtcCacheBlocks | None:
+        admission = self._admissions[request.request_id]
+        assert admission.plan is plan, "BTC cannot shorten another admission"
+        try:
+            local = self.native.local_plan(plan)
+        except Error as error:
+            if error.status is Status.RETRY:
+                return None
+            raise
+        plan.close()
+        admission.plan = local
+        try:
+            return self._set_projection(request, admission, local, report=False)
+        except BaseException:
+            self.abandon_admission(request.request_id, local)
+            raise
+
+    def _project_admission(self, request: Request, plan: Plan, *, report: bool) -> BtcCacheBlocks:
         device = plan.ready_tokens
         if (
-            device and self.pool.enable_kv_cache_events
+            report and device and self.pool.enable_kv_cache_events
             and request.sampling_params is not None
             and request.kv_cache_report_mode == "full"
         ):
@@ -417,8 +451,7 @@ class BtcScheduler:
                 loads[group].append(pos)
                 continue
             (page,) = entry.pages
-            assert self._holds.get(page.slot) == page, "BTC matched a stale device hold"
-            rows[group][pos] = self.pool.blocks[page.slot]
+            rows[group][pos] = self.device_block(page)
             if entry.state == PageState.JOIN:
                 joins[group].append(pos)
         return BtcCacheBlocks(
@@ -454,6 +487,9 @@ class BtcScheduler:
                 position = entry.position
                 block = rows[position.group][self._row(position)]
                 bindings.append(Binding(position, (self._hold(block.block_id),)))
+            if plan.split_load:
+                for position, block in self.cache.extra_load_targets(rid):
+                    bindings.append(Binding(position, (self._hold(block.block_id),)))
             status = self.native.bind(plan, bindings)
         except BaseException:
             for binding in bindings:
@@ -480,6 +516,14 @@ class BtcScheduler:
         if request_id is not None:
             self._deferred.discard(request_id)
 
+    def finish_waiting_load(self, request: Request) -> bool:
+        if self.cache.finish_split(request):
+            return True
+        rid = request.request_id
+        self._bypass.add(rid)
+        self._cancel_native_request(rid)
+        return False
+
     def _complete_release(self, work: Work, *, evict_hash: bool = False) -> None:
         for item in work.pages:
             for page in item.source:
@@ -504,8 +548,11 @@ class BtcScheduler:
             if rid is None:
                 continue
             if event.kind is EventKind.READY:
+                if self.cache.note_ready(rid, event.tokens) and event.tokens == 0:
+                    self._bypass.add(rid)
                 self._finished.add(rid)
             elif event.kind is EventKind.RECOMPUTE:
+                self.cache.abort_split(rid)
                 self._bypass.add(rid)
                 self._failed.add(rid)
         if batch.events:
@@ -624,8 +671,11 @@ class BtcScheduler:
                 admission.plan.close()
 
     def finish_request(self, rid: str) -> None:
-        self.abandon_admission(rid)
-        self._cancel_native_request(rid)
+        try:
+            self.abandon_admission(rid)
+            self._cancel_native_request(rid)
+        finally:
+            self.cache.abort_split(rid)
         self._bypass.discard(rid)
         self._finished.discard(rid)
         self._failed.discard(rid)
@@ -641,7 +691,7 @@ class BtcScheduler:
             self._advance()
 
     def reset(self) -> bool:
-        if self._holds or self.busy():
+        if self._holds or self.busy() or self.cache.has_split_loads():
             return False
         for rid in tuple(self._admissions):
             self.abandon_admission(rid)
@@ -672,6 +722,7 @@ class BtcScheduler:
             return
         for rid in tuple(self._admissions):
             self.abandon_admission(rid)
+        self.cache.abort_all_splits()
         self.native.drain()
         # The executor can stop workers by signal on failure. Accepted DMA
         # needs its own rank receipt even after executor shutdown returns.

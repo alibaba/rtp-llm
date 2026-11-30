@@ -33,6 +33,21 @@ public:
         return status;
     }
 
+    btc_status matchOverlap(uint64_t request, btc_keys keys, const btc_limits& limits,
+                            uint64_t max_load_tokens, Plan& result) const {
+        btc_plan* plan = nullptr;
+        const auto status = btc_match_overlap(handle_, request, keys, &limits, max_load_tokens, &plan);
+        result.reset(plan);
+        return status;
+    }
+
+    btc_status useLocal(const Plan& original, Plan& result) const {
+        btc_plan* plan = nullptr;
+        const auto status = btc_plan_use_local(handle_, original.get(), &plan);
+        result.reset(plan);
+        return status;
+    }
+
     btc_status pollMatch(uint64_t request, Plan& result) const {
         btc_plan* plan = nullptr;
         const auto status = btc_poll_match(handle_, request, &plan);

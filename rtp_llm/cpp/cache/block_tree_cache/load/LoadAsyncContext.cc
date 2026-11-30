@@ -643,6 +643,15 @@ bool LoadContextCoordinator::registerContext(const std::shared_ptr<LoadAsyncCont
     return accepting_ && pending_contexts_.emplace(context->contextId(), context).second;
 }
 
+bool LoadContextCoordinator::forgetPendingContext(uint64_t context_id) {
+    std::lock_guard lock(mutex_);
+    const bool removed = pending_contexts_.erase(context_id) != 0;
+    if (removed && pending_contexts_.empty()) {
+        cv_.notify_all();
+    }
+    return removed;
+}
+
 bool LoadContextCoordinator::beginActiveCallback() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!accepting_) {

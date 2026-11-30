@@ -249,6 +249,29 @@ std::optional<BlockTreeMatchResult> BlockTreeCache::completeHostAdmission(
     return result;
 }
 
+std::optional<StagedHostAdmission> BlockTreeCache::stageHostAdmission(
+    const std::shared_ptr<LocalMatchAdmission>& admission, const std::shared_ptr<HostPrefetchPreview>& preview) {
+    if (!admission || !preview) {
+        throw std::invalid_argument("Missing staged Host admission");
+    }
+    std::optional<StagedHostAdmission> result;
+    {
+        CacheLockGuard lock(mutex_, *metrics_reporter_, "stage_host_admission");
+        result = loader_.stageHostAdmissionLocked(*admission, preview);
+    }
+    if (result) {
+        metrics_reporter_->reportCacheReuseTimeMetrics(result->local.reuse_time_metrics);
+    }
+    return result;
+}
+
+std::shared_ptr<LoadAsyncContext> BlockTreeCache::prepareStagedRemoteLoad(
+    const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
+    std::optional<int64_t> request_id) {
+    CacheLockGuard lock(mutex_, *metrics_reporter_, "prepare_staged_remote_load");
+    return loader_.prepareStagedRemoteLoadLocked(preview, confirmed, request_id);
+}
+
 bool BlockTreeCache::prefetchRemote(const BlockTreeKeys& cache_keys,
                                     size_t locally_matched_rows,
                                     const std::function<bool(size_t)>& valid_prefix,
@@ -257,7 +280,8 @@ bool BlockTreeCache::prefetchRemote(const BlockTreeKeys& cache_keys,
                                     std::optional<int64_t> request_id,
                                     std::function<bool()> still_needed,
                                     std::function<void(bool)> notice,
-                                    BlockTreeLoader::RemotePrefetchDone on_ready) {
+                                    BlockTreeLoader::RemotePrefetchDone on_ready,
+                                    BlockTreeLoader::RemotePrefetchPreview on_preview) {
     if (stopping_.load() || !config_.enable_host_cache || !config_.enable_remote_cache) {
         return false;
     }
@@ -270,7 +294,7 @@ bool BlockTreeCache::prefetchRemote(const BlockTreeKeys& cache_keys,
             size_t unused = 0;
             const auto write = storer_.storeLocked(keys, resources, Tier::HOST, false, unused, {}, 0, 0);
             BTC_CHECK(!write);
-        }, std::move(still_needed), std::move(notice), std::move(on_ready));
+        }, std::move(still_needed), std::move(notice), std::move(on_ready), std::move(on_preview));
 }
 
 void BlockTreeCache::advanceRemotePrefetch() {
