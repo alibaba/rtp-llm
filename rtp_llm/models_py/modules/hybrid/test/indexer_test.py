@@ -215,6 +215,7 @@ class IndexerTest(TestCase):
         """Set up test environment."""
         if not torch.cuda.is_available():
             raise SkipTest("CUDA is not available")
+        self.addCleanup(torch.set_default_device, torch.get_default_device())
         torch.set_default_device(device)
         set_seed(42)
 
@@ -327,6 +328,7 @@ class IndexerTest(TestCase):
             )
             attn_inputs.cu_seqlens_device = cu_seqlens
             attn_inputs.cu_kv_seqlens_device = cu_seqlens
+            attn_inputs.context_total_kv_length = batch_size * seq_len
 
             # Create kv_cache_block_id
             page_size = 64
