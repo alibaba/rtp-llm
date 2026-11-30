@@ -277,6 +277,73 @@ class SharedExpertOverlapTest(unittest.TestCase):
                 )
                 graph.reset()
 
+    def test_tp_fp8_overlap_and_gate_fusion_support_qwen4_dense_mlp_and_bf16_gate(self):
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.deepgemm_masked_executor_v2 import (
+            DeepGemmMaskedExecutorV2,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
+            PureTpRouterFp8PerBlock,
+        )
+        from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+            CudaF16Linear,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import Qwen4DenseMLP
+        from rtp_llm.models_py.modules.qwen4_exp.moe import shared_overlap
+
+        layer = Qwen4MoeLayer.__new__(Qwen4MoeLayer)
+        torch.nn.Module.__init__(layer)
+        layer._sm90_mega_moe = None
+        layer._fuse_ep_shared_gate = True
+        layer.parallelism_config = SimpleNamespace(
+            tp_size=2, ep_size=2, dp_size=1, local_world_size=2
+        )
+        layer.use_ep_shared_allreduce = True
+        layer.use_unified_tp_allreduce = False
+        layer.config = SimpleNamespace(
+            eplb_config=SimpleNamespace(enable_eplb=lambda: False)
+        )
+        layer.fake_balance_expert = None
+        router = PureTpRouterFp8PerBlock.__new__(PureTpRouterFp8PerBlock)
+        router.supports_skip_tp_allreduce = True
+        executor = DeepGemmMaskedExecutorV2.__new__(DeepGemmMaskedExecutorV2)
+        layer.fused_moe = SimpleNamespace(router=router, fused_experts=executor)
+
+        shared = Qwen4DenseMLP.__new__(Qwen4DenseMLP)
+        torch.nn.Module.__init__(shared)
+        shared.up_proj = Fp8Linear(
+            torch.zeros(640, 2560, device="cuda", dtype=torch.float8_e4m3fn),
+            torch.tensor([0.05], device="cuda"),
+        )
+        shared.down_proj = Fp8Linear(
+            torch.zeros(2560, 320, device="cuda", dtype=torch.float8_e4m3fn),
+            torch.tensor([0.05], device="cuda"),
+        )
+        layer.shared_expert = shared
+        gate_w = torch.randn(2560, 1, device="cuda", dtype=torch.bfloat16) * 0.1
+        layer.shared_expert_gate = CudaF16Linear(gate_w)
+
+        with (
+            patch.object(
+                shared_overlap, "cached_device_capability", return_value=(9, 0)
+            ),
+            patch(
+                "rtp_llm.models_py.modules.qwen4_exp.moe.moe_tp_reduce.prepare_moe_communicator",
+                return_value=None,
+            ),
+        ):
+            self.assertTrue(layer._prepare_tp_fp8_shared_overlap())
+
+        x = torch.randn(4, 2560, device="cuda", dtype=torch.bfloat16)
+        shared_out = torch.randn(4, 2560, device="cuda", dtype=torch.bfloat16)
+        sentinel = torch.empty_like(shared_out)
+        with patch.object(
+            shared_overlap, "try_linear_shared_sigmoid_mul", return_value=sentinel
+        ) as fused_linear:
+            got = layer._gate_shared_expert_output(x, shared_out)
+            self.assertIs(got, sentinel)
+            fused_linear.assert_called_once()
+            self.assertIs(fused_linear.call_args[0][1], layer.shared_expert_gate.weight)
+
 
 if __name__ == "__main__":
     unittest.main()

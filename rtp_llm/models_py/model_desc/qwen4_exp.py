@@ -1094,7 +1094,11 @@ class Qwen4ExpModel(Qwen35Model):
             py_hw_kernel_config,
         )
         head_weight = weights.global_weights.get(W.lm_head)
-        head_scale = weights.global_weights.get(W.lm_head + FP8_STORAGE_SCALE_SUFFIX)
+        head_scale = weights.global_weights.get(W.lm_head_s)
+        if head_scale is None:
+            head_scale = weights.global_weights.get(
+                W.lm_head + FP8_STORAGE_SCALE_SUFFIX
+            )
         if (
             head_weight is not None
             and head_weight.dtype == torch.float8_e4m3fn
@@ -1186,6 +1190,7 @@ class Qwen4ExpModel(Qwen35Model):
             config, parallelism_config
         )
         from rtp_llm.models_py.modules.qwen4_exp.tp_reduce import (
+            install_ple_all_reduce,
             install_target_graph_all_reduce,
             prepare_target_reduce,
         )
@@ -1201,6 +1206,12 @@ class Qwen4ExpModel(Qwen35Model):
                     fp8_gdn_decode=getattr(
                         layer.self_attn, "use_sm90_gdn_fp8_decode", False
                     ),
+                    hopper_communicator=hopper_communicator,
+                )
+        if hopper_communicator is not None:
+            for ple in self.ple_layers.values():
+                install_ple_all_reduce(
+                    ple.ple_embedding,
                     hopper_communicator=hopper_communicator,
                 )
 

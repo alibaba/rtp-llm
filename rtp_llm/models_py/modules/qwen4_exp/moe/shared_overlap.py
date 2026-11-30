@@ -42,6 +42,43 @@ def _shared_stream_for_device(device_index: int):
     return torch.cuda.Stream(device=torch.device("cuda", device_index))
 
 
+def _is_qualified_shared_expert_gate(gate_proj, device: torch.device) -> bool:
+    from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+        CudaF16Linear,
+    )
+
+    if type(gate_proj) is Fp8Linear:
+        return (
+            tuple(gate_proj.weight.shape) == (1, 2560)
+            and gate_proj.weight.device == device
+        )
+    if type(gate_proj) is CudaF16Linear:
+        return (
+            gate_proj.bias is None
+            and gate_proj.weight.dtype == torch.bfloat16
+            and tuple(gate_proj.weight.shape) == (1, 2560)
+            and gate_proj.weight.device == device
+        )
+    return False
+
+
+def _shared_expert_gate_bf16_weight(gate_proj):
+    weight = getattr(gate_proj, "compute_weight", None)
+    if weight is not None:
+        return weight
+    from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import (
+        CudaF16Linear,
+    )
+
+    if (
+        type(gate_proj) is CudaF16Linear
+        and gate_proj.weight.dtype == torch.bfloat16
+        and tuple(gate_proj.weight.shape) == (1, 2560)
+    ):
+        return gate_proj.weight
+    return None
+
+
 class Qwen4MoeLayer(GenericMoeLayer):
     _shared_mlp_cls = Qwen4DenseMLP
 
@@ -133,9 +170,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
         from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.pure_tp_router import (
             PureTpRouterNvfp4Cutlass,
         )
-        from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import (
-            Qwen4DenseMLP as DenseMLP,
-        )
+        from rtp_llm.models_py.modules.hybrid.dense_mlp import DenseMLP
 
         pc = self.parallelism_config
         role = str(getattr(pc, "role_type", "PDFUSION")).rsplit(".", 1)[-1]
@@ -150,17 +185,18 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and not self.use_ep_shared_allreduce
             and not self.use_unified_tp_allreduce
             and not self.config.eplb_config.enable_eplb()
-            and type(shared) is DenseMLP
+            and type(shared) in (DenseMLP, Qwen4DenseMLP)
             and type(self.fused_moe) is FusedMoe
             and type(self.fused_moe.router) is PureTpRouterNvfp4Cutlass
             and type(self.fused_moe.fused_experts) is CutlassNvfp4Executor
             and type(shared.up_proj) is Fp8Linear
             and type(shared.down_proj) is Fp8Linear
-            and type(self.shared_expert_gate) is Fp8Linear
             and tuple(shared.up_proj.weight.shape) == (1280, 2560)
             and tuple(shared.down_proj.weight.shape) == (2560, 640)
-            and tuple(self.shared_expert_gate.weight.shape) == (1, 2560)
             and shared.up_proj.weight.is_cuda
+            and _is_qualified_shared_expert_gate(
+                self.shared_expert_gate, shared.up_proj.weight.device
+            )
             and torch.version.hip is None
             and cached_device_capability(shared.up_proj.weight.device) == (12, 0)
         ):
@@ -212,17 +248,18 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and not self.use_unified_tp_allreduce
             and not self.config.eplb_config.enable_eplb()
             and self.fake_balance_expert is None
-            and type(shared) is DenseMLP
+            and type(shared) in (DenseMLP, Qwen4DenseMLP)
             and type(self.fused_moe.router) is PureTpRouterFp8PerBlock
             and self.fused_moe.router.supports_skip_tp_allreduce
             and type(self.fused_moe.fused_experts) is DeepGemmMaskedExecutorV2
             and type(shared.up_proj) is Fp8Linear
             and type(shared.down_proj) is Fp8Linear
-            and type(self.shared_expert_gate) is Fp8Linear
             and tuple(shared.up_proj.weight.shape) == (640, 2560)
             and tuple(shared.down_proj.weight.shape) == (2560, 320)
-            and tuple(self.shared_expert_gate.weight.shape) == (1, 2560)
             and shared.up_proj.weight.is_cuda
+            and _is_qualified_shared_expert_gate(
+                self.shared_expert_gate, shared.up_proj.weight.device
+            )
             and torch.version.hip is None
             and cached_device_capability(shared.up_proj.weight.device) == (9, 0)
         ):
@@ -269,15 +306,16 @@ class Qwen4MoeLayer(GenericMoeLayer):
             and self.use_ep_shared_allreduce
             and not self.use_unified_tp_allreduce
             and not self.config.eplb_config.enable_eplb()
-            and type(shared) is DenseMLP
+            and type(shared) in (DenseMLP, Qwen4DenseMLP)
             and type(self.fused_moe) is FusedMoe
             and type(self.fused_moe.router) is DeepEpLowLatencyRouter
             and type(self.fused_moe.fused_experts) is DeepGemmMaskedExecutor
             and type(shared.up_proj) is Fp8Linear
             and type(shared.down_proj) is Fp8Linear
-            and type(self.shared_expert_gate) is Fp8Linear
-            and tuple(self.shared_expert_gate.weight.shape) == (1, 2560)
             and shared.up_proj.weight.is_cuda
+            and _is_qualified_shared_expert_gate(
+                self.shared_expert_gate, shared.up_proj.weight.device
+            )
             and torch.version.hip is None
             and cached_device_capability(shared.up_proj.weight.device) == (9, 0)
         ):
@@ -425,9 +463,10 @@ class Qwen4MoeLayer(GenericMoeLayer):
                 return out
             return gated
         gate_proj = self.shared_expert_gate
+        gate_weight = _shared_expert_gate_bf16_weight(gate_proj)
         if (
             getattr(gate_proj, "bias", None) is None
-            and getattr(gate_proj, "compute_weight", None) is not None
+            and gate_weight is not None
             and not (
                 "forward" in gate_proj.__dict__
                 or gate_proj._forward_pre_hooks
@@ -438,7 +477,7 @@ class Qwen4MoeLayer(GenericMoeLayer):
         ):
             fused_linear = try_linear_shared_sigmoid_mul(
                 hidden_states,
-                gate_proj.compute_weight,
+                gate_weight,
                 shared_expert_output,
                 out=out,
             )

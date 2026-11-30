@@ -403,13 +403,24 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         return self._reduce_rows(self._gather_local(ngram_ids))
 
     def _reduce_rows(self, out: torch.Tensor) -> torch.Tensor:
+        out = out.flatten(-2)
         if self.distributed_reduce:
             # Keep the correctness-only single-rank module importable without
             # loading the distributed runtime; production TP reaches this path.
             from rtp_llm.models_py.distributed.collective_torch import Group, all_reduce
 
-            out = all_reduce(out, group=Group.TP)
-        return out.flatten(-2)
+            reduce = getattr(self, "tp_all_reduce", None)
+            if reduce is not None:
+                if out.ndim > 2 and out.is_contiguous():
+                    orig_shape = out.shape
+                    out = reduce(
+                        out.reshape(-1, orig_shape[-1]), group=Group.TP
+                    ).reshape(orig_shape)
+                else:
+                    out = reduce(out, group=Group.TP)
+            else:
+                out = all_reduce(out, group=Group.TP)
+        return out
 
     def forward(self, token_history: torch.Tensor, seq_len: int) -> torch.Tensor:
         if self._graph_gather_required and self.shards[0].device.type == "cpu":

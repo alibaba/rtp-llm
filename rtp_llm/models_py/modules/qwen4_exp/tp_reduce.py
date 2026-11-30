@@ -137,10 +137,16 @@ def prepare_target_reduce(config, parallelism):
         return None
 
 
-def all_reduce_target_graph(tensor, group, *, inplace=True, hopper_communicator=None):
-    deferred = try_defer_sublayer_tp2(tensor, group)
-    if deferred is not None:
-        return deferred
+def install_ple_all_reduce(ple_embedding, *, hopper_communicator=None):
+    """Route PLE TP reduction through the model-owned Hopper communicator."""
+    if hopper_communicator is None:
+        return
+    ple_embedding.tp_all_reduce = partial(
+        all_reduce_standalone, hopper_communicator=hopper_communicator
+    )
+
+
+def all_reduce_standalone(tensor, group, *, inplace=True, hopper_communicator=None):
     with record_function_range("qwen4.tp_all_reduce"):
         if tensor.is_cuda and group == collective_torch.Group.TP:
             if hopper_communicator is not None and hopper_communicator.should_use(tensor):
@@ -155,3 +161,12 @@ def all_reduce_target_graph(tensor, group, *, inplace=True, hopper_communicator=
         if inplace is None:
             return collective_torch.all_reduce(tensor, group, inplace=None)
         return collective_torch.all_reduce(tensor, group)
+
+
+def all_reduce_target_graph(tensor, group, *, inplace=True, hopper_communicator=None):
+    deferred = try_defer_sublayer_tp2(tensor, group)
+    if deferred is not None:
+        return deferred
+    return all_reduce_standalone(
+        tensor, group, inplace=inplace, hopper_communicator=hopper_communicator
+    )

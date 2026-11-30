@@ -267,6 +267,43 @@ class TpRegisteredInputTest(unittest.TestCase):
                     source, group=tp_reduce.collective_torch.Group.TP
                 )
 
+    def test_ple_standalone_all_reduce_uses_hopper_communicator_without_defer(self):
+        from rtp_llm.models_py.modules.qwen4_exp.ple.ple import Qwen4ExpNGramEmbedding
+
+        group = tp_reduce.collective_torch.Group.TP
+        comm = SimpleNamespace(
+            should_use=MagicMock(return_value=True),
+            all_reduce_into=MagicMock(side_effect=lambda src, dst: dst),
+        )
+        embedding = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
+        embedding.distributed_reduce = True
+        tp_reduce.install_ple_all_reduce(embedding, hopper_communicator=comm)
+
+        tensor = MagicMock()
+        flat_3d = MagicMock()
+        flat_3d.ndim = 3
+        flat_3d.shape = (4, 2, 2560)
+        flat_3d.is_contiguous.return_value = True
+        flat_2d = SimpleNamespace(is_cuda=True)
+        restored = object()
+        flat_3d.reshape.return_value = flat_2d
+        reduced_2d = MagicMock()
+        reduced_2d.reshape.return_value = restored
+        comm.all_reduce_into.side_effect = lambda src, dst: reduced_2d
+        tensor.flatten.return_value = flat_3d
+
+        with patch.object(tp_reduce, "try_defer_sublayer_tp2") as defer:
+            result = embedding._reduce_rows(tensor)
+
+        self.assertIs(result, restored)
+        defer.assert_not_called()
+        tensor.flatten.assert_called_once_with(-2)
+        flat_3d.reshape.assert_called_once_with(-1, 2560)
+        comm.should_use.assert_called_once_with(flat_2d)
+        comm.all_reduce_into.assert_called_once_with(flat_2d, flat_2d)
+        reduced_2d.reshape.assert_called_once_with((4, 2, 2560))
+        self.assertEqual(group, tp_reduce.collective_torch.Group.TP)
+
 
 if __name__ == "__main__":
     unittest.main()

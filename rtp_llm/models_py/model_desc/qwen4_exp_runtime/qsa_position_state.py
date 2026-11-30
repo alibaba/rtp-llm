@@ -120,7 +120,7 @@ class QSAPositionState:
             and ratio == 4
             and self.pool.is_cuda
             and torch.version.hip is None
-            and torch.cuda.get_device_capability(device) == (12, 0)
+            and torch.cuda.get_device_capability(device) in ((9, 0), (12, 0))
         ):
             from rtp_llm.models_py.kernels.cuda.qsa.position_state import (
                 position_geometry,
@@ -228,7 +228,7 @@ class QSAPositionState:
             self.is_graph
             and self.pool.is_cuda
             and torch.version.hip is None
-            and torch.cuda.get_device_capability(self.pool.device) == (12, 0)
+            and torch.cuda.get_device_capability(self.pool.device) in ((9, 0), (12, 0))
             and dtype == torch.bfloat16
             and g.positions.shape[0] > 0
             and self.pool.is_contiguous()
