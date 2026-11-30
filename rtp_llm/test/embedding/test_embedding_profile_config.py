@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from rtp_llm.embedding.embedding_endpoint import EmbeddingEndpoint
 
@@ -14,6 +14,69 @@ class TestEmbeddingEndpointLifecycle(unittest.IsolatedAsyncioTestCase):
         await endpoint.close()
 
         channel_pool.close.assert_awaited_once()
+
+    def test_init_sets_bounded_reconnect_backoff_defaults(self):
+        model_config = MagicMock()
+        tokenizer = MagicMock()
+        grpc_config = MagicMock()
+        grpc_config.get_client_config.return_value = {}
+        server_config = MagicMock(embedding_rpc_server_port=13109)
+
+        with (
+            patch("rtp_llm.embedding.embedding_endpoint.create_custom_module"),
+            patch(
+                "rtp_llm.embedding.embedding_endpoint.HostServiceArgs.create_from_env"
+            ),
+            patch("rtp_llm.embedding.embedding_endpoint.HostService"),
+            patch(
+                "rtp_llm.embedding.embedding_endpoint.GrpcHostChannelPool"
+            ) as mock_pool_cls,
+        ):
+            endpoint = EmbeddingEndpoint(
+                model_config, grpc_config, server_config, tokenizer
+            )
+
+        expected = [
+            ("grpc.initial_reconnect_backoff_ms", 200),
+            ("grpc.min_reconnect_backoff_ms", 200),
+            ("grpc.max_reconnect_backoff_ms", 1000),
+        ]
+        for opt in expected:
+            self.assertIn(opt, endpoint.options)
+        mock_pool_cls.assert_called_once_with(
+            options=endpoint.options, cleanup_interval=60
+        )
+
+    def test_init_respects_explicit_reconnect_backoff_options(self):
+        model_config = MagicMock()
+        tokenizer = MagicMock()
+        grpc_config = MagicMock()
+        grpc_config.get_client_config.return_value = {
+            "grpc.max_reconnect_backoff_ms": 5000,
+        }
+        server_config = MagicMock(embedding_rpc_server_port=13109)
+
+        with (
+            patch("rtp_llm.embedding.embedding_endpoint.create_custom_module"),
+            patch(
+                "rtp_llm.embedding.embedding_endpoint.HostServiceArgs.create_from_env"
+            ),
+            patch("rtp_llm.embedding.embedding_endpoint.HostService"),
+            patch(
+                "rtp_llm.embedding.embedding_endpoint.GrpcHostChannelPool"
+            ) as mock_pool_cls,
+        ):
+            endpoint = EmbeddingEndpoint(
+                model_config, grpc_config, server_config, tokenizer
+            )
+
+        self.assertIn(("grpc.max_reconnect_backoff_ms", 5000), endpoint.options)
+        self.assertNotIn(("grpc.max_reconnect_backoff_ms", 1000), endpoint.options)
+        self.assertIn(("grpc.initial_reconnect_backoff_ms", 200), endpoint.options)
+        self.assertIn(("grpc.min_reconnect_backoff_ms", 200), endpoint.options)
+        mock_pool_cls.assert_called_once_with(
+            options=endpoint.options, cleanup_interval=60
+        )
 
 
 class TestExtractProfileConfig(unittest.TestCase):

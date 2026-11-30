@@ -66,6 +66,14 @@ class EmbeddingEndpoint(object):
         if client_config is not None:
             for key, value in client_config.items():
                 self.options.append((key, value))
+        existing_option_keys = {key for key, _ in self.options}
+        for key, default_value in (
+            ("grpc.initial_reconnect_backoff_ms", 200),
+            ("grpc.min_reconnect_backoff_ms", 200),
+            ("grpc.max_reconnect_backoff_ms", 1000),
+        ):
+            if key not in existing_option_keys:
+                self.options.append((key, default_value))
         host_args = HostServiceArgs.create_from_env()
         self.host_service = HostService(host_args)
         logging.info(f"embedding endpoint grpc options: {self.options}")
