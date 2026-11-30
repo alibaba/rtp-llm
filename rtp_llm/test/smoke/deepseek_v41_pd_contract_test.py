@@ -9,7 +9,11 @@ from pathlib import Path
 
 from rtp_llm.server.host_service import EndPoint, GroupEndPoint, ServiceRoute
 from rtp_llm.test.smoke import deepseek_v41_contract_test as contract
-from rtp_llm.test.smoke.cache_timing_checks import check_pd_cache_timing_stream
+from rtp_llm.test.smoke.cache_timing_checks import (
+    check_cache_timing,
+    check_pd_cache_timing_stream,
+    check_prefill_batch,
+)
 from rtp_llm.test.utils.device_resource import get_gpu_ids
 from rtp_llm.test.utils.maga_server_manager import MagaServerManager
 
@@ -158,7 +162,6 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
             "prompt": self.short_prompt,
             "yield_generator": True,
             "generate_config": {
-                "aux_info": True,
                 "can_use_pd_separation": True,
                 "reuse_cache": False,
                 "min_new_tokens": 8,
@@ -166,18 +169,24 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
                 "top_k": 1,
             },
         }
-        response = self.session.post(
-            f"http://127.0.0.1:{self.server.port}/", json=query, timeout=600
-        )
-        (self.output_dir / "cache_timing.sse").write_text(response.text)
-        response.raise_for_status()
-        frames = []
-        for line in response.text.splitlines():
-            if line.startswith("data:"):
-                data = line[5:].strip()
-                if data.lower() == "[done]":
-                    break
-                frames.append(json.loads(data))
+
+        def collect_frames(artifact):
+            response = self.session.post(
+                f"http://127.0.0.1:{self.server.port}/", json=query, timeout=600
+            )
+            (self.output_dir / artifact).write_text(response.text)
+            response.raise_for_status()
+            frames = []
+            for line in response.text.splitlines():
+                if line.startswith("data:"):
+                    data = line[5:].strip()
+                    if data.lower() == "[done]":
+                        break
+                    frames.append(json.loads(data))
+            return frames
+
+        # Omitting aux_info exercises the existing full-response default.
+        frames = collect_frames("cache_timing.sse")
         check_pd_cache_timing_stream(frames)
         prefill = frames[0]["aux_info"]
         self.assertEqual(prefill["prefill_batch"]["batch_size"], 1)
@@ -204,6 +213,32 @@ class DeepSeekV41PDContractTest(contract.DeepSeekV41ContractTest):
         self.assertLessEqual(
             set(required_roles), {addr["role"] for addr in aux["role_addrs"]}
         )
+
+        query["generate_config"]["aux_info"] = False
+        basic = collect_frames("basic_aux_info.sse")
+        self.assertGreaterEqual(len(basic), 2)
+        self.assertTrue(basic[-1]["finished"])
+        previous_len = 0
+        for i, frame in enumerate(basic):
+            row = frame["aux_info"]
+            fields = {
+                "input_len",
+                "output_len",
+                "step_output_len",
+                "reuse_len",
+                "cache_timing",
+            }
+            if i == 0:
+                fields.add("prefill_batch")
+                check_prefill_batch(row, single_request=True)
+            self.assertEqual(set(row), fields)
+            check_cache_timing(row, expect_decode=False)
+            self.assertEqual(row["cache_timing"], basic[0]["aux_info"]["cache_timing"])
+            self.assertEqual(row["input_len"], prefill["input_len"])
+            self.assertEqual(row["reuse_len"], 0)
+            self.assertEqual(row["output_len"] - previous_len, row["step_output_len"])
+            previous_len = row["output_len"]
+        self.assertEqual(previous_len, query["generate_config"]["max_new_tokens"])
 
 
 if __name__ == "__main__":

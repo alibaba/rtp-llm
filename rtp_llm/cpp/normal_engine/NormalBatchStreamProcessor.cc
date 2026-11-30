@@ -96,8 +96,7 @@ void NormalBatchStreamProcessor::recordPrefillBatch(const StreamGroups&         
         }
     }
     for (const auto& stream : contexts) {
-        if (stream->generateConfig()->aux_info)
-            stream->setPrefillBatchInfo(info);
+        stream->setPrefillBatchInfo(info);
     }
     static const bool enabled = autil::EnvUtil::getEnv("RTP_LLM_PREFILL_GAP_LOG", false);
     if (!enabled)

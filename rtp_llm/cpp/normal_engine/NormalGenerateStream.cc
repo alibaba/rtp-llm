@@ -177,25 +177,24 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             generate_output.prompt_logits = update_info.prompt_logits;
         }
 
-        generate_output.finished = isSubGenerateDoneWithoutLock(i);
+        generate_output.finished           = isSubGenerateDoneWithoutLock(i);
+        generate_output.aux_info.input_len = generate_input_->promptLength();
+        // TODO(xinfei.sxf) 提前结束的query，output len要设置正确
+        generate_output.aux_info.output_len      = seqLength() - generate_input_->inputLength();
+        generate_output.aux_info.step_output_len = output_len;
+        generate_output.aux_info.reuse_len       = initial_reuse_length_;
+        generate_output.aux_info.cache_timing    = streamCacheResource().cacheTiming();
+        generate_output.aux_info.prefill_batch   = prefill_batch_;
         if (generate_input_->generate_config->aux_info) {
-            generate_output.aux_info.iter_count   = iter_count_;
             generate_output.aux_info.cost_time_us = autil::TimeUtility::currentTimeInMicroSeconds() - begin_time_us_;
             generate_output.aux_info.first_token_cost_time_us = complete_token_ids_->firstTokenLatencyUs();
             generate_output.aux_info.wait_time_us             = wait_time_us_;
-            generate_output.aux_info.input_len                = generate_input_->promptLength();
             generate_output.aux_info.prefix_len               = generate_input_->prefix_length;
-            // TODO(xinfei.sxf) 提前结束的query，output len要设置正确
-            generate_output.aux_info.output_len       = seqLength() - generate_input_->inputLength();
-            generate_output.aux_info.step_output_len  = output_len;
-            generate_output.aux_info.reuse_len        = initial_reuse_length_;
             generate_output.aux_info.pd_sep           = queryPdSep();
             generate_output.aux_info.local_reuse_len  = local_reuse_length_;
             generate_output.aux_info.remote_reuse_len = remote_reuse_length_;
             generate_output.aux_info.memory_reuse_len = host_reuse_length_;
             generate_output.aux_info.disk_reuse_len   = disk_reuse_length_;
-            generate_output.aux_info.cache_timing     = streamCacheResource().cacheTiming();
-            generate_output.aux_info.prefill_batch    = prefill_batch_;
 
             generate_output.aux_info.multimodal_lengths = generate_input_->multimodalLengths();
 

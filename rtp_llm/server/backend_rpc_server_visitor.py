@@ -966,7 +966,7 @@ class BackendRPCServerVisitor:
                 "reuse_len": 0,
             }
             role_addrs = input.generate_config.role_addrs or []
-            if role_addrs:
+            if role_addrs and input.generate_config.aux_info:
                 aux_info["role_addrs"] = [
                     role_addr.model_dump(mode="json") for role_addr in role_addrs
                 ]

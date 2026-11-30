@@ -11,8 +11,6 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple, Union
 current_file_path = pathlib.Path(__file__).parent.absolute()
 sys.path.append(str(current_file_path.parent.absolute()))
 
-from dataclasses import asdict
-
 from pydantic import BaseModel
 
 from rtp_llm.config.engine_config import EngineConfig
@@ -31,6 +29,7 @@ from rtp_llm.utils.base_model_datatypes import (
     BatchedTerminalOutputs,
     CustomOutput,
     GenerateResponse,
+    response_aux_info,
 )
 from rtp_llm.utils.complete_response_async_generator import (
     CompleteResponseAsyncGenerator,
@@ -168,12 +167,8 @@ class FrontendWorker:
         for gen_response in responses:
             out = gen_response.generate_outputs.generate_outputs[0]
             generate_texts = gen_response.generate_texts
-            aux_info_dict: Dict[str, Any] = {}
-            if gc.aux_info:
-                aux = out.aux_info
-                if gc.has_num_beams():
-                    aux.beam_responses = generate_texts
-                aux_info_dict = asdict(aux)
+            if gc.aux_info and gc.has_num_beams():
+                out.aux_info.beam_responses = generate_texts
             prompt_logits_dict = (
                 build_prompt_logits_dict(out.prompt_logits)
                 if gc.return_prompt_logits
@@ -183,7 +178,7 @@ class FrontendWorker:
                 PipelineResponse(
                     response=generate_texts[0],
                     finished=out.finished,
-                    aux_info=aux_info_dict,
+                    aux_info=response_aux_info(out.aux_info, full=gc.aux_info),
                     hidden_states=(
                         out.hidden_states.tolist()
                         if gc.return_hidden_states and out.hidden_states is not None
@@ -279,10 +274,9 @@ class FrontendWorker:
     ) -> Dict[str, Any]:
         generate_texts = gen_responses.generate_texts
         finished = gen_responses.generate_outputs.generate_outputs[0].finished
-        if generate_config.aux_info:
-            aux_info = gen_responses.generate_outputs.generate_outputs[0].aux_info
-            if generate_config.has_num_beams():
-                aux_info.beam_responses = generate_texts
+        aux_info = gen_responses.generate_outputs.generate_outputs[0].aux_info
+        if generate_config.aux_info and generate_config.has_num_beams():
+            aux_info.beam_responses = generate_texts
         hidden_states = gen_responses.generate_outputs.generate_outputs[0].hidden_states
         output_ids = gen_responses.generate_outputs.generate_outputs[0].output_ids
         input_ids = gen_responses.generate_outputs.generate_outputs[0].input_ids
@@ -302,7 +296,7 @@ class FrontendWorker:
         response = PipelineResponse(
             response=generate_texts[0],
             finished=finished,
-            aux_info=asdict(aux_info) if generate_config.aux_info else {},
+            aux_info=response_aux_info(aux_info, full=generate_config.aux_info),
             hidden_states=(
                 hidden_states.tolist()
                 if generate_config.return_hidden_states and hidden_states is not None
@@ -356,12 +350,11 @@ class FrontendWorker:
                     )
                     for seq in outputs
                 ]
-            aux_info = []
-            if generate_config.aux_info:
-                aux_info = []
-                for seq in gen_responses.generate_outputs.generate_outputs:
-                    info = asdict(seq.aux_info)
-                    aux_info.append(info)
+            aux_rows = (
+                outputs.aux_info
+                if isinstance(outputs, BatchedTerminalOutputs)
+                else (seq.aux_info for seq in outputs)
+            )
             sequences_pipeline_response = MultiSequencesPipelineResponse(
                 response=generate_texts,
                 finished=isinstance(
@@ -374,7 +367,10 @@ class FrontendWorker:
                         for seq in gen_responses.generate_outputs.generate_outputs
                     ]
                 ),
-                aux_info=aux_info,
+                aux_info=[
+                    response_aux_info(info, full=generate_config.aux_info)
+                    for info in aux_rows
+                ],
                 custom_output=custom_outputs,
             )
             return sequences_pipeline_response

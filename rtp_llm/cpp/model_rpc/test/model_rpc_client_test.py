@@ -83,6 +83,7 @@ from rtp_llm.utils.base_model_datatypes import (
     GenerateOutputs,
     PrefillBatchInfo,
     RequestInfo,
+    response_aux_info,
 )
 from rtp_llm.utils.grpc_util import trans_tensor
 
@@ -266,6 +267,38 @@ class BatchedTerminalOutputTest(TestCase):
         self.assertEqual(rows[0].output_ids.data_ptr(), rows.output_ids.data_ptr())
         with self.assertRaises(IndexError):
             rows[4]
+
+    def test_basic_aux_info_survives_terminal_batch_and_stream_conversion(self):
+        for index in range(4):
+            row = self.pb.flatten_output.aux_info.add()
+            row.input_len = 6
+            row.output_len = index + 1
+            row.step_output_len = 1
+            row.total_reuse_len = 2
+            row.cache_timing.memory_cache_load_us = 8
+            row.prefill_batch.batch_id = 42
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                self.input.generate_config.is_streaming = streaming
+                outputs = trans_output(
+                    self.input, self.pb, StreamState()
+                ).generate_outputs
+                self.assertEqual(
+                    isinstance(outputs, BatchedTerminalOutputs), not streaming
+                )
+                for i, output in enumerate(outputs):
+                    aux = output.aux_info
+                    self.assertEqual(
+                        (
+                            aux.input_len,
+                            aux.output_len,
+                            aux.step_output_len,
+                            aux.reuse_len,
+                        ),
+                        (6, i + 1, 1, 2),
+                    )
+                    self.assertEqual(aux.cache_timing.memory_cache_load_us, 8)
+                    self.assertEqual(aux.prefill_batch.batch_id, 42)
 
     def test_terminal_finished_check_keeps_batch_intact(self):
         result = trans_output(self.input, self.pb, StreamState())
@@ -1532,6 +1565,7 @@ class ModelRpcClientTest(TestCase):
                     output_pb = outputs_pb.flatten_output
                     output_pb.finished.append(True)
                     aux_info = output_pb.aux_info.add()
+                    aux_info.input_len = 2
                     # Omitted fields from older workers retain the false default.
                     if timed_out is not None:
                         aux_info.xgrammar_update_timeout = timed_out
@@ -1547,7 +1581,15 @@ class ModelRpcClientTest(TestCase):
                             actual.xgrammar_update_timeout, bool(timed_out)
                         )
                     else:
-                        self.assertIsNone(actual)
+                        self.assertEqual(
+                            response_aux_info(actual, full=False),
+                            {
+                                "input_len": 2,
+                                "output_len": 0,
+                                "step_output_len": 0,
+                                "reuse_len": 0,
+                            },
+                        )
 
     @unittest.skip("need fix")
     def test_generate_stream(self):

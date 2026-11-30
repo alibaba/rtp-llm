@@ -1468,6 +1468,7 @@ TEST_F(StreamCacheResourceTest, testCacheReuseMetricsKeepBlockAlignedInputLength
 
 TEST_F(StreamCacheResourceTest, testCacheLoadLatencySegmentsCoverMatchToReady) {
     prepareResource(/*reuse_cache=*/true);
+    stream_->generateConfig()->aux_info = false;
     StreamCacheResource& resource             = stream_->streamCacheResource();
     const int64_t        malloc_begin_time_us = currentTimeUs() - 400;
     MallocResult         result{true, 2};

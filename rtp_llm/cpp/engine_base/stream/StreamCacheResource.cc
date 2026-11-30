@@ -288,7 +288,7 @@ void StreamCacheResource::clearCacheReuseState() {
 }
 
 void StreamCacheResource::recordCacheReuseMallocResult(const MallocResult& result) {
-    if (stream_->generateConfig()->aux_info && result.match_cost_time_us > 0) {
+    if (result.match_cost_time_us > 0) {
         cache_timing_.local_cache_match_us += result.match_cost_time_us;
     }
     cache_reuse_metrics_.device_input_length    = result.device_input_length;
@@ -395,17 +395,15 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
         cache_reuse_metrics_.load_wait_latency_us = std::max<int64_t>(load_end_time_us - load_wait_begin_time_us_, 0);
         cache_reuse_metrics_.match_to_ready_latency_us = std::max<int64_t>(load_end_time_us - malloc_begin_time_us_, 0);
         cache_reuse_metrics_.report_match_to_ready_latency = true;
-        if (stream_->generateConfig()->aux_info) {
-            if (load_context) {
-                const auto timing = load_context->loadTiming();
-                cache_timing_.memory_cache_load_us += timing.memory_load_us;
-                cache_timing_.disk_cache_load_us += timing.disk_load_us;
-                cache_timing_.remote_cache_match_us += timing.backend_match_us;
-                cache_timing_.remote_cache_read_us += timing.backend_read_us;
-                cache_timing_.cache_join_wait_us += timing.join_wait_us;
-            }
-            cache_timing_.cache_load_wait_us += cache_reuse_metrics_.load_wait_latency_us;
+        if (load_context) {
+            const auto timing = load_context->loadTiming();
+            cache_timing_.memory_cache_load_us += timing.memory_load_us;
+            cache_timing_.disk_cache_load_us += timing.disk_load_us;
+            cache_timing_.remote_cache_match_us += timing.backend_match_us;
+            cache_timing_.remote_cache_read_us += timing.backend_read_us;
+            cache_timing_.cache_join_wait_us += timing.join_wait_us;
         }
+        cache_timing_.cache_load_wait_us += cache_reuse_metrics_.load_wait_latency_us;
     }
     allocator_load_context_.reset();
 

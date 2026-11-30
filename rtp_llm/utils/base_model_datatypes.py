@@ -1,4 +1,4 @@
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import IntEnum
 from typing import (
     TYPE_CHECKING,
@@ -207,6 +207,24 @@ class AuxInfo:
     prefill_batch: Optional[PrefillBatchInfo] = None
 
 
+def response_aux_info(aux: Optional[AuxInfo], *, full: bool) -> Dict[str, Any]:
+    if aux is None:
+        return {}
+    if full:
+        return asdict(aux)
+    result: Dict[str, Any] = {
+        "input_len": aux.input_len,
+        "output_len": aux.output_len,
+        "step_output_len": aux.step_output_len,
+        "reuse_len": aux.reuse_len,
+    }
+    if aux.cache_timing is not None:
+        result["cache_timing"] = asdict(aux.cache_timing)
+    if aux.prefill_batch is not None:
+        result["prefill_batch"] = asdict(aux.prefill_batch)
+    return result
+
+
 @dataclass
 class GenerateOutput:
     hidden_states: Optional[torch.Tensor] = None
@@ -245,12 +263,13 @@ class BatchedTerminalOutputs(Sequence[GenerateOutput]):
 
     The tensor retains its protobuf bytes through frombuffer's storage owner.
     Published tokens must be treated as read-only. No stream or KV owner is kept.
-    Only the aux-free, token-only beam path uses this representation.
+    Terminal beams share token storage and retain per-row basic diagnostics.
     Integer indexing returns GenerateOutput; slicing materializes a list of rows.
     """
 
     output_ids: torch.Tensor  # [outputs, 1, tokens], same shape as FlattenOutputPB
     input_ids: torch.Tensor
+    aux_info: Sequence[AuxInfo] = ()
 
     def __len__(self) -> int:
         return self.output_ids.shape[0]
@@ -261,6 +280,7 @@ class BatchedTerminalOutputs(Sequence[GenerateOutput]):
         return GenerateOutput(
             output_ids=self.output_ids[index],
             input_ids=self.input_ids,
+            aux_info=self.aux_info[index] if self.aux_info else None,
             finished=True,
         )
 

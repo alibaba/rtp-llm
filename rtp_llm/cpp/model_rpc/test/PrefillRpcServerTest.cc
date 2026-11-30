@@ -1114,6 +1114,7 @@ TEST_F(PrefillRpcServerTest, mergeCacheReuseInfoReportsPrefillReuseForLongContex
 
 enum class DecodeOutputMetadata {
     NoAuxInfo,
+    BasicAuxInfo,
     LegacyAuxInfo,
     CacheTiming
 };
@@ -1127,7 +1128,7 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
         grpc::Status RemoteGenerate(grpc::ServerContext*,
                                     grpc::ServerReaderWriter<GenerateOutputsPB, GenerateRequestPB>* rpc) override {
             GenerateOutputsPB ack;
-            if (metadata_ == DecodeOutputMetadata::CacheTiming) {
+            if (metadata_ == DecodeOutputMetadata::CacheTiming || metadata_ == DecodeOutputMetadata::BasicAuxInfo) {
                 ack.set_start_load_time(2000);
                 ack.set_load_done_time(2300);
             }
@@ -1140,9 +1141,13 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
                 flat->add_finished(token == 12);
                 if (metadata_ != DecodeOutputMetadata::NoAuxInfo) {
                     auto* aux = flat->add_aux_info();
-                    if (metadata_ == DecodeOutputMetadata::CacheTiming) {
+                    if (metadata_ == DecodeOutputMetadata::CacheTiming || metadata_ == DecodeOutputMetadata::BasicAuxInfo) {
                         aux->mutable_cache_timing()->set_memory_cache_load_us(token);
                         aux->mutable_prefill_batch()->set_batch_id(token);
+                        aux->set_input_len(2);
+                        aux->set_output_len(token - 9);
+                        aux->set_step_output_len(1);
+                        aux->set_total_reuse_len(2);
                         aux->set_iter_count(token);
                         aux->set_aux_string("decode");
                     }
@@ -1186,7 +1191,8 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
     context->rpc_context.writer                        = &writer;
     context->generate_input                            = std::make_shared<GenerateInput>();
     context->generate_input->generate_config           = std::make_shared<GenerateConfig>();
-    context->generate_input->generate_config->aux_info     = GetParam() != DecodeOutputMetadata::NoAuxInfo;
+    context->generate_input->generate_config->aux_info =
+        GetParam() == DecodeOutputMetadata::CacheTiming || GetParam() == DecodeOutputMetadata::LegacyAuxInfo;
     context->generate_input->input_ids                 = torch::tensor({1, 2}, torch::kInt32);
     context->generate_input->generate_config->is_streaming = true;
     ModelConfig model;
@@ -1197,7 +1203,8 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
     context->setStream(prefill_stream);
     prefill_stream->reportEvent(StreamEvents::NeedRemoteGenerate);
     prefill_stream->streamCacheResource().cache_timing_.memory_cache_load_us = 91;
-    if (GetParam() == DecodeOutputMetadata::CacheTiming) {
+    prefill_stream->setInitialReuseLength(1);
+    if (GetParam() == DecodeOutputMetadata::CacheTiming || GetParam() == DecodeOutputMetadata::BasicAuxInfo) {
         prefill_stream->prefill_batch_ = PrefillBatchInfo{42, 3, 18, 2, 16, 4.25, 5.25, -1.0};
     }
     auto channel  = grpc::CreateChannel("127.0.0.1:" + std::to_string(port), grpc::InsecureChannelCredentials());
@@ -1210,16 +1217,19 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
     server.pollLocalOutput(*context);
     ASSERT_FALSE(context->hasError());
     ASSERT_EQ(writer.outputs.size(), 1u);
-    if (GetParam() != DecodeOutputMetadata::NoAuxInfo) {
-        ASSERT_EQ(writer.outputs.front().flatten_output().aux_info_size(), 1);
-        const auto& local = writer.outputs.front().flatten_output().aux_info(0);
-        EXPECT_EQ(local.cache_timing().memory_cache_load_us(), 91);
-        EXPECT_EQ(local.pd_cache_load_time_presence_case(), AuxInfoPB::PD_CACHE_LOAD_TIME_PRESENCE_NOT_SET);
-        EXPECT_EQ(local.has_prefill_batch(), GetParam() == DecodeOutputMetadata::CacheTiming);
-        if (local.has_prefill_batch()) {
-            EXPECT_EQ(local.prefill_batch().batch_id(), 42);
-            EXPECT_EQ(local.prefill_batch().batch_size(), 3);
-        }
+    ASSERT_EQ(writer.outputs.front().flatten_output().aux_info_size(), 1);
+    const auto& local = writer.outputs.front().flatten_output().aux_info(0);
+    EXPECT_EQ(local.cache_timing().memory_cache_load_us(), 91);
+    EXPECT_EQ(local.input_len(), 2);
+    EXPECT_EQ(local.output_len(), 1);
+    EXPECT_EQ(local.step_output_len(), 1);
+    EXPECT_EQ(local.total_reuse_len(), 1);
+    EXPECT_EQ(local.pd_cache_load_time_presence_case(), AuxInfoPB::PD_CACHE_LOAD_TIME_PRESENCE_NOT_SET);
+    EXPECT_EQ(local.has_prefill_batch(),
+              GetParam() == DecodeOutputMetadata::CacheTiming || GetParam() == DecodeOutputMetadata::BasicAuxInfo);
+    if (local.has_prefill_batch()) {
+        EXPECT_EQ(local.prefill_batch().batch_id(), 42);
+        EXPECT_EQ(local.prefill_batch().batch_size(), 3);
     }
     writer.outputs.clear();
     server.remoteLoadCacheEnd(*context);
@@ -1248,6 +1258,14 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
             EXPECT_EQ(aux.iter_count(), 11 + i);
             EXPECT_EQ(aux.aux_string(), "decode");
         } else {
+            if (GetParam() == DecodeOutputMetadata::BasicAuxInfo) {
+                EXPECT_EQ(aux.input_len(), 2);
+                EXPECT_EQ(aux.output_len(), 2 + i);
+                EXPECT_EQ(aux.step_output_len(), 1);
+                EXPECT_EQ(aux.total_reuse_len(), 1);
+                EXPECT_EQ(aux.cost_time_us(), 0);
+                EXPECT_TRUE(aux.aux_string().empty());
+            }
             EXPECT_FALSE(aux.has_decode_cache_timing());
             EXPECT_EQ(aux.pd_cache_load_time_presence_case(), AuxInfoPB::PD_CACHE_LOAD_TIME_PRESENCE_NOT_SET);
         }
@@ -1259,6 +1277,7 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
 INSTANTIATE_TEST_SUITE_P(PeerCompatibility,
                          PollRemoteOutputTest,
                          ::testing::Values(DecodeOutputMetadata::NoAuxInfo,
+                                           DecodeOutputMetadata::BasicAuxInfo,
                                            DecodeOutputMetadata::LegacyAuxInfo,
                                            DecodeOutputMetadata::CacheTiming));
 

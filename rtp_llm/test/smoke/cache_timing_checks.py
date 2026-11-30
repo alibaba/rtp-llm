@@ -142,7 +142,13 @@ def check_dash_sc_access_aux_info(log_dir, request_id, *, timeout=10):
                         and record.get("event") == "rpc_completed"
                         and record.get("component_role") == "frontend"
                     ):
-                        _check_decode_aux_info(record.get("aux_info"))
+                        aux = record.get("aux_info")
+                        _check_decode_aux_info(aux)
+                        check_prefill_batch(record)
+                        if record.get("cache_timing") != aux["cache_timing"]:
+                            raise AssertionError(
+                                "rpc_completed.cache_timing differs from the prefill timing"
+                            )
                         return
         if time.monotonic() >= deadline:
             raise AssertionError(f"missing frontend rpc_completed in {log_dir}")

@@ -913,6 +913,17 @@ def _prefill_batch(aux_info) -> Optional[PrefillBatchInfo]:
     )
 
 
+def _basic_aux_fields(aux_info_pb):
+    return dict(
+        input_len=aux_info_pb.input_len,
+        output_len=aux_info_pb.output_len,
+        step_output_len=aux_info_pb.step_output_len,
+        reuse_len=aux_info_pb.total_reuse_len,
+        cache_timing=_cache_timing(aux_info_pb, "cache_timing"),
+        prefill_batch=_prefill_batch(aux_info_pb),
+    )
+
+
 def trans_output(
     input_py: GenerateInput, outputs_pb: GenerateOutputsPB, stream_state: StreamState
 ) -> GenerateOutputs:
@@ -953,6 +964,7 @@ def trans_output(
         and config.has_num_beams()
         and config.num_return_sequences > 1
         and not aux_info_flag
+        and len(output_pb.aux_info) in (0, num_outputs)
         and not stream_state.cached_logits_dict
         and all(output_pb.finished)
         and all_output_ids is not None
@@ -975,7 +987,11 @@ def trans_output(
         )
     ):
         return GenerateOutputs(
-            BatchedTerminalOutputs(all_output_ids, input_py.token_ids.reshape(1, -1))
+            BatchedTerminalOutputs(
+                all_output_ids,
+                input_py.token_ids.reshape(1, -1),
+                tuple(AuxInfo(**_basic_aux_fields(row)) for row in output_pb.aux_info),
+            )
         )
     all_hidden_states = (
         trans_tensor(output_pb.hidden_states)
@@ -1090,11 +1106,10 @@ def trans_output(
         if aux_info_flag and len(output_pb.aux_info) > i:
             aux_info_pb = output_pb.aux_info[i]
             current_aux_info = AuxInfo(
+                **_basic_aux_fields(aux_info_pb),
                 cost_time=aux_info_pb.cost_time_us / 1000.0,
                 first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,
                 wait_time=aux_info_pb.wait_time_us / 1000.0,
-                cache_timing=_cache_timing(aux_info_pb, "cache_timing"),
-                prefill_batch=_prefill_batch(aux_info_pb),
                 decode_cache_timing=_cache_timing(aux_info_pb, "decode_cache_timing"),
                 pd_cache_load_time_us=(
                     aux_info_pb.pd_cache_load_time_us
@@ -1102,13 +1117,9 @@ def trans_output(
                     else None
                 ),
                 iter_count=aux_info_pb.iter_count,
-                input_len=aux_info_pb.input_len,
                 prefix_len=aux_info_pb.prefix_len,
-                output_len=aux_info_pb.output_len,
-                step_output_len=aux_info_pb.step_output_len,
                 pd_sep=aux_info_pb.pd_sep,
                 xgrammar_update_timeout=aux_info_pb.xgrammar_update_timeout,
-                reuse_len=aux_info_pb.total_reuse_len,
                 local_reuse_len=aux_info_pb.local_reuse_len,
                 remote_reuse_len=aux_info_pb.remote_reuse_len,
                 memory_reuse_len=aux_info_pb.memory_reuse_len,
@@ -1153,6 +1164,8 @@ def trans_output(
                 )
 
             output_py.aux_info = current_aux_info
+        elif len(output_pb.aux_info) > i:
+            output_py.aux_info = AuxInfo(**_basic_aux_fields(output_pb.aux_info[i]))
 
         if all_output_ids is not None:
             output_py.output_ids = all_output_ids[i]

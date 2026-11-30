@@ -345,7 +345,7 @@ TEST_F(QueryConverterTest, AuxInfoRpcRoundTripPreservesOutputsAndLegacyDefault) 
                     EXPECT_EQ(row.aux_info.cum_log_probs.has_value(), aux_mode != 0);
                 }
                 GenerateOutputsPB output;
-                QueryConverter::transResponse(&output, &result.value(), input->generate_config->aux_info, "", 0);
+                QueryConverter::transResponse(&output, &result.value(), input->generate_config->aux_info, "detail", 0);
                 const auto& flat = output.flatten_output();
                 ASSERT_EQ(flat.finished_size(), 2);
                 EXPECT_TRUE(flat.finished(0));
@@ -356,7 +356,16 @@ TEST_F(QueryConverterTest, AuxInfoRpcRoundTripPreservesOutputsAndLegacyDefault) 
                 EXPECT_EQ(flat.output_ids().shape(2), 2);
                 EXPECT_EQ(flat.output_ids().int32_data(),
                           std::string(static_cast<const char*>(tokens.data_ptr()), tokens.nbytes()));
-                EXPECT_EQ(flat.aux_info_size(), aux_mode == 0 ? 0 : 2);
+                ASSERT_EQ(flat.aux_info_size(), 2);
+                for (const auto& aux : flat.aux_info()) {
+                    EXPECT_EQ(aux.input_len(), 2);
+                    EXPECT_EQ(aux.output_len(), 2);
+                    EXPECT_EQ(aux.step_output_len(), 2);
+                    EXPECT_EQ(aux.total_reuse_len(), 0);
+                    EXPECT_TRUE(aux.has_cache_timing());
+                    EXPECT_EQ(aux.aux_string(), aux_mode == 0 ? "" : "detail");
+                    EXPECT_EQ(aux.has_cum_log_probs(), aux_mode != 0);
+                }
                 if (return_all_probs) {
                     EXPECT_EQ(flat.all_probs().fp32_data(),
                               std::string(static_cast<const char*>(probs.data_ptr()), probs.nbytes()));

@@ -49,6 +49,8 @@ class CacheTimingChecksTest(unittest.TestCase):
                 event="rpc_completed",
                 component_role="frontend",
                 aux_info=self.decode,
+                prefill_batch=self.batch,
+                cache_timing=self.prefill,
             )
             others = (
                 dict(record, request_id="count-420"),
@@ -65,6 +67,11 @@ class CacheTimingChecksTest(unittest.TestCase):
 
             with patch("time.sleep", side_effect=flush_record):
                 check_dash_sc_access_aux_info(log_dir, "count-42")
+
+            for field in ("cache_timing", "prefill_batch"):
+                path.write_text(json.dumps(dict(record, **{field: None})) + "\n")
+                with self.assertRaisesRegex(AssertionError, field):
+                    check_dash_sc_access_aux_info(log_dir, "count-42", timeout=0)
 
             for field in (
                 "cache_timing",

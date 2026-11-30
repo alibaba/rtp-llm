@@ -146,10 +146,6 @@ TEST_F(NormalEngineTest, PrefillBatchSnapshotPrecedesSingleTokenOutput) {
             const auto& output = frame.value().generate_outputs.front();
             EXPECT_EQ(output.finished, stream->generateConfig()->max_new_tokens == 1);
             const auto& batch = output.aux_info.prefill_batch;
-            if (!stream->generateConfig()->aux_info) {
-                EXPECT_FALSE(batch);
-                continue;
-            }
             ASSERT_TRUE(batch);
             EXPECT_EQ(batch->batch_id, expected_id);
             EXPECT_EQ(batch->batch_size, 3);

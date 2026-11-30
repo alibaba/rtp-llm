@@ -13,7 +13,7 @@ The standard fixture sends four requests in sequence.
 1. Send the one-token seed request to publish a reusable prefix on DEVICE.
 2. Send a one-token request with a different first block. Publishing that block triggers a watermark check after the seed request has released its blocks. The seed blocks are now eligible to move to HOST. The runner waits 10 seconds between requests for asynchronous transfers to settle.
 3. Repeat the seed request. Require `reuse_len=local_reuse_len=memory_reuse_len=512`, `disk_reuse_len=0`, and a positive `cache_timing.memory_cache_load_us`.
-4. Send the DashSc counting request and check that it generates at least 16 tokens and includes both number endpoints. Match its request ID to the frontend completion record in the DashSc access log. This record uses the last decode frame. Check both cache timing snapshots and `pd_cache_load_time_us`, and require `prefill_batch` to be absent or null. The one-token native requests above validate the batch on the prefill response.
+4. Send the DashSc counting request and check that it generates at least 16 tokens and includes both number endpoints. Match its request ID to the frontend `rpc_completed` log. The top-level `cache_timing` and `prefill_batch` retain the first available prefill measurements. Each is null if the request ends before the engine provides it. The nested `aux_info` describes the last decode frame and includes the prefill and decode cache timings and `pd_cache_load_time_us`.
 
 The native one-token requests finish on prefill. Each fixture's `compare_config.required_aux_info` gives the expected fields in the client's `aux_info`. The warm short-prefix response must report 512 hit tokens, 42 compute tokens and a positive HOST load time. The warm long-prefix response must report 8,192 hit tokens and 157 compute tokens. The comparer also checks all six microsecond counters, the batch ID, token totals and, when supplied, `gap_ms = actual_ms - predicted_ms`. Decode timing and P/D transfer duration must be absent or null on these responses. Requests run sequentially, so the measured warm request owns its HOST-to-DEVICE transfer.
 
@@ -47,6 +47,8 @@ The target is also registered in `//rtp_llm/test/smoke:smoke_cuda13_x86`. Keep g
 CRC failure dumps are written under `${LOG_PATH:-logs}/kv_cache_crc/rank_<rank>/`. Retain that directory, the test log, server logs, and response artifacts when investigating a failure. After the test, confirm that its server processes have stopped and released their GPUs.
 
 ## Checking the prefill latency formula
+
+The native HTTP endpoint defaults to full diagnostics. With `generate_config.aux_info=false`, each measured frame includes `input_len`, `output_len`, `step_output_len`, and `reuse_len`. It also includes `cache_timing` when measured and `prefill_batch` on the prefill frame. The V4.1 PD smoke saves both streams as `cache_timing.sse` and `basic_aux_info.sse`.
 
 Set `RTP_LLM_PREFILL_FORMULA` in the prefill process environment before startup to the master's `router.roles.prefill.executionTimeEstimator.expression`. Enable `kmonitorEnableLogFileSink=true` on prefill for the report. Send a native request with `yield_generator: true` and `generate_config.aux_info: true`, then read `aux_info.prefill_batch` from the first prefill frame. For `0.00855*sum(computeTokens) + 0.000000189*sum(computeTokens)*sum(computeTokens)`, evaluate the expression once using the batch's `compute_tokens` total. Compare it with `predicted_ms` and verify that `gap_ms` equals `actual_ms - predicted_ms`.
 

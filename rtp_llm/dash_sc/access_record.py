@@ -457,6 +457,7 @@ class GrpcAccessRecord:
     generate_config: Optional[dict[str, Any]] = None
     generate_config_role_addrs: Optional[dict[str, list[dict[str, Any]]]] = None
     aux_info: Any = None
+    prefill_measurements: dict[str, Any] = dataclasses.field(default_factory=dict)
     output_len: int = 0
     first_token_frame_len: int = 0
     token_frame_count: int = 0
@@ -570,10 +571,20 @@ class GrpcAccessRecord:
             self._repetition_monitor.update_output_delta(token_ids)
 
     def record_aux_info(self, aux_info: Any, *, overwrite: bool = True) -> None:
-        """Keep the latest backend ``AuxInfo`` for the frontend access log."""
-        if aux_info is None or (not overwrite and self.aux_info is not None):
+        """Keep the latest frame and the first available prefill measurements."""
+        if aux_info is None:
             return
-        self.aux_info = aux_info
+        if overwrite or self.aux_info is None:
+            self.aux_info = aux_info
+        for name in ("cache_timing", "prefill_batch"):
+            if name not in self.prefill_measurements:
+                value = (
+                    aux_info.get(name)
+                    if isinstance(aux_info, dict)
+                    else getattr(aux_info, name, None)
+                )
+                if value is not None:
+                    self.prefill_measurements[name] = dump_aux_info(value)
 
     def check_repetition(self) -> None:
         self._repetition_monitor.check_generated_ids(self.generated_ids or ())
@@ -975,6 +986,8 @@ class GrpcAccessRecord:
                 "latency_tpot_ms": tpot_ms,
                 "first_token_ts_epoch_ms": epoch_ms(self.first_token_ts),
                 "input_token_len": self.input_len,
+                "cache_timing": self.prefill_measurements.get("cache_timing"),
+                "prefill_batch": self.prefill_measurements.get("prefill_batch"),
                 "backend_input_token_len": self.backend_input_len,
                 "output_token_len": self.output_len,
                 "finish_reason": self.finish_reason,

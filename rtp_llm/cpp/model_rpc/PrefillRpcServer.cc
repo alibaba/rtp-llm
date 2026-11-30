@@ -855,7 +855,7 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
         generationPrefillCudaGraphStatusString(stream->generationPrefillCudaGraphStatus());
 
     const bool dump_aux_info = stream->generateConfig()->aux_info;
-    const auto cache_timing = dump_aux_info ? QueryConverter::transCacheTiming(stream->cacheTiming()) : CacheTimingPB{};
+    const auto cache_timing = QueryConverter::transCacheTiming(stream->cacheTiming());
     auto       first_token_rt_us = stream->getTimeInfo().first_token_rt_us;
     while (prefill_context.client_stream->Read(&response)) {
         if (prefill_context.isRequestCancelled()) {
@@ -869,19 +869,30 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
             RTP_LLM_LOG_ERROR("request [%ld] generate output size is 0", request_id);
             break;
         }
-        mergeMultimodalLengths(response, multimodal_lengths);
+        if (dump_aux_info) {
+            mergeMultimodalLengths(response, multimodal_lengths);
+        }
         int64_t cost_time_us = currentTimeUs() - prefill_context.request_begin_time_us;
         for (size_t i = 0; i < response.flatten_output().aux_info_size(); i++) {
             auto* aux_info = response.mutable_flatten_output()->mutable_aux_info(i);
+            if (!dump_aux_info) {
+                // Preserve only the request's compact fields, even when a decode peer sends detailed metadata.
+                AuxInfoPB basic;
+                basic.set_input_len(aux_info->input_len());
+                basic.set_output_len(aux_info->output_len());
+                basic.set_step_output_len(aux_info->step_output_len());
+                basic.set_total_reuse_len(prefill_total_reuse_len);
+                *basic.mutable_cache_timing() = cache_timing;
+                aux_info->Swap(&basic);
+                continue;
+            }
             aux_info->set_first_token_cost_time_us(first_token_rt_us);
             aux_info->set_cost_time_us(cost_time_us);
             aux_info->set_generation_prefill_cuda_graph_status(generation_prefill_cuda_graph_status);
             // Cache timings in the incoming row belong to decode. The prefill worker owns the other diagnostics.
             aux_info->set_pd_sep(true);
             aux_info->set_allocated_decode_cache_timing(aux_info->release_cache_timing());
-            if (dump_aux_info) {
-                *aux_info->mutable_cache_timing() = cache_timing;
-            }
+            *aux_info->mutable_cache_timing() = cache_timing;
             aux_info->clear_prefill_batch();  // Decode peers can still send the legacy snapshot.
             if (prefill_context.stat_info.pd_cache_load_time_us) {
                 aux_info->set_pd_cache_load_time_us(*prefill_context.stat_info.pd_cache_load_time_us);

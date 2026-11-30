@@ -451,33 +451,33 @@ void QueryConverter::transResponse(GenerateOutputsPB*     outputs,
     FlattenOutputPB* flatten_output = outputs->mutable_flatten_output();
     for (const auto& response : source_outputs) {
         flatten_output->add_finished(response.finished);
+        auto* aux_info = flatten_output->add_aux_info();
+        aux_info->set_input_len(response.aux_info.input_len);
+        aux_info->set_output_len(response.aux_info.output_len);
+        aux_info->set_step_output_len(response.aux_info.step_output_len);
+        aux_info->set_total_reuse_len(response.aux_info.reuse_len);
+        *aux_info->mutable_cache_timing() = transCacheTiming(response.aux_info.cache_timing);
+        if (const auto& batch = response.aux_info.prefill_batch) {
+            auto* output = aux_info->mutable_prefill_batch();
+            output->set_batch_id(batch->batch_id);
+            output->set_batch_size(batch->batch_size);
+            output->set_input_tokens(batch->input_tokens);
+            output->set_hit_tokens(batch->hit_tokens);
+            output->set_compute_tokens(batch->compute_tokens);
+            output->set_actual_ms(batch->actual_ms);
+            if (batch->predicted_ms)
+                output->set_predicted_ms(*batch->predicted_ms);
+            if (batch->gap_ms)
+                output->set_gap_ms(*batch->gap_ms);
+        }
         if (dump_aux_info) {
-            auto* aux_info = flatten_output->add_aux_info();
             aux_info->set_cost_time_us(response.aux_info.cost_time_us);
             aux_info->set_first_token_cost_time_us(response.aux_info.first_token_cost_time_us);
             aux_info->set_wait_time_us(response.aux_info.wait_time_us);
-            *aux_info->mutable_cache_timing() = transCacheTiming(response.aux_info.cache_timing);
-            if (const auto& batch = response.aux_info.prefill_batch) {
-                auto* output = aux_info->mutable_prefill_batch();
-                output->set_batch_id(batch->batch_id);
-                output->set_batch_size(batch->batch_size);
-                output->set_input_tokens(batch->input_tokens);
-                output->set_hit_tokens(batch->hit_tokens);
-                output->set_compute_tokens(batch->compute_tokens);
-                output->set_actual_ms(batch->actual_ms);
-                if (batch->predicted_ms)
-                    output->set_predicted_ms(*batch->predicted_ms);
-                if (batch->gap_ms)
-                    output->set_gap_ms(*batch->gap_ms);
-            }
             aux_info->set_iter_count(response.aux_info.iter_count);
-            aux_info->set_input_len(response.aux_info.input_len);
             aux_info->set_prefix_len(response.aux_info.prefix_len);
-            aux_info->set_output_len(response.aux_info.output_len);
-            aux_info->set_step_output_len(response.aux_info.step_output_len);
             aux_info->set_pd_sep(response.aux_info.pd_sep);
             aux_info->set_xgrammar_update_timeout(response.aux_info.xgrammar_update_timeout);
-            aux_info->set_total_reuse_len(response.aux_info.reuse_len);
             aux_info->set_local_reuse_len(response.aux_info.local_reuse_len);
             aux_info->set_remote_reuse_len(response.aux_info.remote_reuse_len);
             aux_info->set_memory_reuse_len(response.aux_info.memory_reuse_len);
