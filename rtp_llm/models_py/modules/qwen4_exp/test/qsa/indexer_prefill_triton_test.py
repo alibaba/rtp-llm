@@ -15,7 +15,12 @@ from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_context import (
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
     restore_indexer_cache,
 )
+from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
+    write_indexer_cache as write_runtime_indexer_cache,
+)
 from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_prefill import (
+    prepare_prefix_write_tables,
+    write_prefix_prefill,
     write_zero_prefix_prefill,
 )
 from rtp_llm.models_py.modules.qwen4_exp.test.reference.scalar_cache_reference import (
@@ -283,6 +288,134 @@ class IndexerPrefillTritonTest(unittest.TestCase):
 
     def fused(self, args):
         return write_zero_prefix_prefill(*args, page_size=128, norm_eps=1e-6)
+
+    def test_cold_prefill_preserves_cached_bf16_rounding(self):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("The reference cache bytes were measured on SM120")
+        args = list(self.inputs([4]))
+        # Reproduce one four-token group from the cache parity test. Its
+        # normalized channels 15 and 73 lie on BF16 rounding boundaries.
+        first = 318 * 4 * 128
+        bits = torch.arange(first, first + 4 * 128, dtype=torch.int64)
+        for _ in range(2):
+            bits = ((bits ^ (bits >> 16)) * 0x45D9F3B) & 0xFFFFFFFF
+        bits = bits ^ (bits >> 16)
+        values = torch.ldexp(
+            ((bits & 0xFFFF) - 32768).float(), ((bits >> 16) & 7).int() - 14
+        )
+        raw = args[0].new_empty((4, 5 * 128))[:, -128:]
+        raw.copy_(values.reshape_as(raw))
+        args[0] = raw
+        args[3].fill_(1)
+        args[4].zero_()
+        args[5] = (torch.arange(128, device=raw.device, dtype=torch.float32) - 63) / 512
+        result = write_zero_prefix_prefill(
+            *args, page_size=128, norm_eps=1e-6, emit_dense_keys=True
+        )
+        self.assertIsNotNone(result)
+        cached = args[6][1, 0, [15, 73]]
+        expected = cached.new_tensor([1.1640625, -0.12353515625])
+        torch.testing.assert_close(cached, expected, rtol=0, atol=0)
+
+    def test_packed_suffix_matches_runtime_cache_bytes_and_rollback(self):
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("The packed suffix uses the SM120 indexer RMS reduction")
+        torch.manual_seed(9)
+        lengths, prefixes = [129, 3, 257], [128, 0, 256]
+        raw, cu, _, _, _, gamma, _, _, _, _ = self.inputs(lengths)
+        joint_qk = raw.new_empty((raw.shape[0], 5 * 128))
+        joint_qk[:, -128:].copy_(raw)
+        raw = joint_qk[:, -128:]
+        raw[:4, 0] = raw.new_tensor([2**25, 1, -(2**25), 1])
+        device = raw.device
+        cu_storage = torch.empty((cu.numel(), 2), device=device, dtype=cu.dtype)
+        cu_storage[:, 0].copy_(cu)
+        cu = cu_storage[:, 0]
+        table = torch.arange(1, 16, device=device, dtype=torch.int32).view(3, 5)
+        # A cached prefix may be shared between requests.
+        table[2, 0] = table[0, 0]
+        state_table = table.flip(0).contiguous()
+        prefix_tensor = torch.tensor(prefixes, device=device)
+        kv = torch.randn(16, 32, 128, device=device, dtype=torch.bfloat16)
+        state = torch.randn(16, 8, 128, device=device)
+        kv_before, state_before = kv.clone(), state.clone()
+        kv_expected, state_expected = kv.clone(), state.clone()
+        positions = torch.cat(
+            [
+                torch.arange(start, start + n, device=device)
+                for start, n in zip(prefixes, lengths)
+            ]
+        )
+        angles = (positions // 4 * 4)[:, None] * (
+            10_000.0 ** (-torch.arange(32, device=device, dtype=torch.float32) / 32)
+        )
+        cos = angles.cos().repeat(1, 2).bfloat16()
+        sin = angles.sin().repeat(1, 2).bfloat16()
+        write_runtime_indexer_cache(
+            raw,
+            cu,
+            prefix_tensor,
+            cos,
+            sin,
+            gamma,
+            kv_expected,
+            table,
+            state_expected,
+            state_table,
+            ratio=4,
+            kv_tokens_per_block=128,
+            state_tokens_per_block=128,
+            rope_is_token_aligned=True,
+        )
+        tables = prepare_prefix_write_tables(
+            cu, lengths, prefix_tensor, table, state_table, (16, 16)
+        )
+        self.assertIsNotNone(tables)
+        with patch.object(
+            torch.Tensor, "item", side_effect=AssertionError("GPU readback")
+        ):
+            undo = write_prefix_prefill(
+                raw, cu, lengths, cos, sin, gamma, kv, state, tables, norm_eps=1e-6
+            )
+        torch.testing.assert_close(kv, kv_expected, rtol=0, atol=0)
+        torch.testing.assert_close(state, state_expected, rtol=0, atol=0)
+        restore_indexer_cache(undo)
+        torch.testing.assert_close(kv, kv_before, rtol=0, atol=0)
+        torch.testing.assert_close(state, state_before, rtol=0, atol=0)
+
+        # Keep the generic path's last-write behaviour for aliased destinations.
+        table[2, 2] = table[0, 1]
+        self.assertIsNone(
+            prepare_prefix_write_tables(
+                cu, lengths, prefix_tensor, table, state_table, (16, 16)
+            )
+        )
+
+    def test_suffix_page_selection_validates_ragged_strided_tables(self):
+        lengths = [3, 129]
+        cu = torch.tensor([0, 3, 132], device="cuda", dtype=torch.int32)
+        prefixes = torch.tensor([0, 128], device="cuda", dtype=torch.int64)
+        kv = torch.arange(1, 13, dtype=torch.int32, device="cuda").view(2, 6)[:, ::2]
+        state = kv.clone()
+        # Row zero has no complete four-token group and needs no KV page.
+        kv[0, 0] = 0
+
+        def prepare(partition=cu):
+            return prepare_prefix_write_tables(
+                partition, lengths, prefixes, kv, state, (13, 13)
+            )
+
+        suffix_kv, suffix_state = prepare()
+        self.assertEqual(suffix_kv.tolist(), [[0, 3], [9, 11]])
+        self.assertEqual(suffix_state.tolist(), [[1, 3], [9, 11]])
+        state[1, 2] = state[0, 0]
+        self.assertIsNone(prepare())
+        # An aliased batch must still reject a bad partition or physical ID.
+        with self.assertRaisesRegex(ValueError, "invalid cu_seqlens"):
+            prepare(cu + 1)
+        kv[1, 1] = 13
+        with self.assertRaisesRegex(ValueError, "physical block"):
+            prepare()
 
     def test_cpu_metadata_mirrors_avoid_scalar_gpu_readback(self):
         args = self.inputs([129, 7])

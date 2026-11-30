@@ -367,6 +367,7 @@ def _prepare_incremental_prefill_inputs(
     # Partition data and every verdict cross the device/host boundary together.
     cu_host = checks.verify(expected_cu)
     prefixes_device = prefixes_wide.to(torch.int32)
+    visible = visible.to(torch.int32)
     prefix_host = prefixes.tolist() if prefixes.device.type == "cpu" else None
     requests = []
     for request_idx in range(batch):
@@ -375,7 +376,7 @@ def _prepare_incremental_prefill_inputs(
             PrefillRequest(
                 start,
                 end,
-                visible[None, start:end].to(torch.int32).contiguous(),
+                visible[None, start:end],
                 selected_indices[None, start:end].contiguous(),
                 None if prefix_host is None else int(prefix_host[request_idx]),
             )
@@ -389,6 +390,7 @@ def _prepare_incremental_prefill_inputs(
         selected_indices,
         prefixes_device,
         cu_seqlens,
+        visible,
     )
 
 
@@ -477,5 +479,5 @@ def _try_prepare_host_incremental_prefill(
         else _PrefillRequests(lens, prefix_host, visible, selected)
     )
     return IncrementalPrefillInputs(
-        batch, tokens, table, page_size, requests, selected, pd, cu
+        batch, tokens, table, page_size, requests, selected, pd, cu, visible
     )

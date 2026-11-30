@@ -9,6 +9,31 @@ from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import try_select_qsa_to
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class QsaCubTopkTest(unittest.TestCase):
+    def test_8k_prefix_windows_match_native_order(self):
+        for rows in (2048, 4096, 8192):
+            scores = torch.randn(rows, 2048, device="cuda")
+            lengths = torch.arange(rows, device="cuda", dtype=torch.int32) % 2048 + 6145
+            scores[::4].zero_()
+            scores[1::4].mul_(16).round_()
+            scores[2::4, ::7] = float("nan")
+            scores.view(torch.int32)[2::4, 1::11] = -4194303
+            scores.view(torch.int32)[2::4, 3::13] = -2147483648
+            scores[2::4, 4::17] = float("inf")
+            lengths[:5] = lengths.new_tensor([0, 1, 3, 4, 8192])
+            for finite in (True, False):
+                expected = self.reference(scores, lengths, finite)
+                with patch.object(
+                    torch, "topk", side_effect=AssertionError("native fallback")
+                ):
+                    actual = try_select_qsa_tokens(
+                        scores,
+                        lengths,
+                        compress_ratio=4,
+                        token_budget=2048,
+                        finite_only=finite,
+                    )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_dense_unmasked_prefill_dispatch_owns_visibility_mask(self):
         for columns in (4096, 16384):
             # Match the actual 8K-token Prefill rows, including score

@@ -91,7 +91,8 @@ def is_supported(
         and selected.dtype == torch.int32
         and partial.shape == (q.shape[0], heads, q.shape[2], splits, 258)
         and partial.dtype == torch.float32
-        and all(t.is_contiguous() for t in (q, table, lengths, selected, partial))
+        and q.stride(-1) == 1
+        and all(t.is_contiguous() for t in (table, lengths, selected, partial))
         and page_size == 128
         and (
             splits == 8
@@ -161,10 +162,10 @@ def _grouped_sparse_paged_split_kernel(
         query_base = source * DRAFT_QS
         selected_row = source
     else:
-        query_base = batch * QB + query * QS
+        query_base = batch.to(tl.int64) * QB + query.to(tl.int64) * QS
         selected_row = batch * S + query
     query_values = tl.load(
-        q + query_base + global_head[:, None] * QH + dim[None, :],
+        q + query_base + global_head[:, None].to(tl.int64) * QH + dim[None, :],
         mask=head[:, None] < HG,
         other=0,
     )

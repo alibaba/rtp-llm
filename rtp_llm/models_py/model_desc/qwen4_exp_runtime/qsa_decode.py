@@ -27,6 +27,7 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import (
 )
 
 from .step_metadata import (
+    cached_indexer_padding,
     cached_query_geometry,
     cached_step_value,
     cached_text_rope,
@@ -224,17 +225,21 @@ def select_decode_tokens(
         device=q.device,
     )
 
-    active = state_table.ne(0).any(dim=1) if self.main_inputs.is_s_padded else None
-
     if prepared is None:
         visible, compressed, _, block_starts = cached_query_geometry(
             self, sequence_lengths, 1, ratio
         )
         visible_token_lengths = visible.reshape(-1)
         compressed_lengths = compressed.reshape(-1)
-    if active is not None:
-        visible_token_lengths = torch.where(active, visible_token_lengths, 0)
-        compressed_lengths = torch.where(active, compressed_lengths, 0)
+    if self.main_inputs.is_s_padded:
+        _, visible, compressed = cached_indexer_padding(
+            self,
+            visible_token_lengths.view(-1, 1),
+            compressed_lengths.view(-1, 1),
+            state_table,
+        )
+        visible_token_lengths = visible.flatten()
+        compressed_lengths = compressed.flatten()
     compressed_capacity = int(kv_table.shape[1]) * kv_entries_per_block
     exceeds_capacity = host_max_compressed > compressed_capacity
     if exceeds_capacity:

@@ -76,6 +76,7 @@ class IncrementalPrefillInputs:
     selected_indices: torch.Tensor
     prefixes_device: torch.Tensor
     cu_seqlens: Optional[torch.Tensor] = None
+    visible_lengths: Optional[torch.Tensor] = None
 
     @property
     def lengths_host(self) -> tuple[int, ...]:

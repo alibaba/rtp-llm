@@ -224,10 +224,12 @@ class QSAPositionState:
         saved = self.pool.flatten(0, 1)[slots]
         return torch.where(in_current[:, None], current, saved)
 
-    def group_rope_inputs(self, config, dtype=torch.bfloat16, *, frequency=None):
+    def group_rope_inputs(
+        self, config, dtype=torch.bfloat16, *, frequency=None, eager_prefill=False
+    ):
         g = self.geometry
         if (
-            self.is_graph
+            (self.is_graph or eager_prefill)
             and self.pool.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(self.pool.device) == (12, 0)
@@ -282,7 +284,7 @@ class QSAPositionState:
         _, in_current, _ = self._group_lookup()
         return in_current.all()
 
-    def rope(self, config, *, group=False, dtype=torch.bfloat16):
+    def rope(self, config, *, group=False, dtype=torch.bfloat16, eager_prefill=False):
         g = self.geometry
         share = not group or g.groups_all_current is True
         key = (group, rope_config_signature(config), dtype, self.pool.device)
@@ -293,7 +295,7 @@ class QSAPositionState:
         elif share:
             positions = self._group_lookup()[2]
         else:
-            inputs = self.group_rope_inputs(config, dtype)
+            inputs = self.group_rope_inputs(config, dtype, eager_prefill=eager_prefill)
             if inputs is not None:
                 from rtp_llm.models_py.kernels.cuda.qsa.position_state import (
                     group_position_rope,

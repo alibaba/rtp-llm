@@ -7,6 +7,7 @@ lengths and prefixes and its callers restrict it to eager execution.
 
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import accumulate
 from typing import NamedTuple
 
 import torch
@@ -71,27 +72,56 @@ def cached_prefill_geometry(context, lengths, prefixes, ratio, device):
     source_lengths, source_prefixes = inputs.input_lengths, inputs.prefix_lengths
 
     def materialize():
-        device_prefixes = source_prefixes.to(
-            device=device, dtype=torch.int64, non_blocking=True
-        ).contiguous()
-        device_lengths = torch.tensor(lengths, dtype=torch.int64, device=device)
-        cu = torch.zeros(len(lengths) + 1, dtype=torch.int32, device=device)
-        cu[1:] = device_lengths.cumsum(0)
-        logical = torch.cat(
-            [
-                torch.arange(prefix, prefix + length, dtype=torch.int64, device=device)
-                for prefix, length in zip(prefixes, lengths)
-            ]
-        )
-        offsets = torch.arange(max(lengths), dtype=torch.int64, device=device)
-        valid = offsets[None, :] < device_lengths[:, None]
-        visible = torch.where(valid, device_prefixes[:, None] + offsets[None, :] + 1, 0)
+        if device.type == "cuda" and torch.version.hip is None and len(lengths) < 65536:
+            from rtp_llm.models_py.kernels.cuda.qsa.qsa_validation_triton import (
+                prefix_rows,
+            )
+
+            batch = len(lengths)
+            packed = torch.tensor(
+                [*prefixes, 0, *accumulate(lengths), *lengths],
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
+            ).to(device=device, non_blocking=True)
+            device_prefixes, cu, device_lengths = packed.split(
+                (batch, batch + 1, batch)
+            )
+            device_prefixes = device_prefixes.long()
+            logical, visible, compressed = prefix_rows(
+                cu,
+                device_prefixes,
+                sum(lengths),
+                max(lengths),
+                ratio,
+            )
+        else:
+            device_prefixes = source_prefixes.to(
+                device=device, dtype=torch.int64, non_blocking=True
+            ).contiguous()
+            device_lengths = torch.tensor(lengths, dtype=torch.int64, device=device)
+            cu = torch.zeros(len(lengths) + 1, dtype=torch.int32, device=device)
+            cu[1:] = device_lengths.cumsum(0)
+            logical = torch.cat(
+                [
+                    torch.arange(
+                        prefix, prefix + length, dtype=torch.int64, device=device
+                    )
+                    for prefix, length in zip(prefixes, lengths)
+                ]
+            )
+            offsets = torch.arange(max(lengths), dtype=torch.int64, device=device)
+            valid = offsets[None, :] < device_lengths[:, None]
+            visible = torch.where(
+                valid, device_prefixes[:, None] + offsets[None, :] + 1, 0
+            )
+            compressed = (visible // ratio).to(torch.int32)
         geometry = PrefillRequestGeometry(
             device_prefixes,
             cu,
             logical,
             visible,
-            (visible // ratio).to(torch.int32),
+            compressed,
             device_lengths,
             ratio,
         )
@@ -164,13 +194,23 @@ def cached_query_geometry(context, prefixes, query_len, ratio):
     )
 
 
-def cached_indexer_padding(context, visible, compressed, state_table, kv_table):
+def cached_indexer_padding(context, visible, compressed, state_table, kv_table=None):
     """Share padding from the same indexer tables within a forward or graph."""
 
     def materialize():
-        active = state_table.ne(0).any(dim=1, keepdim=True) | kv_table.ne(0).any(
-            dim=1, keepdim=True
-        )
+        if visible.is_cuda:
+            from rtp_llm.models_py.kernels.cuda.qsa.target_metadata_triton import (
+                try_mask_paged_lengths,
+            )
+
+            result = try_mask_paged_lengths(
+                visible, state_table, second=kv_table, compressed=compressed
+            )
+            if result is not None:
+                return result
+        active = state_table.ne(0).any(dim=1, keepdim=True)
+        if kv_table is not None:
+            active = active | kv_table.ne(0).any(dim=1, keepdim=True)
         return (
             active,
             torch.where(active, visible, 0),
@@ -184,7 +224,7 @@ def cached_indexer_padding(context, visible, compressed, state_table, kv_table):
             tensor_signature(visible),
             tensor_signature(compressed),
             tensor_signature(state_table),
-            tensor_signature(kv_table),
+            tensor_signature(kv_table) if kv_table is not None else None,
         ),
         materialize,
     )
@@ -192,10 +232,22 @@ def cached_indexer_padding(context, visible, compressed, state_table, kv_table):
 
 def cached_main_padded_lengths(context, visible, main_table):
     """Use the main KV table's padding mask, independent of the side tables."""
+
+    def materialize():
+        if visible.is_cuda:
+            from rtp_llm.models_py.kernels.cuda.qsa.target_metadata_triton import (
+                try_mask_paged_lengths,
+            )
+
+            result = try_mask_paged_lengths(visible, main_table)
+            if result is not None:
+                return result[1]
+        return torch.where(main_table.ne(0).any(dim=1, keepdim=True), visible, 0)
+
     return cached_step_value(
         context,
         ("main_padding", tensor_signature(visible), tensor_signature(main_table)),
-        lambda: torch.where(main_table.ne(0).any(dim=1, keepdim=True), visible, 0),
+        materialize,
     )
 
 

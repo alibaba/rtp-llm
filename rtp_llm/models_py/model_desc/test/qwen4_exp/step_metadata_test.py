@@ -224,6 +224,27 @@ class StepMetadataTest(unittest.TestCase):
                 actual[3], positions - positions.remainder(ratio), rtol=0, atol=0
             )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_strided_decode_table_uses_its_own_active_rows(self):
+        from rtp_llm.models_py.kernels.cuda.qsa.target_metadata_triton import (
+            try_mask_paged_lengths,
+        )
+
+        visible = torch.arange(1, 13, device="cuda", dtype=torch.int32).reshape(3, 4)
+        compressed = visible // 4
+        backing = torch.zeros(3, 194, device="cuda", dtype=torch.int32)
+        table = backing[:, ::2]
+        backing[0, 1] = 9
+        table[1, -1] = 8
+        table[2, 3] = -1
+        active, masked, compact = try_mask_paged_lengths(
+            visible, table, compressed=compressed
+        )
+        expected = table.ne(0).any(dim=1, keepdim=True)
+        torch.testing.assert_close(active, expected)
+        torch.testing.assert_close(masked, visible * expected)
+        torch.testing.assert_close(compact, compressed * expected)
+
     def test_factory_runs_once_per_forward_and_supports_uncached_callers(self):
         calls = []
 

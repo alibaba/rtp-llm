@@ -77,8 +77,9 @@ def try_pack_inputs(qkv, selected, sources, visible, *, heads, head_dim):
     if not (
         _enabled(qkv)
         and qkv.ndim == 2
-        and 1 <= qkv.shape[0] <= 32
-        and (heads, head_dim) == (12, 256)
+        and 1 <= qkv.shape[0] <= 64
+        and heads in (3, 12)
+        and head_dim == 256
         and qkv.shape[1] >= heads * head_dim
         and qkv.stride(1) == 1
         and qkv.stride(0) >= qkv.shape[1]
@@ -102,7 +103,9 @@ def try_pack_inputs(qkv, selected, sources, visible, *, heads, head_dim):
         (batch, heads, lanes, head_dim), device=qkv.device, dtype=qkv.dtype
     )
     indices = torch.empty((batch, lanes, 2051), device=qkv.device, dtype=torch.int32)
-    _pack_draft_attention[(qkv.shape[0], triton.cdiv(heads * head_dim, 256))](
+    _pack_draft_attention[
+        (qkv.shape[0], triton.cdiv(max(heads * head_dim, selected.shape[1]), 256))
+    ](
         qkv,
         selected,
         sources,
@@ -125,8 +128,9 @@ def try_unpack_output(attention, inverse, valid, *, gate=None):
     if not (
         _enabled(attention)
         and attention.ndim == 4
-        and attention.shape[1:] == (12, 4, 256)
-        and 1 <= attention.shape[0] <= 8
+        and attention.shape[1] in (3, 12)
+        and attention.shape[2:] == (4, 256)
+        and 1 <= attention.shape[0] <= 16
         and attention.stride(-1) == 1
         and all(stride > 0 for stride in attention.stride())
         and inverse.shape == valid.shape == (attention.shape[0] * 4,)
@@ -138,7 +142,7 @@ def try_unpack_output(attention, inverse, valid, *, gate=None):
         and (
             gate is None
             or (
-                gate.shape == (attention.shape[0] * 4, 3072)
+                gate.shape == (attention.shape[0] * 4, attention.shape[1] * 256)
                 and gate.dtype == attention.dtype
                 and gate.device == attention.device
                 and gate.is_contiguous()
@@ -190,7 +194,8 @@ def try_restore_selection(selected, inverse, valid):
         and torch.cuda.get_device_capability(selected.device) == (12, 0)
         and selected.ndim == 2
         and selected.shape[1] == 2051
-        and selected.shape[0] in (4, 8, 12, 16, 20, 24, 28, 32)
+        and 4 <= selected.shape[0] <= 64
+        and selected.shape[0] % 4 == 0
         and selected.dtype == torch.int32
         and selected.stride(1) == 1
         and selected.stride(0) >= 2051

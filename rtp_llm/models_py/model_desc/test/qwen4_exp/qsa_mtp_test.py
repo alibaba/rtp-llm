@@ -13,6 +13,203 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer import build_qsa_rope
 
 
 class Qwen4ExpQSAMtpTest(QSARuntimeFixture, TestCase):
+    @skipUnless(torch.cuda.is_available(), "CUDA is required for QSA MRoPE")
+    def test_eager_prefill_mrope_shares_queries_but_reads_layer_history(self):
+        from types import SimpleNamespace
+
+        from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_ROPE_POS_TAG
+        from rtp_llm.models_py.kernels.cuda.qsa.position_state import (
+            group_position_rope,
+        )
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_position_state import (
+            QSAPositionState,
+        )
+
+        if torch.cuda.get_device_capability() != (12, 0):
+            self.skipTest("eager fused MRoPE requires SM120")
+        device = torch.device("cuda")
+        config = self.rope_config
+        config.dim, config.mrope_dim1, config.mrope_dim2, config.mrope_dim3 = (
+            64,
+            12,
+            10,
+            10,
+        )
+        coords = torch.arange(21, device=device, dtype=torch.int32).reshape(7, 3) * 127
+        inputs = self._inputs(
+            prefix_lengths_device=torch.tensor([126], device=device, dtype=torch.int32),
+            cu_seqlens_device=torch.tensor([0, 7], device=device, dtype=torch.int32),
+            combo_position_ids=coords.reshape(-1),
+        )
+        table = torch.tensor([[1, 2]], device=device, dtype=torch.int32)
+        pool = torch.zeros(3, 24, device=device, dtype=torch.int32)
+        ctx = SimpleNamespace(
+            main_inputs=inputs,
+            position_state_inputs=self._inputs(state_table=table),
+            position_state_cache=SimpleNamespace(
+                tag=INDEXER_ROPE_POS_TAG, seq_size_per_block=128, kv_cache_base=pool
+            ),
+            metadata_cache={},
+        )
+
+        def reference(positions):
+            return build_qsa_rope(
+                positions.reshape(-1),
+                config,
+                token_count=7,
+                dtype=torch.bfloat16,
+                device=device,
+            )
+
+        for layer in (1, 2):
+            ctx.position_state_cache.kv_cache_base = pool + layer * 301
+            state = QSAPositionState(ctx, 4)
+            args = state.group_rope_inputs(config, eager_prefill=True)
+            query = state.target_query_rope(config, args[4])
+            self.assertIs(query, state.target_query_rope(config, args[4]))
+            expected = torch.stack(
+                [torch.full_like(coords[0], layer * 301)] * 2
+                + [coords[2]] * 4
+                + [coords[6]]
+            )
+            for got, ref in zip(
+                (*query, *group_position_rope(*args)),
+                (*reference(coords), *reference(expected)),
+            ):
+                self.assertTrue(torch.equal(got, ref))
+
+    @skipUnless(torch.cuda.is_available(), "CUDA is required for QSA prefix metadata")
+    def test_prefix_rows_and_live_page_validation(self):
+        from types import SimpleNamespace
+
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_geometry import (
+            _validate_incremental_pages,
+        )
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime.step_metadata import (
+            cached_prefill_geometry,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.validation import DeviceChecks
+
+        device = torch.device("cuda")
+        lengths, prefixes, ends = [3, 6], [0, 128], [3, 134]
+        ctx = SimpleNamespace(
+            metadata_cache={},
+            main_inputs=self._inputs(
+                input_lengths=torch.tensor(lengths, dtype=torch.int32),
+                prefix_lengths=torch.tensor(prefixes, dtype=torch.int32),
+            ),
+        )
+        meta = cached_prefill_geometry(ctx, lengths, prefixes, 4, device)
+        p, cu, kv_cu = meta.prefixes, meta.cu_seqlens, meta.cu_kv_seqlens
+        logical, visible, compressed = (
+            meta.logical_positions,
+            meta.visible_lengths,
+            meta.compressed_lengths,
+        )
+        self.assertEqual(logical.tolist(), [0, 1, 2, 128, 129, 130, 131, 132, 133])
+        self.assertEqual(visible.tolist(), [[1, 2, 3, 0, 0, 0], list(range(129, 135))])
+        self.assertTrue(torch.equal(compressed, visible // 4))
+        self.assertIs(meta, cached_prefill_geometry(ctx, lengths, prefixes, 4, device))
+        table = torch.tensor([[0, 0], [1, 2]], dtype=torch.int32, device=device)
+        state = torch.tensor([[1, 0], [0, 2]], dtype=torch.int32, device=device)
+
+        # A local draft partition can differ from total KV length, but must be monotone.
+        def validate(actual=cu, kv_actual=kv_cu, local=False):
+            checks = DeviceChecks()
+            _validate_incremental_pages(
+                checks,
+                actual,
+                kv_actual,
+                cu,
+                kv_cu,
+                p,
+                prefixes,
+                ends,
+                table,
+                state,
+                3,
+                3,
+                128,
+                128,
+                4,
+                local,
+            )
+            checks.verify()
+
+        validate()
+        validate(kv_actual=cu, local=True)
+        with self.assertRaisesRegex(RuntimeError, "cu_kv_seqlens"):
+            validate(kv_actual=cu)
+        with self.assertRaisesRegex(RuntimeError, "local cu_kv_seqlens"):
+            validate(kv_actual=cu.flip((0,)), local=True)
+        with self.assertRaisesRegex(RuntimeError, "cu_seqlens"):
+            validate(actual=cu + 1)
+        table[1, 0] = 0
+        with self.assertRaisesRegex(RuntimeError, "indexer_kv.*physical block"):
+            validate()
+        table[1, 0] = 1
+        state[1, 1] = 3
+        with self.assertRaisesRegex(RuntimeError, "indexer_state.*physical block"):
+            validate()
+
+    @skipUnless(torch.cuda.is_available(), "CUDA is required for the draft writer")
+    def test_b16_draft_writer_and_undo_match_stepwise_writer(self):
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
+            restore_indexer_cache,
+        )
+        from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_decode import (
+            write_draft_window_with_undo_,
+        )
+
+        device = torch.device("cuda")
+        lengths = torch.arange(16, dtype=torch.int32, device=device) % 5
+        prefixes = 125 + torch.arange(16, dtype=torch.int32, device=device) % 4
+        cu = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
+        table = torch.arange(1, 33, dtype=torch.int32, device=device).view(16, 2)
+        raw = torch.randn(64, 160, dtype=torch.bfloat16, device=device)[:, :128]
+        cos, sin, gamma = [
+            torch.randn(shape, dtype=raw.dtype, device=device)
+            for shape in ((64, 64), (64, 64), (128,))
+        ]
+        kv = torch.randn(33, 32, 128, dtype=raw.dtype, device=device)
+        state = torch.randn(33, 8, 128, device=device)
+
+        def run(cosine=cos, sine=sin):
+            k, s = kv.clone(), state.clone()
+            undo = write_draft_window_with_undo_(
+                raw,
+                cu,
+                prefixes,
+                lengths,
+                cosine,
+                sine,
+                gamma,
+                k,
+                table,
+                s,
+                table,
+                norm_eps=1e-6,
+            )
+            return k, s, undo
+
+        with patch(
+            "rtp_llm.models_py.modules.qwen4_exp.qsa.draft_writer.try_write_draft_window",
+            return_value=None,
+        ):
+            ref_k, ref_s, _ = run()
+        actual_k, actual_s, undo = run()
+        self.assertTrue(torch.equal(actual_k, ref_k))
+        self.assertTrue(torch.equal(actual_s, ref_s))
+        restore_indexer_cache(undo)
+        self.assertTrue(torch.equal(actual_k, kv))
+        self.assertTrue(torch.equal(actual_s, state))
+        # Draft windows can also arrive with strided RoPE coefficients.
+        strided_cos = torch.stack((sin, cos), dim=-1)[:, :, 1]
+        strided_sin = torch.stack((cos, sin), dim=-1)[:, :, 1]
+        got_k, got_s, _ = run(strided_cos, strided_sin)
+        self.assertTrue(torch.equal(got_k, ref_k))
+        self.assertTrue(torch.equal(got_s, ref_s))
+
     @skipUnless(torch.cuda.is_available(), "CUDA is required for target verification")
     def test_eager_fake_target_verify_preserves_reserved_pages_and_returns_padding(
         self,
@@ -772,6 +969,65 @@ class Qwen4ExpQSAMtpTest(QSARuntimeFixture, TestCase):
                     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     @skipUnless(torch.cuda.is_available(), "CUDA is required for paged scoring")
+    def test_equal_suffixes_share_score_launch_with_request_local_pages(self):
+        from types import SimpleNamespace
+
+        from rtp_llm.models_py.kernels.cuda.qsa import indexer_paged_score
+        from rtp_llm.models_py.model_desc.qwen4_exp_runtime import qsa_prefill
+
+        batch, rows, page_size = 5, 64, 32
+        torch.manual_seed(59)
+        device = torch.device("cuda")
+        prefixes = 2048 + torch.arange(batch, device=device) * 128
+        visible = prefixes[:, None] + torch.arange(1, rows + 1, device=device)
+        columns = int(visible[-1, -1]) // 4
+        pages = (columns + page_size - 1) // page_size
+        table = torch.arange(
+            1, batch * pages + 1, device=device, dtype=torch.int32
+        ).reshape(batch, pages)
+        pool = torch.randn(
+            1 + batch * pages, page_size, 128, dtype=torch.bfloat16, device=device
+        )
+        q = torch.randn(batch, rows, 4, 128, dtype=torch.bfloat16, device=device)
+        weights = torch.randn(batch, rows, 4, device=device)
+        weights[:, ::5] = 0  # Include exact ties.
+
+        def select(first, end):
+            plan = SimpleNamespace(
+                lengths=[rows] * (end - first),
+                max_ctx_len=columns,
+                ratio=4,
+                token_budget=2048,
+                kv_pool=pool,
+                kv_table=table[first:end],
+                compressed_lengths=(visible[first:end] // 4).int(),
+                visible_lengths=visible[first:end],
+                kv_entries_per_block=page_size,
+            )
+            return qsa_prefill._select_prefix_prefill_chunks(
+                q[first:end].flatten(0, 1),
+                weights[first:end].flatten(0, 1),
+                plan,
+            )
+
+        expected = torch.cat([select(i, i + 1) for i in range(batch)])
+        budget = 2 * rows * columns * 4
+        with (
+            patch.object(qsa_prefill, "_MAX_SCORE_WORKSPACE_BYTES", budget),
+            patch.object(
+                indexer_paged_score,
+                "qsa_paged_indexer_score",
+                wraps=indexer_paged_score.qsa_paged_indexer_score,
+            ) as scorer,
+        ):
+            actual = select(0, batch)
+        self.assertEqual(
+            [call.args[0].shape[:2] for call in scorer.call_args_list],
+            [(2, rows), (2, rows), (1, rows)],
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    @skipUnless(torch.cuda.is_available(), "CUDA is required for paged scoring")
     def test_long_prefix_score_keeps_one_mma_output_allocation(self):
         from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
             qsa_paged_indexer_score,
@@ -862,14 +1118,26 @@ class Qwen4ExpQSAMtpTest(QSARuntimeFixture, TestCase):
     def test_target_prefix_writer_preserves_cache_and_selection_after_page_changes(
         self,
     ):
+        self._check_target_prefix_writer([131, 135], packed=False)
+
+    @skipUnless(torch.cuda.is_available(), "CUDA is required for paged scoring")
+    def test_packed_target_writer_uses_remapped_suffix_pages(self):
+        if torch.version.hip is not None or torch.cuda.get_device_capability() != (
+            12,
+            0,
+        ):
+            self.skipTest("packed prefix writer requires SM120")
+        self._check_target_prefix_writer([132, 136], packed=True)
+
+    def _check_target_prefix_writer(self, lengths, *, packed):
         from rtp_llm.models_py.model_desc.qwen4_exp_runtime import qsa_context
+        from rtp_llm.models_py.modules.qwen4_exp.qsa import indexer_prefill
 
         self.D = self.KV_TOKENS_PER_BLOCK = self.STATE_TOKENS_PER_BLOCK = 128
         self.indexer.k_norm_gamma = torch.rand(128, device="cuda")
         indexer = self._decode_indexer(heads=4)
         rope = self._base_rope_config(3)
         rope.dim = 64
-        lengths = [131, 135]
         kv = torch.randn(16, 32 * 128, dtype=torch.bfloat16, device="cuda").view(
             torch.uint8
         )
@@ -922,12 +1190,23 @@ class Qwen4ExpQSAMtpTest(QSARuntimeFixture, TestCase):
                     expected = select()
                 expected_kv, expected_state = kv.clone(), state.clone()
                 context.rollback_side_cache()
-                with patch.object(
-                    qsa_context,
-                    "write_indexer_cache",
-                    wraps=qsa_context.write_indexer_cache,
-                ) as general_writer:
+                with (
+                    patch.object(
+                        qsa_context,
+                        "write_indexer_cache",
+                        wraps=qsa_context.write_indexer_cache,
+                    ) as general_writer,
+                    patch.object(
+                        indexer_prefill,
+                        "write_prefix_prefill",
+                        wraps=indexer_prefill.write_prefix_prefill,
+                    ) as packed_writer,
+                ):
                     actual = select()
+                self.assertEqual(
+                    packed_writer.call_count,
+                    int(packed and case in ("distinct", "remapped")),
+                )
                 self.assertEqual(
                     general_writer.call_count, int(case in ("kv_alias", "state_alias"))
                 )
@@ -945,6 +1224,9 @@ class Qwen4ExpQSAMtpTest(QSARuntimeFixture, TestCase):
             select()
         torch.testing.assert_close(kv, before_kv, rtol=0, atol=0)
         torch.testing.assert_close(state, before_state, rtol=0, atol=0)
+
+        if packed:
+            return
 
         # A failure after the state write restores both snapshots and allows a retry.
         state_table[0, 0], state_table[1, 2] = 13, 7

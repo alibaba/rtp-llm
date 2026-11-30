@@ -19,10 +19,12 @@ def try_write_draft_window(
         raw.is_cuda
         and torch.version.hip is None
         and torch.cuda.get_device_capability(raw.device) == (12, 0)
-        and 1 <= raw.shape[0] <= 32
-        and 1 <= prefixes.numel() <= 8
+        and 1 <= raw.shape[0] <= 64
+        and 1 <= prefixes.numel() <= 16
         and raw.stride(1) == 1
         and raw.stride(0) >= 128
+        and cos.is_contiguous()
+        and sin.is_contiguous()
     ):
         return None
     batch = prefixes.numel()

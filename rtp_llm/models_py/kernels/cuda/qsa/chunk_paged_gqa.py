@@ -11,6 +11,9 @@ import torch
 import triton
 import triton.language as tl
 
+# An 8192-row window needs 64.1 MiB at the model's 2051 selected tokens.
+_SLOT_WINDOW_ROWS = 8192
+
 
 @triton.jit
 def _resolve_chunk_slots(
@@ -18,6 +21,7 @@ def _resolve_chunk_slots(
     TABLE,
     LENGTHS,
     SLOTS,
+    row_start,
     Q: tl.constexpr,
     WIDTH: tl.constexpr,
     ROW_WIDTH: tl.constexpr,
@@ -27,7 +31,8 @@ def _resolve_chunk_slots(
     HAS_COUNT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    local_row = tl.program_id(0).to(tl.int64)
+    row = row_start + local_row
     cols = tl.arange(0, BLOCK)
     count = (
         tl.minimum(tl.maximum(tl.load(SELECTED + row * ROW_WIDTH + WIDTH), 0), WIDTH)
@@ -43,7 +48,7 @@ def _resolve_chunk_slots(
     physical = tl.load(TABLE + (row // Q) * TABLE_WIDTH + logical, candidate, other=0)
     valid = candidate & (physical > 0) & (physical < PAGES)
     slot = physical * PAGE + token % PAGE
-    tl.store(SLOTS + row * WIDTH + cols, tl.where(valid, slot, -1), cols < WIDTH)
+    tl.store(SLOTS + local_row * WIDTH + cols, tl.where(valid, slot, -1), cols < WIDTH)
 
 
 @triton.jit
@@ -55,6 +60,7 @@ def _chunk_paged_gqa(
     SELECTED,
     OUT,
     GATE,
+    row_start,
     QS: tl.constexpr,
     HQ: tl.constexpr,
     HKV: tl.constexpr,
@@ -81,13 +87,18 @@ def _chunk_paged_gqa(
     WITH_GATE: tl.constexpr,
     COMPENSATE: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    local_row = tl.program_id(0).to(tl.int64)
+    row = row_start + local_row
     group = tl.program_id(1)
     batch, query = row // QS, row % QS
     heads = group * HG + tl.arange(0, BM)
     dim = tl.arange(0, D)
     q = tl.load(
-        QPTR + batch * Q0 + heads[:, None] * Q1 + query * Q2 + dim[None, :],
+        QPTR
+        + batch * Q0
+        + heads[:, None].to(tl.int64) * Q1
+        + query * Q2
+        + dim[None, :],
         heads[:, None] < (group + 1) * HG,
         other=0.0,
     )
@@ -102,7 +113,7 @@ def _chunk_paged_gqa(
     cols = tl.arange(0, BN)
     for start in range(tl.cdiv(count, BN)):
         offset = start * BN + cols
-        slot = tl.load(SLOTS + row * WIDTH + offset, offset < count, other=-1)
+        slot = tl.load(SLOTS + local_row * WIDTH + offset, offset < count, other=-1)
         valid = (offset < count) & (slot >= 0)
         physical = (slot // PAGE).to(tl.int64)
         token = slot % PAGE
@@ -184,61 +195,71 @@ def chunk_paged_gqa(
     )
     assert cache.dtype in (torch.bfloat16, torch.float8_e4m3fn)
     assert scale is not None or cache.dtype == torch.bfloat16
-    slots = torch.empty((b, queries, width), dtype=torch.int32, device=q.device)
     output = torch.empty((b, queries, heads, d), dtype=q.dtype, device=q.device)
     if not b or not queries or not width:
         output.zero_()
         return output.transpose(1, 2)
-    _resolve_chunk_slots[(b * queries,)](
-        selected,
-        table,
-        lengths,
-        slots,
-        Q=queries,
-        WIDTH=width,
-        ROW_WIDTH=selected.shape[-1],
-        TABLE_WIDTH=table.shape[1],
-        PAGE=page,
-        PAGES=cache.shape[0],
-        HAS_COUNT=selected_has_count,
-        BLOCK=triton.next_power_of_2(width),
-        num_warps=4,
-    )
+    total_rows = b * queries
+    # Keep slot writes close to their reads for long FP8 chunks. Two suffixes
+    # per window retain cache locality at both 2K and 3K suffix lengths.
+    window = min(total_rows, _SLOT_WINDOW_ROWS, max(4096, 2 * queries))
+    slots = torch.empty((window, width), dtype=torch.int32, device=q.device)
     scale_strides = scale.stride() if scale is not None else (0, 0, 0, 0)
-    _chunk_paged_gqa[(b * queries, kv_heads)](
-        q,
-        cache,
-        scale if scale is not None else cache,
-        slots,
-        selected,
-        output,
-        output_gate if output_gate is not None else output,
-        QS=queries,
-        HQ=heads,
-        HKV=kv_heads,
-        D=d,
-        Q0=q.stride(0),
-        Q1=q.stride(1),
-        Q2=q.stride(2),
-        CP=cache.stride(0),
-        CKV=cache.stride(1),
-        CH=cache.stride(2),
-        CT=cache.stride(3),
-        SP=scale_strides[0],
-        SKV=scale_strides[1],
-        SH=scale_strides[2],
-        ST=scale_strides[3],
-        PAGE=page,
-        WIDTH=width,
-        ROW_WIDTH=selected.shape[-1],
-        HG=heads // kv_heads,
-        BM=max(16, triton.next_power_of_2(heads // kv_heads)),
-        BN=block_n,
-        FP8=scale is not None,
-        HAS_COUNT=selected_has_count,
-        WITH_GATE=output_gate is not None,
-        COMPENSATE=compensate,
-        num_warps=num_warps,
-        num_stages=2,
-    )
+    # Both kernels run on the same stream. Reuse the slot window and write
+    # each tile directly to its final position in the token-major output.
+    for start in range(0, total_rows, window):
+        rows = min(window, total_rows - start)
+        _resolve_chunk_slots[(rows,)](
+            selected,
+            table,
+            lengths,
+            slots,
+            start,
+            Q=queries,
+            WIDTH=width,
+            ROW_WIDTH=selected.shape[-1],
+            TABLE_WIDTH=table.shape[1],
+            PAGE=page,
+            PAGES=cache.shape[0],
+            HAS_COUNT=selected_has_count,
+            BLOCK=triton.next_power_of_2(width),
+            num_warps=4,
+        )
+        _chunk_paged_gqa[(rows, kv_heads)](
+            q,
+            cache,
+            scale if scale is not None else cache,
+            slots,
+            selected,
+            output,
+            output_gate if output_gate is not None else output,
+            start,
+            QS=queries,
+            HQ=heads,
+            HKV=kv_heads,
+            D=d,
+            Q0=q.stride(0),
+            Q1=q.stride(1),
+            Q2=q.stride(2),
+            CP=cache.stride(0),
+            CKV=cache.stride(1),
+            CH=cache.stride(2),
+            CT=cache.stride(3),
+            SP=scale_strides[0],
+            SKV=scale_strides[1],
+            SH=scale_strides[2],
+            ST=scale_strides[3],
+            PAGE=page,
+            WIDTH=width,
+            ROW_WIDTH=selected.shape[-1],
+            HG=heads // kv_heads,
+            BM=max(16, triton.next_power_of_2(heads // kv_heads)),
+            BN=block_n,
+            FP8=scale is not None,
+            HAS_COUNT=selected_has_count,
+            WITH_GATE=output_gate is not None,
+            COMPENSATE=compensate,
+            num_warps=num_warps,
+            num_stages=2,
+        )
     return output.transpose(1, 2)

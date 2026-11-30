@@ -160,7 +160,11 @@ def _sparse_paged_online_split_kernel(
     kv_head = head // (H_Q // H_KV)
     rd = tl.arange(0, D)
     q = tl.load(
-        q_ptr + batch * stride_q_b + head * stride_q_h + query * stride_q_s + rd
+        q_ptr
+        + batch * stride_q_b
+        + head.to(tl.int64) * stride_q_h
+        + query * stride_q_s
+        + rd
     ).to(tl.float32)
     row = selected_ptr + batch * stride_sel_b + query * stride_sel_s
     kv_len = tl.load(kv_lens_ptr + batch * stride_len_b + query * stride_len_s)
@@ -273,6 +277,21 @@ def _merge_sparse_paged_splits_kernel(
     else:
         offset = row * D + rd
     tl.store(out_ptr + offset, out.to(out_ptr.dtype.element_ty))
+
+
+def supports_chunk_paged_gqa(q, kv_heads, selected_width):
+    _, heads, queries, dim = q.shape
+    return (
+        queries >= 16
+        and dim == 256
+        and kv_heads in (1, 2)
+        and heads % kv_heads == 0
+        and heads // kv_heads in (3, 6, 12)
+        and selected_width == 2051
+        and torch.version.hip is None
+        and q.is_cuda
+        and torch.cuda.get_device_capability(q.device) == (12, 0)
+    )
 
 
 def sparse_paged_gqa_attn(
@@ -449,30 +468,22 @@ def sparse_paged_gqa_attn(
             cache_blocks=cache_blocks,
         )
 
-    q = q.contiguous()
+    # The split and chunk kernels address B, H and S with their actual strides.
+    if q.stride(-1) != 1:
+        q = q.contiguous()
     block_table = block_table.contiguous()
     kv_lens = kv_lens.contiguous()
     selected = selected.contiguous()
-    output = torch.empty_like(q)
     if batch == 0 or query_len == 0:
-        return output
+        return q.new_empty(q.shape)
 
     selected_width = int(selected.shape[2]) - int(selected_has_count)
     if selected_width == 0:
-        output.zero_()
+        output = q.new_zeros(q.shape)
         if output_gate is not None:
             output = output * torch.sigmoid(output_gate.transpose(1, 2))
         return output
-    if (
-        query_len >= 16
-        and head_dim == 256
-        and kv_heads in (1, 2)
-        and q_heads % kv_heads == 0
-        and q_heads // kv_heads in (3, 6, 12)
-        and selected_width == 2051
-        and torch.version.hip is None
-        and torch.cuda.get_device_capability(q.device) == (12, 0)
-    ):
+    if supports_chunk_paged_gqa(q, kv_heads, selected_width):
         from rtp_llm.models_py.kernels.cuda.qsa.chunk_paged_gqa import chunk_paged_gqa
 
         return chunk_paged_gqa(
@@ -496,6 +507,11 @@ def sparse_paged_gqa_attn(
     if tuned_splits is not None:
         splits = tuned_splits
 
+    if output_gate is not None and splits > 1:
+        output = q.new_empty((batch, query_len, q_heads, head_dim)).transpose(1, 2)
+    else:
+        # Generic split/merge writes flat head-major rows, even for strided Q.
+        output = q.new_empty(q.shape)
     partial = (
         torch.empty(
             (batch, q_heads, query_len, splits, head_dim + 2),
@@ -569,12 +585,6 @@ def sparse_paged_gqa_attn(
             BLOCKS_PER_SPLIT=triton.cdiv(selected_width, block_k * splits),
         )
     if splits > 1:
-        if output_gate is not None:
-            # The owner consumes [B,S,H,D]. Store that layout directly, while
-            # retaining the public attention result's logical [B,H,S,D] shape.
-            output = torch.empty(
-                (batch, query_len, q_heads, head_dim), device=q.device, dtype=q.dtype
-            ).transpose(1, 2)
         _merge_sparse_paged_splits_kernel[(batch * q_heads * query_len,)](
             partial,
             output,

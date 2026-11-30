@@ -17,8 +17,8 @@ class DraftQsaLayoutTest(unittest.TestCase):
         torch.manual_seed(107920)
 
     @staticmethod
-    def reference_pack(qkv, selected, sources, visible):
-        query = qkv[:, :3072].index_select(0, sources).view(-1, 4, 12, 256)
+    def reference_pack(qkv, selected, sources, visible, heads):
+        query = qkv[:, : heads * 256].index_select(0, sources).view(-1, 4, heads, 256)
         selected = selected.index_select(0, sources).view(-1, 4, 2051)
         return query.transpose(1, 2).contiguous(), torch.where(
             visible.unsqueeze(-1) > 0, selected, -1
@@ -26,12 +26,16 @@ class DraftQsaLayoutTest(unittest.TestCase):
 
     @staticmethod
     def reference_unpack(value, inverse, valid, gate):
-        result = value.transpose(1, 2).reshape(-1, 3072).index_select(0, inverse)
+        result = (
+            value.transpose(1, 2)
+            .reshape(-1, value.shape[1] * 256)
+            .index_select(0, inverse)
+        )
         result = torch.where(valid[:, None], result, 0)
         return result if gate is None else result * torch.sigmoid(gate)
 
     def test_ragged_ownership_and_two_graphs_refresh_all_metadata(self):
-        for batch in (1, 3, 8):
+        for batch, heads in ((1, 12), (3, 12), (8, 12), (8, 3), (16, 3)):
             rows = batch * 4
             qkv = torch.randn(rows, 4096, device="cuda", dtype=torch.bfloat16)[:, :3584]
             selection = torch.randint(
@@ -41,9 +45,9 @@ class DraftQsaLayoutTest(unittest.TestCase):
             prefixes = torch.full_like(lengths, 127)
             cu = torch.arange(batch + 1, device="cuda", dtype=torch.int32) * 4
             value = torch.randn(
-                batch, 4, 12, 256, device="cuda", dtype=torch.bfloat16
+                batch, 4, heads, 256, device="cuda", dtype=torch.bfloat16
             ).transpose(1, 2)
-            gate = torch.randn(rows, 3072, device="cuda", dtype=torch.bfloat16)
+            gate = torch.randn(rows, heads * 256, device="cuda", dtype=torch.bfloat16)
             graphs = []
             for gated in (False, True):
 
@@ -52,7 +56,7 @@ class DraftQsaLayoutTest(unittest.TestCase):
                         lengths, prefixes, cu, rows
                     )
                     packed = try_pack_inputs(
-                        qkv, selection, sources, visible, heads=12, head_dim=256
+                        qkv, selection, sources, visible, heads=heads, head_dim=256
                     )
                     unpacked = try_unpack_output(
                         value, inverse, valid, gate=gate if gated else None
@@ -78,7 +82,9 @@ class DraftQsaLayoutTest(unittest.TestCase):
                 sources, inverse, valid, _, visible = draft_rows(
                     lengths, prefixes, cu, rows
                 )
-                query, selected = self.reference_pack(qkv, selection, sources, visible)
+                query, selected = self.reference_pack(
+                    qkv, selection, sources, visible, heads
+                )
                 for gated, graph, actual in graphs:
                     graph.replay()
                     expected = (

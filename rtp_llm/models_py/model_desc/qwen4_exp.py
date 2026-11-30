@@ -1442,12 +1442,14 @@ class Qwen4ExpModel(Qwen35Model):
 
         pending_injection = None
         defer_residual = (
-            not is_cuda_graph
-            and hyper_states.is_cuda
+            hyper_states.is_cuda
             and torch.version.hip is None
             and hyper_states.ndim == 2
             and hyper_states.shape[1] == 10240
-            and 4093 <= hyper_states.shape[0] <= 16384
+            and (
+                1 <= hyper_states.shape[0] <= 64
+                or (not is_cuda_graph and 4093 <= hyper_states.shape[0] <= 49152)
+            )
             and hyper_states.dtype == torch.bfloat16
             and torch.cuda.get_device_capability(hyper_states.device) == (12, 0)
         )
@@ -1507,7 +1509,15 @@ class Qwen4ExpModel(Qwen35Model):
                 attn_meta=attn_meta,
                 qsa_runtime=qsa_runtime,
             )
-            if defer_residual and isinstance(decoder_layer, Qwen4ExpDecoderLayer):
+            if (
+                defer_residual
+                and type(decoder_layer) is Qwen4ExpDecoderLayer
+                and not decoder_layer._forward_pre_hooks
+                and not decoder_layer._forward_hooks
+                and "forward" not in decoder_layer.__dict__
+                and not torch.nn.modules.module._global_forward_pre_hooks
+                and not torch.nn.modules.module._global_forward_hooks
+            ):
                 hyper_states, pending_output, pending_gate = (
                     decoder_layer.forward_deferred(
                         hyper_states,

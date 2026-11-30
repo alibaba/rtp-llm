@@ -47,6 +47,41 @@ def make_layer():
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class SharedExpertOverlapTest(unittest.TestCase):
+    def test_router_and_shared_up_use_one_input_quantization(self):
+        from rtp_llm.models_py.modules.base.common import fp8_linear
+
+        layer = make_layer()
+        layer._shared_stream = None
+        shared = layer.shared_expert
+        layer.gate = Fp8Linear(shared.up_proj.weight[:512], shared.up_proj.scale * 2)
+        layer._forward_routed = lambda x, router_logits=None: (
+            (layer.gate(x) if router_logits is None else router_logits)[:, :1]
+            .expand_as(x)
+            .contiguous()
+        )
+        for rows in (8, 64):
+            x = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+            expected = GenericMoeLayer.forward(layer, x)
+            with patch.object(
+                fp8_linear,
+                "_quantize_projection_input",
+                wraps=fp8_linear._quantize_projection_input,
+            ) as quant:
+                actual = layer(x)
+            self.assertTrue(torch.equal(actual, expected))
+            self.assertEqual(
+                sum(
+                    call.args[0].data_ptr() == x.data_ptr()
+                    for call in quant.call_args_list
+                ),
+                1,
+            )
+            with patch.object(
+                layer.gate, "forward", wraps=layer.gate.forward
+            ) as hooked:
+                self.assertTrue(torch.equal(layer(x), expected))
+                hooked.assert_called_once()
+
     def test_shared_dense_mlp_fuses_activation_and_quant_before_down_gemm(self):
         import flashinfer
 

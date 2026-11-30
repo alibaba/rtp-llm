@@ -64,6 +64,98 @@ def _verify_prefill_pages(checks, aliased, position_state) -> bool:
     return False
 
 
+def _validate_incremental_pages(
+    checks,
+    cu,
+    cu_kv,
+    expected,
+    expected_kv,
+    prefixes,
+    host_prefixes,
+    visible_ends,
+    kv_table,
+    state_table,
+    kv_blocks,
+    state_blocks,
+    kv_page,
+    state_page,
+    ratio,
+    local_kv,
+    aligned_write=None,
+):
+    cu_message = (
+        "qwen4_exp QSA draft incremental prefill cu_seqlens do not match input_lengths"
+    )
+    kv_cu_message = (
+        "qwen4_exp QSA MTP draft prefix-reuse has invalid local cu_kv_seqlens metadata"
+        if local_kv
+        else "qwen4_exp QSA draft incremental prefill cu_kv_seqlens do not match prefix+input lengths"
+    )
+    state_coverage = "QSA cache 'indexer_state' block table does not cover the draft incremental tail"
+    if cu.is_cuda and torch.version.hip is None:
+        from rtp_llm.models_py.kernels.cuda.qsa.qsa_validation_triton import (
+            incremental_page_flags,
+        )
+
+        flags = incremental_page_flags(
+            cu,
+            cu_kv,
+            expected,
+            expected_kv,
+            prefixes,
+            kv_table,
+            state_table,
+            kv_blocks,
+            state_blocks,
+            kv_page,
+            state_page,
+            ratio,
+            local_kv,
+        )
+        if flags is not None:
+            checks.add_flags(
+                flags,
+                [
+                    cu_message,
+                    kv_cu_message,
+                    "QSA cache 'indexer_kv' block table does not cover the target-verify tail",
+                    "QSA cache 'indexer_kv' target-verify tail resolves to an unallocated or out-of-range physical block",
+                    state_coverage,
+                    "QSA cache 'indexer_state' draft incremental tail resolves to an unallocated or out-of-range physical block",
+                ],
+            )
+            return
+    checks.add((cu != expected).any(), cu_message)
+    mismatch = (
+        (cu_kv[1:] < cu_kv[:-1]).any() if local_kv else (cu_kv != expected_kv).any()
+    )
+    checks.add(mismatch, kv_cu_message)
+    groups = (prefixes + (expected[1:] - expected[:-1])) // ratio
+    entries = kv_page // ratio
+    _validate_required_blocks(
+        kv_table,
+        (groups + entries - 1) // entries,
+        pool_blocks=kv_blocks,
+        tag=INDEXER_KV_TAG,
+        checks=checks,
+    )
+    if aligned_write is not None:
+        _validate_state_blocks(
+            aligned_write.state_blocks, state_blocks, "draft incremental tail", checks
+        )
+        return
+    pairs = []
+    for row, (prefix, end) in enumerate(zip(host_prefixes, visible_ends)):
+        first = (prefix - prefix % ratio) // state_page
+        last = (end - 1) // state_page
+        if last >= state_table.shape[1]:
+            raise RuntimeError(state_coverage)
+        pairs.extend((row, page) for page in range(first, last + 1))
+    qsa_cache_views._validate_state_pairs(
+        state_table, pairs, state_blocks, "draft incremental tail", checks=checks
+    )
+
+
 def _draft_incremental_prefill_geometry(
     self,
     *,
@@ -187,33 +279,6 @@ def _draft_incremental_prefill_geometry(
     geometry = cached_prefill_geometry(self, lengths, host_prefixes, ratio, device)
     prefixes = geometry.prefixes
     expected_cu = geometry.cu_seqlens
-    check_prefill_metadata_once(
-        self,
-        checks,
-        ("query_cu", tuple(lengths)),
-        (cu_seqlens,),
-        lambda: checks.add(
-            (cu_seqlens != expected_cu).any(),
-            "qwen4_exp QSA draft incremental prefill cu_seqlens do not match input_lengths",
-        ),
-    )
-    if draft_prefix_reuse:
-        checks.add(
-            (cu_kv_seqlens[1:] < cu_kv_seqlens[:-1]).any(),
-            "qwen4_exp QSA MTP draft prefix-reuse has invalid local cu_kv_seqlens metadata",
-        )
-    else:
-        check_prefill_metadata_once(
-            self,
-            checks,
-            ("visible_cu", tuple(host_visible_ends)),
-            (cu_kv_seqlens,),
-            lambda: checks.add(
-                (cu_kv_seqlens != geometry.cu_kv_seqlens).any(),
-                "qwen4_exp QSA draft incremental prefill cu_kv_seqlens do not match prefix+input lengths",
-            ),
-        )
-
     logical_positions = geometry.logical_positions
     position_ids = self.main_inputs.combo_position_ids
     index_factor = int(rope_config.index_factor)
@@ -226,19 +291,6 @@ def _draft_incremental_prefill_geometry(
         )
     target_prefix_reuse = not (draft or draft_prefix_reuse)
     share_rope = target_prefix_reuse and self.metadata_cache is not None
-    current_cos, current_sin = prefill_current_rope(
-        self,
-        position_ids,
-        rope_config,
-        token_count=token_count,
-        dtype=torch.bfloat16,
-        device=device,
-        logical_positions=(
-            logical_positions if self.position_state_cache is None else None
-        ),
-        checks=checks,
-        share=share_rope,
-    )
 
     kv_tokens_per_block = int(self.indexer_kv_cache.seq_size_per_block)
     state_tokens_per_block = int(self.indexer_state_cache.seq_size_per_block)
@@ -303,32 +355,6 @@ def _draft_incremental_prefill_geometry(
     visible_lengths = geometry.visible_lengths
     compressed_lengths = geometry.compressed_lengths
 
-    def add_kv_page_checks() -> None:
-        required_kv_columns = (
-            geometry.final_compressed_lengths + kv_entries_per_block - 1
-        ) // kv_entries_per_block
-        _validate_required_blocks(
-            kv_table,
-            required_kv_columns,
-            pool_blocks=int(kv_pool.shape[0]),
-            tag=INDEXER_KV_TAG,
-            checks=checks,
-        )
-
-    check_prefill_metadata_once(
-        self,
-        checks,
-        (
-            "indexer_kv_pages",
-            tuple(host_visible_ends),
-            ratio,
-            kv_entries_per_block,
-            int(kv_pool.shape[0]),
-        ),
-        (kv_table,),
-        add_kv_page_checks,
-    )
-
     # A completed group may read committed raw keys preceding the new rows.
     # Validate that source tail and every destination absolute state page.
     state_table_width = int(state_table.shape[1])
@@ -381,45 +407,55 @@ def _draft_incremental_prefill_geometry(
         # Only the logical layout is cached. Resolve physical pages per layer.
         aligned_write = AlignedPrefillWritePlan(layout, state_blocks, kv_blocks)
 
-    def add_state_page_checks() -> None:
-        if aligned_write is not None:
-            _validate_state_blocks(
-                aligned_write.state_blocks,
-                int(state_pool.shape[0]),
-                "draft incremental tail",
-                checks,
-            )
-            return
-        qsa_cache_views._validate_state_pairs(
-            state_table,
-            [
-                (request, column)
-                for request, (prefix, end) in enumerate(
-                    zip(host_prefixes, host_visible_ends)
-                )
-                for column in range(
-                    (prefix - prefix % ratio) // state_tokens_per_block,
-                    (end - 1) // state_tokens_per_block + 1,
-                )
-            ],
-            int(state_pool.shape[0]),
-            "draft incremental tail",
-            checks=checks,
-        )
-
     check_prefill_metadata_once(
         self,
         checks,
         (
-            "indexer_state_pages",
+            "incremental_pages",
+            tuple(lengths),
             tuple(host_prefixes),
-            tuple(host_visible_ends),
             ratio,
+            kv_tokens_per_block,
             state_tokens_per_block,
-            int(state_pool.shape[0]),
+            kv_pool.shape[0],
+            state_pool.shape[0],
+            draft_prefix_reuse,
         ),
-        (state_table,),
-        add_state_page_checks,
+        (cu_seqlens, cu_kv_seqlens, kv_table, state_table),
+        lambda: _validate_incremental_pages(
+            checks,
+            cu_seqlens,
+            cu_kv_seqlens,
+            expected_cu,
+            expected_cu if draft_prefix_reuse else geometry.cu_kv_seqlens,
+            prefixes,
+            host_prefixes,
+            host_visible_ends,
+            kv_table,
+            state_table,
+            kv_pool.shape[0],
+            state_pool.shape[0],
+            kv_tokens_per_block,
+            state_tokens_per_block,
+            ratio,
+            draft_prefix_reuse,
+            aligned_write,
+        ),
+    )
+
+    # Report malformed sequence partitions before their dependent RoPE positions.
+    current_cos, current_sin = prefill_current_rope(
+        self,
+        position_ids,
+        rope_config,
+        token_count=token_count,
+        dtype=torch.bfloat16,
+        device=device,
+        logical_positions=(
+            logical_positions if self.position_state_cache is None else None
+        ),
+        checks=checks,
+        share=share_rope,
     )
 
     position_state = self.positions(ratio, checks)
@@ -437,7 +473,9 @@ def _draft_incremental_prefill_geometry(
             share=share_rope,
         )
     else:
-        rope_cos, rope_sin = position_state.rope(rope_config, group=True)
+        rope_cos, rope_sin = position_state.rope(
+            rope_config, group=True, eager_prefill=not draft
+        )
     return IncrementalPrefillPlan(
         **{
             "lengths": lengths,

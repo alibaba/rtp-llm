@@ -118,6 +118,54 @@ class PagedScoreTest(unittest.TestCase):
         self.assertEqual(float(replayed[0, 0]), 2.0 * _D)
         self.assertTrue(bool(torch.isneginf(replayed[0, 2:]).all()))
 
+    def test_wide_graph_scores_only_live_tiles_and_refreshes_tail(self):
+        batch, lanes, block_size, columns = 2, 4, 32, 32771
+        rows = batch * lanes
+        q = torch.ones(batch, lanes, _H, _D, dtype=torch.bfloat16, device=_DEV)
+        weights = torch.tensor([-2.0, 0.5, 1.0, 0.25], device=_DEV).repeat(rows, 1)
+        pool = torch.arange(8, device=_DEV, dtype=torch.bfloat16)
+        pool = (
+            pool[:, None, None].expand(-1, block_size, _D).reshape(-1, _D).contiguous()
+        )
+        table = (torch.arange(2 * 1024, device=_DEV) % 7 + 1).int().view(batch, 1024)
+        lengths = torch.tensor(
+            [[0, 1, 2048, 2176], [1793, 2559, 2688, 32771]],
+            device=_DEV,
+            dtype=torch.int32,
+        )
+
+        def score():
+            return qsa_paged_indexer_score(
+                q,
+                weights,
+                pool,
+                table,
+                lengths,
+                block_size=block_size,
+                max_ctx_len=columns,
+                validate_block_table=False,
+            )
+
+        score()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = score()
+        logical = torch.arange(columns, device=_DEV) // block_size
+        for _ in range(2):
+            graph.replay()
+            physical = table[:, logical.clamp_max(table.shape[1] - 1)]
+            valid = (logical < table.shape[1]) & (physical > 0) & (physical < 8)
+            visible = torch.arange(columns, device=_DEV) < lengths[:, :, None]
+            expected = (physical[:, None, :] * (-0.25 * _D)).masked_fill(
+                ~(valid[:, None, :] & visible), -torch.inf
+            )
+            torch.testing.assert_close(
+                actual, expected.reshape_as(actual), rtol=0, atol=0
+            )
+            lengths.copy_(lengths.flip((0, 1)))
+            table[:, 1::4] = 0
+            table[:, 2::4] = 8
+
     def test_negative_weight_is_applied_after_relu(self):
         # dot(q, k) is positive.  The expected negative contribution proves
         # the kernel implements weight * relu(dot), not relu(weight * dot).
