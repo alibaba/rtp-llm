@@ -6,8 +6,10 @@ selection and raw radix order, including signed zero and both NaN signs.
 Compilation occurs during eager warmup; an unprimed CUDA graph falls back.
 """
 
+import fcntl
 import hashlib
 import logging
+import os
 import threading
 from pathlib import Path
 
@@ -51,6 +53,35 @@ def is_supported(scores, lengths):
     )
 
 
+def _load_inline_with_flock(ext_name: str, **kwargs):
+    """Load a PyTorch C++ extension while clearing any stale FileBaton lock."""
+    from torch.utils import cpp_extension
+
+    build_dir = os.path.normpath(
+        cpp_extension._get_build_directory(ext_name, verbose=False)
+    )
+    ext_root = os.path.dirname(build_dir)
+    os.makedirs(ext_root, exist_ok=True)
+    flock_path = os.path.join(ext_root, f"{ext_name}.flock")
+    baton_lock = os.path.join(build_dir, "lock")
+    with open(flock_path, "a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            # PyTorch's FileBaton lock is not released if a worker is SIGKILLed.
+            # Holding an exclusive flock guarantees no active compiler owns it.
+            try:
+                os.unlink(baton_lock)
+            except FileNotFoundError:
+                pass
+            return cpp_extension.load_inline(
+                name=ext_name,
+                build_directory=build_dir,
+                **kwargs,
+            )
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _load_module(device):
     global _MODULE, _BUILD_FAILED
     if _MODULE is not None:
@@ -73,8 +104,6 @@ def _load_module(device):
             if _BUILD_FAILED:
                 return None
             try:
-                from torch.utils.cpp_extension import load_inline
-
                 flags = [
                     "-O3",
                     "--expt-relaxed-constexpr",
@@ -83,8 +112,8 @@ def _load_module(device):
                 identity = hashlib.sha256(
                     (_CUDA_SOURCE + _TORCH_GIT + repr(flags)).encode()
                 ).hexdigest()[:16]
-                _MODULE = load_inline(
-                    name="qwen4_qsa_topk_" + identity,
+                _MODULE = _load_inline_with_flock(
+                    "qwen4_qsa_topk_" + identity,
                     cpp_sources="void qsa_cub_init(); void qsa_cub_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, int64_t threads, bool finite_only, bool merge); void qsa_cub_topk_draft(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor row_lengths, torch::Tensor cu);",
                     cuda_sources=_CUDA_SOURCE,
                     functions=["qsa_cub_init", "qsa_cub_topk", "qsa_cub_topk_draft"],

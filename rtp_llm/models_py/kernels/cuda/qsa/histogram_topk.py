@@ -15,7 +15,11 @@ from pathlib import Path
 
 import torch
 
-from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import _CUDA_SOURCE, _TORCH_GIT
+from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import (
+    _CUDA_SOURCE,
+    _TORCH_GIT,
+    _load_inline_with_flock,
+)
 
 _MODULE = None
 _BUILD_FAILED = False
@@ -60,8 +64,6 @@ def _load_module(device):
                     _INITIALIZED_DEVICES.add(index)
                 return _MODULE
             try:
-                from torch.utils.cpp_extension import load_inline
-
                 source = (
                     "#define RTP_QSA_HISTOGRAM\n" + _CUDA_SOURCE + _HISTOGRAM_SOURCE
                 )
@@ -73,8 +75,8 @@ def _load_module(device):
                 identity = hashlib.sha256(
                     (source + _TORCH_GIT + repr(flags)).encode()
                 ).hexdigest()[:16]
-                _MODULE = load_inline(
-                    name="qwen4_qsa_histogram_" + identity,
+                _MODULE = _load_inline_with_flock(
+                    "qwen4_qsa_histogram_" + identity,
                     cpp_sources="void qsa_radix_init(); void qsa_radix_topk(torch::Tensor scores, torch::Tensor lengths, torch::Tensor output, torch::Tensor fallback, bool finite_only);",
                     cuda_sources=source,
                     functions=["qsa_radix_init", "qsa_radix_topk"],
