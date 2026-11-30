@@ -51,6 +51,16 @@ copy_files(
     visibility = ["//visibility:public"],
 )
 
+# The three pybind test extensions are imported from rtp_llm/libs/test.
+filegroup(
+    name = "test_extension_runtime",
+    srcs = [
+        ":copy_hf3fs_libs",
+        ":copy_nvcomp_lib",
+        ":copy_remote_kv_cache_manager_client_libs",
+    ],
+)
+
 filegroup(
     name = "frontend_libs",
     srcs = [],

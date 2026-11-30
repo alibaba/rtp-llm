@@ -163,6 +163,8 @@ cc_library(
 
 cc_binary(
     name = "cache_config_creator_py_test",
+    data = ["//rtp_llm/libs:test_extension_runtime"],
+    linkopts = ["-Wl,-rpath,'$$ORIGIN/..'"],
     linkshared = 1,
     visibility = ["//visibility:public"],
     deps = [":cache_config_creator_py_test_lib"],

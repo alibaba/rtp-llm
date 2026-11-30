@@ -19,6 +19,8 @@ cc_library(
 
 cc_binary(
     name = "th_eplb_py_wrapper_test",
+    data = ["//rtp_llm/libs:test_extension_runtime"],
+    linkopts = ["-Wl,-rpath,'$$ORIGIN/..'"],
     deps = [":th_eplb_py_wrapper_test_lib"],
     linkshared = 1,
     visibility = ["//visibility:public"],
