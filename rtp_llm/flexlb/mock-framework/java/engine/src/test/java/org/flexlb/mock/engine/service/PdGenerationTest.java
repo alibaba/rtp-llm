@@ -21,6 +21,26 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PdGenerationTest {
     @TempDir Path directory;
+
+    @Test void directRefillKeepsPdGenerateStreamOnFifoPrefill() throws Exception {
+        try (var prefill = node("prefill", 64, 20, Map.of("settings", Map.of("mock.scheduler.mode", "fifo")));
+             var decode = node("decode", 64, 10)) {
+            var worker = RpcServiceGrpc.newBlockingStub(prefill.channel).withDeadlineAfter(5, TimeUnit.SECONDS);
+            var grant = worker.awaitPrefillRefill(PrefillRefillRequestPB.newBuilder()
+                .setDirectDelivery(true).setMaxWaitingStreams(2).setMaxStreams(2).build());
+            assertTrue(grant.getDirectDelivery());
+            assertNotEquals(0, grant.getGrantId());
+            assertEquals(2, grant.getMaxRequests());
+            var request = input(decode, 500, 6, 3, 4000, true).toBuilder()
+                .setPrefillRefillGrantId(grant.getGrantId()).setPrefillRefillRequestCount(1).build();
+            try (var call = new Call(prefill, request)) {
+                call.completeOutput(3);
+            }
+            try (var replay = new Call(prefill, request.toBuilder().setRequestId(501).build())) {
+                replay.error(Status.Code.UNAVAILABLE);
+            }
+        }
+    }
     private Harness node(String role, int blocks, int millis) throws Exception { return node(role, blocks, millis, Map.of()); }
     private Harness node(String role, int blocks, int millis, Map<String, Object> models) throws Exception {
         var json = new ObjectMapper(); ObjectNode root = json.valueToTree(LLMMockEngineTest.configuration(role));

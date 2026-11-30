@@ -11,6 +11,7 @@ import org.flexlb.mock.engine.scheduler.AbstractRtpScheduler.RtpControl;
 import org.flexlb.mock.protocol.Role;
 import org.flexlb.mock.engine.*;
 import org.flexlb.mock.engine.execution.EngineLoop;
+import org.flexlb.mock.engine.execution.DirectPrefillRefill;
 import org.flexlb.mock.engine.scheduler.EngineScheduler.RequestFailure;
 import org.flexlb.mock.engine.scheduler.RequestState;
 import org.flexlb.mock.engine.scheduler.EngineScheduler;
@@ -24,6 +25,7 @@ final class PrefillRpcServer implements AutoCloseable {
     private final Runnable recordCancellation;
     private final java.util.function.Supplier<Runnable> trackRequest;
     private final EngineLoop engine;
+    private final DirectPrefillRefill refill;
     private final TaskHistory finished;
     // Local request lifetime; output/Fetch sessions may outlive these entries. Guarded by executionLock.
     private final Map<Long, Session> sessions = new LinkedHashMap<>();
@@ -41,12 +43,14 @@ final class PrefillRpcServer implements AutoCloseable {
     private volatile boolean closed;
 
     PrefillRpcServer(RtpRpcService.Config config, Object executionLock, TaskHistory finished, EngineLoop engine,
-                     Runnable recordCancellation, java.util.function.Supplier<Runnable> trackRequest) {
+                     Runnable recordCancellation, java.util.function.Supplier<Runnable> trackRequest,
+                     boolean enableDirectRefill) {
         this.trackRequest=trackRequest;
         this.config = config;
         this.executionLock = executionLock;
         this.finished = finished;
         this.engine = engine;
+        refill = enableDirectRefill ? engine.directPrefillRefill() : null;
         this.recordCancellation = recordCancellation;
         vision = new org.flexlb.mock.protocol.VitClient(config.imageToken());
         deadlines.setRemoveOnCancelPolicy(true);
@@ -129,14 +133,20 @@ final class PrefillRpcServer implements AutoCloseable {
         return submit(session, prepared);
     }
     Session submit(Session session, MediaInput.Prepared prepared) {
+        return submit(session, prepared, null);
+    }
+
+    private Session submit(Session session, MediaInput.Prepared prepared, DirectPrefillRefill.Reservation reservation) {
         try {
             requirePrepared(prepared.input());
             var input = RpcMessages.toSchedulerInput(prepared, Long.toString(session.id), session.started,
                 session.deadline, session.retained, config.blockSize(), config.cacheKeySeed(), config.cacheKeyStride());
-            synchronized (executionLock) {
-                requirePending(session, prepared.input());
-                session.input = prepared.input();
-                session.request = engine.enqueue(input, session);
+            if (reservation != null) {
+                reservation.admit(session.deadline, () -> submitPrepared(session, prepared.input(), input));
+            } else {
+                synchronized (executionLock) {
+                    submitPrepared(session, prepared.input(), input);
+                }
             }
         } catch (RuntimeException error) {
             var nativeError = error instanceof RequestFailure f ? rpcFailure(f) : error;
@@ -144,6 +154,12 @@ final class PrefillRpcServer implements AutoCloseable {
             throw nativeError;
         }
         return session;
+    }
+
+    private void submitPrepared(Session session, GenerateInputPB prepared, EngineScheduler.Input input) {
+        requirePending(session, prepared);
+        session.input = prepared;
+        session.request = engine.enqueue(input, session);
     }
 
     record Submission(MediaInput.Prepared prepared, long deadline, Session session) {
@@ -257,12 +273,60 @@ final class PrefillRpcServer implements AutoCloseable {
     }
     void checkHealthy() { engine.checkHealthy(); }
 
+    void awaitRefill(PrefillRefillRequestPB request, StreamObserver<PrefillRefillGrantPB> observer) {
+        if (refill == null) {
+            observer.onError(Status.UNIMPLEMENTED.withDescription("Direct refill requires a single-DP FIFO Prefill").asRuntimeException());
+            return;
+        }
+        var context = Context.current();
+        try {
+            workers.execute(context.wrap(() -> {
+                Context.CancellationListener cancellation = ignored -> refill.signal();
+                context.addListener(cancellation, Runnable::run);
+                try {
+                    var offer = refill.await(request.getMaxWaitingStreams(), request.getMaxStreams(), context::isCancelled);
+                    if (context.isCancelled()) {
+                        refill.abandonUnsent(offer);
+                        return;
+                    }
+                    var response = PrefillRefillGrantPB.newBuilder().setDirectDelivery(true);
+                    if (offer != null) response.setGrantId(offer.id()).setMaxRequests(offer.maxRequests()).setComputeTokens(offer.computeTokens());
+                    observer.onNext(response.build());
+                    observer.onCompleted();
+                } catch (IllegalArgumentException invalid) {
+                    if (!context.isCancelled()) observer.onError(Status.INVALID_ARGUMENT.withDescription(invalid.getMessage()).asRuntimeException());
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                    if (!context.isCancelled()) observer.onError(Status.UNAVAILABLE.withDescription("Prefill node closing").asRuntimeException());
+                } finally { context.removeListener(cancellation); }
+            }));
+        } catch (RejectedExecutionException closing) {
+            observer.onError(Status.UNAVAILABLE.withDescription("Prefill node closing").asRuntimeException());
+        }
+    }
+
     void generate(GenerateInputPB input, StreamObserver<GenerateOutputsPB> observer) {
         var response = (ServerCallStreamObserver<GenerateOutputsPB>) observer;
         Runnable completed=trackRequest.get();
-        if (input.getGenerateConfig().getMaxNewTokens() > 1) {
-            try { start(input, response, 0, false, completed); }
-            catch (RuntimeException error) { completed.run();response.onError(error); }
+        var generation = input.getGenerateConfig();
+        boolean tagged = input.getPrefillRefillGrantId() != 0 || input.getPrefillRefillRequestCount() != 0;
+        if (tagged || generation.getMaxNewTokens() > 1) {
+            DirectPrefillRefill.Reservation reservation = null;
+            try {
+                if (tagged) {
+                    if (input.getPrefillRefillGrantId() == 0 || input.getPrefillRefillRequestCount() <= 0
+                        || !eligibleDirectRefill(input)) {
+                        throw Status.INVALID_ARGUMENT.withDescription("Invalid direct Prefill refill input").asRuntimeException();
+                    }
+                    if (refill == null) throw Status.UNAVAILABLE.withDescription("Direct Prefill refill is unavailable").asRuntimeException();
+                    reservation = refill.reserve(input.getPrefillRefillGrantId(), input.getPrefillRefillRequestCount(), input.getRequestId());
+                }
+                start(input, response, 0, false, completed, reservation);
+            } catch (RuntimeException error) {
+                if (reservation != null) reservation.close();
+                completed.run();
+                response.onError(error instanceof RequestFailure f ? rpcFailure(f) : error);
+            }
             return;
         }
         Session session;
@@ -291,8 +355,16 @@ final class PrefillRpcServer implements AutoCloseable {
         });
     }
 
+    private static boolean eligibleDirectRefill(GenerateInputPB input) {
+        var generation = input.getGenerateConfig();
+        return input.getMultimodalInputsCount() == 0 && generation.getMaxNewTokens() > 1
+            && generation.getCanUsePdSeparation() && generation.getNumBeams() <= 1
+            && generation.getVariableNumBeamsCount() == 0 && generation.getNumReturnSequences() <= 1
+            && !generation.getReturnPromptLogits();
+    }
+
     private Call start(GenerateInputPB input, ServerCallStreamObserver<GenerateOutputsPB> response, long attachMillis,
-                       boolean grouped, Runnable completed) {
+                       boolean grouped, Runnable completed, DirectPrefillRefill.Reservation reservation) {
         validate(input, true);
         // Batch admission already selects the PD protocol, even for a single output token.
         if (!grouped && !input.getGenerateConfig().getCanUsePdSeparation())
@@ -313,7 +385,7 @@ final class PrefillRpcServer implements AutoCloseable {
                 nextOutputSweep = now + TimeUnit.SECONDS.toNanos(1);
             }
             if (outputs.containsKey(input.getRequestId())) throw Status.ALREADY_EXISTS.withDescription("Retained output request id").asRuntimeException();
-            call = new Call(input, response, host + ":" + target.getGrpcPort(), attachMillis, grouped, completed);
+            call = new Call(input, response, host + ":" + target.getGrpcPort(), attachMillis, grouped, completed, reservation);
             if (call.deferred) outputs.put(input.getRequestId(), call.output);
             active.put(input.getRequestId(), call);
             if (call.deferred) remember(input.getRequestId(), false);
@@ -326,6 +398,9 @@ final class PrefillRpcServer implements AutoCloseable {
                 if (call.deadline != Long.MAX_VALUE) call.timeout = deadlines.schedule(() -> call.finish(
                     RpcErrors.failure(Status.DEADLINE_EXCEEDED.withDescription("P/D request budget expired"), 603)),
                     Math.max(0, call.deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                if (reservation != null) call.refillTimeout = deadlines.schedule(() -> {
+                    if (reservation.expired()) call.finish(Status.UNAVAILABLE.withDescription("Prefill refill grant expired").asRuntimeException());
+                }, reservation.remainingNanos(), TimeUnit.NANOSECONDS);
                 call.worker = workers.submit(call::run);
             } catch (RejectedExecutionException closing) { call.finish(Status.UNAVAILABLE.withDescription("Prefill node closing").asRuntimeException()); }
         }
@@ -336,7 +411,7 @@ final class PrefillRpcServer implements AutoCloseable {
         var calls = new ArrayList<Call>(); var results = new ArrayList<CompletableFuture<Void>>();
         for (var input : inputs) {
             try {
-                var call = start(input, null, attachMillis, true, null); calls.add(call); results.add(call.admitted);
+                var call = start(input, null, attachMillis, true, null, null); calls.add(call); results.add(call.admitted);
             } catch (RuntimeException error) { results.add(CompletableFuture.failedFuture(error)); }
         }
         var prepared = calls.stream().map(call -> call.prepared.handle((unused, error) -> null)).toArray(CompletableFuture[]::new);
@@ -432,6 +507,7 @@ final class PrefillRpcServer implements AutoCloseable {
         final boolean deferred;
         final CompletableFuture<Void> admitted = new CompletableFuture<>(), prepared = new CompletableFuture<>();
         final CompletableFuture<Session> batchSource;
+        final DirectPrefillRefill.Reservation reservation;
         final String target;
         final long started, deadline;
         final Context.CancellableContext context;
@@ -439,11 +515,13 @@ final class PrefillRpcServer implements AutoCloseable {
         final Session source;
         RequestState.Use transferUse;
         Future<?> worker;
-        ScheduledFuture<?> timeout;
+        ScheduledFuture<?> timeout, refillTimeout;
         boolean terminal, priorityPreempted;
         final Runnable rpcCompleted;
-        Call(GenerateInputPB input, ServerCallStreamObserver<GenerateOutputsPB> response, String target, long attachMillis, boolean grouped, Runnable completed) {
+        Call(GenerateInputPB input, ServerCallStreamObserver<GenerateOutputsPB> response, String target, long attachMillis,
+             boolean grouped, Runnable completed, DirectPrefillRefill.Reservation reservation) {
             this.input = input; this.target = target; this.deferred = response == null;
+            this.reservation = reservation;
             batchSource = grouped ? new CompletableFuture<>() : null;
             output = newOutput(input.getRequestId(), attachMillis);
             context = (deferred ? Context.ROOT : Context.current()).withCancellation();
@@ -468,7 +546,8 @@ final class PrefillRpcServer implements AutoCloseable {
                 var stub = RpcServiceGrpc.newStub(channels.get(target));
                 if (deadline != Long.MAX_VALUE) stub = stub.withDeadlineAfter(Math.max(1, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
                 var stream = stub.remoteGenerate(inbox);
-                var allocationInput = input.toBuilder().clearGroupId().clearGroupSize();
+                var allocationInput = input.toBuilder().clearGroupId().clearGroupSize()
+                    .clearPrefillRefillGrantId().clearPrefillRefillRequestCount();
                 allocationInput.getGenerateConfigBuilder().clearGroupTimeout();
                 if (deadline != Long.MAX_VALUE) allocationInput.getGenerateConfigBuilder().setTimeoutMs((int) Math.min(Integer.MAX_VALUE,
                     Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()))));
@@ -481,10 +560,14 @@ final class PrefillRpcServer implements AutoCloseable {
                     prepared.complete(null);
                     batchSource.get();
                 }
+                if (reservation != null) submit(source, media, reservation);
                 synchronized (this) {
                     if (terminal) return;
-                    if (batchSource == null)
+                    if (refillTimeout != null) refillTimeout.cancel(false);
+                    if (batchSource == null && reservation == null) {
+                        if (refill != null) refill.observeUntaggedPreparation(started);
                         submit(source, media);
+                    }
                     admitted.complete(null);
                 }
                 if (inbox.failure != null) throw Status.fromThrowable(inbox.failure)
@@ -554,6 +637,7 @@ final class PrefillRpcServer implements AutoCloseable {
             if (error != null && Status.fromThrowable(error).getCode() == Status.Code.CANCELLED)
                 recordCancellation.run();
             if (timeout != null) timeout.cancel(false);
+            if (refillTimeout != null) refillTimeout.cancel(false);
             Throwable failure = error == null ? Status.CANCELLED.asRuntimeException() : error;
             prepared.completeExceptionally(failure);
             if (batchSource != null) batchSource.completeExceptionally(failure);
@@ -563,6 +647,7 @@ final class PrefillRpcServer implements AutoCloseable {
             else source.cancel();
             if (transferUse != null) { transferUse.close(); transferUse = null; }
             if (worker != null) worker.cancel(true);
+            if (reservation != null) reservation.close();
             synchronized (PrefillRpcServer.this) {
                 active.remove(input.getRequestId(), this);
                 if (deferred) {

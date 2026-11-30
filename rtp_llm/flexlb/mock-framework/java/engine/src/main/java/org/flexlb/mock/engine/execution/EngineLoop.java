@@ -7,6 +7,7 @@ import java.util.function.Supplier;
 import org.flexlb.mock.protocol.Role;
 import org.flexlb.mock.engine.cache.KvCacheManager;
 import org.flexlb.mock.engine.forward.*;
+import org.flexlb.mock.engine.scheduler.AbstractRtpScheduler;
 import org.flexlb.mock.engine.scheduler.EngineScheduler.RequestFailure;
 import org.flexlb.mock.engine.scheduler.RequestState;
 import org.flexlb.mock.engine.scheduler.EngineScheduler;
@@ -25,6 +26,7 @@ public final class EngineLoop implements AutoCloseable {
     private final String identity;
     private final SimulatedCompute compute = new SimulatedCompute();
     private final ExecutorService notifications = Executors.newVirtualThreadPerTaskExecutor();
+    private final DirectPrefillRefill prefillRefill;
     private ForwardExecution inFlightForward;
     private volatile boolean closed;
     private boolean dirty;
@@ -34,6 +36,7 @@ public final class EngineLoop implements AutoCloseable {
     private static final class ForwardExecution {
         final EngineScheduler.Work work;
         SimulatedCompute.Execution execution;
+        long expectedRelease;
         ForwardExecution(EngineScheduler.Work work) { this.work = work; }
     }
 
@@ -50,6 +53,9 @@ public final class EngineLoop implements AutoCloseable {
         this.model = Objects.requireNonNull(model);
         this.role = Objects.requireNonNull(role);
         this.identity = Objects.requireNonNull(identity);
+        prefillRefill = role == Role.prefill && scheduler instanceof AbstractRtpScheduler rtp
+            ? new DirectPrefillRefill(lock, rtp::directRefillLoad,
+                () -> inFlightForward == null ? 0 : inFlightForward.expectedRelease) : null;
         cache.onChange(this::wakeUp);
         Thread.ofVirtual().name("mock-engine-" + identity).start(this::loop);
     }
@@ -84,11 +90,15 @@ public final class EngineLoop implements AutoCloseable {
         }
     }
     public void checkHealthy() { ensureOpen(); }
+    public DirectPrefillRefill directPrefillRefill() { return prefillRefill; }
 
     private <T> T withSchedulerLock(Supplier<T> operation) {
         try { synchronized (lock) { return operation.get(); } }
         finally {
-            synchronized (lock) { if (closed) dispatchCallbacks(); }
+            synchronized (lock) {
+                if (closed) dispatchCallbacks();
+                if (prefillRefill != null) lock.notifyAll();
+            }
             wakeUp();
         }
     }
@@ -119,6 +129,7 @@ public final class EngineLoop implements AutoCloseable {
                     if (!closed) {
                         try { step(); }
                         catch (RuntimeException error) { failEngine(error); }
+                        if (prefillRefill != null) lock.notifyAll();
                     }
                     dispatchCallbacks();
                     if (closed) return;
@@ -154,6 +165,7 @@ public final class EngineLoop implements AutoCloseable {
         inFlightForward = next;
         try {
             var sample = model.plan(role, identity, work.batch());
+            next.expectedRelease = System.nanoTime() + sample.planned().toNanos();
             next.execution = compute.submit(sample);
             next.execution.completion().thenAccept(outcome -> processOutputs(next, outcome));
         } catch (RuntimeException error) {
@@ -169,6 +181,7 @@ public final class EngineLoop implements AutoCloseable {
             try { scheduler.processOutputs(execution.work, outcome); }
             catch (RuntimeException error) { failEngine(error); }
             if (closed) dispatchCallbacks();
+            if (prefillRefill != null) lock.notifyAll();
         }
         wakeUp();
     }
@@ -200,6 +213,7 @@ public final class EngineLoop implements AutoCloseable {
     private void stopLoop() {
         if (closed) return;
         closed = true;
+        if (prefillRefill != null) prefillRefill.close();
         cache.onChange(() -> {});
         scheduler.close();
         if (inFlightForward != null) {

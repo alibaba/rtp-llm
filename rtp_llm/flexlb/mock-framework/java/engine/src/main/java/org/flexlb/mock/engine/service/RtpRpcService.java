@@ -65,7 +65,8 @@ public final class RtpRpcService extends RpcServiceGrpc.RpcServiceImplBase imple
         rpcMetrics = new EventMetrics(config.role().name(), metricTags);
         rpcMetrics.register(rpcRegistry);
         prefill = config.role() == Role.prefill
-            ? new PrefillRpcServer(config, executionLock, finished, engine, this::recordCancellation, this::trackRequest) : null;
+            ? new PrefillRpcServer(config, executionLock, finished, engine, this::recordCancellation, this::trackRequest,
+                !groups && config.dpSize() == 1) : null;
         decode = prefill == null ? new DecodeRpcServer(config, executionLock, engine, this::recordCancellation, this::trackRequest) : null;
     }
     public void close() {
@@ -132,6 +133,14 @@ public final class RtpRpcService extends RpcServiceGrpc.RpcServiceImplBase imple
     @Override public void generateStreamCall(GenerateInputPB request, StreamObserver<GenerateOutputsPB> observer) {
         if (prefill == null) { super.generateStreamCall(request, observer); return; }
         prefill.generate(request, observer);
+    }
+
+    @Override public void awaitPrefillRefill(PrefillRefillRequestPB request, StreamObserver<PrefillRefillGrantPB> observer) {
+        if (prefill == null || !request.getDirectDelivery()) {
+            super.awaitPrefillRefill(request, observer);
+            return;
+        }
+        prefill.awaitRefill(request, observer);
     }
 
     @Override public void checkHealth(EmptyPB request, StreamObserver<CheckHealthResponsePB> response) {

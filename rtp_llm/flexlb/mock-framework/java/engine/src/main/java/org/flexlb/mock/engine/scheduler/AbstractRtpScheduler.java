@@ -522,6 +522,26 @@ public abstract class AbstractRtpScheduler implements EngineScheduler {
         return true;
     }
     @Override public List<Request> requests() { return new ArrayList<>(active.values()); }
+
+    /** The grant observes FIFO waiting separately from active leases kept for PD transfer. */
+    public record RefillLoad(int active, int waiting, int schedulable, long waitingCompute,
+                             int maxBatchRequests, int maxBatchCompute) {}
+
+    public final RefillLoad directRefillLoad() {
+        int schedulable = 0;
+        long waitingCompute = 0;
+        for (var stream : waiting) {
+            waitingCompute += Math.max(0, stream.input.tokens() - stream.reused);
+            if (!stream.state.terminating() && !stream.state.expired()
+                && !(stream.preparation instanceof KvCacheManager.Loading)) schedulable++;
+        }
+        int batchRequests = config.forceSinglePrefill() ? 1 : config.maxGenerateBatchSize();
+        int computeLimit = config.maxUncachedBatchTokens();
+        if (computeLimit == 0) computeLimit = config.maxBatchTokens();
+        return new RefillLoad(active.size(), waiting.size(), Math.min(schedulable, batchRequests),
+            waitingCompute, batchRequests, computeLimit);
+    }
+
     @Override public QueueSnapshot queues() {
         int queued = 0, executing = 0, loading = 0, ready = 0;
         var waitingMembers = waitingStreams();

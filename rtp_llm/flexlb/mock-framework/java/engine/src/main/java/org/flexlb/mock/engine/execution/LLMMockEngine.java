@@ -114,6 +114,7 @@ public final class LLMMockEngine implements AutoCloseable {
         if (prefill) {
             supported.addAll(List.of("GenerateStreamCall", "FetchResponse", "Cancel"));
             if (config.groupScheduling()) supported.addAll(List.of("EnqueueBatch", "EnqueueGroup"));
+            else if (config.dpSize() == 1 && engine.directPrefillRefill() != null) supported.add("AwaitPrefillRefill");
         } else supported.add("RemoteGenerate");
         result.put("supported_rpc", List.copyOf(supported));
         var kvcm = cacheManager.kvcmStatus();

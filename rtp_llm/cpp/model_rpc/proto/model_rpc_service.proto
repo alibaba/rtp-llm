@@ -288,6 +288,8 @@ message GenerateInputPB {
     int32 priority = 10;
     reserved 11, 12;
     reserved "multimodal_token_layout", "v41_inputs";
+    uint64 prefill_refill_grant_id = 13;
+    uint32 prefill_refill_request_count = 14;
 }
 
 message AuxInfoPB {
@@ -1137,6 +1139,19 @@ message CancelResponsePB {
     CancelStatusPB status = 1;
 }
 
+message PrefillRefillRequestPB {
+    int32 max_waiting_streams = 1;
+    int32 max_streams = 2;
+    bool direct_delivery = 3;
+}
+
+message PrefillRefillGrantPB {
+    uint64 grant_id = 1;
+    int32 max_requests = 2;
+    int64 compute_tokens = 3;
+    bool direct_delivery = 4;
+}
+
 service RpcService {
     rpc GetWorkerStatus(StatusVersionPB) returns (WorkerStatusPB);
     rpc GetCacheStatus(CacheVersionPB) returns (CacheStatusPB);
@@ -1166,6 +1181,7 @@ service RpcService {
     rpc GetPeerInfo(GetPeerInfoRequestPB) returns (GetPeerInfoResponsePB);
     rpc EnqueueBatch(EnqueueBatchRequestPB) returns (EnqueueBatchResponsePB);
     rpc EnqueueGroup(EnqueueGroupRequestPB) returns (EnqueueBatchResponsePB);
+    rpc AwaitPrefillRefill(PrefillRefillRequestPB) returns (PrefillRefillGrantPB);
     rpc FetchResponse(FetchRequestPB) returns (stream GenerateOutputsPB);
     // AutoTPM priority-preemption Cancel targets the original Prefill role.
     // Prefill triggers the existing Prefill->Decode stream cancellation;
