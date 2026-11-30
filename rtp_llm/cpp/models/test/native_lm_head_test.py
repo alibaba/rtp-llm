@@ -66,6 +66,16 @@ class NativeLmHeadTest(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(1543)
 
+    def test_bf16_head_preserves_fp32_logits(self):
+        # 1 + 1/256 is exactly representable in FP32 but rounds to 1 in BF16.
+        hidden = torch.ones(2, 32, dtype=torch.bfloat16, device="cuda")
+        weight = torch.zeros(32, 32, dtype=torch.bfloat16, device="cuda")
+        weight[:, 0] = 1
+        weight[:, 1] = 1 / 256
+        actual = make_head(weight)(hidden, indexes(2), compact=True)["logits"]
+        self.assertEqual(actual.dtype, torch.float32)
+        torch.testing.assert_close(actual, reference(hidden, weight), rtol=0, atol=0)
+
     def test_converter_preserves_head_format_under_mixed_moe_quantization(self):
         for dtype in (
             torch.bfloat16,
