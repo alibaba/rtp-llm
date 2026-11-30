@@ -298,6 +298,7 @@ public final class WorkerBatcher {
     private volatile RuntimeState runtimeState = RuntimeState.NEW;
     private Throwable stopFailure;
     private volatile boolean stopped;
+    private final PrefillDispatchPacer dispatchPacer;
     private final Runnable capacityAvailableSignal =
             this::signalCapacityAvailable;
     /** Exact decision whose capacity, KV or collection-window predicate is being awaited. */
@@ -317,6 +318,10 @@ public final class WorkerBatcher {
         this.config = config;
         this.queueScheduling = config.isQueue();
         this.singleDecision = config.isSingleDecision();
+        var dispatcher = config.getDispatcher();
+        this.dispatchPacer = dispatcher.isPredictivePrefillRefill() && prefillEp.getStatus().getRole() == RoleType.PREFILL
+                ? new PrefillDispatchPacer(TimeUnit.MILLISECONDS.toNanos(
+                        config.getWorkerRegistry().getHealth().getStatusPollIntervalMs())) : null;
         DecisionPolicyConfig resolvedDecision = queueScheduling
                 ? config.decisionPolicy() : null;
         this.fixedWindowDecision = resolvedDecision != null
@@ -343,7 +348,7 @@ public final class WorkerBatcher {
                         this::signalQueuedDecodeCapacityAvailable)
                 : PrefillActiveIndex.disabled();
         this.prefillState = new PrefillState(queueLock, activeIndex, System::currentTimeMillis,
-                capacityAvailableSignal, config.getDispatcher().getMaxWaitingSizePrefillWorker());
+                capacityAvailableSignal, dispatcher.getMaxWaitingSizePrefillWorker(), dispatchPacer != null);
         this.normalStopFailure = new CancellationException(
                 "FlexLB worker scheduling queue stopped: " + key);
         this.stopAcknowledgementFailure = new IllegalStateException(
@@ -1271,6 +1276,7 @@ public final class WorkerBatcher {
                 dispatchedComputeTokens = PrefillQueueFlow.addComputeTokens(dispatchedComputeTokens, item);
             }
             precedingWork = transaction.commitUnderLock();
+            if (dispatchPacer != null) { dispatchPacer.committed(System.nanoTime()); }
             queueFlow.record(PrefillQueueFlow.Event.DISPATCH_COMMITTED, items.size(), dispatchedComputeTokens);
             try {
                 removedTerminalBoundary = removeSelectionBoundaryUnderLock(
@@ -1466,7 +1472,7 @@ public final class WorkerBatcher {
     private BatcherCycleResult processQueue() {
         return singleDecision
                 ? processSingleRequest()
-                : processFixedWindow();
+                : processFixedWindow(dispatchPacer != null && dispatchPacer.active() ? 1 : maxDecisionRequests());
     }
 
     private BatcherCycleResult processSingleRequest() {
@@ -1525,7 +1531,7 @@ public final class WorkerBatcher {
         });
     }
 
-    private BatcherCycleResult processFixedWindow() {
+    private BatcherCycleResult processFixedWindow(int batchMaxCount) {
         if (activeIndex.isEmpty()) {
             return BatcherCycleResult.NO_ACTION;
         }
@@ -1560,7 +1566,6 @@ public final class WorkerBatcher {
         long nowMs = now();
         long fixedWaitMs = collectionWindowMs();
         BatchCapacitySnapshot capacity = batchCapacitySnapshot();
-        int batchMaxCount = maxDecisionRequests();
         long predictThresholdMs = predictedExecutionBudgetMs();
         long batchMaxTokens = capacity.batchTokenCapacity();
 
@@ -1605,7 +1610,6 @@ public final class WorkerBatcher {
         nowMs = now();
         fixedWaitMs = collectionWindowMs();
         capacity = batchCapacitySnapshot();
-        batchMaxCount = maxDecisionRequests();
         predictThresholdMs = predictedExecutionBudgetMs();
         batchMaxTokens = capacity.batchTokenCapacity();
         if (head.requestExpired(nowMs)) {
@@ -1766,7 +1770,7 @@ public final class WorkerBatcher {
     }
 
     private void runOneCycle() throws InterruptedException {
-        waitForNonEmpty();
+        awaitDispatchTurn();
         if (stopped) {
             return;
         }
@@ -1793,12 +1797,21 @@ public final class WorkerBatcher {
         }
     }
 
-    private void waitForNonEmpty() throws InterruptedException {
+    private void awaitDispatchTurn() throws InterruptedException {
         queueLock.lockInterruptibly();
         try {
-            while (!stopped && activeIndex.isEmpty()) {
-                setWaitingDecisionUnderLock(null);
-                awaitStateChange();
+            while (!stopped) {
+                if (activeIndex.isEmpty()) {
+                    if (dispatchPacer != null) { dispatchPacer.reset(); }
+                    setWaitingDecisionUnderLock(null);
+                    awaitStateChange();
+                } else {
+                    long delay = dispatchPacer == null ? 0L : dispatchPacer.delayNanos(System.nanoTime());
+                    if (delay <= 0L) { return; }
+                    long untilExpiry = dispatchHeadUnderLock().expiresAtMs() - now();
+                    if (untilExpiry <= 0L) { return; }
+                    stateChanged.awaitNanos(Math.min(delay, TimeUnit.MILLISECONDS.toNanos(untilExpiry)));
+                }
             }
         } finally {
             queueLock.unlock();
@@ -1830,6 +1843,11 @@ public final class WorkerBatcher {
             if (stopped) {
                 return;
             }
+            long pressureStart = System.nanoTime();
+            long maximum = config.getDispatcher().getMaxInflightPerPrefillWorker();
+            boolean paceRelease = dispatchPacer != null
+                    && blocked.unavailable().projectionSemantics() != PrefillAdmissionResources.DECODE_BLOCK
+                    && prefillState.availableRouteSlotsUnderLock(maximum) == 0L;
             setWaitingDecisionUnderLock(blocked);
             while (!stopped
                     && !activeIndex.isEmpty()
@@ -1857,6 +1875,9 @@ public final class WorkerBatcher {
                 } else {
                     awaitStateChangeUntil(expiresAtMs - nowMs);
                 }
+            }
+            if (paceRelease && !activeIndex.isEmpty() && blocked.unavailable().availability().isAvailable()) {
+                dispatchPacer.reopened(System.nanoTime() - pressureStart, prefillState.availableRouteSlotsUnderLock(maximum));
             }
         } finally {
             try {

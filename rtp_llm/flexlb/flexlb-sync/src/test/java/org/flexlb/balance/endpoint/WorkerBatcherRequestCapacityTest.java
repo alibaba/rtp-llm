@@ -20,6 +20,7 @@ import org.flexlb.testfixture.TaskInfo;
 import org.flexlb.testfixture.WorkerStatusResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -29,12 +30,14 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
@@ -44,6 +47,108 @@ import static org.mockito.Mockito.mock;
 
 /** The configured limit, real worker publication lock and canonical request ledger together. */
 class WorkerBatcherRequestCapacityTest {
+
+    @Test
+    @Timeout(10)
+    void detailOnlyNonBatchStatusReopensJustOneHardWaitingSlot() throws Exception {
+        FlexlbConfig config = productionConfig();
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.getDispatcher().setPredictivePrefillRefill(true);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(3);
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(2);
+        config.getScheduler().setDecision(DecisionPolicyConfig.single());
+        Semaphore delivered = new Semaphore(0);
+        var runtime = new EndpointTestSupport.TestRequestRuntime() {
+            @Override
+            void onCompleted(DeliveryClaim claim, DeliveryResult result) {
+                delivered.release();
+            }
+        };
+        try (Fixture fixture = fixture(config, runtime)) {
+            PrefillEndpoint endpoint = fixture.endpoint;
+            DeliveryStrategy live = EndpointTestSupport.liveRouteStrategy(runtime);
+            doAnswer(call -> live.prepare(call.getArgument(0), call.getArgument(1), call.getArgument(2)))
+                    .when(fixture.delivery).prepare(anyList(), any(), any());
+            TaskInfo pending = new TaskInfo();
+            pending.setRequestId(901L);
+            pending.setPhase(TaskPhase.PENDING);
+            TaskInfo allocated = new TaskInfo();
+            allocated.setRequestId(902L);
+            allocated.setPhase(TaskPhase.KV_ALLOCATED);
+            WorkerStatusResponse report = new WorkerStatusResponse();
+            report.setRunningTaskInfo(Map.of("901", pending, "902", allocated));
+            EndpointTestSupport.applyStatus(endpoint, report).run();
+            ScheduledRequest first = item(config, endpoint, 1L);
+            assertTrue(EndpointTestSupport.offer(endpoint, first));
+            assertTrue(EndpointTestSupport.offer(endpoint, item(config, endpoint, 2L)));
+            assertFalse(endpoint.routeAdmissionAvailability().isAvailable());
+            assertFalse(delivered.tryAcquire(100L, TimeUnit.MILLISECONDS));
+
+            pending.setPhase(TaskPhase.RUNNING);
+            EndpointTestSupport.applyHeartbeat(endpoint, report);
+            assertTrue(delivered.tryAcquire(2, TimeUnit.SECONDS));
+            assertFalse(delivered.tryAcquire(100L, TimeUnit.MILLISECONDS));
+            assertEquals(1, endpoint.queuedRequestCount());
+            assertFalse(endpoint.routeAdmissionAvailability().isAvailable());
+
+            // An authoritative release also removes the first route's in-transit charge.
+            assertTrue(endpoint.releaseCommittedItem(first.execution()));
+            assertTrue(delivered.tryAcquire(2, TimeUnit.SECONDS));
+            assertEquals(0, endpoint.queuedRequestCount());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, true", "true, true", "true, false"})
+    @Timeout(10)
+    void dispatchesOnlyTheThreeReleasedSlotsAndSpacesRefillsWhenEnabled(boolean pace, boolean single,
+                                                                        TestReporter reporter)
+            throws Exception {
+        FlexlbConfig config = productionConfig();
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.getDispatcher().setPredictivePrefillRefill(pace);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(8);
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(4);
+        config.getWorkerRegistry().getHealth().setStatusPollIntervalMs(120);
+        if (single) { config.getScheduler().setDecision(DecisionPolicyConfig.single()); }
+        var sent = new LinkedBlockingQueue<Long>();
+        var runtime = new EndpointTestSupport.TestRequestRuntime() {
+            @Override
+            void onCompleted(DeliveryClaim claim, DeliveryResult result) {
+                sent.add(System.nanoTime());
+            }
+        };
+        try (Fixture fixture = fixture(config, runtime)) {
+            WorkerStatusResponse status = new WorkerStatusResponse();
+            status.setWaitingQueryLen(4);
+            EndpointTestSupport.applyStatus(fixture.endpoint, status).run();
+            CountDownLatch blocked = new CountDownLatch(1);
+            DeliveryStrategy live = EndpointTestSupport.liveRouteStrategy(runtime);
+            doAnswer(call -> {
+                var tx = live.prepare(call.getArgument(0), call.getArgument(1), call.getArgument(2));
+                if (tx.blockedItem() != null) { blocked.countDown(); }
+                return tx;
+            }).when(fixture.delivery).prepare(anyList(), any(), any());
+            for (int id = 1; id <= 4; id++) {
+                assertTrue(EndpointTestSupport.offer(fixture.endpoint, item(config, fixture.endpoint, id)));
+            }
+            assertTrue(blocked.await(2, TimeUnit.SECONDS));
+            assertNull(sent.poll(240, TimeUnit.MILLISECONDS));
+            status.setWaitingQueryLen(1);
+            EndpointTestSupport.applyHeartbeat(fixture.endpoint, status);
+            long first = sent.poll(2, TimeUnit.SECONDS);
+            long second = sent.poll(2, TimeUnit.SECONDS);
+            long third = sent.poll(2, TimeUnit.SECONDS);
+            long spanMs = TimeUnit.NANOSECONDS.toMillis(third - first);
+            reporter.publishEntry("first_to_third_ms", Long.toString(spanMs));
+            if (pace) {
+                assertTrue(second - first >= TimeUnit.MILLISECONDS.toNanos(25));
+                assertTrue(third - second >= TimeUnit.MILLISECONDS.toNanos(25));
+            }
+            assertNull(sent.poll(100, TimeUnit.MILLISECONDS));
+            assertEquals(1, fixture.endpoint.queuedRequestCount());
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({"false", "true"})
