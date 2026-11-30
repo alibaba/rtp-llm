@@ -561,7 +561,8 @@ std::shared_ptr<KVCacheManager> NormalEngine::createWarmupCacheManager() {
     // temporary capacity needed by fake streams.
     int warmup_slots = 1;
 #if USING_ROCM
-    if (kv_cache_config.linear_ssm_double_buffer || kv_cache_config.linear_ssm_replay) {
+    if (model_config_.model_type == "atom_qwen4_exp"
+        && (kv_cache_config.linear_ssm_double_buffer || kv_cache_config.linear_ssm_replay)) {
         const auto banks = kv_cache_config.linear_ssm_replay ? 1 : 2;
         warmup_slots = std::min<int64_t>(runtime_config.max_generate_batch_size,
                                          (kv_cache_config.linear_pool_blocks - 1) / banks);
@@ -782,13 +783,6 @@ WarmUpResult NormalEngine::decodeWarmUp(const EngineInitParams& params) {
 #else
     auto fake_input                                   = makeFakeInput(getWarmUpInputLength());
     fake_input->generate_config->num_return_sequences = runtime_config.max_generate_batch_size;
-#if USING_ROCM
-    if (kv_cache_config.linear_ssm_double_buffer || kv_cache_config.linear_ssm_replay) {
-        fake_input->generate_config->num_return_sequences =
-            std::min<int64_t>(runtime_config.max_generate_batch_size,
-                              (kv_cache_config.linear_pool_blocks - 1) / (kv_cache_config.linear_ssm_replay ? 1 : 2));
-    }
-#endif
     fake_input->generate_config->calculate_loss       = int(runtime_config.warm_up_with_loss);
 
     auto cache_manager = createWarmupCacheManager();

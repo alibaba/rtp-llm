@@ -231,6 +231,7 @@ bool hasSpecLogitsProcessor(const std::list<GenerateStreamPtr>& streams) {
     return false;
 }
 
+#if USING_ROCM
 bool hasExecutorThreadSpecLogitsProcessor(const std::list<GenerateStreamPtr>& streams) {
     for (const auto& stream : streams) {
         for (const auto& processor : stream->getAllLogitsProcessorPtr()) {
@@ -241,6 +242,7 @@ bool hasExecutorThreadSpecLogitsProcessor(const std::list<GenerateStreamPtr>& st
     }
     return false;
 }
+#endif
 
 torch::Tensor toCudaWithHostHold(const torch::Tensor& tensor, TensorHolder& holder) {
     if (!tensor.defined() || tensor.is_cuda()) {
@@ -674,9 +676,9 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     data_type_             = params.model_config_.data_type;
     mtp_input_hidden_size_ = static_cast<size_t>(params.model_config_.getMtpInputHiddenSize());
     propose_step_          = propose_params->gen_num_per_circle;
-    atom_qwen4_exp_ = params.model_config_.model_type == "atom_qwen4_exp";
 #if USING_ROCM
-    require_speculative_target_commit_fail_stop_ = params.kv_cache_config.linear_ssm_replay;
+    atom_qwen4_exp_ = params.model_config_.model_type == "atom_qwen4_exp";
+    require_speculative_target_commit_fail_stop_ = atom_qwen4_exp_ && params.kv_cache_config.linear_ssm_replay;
 #endif
     RTP_LLM_CHECK_WITH_INFO(
         propose_step_ > 0, "speculative proposal width/gen_num_per_cycle must be positive, got %zu", propose_step_);
@@ -1794,8 +1796,12 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // XGrammar's mutable matcher must prepare its mask on the executor thread.
     // Snapshot-based processors can still overlap target verification.
     auto launch_spec_logits_phase = [&]() {
-        if (spec_logits_processor_present && !hasExecutorThreadSpecLogitsProcessor(streams) && propose_step_ > 1
-            && draft_token_ids_t.defined()) {
+        if (spec_logits_processor_present && propose_step_ > 1 && draft_token_ids_t.defined()) {
+#if USING_ROCM
+            if (hasExecutorThreadSpecLogitsProcessor(streams)) {
+                return;
+            }
+#endif
             RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(launch_spec_logits_verify_async)");
             const int64_t expected_verify_tokens =
                 static_cast<int64_t>(batch_size) * static_cast<int64_t>(propose_step_ + 1);
