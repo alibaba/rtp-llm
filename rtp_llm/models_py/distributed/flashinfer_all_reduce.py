@@ -19,10 +19,24 @@ from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
 
 _MIB = 1024 * 1024
 _MAX_WORKSPACE_BYTES = {
-    2: 64 * _MIB,
+    2: 8 * _MIB,
     4: 8 * _MIB,
     8: 2 * _MIB,
 }
+
+
+def _is_sm90_device(device: Optional[torch.device]) -> bool:
+    if device is None:
+        return False
+    try:
+        return (
+            torch.cuda.is_available()
+            and torch.version.hip is None
+            and getattr(device, "type", None) == "cuda"
+            and torch.cuda.get_device_capability(device) == (9, 0)
+        )
+    except Exception:
+        return False
 
 
 def _is_sm103_device(device: Optional[torch.device]) -> bool:
@@ -37,6 +51,14 @@ def _is_sm103_device(device: Optional[torch.device]) -> bool:
         )
     except Exception:
         return False
+
+
+def _resolve_max_workspace_bytes(
+    world_size: int, device: Optional[torch.device]
+) -> int:
+    if world_size == 4 and _is_sm90_device(device):
+        return 2 * _MIB
+    return _MAX_WORKSPACE_BYTES[world_size]
 
 
 def enabled_by_config(device: Optional[torch.device] = None) -> bool:
@@ -205,9 +227,10 @@ class FlashInferAllReduce:
             return False
 
         element_size = torch.empty((), dtype=dtype).element_size()
-        max_num_tokens = _MAX_WORKSPACE_BYTES[self.world_size] // (
-            hidden_dim * element_size
+        max_workspace_bytes = _resolve_max_workspace_bytes(
+            self.world_size, self.device
         )
+        max_num_tokens = max_workspace_bytes // (hidden_dim * element_size)
         if max_num_tokens <= 0:
             return False
 
@@ -239,7 +262,7 @@ class FlashInferAllReduce:
                 workspace = _CudaIpcTRTLLMWorkspace.create(
                     world_size=self.world_size,
                     rank=self.rank,
-                    max_token_num=max_num_tokens,
+                    max_num_tokens=max_num_tokens,
                     hidden_dim=hidden_dim,
                     dtype=dtype,
                     group=self.group,

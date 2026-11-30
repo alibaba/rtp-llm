@@ -175,6 +175,18 @@ def _is_sm103_device(device) -> bool:
         return False
 
 
+def _is_flashinfer_auto_device(device) -> bool:
+    try:
+        return (
+            torch.cuda.is_available()
+            and torch.version.hip is None
+            and getattr(device, "type", None) == "cuda"
+            and torch.cuda.get_device_capability(device) in ((9, 0), (10, 3))
+        )
+    except Exception:
+        return False
+
+
 def _capability_error(device, options):
     try:
         if torch.cuda.is_available() is False or torch.version.hip is not None:
@@ -245,10 +257,10 @@ def init_all_reduce(group, device, parallelism, options: CollectiveConfig):
 
     candidate = options
     if options.all_reduce_backend == "auto":
-        # On NVIDIA SM103 (B300), automatically use FlashInfer TRT-LLM
-        # one-shot/two-shot NVLink all-reduce for TP2/TP4/TP8. On SM120,
+        # On NVIDIA SM90 (H20) and SM103 (B300), automatically use FlashInfer
+        # TRT-LLM one-shot/two-shot NVLink all-reduce for TP2/TP4/TP8. On SM120,
         # keep TP2 IPC automatic; unsupported topologies fall back to NCCL.
-        auto_backend = "flashinfer" if _is_sm103_device(device) else "sm120_ipc"
+        auto_backend = "flashinfer" if _is_flashinfer_auto_device(device) else "sm120_ipc"
         candidate = replace(
             options, all_reduce_backend=auto_backend, large_prefill=None
         )

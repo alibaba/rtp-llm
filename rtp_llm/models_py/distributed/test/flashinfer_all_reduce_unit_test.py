@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -61,6 +60,7 @@ class FlashInferAllReduceUnitTest(unittest.TestCase):
         group = object()
         config = SimpleNamespace(
             tp_size=2,
+            tp_rank=0,
             dp_size=1,
             pp_size=1,
             world_size=2,
@@ -345,6 +345,35 @@ class FlashInferAllReduceUnitTest(unittest.TestCase):
                         fake_comm.prepare_large_prefill.assert_called_once()
                     finally:
                         all_reduce_mod.destroy_all_reduce()
+
+    def test_resolve_max_workspace_bytes_sm90_and_sm103_defaults(self):
+        dev = torch.device("cuda", 0)
+        with (
+            patch.object(flashinfer_ar.torch.cuda, "is_available", return_value=True),
+            patch.object(flashinfer_ar.torch.version, "hip", None),
+        ):
+            with patch.object(
+                flashinfer_ar.torch.cuda,
+                "get_device_capability",
+                return_value=(9, 0),
+            ):
+                self.assertEqual(
+                    flashinfer_ar._resolve_max_workspace_bytes(4, dev),
+                    2 * flashinfer_ar._MIB,
+                )
+                self.assertEqual(
+                    flashinfer_ar._resolve_max_workspace_bytes(2, dev),
+                    8 * flashinfer_ar._MIB,
+                )
+            with patch.object(
+                flashinfer_ar.torch.cuda,
+                "get_device_capability",
+                return_value=(10, 3),
+            ):
+                self.assertEqual(
+                    flashinfer_ar._resolve_max_workspace_bytes(4, dev),
+                    8 * flashinfer_ar._MIB,
+                )
 
 
 if __name__ == "__main__":

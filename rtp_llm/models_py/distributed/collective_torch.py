@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from datetime import timedelta
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 import torch.distributed
@@ -33,6 +33,11 @@ _group_map: Dict[Union[Group, str], torch.distributed.ProcessGroup] = {}
 _parallelism_config: Optional[ParallelismConfig] = None
 _initialized: bool = False  # Track if we've initialized (to prevent double init)
 _cpu_tp_broadcaster_base_path: Optional[str] = None
+
+
+def get_cpu_tp_broadcaster_base_path() -> Optional[str]:
+    """Return the configured CPU TP broadcaster base socket path, if initialized."""
+    return _cpu_tp_broadcaster_base_path
 _rocm_rccl = None
 _symm_mem = None
 _all_reduce_module = None
@@ -98,6 +103,29 @@ def _init_all_reduce(
         collective_config,
     )
     _canonical_p2p = module.get_canonical_p2p()
+    from rtp_llm.models_py.distributed.nvlink_fused_ar import init_nvlink_fused_ar
+
+    if _tp_group_is_single_node(parallelism_config):
+        dev = torch.device("cuda", parallelism_config.local_rank)
+        tp_rank = getattr(parallelism_config, "tp_rank", parallelism_config.local_rank)
+        init_nvlink_fused_ar(
+            _get_group(Group.TP),
+            dev,
+            tp_rank,
+            parallelism_config.tp_size,
+        )
+        from rtp_llm.models_py.distributed.lamport_fused_ar_quant import (
+            init_lamport_fused_ar,
+            lamport_fused_ar_norm_quant_enabled,
+        )
+
+        if lamport_fused_ar_norm_quant_enabled(dev):
+            init_lamport_fused_ar(
+                _get_group(Group.TP),
+                dev,
+                tp_rank,
+                parallelism_config.tp_size,
+            )
 
 
 def _make_cpu_tp_broadcaster_base_path(
@@ -830,6 +858,16 @@ def destroy_distributed_environment():
 
         destroy_user_buffers_communicator()
     _get_all_reduce_module().destroy_all_reduce()
+    from rtp_llm.models_py.distributed.nvlink_fused_ar import (
+        destroy_nvlink_fused_ar,
+    )
+
+    destroy_nvlink_fused_ar()
+    from rtp_llm.models_py.distributed.lamport_fused_ar_quant import (
+        destroy_lamport_fused_ar,
+    )
+
+    destroy_lamport_fused_ar()
 
     try:
         import librtp_compute_ops
@@ -1024,6 +1062,87 @@ def all_reduce(
         target, op=torch.distributed.ReduceOp.SUM, group=process_group
     )
     return target
+
+
+def _valid_ar_residual_rmsnorm_tensors(
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    rms_gamma: Optional[torch.Tensor],
+    group: Group,
+) -> bool:
+    if group != Group.TP or residual is None or rms_gamma is None:
+        return False
+    rocm_rccl = _get_rocm_rccl()
+    if (
+        torch.version.hip is not None
+        or (rocm_rccl is not None and rocm_rccl.should_use_capture_collectives(True))
+        or _canonical_p2p is not None
+    ):
+        return False
+    return bool(
+        tensor.is_cuda
+        and residual.is_cuda
+        and rms_gamma.is_cuda
+        and tensor.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and rms_gamma.dtype == torch.bfloat16
+        and tensor.ndim == 2
+        and residual.shape == tensor.shape
+        and rms_gamma.shape == (tensor.shape[1],)
+        and tensor.is_contiguous()
+        and residual.is_contiguous()
+        and rms_gamma.is_contiguous()
+    )
+
+
+def _flashinfer_ar_rmsnorm_comm(
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    rms_gamma: Optional[torch.Tensor],
+    group: Group,
+) -> Any:
+    if not _valid_ar_residual_rmsnorm_tensors(tensor, residual, rms_gamma, group):
+        return None
+    all_reduce_comm = _get_all_reduce_module().get_all_reduce()
+    if all_reduce_comm is None or not hasattr(
+        all_reduce_comm, "all_reduce_residual_rmsnorm"
+    ):
+        return None
+    if torch.cuda.is_current_stream_capturing() and getattr(
+        all_reduce_comm, "_workspace", None
+    ) is None:
+        return None
+    return all_reduce_comm if all_reduce_comm.should_use(tensor) else None
+
+
+def can_all_reduce_residual_rmsnorm(
+    tensor: torch.Tensor,
+    residual: Optional[torch.Tensor],
+    rms_gamma: Optional[torch.Tensor],
+    group: Group,
+) -> bool:
+    """Return True when fused AllReduce + residual add + RMSNorm is eligible."""
+    return _flashinfer_ar_rmsnorm_comm(tensor, residual, rms_gamma, group) is not None
+
+
+def all_reduce_residual_rmsnorm(
+    tensor: torch.Tensor,
+    residual: torch.Tensor,
+    rms_gamma: torch.Tensor,
+    rms_eps: float = 1e-6,
+    group: Group = Group.TP,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run fused AllReduce + residual add + RMSNorm, falling back cleanly for large M."""
+    all_reduce_comm = _flashinfer_ar_rmsnorm_comm(tensor, residual, rms_gamma, group)
+    if all_reduce_comm is not None:
+        return all_reduce_comm.all_reduce_residual_rmsnorm(
+            tensor, residual, rms_gamma, rms_eps=rms_eps
+        )
+    reduced = all_reduce(tensor, group=group)
+    import flashinfer
+
+    flashinfer.norm.fused_add_rmsnorm(reduced, residual, rms_gamma, eps=rms_eps)
+    return reduced, residual
 
 
 def _all_gather_impl(
