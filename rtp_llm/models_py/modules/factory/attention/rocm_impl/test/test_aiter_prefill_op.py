@@ -1555,6 +1555,51 @@ class TestAiterPrefillVerifyDispatchGuards(unittest.TestCase):
 class TestAiterPrefillAttnOpTritonCudaGraphWorkspace(unittest.TestCase):
     """Unit tests for CUDA graph workspace ownership."""
 
+    @unittest.skipUnless(_is_rocm() and _AITER_AVAILABLE, "Requires ROCm AITER")
+    def test_gfx942_80cu_prefill_schedule_is_scoped_to_bf16_shuffled_kv(self):
+        from types import SimpleNamespace
+
+        from aiter.ops.triton.utils.unified_attention_utils import (
+            get_unified_attention_config,
+        )
+
+        params = SimpleNamespace(
+            num_sms=80,
+            num_query_heads=16,
+            num_kv_heads=8,
+            head_size=128,
+            block_size=16,
+            q_dtype=torch.bfloat16,
+            kv_cache_dtype=torch.bfloat16,
+            max_seqlen_q=512,
+            max_seqlen_k=512,
+            shuffled_kv_cache=True,
+            causal=True,
+            sliding_window=0,
+            use_alibi_slopes=False,
+            use_qq_bias=False,
+            softcap=0.0,
+            sinks=None,
+            output_scale=None,
+        )
+
+        def schedule(**overrides):
+            query = SimpleNamespace(**(vars(params) | overrides))
+            return get_unified_attention_config("attn_2d", query, arch="gfx942")
+
+        tuned = schedule()
+        self.assertEqual(tuned["BLOCK_M"], 64)
+        self.assertEqual(tuned["matrix_instr_nonkdim"], 16)
+        for override in (
+            {"num_sms": 304},
+            {"shuffled_kv_cache": False},
+            {"kv_cache_dtype": torch.float16},
+            {"num_query_heads": 32},
+        ):
+            with self.subTest(override=override):
+                self.assertNotEqual(schedule(**override), tuned)
+        self.assertEqual(schedule(), tuned)
+
     def test_compact_indices_keep_capture_query_stride_during_replay(self):
         """Replay gathers from the fixed-width layout recorded at capture time."""
         from types import SimpleNamespace

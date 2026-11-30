@@ -313,6 +313,30 @@ class RocmBeamCascadeTest(unittest.TestCase):
                     torch.arange(op.tiles + 1, dtype=torch.int32) * 42,
                 )
 
+    def test_wave64_tail_matches_two_wave_reduction_bitwise(self):
+        q, kv, table, lengths, _, _ = make_case(rows=256, strided_q=True)
+        # Include rows with no prefix, a multi-page private suffix, and
+        # five- and six-token private tails, as seen by the two decode steps.
+        table[:64, 4] = table[:64, -1]
+        table[64:128, 0] = table[0, -1]
+        table[64:128, 23] = table[64:128, -1]
+        lengths[192:] += 1
+        op = TritonBeamSearchCascadeAttention(
+            256, 16, 8, 128, 16, table.shape[1], q.dtype, q.device, max_requests=8
+        )
+        if (
+            torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
+            != "gfx942"
+        ):
+            self.skipTest("The single-wave private tail is specialized for gfx942")
+        self.assertIsNotNone(op._wave64_tail)
+        op.plan(table, lengths)
+        self.assertEqual(set(op.row_cuts_host.tolist()), {0, 23 * 16, 31 * 16})
+        actual = op.run(q, kv).clone()
+        op._wave64_tail = None
+        expected = op.run(q, kv)
+        self.assertTrue(torch.equal(actual, expected))
+
     def test_other_page_sizes_use_triton_prefix(self):
         for page in (8, 32, 64):
             with self.subTest(page=page):

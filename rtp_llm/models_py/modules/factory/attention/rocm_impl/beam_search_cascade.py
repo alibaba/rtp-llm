@@ -1,5 +1,6 @@
 """ROCm beam cascade adapter using the existing AITER RoPE/cache writers."""
 
+import copy
 import logging
 
 import torch
@@ -9,15 +10,42 @@ from rtp_llm.models_py.modules.factory.attention.rocm_impl.aiter import (
     AiterDecodeImplBase,
     _is_mrope_interleaved_supported,
     prefill_writes_vectorized_v,
+    supports_qk_norm_input,
+    supports_qk_norm_rope,
 )
 from rtp_llm.models_py.triton_kernels.attention.beam_search_cascade import (
     TritonBeamSearchCascadeAttention,
 )
-from rtp_llm.ops import KvCacheDataType
+from rtp_llm.models_py.triton_kernels.attention.rocm_qk_norm_rope import (
+    decode_rope_coefficients,
+    qk_norm_rope_cache,
+)
+from rtp_llm.ops import KvCacheDataType, get_rope_cache_once
 from rtp_llm.ops.compute_ops import (
     FusedRopeKVCacheDecodeOpAsm,
     FusedRopeKVCacheDecodeOpNonAsm,
 )
+
+
+class _DecodeRopeMetadata:
+    """Keep the decode writer's per-row metadata in HBM across graph replays."""
+
+    def __init__(self, inputs, device):
+        self.inputs = copy.copy(inputs)
+        self.staged = {}
+        rows = inputs.sequence_lengths.numel()
+        for name in ("sequence_lengths", "input_lengths", "padding_offset"):
+            source = getattr(inputs, name)
+            if source is not None and source.numel() and not source.is_cuda:
+                # Padding offsets can reference the entire graph workspace. The
+                # single-token decode kernel indexes only the captured rows.
+                tensor = source[:rows].to(device, non_blocking=True)
+                setattr(self.inputs, name, tensor)
+                self.staged[name] = tensor
+
+    def update(self, inputs):
+        for name, target in self.staged.items():
+            target.copy_(getattr(inputs, name)[: target.numel()], non_blocking=True)
 
 
 class AiterCascadeDecodeImpl(AiterDecodeImplBase):
@@ -64,7 +92,21 @@ class AiterCascadeDecodeImpl(AiterDecodeImplBase):
         self.rope_kvcache_impl = (
             FusedRopeKVCacheDecodeOpNonAsm if linear_v else FusedRopeKVCacheDecodeOpAsm
         )(configs)
-        self.rope_params = self.rope_kvcache_impl.prepare(inputs)
+        device = torch.device("cuda", torch.cuda.current_device())
+        self.fused_rope_cache = None
+        if self.need_rope_kv_cache and self._supports_fused_norm(
+            configs, inputs, linear_v, device
+        ):
+            cache = get_rope_cache_once(
+                configs.rope_config, configs.max_seq_len, False, True
+            )
+            if cache.used and cache.data.size(1) == configs.size_per_head:
+                self.fused_rope_cache = decode_rope_coefficients(cache.data)
+        if self.need_rope_kv_cache:
+            self.rope_metadata = _DecodeRopeMetadata(inputs, device)
+            self.rope_params = self.rope_kvcache_impl.prepare(self.rope_metadata.inputs)
+        else:
+            self.rope_params = self.rope_kvcache_impl.prepare(inputs)
         self.cascade = TritonBeamSearchCascadeAttention(
             inputs.input_lengths.numel(),
             configs.head_num,
@@ -74,7 +116,7 @@ class AiterCascadeDecodeImpl(AiterDecodeImplBase):
             (max_seq_len + configs.kernel_tokens_per_block - 1)
             // configs.kernel_tokens_per_block,
             configs.dtype,
-            torch.device("cuda", torch.cuda.current_device()),
+            device,
             linear_v=linear_v,
             max_requests=max_requests,
         )
@@ -88,7 +130,46 @@ class AiterCascadeDecodeImpl(AiterDecodeImplBase):
             linear_v,
         )
 
+    @staticmethod
+    def _supports_fused_norm(configs, inputs, linear_v, device):
+        positions = inputs.combo_position_ids
+        return (
+            not linear_v
+            and supports_qk_norm_rope(configs, device)
+            and (inputs.prefix_lengths is None or not inputs.prefix_lengths.numel())
+            and (
+                positions is None
+                or not positions.numel()
+                or (positions.is_cuda and positions.is_contiguous())
+            )
+        )
+
+    def forward_with_qk_norm(self, qkv, kv_cache, layer_idx, norm):
+        if (
+            self.fused_rope_cache is None
+            or not supports_qk_norm_input(qkv, norm)
+            or qkv.size(0) != self.cascade.rows
+        ):
+            return self.forward(norm(qkv), kv_cache, layer_idx)
+        kv = common.reshape_paged_kv_cache(
+            kv_cache.kv_cache_base,
+            norm.kv_head_num,
+            self.configs.kernel_tokens_per_block,
+            128,
+        )
+        q = qk_norm_rope_cache(
+            qkv,
+            norm,
+            self.fused_rope_cache,
+            self.rope_metadata.inputs,
+            self.cascade.table,
+            kv,
+        )
+        return self._attend(q, kv_cache, kv)
+
     def prepare_cuda_graph(self, inputs):
+        if self.need_rope_kv_cache:
+            self.rope_metadata.update(inputs)
         self.cascade.plan(inputs.kv_cache_kernel_block_id, inputs.sequence_lengths)
         if inputs.kv_cache_kernel_block_id_device is not None:
             self.rope_params.update_kv_cache_offset(
@@ -101,14 +182,17 @@ class AiterCascadeDecodeImpl(AiterDecodeImplBase):
             if self.need_rope_kv_cache
             else qkv
         )
-        common.apply_write_cache_store(
-            self.write_cache_store_impl, self.attn_inputs, kv_cache
-        )
-        q = q.reshape(q.shape[0], self.configs.head_num, self.configs.size_per_head)
         kv = common.reshape_paged_kv_cache(
             kv_cache.kv_cache_base,
             self.configs.kv_head_num,
             self.configs.kernel_tokens_per_block,
             self.configs.size_per_head,
         )
+        return self._attend(q, kv_cache, kv)
+
+    def _attend(self, q, kv_cache, kv):
+        common.apply_write_cache_store(
+            self.write_cache_store_impl, self.attn_inputs, kv_cache
+        )
+        q = q.reshape(q.shape[0], self.configs.head_num, self.configs.size_per_head)
         return self.cascade.run(q, kv).reshape(q.shape[0], -1)

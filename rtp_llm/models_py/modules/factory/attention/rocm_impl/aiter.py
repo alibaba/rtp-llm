@@ -5,6 +5,7 @@ import aiter
 import torch
 
 from rtp_llm.config.cuda_graph import CudaGraphSelectionMode
+from rtp_llm.models_py.modules.base.rocm.norm import FusedQKRMSNorm
 from rtp_llm.models_py.modules.factory.attention import common
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import FMHAImplBase
 from rtp_llm.models_py.modules.factory.attention.rocm_impl._attn_utils import (
@@ -31,6 +32,38 @@ from rtp_llm.ops.compute_ops import (
     get_scalar_type,
     paged_attention_atrex,
 )
+
+
+def supports_qk_norm_rope(configs, device):
+    return (
+        configs.dtype == torch.bfloat16
+        and configs.size_per_head == 128
+        and configs.head_num == 16
+        and configs.kv_head_num == 8
+        and configs.kernel_tokens_per_block == 16
+        and configs.rope_config.style == RopeStyle.Base
+        and configs.rope_config.dim == 128
+        and configs.rope_config.offset == 0
+        and configs.rope_config.index_factor == 1
+        and not configs.use_logn_attn
+        and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        == "gfx942"
+    )
+
+
+def supports_qk_norm_input(qkv, norm):
+    return (
+        type(norm) is FusedQKRMSNorm
+        and (norm.head_num, norm.kv_head_num, norm.size_per_head) == (16, 8, 128)
+        and qkv.dtype == torch.bfloat16
+        and qkv.ndim == 2
+        and qkv.size(1) == 4096
+        and qkv.is_contiguous()
+        and all(
+            w.dtype == qkv.dtype and w.numel() == 128 and w.is_contiguous()
+            for w in (norm.q_weight, norm.k_weight)
+        )
+    )
 
 
 def _is_mrope_interleaved_supported(attn_configs: AttentionConfigs) -> bool:
@@ -2287,6 +2320,9 @@ class AiterPrefillImplPaged(FMHAImplBase):
         else:
             fmha_input = qkv
 
+        return self._attend(fmha_input, kv_cache, fmha_params)
+
+    def _attend(self, fmha_input, kv_cache, fmha_params):
         common.apply_write_cache_store(
             self.write_cache_store_impl, self.attn_inputs, kv_cache
         )
@@ -2298,9 +2334,9 @@ class AiterPrefillImplPaged(FMHAImplBase):
             self.head_dim,
         )
 
-        if use_triton:
+        if self.backend == "triton":
             return self.triton_prefill_impl.forward(fmha_input, kv_cache, fmha_params)
-        if use_verify:
+        if self.backend == "verify":
             return self.verify_prefill_impl.forward(fmha_input, kv_cache, fmha_params)
         return self.batch_prefill_impl.forward(fmha_input, kv_cache, fmha_params)
 
@@ -2317,6 +2353,60 @@ class AiterPrefillImplTriton(AiterPrefillImplPaged):
     cuda_graph_selection_modes = frozenset(
         {CudaGraphSelectionMode.GENERATION_PREFILL_GRAPH}
     )
+
+    def __init__(
+        self, attn_configs, attn_inputs, parallelism_config=None, fmha_config=None
+    ):
+        super().__init__(attn_configs, attn_inputs, parallelism_config, fmha_config)
+        from rtp_llm.models_py.triton_kernels.attention.rocm_qk_norm_rope import (
+            prefill_rope_coefficients,
+        )
+
+        self.prefill_rope_coefficients = None
+        padding = getattr(attn_inputs, "padding_offset", None)
+        if (
+            self.need_rope_kv_cache
+            and not self.linear_v
+            and padding is not None
+            and padding.is_cuda
+            and padding.is_contiguous()
+            and attn_configs.rope_config.scale == 1.0
+            and supports_qk_norm_rope(attn_configs, padding.device)
+        ):
+            capture_stride = int(attn_inputs.input_lengths.max().item())
+            self.prefill_rope_coefficients = prefill_rope_coefficients(
+                capture_stride, attn_configs.rope_config.base, padding.device
+            )
+
+    def forward_with_qk_norm(self, qkv, kv_cache, layer_idx, norm):
+        from rtp_llm.models_py.triton_kernels.attention.rocm_qk_norm_rope import (
+            prefill_qk_norm_rope_cache,
+        )
+
+        if (
+            self.prefill_rope_coefficients is None
+            or not supports_qk_norm_input(qkv, norm)
+            or self.attn_inputs.padding_offset.numel() < qkv.size(0)
+            or kv_cache is None
+        ):
+            return self.forward(norm(qkv), kv_cache, layer_idx)
+
+        fmha_params = self._get_fmha_params(self.backend)
+        kv = common.reshape_paged_kv_cache(
+            kv_cache.kv_cache_base,
+            self.head_num_kv,
+            self.tokens_per_block,
+            self.head_dim,
+        )
+        q = prefill_qk_norm_rope_cache(
+            qkv,
+            norm,
+            self.prefill_rope_coefficients,
+            self.attn_inputs.padding_offset,
+            fmha_params.kv_cache_block_id_device,
+            kv,
+        )
+        return self._attend((q, None, None), kv_cache, fmha_params)
 
     @classmethod
     def support(

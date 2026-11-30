@@ -14,6 +14,7 @@ from rtp_llm.models_py.modules import (
     FMHAImplBase,
     RMSNorm,
 )
+from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
 from rtp_llm.ops import HWKernelConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.model_weight import W
@@ -53,6 +54,18 @@ class Qwen3DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             weights[W.post_ln_gamma], eps=config.layernorm_eps
         )
+        self._use_ptpc_norm = (
+            fuse_kernels_enabled(hw_kernel_config)
+            and self.mlp.is_gated
+            and getattr(self.self_attn.qkv_proj, "supports_mi308_ptpc_fusion", False)
+            and getattr(self.mlp.up_proj, "supports_mi308_ptpc_fusion", False)
+            and all(
+                norm.weight.shape == (1024,)
+                and norm.weight.dtype == torch.bfloat16
+                and norm.weight.is_contiguous()
+                for norm in (self.input_layernorm, self.post_attention_layernorm)
+            )
+        )
 
     def forward(
         self,
@@ -60,6 +73,31 @@ class Qwen3DecoderLayer(nn.Module):
         fmha_impl: FMHAImplBase,
         kv_cache: Optional[LayerKVCache] = None,
     ) -> torch.Tensor:
+        if (
+            self._use_ptpc_norm
+            and hidden_states.ndim == 2
+            and hidden_states.shape[1] == 1024
+            and hidden_states.is_contiguous()
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from rtp_llm.models_py.kernels.rocm.fused_ptpc import rms_norm_ptpc
+
+            normalized, scales, residual = rms_norm_ptpc(
+                hidden_states,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+            )
+            attention = self.self_attn(
+                normalized, fmha_impl, kv_cache, ptpc_scales=scales
+            )
+            normalized, scales, residual = rms_norm_ptpc(
+                attention.contiguous(),
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+                residual,
+            )
+            return residual + self.mlp(normalized, ptpc_scales=scales)
+
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         # Self Attention
