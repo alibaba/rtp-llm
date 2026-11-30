@@ -34,6 +34,38 @@ class Glm5KVCacheTest(TestCase):
         self.assertIs(Glm5.get_weight_cls(), Glm5Weight)
         self.assertIs(Glm5Mtp.get_weight_cls(), Glm5MtpWeight)
 
+    def test_offline_fp8_key_and_gate_preserve_checkpoint_precisions(self):
+        import torch
+
+        from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
+        from rtp_llm.model_loader.weight_module import AtomicWeight
+        from rtp_llm.utils.model_weight import CkptWeightInfo, transpose
+
+        loader = Glm5Weight.__new__(Glm5Weight)
+        loader.model_config = self.config()
+        loader.model_config.indexer_types = ["full"] * loader.model_config.num_layers
+        loader._quant_config = Fp8BlockWiseQuantConfig(is_quanted=True)
+        source_gate = AtomicWeight(
+            W.mla_indexer_weights_proj_w, [CkptWeightInfo("gate")], transpose,
+            data_type=torch.float32,
+        )
+        with patch.object(DeepSeekV2Weight, "_get_hf_layer_weight_info", return_value=[source_gate]):
+            weights = {w.name: w for w in loader._get_hf_layer_weight_info(0)}
+        gate = torch.tensor([[1.001, -1.0], [0.25, -0.0123]])
+        source = Mock()
+        values = {
+            "gate": gate,
+            "model.layers.0.self_attn.indexer.wk.weight": torch.ones(128, 256),
+            "model.layers.0.self_attn.indexer.wk.weight_scale_inv": torch.tensor([[0.25, 2.0]]),
+        }
+        source.load_tensor.side_effect = lambda name, dtype: [values[name].to(dtype)]
+        for name, expected in (
+            (W.mla_indexer_k_bf16_w, torch.tensor([0.25, 2.0], dtype=torch.bfloat16).repeat_interleave(128).expand(128, -1)),
+            (W.mla_indexer_weights_proj_w, gate.T),
+        ):
+            actual = weights[name]._load_raw_tensor(source, 0, "cpu", Mock())[name]
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     def test_mtp_shares_only_compatible_full_checkpoint_weights(self):
         shared = (W.embedding, W.lm_head)
         owner = Mock(merge_lora=True)

@@ -36,7 +36,7 @@ class ToyAttention(gm.MlaAttention):
         self.indexer = nn.Linear(1, 1, bias=False) if has_indexer else None
         if self.indexer is not None:
             self.indexer.layer_idx = i
-            self.indexer.packed_index_weight = None
+            self.indexer.bf16_indexer_key = None
 
     def forward(self, hidden, cache):
         if cache.layer_id != self.layer_idx:

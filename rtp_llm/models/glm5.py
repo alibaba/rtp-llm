@@ -16,18 +16,18 @@ from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer
 from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose, zeros
 
 
-def pack_indexer_weight(tensors):
-    wk, scales, gate = tensors
+def dequantize_indexer_key(tensors, block_size):
+    wk, scales = tensors
     rows, cols = wk.shape
-    if scales.shape != ((rows + 127) // 128, (cols + 127) // 128):
+    if scales.shape != ((rows + block_size - 1) // block_size, (cols + block_size - 1) // block_size):
         raise ValueError(
             f"Unexpected indexer scale shape {scales.shape} for {wk.shape}"
         )
-    expanded = scales.float().repeat_interleave(128, 0).repeat_interleave(128, 1)
-    return torch.cat((wk.float() * expanded[:rows, :cols], gate.float()), dim=0)
+    expanded = scales.float().repeat_interleave(block_size, 0).repeat_interleave(block_size, 1)
+    return wk.float() * expanded[:rows, :cols]
 
 
-class PackedIndexerWeight(AtomicWeight):
+class Bf16IndexerKeyWeight(AtomicWeight):
     def _load_raw_tensor(self, tensor_source, layer_id, device, load_config):
         weights = super()._load_raw_tensor(tensor_source, layer_id, device, load_config)
         return {self.name: weights[self.name].to(torch.bfloat16)}
@@ -45,13 +45,20 @@ class Glm5Weight(DeepSeekV2Weight):
             ):
                 prefix = "model.layers.{i}.self_attn.indexer."
                 suffix = PerBlockFp8Weight._get_scale_suffix(self._quant_config.scale_fmt)
-                weights = [w for w in weights if w.name not in (W.mla_indexer_k_w, W.mla_indexer_weights_proj_w)]
-                weights.append(PackedIndexerWeight(
-                    W.mla_indexer_k_gate_w,
-                    [CkptWeightInfo(prefix + "wk.weight"), CkptWeightInfo(prefix + "wk" + suffix),
-                     CkptWeightInfo(prefix + "weights_proj.weight")],
-                    pack_indexer_weight, data_type=torch.float32,
-                ))
+                # Keep the gate's original FP32 descriptor. Sparse top-k uses the
+                # projection before rounding to the model activation dtype.
+                weights = [w for w in weights if w.name != W.mla_indexer_k_w]
+                weights.append(
+                    Bf16IndexerKeyWeight(
+                        W.mla_indexer_k_bf16_w,
+                        [
+                            CkptWeightInfo(prefix + "wk.weight"),
+                            CkptWeightInfo(prefix + "wk" + suffix),
+                        ],
+                        functools.partial(dequantize_indexer_key, block_size=self._quant_config.group_size()),
+                        data_type=torch.float32,
+                    )
+                )
             return weights
         indexer_weights = {
             W.mla_indexer_qb_w,

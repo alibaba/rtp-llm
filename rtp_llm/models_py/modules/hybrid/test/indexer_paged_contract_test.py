@@ -246,6 +246,56 @@ class IndexerPagedContractTest(unittest.TestCase):
                             )
                             call.assert_called_once_with(bf16)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA gate kernels require a GPU")
+    def test_bf16_indexer_key_keeps_fp32_gate_ranking(self):
+        from rtp_llm.config.model_config import ModelConfig
+        from rtp_llm.ops import HWKernelConfig
+        from rtp_llm.utils.model_weight import W
+
+        config = ModelConfig().attn_config
+        config.indexer_head_num, config.indexer_head_dim = 32, 128
+        config.indexer_topk, config.rope_head_dim = 2048, 64
+        config.tokens_per_block = config.kernel_tokens_per_block = 64
+        key = torch.randn(128, 128, dtype=torch.bfloat16, device="cuda")
+        gate = torch.zeros(32, 128, dtype=torch.bfloat16, device="cuda")
+        gate[0, 0] = gate[1, 0] = 1
+        gate[1, 1], gate[2, 0] = 1 / 512, 1 / 1024
+        common = {
+            W.mla_indexer_qb_w: key,
+            W.mla_indexer_k_norm_w: torch.ones_like(key[0]),
+            W.mla_indexer_k_norm_b: torch.zeros_like(key[0]),
+        }
+        layouts = {
+            "separate": {W.mla_indexer_k_bf16_w: key, W.mla_indexer_weights_proj_w: gate.T.float()},
+            "legacy": {W.mla_indexer_k_gate_w: torch.cat((key, gate))},
+        }
+        for name, layout in layouts.items():
+            for fuse in (False, True):
+                hw = HWKernelConfig()
+                hw.enable_fuse_kernels = fuse
+                indexer = Indexer(
+                    config, {**common, **layout}, {W.rope_cos_sin_cache: key[:, :64]},
+                    0, 1e-6, None, hw_kernel_config=hw,
+                )
+                with self.subTest(layout=name, fuse=fuse):
+                    self.assertEqual(indexer.weights_proj.weight.dtype, torch.float32)
+                    for rows in (1, 33):  # small GEMV and tiled gate kernel
+                        x = torch.zeros(rows, 128, dtype=torch.bfloat16, device="cuda")
+                        x[:, :2] = 1
+                        scale = torch.ones(rows, 32, device="cuda")
+                        expected = torch.nn.functional.linear(x.float(), gate.float())
+                        expected *= indexer.softmax_scale * indexer.weights_scale
+                        for q_scale in (scale, scale.unsqueeze(-1)):
+                            result = indexer._get_logits_head_gate(x, q_scale).squeeze(-1)
+                            torch.testing.assert_close(result, expected, atol=0, rtol=0)
+                            # A BF16 gate output rounds 1 + 1/512 to 1, reversing these candidates.
+                            self.assertTrue(torch.all(result[:, 1] > result[:, 0] + result[:, 2]))
+                        key_reference = indexer.k_norm(torch.nn.functional.linear(x, key))
+                        torch.testing.assert_close(
+                            indexer._project_normalized_index_k(x), key_reference,
+                            rtol=1e-2, atol=2e-2,
+                        )
+
     def test_score_workspace_is_bounded_for_long_contexts(self):
         for keys in (128, 32768, 262144, 1048576):
             rows = indexer_op._fp8_mqa_logits_chunk_rows(32768, keys)
@@ -278,10 +328,10 @@ class IndexerPagedContractTest(unittest.TestCase):
         module._fuse_kernels_enabled = fuse
         module._prefill_cp_fused_quant_enabled = Mock(return_value=True)
         q, scales = torch.zeros(4, 2, 128), torch.ones(4, 2, 1)
-        module._fused_forward_decode = Mock(return_value=(q, scales, None))
-        module._fused_forward_prefill_cp = Mock(return_value=(q, scales, None))
-        module.packed_index_weight = None
-        module._get_q_k_bf16 = Mock(return_value=(q, q, None))
+        module._fused_forward_decode = Mock(return_value=(q, scales))
+        module._fused_forward_prefill_cp = Mock(return_value=(q, scales))
+        module.bf16_indexer_key = None
+        module._get_q_k_bf16 = Mock(return_value=(q, q))
         module._quantize_q_k = Mock(return_value=(q, scales))
         module._get_logits_head_gate = Mock(return_value=scales)
         module._compute_topk = Mock(return_value=torch.zeros(4, 2))

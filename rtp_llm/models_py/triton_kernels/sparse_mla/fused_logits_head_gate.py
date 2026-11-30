@@ -184,8 +184,6 @@ def _normalize_projected_key(
     W,
     B,
     Y,
-    GATE,
-    HEADS: tl.constexpr,
     STRIDE: tl.constexpr,
     DIM: tl.constexpr,
     EPS: tl.constexpr,
@@ -200,12 +198,9 @@ def _normalize_projected_key(
     w = tl.load(W + col, valid, other=0).to(tl.float32)
     b = tl.load(B + col, valid, other=0).to(tl.float32)
     tl.store(Y + row * DIM + col, centered * inv_std * w + b, valid)
-    if HEADS:
-        g = tl.load(X + row * STRIDE + DIM + col, col < HEADS, other=0)
-        tl.store(GATE + row * HEADS + col, g.to(tl.float32), col < HEADS)
 
 
-def normalize_projected_key(k, norm, gate_out=None):
+def normalize_projected_key(k, norm):
     rows, dim = k.shape
     output = torch.empty((rows, dim), dtype=k.dtype, device=k.device)
     if rows:
@@ -214,53 +209,10 @@ def normalize_projected_key(k, norm, gate_out=None):
             norm.weight,
             norm.beta,
             output,
-            gate_out,
-            gate_out.size(1) if gate_out is not None else 0,
             k.stride(0),
             dim,
             norm.variance_epsilon,
-            triton.next_power_of_2(max(dim, gate_out.size(1) if gate_out is not None else 0)),
-        )
-    return output
-
-
-@triton.jit
-def _scale_projected_gate(
-    gate,
-    scales,
-    output,
-    row_stride,
-    n_elements,
-    HEADS: tl.constexpr,
-    SOFTMAX_SCALE: tl.constexpr,
-    HEAD_SCALE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    valid = i < n_elements
-    value = tl.load(
-        gate + (i // HEADS) * row_stride + i % HEADS, mask=valid, other=0
-    ).to(tl.float32)
-    scale = tl.load(scales + i, mask=valid, other=0)
-    tl.store(output + i, value * scale * SOFTMAX_SCALE * HEAD_SCALE, mask=valid)
-
-
-def scale_projected_gate(gate, q_scale, softmax_scale, head_scale):
-    scale = q_scale.reshape(gate.shape)
-    if not gate.is_cuda or gate.stride(1) != 1 or not scale.is_contiguous():
-        return (gate.float() * scale * softmax_scale * head_scale).unsqueeze(-1)
-    output = torch.empty((*gate.shape, 1), device=gate.device, dtype=torch.float32)
-    if gate.numel():
-        _scale_projected_gate[(triton.cdiv(gate.numel(), 256),)](
-            gate,
-            scale,
-            output,
-            gate.stride(0),
-            gate.numel(),
-            gate.shape[1],
-            softmax_scale,
-            head_scale,
-            256,
+            triton.next_power_of_2(dim),
         )
     return output
 

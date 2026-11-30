@@ -21,7 +21,6 @@ if _DEVICE_TYPE == DeviceType.Cuda:
     from rtp_llm.models_py.triton_kernels.sparse_mla.fused_logits_head_gate import (
         fused_logits_head_gate,
         normalize_projected_key,
-        scale_projected_gate,
     )
 else:
     CudaFp8GEMMLinear = None  # type: ignore
@@ -106,8 +105,16 @@ class Indexer(nn.Module):
             eps=layernorm_eps,
         )
 
-        self.packed_index_weight = weights.get(W.mla_indexer_k_gate_w)
-        if self.packed_index_weight is None:
+        self.bf16_indexer_key = weights.get(W.mla_indexer_k_bf16_w)
+        if self.bf16_indexer_key is None and W.mla_indexer_k_gate_w in weights:
+            # Older preprocessed checkpoints stored K and gate in a single BF16
+            # matrix. Recover their stored values and run the gate GEMM in FP32.
+            self.bf16_indexer_key, old_gate = weights[W.mla_indexer_k_gate_w].split(
+                (self.index_head_dim, self.index_n_heads), dim=0
+            )
+            if W.mla_indexer_weights_proj_w not in weights:
+                weights = {**weights, W.mla_indexer_weights_proj_w: old_gate.T.float()}
+        if self.bf16_indexer_key is None:
             self.wk = LinearFactory.create_linear_from_weights(
                 weights,
                 W.mla_indexer_k_w,
@@ -117,28 +124,28 @@ class Indexer(nn.Module):
                 hw_kernel_config=hw_kernel_config,
             )
 
-            self.weights_proj = LinearFactory.create_linear_from_weights(
-                weights,
-                W.mla_indexer_weights_proj_w,
-                None,
-                None,
-                quant_config=quant_config,
-                hw_kernel_config=hw_kernel_config,
-            )
-            # Pre-contiguify weight for the fused Triton kernel (one-time init
-            # copy). Production weight is often a transposed view [N, K] of
-            # underlying [K, N] storage; the small-T per-(t,n) kernel needs
-            # contiguous weight for coalesced 1D loads. Use plain attribute
-            # reassignment (not `.data = ...`) — the latter does an in-place
-            # `set_` of the underlying storage that leaves the tensor in a
-            # state where `F.linear` under cuda-graph capture + inference_mode
-            # trips PyTorch's version-counter check.
-            if (
-                self._fuse_logits_head_gate
-                and hasattr(self.weights_proj, "weight")
-                and not self.weights_proj.weight.is_contiguous()
-            ):
-                self.weights_proj.weight = self.weights_proj.weight.contiguous()
+        self.weights_proj = LinearFactory.create_linear_from_weights(
+            weights,
+            W.mla_indexer_weights_proj_w,
+            None,
+            None,
+            quant_config=quant_config,
+            hw_kernel_config=hw_kernel_config,
+        )
+        # Pre-contiguify weight for the fused Triton kernel (one-time init
+        # copy). Production weight is often a transposed view [N, K] of
+        # underlying [K, N] storage; the small-T per-(t,n) kernel needs
+        # contiguous weight for coalesced 1D loads. Use plain attribute
+        # reassignment (not `.data = ...`) — the latter does an in-place
+        # `set_` of the underlying storage that leaves the tensor in a
+        # state where `F.linear` under cuda-graph capture + inference_mode
+        # trips PyTorch's version-counter check.
+        if (
+            self._fuse_logits_head_gate
+            and hasattr(self.weights_proj, "weight")
+            and not self.weights_proj.weight.is_contiguous()
+        ):
+            self.weights_proj.weight = self.weights_proj.weight.contiguous()
         self.cos_sin_cache = global_weights[W.rope_cos_sin_cache]
 
         # Fused RoPE kernels use equal rotary/non-rotary halves and power-of-2
@@ -182,29 +189,17 @@ class Indexer(nn.Module):
     def _is_sparse_prefill_cp(self, attention_inputs: Any) -> bool:
         return not _is_decode_phase(attention_inputs) and self._prefill_cp_enabled()
 
-    def _project_normalized_index_k(self, x, x_fp8=None, x_scale=None, *, gate_out=None):
-        if self.packed_index_weight is not None:
-            kg = torch.nn.functional.linear(x, self.packed_index_weight)
-            k, gate = kg.split((self.index_head_dim, self.index_n_heads), dim=-1)
-            if _DEVICE_TYPE == DeviceType.Cuda:
-                return normalize_projected_key(k, self.k_norm, gate_out), gate
-            return self.k_norm(k.contiguous()), gate
-        key = self._project_with_fp8(self.wk, x, x_fp8, x_scale)
-        return self.k_norm(key), None
+    def _project_normalized_index_k(self, x, x_fp8=None, x_scale=None):
+        if self.bf16_indexer_key is not None:
+            key = torch.nn.functional.linear(x, self.bf16_indexer_key)
+            if self._fuse_kernels_enabled and _DEVICE_TYPE == DeviceType.Cuda:
+                return normalize_projected_key(key, self.k_norm)
+        else:
+            key = self._project_with_fp8(self.wk, x, x_fp8, x_scale)
+        return self.k_norm(key)
 
-    def _get_logits_head_gate(
-        self, x: torch.Tensor, q_scale: torch.Tensor, projected_gate=None
-    ) -> torch.Tensor:
-        # F3: fused (cast + GEMV + 2 elementwise muls) into one Triton kernel.
-        # ``self._fuse_logits_head_gate`` is resolved at __init__ from
-        # ``HWKernelConfig.enable_fuse_kernels``.
+    def _get_logits_head_gate(self, x: torch.Tensor, q_scale: torch.Tensor) -> torch.Tensor:
         scale = self.softmax_scale * self.weights_scale
-        if projected_gate is not None:
-            if _DEVICE_TYPE == DeviceType.Cuda:
-                return scale_projected_gate(
-                    projected_gate, q_scale, self.softmax_scale, self.weights_scale
-                )
-            return projected_gate.float().unsqueeze(-1) * q_scale * scale
         if self._fuse_logits_head_gate and x.is_contiguous():
             return fused_logits_head_gate(
                 x,
@@ -213,11 +208,8 @@ class Indexer(nn.Module):
                 scale,
                 fallback_proj=self.weights_proj,
             )
-        x = x.float()
-        weights = self.weights_proj(x)
-        weights = weights.float()
-        weights = weights.unsqueeze(-1) * q_scale * scale
-        return weights
+        weights = self.weights_proj(x.float())
+        return (weights * q_scale.reshape_as(weights) * scale).unsqueeze(-1)
 
     @staticmethod
     def _project_with_fp8(
@@ -247,10 +239,10 @@ class Indexer(nn.Module):
         x_scale: Optional[torch.Tensor],
         q_c_fp8: Optional[torch.Tensor],
         q_c_scale: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         q = self._project_with_fp8(self.wq_b, q_lora, q_c_fp8, q_c_scale)
-        k, gate = self._project_normalized_index_k(x, x_fp8, x_scale)
-        return q.view(-1, self.index_n_heads, self.index_head_dim), k, gate
+        k = self._project_normalized_index_k(x, x_fp8, x_scale)
+        return q.view(-1, self.index_n_heads, self.index_head_dim), k
 
     def _fused_forward_decode(
         self,
@@ -262,19 +254,19 @@ class Indexer(nn.Module):
         x_scale: Optional[torch.Tensor] = None,
         q_c_fp8: Optional[torch.Tensor] = None,
         q_c_scale: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Fused decode: QK kernel does K(RoPE+Had→bf16) + Q(RoPE+Had+FP8).
 
         Returns (q_fp8, q_scale).
         """
-        q, k, gate = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
+        q, k = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
 
         q_fp8, q_scale, key = self.indexer_op.fused_rope_quant_qk(
             q, k, fmha_params.positions_d
         )
         self.indexer_op.quant_k_only(key, kv_cache, fmha_params.slot_mapping)
 
-        return q_fp8, q_scale, gate
+        return q_fp8, q_scale
 
     def _fused_forward_prefill_cp(
         self,
@@ -287,8 +279,8 @@ class Indexer(nn.Module):
         x_scale: Optional[torch.Tensor] = None,
         q_c_fp8: Optional[torch.Tensor] = None,
         q_c_scale: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        q, k, gate = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        q, k = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
 
         q_fp8, q_scale, key = self.indexer_op.fused_rope_quant_qk(
             q,
@@ -306,7 +298,7 @@ class Indexer(nn.Module):
             slot_mapping,
             cp_params.kv_restore_unpad_indices,
         )
-        return q_fp8, q_scale, gate
+        return q_fp8, q_scale
 
     def _get_q_k_bf16(
         self,
@@ -318,8 +310,8 @@ class Indexer(nn.Module):
         x_scale: Optional[torch.Tensor] = None,
         q_c_fp8: Optional[torch.Tensor] = None,
         q_c_scale: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        q, k, gate = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        q, k = self._project_q_k(q_lora, x, x_fp8, x_scale, q_c_fp8, q_c_scale)
 
         if cp_params is not None:
             query, key = self.indexer_op.apply_rope_and_rotate_q_k_cp(
@@ -331,14 +323,14 @@ class Indexer(nn.Module):
             positions = flashmla_params.positions_d
             query, key = self.indexer_op.apply_rope_and_rotate_q_k(q, k, positions)
 
-        return query, key, gate
+        return query, key
 
     def _get_k_bf16(
         self,
         x: torch.Tensor,
         flashmla_params: Any,
     ) -> torch.Tensor:
-        k, _ = self._project_normalized_index_k(x)
+        k = self._project_normalized_index_k(x)
         return self.indexer_op.apply_rope_and_rotate_k(k, flashmla_params.positions_d)
 
     def _quantize_q_k(
@@ -443,7 +435,7 @@ class Indexer(nn.Module):
                     keys = self.indexer_op.prepare_cp_history(
                         kv_cache, fmha.attn_inputs, cp
                     )
-            k, gate = self._project_normalized_index_k(hidden, x_fp8, x_scale)
+            k = self._project_normalized_index_k(hidden, x_fp8, x_scale)
             key = self.indexer_op.fused_rope_hadamard_k(k, cp.full_rope_pos_ids)
             del k
             side.wait_stream(compute)
@@ -480,7 +472,7 @@ class Indexer(nn.Module):
                         pynccl_cp.all_gather_indexer_overlap,
                     )
                 ready = side.record_event()
-            yield gate, keys, ready
+            yield keys, ready
         finally:
             compute.wait_stream(side)
 
@@ -500,13 +492,13 @@ class Indexer(nn.Module):
         prepared_cp_k=None,
     ) -> torch.Tensor:
         if prepared_cp_k is not None:
-            gate, keys, ready = prepared_cp_k
+            keys, ready = prepared_cp_k
             q = self._project_with_fp8(self.wq_b, q_lora, q_c_fp8, q_c_scale)
             q_fp8, scale = self.indexer_op.fused_rope_quant_q(
                 q.view(-1, self.index_n_heads, self.index_head_dim),
                 cp_params.full_rope_pos_ids,
             )
-            weights = self._get_logits_head_gate(hidden_states, scale, gate)
+            weights = self._get_logits_head_gate(hidden_states, scale)
             compute = torch.cuda.current_stream(hidden_states.device)
             compute.wait_event(ready)
             for tensor in keys:
@@ -537,7 +529,7 @@ class Indexer(nn.Module):
             and self._prefill_cp_fused_quant_enabled()
             and cp_params.full_rope_pos_ids is not None
         ):
-            q_fp8, q_scale, gate = self._fused_forward_prefill_cp(
+            q_fp8, q_scale = self._fused_forward_prefill_cp(
                 q_lora,
                 hidden_states,
                 kv_cache,
@@ -554,7 +546,7 @@ class Indexer(nn.Module):
             and _is_decode_phase(attention_inputs)
             and cp_params is None
         ):
-            q_fp8, q_scale, gate = self._fused_forward_decode(
+            q_fp8, q_scale = self._fused_forward_decode(
                 q_lora,
                 hidden_states,
                 kv_cache,
@@ -565,7 +557,7 @@ class Indexer(nn.Module):
                 q_c_scale,
             )
         else:
-            query, key, gate = self._get_q_k_bf16(
+            query, key = self._get_q_k_bf16(
                 q_lora,
                 hidden_states,
                 fmha_params,
@@ -600,7 +592,7 @@ class Indexer(nn.Module):
                         cp_params.indexer_src_for_padded, pynccl_cp.all_gather_kv_overlap,
                     )
                     ready = side.record_event()
-                weights = self._get_logits_head_gate(hidden_states, q_scale, gate)
+                weights = self._get_logits_head_gate(hidden_states, q_scale)
             except BaseException:
                 compute.wait_stream(side)
                 raise
@@ -611,7 +603,7 @@ class Indexer(nn.Module):
                 q_fp8, weights, kv_cache, fmha_params, attention_inputs, cp_params, prepared_keys=keys
             )
 
-        weights = self._get_logits_head_gate(hidden_states, q_scale, gate)
+        weights = self._get_logits_head_gate(hidden_states, q_scale)
         return self._compute_topk(
             q_fp8, weights, kv_cache, fmha_params, attention_inputs, cp_params
         )

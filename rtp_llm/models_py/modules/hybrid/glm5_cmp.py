@@ -247,7 +247,7 @@ class Glm5Cmp:
             indexer = self.self_attn.indexer
             indexer_k_projection = (
                 get_weight_and_scale_from_linear(indexer.wk)
-                if indexer.packed_index_weight is None
+                if indexer.bf16_indexer_key is None
                 else None
             )
             indexer_q_projection = get_weight_and_scale_from_linear(
@@ -593,8 +593,8 @@ class Glm5Cmp:
             hidden_states.device
         )
         indexer = attention.indexer
-        packed_index = indexer.packed_index_weight is not None
-        packed_head_gate_weight = None if packed_index else self._get_packed_head_gate_weight(ops)
+        bf16_indexer_key = indexer.bf16_indexer_key is not None
+        packed_head_gate_weight = self._get_packed_head_gate_weight(ops)
         if indexer_fmha_impl is None or indexer_kv_cache is None:
             raise RuntimeError(
                 "CMP Indexer requires its independent attention/cache route"
@@ -666,15 +666,9 @@ class Glm5Cmp:
                 self.input_layernorm.weight.data,
                 out=(residual_out, norm_out, hidden_fp8, hidden_scale),
                 epsilon=float(self.input_layernorm.variance_epsilon),
-                head_gate=None if packed_index else gate_output,
-                notify_event=None if packed_index else events.norm_to_indexer_k,
+                head_gate=gate_output,
+                notify_event=events.norm_to_indexer_k,
             )
-            if packed_index:
-                normalized_k, _ = indexer._project_normalized_index_k(
-                    norm_out, gate_out=gate_output
-                )
-                events.norm_to_indexer_k.record()
-
             # Run Q/KV-A projection and the independent Head-Gate linear
             # together; gate_output is raw Linear(norm), before Q-scale folding.
             projected = ops.qkv_a_proj(
@@ -683,9 +677,9 @@ class Glm5Cmp:
                 qkv_weight,
                 qkv_scale,
                 out=projected,
-                head_gate_norm=None if packed_index else norm_out,
+                head_gate_norm=norm_out,
                 head_gate_weight=packed_head_gate_weight,
-                gate_output=None if packed_index else gate_output,
+                gate_output=gate_output,
             )
             # Split Q/KV-A, RMSNorm and quantize Q/latent-KV, apply K-PE RoPE,
             # and write the latent KV plus K-PE into the paged MLA cache.
@@ -749,7 +743,8 @@ class Glm5Cmp:
                 events.norm_to_indexer_k.wait()
                 # Project Indexer-K, apply LayerNorm + RoPE + Hadamard + FP8
                 # quantization, and write K plus its scale to the paged cache.
-                if packed_index:
+                if bf16_indexer_key:
+                    normalized_k = indexer._project_normalized_index_k(norm_out)
                     key = indexer.indexer_op.apply_rope_and_rotate_k(
                         normalized_k, params.positions_d
                     )
