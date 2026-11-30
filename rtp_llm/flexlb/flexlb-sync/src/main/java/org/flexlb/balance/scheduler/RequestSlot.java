@@ -140,6 +140,8 @@ public final class RequestSlot {
     private long updatedAtMs;
     private String detail = "queued";
     private DeliveryClaimKind deliveryClaimKind = DeliveryClaimKind.NONE;
+    private long prefillRefillGrantId;
+    private int prefillRefillRequestCount;
     private long batchId;
     private long batchEnqueueStartedAtMs;
     /** Cleared exactly when the directory removes this request generation. */
@@ -739,6 +741,11 @@ public final class RequestSlot {
     }
 
     void publishRoute(DeliveryClaim claim, WorkSnapshot work, long predictedMs) {
+        publishRoute(claim, work, predictedMs, 0L, 0);
+    }
+
+    void publishRoute(DeliveryClaim claim, WorkSnapshot work, long predictedMs,
+                      long grantId, int grantRequestCount) {
         RequestEffect effect;
         DecisionDeadline obsolete;
         synchronized (this) {
@@ -746,6 +753,8 @@ public final class RequestSlot {
             if (claim.kind != DeliveryClaimKind.ROUTE_DECISION) {
                 throw new IllegalArgumentException("route publication requires a route claim");
             }
+            prefillRefillGrantId = grantId;
+            prefillRefillRequestCount = grantRequestCount;
             obsolete = updateDeliveryPredictionLocked(work, predictedMs, System.currentTimeMillis());
             effect = acknowledgeDeliveryLocked(claim.correlationId, null);
         }
@@ -810,7 +819,7 @@ public final class RequestSlot {
         if (state != RequestState.Phase.DISPATCHING) { return RequestEffect.STALE; }
         PublicationPermit permit = requirePublicationPermitLocked(PublicationKind.DELIVERY);
         try {
-            Response response = item.deliveryResponse(deliveryClaimKind == DeliveryClaimKind.BATCH_ENQUEUE);
+            Response response = deliveryResponseLocked();
             transitionLocked(RequestState.Phase.ACKNOWLEDGED, deliveryClaimKind == DeliveryClaimKind.BATCH_ENQUEUE
                     ? "batch enqueue acknowledged" : "route decision delivered");
             DeliveryPublication publication = new DeliveryPublication(pendingItem, response, permit,
@@ -829,6 +838,13 @@ public final class RequestSlot {
     void failDeliveryPreparation(ScheduledRequest exact, Throwable cause) {
         rejectDeliveryPreparation(exact, buildErrorResponse(StrategyErrorType.DISPATCH_FAILED,
                 "Delivery preparation failed: " + detailOf(cause)));
+    }
+
+    private Response deliveryResponseLocked() {
+        Response response = item.deliveryResponse(deliveryClaimKind == DeliveryClaimKind.BATCH_ENQUEUE);
+        response.setPrefillRefillGrantId(prefillRefillGrantId);
+        response.setPrefillRefillRequestCount(prefillRefillRequestCount);
+        return response;
     }
 
     void rejectDeliveryPreparation(ScheduledRequest exact, Response rejected) {
@@ -1922,8 +1938,7 @@ public final class RequestSlot {
                     error = StrategyErrorType.DISPATCH_FAILED;
                 } else if (event.workerSuccessful()) {
                     return claimTerminalActionLocked(event, TerminalOutcome.complete("decode completed"),
-                            item.deliveryResponse(
-                                    deliveryClaimKind == DeliveryClaimKind.BATCH_ENQUEUE), true);
+                            deliveryResponseLocked(), true);
                 } else {
                     message = "worker error code " + event.workerErrorCode();
                     outcome = TerminalOutcome.fail(message);

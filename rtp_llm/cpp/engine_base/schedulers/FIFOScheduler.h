@@ -41,14 +41,16 @@ public:
         int64_t compute_tokens_after_forward;
     };
 
-    PrefillRefillCapacity prefillRefillCapacity(int max_waiting_streams,
-                                                int max_streams,
-                                                size_t releasing_streams = 0);
+    PrefillRefillCapacity prefillRefillCapacity(int max_waiting_streams, int max_streams, size_t releasing_streams = 0);
     absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
-    enqueuePrefillRefill(const std::vector<GenerateStreamPtr>& streams,
-                         int max_waiting_streams,
-                         int max_streams,
-                         const std::function<bool()>& can_commit = {});
+                 enqueuePrefillRefill(const std::vector<GenerateStreamPtr>& streams,
+                                      int                                   max_waiting_streams,
+                                      int                                   max_streams,
+                                      const std::function<bool()>&          can_commit = {});
+    absl::Status enqueuePrefillRefillStream(const GenerateStreamPtr&     stream,
+                                            int                          max_waiting_streams,
+                                            int                          max_streams,
+                                            const std::function<bool()>& can_commit);
 
     absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override;
 
@@ -60,13 +62,12 @@ public:
     std::vector<EngineScheduleInfo::TaskInfo> waitingTaskList() override;
 
 private:
-    PrefillRefillCapacity prefillRefillCapacityUnderLock(int max_waiting_streams,
-                                                         int max_streams,
-                                                         size_t releasing_streams) const;
+    PrefillRefillCapacity
+    prefillRefillCapacityUnderLock(int max_waiting_streams, int max_streams, size_t releasing_streams) const;
     absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
     enqueueGroupImpl(const std::vector<GenerateStreamPtr>& streams,
-                     std::optional<std::pair<int, int>> refill_bounds,
-                     const std::function<bool()>& can_commit);
+                     std::optional<std::pair<int, int>>    refill_bounds,
+                     const std::function<bool()>&          can_commit);
 
     using StreamGroup      = std::list<GenerateStreamPtr>;
     using StreamGroupQueue = std::list<StreamGroup>;

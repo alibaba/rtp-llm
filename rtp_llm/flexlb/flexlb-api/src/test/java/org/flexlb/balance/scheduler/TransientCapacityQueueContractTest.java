@@ -28,8 +28,10 @@ import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RoleType;
+import org.flexlb.engine.grpc.EngineRpcService;
 import org.flexlb.enums.TaskPhase;
 import org.flexlb.metric.NoOpFlexMonitor;
+import org.flexlb.service.grpc.EngineGrpcService;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.EngineHealthReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
@@ -75,11 +77,131 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
 /** External contract for temporary P/D capacity pressure. */
 class TransientCapacityQueueContractTest {
+
+    @Test
+    @Timeout(10)
+    void directRefillPublishesTheClaimedGroupBeforeStaleWorkerWaitingCountChanges() throws Exception {
+        FlexlbConfig config = config();
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.getDispatcher().setPredictivePrefillRefill(true);
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(1);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(3);
+        config.fixedWindowDecision().setMaxRequests(2);
+        config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(8L);
+        try (Fixture fixture = new Fixture(RoleType.PREFILL, config)) {
+            var worker = mock(EngineGrpcService.class);
+            var grant = new CompletableFuture<EngineRpcService.PrefillRefillGrantPB>();
+            when(worker.awaitPrefillRefillAsync(fixture.prefillStatus.getIp(),
+                    fixture.prefillStatus.getGrpcPort(), 1, -1, 5_000L, true)).thenReturn(grant);
+            fixture.prefillEndpoint.watchPrefillRefill(worker);
+            var first = fixture.context(991_001L);
+            var second = fixture.context(991_002L);
+            first.getRequest().setSupportsPrefillRefill(true);
+            second.getRequest().setSupportsPrefillRefill(true);
+            var firstRoute = fixture.runtime.scheduler().submit(first);
+            var secondRoute = fixture.runtime.scheduler().submit(second);
+            awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 2, 2_000L);
+            assertFalse(fixture.prefillEndpoint.routeAdmissionAvailability().isAvailable());
+            assertFalse(firstRoute.isDone());
+            assertFalse(secondRoute.isDone());
+            grant.complete(EngineRpcService.PrefillRefillGrantPB.newBuilder()
+                    .setGrantId(Long.MIN_VALUE + 7).setMaxRequests(2).setDirectDelivery(true).build());
+
+            for (var route : List.of(firstRoute, secondRoute)) {
+                var response = route.get(2, TimeUnit.SECONDS);
+                assertTrue(response.isSuccess(), response.getErrorMessage());
+                assertFalse(response.isEnqueuedByMaster());
+                assertEquals(Long.MIN_VALUE + 7, response.getPrefillRefillGrantId());
+                assertEquals(2, response.getPrefillRefillRequestCount());
+            }
+            assertEquals(List.of(), fixture.submission.requestIds());
+            assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void directRefillUsesOrdinaryWaitingCapacityAndResumesWhileTheWorkerIsRunning() throws Exception {
+        FlexlbConfig config = config();
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.getDispatcher().setPredictivePrefillRefill(true);
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(2);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(8);
+        config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(8L);
+        try (Fixture fixture = new Fixture(RoleType.PREFILL, config)) {
+            var worker = mock(EngineGrpcService.class);
+            var grant = new CompletableFuture<EngineRpcService.PrefillRefillGrantPB>();
+            when(worker.awaitPrefillRefillAsync(fixture.prefillStatus.getIp(),
+                    fixture.prefillStatus.getGrpcPort(), 2, -1, 5_000L, true)).thenReturn(grant);
+            fixture.prefillEndpoint.watchPrefillRefill(worker);
+            var first = fixture.context(991_005L);
+            first.getRequest().setSupportsPrefillRefill(true);
+            var ordinary = fixture.runtime.scheduler().submit(first).get(2, TimeUnit.SECONDS);
+            assertTrue(ordinary.isSuccess(), ordinary.getErrorMessage());
+            assertEquals(0L, ordinary.getPrefillRefillGrantId());
+            verifyNoInteractions(worker);
+
+            var second = fixture.context(991_006L);
+            second.getRequest().setSupportsPrefillRefill(true);
+            var secondRoute = fixture.runtime.scheduler().submit(second);
+            awaitCondition(() -> "Waiting for Prefill refill grant".equals(
+                    fixture.prefillEndpoint.queueWaitDiagnostics().get("cause")), 2_000L);
+            assertFalse(secondRoute.isDone());
+
+            var running = statusResponse(RoleType.PREFILL, 3L, false);
+            running.setRunningQueryLen(1L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, running);
+            var resumed = secondRoute.get(2, TimeUnit.SECONDS);
+            assertTrue(resumed.isSuccess(), resumed.getErrorMessage());
+            assertEquals(0L, resumed.getPrefillRefillGrantId());
+            assertFalse(grant.isDone());
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void directRefillKeepsLegacyClientsRoutableAndRejectsAnOldWorkersBatchGrant() throws Exception {
+        FlexlbConfig config = config();
+        config.setDispatcher(DispatcherConfig.nonBatch());
+        config.getDispatcher().setPredictivePrefillRefill(true);
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(2);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(3);
+        config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(8L);
+        try (Fixture fixture = new Fixture(RoleType.PREFILL, config)) {
+            var worker = mock(EngineGrpcService.class);
+            var grant = new CompletableFuture<EngineRpcService.PrefillRefillGrantPB>();
+            when(worker.awaitPrefillRefillAsync(fixture.prefillStatus.getIp(),
+                    fixture.prefillStatus.getGrpcPort(), 2, -1, 5_000L, true)).thenReturn(grant);
+            fixture.prefillEndpoint.watchPrefillRefill(worker);
+            var legacy = fixture.runtime.scheduler().submit(fixture.context(991_004L)).get(2, TimeUnit.SECONDS);
+            assertTrue(legacy.isSuccess(), legacy.getErrorMessage());
+            assertEquals(0L, legacy.getPrefillRefillGrantId());
+            verifyNoInteractions(worker);
+
+            var context = fixture.context(991_003L);
+            context.getRequest().setSupportsPrefillRefill(true);
+            var route = fixture.runtime.scheduler().submit(context);
+            awaitCondition(() -> "Waiting for Prefill refill grant".equals(
+                    fixture.prefillEndpoint.queueWaitDiagnostics().get("cause")), 2_000L);
+            grant.complete(EngineRpcService.PrefillRefillGrantPB.newBuilder()
+                    .setGrantId(1L).setMaxRequests(2).build());
+            awaitCondition(() -> "Prefill batch capacity exhausted".equals(
+                    fixture.prefillEndpoint.queueWaitDiagnostics().get("cause")), 2_000L);
+            fixture.runtime.applyStatus(fixture.prefillStatus, statusResponse(RoleType.PREFILL, 3L, false));
+
+            var response = route.get(2, TimeUnit.SECONDS);
+            assertTrue(response.isSuccess(), response.getErrorMessage());
+            assertFalse(response.isEnqueuedByMaster());
+            assertEquals(0L, response.getPrefillRefillGrantId());
+            assertEquals(0, response.getPrefillRefillRequestCount());
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({"false,false,50,false", "false,true,50,false", "true,false,50,false",

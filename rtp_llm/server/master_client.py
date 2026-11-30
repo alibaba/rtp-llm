@@ -96,6 +96,8 @@ class FlexlbResponse:
     admission_reject_reason: AdmissionRejectReason = AdmissionRejectReason.UNSPECIFIED
     enqueued_by_master: bool = False
     result: Optional[Dict[str, Any]] = None
+    prefill_refill_grant_id: int = 0
+    prefill_refill_request_count: int = 0
 
     @property
     def is_ok(self) -> bool:
@@ -367,6 +369,7 @@ class MasterClient:
         request_id: int,
         input_pb: Optional["GenerateInputPB"] = None,
         *,
+        supports_prefill_refill: bool = False,
         cache_affinity_keys: Optional[List[str]] = None,
         selected_vit: Optional[Dict[str, Any]] = None,
         seq_len: Optional[int] = None,
@@ -417,6 +420,9 @@ class MasterClient:
                 api_key=api_key,
                 cache_key_block_size=cache_key_block_size,
                 priority=priority,
+                supports_prefill_refill=(
+                    supports_prefill_refill and input_pb is None and not vit_only
+                ),
             )
             request_pb.cache_affinity_keys.extend(cache_affinity_keys or [])
             request_pb.vit_route_only = vit_only
@@ -474,6 +480,7 @@ class MasterClient:
                     with internal_span("rtp_llm.flexlb.prepare_required_input"):
                         input_pb = trans_input(input)
                         request_pb.generate_input = input_pb.SerializeToString()
+                        request_pb.supports_prefill_refill = False
                     remaining = (
                         timeout_s - (time.monotonic() - started_at)
                         if timeout_s is not None
@@ -552,6 +559,14 @@ class MasterClient:
         result = FlexlbResponse.ok(
             role_addrs, enqueued_by_master=response.enqueued_by_master
         )
+        if (
+            request_pb.supports_prefill_refill
+            and not response.enqueued_by_master
+            and response.prefill_refill_grant_id
+            and response.prefill_refill_request_count
+        ):
+            result.prefill_refill_grant_id = response.prefill_refill_grant_id
+            result.prefill_refill_request_count = response.prefill_refill_request_count
         result.result = {
             "server_status": [
                 {

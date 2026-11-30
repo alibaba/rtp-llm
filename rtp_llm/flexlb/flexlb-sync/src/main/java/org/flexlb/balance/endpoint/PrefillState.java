@@ -1048,6 +1048,11 @@ public final class PrefillState {
 
     ReservationResult<RouteReservation> reserveRoute(
             ScheduledRequest item, long predictedMs, long maximum) {
+        return reserveRoute(item, predictedMs, maximum, 0L);
+    }
+
+    ReservationResult<RouteReservation> reserveRoute(
+            ScheduledRequest item, long predictedMs, long maximum, long prefillRefillGrantId) {
         requireNonNegativeRouteLimit(maximum);
         lock.lock();
         try {
@@ -1060,7 +1065,7 @@ public final class PrefillState {
                 return new ReservationResult<>(
                         CapacityStatus.REQUEST_ALREADY_RESERVED, null);
             }
-            if (!routeCapacityAvailableUnderLock(maximum)) {
+            if (routeCapacityBlockUnderLock(maximum, prefillRefillGrantId) != null) {
                 return new ReservationResult<>(CapacityStatus.CAPACITY_FULL, null);
             }
             RouteReservation lease = new RouteReservation(
@@ -1128,10 +1133,10 @@ public final class PrefillState {
         return batchLeasesInUse;
     }
 
-    /** Includes locally owned batches and unmatched work observed on the Worker. */
-    public boolean prefillBatchIdleUnderLock() {
+    /** Includes locally owned deliveries and unmatched work observed on the Worker. */
+    public boolean prefillDeliveryIdleUnderLock() {
         requireLock();
-        return batchLeasesInUse == 0 && unknownEngineRequestCount == 0L;
+        return batchLeasesInUse == 0 && routeLeasesInUse == 0L && unknownEngineRequestCount == 0L;
     }
 
     private boolean batchCapacityAvailable(int maximum, long prefillRefillGrantId) {
@@ -1156,8 +1161,12 @@ public final class PrefillState {
     }
 
     public CapacityBoundary.Availability routeAvailability(long maximum, WorkerStatus workerStatus) {
+        return routeAvailability(maximum, workerStatus, 0L);
+    }
+
+    public CapacityBoundary.Availability routeAvailability(long maximum, WorkerStatus workerStatus, long grantId) {
         requireNonNegativeRouteLimit(maximum);
-        return new CapacityAvailability(maximum, workerStatus, true, 0L);
+        return new CapacityAvailability(maximum, workerStatus, true, grantId);
     }
 
     private static void requireNonNegativeRouteLimit(long maximum) {
@@ -1168,11 +1177,15 @@ public final class PrefillState {
 
     /** Advisory dispatch check; the reservation repeats the admission gate under the lock. */
     public boolean canDispatchRoute(long maximum) {
+        return canDispatchRoute(maximum, 0L);
+    }
+
+    private boolean canDispatchRoute(long maximum, long grantId) {
         EngineQueueAdmission admission = engineQueueAdmission;
         boolean dispatchAllowed = admission == null
                 || admission.state() != EngineQueueAdmission.State.CONGESTED
                 && !admission.dispatchBlocked();
-        return dispatchAllowed && waitingCapacityAvailable
+        return dispatchAllowed && (grantId != 0L || waitingCapacityAvailable)
                 && (maximum == 0L || occupiedRouteSlots < maximum);
     }
 
@@ -1183,8 +1196,12 @@ public final class PrefillState {
 
     /** First closed hard gate in reservation order. Null means the route has capacity. */
     public Stage routeCapacityBlockUnderLock(long maximum) {
+        return routeCapacityBlockUnderLock(maximum, 0L);
+    }
+
+    public Stage routeCapacityBlockUnderLock(long maximum, long grantId) {
         requireLock();
-        if (!waitingCapacityAvailable) { return Stage.PREFILL_WAITING_AND_IN_TRANSIT; }
+        if (grantId == 0L && !waitingCapacityAvailable) { return Stage.PREFILL_WAITING_AND_IN_TRANSIT; }
         if (maximum == 0L) { return null; }
         if (routeLeasesInUse >= maximum || unknownEngineRequestCount >= maximum - routeLeasesInUse) {
             return Stage.PREFILL_INFLIGHT;
@@ -1270,7 +1287,8 @@ public final class PrefillState {
         @Override
         public boolean isAvailable() {
             return workerStatus.isAvailableForScheduling()
-                    && (route ? canDispatchRoute(maximum) : batchCapacityAvailable((int) maximum, prefillRefillGrantId));
+                    && (route ? canDispatchRoute(maximum, prefillRefillGrantId)
+                            : batchCapacityAvailable((int) maximum, prefillRefillGrantId));
         }
 
         @Override

@@ -515,6 +515,58 @@ TEST(PrefillBatchRpcServerTest, ContextCapturesAdmittedEnvelopeBeforeQueryConver
     EXPECT_EQ(canceling.running_task_info_list[0].priority_preemption_progress, PriorityPreemptionProgress::CANCELING);
 }
 
+TEST(PrefillBatchRpcServerTest, DirectRefillConsumesOnlyDistinctRequestsFromTheDeclaredGroup) {
+    PrefillBatchRpcServer server;
+    const auto            now = PrefillBatchRpcServer::RefillClock::now();
+    server.refill_grant_ = PrefillBatchRpcServer::RefillGrant{101, 4, 4, 8, now, now + std::chrono::minutes(1), true};
+
+    GenerateInputPB request;
+    request.set_prefill_refill_grant_id(101);
+    request.set_request_id(11);
+    request.set_prefill_refill_request_count(5);
+    EXPECT_FALSE(server.claimDirectRefill(request));
+    request.set_prefill_refill_request_count(2);
+    ASSERT_TRUE(server.claimDirectRefill(request));
+    EXPECT_FALSE(server.claimDirectRefill(request));
+    EXPECT_EQ(server.direct_refill_staging_, 1u);
+
+    request.set_request_id(12);
+    request.set_prefill_refill_request_count(3);
+    EXPECT_FALSE(server.claimDirectRefill(request));
+    request.set_prefill_refill_request_count(2);
+    ASSERT_TRUE(server.claimDirectRefill(request));
+    EXPECT_FALSE(server.refill_grant_);
+    EXPECT_EQ(server.direct_refill_staging_, 2u);
+
+    request.set_request_id(13);
+    EXPECT_FALSE(server.claimDirectRefill(request));
+    server.refill_grant_ = PrefillBatchRpcServer::RefillGrant{101, 4, 4, 8, now, now, true};
+    EXPECT_FALSE(server.claimDirectRefill(request));
+    server.refill_grant_ = PrefillBatchRpcServer::RefillGrant{101, 4, 4, 8, now, now + std::chrono::minutes(1), false};
+    EXPECT_FALSE(server.claimDirectRefill(request));
+    EXPECT_EQ(server.direct_refill_staging_, 2u);
+}
+
+TEST(PrefillBatchRpcServerTest, DirectRefillRejectsStaleOrNonPdCallsBeforePreparation) {
+    PrefillBatchRpcServer server;
+    GenerateInputPB       request;
+    request.set_request_id(11);
+    request.set_prefill_refill_grant_id(101);
+    request.set_prefill_refill_request_count(1);
+    auto* config = request.mutable_generate_config();
+    config->set_max_new_tokens(8);
+    config->set_can_use_pd_separation(true);
+
+    const auto stale = server.GenerateStreamCall(nullptr, &request, nullptr);
+    EXPECT_EQ(stale.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(server.direct_refill_staging_, 0u);
+
+    config->set_can_use_pd_separation(false);
+    const auto non_pd = server.GenerateStreamCall(nullptr, &request, nullptr);
+    EXPECT_EQ(non_pd.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    EXPECT_EQ(server.direct_refill_staging_, 0u);
+}
+
 TEST(PrefillBatchRpcServerTest, PrepareRetryInitializesAbsoluteDeadlineBeforeAttempts) {
     TestPrefillBatchRpcServer server;
     auto                      deferred = makeDeferred(server, 64);
@@ -567,7 +619,7 @@ TEST(PrefillBatchRpcServerTest, PartialSchedulerRejectionCleansRejectedPrefillRe
     auto rejected_cancel_state = ready_slots[1].deferred->context->cancel_state;
 
     EnqueueBatchResponsePB response;
-    ASSERT_TRUE(server.enqueueGroupStreams(ready_slots, &response).ok());
+    ASSERT_TRUE(server.enqueueGroupStreams(ready_slots, &response, nullptr, {}).ok());
 
     ASSERT_EQ(ready_slots.size(), 1);
     EXPECT_EQ(ready_slots[0].slot, &slots[0]);
@@ -604,7 +656,7 @@ TEST(PrefillBatchRpcServerTest, SchedulerRejectionPreservesGrammarOverloadCode) 
     engine->enqueue_successes = {false};
 
     EnqueueBatchResponsePB response;
-    ASSERT_TRUE(server.enqueueGroupStreams(ready_slots, &response).ok());
+    ASSERT_TRUE(server.enqueueGroupStreams(ready_slots, &response, nullptr, {}).ok());
 
     EXPECT_TRUE(ready_slots.empty());
     ASSERT_EQ(response.errors_size(), 1);
@@ -625,7 +677,7 @@ TEST(PrefillBatchRpcServerTest, LatchedPriorityCancelBeforeEnqueuePreservesRaw84
     ASSERT_EQ(ready_slots[0].deferred->context->requestPriorityPreempt(), PriorityPreemptionRequestResult::INSTALLED);
 
     EnqueueBatchResponsePB response;
-    ASSERT_TRUE(server.enqueueGroupStreams(ready_slots, &response).ok());
+    ASSERT_TRUE(server.enqueueGroupStreams(ready_slots, &response, nullptr, {}).ok());
 
     EXPECT_TRUE(ready_slots.empty());
     ASSERT_EQ(response.errors_size(), 1);
@@ -650,7 +702,7 @@ TEST(PrefillBatchRpcServerTest, RejectsWhenEnqueueMultipleReordersStreams) {
     engine->enqueue_successes = {true, true};
 
     EnqueueBatchResponsePB response;
-    const auto             status = server.enqueueGroupStreams(ready_slots, &response);
+    const auto             status = server.enqueueGroupStreams(ready_slots, &response, nullptr, {});
     EXPECT_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
     EXPECT_NE(status.error_message().find("result order mismatch"), std::string::npos);
     for (auto& ready_slot : ready_slots) {
@@ -831,7 +883,7 @@ TEST(PrefillBatchRpcServerTest, CancelBeforeRegisterInstallsTombstoneAndRejectsE
     slot.input->set_request_id(3011);
     slots.push_back(std::move(slot));
     EnqueueBatchResponsePB enqueue_response;
-    ASSERT_TRUE(server.acceptGroup(std::move(slots), &enqueue_response).ok());
+    ASSERT_TRUE(server.acceptGroup(std::move(slots), &enqueue_response, nullptr, nullptr).ok());
 
     EXPECT_EQ(engine->enqueue_multiple_calls, 0);
     ASSERT_EQ(enqueue_response.errors_size(), 1);
@@ -1582,7 +1634,7 @@ TEST_F(PrefillBatchTraceTest, VitPreservesErrorsAndEndsOnException) {
         EXPECT_EQ(result.code(), code);
         EXPECT_EQ(result.ToString(), "embedding failed");
     }
-    processor->throws = true;
+    processor->throws           = true;
     const auto exception_result = server.prepareInput(makeVitRequest(4301), input, parent);
     EXPECT_EQ(exception_result.code(), ErrorCode::EXECUTION_EXCEPTION);
     EXPECT_EQ(exception_result.ToString(), "embedding failed");

@@ -885,6 +885,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         request.setBlockCacheKeys(pb.getBlockCacheKeysList());
         request.setCacheAffinityKeys(pb.getCacheAffinityKeysList());
         request.setVitRouteOnly(pb.getVitRouteOnly());
+        request.setSupportsPrefillRefill(pb.getSupportsPrefillRefill());
         if (pb.hasSelectedVit()) {
             var selected = pb.getSelectedVit();
             ServerStatus vit = new ServerStatus();
@@ -969,6 +970,8 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         }
         builder.setQueueLength(response.getQueueLength() != null ? response.getQueueLength() : 0);
         builder.setEnqueuedByMaster(response.isEnqueuedByMaster());
+        builder.setPrefillRefillGrantId(response.getPrefillRefillGrantId());
+        builder.setPrefillRefillRequestCount(response.getPrefillRefillRequestCount());
         builder.setAdmissionRejectReason(toProtoAdmissionRejectReason(
                 response.getAdmissionRejectReason()));
 

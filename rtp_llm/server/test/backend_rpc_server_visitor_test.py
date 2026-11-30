@@ -4,7 +4,7 @@ import unittest
 import weakref
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from rtp_llm.config.exceptions import (
     AdmissionRejectReason,
@@ -146,6 +146,8 @@ class _FakeMasterClient:
         input,
         request_id,
         input_pb=None,
+        *,
+        supports_prefill_refill=False,
     ):
         self.calls.append(
             {
@@ -153,6 +155,7 @@ class _FakeMasterClient:
                 "input": input,
                 "request_id": request_id,
                 "input_pb": input_pb,
+                "supports_prefill_refill": supports_prefill_refill,
             }
         )
         return FlexlbResponse.ok(
@@ -284,6 +287,49 @@ class BackendRPCServerVisitorRouteCacheKeysTest(unittest.TestCase):
 
 
 class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_refill_grant_is_bound_to_the_master_prefill(self):
+        visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
+        visitor.master_config = None
+        visitor.host_service = Mock()
+        visitor.host_service.get_master_addr.return_value = "master:1234"
+        visitor.host_service.requires_generate_input.return_value = False
+        visitor.backend_role_list = [RoleType.PREFILL, RoleType.DECODE]
+        visitor.model_rpc_client = Mock()
+        visitor.model_rpc_client.can_use_prefill_refill.return_value = True
+        visitor.seq_size_per_block = 16
+        visitor.cache_key_seed = 0
+        visitor.remote_vit = False
+        visitor._page_rr_route_cache_keys = False
+        visitor._report_recent_cache_key_metrics = lambda keys: None
+        prefill = RoleAddr(
+            role=RoleType.PREFILL, ip="prefill", http_port=80, grpc_port=90
+        )
+        decode = RoleAddr(role=RoleType.DECODE, ip="decode", http_port=81, grpc_port=91)
+        input = _FakeRouteInput()
+        response = FlexlbResponse.ok([prefill, decode])
+        response.prefill_refill_grant_id = 123
+        response.prefill_refill_request_count = 4
+        visitor.master_client = Mock(
+            get_backend_role_addrs=AsyncMock(return_value=response)
+        )
+        with patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"), patch(
+            "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
+            return_value=[11, 22],
+        ):
+            await visitor.route_ips(input, allow_prefill_refill=True)
+            self.assertEqual(input.prefill_refill_grant, ("prefill:90", 123, 4))
+            self.assertFalse(input.enqueued_by_master)
+            self.assertTrue(
+                visitor.master_client.get_backend_role_addrs.call_args.kwargs[
+                    "supports_prefill_refill"
+                ]
+            )
+
+            # A request with an explicit route must not keep a previous grant.
+            await visitor.route_ips(input, allow_prefill_refill=True)
+            self.assertIsNone(input.prefill_refill_grant)
+            visitor.master_client.get_backend_role_addrs.assert_awaited_once()
+
     async def test_master_route_builds_input_only_when_required(self):
         for required in (True, False):
             visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
@@ -333,7 +379,7 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         visitor.host_service = _FakeHostService()
         visitor.backend_role_list = ["PREFILL"]
 
-        async def get_master_route_addrs(_input):
+        async def get_master_route_addrs(_input, *, allow_prefill_refill=False):
             return FlexlbResponse.error_response(
                 int(ExceptionType.MASTER_NO_AVAILABLE_WORKER), "no worker"
             )
@@ -357,7 +403,7 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         visitor.backend_role_list = ["PREFILL"]
         domain_route_called = False
 
-        async def get_master_route_addrs(_input):
+        async def get_master_route_addrs(_input, *, allow_prefill_refill=False):
             return FlexlbResponse.connection_failed_response()
 
         async def get_domain_route_addrs(input):
@@ -382,7 +428,7 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         visitor.backend_role_list = ["PREFILL", "DECODE"]
         route_span = _FakeRouteSpan()
 
-        async def get_master_route_addrs(route_input):
+        async def get_master_route_addrs(route_input, *, allow_prefill_refill=False):
             route_input.generate_config.role_addrs.append(
                 RoleAddr(role=RoleType.PREFILL, ip="master", http_port=1, grpc_port=2)
             )
@@ -443,7 +489,7 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         visitor.backend_role_list = ["PREFILL"]
         route_span = _FakeRouteSpan()
 
-        async def get_master_route_addrs(_input):
+        async def get_master_route_addrs(_input, *, allow_prefill_refill=False):
             return FlexlbResponse.error_response(
                 int(ExceptionType.MASTER_NO_AVAILABLE_WORKER), "scheduler details"
             )
@@ -513,7 +559,7 @@ class TestBackendRouteTrace(unittest.TestCase):
         visitor.backend_role_list = ["PREFILL"]
         route_span = MagicMock()
 
-        async def cancel_master_route(_input):
+        async def cancel_master_route(_input, *, allow_prefill_refill=False):
             raise asyncio.CancelledError("request cancelled")
 
         visitor.get_master_route_addrs = cancel_master_route
@@ -1026,7 +1072,7 @@ class BackendRPCServerVisitorRetryTest(unittest.IsolatedAsyncioTestCase):
         visitor.host_service.service_available = True
         routed = []
 
-        async def route_ips(input):
+        async def route_ips(input, *, allow_prefill_refill=False):
             routed.append(input)
             input.mm_routing_snapshot = MMRoutingSnapshot(
                 prompt_token_num=5,

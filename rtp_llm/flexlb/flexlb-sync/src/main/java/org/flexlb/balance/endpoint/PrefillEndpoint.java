@@ -54,10 +54,15 @@ public class PrefillEndpoint extends WorkerEndpoint {
         /** Reserve one send slot while this transaction pins the worker generation. */
         public PrefillState.ReservationResult<PrefillState.RouteReservation> reserve(
                 ScheduledRequest item, long predictedMs) {
+            return reserve(item, predictedMs, 0L);
+        }
+
+        public PrefillState.ReservationResult<PrefillState.RouteReservation> reserve(
+                ScheduledRequest item, long predictedMs, long prefillRefillGrantId) {
             if (generationHandoff == null) {
                 throw new IllegalStateException("route admission is already closed or committed");
             }
-            return prefillState.reserveRoute(item, predictedMs, inflightRequestLimit);
+            return prefillState.reserveRoute(item, predictedMs, inflightRequestLimit, prefillRefillGrantId);
         }
 
         public PrefillState.CommittedHandoff commit(
@@ -102,6 +107,7 @@ public class PrefillEndpoint extends WorkerEndpoint {
     private final BatchSchedulerReporter reporter;
     private final PlacementAvailability placementAvailability;
     private final boolean predictiveRefill;
+    private final boolean directPrefillRefill;
     private final int maxWaitingStreams;
     private final Object refillWatchLock = new Object();
     private volatile EngineGrpcService refillClient;
@@ -135,6 +141,7 @@ public class PrefillEndpoint extends WorkerEndpoint {
         this.predictor = createPredictor(config);
         this.predictiveRefill = status.getRole() == RoleType.PREFILL
                 && config.getDispatcher().isPredictivePrefillRefill();
+        this.directPrefillRefill = predictiveRefill && !config.getDispatcher().requiresGenerateInput();
         this.maxWaitingStreams = config.getDispatcher().getMaxWaitingSizePrefillWorker();
         this.inflightRequestLimit = config.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH
                 ? config.getDispatcher().getMaxInflightPerPrefillWorker() : 0L;
@@ -283,8 +290,11 @@ public class PrefillEndpoint extends WorkerEndpoint {
             }
             refillRetryPending = false;
             try {
-                watch = java.util.Objects.requireNonNull(client.awaitPrefillRefillAsync(
-                        getIp(), getGrpcPort(), maxWaitingStreams, -1, REFILL_WATCH_TIMEOUT_MS));
+                watch = java.util.Objects.requireNonNull(directPrefillRefill
+                        ? client.awaitPrefillRefillAsync(
+                                getIp(), getGrpcPort(), maxWaitingStreams, -1, REFILL_WATCH_TIMEOUT_MS, true)
+                        : client.awaitPrefillRefillAsync(
+                                getIp(), getGrpcPort(), maxWaitingStreams, -1, REFILL_WATCH_TIMEOUT_MS));
             } catch (RuntimeException failure) {
                 refillRetryPending = true;
                 refillFailureNanos = System.nanoTime();
@@ -301,27 +311,34 @@ public class PrefillEndpoint extends WorkerEndpoint {
                 if (refillWatchClosed || refillWatch != watch) {
                     return;
                 }
-                refillWatch = null;
                 if (transientControlFailure) {
                     refillRetryPending = true;
                     refillFailureNanos = System.nanoTime();
                 }
             }
-            if (!getStatus().isActiveGeneration()) {
-                return;
-            }
-            if (failure != null) {
-                if (Status.fromThrowable(failure).getCode() == Status.Code.UNIMPLEMENTED) {
+            try {
+                if (!getStatus().isActiveGeneration()) {
+                    return;
+                }
+                boolean mismatchedMode = grant != null && grant.getDirectDelivery() != directPrefillRefill;
+                boolean unsupported = failure != null
+                        && Status.fromThrowable(failure).getCode() == Status.Code.UNIMPLEMENTED;
+                if (unsupported || mismatchedMode && (directPrefillRefill || grant.getGrantId() != 0L)) {
                     stopRefillWatch();
                     runtime.disablePrefillRefillForGeneration();
+                    return;
                 }
-                // Discovery/status retries transient control errors at its normal cadence.
-                return;
+                if (!transientControlFailure && grant.getGrantId() != 0L && grant.getMaxRequests() > 0) {
+                    runtime.applyPrefillRefillGrant(
+                            grant.getGrantId(), grant.getMaxRequests(), grant.getComputeTokens());
+                }
+            } finally {
+                // Publish the grant before allowing a second watch for the same endpoint.
+                synchronized (refillWatchLock) {
+                    if (refillWatch == watch) { refillWatch = null; }
+                }
             }
-            if (!transientControlFailure && grant.getGrantId() != 0 && grant.getMaxRequests() > 0) {
-                runtime.applyPrefillRefillGrant(
-                        grant.getGrantId(), grant.getMaxRequests(), grant.getComputeTokens());
-            }
+            // Discovery/status retries transient control errors at its normal cadence.
             if (!transientControlFailure) {
                 ensureRefillWatch(client);
             }
@@ -505,6 +522,10 @@ public class PrefillEndpoint extends WorkerEndpoint {
 
     public CapacityBoundary.Availability routeAdmissionAvailability() {
         return prefillState.routeAvailability(inflightRequestLimit, getStatus());
+    }
+
+    public CapacityBoundary.Availability routeAdmissionAvailability(long prefillRefillGrantId) {
+        return prefillState.routeAvailability(inflightRequestLimit, getStatus(), prefillRefillGrantId);
     }
 
     /** Advisory endpoint ownership revision captured by queue placement. */

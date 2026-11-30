@@ -92,14 +92,15 @@ FIFOScheduler::prefillRefillCapacity(int max_waiting_streams, int max_streams, s
     return prefillRefillCapacityUnderLock(max_waiting_streams, max_streams, releasing_streams);
 }
 
-FIFOScheduler::PrefillRefillCapacity
-FIFOScheduler::prefillRefillCapacityUnderLock(int max_waiting_streams, int max_streams, size_t releasing_streams) const {
+FIFOScheduler::PrefillRefillCapacity FIFOScheduler::prefillRefillCapacityUnderLock(int    max_waiting_streams,
+                                                                                   int    max_streams,
+                                                                                   size_t releasing_streams) const {
     if (stop_) {
         return {0, 0, 0, 0};
     }
 
-    const size_t waiting = waiting_streams_.size() + cache_ready_streams_.size() + loading_cache_streams_.size()
-                           + extraOnflightStreams();
+    const size_t waiting =
+        waiting_streams_.size() + cache_ready_streams_.size() + loading_cache_streams_.size() + extraOnflightStreams();
     const size_t batch_limit = cp_force_single_prefill_ ? 1 : max_generate_batch_size_;
     const size_t waiting_limit =
         max_waiting_streams > 0 ? std::min(batch_limit, static_cast<size_t>(max_waiting_streams)) : batch_limit;
@@ -109,27 +110,27 @@ FIFOScheduler::prefillRefillCapacityUnderLock(int max_waiting_streams, int max_s
     const size_t total_limit =
         max_streams > 0 ? std::min(native_total_limit, static_cast<size_t>(max_streams)) : native_total_limit;
     const size_t occupied = waiting + running_streams_.size();
-    const auto headroom = [waiting_limit, total_limit](size_t queued, size_t total) {
+    const auto   headroom = [waiting_limit, total_limit](size_t queued, size_t total) {
         if (queued >= waiting_limit || total >= total_limit) {
             return size_t{0};
         }
         return std::min(waiting_limit - queued, total_limit - total);
     };
 
-    const size_t released = std::min(releasing_streams, running_streams_.size());
-    const bool next_can_run = released > 0 && released == running_streams_.size();
-    size_t ready_tokens = 0;
-    size_t next_tokens = 0;
-    size_t next_count = 0;
-    const auto measure_ready = [&](const auto& streams, bool can_dequeue) {
+    const size_t released      = std::min(releasing_streams, running_streams_.size());
+    const bool   next_can_run  = released > 0 && released == running_streams_.size();
+    size_t       ready_tokens  = 0;
+    size_t       next_tokens   = 0;
+    size_t       next_count    = 0;
+    const auto   measure_ready = [&](const auto& streams, bool can_dequeue) {
         for (const auto& stream : streams) {
             if (!stream->isContextStream() || stream->hasError()) {
                 continue;
             }
             const auto tokens = prefillTokenCostWithoutCache(stream);
             ready_tokens += tokens;
-            if (can_dequeue && next_count < batch_limit &&
-                (max_batch_tokens_without_cache_ == 0 || next_tokens < max_batch_tokens_without_cache_)) {
+            if (can_dequeue && next_count < batch_limit
+                && (max_batch_tokens_without_cache_ == 0 || next_tokens < max_batch_tokens_without_cache_)) {
                 next_tokens += tokens;
                 ++next_count;
             }
@@ -148,11 +149,9 @@ FIFOScheduler::prefillRefillCapacityUnderLock(int max_waiting_streams, int max_s
     const auto compute_room = [this](size_t ready) {
         // Zero on the wire means no token target. Keep a filled target out of
         // the wire protocol so the Worker issues no grant for that window.
-        return max_batch_tokens_without_cache_ == 0
-                   ? int64_t{0}
-                   : ready < max_batch_tokens_without_cache_
-                         ? static_cast<int64_t>(max_batch_tokens_without_cache_ - ready)
-                         : int64_t{-1};
+        return max_batch_tokens_without_cache_ == 0    ? int64_t{0} :
+               ready < max_batch_tokens_without_cache_ ? static_cast<int64_t>(max_batch_tokens_without_cache_ - ready) :
+                                                         int64_t{-1};
     };
     return {headroom(waiting, occupied),
             headroom(waiting - next_count, occupied - released),
@@ -162,15 +161,40 @@ FIFOScheduler::prefillRefillCapacityUnderLock(int max_waiting_streams, int max_s
 
 absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
 FIFOScheduler::enqueuePrefillRefill(const vector<GenerateStreamPtr>& streams,
-                                     int max_waiting_streams, int max_streams,
-                                     const std::function<bool()>& can_commit) {
+                                    int                              max_waiting_streams,
+                                    int                              max_streams,
+                                    const std::function<bool()>&     can_commit) {
     return enqueueGroupImpl(streams, std::make_pair(max_waiting_streams, max_streams), can_commit);
 }
 
+absl::Status FIFOScheduler::enqueuePrefillRefillStream(const GenerateStreamPtr&     stream,
+                                                       int                          max_waiting_streams,
+                                                       int                          max_streams,
+                                                       const std::function<bool()>& can_commit) {
+    RTP_LLM_PROFILE_FUNCTION();
+    if (!checkInputLength(stream)) {
+        return absl::InvalidArgumentError("Check input length failed");
+    }
+    {
+        std::lock_guard<std::mutex> lock(lock_);
+        if (!can_commit()) {
+            return absl::CancelledError("Prefill refill expired before scheduler admission");
+        }
+        if (prefillRefillCapacityUnderLock(max_waiting_streams, max_streams, 0).available == 0) {
+            return absl::ResourceExhaustedError("Prefill refill capacity changed before scheduler admission");
+        }
+        stream->recordSchedulerEnqueueTime(autil::TimeUtility::currentTimeInMicroSeconds());
+        waiting_streams_.emplace_back(stream);
+        schedule_trigger_ = true;
+    }
+    cond_.notify_all();
+    return absl::OkStatus();
+}
+
 absl::StatusOr<std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>>
-FIFOScheduler::enqueueGroupImpl(const vector<GenerateStreamPtr>& streams,
-                               std::optional<std::pair<int, int>> refill_bounds,
-                               const std::function<bool()>& can_commit) {
+FIFOScheduler::enqueueGroupImpl(const vector<GenerateStreamPtr>&   streams,
+                                std::optional<std::pair<int, int>> refill_bounds,
+                                const std::function<bool()>&       can_commit) {
     RTP_LLM_PROFILE_FUNCTION();
     if (hasMixedExecutionModes(streams)) {
         for (const auto& stream : streams) {
@@ -219,7 +243,7 @@ FIFOScheduler::enqueueGroupImpl(const vector<GenerateStreamPtr>& streams,
                 return absl::CancelledError("Prefill refill expired before scheduler admission");
             }
         }
-        const auto                  enqueue_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        const auto enqueue_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         for (auto& stream : valid_streams) {
             stream->recordSchedulerEnqueueTime(enqueue_time_us);
         }
@@ -428,7 +452,7 @@ void FIFOScheduler::admitWaitingStreams(list<GenerateStreamPtr>&       waiting_s
     last_admitted_context_token_size_ = 0;
     last_waiting_oldest_age_us_       = 0;
     const auto   now_us               = autil::TimeUtility::currentTimeInMicroSeconds();
-    const size_t inited_kv_streams = max_inited_kv_cache_streams_ > 0 ? countInitedKVCacheStreams() : 0;
+    const size_t inited_kv_streams    = max_inited_kv_cache_streams_ > 0 ? countInitedKVCacheStreams() : 0;
 
     // Explicit groups are scheduled through enqueueGroup() and the dedicated group
     // queues. group_id/group_size on a stream in waiting_streams are status metadata;

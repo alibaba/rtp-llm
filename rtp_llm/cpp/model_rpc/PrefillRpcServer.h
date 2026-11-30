@@ -30,10 +30,9 @@ enum class PriorityCancelResult : uint8_t {
 //     → finishStream  (remoteLoadCacheStart → pollLocalOutput → remoteLoadCacheEnd
 //                       → remoteGenerate → pollRemoteOutput)
 //
-// The batch-enqueue path (EnqueueBatch / EnqueueGroup / FetchResponse and the thread pools,
-// response registry and pool metrics behind it) lives entirely in the derived PrefillBatchRpcServer,
-// which reuses finishStream / prepareAllocateResource from this class. This base is never mutated by
-// the batch path, keeping the single-request behavior isolated.
+// PrefillBatchRpcServer adds batch enqueue and optional refill admission.
+// A direct request with a refill grant still prepares, enters the FIFO and
+// runs the same response stream as an ordinary GenerateStreamCall.
 class PrefillRpcServer: public RemoteRpcServer {
 public:
     PrefillRpcServer() {}
@@ -57,8 +56,10 @@ protected:
     std::unique_ptr<PrefillRequestLogger> request_logger_;
 
     // Shared with the derived batch server (each batch slot reuses these).
-    grpc::Status prepareAllocateResource(PrefillGenerateContext& prefill_context);
-    grpc::Status finishStream(PrefillGenerateContext& prefill_context);
+    grpc::Status         prepareAllocateResource(PrefillGenerateContext& prefill_context);
+    grpc::Status         preparePrefix(PrefillGenerateContext& prefill_context);
+    virtual grpc::Status syncPrefixWithRefill(PrefillGenerateContext& prefill_context);
+    grpc::Status         finishStream(PrefillGenerateContext& prefill_context);
     grpc::Status preferPriorityPreemption(PrefillGenerateContext& prefill_context, const grpc::Status& fallback);
     void         setContextError(PrefillGenerateContext& prefill_context, const ErrorInfo& error_info);
     void         setContextError(PrefillGenerateContext& prefill_context,

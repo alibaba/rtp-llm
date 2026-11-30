@@ -785,7 +785,7 @@ grpc::Status PrefillRpcServer::prepareAllocateResource(PrefillGenerateContext& p
     return grpc::Status::OK;
 }
 
-grpc::Status PrefillRpcServer::syncPrefix(PrefillGenerateContext& prefill_context) {
+grpc::Status PrefillRpcServer::preparePrefix(PrefillGenerateContext& prefill_context) {
     auto max_retry_times      = maga_init_params_.pd_sep_config.prefill_retry_times;
     auto max_retry_timeout_ms = maga_init_params_.pd_sep_config.prefill_retry_timeout_ms;
     int  retry_interval_ms    = 1;
@@ -807,8 +807,22 @@ grpc::Status PrefillRpcServer::syncPrefix(PrefillGenerateContext& prefill_contex
             ErrorCodeToString(prefill_context.error_info.code()).c_str());
         return prefill_context.error_status;
     }
+    return grpc::Status::OK;
+}
+
+grpc::Status PrefillRpcServer::syncPrefix(PrefillGenerateContext& prefill_context) {
+    auto status = preparePrefix(prefill_context);
+    if (!status.ok()) {
+        return status;
+    }
     EXECUTE_STAGE_FUNC(enqueueRequest, prefill_context);
     return grpc::Status::OK;
+}
+
+grpc::Status PrefillRpcServer::syncPrefixWithRefill(PrefillGenerateContext& prefill_context) {
+    setContextError(prefill_context,
+                    ErrorInfo(ErrorCode::INVALID_PARAMS, "Prefill refill is not supported by this server"));
+    return prefill_context.error_status;
 }
 
 grpc::Status PrefillRpcServer::finishStream(PrefillGenerateContext& prefill_context) {
@@ -867,6 +881,10 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
                          static_cast<int64_t>(request->generate_config().timeout_ms()));
     }
     if (!pd_separation) {
+        if (request->prefill_refill_grant_id() != 0) {
+            return serializeErrorMsg(std::to_string(request->request_id()),
+                                     ErrorInfo(ErrorCode::INVALID_PARAMS, "Prefill refill requires PD separation"));
+        }
         if (prefillTraceLogEnabled()) {
             RTP_LLM_LOG_INFO("Prefill request trace: event=bypass_local request_id=%ld token_ids=%d",
                              request->request_id(),
@@ -946,7 +964,8 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
     });
 
     try {
-        auto status = syncPrefix(prefill_context);
+        auto status = request->prefill_refill_grant_id() != 0 ? syncPrefixWithRefill(prefill_context) :
+                                                                syncPrefix(prefill_context);
         if (!status.ok()) {
             return status;
         }

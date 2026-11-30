@@ -70,6 +70,8 @@ message FlexlbScheduleRequestPB {
     FlexlbServerStatusPB selected_vit = 17;
     // Select ViT before media hashes are ready; this query owns no generation lifecycle.
     bool vit_route_only = 18;
+    // The caller can carry a refill grant on its direct GenerateStreamCall.
+    bool supports_prefill_refill = 19;
 }
 
 message FlexlbServerStatusPB {
@@ -104,6 +106,10 @@ message FlexlbScheduleResponsePB {
     bool enqueued_by_master = 7;
     RequestLifecyclePB lifecycle = 8;
     ScheduleFailureReasonPB admission_reject_reason = 9;
+    // Zero for ordinary routes. Forward unchanged to the selected Prefill.
+    uint64 prefill_refill_grant_id = 10;
+    // Number of direct requests assigned to this grant by the Master.
+    uint32 prefill_refill_request_count = 11;
 }
 
 message FlexlbCancelRequestPB {

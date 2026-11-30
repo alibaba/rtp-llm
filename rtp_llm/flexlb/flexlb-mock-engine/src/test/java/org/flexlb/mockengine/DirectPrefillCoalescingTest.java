@@ -164,6 +164,60 @@ class DirectPrefillCoalescingTest {
         assertFalse(prefill.isLeakDetected());
     }
 
+    @Test
+    void directRefillGrantIsConsumedBySeparateStreams() throws Exception {
+        JavaMockEngineCluster.FastRpcService prefill = startPrefill(model(1, 4));
+        CompletableFuture<EngineRpcService.PrefillRefillGrantPB> next = new CompletableFuture<>();
+        prefill.awaitPrefillRefill(
+                EngineRpcService.PrefillRefillRequestPB.newBuilder()
+                        .setDirectDelivery(true)
+                        .setMaxWaitingStreams(1)
+                        .build(),
+                new StreamObserver<>() {
+                    @Override
+                    public void onNext(EngineRpcService.PrefillRefillGrantPB grant) {
+                        next.complete(grant);
+                    }
+
+                    @Override
+                    public void onError(Throwable error) {
+                        next.completeExceptionally(error);
+                    }
+
+                    @Override
+                    public void onCompleted() {}
+                });
+        CompletableFuture<Throwable> first = generateAsync(prefill, input(4001, 40));
+        var grant = next.get(5, TimeUnit.SECONDS);
+        assertTrue(grant.getDirectDelivery());
+        assertTrue(grant.getGrantId() != 0);
+        assertTrue(grant.getMaxRequests() >= 2);
+
+        List<CompletableFuture<Throwable>> streams = new ArrayList<>();
+        for (long id = 4002; id <= 4003; id++) {
+            streams.add(generateAsync(prefill, input(id, 10).toBuilder()
+                    .setPrefillRefillGrantId(grant.getGrantId())
+                    .setPrefillRefillRequestCount(2)
+                    .build()));
+        }
+        var reused = input(4004, 10).toBuilder()
+                .setPrefillRefillGrantId(grant.getGrantId())
+                .setPrefillRefillRequestCount(2)
+                .build();
+        Throwable rejected = generateAsync(prefill, reused).get(5, TimeUnit.SECONDS);
+        assertNotNull(rejected);
+        assertTrue(rejected.getMessage().contains("refill grant expired or fully consumed"));
+
+        assertNull(first.get(5, TimeUnit.SECONDS));
+        for (CompletableFuture<Throwable> stream : streams) {
+            assertNull(stream.get(5, TimeUnit.SECONDS));
+        }
+        awaitCompleted(prefill, 3, 5_000);
+        assertEquals(2L, prefill.getSnapshot().get("direct_refill_admissions"));
+        assertEquals(0, prefill.getWaitingCount());
+        assertEquals(0, prefill.getInflightCount());
+    }
+
     // ──────────── Harness ────────────
 
     private JavaMockEngineCluster.FastRpcService startPrefill(MockPerformanceModel model) {

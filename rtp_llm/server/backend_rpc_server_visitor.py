@@ -43,6 +43,7 @@ from rtp_llm.telemetry import start_internal_span
 from rtp_llm.utils.base_model_datatypes import (
     GenerateInput,
     GenerateOutputs,
+    PrefillRefillGrant,
     RequestInfo,
 )
 from rtp_llm.utils.time_util import Timer
@@ -272,7 +273,7 @@ class BackendRPCServerVisitor:
         return role_list
 
     async def get_master_route_addrs(
-        self, input: GenerateInput
+        self, input: GenerateInput, *, allow_prefill_refill: bool = False
     ) -> Optional[FlexlbResponse]:
         """
         Resolve role addrs from FlexLB master (and slave on connection failure).
@@ -282,6 +283,12 @@ class BackendRPCServerVisitor:
         # A retry re-routes the request; never expose a previous attempt's
         # expansion snapshot to the early-first-packet hook.
         input.mm_routing_snapshot = None
+        input.prefill_refill_grant = None
+        supports_prefill_refill = (
+            allow_prefill_refill
+            and not getattr(input, "mm_inputs", None)
+            and self.model_rpc_client.can_use_prefill_refill(input.generate_config)
+        )
         vit_metadata_complete = False
         multimodal_cache_spans = []
         semantic_mm_token_id = -1
@@ -436,6 +443,7 @@ class BackendRPCServerVisitor:
                     cache_key_block_size=self._cache_key_block_size(),
                     input=input,
                     request_id=input.request_id,
+                    supports_prefill_refill=supports_prefill_refill,
                     input_pb=(
                         trans_input(input)
                         if self.host_service.requires_generate_input(
@@ -587,6 +595,20 @@ class BackendRPCServerVisitor:
                 )
             input.generate_config.role_addrs = route_result.role_addrs
             input.enqueued_by_master = route_result.enqueued_by_master
+            if (
+                supports_prefill_refill
+                and not route_result.enqueued_by_master
+                and route_result.prefill_refill_grant_id
+                and route_result.prefill_refill_request_count
+            ):
+                for addr in route_result.role_addrs:
+                    if addr.role == RoleType.PREFILL and addr.ip:
+                        input.prefill_refill_grant = PrefillRefillGrant(
+                            f"{addr.ip}:{addr.grpc_port}",
+                            route_result.prefill_refill_grant_id,
+                            route_result.prefill_refill_request_count,
+                        )
+                        break
             route_logger.debug(
                 "master route success, request_id=%s, addrs=%s",
                 input.request_id,
@@ -667,7 +689,10 @@ class BackendRPCServerVisitor:
                 missing_roles,
             )
 
-    async def route_ips(self, input: GenerateInput):
+    async def route_ips(
+        self, input: GenerateInput, *, allow_prefill_refill: bool = False
+    ):
+        input.prefill_refill_grant = None
         # PD node selection span: master routing is a real RPC round-trip that
         # directly delays TTFT. Child of the HTTP SERVER span (same contextvars
         # chain as model_rpc_client.enqueue); no-op when telemetry is off.
@@ -723,7 +748,9 @@ class BackendRPCServerVisitor:
                 master_route_succeeded = False
                 if not role_addrs_specified and master_addr and not input_token_batched:
                     with Timer() as master_route_timer:
-                        master_route_result = await self.get_master_route_addrs(input)
+                        master_route_result = await self.get_master_route_addrs(
+                            input, allow_prefill_refill=allow_prefill_refill
+                        )
                     kmonitor.report(
                         GaugeMetrics.MASTER_ROUTE_RT_METRIC,
                         master_route_timer.cost_ms(),
@@ -750,6 +777,7 @@ class BackendRPCServerVisitor:
                 if (
                     not input.generate_config.role_addrs or need_domain_routing
                 ) and allow_domain_fallback:
+                    input.prefill_refill_grant = None
                     with Timer() as domain_route_timer:
                         await self.get_domain_route_addrs(input)
                     kmonitor.report(
@@ -947,7 +975,7 @@ class BackendRPCServerVisitor:
         async def route_only(attempt_input: GenerateInput) -> GenerateInput:
             trace_event("rtp_llm.routing_started")
             if self.host_service.service_available:
-                await self.route_ips(attempt_input)
+                await self.route_ips(attempt_input, allow_prefill_refill=True)
             trace_event("rtp_llm.routing_completed")
             return attempt_input
 

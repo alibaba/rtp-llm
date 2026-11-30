@@ -764,6 +764,11 @@ public class RequestRegistry {
         claim.slot.publishRoute(claim, precedingWork, predictedMs);
     }
 
+    public void publishRoute(DeliveryClaim claim, WorkSnapshot precedingWork, long predictedMs,
+                             long prefillRefillGrantId, int prefillRefillRequestCount) {
+        claim.slot.publishRoute(claim, precedingWork, predictedMs, prefillRefillGrantId, prefillRefillRequestCount);
+    }
+
     public void failDeliveryPreparation(ScheduledRequest exact, Throwable cause) {
         RequestSlot slot = entryFor(exact);
         if (slot != null) { slot.failDeliveryPreparation(exact, cause); }

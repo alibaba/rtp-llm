@@ -38,6 +38,7 @@ public final class ScheduledRequest implements Prioritized {
     private final BalanceContext ctx;
     private final CompletableFuture<Response> future;
     private final RequestExecution execution;
+    private final boolean supportsPrefillRefill;
     private final RouteDispatchTiming dispatchTiming;
     private final PrefillTokenWorkload.Reservation prefillTokenReservation;
     private volatile DecodePreemptionWait pendingDecodePreemption;
@@ -129,6 +130,7 @@ public final class ScheduledRequest implements Prioritized {
         FlexlbConfig schedulingConfig = Objects.requireNonNull(
                 ctx.getConfig(), "request scheduling config");
         boolean routeDelivery = schedulingConfig.getDispatcher().getType() == DispatcherConfig.Type.NON_BATCH;
+        this.supportsPrefillRefill = ctx.getRequest().isSupportsPrefillRefill();
         dispatchTiming = routeDelivery && schedulingConfig.isSingleDecision() ? new RouteDispatchTiming() : null;
         this.execution = new RequestExecution(
                 routeResponse, prefill, prefillEp,
@@ -143,6 +145,8 @@ public final class ScheduledRequest implements Prioritized {
     public RouteDispatchTiming dispatchTiming() { return dispatchTiming; }
 
     public BalanceContext ctx() { return ctx; }
+
+    boolean supportsPrefillRefill() { return supportsPrefillRefill; }
 
     public PrefillTokenWorkload.Reservation prefillTokenReservation() { return prefillTokenReservation; }
 

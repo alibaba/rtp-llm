@@ -28,7 +28,7 @@ public interface DeliveryStrategy {
             OptionalLong plannedPredictionMs,
             long grantId,
             long grantUsableUntilNanos) {
-        throw new IllegalStateException("Prefill refill grants require batch delivery");
+        throw new IllegalStateException("delivery strategy does not support Prefill refill grants");
     }
 
     /**

@@ -49,16 +49,30 @@ public final class RouteDeliveryStrategy implements DeliveryStrategy {
             List<ScheduledRequest> candidates,
             PrefillTimePredictor.Evaluator evaluator,
             OptionalLong plannedPredictionMs) {
-        if (candidates.isEmpty()) {
-            throw new IllegalArgumentException(
-                    "route delivery requires at least one candidate");
+        return prepareTransaction(candidates, evaluator, 0L);
+    }
+
+    @Override
+    public Transaction prepareWithPrefillRefill(
+            List<ScheduledRequest> candidates,
+            PrefillTimePredictor.Evaluator evaluator,
+            OptionalLong plannedPredictionMs,
+            long grantId,
+            long grantUsableUntilNanos) {
+        if (grantId == 0L || candidates.stream().anyMatch(item -> !item.supportsPrefillRefill())) {
+            throw new IllegalArgumentException("granted route delivery requires refill-capable candidates and a grant");
         }
-        return prepareTransaction(candidates, evaluator);
+        return prepareTransaction(candidates, evaluator, grantId);
     }
 
     private RouteTransaction prepareTransaction(
             List<ScheduledRequest> candidates,
-            PrefillTimePredictor.Evaluator evaluator) {
+            PrefillTimePredictor.Evaluator evaluator,
+            long grantId) {
+        if (candidates.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "route delivery requires at least one candidate");
+        }
         ScheduledRequest head = candidates.get(0);
         List<ScheduledRequest> admitted = new ArrayList<>(candidates.size());
         PrefillEndpoint prefill = head.prefillEp();
@@ -68,7 +82,7 @@ public final class RouteDeliveryStrategy implements DeliveryStrategy {
                     head,
                     CapacityBoundary.failed(missingEndpoint("Prefill", head)));
         }
-        RouteTransaction transaction = new RouteTransaction(this, prefill);
+        RouteTransaction transaction = new RouteTransaction(this, prefill, grantId);
         ScheduledRequest blockedItem = null;
         CapacityBoundary blockedResult = null;
         try {
@@ -138,7 +152,12 @@ public final class RouteDeliveryStrategy implements DeliveryStrategy {
                     long itemWorkMs = transaction.predictions.get(item);
                     unstartedWorkMs = unstartedWorkMs > Long.MAX_VALUE - itemWorkMs
                             ? Long.MAX_VALUE : unstartedWorkMs + itemWorkMs;
-                    requests.publishRoute(route.claim(), precedingWork, unstartedWorkMs);
+                    if (transaction.grantId == 0L) {
+                        requests.publishRoute(route.claim(), precedingWork, unstartedWorkMs);
+                    } else {
+                        requests.publishRoute(route.claim(), precedingWork, unstartedWorkMs,
+                                transaction.grantId, claimed.size());
+                    }
                     delivered.add(item);
                 } catch (Throwable completionFailure) {
                     deliveryFailure = append(
@@ -219,6 +238,7 @@ public final class RouteDeliveryStrategy implements DeliveryStrategy {
     static final class RouteTransaction implements Transaction {
         private final RouteDeliveryStrategy owner;
         private final PrefillEndpoint prefill;
+        private final long grantId;
         private List<ScheduledRequest> items = List.of();
         private ScheduledRequest blockedItem;
         private CapacityBoundary blockedResult;
@@ -230,9 +250,10 @@ public final class RouteDeliveryStrategy implements DeliveryStrategy {
 
         private RouteTransaction(
                 RouteDeliveryStrategy owner,
-                PrefillEndpoint prefill) {
+                PrefillEndpoint prefill, long grantId) {
             this.owner = owner;
             this.prefill = prefill;
+            this.grantId = grantId;
             reservations = new ArrayList<>(1);
             members = new ArrayList<>(1);
         }
@@ -243,6 +264,7 @@ public final class RouteDeliveryStrategy implements DeliveryStrategy {
                 CapacityBoundary blockedResult) {
             this.owner = owner;
             this.prefill = null;
+            this.grantId = 0L;
             this.blockedItem = blockedItem;
             this.blockedResult = blockedResult;
         }
@@ -278,10 +300,13 @@ public final class RouteDeliveryStrategy implements DeliveryStrategy {
                         return failed(PrefillAdmissionResources.retired("Prefill", exact));
                     }
                 }
-                var result = routeAdmission.reserve(exact, predictedMs);
+                var result = grantId == 0L ? routeAdmission.reserve(exact, predictedMs)
+                        : routeAdmission.reserve(exact, predictedMs, grantId);
                 if (result.status() != PrefillState.CapacityStatus.ACQUIRED) {
+                    CapacityBoundary.Availability availability = grantId == 0L ? prefill.routeAdmissionAvailability()
+                            : prefill.routeAdmissionAvailability(grantId);
                     return rejectedPrefill(exact, result.status(), CapacityBoundary.deliveryUnavailable(
-                            prefill.routeAdmissionAvailability()));
+                            availability));
                 }
                 reservation = result.reservation();
             } catch (Throwable failure) {

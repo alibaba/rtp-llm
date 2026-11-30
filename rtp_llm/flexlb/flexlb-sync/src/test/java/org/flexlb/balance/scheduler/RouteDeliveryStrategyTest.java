@@ -2,6 +2,7 @@ package org.flexlb.balance.scheduler;
 
 import org.flexlb.balance.delivery.CapacityBoundary;
 import org.flexlb.balance.delivery.DeliveryResult;
+import org.flexlb.balance.endpoint.PrefillState;
 import org.flexlb.balance.projection.WorkSnapshot;
 import org.flexlb.balance.scheduler.DeliveryStrategyTestSupport.TestContext;
 import org.flexlb.balance.scheduler.DeliveryStrategyTestSupport.TestEndpointCapabilities;
@@ -20,11 +21,42 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /** Exact ordered-prefix and per-request completion contract for route delivery. */
 class RouteDeliveryStrategyTest {
+
+    @Test
+    void directRefillCountExcludesMembersCancelledBeforeTakingTheRouteClaim() {
+        Fixture fixture = new Fixture();
+        ScheduledRequest first = fixture.item(1L);
+        ScheduledRequest cancelled = fixture.item(2L);
+        ScheduledRequest third = fixture.item(3L);
+        long grantId = 7L;
+        var items = List.of(first, cancelled, third);
+        for (ScheduledRequest item : items) {
+            when(item.supportsPrefillRefill()).thenReturn(true);
+            when(fixture.capabilities.routeCommit().reserve(eq(item), anyLong(), eq(grantId)))
+                    .thenReturn(new PrefillState.ReservationResult<>(
+                            PrefillState.CapacityStatus.ACQUIRED, fixture.capabilities.routeReservation(item)));
+        }
+        fixture.slots.commitLostFor(cancelled);
+
+        try (var transaction = fixture.strategy.prepareWithPrefillRefill(items,
+                DeliveryStrategyTestSupport.EVALUATOR, OptionalLong.empty(), grantId, Long.MAX_VALUE)) {
+            var work = transaction.commitUnderLock();
+            transaction.handoff("refill_grant", 0, work);
+        }
+
+        verify(fixture.slots.requests(), times(2)).publishRoute(any(), any(), anyLong(), eq(grantId), eq(2));
+        assertEquals(List.of(List.of(first, third)), fixture.telemetry.routes());
+    }
 
     @Test
     void removedMemberDoesNotContributeToLaterRouteCompletionTime() {

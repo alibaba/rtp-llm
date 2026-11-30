@@ -1787,7 +1787,7 @@ TEST_F(FIFOSchedulerTest, testPDFusionReapsTimedOutLoadedWaiterRejectedByAdmissi
         ASSERT_TRUE(first_loading->empty());
         ASSERT_EQ(first->getStatus(), StreamState::LOADING_CACHE);
 
-        auto load_context                             = setupPendingCacheLoad(cache_manager);
+        auto load_context                     = setupPendingCacheLoad(cache_manager);
         auto loaded                           = makeStream({1, 2}, model_config, runtime_config, resource_context);
         loaded->generateConfig()->reuse_cache = true;
         loaded->generateConfig()->enable_memory_cache = true;
@@ -3981,16 +3981,16 @@ std::shared_ptr<GenerateStream> makeSingleStream(const ModelConfig&     model_co
 }  // namespace
 
 TEST_F(FIFOSchedulerTest, prefillOnlySingletonCanFillTokenBudget) {
-    auto [cache_manager, resource_context, model_config, runtime_config] = makeSchedulerResources(
-        test::makeSimpleMhaCacheConfig(1, 512, 32, rtp_llm::DataType::TYPE_FP16, 1, 4), 32);
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeSchedulerResources(test::makeSimpleMhaCacheConfig(1, 512, 32, rtp_llm::DataType::TYPE_FP16, 1, 4), 32);
     ASSERT_TRUE(cache_manager->init());
     model_config.max_seq_len               = 4096;
     runtime_config.max_generate_batch_size = 4;
     for (bool grouped : {false, true}) {
         for (int prompt_length : {4095, 4096}) {
             for (int budget : {0, 4094, 4095, 4096, 4097}) {
-                SCOPED_TRACE(::testing::Message() << "grouped=" << grouped << " length=" << prompt_length
-                                                 << " budget=" << budget);
+                SCOPED_TRACE(::testing::Message()
+                             << "grouped=" << grouped << " length=" << prompt_length << " budget=" << budget);
                 runtime_config.fifo_scheduler_config.max_batch_tokens_size = budget;
                 FIFOScheduler scheduler(runtime_config,
                                         model_config,
@@ -3998,8 +3998,8 @@ TEST_F(FIFOSchedulerTest, prefillOnlySingletonCanFillTokenBudget) {
                                         ParallelismConfig{},
                                         ModelSpecificConfig{},
                                         cache_manager);
-                auto stream = makeStream(std::vector<int>(prompt_length, 1),
-                                         model_config, runtime_config, resource_context, 0);
+                auto          stream =
+                    makeStream(std::vector<int>(prompt_length, 1), model_config, runtime_config, resource_context, 0);
                 ASSERT_EQ(stream->currentBatchSize(), 1);
                 if (grouped) {
                     ASSERT_EQ(scheduler.enqueueGroup({stream}).first, std::vector<bool>({true}));
@@ -4025,8 +4025,8 @@ TEST_F(FIFOSchedulerTest, prefillOnlySingletonCanFillTokenBudget) {
 }
 
 TEST_F(FIFOSchedulerTest, prefillTokenBudgetBoundaryIncludesPaddedWidthAndPrefix) {
-    auto [cache_manager, resource_context, model_config, runtime_config] = makeSchedulerResources(
-        test::makeSimpleMhaCacheConfig(1, 256, 1, rtp_llm::DataType::TYPE_FP16, 1, 4), 1);
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeSchedulerResources(test::makeSimpleMhaCacheConfig(1, 256, 1, rtp_llm::DataType::TYPE_FP16, 1, 4), 1);
     ASSERT_TRUE(cache_manager->init());
     runtime_config.max_generate_batch_size = 4;
     // Equal lengths reach the logical sum and rectangle together. Unequal lengths
@@ -4038,9 +4038,9 @@ TEST_F(FIFOSchedulerTest, prefillTokenBudgetBoundaryIncludesPaddedWidthAndPrefix
             for (int width : {1, 3}) {
                 for (bool reuse_prefix : {false, true}) {
                     for (int delta : {-1, 0, 1}) {
-                        SCOPED_TRACE(::testing::Message() << "grouped=" << grouped << " max_new_tokens=" << max_new_tokens
-                                                         << " width=" << width << " reuse=" << reuse_prefix
-                                                         << " delta=" << delta);
+                        SCOPED_TRACE(::testing::Message()
+                                     << "grouped=" << grouped << " max_new_tokens=" << max_new_tokens
+                                     << " width=" << width << " reuse=" << reuse_prefix << " delta=" << delta);
                         runtime_config.fifo_scheduler_config.max_batch_tokens_size = 32 * (1 + width) + delta;
                         FIFOScheduler scheduler(runtime_config,
                                                 model_config,
@@ -4048,16 +4048,19 @@ TEST_F(FIFOSchedulerTest, prefillTokenBudgetBoundaryIncludesPaddedWidthAndPrefix
                                                 ParallelismConfig{},
                                                 ModelSpecificConfig{},
                                                 cache_manager);
-                        auto first = makeStream(std::vector<int>(32, 1),
-                                                model_config, runtime_config, resource_context, max_new_tokens);
-                        auto second = makeStream(std::vector<int>(width == 1 ? 32 : 16, 2),
-                                                 model_config, runtime_config, resource_context, max_new_tokens,
+                        auto          first = makeStream(
+                            std::vector<int>(32, 1), model_config, runtime_config, resource_context, max_new_tokens);
+                        auto                      second  = makeStream(std::vector<int>(width == 1 ? 32 : 16, 2),
+                                                 model_config,
+                                                 runtime_config,
+                                                 resource_context,
+                                                 max_new_tokens,
                                                  max_new_tokens == 0 ? 1 : width);
                         vector<GenerateStreamPtr> streams = {first, second};
                         if (max_new_tokens == 0) {
                             for (int i = 1; i < width; ++i) {
-                                streams.push_back(makeStream(std::vector<int>(16, 2),
-                                                             model_config, runtime_config, resource_context, 0));
+                                streams.push_back(makeStream(
+                                    std::vector<int>(16, 2), model_config, runtime_config, resource_context, 0));
                             }
                         }
                         if (reuse_prefix) {
@@ -4073,13 +4076,14 @@ TEST_F(FIFOSchedulerTest, prefillTokenBudgetBoundaryIncludesPaddedWidthAndPrefix
                         }
                         auto result = scheduler.schedule();
                         ASSERT_TRUE(result.ok());
-                        const size_t admitted = max_new_tokens == 0 ? 1 + width - (delta < 0 ? 1 : 0) :
-                                                                     (delta > 0 ? 2 : 1);
+                        const size_t admitted =
+                            max_new_tokens == 0 ? 1 + width - (delta < 0 ? 1 : 0) : (delta > 0 ? 2 : 1);
                         ASSERT_EQ(result->size(), admitted);
                         EXPECT_EQ(result->front().get(), first.get());
                         EXPECT_EQ(scheduler.waitingStreamsSize(), streams.size() - admitted);
                         for (size_t i = 0; i < streams.size(); ++i) {
-                            EXPECT_EQ(streams[i]->getStatus(), i < admitted ? StreamState::RUNNING : StreamState::WAITING);
+                            EXPECT_EQ(streams[i]->getStatus(),
+                                      i < admitted ? StreamState::RUNNING : StreamState::WAITING);
                             EXPECT_FALSE(streams[i]->hasError());
                         }
                     }
@@ -4090,19 +4094,15 @@ TEST_F(FIFOSchedulerTest, prefillTokenBudgetBoundaryIncludesPaddedWidthAndPrefix
 }
 
 TEST_F(FIFOSchedulerTest, prefillTokenLimitsPreserveReserveAndAvoidOverflow) {
-    auto [cache_manager, resource_context, model_config, runtime_config] = makeSchedulerResources(
-        test::makeSimpleMhaCacheConfig(1, 32, 1, rtp_llm::DataType::TYPE_FP16, 1, 4), 1);
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeSchedulerResources(test::makeSimpleMhaCacheConfig(1, 32, 1, rtp_llm::DataType::TYPE_FP16, 1, 4), 1);
     ASSERT_TRUE(cache_manager->init());
-    model_config.max_seq_len                                    = 8;
-    runtime_config.max_generate_batch_size                      = 4;
-    runtime_config.fifo_scheduler_config.max_batch_tokens_size   = 8;
-    FIFOScheduler scheduler(runtime_config,
-                            model_config,
-                            PDSepConfig{},
-                            ParallelismConfig{},
-                            ModelSpecificConfig{},
-                            cache_manager);
-    auto prefill = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 0);
+    model_config.max_seq_len                                   = 8;
+    runtime_config.max_generate_batch_size                     = 4;
+    runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8;
+    FIFOScheduler scheduler(
+        runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, ModelSpecificConfig{}, cache_manager);
+    auto prefill    = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 0);
     auto generation = makeStream({1, 2, 3, 4}, model_config, runtime_config, resource_context, 2);
     for (size_t admitted_tokens : {size_t(3), size_t(4), size_t(5)}) {
         // Two rows of length four: the rectangle itself exactly fills the cap.
@@ -4131,31 +4131,27 @@ TEST_F(FIFOSchedulerTest, prefillTokenLimitsPreserveReserveAndAvoidOverflow) {
         EXPECT_FALSE(scheduler.fitsPrefillTokenLimits(1, 0, 0, 0, prefill));
     }
     scheduler.max_batch_tokens_size_ = 8;
-    const auto max_size = std::numeric_limits<size_t>::max();
+    const auto max_size              = std::numeric_limits<size_t>::max();
     EXPECT_FALSE(scheduler.fitsPrefillTokenLimits(1, max_size, 4, 1, prefill));
     EXPECT_FALSE(scheduler.fitsPrefillTokenLimits(1, 0, 4, max_size, prefill));
     EXPECT_FALSE(scheduler.fitsPrefillTokenLimits(1, 0, max_size, 1, prefill));
 }
 
 TEST_F(FIFOSchedulerTest, fullBudgetPrefillOnlyDoesNotMixWithGeneration) {
-    auto [cache_manager, resource_context, model_config, runtime_config] = makeSchedulerResources(
-        test::makeSimpleMhaCacheConfig(1, 32, 1, rtp_llm::DataType::TYPE_FP16, 1, 4), 1);
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeSchedulerResources(test::makeSimpleMhaCacheConfig(1, 32, 1, rtp_llm::DataType::TYPE_FP16, 1, 4), 1);
     ASSERT_TRUE(cache_manager->init());
-    model_config.max_seq_len                                  = 8;
-    runtime_config.max_generate_batch_size                    = 2;
+    model_config.max_seq_len                                   = 8;
+    runtime_config.max_generate_batch_size                     = 2;
     runtime_config.fifo_scheduler_config.max_batch_tokens_size = 8;
     for (bool prefill_first : {false, true}) {
         SCOPED_TRACE(prefill_first);
-        FIFOScheduler scheduler(runtime_config,
-                                model_config,
-                                PDSepConfig{},
-                                ParallelismConfig{},
-                                ModelSpecificConfig{},
-                                cache_manager);
-        auto prefill = makeStream(std::vector<int>(8, 1), model_config, runtime_config, resource_context, 0);
+        FIFOScheduler scheduler(
+            runtime_config, model_config, PDSepConfig{}, ParallelismConfig{}, ModelSpecificConfig{}, cache_manager);
+        auto prefill    = makeStream(std::vector<int>(8, 1), model_config, runtime_config, resource_context, 0);
         auto generation = makeStream({1, 2}, model_config, runtime_config, resource_context, 2);
-        auto first = prefill_first ? prefill : generation;
-        auto second = prefill_first ? generation : prefill;
+        auto first      = prefill_first ? prefill : generation;
+        auto second     = prefill_first ? generation : prefill;
         ASSERT_TRUE(enqueueIndividually(scheduler, {first, second}));
         ASSERT_NO_FATAL_FAILURE(verifyOnlyScheduledStream(scheduler, first));
         EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
@@ -4174,7 +4170,7 @@ TEST_F(FIFOSchedulerTest, refillForecastDoesNotReleaseHardCapacity) {
     pd_sep_config.role_type = RoleType::PREFILL;
     FIFOScheduler scheduler(
         runtime_config, model_config, pd_sep_config, ParallelismConfig{}, ModelSpecificConfig{}, cache_manager);
-    auto first = makeStream({1, 2}, model_config, runtime_config, resource_context, 0);
+    auto first  = makeStream({1, 2}, model_config, runtime_config, resource_context, 0);
     auto second = makeStream({3, 4}, model_config, runtime_config, resource_context, 0);
 
     ASSERT_EQ(scheduler.enqueueGroup({first}).first, std::vector<bool>({true}));
@@ -4196,6 +4192,36 @@ TEST_F(FIFOSchedulerTest, refillForecastDoesNotReleaseHardCapacity) {
     ASSERT_TRUE(admitted.ok());
     EXPECT_EQ(admitted->first, std::vector<bool>({true}));
     EXPECT_EQ(scheduler.prefillRefillCapacity(1, /*max_streams=*/-1).available, 0);
+}
+
+TEST_F(FIFOSchedulerTest, directRefillUsesOrdinaryFifoAndCannotStraddleHardCapacity) {
+    auto [cache_manager, resource_context, model_config, runtime_config] =
+        makeReadinessResources(32, 1, RoleType::PREFILL, 2);
+    ASSERT_TRUE(cache_manager->init());
+    PDSepConfig pd_sep_config;
+    pd_sep_config.role_type = RoleType::PREFILL;
+    FIFOScheduler scheduler(
+        runtime_config, model_config, pd_sep_config, ParallelismConfig{}, ModelSpecificConfig{}, cache_manager);
+    auto running = makeStream({1, 2}, model_config, runtime_config, resource_context, 0);
+    auto queued  = makeStream({3, 4}, model_config, runtime_config, resource_context, 0);
+    auto refill  = makeStream({5, 6}, model_config, runtime_config, resource_context, 0);
+
+    ASSERT_TRUE(scheduler.enqueue(running).ok());
+    ASSERT_NO_FATAL_FAILURE(verifyOnlyScheduledStream(scheduler, running));
+    ASSERT_TRUE(scheduler.enqueue(queued).ok());
+    EXPECT_EQ(scheduler.enqueuePrefillRefillStream(refill, 2, 2, [] { return true; }).code(),
+              absl::StatusCode::kResourceExhausted);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 1);
+    running->reportEvent(StreamEvents::GenerateDone);
+    ASSERT_NO_FATAL_FAILURE(verifyOnlyScheduledStream(scheduler, queued));
+
+    EXPECT_EQ(scheduler.enqueuePrefillRefillStream(refill, 2, 2, [] { return false; }).code(),
+              absl::StatusCode::kCancelled);
+    EXPECT_EQ(scheduler.waitingStreamsSize(), 0);
+    ASSERT_TRUE(scheduler.enqueuePrefillRefillStream(refill, 2, 2, [] { return true; }).ok());
+    ASSERT_FALSE(scheduler.waiting_streams_.empty());
+    EXPECT_EQ(scheduler.waiting_streams_.front(), refill);
+    EXPECT_TRUE(scheduler.waiting_group_queue_.empty());
 }
 
 TEST_F(FIFOSchedulerTest, prefillShapeLimitAppliesToOrdinaryAndGroupAdmission) {

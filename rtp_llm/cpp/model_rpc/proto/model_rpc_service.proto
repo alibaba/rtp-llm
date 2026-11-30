@@ -296,6 +296,10 @@ message GenerateInputPB {
     int32 priority = 10;
     reserved 11, 12;
     reserved "multimodal_token_layout", "v41_inputs";
+    // Opaque grant for direct Prefill admission; zero uses ordinary admission.
+    uint64 prefill_refill_grant_id = 13;
+    // Exact number of distinct direct requests assigned to the same grant.
+    uint32 prefill_refill_request_count = 14;
 }
 
 message AuxInfoPB {
@@ -1127,13 +1131,17 @@ message PrefillRefillRequestPB {
     // -1 uses the worker's own limit.
     int32 max_waiting_streams = 1;
     int32 max_streams = 2;
+    // Request a grant for individual GenerateStreamCall requests.
+    bool direct_delivery = 3;
 }
 
 message PrefillRefillGrantPB {
-    // A grant authorizes one batch to use the worker's staging capacity.
+    // Authorizes one batch or up to max_requests distinct direct requests.
     uint64 grant_id = 1;
     int32 max_requests = 2;
     int64 compute_tokens = 3;
+    // A worker must echo this to advertise support for direct admission.
+    bool direct_delivery = 4;
 }
 
 message EnqueueBatchSuccessPB {

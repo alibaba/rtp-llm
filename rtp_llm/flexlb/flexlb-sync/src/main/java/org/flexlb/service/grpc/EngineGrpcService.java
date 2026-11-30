@@ -24,10 +24,16 @@ public class EngineGrpcService {
 
     public CompletableFuture<EngineRpcService.PrefillRefillGrantPB> awaitPrefillRefillAsync(
             String ip, int grpcPort, int maxWaitingStreams, int maxStreams, long timeoutMs) {
+        return awaitPrefillRefillAsync(ip, grpcPort, maxWaitingStreams, maxStreams, timeoutMs, false);
+    }
+
+    public CompletableFuture<EngineRpcService.PrefillRefillGrantPB> awaitPrefillRefillAsync(
+            String ip, int grpcPort, int maxWaitingStreams, int maxStreams, long timeoutMs, boolean directDelivery) {
         return engineGrpcClient.awaitPrefillRefillAsync(ip, grpcPort,
                 EngineRpcService.PrefillRefillRequestPB.newBuilder()
                         .setMaxWaitingStreams(maxWaitingStreams)
                         .setMaxStreams(maxStreams)
+                        .setDirectDelivery(directDelivery)
                         .build(), timeoutMs);
     }
 

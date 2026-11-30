@@ -71,6 +71,12 @@ class RequestInfo:
     source_role: str = ""
 
 
+class PrefillRefillGrant(NamedTuple):
+    target_address: str
+    grant_id: int
+    request_count: int
+
+
 @dataclass
 class GenerateInput:
     request_id: int
@@ -85,6 +91,10 @@ class GenerateInput:
     enqueued_by_master: bool = False
     headers: Dict[str, str] = field(default_factory=dict, repr=False)
     request_info: RequestInfo = field(default_factory=RequestInfo, repr=False)
+    # Bound to one route attempt. dataclasses.replace() for a retry clears it.
+    prefill_refill_grant: Optional[PrefillRefillGrant] = field(
+        default=None, init=False, repr=False
+    )
     # Internal receipt from ViT metadata, bound to the selected worker and media.
     # It is not accepted from request headers/config or sent to the model RPC.
     greennet_verified_vit: Optional[Tuple[str, int, Tuple[str, ...]]] = field(

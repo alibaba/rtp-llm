@@ -76,6 +76,7 @@ def _selected_pd_separation(
     # the result describes its real PD-vs-local branch rather than process role.
     return (
         generate_config.max_new_tokens > 1
+        and not getattr(generate_config, "return_prompt_logits", False)
         and generate_config.num_beams <= 1
         and not generate_config.variable_num_beams
         and generate_config.num_return_sequences <= 1
@@ -1241,6 +1242,11 @@ class ModelRpcClient(object):
             else:
                 raise FtRuntimeException(ExceptionType.UNKNOWN_ERROR, e.details())
 
+    def can_use_prefill_refill(self, generate_config: GenerateConfig) -> bool:
+        return not self._decode_entrance and (
+            _selected_pd_separation(RoleType.PREFILL, generate_config) is True
+        )
+
     async def enqueue(
         self, input_py: GenerateInput
     ) -> AsyncGenerator[GenerateOutputs, None]:
@@ -1357,11 +1363,22 @@ class ModelRpcClient(object):
                 # observer uses the same absolute boundary, so time spent
                 # receiving application frames is included.
                 rpc_deadline = asyncio.get_running_loop().time() + effective_ms / 1000.0
+            grant = getattr(input_py, "prefill_refill_grant", None)
+            if grant is not None:
+                input_py.prefill_refill_grant = None
             if use_fetch_response:
                 response_iterator = stub.FetchResponse(
                     FetchRequestPB(request_id=input_pb.request_id), **grpc_kwargs
                 )
             else:
+                if (
+                    grant is not None
+                    and selected_role == RoleType.PREFILL
+                    and pd_separation
+                    and target_address == grant.target_address
+                ):
+                    input_pb.prefill_refill_grant_id = grant.grant_id
+                    input_pb.prefill_refill_request_count = grant.request_count
                 response_iterator = stub.GenerateStreamCall(input_pb, **grpc_kwargs)
             trace_event("rtp_llm.engine_rpc_started")
             # 调用服务器方法并接收流式响应

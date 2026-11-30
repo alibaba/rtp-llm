@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.grpc.Context;
 import io.grpc.Server;
+import io.grpc.Status;
 import io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
 import io.netty.channel.ChannelOption;
@@ -39,6 +40,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -865,6 +867,44 @@ public final class JavaMockEngineCluster {
         // batching. waitingPrefillRequests counts members of BOTH queues.
         private final ArrayDeque<MockPerformanceModel.RequestShape> directPrefillQueue = new ArrayDeque<>();
         private final Object prefillQueueLock = new Object();
+        // Only accessed with prefillQueueLock held. Staged arrivals own a
+        // stream and KV leases, but do not consume a scheduler waiting slot.
+        private final ArrayDeque<MockPerformanceModel.RequestShape> directRefillQueue =
+                new ArrayDeque<>();
+        private final LongAdder directRefillGrants = new LongAdder();
+        private final LongAdder directRefillAdmissions = new LongAdder();
+        private final LongAdder directRefillStaged = new LongAdder();
+        private volatile boolean directRefillEnabled;
+        private long nextDirectRefillId = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE / 2);
+        private long directForwardEnds;
+        private long directForwardTokens;
+        private boolean issuedForDirectForward;
+        private long directRefillLeadNanos;
+        private DirectRefillWatch directRefillWatch;
+        private ScheduledFuture<?> directRefillWake;
+        private DirectRefillGrant directRefillGrant;
+
+        private record DirectRefillWatch(
+                EngineRpcService.PrefillRefillRequestPB request,
+                StreamObserver<EngineRpcService.PrefillRefillGrantPB> observer,
+                Context context,
+                long deadline) {}
+
+        private static final class DirectRefillGrant {
+            final long id;
+            final int limit;
+            final long issuedAt;
+            final long expiresAt;
+            int exactCount;
+            int received;
+
+            DirectRefillGrant(long id, int limit, long issuedAt, long expiresAt) {
+                this.id = id;
+                this.limit = limit;
+                this.issuedAt = issuedAt;
+                this.expiresAt = expiresAt;
+            }
+        }
         /**
          * Finished-task backlog keyed by monotonically increasing completion
          * version. Multi-consumer delivery protocol (dual-master HA polling):
@@ -1533,6 +1573,135 @@ public final class JavaMockEngineCluster {
         }
 
         @Override
+        public void awaitPrefillRefill(
+                EngineRpcService.PrefillRefillRequestPB request,
+                StreamObserver<EngineRpcService.PrefillRefillGrantPB> observer) {
+            if (!request.getDirectDelivery()
+                    || roleType != EngineRpcService.RoleTypePB.ROLE_TYPE_PREFILL
+                    || maxPrefillConcurrency != 1) {
+                observer.onError(Status.UNIMPLEMENTED.asRuntimeException());
+                return;
+            }
+            Context context = Context.current();
+            DirectRefillWatch watch = new DirectRefillWatch(request, observer, context,
+                    System.nanoTime() + TimeUnit.SECONDS.toNanos(4));
+            boolean accepted;
+            synchronized (prefillQueueLock) {
+                accepted = !stopped && !shuttingDown && directRefillWatch == null;
+                if (accepted) {
+                    directRefillEnabled = true;
+                    directRefillWatch = watch;
+                    scheduleDirectRefillWake(System.nanoTime());
+                }
+            }
+            if (!accepted) {
+                observer.onError(Status.UNAVAILABLE.asRuntimeException());
+                return;
+            }
+            context.addListener(ignored -> {
+                synchronized (prefillQueueLock) {
+                    if (directRefillWatch == watch) {
+                        directRefillWatch = null;
+                        directRefillWake.cancel(false);
+                    }
+                }
+            }, Runnable::run);
+        }
+
+        private void scheduleDirectRefillWake(long atNanos) {
+            if (directRefillWatch == null) {
+                return;
+            }
+            if (directRefillWake != null) {
+                directRefillWake.cancel(false);
+            }
+            DirectRefillWatch watch = directRefillWatch;
+            directRefillWake = scheduler.schedule(() -> checkDirectRefill(watch),
+                    Math.max(0, atNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+        }
+
+        private void checkDirectRefill(DirectRefillWatch watch) {
+            EngineRpcService.PrefillRefillGrantPB reply;
+            synchronized (prefillQueueLock) {
+                if (directRefillWatch != watch) {
+                    return;
+                }
+                long now = System.nanoTime();
+                EngineRpcService.PrefillRefillGrantPB.Builder grant =
+                        EngineRpcService.PrefillRefillGrantPB.newBuilder().setDirectDelivery(true);
+                if (directRefillGrant != null && now >= directRefillGrant.expiresAt) {
+                    directRefillGrant = null;
+                }
+                if (now < watch.deadline() && !stopped && maxPrefillConcurrency == 1) {
+                    long wakeAt = watch.deadline();
+                    if (directRefillGrant != null) {
+                        wakeAt = Math.min(wakeAt, directRefillGrant.expiresAt);
+                    } else if (!issuedForDirectForward && directForwardEnds != 0
+                            && activePrefillBatches.get() != 0
+                            && directRefillQueue.isEmpty() && prefillPendingQueue.isEmpty()) {
+                        long due = directForwardEnds - directRefillLeadNanos;
+                        if (now >= due) {
+                            int maxBatch = performance.directBatchSizeMax();
+                            if (performance.maxBatchRequests() > 0) {
+                                maxBatch = Math.min(maxBatch, performance.maxBatchRequests());
+                            }
+                            int nextBatchRoom = maxBatch - directPrefillQueue.size();
+                            if (watch.request().getMaxStreams() > 0) {
+                                nextBatchRoom = Math.min(nextBatchRoom,
+                                        watch.request().getMaxStreams() - directPrefillQueue.size());
+                            }
+                            long tokens = performance.maxBatchTokens() > 0
+                                    ? performance.maxBatchTokens() : directForwardTokens;
+                            for (MockPerformanceModel.RequestShape waiting : directPrefillQueue) {
+                                tokens -= waiting.inputLen() - waiting.hitTokens();
+                            }
+                            if (nextBatchRoom > 0 && tokens > 0) {
+                                directRefillGrant = new DirectRefillGrant(++nextDirectRefillId,
+                                        nextBatchRoom, now, now + TimeUnit.SECONDS.toNanos(5));
+                                issuedForDirectForward = true;
+                                directRefillGrants.increment();
+                                grant.setGrantId(directRefillGrant.id)
+                                        .setMaxRequests(nextBatchRoom).setComputeTokens(tokens);
+                            }
+                        } else {
+                            wakeAt = Math.min(wakeAt, due);
+                        }
+                    }
+                    if (grant.getGrantId() == 0) {
+                        scheduleDirectRefillWake(wakeAt);
+                        return;
+                    }
+                }
+                directRefillWatch = null;
+                directRefillWake = null;
+                reply = grant.build();
+            }
+            if (!watch.context().isCancelled()) {
+                watch.observer().onNext(reply);
+                watch.observer().onCompleted();
+            }
+        }
+
+        private boolean claimDirectRefill(EngineRpcService.GenerateInputPB request) {
+            DirectRefillGrant grant = directRefillGrant;
+            long now = System.nanoTime();
+            int count = request.getPrefillRefillRequestCount();
+            if (grant == null || grant.id != request.getPrefillRefillGrantId()
+                    || now >= grant.expiresAt || count <= 0 || count > grant.limit
+                    || grant.exactCount != 0 && grant.exactCount != count) {
+                return false;
+            }
+            grant.exactCount = count;
+            if (++grant.received == count) {
+                directRefillGrant = null;
+            }
+            long elapsed = now - grant.issuedAt;
+            directRefillLeadNanos += (elapsed - directRefillLeadNanos) / 4;
+            directRefillAdmissions.increment();
+            return true;
+        }
+
+        @Override
         public void generateStreamCall(EngineRpcService.GenerateInputPB request,
                 StreamObserver<EngineRpcService.GenerateOutputsPB> observer) {
             stats.generateStreamRpcs.increment();
@@ -1565,6 +1734,11 @@ public final class JavaMockEngineCluster {
             }
 
             long requestId = request.getRequestId();
+            if (request.getPrefillRefillGrantId() != 0
+                    && requestStates.putIfAbsent(requestId, "preparing") != null) {
+                observer.onError(Status.ALREADY_EXISTS.asRuntimeException());
+                return;
+            }
             MockPerformanceModel.RequestShape shape = performance.shape(request, cache);
             // Key-level cache-hit accounting (direct path, same admission hit
             // computation point as the enqueue-batch path above).
@@ -1644,9 +1818,13 @@ public final class JavaMockEngineCluster {
                     releaseReservedDecode(requestId);
                     responseQueues.remove(requestId);
                     requestStates.put(requestId, "rejected");
-                    observer.onError(new RuntimeException(String.format(
-                            "prefill waiting queue full (backpressure): waiting=%d cap=%d",
-                            waitingPrefillRequests.get(), directWaitingRequestCap())));
+                    observer.onError(request.getPrefillRefillGrantId() != 0
+                            ? Status.RESOURCE_EXHAUSTED
+                                    .withDescription("prefill refill grant expired or fully consumed")
+                                    .asRuntimeException()
+                            : new RuntimeException(String.format(
+                                    "prefill waiting queue full (backpressure): waiting=%d cap=%d",
+                                    waitingPrefillRequests.get(), directWaitingRequestCap())));
                     return;
                 }
             }
@@ -2702,12 +2880,11 @@ public final class JavaMockEngineCluster {
             // it never loosens the direct request cap (counted on ALIVE
             // members, matching the legacy coalesce loops).
             final int directCap = performance.directBatchSizeMax();
-            while (!directPrefillQueue.isEmpty() && exec.size() < directCap) {
+            while (hasDirectPrefillWaiting() && exec.size() < directCap) {
                 if (regroupBudgetReached(exec, admittedTokens, tokenBudget, requestCap)) {
                     break;
                 }
-                MockPerformanceModel.RequestShape candidate = directPrefillQueue.pollFirst();
-                waitingPrefillRequests.decrementAndGet();
+                MockPerformanceModel.RequestShape candidate = pollDirectPrefillWaiting();
                 if (runningTasks.containsKey(candidate.input().getRequestId())) {
                     exec.add(new BatchMember(candidate, -1L, 0));
                     admittedTokens += regroupTokenCost(candidate);
@@ -2834,14 +3011,23 @@ public final class JavaMockEngineCluster {
                 if (shuttingDown) {
                     return false;
                 }
+                boolean granted = shape.input().getPrefillRefillGrantId() != 0;
+                if (granted && !claimDirectRefill(shape.input())) {
+                    return false;
+                }
                 if (activePrefillBatches.get() >= maxPrefillConcurrency) {
                     int cap = directWaitingRequestCap();
-                    if (cap > 0 && directPrefillQueue.size() >= cap) {
+                    if (!granted && cap > 0 && directPrefillQueue.size() >= cap) {
                         // Waiting-queue cap hit — reject before claiming anything.
                         return false;
                     }
-                    directPrefillQueue.addLast(shape);
-                    waitingPrefillRequests.incrementAndGet();
+                    if (granted) {
+                        directRefillQueue.addLast(shape);
+                        directRefillStaged.increment();
+                    } else {
+                        directPrefillQueue.addLast(shape);
+                        waitingPrefillRequests.incrementAndGet();
+                    }
                     pendingRequests.incrementAndGet();
                     runningTasks.put(shape.input().getRequestId(),
                             task(shape, -1L, 0, EngineRpcService.TaskPhase.TASK_PHASE_RECEIVED));
@@ -2876,14 +3062,14 @@ public final class JavaMockEngineCluster {
                     activePrefillRequests.addAndGet(regrouped.size());
                 } else {
                     int maxBatch = performance.directBatchSizeMax();
-                    merged = new ArrayList<>(Math.min(maxBatch, directPrefillQueue.size() + 1));
+                    merged = new ArrayList<>(Math.min(maxBatch,
+                            directPrefillQueue.size() + directRefillQueue.size() + 1));
                     // Coalesce queued requests with the newcomer: every polled entry
                     // leaves the waiting queue (cancelled members have no
                     // runningTasks entry and are skipped, matching the BATCH-queue
                     // drain's anyAlive semantics).
-                    while (!directPrefillQueue.isEmpty() && merged.size() < maxBatch - 1) {
-                        MockPerformanceModel.RequestShape candidate = directPrefillQueue.pollFirst();
-                        waitingPrefillRequests.decrementAndGet();
+                    while (hasDirectPrefillWaiting() && merged.size() < maxBatch - 1) {
+                        MockPerformanceModel.RequestShape candidate = pollDirectPrefillWaiting();
                         if (runningTasks.containsKey(candidate.input().getRequestId())) {
                             merged.add(candidate);
                         }
@@ -2904,6 +3090,19 @@ public final class JavaMockEngineCluster {
                 runPrefillBatch(legacyMembers(merged, -1L, 0));
             }
             return true;
+        }
+
+        private boolean hasDirectPrefillWaiting() {
+            return !directPrefillQueue.isEmpty() || !directRefillQueue.isEmpty();
+        }
+
+        private MockPerformanceModel.RequestShape pollDirectPrefillWaiting() {
+            MockPerformanceModel.RequestShape ordinary = directPrefillQueue.pollFirst();
+            if (ordinary != null) {
+                waitingPrefillRequests.decrementAndGet();
+                return ordinary;
+            }
+            return directRefillQueue.removeFirst();
         }
 
         /**
@@ -2941,6 +3140,23 @@ public final class JavaMockEngineCluster {
                 finishNanos = startNanos + executionNanos;
                 if (nextAvailable.compareAndSet(previous, finishNanos)) {
                     break;
+                }
+            }
+            if (directRefillEnabled && maxPrefillConcurrency == 1) {
+                synchronized (prefillQueueLock) {
+                    directForwardEnds = finishNanos;
+                    if (directRefillLeadNanos == 0) {
+                        // Bootstrap from the first simulated forward, then use measured
+                        // grant-to-admission latency. Allow the host scheduler to wake.
+                        directRefillLeadNanos = Math.min(executionNanos / 4,
+                                TimeUnit.MILLISECONDS.toNanos(10));
+                    }
+                    directForwardTokens = 0;
+                    for (MockPerformanceModel.RequestShape shape : shapes) {
+                        directForwardTokens += shape.inputLen() - shape.hitTokens();
+                    }
+                    issuedForDirectForward = false;
+                    scheduleDirectRefillWake(now);
                 }
             }
 
@@ -3187,15 +3403,12 @@ public final class JavaMockEngineCluster {
                                 activePrefillBatches.incrementAndGet();
                                 activePrefillRequests.addAndGet(nextMembers.size());
                             }
-                        } else if (!directPrefillQueue.isEmpty()) {
+                        } else if (hasDirectPrefillWaiting()) {
                             int maxBatch = performance.directBatchSizeMax();
                             directBatch = new ArrayList<>(
-                                    Math.min(maxBatch, directPrefillQueue.size()));
-                            while (!directPrefillQueue.isEmpty()
-                                    && directBatch.size() < maxBatch) {
-                                MockPerformanceModel.RequestShape candidate =
-                                        directPrefillQueue.pollFirst();
-                                waitingPrefillRequests.decrementAndGet();
+                                    Math.min(maxBatch, directPrefillQueue.size() + directRefillQueue.size()));
+                            while (hasDirectPrefillWaiting() && directBatch.size() < maxBatch) {
+                                MockPerformanceModel.RequestShape candidate = pollDirectPrefillWaiting();
                                 if (runningTasks.containsKey(candidate.input().getRequestId())) {
                                     directBatch.add(candidate);
                                 }
@@ -4539,6 +4752,8 @@ public final class JavaMockEngineCluster {
             // post-shutdown snapshot sees an empty queue.
             synchronized (prefillQueueLock) {
                 directPrefillQueue.clear();
+                directRefillQueue.clear();
+                directRefillGrant = null;
             }
             // Queued prefill batches: cancel() removed every member's
             // runningTasks entry (and decremented pendingRequests) but by design
@@ -4624,6 +4839,9 @@ public final class JavaMockEngineCluster {
             synchronized (prefillQueueLock) {
                 prefillPendingQueue.clear();
                 directPrefillQueue.clear();
+                directRefillQueue.clear();
+                directRefillGrant = null;
+                directForwardEnds = 0;
             }
             synchronized (decodeQueueLock) {
                 decodePendingQueue.clear();
@@ -4808,7 +5026,7 @@ public final class JavaMockEngineCluster {
         /** Snapshot size of the direct (NON_BATCH) prefill park queue. */
         private int directPrefillQueueSize() {
             synchronized (prefillQueueLock) {
-                return directPrefillQueue.size();
+                return directPrefillQueue.size() + directRefillQueue.size();
             }
         }
         Map<Long, String> getRequestStates() { return requestStates; }
@@ -5287,6 +5505,9 @@ public final class JavaMockEngineCluster {
             // largest. Batch-caliber consumers read these instead of
             // inferring composition from per-request counters.
             snap.put("prefill_batches", prefillBatchesExecuted.sum());
+            snap.put("direct_refill_grants", directRefillGrants.sum());
+            snap.put("direct_refill_admissions", directRefillAdmissions.sum());
+            snap.put("direct_refill_staged", directRefillStaged.sum());
             snap.put("prefill_batch_requests", prefillBatchRequestsExecuted.sum());
             snap.put("max_prefill_batch_size", maxPrefillBatchSizeExecuted.get());
             // Production-caliber TPS observation: the rtp_llm_* /metrics

@@ -81,6 +81,7 @@ from rtp_llm.utils.base_model_datatypes import (
     BatchedTerminalOutputs,
     GenerateInput,
     GenerateOutputs,
+    PrefillRefillGrant,
     RequestInfo,
 )
 from rtp_llm.utils.grpc_util import trans_tensor
@@ -1812,6 +1813,7 @@ class ModelRpcClientTest(TestCase):
             mm_inputs=[],
             enqueued_by_master=True,
         )
+        input_py.prefill_refill_grant = PrefillRefillGrant("prefill-worker:9000", 99, 2)
 
         with (
             patch(
@@ -1831,6 +1833,7 @@ class ModelRpcClientTest(TestCase):
         self.assertEqual(stub.fetch_calls[0][0].request_id, 321)
         self.assertEqual(stub.fetch_calls[0][1]["timeout"], 1.0)
         self.assertEqual(stub.generate_calls, [])
+        self.assertIsNone(input_py.prefill_refill_grant)
         start_span.assert_called_once_with(
             "rtp_llm.fetch_response", "prefill-worker:9000"
         )
@@ -1870,6 +1873,44 @@ class ModelRpcClientTest(TestCase):
         start_span.assert_called_once_with(
             "rtp_llm.generate_stream_call", "worker:9000"
         )
+
+    def test_enqueue_sends_refill_grant_only_to_its_pd_prefill(self):
+        grant = PrefillRefillGrant("prefill:9000", (1 << 63) + 33, 3)
+        for role_addr, max_new_tokens, decode_entrance, expected in (
+            (_prefill_role_addr(), 5, False, (grant.grant_id, grant.request_count)),
+            (_prefill_role_addr("other-worker"), 5, False, (0, 0)),
+            (_prefill_role_addr(), 1, False, (0, 0)),
+            (_decode_role_addr("prefill", 9000), 5, True, (0, 0)),
+        ):
+            with self.subTest(role=role_addr, max_new_tokens=max_new_tokens):
+                client = ModelRpcClient(
+                    addresses=["worker:9000"],
+                    client_config={},
+                    max_rpc_timeout_ms=0,
+                    decode_entrance=decode_entrance,
+                )
+                client._channel_pool = _FakeChannelPool()
+                stub = _RoutingStub(generate_responses=[_make_response()])
+                input_py = self._make_generate_input(
+                    GenerateConfig(
+                        timeout_ms=1000,
+                        max_new_tokens=max_new_tokens,
+                        role_addrs=[role_addr],
+                    )
+                )
+                input_py.prefill_refill_grant = grant
+                self.assertEqual(trans_input(input_py).prefill_refill_grant_id, 0)
+                with patch(
+                    "rtp_llm.cpp.model_rpc.model_rpc_client.RpcServiceStub",
+                    return_value=stub,
+                ):
+                    self.assertEqual(len(asyncio.run(self._run(client, input_py))), 1)
+                wire = stub.generate_calls[0][0]
+                self.assertEqual(
+                    (wire.prefill_refill_grant_id, wire.prefill_refill_request_count),
+                    expected,
+                )
+                self.assertIsNone(input_py.prefill_refill_grant)
 
     def test_prefill_only_fails_fast_when_backend_reports_generated_tokens(self):
         client = ModelRpcClient(

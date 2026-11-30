@@ -1,5 +1,6 @@
 package org.flexlb.dao.loadbalance;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
@@ -35,6 +36,12 @@ public class Response {
     @JsonProperty("enqueued_by_master")
     private boolean enqueuedByMaster = false;
 
+    @JsonIgnore
+    private long prefillRefillGrantId;
+
+    @JsonIgnore
+    private int prefillRefillRequestCount;
+
     @JsonProperty("requires_generate_input")
     @JsonInclude(JsonInclude.Include.NON_NULL)
     private Boolean requiresGenerateInput;
@@ -66,6 +73,8 @@ public class Response {
         copy.realMasterHost = source.realMasterHost;
         copy.queueLength = source.queueLength;
         copy.enqueuedByMaster = source.enqueuedByMaster;
+        copy.prefillRefillGrantId = source.prefillRefillGrantId;
+        copy.prefillRefillRequestCount = source.prefillRefillRequestCount;
         copy.requiresGenerateInput = source.requiresGenerateInput;
         if (source.workerSummary != null) {
             copy.workerSummary = new LinkedHashMap<>();

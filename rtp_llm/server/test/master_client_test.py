@@ -366,6 +366,51 @@ class MasterClientChannelIsolationTest(unittest.IsolatedAsyncioTestCase):
 
 
 class MasterClientBatchPayloadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_prefill_refill_negotiates_complete_grant(self):
+        for capability, vit_only, batched, count in (
+            (True, False, False, 3),
+            (False, False, False, 3),
+            (True, True, False, 3),
+            (True, False, True, 3),
+            (True, False, False, 0),
+        ):
+            with self.subTest(
+                capability=capability, vit_only=vit_only, batched=batched, count=count
+            ):
+                grant_id = (1 << 63) + 17
+                client = _CaptureMasterClient(
+                    responses=[
+                        FlexlbScheduleResponsePB(
+                            success=True,
+                            code=200,
+                            enqueued_by_master=batched,
+                            prefill_refill_grant_id=grant_id,
+                            prefill_refill_request_count=count,
+                        )
+                    ]
+                )
+                self.addAsyncCleanup(client.close)
+                response = await client.get_backend_role_addrs(
+                    [],
+                    1024,
+                    _FakeInput(),
+                    99,
+                    input_pb=_FakeInputPB() if batched else None,
+                    supports_prefill_refill=capability,
+                    vit_only=vit_only,
+                )
+                declared = capability and not vit_only and not batched
+                self.assertEqual(
+                    client.calls[0]["request_pb"].supports_prefill_refill, declared
+                )
+                self.assertEqual(
+                    (
+                        response.prefill_refill_grant_id,
+                        response.prefill_refill_request_count,
+                    ),
+                    (grant_id, count) if declared and count else (0, 0),
+                )
+
     async def test_vit_deadline_uses_existing_request_budget_and_explicit_cap(self):
         for explicit, expected in ((None, 3.0), (0.2, 0.2), (5.0, 3.0)):
             with self.subTest(explicit=explicit):

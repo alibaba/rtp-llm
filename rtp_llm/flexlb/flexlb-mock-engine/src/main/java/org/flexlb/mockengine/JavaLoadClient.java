@@ -794,7 +794,8 @@ public final class JavaLoadClient {
                 Double terminalNanos = null;
 
                 String prefillAddr = roleAddr(scheduleResponse, "PREFILL");
-                if (prefillAddr.isEmpty()) {
+                boolean prefillRoute = !prefillAddr.isEmpty();
+                if (!prefillRoute) {
                     prefillAddr = roleAddr(scheduleResponse, "PDFUSION");
                 }
                 if (prefillAddr.isEmpty()) {
@@ -812,6 +813,16 @@ public final class JavaLoadClient {
                             .setRequestId(inputPb.getRequestId())
                             .build());
                 } else {
+                    long grantId = scheduleResponse.getPrefillRefillGrantId();
+                    int requestCount = scheduleResponse.getPrefillRefillRequestCount();
+                    if (prefillRoute && grantId != 0 && requestCount > 0) {
+                        modifiedInput = modifiedInput.toBuilder()
+                                .setPrefillRefillGrantId(grantId)
+                                .setPrefillRefillRequestCount(requestCount)
+                                .build();
+                        result.prefillRefillGrantId = grantId;
+                        result.prefillRefillRequestCount = requestCount;
+                    }
                     stream = engineStub.generateStreamCall(modifiedInput);
                 }
 
@@ -1070,6 +1081,7 @@ public final class JavaLoadClient {
                 .setForceDisableSpRun(false)
                 .setModel(config.model)
                 .setApiKey(config.apiKey)
+                .setSupportsPrefillRefill(config.fetchOutputStream && record.outputLen > 1)
                 .setCacheKeyBlockSize(BLOCK_SIZE);
         if (record.priority > 0) {
             builder.setPriority(record.priority);
@@ -1385,6 +1397,10 @@ public final class JavaLoadClient {
         node.put("ttft_ms", result.ttftMs);
         node.put("total_ms", result.totalMs);
         node.put("enqueued_by_master", result.enqueuedByMaster);
+        if (result.prefillRefillGrantId != 0) {
+            node.put("prefill_refill_grant_id", Long.toUnsignedString(result.prefillRefillGrantId));
+            node.put("prefill_refill_request_count", result.prefillRefillRequestCount);
+        }
         node.put("prefill", result.prefill);
         node.put("decode", result.decode);
         node.put("error", result.error);
@@ -2237,6 +2253,8 @@ public final class JavaLoadClient {
         double ttftMs;
         double totalMs;
         boolean enqueuedByMaster;
+        long prefillRefillGrantId;
+        int prefillRefillRequestCount;
         String prefill = "";
         String decode = "";
         String error = "";
