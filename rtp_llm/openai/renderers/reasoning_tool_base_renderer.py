@@ -162,12 +162,18 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
         ):
             context.update(request.extra_configs.chat_template_kwargs)
 
+        from rtp_llm.openai.renderers.basic_renderer import GenerationExtension
+
         # 创建Jinja2环境
         env = Environment(
             loader=BaseLoader(),
             trim_blocks=True,
             lstrip_blocks=True,
-            extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"],
+            extensions=[
+                "jinja2.ext.do",
+                "jinja2.ext.loopcontrols",
+                GenerationExtension,
+            ],
         )
 
         # 允许子类自定义环境
