@@ -1,3 +1,12 @@
+# Preload torchvision.io before any mixin imports decord: decord bundles an
+# older libz.so.1.2.3 that breaks libpng16 in torchvision.io.decode_png if
+# loaded into global symbol scope first.
+try:
+    from torchvision.io import ImageReadMode as _TVImageReadMode  # noqa: F401
+    from torchvision.io import decode_png as _tv_decode_png  # noqa: F401
+except Exception:
+    pass
+
 from rtp_llm.utils.import_util import has_internal_source
 
 from .base_multimodal_mixin import (

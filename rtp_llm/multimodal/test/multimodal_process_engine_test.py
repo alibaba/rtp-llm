@@ -473,6 +473,8 @@ class MMProcessEngineTest(TestCase):
 
     def test_worker_crash_recovery(self):
         """Pool rebuilds after worker process crash and subsequent requests succeed."""
+        from rtp_llm.multimodal.mm_process_engine import MultiprocessPreprocessExecutor
+
         model = FakeModel(FakeMultiModalEmbeddingInterfaceProcessCrash())
         vit_config = VitConfig()
         vit_config.mm_cache_item_num = 0
@@ -484,32 +486,38 @@ class MMProcessEngineTest(TestCase):
             vit_config,
             ProfilingDebugLoggingConfig(),
         )
+        try:
+            if not isinstance(
+                engine.preprocess_executor, MultiprocessPreprocessExecutor
+            ):
+                self.skipTest("Not using multiprocess executor")
 
-        # First call crashes the worker — should raise but pool rebuilds internally
-        with self.assertRaises(Exception):
-            engine.mm_embedding_cpp(
+            # First call crashes the worker — should raise but pool rebuilds internally
+            with self.assertRaises(Exception):
+                engine.mm_embedding_cpp(
+                    ["./rtp_llm/multimodal/test/testdata/qwen2_vl/1.jpg"],
+                    [MMUrlType.IMAGE],
+                    [torch.empty(0)],
+                    [[-1, -1, -1, -1, -1, -1, -1, [], 5000]],
+                )
+
+            # Swap to a working mm_part so the rebuilt pool can serve requests
+            working_model = FakeModel(FakeMultiModalEmbeddingInterface())
+            engine.preprocess_executor.preprocess_func = (
+                working_model.mm_part.preprocess_input
+            )
+            engine.preprocess_executor._rebuild_pool()
+
+            # Subsequent request should succeed after pool recovery
+            res = engine.mm_embedding_cpp(
                 ["./rtp_llm/multimodal/test/testdata/qwen2_vl/1.jpg"],
                 [MMUrlType.IMAGE],
                 [torch.empty(0)],
-                [[-1, -1, -1, -1, -1, -1, -1, [], 5000]],
+                [[-1, -1, -1, -1, -1, -1, -1, [], 30000]],
             )
-
-        # Swap to a working mm_part so the rebuilt pool can serve requests
-        working_model = FakeModel(FakeMultiModalEmbeddingInterface())
-        engine.preprocess_executor.preprocess_func = (
-            working_model.mm_part.preprocess_input
-        )
-        engine.preprocess_executor._rebuild_pool()
-
-        # Subsequent request should succeed after pool recovery
-        res = engine.mm_embedding_cpp(
-            ["./rtp_llm/multimodal/test/testdata/qwen2_vl/1.jpg"],
-            [MMUrlType.IMAGE],
-            [torch.empty(0)],
-            [[-1, -1, -1, -1, -1, -1, -1, [], 30000]],
-        )
-        self.assertEqual(res.embeddings, [torch.tensor(0)])
-        engine.stop()
+            self.assertEqual(res.embeddings, [torch.tensor(0)])
+        finally:
+            engine.stop()
 
     def test_consecutive_timeout_triggers_rebuild(self):
         """Pool rebuilds after consecutive timeouts reach the threshold."""
@@ -1287,12 +1295,20 @@ class AsyncSubmitGetEmbeddingTest(TestCase):
 
                 producer.synchronize.side_effect = wait_for_gpu
                 consumer.wait_stream.side_effect = depend_on_gpu
+                real_current_stream = torch.cuda.current_stream
+
+                def current_stream_for_test(*args, **kwargs):
+                    if threading.current_thread() is caller:
+                        return consumer
+                    return real_current_stream(*args, **kwargs)
+
                 try:
                     with patch(
                         "rtp_llm.multimodal.mm_process_engine._current_cuda_streams",
                         return_value=[producer],
                     ) as record, patch(
-                        "torch.cuda.current_stream", return_value=consumer
+                        "torch.cuda.current_stream",
+                        side_effect=current_stream_for_test,
                     ), patch(
                         "rtp_llm.multimodal.mm_process_engine._feature_hashes_from_result",
                         side_effect=hash_result,

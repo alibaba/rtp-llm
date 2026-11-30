@@ -668,6 +668,7 @@ class MMScheduler:
         # no-device setups. On failure, record the error, mark stopped (reject any
         # racing submit), signal ready to unblock __init__, and exit — __init__ then
         # raises. No requests are queued yet, so there is nothing to fail here.
+        self._vit_stream: Optional[torch.cuda.Stream] = None
         try:
             if torch.cuda.is_available():
                 cuda_index = _cuda_device_index(self._device)
@@ -678,6 +679,18 @@ class MMScheduler:
             self._stopped.set()
             self._ready.set()
             return
+        if torch.cuda.is_available() and (
+            self._device is None or str(self._device).startswith("cuda")
+        ):
+            try:
+                self._vit_stream = torch.cuda.Stream()
+            except Exception as e:  # noqa: BLE001 - fallback to default stream
+                logging.debug(
+                    "MMScheduler: failed to create dedicated ViT CUDA stream (%s); "
+                    "falling back to default stream",
+                    e,
+                )
+                self._vit_stream = None
         self._ready.set()
 
         try:
@@ -865,6 +878,10 @@ class MMScheduler:
             if self._forward_profiler is not None
             else nullcontext()
         )
+        vit_stream = getattr(self, "_vit_stream", None)
+        stream_ctx = (
+            torch.cuda.stream(vit_stream) if vit_stream is not None else nullcontext()
+        )
         try:
             # Annotate the trace with the batch size so a merged forward is
             # attributable (the profiler unit is per-forward/batch, not per-request).
@@ -872,7 +889,10 @@ class MMScheduler:
                 with torch.profiler.record_function(
                     f"mm_forward(batch_size={batch_size})"
                 ):
-                    _run_embedding(self._mm_part, items)
+                    with stream_ctx:
+                        _run_embedding(self._mm_part, items)
+                        if vit_stream is not None:
+                            vit_stream.synchronize()
         except Exception as e:
             source_type, source_message, is_oom = self._failure_details(e)
             logging.error(
