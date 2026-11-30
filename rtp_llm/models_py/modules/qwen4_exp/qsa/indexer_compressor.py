@@ -19,7 +19,7 @@ where entries were written, so the caller can set up the actual pool views throu
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import Literal, Optional
 
 import numpy as np
@@ -159,8 +159,32 @@ class AlignedPrefillWriteLayout:
     # (index within the page tensor, slot offset, packed token row).
     state_pages: torch.Tensor
     kv_pages: torch.Tensor
-    state_writes: torch.Tensor
-    kv_writes: torch.Tensor
+    lengths: tuple[int, ...]
+    page_size: int
+    ratio: int
+    ring_entries: int
+
+    @cached_property
+    def write_indices(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return _build_aligned_prefill_write_indices(self)
+
+    @cached_property
+    def block_table_shape(self) -> tuple[int, int]:
+        width = (max(self.lengths) + self.page_size - 1) // self.page_size
+        return len(self.lengths), width
+
+    @cached_property
+    def padded_page_slots(self) -> tuple[torch.Tensor, torch.Tensor]:
+        lengths = np.asarray(self.lengths, dtype=np.int64)
+        state_counts, kv_counts = _suffix_page_counts(
+            lengths, self.page_size, self.ratio
+        )
+        _, width = self.block_table_shape
+        slots = []
+        for counts in (state_counts, kv_counts):
+            rows, columns = _packed_indices(counts)
+            slots.append((rows * width + columns,))
+        return _upload_indices(slots, self.state_pages.device)
 
 
 @dataclass(frozen=True)
@@ -169,64 +193,38 @@ class AlignedPrefillWritePlan:
     state_blocks: torch.Tensor
     kv_blocks: torch.Tensor
 
+    def padded_block_tables(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pack already validated suffix destinations for the fused writer."""
+        layout = self.layout
+        shape = layout.block_table_shape
+        size = shape[0] * shape[1]
+        if self.state_blocks.numel() == self.kv_blocks.numel() == size:
+            return self.kv_blocks.view(shape), self.state_blocks.view(shape)
+        state_slots, kv_slots = layout.padded_page_slots
+        kv = self.kv_blocks.new_zeros(size).index_copy_(0, kv_slots, self.kv_blocks)
+        state = self.state_blocks.new_zeros(size).index_copy_(
+            0, state_slots, self.state_blocks
+        )
+        return kv.view(shape), state.view(shape)
+
 
 def _packed_indices(
     counts: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     starts = counts.cumsum() - counts
     requests = np.repeat(np.arange(counts.size, dtype=np.int64), counts)
     rows = np.arange(requests.size, dtype=np.int64) - starts[requests]
-    return requests, rows, starts
+    return requests, rows
 
 
-def _build_aligned_prefill_write_layout(
-    lengths: Sequence[int],
-    prefixes: Sequence[int],
-    *,
-    page_size: int,
-    ratio: int,
-    ring_entries: int,
-    device: torch.device,
-) -> AlignedPrefillWriteLayout:
-    """Build fixed-size write indices from a validated, page-aligned partition."""
-    length_array = np.asarray(lengths, dtype=np.int64)
-    prefix_pages = np.asarray(prefixes, dtype=np.int64) // page_size
-    packed_starts = length_array.cumsum() - length_array
-    full_pages, tail = np.divmod(length_array, page_size)
+def _suffix_page_counts(lengths: np.ndarray, page_size: int, ratio: int):
     kv_entries = page_size // ratio
-    groups = length_array // ratio
-    state_requests, state_columns, state_page_starts = _packed_indices(
-        full_pages + (tail > 0)
-    )
-    kv_requests, kv_columns, kv_page_starts = _packed_indices(
-        (groups + kv_entries - 1) // kv_entries
-    )
-    requests, rows, _ = _packed_indices(
-        full_pages * ring_entries + np.minimum(tail, ring_entries)
-    )
-    pages, offsets = np.divmod(rows, ring_entries)
-    page_start = pages * page_size
-    page_length = np.minimum(length_array[requests] - page_start, page_size)
-    # Keep the final writes to the ring of each full or partial page.
-    rows = np.maximum(page_length - ring_entries, 0) + offsets
-    state_writes = (
-        state_page_starts[requests] + pages,
-        rows % ring_entries,
-        packed_starts[requests] + page_start + rows,
-    )
-    requests, group, _ = _packed_indices(groups)
-    pages, offsets = np.divmod(group, kv_entries)
-    kv_writes = (
-        kv_page_starts[requests] + pages,
-        offsets,
-        packed_starts[requests] + (group + 1) * ratio - 1,
-    )
-    parts = (
-        (state_requests, prefix_pages[state_requests] + state_columns),
-        (kv_requests, prefix_pages[kv_requests] + kv_columns),
-        state_writes,
-        kv_writes,
-    )
+    state_counts = (lengths + page_size - 1) // page_size
+    kv_counts = (lengths // ratio + kv_entries - 1) // kv_entries
+    return state_counts, kv_counts
+
+
+def _upload_indices(parts, device):
     sizes = [len(part) * part[0].size for part in parts]
     packed = torch.empty(
         sum(sizes), dtype=torch.long, device="cpu", pin_memory=device.type == "cuda"
@@ -238,15 +236,78 @@ def _build_aligned_prefill_write_layout(
             end = start + field.size
             host[start:end] = field
             start = end
-    state_pages, kv_pages, state_writes, kv_writes = packed.to(
-        device=device, non_blocking=True
-    ).split(sizes)
+    return packed.to(device=device, non_blocking=True).split(sizes)
+
+
+def _build_aligned_prefill_write_layout(
+    lengths: Sequence[int],
+    prefixes: Sequence[int],
+    *,
+    page_size: int,
+    ratio: int,
+    ring_entries: int,
+    device: torch.device,
+) -> AlignedPrefillWriteLayout:
+    """Resolve logical pages first and defer the fallback writer's slot indices."""
+    length_array = np.asarray(lengths, dtype=np.int64)
+    prefix_pages = np.asarray(prefixes, dtype=np.int64) // page_size
+    state_counts, kv_counts = _suffix_page_counts(length_array, page_size, ratio)
+    state_requests, state_columns = _packed_indices(state_counts)
+    kv_requests, kv_columns = _packed_indices(kv_counts)
+    state_pages, kv_pages = _upload_indices(
+        (
+            (state_requests, prefix_pages[state_requests] + state_columns),
+            (kv_requests, prefix_pages[kv_requests] + kv_columns),
+        ),
+        device,
+    )
     return AlignedPrefillWriteLayout(
         state_pages.reshape(2, -1),
         kv_pages.reshape(2, -1),
-        state_writes.reshape(3, -1),
-        kv_writes.reshape(3, -1),
+        tuple(lengths),
+        page_size,
+        ratio,
+        ring_entries,
     )
+
+
+def _build_aligned_prefill_write_indices(
+    layout: AlignedPrefillWriteLayout,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    lengths = np.asarray(layout.lengths, dtype=np.int64)
+    page_size, ratio, ring_entries = layout.page_size, layout.ratio, layout.ring_entries
+    packed_starts = lengths.cumsum() - lengths
+    full_pages, tail = np.divmod(lengths, page_size)
+    kv_entries = page_size // ratio
+    groups = lengths // ratio
+    state_counts = full_pages + (tail > 0)
+    kv_counts = (groups + kv_entries - 1) // kv_entries
+    state_page_starts = state_counts.cumsum() - state_counts
+    kv_page_starts = kv_counts.cumsum() - kv_counts
+    requests, rows = _packed_indices(
+        full_pages * ring_entries + np.minimum(tail, ring_entries)
+    )
+    pages, offsets = np.divmod(rows, ring_entries)
+    page_start = pages * page_size
+    page_length = np.minimum(lengths[requests] - page_start, page_size)
+    # Keep the final writes to the ring of each full or partial page.
+    rows = np.maximum(page_length - ring_entries, 0) + offsets
+    state_writes = (
+        state_page_starts[requests] + pages,
+        rows % ring_entries,
+        packed_starts[requests] + page_start + rows,
+    )
+    requests, group = _packed_indices(groups)
+    pages, offsets = np.divmod(group, kv_entries)
+    kv_writes = (
+        kv_page_starts[requests] + pages,
+        offsets,
+        packed_starts[requests] + (group + 1) * ratio - 1,
+    )
+    state_writes, kv_writes = _upload_indices(
+        (state_writes, kv_writes), layout.state_pages.device
+    )
+    return state_writes.reshape(3, -1), kv_writes.reshape(3, -1)
 
 
 @lru_cache(maxsize=16)
@@ -286,7 +347,8 @@ def build_aligned_prefill_write_layout(
     for length in lengths:
         pages, tail = divmod(length, page_size)
         groups = length // ratio
-        entries += 2 * (pages + (tail > 0) + (groups + kv_entries - 1) // kv_entries)
+        # Two logical coordinates and one optional padded slot per page.
+        entries += 3 * (pages + (tail > 0) + (groups + kv_entries - 1) // kv_entries)
         entries += 3 * (pages * ring_entries + min(tail, ring_entries) + groups)
     if device.type == "cuda" and entries * 8 <= 256 * 1024:
         return _cached_aligned_prefill_write_layout(
@@ -321,14 +383,15 @@ def write_aligned_prefill_cache(
 ) -> IndexerCacheUndo:
     """Write the unique slots established by this layer's preflight."""
     layout = plan.layout
-    state_pages, state_offsets, state_rows = layout.state_writes.unbind(0)
+    state_writes, kv_writes = layout.write_indices
+    state_pages, state_offsets, state_rows = state_writes.unbind(0)
     state_slots = (
         plan.state_blocks.to(torch.long).index_select(0, state_pages)
         * state_pool.shape[1]
         + state_offsets
     )
     state_values = raw_keys.index_select(0, state_rows).float()
-    kv_pages, kv_offsets, group_ends = layout.kv_writes.unbind(0)
+    kv_pages, kv_offsets, group_ends = kv_writes.unbind(0)
     kv_slots = (
         plan.kv_blocks.to(torch.long).index_select(0, kv_pages) * kv_pool.shape[1]
         + kv_offsets

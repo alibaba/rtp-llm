@@ -27,6 +27,7 @@ def is_supported(
     kv_tokens_per_block: int,
     state_tokens_per_block: int,
     ratio: int,
+    allow_strided_rows: bool = False,
 ) -> bool:
     if not raw_keys.is_cuda or torch.version.hip is not None:
         return False
@@ -34,8 +35,6 @@ def is_supported(
     device = raw_keys.device
     tensors = (
         positions,
-        rope_cos,
-        rope_sin,
         gamma,
         kv_pool,
         kv_table,
@@ -46,7 +45,15 @@ def is_supported(
         batch > 0
         and raw_keys.shape[1] == 128
         and raw_keys.dtype == torch.bfloat16
-        and raw_keys.is_contiguous()
+        and rope_cos.device == rope_sin.device == device
+        and (
+            allow_strided_rows
+            or (
+                raw_keys.is_contiguous()
+                and rope_cos.is_contiguous()
+                and rope_sin.is_contiguous()
+            )
+        )
         and all(t.device == device and t.is_contiguous() for t in tensors)
         and positions.shape == (batch,)
         and positions.dtype == torch.int32
@@ -276,10 +283,10 @@ def write_target_window_with_undo_(
     if rope_cos.shape != (batch * query_len, 64) or rope_sin.shape != rope_cos.shape:
         raise ValueError("QSA target writer requires one RoPE row per packed token")
     if not is_supported(
-        raw_keys[:batch].contiguous(),
+        raw_keys[:batch],
         prefixes,
-        rope_cos[:batch].contiguous(),
-        rope_sin[:batch].contiguous(),
+        rope_cos[:batch],
+        rope_sin[:batch],
         gamma,
         kv_pool,
         kv_table,
@@ -288,6 +295,7 @@ def write_target_window_with_undo_(
         kv_tokens_per_block=128,
         state_tokens_per_block=128,
         ratio=4,
+        allow_strided_rows=True,
     ):
         raise ValueError("unsupported Qwen4 QSA target writer layout")
 
@@ -413,10 +421,10 @@ def write_draft_window_with_undo_(
     ):
         raise ValueError("QSA draft writer requires packed one-to-four-row geometry")
     if not is_supported(
-        raw_keys[:batch].contiguous(),
+        raw_keys[:batch],
         prefixes,
-        rope_cos[:batch].contiguous(),
-        rope_sin[:batch].contiguous(),
+        rope_cos[:batch],
+        rope_sin[:batch],
         gamma,
         kv_pool,
         kv_table,
@@ -425,6 +433,7 @@ def write_draft_window_with_undo_(
         kv_tokens_per_block=128,
         state_tokens_per_block=128,
         ratio=4,
+        allow_strided_rows=True,
     ):
         raise ValueError("unsupported Qwen4 QSA draft writer layout")
 

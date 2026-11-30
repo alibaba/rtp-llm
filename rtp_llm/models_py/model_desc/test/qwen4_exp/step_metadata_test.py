@@ -129,13 +129,15 @@ class StepMetadataTest(unittest.TestCase):
             geometry.compressed_lengths.tolist(),
             [[32, 32, 32, 33, 33], [64, 64, 0, 0, 0]],
         )
-        self.assertEqual(geometry.final_compressed_lengths.tolist(), [33, 64])
         self.assertEqual(geometry.prefixes.dtype, torch.int64)
         self.assertEqual(geometry.prefixes.tolist(), [128, 256])
         context = contexts[0]
         other_ratio = cached_prefill_geometry(context, [5, 2], [128, 256], 8, device)
         self.assertIsNot(other_ratio, geometry)
-        self.assertEqual(other_ratio.final_compressed_lengths.tolist(), [16, 32])
+        self.assertEqual(
+            other_ratio.compressed_lengths.tolist(),
+            [[16, 16, 16, 16, 16], [32, 32, 0, 0, 0]],
+        )
 
         # Each host value snapshot must distinguish an entry at the same address.
         inputs.input_lengths.copy_(torch.tensor([2, 1], dtype=torch.int32))
@@ -223,6 +225,27 @@ class StepMetadataTest(unittest.TestCase):
             torch.testing.assert_close(
                 actual[3], positions - positions.remainder(ratio), rtol=0, atol=0
             )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_strided_decode_table_uses_its_own_active_rows(self):
+        from rtp_llm.models_py.kernels.cuda.qsa.target_metadata_triton import (
+            try_mask_paged_lengths,
+        )
+
+        visible = torch.arange(1, 13, device="cuda", dtype=torch.int32).reshape(3, 4)
+        compressed = visible // 4
+        backing = torch.zeros(3, 194, device="cuda", dtype=torch.int32)
+        table = backing[:, ::2]
+        backing[0, 1] = 9
+        table[1, -1] = 8
+        table[2, 3] = -1
+        active, masked, compact = try_mask_paged_lengths(
+            visible, table, compressed=compressed
+        )
+        expected = table.ne(0).any(dim=1, keepdim=True)
+        torch.testing.assert_close(active, expected)
+        torch.testing.assert_close(masked, visible * expected)
+        torch.testing.assert_close(compact, compressed * expected)
 
     def test_factory_runs_once_per_forward_and_supports_uncached_callers(self):
         calls = []

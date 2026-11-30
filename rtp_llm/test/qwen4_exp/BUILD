@@ -46,6 +46,7 @@ test_suite(
         "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_norm_rope_test",
         "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_paged_score_test",
         "//rtp_llm/models_py/kernels/cuda/qsa/test:indexer_prefill_score_test",
+        "//rtp_llm/models_py/modules/qwen4_exp/test:indexer_prefill_sm120_test",
         "//rtp_llm/models_py/modules/qwen4_exp/test:indexer_prefill_triton_test",
         "//rtp_llm/models_py/modules/qwen4_exp/test:indexer_rope_triton_test",
         "//rtp_llm/models_py/modules/qwen4_exp/test:main_qk_cache_test",

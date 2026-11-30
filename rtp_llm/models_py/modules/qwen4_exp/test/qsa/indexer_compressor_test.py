@@ -412,6 +412,27 @@ class IndexerCacheWriterTest(unittest.TestCase):
         torch.testing.assert_close(kv_pool, before_kv, rtol=0, atol=0)
         torch.testing.assert_close(state_pool, before_state, rtol=0, atol=0)
 
+    def test_ragged_prefix_pads_validated_pages_without_building_write_slots(self):
+        layout = build_aligned_prefill_write_layout(
+            [129, 3, 257],
+            [128, 0, 256],
+            page_size=128,
+            ratio=4,
+            ring_entries=8,
+            device=torch.device("cpu"),
+        )
+        plan = AlignedPrefillWritePlan(
+            layout,
+            state_blocks=torch.tensor([1, 2, 3, 4, 5, 6], dtype=torch.int32),
+            kv_blocks=torch.tensor([7, 8, 9], dtype=torch.int32),
+        )
+
+        kv, state = plan.padded_block_tables()
+
+        self.assertEqual(kv.tolist(), [[7, 0, 0], [0, 0, 0], [8, 9, 0]])
+        self.assertEqual(state.tolist(), [[1, 2, 0], [3, 0, 0], [4, 5, 6]])
+        self.assertNotIn("write_indices", vars(layout))
+
     def test_vectorized_prewrite_errors_preserve_both_pools(self):
         raw = torch.randn(8, self.D, dtype=torch.bfloat16)
         kv_pool, state_pool = self._pools()

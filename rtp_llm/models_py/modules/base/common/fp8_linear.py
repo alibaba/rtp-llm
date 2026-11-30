@@ -49,59 +49,46 @@ class Fp8Linear(nn.Module):
 
     def forward_silu_and_mul(self, gate_up):
         """Consume a gated projection with fused activation and FP8 quantization."""
-        if (
-            self.compute_weight is None
+        if not (
+            self.use_scaled_mm
             and gate_up.ndim == 2
-            and (
-                (
-                    self.role in ("PREFILL", "PDFUSION")
-                    and 4093 <= gate_up.shape[0] <= 16384
-                )
-                or (
-                    self.role in ("DECODE", "PDFUSION")
-                    and gate_up.shape[0] in (20, 24, 28, 32)
-                    and self.weight.shape[1] == 640
-                )
-            )
             and gate_up.shape[1] == self.weight.shape[1] * 2
             and gate_up.is_cuda
             and torch.version.hip is None
+        ):
+            return None
+        rows, width = gate_up.shape[0], self.weight.shape[1]
+        if self.role in ("DECODE", "PDFUSION") and (
+            (width in (80, 160, 320) and 1 <= rows <= 64)
+            or (width == 640 and rows in (2, 4, 8, 12, 16))
+        ):
+            from rtp_llm.models_py.triton_kernels.common.fp8_small_quant import (
+                try_silu_mul_fp8_quant,
+            )
+
+            padded = torch.empty(
+                ((rows + 15) // 16 * 16, width),
+                device=gate_up.device,
+                dtype=torch.float8_e4m3fn,
+            )
+            result = try_silu_mul_fp8_quant(gate_up, output=padded)
+        elif (self.role in ("PREFILL", "PDFUSION") and 4093 <= rows <= 49152) or (
+            self.role in ("DECODE", "PDFUSION")
+            and width == 640
+            and rows in (20, 24, 28, 32, 64)
         ):
             from rtp_llm.models_py.triton_kernels.common.silu_fp8_quant import (
                 try_silu_mul_quant,
             )
 
             result = try_silu_mul_quant(gate_up)
-            if result is not None:
-                return self._run_quantized(
-                    *result, gate_up.shape[:-1], gate_up.shape[0]
-                ).to(gate_up.dtype)
-        if not (
-            self.compute_weight is None
-            and self.role in ("DECODE", "PDFUSION")
-            and gate_up.ndim == 2
-            and gate_up.shape[0] in (4, 8, 12, 16)
-            and gate_up.shape[1] == 1280
-            and self.weight.shape[1] == 640
-            and gate_up.dtype == torch.bfloat16
-            and gate_up.is_cuda
-            and gate_up.is_contiguous()
-        ):
+        else:
             return None
-        from rtp_llm.models_py.triton_kernels.common.fp8_small_quant import (
-            try_silu_mul_fp8_quant,
-        )
-
-        rows, width = gate_up.shape[0], self.weight.shape[1]
-        padded = torch.empty(
-            ((rows + 15) // 16 * 16, width),
-            device=gate_up.device,
-            dtype=torch.float8_e4m3fn,
-        )
-        result = try_silu_mul_fp8_quant(gate_up, output=padded)
-        if result is None:
-            return None
-        return self._run_quantized(*result, gate_up.shape[:-1], rows).to(gate_up.dtype)
+        if result is not None:
+            return self._run_quantized(*result, gate_up.shape[:-1], rows).to(
+                gate_up.dtype
+            )
+        return None
 
     def forward(self, x, *, input_scale=None):
         if self.compute_weight is not None:

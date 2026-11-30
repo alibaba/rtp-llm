@@ -151,7 +151,11 @@ def try_select_qsa_tokens(
         and scores.dtype == torch.float32
         and scores.ndim == 2
         and 0 < scores.shape[0] <= 32768
-        and 0 < scores.shape[1] <= 16384
+        and scores.shape[1] > 0
+        # The 16K limit applies to the single-tile mask kernel. Wide paged
+        # logits are already masked, so native TopK can feed the same fused
+        # token expansion at any graph width.
+        and (scores.shape[1] <= 16384 or (scores_are_masked and scores.is_contiguous()))
         and scores.stride(0) > 0
         and scores.stride(1) > 0
         and lengths.shape == (scores.shape[0],)

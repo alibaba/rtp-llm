@@ -60,10 +60,12 @@ def is_supported(gate_up, output=None):
         and gate_up.is_contiguous()
         and not gate_up.requires_grad
         and (
-            4093 <= gate_up.shape[0] <= 16384
-            or (gate_up.shape[0] in (20, 24, 28, 32) and gate_up.shape[1] == 1280)
+            4093 <= gate_up.shape[0] <= 49152
+            or (gate_up.shape[0] in (20, 24, 28, 32, 64) and gate_up.shape[1] == 1280)
         )
-        and gate_up.shape[1] in (640, 1280)
+        and gate_up.shape[1] in (160, 320, 640, 1280)
+        # Wider long-prefill tensors are faster with the native quantizer.
+        and gate_up.numel() <= 16384 * 1280
         and torch.cuda.get_device_capability(gate_up.device) == (12, 0)
     ):
         return False

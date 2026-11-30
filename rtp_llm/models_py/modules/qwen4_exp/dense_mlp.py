@@ -9,12 +9,14 @@ from rtp_llm.ops import ActivationType
 
 
 class Qwen4DenseMLP(DenseMLP):
-    def forward(self, x: torch.Tensor, skip_allreduce: bool = False) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, skip_allreduce: bool = False, *, gate_up=None
+    ) -> torch.Tensor:
         fused_down = None
         if not self.is_gated and self.activation_type == ActivationType.Gelu:
             activated = self.up_proj.forward_with_bias_gelu(x)
         else:
-            up = self.up_proj(x)
+            up = self.up_proj(x) if gate_up is None else gate_up
             if self.is_gated and type(self.act_fn) is FusedSiluAndMul:
                 from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
 

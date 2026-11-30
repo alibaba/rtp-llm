@@ -75,6 +75,7 @@ class IncrementalPrefillInputs:
     requests: Sequence[PrefillRequest]
     selected_indices: torch.Tensor
     prefixes_device: torch.Tensor
+    visible_lengths: torch.Tensor
     cu_seqlens: Optional[torch.Tensor] = None
 
     @property

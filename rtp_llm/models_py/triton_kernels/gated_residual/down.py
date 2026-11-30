@@ -77,12 +77,17 @@ def _separate_down_inject_epilogue(
     HAS_INJECT: tl.constexpr,
     BLOCK: tl.constexpr,
     I_STRIDE: tl.constexpr,
+    RowMax=None,
 ):
     row = tl.program_id(0)
     col = tl.arange(0, BLOCK)
     d = tl.load(Down + row * RANK + col, col < RANK, other=0).to(tl.float32)
     scaled = (d / 4.0).to(tl.bfloat16).to(tl.float32)
-    tl.store(Mix + row * RANK + col, scaled * tl.sigmoid(scaled), col < RANK)
+    activated = (scaled * tl.sigmoid(scaled)).to(tl.bfloat16)
+    tl.store(Mix + row * RANK + col, activated, col < RANK)
+    if RowMax is not None:
+        absolute = tl.abs(activated.to(tl.float32))
+        tl.store(RowMax + row, tl.max(tl.where(absolute == absolute, absolute, 0.0), 0))
     if HAS_INJECT:
         i = tl.load(Inject + row * I_STRIDE + col, col < 4, other=0).to(tl.float32)
         z = (i / 4.0).to(tl.bfloat16).to(tl.float32)
@@ -90,7 +95,7 @@ def _separate_down_inject_epilogue(
         tl.store(Gate + row * 4 + col, gate, col < 4)
 
 
-def separate_down_inject_epilogue(down, injection=None):
+def separate_down_inject_epilogue(down, injection=None, *, row_max=None):
     """Fuse only elementwise work; retain independent FP8/BF16 GEMMs/scales."""
     if not (
         down.is_cuda
@@ -117,13 +122,20 @@ def separate_down_inject_epilogue(down, injection=None):
         )
     ):
         return None
+    rows = down.numel() // 320
+    if row_max is not None and not (
+        row_max.shape == (rows,)
+        and row_max.device == down.device
+        and row_max.dtype == torch.float32
+        and row_max.is_contiguous()
+    ):
+        return None
     mix = torch.empty_like(down)
     gate = (
         torch.empty(injection.shape, device=injection.device, dtype=injection.dtype)
         if injection is not None
         else None
     )
-    rows = down.numel() // 320
     if rows:
         _separate_down_inject_epilogue[(rows,)](
             down,
@@ -134,6 +146,7 @@ def separate_down_inject_epilogue(down, injection=None):
             HAS_INJECT=injection is not None,
             BLOCK=512,
             I_STRIDE=injection.stride(-2) if injection is not None else 4,
+            RowMax=row_max,
             enable_fp_fusion=False,
         )
     return mix, gate

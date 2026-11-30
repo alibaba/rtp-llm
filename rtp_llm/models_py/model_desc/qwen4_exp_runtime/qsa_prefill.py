@@ -24,7 +24,6 @@ from rtp_llm.models_py.modules.qwen4_exp.qsa.indexer_compressor import (
 
 from .qsa_cache_views import _block_table, _same_tensor_metadata, _typed_2d_pool
 from .qsa_selection import select_qsa_paged_tokens
-from .step_metadata import cached_step_value, tensor_signature
 
 
 def write_prefill_indexer_cache(
@@ -628,7 +627,6 @@ def _incremental_prefill_selection(
         self._side_cache_undo = undo
     elif (
         not draft
-        and not draft_prefix_reuse
         and (undo := _try_prefix_prefill_write(self, plan, raw_keys, indexer))
         is not None
     ):
@@ -758,28 +756,22 @@ def _try_prefix_prefill_write(context, plan, raw_keys, indexer):
         write_prefix_prefill,
     )
 
-    inputs = context.main_inputs
-    cu = inputs.cu_seqlens_device
-    pool_sizes = (plan.state_pool.shape[0], plan.kv_pool.shape[0])
-    tables = cached_step_value(
-        context,
-        (
-            "prefix_prefill_write_tables",
-            tensor_signature(inputs.prefix_lengths),
-            tensor_signature(cu),
-            tensor_signature(plan.kv_table),
-            tensor_signature(plan.state_table),
-            tuple(plan.lengths),
-            pool_sizes,
-        ),
-        lambda: prepare_prefix_write_tables(
-            cu, plan.lengths, plan.prefixes, plan.kv_table, plan.state_table, pool_sizes
-        ),
-    )
-    if tables is None:
+    cu = context.main_inputs.cu_seqlens_device
+    if plan.aligned_write is not None:
+        tables = plan.aligned_write.padded_block_tables()
+    elif context.is_mtp_draft:
+        tables = prepare_prefix_write_tables(
+            cu,
+            plan.lengths,
+            plan.prefixes,
+            plan.kv_table,
+            plan.state_table,
+            (plan.state_pool.shape[0], plan.kv_pool.shape[0]),
+        )
+        if tables is None:
+            return None
+    else:
         return None
-    if context._side_cache_undo is not None:
-        raise RuntimeError("qwen4_exp QSA side-cache transaction is already active")
     return write_prefix_prefill(
         raw_keys,
         cu,
@@ -794,8 +786,33 @@ def _try_prefix_prefill_write(context, plan, raw_keys, indexer):
     )
 
 
+def _prefix_score_windows(lengths, chunk_rows):
+    # A rectangular batch already has request-relative score columns. Group
+    # whole requests only when they fit both the workspace and the same
+    # large-row TopK dispatch (33..8192 rows). Ragged requests stay packed.
+    length = lengths[0]
+    if length > 32 and len(lengths) > 1 and all(n == length for n in lengths):
+        requests = min(chunk_rows, 8192) // length
+        if requests >= 2:
+            for first in range(0, len(lengths), requests):
+                end = min(first + requests, len(lengths))
+                yield slice(first, end), slice(0, length), slice(
+                    first * length, end * length
+                )
+            return
+
+    offset = 0
+    for request, length in enumerate(lengths):
+        for start in range(0, length, chunk_rows):
+            end = min(start + chunk_rows, length)
+            yield slice(request, request + 1), slice(start, end), slice(
+                offset + start, offset + end
+            )
+        offset += length
+
+
 def _select_prefix_prefill_chunks(q, weights, plan):
-    """Bound score storage without padding the batch to its longest request."""
+    """Score packed suffixes against their own page tables within the logits budget."""
     from rtp_llm.models_py.kernels.cuda.qsa.indexer_paged_score import (
         qsa_paged_indexer_score,
     )
@@ -804,48 +821,42 @@ def _select_prefix_prefill_chunks(q, weights, plan):
     chunk_rows = max(1, _MAX_SCORE_WORKSPACE_BYTES // max(1, columns * 4))
     # Preserve the MMA producer used by a long batch even for a short tail.
     minimum_rows = min(16, chunk_rows) if max(plan.lengths) >= 16 else 1
-    output = torch.empty(
-        (q.shape[0], int(plan.token_budget) + int(plan.ratio) - 1),
-        dtype=torch.int32,
-        device=q.device,
-    )
-    offset = 0
-    for request, length in enumerate(plan.lengths):
-        table = plan.kv_table[request : request + 1]
-        for start in range(0, length, chunk_rows):
-            end = min(start + chunk_rows, length)
-            rows = end - start
-            queries = q[offset + start : offset + end]
-            row_weights = weights[offset + start : offset + end]
-            contexts = plan.compressed_lengths[request : request + 1, start:end]
-            if rows < minimum_rows:
-                padding = minimum_rows - rows
-                queries = torch.cat((queries, queries[-1:].expand(padding, -1, -1)))
-                row_weights = torch.cat(
-                    (row_weights, row_weights[-1:].expand(padding, -1))
-                )
-                contexts = torch.cat(
-                    (contexts, contexts.new_zeros((1, padding))), dim=1
-                )
-            logits = qsa_paged_indexer_score(
-                queries.unsqueeze(0),
-                row_weights,
-                plan.kv_pool.flatten(0, 1),
-                table,
-                contexts.contiguous(),
-                block_size=int(plan.kv_entries_per_block),
-                max_ctx_len=columns,
-                validate_block_table=False,
-            )
-            selected = select_qsa_paged_tokens(
-                logits[:rows],
-                plan.visible_lengths[request, start:end].to(torch.int32),
-                compress_ratio=int(plan.ratio),
-                token_budget=int(plan.token_budget),
-                validate_lengths=False,
-                scores_are_masked=True,
-            )
-            output[offset + start : offset + end].copy_(selected)
-            del logits, selected
-        offset += length
+    output = None
+    width = int(plan.token_budget) + int(plan.ratio) - 1
+    for requests, local, packed in _prefix_score_windows(plan.lengths, chunk_rows):
+        queries = q[packed]
+        row_weights = weights[packed]
+        contexts = plan.compressed_lengths[requests, local]
+        batch, rows = contexts.shape
+        live_rows = queries.shape[0]
+        if rows < minimum_rows:
+            # A short tail is always from a single request.
+            padding = minimum_rows - rows
+            queries = torch.cat((queries, queries[-1:].expand(padding, -1, -1)))
+            row_weights = torch.cat((row_weights, row_weights[-1:].expand(padding, -1)))
+            contexts = torch.cat((contexts, contexts.new_zeros((1, padding))), dim=1)
+        logits = qsa_paged_indexer_score(
+            queries.reshape(batch, -1, *q.shape[1:]),
+            row_weights,
+            plan.kv_pool.flatten(0, 1),
+            plan.kv_table[requests],
+            contexts.contiguous(),
+            block_size=int(plan.kv_entries_per_block),
+            max_ctx_len=columns,
+            validate_block_table=False,
+        )
+        selected = select_qsa_paged_tokens(
+            logits[:live_rows],
+            plan.visible_lengths[requests, local].reshape(-1).to(torch.int32),
+            compress_ratio=int(plan.ratio),
+            token_budget=int(plan.token_budget),
+            validate_lengths=False,
+            scores_are_masked=True,
+        )
+        if live_rows == q.shape[0]:
+            return selected
+        if output is None:
+            output = q.new_empty((q.shape[0], width), dtype=torch.int32)
+        output[packed].copy_(selected)
+        del logits, selected
     return output
