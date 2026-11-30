@@ -348,6 +348,14 @@ class DefaultOptimizationsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "fused residual norm failed"):
                 norm.forward_with_residual(value, residual)
 
+    def test_executor_isolation_defaults_off(self):
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_vision import (
+            _executor_isolation_enabled,
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(_executor_isolation_enabled())
+
     def test_attention_defaults_to_fa4_without_environment(self):
         with patch.dict(os.environ, {}, clear=True):
             model = DeepSeekV41VisionEmbedding(tiny_config(), device="cpu").eval()
