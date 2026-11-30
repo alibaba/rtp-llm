@@ -2048,7 +2048,9 @@ class PPUMoE:
         cached = self._processed.get(key)
         if cached is not None:
             return cached
-        if layer_id in self._eplb_layers:
+        if layer_id in self._eplb_layers and (
+            self.gc_decode is None or layer_id in self._eplb_inventory
+        ):
             raise RuntimeError("live EPLB must reuse its bound preprocessed executor tensors")
         w13_w, w13_s, w2_w, w2_s = self._layer_weights(layer_id)
         w13_u = _packed_weight_uint8(w13_w)

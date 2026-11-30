@@ -169,7 +169,20 @@ def _configure_sail_dynamic(layer):
 
 
 def bind_layer(engine, layer_id, mapping, counts, *, raw_tensors=()):
-    """Freeze raw AND processed consumers before RuntimeExpertBalancer/Graph."""
+    """Bind slot maps and prepare movable weights for the online EPLB path."""
+    if getattr(engine, "gc_decode", None) is not None:
+        if os.environ.get("EPLB_MODE", "NONE").upper() != "NONE":
+            raise ValueError("PPU GC MoE decode requires fixed expert placement")
+        # GCMOE already packed each slot. Static routing can borrow the raw
+        # tensors without preparing a second backend's weights for migration.
+        layer = EplbLayer(
+            layer_id, mapping, counts, engine._weights[layer_id],
+            ep_rank=engine.ep_rank, replica_offset=engine.ep_rank,
+        )
+        _configure_layer_routing(engine, layer)
+        engine._eplb_layers[layer_id] = layer
+        return layer
+
     processed = engine._processed_weights(layer_id, mapping.device)
     # W4A8 preprocessing may choose a projection-wide exponent compensation.
     # The scalar GEMM ABI cannot express heterogeneous compensation after a
@@ -214,6 +227,14 @@ def bind_layer(engine, layer_id, mapping, counts, *, raw_tensors=()):
         layer_id, mapping, counts, unique,
         ep_rank=engine.ep_rank, replica_offset=engine.ep_rank,
     )
+    _configure_layer_routing(engine, layer)
+    engine._eplb_inventory[layer_id] = tuple(inventory)
+    engine._eplb_invariants[layer_id] = invariants
+    engine._eplb_layers[layer_id] = layer
+    return layer
+
+
+def _configure_layer_routing(engine, layer):
     if (layer.num_logical_experts, layer.num_physical_experts) != (
         engine.num_routed_experts, engine.num_physical_experts,
     ):
@@ -224,7 +245,3 @@ def bind_layer(engine, layer_id, mapping, counts, *, raw_tensors=()):
                 or engine.backend != "megamoe"):
             raise ValueError("Sail dynamic replica benchmark requires static MegaMoE placement")
         _configure_sail_dynamic(layer)
-    engine._eplb_inventory[layer_id] = tuple(inventory)
-    engine._eplb_invariants[layer_id] = invariants
-    engine._eplb_layers[layer_id] = layer
-    return layer

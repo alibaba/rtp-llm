@@ -736,8 +736,6 @@ class PPUSharedMoE(nn.Module):
             ops.bind_expert_weights(layer_id, *views.routed(layer_id))
             mapping, counts = views.eplb_maps(layer_id)
             if mapping is not None:
-                if gc_decode is not None:
-                    raise ValueError("PPU GC MoE decode requires fixed expert placement")
                 from rtp_llm.models_py.modules.dsv41.ppu.eplb import bind_layer
 
                 self.eplb_layer = bind_layer(
