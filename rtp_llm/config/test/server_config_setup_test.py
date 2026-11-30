@@ -419,6 +419,9 @@ class GenerateConfigTest(TestCase):
             "DISK_TO_DEVICE_TIMEOUT_MS": "12345",
             "HOST_TO_DISK_TIMEOUT_MS": "45000",
             "DISK_CACHE_STAGING_BLOCK_COUNT": "8",
+            "DISK_CACHE_LINEAR_STAGING_BLOCK_COUNT": "11",
+            "DISK_CACHE_SWA_STAGING_BLOCK_COUNT": "7",
+            "DISK_CACHE_FULL_STAGING_BLOCK_COUNT": "3",
             "ENABLE_MEMORY_CACHE": "1",
             "MEMORY_CACHE_SIZE_MB": "2048",
             "DEVICE_HOST_TIMEOUT_MS": "6789",
@@ -451,6 +454,9 @@ class GenerateConfigTest(TestCase):
         self.assertEqual(config.disk_to_device_timeout_ms, 12345)
         self.assertEqual(config.host_to_disk_timeout_ms, 45000)
         self.assertEqual(config.disk_cache_staging_block_count, 8)
+        self.assertEqual(config.disk_cache_linear_staging_block_count, 11)
+        self.assertEqual(config.disk_cache_swa_staging_block_count, 7)
+        self.assertEqual(config.disk_cache_full_staging_block_count, 3)
         self.assertTrue(config.enable_memory_cache)
         self.assertEqual(config.memory_cache_size_mb, 2048)
         self.assertEqual(config.device_host_timeout_ms, 6789)
@@ -483,6 +489,9 @@ class GenerateConfigTest(TestCase):
         self.assertFalse(config.enable_memory_cache)
         self.assertEqual(config.memory_cache_max_descriptors_per_transfer_batch, 32)
         self.assertEqual(config.disk_cache_staging_block_count, 128)
+        self.assertIsNone(config.disk_cache_linear_staging_block_count)
+        self.assertIsNone(config.disk_cache_swa_staging_block_count)
+        self.assertIsNone(config.disk_cache_full_staging_block_count)
         self.assertEqual(config.device_eviction_policy, "lru")
         self.assertEqual(config.memory_eviction_policy, "lru")
         self.assertEqual(config.disk_eviction_policy, "lru")
@@ -744,8 +753,8 @@ class GenerateConfigTest(TestCase):
         config.block_tree_disk_evict_high_watermark_ratio = 0.83
 
         state = config.__getstate__()
-        self.assertEqual(len(state), 83)
-        self.assertEqual(state[:2], ("KVCacheConfig", 28))
+        self.assertEqual(len(state), 86)
+        self.assertEqual(state[:2], ("KVCacheConfig", 29))
 
         restored = pickle.loads(pickle.dumps(config))
         self.assertEqual(restored.disk_cache_staging_block_count, 8)
