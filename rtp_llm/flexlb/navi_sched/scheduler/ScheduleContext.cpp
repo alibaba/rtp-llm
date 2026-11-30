@@ -9,6 +9,7 @@
 #include "aios/navi_sched/resource/NonLinearPrefillModelR.h"
 #include "autil/HashUtil.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace navi_sched {
@@ -470,6 +471,8 @@ bool NaviSchedScheduleContext::prepare()
     _coldStartRoutingStats = {};
     _prepared = false;
     _resultPrepared = false;
+    _resultPreparation.reset();
+    _resultMatchedBlockCounts.clear();
     if (_requests.empty()) {
         return false;
     }
@@ -1394,6 +1397,16 @@ bool NaviSchedScheduleContext::getReplayMatch(size_t storageRequestIndex,
 
 bool NaviSchedScheduleContext::prepareResult(int64_t queuePredictionTimeUs)
 {
+    if (_resultPrepared) return true;
+    if (!beginResultPreparation(queuePredictionTimeUs)) return false;
+    for (size_t node = 0; node < nodeCount(); ++node) {
+        if (!prepareResultNode(node)) return false;
+    }
+    return completeResultPreparation();
+}
+
+bool NaviSchedScheduleContext::beginResultPreparation(int64_t queuePredictionTimeUs)
+{
     // The Master reserves this round after the first result preparation.  Reusing
     // that result prevents the response from matching its own reservation.
     if (_resultPrepared) {
@@ -1405,21 +1418,22 @@ bool NaviSchedScheduleContext::prepareResult(int64_t queuePredictionTimeUs)
     if (_decisions.size() != requestSize || _selectedNodeIndexes.size() != requestSize) {
         return false;
     }
-    struct NodeBatchState {
-        size_t requestCount = 0;
-        uint64_t batchHash = 0;
-        int64_t batchId = 0;
-        std::vector<size_t> requestIndexes;
-        double predictedQueueLatencyMs = 0.0;
-        double predictedExecutionLatencyMs = 0.0;
-        NaviSchedLatencyPredictionConstPtr latencyPrediction;
-    };
-    std::vector<NodeBatchState> nodeBatchStates(nodeSize);
+    _resultPreparation = std::make_shared<ResultPreparation>();
+    auto &nodeBatchStates = _resultPreparation->nodes;
+    nodeBatchStates.resize(nodeSize);
+    auto &matchedBlockCounts = _resultPreparation->matchedBlockCounts;
+    matchedBlockCounts.resize(requestSize);
     std::vector<size_t> selectedRequestCounts(nodeSize, 0);
-    std::vector<int64_t> matchedBlockCounts(requestSize, 0);
     for (size_t requestIndex = 0; requestIndex < requestSize; ++requestIndex) {
+        auto &decision = _decisions[requestIndex];
+        decision.requestId = _requests[requestIndex].request.requestId;
+        decision.scheduleId = _scheduleId;
+        decision.scheduleLoss = _scheduleLoss;
+        decision.scheduleLatencyUs = _scheduleLatencyUs;
+        decision.scheduleTimeUs = _scheduleTimeUs;
         auto nodeIndex = _selectedNodeIndexes[requestIndex];
         if (INVALID_NODE_INDEX == nodeIndex) {
+            if (decision.reason.empty()) decision.reason = "not_scheduled";
             continue;
         }
         if (nodeIndex >= nodeSize) {
@@ -1451,66 +1465,75 @@ bool NaviSchedScheduleContext::prepareResult(int64_t queuePredictionTimeUs)
         autil::HashUtil::combineHash(batchState.batchHash,
                                      _requests[requestIndex].request.requestId);
     }
-    for (size_t nodeIndex = 0; nodeIndex < nodeSize; ++nodeIndex) {
-        auto &batchState = nodeBatchStates[nodeIndex];
-        if (batchState.requestIndexes.empty()) {
-            continue;
-        }
-        const auto cacheCounts = getCacheHitBlockCountsSnapshot(nodeIndex);
-        if (!cacheCounts) {
-            return false;
-        }
-        for (const auto requestIndex : batchState.requestIndexes) {
-            matchedBlockCounts[requestIndex] = getCacheHitBlockCount(*cacheCounts, requestIndex);
-        }
-        size_t hitMembers = 0, lookupMembers = 0;
-        for (const auto requestIndex : batchState.requestIndexes) {
-            hitMembers += getCacheHitBlockCount(*cacheCounts, requestIndex) > 0;
-            lookupMembers += _scheduleNodes[nodeIndex].hasQueueLookupOpportunity(
-                _requests[requestIndex].request.promptTokenCount);
-        }
-        batchState.predictedQueueLatencyMs =
-            _scheduleNodes[nodeIndex].getEstimatedQueueWaitMsAt(
-                _queuePredictionTimeUs, hitMembers, batchState.requestIndexes.size(),
-                lookupMembers);
-        auto latencyPrediction = std::make_shared<NaviSchedLatencyPrediction>();
-        batchState.predictedExecutionLatencyMs = estimateBatchExecutionLatencyMs(
-            nodeIndex, batchState.requestIndexes, latencyPrediction.get(), &matchedBlockCounts);
-        if (NonLinearPrefillModelR::usesGeometryForVersion(
-                _scheduleNodes[nodeIndex].getLatencyBinaryVersion()) &&
-            !std::isfinite(batchState.predictedExecutionLatencyMs)) {
-            return false;
-        }
-        latencyPrediction->fixedLatencyMs += batchState.predictedQueueLatencyMs;
-        if (latencyPrediction->valid()) {
-            batchState.latencyPrediction = std::move(latencyPrediction);
+    return true;
+}
+
+bool NaviSchedScheduleContext::prepareResultNode(size_t nodeIndex, bool reuseAssignedCache)
+{
+    if (!_resultPreparation || nodeIndex >= nodeCount()) return false;
+    auto &nodeBatchStates = _resultPreparation->nodes;
+    auto &matchedBlockCounts = _resultPreparation->matchedBlockCounts;
+    auto &batchState = nodeBatchStates[nodeIndex];
+    if (batchState.requestIndexes.empty()) {
+        return true;
+    }
+    const auto &node = _scheduleNodes[nodeIndex];
+    std::vector<int64_t> assignedCounts;
+    bool matchedAssigned = false;
+    if (reuseAssignedCache && !_scheduleViewActive && !_replay &&
+        _replayMatchRequestIndexes.empty() && !node._peerCacheSuffixLookup &&
+        !std::atomic_load(&node._matchedBlockCounts) &&
+        !NonLinearPrefillModelR::usesGeometryForVersion(node.getLatencyBinaryVersion())) {
+        const auto blockSize = _requests[batchState.requestIndexes.front()].request.blockSize;
+        const bool uniform = blockSize > 0 && std::all_of(
+            batchState.requestIndexes.begin(), batchState.requestIndexes.end(),
+            [&](size_t index) { return _requests[index].request.blockSize == blockSize; });
+        if (uniform) {
+            std::vector<NaviSchedScheduleItem> assigned;
+            assigned.reserve(batchState.requestIndexes.size());
+            for (auto index : batchState.requestIndexes) assigned.push_back(_requests[index]);
+            assignedCounts.resize(assigned.size());
+            matchedAssigned = node._node->tryMatchAssignedCacheBatch(
+                assigned, blockSize, assignedCounts.data());
         }
     }
-    for (size_t requestIndex = 0; requestIndex < requestSize; ++requestIndex) {
+    const auto cacheCounts = matchedAssigned ? nullptr : getCacheHitBlockCountsSnapshot(nodeIndex);
+    if (!matchedAssigned && !cacheCounts) return false;
+    size_t hitMembers = 0, lookupMembers = 0;
+    for (size_t i = 0; i < batchState.requestIndexes.size(); ++i) {
+        const auto requestIndex = batchState.requestIndexes[i];
+        const auto count = matchedAssigned ? assignedCounts[i]
+                                          : getCacheHitBlockCount(*cacheCounts, requestIndex);
+        matchedBlockCounts[requestIndex] = count;
+        hitMembers += count > 0;
+        lookupMembers += node.hasQueueLookupOpportunity(
+            _requests[requestIndex].request.promptTokenCount);
+    }
+    batchState.predictedQueueLatencyMs =
+        _scheduleNodes[nodeIndex].getEstimatedQueueWaitMsAt(
+            _queuePredictionTimeUs, hitMembers, batchState.requestIndexes.size(),
+            lookupMembers);
+    auto latencyPrediction = std::make_shared<NaviSchedLatencyPrediction>();
+    batchState.predictedExecutionLatencyMs = estimateBatchExecutionLatencyMs(
+        nodeIndex, batchState.requestIndexes, latencyPrediction.get(), &matchedBlockCounts);
+    if (NonLinearPrefillModelR::usesGeometryForVersion(
+            _scheduleNodes[nodeIndex].getLatencyBinaryVersion()) &&
+        !std::isfinite(batchState.predictedExecutionLatencyMs)) {
+        return false;
+    }
+    latencyPrediction->fixedLatencyMs += batchState.predictedQueueLatencyMs;
+    if (latencyPrediction->valid()) {
+        batchState.latencyPrediction = std::move(latencyPrediction);
+    }
+    const auto &info = node._info;
+    if (!info) return false;
+    batchState.batchId = makeBatchId(batchState.batchHash);
+    // Complete node batches own disjoint decision slots, including their strings.
+    for (const auto requestIndex : batchState.requestIndexes) {
         auto &decision = _decisions[requestIndex];
-        decision.requestId = _requests[requestIndex].request.requestId;
-        decision.scheduleId = _scheduleId;
-        decision.scheduleLoss = _scheduleLoss;
-        decision.scheduleLatencyUs = _scheduleLatencyUs;
-        decision.scheduleTimeUs = _scheduleTimeUs;
-        auto nodeIndex = _selectedNodeIndexes[requestIndex];
-        if (INVALID_NODE_INDEX == nodeIndex) {
-            if (decision.reason.empty()) {
-                decision.reason = "not_scheduled";
-            }
-            continue;
-        }
-        const auto &node = _scheduleNodes[nodeIndex]._info;
-        if (!node) {
-            return false;
-        }
-        decision.target.bizName = node->bizName;
-        decision.target.address = node->serverAddress;
-        decision.target.agentAddress = node->collectorAddress;
-        auto &batchState = nodeBatchStates[nodeIndex];
-        if (0 == batchState.batchId) {
-            batchState.batchId = makeBatchId(batchState.batchHash);
-        }
+        decision.target.bizName = info->bizName;
+        decision.target.address = info->serverAddress;
+        decision.target.agentAddress = info->collectorAddress;
         decision.batchId = batchState.batchId;
         decision.expectedBatchSize = batchState.requestCount;
         decision.predictedCacheHitTokenCount =
@@ -1519,7 +1542,21 @@ bool NaviSchedScheduleContext::prepareResult(int64_t queuePredictionTimeUs)
         decision.predictedExecutionLatencyMs = batchState.predictedExecutionLatencyMs;
         decision.latencyPrediction = batchState.latencyPrediction;
     }
+    batchState.prepared = true;
+    return true;
+}
+
+bool NaviSchedScheduleContext::completeResultPreparation()
+{
+    if (_resultPrepared) return true;
+    if (!_resultPreparation) return false;
+    for (const auto &node : _resultPreparation->nodes) {
+        if (!node.requestIndexes.empty() && !node.prepared) return false;
+    }
+    auto &matchedBlockCounts = _resultPreparation->matchedBlockCounts;
+    _resultMatchedBlockCounts = std::move(matchedBlockCounts);
     _resultPrepared = true;
+    _resultPreparation.reset();
     return true;
 }
 

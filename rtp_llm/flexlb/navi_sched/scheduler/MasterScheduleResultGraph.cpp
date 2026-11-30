@@ -29,7 +29,8 @@ void MasterScheduleResultState::partition(size_t workerCount)
     c.clearScheduleView();
     c._dispatchHandles.assign(c.requestCount(), MasterDispatchHandle());
     c._responseDeliveryFailedIndexes.clear();
-    _nodeRequests.resize(c.nodeCount());
+    _nodeRequests.assign(c.nodeCount(), {});
+    workers.clear();
     for (size_t index = 0; index < c.requestCount(); ++index) {
         const auto node = c._selectedNodeIndexes[index];
         if (node < _nodeRequests.size()) {
@@ -68,6 +69,24 @@ void MasterScheduleResultState::partition(size_t workerCount)
     }
     reserveDispatchUs = autil::TimeUtility::monotonicTimeUs();
     c._resultPartitionUs = reserveDispatchUs - begin;
+}
+
+// Each node owns distinct predictions and matched-count entries. No worker
+// changes vector sizes or publishes the prepared flag before the barrier.
+void MasterScheduleResultState::prepareWorker(size_t workerIndex, bool reuseAssignedCache)
+{
+    auto &worker = workers[workerIndex];
+    if (context->_resultPrepared) return;
+    const auto beginUs = autil::TimeUtility::monotonicTimeUs();
+    const auto cpuUs = autil::TimeUtility::cpuThreadTimeUs();
+    for (auto node : worker.nodes) {
+        if (!context->prepareResultNode(node, reuseAssignedCache)) {
+            worker.success = false;
+            break;
+        }
+    }
+    worker.prepareUs = autil::TimeUtility::monotonicTimeUs() - beginUs;
+    worker.prepareCpuUs = autil::TimeUtility::cpuThreadTimeUs() - cpuUs;
 }
 
 void MasterScheduleResultState::reserveWorker(size_t workerIndex, MasterStateR &masterState)
@@ -223,7 +242,7 @@ navi::ErrorCode MasterScheduleResultPrepareKernel::compute(navi::KernelComputeCo
                 NAVI_KERNEL_LOG(WARN, "finish serial master schedule result failed");
             }
             state->serialFinished = true;
-        } else if (!prepareContext(*context, state->beginUs)) {
+        } else if (!context->beginResultPreparation(autil::TimeUtility::currentTime())) {
             reportResultTiming(*context, state->beginUs);
             state->serialFinished = true;
         } else {
@@ -252,7 +271,7 @@ bool MasterScheduleResultWorkerKernel::config(navi::KernelConfigContext &ctx)
 {
     NAVI_JSONIZE(ctx, "worker_index", _workerIndex, _workerIndex);
     NAVI_JSONIZE(ctx, "phase", _phase, _phase);
-    return _phase >= 0 && _phase <= 2;
+    return _phase >= 0 && _phase <= 3;
 }
 
 navi::ErrorCode MasterScheduleResultWorkerKernel::compute(navi::KernelComputeContext &ctx)
@@ -269,7 +288,9 @@ navi::ErrorCode MasterScheduleResultWorkerKernel::compute(navi::KernelComputeCon
     }
     if (data && !data->state->serialFinished) {
         auto &state = *data->state;
-        if (_phase == 0) {
+        if (_phase == 3) {
+            state.prepareWorker(_workerIndex);
+        } else if (_phase == 0) {
             state.reserveWorker(_workerIndex, *_masterStateR);
         } else if (_phase == 1) {
             state.deliverWorker(_workerIndex);
@@ -301,7 +322,7 @@ bool MasterScheduleResultBarrierKernel::config(navi::KernelConfigContext &ctx)
 {
     NAVI_JSONIZE(ctx, "worker_count", _workerCount, _workerCount);
     NAVI_JSONIZE(ctx, "phase", _phase, _phase);
-    return _workerCount > 0 && (_phase == 1 || _phase == 2);
+    return _workerCount > 0 && (_phase == 0 || _phase == 1 || _phase == 2);
 }
 
 navi::ErrorCode MasterScheduleResultBarrierKernel::compute(navi::KernelComputeContext &ctx)
@@ -326,7 +347,35 @@ navi::ErrorCode MasterScheduleResultBarrierKernel::compute(navi::KernelComputeCo
     size_t activeWorkers = 0;
     if (output && !output->state->serialFinished) {
         auto &state = *output->state;
-        if (_phase == 1) {
+        if (_phase == 0) {
+            int64_t maxWorkerUs = 0, totalCpuUs = 0;
+            size_t maxRequests = 0, maxNodes = 0;
+            for (const auto &worker : state.workers) {
+                maxWorkerUs = std::max(maxWorkerUs, worker.prepareUs);
+                totalCpuUs += worker.prepareCpuUs;
+                maxRequests = std::max(maxRequests, worker.requests.size());
+                maxNodes = std::max(maxNodes, worker.nodes.size());
+            }
+            const auto preparationUs = autil::TimeUtility::monotonicTimeUs() - state.beginUs;
+            if (preparationUs >= 50'000 || state.getScheduleId() % 100 == 0) {
+                NAVI_KERNEL_LOG(INFO,
+                    "[navi-master-result-prepare-timing] schedule_id=%lu requests=%lu "
+                    "workers=%lu total_us=%ld worker_max_us=%ld worker_cpu_sum_us=%ld "
+                    "worker_max_nodes=%lu worker_max_requests=%lu",
+                    state.getScheduleId(), state.context->requestCount(), state.workers.size(),
+                    preparationUs, maxWorkerUs, totalCpuUs, maxNodes, maxRequests);
+            }
+            const bool success = std::all_of(state.workers.begin(), state.workers.end(),
+                [](const auto &worker) { return worker.success; });
+            if (!success || !state.context->completeResultPreparation() ||
+                !prepareContext(*state.context, state.beginUs)) {
+                reportResultTiming(*state.context, state.beginUs);
+                state.serialFinished = true;
+            } else {
+                state.partition(_workerCount);
+                activeWorkers = state.workers.size();
+            }
+        } else if (_phase == 1) {
             state.prepareDelivery(_workerCount);
             activeWorkers = state.deliveryWorkers.size();
         } else {

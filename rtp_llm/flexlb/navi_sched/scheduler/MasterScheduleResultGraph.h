@@ -14,6 +14,8 @@ public:
         std::vector<size_t> nodes;
         std::vector<size_t> requests;
         std::vector<size_t> failures;
+        int64_t prepareUs = 0;
+        int64_t prepareCpuUs = 0;
         int64_t reserveUs = 0;
         int64_t cleanupUs = 0;
         int64_t reserveBeginUs = 0;
@@ -32,6 +34,7 @@ public:
     explicit MasterScheduleResultState(NaviSchedScheduleContextPtr value);
     uint64_t getScheduleId() const { return context->_scheduleId; }
     void partition(size_t workerCount);
+    void prepareWorker(size_t workerIndex, bool reuseAssignedCache = true);
     void reserveWorker(size_t workerIndex, MasterStateR &masterState);
     void prepareDelivery(size_t workerCount);
     void deliverWorker(size_t workerIndex);
@@ -88,7 +91,7 @@ private:
     KERNEL_DEPEND_ON(MasterStateR, _masterStateR);
 };
 
-class MasterScheduleResultBarrierKernel : public navi::Kernel {
+class MasterScheduleResultBarrierKernel : public MasterScheduleResultKernel {
 public:
     static const std::string KERNEL_ID;
     bool isExpensive() const override { return false; }

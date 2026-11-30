@@ -97,6 +97,12 @@ public:
     }
 
 public:
+    // Implementations opt in only when a subset preserves the cache observation.
+    virtual bool tryMatchAssignedCacheBatch(const std::vector<NaviSchedScheduleItem> &,
+                                           int64_t, int64_t *) const
+    {
+        return false;
+    }
     virtual double getExecutionUtilization() const { return -1.0; }
     virtual double getExecutionBusyUtilization() const { return -1.0; }
     virtual NaviSchedNodeInfo getInfo() const = 0;

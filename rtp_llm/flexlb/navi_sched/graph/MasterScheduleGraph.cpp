@@ -137,17 +137,22 @@ std::unique_ptr<navi::GraphDef> MasterScheduleGraph::buildGraph(
     auto resultPrepare = builder.node("navi_sched_master_schedule_result_prepare")
         .kernel(MasterScheduleResultPrepareKernel::KERNEL_ID)
         .jsonAttrs("{\"worker_count\":" + std::to_string(workerCount) + "}");
+    auto preparationBarrier = builder.node("navi_sched_master_schedule_preparation_barrier")
+        .kernel(MasterScheduleResultBarrierKernel::KERNEL_ID)
+        .jsonAttrs("{\"phase\":0,\"worker_count\":" + std::to_string(workerCount) + "}");
     auto deliveryBarrier = builder.node("navi_sched_master_schedule_delivery_barrier")
         .kernel(MasterScheduleResultBarrierKernel::KERNEL_ID)
         .jsonAttrs("{\"phase\":1,\"worker_count\":" + std::to_string(workerCount) + "}");
     auto cleanupBarrier = builder.node("navi_sched_master_schedule_cleanup_barrier")
         .kernel(MasterScheduleResultBarrierKernel::KERNEL_ID)
         .jsonAttrs("{\"phase\":2,\"worker_count\":" + std::to_string(workerCount) + "}");
-    for (int32_t phase = 0; phase < 3; ++phase) {
-        auto source = phase == 0 ? resultPrepare :
-            (phase == 1 ? deliveryBarrier : cleanupBarrier);
-        auto target = phase == 0 ? deliveryBarrier :
-            (phase == 1 ? cleanupBarrier : result);
+    for (int32_t phase : {3, 0, 1, 2}) {
+        auto source = phase == 3 ? resultPrepare :
+            (phase == 0 ? preparationBarrier :
+             (phase == 1 ? deliveryBarrier : cleanupBarrier));
+        auto target = phase == 3 ? preparationBarrier :
+            (phase == 0 ? deliveryBarrier :
+             (phase == 1 ? cleanupBarrier : result));
         for (size_t index = 0; index < workerCount; ++index) {
             auto worker = builder.node("navi_sched_master_schedule_result_worker_" +
                                        std::to_string(phase) + "_" + std::to_string(index))

@@ -1534,6 +1534,14 @@ void MasterStateR::NodeState::getMatchedBlockCounts(
                     &commonPrefixes);
 }
 
+bool MasterStateR::NodeState::tryMatchAssignedCacheBatch(
+    const std::vector<NaviSchedScheduleItem> &requests, int64_t blockSize,
+    int64_t *counts) const
+{
+    return blockSize > 0 && matchCacheBatch(requests, counts, nullptr, nullptr, nullptr,
+                                          nullptr, nullptr, blockSize);
+}
+
 bool MasterStateR::NodeState::getReadyExternalCacheKeyStates(
     const NaviSchedBlockHashes &keys, std::vector<uint8_t> &states,
     NaviSchedCachePolicy &policy) const
@@ -1587,7 +1595,7 @@ bool MasterStateR::NodeState::matchCacheBatch(
     const std::vector<NaviSchedScheduleItem> &requests, int64_t *matchedBlockCounts,
     int64_t *sharedPrefixBoundaries, int64_t *externalSuffixBlockCounts,
     TPUPrefillCacheObservation *observation, int64_t *fullPrefixBlockCounts,
-    const std::vector<size_t> *commonPrefixes) const
+    const std::vector<size_t> *commonPrefixes, int64_t requiredBlockSize) const
 {
     const auto beginUs = autil::TimeUtility::monotonicTimeUs();
     int64_t cacheAcquiredUs = beginUs;
@@ -1633,6 +1641,9 @@ bool MasterStateR::NodeState::matchCacheBatch(
     cacheAcquiredUs = autil::TimeUtility::monotonicTimeUs();
     physicalBlocks = _cachedBlockHashes.size();
     const bool ready = _cachePolicyReady.load(std::memory_order_relaxed);
+    if (requiredBlockSize && (!ready || _cachePolicy.blockSize != requiredBlockSize)) {
+        return false;
+    }
     if (observation) {
         *observation = {_cacheRevision,
                         _cacheStateReady.load(std::memory_order_relaxed),
@@ -3820,8 +3831,12 @@ void MasterStateR::reserveScheduleNodeBatch(NaviSchedScheduleContext &context,
     policyUs = stageEndUs - stageBeginUs;
     stageBeginUs = stageEndUs;
     const auto estimateBeginCpuUs = autil::TimeUtility::cpuThreadTimeUs();
+    // Use the pre-reservation observation. New pending cache from this round
+    // must not become an input to its own execution-time prediction.
+    const auto *counts = context._resultMatchedBlockCounts.size() == context.requestCount()
+                             ? &context._resultMatchedBlockCounts : nullptr;
     const auto predictedLatencyMs =
-        context.estimateBatchExecutionLatencyMs(nodeIndex, requestIndexes);
+        context.estimateBatchExecutionLatencyMs(nodeIndex, requestIndexes, nullptr, counts);
     const auto estimateEndCpuUs = autil::TimeUtility::cpuThreadTimeUs();
     stageEndUs = autil::TimeUtility::monotonicTimeUs();
     estimateUs = stageEndUs - stageBeginUs;

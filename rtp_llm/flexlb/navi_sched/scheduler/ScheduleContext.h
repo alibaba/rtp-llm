@@ -317,6 +317,7 @@ private:
     friend class MasterScheduleResultKernel;
     friend class MasterScheduleResultPrepareKernel;
     friend class MasterScheduleResultState;
+    friend class MasterScheduleResultBarrierKernel;
     friend class MasterStateR;
     friend class SchedulerBaseKernel;
     friend class CostSchedulerGraphState;
@@ -339,6 +340,9 @@ private:
     bool getReplayMatch(size_t storageRequestIndex, size_t storageNodeIndex,
                         int64_t &matchedBlockCount) const;
     bool prepareResult(int64_t queuePredictionTimeUs);
+    bool beginResultPreparation(int64_t queuePredictionTimeUs);
+    bool prepareResultNode(size_t nodeIndex, bool reuseAssignedCache = true);
+    bool completeResultPreparation();
     bool finish();
     void fail(const std::string &reason);
     void attachLatencyModelGlobals(const MasterLatencyModelR &latencyModels);
@@ -348,6 +352,22 @@ private:
         size_t requestIndex = INVALID_NODE_INDEX) const;
 
 private:
+    struct NodeBatchState {
+        bool prepared = false;
+        size_t requestCount = 0;
+        uint64_t batchHash = 0;
+        int64_t batchId = 0;
+        std::vector<size_t> requestIndexes;
+        double predictedQueueLatencyMs = 0.0;
+        double predictedExecutionLatencyMs = 0.0;
+        NaviSchedLatencyPredictionConstPtr latencyPrediction;
+    };
+    struct ResultPreparation {
+        std::vector<NodeBatchState> nodes;
+        std::vector<int64_t> matchedBlockCounts;
+    };
+    std::shared_ptr<ResultPreparation> _resultPreparation;
+    std::vector<int64_t> _resultMatchedBlockCounts;
     int64_t _scheduleTimeUs = 0;
     int64_t _scheduleBeginTimeUs = 0;
     int64_t _scheduleDeadlineUs = 0;

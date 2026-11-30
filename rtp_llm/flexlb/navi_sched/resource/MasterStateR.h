@@ -187,6 +187,8 @@ public:
             const std::vector<NaviSchedScheduleItem> &requests,
             int64_t *matchedBlockCounts,
             const std::vector<size_t> &commonPrefixes) const override;
+        bool tryMatchAssignedCacheBatch(const std::vector<NaviSchedScheduleItem> &requests,
+                                        int64_t blockSize, int64_t *counts) const override;
         double getExecutionUtilization() const override;
         double getExecutionBusyUtilization() const override;
         std::shared_ptr<const LatencyInfo> getLatencyInfo() const;
@@ -332,7 +334,8 @@ public:
                              int64_t *externalSuffixBlockCounts = nullptr,
                              TPUPrefillCacheObservation *observation = nullptr,
                              int64_t *fullPrefixBlockCounts = nullptr,
-                             const std::vector<size_t> *commonPrefixes = nullptr) const;
+                             const std::vector<size_t> *commonPrefixes = nullptr,
+                             int64_t requiredBlockSize = 0) const;
         int64_t matchExternalSuffix(
             const NaviSchedBlockHashes &blockHashes, int64_t promptTokens,
             int64_t blockSize, int64_t localBlocks, int64_t excludedScheduleBatchId = 0,
