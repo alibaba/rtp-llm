@@ -1421,4 +1421,185 @@ TEST(TPUPrefillPP4ForecastTest, QueryBacklogMissingOwnSizeIsNotAnInstantQuery)
                                                  1000));
 }
 
+
+TEST(TPUPrefillPP4ForecastTest, ConsumedResultsExcludeLaterDispatchedWork)
+{
+    TPUPrefillPP4State state;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    auto own = request(1, 1);
+    auto later = request(2, 32768, false);
+    later.readyTimeMs = 1.0;
+    const auto result = TPUPrefillPP4Forecast::predict(
+        state, {own, later}, policy(), PARAMETERS, 1000, true);
+    ASSERT_GT(result.scheduledTokens.at(2), 0);
+    ASSERT_EQ(1u, result.consumedResults.size());
+    ASSERT_EQ(0, result.consumedResults.front().slotOrdinal);
+    ASSERT_DOUBLE_EQ(state.nowMs + result.totalMs,
+                     result.consumedResults.front().timeMs);
+    ASSERT_TRUE(state.slots.empty());
+}
+
+TEST(TPUPrefillPP4ForecastTest, ConsumedResultsWaitForEarlierControlReply)
+{
+    TPUPrefillPP4State state;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    state.results.push_back({std::nullopt, false, 100.0});
+    const auto result = TPUPrefillPP4Forecast::predict(
+        state, {request(1, 1)}, policy(), PARAMETERS, 1000, true);
+    // Device readiness alone is 40 ms; the earlier control reply blocks consumption.
+    ASSERT_EQ(1u, result.consumedResults.size());
+    ASSERT_EQ(0, result.consumedResults.front().slotOrdinal);
+    ASSERT_DOUBLE_EQ(100.0, result.consumedResults.front().timeMs);
+    ASSERT_DOUBLE_EQ(100.0, result.totalMs);
+}
+
+TEST(TPUPrefillPP4ForecastTest, ConsumedResultsIncludeAlreadyReadyObservedWork)
+{
+    TPUPrefillPP4State state;
+    state.nowMs = 100.0;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    for (int64_t ordinal = 0; ordinal < 3; ++ordinal) {
+        TPUPrefillPipelineSlot slot;
+        slot.ordinal = ordinal;
+        if (!ordinal) slot.features[0] = 1.0;
+        state.slots.push_back(slot);
+        state.expectedForwardMs.emplace(ordinal, ordinal ? 0.0 : 10.0);
+    }
+    state.lastRealOrdinal = 0;
+    state.results.push_back({0, true, 0.0});
+    const auto result = TPUPrefillPP4Forecast::predict(
+        state, {request(1, 1)}, policy(), PARAMETERS, 1000, true);
+    ASSERT_GE(result.consumedResults.size(), 2u);
+    ASSERT_EQ(0, result.consumedResults.front().slotOrdinal);
+    ASSERT_DOUBLE_EQ(100.0, result.consumedResults.front().timeMs);
+    ASSERT_EQ(1u, state.results.size());
+}
+
+TEST(TPUPrefillPP4ForecastTest, DisablingCaptureKeepsResultConsumptionUnchanged)
+{
+    TPUPrefillPP4State state;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    const auto captured = TPUPrefillPP4Forecast::predict(
+        state, {request(1, 16384)}, policy(), PARAMETERS, 1000, true);
+    const auto uncaptured = TPUPrefillPP4Forecast::predict(
+        state, {request(1, 16384)}, policy(), PARAMETERS, 1000, false);
+    ASSERT_FALSE(captured.consumedResults.empty());
+    ASSERT_TRUE(uncaptured.consumedResults.empty());
+    ASSERT_DOUBLE_EQ(captured.totalMs, uncaptured.totalMs);
+    ASSERT_DOUBLE_EQ(captured.queueMs, uncaptured.queueMs);
+    ASSERT_EQ(captured.scheduledTokens, uncaptured.scheduledTokens);
+    ASSERT_EQ(captured.realSteps, uncaptured.realSteps);
+}
+
+
+TEST(TPUPrefillPP4ForecastTest, PreparationGateStartsAtPollEvenIfAbsoluteBoundExpired)
+{
+    TPUPrefillPP4State state;
+    state.nowMs = 200.0;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    auto own = request(1, 1);
+    own.needsFirstQuery = true;
+    own.firstQueryServiceMs = 20.0;
+    own.readyTimeMs = 100.0;
+    own.queryPreparation.emplace(0.0, 300.0);
+    const auto result = TPUPrefillPP4Forecast::predict(
+        state, {own}, policy(), PARAMETERS, 1000, true);
+    ASSERT_DOUBLE_EQ(200.0, result.firstQueryTimeMs.at(1));
+    ASSERT_DOUBLE_EQ(220.0, result.firstQueryReadyTimeMs.at(1));
+    ASSERT_DOUBLE_EQ(500.0, result.firstScheduledTimeMs.at(1));
+    ASSERT_TRUE(own.queryPreparation);
+    ASSERT_TRUE(own.needsFirstQuery);
+}
+
+TEST(TPUPrefillPP4ForecastTest, PreparationGateHonorsArrivalQueryAndAbsoluteBounds)
+{
+    for (const double bound : {0.0, 1000.0}) {
+        TPUPrefillPP4State state;
+        state.maxRunningRequestCount = 64;
+        state.measuredForwardMs = 10.0;
+        auto own = request(1, 1);
+        own.needsFirstQuery = true;
+        own.firstQueryServiceMs = 50.0;
+        own.readyTimeMs = bound;
+        own.queryPreparation.emplace(100.0, 20.0);
+        const auto result = TPUPrefillPP4Forecast::predict(
+            state, {own}, policy(), PARAMETERS, 1000, true);
+        ASSERT_DOUBLE_EQ(100.0, result.firstQueryTimeMs.at(1));
+        ASSERT_DOUBLE_EQ(150.0, result.firstQueryReadyTimeMs.at(1));
+        ASSERT_DOUBLE_EQ(std::max(bound, 150.0), result.firstScheduledTimeMs.at(1));
+    }
+}
+
+TEST(TPUPrefillPP4ForecastTest, PreparationGateDoesNotRetainCompletedBackgroundQuery)
+{
+    TPUPrefillPP4State state;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    state.queryServiceParameters = std::array<double, 5>{10., 0., 10., 0., 0.};
+    auto first = request(1, 1), second = request(2, 1);
+    first.needsFirstQuery = second.needsFirstQuery = true;
+    first.queryBlockCount = second.queryBlockCount = 4;
+    first.queryPreparation.emplace(0.0, 500.0);
+    second.queryPreparation.emplace(20.0, 100.0);
+    const auto result = TPUPrefillPP4Forecast::predict(
+        state, {first, second}, policy(), PARAMETERS, 1000, true);
+    ASSERT_DOUBLE_EQ(0.0, result.firstQueryTimeMs.at(1));
+    ASSERT_DOUBLE_EQ(10.0, result.firstQueryReadyTimeMs.at(1));
+    ASSERT_DOUBLE_EQ(20.0, result.firstQueryTimeMs.at(2));
+    ASSERT_DOUBLE_EQ(0.0, result.firstQueryServiceFeatures.at(2)[2]);
+    ASSERT_DOUBLE_EQ(30.0, result.firstQueryReadyTimeMs.at(2));
+    ASSERT_GE(result.firstScheduledTimeMs.at(1), 500.0);
+    ASSERT_LT(result.firstScheduledTimeMs.at(2), 500.0);
+}
+
+TEST(TPUPrefillPP4ForecastTest, PreparationGateRejectsInvalidAndConflictingState)
+{
+    TPUPrefillPP4State state;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    auto own = request(1, 2);
+    own.needsFirstQuery = true;
+    own.firstQueryServiceMs = 10.0;
+    own.queryPreparation.emplace(0.0, 100.0);
+    const auto rejects = [&](const TPUPrefillPP4Request &value) {
+        EXPECT_THROW(TPUPrefillPP4Forecast::predict(
+            state, {value}, policy(), PARAMETERS, 1000), std::invalid_argument);
+    };
+    for (double invalid : {-1.0, std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::quiet_NaN()}) {
+        auto value = own;
+        value.queryPreparation->queryNotBeforeMs = invalid;
+        rejects(value);
+        value = own;
+        value.queryPreparation->preparedAfterQueryMs = invalid;
+        rejects(value);
+    }
+    auto value = own; value.needsFirstQuery = false; rejects(value);
+    value = own; value.queue = TPUPrefillForecastQueue::RUNNING; rejects(value);
+    value = own; value.reservedTokens = 1; rejects(value);
+    value = own; value.firstQueryServiceMs.reset(); rejects(value);
+    value = own; value.receiveDependency.emplace(); rejects(value);
+    value = own; value.receiveHostResultIndex = 0; rejects(value);
+    value = own; value.metadataOnlyLoad.emplace(); rejects(value);
+}
+
+TEST(TPUPrefillPP4ForecastTest, PreparationGateRejectsCompletionOverflow)
+{
+    TPUPrefillPP4State state;
+    state.nowMs = std::numeric_limits<double>::max() * 0.75;
+    state.maxRunningRequestCount = 64;
+    state.measuredForwardMs = 10.0;
+    auto own = request(1, 1);
+    own.needsFirstQuery = true;
+    own.firstQueryServiceMs = 0.0;
+    own.queryPreparation.emplace(0.0, state.nowMs);
+    ASSERT_THROW(TPUPrefillPP4Forecast::predict(
+        state, {own}, policy(), PARAMETERS, 1000), std::overflow_error);
+}
+
 } // namespace navi_sched

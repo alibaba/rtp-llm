@@ -58,6 +58,7 @@ struct NaviSchedNodeSnapshot {
     LatencyResidualModel::RuntimeConfig residualRuntimeConfig;
     NaviSchedNodeLoad load;
     NaviSchedWorkloadSnapshot workload;
+    std::optional<MasterKVPreparationModel> kvPreparationModel;
     int64_t kvPreparationSnapshotMonoUs = 0;
     std::vector<MasterKVPreparationForecasts::Estimate> kvPreparationEstimates;
     // Captured under the same runtime lock as workload for Native forecasts.

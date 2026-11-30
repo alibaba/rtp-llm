@@ -78,6 +78,16 @@ struct TPUPrefillMetadataKVLoad {
     double controlReplyMs = 0.0;
 };
 
+// Independent clocks for an unissued query and complete KV preparation.
+// Both are explicit: queryNotBeforeMs is an absolute forecast timestamp;
+// preparedAfterQueryMs starts at the actual first Native query poll.
+struct TPUPrefillQueryPreparation {
+    TPUPrefillQueryPreparation(double queryNotBefore, double preparedAfterQuery)
+        : queryNotBeforeMs(queryNotBefore), preparedAfterQueryMs(preparedAfterQuery) {}
+    double queryNotBeforeMs;
+    double preparedAfterQueryMs;
+};
+
 struct TPUPrefillPP4Request {
     uint64_t requestId = 0;
     int64_t contextTokens = 0;
@@ -103,6 +113,9 @@ struct TPUPrefillPP4Request {
     // readyTimeMs is its earliest issue/arrival gate, not a completion deadline.
     // An absent value retains the existing absolute-readiness input.
     std::optional<double> firstQueryServiceMs;
+    // When present, readyTimeMs is a full-readiness lower bound, independent
+    // of the earliest query poll. Pure query service remains separate.
+    std::optional<TPUPrefillQueryPreparation> queryPreparation;
     // Exact observed query arguments or a caller-supplied causal estimate.
     // Total predicted cache hit is not the physical HBM query prefix.
     std::optional<int64_t> queryBlockCount;
@@ -133,6 +146,14 @@ struct TPUPrefillPP4ForecastOutput {
     std::map<uint64_t, double> firstScheduledTimeMs;
     std::map<uint64_t, int64_t> scheduledTokens;
     std::vector<TPUPrefillPP4ForecastDispatch> dispatches;
+    struct ConsumedResult {
+        int64_t slotOrdinal;
+        double timeMs;
+    };
+    // Real outputs consumed by the FIFO through all target requests' completion.
+    // Includes observed outputs still awaiting consumption at the snapshot.
+    // Empty unless captureDispatches is requested.
+    std::vector<ConsumedResult> consumedResults;
     struct ControlDispatch {
         double timeMs = 0.0;
         double readyTimeMs = 0.0;

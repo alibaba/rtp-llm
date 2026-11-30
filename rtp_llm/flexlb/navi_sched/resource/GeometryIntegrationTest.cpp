@@ -4129,3 +4129,472 @@ TEST_F(GeometryIntegrationTest, testLiveOrderWitnessUsesCanonicalFrozenGeometry)
     EXPECT_EQ(102400, viewed.features.getGlobalPaddedTokens());
 }
 } // namespace navi_sched
+
+
+namespace navi_sched {
+namespace {
+std::shared_ptr<NaviSchedScheduleContext> completionContext(bool native = true)
+{
+    auto context = std::make_shared<NaviSchedScheduleContext>();
+    context->_scheduleTimeUs = 1000000;
+    for (uint64_t id : {uint64_t(10), uint64_t(11)}) {
+        NaviSchedScheduleItem item;
+        item.request.requestId = id; item.request.promptTokenCount = 1;
+        item.request.blockSize = 4096;
+        item.request.nativePrefillSlotRelease=NativePPPrefillSlotRelease::AFTER_PREFILL_RESULT;
+        context->_requests.push_back(item);
+    }
+    NaviSchedNodeSnapshot snapshot;
+    auto info = std::make_shared<NaviSchedNodeInfo>();
+    info->pdSeparated = true;
+    info->latencyModelFingerprint = native
+        ? R"({"unified_capacity_batch_count_unit":"native_positive_prefill_step_v1"})" : "{}";
+    info->workloadFeatureSnapshotValid = true;
+    snapshot.info = info;
+    auto model = std::make_shared<NaviSchedLatencyModel>();
+    model->formula = NAVI_SCHED_LATENCY_FORMULA_NONLINEAR_PREFILL;
+    model->binaryVersion = NonLinearPrefillModelR::BINARY_VERSION;
+    const std::vector<double> physical{0.,0.,0.,.1,0.,0.,5.,10.,1.,0.,0.,0.,0.,0.,0.,1.,0.,0.,0.};
+    model->parameters = physical;
+    for (size_t i=0;i<physical.size();++i)
+        model->parameters[i] /= NonLinearPrefillModelR::PARAMETER_SCALES[i];
+    snapshot.latencyModel = model;
+    TPUPrefillExecutionPolicyConfig policy;
+    policy.pcpSize=8;policy.interleaveSize=256;policy.compileSizes={256,512,1024};
+    policy.maxScheduledTokens=8192;
+    policy.hashBlockSize=policy.schedulerBlockSize=4096;
+    snapshot.prefillExecutionPolicy=policy;
+    snapshot.unifiedLatencyPrediction=true;
+    snapshot.agentStartTimeUs=321;
+    snapshot.maxRunningRequestCount=64;
+    EXPECT_TRUE(snapshot.workloadFeatures.appendCapacitySplitAggregate(
+        2,1,0,16384,268435456.,0.,0,0,0,0.,0.));
+    EXPECT_TRUE(snapshot.workloadFeatures.appendPrecedingRequestCount(1));
+    snapshot.reportedWorkloadFeatures=snapshot.workloadFeatures;
+    NaviSchedNativePPState observed;observed.observationId=7;
+    observed.occupiedRequestSlotCount=0;
+    snapshot.workload.nativePPState=std::make_shared<const NaviSchedNativePPState>(observed);
+    context->setNodes({std::make_shared<GeometryMissingPolicyNode>()},{snapshot});
+    EXPECT_TRUE(context->prepare());
+    return context;
+}
+NaviSchedUnifiedCompletionForecastInputs completionInputs()
+{
+    TPUPrefillPP4ObservationInput observation;
+    observation.state.maxRunningRequestCount=64;
+    observation.state.measuredForwardMs=10.;
+    TPUPrefillPP4Request prior;prior.requestId=1;prior.remainingTokens=16384;
+    prior.readyTimeMs=300.;prior.releaseSlotAfterPrefill=true;
+    observation.requests.push_back(prior);
+    std::vector<TPUPrefillPP4Request> targets;
+    for(uint64_t id:{uint64_t(10),uint64_t(11)}) {
+        TPUPrefillPP4Request value;value.requestId=id;value.remainingTokens=1;
+        value.releaseSlotAfterPrefill=true;value.owned=true;
+        value.needsFirstQuery=true;value.firstQueryServiceMs=10.;
+        value.queryPreparation.emplace(0.,100.);
+        targets.push_back(value);
+    }
+    return {1000000,321,7,std::move(observation),{{1,{16384,0,0},false,false}},
+            std::move(targets),{0.,10.,0.,0.,0.,0.,0.,0.,0.},std::nullopt};
+}
+} // namespace
+
+TEST_F(GeometryIntegrationTest, testUnifiedCompletionUsesBothTargetsAndFrozenNativeScope)
+{
+    auto context=completionContext();
+    ASSERT_GT(context->getNode(0).getNativeStepTokenBudget(),0);
+    const auto wholeBefore=context->estimateBatchWorkCompletionLatencyMs(0,{0,1});
+    const auto baseline=context->getNode(0).getExistingUnifiedLatencyMs();
+    auto input=completionInputs();
+    ASSERT_TRUE(context->setUnifiedCompletionForecastInputs(0,input));
+    // Installation must freeze the caller's object rather than aliasing it.
+    input.incoming.clear();input.timingParameters[1]=1000.;
+    NaviSchedLatencyPrediction prediction;
+    const auto result=context->estimateBatchExecutionLatencyMs(0,{0,1},&prediction);
+    ASSERT_TRUE(std::isfinite(result));
+    ASSERT_TRUE(prediction.recomputable);
+    ASSERT_EQ(1,prediction.features.getBatchCount());
+    ASSERT_EQ(2,prediction.features.getBatchSize());
+    ASSERT_EQ(2,prediction.features.getCacheMissTokenCount());
+    ASSERT_EQ(0,prediction.features.getPrecedingRequestCount());
+    ASSERT_EQ(0,prediction.features.getWaitingBatchSize());
+    ASSERT_DOUBLE_EQ(context->getNode(0).predictFrozenLatency(prediction.features),result);
+    ASSERT_DOUBLE_EQ(wholeBefore,context->estimateBatchWorkCompletionLatencyMs(0,{0,1}));
+    ASSERT_DOUBLE_EQ(baseline,context->getNode(0).getExistingUnifiedLatencyMs());
+}
+
+TEST_F(GeometryIntegrationTest, testUnifiedCompletionKeepsStorageIdentityInScheduleViews)
+{
+    auto context=completionContext();
+    ASSERT_TRUE(context->setUnifiedCompletionForecastInputs(0,completionInputs()));
+    ASSERT_TRUE(context->activateScheduleView({1},{0}));
+    NaviSchedLatencyPrediction prediction;
+    ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0},&prediction)));
+    ASSERT_EQ(1,prediction.features.getBatchSize());
+    ASSERT_EQ(1,prediction.features.getCacheMissTokenCount());
+    ASSERT_EQ(0,prediction.features.getPrecedingRequestCount());
+    ASSERT_FALSE(context->setUnifiedCompletionForecastInputs(0,completionInputs()));
+}
+
+TEST_F(GeometryIntegrationTest, testUnifiedCompletionRejectsWrongRoundAndIncompleteInputs)
+{
+    for(int scenario=0;scenario<8;++scenario) {
+        auto context=completionContext(scenario!=5);
+        auto input=completionInputs();
+        if(scenario==0)++input.scheduleTimeUs;
+        if(scenario==1)++input.nativeObservationId;
+        if(scenario==2)input.incoming.pop_back();
+        if(scenario==3)input.incoming[1].requestId=input.incoming[0].requestId;
+        if(scenario==4)input.timingParameters[0]=std::numeric_limits<double>::quiet_NaN();
+        if(scenario==6)input.nativeObservationId=0;
+        if(scenario==7)++input.agentStartTimeUs;
+        ASSERT_FALSE(context->setUnifiedCompletionForecastInputs(0,input))<<scenario;
+    }
+    auto context=completionContext();
+    auto input=completionInputs();
+    ASSERT_TRUE(context->setUnifiedCompletionForecastInputs(0,input));
+    ASSERT_FALSE(context->setUnifiedCompletionForecastInputs(0,input));
+}
+
+TEST_F(GeometryIntegrationTest, testUnifiedCompletionNeverUsesAChangedCacheObservation)
+{
+    auto context=completionContext();
+    auto input=completionInputs();
+    input.incoming[0].contextTokens=1;
+    input.incoming[0].remainingTokens=0;
+    ASSERT_TRUE(context->setUnifiedCompletionForecastInputs(0,input));
+    ASSERT_TRUE(std::isnan(context->estimateBatchExecutionLatencyMs(0,{0,1})));
+}
+} // namespace navi_sched
+
+namespace navi_sched {
+namespace {
+std::shared_ptr<NaviSchedScheduleContext> liveCompletionContext()
+{
+    auto context=completionContext();auto &node=context->_scheduleNodes[0];
+    auto &w=node._workload;
+    w.revision=1;w.eventTimeUs=1000000;w.prefillCapacitySplit=true;
+    w.maxRunningRequestCount=64;w.nativePPObservationAgeUs=0;
+    EXPECT_TRUE(w.valid());
+    auto capture=std::make_shared<NaviSchedExecutionCacheInputCapture>();
+    for(const auto &r:context->_requests) {
+        TPUPrefillRequestInput value{r.request.promptTokenCount,0,0};
+        value.externalReadTokens=0;
+        capture->inputs.push_back(value);
+    }
+    capture->observation.readyOnlyHbmBlockCounts=std::vector<int64_t>(context->_requests.size(),0);
+    node._executionCacheInputs=capture;
+    node._matchedBlockCounts=std::make_shared<const std::vector<int64_t>>(context->_requests.size(),0);
+    return context;
+}
+NaviSchedCompletionForecastConfig liveCompletionConfig()
+{
+    NaviSchedCompletionForecastConfig config;
+    config.modelFingerprint=R"({"unified_capacity_batch_count_unit":"native_positive_prefill_step_v1"})";
+    config.timingParameters={0.,10.,0.,0.,0.,0.,0.,0.,0.};
+    config.queryParameters={100.,0.,1.,0.,0.};
+    config.preparationParameters={200.,1.,.01};
+    return config;
+}
+void addLiveCompletionPending(NaviSchedScheduleContext &context,
+                              NativePPRequestPhase phase, NativeKVExecutionState state)
+{
+    auto &node=context._scheduleNodes[0];auto &w=node._workload;
+    const int64_t h=state==NativeKVExecutionState::PREPARING ? 4096 : 0;
+    const int64_t n=8192-h;
+    w.requestCount=1;w.batchCount=1;w.waitingRequestCount=1;
+    w.remainingPrefillRequestCount=1;w.remainingPrefillContextTokenCount=h;
+    w.remainingPrefillTokenCount=n;w.remainingPrefillTokenSquareSum=double(n)*n;
+    w.contextRemainingPrefillTokenProductSum=double(h)*n;
+    w.remainingTotalContextTokenCount=h;w.remainingTotalTokenCount=n;
+    w.remainingTotalTokenSquareSum=double(n)*n;
+    w.contextRemainingTotalTokenProductSum=double(h)*n;
+    w.runningCapacitySlotCount=1;w.runningCapacityPrefillRequestCount=1;
+    w.runningCapacityPrefillContextTokenCount=h;w.runningCapacityPrefillTokenCount=n;
+    w.runningCapacityPrefillTokenSquareSum=double(n)*n;
+    w.runningCapacityContextRemainingPrefillTokenProductSum=double(h)*n;
+    w.executionLoadTracked=true;
+    NaviSchedKVPreparation load;load.requestId=1;load.localBatchId=1;
+    load.loadGeneration=7;load.contextTokens=h;load.computeTokens=n;
+    load.runningCapacity=true;load.state=state;load.preparationElapsedMs=0.;
+    w.executionLoadRequests={load};
+    auto native=std::make_shared<NaviSchedNativePPState>(*w.nativePPState);
+    NaviSchedNativePPRequest q;q.requestId=1;q.promptTokens=8192;q.cacheHitTokens=-1;
+    q.queue=NativePPQueue::WAITING;q.queueIndex=0;q.phase=phase;
+    q.prefillSlotRelease=NativePPPrefillSlotRelease::AFTER_PREFILL_RESULT;
+    q.queryAgeUs=phase==NativePPRequestPhase::QUERY_PENDING ? 10000 : -1;
+    native->requests={q};w.nativePPState=native;
+    NaviSchedNativeCacheQuery query;query.requestId=1;query.generation=7;
+    query.localPrefixTokenCount=phase==NativePPRequestPhase::QUERY_PENDING ? 0 : -1;
+    query.inputSource=phase==NativePPRequestPhase::QUERY_PENDING
+        ? NativeCacheQueryInputSource::ACTIVE_QUERY : NativeCacheQueryInputSource::ARRIVAL_PREQUERY;
+    query.futureState=NativeCacheQueryFutureState::PENDING;
+    query.loadState=NativeCacheLoadState::IDLE;
+    w.nativeCacheQueries={query};
+    node._prefillExecutionPolicy->asyncKVLookupEnabled=true;
+    node._prefillExecutionPolicy->asyncKVLookupHashBlockSize=4096;
+    if(state==NativeKVExecutionState::PREPARING) {
+        MasterKVPreparationForecasts::Estimate e;
+        e.requestId=1;e.generation=7;e.receivedMonoUs=1000;e.observedPreparationMs=0.;
+        e.totalMs=150.;e.startWorkload=MasterKVPreparationForecasts::StartWorkload{4096,0.,0.};
+        node._kvPreparationEstimates={e};node._kvPreparationSnapshotMonoUs=1000;
+    }
+    EXPECT_TRUE(w.valid());
+}
+} // namespace
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionProducerInstallsFromTypedSnapshot)
+{
+    auto context=liveCompletionContext();
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.eligible);ASSERT_EQ(1u,result.installed);
+    ASSERT_EQ(0u,result.unavailable)<<result.nodes[0].reason;
+    ASSERT_EQ(321,context->_scheduleNodes[0]._unifiedCompletionForecast->agentStartTimeUs);
+    NaviSchedLatencyPrediction prediction;
+    ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1},&prediction)));
+    ASSERT_EQ(2,prediction.features.getCacheMissTokenCount());
+    ASSERT_EQ(1,prediction.features.getBatchCount());
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionDisabledOrDifferentModelKeepsLegacyPrediction)
+{
+    for(int scenario=0;scenario<2;++scenario) {
+        auto context=liveCompletionContext();
+        const auto before=context->estimateBatchExecutionLatencyMs(0,{0,1});
+        auto config=scenario==0 ? NaviSchedCompletionForecastConfig() : liveCompletionConfig();
+        if(scenario)config.modelFingerprint="another-model";
+        const auto result=context->prepareUnifiedCompletionForecastInputs(config);
+        ASSERT_EQ(0u,result.eligible);ASSERT_EQ(0u,result.installed);
+        ASSERT_FALSE(context->_scheduleNodes[0]._unifiedCompletionForecast);
+        ASSERT_DOUBLE_EQ(before,context->estimateBatchExecutionLatencyMs(0,{0,1}));
+    }
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionUnknownPhysicalPrefixKeepsLegacyPrediction)
+{
+    auto context=liveCompletionContext();
+    auto capture=std::make_shared<NaviSchedExecutionCacheInputCapture>(
+        *context->_scheduleNodes[0]._executionCacheInputs);
+    capture->observation.readyOnlyHbmBlockCounts.reset();
+    context->_scheduleNodes[0]._executionCacheInputs=capture;
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.unavailable);ASSERT_EQ(0u,result.installed);
+    ASSERT_EQ("missing_incoming_physical_cache_snapshot",result.nodes[0].reason);
+    ASSERT_FALSE(context->_scheduleNodes[0]._unifiedCompletionForecast);
+    ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1})));
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionUsesFullPreparationAfterUnissuedQuery)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_NOT_STARTED,
+                             NativeKVExecutionState::PREPARING);
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+    const auto &request=context->_scheduleNodes[0]._unifiedCompletionForecast->observation.requests.front();
+    ASSERT_TRUE(request.needsFirstQuery);ASSERT_TRUE(request.queryPreparation);
+    ASSERT_DOUBLE_EQ(201.,request.queryPreparation->preparedAfterQueryMs);
+    ASSERT_DOUBLE_EQ(150.,request.readyTimeMs);
+    ASSERT_FALSE(request.firstQueryServiceMs);
+    NaviSchedLatencyPrediction prediction;
+    ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1},&prediction)));
+    ASSERT_EQ(2,prediction.features.getCacheMissTokenCount());
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionPendingQueryIsNotReissued)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_PENDING,NativeKVExecutionState::READY);
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+    const auto &request=context->_scheduleNodes[0]._unifiedCompletionForecast->observation.requests.front();
+    ASSERT_FALSE(request.needsFirstQuery);ASSERT_FALSE(request.queryPreparation);
+    ASSERT_TRUE(request.pendingQueryAgeMs);ASSERT_DOUBLE_EQ(10.,*request.pendingQueryAgeMs);
+    ASSERT_TRUE(request.pendingQueryReadyTimeMs);ASSERT_DOUBLE_EQ(90.,*request.pendingQueryReadyTimeMs);
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionFailedQueryAndWrongGenerationDoNotFailRequests)
+{
+    for(int scenario=0;scenario<3;++scenario) {
+        auto context=liveCompletionContext();
+        if(scenario==0) {
+            addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_PENDING,NativeKVExecutionState::READY);
+            context->_scheduleNodes[0]._workload.nativeCacheQueries[0].futureState=NativeCacheQueryFutureState::FAILED;
+        } else {
+            addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_NOT_STARTED,NativeKVExecutionState::PREPARING);
+            if(scenario==1)++context->_scheduleNodes[0]._kvPreparationEstimates[0].generation;
+            else context->_scheduleNodes[0]._kvPreparationEstimates[0].startWorkload.reset();
+        }
+        const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+        ASSERT_EQ(1u,result.unavailable)<<scenario;ASSERT_EQ(0u,result.installed);
+        ASSERT_FALSE(context->_scheduleNodes[0]._unifiedCompletionForecast);
+        ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1})))<<scenario;
+    }
+}
+} // namespace navi_sched
+
+namespace navi_sched {
+TEST_F(GeometryIntegrationTest, testLiveCompletionUsesConfirmedNativeReceiveBeforeAgentFlag)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::KV_LOADING,NativeKVExecutionState::PREPARING);
+    auto &node=context->_scheduleNodes[0];
+    auto native=std::make_shared<NaviSchedNativePPState>(*node._workload.nativePPState);
+    native->requests[0].cacheHitTokens=4096;native->requests[0].loadAgeUs=0;
+    node._workload.nativePPState=native;
+    auto &query=node._workload.nativeCacheQueries[0];
+    query.inputSource=NativeCacheQueryInputSource::RESOLVED_QUERY;
+    query.localPrefixTokenCount=0;query.futureState=NativeCacheQueryFutureState::UNOBSERVED;
+    query.loadState=NativeCacheLoadState::IN_FLIGHT;query.receiveState=NativeCacheReceiveState::RECEIVED;
+    node._kvPreparationEstimates[0].startWorkload.reset();
+    node._kvPreparationEstimates[0].totalMs.reset();
+    ASSERT_TRUE(node._workload.valid());
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+    const auto &prior=node._unifiedCompletionForecast->observation.requests.front();
+    ASSERT_FALSE(prior.needsFirstQuery);ASSERT_FALSE(prior.queryPreparation);
+    ASSERT_DOUBLE_EQ(0.,prior.readyTimeMs);
+    NaviSchedLatencyPrediction prediction;
+    ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1},&prediction)));
+    ASSERT_EQ(4098,prediction.features.getCacheMissTokenCount());
+}
+} // namespace navi_sched
+
+namespace navi_sched {
+TEST_F(GeometryIntegrationTest, testLiveCompletionTrainingUsesTheFrozenPreparationQueue)
+{
+    auto context=liveCompletionContext();
+    NaviSchedLatencyPrediction before;
+    const auto prior=context->estimateBatchExecutionLatencyMs(0,{0,1},&before);
+    const auto expected=std::max(0.,prior-context->getNode(0).predictFrozenLatency(before.floorFeatures));
+    const auto prepared=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,prepared.installed)<<prepared.nodes[0].reason;
+    const auto &node=context->getNode(0);
+    ASSERT_TRUE(node._unifiedCompletionForecast->initialPreparationQueueMs);
+    ASSERT_DOUBLE_EQ(expected,*node._unifiedCompletionForecast->initialPreparationQueueMs);
+    NaviSchedDecision decision;
+    decision.predictedQueueLatencyMs=99999.;decision.predictedExecutionLatencyMs=88888.;
+    auto prediction=std::make_shared<NaviSchedLatencyPrediction>();
+    prediction->recomputable=true;decision.latencyPrediction=prediction;
+    ASSERT_DOUBLE_EQ(expected,node.getInitialKVPreparationQueueMs(decision));
+}
+TEST_F(GeometryIntegrationTest, testLiveCompletionExplicitZeroQueueIsPreserved)
+{
+    auto context=completionContext();auto input=completionInputs();
+    input.initialPreparationQueueMs=0.;
+    ASSERT_TRUE(context->setUnifiedCompletionForecastInputs(0,input));
+    NaviSchedDecision decision;decision.predictedQueueLatencyMs=99.;
+    ASSERT_DOUBLE_EQ(0.,context->getNode(0).getInitialKVPreparationQueueMs(decision));
+    auto legacy=completionContext();
+    ASSERT_DOUBLE_EQ(99.,legacy->getNode(0).getInitialKVPreparationQueueMs(decision));
+}
+} // namespace navi_sched
+
+namespace navi_sched {
+TEST_F(GeometryIntegrationTest, testLiveCompletionEstimatesQueryPrefixOnlyFromKnownAdmissionMetadata)
+{
+    for(bool known:{true,false}) {
+        auto context=liveCompletionContext();
+        addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_NOT_STARTED,NativeKVExecutionState::READY);
+        auto &node=context->_scheduleNodes[0];
+        MasterBatchReservation::UnfinishedRequest entry;
+        entry.request.requestId=1;entry.request.totalTokenCount=8192;
+        entry.request.predictedCacheHitTokenCount=0;
+        entry.request.predictedExternalReadTokens=known ? 0 : -1;
+        entry.request.predictedSharedPrefixBoundary=0;
+        entry.request.nativePrefillSlotRelease=NativePPPrefillSlotRelease::AFTER_PREFILL_RESULT;
+        node._nativePrefillReservations={entry};
+        const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+        if(known) {
+            ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+            ASSERT_EQ(1u,result.estimatedQueryPrefixes);
+            const auto &request=node._unifiedCompletionForecast->observation.requests.front();
+            ASSERT_TRUE(request.queryBlockCount);ASSERT_EQ(2,*request.queryBlockCount);
+            ASSERT_TRUE(request.needsFirstQuery);
+        } else {
+            ASSERT_EQ(0u,result.installed);ASSERT_EQ(1u,result.unavailable);
+            ASSERT_EQ("unknown_physical_query_prefix",result.nodes[0].reason);
+            ASSERT_FALSE(node._unifiedCompletionForecast);
+        }
+    }
+}
+} // namespace navi_sched
+
+namespace navi_sched {
+TEST_F(GeometryIntegrationTest, testLiveCompletionSuppliesPendingDecidedDispatchClock)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::RUNNING,NativeKVExecutionState::EXECUTING);
+    auto &node=context->_scheduleNodes[0];auto &w=node._workload;
+    w.waitingRequestCount=0;w.runningRequestCount=1;
+    w.remainingPrefillTokenCount=w.remainingTotalTokenCount=w.runningCapacityPrefillTokenCount=16384;
+    w.remainingPrefillTokenSquareSum=w.remainingTotalTokenSquareSum=
+        w.runningCapacityPrefillTokenSquareSum=double(16384)*16384;
+    w.executionLoadRequests[0].computeTokens=16384;
+    auto native=std::make_shared<NaviSchedNativePPState>(*w.nativePPState);
+    native->occupiedRequestSlotCount=1;
+    auto &q=native->requests[0];q.promptTokens=16384;q.computedTokens=8192;
+    q.cacheHitTokens=0;q.queue=NativePPQueue::RUNNING;
+    NaviSchedNativePPDecision pending;pending.schedulerOutputId=100;
+    pending.spans={{1,0,8192}};pending.features={1.,8.,8.,0.,0.,64.,1.,0.};
+    native->pendingDecision=pending;w.nativePPState=native;
+    ASSERT_TRUE(w.valid());
+    const auto prepared=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,prepared.installed)<<prepared.nodes[0].reason;
+    ASSERT_TRUE(node._unifiedCompletionForecast->observation.state.pendingDispatch);
+    ASSERT_DOUBLE_EQ(node._unifiedCompletionForecast->observation.state.nowMs,
+        node._unifiedCompletionForecast->observation.state.pendingDispatch->dispatchTimeMs);
+    NaviSchedLatencyPrediction prediction;
+    ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1},&prediction)));
+    ASSERT_EQ(16386,prediction.features.getCacheMissTokenCount());
+}
+} // namespace navi_sched
+
+
+namespace navi_sched {
+TEST_F(GeometryIntegrationTest, testLiveCompletionReadyQueryUsesTheObservationClock)
+{
+    struct Age { int64_t nativeUs; int64_t reportUs; double compression; };
+    const Age ages[]={{528,5778,1.0},{432,61220,1.0},{528,5779,0.5},{528,5778,0.01}};
+    for(const auto &age:ages) {
+        auto context=liveCompletionContext();
+        addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_CONSUMED,
+                                 NativeKVExecutionState::READY);
+        auto &node=context->_scheduleNodes[0];
+        node._workload.nativePPObservationAgeUs=age.nativeUs;
+        node._workloadReportReceiveTimeUs=node._scheduleTimeUs-age.reportUs;
+        node._timeCompression=age.compression;
+        auto native=std::make_shared<NaviSchedNativePPState>(*node._workload.nativePPState);
+        native->requests.front().queue=NativePPQueue::SKIPPED_WAITING;
+        native->requests.front().cacheHitTokens=0;
+        node._workload.nativePPState=native;
+        ASSERT_TRUE(node._workload.valid());
+        const auto prepared=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+        ASSERT_EQ(1u,prepared.installed)<<prepared.nodes.at(0).reason;
+        const auto &input=node._unifiedCompletionForecast->observation;
+        ASSERT_DOUBLE_EQ(input.state.nowMs,input.requests.front().readyTimeMs);
+        const auto expectedUs=static_cast<int64_t>(age.nativeUs+
+            static_cast<long double>(age.reportUs)*age.compression);
+        ASSERT_DOUBLE_EQ(expectedUs/1000.0,input.state.nowMs);
+        NaviSchedLatencyPrediction prediction;
+        ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1},&prediction)));
+        ASSERT_EQ(8194,prediction.features.getCacheMissTokenCount());
+        ASSERT_EQ(2,prediction.features.getBatchCount());
+    }
+}
+TEST_F(GeometryIntegrationTest, testLiveCompletionPreservesFuturePreparationWithReportAge)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_NOT_STARTED,
+                             NativeKVExecutionState::PREPARING);
+    auto &node=context->_scheduleNodes[0];
+    node._workload.nativePPObservationAgeUs=528;
+    node._workloadReportReceiveTimeUs=node._scheduleTimeUs-5778;
+    const auto prepared=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,prepared.installed)<<prepared.nodes.at(0).reason;
+    const auto &input=node._unifiedCompletionForecast->observation;
+    ASSERT_NEAR(150.0,input.requests.front().readyTimeMs-input.state.nowMs,1e-12);
+    ASSERT_TRUE(input.requests.front().queryPreparation);
+    ASSERT_TRUE(input.requests.front().needsFirstQuery);
+}
+} // namespace navi_sched

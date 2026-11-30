@@ -520,6 +520,7 @@ bool MasterStateR::NodeState::getScheduleSnapshot(const std::string &bizName,
         snapshot.load.inflightPredictedLatencySumMs =
             static_cast<double>(effectivePredictedLatencySumMs);
         snapshot.workload = _runtimeState.workload;
+        snapshot.kvPreparationModel = _kvPreparationForecasts.model();
         snapshot.kvPreparationSnapshotMonoUs = autil::TimeUtility::monotonicTimeUs();
         snapshot.kvPreparationEstimates = _kvPreparationForecasts.snapshot(snapshot.workload.executionLoadRequests);
         snapshot.unifiedLatencyPrediction = _runtimeState.unifiedLatencyPrediction;
@@ -4016,10 +4017,8 @@ void MasterStateR::reserveScheduleNodeBatch(NaviSchedScheduleContext &context,
                 reservationRequests[i].predictedExternalReadTokens=(*cacheInputs)[index].externalReadTokens;
                 reservationRequests[i].predictedSharedPrefixBoundary =
                     (*cacheInputs)[index].sharedPrefixBoundary;
-                reservationRequests[i].initialKVPreparationQueueMs=d.predictedQueueLatencyMs;
-                if(d.latencyPrediction && d.latencyPrediction->recomputable && context._scheduleNodes[nodeIndex].usesUnifiedLatencyPrediction())
-                    reservationRequests[i].initialKVPreparationQueueMs=std::max(0.0,d.predictedExecutionLatencyMs-
-                        context._scheduleNodes[nodeIndex].predictFrozenLatency(d.latencyPrediction->floorFeatures));
+                reservationRequests[i].initialKVPreparationQueueMs=
+                    context._scheduleNodes[nodeIndex].getInitialKVPreparationQueueMs(d);
             }
         }
     }
@@ -4332,6 +4331,27 @@ MasterStateR::AgentRequestStats MasterStateR::getAgentRequestStats() const
     stats.cacheMissTokens = _agentRequestCacheMissTokens.load(std::memory_order_relaxed);
     stats.totalLatencyUs = _agentRequestTotalLatencyUs.load(std::memory_order_relaxed);
     return stats;
+}
+
+void MasterStateR::recordCompletionForecastPreparation(
+    size_t eligible, size_t installed, size_t unavailable, size_t estimatedPrefixes,
+    int64_t elapsedUs)
+{
+    if (!_metricsReporterR) return;
+    const auto &reporter = _metricsReporterR->getReporter();
+    if (!reporter) return;
+    const auto gauge = [&](double value, const char *name) {
+        reporter->report(value, name, kmonitor::MetricType::GAUGE, nullptr,
+                         kmonitor::MetricLevel::FATAL);
+    };
+    gauge(eligible, "master.completion_forecast_eligible_nodes");
+    gauge(installed, "master.completion_forecast_installed_nodes");
+    gauge(unavailable, "master.completion_forecast_unavailable_nodes");
+    gauge(estimatedPrefixes, "master.completion_forecast_estimated_query_prefixes");
+    gauge(elapsedUs / 1000., "master.completion_forecast_prepare_ms");
+    if (unavailable)
+        reporter->report(unavailable, "master.completion_forecast_unavailable_qps",
+                         kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
 }
 
 void MasterStateR::recordScheduleRound(size_t requestCount)

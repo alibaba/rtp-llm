@@ -118,6 +118,7 @@ void SchedulerConfigR::Config::Jsonize(JsonWrapper &json)
         }
     }
     cost.Jsonize(json);
+    json.Jsonize("native_completion_forecast", completionForecast, completionForecast);
     json.Jsonize("peer_cache_enabled", peerCacheEnabled, peerCacheEnabled);
     json.Jsonize("cache_touch_enabled", cacheTouchEnabled, cacheTouchEnabled);
     json.Jsonize("tair_query_max_objects", tairQueryMaxObjects, tairQueryMaxObjects);
@@ -152,7 +153,8 @@ bool SchedulerConfigR::Config::valid() const
          overloadControlStrategy != "post_cost_latency" &&
          overloadControlStrategy != "execution_utilization") ||
         tairQueryMaxObjects == 0 || tairQueryMaxHttpBytes == 0 ||
-        !executionUtilization.valid() || !cost.valid() || maxWaitScheduleCount == 0 ||
+        !executionUtilization.valid() || !cost.valid() || !completionForecast.valid() ||
+        maxWaitScheduleCount == 0 ||
         maxWaitScheduleTimeMs < 10 ||
         maxWaitScheduleTimeMs > std::numeric_limits<int64_t>::max() / 1000 ||
         queueOverloadStartCycleMultiplier < 0 || queueOverloadFullCycleMultiplier < 0 ||
@@ -947,6 +949,7 @@ bool SchedulerConfigR::applyPatch(const Config &current, const std::string &conf
                                   Config &updated, std::string &errorMessage)
 {
     static const std::set<std::string> supportedFields = {
+        "native_completion_forecast",
         "lambda",
         "alpha",
         "alpha_decay",

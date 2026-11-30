@@ -3,11 +3,13 @@
 #include "aios/navi_sched/common/NaviSchedScheduleData.h"
 #include "aios/navi_sched/common/TPUPrefillExecutionPolicy.h"
 #include "aios/navi_sched/common/TPUPrefillPP4Observation.h"
+#include "aios/navi_sched/scheduler/CompletionForecastConfig.h"
 #include "aios/navi_sched/data/LatencyModelGlobalData.h"
 #include "aios/navi_sched/data/MasterDispatchHandle.h"
 #include "aios/navi_sched/data/NaviSchedLatencySample.h"
 #include "aios/navi_sched/resource/LatencyResidualModel.h"
 #include "aios/navi_sched/resource/MasterBatchReservation.h"
+#include "aios/navi_sched/resource/MasterKVPreparationForecasts.h"
 #include <limits>
 #include <memory>
 #include <optional>
@@ -70,6 +72,33 @@ struct NaviSchedNativeContinuousInput {
     double zeroReadyMs = 0.0;
     double fixedLatencyMs = 0.0;
 };
+// Frozen for one node and scheduling round after cache preparation. The caller
+// supplies query/preparation predictions explicitly; this is not a wire payload.
+struct NaviSchedUnifiedCompletionForecastInputs {
+    NaviSchedUnifiedCompletionForecastInputs(
+        int64_t scheduleTime, int64_t agentSession, uint64_t observationId,
+        TPUPrefillPP4ObservationInput prepared,
+        std::vector<NativePrefillStepRequest> earlier,
+        std::vector<TPUPrefillPP4Request> candidates,
+        TPUPrefillPP4Timing::Parameters clock,
+        std::optional<double> initialPreparationQueue)
+        : scheduleTimeUs(scheduleTime), agentStartTimeUs(agentSession),
+          nativeObservationId(observationId),
+          observation(std::move(prepared)), earlierRequests(std::move(earlier)),
+          incoming(std::move(candidates)), timingParameters(clock),
+          initialPreparationQueueMs(initialPreparationQueue) {}
+    int64_t scheduleTimeUs;
+    int64_t agentStartTimeUs;
+    uint64_t nativeObservationId;
+    TPUPrefillPP4ObservationInput observation;
+    std::vector<NativePrefillStepRequest> earlierRequests;
+    std::vector<TPUPrefillPP4Request> incoming;
+    TPUPrefillPP4Timing::Parameters timingParameters;
+    // Same causal reference used by the duration forecast and later NNLS sample.
+    // Unknown is explicit for diagnostic callers; runtime preparation supplies it.
+    std::optional<double> initialPreparationQueueMs;
+};
+
 // One final result's immutable Master-local inputs. This is not a wire payload
 // or a Native engine plan; audit reuses the already evaluated result.
 struct NaviSchedNativeFinalPrediction {
@@ -191,6 +220,7 @@ public:
         return !usesUnifiedLatencyPrediction() && _queueModel.cacheMemberWeightMs != 0.0;
     }
     double getEstimatedBacklogLatencyMs() const;
+    double getInitialKVPreparationQueueMs(const NaviSchedDecision &decision) const;
     bool hasLatencyModel() const;
     bool hasValidLatencyModel() const;
     int32_t getLatencyFormula() const;
@@ -255,6 +285,7 @@ private:
     friend class NaviSchedScheduleContext;
     friend class MasterStateR;
     friend class MasterScheduleResultKernel;
+    int64_t getNativePrefillObservationAgeUs() const;
     NaviSchedScheduleNode(NaviSchedNodeConstPtr node, NaviSchedNodeSnapshot snapshot,
                           int64_t scheduleTimeUs, double timeCompression = 1.0);
     void refreshExistingUnifiedLatency();
@@ -302,6 +333,8 @@ private:
         _nativePrefillObservation;
     mutable std::shared_ptr<const NaviSchedNativeContinuousInput> _nativeContinuousInput;
     mutable std::shared_ptr<const NaviSchedNativeFinalPrediction> _nativeFinalPrediction;
+    std::shared_ptr<const NaviSchedUnifiedCompletionForecastInputs>
+        _unifiedCompletionForecast;
     NaviSchedLatencyFeatures _workloadFeatures;
     NaviSchedLatencyFeatures _reportedWorkloadFeatures;
     NaviSchedLatencyFeatures _reservedWorkloadFeatures;
@@ -313,6 +346,25 @@ private:
     bool _runningElapsedProgressApplied = false;
     double _existingUnifiedLatencyMs = 0.0;
     int64_t _agentStartTimeUs = 0;
+    int64_t _kvPreparationSnapshotMonoUs = 0;
+    std::vector<MasterKVPreparationForecasts::Estimate> _kvPreparationEstimates;
+    std::optional<MasterKVPreparationModel> _kvPreparationModel;
+};
+
+struct NaviSchedCompletionForecastPreparation {
+    struct NodeAudit {
+        size_t nodeIndex;
+        int64_t agentStartTimeUs;
+        uint64_t observationId;
+        size_t observedRequests;
+        size_t pendingQueries;
+        std::string reason;
+        size_t estimatedQueryPrefixes = 0;
+    };
+    size_t eligible = 0, installed = 0, unavailable = 0;
+    size_t estimatedQueryPrefixes = 0;
+    int64_t elapsedUs = 0;
+    std::vector<NodeAudit> nodes;
 };
 
 class NaviSchedScheduleContext {
@@ -390,6 +442,12 @@ public:
     double estimateBatchExecutionLatencyMs(
         size_t nodeIndex, const std::vector<size_t> &requestIndexes,
         NaviSchedLatencyPrediction *latencyPrediction = nullptr) const;
+    // Install once during preparation, before cost workers read this round.
+    // A copy freezes caller-owned vectors and guards against late mutation.
+    NaviSchedCompletionForecastPreparation prepareUnifiedCompletionForecastInputs(
+        const NaviSchedCompletionForecastConfig &config);
+    bool setUnifiedCompletionForecastInputs(
+        size_t nodeIndex, const NaviSchedUnifiedCompletionForecastInputs &inputs);
     // Whole-work completion is the cost marginal's quantity, distinct from
     // the incoming batch's completion when Native chunks interleave.
     double estimateBatchWorkCompletionLatencyMs(
@@ -409,6 +467,10 @@ public:
     bool reject(size_t requestIndex, const std::string &reason);
 
 private:
+    void prepareUnifiedCompletionFeatures(
+        size_t nodeIndex, const std::vector<size_t> &requestIndexes,
+        const std::vector<int64_t> *matchedBlockCounts, int64_t predictionTimeUs,
+        NaviSchedLatencyFeatures &features) const;
     TPUPrefillPP4ObservationInput prepareNativeForecastInput(
         size_t nodeIndex, const std::vector<size_t> &requestIndexes,
         double arrivalDelayMs = 0.0) const;

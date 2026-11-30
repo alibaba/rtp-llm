@@ -248,6 +248,7 @@ cc_library(
         ":tair_kvcm_meta_proto_cc_proto",
         ":tpu_prefill_execution_policy",
         ":tpu_prefill_pp4_observation",
+        ":native_prefill_completion_scope",
         ":navi_sched_agent_header",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -2136,4 +2137,24 @@ py_test(
     main = "test/vllm/VLLMNativePipelineStateTest.py",
     data = ["adapters/vllm/VLLMNativePipelineState.py"],
     python_version = "PY3",
+)
+
+cc_library(
+    name = "native_prefill_completion_scope",
+    srcs = ["common/NaviSchedPrefillCompletionScope.cpp"],
+    hdrs = ["common/NaviSchedPrefillCompletionScope.h"],
+    deps = [":navi_sched_data_lib", ":tpu_prefill_pp4_forecast"],
+)
+
+cc_test(
+    name = "native_prefill_completion_scope_test",
+    srcs = ["test/NaviSchedPrefillCompletionScopeTest.cpp"],
+    deps = [":native_prefill_completion_scope", "//aios/unittest_framework"],
+)
+
+cc_test(
+    name = "client_graph_runner_test",
+    srcs = ["test/ClientGraphRunnerTest.cpp"],
+    copts = ["-fno-access-control"],
+    deps = [":navi_sched_role_lib", ":navi_sched_data_lib", "//aios/unittest_framework"],
 )

@@ -186,6 +186,17 @@ public:
                  (request.receiveDependency &&
                   !request.receiveDependency->decidedProposalFence)))
                 throw std::invalid_argument("invalid unissued PP4 query service");
+            if (request.queryPreparation) {
+                const auto &gate = *request.queryPreparation;
+                if (!validTime(gate.queryNotBeforeMs) ||
+                    !validTime(gate.preparedAfterQueryMs) || !request.needsFirstQuery ||
+                    request.queue == TPUPrefillForecastQueue::RUNNING ||
+                    request.reservedTokens || request.pendingQueryAgeMs ||
+                    request.receiveHostResultIndex || request.receiveDependency ||
+                    request.metadataOnlyLoad ||
+                    !(request.firstQueryServiceMs || _queryServiceParameters))
+                    throw std::invalid_argument("invalid PP4 query preparation gate");
+            }
             request.contextTokens += request.reservedTokens;
             request.remainingTokens -= request.reservedTokens;
             ownedWork |= request.owned && request.remainingTokens > 0;
@@ -303,6 +314,10 @@ public:
                     if (request.remainingTokens > 0) {
                         if (request.readyTimeMs > _now)
                             ready = std::min(ready, request.readyTimeMs);
+                        if (request.queryPreparation &&
+                            request.queryPreparation->queryNotBeforeMs > _now)
+                            ready = std::min(ready,
+                                request.queryPreparation->queryNotBeforeMs);
                         const auto queryReady = _pendingQueryReadyTimes[index];
                         if (queryReady && *queryReady > _now)
                             ready = std::min(ready, *queryReady);
@@ -528,6 +543,9 @@ private:
         _now = std::max(_now, when);
         const auto result = _results.front();
         _results.pop_front();
+        if (_captureDispatches && result.slotOrdinal) {
+            _output.consumedResults.push_back({*result.slotOrdinal, _now});
+        }
         const auto metadataReports = _metadataReports.find(_resultHeadId++);
         if (metadataReports != _metadataReports.end()) {
             for (const auto index : metadataReports->second) {
@@ -714,6 +732,24 @@ private:
                     queryReady.reset();
                 }
                 blocked = true;
+                _waiting.pop_front();
+                deferred.push_back(index);
+                continue;
+            }
+            if (request.queryPreparation) {
+                const auto gate = *request.queryPreparation;
+                if (gate.queryNotBeforeMs > _now) {
+                    blocked = true;
+                } else {
+                    double queryReady = _now;
+                    issueFirstQuery(index, queryReady, queried);
+                    const double prepared = _now + gate.preparedAfterQueryMs;
+                    if (!validTime(prepared))
+                        throw std::overflow_error("invalid PP4 preparation completion time");
+                    request.readyTimeMs =
+                        std::max({request.readyTimeMs, queryReady, prepared});
+                    request.queryPreparation.reset();
+                }
                 _waiting.pop_front();
                 deferred.push_back(index);
                 continue;

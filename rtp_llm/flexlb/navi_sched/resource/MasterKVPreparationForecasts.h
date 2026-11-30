@@ -15,11 +15,20 @@ namespace navi_sched {
 // Generation, duration prediction and start features are frozen together.
 class MasterKVPreparationForecasts {
 public:
+    struct StartWorkload {
+        int64_t readTokens;
+        double precedingReadTokens;
+        double initialQueueMs;
+    };
+
     struct Estimate {
         uint64_t requestId=0, generation=0;
         int64_t receivedMonoUs=0;
         double observedPreparationMs=0.0;
         std::optional<double> totalMs;
+        // Frozen with this generation's forecast, even before a model is trained.
+        // Missing metadata stays unknown; a known zero read remains explicit.
+        std::optional<StartWorkload> startWorkload;
         double weight(int64_t nowMonoUs,double queueMs) const {
             if (!totalMs) return 1.0; // Unknown duration retains complete planning load.
             const double elapsed=std::max<int64_t>(0,nowMonoUs-receivedMonoUs)/1000.0;
@@ -84,7 +93,15 @@ public:
                 entry.seenRevision=revision;entry.state=request.state;
                 auto metadata=_metadata.find(request.requestId);
                 entry.metadataKnown=metadata!=_metadata.end();
-                if(entry.metadataKnown) entry.features={1.0,metadata->second.readTokens/4096.0,earlierReadTokens/4096.0,metadata->second.initialQueueMs/1000.0};
+                if (entry.metadataKnown) {
+                    entry.estimate.startWorkload = StartWorkload{
+                        metadata->second.readTokens, earlierReadTokens,
+                        metadata->second.initialQueueMs};
+                    const auto &start = *entry.estimate.startWorkload;
+                    entry.features = {1.0, start.readTokens / 4096.0,
+                                      start.precedingReadTokens / 4096.0,
+                                      start.initialQueueMs / 1000.0};
+                }
                 entry.observedPreparing=request.state==NativeKVExecutionState::PREPARING && request.preparationElapsedMs>=0.0;
                 if(entry.metadataKnown && entry.observedPreparing) entry.estimate.totalMs=_model.predict(entry.features);
                 if(audit && request.state==NativeKVExecutionState::PREPARING)

@@ -3,6 +3,7 @@
 #include "aios/navi_sched/scheduler/CostSchedulerKernelInternal.h"
 
 #include "aios/navi_sched/data/BlockHashUtil.h"
+#include "aios/navi_sched/common/NaviSchedPrefillCompletionScope.h"
 #include "aios/navi_sched/data/MasterScheduleRequestData.h"
 #include "aios/navi_sched/data/MasterResponseToClientData.h"
 #include "aios/navi_sched/resource/LatencyResidualModel.h"
@@ -62,6 +63,8 @@ NaviSchedScheduleNode::NaviSchedScheduleNode(NaviSchedNodeConstPtr node,
     , _reservedRunningCapacitySlotCount(snapshot.reservedRunningCapacitySlotCount)
     , _workloadReportReceiveTimeUs(snapshot.workloadReportReceiveTimeUs)
     , _agentStartTimeUs(snapshot.agentStartTimeUs)
+    , _kvPreparationSnapshotMonoUs(snapshot.kvPreparationSnapshotMonoUs)
+    , _kvPreparationModel(std::move(snapshot.kvPreparationModel))
 {
     if (_latencyModel &&
         (_latencyModel->binaryVersion == NonLinearPrefillModelR::PD_BINARY_VERSION ||
@@ -185,6 +188,7 @@ NaviSchedScheduleNode::NaviSchedScheduleNode(NaviSchedNodeConstPtr node,
             throw std::invalid_argument("invalid expected KV workload moments");
         }
     }
+    _kvPreparationEstimates = std::move(snapshot.kvPreparationEstimates);
     initializeNativeStepPackingRequests();
 }
 
@@ -312,6 +316,7 @@ TPUPrefillPP4Request unobservedNativeRequest(
     value.receiveDependency = prediction.receiveDependency;
     value.metadataOnlyLoad = prediction.metadataOnlyLoad;
     value.firstQueryServiceMs = prediction.firstQueryServiceMs;
+    value.queryPreparation = prediction.queryPreparationAfterObservation;
     value.queryBlockCount = prediction.queryBlockCount;
     if (checkpoint > 0)
         value.sharedPrefixBoundary =
@@ -324,7 +329,8 @@ TPUPrefillPP4Request unobservedNativeRequest(
 TPUPrefillPP4ObservationInput NaviSchedScheduleNode::prepareNativePrefillObservation(
     TPUPrefillPP4ObservationPredictions predictions) const
 {
-    if (!NonLinearPrefillModelR::usesNativePP4ForVersion(getLatencyBinaryVersion()) ||
+    if ((!NonLinearPrefillModelR::usesNativePP4ForVersion(getLatencyBinaryVersion()) &&
+         _nativeStepTokenBudget <= 0) ||
         !_prefillExecutionPolicy || _prefillExecutionPolicy->schedulerBlockSize <= 0 ||
         !_workload.nativePPState || !_workload.valid())
         throw std::invalid_argument(
@@ -389,11 +395,7 @@ TPUPrefillPP4ObservationInput NaviSchedScheduleNode::prepareNativePrefillObserva
     prior.insert(prior.end(), predictions.incoming.begin(), predictions.incoming.end());
     predictions.incoming = std::move(prior);
     auto workload = _workload;
-    const long double age = workload.nativePPObservationAgeUs +
-                            static_cast<long double>(getWorkloadReportAgeMs()) * 1000.0L;
-    if (age < 0 || age > std::numeric_limits<int64_t>::max())
-        throw std::overflow_error("Native observation age exceeds representable range");
-    workload.nativePPObservationAgeUs = static_cast<int64_t>(age);
+    workload.nativePPObservationAgeUs = getNativePrefillObservationAgeUs();
     auto result = TPUPrefillPP4Observation::prepare(workload, predictions);
     for (auto &request : result.requests) {
         const auto checkpoint = preparedCheckpoints.find(request.requestId);
@@ -536,6 +538,18 @@ double NaviSchedScheduleNode::getEstimatedBacklogLatencyMs() const
             : predictLatency(floorFeatures);
     return std::max(0.0, decayUnifiedLatency(latencyWithReportedWorkloadMs,
                                              latencyWithoutReportedWorkloadMs));
+}
+
+double NaviSchedScheduleNode::getInitialKVPreparationQueueMs(
+    const NaviSchedDecision &decision) const
+{
+    if (_unifiedCompletionForecast && _unifiedCompletionForecast->initialPreparationQueueMs)
+        return *_unifiedCompletionForecast->initialPreparationQueueMs;
+    if (decision.latencyPrediction && decision.latencyPrediction->recomputable &&
+        usesUnifiedLatencyPrediction())
+        return std::max(0.0, decision.predictedExecutionLatencyMs -
+            predictFrozenLatency(decision.latencyPrediction->floorFeatures));
+    return decision.predictedQueueLatencyMs;
 }
 
 double NaviSchedScheduleNode::getExecutionUtilization() const
@@ -845,6 +859,18 @@ int64_t NaviSchedScheduleNode::getWorkloadEventTimeUs() const
 int64_t NaviSchedScheduleNode::getWorkloadReportReceiveTimeUs() const
 {
     return _workloadReportReceiveTimeUs;
+}
+
+int64_t NaviSchedScheduleNode::getNativePrefillObservationAgeUs() const
+{
+    const int64_t reportAgeUs = _workloadReportReceiveTimeUs > 0
+        ? std::max<int64_t>(0, _scheduleTimeUs - _workloadReportReceiveTimeUs) : 0;
+    const long double ageUs = _workload.nativePPObservationAgeUs +
+                             static_cast<long double>(reportAgeUs) * _timeCompression;
+    if (!std::isfinite(ageUs) || ageUs < 0 ||
+        ageUs > std::numeric_limits<int64_t>::max())
+        throw std::overflow_error("Native observation age exceeds representable range");
+    return static_cast<int64_t>(ageUs);
 }
 
 double NaviSchedScheduleNode::getWorkloadReportAgeMs() const
@@ -1927,6 +1953,96 @@ NaviSchedScheduleContext::getNativeContinuousInput(size_t nodeIndex) const
     }
 }
 
+bool NaviSchedScheduleContext::setUnifiedCompletionForecastInputs(
+    size_t nodeIndex, const NaviSchedUnifiedCompletionForecastInputs &inputs)
+{
+    if (_scheduleViewActive || _resultPrepared || nodeIndex >= nodeCount() ||
+        inputs.scheduleTimeUs != _scheduleTimeUs ||
+        inputs.incoming.size() != _requests.size()) return false;
+    auto &node = _scheduleNodes[nodeIndex];
+    if (node._unifiedCompletionForecast || node.getNativeStepTokenBudget() <= 0 ||
+        !node.usesUnifiedLatencyPrediction() || !node._workload.nativePPState ||
+        inputs.agentStartTimeUs <= 0 || inputs.agentStartTimeUs != node._agentStartTimeUs ||
+        !inputs.nativeObservationId || !node._workload.nativePPState->valid() ||
+        inputs.nativeObservationId != node._workload.nativePPState->observationId ||
+        !std::isfinite(inputs.observation.state.nowMs) ||
+        inputs.observation.state.nowMs < 0.0) return false;
+    if (inputs.initialPreparationQueueMs &&
+        (!std::isfinite(*inputs.initialPreparationQueueMs) ||
+         *inputs.initialPreparationQueueMs < 0.0)) return false;
+    for (double value : inputs.timingParameters)
+        if (!std::isfinite(value) || value < 0.0) return false;
+    std::unordered_set<uint64_t> ids;
+    for (const auto &value : inputs.observation.requests)
+        if (value.owned || !ids.insert(value.requestId).second) return false;
+    for (size_t i = 0; i < inputs.incoming.size(); ++i) {
+        const auto &value = inputs.incoming[i];
+        if (!value.requestId || !value.owned || !value.releaseSlotAfterPrefill ||
+            value.reservedTokens || value.queue != TPUPrefillForecastQueue::WAITING ||
+            (i && value.requestId <= inputs.incoming[i - 1].requestId) ||
+            !ids.insert(value.requestId).second) return false;
+    }
+    for (const auto &request : _requests) {
+        const auto at = std::lower_bound(inputs.incoming.begin(), inputs.incoming.end(),
+            request.request.requestId,
+            [](const auto &value, uint64_t id) { return value.requestId < id; });
+        if (at == inputs.incoming.end() || at->requestId != request.request.requestId)
+            return false;
+    }
+    node._unifiedCompletionForecast =
+        std::make_shared<const NaviSchedUnifiedCompletionForecastInputs>(inputs);
+    return true;
+}
+
+void NaviSchedScheduleContext::prepareUnifiedCompletionFeatures(
+    size_t nodeIndex, const std::vector<size_t> &requestIndexes,
+    const std::vector<int64_t> *matchedBlockCounts, int64_t predictionTimeUs,
+    NaviSchedLatencyFeatures &features) const
+{
+    const auto &node = _scheduleNodes[resolveNodeIndex(nodeIndex)];
+    const auto &frozen = *node._unifiedCompletionForecast;
+    auto input = frozen.observation;
+    auto scope = frozen.earlierRequests;
+    std::vector<uint64_t> targets;
+    const auto cache = getExecutionCacheInputs(resolveNodeIndex(nodeIndex));
+    if (!cache || !node._prefillExecutionPolicy || !node._workload.nativePPState)
+        throw std::invalid_argument("missing unified completion cache/policy input");
+    const double arrivalDelay = predictionTimeUs > _scheduleTimeUs
+        ? static_cast<double>((static_cast<long double>(predictionTimeUs) -
+                                _scheduleTimeUs) / 1000.0L) : 0.0;
+    for (const auto index : requestIndexes) {
+        const auto storage = resolveRequestIndex(index);
+        const auto &request = _requests[storage].request;
+        const auto at = std::lower_bound(frozen.incoming.begin(), frozen.incoming.end(),
+            request.requestId, [](const auto &q, uint64_t id) { return q.requestId < id; });
+        if (at == frozen.incoming.end() || at->requestId != request.requestId)
+            throw std::invalid_argument("missing unified completion incoming prediction");
+        auto value = *at;
+        const auto &known = (*cache)[storage];
+        const auto matched = (matchedBlockCounts ? (*matchedBlockCounts)[index]
+            : getCacheHitBlockCount(index, nodeIndex)) * request.blockSize;
+        if (known.promptTokens <= 0 || known.computedTokens != matched ||
+            value.contextTokens != std::min(known.promptTokens - 1, matched) ||
+            value.remainingTokens != known.promptTokens - value.contextTokens ||
+            value.sharedPrefixBoundary != known.sharedPrefixBoundary)
+            throw std::invalid_argument("unified completion cache observation changed");
+        value.readyTimeMs += arrivalDelay;
+        if (value.queryPreparation)
+            value.queryPreparation->queryNotBeforeMs += arrivalDelay;
+        scope.push_back({value.requestId,
+                         {known.promptTokens, value.contextTokens,
+                          value.sharedPrefixBoundary}, false, false});
+        targets.push_back(value.requestId);
+        input.requests.push_back(std::move(value));
+    }
+    const auto forecast = TPUPrefillPP4Forecast::predict(
+        input.state, input.requests, *node._prefillExecutionPolicy,
+        frozen.timingParameters, nativeTransitionLimit(input), true);
+    if (!NaviSchedPrefillCompletionScope::replaceFeatures(
+            features, scope, *node._workload.nativePPState, forecast, targets))
+        throw std::invalid_argument("incomplete unified completion workload features");
+}
+
 double NaviSchedNativeFinalPrediction::recomputeBaseLatencyMs(
     const TPUPrefillPP4Timing::Parameters &weights) const
 {
@@ -2166,6 +2282,24 @@ double NaviSchedScheduleContext::estimateBatchExecutionLatencyMs(
                      int(node._nativeStepPackingRequests.has_value()), unpackedSteps,
                      withReportedWorkload.getBatchCount(), withoutReportedWorkload.getBatchCount(),
                      int(completionScoped));
+    if (targetCompletionScope && node._unifiedCompletionForecast) {
+        try {
+            const auto before = withReportedWorkload.getBatchCount();
+            prepareUnifiedCompletionFeatures(nodeIndex, requestIndexes,
+                                              matchedBlockCounts, predictionTimeUs,
+                                              withReportedWorkload);
+            if (latencyPrediction && (_scheduleId < 10 || _scheduleId % 20 == 0))
+                std::fprintf(stderr, "[navi-master-unified-completion-scope] schedule_id=%lu node=%lu requests=%lu old_steps=%ld scoped_steps=%ld scoped_tokens=%ld\n",
+                    _scheduleId, nodeIndex, requestIndexes.size(), before,
+                    withReportedWorkload.getBatchCount(),
+                    withReportedWorkload.getCacheMissTokenCount());
+        } catch (const std::exception &error) {
+            if (_scheduleId < 10 || _scheduleId % 100 == 0)
+                std::fprintf(stderr, "[navi-master-unified-completion-failure] schedule_id=%lu node=%lu error=%s\n",
+                    _scheduleId, nodeIndex, error.what());
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+    }
     const auto withReportedPrediction = node.predictFrozenLatency(withReportedWorkload);
     const auto withoutReportedPrediction = node.predictFrozenLatency(withoutReportedWorkload);
     const auto prediction =

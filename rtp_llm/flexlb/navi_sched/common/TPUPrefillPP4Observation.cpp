@@ -223,6 +223,12 @@ TPUPrefillPP4ObservationInput TPUPrefillPP4Observation::prepare(
         value.requestId = request->requestId;
         value.metadataOnlyLoad = prediction.metadataOnlyLoad;
         value.firstQueryServiceMs = prediction.firstQueryServiceMs;
+        value.queryPreparation = prediction.queryPreparationAfterObservation;
+        if (value.queryPreparation) {
+            auto &gate = *value.queryPreparation;
+            gate.queryNotBeforeMs = observationMs + predictionTime(gate.queryNotBeforeMs);
+            predictionTime(gate.preparedAfterQueryMs);
+        }
         value.queryBlockCount = prediction.queryBlockCount;
         if (value.queryBlockCount && *value.queryBlockCount < 0)
             throw std::invalid_argument("invalid PP4 query block prediction");
@@ -353,6 +359,11 @@ TPUPrefillPP4ObservationInput TPUPrefillPP4Observation::prepare(
             if (!value.needsFirstQuery)
                 throw std::invalid_argument("query service has no unissued Native query");
         }
+        if (value.queryPreparation &&
+            (!value.needsFirstQuery || value.queue == TPUPrefillForecastQueue::RUNNING ||
+             value.reservedTokens || value.pendingQueryAgeMs ||
+             value.receiveHostResultIndex || value.receiveDependency || value.metadataOnlyLoad))
+            throw std::invalid_argument("preparation gate has no unissued Native query");
         result.requests.push_back(std::move(value));
     }
     for (const auto &[id, prediction] : predictions.requests) {
@@ -366,6 +377,15 @@ TPUPrefillPP4ObservationInput TPUPrefillPP4Observation::prepare(
             predictionTime(*incoming.firstQueryServiceMs);
             if (!incoming.needsFirstQuery)
                 throw std::invalid_argument("query service has no unissued incoming query");
+        }
+        if (incoming.queryPreparation) {
+            auto &gate = *incoming.queryPreparation;
+            gate.queryNotBeforeMs = observationMs + predictionTime(gate.queryNotBeforeMs);
+            predictionTime(gate.preparedAfterQueryMs);
+            if (!incoming.needsFirstQuery || incoming.queue == TPUPrefillForecastQueue::RUNNING ||
+                incoming.reservedTokens || incoming.pendingQueryAgeMs ||
+                incoming.receiveHostResultIndex || incoming.receiveDependency || incoming.metadataOnlyLoad)
+                throw std::invalid_argument("preparation gate has no unissued incoming query");
         }
         incoming.readyTimeMs = observationMs + predictionTime(incoming.readyTimeMs);
         result.requests.push_back(std::move(incoming));

@@ -200,3 +200,89 @@ TEST(MasterKVPreparationForecastAuditTest, MissingStartMetadataIsVisibleAndDoesN
     ASSERT_TRUE(forecast.observe(10,4,{load},4000,&audit));EXPECT_TRUE(audit.empty());
 }
 }
+
+
+namespace navi_sched {
+TEST(MasterKVPreparationStartWorkloadTest, SnapshotKeepsStartInputsWhenOtherLoadsChange)
+{
+    MasterKVPreparationForecasts forecast;
+    forecast.beginSession(10);
+    ASSERT_TRUE(forecast.reserve(1, 4096, 10.0));
+    ASSERT_TRUE(forecast.observe(10, 1, {request(1, 1, State::PREPARING, 0)}, 1000));
+    auto first = forecast.snapshot({request(1, 1, State::PREPARING, 0)});
+    ASSERT_EQ(1u, first.size());
+    ASSERT_TRUE(first[0].startWorkload);
+    EXPECT_EQ(4096, first[0].startWorkload->readTokens);
+    EXPECT_DOUBLE_EQ(0.0, first[0].startWorkload->precedingReadTokens);
+    EXPECT_DOUBLE_EQ(10.0, first[0].startWorkload->initialQueueMs);
+    EXPECT_FALSE(first[0].totalMs);
+
+    ASSERT_TRUE(forecast.reserve(2, 8192, 20.0));
+    ASSERT_TRUE(forecast.observe(10, 2,
+        {request(2, 2, State::PREPARING, 0), request(1, 1, State::PREPARING, 1)}, 2000));
+    const auto loads = forecast.snapshot(
+        {request(2, 2, State::PREPARING, 0), request(1, 1, State::PREPARING, 1)});
+    ASSERT_EQ(2u, loads.size());
+    ASSERT_TRUE(loads[0].startWorkload);
+    EXPECT_EQ(2u, loads[0].generation);
+    EXPECT_EQ(8192, loads[0].startWorkload->readTokens);
+    EXPECT_DOUBLE_EQ(4096.0, loads[0].startWorkload->precedingReadTokens);
+    EXPECT_DOUBLE_EQ(20.0, loads[0].startWorkload->initialQueueMs);
+    ASSERT_TRUE(loads[1].startWorkload);
+    EXPECT_DOUBLE_EQ(0.0, loads[1].startWorkload->precedingReadTokens);
+
+    ASSERT_TRUE(forecast.observe(10, 3,
+        {request(1, 1, State::READY, 100), request(2, 2, State::PREPARING, 2)}, 3000));
+    const auto after = forecast.snapshot({request(2, 2, State::PREPARING, 2)});
+    ASSERT_EQ(1u, after.size());
+    ASSERT_TRUE(after[0].startWorkload);
+    EXPECT_DOUBLE_EQ(4096.0, after[0].startWorkload->precedingReadTokens);
+    EXPECT_DOUBLE_EQ(20.0, after[0].startWorkload->initialQueueMs);
+}
+
+TEST(MasterKVPreparationStartWorkloadTest, MissingMetadataIsNotFilledByALaterReservation)
+{
+    MasterKVPreparationForecasts forecast;
+    forecast.beginSession(10);
+    const auto load = request(1, 1, State::PREPARING, 0);
+    ASSERT_TRUE(forecast.observe(10, 1, {load}, 1000));
+    auto missing = forecast.snapshot({load});
+    ASSERT_EQ(1u, missing.size());
+    EXPECT_FALSE(missing[0].startWorkload);
+    ASSERT_TRUE(forecast.reserve(1, 4096, 10.0));
+    ASSERT_TRUE(forecast.observe(10, 2, {load}, 2000));
+    missing = forecast.snapshot({load});
+    ASSERT_EQ(1u, missing.size());
+    EXPECT_FALSE(missing[0].startWorkload);
+
+    ASSERT_TRUE(forecast.observe(10, 3, {request(1, 2, State::PREPARING, 0)}, 3000));
+    const auto next = forecast.snapshot({request(1, 2, State::PREPARING, 0)});
+    ASSERT_EQ(1u, next.size());
+    ASSERT_TRUE(next[0].startWorkload);
+    EXPECT_EQ(2u, next[0].generation);
+    EXPECT_EQ(4096, next[0].startWorkload->readTokens);
+    const auto stale = forecast.snapshot({load});
+    ASSERT_EQ(1u, stale.size());
+    EXPECT_FALSE(stale[0].startWorkload);
+    forecast.beginSession(11);
+    const auto restarted = forecast.snapshot({request(1, 2, State::PREPARING, 0)});
+    ASSERT_EQ(1u, restarted.size());
+    EXPECT_FALSE(restarted[0].startWorkload);
+}
+
+TEST(MasterKVPreparationStartWorkloadTest, KnownZeroReadDoesNotBecomeUnknown)
+{
+    MasterKVPreparationForecasts forecast;
+    forecast.beginSession(10);
+    ASSERT_TRUE(forecast.reserve(1, 0, 0.0));
+    const auto load = request(1, 1, State::PREPARING, 0);
+    ASSERT_TRUE(forecast.observe(10, 1, {load}, 1000));
+    const auto snapshot = forecast.snapshot({load});
+    ASSERT_EQ(1u, snapshot.size());
+    ASSERT_TRUE(snapshot[0].startWorkload);
+    EXPECT_EQ(0, snapshot[0].startWorkload->readTokens);
+    EXPECT_DOUBLE_EQ(0.0, snapshot[0].startWorkload->precedingReadTokens);
+    EXPECT_DOUBLE_EQ(0.0, snapshot[0].startWorkload->initialQueueMs);
+    EXPECT_FALSE(snapshot[0].totalMs);
+}
+} // namespace navi_sched

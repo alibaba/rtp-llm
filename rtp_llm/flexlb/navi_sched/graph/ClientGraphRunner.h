@@ -36,6 +36,8 @@ public:
     void setClientBizName(const std::string &clientBizName);
 
 private:
+    static ClientRequestToMasterDataConstPtr withoutForwardPayload(
+        const ClientRequestToMasterDataConstPtr &request);
     static std::unique_ptr<navi::GraphDef> buildScheduleGraph(
         const std::string &clientBizName, const std::string &masterBizName,
         bool collectReplay, int64_t entryTimeoutMs, navi::GraphId &clientGraphId,

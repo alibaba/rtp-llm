@@ -2,6 +2,7 @@
 
 #include "aios/navi_sched/resource/AgentSchedulerConfigR.h"
 #include "aios/navi_sched/scheduler/CostSchedulerConfig.h"
+#include "aios/navi_sched/scheduler/CompletionForecastConfig.h"
 #include "aios/navi_sched/scheduler/ExecutionUtilizationController.h"
 #include "autil/Lock.h"
 #include "navi/engine/AsyncPipe.h"
@@ -52,6 +53,7 @@ public:
         bool valid() const;
 
         CostSchedulerConfig cost;
+        NaviSchedCompletionForecastConfig completionForecast;
         bool peerCacheEnabled = false;
         bool cacheTouchEnabled = true;
         size_t tairQueryMaxObjects = 32768;

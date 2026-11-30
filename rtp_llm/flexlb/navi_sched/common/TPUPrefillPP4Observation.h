@@ -22,6 +22,9 @@ struct TPUPrefillPP4RequestPrediction {
     std::optional<uint64_t> receiveSchedulerOutputId;
     std::optional<TPUPrefillMetadataKVLoad> metadataOnlyLoad;
     std::optional<double> firstQueryServiceMs;
+    // Earliest query poll is relative to the original observation, like
+    // readyAfterObservationMs; preparation duration is not shifted.
+    std::optional<TPUPrefillQueryPreparation> queryPreparationAfterObservation;
     std::optional<int64_t> queryBlockCount;
     // Background Future completion only; excludes worker load and FIFO receipt.
     std::optional<double> queryReadyAfterObservationMs;

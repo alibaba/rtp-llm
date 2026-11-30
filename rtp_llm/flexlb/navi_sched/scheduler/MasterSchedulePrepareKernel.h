@@ -52,6 +52,7 @@ private:
     bool _useMinimumBacklogForAdmission = false;
     bool _useSelectedQueueForAdmission = false;
     ExecutionUtilizationController::Config _executionUtilizationConfig;
+    NaviSchedCompletionForecastConfig _completionForecastConfig;
     double _averageExecutionUtilization = 0.0;
     size_t _executionUtilizationReportingNodes = 0;
     int64_t _maxWaitScheduleTimeMs = 10;

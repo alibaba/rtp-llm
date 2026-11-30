@@ -47,6 +47,7 @@ bool MasterSchedulePrepareKernel::config(navi::KernelConfigContext &ctx)
 void MasterSchedulePrepareKernel::useConfig(const SchedulerConfigR::Snapshot &snapshot)
 {
     const auto &config = snapshot.config;
+    _completionForecastConfig = config.completionForecast;
     _executionUtilizationLimitEnabled = config.overloadControlStrategy == "execution_utilization";
     _useMinimumBacklogForAdmission = config.overloadControlStrategy == "min_latency";
     _useSelectedQueueForAdmission = config.overloadControlStrategy == "post_cost_latency";
@@ -199,6 +200,18 @@ bool MasterSchedulePrepareKernel::prepareAdmission(
         if (!prepared) {
             context.fail("scheduler_error");
             return false;
+        }
+        const auto completion = context.prepareUnifiedCompletionForecastInputs(_completionForecastConfig);
+        _masterStateR->recordCompletionForecastPreparation(
+            completion.eligible, completion.installed, completion.unavailable,
+            completion.estimatedQueryPrefixes, completion.elapsedUs);
+        if (context._scheduleId < 10 || context._scheduleId % 20 == 0) {
+            for (const auto &audit : completion.nodes)
+                NAVI_KERNEL_LOG(INFO, "[navi-master-completion-inputs] schedule_id=%lu node=%lu agent_session=%ld observation=%lu requests=%lu pending_queries=%lu estimated_query_prefixes=%lu reason=%s prepare_us=%ld",
+                    context._scheduleId, audit.nodeIndex, audit.agentStartTimeUs,
+                    audit.observationId, audit.observedRequests, audit.pendingQueries,
+                    audit.estimatedQueryPrefixes,
+                    audit.reason.c_str(), completion.elapsedUs);
         }
         const bool allCold = !CostSchedulerColdStartStrategy::hasTrustedNode(context);
         context._allColdUtilizationAdmission = allCold;

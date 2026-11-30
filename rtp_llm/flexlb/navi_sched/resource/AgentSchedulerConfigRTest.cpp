@@ -391,3 +391,41 @@ TEST(AgentSchedulerConfigRTest, testNativePP4ParameterLearningRateScalesRoundTri
     }
 }
 } // namespace navi_sched
+
+namespace navi_sched {
+TEST(AgentSchedulerConfigRTest, testNativeCompletionConfigurationIsMasterOnlyAndCanBeCleared)
+{
+    SchedulerConfigR master;const auto original=master.get();
+    NaviSchedCompletionForecastConfig config;
+    config.modelFingerprint="test-native-model";
+    config.timingParameters={0.,10.,0.,0.,0.,0.,0.,0.,0.};
+    config.queryParameters={10.,1.,1.,0.,0.};
+    config.preparationParameters={100.,1.,1.};
+    const auto update=[&](const NaviSchedCompletionForecastConfig &value,bool accepted) {
+        SchedulerConfigR::Request request;request.update=true;
+        request.configJson="{\"native_completion_forecast\":"+autil::legacy::ToJsonString(value)+"}";
+        SchedulerConfigResponseDataPtr response;bool waiting=false;
+        EXPECT_TRUE(master.processRequest(request,response,waiting));
+        ASSERT_TRUE(response);EXPECT_EQ(accepted,response->accepted)<<response->error;
+        EXPECT_FALSE(waiting);
+        EXPECT_EQ(original.agentConfigHash,master.get().agentConfigHash);
+    };
+    update(config,true);
+    ASSERT_TRUE(master.get().config.completionForecast.enabled());
+    const auto generation=master.get().generation;
+    config.queryParameters.pop_back();update(config,false);
+    EXPECT_EQ(generation,master.get().generation);
+    update(NaviSchedCompletionForecastConfig(),true);
+    ASSERT_FALSE(master.get().config.completionForecast.enabled());
+}
+TEST(AgentSchedulerConfigRTest, testNativeCompletionConfigurationRejectsPartialAndNonfiniteClocks)
+{
+    NaviSchedCompletionForecastConfig config;
+    ASSERT_TRUE(config.valid());config.modelFingerprint="native";
+    ASSERT_FALSE(config.valid());config.timingParameters.assign(9,1.);
+    config.queryParameters.assign(5,1.);config.preparationParameters.assign(3,1.);
+    ASSERT_TRUE(config.valid());
+    config.preparationParameters[0]=std::numeric_limits<double>::infinity();
+    ASSERT_FALSE(config.valid());config.preparationParameters[0]=-1.;ASSERT_FALSE(config.valid());
+}
+} // namespace navi_sched

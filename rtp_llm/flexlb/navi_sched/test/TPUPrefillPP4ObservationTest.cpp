@@ -946,4 +946,76 @@ TEST(TPUPrefillPP4ObservationTest, QueryBacklogMissingPendingSizeIsNotZeroBacklo
     ASSERT_NO_THROW(prepare(observed, 0, predictions));
 }
 
+
+TEST(TPUPrefillPP4ObservationTest, PreparationGateRetainsBothClocksAcrossObservationAge)
+{
+    for (int64_t age : {int64_t(5000), int64_t(1000000)}) {
+        auto observed = emptyObservation();
+        auto request = nativeRequest(1, NativePPQueue::WAITING, 0);
+        request.phase = NativePPRequestPhase::QUERY_NOT_STARTED;
+        request.promptTokens = 1;
+        observed.requests.push_back(request);
+        TPUPrefillPP4ObservationPredictions predictions;
+        auto &prediction = predictions.requests[1];
+        prediction.needsFirstQuery = true;
+        prediction.readyAfterObservationMs = 0.0;
+        prediction.firstQueryServiceMs = 10.0;
+        prediction.queryPreparationAfterObservation.emplace(20.0, 300.0);
+        auto input = prepare(observed, age, predictions);
+        input.requests[0].owned = true;
+        ASSERT_TRUE(input.requests[0].queryPreparation);
+        const auto output = TPUPrefillPP4Forecast::predict(
+            input.state, input.requests, policy(),
+            {0., 10., 0., 0., 0., 0., 0., 0., 0.}, 1000, true);
+        const double issue = std::max(20.0, age / 1000.0);
+        ASSERT_DOUBLE_EQ(issue, output.firstQueryTimeMs.at(1));
+        ASSERT_DOUBLE_EQ(issue + 300.0, output.firstScheduledTimeMs.at(1));
+    }
+}
+
+TEST(TPUPrefillPP4ObservationTest, IncomingPreparationGateUsesObservationOriginOnce)
+{
+    auto observed = emptyObservation();
+    // A ready control result is a real observation-clock anchor without compute.
+    auto running = nativeRequest(1, NativePPQueue::RUNNING, 0);
+    running.promptTokens = running.computedTokens = 1;
+    observed.requests.push_back(running);
+    observed.occupiedRequestSlotCount = 1;
+    addResult(observed, realSlot(0, 1, 0, 1, 100000), true, true);
+    TPUPrefillPP4ObservationPredictions predictions;
+    auto own = incoming();
+    own.needsFirstQuery = true;
+    own.firstQueryServiceMs = 10.0;
+    own.queryPreparation.emplace(20.0, 300.0);
+    predictions.incoming.push_back(own);
+    const auto input = prepare(observed, 5000, predictions);
+    const auto &value = input.requests.back();
+    ASSERT_TRUE(value.queryPreparation);
+    ASSERT_DOUBLE_EQ(120.0, value.queryPreparation->queryNotBeforeMs);
+    ASSERT_DOUBLE_EQ(300.0, value.queryPreparation->preparedAfterQueryMs);
+    ASSERT_DOUBLE_EQ(100.0, value.readyTimeMs);
+    ASSERT_DOUBLE_EQ(105.0, input.state.nowMs);
+}
+
+TEST(TPUPrefillPP4ObservationTest, PreparationGateRejectsAlreadyIssuedAndInvalidInputs)
+{
+    auto observed = emptyObservation();
+    auto request = nativeRequest(1, NativePPQueue::WAITING, 0);
+    observed.requests.push_back(request);
+    TPUPrefillPP4ObservationPredictions predictions;
+    predictions.requests[1].queryPreparationAfterObservation.emplace(0.0, 10.0);
+    ASSERT_THROW(prepare(observed, 0, predictions), std::invalid_argument);
+    predictions.requests.clear();
+    observed.requests.clear();
+    auto own = incoming();
+    own.needsFirstQuery = true;
+    own.firstQueryServiceMs = 10.0;
+    own.queryPreparation.emplace(-1.0, 10.0);
+    predictions.incoming.push_back(own);
+    ASSERT_THROW(prepare(observed, 0, predictions), std::invalid_argument);
+    predictions.incoming[0].queryPreparation.emplace(0.0, 10.0);
+    predictions.incoming[0].needsFirstQuery = false;
+    ASSERT_THROW(prepare(observed, 0, predictions), std::invalid_argument);
+}
+
 } // namespace navi_sched

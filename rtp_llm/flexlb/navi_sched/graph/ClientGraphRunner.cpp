@@ -161,9 +161,7 @@ bool ClientGraphRunner::addScheduleRequest(
     return params.addNamedData(namedData);
 }
 
-namespace {
-
-ClientRequestToMasterDataConstPtr withoutForwardPayload(
+ClientRequestToMasterDataConstPtr ClientGraphRunner::withoutForwardPayload(
     const ClientRequestToMasterDataConstPtr &request)
 {
     if (!request || request->forwardPayload.empty()) {
@@ -175,14 +173,13 @@ ClientRequestToMasterDataConstPtr withoutForwardPayload(
     copy->timeoutMs = request->timeoutMs;
     copy->promptTokenCount = request->promptTokenCount;
     copy->explicitCacheCheckpointPosition = request->explicitCacheCheckpointPosition;
+    copy->nativePrefillSlotRelease = request->nativePrefillSlotRelease;
     copy->blockSize = request->blockSize;
     copy->requestId = request->requestId;
     copy->collectReplay = request->collectReplay;
     copy->routeOnly = request->routeOnly;
     copy->blockHashes = request->blockHashes;
     return copy;
-}
-
 }
 
 ClientGraphRunner::ClientGraphRunner(const navi::NaviPtr &navi, bool enableVis,

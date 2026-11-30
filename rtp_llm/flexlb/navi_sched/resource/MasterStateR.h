@@ -437,6 +437,9 @@ public:
     std::map<std::string, NaviSchedNodeInfo> getNodes() const;
     AgentRequestStats getAgentRequestStats() const;
     void recordScheduleRound(size_t requestCount);
+    void recordCompletionForecastPreparation(size_t eligible, size_t installed,
+                                              size_t unavailable, size_t estimatedPrefixes,
+                                              int64_t elapsedUs);
     ScheduleRoundStats getScheduleRoundStats() const;
     uint64_t getClientRequestCount() const;
     uint64_t getAgentReportCount() const;
