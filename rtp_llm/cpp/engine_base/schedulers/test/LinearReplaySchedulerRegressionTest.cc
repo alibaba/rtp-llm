@@ -389,6 +389,53 @@ TEST_F(LinearReplaySchedulerRegressionTest, FixedBatchRejectsUpdatesBeyondReplay
     EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchPrefill);
 }
 
+#if USING_CUDA && !defined(USE_PPU)
+TEST_F(LinearReplaySchedulerRegressionTest, PinnedMlaUsesFixedBatchWidthAndChecksUpdatesAgainstActualSlots) {
+    model_.model_type                    = "glm_5";
+    model_.attn_config.indexer_topk      = 128;
+    runtime_.use_batch_decode_scheduler  = true;
+    runtime_.max_generate_batch_size     = 1;
+    runtime_.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 2;
+    KVCacheConfig kv;
+    kv.enable_memory_cache      = false;
+    kv.dsa_mla_host_cache_mb    = 1;
+    kv.test_block_num           = 8192;
+
+    CacheConfig config;
+    config.layer_num          = 1;
+    config.use_mla            = true;
+    config.is_sparse          = true;
+    config.seq_size_per_block = 64;
+    const auto policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    config.setTopology({{"default", test::makeResolvedMlaSpec(DataType::TYPE_BF16, 16, 8, 64, "default"), policy},
+                        {"indexer_kv", test::makeResolvedOpaqueSpec(false, "indexer_kv", DataType::TYPE_UINT8, 1024, 64), policy}},
+                       {{0, {"default", "indexer_kv"}}});
+    const auto plan = [&] {
+        return CacheConfigCreator::planMlaHostCache(
+            config, model_, runtime_, kv, parallelism_, std::nullopt, std::nullopt, false);
+    };
+    const auto initial = plan();
+    ASSERT_TRUE(initial.pinnedDecode());
+    EXPECT_EQ(initial.decode_resident_blocks, 4u);
+    EXPECT_EQ(initial.decode_batch_capacity, 2u);
+
+    // Bigger explicit working sets can accept correspondingly wider request batches.
+    kv.dsa_mla_resident_tokens = 3 * 128;
+    config.mla_host_cache      = plan();
+    ASSERT_EQ(config.mla_host_cache.decode_batch_capacity, 3u);
+    config.finalizeBlockNums(config.mla_host_cache.logical_blocks, runtime_);
+    auto manager = std::make_shared<KVCacheManager>(config);
+    BatchDecodeScheduler scheduler(runtime_, manager, nullptr);
+    EXPECT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":3,"mode":"decode"})").ok());
+    for (const std::string mode : {"prefill", "decode"}) {
+        const auto rejected = scheduler.updateSchedulerInfo(R"({"batch_size":4,"mode":")" + mode + R"("})");
+        EXPECT_TRUE(absl::IsInvalidArgument(rejected)) << rejected;
+        EXPECT_EQ(scheduler.batch_size_, 3u);
+        EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchDecode);
+    }
+}
+#endif
+
 TEST_F(LinearReplaySchedulerRegressionTest, PdfusionAdmissionReservesReplayBeforePrefill) {
     for (bool grouped : {false, true}) {
         SCOPED_TRACE(grouped);

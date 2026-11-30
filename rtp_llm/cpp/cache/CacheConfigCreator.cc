@@ -28,6 +28,13 @@ namespace {
 // kernel block passes it and then produces a partial compression unit.
 constexpr uint32_t kCompressedKernelSeqSizeAlignment = 128;
 
+int64_t configuredDecodeBatchSize(const RuntimeConfig& runtime) {
+    if (runtime.use_batch_decode_scheduler) {
+        return std::max(runtime.max_generate_batch_size, runtime.batch_decode_scheduler_config.batch_decode_scheduler_batch_size);
+    }
+    return runtime.max_generate_batch_size;
+}
+
 bool blockNumFitsBudget(uint32_t block_num, size_t total_budget_bytes, const KVCacheBlockBudget& budget) {
     if (budget.explicit_pool_reserve_bytes > total_budget_bytes) {
         return false;
@@ -536,11 +543,7 @@ void CacheConfigCreator::configureLinearReplay(CacheConfig&                     
     // Replay kernels are CUDA-only; retain the normal LINEAR cache path elsewhere.
     return;
 #endif
-    const int64_t slot_count =
-        runtime_config.use_batch_decode_scheduler ?
-            std::max(runtime_config.max_generate_batch_size,
-                     runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size) :
-            runtime_config.max_generate_batch_size;
+    const int64_t slot_count = configuredDecodeBatchSize(runtime_config);
     RTP_LLM_CHECK_WITH_INFO(slot_count > 0 && slot_count <= std::numeric_limits<int>::max(),
                             "LINEAR replay requires a positive slot count fitting int");
     RTP_LLM_CHECK_WITH_INFO(sp_config->gen_num_per_cycle < std::numeric_limits<int>::max(),
@@ -663,13 +666,14 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
                 && draft_model_config->attn_config.indexer_topk > 0);
         RTP_LLM_CHECK_WITH_INFO(allows_split_draft,
                                 "GLM5 pinned decode requires a sparse glm_5_mtp draft with positive Indexer TopK");
-        RTP_LLM_CHECK_WITH_INFO(model_config.attn_config.indexer_topk > 0 && runtime_config.max_generate_batch_size > 0,
+        const auto batch_size = configuredDecodeBatchSize(runtime_config);
+        RTP_LLM_CHECK_WITH_INFO(model_config.attn_config.indexer_topk > 0 && batch_size > 0,
                                 "GLM5 pinned decode requires positive Indexer TopK and batch size");
         const size_t query_tokens =
             sp_config && sp_config->gen_num_per_cycle > 0 ? static_cast<size_t>(sp_config->gen_num_per_cycle) + 1 : 1;
         const auto draft_topk      = draft_model_config ? draft_model_config->attn_config.indexer_topk : 0;
         const auto selected_tokens = pinnedMlaRequiredTokenSlots(
-            model_config.attn_config.indexer_topk, draft_topk, query_tokens, runtime_config.max_generate_batch_size);
+            model_config.attn_config.indexer_topk, draft_topk, query_tokens, batch_size);
         RTP_LLM_CHECK_WITH_INFO(selected_tokens > 0, "GLM5 pinned decode working-set size exceeds size_t range");
         const size_t configured = kv_cache_config.dsa_mla_resident_tokens;
         RTP_LLM_CHECK_WITH_INFO(!configured || (configured >= selected_tokens && configured % page_tokens == 0),
@@ -710,6 +714,11 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
         input.max_device_blocks     = max_blocks - input.resident_blocks;
         input.hbm_share_denominator = hbm_share_denominator;
         result                      = planPinnedMlaDecode(input);
+        if (result.pinnedDecode()) {
+            // Include extra slots from page rounding or an explicit resident-token override.
+            const size_t slots_per_row = selected_tokens / batch_size;
+            result.decode_batch_capacity = static_cast<uint32_t>(resident_blocks * page_tokens / slots_per_row);
+        }
     }
     RTP_LLM_CHECK_WITH_INFO(result.logical_blocks != 0 || !explicit_request,
                             "insufficient HBM or host backing for requested GLM5 MLA placement");
@@ -865,6 +874,9 @@ CacheConfigCreator::sizingSignature(const CacheConfig& config, uint32_t baseline
     number(4);  // Sizing protocol includes the stage-wide prefill staging depth.
     number(config.mla_host_cache.layeredPrefill());
     number(config.mla_host_cache.pinnedDecode());
+    if (config.mla_host_cache.pinnedDecode()) {
+        number(config.mla_host_cache.decode_batch_capacity);
+    }
     // Main #1574's tail-retention knob replaces the old linear_step sizing
     // input in the cross-rank sizing signature.
     number(static_cast<uint64_t>(config.reuse_cache_tail_blocks));

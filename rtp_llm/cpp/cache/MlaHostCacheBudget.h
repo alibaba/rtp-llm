@@ -15,6 +15,7 @@ struct MlaHostCachePlan {
     uint32_t decode_host_blocks           = 0;
     uint32_t decode_resident_blocks       = 0;
     uint32_t decode_hbm_share_denominator = 0;
+    uint32_t decode_batch_capacity        = 0;
 
     bool layeredPrefill() const {
         return prefill_staging_layers != 0;

@@ -147,11 +147,19 @@ public:
             return absl::InvalidArgumentError("BatchDecodeScheduler mode must be decode or prefill");
         }
         if (cache_manager_) {
-            const auto& replay = cache_manager_->cacheConfig().linear_replay;
+            const auto& cache  = cache_manager_->cacheConfig();
+            const auto& replay = cache.linear_replay;
             if (replay.enabled() && config.batch_size_ > replay.slotCount()) {
                 return absl::InvalidArgumentError(
                     "BatchDecodeScheduler batch_size " + std::to_string(config.batch_size_)
                     + " exceeds LINEAR replay slot capacity " + std::to_string(replay.slotCount()));
+            }
+            const auto& mla = cache.mla_host_cache;
+            // Prefill-mode benchmarks can continue with decode steps for the same batch.
+            if (mla.pinnedDecode() && config.batch_size_ > mla.decode_batch_capacity) {
+                return absl::InvalidArgumentError(
+                    "BatchDecodeScheduler batch_size " + std::to_string(config.batch_size_)
+                    + " exceeds pinned MLA working-set batch capacity " + std::to_string(mla.decode_batch_capacity));
             }
         }
         const auto batch_size = static_cast<uint32_t>(config.batch_size_);
