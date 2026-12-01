@@ -33,7 +33,7 @@ class MtpEmbeddingNormTest(unittest.TestCase):
         )
 
     def test_complete_two_projection_consumer_and_live_graph(self):
-        for rows in (1, 4, 32, 4096):
+        for rows in (1, 4, 32, 64, 4096):
             model = self.fixture()
             embedding = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
             hidden = torch.randn(rows, 10240, device="cuda", dtype=torch.bfloat16)
@@ -46,8 +46,12 @@ class MtpEmbeddingNormTest(unittest.TestCase):
                 embedding.normal_()
                 hidden.normal_()
                 model.embedding_gamma.normal_(0, gain)
+                model.hidden_gamma.normal_(0, gain)
                 graph.replay()
-                with patch(MODULE + ".try_mtp_embedding_rms_norm", return_value=None):
+                with (
+                    patch(MODULE + ".try_mtp_embedding_rms_norm", return_value=None),
+                    patch(MODULE + ".try_mtp_hidden_rms_norm", return_value=None),
+                ):
                     expected = model(embedding, hidden)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             graph.reset()

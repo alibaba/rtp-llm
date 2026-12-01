@@ -183,14 +183,18 @@ class Qwen4ExpMTPInputProjection(nn.Module):
         ) != (self.hc_hidden_size,):
             raise RuntimeError("qwen4_exp MTP pre-FC norm weight shape is invalid")
 
-        embedding = None
+        embedding = hidden = None
         if inputs_embeds.is_cuda and torch.version.hip is None:
             from rtp_llm.models_py.kernels.cuda.qwen4_mtp_norm import (
                 try_mtp_embedding_rms_norm,
+                try_mtp_hidden_rms_norm,
             )
 
             embedding = try_mtp_embedding_rms_norm(
                 inputs_embeds, self.embedding_gamma, self.norm_eps
+            )
+            hidden = try_mtp_hidden_rms_norm(
+                input_hiddens, self.hidden_gamma, self.norm_eps
             )
         if embedding is None:
             embedding = exact_head_rms_norm(
@@ -199,7 +203,10 @@ class Qwen4ExpMTPInputProjection(nn.Module):
         # The MTP pre-FC norm spans the entire HC stream, before the branch
         # reshape (SGLang Qwen4ExpForCausalLMMTP._fuse_residual_linear_shared).
         # Main-model HC norms remain branch-local.
-        hidden = exact_head_rms_norm(input_hiddens, self.hidden_gamma, self.norm_eps)
+        if hidden is None:
+            hidden = exact_head_rms_norm(
+                input_hiddens, self.hidden_gamma, self.norm_eps
+            )
         hidden = hidden.unflatten(-1, (self.hc_mult, self.hidden_size))
 
         # fc_embedding/fc_hidden are hidden_size-wide matrices.  Apply them to
