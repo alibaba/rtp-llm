@@ -30,8 +30,8 @@ public:
     std::shared_ptr<GenerateStream> makeStream(const std::shared_ptr<GenerateInput>& input) override;
     std::shared_ptr<GenerateStream> enqueue(const std::shared_ptr<GenerateInput>& input) override;
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
-         enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override;
-    void enqueue(std::shared_ptr<GenerateStream>& stream) override;
+                                   enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>& inputs) override;
+    void                           enqueue(std::shared_ptr<GenerateStream>& stream) override;
     std::vector<GenerateStreamPtr> batchEnqueue(const std::vector<GenerateStreamPtr>& streams) override;
     absl::StatusOr<GenerateStreamPtr> preRun(const std::shared_ptr<GenerateInput>& generate_input,
                                              preRunMode                            mode) override;
@@ -53,11 +53,11 @@ public:
 private:
     static int calculateReserveStep(const EngineInitParams& params);
 #if USING_CUDA
-    static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig& model_config,
-                                                                    const RuntimeConfig& runtime_config,
-                                                                    const KVCacheConfig& cache_config,
-                                                                    size_t block_size,
-                                                                    size_t temporary_block_num);
+    static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig&   model_config,
+                                                                     const RuntimeConfig& runtime_config,
+                                                                     const KVCacheConfig& cache_config,
+                                                                     size_t               block_size,
+                                                                     size_t               temporary_block_num);
 #endif
 
     void                            initScheduler();
@@ -70,24 +70,24 @@ private:
     // False means the configuration uses static decode; errors remain fatal.
     absl::StatusOr<bool>              runAttentionAccuracyCheck(const EngineInitParams& params);
     absl::StatusOr<GenerateStreamPtr> runPrefillWarmupShape(const std::shared_ptr<GenerateInput>& generate_input,
-                                                            const ResourceContext& resource_context,
-                                                            int                    reuse_length,
-                                                            int64_t                token_budget);
-    std::shared_ptr<KVCacheManager> createWarmupCacheManager();
-    void                            initLoadBalance();
-    absl::Status                    trySaveStepError() const;
-    void                            loop();
-    void                            normalizeSystemPromptCacheConfig();
-    void                            initCacheManager(std::optional<WarmUpResult> warm_up_result);
-    static void                     initializeAndPublishCacheManager(ResourceContext&                            resource_context,
-                                                                     int&                                        kv_cache_group_num,
-                                                                     RoleType                                    role_type,
-                                                                     std::shared_ptr<KVCacheManager>             cache_manager,
-                                                                     const std::function<bool(KVCacheManager&)>& initializer);
-    absl::Status                    initSystemPrompt();
+                                                            const ResourceContext&                resource_context,
+                                                            int                                   reuse_length,
+                                                            int64_t                               token_budget);
+    std::shared_ptr<KVCacheManager>   createWarmupCacheManager();
+    void                              initLoadBalance();
+    absl::Status                      trySaveStepError() const;
+    void                              loop();
+    void                              normalizeSystemPromptCacheConfig();
+    void                              initCacheManager(std::optional<WarmUpResult> warm_up_result);
+    static void                       initializeAndPublishCacheManager(ResourceContext&                            resource_context,
+                                                                       int&                                        kv_cache_group_num,
+                                                                       RoleType                                    role_type,
+                                                                       std::shared_ptr<KVCacheManager>             cache_manager,
+                                                                       const std::function<bool(KVCacheManager&)>& initializer);
+    absl::Status                      initSystemPrompt();
     size_t                            reserveStepForStream(bool is_prefill_only) const;
-    std::shared_ptr<GenerateInput>  makeFakeInput(size_t seq_len);
-    size_t                          getWarmUpInputLength() const;
+    std::shared_ptr<GenerateInput>    makeFakeInput(size_t seq_len);
+    size_t                            getWarmUpInputLength() const;
     static size_t warmUpReservedBlockCount(size_t seq_len, size_t reserve_tokens, size_t tokens_per_block);
     static bool   shouldEarlyReturnEmptyBatch(bool streams_empty, int64_t tp_size);
     static bool   shouldAddMtpFakePrefill(bool has_prefill, bool use_batch_decode_scheduler, int64_t dp_size);
@@ -100,20 +100,21 @@ private:
     bool isDSpark() override;
 
 private:
-    int64_t                                       previous_execution_release_us_ = 0;
-    autil::ThreadPtr                              loop_thread_;
-    std::atomic<bool>                             running_{false};
-    bool                                          dynamic_decode_gate_enabled_ = false;
-    std::unique_ptr<Executor>                     executor_;
-    ModelConfig                                   model_config_;
-    py::object                                    custom_output_selector_;
-    ParallelismConfig                             parallelism_config;
-    RuntimeConfig                                 runtime_config;
-    EPLBConfig                                    eplb_config;
-    PDSepConfig                                   pd_sep_config;
-    ProfilingDebugLoggingConfig                   profiling_debug_logging_config;
-    KVCacheConfig                                 kv_cache_config;
-    CacheStoreConfig                              cache_store_config;
+    int64_t                     previous_execution_release_us_ = 0;
+    autil::ThreadPtr            loop_thread_;
+    std::atomic<bool>           running_{false};
+    bool                        dynamic_decode_gate_enabled_ = false;
+    bool                        mock_prefill_                = false;
+    std::unique_ptr<Executor>   executor_;
+    ModelConfig                 model_config_;
+    py::object                  custom_output_selector_;
+    ParallelismConfig           parallelism_config;
+    RuntimeConfig               runtime_config;
+    EPLBConfig                  eplb_config;
+    PDSepConfig                 pd_sep_config;
+    ProfilingDebugLoggingConfig profiling_debug_logging_config;
+    KVCacheConfig               kv_cache_config;
+    CacheStoreConfig            cache_store_config;
 
     SpeculativeExecutionConfig                    sp_config;
     kmonitor::MetricsReporterPtr                  metrics_reporter_;

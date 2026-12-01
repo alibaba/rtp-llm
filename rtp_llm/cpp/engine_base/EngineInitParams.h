@@ -116,7 +116,9 @@ struct EngineInitParams {
     py::object                   py_eplb;
     py::object                   py_sp_model;
     py::object                   weight_manager;
-    kmonitor::MetricsReporterPtr metrics_reporter = nullptr;
+    bool                         mock_prefill             = false;
+    int                          mock_prefill_overhead_ms = 0;
+    kmonitor::MetricsReporterPtr metrics_reporter         = nullptr;
 
 public:
     void showDebugInfo() const {

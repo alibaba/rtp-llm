@@ -503,6 +503,7 @@ class BaseModel(object):
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
+        skip_weights: bool = False,
     ) -> "BaseModel":
         """Create model from independent configuration objects.
 
@@ -539,6 +540,9 @@ class BaseModel(object):
             )
         model._weight_alias_owner = weight_alias_owner
         model._weight_alias_names = tuple(weight_alias_names)
+
+        if skip_weights:
+            return model
 
         import os
 

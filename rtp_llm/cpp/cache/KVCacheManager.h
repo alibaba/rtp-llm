@@ -48,7 +48,8 @@ public:
                    const PDSepConfig&                 pd_sep_config                = PDSepConfig{},
                    const CacheStoreConfig&            cache_store_config           = CacheStoreConfig{},
                    bool                               use_device_malloc_block_pool = false,
-                   BlockTreeCacheLayoutConstPtr       block_tree_layout            = nullptr);
+                   BlockTreeCacheLayoutConstPtr       block_tree_layout            = nullptr,
+                   bool                               metadata_only                = false);
     ~KVCacheManager();
 
     // 初始化和配置相关
@@ -243,6 +244,7 @@ private:
     const PDSepConfig                  pd_sep_config_;
     const CacheStoreConfig             cache_store_config_;
     const bool                         use_device_malloc_block_pool_;
+    const bool                         metadata_only_;
     const bool                         warmup_;
     const BlockTreeCacheLayoutConstPtr block_tree_layout_;
     KVCacheEventPublisherPtr           cache_event_publisher_;

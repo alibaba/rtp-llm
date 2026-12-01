@@ -249,11 +249,16 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
         // Extract vit_config
         const VitConfig vit_config_cpp = extractVitConfig(vit_config);
 
-        py::object py_layers_weights = model.attr("weight").attr("weights");
-        py::object py_global_weights = model.attr("weight").attr("global_weights");
-
-        auto convert    = WeightsConverter(false, model_config.quant_algo);
-        auto gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
+        py::object mock_timing = py::none();
+        if (py::hasattr(model, "mock_prefill_timing")) {
+            mock_timing = model.attr("mock_prefill_timing");
+        }
+        auto gpt_weight = std::make_unique<Weights>();
+        if (mock_timing.is_none()) {
+            auto convert = WeightsConverter(false, model_config.quant_algo);
+            gpt_weight   = convert.createGptWeights(model.attr("weight").attr("weights"),
+                                                  model.attr("weight").attr("global_weights"));
+        }
 
         auto py_model       = model.attr("py_model");
         auto weight_manager = model.attr("weight_manager");
@@ -286,7 +291,11 @@ EngineInitParams RtpLLMOp::initModel(py::object model, py::object engine_config,
                                 py_model,
                                 weight_manager,
                                 py_eplb);
-        params.grammar_config   = grammar_config;
+        params.grammar_config = grammar_config;
+        params.mock_prefill   = !mock_timing.is_none();
+        if (params.mock_prefill) {
+            params.mock_prefill_overhead_ms = mock_timing.attr("overhead_ms").cast<int>();
+        }
         params.nccl_comm_config = engine_config.attr("nccl_comm_config").cast<NcclCommConfig>();
         params.server_config    = engine_config.attr("server_config");
         params.grammar_config   = engine_config.attr("grammar_config").cast<GrammarConfig>();
@@ -406,7 +415,7 @@ void RtpLLMOp::initRPCServer(const EngineInitParams                        maga_
                                               maga_init_params.parallelism_config.dp_rank,
                                               maga_init_params.parallelism_config.world_rank);
         }
-        if (role_type == RoleType::PREFILL || role_type == RoleType::DECODE) {
+        if (!maga_init_params.mock_prefill && (role_type == RoleType::PREFILL || role_type == RoleType::DECODE)) {
             model_rpc_service_.reset(new RemoteRpcServiceImpl());
         } else {
             model_rpc_service_.reset(new LocalRpcServiceImpl());

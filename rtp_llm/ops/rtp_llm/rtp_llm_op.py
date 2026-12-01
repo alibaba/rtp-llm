@@ -36,6 +36,8 @@ class RtpLLMOp:
         kv_cache_config = self.engine_config.kv_cache_config
         kv_cache_config.target_initialize_gpu_growth_bytes = (
             self.model.resident_initialize_gpu_growth_bytes
+            if getattr(self.model, "mock_prefill_timing", None) is None
+            else 0
         )
         kv_cache_config.draft_initialize_gpu_growth_bytes = (
             0 if draft is None else draft.resident_initialize_gpu_growth_bytes

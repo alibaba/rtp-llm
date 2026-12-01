@@ -231,7 +231,8 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
                                const PDSepConfig&                 pd_sep_config,
                                const CacheStoreConfig&            cache_store_config,
                                bool                               use_device_malloc_block_pool,
-                               BlockTreeCacheLayoutConstPtr       block_tree_layout):
+                               BlockTreeCacheLayoutConstPtr       block_tree_layout,
+                               bool                               metadata_only):
     config_(config),
     metrics_reporter_(metrics_reporter),
     kv_cache_config_(kv_cache_config),
@@ -241,6 +242,7 @@ KVCacheManager::KVCacheManager(const CacheConfig&                 config,
     pd_sep_config_(pd_sep_config),
     cache_store_config_(cache_store_config),
     use_device_malloc_block_pool_(use_device_malloc_block_pool),
+    metadata_only_(metadata_only),
     warmup_(warmup),
     block_tree_layout_(std::move(block_tree_layout)),
     allocation_wait_state_(std::make_shared<KVCacheAllocationWaitState>()) {
@@ -335,6 +337,7 @@ bool KVCacheManager::init() {
     }
 
     coordinator_manager_->setCPSlotMapper(cp_slot_mapper_);
+    coordinator_manager_->setMetadataOnly(metadata_only_);
     coordinator_manager_->setSkipRemoteReusedWrite(pd_sep_config_.role_type == RoleType::PREFILL);
     RTP_LLM_CHECK_WITH_INFO(coordinator_manager_->init(), "CoordinatorCacheManager init failed");
     // Observe real pool capacity, including asynchronous eviction and lease release.
@@ -404,7 +407,7 @@ bool KVCacheManager::init() {
     }
     initCacheEventPublisher();
 
-    if (!initP2PConnector()) {
+    if (!metadata_only_ && !initP2PConnector()) {
         return false;
     }
     missing_cleanup_thread_ = std::thread(&KVCacheManager::missingCleanupLoop, this);
@@ -1285,10 +1288,8 @@ bool KVCacheManager::executeFunction(const FunctionRequestPB& request, FunctionR
     std::vector<TransferDescriptor> descriptors;
     std::vector<size_t>             wire_item_indices;
     const bool                      is_pp = parallelism_config_.pp_size > 1;
-    if (!BlockTransferRequestConverter::decodeTransfer(request.mem_request(),
-                                                       descriptors,
-                                                       block_tree_cache_->groupSets(),
-                                                       is_pp ? &wire_item_indices : nullptr)) {
+    if (!BlockTransferRequestConverter::decodeTransfer(
+            request.mem_request(), descriptors, block_tree_cache_->groupSets(), is_pp ? &wire_item_indices : nullptr)) {
         RTP_LLM_LOG_WARNING("KVCacheManager::executeFunction: invalid grouped transfer request");
         return true;
     }

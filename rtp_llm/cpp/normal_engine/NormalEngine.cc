@@ -59,6 +59,71 @@ using namespace std;
 namespace rtp_llm {
 
 namespace {
+class MockPrefillExecutor final: public Executor {
+public:
+    MockPrefillExecutor(int overhead_ms, kmonitor::MetricsReporterPtr reporter):
+        overhead_(overhead_ms), reporter_(std::move(reporter)) {}
+
+    absl::Status process(const ScheduleOutput& batch, int64_t) override {
+        if (batch.streams.empty()) {
+            return absl::OkStatus();
+        }
+        double forward_ms;
+        try {
+            py::gil_scoped_acquire gil;
+            py::list               work;
+            for (const auto& stream : batch.streams) {
+                if (!stream->isContextStream() || stream->currentBatchSize() != 1
+                    || stream->generateConfig()->max_new_tokens != 1) {
+                    stream->reportError(ErrorCode::INVALID_PARAMS, "Mock Prefill requires single-token requests");
+                    continue;
+                }
+                work.append(py::make_tuple(stream->inputLength(),
+                                           stream->prefixLength(),
+                                           stream->generateConfig()->max_new_tokens,
+                                           1,
+                                           stream->priority()));
+            }
+            if (py::len(work) == 0) {
+                return absl::OkStatus();
+            }
+            forward_ms = py::module_::import("rtp_llm.async_decoder_engine.prefill_mock")
+                             .attr("estimate_native_forward_ms")(work)
+                             .cast<double>();
+        } catch (const std::exception& error) {
+            for (const auto& stream : batch.streams) {
+                stream->reportError(ErrorCode::EXECUTION_EXCEPTION, error.what());
+            }
+            return absl::OkStatus();
+        }
+        const auto forward_start = autil::TimeUtility::currentTimeInMicroSeconds();
+        for (const auto& stream : batch.streams) {
+            stream->recordPrefillForwardTime(forward_start);
+        }
+        std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(forward_ms));
+        if (reporter_ && isKmonMetricReportingEnabled()) {
+            RtpLLMExecutorMetricsCollector collector;
+            collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - forward_start;
+            reporter_->report<RtpLLMExecutorMetrics, RtpLLMExecutorMetricsCollector>(nullptr, &collector);
+        }
+        for (const auto& stream : batch.streams) {
+            if (stream->hasError()) {
+                continue;
+            }
+            stream->update({torch::zeros({1, 1}, torch::kInt32), 1, {}, {}, {}, {}, {}, {}, {}, {}, false}, false);
+        }
+        return absl::OkStatus();
+    }
+
+    std::chrono::milliseconds overhead() const {
+        return overhead_;
+    }
+
+private:
+    const std::chrono::milliseconds    overhead_;
+    const kmonitor::MetricsReporterPtr reporter_;
+};
+
 // 释放glibc缓存的host内存，将其归还给操作系统
 // 在模型加载完成后调用，可以显著减少常驻内存占用
 void releaseHostMemoryCache() {
@@ -192,6 +257,7 @@ int NormalEngine::calculateReserveStep(const EngineInitParams& params) {
 NormalEngine::NormalEngine(const EngineInitParams&                       params,
                            std::unique_ptr<ProposeModelEngineInitParams> propose_params):
     EngineBase(params),
+    mock_prefill_(params.mock_prefill),
     model_config_(params.model_config_),
     parallelism_config(params.parallelism_config),
     runtime_config(params.runtime_config),
@@ -274,7 +340,18 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     }
     reserve_step_ = calculateReserveStep(params);
     RTP_LLM_LOG_INFO("normal engine speculative reserve_step is %d", reserve_step_);
-#if !USING_CUDA
+    if (mock_prefill_) {
+        RTP_LLM_CHECK_WITH_INFO(
+            pd_sep_config.role_type == RoleType::PREFILL && parallelism_config.world_size == 1
+                && !parallelism_config.prefill_cp_config.is_enabled() && !propose_params_
+                && sp_config.type == SP_TYPE_NONE && !model_config_.mm_model_config.is_multimodal
+                && !kv_cache_config.enable_memory_cache && !kv_cache_config.enable_disk_cache
+                && !kv_cache_config.enable_remote_cache && kv_cache_config.test_block_num > 1
+                && !runtime_config.use_batch_decode_scheduler
+                && runtime_config.fifo_scheduler_config.prefill_chunk_size == 0 && !deviceInputEnabled(),
+            "Mock Prefill requires single-rank unchunked text Prefill, local KV, and an explicit test_block_num");
+    }
+#if USING_ROCM
     // On ROCm, this constructor runs on a gRPC handler thread that defaults to
     // GPU 0. Set the correct device so all GPU allocations (KV cache, etc.) go
     // to the right device.  The guard is scoped to the constructor body.
@@ -285,7 +362,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 
     std::optional<WarmUpResult> warm_up_result = std::nullopt;
 #if USING_CUDA
-    if (runtime_config.warm_up && (!model_config_.mm_model_config.is_multimodal)) {
+    if (!mock_prefill_ && runtime_config.warm_up && (!model_config_.mm_model_config.is_multimodal)) {
         // warm up
         RTP_LLM_LOG_INFO("warm up (max_context_batch_size %d, max_seq_len %d calculate_loss %d) query begin",
                          runtime_config.fifo_scheduler_config.max_context_batch_size,
@@ -305,7 +382,7 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 #else
     RTP_LLM_LOG_INFO("skip warm up on non-CUDA platform.");
 #endif
-    if (params.hw_kernel_config.enable_dynamic_decode_backend) {
+    if (!mock_prefill_ && params.hw_kernel_config.enable_dynamic_decode_backend) {
         auto gate_result = runAttentionAccuracyCheck(params);
         if (!gate_result.ok()) {
             RTP_LLM_FAIL("dynamic decode precision gate failed: %s", gate_result.status().ToString().c_str());
@@ -329,7 +406,9 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 }
 
 void NormalEngine::initExecutor(const EngineInitParams& params) {
-    if (parallelism_config.pp_size > 1) {
+    if (mock_prefill_) {
+        executor_ = std::make_unique<MockPrefillExecutor>(params.mock_prefill_overhead_ms, metrics_reporter_);
+    } else if (parallelism_config.pp_size > 1) {
         executor_.reset(new PPExecutor(
             params,
             resource_context_.cache_manager,
@@ -627,10 +706,9 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
     RTP_LLM_FAIL("prefillWarmUp is not supported on non-CUDA platforms");
     return {};
 #else
-    const int64_t token_budget = runtime_config.fifo_scheduler_config.prefill_chunk_size;
-    const bool    use_global_budget_warmup =
-        token_budget > 0 && !runtime_config.warm_up_with_loss;
-    const int64_t token_heavy_seq_len = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
+    const int64_t token_budget             = runtime_config.fifo_scheduler_config.prefill_chunk_size;
+    const bool    use_global_budget_warmup = token_budget > 0 && !runtime_config.warm_up_with_loss;
+    const int64_t token_heavy_seq_len      = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
 
     auto fake_input = makeFakeInput(static_cast<size_t>(token_heavy_seq_len));
     fake_input->generate_config->num_return_sequences =
@@ -865,16 +943,16 @@ void NormalEngine::initializeAndPublishCacheManager(ResourceContext&            
 }
 
 #if USING_CUDA
-std::vector<AccuracyScenario> NormalEngine::accuracyScenariosForStartup(const ModelConfig& model_config,
-                                                                      const RuntimeConfig& runtime_config,
-                                                                      const KVCacheConfig& cache_config,
-                                                                      size_t block_size,
-                                                                      size_t temporary_block_num) {
+std::vector<AccuracyScenario> NormalEngine::accuracyScenariosForStartup(const ModelConfig&   model_config,
+                                                                        const RuntimeConfig& runtime_config,
+                                                                        const KVCacheConfig& cache_config,
+                                                                        size_t               block_size,
+                                                                        size_t               temporary_block_num) {
     const auto executable = [&](const AccuracyScenario& scenario) {
         size_t max_plain = 0, max_seq = 0;
         for (const auto& seq : scenario.seqs) {
             max_plain = std::max(max_plain, seq.prefix_len + seq.chunk_len);
-            max_seq = std::max(max_seq, seq.prefix_len + seq.chunk_len + seq.decode_steps);
+            max_seq   = std::max(max_seq, seq.prefix_len + seq.chunk_len + seq.decode_steps);
         }
         // Match runCheck(), including its strict token-budget comparison.
         const auto token_budget = runtime_config.fifo_scheduler_config.max_batch_tokens_size;
@@ -882,21 +960,22 @@ std::vector<AccuracyScenario> NormalEngine::accuracyScenariosForStartup(const Mo
                && scenario.seqs.size() <= static_cast<size_t>(runtime_config.max_generate_batch_size)
                && (token_budget == 0 || max_plain * scenario.seqs.size() < static_cast<size_t>(token_budget))
                && max_seq <= static_cast<size_t>(model_config.max_seq_len) && max_seq <= 65536
-               && AccuracyChecker::computeTemporaryBlockNum(block_size, cache_config, {scenario}) <= temporary_block_num;
+               && AccuracyChecker::computeTemporaryBlockNum(block_size, cache_config, {scenario})
+                      <= temporary_block_num;
     };
     std::vector<AccuracyScenario> scenarios;
-    bool has_decode = false;
+    bool                          has_decode = false;
     for (const auto& scenario : AccuracyChecker::defaultScenarios()) {
         if (executable(scenario)) {
             scenarios.push_back(scenario);
-            has_decode |= std::any_of(scenario.seqs.begin(), scenario.seqs.end(),
-                                      [](const auto& seq) { return seq.decode_steps > 0; });
+            has_decode |= std::any_of(
+                scenario.seqs.begin(), scenario.seqs.end(), [](const auto& seq) { return seq.decode_steps > 0; });
         }
     }
     if (!has_decode) {
         AccuracyScenario minimal{{{0, 1, 1}}};
         RTP_LLM_CHECK_WITH_INFO(executable(minimal),
-                               "accuracy check requires capacity for batch 1, one prompt token and one decode step");
+                                "accuracy check requires capacity for batch 1, one prompt token and one decode step");
         scenarios.push_back(std::move(minimal));
     }
     return scenarios;
@@ -944,14 +1023,19 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
                             "attention accuracy check requires one FULL KV cache group");
         return false;
     }
-    auto accuracy_scenarios = accuracyScenariosForStartup(
-        model_config_, runtime_config, check_config, cache_config.seq_size_per_block, std::numeric_limits<size_t>::max());
+    auto accuracy_scenarios = accuracyScenariosForStartup(model_config_,
+                                                          runtime_config,
+                                                          check_config,
+                                                          cache_config.seq_size_per_block,
+                                                          std::numeric_limits<size_t>::max());
     cache_config.finalizeBlockNums(
         AccuracyChecker::computeTemporaryBlockNum(cache_config.seq_size_per_block, check_config, accuracy_scenarios),
         runtime_config);
-    accuracy_scenarios = accuracyScenariosForStartup(
-        model_config_, runtime_config, check_config, cache_config.seq_size_per_block,
-        cache_config.topology().groups().front().block_num);
+    accuracy_scenarios = accuracyScenariosForStartup(model_config_,
+                                                     runtime_config,
+                                                     check_config,
+                                                     cache_config.seq_size_per_block,
+                                                     cache_config.topology().groups().front().block_num);
     ResourceContext check_context;
     check_context.initCacheConfig(check_config);
     check_context.role_type  = pd_sep_config.role_type;
@@ -1043,14 +1127,14 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
     normalizeSystemPromptCacheConfig();
     const bool use_device_malloc_block_pool =
         shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
-    const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
-                                                  &propose_params_->getEngineInitParams().model_config_ :
-                                                  nullptr;
-    auto               config               = CacheConfigCreator::createConfig(
+    const ModelConfig* draft_model_config = propose_params_ && propose_params_->draftModel() ?
+                                                &propose_params_->getEngineInitParams().model_config_ :
+                                                nullptr;
+    auto               config             = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
-    const auto local_block_num     = CacheConfigCreator::computeLocalBlockNum(config,
+    const auto local_block_num = CacheConfigCreator::computeLocalBlockNum(config,
                                                                           model_config_,
                                                                           runtime_config,
                                                                           kv_cache_config,
@@ -1058,13 +1142,14 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                                           warm_up_result,
                                                                           sp_config,
                                                                           &block_tree_layout->crc_workspaces);
-    const auto confirmed_block_num = CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config, config);
+    const auto confirmed_block_num =
+        CacheConfigCreator::synchronizeBlockNum(local_block_num, parallelism_config, config);
     if (parallelism_config.pp_size > 1) {
         PPCacheCapacityNegotiator negotiator(parallelism_config.pp_size);
         const auto                capacity =
             negotiator.negotiate(config, confirmed_block_num, block_tree_layout->sizing, runtime_config);
         config.finalizeBlockNums(capacity.paged_block_num, runtime_config, &capacity.block_num_overrides);
-        block_tree_layout->block_nums = capacity.block_tree;
+        block_tree_layout->block_nums                = capacity.block_tree;
         block_tree_layout->disk_eviction_block_bytes = capacity.disk_eviction_block_bytes;
     } else {
         config.finalizeBlockNums(confirmed_block_num, runtime_config);
@@ -1079,7 +1164,8 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                      pd_sep_config,
                                                      cache_store_config,
                                                      use_device_malloc_block_pool,
-                                                     std::move(block_tree_layout));
+                                                     std::move(block_tree_layout),
+                                                     mock_prefill_);
     initializeAndPublishCacheManager(resource_context_,
                                      kv_cache_group_num_,
                                      pd_sep_config.role_type,
@@ -1112,7 +1198,9 @@ absl::Status NormalEngine::startLoop() {
         THROW_IF_STATUS_ERROR(initSystemPrompt());
     }
     // System prompts run on the constructor thread; keep Kineto on the engine loop.
-    step_profiler_.configureFromConfig(profiling_debug_logging_config);
+    if (!mock_prefill_) {
+        step_profiler_.configureFromConfig(profiling_debug_logging_config);
+    }
     RTP_LLM_LOG_INFO("start normal engine loop");
     running_     = true;
     loop_thread_ = autil::Thread::createThread(std::bind(&NormalEngine::loop, this), "normal_engine_loop");
@@ -1147,7 +1235,9 @@ void NormalEngine::loop() {
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_INFO("loop begin");
     c10::InferenceMode inference_guard(true);
-    setCurrentThreadDevice(getDeviceId());
+    if (!mock_prefill_) {
+        setCurrentThreadDevice(getDeviceId());
+    }
     auto& tp_broadcaster = CpuTpBroadcaster::instance();
     while (parallelism_config.pp_size > 1 ? running_.load() : !tp_broadcaster.shouldStop(!running_)) {
         try {
@@ -1175,6 +1265,12 @@ absl::Status NormalEngine::trySaveStepError() const {
 
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
+        return false;
+    }
+    if (mock_prefill_
+        && (stream->generateConfig()->max_new_tokens != 1 || stream->currentBatchSize() != 1
+            || stream->generateConfig()->return_logprobs)) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "Mock Prefill requires one sequence and one output token");
         return false;
     }
     if (parallelism_config.pp_size > 1 && stream->generateConfig()->return_logprobs) {
@@ -1357,7 +1453,7 @@ absl::Status NormalEngine::step() try {
     // Per-request timeline: if any stream requested gen_timeline and no session is
     // active yet, configure the profiler so the executor-driven step window
     // captures THIS step.
-    if (!step_profiler_.enabled()) {
+    if (!mock_prefill_ && !step_profiler_.enabled()) {
         for (const auto& stream : streams) {
             if (stream && stream->genTimeline()) {
                 const auto& cfg = stream->generateConfig();
@@ -1388,6 +1484,9 @@ absl::Status NormalEngine::step() try {
         reportMetrics({step_latency});
     }
 
+    if (mock_prefill_ && status.ok() && !streams.empty()) {
+        std::this_thread::sleep_for(static_cast<const MockPrefillExecutor&>(*executor_).overhead());
+    }
     return status;
 } catch (const std::exception& exception) {
     if (isTorchCudaOom(exception)) {

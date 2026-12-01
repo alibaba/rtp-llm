@@ -31,6 +31,9 @@ void EngineBase::initRuntime(const EngineInitParams& params) {
     const auto rank = params.parallelism_config.world_rank;
     Logger::getEngineLogger().setRank(rank);
     Logger::getEngineLogger().flush();
+    if (params.mock_prefill) {
+        return;
+    }
     size_t device_id = params.parallelism_config.world_rank % params.parallelism_config.local_world_size;
     rtp_llm::initRuntime(device_id);
     warmupNoBlockCopy();
