@@ -15,6 +15,7 @@ from rtp_llm.config.exceptions import (
     AdmissionRejectReason,
     ExceptionType,
     FtRuntimeException,
+    resource_role_metric_tags,
 )
 from rtp_llm.config.generate_config import RoleAddr, RoleType
 from rtp_llm.config.mm_download_domains import check_download_urls
@@ -23,6 +24,10 @@ from rtp_llm.cpp.model_rpc.model_rpc_client import trans_input
 from rtp_llm.cpp.model_rpc.proto.flexlb_schedule_service_pb2 import (
     CANCEL_REASON_CLIENT_CANCELLED,
     CANCEL_REASON_DEADLINE_EXCEEDED,
+    SCHEDULE_ROLE_DECODE,
+    SCHEDULE_ROLE_ENCODER,
+    SCHEDULE_ROLE_PDFUSION,
+    SCHEDULE_ROLE_PREFILL,
     FlexlbCancelRequestPB,
     FlexlbScheduleRequestPB,
     FlexlbScheduleResponsePB,
@@ -58,6 +63,12 @@ DEFAULT_REQUEST_TIMEOUT_SEC = 0.5
 DEFAULT_VIT_HASH_PROBE_TIMEOUT_MS = 2_000
 VIT_ROUTE_STALE_CODE = 8408
 _HASH_RPC_UNSUPPORTED = object()
+_RESOURCE_ROLE_TAGS = {
+    SCHEDULE_ROLE_ENCODER: "vit",
+    SCHEDULE_ROLE_PREFILL: "prefill",
+    SCHEDULE_ROLE_DECODE: "decode",
+    SCHEDULE_ROLE_PDFUSION: "pdfusion",
+}
 
 route_logger = logging.getLogger("route_logger")
 
@@ -556,16 +567,20 @@ class MasterClient:
                 message,
                 admission_reject_reason.name,
             )
-            kmonitor.report(
-                AccMetrics.MASTER_ROUTE_ERROR_QPS_METRIC,
-                1,
-                {"error_code": str(response.code)},
-            )
-            raise FtRuntimeException(
+            error = FtRuntimeException(
                 exception_type=exception_type,
                 message=message,
                 admission_reject_reason=admission_reject_reason,
+                resource_role=_RESOURCE_ROLE_TAGS.get(
+                    getattr(response, "exhausted_role", 0)
+                ),
             )
+            kmonitor.report(
+                AccMetrics.MASTER_ROUTE_ERROR_QPS_METRIC,
+                1,
+                {"error_code": str(response.code), **resource_role_metric_tags(error)},
+            )
+            raise error
 
         role_addrs = [
             RoleAddr(

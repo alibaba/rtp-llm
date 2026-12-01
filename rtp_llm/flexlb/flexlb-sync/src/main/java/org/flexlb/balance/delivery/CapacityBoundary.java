@@ -1,6 +1,7 @@
 package org.flexlb.balance.delivery;
 
 import org.flexlb.balance.projection.RouteProjection;
+import org.flexlb.dao.route.RoleType;
 
 import java.util.Objects;
 
@@ -68,6 +69,9 @@ public record CapacityBoundary(
      * Implementations must not acquire endpoint mutation locks while queried.
      */
     public interface Availability {
+
+        /** Worker capacity being awaited; shared dispatcher capacity has no worker role. */
+        default RoleType exhaustedRole() { return null; }
 
         boolean isAvailable();
 

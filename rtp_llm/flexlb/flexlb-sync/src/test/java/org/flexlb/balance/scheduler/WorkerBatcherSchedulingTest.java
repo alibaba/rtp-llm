@@ -129,6 +129,8 @@ class WorkerBatcherSchedulingTest {
         FlexlbConfig config = singleConfig();
         PrefillEndpoint endpoint = stableEndpoint(stableStatus());
         ProjectionCacheBlock delivery = new ProjectionCacheBlock();
+        delivery.firstCapacity.role = RoleType.DECODE;
+        delivery.parkedCapacity.role = RoleType.PREFILL;
         WorkerBatcher runtime = runningRuntime(config, endpoint, delivery);
         ScheduledRequest head = item(
                 config, endpoint, 11L, 50, System.currentTimeMillis());
@@ -142,15 +144,18 @@ class WorkerBatcherSchedulingTest {
 
             delivery.allowFirstPrepare.countDown();
             await(delivery.firstCapacity.subscribed);
-            assertNotNull(runtime.captureRouteProjectionInputs()
-                    .queue().admissionBlock(),
-                    "publishing the block must invalidate the warm cache");
+            assertEquals(RoleType.DECODE, head.capacityWaitRole());
+            assertEquals(RoleType.DECODE, runtime.captureRouteProjectionInputs().queue().admissionBlock().exhaustedRole());
 
             delivery.firstCapacity.release();
             await(delivery.secondPrepareEntered);
+            assertNull(head.capacityWaitRole(), "a resolved Decode block must not label the next placement attempt");
             assertNull(runtime.captureRouteProjectionInputs()
                     .queue().admissionBlock(),
                     "capacity wake must invalidate the cached block");
+            delivery.allowSecondPrepare.countDown();
+            await(delivery.parkedCapacity.subscribed);
+            assertEquals(RoleType.PREFILL, head.capacityWaitRole());
         } finally {
             delivery.allowFirstPrepare.countDown();
             delivery.allowSecondPrepare.countDown();
@@ -771,6 +776,10 @@ class WorkerBatcherSchedulingTest {
         private final CountDownLatch subscribed = new CountDownLatch(1);
         private final CountDownLatch removed = new CountDownLatch(1);
         private volatile RuntimeException removeFailure;
+        private RoleType role;
+
+        @Override
+        public RoleType exhaustedRole() { return role; }
 
         @Override
         public boolean isAvailable() {

@@ -41,18 +41,25 @@ class RequestSlotTerminalSettlementTest {
         var queue = mock(GlobalQueueCoordinator.class);
         var timeoutEvidence = java.util.Map.<String, Object>of("cause", "DECODE placement unavailable");
         when(queue.waitDiagnostics()).thenReturn(timeoutEvidence);
-        var slot = new RequestSlot(mock(RequestCompletionPublisher.class), context,
-                mock(ExpirationTimer.class), mock(RequestTerminalCleanup.class), () -> { }, true, queue);
+        var cleanup = mock(RequestTerminalCleanup.class);
+        var publisher = mock(RequestCompletionPublisher.class);
+        var slot = new RequestSlot(publisher, context,
+                mock(ExpirationTimer.class), cleanup, () -> { }, true, queue);
+        when(publisher.tryReservePublication(any(), any())).thenAnswer(call ->
+                new RequestCompletionPublisher.PublicationPermit(publisher, slot, call.getArgument(1)));
         var admission = slot.tryBeginAdmissionHandle();
         assertNotNull(admission);
-        admission.recordDiagnostics(java.util.Map.of("cause", "earlier placement"));
+        admission.recordPlacement(RoleType.VIT, java.util.Map.of("cause", "earlier placement"));
         assertEquals("earlier placement", context.getSchedulingDiagnostics().get("cause"));
 
         slot.cancelRequest(0L, CancelReason.DEADLINE_EXCEEDED);
-        admission.recordDiagnostics(java.util.Map.of("cause", "late placement"));
+        admission.recordPlacement(RoleType.PREFILL, java.util.Map.of("cause", "late placement"));
 
         assertEquals(timeoutEvidence, context.getSchedulingDiagnostics());
         assertFalse(slot.future().isDone(), "cancellation must still wait for the active admission");
+        admission.close();
+        verify(cleanup).submitTerminal(argThat(action -> action != null
+                && action.response().getExhaustedRole() == RoleType.VIT));
     }
 
     @Test

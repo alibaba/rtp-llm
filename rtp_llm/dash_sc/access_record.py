@@ -480,6 +480,7 @@ class GrpcAccessRecord:
     # When present it is a more precise error bucket than free-form
     # ``error_message`` classification.
     backend_error_code: Optional[str] = None
+    resource_role: Optional[str] = None
     status: str = "OK"
     status_detail: Optional[str] = None
     # Exception-path diagnostics.

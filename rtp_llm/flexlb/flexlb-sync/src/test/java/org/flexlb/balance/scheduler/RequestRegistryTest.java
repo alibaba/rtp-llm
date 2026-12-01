@@ -317,8 +317,9 @@ class RequestRegistryTest {
         var expired = context(2);
         expired.setSchedulingMetadata(SchedulingMetadata.explicit(90, System.currentTimeMillis() - 1L));
         // QUEUE expiry before placement is admission capacity exhaustion (8431).
-        assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
-                lifecycle.register(expired).get(5, TimeUnit.SECONDS).getCode());
+        Response response = lifecycle.register(expired).get(5, TimeUnit.SECONDS);
+        assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
+        assertNull(response.getExhaustedRole());
         assertFalse(low.isDone());
         assertEquals(1, lifecycle.liveRequestCount());
     }

@@ -23,7 +23,12 @@ def format_exception(e: BaseException):
     def _format_ft_exception(e: FtRuntimeException):
         error_code = int(e.exception_type)
         error_code_str = str(error_code) + "_" + ExceptionType.from_value(error_code)
-        return _format(error_code, error_code_str, e.message)
+        message = (
+            "Service unavailable."
+            if e.exception_type == ExceptionType.RESOURCE_EXHAUSTED
+            else e.message
+        )
+        return _format(error_code, error_code_str, message)
 
     if isinstance(e, FtRuntimeException):
         return _format_ft_exception(e)

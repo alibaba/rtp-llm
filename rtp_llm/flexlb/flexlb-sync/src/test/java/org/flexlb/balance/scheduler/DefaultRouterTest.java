@@ -423,6 +423,7 @@ class DefaultRouterTest {
 
         assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
                 rejected.failure().getCode());
+        assertEquals(RoleType.DECODE, rejected.failure().getExhaustedRole());
         verify(prefill.selection).close();
     }
 

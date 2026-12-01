@@ -230,6 +230,7 @@ def _set_access_backend_error_code(
     if not isinstance(e, FtRuntimeException):
         return
     access_agg.backend_error_code = _exception_metric_code(int(e.exception_type))
+    access_agg.resource_role = e.resource_role
 
 
 def _dash_error_spec_for_ft_exception(exc: FtRuntimeException) -> DashErrorSpec:

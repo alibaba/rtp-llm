@@ -4,6 +4,7 @@ import org.flexlb.balance.delivery.CapacityBoundary;
 import org.flexlb.balance.endpoint.DecodeEndpoint;
 import org.flexlb.balance.endpoint.PrefillState;
 import org.flexlb.balance.projection.RouteProjection;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.util.Logger;
 
 import java.util.IdentityHashMap;
@@ -361,6 +362,9 @@ final class PrefillAdmissionResources {
         private DecodeAvailability(ScheduledRequest item) {
             this.binding = item.decodeBinding();
         }
+
+        @Override
+        public RoleType exhaustedRole() { return RoleType.DECODE; }
 
         @Override
         public boolean isAvailable() {

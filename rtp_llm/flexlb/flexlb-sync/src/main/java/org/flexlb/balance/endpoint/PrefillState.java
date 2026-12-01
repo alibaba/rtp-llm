@@ -9,6 +9,7 @@ import org.flexlb.balance.scheduler.ScheduledRequest;
 import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.dao.master.WorkerStatus;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.PriorityPreemptionProgress;
 import org.flexlb.enums.TaskPhase;
 import org.flexlb.util.PriorityNormalizer;
@@ -915,6 +916,9 @@ public final class PrefillState {
             this.route = route;
             this.workerStatus = Objects.requireNonNull(workerStatus, "workerStatus");
         }
+
+        @Override
+        public RoleType exhaustedRole() { return workerStatus.getRole(); }
 
         @Override
         public boolean isAvailable() {

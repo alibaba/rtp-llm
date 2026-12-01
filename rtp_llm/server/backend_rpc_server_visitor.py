@@ -6,7 +6,11 @@ from typing import TYPE_CHECKING, AsyncGenerator, Callable, List, Optional, Set
 
 import torch
 
-from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+from rtp_llm.config.exceptions import (
+    ExceptionType,
+    FtRuntimeException,
+    resource_role_metric_tags,
+)
 from rtp_llm.config.generate_config import RoleAddr, RoleType
 from rtp_llm.config.model_config import ModelConfig as PyModelConfig
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
@@ -618,7 +622,10 @@ class BackendRPCServerVisitor:
             kmonitor.report(
                 AccMetrics.MASTER_ROUTE_ERROR_QPS_METRIC,
                 1,
-                {"error_code": exception_json.get("error_code_str", "")},
+                {
+                    "error_code": exception_json.get("error_code_str", ""),
+                    **resource_role_metric_tags(e),
+                },
             )
             raise
 

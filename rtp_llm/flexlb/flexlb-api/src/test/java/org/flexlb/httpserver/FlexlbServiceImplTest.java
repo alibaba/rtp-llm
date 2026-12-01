@@ -16,6 +16,7 @@ import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.loadbalance.Request;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.schedule.grpc.FlexlbScheduleProtocol;
 import org.flexlb.service.RouteService;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
@@ -543,7 +544,8 @@ class FlexlbServiceImplTest {
     void schedulingDiagnosticsAreLoggedOnlyForFailure(boolean success) throws Exception {
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         Response response = success ? new Response() : Response.error(
-                StrategyErrorType.RESOURCE_EXHAUSTED, AdmissionRejectReason.RESOURCE_EXHAUSTED);
+                StrategyErrorType.RESOURCE_EXHAUSTED, AdmissionRejectReason.RESOURCE_EXHAUSTED)
+                .withExhaustedRole(RoleType.DECODE);
         if (success) {
             response.setSuccess(true);
             response.setCode(200);
@@ -572,6 +574,8 @@ class FlexlbServiceImplTest {
                     ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbScheduleResponsePB.class);
             verify(observer).onNext(captor.capture());
             assertEquals(8431, captor.getValue().getCode());
+            assertEquals(FlexlbScheduleProtocol.ScheduleRolePB.SCHEDULE_ROLE_DECODE,
+                    captor.getValue().getExhaustedRole());
             assertEquals("admission capacity is temporarily exhausted", captor.getValue().getErrorMessage());
         }
     }

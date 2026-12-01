@@ -12,6 +12,7 @@ from fastapi.responses import ORJSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from rtp_llm.access_logger.access_logger import AccessLogger
+from rtp_llm.config.exceptions import resource_role_metric_tags
 from rtp_llm.config.log_config import get_log_path
 from rtp_llm.config.model_config import (
     update_stop_words_from_env,
@@ -350,6 +351,7 @@ class FrontendServer(object):
                     "server_id": self.server_id,
                     "source": request.get("source", "unkown"),
                     "error_code": str(format_e.get("error_code_str", -1)),
+                    **resource_role_metric_tags(e),
                 },
             )
             yield response_data_prefix + json.dumps(
@@ -586,6 +588,7 @@ class FrontendServer(object):
                     "server_id": self.server_id,
                     "source": request.get("source", "unknown"),
                     "error_code": error_code_str,
+                    **resource_role_metric_tags(e),
                 },
             )
             self._access_logger.log_exception_access(request, e, exception_json)
