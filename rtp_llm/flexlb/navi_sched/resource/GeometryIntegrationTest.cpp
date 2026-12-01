@@ -4787,3 +4787,102 @@ TEST_F(GeometryIntegrationTest, testNativeCompletionResultUsesRealNaviWorkers)
     }
 }
 } // namespace navi_sched
+
+namespace navi_sched {
+namespace {
+void addLookupAdmissionMetadata(NaviSchedScheduleContext &context)
+{
+    MasterBatchReservation::UnfinishedRequest entry;
+    entry.request.requestId=1;entry.request.totalTokenCount=8192;
+    entry.request.predictedCacheHitTokenCount=0;
+    entry.request.predictedExternalReadTokens=0;
+    entry.request.predictedSharedPrefixBoundary=0;
+    entry.request.nativePrefillSlotRelease=NativePPPrefillSlotRelease::AFTER_PREFILL_RESULT;
+    context._scheduleNodes[0]._nativePrefillReservations={entry};
+}
+}
+TEST_F(GeometryIntegrationTest, testLiveCompletionKeepsDefaultReadyComputeInQueueOrder)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_NOT_STARTED,
+                             NativeKVExecutionState::READY);
+    auto &node=context->_scheduleNodes[0];
+    auto &load=node._workload.executionLoadRequests[0];
+    load.loadGeneration=0;load.preparationElapsedMs=-1.;
+    auto &query=node._workload.nativeCacheQueries[0];
+    query.generation=0;
+    query.inputSource=NativeCacheQueryInputSource::UNOBSERVED;
+    query.futureState=NativeCacheQueryFutureState::UNOBSERVED;
+    query.receiveState=NativeCacheReceiveState::NOT_REPORTED;
+    addLookupAdmissionMetadata(*context);
+    ASSERT_TRUE(node._workload.valid());
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+    const auto &input=node._unifiedCompletionForecast->observation;
+    ASSERT_FALSE(input.requests.front().needsFirstQuery);
+    ASSERT_FALSE(input.requests.front().queryPreparation);
+    ASSERT_DOUBLE_EQ(input.state.nowMs,input.requests.front().readyTimeMs);
+    NaviSchedLatencyPrediction prediction;
+    ASSERT_TRUE(std::isfinite(context->estimateBatchExecutionLatencyMs(0,{0,1},&prediction)));
+    ASSERT_EQ(8194,prediction.features.getCacheMissTokenCount());
+    ASSERT_EQ(2,prediction.features.getBatchCount());
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionPreservesLookupAfterAnActualLoad)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_NOT_STARTED,
+                             NativeKVExecutionState::READY);
+    auto &node=context->_scheduleNodes[0];
+    addLookupAdmissionMetadata(*context);
+    ASSERT_NE(0u,node._workload.executionLoadRequests[0].loadGeneration);
+    ASSERT_TRUE(node._workload.valid());
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+    ASSERT_TRUE(node._unifiedCompletionForecast->observation.requests.front().needsFirstQuery);
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionPreservesAnAlreadyIssuedDefaultReadyLookup)
+{
+    auto context=liveCompletionContext();
+    addLiveCompletionPending(*context,NativePPRequestPhase::QUERY_PENDING,
+                             NativeKVExecutionState::READY);
+    auto &node=context->_scheduleNodes[0];
+    auto &load=node._workload.executionLoadRequests[0];
+    load.loadGeneration=0;load.preparationElapsedMs=-1.;
+    ASSERT_TRUE(node._workload.valid());
+    const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+    ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+    const auto &request=node._unifiedCompletionForecast->observation.requests.front();
+    ASSERT_FALSE(request.needsFirstQuery);
+    ASSERT_TRUE(request.pendingQueryAgeMs);ASSERT_DOUBLE_EQ(10.,*request.pendingQueryAgeMs);
+    ASSERT_TRUE(request.pendingQueryReadyTimeMs);ASSERT_DOUBLE_EQ(90.,*request.pendingQueryReadyTimeMs);
+}
+
+TEST_F(GeometryIntegrationTest, testLiveCompletionIncomingLookupDependsOnExternalRead)
+{
+    for(int64_t external:{int64_t(0),int64_t(4096)}) {
+        auto context=liveCompletionContext();auto &node=context->_scheduleNodes[0];
+        node._prefillExecutionPolicy->asyncKVLookupEnabled=true;
+        node._prefillExecutionPolicy->asyncKVLookupHashBlockSize=4096;
+        auto capture=std::make_shared<NaviSchedExecutionCacheInputCapture>();
+        for(auto &item:context->_requests) {
+            item.request.promptTokenCount=16384;
+            TPUPrefillRequestInput input{16384,8192+external,0};
+            input.externalReadTokens=external;
+            capture->inputs.push_back(input);
+        }
+        capture->observation.readyOnlyHbmBlockCounts=std::vector<int64_t>(2,2);
+        node._executionCacheInputs=capture;
+        node._matchedBlockCounts=std::make_shared<const std::vector<int64_t>>(
+            2,(8192+external)/4096);
+        const auto result=context->prepareUnifiedCompletionForecastInputs(liveCompletionConfig());
+        ASSERT_EQ(1u,result.installed)<<result.nodes[0].reason;
+        for(const auto &request:node._unifiedCompletionForecast->incoming) {
+            ASSERT_TRUE(request.queryBlockCount);ASSERT_EQ(2,*request.queryBlockCount);
+            ASSERT_EQ(external>0,request.needsFirstQuery);
+            ASSERT_EQ(external>0,bool(request.queryPreparation));
+        }
+    }
+}
+} // namespace navi_sched

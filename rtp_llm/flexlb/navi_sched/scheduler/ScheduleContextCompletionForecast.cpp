@@ -176,7 +176,16 @@ NaviSchedScheduleContext::prepareUnifiedCompletionForecastInputs(
                 else if (reserved!=metadata.end())
                     p.cacheHitTokens=reserved->second->request.predictedCacheHitTokenCount;
                 p.readyAfterObservationMs=ageMs;
-                p.needsFirstQuery=unissued(q.phase) && blocks.at(q.requestId)>0;
+                // No lookup order is observed before the first poll. Keep work
+                // already admitted to compute in FIFO order instead of reordering
+                // it by small differences between predicted lookup durations.
+                const bool computeReadyWithoutLoad = load!=loads.end() &&
+                    load->second->state!=NativeKVExecutionState::PREPARING &&
+                    load->second->state!=NativeKVExecutionState::FAILED &&
+                    load->second->loadGeneration==0 &&
+                    load->second->preparationElapsedMs<0.;
+                p.needsFirstQuery=unissued(q.phase) && blocks.at(q.requestId)>0 &&
+                                  !computeReadyWithoutLoad;
                 if (unissued(q.phase) || q.phase==NativePPRequestPhase::QUERY_PENDING)
                     p.queryBlockCount=blocks.at(q.requestId);
                 if (q.phase==NativePPRequestPhase::QUERY_PENDING) {
@@ -286,7 +295,7 @@ NaviSchedScheduleContext::prepareUnifiedCompletionForecastInputs(
                 value.queryBlockCount=TPUPrefillExecutionPolicy::hasAsyncLookupOpportunity(known.promptTokens,policy)
                     ? known.promptTokens/policy.asyncKVLookupHashBlockSize-
                       (hbm*r.blockSize)/policy.asyncKVLookupHashBlockSize : 0;
-                value.needsFirstQuery=*value.queryBlockCount>0;
+                value.needsFirstQuery=*value.queryBlockCount>0 && known.externalReadTokens>0;
                 if (known.externalReadTokens>0) {
                     require(value.needsFirstQuery,"external_read_without_native_query");
                     const double post=preparationService(config,known.externalReadTokens,precedingRead);
