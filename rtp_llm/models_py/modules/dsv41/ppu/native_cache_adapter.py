@@ -403,6 +403,21 @@ class SharedNativeCache(NativeCacheBridge):
         return calls or None
 
     def publish(self):
+        if (os.environ.get("RTP_V41_PPU_PREFILL_OVERLAP", "1") == "1"
+                and self._local_source_native_read_business()):
+            abi = _native_publication_abi()
+            if abi is not None and self.inputs and all(
+                type(meta) is abi[1][3]
+                and meta.cache_store_writer is None
+                and meta.cache_store_inputs is None
+                and getattr(meta, "has_native_block_table_copy", lambda _: False)(False)
+                for meta in self.inputs.values()
+            ):
+                # The native model admitted this local-only Prefill without a
+                # publication cycle. KV writes and sampling remain ordered on
+                # the model stream, and the scheduler owns the pages through
+                # the sampler event and output dispatch.
+                return
         calls = self._async_publication_calls()
         if calls is None:
             return super().publish()
