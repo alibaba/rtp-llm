@@ -42,7 +42,10 @@ def _install_hot_hook_runtime(role: str) -> None:
 
 
 STARTUP_WARMUP_HEALTH_GATE_FILE_ENV = "RTP_LLM_STARTUP_WARMUP_HEALTH_GATE_FILE"
-STARTUP_REAL_WARMUP_MIN_TOKEN_LEN = 2
+# Start from 1 token so prefill warmup also covers max_seqlen_q == 1
+# (e.g. AITER mha_batch_prefill switching causal=True -> False / nmask
+# when prefix cache leaves a single uncached query token).
+STARTUP_REAL_WARMUP_MIN_TOKEN_LEN = 1
 STARTUP_REAL_WARMUP_TIMEOUT_S = 600.0
 STARTUP_REAL_WARMUP_MAX_NEW_TOKENS = 1
 STARTUP_REAL_WARMUP_TOKEN_ID = 100

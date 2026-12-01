@@ -101,9 +101,9 @@ class StartupRealWarmupTest(unittest.TestCase):
             self.assertEqual(
                 start_server._get_startup_real_warmup_max_len(configs), 4096
             )
-            self.assertEqual(
-                start_server._get_startup_real_warmup_pow2_lens(4096)[-1], 4096
-            )
+            pow2_lens = start_server._get_startup_real_warmup_pow2_lens(4096)
+            self.assertEqual(pow2_lens[0], 1)
+            self.assertEqual(pow2_lens[-1], 4096)
         with patch.dict(
             "os.environ", {"STARTUP_REAL_WARMUP_MAX_TOKEN_LEN": "1048576"}
         ):
