@@ -77,7 +77,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_cache_mutation_started = False
         self._qsa_paged_visible_lengths = None
         self._qsa_main_geometry = None
-        self._decode_slot_stream: Optional[torch.cuda.Stream] = None
+        self._decode_aux_stream: Optional[torch.cuda.Stream] = None
         self._validate_runtime_mode()
         rope_writer_cls = (
             FusedRopeKVCachePrefillOpQKVOut
@@ -728,6 +728,12 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             self._trusted_prefill_cu_seqlens = None
         return output
 
+    def decode_aux_stream(self, device: torch.device) -> torch.cuda.Stream:
+        # The FMHA instance owns the stream for its graph and its warmup.
+        if self._decode_aux_stream is None:
+            self._decode_aux_stream = torch.cuda.Stream(device=device)
+        return self._decode_aux_stream
+
     def _launch_decode_slots(
         self,
         plan: PagedInputs | IncrementalPrefillInputs | None,
@@ -761,9 +767,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             return None
 
         main_stream = torch.cuda.current_stream(selected.device)
-        if self._decode_slot_stream is None:
-            self._decode_slot_stream = torch.cuda.Stream(device=selected.device)
-        slot_stream = self._decode_slot_stream
+        slot_stream = self.decode_aux_stream(selected.device)
         slot_stream.wait_stream(main_stream)
         try:
             with torch.cuda.stream(slot_stream):

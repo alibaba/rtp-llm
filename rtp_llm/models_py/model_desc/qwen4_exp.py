@@ -196,7 +196,11 @@ class Qwen4ExpAttention(Qwen3NextAttention):
             and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
         )
         raw_query = (
-            (bool(qsa_runtime.main_inputs.is_target_verify) or raw_draft or decode_graph)
+            (
+                bool(qsa_runtime.main_inputs.is_target_verify)
+                or raw_draft
+                or decode_graph
+            )
             and callable(getattr(self.qsa_indexer, "project_raw", None))
             and hidden_states.is_cuda
             and torch.version.hip is None
@@ -422,7 +426,39 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         self.gate,
                         self.qsa_indexer.qk_projection,
                     )
-                if prepared is None:
+                qkv = None
+                if (
+                    prepared is None
+                    and type(fmha_impl) is _sparse_gqa_backend.SparseGqaFmhaImpl
+                    and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
+                    and not self.is_mtp_draft
+                    and not attention_inputs.is_prefill
+                    and not attention_inputs.is_target_verify
+                    and attention_inputs.is_cuda_graph
+                    and hidden_states.ndim == 2
+                    and hidden_states.shape[0] in (2, 4, 8, 16)
+                    and hidden_states.is_cuda
+                    and hidden_states.dtype == torch.bfloat16
+                    and torch.version.hip is None
+                    and torch.cuda.get_device_capability(hidden_states.device)
+                    == (12, 0)
+                ):
+                    main_stream = torch.cuda.current_stream(hidden_states.device)
+                    index_stream = fmha_impl.decode_aux_stream(hidden_states.device)
+                    index_stream.wait_stream(main_stream)
+                    try:
+                        with torch.cuda.stream(index_stream):
+                            selected = self._qsa_selected_indices(
+                                hidden_states, qsa_runtime
+                            )
+                        gate = self.gate(hidden_states)
+                        qkv = self.qkv_proj(hidden_states)
+                    finally:
+                        # On projection failure, side-cache rollback still has
+                        # to run after all indexer writes on the auxiliary stream.
+                        main_stream.wait_stream(index_stream)
+                    selected.record_stream(main_stream)
+                elif prepared is None:
                     gate = self.gate(hidden_states)
                     selected = self._qsa_selected_indices(hidden_states, qsa_runtime)
                 else:
@@ -461,7 +497,8 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         all_reduce,
                     )
 
-                    qkv = self.qkv_proj(hidden_states)
+                    if qkv is None:
+                        qkv = self.qkv_proj(hidden_states)
                     norm_gate_forward = getattr(
                         fmha_impl, "forward_with_qk_norm_and_output_gate", None
                     )
