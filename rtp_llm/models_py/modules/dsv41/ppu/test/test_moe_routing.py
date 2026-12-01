@@ -15,6 +15,7 @@ import torch
 
 from rtp_llm.eplb.runtime import EplbLayer
 from rtp_llm.models_py.modules.dsv41.ppu._quant import is_ppu
+from rtp_llm.models_py.modules.dsv41.ppu.eplb import _StaticPrefillR32Layer
 from rtp_llm.models_py.modules.dsv41.ppu.moe import PPUMoE, _DPForwardMegaBuffer
 
 
@@ -56,7 +57,34 @@ def _ids(device="cpu", dtype=torch.int64):
     )
 
 
+def _r32_layer(ep_rank, device="cpu"):
+    physical = list(range(384)) + list(range(32))
+    # Expert 0 has two local copies on rank 7. The logical mapping still
+    # covers every physical slot exactly once.
+    physical[0], physical[370] = physical[370], physical[0]
+    layer = _layer(physical)
+    return _StaticPrefillR32Layer(
+        0,
+        layer.logical_to_physical.to(device),
+        layer.logical_count.to(device),
+        [torch.empty(52, 1, device=device)],
+        ep_rank=ep_rank,
+        replica_offset=ep_rank,
+    )
+
+
 class MoERoutingContract(unittest.TestCase):
+    def test_static_r32_prefers_local_copies_and_rotates_when_there_is_a_choice(self):
+        layer = _r32_layer(7)
+        ids = torch.tensor([[0, 1, 31, 60, 100, -7], [0, 1, 31, 60, 100, -1]])
+        expected = torch.tensor([[384, 385, 415, 60, 100, -1], [370, 385, 415, 60, 100, -1]])
+        self.assertTrue(torch.equal(layer.map_ids(ids), expected))
+        self.assertEqual(layer.logical_to_physical[1, :2].tolist(), [1, 385])
+        self.assertEqual(layer.logical_count[1].item(), 2)
+
+        remote = _r32_layer(3)
+        self.assertTrue(torch.equal(remote.map_ids(ids), EplbLayer.map_ids(remote, ids)))
+
     def test_absent_eplb_or_layer_preserves_input_identity(self):
         engine, ids = _engine(), _ids()
         weights = (ids >= 0).float()
@@ -220,6 +248,18 @@ class MoERoutingDevice(unittest.TestCase):
         scope = torch.inference_mode()
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
+
+    def test_static_r32_fused_remap_matches_local_first_fallback(self):
+        device_layer, reference_layer = _r32_layer(7, "cuda:0"), _r32_layer(7)
+        source = torch.tensor([[0, 1, 31, 60, 100, -7, 384 - 1, -1]]).expand(16384, -1)
+        for width in (6, 8):
+            ids = source[:, :width].contiguous()
+            expected = reference_layer.map_ids(ids)
+            with patch.object(
+                device_layer, "_map_ids_with_tables", side_effect=AssertionError("expected fused remap")
+            ):
+                actual = device_layer.map_ids(ids.to("cuda:0"))
+            self.assertTrue(torch.equal(actual.cpu(), expected))
 
     def test_native_single_multi_and_empty_ids_match_public_mapper_exactly(self):
         for physical in ((2, 0, 3, 1), (0, 1, 2, 3, 0, 2)):

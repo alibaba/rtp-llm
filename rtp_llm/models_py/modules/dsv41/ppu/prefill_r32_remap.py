@@ -32,11 +32,11 @@ def _triton_kernel():
 
 
 def try_prefill_r32_remap(ids, mapping, counts, replica_offset):
-    """Map authenticated gate IDs using the live, validated EplbLayer tables.
+    """Map authenticated gate IDs using the static Prefill candidate tables.
 
     The caller admits only the static R32 eager Prefill dispatch and supplies
-    gate IDs from the logical domain or negative sentinels. All negatives map
-    to -1, and every slot of a token uses the same uint32 rotation.
+    gate IDs from the logical domain or negative sentinels. Candidate lists
+    prefer eligible local replicas before applying the per-token rotation.
     """
     if (
         not ids.is_cuda

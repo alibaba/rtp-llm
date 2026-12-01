@@ -109,6 +109,9 @@ class EplbLayer:
 
     def map_ids(self, ids: torch.Tensor) -> torch.Tensor:
         """Map [..., top_k] IDs without host synchronization; preserve -1."""
+        return self._map_ids_with_tables(ids, self.logical_to_physical, self.logical_count)
+
+    def _map_ids_with_tables(self, ids, mapping, counts):
         logical = ids.clamp_min(0).long()
         position = torch.arange(ids.numel(), device=ids.device).reshape(ids.shape)
         if ids.ndim > 1:
@@ -116,8 +119,8 @@ class EplbLayer:
         # DeepGEMM's gate uses uint32(input_rank + token_index * 23333).
         # The top-k column does not participate in replica selection.
         rotation = (self.replica_offset + position * 23333) & 0xFFFFFFFF
-        replica = rotation % self.logical_count[logical]
-        physical = self.logical_to_physical[logical, replica]
+        replica = rotation % counts[logical]
+        physical = mapping[logical, replica]
         return torch.where(ids >= 0, physical, -1).to(ids.dtype)
 
 

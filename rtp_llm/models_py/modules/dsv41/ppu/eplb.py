@@ -15,11 +15,34 @@ from rtp_llm.eplb.runtime import EplbLayer
 
 
 class _StaticPrefillR32Layer(EplbLayer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        import torch
+
+        # Static placement lets both mappers use a local candidate list without
+        # adding per-token work or changing the canonical EPLB tables.
+        mapping = self.logical_to_physical.cpu()
+        counts = self.logical_count.cpu()
+        start = self.ep_rank * self.num_local_experts
+        local = (mapping >= start) & (mapping < start + self.num_local_experts)
+        local_counts = local.sum(dim=1, dtype=counts.dtype)
+        has_local = local_counts > 0
+        order = local.to(torch.int32).argsort(dim=1, descending=True, stable=True)
+        preferred = torch.where(has_local[:, None], mapping.gather(1, order), mapping)
+        self._prefill_mapping = preferred.to(self.logical_to_physical.device)
+        self._prefill_counts = torch.where(has_local, local_counts, counts).to(
+            self.logical_count.device
+        )
+
     def map_ids(self, ids):
         from .prefill_r32_remap import try_prefill_r32_remap
 
-        physical = try_prefill_r32_remap(ids, self.logical_to_physical, self.logical_count, self.replica_offset)
-        return super().map_ids(ids) if physical is None else physical
+        physical = try_prefill_r32_remap(
+            ids, self._prefill_mapping, self._prefill_counts, self.replica_offset
+        )
+        if physical is not None:
+            return physical
+        return self._map_ids_with_tables(ids, self._prefill_mapping, self._prefill_counts)
 
 
 def _static_prefill_r32_enabled(engine):
