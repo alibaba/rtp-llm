@@ -1106,7 +1106,22 @@ void NaviSchedScheduleContext::preparePeerCacheCounts()
     _peerCacheSupplierGroups.clear();
     _peerCacheSupplierStates.clear();
     _peerCacheRequestKeyIndexes.clear();
+    const auto freezeLocalTouchInputs = [this]() {
+        if (!_cacheTouchEnabled || _requests.empty()) return;
+        for (size_t n = 0; n < _scheduleNodes.size(); ++n) {
+            const auto &node = _scheduleNodes[n];
+            std::vector<uint8_t> states;
+            NaviSchedCachePolicy policy;
+            // An empty key list checks the existing local V6D mirror's validity;
+            // no external query is issued. Nodes without V6D keep their fast path.
+            if (!node.getReadyExternalCacheKeyStates({}, states, policy)) continue;
+            // Freeze the same rich cache observation used for matching. A legacy
+            // count-only match cannot tell HBM hits from local V6D contributions.
+            if (getExecutionCacheInputs(n)) getCacheHitBlockCountsSnapshot(n);
+        }
+    };
     if (!_peerCacheEnabled || _requests.empty()) {
+        freezeLocalTouchInputs();
         return;
     }
     NaviSchedBlockHashes queryKeys;
@@ -1198,6 +1213,7 @@ void NaviSchedScheduleContext::preparePeerCacheCounts()
     }
     _peerCacheSupplierGroups = std::move(keys);
     _peerCacheRequestKeyIndexes = std::move(requestKeyIndexes);
+    freezeLocalTouchInputs();
 }
 
 std::vector<NaviSchedTarget> NaviSchedScheduleContext::getCacheTouchTargets(
@@ -1205,11 +1221,52 @@ std::vector<NaviSchedTarget> NaviSchedScheduleContext::getCacheTouchTargets(
 {
     std::vector<NaviSchedTarget> targets;
     if (!_cacheTouchEnabled || requestIndex >= _selectedNodeIndexes.size() ||
-        requestIndex >= _peerCacheRequestKeyIndexes.size() || hitTokenCount <= 0) {
+        requestIndex >= _requests.size() || hitTokenCount <= 0) {
         return targets;
     }
     const auto receiver = _selectedNodeIndexes[requestIndex];
-    if (receiver >= _scheduleNodes.size() ||
+    if (receiver >= _scheduleNodes.size()) return targets;
+    const auto appendTarget = [&](size_t n) {
+        const auto &info = _scheduleNodes[n]._info;
+        if (!info || info->bizName.empty() || info->collectorAddress.empty()) return;
+        if (std::any_of(targets.begin(), targets.end(), [&](const auto &target) {
+                return target.bizName == info->bizName &&
+                       target.agentAddress == info->collectorAddress;
+            })) return;
+        NaviSchedTarget target;
+        target.bizName = info->bizName;
+        target.address = info->serverAddress;
+        target.agentAddress = info->collectorAddress;
+        targets.push_back(std::move(target));
+    };
+    // A local resident Full/Mamba object can be necessary to join a Tair
+    // suffix even when cross-node reads are disabled. Protect that contribution
+    // through the same existing best-effort touch graph.
+    const auto &request = _requests[requestIndex].request;
+    const auto &node = _scheduleNodes[receiver];
+    const auto captured = std::atomic_load(&node._executionCacheInputs);
+    if (captured && requestIndex < captured->inputs.size() && request.blockHashes &&
+        request.blockSize > 0) {
+        // Never rematch after reservation just to construct a touch hint.
+        const auto &input = captured->inputs[requestIndex];
+        if (input.computedTokens == hitTokenCount && input.externalReadTokens > 0 &&
+            input.externalReadTokens <= input.computedTokens) {
+            const auto begin = static_cast<size_t>(
+                (input.computedTokens - input.externalReadTokens) / request.blockSize);
+            const auto end = std::min<size_t>(request.blockHashes->size(),
+                                              hitTokenCount / request.blockSize);
+            std::vector<uint8_t> states;
+            NaviSchedCachePolicy policy;
+            if (begin < end &&
+                node.getReadyExternalCacheKeyStates(*request.blockHashes, states, policy) &&
+                policy.blockSize == request.blockSize && states.size() == request.blockHashes->size()) {
+                const bool residentFull = std::any_of(states.begin() + begin, states.begin() + end,
+                                                      [](uint8_t state) { return (state & 1) != 0; });
+                if (residentFull || (states[end - 1] & 2) != 0) appendTarget(receiver);
+            }
+        }
+    }
+    if (requestIndex >= _peerCacheRequestKeyIndexes.size() ||
         receiver >= _peerCacheSupplierGroups.size() ||
         !_scheduleNodes[receiver]._peerCacheSuffixLookup) {
         return targets;
@@ -1236,15 +1293,7 @@ std::vector<NaviSchedTarget> NaviSchedScheduleContext::getCacheTouchTargets(
         for (size_t h = begin; h < end && !contributes; ++h) {
             contributes = indexes[h] < states.size() && (states[indexes[h]] & 1) != 0;
         }
-        const auto &info = _scheduleNodes[n]._info;
-        if (contributes && info && !info->bizName.empty() &&
-            !info->collectorAddress.empty()) {
-            NaviSchedTarget target;
-            target.bizName = info->bizName;
-            target.address = info->serverAddress;
-            target.agentAddress = info->collectorAddress;
-            targets.push_back(std::move(target));
-        }
+        if (contributes) appendTarget(n);
     }
     return targets;
 }
@@ -1312,7 +1361,8 @@ NaviSchedScheduleContext::getCacheHitBlockCountsSnapshot(size_t nodeIndex) const
         std::atomic_compare_exchange_strong(&node._matchedBlockCounts, &published, immutable);
         return published ? published : immutable;
     }
-    if (node._remoteCacheReadyBlocks || node.classifiesNewRequestKVLoad() ||
+    if (std::atomic_load(&node._executionCacheInputs) || node._remoteCacheReadyBlocks ||
+        node.classifiesNewRequestKVLoad() ||
         NonLinearPrefillModelR::usesGeometryForVersion(node.getLatencyBinaryVersion()) ||
         NonLinearPrefillModelR::usesNativePP4ForVersion(node.getLatencyBinaryVersion())) {
         const auto inputs = getExecutionCacheInputs(storageNode);
