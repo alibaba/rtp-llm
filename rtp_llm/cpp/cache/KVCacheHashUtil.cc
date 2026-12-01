@@ -1,11 +1,18 @@
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 
 #include <algorithm>
+#include <limits>
 
 #include "rtp_llm/cpp/utils/HashUtil.h"
 
 namespace rtp_llm {
 namespace {
+
+int64_t hashCacheBlock(int64_t seed, const CompleteTokenIds& ids, const int32_t* tokens, int begin, int count) {
+    auto       hash     = hashInt64Array(seed, tokens, tokens + count);
+    const auto identity = ids.multimodalCacheIdentity(begin, count);
+    return identity.empty() ? hash : hashInt64Array(hash, identity.data(), identity.data() + identity.size());
+}
 
 void appendCacheKeys(CacheKeysType& keys, CompleteTokenIds& token_ids, int row,
                      int seq_size_per_block, int seq_len, int total_blocks, int64_t initial_hash) {
@@ -14,16 +21,35 @@ void appendCacheKeys(CacheKeysType& keys, CompleteTokenIds& token_ids, int row,
     for (int index = static_cast<int>(keys.size()); index < total_blocks; ++index) {
         const int pos = index * seq_size_per_block;
         const int block_len = std::min(seq_size_per_block, seq_len - pos);
-        hash = hashInt64Array(hash, tokens + pos, tokens + pos + block_len);
-        const auto identity = token_ids.multimodalCacheIdentity(pos, block_len);
-        if (!identity.empty()) {
-            hash = hashInt64Array(hash, identity.data(), identity.data() + identity.size());
-        }
+        hash                = hashCacheBlock(hash, token_ids, tokens + pos, pos, block_len);
         keys.push_back(hash);
     }
 }
 
 }  // namespace
+
+bool matchesSourceCacheKey(const CompleteTokenIds& request,
+                           const CacheKeysType&    base_keys,
+                           int                     base_block_tokens,
+                           int64_t                 initial_hash,
+                           size_t                  begin,
+                           const std::vector<int>& source_tokens,
+                           CacheKeyType            source_key) {
+    if (base_block_tokens <= 0 || begin >= static_cast<size_t>(request.seqLength()) || source_tokens.empty()
+        || source_tokens.size() > static_cast<size_t>(std::numeric_limits<int>::max()) - begin) {
+        return false;
+    }
+    const auto base = static_cast<size_t>(base_block_tokens);
+    if (begin % base != 0 || begin / base > base_keys.size()) {
+        return false;
+    }
+    int64_t hash = begin == 0 ? initial_hash : base_keys[begin / base - 1];
+    for (size_t offset = 0; offset < source_tokens.size(); offset += base) {
+        const size_t count = std::min(base, source_tokens.size() - offset);
+        hash               = hashCacheBlock(hash, request, source_tokens.data() + offset, begin + offset, count);
+    }
+    return hash == source_key;
+}
 
 void initCacheKeys(BatchKVCacheResourcePtr batch_kv_cache_resource,
                    CompleteTokenIdsPtr     complete_token_ids,

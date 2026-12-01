@@ -102,6 +102,39 @@ protected:
     void writeImpl(const StorageRequest&) override {}
 };
 
+TEST(BlockTreeLoaderTest, TokenProbeDoesNotStartLowerTierLoad) {
+    if (!cudaAvailable()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    FullSWAEnvironmentOptions options;
+    options.path_length = 2;
+    options.enable_disk = false;
+    auto env            = FullSWAEnvironment::create(options);
+    ASSERT_NE(env, nullptr);
+    env->insertRequestPath();
+    std::vector<std::vector<GroupSetResource>> resources{env->resourcesForPathNode(0), env->resourcesForPathNode(1)};
+    env->cache->insert(env->keys, resources, Tier::DEVICE, false, {}, 0, 0, {{1, 2}, {3, 4}});
+    env->releaseRequestRefs();
+    env->evictAll(Tier::DEVICE);
+    ASSERT_TRUE(env->allResourcesAtTier(Tier::HOST));
+
+    const auto probe = env->cache->probePrefix(
+        {env->keys.front(), 900}, {1, 2, 3, 5}, 2, [&](size_t begin, const std::vector<int>& edge, CacheKeyType key) {
+            return begin == 2 && edge == std::vector<int>{3, 4} && key == env->keys.back();
+        });
+    EXPECT_EQ(probe.matched_tokens, 3u);
+    EXPECT_EQ(probe.farthest_fork, 3u);
+    EXPECT_TRUE(env->allResourcesAtTier(Tier::HOST));
+    for (size_t i = 0; i < env->keys.size(); ++i) {
+        const auto groups = env->resourcesForPathNode(i);
+        ASSERT_EQ(groups.size(), env->groups.size());
+        for (const auto& resource : groups) {
+            EXPECT_EQ(resource.transfer_state, GroupSetTransferState::IDLE);
+            EXPECT_FALSE(resource.hasTier(Tier::DEVICE));
+        }
+    }
+}
+
 TEST(BlockTreeLoaderTest, LocalHostLoadSettlesDespiteBackendFailure) {
     if (!cudaAvailable()) {
         GTEST_SKIP() << "CUDA not available";

@@ -10,6 +10,7 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
+#include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
@@ -915,6 +916,21 @@ bool CoordinatorCacheManager::canStartDecodePublication(const BatchKVCacheResour
     return backend && backend->canStartDecodePublication(resource);
 }
 
+PrefixMatchProbe CoordinatorCacheManager::probePrefix(CompleteTokenIds& request, const CacheKeysType& base_keys) const {
+    if (!block_tree_cache_ || request.batchSize() == 0) {
+        return {};
+    }
+    const auto projection = cacheProjection();
+    return block_tree_cache_->probePrefix(
+        projection.routeCacheKeys(base_keys),
+        request.completeTokenIdsVec(0),
+        projection.canonicalTokenStride(),
+        [&](size_t begin, const std::vector<int>& source, CacheKeyType key) {
+            return matchesSourceCacheKey(
+                request, base_keys, seqSizePerBlock(), config_.cache_key_hash_seed, begin, source, key);
+        });
+}
+
 void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length) {
     const auto projection   = cacheProjection();
     resident_prefix_length  = 0;
@@ -1019,9 +1035,27 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
             remote_reuse_begin =
                 std::min(resource.reuseBlockNum() - resource.storageBackendReuseBlockNum(), remote_reuse_end);
         }
-        resident_prefix_length += block_tree_cache_->insert(
-            insert_keys, resources, insert_info.target_tier, insert_info.is_resident, insert_info.request_id,
-            remote_reuse_begin, remote_reuse_end);
+        std::vector<std::vector<int>> token_segments;
+        const auto&                   ids    = insert_info.complete_token_ids;
+        const size_t                  stride = projection.canonicalTokenStride();
+        if (insert_info.prefix_probe_token_count && ids && batch_id < ids->batchSize() && stride != 0) {
+            const int*   tokens   = ids->data(batch_id);
+            const size_t retained =
+                std::min(insert_info.prefix_probe_token_count, static_cast<size_t>(ids->seqLength()));
+            const size_t complete = std::min(publish_prefix, retained / stride);
+            token_segments.reserve(complete);
+            for (size_t i = 0; i < complete; ++i) {
+                token_segments.emplace_back(tokens + i * stride, tokens + (i + 1) * stride);
+            }
+        }
+        resident_prefix_length += block_tree_cache_->insert(insert_keys,
+                                                            resources,
+                                                            insert_info.target_tier,
+                                                            insert_info.is_resident,
+                                                            insert_info.request_id,
+                                                            remote_reuse_begin,
+                                                            remote_reuse_end,
+                                                            token_segments);
     }
 }
 

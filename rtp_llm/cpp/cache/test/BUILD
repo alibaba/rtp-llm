@@ -493,5 +493,9 @@ cc_test(
     name = "cache_prefix_hash_test",
     srcs = ["CachePrefixHashTest.cc"],
     copts = test_copts,
-    deps = test_deps + ["//rtp_llm/cpp/cache:cache_core", "//rtp_llm/cpp/utils:hash_util"],
+    deps = test_deps + ["//rtp_llm/cpp/cache:kv_cache_hash_util", "//rtp_llm/cpp/utils:hash_util"],
+    exec_properties = select({
+        "@//:using_cuda13_x86": {"gpu": "L20_CU13"},
+        "//conditions:default": {},
+    }),
 )

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
+#include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/test/BlockPoolTestHelper.h"
@@ -385,6 +386,53 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, InsertIntoCacheUsesCanonicalKey
     ASSERT_EQ(allocator->blockTreeCacheOwner()->matchedBlocksForGroup("full", match.matched_device_resources),
               full_blocks);
     block_tree_cache_test::releaseRequestRefsForTest(*allocator->blockTreeCacheOwner(), match.matched_device_resources);
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, ProbeUsesCanonicalStrideAndPreservesCanonicalCacheHit) {
+    auto config                    = makeCPHybridConfig();
+    config.reuse_cache_tail_blocks = 6;
+    auto allocator                 = makeCpAllocator(config, 0, 2);
+    ASSERT_TRUE(allocator->init());
+    auto source   = makeTokens(1, 24, 4);
+    auto resource = makeBatchRes(1, config, {});
+    initCacheKeys(resource, source, 4, config.cache_key_hash_seed);
+    MallocInfo info{resource, source};
+    info.enable_cache_lookup = false;
+    ASSERT_TRUE(allocator->malloc(info).success);
+    InsertInfo insert{resource, source, false};
+    size_t     resident = 0;
+    allocator->insertIntoCache(insert, resident);
+
+    auto request         = makeTokens(1, 24, 4);
+    request->data(0)[19] = 99;
+    auto keys            = makeBatchRes(1, config, {});
+    initCacheKeys(keys, request, 4, config.cache_key_hash_seed);
+    const auto& base_keys = keys->cacheKeys();
+    const auto  legacy    = allocator->probePrefix(*request, base_keys);
+    EXPECT_EQ(legacy.matched_keys, 2u);
+    EXPECT_EQ(legacy.matched_tokens, 16u);
+    EXPECT_FALSE(legacy.farthest_fork);
+
+    auto       cache          = allocator->blockTreeCacheOwner();
+    const auto canonical_keys = allocator->cacheProjection().routeCacheKeys(base_keys);
+    auto       before         = cache->match(canonical_keys);
+    EXPECT_EQ(before.matched_device_blocks, 2u);
+    block_tree_cache_test::releaseRequestRefsForTest(*cache, before.matched_device_resources);
+
+    insert.prefix_probe_token_count = 19;
+    allocator->insertIntoCache(insert, resident);
+    EXPECT_FALSE(allocator->probePrefix(*request, base_keys).farthest_fork);
+
+    insert.prefix_probe_token_count = source->seqLength();
+    allocator->insertIntoCache(insert, resident);
+    const auto probe = allocator->probePrefix(*request, base_keys);
+    EXPECT_EQ(probe.matched_keys, 2u);
+    EXPECT_EQ(probe.matched_tokens, 19u);
+    EXPECT_EQ(probe.farthest_fork, 19u);
+    auto match = cache->match(canonical_keys);
+    EXPECT_EQ(match.matched_device_blocks, 2u);
+    block_tree_cache_test::releaseRequestRefsForTest(*cache, match.matched_device_resources);
+    allocator->free({resource, source});
 }
 
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonicalKeysForEachBatch) {

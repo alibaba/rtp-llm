@@ -179,6 +179,14 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
     return result;
 }
 
+PrefixMatchProbe BlockTreeCache::probePrefix(const CacheKeysType&             canonical_keys,
+                                             const std::vector<int>&          request_tokens,
+                                             size_t                           canonical_stride,
+                                             const BlockTree::SourceIdentity& source_identity) {
+    CacheLockGuard lock(mutex_, *metrics_reporter_, "probe_prefix");
+    return tree_->probePrefix(canonical_keys, request_tokens, canonical_stride, source_identity);
+}
+
 void BlockTreeCache::insert(const CacheKeysType&                              cache_keys,
                             const std::vector<std::vector<GroupSetResource>>& resources,
                             Tier                                              target_tier) {
@@ -191,7 +199,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                               bool                                              is_resident,
                               std::optional<int64_t>                            request_id,
                               size_t                                            remote_reuse_begin,
-                              size_t                                            remote_reuse_end) {
+                              size_t                                            remote_reuse_end,
+                              const std::vector<std::vector<int>>&              token_segments) {
     size_t                                 resident_prefix_length = 0;
     StorageWriteTask                       storage_write;
     std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
@@ -208,7 +217,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                                             resident_prefix_length,
                                             request_id,
                                             remote_reuse_begin,
-                                            remote_reuse_end);
+                                            remote_reuse_end,
+                                            token_segments);
     }
     if (storage_write) {
         storage_backend_->write(std::move(storage_write));

@@ -18,6 +18,14 @@ namespace rtp_llm {
 
 class AsyncContext;
 
+struct PrefixMatchProbe {
+    // Count of consecutive canonical cache keys from key 0, in logical pages of canonicalTokenStride() tokens.
+    size_t                matched_keys{0};
+    size_t                matched_tokens{0};
+    // Both paths have a different next token. A fork at a canonical boundary is already represented by its key.
+    std::optional<size_t> farthest_fork;
+};
+
 class CompleteTokenIds;
 using CompleteTokenIdsPtr = std::shared_ptr<CompleteTokenIds>;
 
@@ -139,6 +147,8 @@ struct InsertInfo {
     bool                    is_resident;
     Tier                    target_tier{Tier::DEVICE};
     std::optional<int64_t>  request_id{std::nullopt};
+    // Retain source tokens for complete canonical edges within the original prefill history.
+    size_t prefix_probe_token_count{0};
 };
 
 }  // namespace rtp_llm

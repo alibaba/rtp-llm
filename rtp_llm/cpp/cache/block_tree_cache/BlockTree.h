@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
+#include "rtp_llm/cpp/cache/Types.h"
 #include "rtp_llm/cpp/cache/events/KVCacheEventPublisher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/TreeNode.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/TransferTypes.h"
@@ -62,12 +63,19 @@ public:
 
     std::vector<TreeNode*> findNode(const CacheKeysType& cache_keys) const;
 
+    using SourceIdentity = std::function<bool(size_t, const std::vector<int>&, CacheKeyType)>;
+    PrefixMatchProbe probePrefix(const CacheKeysType&    canonical_keys,
+                                 const std::vector<int>& request_tokens,
+                                 size_t                  canonical_stride,
+                                 const SourceIdentity&   source_identity) const;
+
     bool isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const;
 
     BlockTreeInsertResult insertNode(const CacheKeysType&                              cache_keys,
                                      const std::vector<std::vector<GroupSetResource>>& resources,
                                      bool                                              collect_path,
-                                     bool                                              is_resident);
+                                     bool                                              is_resident,
+                                     const std::vector<std::vector<int>>&              token_segments = {});
 
     void      referenceNodeForNonOwnerTransfer(TreeNode* node);
     bool      isRemovable(TreeNode* node) const;
@@ -117,7 +125,8 @@ private:
     BlockTreeInsertResult insertNodeImpl(const CacheKeysType&                              cache_keys,
                                          const std::vector<std::vector<GroupSetResource>>& resources,
                                          bool                                              collect_path,
-                                         bool                                              is_resident);
+                                         bool                                              is_resident,
+                                         const std::vector<std::vector<int>>&              token_segments);
 
     bool      canReleaseNode(TreeNode* node) const;
     void      removeNode(TreeNode* node);

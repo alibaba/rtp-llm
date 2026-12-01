@@ -117,6 +117,41 @@ protected:
     std::unique_ptr<BlockTree> tree_;
 };
 
+TEST(BlockTreeTest, ProbeFollowsContiguousKeysAndAuthenticatesDivergentSiblings) {
+    BlockTree tree(makeGroupSets(1));
+    tree.insertNode({10, 20, 30}, make2DResources(1, 3, 1), false, false, {{1, 2}, {3, 4}, {5, 6}});
+    tree.insertNode({10, 20, 31}, make2DResources(1, 3, 5), false, false, {{1, 2}, {3, 4}, {5, 8}});
+    tree.insertNode({10, 91, 32}, make2DResources(1, 3, 9), false, false, {{1, 2}, {3, 9}, {5, 7}});
+    const auto proof = [](size_t begin, const std::vector<int>& edge, CacheKeyType key) {
+        return (begin == 4 && key == 31 && edge == std::vector<int>{5, 8})
+               || (begin == 2 && key == 91 && edge == std::vector<int>{3, 9});
+    };
+    const auto fork = tree.probePrefix({10, 20, 32}, {1, 2, 3, 4, 5, 7}, 2, proof);
+    EXPECT_EQ(fork.matched_keys, 2u);
+    EXPECT_EQ(fork.matched_tokens, 5u);
+    EXPECT_EQ(fork.farthest_fork, 5u);
+
+    const auto truncated = tree.probePrefix({10, 20}, {1, 2, 3, 4, 5}, 2, proof);
+    EXPECT_EQ(truncated.matched_tokens, 5u);
+    EXPECT_EQ(truncated.farthest_fork, 3u);  // Only the earlier sibling actually diverged.
+
+    const auto boundary = tree.probePrefix({10, 20, 900}, {1, 2, 3, 4, 8, 9}, 2, proof);
+    EXPECT_EQ(boundary.matched_tokens, 4u);
+    EXPECT_EQ(boundary.farthest_fork, 4u);
+    const auto ended = tree.probePrefix({10}, {1, 2}, 2, proof);
+    EXPECT_EQ(ended.matched_tokens, 2u);
+    EXPECT_FALSE(ended.farthest_fork);
+
+    const auto missing = tree.probePrefix({10, 20, 32}, {1, 2, 3, 4, 5, 7}, 2, {});
+    EXPECT_EQ(missing.matched_tokens, 4u);
+    EXPECT_FALSE(missing.farthest_fork);
+
+    const auto mismatch = tree.probePrefix({10, 20, 30}, {1, 2, 8, 4, 5, 6}, 2, {});
+    EXPECT_EQ(mismatch.matched_keys, 1u);
+    EXPECT_EQ(mismatch.matched_tokens, 2u);
+    EXPECT_EQ(tree.probePrefix({99, 20, 30}, {7, 8, 3, 4, 5, 6}, 2, proof).matched_tokens, 0u);
+}
+
 TEST_F(ResidentBlockTreeTest, NewResidentPrefixIsContinuousAndOrdinaryInsertCannotClearIt) {
     const BlockTreeInsertResult resident =
         tree_->insertNode({100, 200}, make2DResources(3, 2, 10), /*collect_path=*/true, /*is_resident=*/true);

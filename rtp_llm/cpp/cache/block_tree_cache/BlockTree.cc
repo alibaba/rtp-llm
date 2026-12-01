@@ -133,6 +133,60 @@ CacheKeysType BlockTree::cacheKeys() const {
     return cache_keys_;
 }
 
+PrefixMatchProbe BlockTree::probePrefix(const CacheKeysType&    canonical_keys,
+                                        const std::vector<int>& request_tokens,
+                                        size_t                  canonical_stride,
+                                        const SourceIdentity&   source_identity) const {
+    PrefixMatchProbe result;
+    if (canonical_stride == 0) {
+        return result;
+    }
+    const TreeNode* parent = root_.get();
+    size_t          begin  = 0;
+    while (begin < request_tokens.size()) {
+        const size_t remaining = request_tokens.size() - begin;
+        const auto   request   = request_tokens.begin() + begin;
+        const auto   keyed     = remaining >= canonical_stride && result.matched_keys < canonical_keys.size() ?
+                                     parent->children.find(canonical_keys[result.matched_keys]) :
+                                     parent->children.end();
+
+        // Other children may share a strict token prefix, even when one sibling matches the next key.
+        // Authenticate the whole stored edge, including the part beyond the fork, before reporting that prefix.
+        if (source_identity) {
+            for (auto child = parent->children.begin(); child != parent->children.end(); ++child) {
+                const auto& tokens = child->second->token_ids;
+                if (child == keyed || tokens.size() != canonical_stride) {
+                    continue;
+                }
+                const size_t count = std::min(remaining, canonical_stride);
+                const size_t equal =
+                    std::mismatch(tokens.begin(), tokens.begin() + count, request).first - tokens.begin();
+                if (equal == canonical_stride || (equal == 0 && begin == 0)
+                    || !source_identity(begin, tokens, child->first)) {
+                    continue;
+                }
+                result.matched_tokens = std::max(result.matched_tokens, begin + equal);
+                if (equal < count) {
+                    result.farthest_fork = std::max(result.farthest_fork.value_or(0), begin + equal);
+                }
+            }
+        }
+        if (keyed == parent->children.end()) {
+            break;
+        }
+        const auto& stored = keyed->second->token_ids;
+        if (!stored.empty()
+            && (stored.size() != canonical_stride || !std::equal(stored.begin(), stored.end(), request))) {
+            break;
+        }
+        parent = keyed->second;
+        ++result.matched_keys;
+        begin += canonical_stride;
+        result.matched_tokens = begin;
+    }
+    return result;
+}
+
 bool BlockTree::isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tier) const {
     for (const auto& [_, child] : node->children) {
         if (child->group_set_resources[group_set_id].hasTier(tier)) {
@@ -145,7 +199,8 @@ bool BlockTree::isLeafAtTier(const TreeNode* node, size_t group_set_id, Tier tie
 BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                              cache_keys,
                                             const std::vector<std::vector<GroupSetResource>>& resources,
                                             bool                                              collect_path,
-                                            bool                                              is_resident) {
+                                            bool                                              is_resident,
+                                            const std::vector<std::vector<int>>&              token_segments) {
     BlockTreeInsertResult result;
     if (resources.size() != cache_keys.size()) {
         RTP_LLM_LOG_WARNING("key/resource size mismatch, keys=%zu resources=%zu", cache_keys.size(), resources.size());
@@ -172,13 +227,14 @@ BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                
         }
     }
 
-    return insertNodeImpl(cache_keys, resources, collect_path, is_resident);
+    return insertNodeImpl(cache_keys, resources, collect_path, is_resident, token_segments);
 }
 
 BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&                              cache_keys,
                                                 const std::vector<std::vector<GroupSetResource>>& resources,
                                                 bool                                              collect_path,
-                                                bool                                              is_resident) {
+                                                bool                                              is_resident,
+                                                const std::vector<std::vector<int>>&              token_segments) {
     BlockTreeInsertResult result;
     if (collect_path) {
         result.path.reserve(cache_keys.size());
@@ -316,6 +372,9 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
                 ++result.accepted_resource_count;
             }
             result.inserted_nodes.push_back(current);
+        }
+        if (i < token_segments.size() && current->token_ids.empty()) {
+            current->token_ids = token_segments[i];
         }
         if (is_resident && !current->is_resident) {
             assert(current->parent == root_.get() || current->parent->is_resident);

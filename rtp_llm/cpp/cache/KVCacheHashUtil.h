@@ -5,6 +5,15 @@
 
 namespace rtp_llm {
 
+// Rebuild a stored edge with the request's original prefix seed and multimodal identities.
+bool matchesSourceCacheKey(const CompleteTokenIds& request,
+                           const CacheKeysType&    base_keys,
+                           int                     base_block_tokens,
+                           int64_t                 initial_hash,
+                           size_t                  begin,
+                           const std::vector<int>& source_tokens,
+                           CacheKeyType            source_key);
+
 // Initial fill: build cache_keys for all blocks (including the final partial block).
 // Also updates BatchKVCacheResource::last_block_aligned based on seq_len % seq_size_per_block.
 void initCacheKeys(BatchKVCacheResourcePtr batch_kv_cache_resource,

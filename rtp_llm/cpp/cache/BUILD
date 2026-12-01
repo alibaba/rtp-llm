@@ -260,6 +260,7 @@ cc_library(
         ":pool_metrics",
         ":device_block_pool_config_helper",
         ":coordinator_cache_manager_hdr",
+        ":kv_cache_hash_util",
         ":single_type_cache_manager",
         "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/engine_base/stream:complete_token_ids",
@@ -286,15 +287,26 @@ cc_library(
 )
 
 cc_library(
+    name = "kv_cache_hash_util",
+    srcs = ["KVCacheHashUtil.cc"],
+    hdrs = ["KVCacheHashUtil.h"],
+    copts = copts(),
+    visibility = ["//visibility:public"],
+    deps = [
+        ":batch_kv_cache_resource",
+        "//rtp_llm/cpp/engine_base/stream:complete_token_ids",
+        "//rtp_llm/cpp/utils:hash_util",
+    ],
+)
+
+cc_library(
     name = "cache_core",
     srcs = [
         "CacheConfigCreator.cc",
-        "KVCacheHashUtil.cc",
         "MemoryEvaluationHelper.cc",
     ],
     hdrs = [
         "CacheConfigCreator.h",
-        "KVCacheHashUtil.h",
         "MemoryEvaluationHelper.h",
     ],
     copts = copts(),
@@ -302,6 +314,7 @@ cc_library(
     deps = [
         "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache_layout",
         ":batch_kv_cache_resource",
+        ":kv_cache_hash_util",
         ":cache_types",
         ":coordinator_cache_manager",
         "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
