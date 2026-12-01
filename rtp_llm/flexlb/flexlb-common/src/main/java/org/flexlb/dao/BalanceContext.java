@@ -115,7 +115,7 @@ public class BalanceContext {
         this.config = Objects.requireNonNull(config, "config");
     }
 
-    public long getRequestId() {
+    public String getRequestId() {
         return request.getRequestId();
     }
 

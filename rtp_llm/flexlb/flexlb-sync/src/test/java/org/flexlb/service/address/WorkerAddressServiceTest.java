@@ -188,6 +188,22 @@ class WorkerAddressServiceTest {
         Assertions.assertFalse(actualHosts.isEmpty());
     }
 
+    @Test
+    void expandsLogicalWorkersWithoutChangingTheSharedFrontendPort() {
+        Endpoint config = endpoint("d");
+        config.setMultiEngineNum(2);
+        config.setWorkerStatusPort(9000);
+        when(modelMetaConfig.endpointsWithGroup("model", RoleType.PREFILL))
+                .thenReturn(List.of(Pair.of("group", config)));
+        when(serviceDiscovery.getHosts("d")).thenReturn(List.of(WorkerHost.of("127.0.0.1", 8081)));
+
+        var workers = workerAddressService.getEngineWorkerList("model", RoleType.PREFILL);
+        Assertions.assertEquals(List.of("127.0.0.1:8080@0", "127.0.0.1:8080@1"),
+                workers.stream().map(WorkerHost::routingAddress).toList());
+        Assertions.assertEquals(List.of(9000, 9001), workers.stream().map(WorkerHost::getWorkerStatusPort).toList());
+        Assertions.assertEquals(List.of(8081, 8081), workers.stream().map(WorkerHost::getGrpcPort).toList());
+    }
+
     private static Endpoint endpoint(String address) {
         Endpoint endpoint = new Endpoint();
         endpoint.setAddress(address);

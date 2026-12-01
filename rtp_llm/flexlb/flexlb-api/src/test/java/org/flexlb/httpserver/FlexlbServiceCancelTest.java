@@ -55,11 +55,27 @@ class FlexlbServiceCancelTest {
     }
 
     @Test
+    void opaqueCancelDoesNotSelectTheNumericAlias() {
+        var id = "tenant/request-42";
+        var wire = cancelRequest(42, 0, FlexlbScheduleProtocol.CancelReasonPB.CANCEL_REASON_CLIENT_CANCELLED)
+                .toBuilder().setRequestIdStr(id).build();
+        when(routeService.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED))
+                .thenReturn(new RequestState(id, RequestState.Phase.CANCELLED, DeliveryClaimKind.NONE, 0L, 1L, 2L, "cancelled"));
+        StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> observer = mock(StreamObserver.class);
+        service.cancel(wire, observer);
+        var response = org.mockito.ArgumentCaptor.forClass(FlexlbScheduleProtocol.FlexlbCancelResponsePB.class);
+        verify(observer).onNext(response.capture());
+        assertEquals(id, response.getValue().getLifecycle().getRequestIdStr());
+        assertEquals(0L, response.getValue().getLifecycle().getRequestId());
+        verify(routeService, never()).cancelRequest("42", 0L, CancelReason.CLIENT_CANCELLED);
+    }
+
+    @Test
     void localCancelReturnsAuthoritativePendingLifecycle() {
         RequestState pending = snapshot(
                 101L, RequestState.Phase.CANCEL_REQUESTED, 301L);
         when(routeService.cancelRequest(
-                101L, 301L, CancelReason.DEADLINE_EXCEEDED))
+                "101", 301L, CancelReason.DEADLINE_EXCEEDED))
                 .thenReturn(pending);
         StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> observer =
                 mock(StreamObserver.class);
@@ -89,7 +105,7 @@ class FlexlbServiceCancelTest {
         RequestState completed = snapshot(
                 102L, RequestState.Phase.COMPLETED, 0);
         when(routeService.cancelRequest(
-                102L, 0, CancelReason.CLIENT_CANCELLED))
+                "102", 0, CancelReason.CLIENT_CANCELLED))
                 .thenReturn(completed);
         StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> observer =
                 mock(StreamObserver.class);
@@ -113,7 +129,7 @@ class FlexlbServiceCancelTest {
     @Test
     void unknownRequestIsTheOnlyLocalNotFoundResponse() {
         when(routeService.cancelRequest(
-                103L, 0, CancelReason.CLIENT_CANCELLED))
+                "103", 0, CancelReason.CLIENT_CANCELLED))
                 .thenReturn(null);
         StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> observer =
                 mock(StreamObserver.class);
@@ -163,7 +179,7 @@ class FlexlbServiceCancelTest {
         verify(observer, times(1)).onNext(masterResponse);
         verify(observer, times(1)).onCompleted();
         verify(routeService).cancelRequest(
-                104L, 0L, CancelReason.CLIENT_CANCELLED);
+                "104", 0L, CancelReason.CLIENT_CANCELLED);
     }
 
     @Test
@@ -190,7 +206,7 @@ class FlexlbServiceCancelTest {
                 Status.fromThrowable(error.getValue()).getCode());
         verify(observer, never()).onNext(any());
         verify(routeService, times(1)).cancelRequest(
-                105L, 0L, CancelReason.CLIENT_CANCELLED);
+                "105", 0L, CancelReason.CLIENT_CANCELLED);
     }
 
     @Test
@@ -210,7 +226,7 @@ class FlexlbServiceCancelTest {
                         .CANCEL_REASON_CLIENT_CANCELLED), observer);
 
         verify(routeService, times(1)).cancelRequest(
-                106L, 0, CancelReason.CLIENT_CANCELLED);
+                "106", 0, CancelReason.CLIENT_CANCELLED);
         org.mockito.ArgumentCaptor<FlexlbScheduleProtocol.FlexlbCancelResponsePB> response =
                 org.mockito.ArgumentCaptor.forClass(
                         FlexlbScheduleProtocol.FlexlbCancelResponsePB.class);
@@ -275,7 +291,7 @@ class FlexlbServiceCancelTest {
             RequestState.Phase state,
             long batchId) {
         return new RequestState(
-                requestId, state,
+                String.valueOf(requestId), state,
                 batchId > 0 ? DeliveryClaimKind.BATCH_ENQUEUE : DeliveryClaimKind.NONE,
                 batchId, 1L, 2L, state.name());
     }

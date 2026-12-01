@@ -9,6 +9,10 @@ import lombok.ToString;
 
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import org.flexlb.dao.route.RoleType;
+import java.util.EnumSet;
+import java.util.Set;
 
 @Getter
 @Setter
@@ -39,8 +43,12 @@ public class Request {
     @JsonProperty("cache_key_block_size")
     private long cacheKeyBlockSize;
 
+    @JsonIgnore
+    private final Set<RoleType> requestedRoles =
+            EnumSet.noneOf(RoleType.class);
+
     @JsonProperty("request_id")
-    private long requestId;
+    private String requestId = "0";
 
     /** Upstream generation timeout retained for transport compatibility. */
     @JsonProperty("generate_timeout")

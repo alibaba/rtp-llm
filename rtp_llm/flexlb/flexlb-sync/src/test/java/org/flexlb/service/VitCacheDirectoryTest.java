@@ -107,7 +107,7 @@ class VitCacheDirectoryTest {
 
     private BalanceContext context(String... keys) {
         Request request = new Request();
-        request.setRequestId(123);
+        request.setRequestId("123");
         request.setCacheAffinityKeys(List.of(keys));
         request.setGenerateTimeout(30000);
         BalanceContext context = new BalanceContext(new FlexlbConfig());
@@ -402,7 +402,7 @@ class VitCacheDirectoryTest {
         try (var pool = Executors.newFixedThreadPool(requests)) {
             var results = IntStream.range(0, requests).mapToObj(i -> pool.submit(() -> {
                 var ctx = firstVitRoute(false, "image-" + i, "other-" + i);
-                ctx.getRequest().setRequestId(i);
+                ctx.getRequest().setRequestId(String.valueOf(i));
                 return selector.select(ctx, null).getServerIp();
             })).toList();
             int sentToA = 0;

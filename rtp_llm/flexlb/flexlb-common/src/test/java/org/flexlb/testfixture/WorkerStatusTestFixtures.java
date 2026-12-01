@@ -98,7 +98,7 @@ public final class WorkerStatusTestFixtures {
 
     private static TaskObservation copyTask(TaskInfo task) {
         return new TaskObservation(
-                task.getRequestId(),
+                String.valueOf(task.getRequestId()),
                 task.getPrefixLength(),
                 task.getPrefillTime(),
                 task.getInputLength(),

@@ -41,8 +41,8 @@ class PriorityOrderingTest {
     private static void assertEquivalent(Node left, Node right) {
         int expected = Integer.signum(REFERENCE.compare(left, right));
         int actual = Integer.signum(PriorityOrdering.compareWithRequestId(
-                left.priority(), left.enqueueSeq(), left.requestId(),
-                right.priority(), right.enqueueSeq(), right.requestId()));
+                left.priority(), left.enqueueSeq(), String.valueOf(left.requestId()),
+                right.priority(), right.enqueueSeq(), String.valueOf(right.requestId())));
         assertEquals(expected, actual);
     }
 

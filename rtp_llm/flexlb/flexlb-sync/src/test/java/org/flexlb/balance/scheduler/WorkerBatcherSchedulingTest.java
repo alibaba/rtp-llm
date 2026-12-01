@@ -178,7 +178,7 @@ class WorkerBatcherSchedulingTest {
                 () -> 0L, mock(RequestRegistry.class), mock(DeliveryMetrics.class))
                 .projectionPolicy();
         RouteProjection.Candidate candidate = RouteProjection.project(
-                inputs, new RouteProjection.Probe(22L, 50, now + 1L, Long.MAX_VALUE, 10L, 0L, 0L),
+                inputs, new RouteProjection.Probe("22", 50, now + 1L, Long.MAX_VALUE, 10L, 0L, 0L),
                 endpoint.getPredictor().evaluator(), projection, now);
         assertTrue(candidate.hasPrediction(),
                 "a delivery-only wait must leave incoming backlog selectable");
@@ -550,7 +550,7 @@ class WorkerBatcherSchedulingTest {
             int priority,
             long enqueuedAtMs) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setPriority(priority);
         request.setSeqLen(10L);
         BalanceContext context = new BalanceContext(config);

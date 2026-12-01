@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import org.flexlb.enums.KvCacheGroupMode;
 
 /**
  * One service-discovery generation of an Engine worker.
@@ -94,12 +95,23 @@ public class WorkerStatus {
             String ip,
             int port,
             int grpcPort,
-            String site) {
+            String site,
+            int workerStatusPort,
+            int engineIndex,
+            int multiEngineNum, String deploymentName) {
+        public TopologySnapshot(String group, String ip, int port, int grpcPort, String site) {
+            this(group, ip, port, grpcPort, site, grpcPort, 0, 1, "");
+        }
+
+        public String routingAddress() {
+            String physical = ip + ":" + port;
+            return multiEngineNum > 1 ? physical + "@" + engineIndex : physical;
+        }
     }
 
     /** Deeply immutable copy of the task fields reported by one status RPC. */
     public record TaskObservation(
-            long requestId,
+            String requestId,
             long prefixLength,
             long prefillTime,
             long inputLength,
@@ -142,7 +154,27 @@ public class WorkerStatus {
             long maxSeqLen,
             long maxBatchTokensSize,
             long runningQueryLen,
+            long waitingQueryLen,
+            KvCacheGroupMode kvCacheGroupMode,
+            long blockSize,
+            int cacheMatchRollbackBlocks) {
+
+        public EngineObservation(RoleType role,
+            Long availableConcurrency,
+            long availableKvCacheTokens,
+            long totalKvCacheTokens,
+            Map<String, TaskObservation> runningTaskList,
+            double stepLatencyMs,
+            long iterateCount,
+            long dpSize,
+            long tpSize,
+            long dpRank,
+            long maxSeqLen,
+            long maxBatchTokensSize,
+            long runningQueryLen,
             long waitingQueryLen) {
+            this(role, availableConcurrency, availableKvCacheTokens, totalKvCacheTokens, runningTaskList, stepLatencyMs, iterateCount, dpSize, tpSize, dpRank, maxSeqLen, maxBatchTokensSize, runningQueryLen, waitingQueryLen, null, 0L, 0);
+        }
 
         public EngineObservation {
             Objects.requireNonNull(role, "role");
@@ -449,14 +481,18 @@ public class WorkerStatus {
             int port,
             int grpcPort,
             String site) {
+        return createDiscovered(role, new TopologySnapshot(group, ip, port, grpcPort, site));
+    }
+
+    public static WorkerStatus createDiscovered(RoleType role, TopologySnapshot topology) {
         Objects.requireNonNull(role, "role");
-        Objects.requireNonNull(ip, "ip");
-        if (port <= 0 || grpcPort <= 0) {
+        Objects.requireNonNull(topology.ip(), "ip");
+        if (topology.port() <= 0 || topology.grpcPort() <= 0) {
             throw new IllegalArgumentException(
                     "worker ports must be positive");
         }
         return new WorkerStatus(
-                new TopologySnapshot(group, ip, port, grpcPort, site),
+                topology,
                 new EngineObservation(
                         role,
                         null,
@@ -617,7 +653,8 @@ public class WorkerStatus {
     public void updateDiscoveryLabels(String site, String group) {
         requireActiveGeneration();
         topology.updateAndGet(current -> new TopologySnapshot(
-                group, current.ip(), current.port(), current.grpcPort(), site));
+                group, current.ip(), current.port(), current.grpcPort(), site, current.workerStatusPort(),
+                current.engineIndex(), current.multiEngineNum(), current.deploymentName()));
     }
 
     public RoleType getRole() {
@@ -794,12 +831,21 @@ public class WorkerStatus {
     }
 
     /** Get the HTTP IP:PORT address. */
+    public KvCacheGroupMode getKvCacheGroupMode() { return committedEngineObservation().kvCacheGroupMode(); }
+    public int getCacheMatchRollbackBlocks() { return committedEngineObservation().cacheMatchRollbackBlocks(); }
+    public long getBlockSize() { return committedEngineObservation().blockSize(); }
+    public String getLogicalIpPort() {
+        TopologySnapshot current = topology.get();
+        return current.ip() + ":" + current.port() + "@" + current.engineIndex();
+    }
+    public String getDeploymentName() { return topology.get().deploymentName(); }
+
     public String getIpPort() {
         TopologySnapshot current = topology.get();
         if (current.ip() == null) {
             return null;
         }
-        return current.ip() + ":" + current.port();
+        return current.routingAddress();
     }
 
     @Override

@@ -432,7 +432,7 @@ class MockEngineGrpcTest(unittest.IsolatedAsyncioTestCase):
             raised.exception.code(),
         )
         details = self.pb2.ErrorDetailsPB()
-        metadata = dict(raised.exception.trailing_metadata() or ())
+        metadata = dict(iter(raised.exception.trailing_metadata() or ()))
         self.assertTrue(
             details.ParseFromString(metadata["grpc-status-details-bin"])
         )

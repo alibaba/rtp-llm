@@ -45,7 +45,7 @@ class PvLogDataTest {
                 SpanContext span = SpanContext.create("11111111111111111111111111111111",
                         "2222222222222222", flags, TraceState.getDefault());
                 BalanceContext context = request(true, Context.root().with(Span.wrap(span)));
-                context.getRequest().setRequestId(3633136869870391858L);
+                context.getRequest().setRequestId("3633136869870391858");
                 context.setSchedulingDiagnostics(Map.of("failure-only", true));
                 PvLogData pv = executor.submit(() -> complete(context)).get(5, TimeUnit.SECONDS);
                 assertEquals(3633136869870391858L, pv.getRequestId());

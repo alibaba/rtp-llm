@@ -1,5 +1,6 @@
 package org.flexlb.httpserver;
 
+import org.flexlb.engine.grpc.RequestId;
 import io.grpc.Context;
 import io.grpc.Status;
 import io.grpc.stub.ServerCallStreamObserver;
@@ -98,7 +99,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     public void schedule(FlexlbScheduleProtocol.FlexlbScheduleRequestPB request,
                          StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> responseObserver) {
         FlexlbTrace.event(entryTraceContext(), "flexlb.request.received");
-        long requestId = request.getRequestId();
+        String requestId = RequestId.parse(request);
         Long interceptedEntryNanos = GrpcServerTimingInterceptor.getNanos();
         serverLatencyRecorder.recordArrival(
                 interceptedEntryNanos != null ? interceptedEntryNanos : System.nanoTime());
@@ -120,8 +121,8 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
 
             if (forwardToMaster) {
                 if (request.getForwardHop() != 0) {
-                    completeOnce(request.getRequestId(), context,
-                            notMasterResponse(request.getRequestId(), isAdmissionRequest(context)),
+                    completeOnce(RequestId.parse(request), context,
+                            notMasterResponse(RequestId.parse(request), isAdmissionRequest(context)),
                             responseObserver, ScheduleOrigin.ENTRY_ERROR, completionClaimed);
                     return;
                 }
@@ -143,13 +144,13 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                     completionClaimed, routeOrigin);
 
         } catch (Exception e) {
-            Logger.error("FlexlbService.schedule error, request_id={}", request.getRequestId(), e);
-            completeOnce(request.getRequestId(), context, buildErrorResponse(e),
+            Logger.error("FlexlbService.schedule error, request_id={}", RequestId.parse(request), e);
+            completeOnce(RequestId.parse(request), context, buildErrorResponse(e),
                     responseObserver, errorOrigin, completionClaimed);
         }
     }
 
-    private FlexlbScheduleProtocol.FlexlbScheduleResponsePB notMasterResponse(long requestId, boolean admissionRequest) {
+    private FlexlbScheduleProtocol.FlexlbScheduleResponsePB notMasterResponse(String requestId, boolean admissionRequest) {
         RequestState owned = admissionRequest ? routeService.getRequestState(requestId, 0) : null;
         if (owned != null) {
             // A repeated request must not be advertised as unaccepted after leadership changes.
@@ -162,7 +163,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void handleForwardCompletion(
-            long requestId,
+            String requestId,
             BalanceContext context,
             StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> responseObserver,
             ScheduleCompletion completionClaimed,
@@ -246,18 +247,19 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void reconcileForwardedRoute(
-            long requestId,
+            String requestId,
             String masterHost,
             FlexlbScheduleProtocol.CancelReasonPB reason,
             io.opentelemetry.context.Context traceContext) {
         if (masterHost == null || masterHost.isBlank()) {
             return;
         }
-        FlexlbScheduleProtocol.FlexlbCancelRequestPB cancelRequest =
+        var cancelBuilder =
                 FlexlbScheduleProtocol.FlexlbCancelRequestPB.newBuilder()
-                        .setRequestId(requestId)
-                        .setReason(reason)
-                        .build();
+                        .setRequestIdStr(requestId)
+                        .setReason(reason);
+        RequestId.canonicalEngineId(requestId).ifPresent(cancelBuilder::setRequestId);
+        var cancelRequest = cancelBuilder.build();
         try {
             Context.ROOT.call(() -> grpcForwarder.forwardCompensatingCancelToMaster(
                     cancelRequest, masterHost, traceContext))
@@ -281,7 +283,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void routeAndComplete(
-            long requestId,
+            String requestId,
             BalanceContext context,
             StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> responseObserver,
             ScheduleCompletion completionClaimed,
@@ -330,7 +332,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void completeOnce(
-            long requestId,
+            String requestId,
             BalanceContext context,
             FlexlbScheduleProtocol.FlexlbScheduleResponsePB response,
             StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> responseObserver,
@@ -341,7 +343,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void completeOnce(
-            long requestId,
+            String requestId,
             BalanceContext context,
             FlexlbScheduleProtocol.FlexlbScheduleResponsePB response,
             StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> responseObserver,
@@ -412,8 +414,17 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     @Override
     public void getRequestState(FlexlbScheduleProtocol.GetRequestStateRequestPB request,
                                 StreamObserver<FlexlbScheduleProtocol.GetRequestStateResponsePB> responseObserver) {
-        FlexlbTrace.setRequestAttributes(Span.fromContext(entryTraceContext()), request.getRequestId());
-        RequestState snapshot = routeService.getRequestState(request.getRequestId(), request.getBatchId());
+        if (request.getPhase() == FlexlbScheduleProtocol.RequestPhasePB.UNRECOGNIZED) {
+            responseObserver.onError(Status.INVALID_ARGUMENT.withDescription("Unknown request phase").asRuntimeException());
+            return;
+        }
+        if (request.getPhase() == FlexlbScheduleProtocol.RequestPhasePB.REQUEST_PHASE_ENCODER) {
+            responseObserver.onNext(FlexlbScheduleProtocol.GetRequestStateResponsePB.newBuilder().setFound(false).build());
+            responseObserver.onCompleted();
+            return;
+        }
+        FlexlbTrace.setRequestAttributes(Span.fromContext(entryTraceContext()), RequestId.parse(request));
+        RequestState snapshot = routeService.getRequestState(RequestId.parse(request), request.getBatchId());
         if (snapshot == null && shouldForwardToMaster()) {
             // A caller-runs callback can be a Netty event loop. Never wait here for a remote RPC.
             grpcForwarder.forwardGetRequestStateToMasterAsync(request).whenComplete((forwarded, error) -> {
@@ -449,13 +460,22 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     @Override
     public void cancel(FlexlbScheduleProtocol.FlexlbCancelRequestPB request,
                        StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> responseObserver) {
-        FlexlbTrace.setRequestAttributes(Span.fromContext(entryTraceContext()), request.getRequestId());
+        if (request.getPhase() == FlexlbScheduleProtocol.RequestPhasePB.UNRECOGNIZED) {
+            responseObserver.onError(Status.INVALID_ARGUMENT.withDescription("Unknown request phase").asRuntimeException());
+            return;
+        }
+        if (request.getPhase() == FlexlbScheduleProtocol.RequestPhasePB.REQUEST_PHASE_ENCODER) {
+            responseObserver.onNext(FlexlbScheduleProtocol.FlexlbCancelResponsePB.newBuilder().setFound(false).build());
+            responseObserver.onCompleted();
+            return;
+        }
+        FlexlbTrace.setRequestAttributes(Span.fromContext(entryTraceContext()), RequestId.parse(request));
         FlexlbScheduleProtocol.FlexlbCancelResponsePB localResponse;
         try {
             localResponse = cancelLocally(request);
         } catch (Exception error) {
             Logger.error("FlexlbService.cancel error, request_id={}",
-                    request.getRequestId(), error);
+                    RequestId.parse(request), error);
             try {
                 failCancel(
                         Status.INTERNAL
@@ -464,7 +484,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                         responseObserver);
             } catch (Exception completionError) {
                 Logger.warn("FlexlbService.cancel error completion failed, request_id={}",
-                        request.getRequestId(), completionError);
+                        RequestId.parse(request), completionError);
             }
             return;
         }
@@ -476,7 +496,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                 completeCancel(localResponse, responseObserver);
             } catch (Exception completionError) {
                 Logger.warn("FlexlbService.cancel response completion error, request_id={}",
-                        request.getRequestId(), completionError);
+                        RequestId.parse(request), completionError);
             }
             return;
         }
@@ -493,7 +513,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                             forwardError));
         } catch (Exception error) {
             failCancelOnce(
-                    request.getRequestId(),
+                    RequestId.parse(request),
                     cancelForwardStatus(failureName(error), "", error),
                     responseObserver,
                     completionClaimed);
@@ -510,7 +530,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         try {
             if (forwardError != null) {
                 failCancelOnce(
-                        request.getRequestId(),
+                        RequestId.parse(request),
                         cancelForwardStatus(failureName(forwardError), "", forwardError),
                         responseObserver,
                         completionClaimed);
@@ -521,14 +541,14 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                     forwardResult == null ? null : forwardResult.response();
             if (response != null) {
                 completeCancelOnce(
-                        request.getRequestId(), response, responseObserver, completionClaimed);
+                        RequestId.parse(request), response, responseObserver, completionClaimed);
                 return;
             }
 
             if (forwardResult != null && !forwardResult.masterFound()) {
                 // No Master address was selected and no RPC was attempted.
                 completeCancelOnce(
-                        request.getRequestId(),
+                        RequestId.parse(request),
                         localResponse,
                         responseObserver,
                         completionClaimed);
@@ -538,7 +558,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             // An attempted cancellation may already be committed by the
             // Master. Never run the reducer locally after this point.
             failCancelOnce(
-                    request.getRequestId(),
+                    RequestId.parse(request),
                     cancelForwardStatus(
                             forwardResult == null
                                     ? "MISSING_RESULT"
@@ -551,7 +571,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                     completionClaimed);
         } catch (Exception error) {
             failCancelOnce(
-                    request.getRequestId(),
+                    RequestId.parse(request),
                     cancelForwardStatus(failureName(error), "", error),
                     responseObserver,
                     completionClaimed);
@@ -561,7 +581,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     private FlexlbScheduleProtocol.FlexlbCancelResponsePB cancelLocally(
             FlexlbScheduleProtocol.FlexlbCancelRequestPB request) {
         RequestState snapshot = routeService.cancelRequest(
-                request.getRequestId(),
+                RequestId.parse(request),
                 request.getBatchId(),
                 toCancelReason(request.getReason()));
         FlexlbScheduleProtocol.FlexlbCancelResponsePB.Builder response =
@@ -582,7 +602,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void completeCancelOnce(
-            long requestId,
+            String requestId,
             FlexlbScheduleProtocol.FlexlbCancelResponsePB response,
             StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> responseObserver,
             AtomicBoolean completionClaimed) {
@@ -605,7 +625,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private void failCancelOnce(
-            long requestId,
+            String requestId,
             Status status,
             StreamObserver<FlexlbScheduleProtocol.FlexlbCancelResponsePB> responseObserver,
             AtomicBoolean completionClaimed) {
@@ -730,7 +750,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         return first;
     }
 
-    private void cancelUndeliveredRoute(long requestId) {
+    private void cancelUndeliveredRoute(String requestId) {
         try {
             routeService.cancelRequest(requestId, 0L, CancelReason.CLIENT_CANCELLED);
         } catch (Exception error) {
@@ -838,6 +858,9 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
     }
 
     private FlexlbScheduleProtocol.FlexlbScheduleResponsePB buildErrorResponse(Throwable error) {
+        if (error instanceof IllegalArgumentException) {
+            return buildErrorResponse(StrategyErrorType.INVALID_REQUEST.getErrorCode(), error.getMessage());
+        }
         Throwable cause = unwrapCompletion(error);
         if (cause instanceof TimeoutException
                 || Status.fromThrowable(cause).getCode() == Status.Code.DEADLINE_EXCEEDED) {
@@ -877,11 +900,19 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         BalanceContext ctx = new BalanceContext(config);
         ctx.setTraceContext(entryTraceContext());
         Span span = Span.fromContext(ctx.getTraceContext());
-        FlexlbTrace.setRequestAttributes(span, pb.getRequestId());
+        FlexlbTrace.setRequestAttributes(span, RequestId.parse(pb));
         FlexlbTrace.setAttribute(span, FlexlbTrace.SCHEDULE_PRIORITY, (long) pb.getPriority());
 
         Request request = new Request();
-        request.setRequestId(pb.getRequestId());
+        request.setRequestId(RequestId.parse(pb));
+        for (var role : pb.getScheduleRolesList()) {
+            switch (role) {
+                case SCHEDULE_ROLE_PREFILL -> request.getRequestedRoles().add(RoleType.PREFILL);
+                case SCHEDULE_ROLE_DECODE -> request.getRequestedRoles().add(RoleType.DECODE);
+                case SCHEDULE_ROLE_PDFUSION -> request.getRequestedRoles().add(RoleType.PDFUSION);
+                default -> throw new IllegalArgumentException("Unsupported schedule role: " + role);
+            }
+        }
         request.setBlockCacheKeys(pb.getBlockCacheKeysList());
         request.setCacheAffinityKeys(pb.getCacheAffinityKeysList());
         request.setVitRouteOnly(pb.getVitRouteOnly());
@@ -934,6 +965,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         }
 
         if (config.getDispatcher().requiresGenerateInput() && !pb.getGenerateInput().isEmpty()) {
+            RequestId.requireMatchingGenerateInput(RequestId.parse(pb), pb.getGenerateInput());
             ctx.setGenerateInputPb(pb.getGenerateInput());
         }
 
@@ -974,14 +1006,17 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
 
         if (response.getServerStatus() != null) {
             for (ServerStatus ss : response.getServerStatus()) {
-                builder.addServerStatus(FlexlbScheduleProtocol.FlexlbServerStatusPB.newBuilder()
+                var status = FlexlbScheduleProtocol.FlexlbServerStatusPB.newBuilder()
                         .setRole(ss.getRole().getCode())
                         .setServerIp(ss.getServerIp() != null ? ss.getServerIp() : "")
                         .setHttpPort(ss.getHttpPort())
                         .setGrpcPort(ss.getGrpcPort())
                         .setGroup(ss.getGroup() != null ? ss.getGroup() : "")
-                        .setWorkerGeneration(ss.getWorkerGeneration())
-                        .build());
+                        .setWorkerGeneration(ss.getWorkerGeneration());
+                if (ss.getEngineIndex() != null) {
+                    status.setEngineIndex(ss.getEngineIndex());
+                }
+                builder.addServerStatus(status);
             }
         }
         return builder.build();
@@ -1025,7 +1060,8 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                     response.getEnqueuedByMaster());
             if (response.getSuccess()) {
                 for (var server : response.getServerStatusList()) {
-                    String address = server.getServerIp() + ":" + server.getHttpPort();
+                    String address = server.getServerIp() + ":" + server.getHttpPort()
+                            + (server.hasEngineIndex() ? "@" + server.getEngineIndex() : "");
                     if (RoleType.PREFILL.getCode().equals(server.getRole())
                             || RoleType.PDFUSION.getCode().equals(server.getRole())) {
                         FlexlbTrace.setScheduleAttribute(traceContext, FlexlbTrace.PREFILL_ADDRESS, address);
@@ -1077,7 +1113,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
             RequestState snapshot) {
         FlexlbScheduleProtocol.RequestLifecyclePB.Builder lifecycle =
                 FlexlbScheduleProtocol.RequestLifecyclePB.newBuilder()
-                        .setRequestId(snapshot.requestId())
+                        .setRequestIdStr(snapshot.requestId())
                         .setState(switch (snapshot.state()) {
                             case QUEUED -> FlexlbScheduleProtocol.RequestStatePB.REQUEST_STATE_QUEUED;
                             case DISPATCHING -> FlexlbScheduleProtocol.RequestStatePB.REQUEST_STATE_DISPATCHING;
@@ -1088,6 +1124,7 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
                             case FAILED -> FlexlbScheduleProtocol.RequestStatePB.REQUEST_STATE_FAILED;
                             case COMPLETED -> FlexlbScheduleProtocol.RequestStatePB.REQUEST_STATE_COMPLETED;
                         });
+        RequestId.canonicalEngineId(snapshot.requestId()).ifPresent(lifecycle::setRequestId);
         if (snapshot.batchId() > 0) {
             lifecycle.setBatchId(snapshot.batchId());
         }

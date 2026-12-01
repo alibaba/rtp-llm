@@ -26,6 +26,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import org.flexlb.dao.master.WorkerStatusProvider;
+import java.util.Collection;
 
 /**
  * Process-local owner of discovered worker generations and routable endpoint
@@ -38,7 +40,13 @@ import java.util.function.Supplier;
  * hiding it behind a derived capacity value.</p>
  */
 @Component
-public final class WorkerDirectory {
+public final class WorkerDirectory implements WorkerStatusProvider {
+    @Override
+    public Collection<WorkerStatus> getWorkerStatuses(RoleType roleType, String group) {
+        return statusSnapshot(roleType).values().stream()
+                .filter(s -> group == null || group.isBlank() || group.equals(s.getGroup())).toList();
+    }
+
     private static final Logger diagnosticLogger = LoggerFactory.getLogger("syncLogger");
 
     private final Map<RoleType, ConcurrentHashMap<String, WorkerStatus>>

@@ -40,11 +40,11 @@ class ShardedRecentCacheKeyWindowTest {
         ShardedRecentCacheKeyWindow window =
                 new ShardedRecentCacheKeyWindow(1000L, 320L, now::get);
 
-        RecentCacheKeyWindow.Snapshot first = window.record(1L, List.of(11L, 22L, 33L));
+        RecentCacheKeyWindow.Snapshot first = window.record("1", List.of(11L, 22L, 33L));
         assertEquals(0L, first.getRequestHitOccurrences());
 
         now.set(10L);
-        RecentCacheKeyWindow.Snapshot second = window.record(2L, List.of(11L, 22L, 44L));
+        RecentCacheKeyWindow.Snapshot second = window.record("2", List.of(11L, 22L, 44L));
         assertEquals(3L, second.getRequestOccurrences());
         assertEquals(2L, second.getRequestHitOccurrences());
     }
@@ -55,10 +55,10 @@ class ShardedRecentCacheKeyWindowTest {
         ShardedRecentCacheKeyWindow window =
                 new ShardedRecentCacheKeyWindow(1000L, 40L, now::get);
 
-        window.record(7L, List.of(1L, 2L, 3L, 4L, 5L));
+        window.record("7", List.of(1L, 2L, 3L, 4L, 5L));
         now.set(10L);
         RecentCacheKeyWindow.Snapshot snapshot =
-                window.record(99L, List.of(1L, 2L, 3L, 4L, 5L, 6L));
+                window.record("99", List.of(1L, 2L, 3L, 4L, 5L, 6L));
 
         assertEquals(6L, snapshot.getRequestOccurrences());
         assertEquals(5L, snapshot.getRequestHitOccurrences());
@@ -70,11 +70,11 @@ class ShardedRecentCacheKeyWindowTest {
         ShardedRecentCacheKeyWindow window =
                 new ShardedRecentCacheKeyWindow(1000L, 40L, now::get);
 
-        window.record(1L, List.of(11L));
+        window.record("1", List.of(11L));
         now.set(999L);
-        assertEquals(1L, window.record(2L, List.of(11L)).getRequestHitOccurrences());
+        assertEquals(1L, window.record("2", List.of(11L)).getRequestHitOccurrences());
         now.set(1999L);
-        assertEquals(0L, window.record(3L, List.of(11L)).getRequestHitOccurrences());
+        assertEquals(0L, window.record("3", List.of(11L)).getRequestHitOccurrences());
     }
 
     @Test
@@ -82,11 +82,11 @@ class ShardedRecentCacheKeyWindowTest {
         ShardedRecentCacheKeyWindow window =
                 new ShardedRecentCacheKeyWindow(1000L, 4L, () -> 0L);
 
-        window.record(1L, List.of(11L, 22L));
-        window.record(2L, List.of(33L, 44L));
-        assertEquals(1L, window.record(3L, List.of(33L)).getRequestHitOccurrences());
+        window.record("1", List.of(11L, 22L));
+        window.record("2", List.of(33L, 44L));
+        assertEquals(1L, window.record("3", List.of(33L)).getRequestHitOccurrences());
         // The oldest whole request was evicted to retain the preceding record.
-        assertEquals(2L, window.record(4L, List.of(11L, 22L, 33L, 44L))
+        assertEquals(2L, window.record("4", List.of(11L, 22L, 33L, 44L))
                 .getRequestHitOccurrences());
     }
 
@@ -95,8 +95,8 @@ class ShardedRecentCacheKeyWindowTest {
         ShardedRecentCacheKeyWindow window =
                 new ShardedRecentCacheKeyWindow(1000L, 40L, () -> 0L);
 
-        assertEquals(0L, window.record(1L, List.of(11L, 11L)).getRequestHitOccurrences());
-        assertEquals(2L, window.record(2L, List.of(11L, 11L)).getRequestHitOccurrences());
+        assertEquals(0L, window.record("1", List.of(11L, 11L)).getRequestHitOccurrences());
+        assertEquals(2L, window.record("2", List.of(11L, 11L)).getRequestHitOccurrences());
     }
 
     @Test
@@ -112,7 +112,7 @@ class ShardedRecentCacheKeyWindowTest {
                 long id = requestId;
                 results.add(executor.submit(() -> {
                     start.await();
-                    return window.record(id, List.of(11L, 22L, 11L));
+                    return window.record(String.valueOf(id), List.of(11L, 22L, 11L));
                 }));
             }
             start.countDown();

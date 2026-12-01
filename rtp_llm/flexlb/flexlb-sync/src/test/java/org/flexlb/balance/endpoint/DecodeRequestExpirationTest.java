@@ -103,9 +103,9 @@ class DecodeRequestExpirationTest {
     void staleEndpointAndReservationTokensCannotExpireNewOwnership() {
         DecodeEndpoint.ReservationHandle original = reserve(1L, 500, 700, 0);
         assertFalse(endpoint.release(new DecodeEndpoint.ReservationHandle(
-                original.endpointGenerationId() + 1L, 1L, original.reservationToken()), DecodeEndpoint.ReleaseReason.EXPIRED).released());
+                original.endpointGenerationId() + 1L, "1", original.reservationToken()), DecodeEndpoint.ReleaseReason.EXPIRED).released());
         assertFalse(endpoint.release(new DecodeEndpoint.ReservationHandle(
-                original.endpointGenerationId(), 1L, original.reservationToken() + 1L), DecodeEndpoint.ReleaseReason.EXPIRED).released());
+                original.endpointGenerationId(), "1", original.reservationToken() + 1L), DecodeEndpoint.ReleaseReason.EXPIRED).released());
         assertEquals(1, endpoint.getInflightCount());
 
         assertTrue(endpoint.release(original, DecodeEndpoint.ReleaseReason.EXPIRED).released());
@@ -123,7 +123,7 @@ class DecodeRequestExpirationTest {
         assertEquals(DecodeEndpoint.PreemptionBeginResult.SUCCESS,
                 beginPreemption(101L, List.of(1L), 9L, 100, 120, 70));
         assertTrue(endpoint.updatePreemption(101L, DecodeEndpoint.PreemptionUpdate.cancelSending()));
-        assertTrue(endpoint.updatePreemption(101L, DecodeEndpoint.PreemptionUpdate.cancelReply(1L, PreemptionCancelPhase.NOT_FOUND_STALE)));
+        assertTrue(endpoint.updatePreemption(101L, DecodeEndpoint.PreemptionUpdate.cancelReply("1", PreemptionCancelPhase.NOT_FOUND_STALE)));
         updateStatus(Map.of(), Map.of(), 10_000);
         endpoint.finishPreemption(101L, DecodeEndpoint.PreemptionDecision.ABORT);
         assertEquals(1, endpoint.routingView().totalLoad());
@@ -144,7 +144,7 @@ class DecodeRequestExpirationTest {
         updateStatus(Map.of("1", task(1L, TaskPhase.RUNNING, 500)), Map.of(), 9_500);
         assertEquals(DecodeEndpoint.PreemptionBeginResult.SUCCESS,
                 beginPreemption(101L, List.of(1L), 9L, 100, 120, 70));
-        DecodeEndpoint.ReservationHandle incoming = endpoint.reservationHandle(9L);
+        DecodeEndpoint.ReservationHandle incoming = endpoint.reservationHandle("9");
         assertTrue(endpoint.release(incoming, DecodeEndpoint.ReleaseReason.EXPIRED).released());
         assertFalse(endpoint.release(incoming, DecodeEndpoint.ReleaseReason.EXPIRED).released());
         endpoint.finishPreemption(101L, DecodeEndpoint.PreemptionDecision.ABORT);
@@ -179,7 +179,7 @@ class DecodeRequestExpirationTest {
                 beginPreemption(101L, List.of(1L),
                         9L, 100, 120, 70));
         assertTrue(endpoint.updatePreemption(101L, DecodeEndpoint.PreemptionUpdate.cancelSending()));
-        assertTrue(endpoint.updatePreemption(101L, DecodeEndpoint.PreemptionUpdate.cancelReply(1L, PreemptionCancelPhase.NOT_FOUND_STALE)));
+        assertTrue(endpoint.updatePreemption(101L, DecodeEndpoint.PreemptionUpdate.cancelReply("1", PreemptionCancelPhase.NOT_FOUND_STALE)));
         endpoint.finishPreemption(101L, DecodeEndpoint.PreemptionDecision.ABORT);
 
         assertTrue(endpoint.updatePreemption(101L, DecodeEndpoint.PreemptionUpdate.finished(reservations.get(1L))));
@@ -207,7 +207,7 @@ class DecodeRequestExpirationTest {
         try (WorkerEndpoint.GenerationPin pin = endpoint.tryPinGeneration()) {
             assertTrue(pin != null);
             DecodeEndpoint.ReservationHandle reservation =
-                    endpoint.reserveUnqueued(pin, requestId, hardKv, expectedKv, priority);
+                    endpoint.reserveUnqueued(pin, String.valueOf(requestId), hardKv, expectedKv, priority);
             reservations.put(requestId, reservation);
             return reservation;
         }
@@ -222,7 +222,7 @@ class DecodeRequestExpirationTest {
 
     private boolean isConfirmed(long requestId) {
         return endpoint.resourceSnapshot().confirmed().stream()
-                .anyMatch(view -> view.requestId() == requestId);
+                .anyMatch(view -> view.requestId().equals(String.valueOf(requestId)));
     }
 
     private int confirmedCount() {
@@ -236,7 +236,7 @@ class DecodeRequestExpirationTest {
             long hardKv,
             long expectedKv,
             int priority) {
-        return endpoint.beginPreemption(attemptToken, victimIds.stream().map(reservations::get).toList(), incomingRequestId, hardKv, expectedKv, priority, new DecodeEndpoint.AdmissionCapacity(
+        return endpoint.beginPreemption(attemptToken, victimIds.stream().map(reservations::get).toList(), String.valueOf(incomingRequestId), hardKv, expectedKv, priority, new DecodeEndpoint.AdmissionCapacity(
                         Math.max(1, endpoint.routingView().totalLoad()), 100));
     }
 

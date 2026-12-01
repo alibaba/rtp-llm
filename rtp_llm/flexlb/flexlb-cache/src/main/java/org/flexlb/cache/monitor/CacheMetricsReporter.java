@@ -1,5 +1,6 @@
 package org.flexlb.cache.monitor;
 
+import org.flexlb.constant.MetricConstant;
 import lombok.extern.slf4j.Slf4j;
 import org.flexlb.cache.core.RecentCacheKeyWindow;
 import org.flexlb.dao.route.RoleType;
@@ -79,7 +80,17 @@ public class CacheMetricsReporter {
     /**
      * Register all cache-related monitoring metrics
      */
+    public void reportLocalStandbyCapacityRejected() {
+        monitor.report(MetricConstant.CACHE_LOCAL_STANDBY_CAPACITY_REJECTED_QPS, 1.0);
+    }
+
+    public void reportLocalStandbyMappingCount(long mappings) {
+        monitor.report(MetricConstant.CACHE_LOCAL_STANDBY_MAPPING_COUNT, mappings);
+    }
+
     private void registerCacheMetrics() {
+        monitor.register(MetricConstant.CACHE_LOCAL_STANDBY_CAPACITY_REJECTED_QPS, FlexMetricType.QPS);
+        monitor.register(MetricConstant.CACHE_LOCAL_STANDBY_MAPPING_COUNT, FlexMetricType.GAUGE);
         // Engine local cache metrics
         monitor.register(CACHE_ENGINE_LOCAL_COUNT, FlexMetricType.GAUGE);
         monitor.register(CACHE_ENGINE_LOCAL_BYTES, FlexMetricType.GAUGE);

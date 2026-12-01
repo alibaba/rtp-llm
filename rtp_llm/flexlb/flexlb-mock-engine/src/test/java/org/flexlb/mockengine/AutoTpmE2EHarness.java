@@ -437,12 +437,12 @@ final class AutoTpmE2EHarness implements AutoCloseable {
      */
     Response defaultRoute(BalanceContext ctx) {
         int prefillIndex = prefillSelector.apply(ctx);
-        ServerStatus prefill = prefillServer(prefillIndex, ctx.getRequestId());
+        ServerStatus prefill = prefillServer(prefillIndex, Long.parseLong(ctx.getRequestId()));
         Response response = new Response();
         response.setSuccess(true);
         response.setServerStatus(List.of(
                 prefill,
-                decodeServer(0, ctx.getRequestId())));
+                decodeServer(0, Long.parseLong(ctx.getRequestId()))));
         return response;
     }
 
@@ -478,7 +478,7 @@ final class AutoTpmE2EHarness implements AutoCloseable {
         status.setGrpcPort(grpcPort);
         status.setDpRank(0);
         status.setGroup("g1");
-        status.setRequestId(requestId);
+        status.setRequestId(String.valueOf(requestId));
         return status;
     }
 
@@ -490,7 +490,7 @@ final class AutoTpmE2EHarness implements AutoCloseable {
 
     BalanceContext context(long requestId, int priority, long seqLen, int maxNewTokens) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(seqLen);
         request.setMaxNewTokens(maxNewTokens);
         request.setNumBeams(1);
@@ -665,7 +665,7 @@ final class AutoTpmE2EHarness implements AutoCloseable {
 
         @Override
         public CompletableFuture<CancelAck> cancel(
-                CancelTarget target, long requestId, long timeoutMs) {
+                CancelTarget target, String requestId, long timeoutMs) {
             return CompletableFuture.completedFuture(
                     CancelAck.UNSUPPORTED);
         }

@@ -275,7 +275,7 @@ class DecodeEndpointTest {
         try (WorkerEndpoint.GenerationPin pin = endpoint.tryPinGeneration()) {
             assertNotNull(pin);
             DecodeEndpoint.ReservationHandle reservation =
-                    endpoint.reserveUnqueued(pin, requestId, hardKv, expectedKv, 0);
+                    endpoint.reserveUnqueued(pin, String.valueOf(requestId), hardKv, expectedKv, 0);
             reservations.put(requestId, reservation);
             return reservation;
         }

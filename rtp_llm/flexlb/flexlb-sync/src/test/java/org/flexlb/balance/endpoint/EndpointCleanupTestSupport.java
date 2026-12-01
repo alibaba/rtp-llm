@@ -12,7 +12,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.LongPredicate;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -39,7 +39,7 @@ public final class EndpointCleanupTestSupport {
         private final AtomicLong clock = new AtomicLong(100);
         private final ReentrantLock lock = new ReentrantLock();
         private final PrefillState state = new PrefillState(lock,
-                PrefillActiveIndex.ordered(4, Comparator.comparingLong(ScheduledRequest::requestId)),
+                PrefillActiveIndex.ordered(4, Comparator.comparing(ScheduledRequest::requestId, org.flexlb.dao.loadbalance.RequestIdOrder.INSTANCE)),
                 clock::get, () -> { });
         private final EndpointGenerationLifecycle generation = new EndpointGenerationLifecycle(() -> { });
 
@@ -52,10 +52,10 @@ public final class EndpointCleanupTestSupport {
 
         public Owner commit(long requestId, long batchId, long predictedMs) {
             ScheduledRequest item = mock(ScheduledRequest.class);
-            when(item.requestId()).thenReturn(requestId);
+            when(item.requestId()).thenReturn(String.valueOf(requestId));
             when(item.seqLen()).thenReturn(100L);
             RequestExecution execution = mock(RequestExecution.class);
-            when(execution.requestId()).thenReturn(requestId);
+            when(execution.requestId()).thenReturn(String.valueOf(requestId));
             when(execution.seqLen()).thenReturn(100L);
             when(item.execution()).thenReturn(execution);
             if (batch) {
@@ -88,7 +88,7 @@ public final class EndpointCleanupTestSupport {
             clock.addAndGet(100L);
         }
 
-        public int sweep(LongPredicate retain) {
+        public int sweep(Predicate<String> retain) {
             return batch ? state.evictExpiredBatches(10L, retain)
                     : state.evictExpiredIndividuals(10L, retain);
         }

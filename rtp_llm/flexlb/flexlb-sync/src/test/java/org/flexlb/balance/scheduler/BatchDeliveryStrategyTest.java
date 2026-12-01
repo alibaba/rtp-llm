@@ -76,7 +76,7 @@ class BatchDeliveryStrategyTest {
             ScheduledRequest item = fixture.item(id);
             BalanceContext context = new BalanceContext(config);
             Request request = new Request();
-            request.setRequestId(id);
+            request.setRequestId(String.valueOf(id));
             context.setRequest(request);
             // Rope concatenation shares the large immutable payload across all 64 inputs.
             context.setGenerateInputPb(EngineRpcService.GenerateInputPB.newBuilder()
@@ -324,7 +324,7 @@ class BatchDeliveryStrategyTest {
         Fixture fixture = new Fixture(701L);
         ScheduledRequest canonical = fixture.item(1L);
         ScheduledRequest lookalike = DeliveryStrategyTestSupport.item(
-                canonical.requestId(), canonical.priority(),
+                Long.parseLong(canonical.requestId()), canonical.priority(),
                 canonical.enqueuedAtMs(), canonical.seqLen(),
                 canonical.hitCache());
         fixture.context.deliver(
@@ -377,7 +377,7 @@ class BatchDeliveryStrategyTest {
         ScheduledRequest first = fixture.item(1L);
         ScheduledRequest second = fixture.item(2L);
         fixture.slots.commitLostFor(first);
-        fixture.capabilities.precedingWork(new WorkSnapshot(1_000L, List.of(new WorkSnapshot.RequestWork(99L, WorkSnapshot.Phase.COMMITTED, 25L)), List.of(), 0L));
+        fixture.capabilities.precedingWork(new WorkSnapshot(1_000L, List.of(new WorkSnapshot.RequestWork("99", WorkSnapshot.Phase.COMMITTED, 25L)), List.of(), 0L));
 
         fixture.context.deliver(
                 fixture.strategy, List.of(first, second),

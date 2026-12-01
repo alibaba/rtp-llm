@@ -181,9 +181,9 @@ public final class FlexlbTrace {
         }
     }
 
-    public static void setRequestAttributes(Span span, long requestId) {
+    public static void setRequestAttributes(Span span, String requestId) {
         // Match the C++ and Python registries without changing the business ID.
-        setAttribute(span, REQUEST_ID, Long.toString(requestId));
+        setAttribute(span, REQUEST_ID, requestId);
     }
 
     public static <T> void setAttribute(Span span, AttributeKey<T> key, T value) {

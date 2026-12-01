@@ -18,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.*;
 public final class DeliverySettlementTestSupport {
     private final ReentrantLock lock = new ReentrantLock();
     public final PrefillState prefill = new PrefillState(lock,
-            PrefillActiveIndex.ordered(4, Comparator.comparingLong(ScheduledRequest::requestId)),
+            PrefillActiveIndex.ordered(4, Comparator.comparing(ScheduledRequest::requestId, org.flexlb.dao.loadbalance.RequestIdOrder.INSTANCE)),
             System::currentTimeMillis, () -> { });
     private final EndpointGenerationLifecycle generation = new EndpointGenerationLifecycle(() -> { });
 
@@ -56,12 +56,12 @@ public final class DeliverySettlementTestSupport {
 
     public List<PrefillState.WorkerStatusFact> finish(long batchId, ScheduledRequest item) {
         TaskInfo finished = new TaskInfo();
-        finished.setRequestId(item.requestId());
+        finished.setRequestId(Long.parseLong(item.requestId()));
         finished.setBatchId(batchId);
         WorkerStatusResponse response = new WorkerStatusResponse();
         response.setRole(RoleType.PREFILL);
         response.setRunningTaskInfo(Map.of());
-        response.setFinishedTaskInfo(Map.of(Long.toString(item.requestId()), finished));
+        response.setFinishedTaskInfo(Map.of(Long.toString(Long.parseLong(item.requestId())), finished));
         var observation = WorkerStatusTestFixtures.observation(EndpointTestSupport.workerStatus(RoleType.PREFILL, "127.0.0.1", 8080, 8090), response);
         var result = prefill.reconcileWorkerStatus(observation, ignored -> 100L, () -> { }, () -> { });
         assertNull(result.publicationFailure());

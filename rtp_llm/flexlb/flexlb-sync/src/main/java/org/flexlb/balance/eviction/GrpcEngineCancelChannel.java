@@ -1,5 +1,6 @@
 package org.flexlb.balance.eviction;
 
+import org.flexlb.engine.grpc.RequestId;
 import io.grpc.Context;
 import lombok.extern.slf4j.Slf4j;
 import org.flexlb.balance.endpoint.DecodeEndpoint;
@@ -47,7 +48,7 @@ public class GrpcEngineCancelChannel implements EngineCancelChannel {
 
     @Override
     public CompletableFuture<CancelAck> cancel(CancelTarget target,
-                                               long requestId,
+                                               String requestId,
                                                long timeoutMs) {
         if (target == null || !target.isRoutable()) {
             // No routable endpoint — report the transport-failure branch: the
@@ -61,7 +62,7 @@ public class GrpcEngineCancelChannel implements EngineCancelChannel {
         try {
             EngineRpcService.CancelRequestPB requestPB =
                     EngineRpcService.CancelRequestPB.newBuilder()
-                            .setRequestId(requestId)
+                            .setRequestId(RequestId.toEngineRequestId(requestId))
                             .build();
 
             // Fire-and-forget contract: fork the gRPC Context so that when the

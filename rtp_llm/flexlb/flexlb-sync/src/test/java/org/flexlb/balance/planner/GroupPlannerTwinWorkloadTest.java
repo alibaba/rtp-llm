@@ -36,9 +36,9 @@ class GroupPlannerTwinWorkloadTest {
             Plan<Item> timeout = plan(pending, limits, arrival + 400L);
             assertEquals("fixed_window_timeout", timeout.reason());
             assertEquals(1, timeout.items().size());
-            sparseDispatched.add(timeout.items().getFirst().requestId());
+            sparseDispatched.add(Long.parseLong(timeout.items().getFirst().requestId()));
         }
-        assertEquals(burst.stream().map(Item::requestId).toList(), sparseDispatched,
+        assertEquals(burst.stream().map(Item::requestId).map(Long::parseLong).toList(), sparseDispatched,
                 "both arrival profiles must dispatch the same 16 request IDs exactly once");
     }
 
@@ -66,7 +66,7 @@ class GroupPlannerTwinWorkloadTest {
         Constraints limits = new Constraints(8, 2_000L, 22_000_000L, 0L, 400L);
         Plan<Item> result = plan(arrivals, limits, 400L);
 
-        assertEquals(List.of(1L, 2L), result.items().stream().map(Item::requestId).toList());
+        assertEquals(List.of("1", "2"), result.items().stream().map(Item::requestId).toList());
         assertEquals(1_800L, result.shape().paddedTokens());
         assertTrue(result.shape().fitsCompute(2_000L));
         assertEquals("fixed_window_timeout", result.reason());
@@ -77,6 +77,6 @@ class GroupPlannerTwinWorkloadTest {
     }
 
     private static Item item(long id, long arrivalMs, long tokens) {
-        return new Item(id, 0, id, arrivalMs, Long.MAX_VALUE, tokens, 0L);
+        return new Item(String.valueOf(id), 0, id, arrivalMs, Long.MAX_VALUE, tokens, 0L);
     }
 }

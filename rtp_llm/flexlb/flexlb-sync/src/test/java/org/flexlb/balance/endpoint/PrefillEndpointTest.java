@@ -246,7 +246,7 @@ class PrefillEndpointTest {
                     .captureRouteProjectionInputs().work();
             assertEquals(1, invalidPredictorEndpoint.observedRequestCount(),
                     "membership settlement must not depend on prediction");
-            assertEquals(List.of(1L), snapshot.batches().getFirst().requestIds());
+            assertEquals(List.of("1"), snapshot.batches().getFirst().requestIds());
             assertEquals(360L, snapshot.batches().getFirst().remainingWorkMs().orElseThrow());
             assertFalse(snapshot.hasUnknownWork());
             assertEquals(360L, invalidPredictorEndpoint.getLoadMetric().orElseThrow());
@@ -1098,7 +1098,7 @@ class PrefillEndpointTest {
             org.flexlb.balance.projection.RouteProjection.Inputs snapshot =
                     handoffEndpoint.captureRouteProjectionInputs();
             assertEquals(1, snapshot.queue().activeItems().size());
-            assertEquals(111L,
+            assertEquals("111",
                     snapshot.queue().activeItems().getFirst().requestId());
         } finally {
             handoffEndpoint.close();
@@ -1278,7 +1278,7 @@ class PrefillEndpointTest {
             DecodeEndpoint decode = mock(DecodeEndpoint.class);
             DecodeEndpoint.ReservationHandle decodeReservation =
                     mock(DecodeEndpoint.ReservationHandle.class);
-            org.mockito.Mockito.when(decodeReservation.requestId()).thenReturn(8_201L);
+            org.mockito.Mockito.when(decodeReservation.requestId()).thenReturn("8201");
             DecodeEndpoint.EngineDispatchPermit permit =
                     mock(DecodeEndpoint.EngineDispatchPermit.class);
             org.mockito.Mockito.when(decode.acquireDispatchPermit(
@@ -1460,7 +1460,7 @@ class PrefillEndpointTest {
                 requestRuntime.prefillRetirements().stream()
                         .findFirst()
                         .orElseThrow();
-        assertEquals(List.of(100L, 200L), retirement.ownedItems().stream()
+        assertEquals(List.of("100", "200"), retirement.ownedItems().stream()
                 .map(RequestExecution::requestId).sorted().toList(),
                 "both immediate and queued routes retain their canonical retirement owner");
         assertTrue(retirement.ownedItems().contains(route.execution()));
@@ -1521,7 +1521,7 @@ class PrefillEndpointTest {
             PrefillEndpoint owner, long requestId, int priority) {
         long now = System.currentTimeMillis();
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(500);
         request.setPriority(priority);
 
@@ -1631,7 +1631,7 @@ class PrefillEndpointTest {
             DecodeEndpoint decode,
             DecodeEndpoint.ReservationHandle decodeReservation) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(seqLen);
 
         BalanceContext ctx = new BalanceContext(requestConfig);

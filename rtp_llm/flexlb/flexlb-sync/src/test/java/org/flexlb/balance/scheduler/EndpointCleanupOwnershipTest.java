@@ -21,7 +21,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongPredicate;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 import static org.junit.jupiter.api.Assertions.*;
@@ -49,7 +49,7 @@ class EndpointCleanupOwnershipTest {
     }
 
     @Test void currentDirectoryProtectsReservationButEarlierSnapshotCanEvictIt() {
-        Set<Long> beforeRegistration = registry.snapshotSlots().stream()
+        Set<String> beforeRegistration = registry.snapshotSlots().stream()
                 .map(RequestSlot::requestId).collect(java.util.stream.Collectors.toSet());
         long id = 7001L;
         registry.register(RequestLifecycleTestSupport.context(config, id));
@@ -57,32 +57,32 @@ class EndpointCleanupOwnershipTest {
                 RoleType.DECODE, null, "127.0.0.1", 8080, 8081, null), mock(EndpointEventProjector.class));
         try (var pin = endpoint.tryPinGeneration()) {
             assertNotNull(pin);
-            assertNotNull(endpoint.reserveUnqueued(pin, id, 1L, 1L, 50));
+            assertNotNull(endpoint.reserveUnqueued(pin, String.valueOf(id), 1L, 1L, 50));
         }
         assertEquals(0, endpoint.evictExpiredRequests(-1L, registry::retainForSchedulerCleanup));
         assertEquals(1, endpoint.getInflightCount());
         // Models moving the ownership scan outside the endpoint lock without revalidation.
         assertEquals(1, endpoint.evictExpiredRequests(-1L, beforeRegistration::contains));
         assertEquals(0, endpoint.getInflightCount());
-        assertTrue(registry.retainForSchedulerCleanup(id), "request is still registered despite premature eviction");
+        assertTrue(registry.retainForSchedulerCleanup(String.valueOf(id)), "request is still registered despite premature eviction");
     }
 
     @Test void terminalRecordMembershipIsConservativeButNotEquivalentToLiveOwnership() throws Exception {
         long id = 7002L;
         var future = registry.register(RequestLifecycleTestSupport.context(config, id));
-        RequestSlot original = registry.requestSlot(id);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
+        RequestSlot original = registry.requestSlot(String.valueOf(id));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
         future.get(5, java.util.concurrent.TimeUnit.SECONDS);
         assertEquals(0, registry.liveRequestCount());
-        assertTrue(registry.retainForSchedulerCleanup(id));
-        assertSame(original, registry.requestSlot(id), "terminal record remains indexed");
+        assertTrue(registry.retainForSchedulerCleanup(String.valueOf(id)));
+        assertSame(original, registry.requestSlot(String.valueOf(id)), "terminal record remains indexed");
         assertTrue(registry.removeExactTerminalRecord(original, Long.MAX_VALUE));
-        assertFalse(registry.retainForSchedulerCleanup(id));
+        assertFalse(registry.retainForSchedulerCleanup(String.valueOf(id)));
         registry.register(RequestLifecycleTestSupport.context(config, id));
-        assertNotSame(original, registry.requestSlot(id));
-        assertTrue(registry.retainForSchedulerCleanup(id));
+        assertNotSame(original, registry.requestSlot(String.valueOf(id)));
+        assertTrue(registry.retainForSchedulerCleanup(String.valueOf(id)));
         assertFalse(registry.removeExactTerminalRecord(original, Long.MAX_VALUE));
-        assertTrue(registry.retainForSchedulerCleanup(id), "old generation cleanup must preserve replacement");
+        assertTrue(registry.retainForSchedulerCleanup(String.valueOf(id)), "old generation cleanup must preserve replacement");
     }
 
     @ParameterizedTest(name = "Decode confirmed={0}: absent lookup cannot release the replacement")
@@ -117,8 +117,8 @@ class EndpointCleanupOwnershipTest {
         assertEquals(0, endpoint.evictExpiredRequests(-1L, registry::retainForSchedulerCleanup));
         assertDecodeLedger(endpoint, 1, 0, 200L, 350L);
 
-        RequestSlot slot = registry.requestSlot(id);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
+        RequestSlot slot = registry.requestSlot(String.valueOf(id));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
         assertEquals(0, endpoint.evictExpiredRequests(-1L, registry::retainForSchedulerCleanup));
         assertDecodeLedger(endpoint, 1, 0, 200L, 350L);
         assertTrue(registry.removeExactTerminalRecord(slot, Long.MAX_VALUE));
@@ -149,8 +149,8 @@ class EndpointCleanupOwnershipTest {
         ledger.advanceBeyondTtl();
         assertEquals(0, ledger.sweep(registry::retainForSchedulerCleanup));
         ledger.assertOwned(replacement, 70L);
-        RequestSlot slot = registry.requestSlot(id);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
+        RequestSlot slot = registry.requestSlot(String.valueOf(id));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
         assertEquals(0, ledger.sweep(registry::retainForSchedulerCleanup));
         ledger.assertOwned(replacement, 70L);
         assertTrue(registry.removeExactTerminalRecord(slot, Long.MAX_VALUE));
@@ -167,8 +167,8 @@ class EndpointCleanupOwnershipTest {
         ledger.assertOwned(third, 90L);
         ledger.assertStaleReleaseIsIgnored(replacement);
         ledger.assertOwned(third, 90L);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
-        assertTrue(registry.removeExactTerminalRecord(registry.requestSlot(id), Long.MAX_VALUE));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
+        assertTrue(registry.removeExactTerminalRecord(registry.requestSlot(String.valueOf(id)), Long.MAX_VALUE));
         ledger.advanceBeyondTtl();
         assertEquals(1, ledger.sweep(registry::retainForSchedulerCleanup));
         ledger.assertEmpty();
@@ -182,8 +182,8 @@ class EndpointCleanupOwnershipTest {
         var ledger = new PrefillLedger(batch);
         var old = ledger.commit(id, 1L, 20L);
         ledger.advanceBeyondTtl();
-        RequestSlot original = registry.requestSlot(id);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
+        RequestSlot original = registry.requestSlot(String.valueOf(id));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
         assertEquals(0, ledger.sweep(registry::retainForSchedulerCleanup));
         ledger.assertOwned(old, 20L);
         assertTrue(registry.removeExactTerminalRecord(original, Long.MAX_VALUE));
@@ -192,8 +192,8 @@ class EndpointCleanupOwnershipTest {
         assertFalse(registry.removeExactTerminalRecord(original, Long.MAX_VALUE));
         assertEquals(0, ledger.sweep(registry::retainForSchedulerCleanup));
         ledger.assertOwned(old, 20L);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
-        assertTrue(registry.removeExactTerminalRecord(registry.requestSlot(id), Long.MAX_VALUE));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
+        assertTrue(registry.removeExactTerminalRecord(registry.requestSlot(String.valueOf(id)), Long.MAX_VALUE));
         assertEquals(1, ledger.sweep(registry::retainForSchedulerCleanup));
         ledger.assertStaleReleaseIsIgnored(old);
         assertEquals(0, ledger.sweep(registry::retainForSchedulerCleanup));
@@ -209,8 +209,8 @@ class EndpointCleanupOwnershipTest {
         EndpointCleanupTestSupport.confirmDecode(endpoint, id);
         assertEquals(0, endpoint.evictExpiredRequests(-1L, registry::retainForSchedulerCleanup));
         assertDecodeLedger(endpoint, 0, 1, 0L, 0L);
-        RequestSlot original = registry.requestSlot(id);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
+        RequestSlot original = registry.requestSlot(String.valueOf(id));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
         assertEquals(0, endpoint.evictExpiredRequests(-1L, registry::retainForSchedulerCleanup));
         assertDecodeLedger(endpoint, 0, 1, 0L, 0L);
         assertTrue(registry.removeExactTerminalRecord(original, Long.MAX_VALUE));
@@ -220,8 +220,8 @@ class EndpointCleanupOwnershipTest {
         assertEquals(0, endpoint.evictExpiredRequests(-1L, registry::retainForSchedulerCleanup));
         assertTrue(endpoint.isAcceptedByEngine(reservation));
         assertDecodeLedger(endpoint, 0, 1, 0L, 0L);
-        registry.cancelRequest(id, 0L, CancelReason.CLIENT_CANCELLED);
-        assertTrue(registry.removeExactTerminalRecord(registry.requestSlot(id), Long.MAX_VALUE));
+        registry.cancelRequest(String.valueOf(id), 0L, CancelReason.CLIENT_CANCELLED);
+        assertTrue(registry.removeExactTerminalRecord(registry.requestSlot(String.valueOf(id)), Long.MAX_VALUE));
         assertEquals(0, endpoint.evictExpiredRequests(-1L, registry::retainForSchedulerCleanup));
         assertDecodeLedger(endpoint, 0, 0, 0L, 0L);
         assertFalse(endpoint.isAcceptedByEngine(reservation));
@@ -233,7 +233,7 @@ class EndpointCleanupOwnershipTest {
             DecodeEndpoint endpoint, long id, long hardKv, long expectedKv) {
         try (var pin = endpoint.tryPinGeneration()) {
             assertNotNull(pin);
-            var reservation = endpoint.reserveUnqueued(pin, id, hardKv, expectedKv, 50);
+            var reservation = endpoint.reserveUnqueued(pin, String.valueOf(id), hardKv, expectedKv, 50);
             assertNotNull(reservation);
             return reservation;
         }
@@ -256,7 +256,7 @@ class EndpointCleanupOwnershipTest {
     private record CleanupRace<T>(int evicted, T owner) { }
 
     private <T> CleanupRace<T> raceRegistrationAfterAbsentCheck(
-            long id, int earlierQueries, ToIntFunction<LongPredicate> sweep,
+            long id, int earlierQueries, ToIntFunction<Predicate<String>> sweep,
             Supplier<T> acquire, Runnable assertOldLedger) throws Exception {
         CountDownLatch checkedAbsent = new CountDownLatch(1);
         CountDownLatch registered = new CountDownLatch(1);
@@ -269,8 +269,8 @@ class EndpointCleanupOwnershipTest {
         });
         try {
             var cleanup = executor.submit(() -> sweep.applyAsInt(requestId -> {
-                assertEquals(id, requestId);
-                boolean retain = registry.retainForSchedulerCleanup(requestId);
+                assertEquals(String.valueOf(id), requestId);
+                boolean retain = registry.retainForSchedulerCleanup(String.valueOf(requestId));
                 assertFalse(retain);
                 if (queries.getAndIncrement() < earlierQueries) {
                     return retain;

@@ -172,7 +172,7 @@ class WorkerStatusTest {
         assertEquals(30L + marker, fields.dpRank());
         assertEquals(40L + marker, fields.maxSeqLen());
         assertEquals(50L + marker, fields.maxBatchTokensSize());
-        assertEquals(marker,
+        assertEquals(String.valueOf(marker),
                 fields.runningTaskList().get(Long.toString(marker)).requestId());
     }
 
@@ -243,7 +243,7 @@ class WorkerStatusTest {
             Map<String, WorkerStatus.TaskObservation> published =
                     status.committedEngineObservation().runningTaskList();
             assertEquals(1, published.size());
-            assertEquals(7L, published.get("7").requestId());
+            assertEquals("7", published.get("7").requestId());
             assertThrows(UnsupportedOperationException.class,
                     () -> published.remove("7"));
         }

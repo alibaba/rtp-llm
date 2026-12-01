@@ -9,6 +9,12 @@ import org.flexlb.dao.master.WorkerHost;
 import org.flexlb.dao.route.Endpoint;
 import org.flexlb.dao.route.RoleType;
 import org.flexlb.discovery.ServiceDiscovery;
+import org.flexlb.discovery.ServiceDiscoveryProvider;
+import org.flexlb.discovery.ServiceDiscoveryType;
+import org.flexlb.discovery.StaticServiceDiscoveryProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import java.util.EnumMap;
+import java.util.Map;
 import org.flexlb.enums.BackendServiceProtocolEnum;
 import org.flexlb.enums.BalanceStatusEnum;
 import org.flexlb.service.monitor.EngineHealthReporter;
@@ -27,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import static org.flexlb.constant.MetricConstant.ENGINE_BALANCING_THREAD_POOL_INFO;
+import org.flexlb.discovery.EndpointDiscovery;
 
 @Service("workerAddressService")
 public class WorkerAddressService {
@@ -35,6 +42,12 @@ public class WorkerAddressService {
     private final EngineHealthReporter engineHealthReporter;
     private final ModelMetaConfig modelMetaConfig;
     private final ServiceDiscovery serviceDiscovery;
+    private EndpointDiscovery endpointDiscovery;
+
+    @Autowired
+    void setEndpointDiscovery(EndpointDiscovery endpointDiscovery) {
+        this.endpointDiscovery = endpointDiscovery;
+    }
     /**
      * Service discovery request thread pool
      */
@@ -93,16 +106,16 @@ public class WorkerAddressService {
                 logger.info("modelName={} endpoint is null, endpointType={}", modelName, modelEndpointType);
                 continue;
             }
-            String address = endpoint.getAddress();
-            workerHosts.addAll(convertServiceDiscoveryHosts(getServiceHosts(modelName, address), endpoint.getProtocol(), groupName));
+            workerHosts.addAll(convertServiceDiscoveryHosts(getServiceHosts(modelName, endpoint), endpoint, groupName));
         }
         return workerHosts;
     }
 
-    private List<WorkerHost> getServiceHosts(String modelName, String address) {
+    private List<WorkerHost> getServiceHosts(String modelName, Endpoint endpoint) {
+        String address = endpoint.getAddress();
         Future<List<WorkerHost>> future = null;
         try {
-            future = serviceDiscoveryExecutor.submit(() -> serviceDiscovery.getHosts(address));
+            future = serviceDiscoveryExecutor.submit(() -> endpointDiscovery == null ? serviceDiscovery.getHosts(address) : endpointDiscovery.getHosts(endpoint));
             // Set timeout to prevent blocking threads when service discovery has no machines and takes long to return
             return future.get(500, TimeUnit.MILLISECONDS);
         } catch (Exception e) {
@@ -124,16 +137,22 @@ public class WorkerAddressService {
     }
 
     private static List<WorkerHost> convertServiceDiscoveryHosts(
-            List<WorkerHost> hosts, String protocol, String groupName) {
+            List<WorkerHost> hosts, Endpoint endpoint, String groupName) {
         List<WorkerHost> workerHosts = new ArrayList<>();
+        boolean grpc = BackendServiceProtocolEnum.GRPC.getName().equals(endpoint.getProtocol());
         for (WorkerHost host : hosts) {
-            if (BackendServiceProtocolEnum.GRPC.getName().equals(protocol)) {
-                workerHosts.add(new WorkerHost(host.getIp(), host.getPort() - 1, host.getPort(), host.getPort() + 4, host.getSite(), groupName));
-            } else {
-                workerHosts.add(new WorkerHost(host.getIp(), host.getPort(), host.getPort() + 1, host.getPort() + 5, host.getSite(), groupName));
+            int httpPort = grpc ? host.getPort() - 1 : host.getPort();
+            int grpcPort = httpPort + 1;
+            int controlPort = endpoint.getWorkerStatusPort() == null ? grpcPort : endpoint.getWorkerStatusPort();
+            if (httpPort < 1 || httpPort > 65530) {
+                throw new IllegalArgumentException("Invalid worker port: " + httpPort);
+            }
+            for (int index = 0; index < endpoint.getMultiEngineNum(); index++) {
+                workerHosts.add(new WorkerHost(host.getIp(), httpPort, grpcPort, httpPort + 5,
+                        controlPort + index, host.getSite(), groupName, host.getDeploymentName(),
+                        index, endpoint.getMultiEngineNum()));
             }
         }
         return workerHosts;
     }
-
 }

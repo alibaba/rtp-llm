@@ -18,7 +18,8 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.LongPredicate;
+import java.util.function.Predicate;
+import java.util.Objects;
 
 /** Decode worker boundary: lifecycle pins, resource operations and lock-free notifications.
  * DecodeState owns the generation-local resource ledger and its single mutation lock.
@@ -40,25 +41,25 @@ public class DecodeEndpoint extends WorkerEndpoint {
                    PlacementAvailability placementAvailability) {
         super(status);
         this.state = new DecodeState(status);
-        this.endpointEvents = java.util.Objects.requireNonNull(endpointEvents, "endpointEvents");
-        this.placementAvailability = java.util.Objects.requireNonNull(placementAvailability, "placementAvailability");
+        this.endpointEvents = Objects.requireNonNull(endpointEvents, "endpointEvents");
+        this.placementAvailability = Objects.requireNonNull(placementAvailability, "placementAvailability");
     }
 
     // Reservation and release. Lifecycle pins remain valid for the entire handoff.
 
-    public ReservationHandle reserve(GenerationPin pin, long requestId, long hardKv,
+    public ReservationHandle reserve(GenerationPin pin, String requestId, long hardKv,
                                      long expectedKv, int priority) {
         return reserve(pin, requestId, hardKv, expectedKv, priority, null);
     }
 
-    public ReservationHandle reserve(GenerationPin pin, long requestId, long hardKv,
+    public ReservationHandle reserve(GenerationPin pin, String requestId, long hardKv,
                                      long expectedKv, int priority, AdmissionCapacity capacity) {
         requirePinnedGeneration(pin);
         return state.reserve(requestId, hardKv, expectedKv, priority, true, capacity);
     }
 
     /** An engine-facing shadow for work already outside the local queue. */
-    public ReservationHandle reserveUnqueued(GenerationPin pin, long requestId, long hardKv,
+    public ReservationHandle reserveUnqueued(GenerationPin pin, String requestId, long hardKv,
                                              long expectedKv, int priority) {
         requirePinnedGeneration(pin);
         ReservationHandle reservation = state.reserve(requestId, hardKv, expectedKv, priority, false, null);
@@ -87,13 +88,13 @@ public class DecodeEndpoint extends WorkerEndpoint {
 
     public boolean isAcceptedByEngine(ReservationHandle reservation) { return state.isAcceptedByEngine(reservation); }
 
-    public ReservationHandle reservationHandle(long requestId) {
+    public ReservationHandle reservationHandle(String requestId) {
         return isRetired() ? null : state.reservationHandle(requestId);
     }
 
     public record ReservationHandle(
             long endpointGenerationId,
-            long requestId,
+            String requestId,
             long reservationToken) {
 
         public ReservationHandle {
@@ -129,8 +130,8 @@ public class DecodeEndpoint extends WorkerEndpoint {
 
     public EngineDispatchPermitAcquisition acquireDispatchPermit(
             ReservationHandle reservation, AdmissionCapacity capacity) {
-        java.util.Objects.requireNonNull(reservation, "reservation");
-        java.util.Objects.requireNonNull(capacity, "capacity");
+        Objects.requireNonNull(reservation, "reservation");
+        Objects.requireNonNull(capacity, "capacity");
         if (!hasAvailableSchedulingStatus() && !isRetired()) {
             return new EngineDispatchPermitAcquisition(EngineDispatchPermitAcquireStatus.CAPACITY_FULL, null);
         }
@@ -148,8 +149,8 @@ public class DecodeEndpoint extends WorkerEndpoint {
 
     /** Resolve a permit once. ENGINE_OWNED means handoff, not Worker acceptance. */
     public EngineDispatchPermitTransferStatus dispatch(EngineDispatchPermit permit, DispatchOutcome outcome) {
-        java.util.Objects.requireNonNull(permit, "permit");
-        java.util.Objects.requireNonNull(outcome, "outcome");
+        Objects.requireNonNull(permit, "permit");
+        Objects.requireNonNull(outcome, "outcome");
         if (permit.endpoint != this) { throw new IllegalArgumentException("Dispatch permit belongs to another endpoint"); }
         return permit.resolve(outcome);
     }
@@ -169,7 +170,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
     }
 
     /** Retry available capacity, or finish waiting after retirement or lost ownership. */
-    public boolean shouldRetryDispatch(long requestId, AdmissionCapacity capacity) {
+    public boolean shouldRetryDispatch(String requestId, AdmissionCapacity capacity) {
         return isRetired() || state.shouldRetryDispatch(requestId, capacity, hasAvailableSchedulingStatus());
     }
 
@@ -184,19 +185,19 @@ public class DecodeEndpoint extends WorkerEndpoint {
         }
 
         private final DecodeEndpoint endpoint;
-        private final long requestId;
+        private final String requestId;
         private final DecodeState.DispatchLease lease;
         private Resolution resolution = Resolution.ACQUIRED;
 
         private EngineDispatchPermit(DecodeEndpoint endpoint,
-                                     long requestId,
+                                     String requestId,
                                      DecodeState.DispatchLease lease) {
             this.endpoint = endpoint;
             this.requestId = requestId;
             this.lease = lease;
         }
 
-        public long requestId() {
+        public String requestId() {
             return requestId;
         }
 
@@ -294,7 +295,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
 
     // Preemption: atomic local replacement or remote cancellation.
 
-    public boolean replaceQueuedRequests(List<ReservationHandle> victims, long incomingRequestId,
+    public boolean replaceQueuedRequests(List<ReservationHandle> victims, String incomingRequestId,
                                          long hardKv, long expectedKv, int priority, AdmissionCapacity capacity) {
         GenerationPin pin = tryPinGeneration();
         if (pin == null) { return false; }
@@ -306,7 +307,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
     }
 
     public PreemptionBeginResult beginPreemption(long attemptToken, List<ReservationHandle> victims,
-                                                 long incomingRequestId, long hardKv, long expectedKv,
+                                                 String incomingRequestId, long hardKv, long expectedKv,
                                                  int priority, AdmissionCapacity capacity) {
         if (attemptToken <= 0 || victims == null || victims.isEmpty()) {
             throw new IllegalArgumentException("attempt token and victims are required");
@@ -343,12 +344,12 @@ public class DecodeEndpoint extends WorkerEndpoint {
 
     public enum PreemptionDecision { COMMIT, ABORT }
 
-    public record PreemptionUpdate(Kind kind, long requestId, ReservationHandle reservation,
+    public record PreemptionUpdate(Kind kind, String requestId, ReservationHandle reservation,
                                    PreemptionCancelPhase phase) {
         public enum Kind { CANCEL_SENDING, CANCEL_REPLY, CANCELED, REQUEST_FENCED, ACTIVE, FINISHED }
 
         public PreemptionUpdate {
-            java.util.Objects.requireNonNull(kind, "kind");
+            Objects.requireNonNull(kind, "kind");
             if (kind == Kind.CANCEL_REPLY) {
                 if (phase != PreemptionCancelPhase.CANCEL_REQUESTED
                         && phase != PreemptionCancelPhase.NOT_FOUND_STALE
@@ -359,14 +360,14 @@ public class DecodeEndpoint extends WorkerEndpoint {
                 throw new IllegalArgumentException("Only a Cancel reply carries a phase");
             }
             if (kind != Kind.CANCEL_REPLY && kind != Kind.CANCEL_SENDING) {
-                java.util.Objects.requireNonNull(reservation, "reservation");
-                if (requestId != reservation.requestId()) { throw new IllegalArgumentException("Victim identity mismatch"); }
+                Objects.requireNonNull(reservation, "reservation");
+                if (!Objects.equals(requestId, reservation.requestId())) { throw new IllegalArgumentException("Victim identity mismatch"); }
             } else if (reservation != null) {
                 throw new IllegalArgumentException("Cancel progress does not carry a reservation");
             }
         }
-        public static PreemptionUpdate cancelSending() { return new PreemptionUpdate(Kind.CANCEL_SENDING, 0, null, null); }
-        public static PreemptionUpdate cancelReply(long requestId, PreemptionCancelPhase phase) {
+        public static PreemptionUpdate cancelSending() { return new PreemptionUpdate(Kind.CANCEL_SENDING, null, null, null); }
+        public static PreemptionUpdate cancelReply(String requestId, PreemptionCancelPhase phase) {
             return new PreemptionUpdate(Kind.CANCEL_REPLY, requestId, null, phase);
         }
         public static PreemptionUpdate canceled(ReservationHandle victim) { return victim(Kind.CANCELED, victim); }
@@ -413,8 +414,8 @@ public class DecodeEndpoint extends WorkerEndpoint {
             ReservationHandle reservation,
             long errorCode) {
         public WorkerStatusFact {
-            java.util.Objects.requireNonNull(kind, "kind");
-            java.util.Objects.requireNonNull(reservation, "reservation");
+            Objects.requireNonNull(kind, "kind");
+            Objects.requireNonNull(reservation, "reservation");
             if (kind != Kind.TERMINAL && errorCode != 0L) {
                 throw new IllegalArgumentException(
                         "only a terminal Decode fact may carry an error code");
@@ -462,7 +463,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
     public OptionalLong getLoadMetric() { return OptionalLong.of(state.getTotalLoad()); }
 
     public record LayeredAdmissionView(DecodeRoutingView routing,
-                                       Map<Long, DecodeRequestView> reserved,
+                                       Map<String, DecodeRequestView> reserved,
                                        List<DecodeRequestView> confirmed,
                                        int queuedCount,
                                        int activeDispatchPermits) {
@@ -483,7 +484,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
             return routing.engineCapacityUsed();
         }
 
-        public boolean isQueued(long requestId) {
+        public boolean isQueued(String requestId) {
             DecodeRequestView request = reserved.get(requestId);
             return request != null && request.queued();
         }
@@ -519,9 +520,9 @@ public class DecodeEndpoint extends WorkerEndpoint {
         public long totalKv() { return placementUsage.totalKvTokens(); }
 
         public DecodeRoutingView {
-            java.util.Objects.requireNonNull(address, "address");
-            java.util.Objects.requireNonNull(topology, "topology");
-            java.util.Objects.requireNonNull(workerStatus, "workerStatus");
+            Objects.requireNonNull(address, "address");
+            Objects.requireNonNull(topology, "topology");
+            Objects.requireNonNull(workerStatus, "workerStatus");
             if (generationId <= 0L) {
                 throw new IllegalArgumentException(
                         "Decode routing view requires a positive generation");
@@ -529,7 +530,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
         }
     }
 
-    public record DecodeRequestView(long requestId,
+    public record DecodeRequestView(String requestId,
                                     int priority,
                                     long kvTokens,
                                     long expectedKvTokens,
@@ -580,8 +581,8 @@ public class DecodeEndpoint extends WorkerEndpoint {
         /** Use the same occupancy scope for the observation and every exact victim release. */
         public CapacityDeficit evaluate(CapacityUsage usage, long hardKvTokens, long expectedKvTokens,
                                         CapacityRelease release) {
-            java.util.Objects.requireNonNull(usage, "usage");
-            java.util.Objects.requireNonNull(release, "release");
+            Objects.requireNonNull(usage, "usage");
+            Objects.requireNonNull(release, "release");
             if (hardKvTokens < 0L || expectedKvTokens < hardKvTokens) {
                 throw new IllegalArgumentException("Decode demand must satisfy expected >= hard >= 0");
             }
@@ -661,7 +662,7 @@ public class DecodeEndpoint extends WorkerEndpoint {
         finally { notifyEngineDispatchCapacityListeners(); }
     }
 
-    public int evictExpiredRequests(long ttlMs, LongPredicate retainForSchedulerCleanup) {
+    public int evictExpiredRequests(long ttlMs, Predicate<String> retainForSchedulerCleanup) {
         DecodeState.CleanupResult result = state.evictExpiredRequests(ttlMs, retainForSchedulerCleanup);
         if (result.capacityReleased()) { publishCapacityRelease(); }
         return result.expiredReservations();

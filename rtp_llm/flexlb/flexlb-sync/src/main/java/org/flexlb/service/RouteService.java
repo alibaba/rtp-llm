@@ -1,5 +1,6 @@
 package org.flexlb.service;
 
+import org.flexlb.dao.route.RoleType;
 import com.google.protobuf.ByteString;
 import org.flexlb.balance.scheduler.CancelReason;
 import org.flexlb.balance.scheduler.DefaultRouter;
@@ -16,6 +17,7 @@ import org.flexlb.util.Logger;
 import org.springframework.stereotype.Component;
 
 import java.util.concurrent.CompletableFuture;
+import org.flexlb.cache.match.localstandby.LocalStandbyCacheManager;
 
 @Component
 public class RouteService {
@@ -23,6 +25,9 @@ public class RouteService {
     private final RequestScheduler requestScheduler;
     @Autowired
     private DefaultRouter router;
+    @Autowired
+    private LocalStandbyCacheManager standby;
+
     private final RecentCacheKeyTraceReporter recentCacheKeyTraceReporter;
 
     public RouteService(RequestScheduler requestScheduler,
@@ -68,6 +73,16 @@ public class RouteService {
             try {
                 balanceContext.setResponse(result);
                 if (result != null && result.isSuccess() && !balanceContext.getRequest().isVitRouteOnly()) {
+                    if (standby != null && balanceContext.getConfig().isKvcmCacheMatching()
+                            && result.getServerStatus() != null) {
+                        for (var server : result.getServerStatus()) {
+                            if (server.getRole() == RoleType.PREFILL || server.getRole() == RoleType.PDFUSION) {
+                                String key = server.getServerIp() + ":" + server.getHttpPort()
+                                        + "@" + (server.getEngineIndex() == null ? 0 : server.getEngineIndex());
+                                standby.addRoutedRequestBlocks(key, balanceContext.getRequest().getBlockCacheKeys());
+                            }
+                        }
+                    }
                     recentCacheKeyTraceReporter.report(balanceContext);
                 }
             } catch (RuntimeException completionSideEffectFailure) {
@@ -116,7 +131,7 @@ public class RouteService {
         return generateInput != null && !generateInput.isEmpty();
     }
 
-    public RequestState getRequestState(long requestId,
+    public RequestState getRequestState(String requestId,
                                                     long expectedBatchId) {
         return requestScheduler == null ? null
                 : requestScheduler.getRequestState(requestId, expectedBatchId);
@@ -129,7 +144,7 @@ public class RouteService {
      * reducer there gives BATCH enqueue and QUEUE route-decision delivery the
      * same idempotency and generation-fencing semantics.</p>
      */
-    public RequestState cancelRequest(long requestId,
+    public RequestState cancelRequest(String requestId,
                                                    long expectedBatchId,
                                                    CancelReason reason) {
         return requestScheduler == null ? null

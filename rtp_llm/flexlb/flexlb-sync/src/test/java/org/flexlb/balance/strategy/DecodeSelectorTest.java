@@ -85,7 +85,7 @@ class DecodeSelectorTest {
     private BalanceContext context(long sequenceLength, long requestId) {
         Request request = new Request();
         request.setSeqLen(sequenceLength);
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         BalanceContext context = new BalanceContext(configService.loadBalanceConfig());
         context.setRequest(request);
         return context;
@@ -100,7 +100,7 @@ class DecodeSelectorTest {
             DecodeEndpoint.AdmissionSummary empty = endpoint.admissionSummary();
             Assertions.assertSame(empty, endpoint.admissionSummary());
             try (var pin = endpoint.tryPinGeneration()) {
-                var reservation = endpoint.reserve(pin, 42L, 128L, 256L, 70);
+                var reservation = endpoint.reserve(pin, "42", 128L, 256L, 70);
                 var queued = endpoint.admissionSummary();
                 Assertions.assertNotSame(empty, queued);
                 Assertions.assertSame(queued, endpoint.admissionSummary());
@@ -530,7 +530,7 @@ class DecodeSelectorTest {
         ServerStatus fifoResult = fifoSelection.serverStatus();
         Assertions.assertTrue(fifoResult.isSuccess());
         Assertions.assertEquals(request.getRequestId(), fifoResult.getRequestId());
-        Assertions.assertFalse(endpoint.resourceSnapshot().isQueued(3L),
+        Assertions.assertFalse(endpoint.resourceSnapshot().isQueued("3"),
                 "selection must not mutate Decode reservation ownership");
         fifoSelection.close();
 
@@ -539,12 +539,12 @@ class DecodeSelectorTest {
         preemptiveOrdering.setPreemption(preemption());
         configService.loadBalanceConfig().queueScheduler()
                 .setOrdering(preemptiveOrdering);
-        request.setRequestId(4L);
+        request.setRequestId("4");
         PlacementResult<SelectedRole, RoleType> priorityPlacement =
                 strategy.select(DecodeBinding.capture(context), null);
         Assertions.assertEquals(
                 PlacementResult.Status.SUCCESS, priorityPlacement.status());
-        Assertions.assertFalse(endpoint.resourceSnapshot().isQueued(4L),
+        Assertions.assertFalse(endpoint.resourceSnapshot().isQueued("4"),
                 "priority planning must leave capacity acquisition to commit");
         priorityPlacement.value().close();
     }
@@ -589,7 +589,7 @@ class DecodeSelectorTest {
                 counts.merge(selected.serverStatus().getServerIp(), 1, Integer::sum);
                 Assertions.assertFalse(decodeEndpoint(registry,
                         selected.serverStatus().getServerIp() + ":8080")
-                        .resourceSnapshot().isQueued(requestId), "selection cannot claim capacity");
+                        .resourceSnapshot().isQueued(String.valueOf(requestId)), "selection cannot claim capacity");
             }
         }
         Assertions.assertEquals(Map.of("127.0.0.1", 5, "127.0.0.2", 5), counts);
@@ -642,7 +642,7 @@ class DecodeSelectorTest {
         int higherLoadSelections = 0;
 
         for (int index = 0; index < 20; index++) {
-            context.getRequest().setRequestId(30_000L + index);
+            context.getRequest().setRequestId(String.valueOf(30_000L + index));
             ServerStatus selected = selectStatus(
                     strategy, context, RoleType.DECODE, null);
             if ("127.0.0.1".equals(selected.getServerIp())) {
@@ -672,7 +672,7 @@ class DecodeSelectorTest {
 
         Request request = new Request();
         request.setSeqLen(1);
-        request.setRequestId(500L);
+        request.setRequestId("500");
         BalanceContext context = new BalanceContext(configService.loadBalanceConfig());
         context.setRequest(request);
 
@@ -727,7 +727,7 @@ class DecodeSelectorTest {
             long expectedKvTokens,
             int priority) {
         try (var pin = endpoint.tryPinGeneration()) {
-            endpoint.reserve(pin, requestId, kvTokens, expectedKvTokens, priority);
+            endpoint.reserve(pin, String.valueOf(requestId), kvTokens, expectedKvTokens, priority);
         }
     }
 
@@ -745,7 +745,7 @@ class DecodeSelectorTest {
             long expectedKvTokens,
             int priority) {
         try (var pin = endpoint.tryPinGeneration()) {
-            endpoint.reserveUnqueued(pin, requestId, kvTokens, expectedKvTokens, priority);
+            endpoint.reserveUnqueued(pin, String.valueOf(requestId), kvTokens, expectedKvTokens, priority);
         }
     }
 

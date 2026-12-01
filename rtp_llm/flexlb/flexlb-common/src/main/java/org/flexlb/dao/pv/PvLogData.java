@@ -6,6 +6,7 @@ import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.telemetry.FlexlbTrace;
 
 import java.util.Map;
+import org.flexlb.dao.loadbalance.RequestIdOrder;
 
 /**
  * One completed scheduling decision written to {@code pv.log}, correlated with
@@ -15,7 +16,7 @@ import java.util.Map;
 public class PvLogData {
 
     // Keep the historical PV fields for downstream compatibility.
-    private long requestId;
+    private Object requestId;
     private long seqLen;
     private Response response;
     private String error;
@@ -47,7 +48,9 @@ public class PvLogData {
                      String requestState,
                      String realMasterHost,
                      long completedAtMs) {
-        this.requestId = ctx.getRequestId();
+        String id = ctx.getRequestId();
+        Long numeric = RequestIdOrder.canonicalNumber(id);
+        this.requestId = numeric == null ? id : numeric;
         this.seqLen = ctx.getRequest().getSeqLen();
         this.response = ctx.getResponse();
         this.error = ctx.getErrorMessage();

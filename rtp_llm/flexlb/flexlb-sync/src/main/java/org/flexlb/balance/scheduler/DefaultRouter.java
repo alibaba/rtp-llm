@@ -105,6 +105,12 @@ public class DefaultRouter {
             Logger.error("masterRequest is null");
             return Response.error(StrategyErrorType.INVALID_REQUEST);
         }
+        var requested = context.getRequest().getRequestedRoles();
+        if (!requested.isEmpty() && (!requiredRoles.containsAll(requested)
+                || requiredRoles.stream().anyMatch(role -> role != RoleType.VIT && !requested.contains(role)))) {
+            // This branch admits the complete configured Prefill-entry Generation route.
+            return Response.error(StrategyErrorType.INVALID_REQUEST);
+        }
         return null;
     }
 

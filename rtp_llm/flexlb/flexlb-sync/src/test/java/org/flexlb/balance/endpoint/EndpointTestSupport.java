@@ -217,9 +217,9 @@ public final class EndpointTestSupport {
 
     static void commitUnqueued(PrefillEndpoint endpoint, long requestId, long predictedMs) {
         ScheduledRequest item = org.mockito.Mockito.mock(ScheduledRequest.class);
-        org.mockito.Mockito.when(item.requestId()).thenReturn(requestId);
+        org.mockito.Mockito.when(item.requestId()).thenReturn(String.valueOf(requestId));
         RequestExecution execution = org.mockito.Mockito.mock(RequestExecution.class);
-        org.mockito.Mockito.when(execution.requestId()).thenReturn(requestId);
+        org.mockito.Mockito.when(execution.requestId()).thenReturn(String.valueOf(requestId));
         org.mockito.Mockito.when(item.execution()).thenReturn(execution);
         try (var reservation = reserveUnqueued(endpoint, item, predictedMs);
              var commit = endpoint.tryBeginRouteCommitAdmission();

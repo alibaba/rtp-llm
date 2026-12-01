@@ -1,6 +1,7 @@
 package org.flexlb.balance.eviction;
 
 import java.util.Comparator;
+import org.flexlb.dao.loadbalance.RequestIdOrder;
 
 /**
  * Structured cost of one eviction plan (design doc 7.1).
@@ -13,7 +14,7 @@ import java.util.Comparator;
 public record PlanCost(
         PriorityHarmProfile priorityHarmProfile,
         int victimCount,
-        long deterministicTieBreak) {
+        String deterministicTieBreak) {
 
     /**
      * Plan preference (smaller = better): exact priority harm profile →
@@ -24,5 +25,5 @@ public record PlanCost(
     public static final Comparator<PlanCost> ORDER = Comparator
             .comparing(PlanCost::priorityHarmProfile)
             .thenComparingInt(PlanCost::victimCount)
-            .thenComparingLong(PlanCost::deterministicTieBreak);
+            .thenComparing(PlanCost::deterministicTieBreak, RequestIdOrder.INSTANCE);
 }

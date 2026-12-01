@@ -227,11 +227,11 @@ class FlexlbForwardHopGuardNettyTest {
         long requestId = 73_001L;
         try (Node originalMaster = Node.start("10.0.0.1");
              Client client = Client.connect(originalMaster.grpcPort())) {
-            when(originalMaster.routeService.getRequestState(requestId, 0L))
+            when(originalMaster.routeService.getRequestState(String.valueOf(requestId), 0L))
                     .thenReturn(requestState(
                             requestId, RequestState.Phase.ACKNOWLEDGED));
             when(originalMaster.routeService.cancelRequest(
-                    requestId, 0L, CancelReason.CLIENT_CANCELLED))
+                    String.valueOf(requestId), 0L, CancelReason.CLIENT_CANCELLED))
                     .thenReturn(requestState(
                             requestId, RequestState.Phase.CANCELLED));
 
@@ -261,7 +261,7 @@ class FlexlbForwardHopGuardNettyTest {
                     FlexlbScheduleProtocol.RequestStatePB.REQUEST_STATE_CANCELLED,
                     response.getLifecycle().getState());
             verify(originalMaster.routeService).cancelRequest(
-                    requestId, 0L, CancelReason.CLIENT_CANCELLED);
+                    String.valueOf(requestId), 0L, CancelReason.CLIENT_CANCELLED);
             assertEquals(2, originalMaster.inboundCalls.get());
             originalMaster.awaitExecutorIdle();
         }
@@ -278,11 +278,11 @@ class FlexlbForwardHopGuardNettyTest {
             follower.masterAddress.set(currentMaster.httpAddress());
             currentMaster.isMaster.set(true);
             when(follower.routeService.cancelRequest(
-                    unrelatedLocalId, 0L, CancelReason.CLIENT_CANCELLED))
+                    String.valueOf(unrelatedLocalId), 0L, CancelReason.CLIENT_CANCELLED))
                     .thenReturn(requestState(
                             unrelatedLocalId, RequestState.Phase.CANCELLED));
             when(currentMaster.routeService.cancelRequest(
-                    requestedId, 0L, CancelReason.CLIENT_CANCELLED))
+                    String.valueOf(requestedId), 0L, CancelReason.CLIENT_CANCELLED))
                     .thenReturn(requestState(
                             requestedId, RequestState.Phase.CANCELLED));
 
@@ -298,11 +298,11 @@ class FlexlbForwardHopGuardNettyTest {
             assertFalse(response.getFound());
             assertFalse(response.hasLifecycle());
             verify(follower.routeService).cancelRequest(
-                    requestedId, 0L, CancelReason.CLIENT_CANCELLED);
+                    String.valueOf(requestedId), 0L, CancelReason.CLIENT_CANCELLED);
             verify(follower.routeService, never()).cancelRequest(
-                    unrelatedLocalId, 0L, CancelReason.CLIENT_CANCELLED);
+                    String.valueOf(unrelatedLocalId), 0L, CancelReason.CLIENT_CANCELLED);
             verify(currentMaster.routeService, never()).cancelRequest(
-                    anyLong(), anyLong(), any(CancelReason.class));
+                    org.mockito.ArgumentMatchers.anyString(), anyLong(), any(CancelReason.class));
             assertEquals(1, follower.inboundCalls.get());
             assertEquals(0, currentMaster.inboundCalls.get());
             follower.awaitExecutorIdle();
@@ -320,7 +320,7 @@ class FlexlbForwardHopGuardNettyTest {
     private static RequestState requestState(
             long requestId, RequestState.Phase phase) {
         return new RequestState(
-                requestId,
+                String.valueOf(requestId),
                 phase,
                 DeliveryClaimKind.NONE,
                 0L,

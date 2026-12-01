@@ -114,7 +114,7 @@ class ApplicationLifecycleTest {
             context.registerBean(FlexlbGrpcServer.class, () -> mock(FlexlbGrpcServer.class));
             context.registerBean(GracefulLifecycleReporter.class,
                     () -> mock(GracefulLifecycleReporter.class));
-            context.register(ApplicationLifecycle.class);
+            context.register(org.flexlb.listener.ApplicationWarmupState.class, ApplicationLifecycle.class);
             context.refresh();
             assertNotNull(context.getBean(ApplicationLifecycle.class));
         }

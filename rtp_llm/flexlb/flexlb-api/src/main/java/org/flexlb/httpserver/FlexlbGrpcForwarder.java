@@ -1,5 +1,6 @@
 package org.flexlb.httpserver;
 
+import org.flexlb.engine.grpc.RequestId;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -80,7 +81,7 @@ public class FlexlbGrpcForwarder {
 
     public CompletionStage<MasterForwardResult> forwardScheduleToMaster(
             FlexlbScheduleProtocol.FlexlbScheduleRequestPB request) {
-        long requestId = request.getRequestId();
+        String requestId = RequestId.parse(request);
         ForwardGuard guard = applyForwardGuard(
                 requestId, request.getForwardHop(),
                 ForwardOperation.SCHEDULE);
@@ -226,7 +227,7 @@ public class FlexlbGrpcForwarder {
     public CompletionStage<CancelForwardResult> forwardCancelToMaster(
             FlexlbScheduleProtocol.FlexlbCancelRequestPB request) {
         ForwardGuard guard = applyForwardGuard(
-                request.getRequestId(), request.getForwardHop(), ForwardOperation.CANCEL);
+                RequestId.parse(request), request.getForwardHop(), ForwardOperation.CANCEL);
         return forwardCancel(request, guard, null, entryTraceContext());
     }
 
@@ -259,7 +260,7 @@ public class FlexlbGrpcForwarder {
             long timeoutMs,
             Context traceContext) {
         ForwardGuard guard = applyForwardGuard(
-                request.getRequestId(), request.getForwardHop(),
+                RequestId.parse(request), request.getForwardHop(),
                 ForwardOperation.CANCEL, originalMasterHostIpPort);
         return forwardCancel(request, guard, Math.max(1L, timeoutMs), traceContext);
     }
@@ -287,14 +288,14 @@ public class FlexlbGrpcForwarder {
             channel = masterChannel(masterHostIpPort);
         } catch (RuntimeException error) {
             return CompletableFuture.completedFuture(cancelForwardFailure(
-                    request.getRequestId(), guard, null, error));
+                    RequestId.parse(request), guard, null, error));
         }
         String masterIp = ipOf(masterHostIpPort);
         FlexlbScheduleProtocol.FlexlbCancelRequestPB forwardedRequest =
                 request.toBuilder().setForwardHop(guard.nextHop()).build();
         ListenableFuture<FlexlbScheduleProtocol.FlexlbCancelResponsePB> rpcFuture;
         ForwardTrace trace = new ForwardTrace("rtp_llm.flexlb.cancel",
-                traceContext, request.getRequestId(), masterHostIpPort);
+                traceContext, RequestId.parse(request), masterHostIpPort);
         try {
             FlexlbServiceGrpc.FlexlbServiceFutureStub stub =
                     withTraceHeaders(FlexlbServiceGrpc.newFutureStub(channel), trace.context);
@@ -305,7 +306,7 @@ public class FlexlbGrpcForwarder {
         } catch (RuntimeException error) {
             trace.finish(error);
             return CompletableFuture.completedFuture(cancelForwardFailure(
-                    request.getRequestId(), guard, channel, error));
+                    RequestId.parse(request), guard, channel, error));
         }
 
         CompletableFuture<CancelForwardResult> result = new CompletableFuture<>();
@@ -335,7 +336,7 @@ public class FlexlbGrpcForwarder {
                         CancelForwardResult fallback = CancelForwardResult.failed(Status.fromThrowable(error).getCode().name(), masterHostIpPort);
                         try {
                             trace.finish(error);
-                            result.complete(cancelForwardFailure(request.getRequestId(), guard, channel, error));
+                            result.complete(cancelForwardFailure(RequestId.parse(request), guard, channel, error));
                         } finally {
                             result.complete(fallback);
                         }
@@ -344,7 +345,7 @@ public class FlexlbGrpcForwarder {
                 callbackRegistrationError -> {
                     try {
                         cancelForwardRpc(rpcFuture, trace, callbackRegistrationError);
-                        result.complete(cancelForwardFailure(request.getRequestId(), guard, channel, callbackRegistrationError));
+                        result.complete(cancelForwardFailure(RequestId.parse(request), guard, channel, callbackRegistrationError));
                     } finally {
                         result.complete(CancelForwardResult.failed(Status.fromThrowable(callbackRegistrationError).getCode().name(), masterHostIpPort));
                     }
@@ -353,7 +354,7 @@ public class FlexlbGrpcForwarder {
     }
 
     private MasterForwardResult forwardFailure(
-            long requestId,
+            String requestId,
             ForwardGuard guard,
             ManagedChannel channel,
             Throwable error) {
@@ -363,7 +364,7 @@ public class FlexlbGrpcForwarder {
     }
 
     private CancelForwardResult cancelForwardFailure(
-            long requestId,
+            String requestId,
             ForwardGuard guard,
             ManagedChannel channel,
             Throwable error) {
@@ -373,7 +374,7 @@ public class FlexlbGrpcForwarder {
     }
 
     private String recordForwardFailure(
-            long requestId,
+            String requestId,
             ForwardGuard guard,
             ManagedChannel channel,
             Throwable error) {
@@ -500,7 +501,7 @@ public class FlexlbGrpcForwarder {
 
     public CompletionStage<FlexlbScheduleProtocol.GetRequestStateResponsePB> forwardGetRequestStateToMasterAsync(
             FlexlbScheduleProtocol.GetRequestStateRequestPB request) {
-        ForwardGuard guard = applyForwardGuard(request.getRequestId(), request.getForwardHop(), ForwardOperation.STATE_QUERY);
+        ForwardGuard guard = applyForwardGuard(RequestId.parse(request), request.getForwardHop(), ForwardOperation.STATE_QUERY);
         if (guard.blocked() || guard.masterHostIpPort() == null) {
             return CompletableFuture.completedFuture(null);
         }
@@ -508,11 +509,11 @@ public class FlexlbGrpcForwarder {
         ManagedChannel channel;
         try { channel = masterChannel(master); }
         catch (RuntimeException error) {
-            recordForwardFailure(request.getRequestId(), guard, null, error);
+            recordForwardFailure(RequestId.parse(request), guard, null, error);
             return CompletableFuture.completedFuture(null);
         }
         var forwardedRequest = request.toBuilder().setForwardHop(guard.nextHop()).build();
-        ForwardTrace trace = new ForwardTrace("rtp_llm.flexlb.get_request_state", entryTraceContext(), request.getRequestId(), master);
+        ForwardTrace trace = new ForwardTrace("rtp_llm.flexlb.get_request_state", entryTraceContext(), RequestId.parse(request), master);
         ListenableFuture<FlexlbScheduleProtocol.GetRequestStateResponsePB> rpc;
         try {
             var stub = FlexlbServiceGrpc.newFutureStub(channel).withDeadlineAfter(
@@ -520,7 +521,7 @@ public class FlexlbGrpcForwarder {
             rpc = withTraceHeaders(stub, trace.context).getRequestState(forwardedRequest);
         } catch (RuntimeException error) {
             try { trace.finish(error); }
-            finally { recordForwardFailure(request.getRequestId(), guard, channel, error); }
+            finally { recordForwardFailure(RequestId.parse(request), guard, channel, error); }
             return CompletableFuture.completedFuture(null);
         }
         CompletableFuture<FlexlbScheduleProtocol.GetRequestStateResponsePB> result = new CompletableFuture<>();
@@ -532,7 +533,7 @@ public class FlexlbGrpcForwarder {
             @Override public void onFailure(Throwable error) {
                 try {
                     try { trace.finish(error); }
-                    finally { recordForwardFailure(request.getRequestId(), guard, channel, error); }
+                    finally { recordForwardFailure(RequestId.parse(request), guard, channel, error); }
                 } finally { result.complete(null); }
             }
         }, registrationFailure -> {
@@ -594,7 +595,7 @@ public class FlexlbGrpcForwarder {
         private final Context context;
         private final AtomicBoolean finished = new AtomicBoolean();
 
-        private ForwardTrace(String name, Context parent, long requestId, String masterHost) {
+        private ForwardTrace(String name, Context parent, String requestId, String masterHost) {
             span = FlexlbTrace.startClient(name, parent);
             context = FlexlbTrace.withSpan(span, parent);
             FlexlbTrace.setRequestAttributes(span, requestId);
@@ -647,7 +648,7 @@ public class FlexlbGrpcForwarder {
     }
 
     private ForwardGuard applyForwardGuard(
-            long requestId,
+            String requestId,
             int encodedHop,
             ForwardOperation operation) {
         return applyForwardGuard(requestId, encodedHop, operation,
@@ -655,7 +656,7 @@ public class FlexlbGrpcForwarder {
     }
 
     private ForwardGuard applyForwardGuard(
-            long requestId,
+            String requestId,
             int encodedHop,
             ForwardOperation operation,
             String masterHostIpPort) {

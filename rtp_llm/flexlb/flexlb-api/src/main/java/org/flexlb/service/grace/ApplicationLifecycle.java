@@ -17,6 +17,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
+import org.flexlb.listener.ApplicationWarmupState;
 
 /** Owns the fixed application online, health and graceful-shutdown workflow. */
 @Slf4j
@@ -39,17 +40,22 @@ public class ApplicationLifecycle implements ApplicationContextAware {
     }
 
     private volatile boolean processReady;
-    private volatile boolean warmUpFinished;
+    private final ApplicationWarmupState warmup;
     private volatile boolean shutdownReceived;
     private volatile boolean shutdownCompletedSuccessfully;
+
+    public ApplicationLifecycle(LBStatusConsistencyService consistency, FlexlbGrpcServer grpcServer,
+            GracefulLifecycleReporter reporter, Environment environment) {
+        this(consistency, grpcServer, reporter, environment, DEFAULT_WARM_UP_WAIT_MS);
+    }
 
     @Autowired
     public ApplicationLifecycle(
             LBStatusConsistencyService consistency,
             FlexlbGrpcServer grpcServer,
             GracefulLifecycleReporter reporter,
-            Environment environment) {
-        this(consistency, grpcServer, reporter, environment, DEFAULT_WARM_UP_WAIT_MS);
+            Environment environment, ApplicationWarmupState warmup) {
+        this(consistency, grpcServer, reporter, environment, DEFAULT_WARM_UP_WAIT_MS, warmup);
     }
 
     ApplicationLifecycle(
@@ -58,6 +64,13 @@ public class ApplicationLifecycle implements ApplicationContextAware {
             GracefulLifecycleReporter reporter,
             Environment environment,
             long warmUpWaitMs) {
+        this(consistency, grpcServer, reporter, environment, warmUpWaitMs, new ApplicationWarmupState());
+    }
+
+    private ApplicationLifecycle(LBStatusConsistencyService consistency, FlexlbGrpcServer grpcServer,
+            GracefulLifecycleReporter reporter, Environment environment, long warmUpWaitMs,
+            ApplicationWarmupState warmup) {
+        this.warmup = warmup;
         this.consistency = consistency;
         this.grpcServer = grpcServer;
         this.reporter = reporter;
@@ -88,7 +101,7 @@ public class ApplicationLifecycle implements ApplicationContextAware {
         }
         shutdownReceived = false;
         shutdownCompletedSuccessfully = false;
-        warmUpFinished = false;
+        warmup.setWarmupFinished(false);
 
         long consistencyStartedAt = System.currentTimeMillis();
         try {
@@ -109,7 +122,7 @@ public class ApplicationLifecycle implements ApplicationContextAware {
             Thread.currentThread().interrupt();
             log.error("application warm up interrupted", e);
         } finally {
-            warmUpFinished = true;
+            warmup.setWarmupFinished(true);
         }
     }
 
@@ -151,7 +164,7 @@ public class ApplicationLifecycle implements ApplicationContextAware {
     }
 
     public boolean isHealthy() {
-        return warmUpFinished && !shutdownReceived;
+        return warmup.isWarmupFinished() && !shutdownReceived;
     }
 
     public boolean shutdownCompletedSuccessfully() {

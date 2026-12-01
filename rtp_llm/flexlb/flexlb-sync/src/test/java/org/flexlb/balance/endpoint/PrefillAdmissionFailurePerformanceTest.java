@@ -76,7 +76,7 @@ class PrefillAdmissionFailurePerformanceTest {
                     mock(EngineHealthReporter.class, withSettings().stubOnly()));
             var context = new BalanceContext(config);
             var request = new Request();
-            request.setRequestId(1L);
+            request.setRequestId("1");
             request.setSeqLen(100L);
             request.setBlockCacheKeys(List.of());
             context.setRequest(request);

@@ -367,7 +367,7 @@ class WorkerEndpointTest {
 
     private BalanceContext ctx(long requestId, long seqLen) {
         Request req = new Request();
-        req.setRequestId(requestId);
+        req.setRequestId(String.valueOf(requestId));
         req.setSeqLen(seqLen);
         BalanceContext ctx = new BalanceContext(org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig());
         ctx.setRequest(req);

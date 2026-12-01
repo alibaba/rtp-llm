@@ -28,6 +28,9 @@ public class ServiceRoute {
     @JsonProperty("discovery_file")
     private String discoveryFile;
 
+    @JsonProperty("kvcm")
+    private KvcmConfig kvcm;
+
     @JsonProperty("load_balance")
     private Boolean loadBalance;
 

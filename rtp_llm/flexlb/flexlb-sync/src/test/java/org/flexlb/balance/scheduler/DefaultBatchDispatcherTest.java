@@ -463,7 +463,7 @@ class DefaultBatchDispatcherTest {
                 if (completion.status() == DeliveryResult.Status.NOT_SENT) {
                     failures.incrementAndGet();
                     attempted.countDown();
-                    if (item.requestId() == 1L) {
+                    if (item.requestId().equals("1")) {
                         throw new IllegalStateException("first callback failed");
                     }
                 } else if (completion.status() == DeliveryResult.Status.UNCERTAIN) {
@@ -498,7 +498,7 @@ class DefaultBatchDispatcherTest {
                 } else if (completion.status() == DeliveryResult.Status.UNCERTAIN) {
                     uncertain.incrementAndGet();
                     attempted.countDown();
-                    if (item.requestId() == 1L) {
+                    if (item.requestId().equals("1")) {
                         throw new IllegalStateException("first callback failed");
                     }
                 }
@@ -984,7 +984,7 @@ class DefaultBatchDispatcherTest {
 
     private ScheduledRequest createScheduledRequest(long requestId, long seqLen, long hitCacheLen, PrefillEndpoint prefillEp) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(seqLen);
 
         BalanceContext ctx = new BalanceContext(config);

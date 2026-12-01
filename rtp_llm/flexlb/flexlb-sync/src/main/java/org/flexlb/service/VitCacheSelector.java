@@ -297,7 +297,7 @@ public class VitCacheSelector {
     }
 
     /** Null means another request claimed this observation; retry the load comparison. */
-    private ServerStatus checkedStatus(WorkerStatus selected, String address, long requestId, String group,
+    private ServerStatus checkedStatus(WorkerStatus selected, String address, String requestId, String group,
                                        long observedRouted, int mediaCount) {
         if (selected == null) {
             return errorStatus(StrategyErrorType.NO_VIT_WORKER);
@@ -459,7 +459,7 @@ public class VitCacheSelector {
         return status;
     }
 
-    private static ServerStatus status(WorkerStatus worker, long requestId) {
+    private static ServerStatus status(WorkerStatus worker, String requestId) {
         ServerStatus status = new ServerStatus();
         status.setRole(RoleType.VIT);
         status.setWorkerGeneration(worker.getGenerationId());

@@ -283,7 +283,7 @@ public abstract class FlexLBMockTestBase {
         when(fixedRouter.select(any(BalanceContext.class), any())).thenAnswer(inv -> {
             BalanceContext ctx = inv.getArgument(0);
             return schedulerRuntime.admittedRoute(
-                    ctx, successRoute(ctx.getRequestId()));
+                    ctx, successRoute(Long.parseLong(ctx.getRequestId())));
         });
         return fixedRouter;
     }
@@ -482,7 +482,7 @@ public abstract class FlexLBMockTestBase {
 
     protected BalanceContext createBalanceContext(long requestId, long seqLen) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(seqLen);
         request.setMaxNewTokens(8);
         request.setNumBeams(1);
@@ -595,7 +595,7 @@ public abstract class FlexLBMockTestBase {
         status.setGrpcPort(grpcPort);
         status.setDpRank(0);
         status.setGroup("test-group");
-        status.setRequestId(requestId);
+        status.setRequestId(String.valueOf(requestId));
         return status;
     }
 }

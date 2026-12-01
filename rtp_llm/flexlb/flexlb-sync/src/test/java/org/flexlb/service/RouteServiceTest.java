@@ -79,7 +79,7 @@ class RouteServiceTest {
     private static BalanceContext context(boolean vitOnly) {
         BalanceContext context = new BalanceContext(SchedulingTestConfig.batchConfig());
         Request request = new Request();
-        request.setRequestId(918L);
+        request.setRequestId("918");
         request.setVitRouteOnly(vitOnly);
         context.setRequest(request);
         return context;

@@ -129,10 +129,10 @@ class PdfusionSchedulingTest {
             PrefillEndpoint endpoint = (PrefillEndpoint) endpoints.get(RoleType.PDFUSION, worker.getIpPort());
             assertEquals(1, endpoint.observedRequestCount());
             var committedWork = endpoint.captureRouteProjectionInputs().work();
-            assertTrue(committedWork.containsRequest(requestId));
+            assertTrue(committedWork.containsRequest(String.valueOf(requestId)));
             TaskInfo finished = new TaskInfo();
             finished.setRequestId(requestId);
-            finished.setBatchId(direct ? 0L : lifecycle.getRequestState(requestId, 0L).batchId());
+            finished.setBatchId(direct ? 0L : lifecycle.getRequestState(String.valueOf(requestId), 0L).batchId());
             finished.setPhase(TaskPhase.RUNNING);
             finished.setErrorCode(0L);
             status.setStatusVersion(2L);
@@ -149,10 +149,10 @@ class PdfusionSchedulingTest {
             projection.run();
             assertEquals(0, endpoint.observedRequestCount());
             assertEquals(0, endpoint.getInflightBatchCount());
-            assertTrue(committedWork.containsRequest(requestId), "published snapshots stay immutable");
-            assertTrue(!endpoint.captureRouteProjectionInputs().work().containsRequest(requestId));
+            assertTrue(committedWork.containsRequest(String.valueOf(requestId)), "published snapshots stay immutable");
+            assertTrue(!endpoint.captureRouteProjectionInputs().work().containsRequest(String.valueOf(requestId)));
             if (!direct) {
-                assertEquals(RequestState.Phase.COMPLETED, lifecycle.getRequestState(requestId, 0L).state());
+                assertEquals(RequestState.Phase.COMPLETED, lifecycle.getRequestState(String.valueOf(requestId), 0L).state());
                 assertEquals(0, lifecycle.liveRequestCount());
             }
         } finally {

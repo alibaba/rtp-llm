@@ -76,7 +76,7 @@ class MultipleWorkersTest extends FlexLBMockTestBase {
             BalanceContext ctx = inv.getArgument(0);
             boolean useB = routeCounter.getAndIncrement() % 2 == 1;
             return admittedRoute(
-                    ctx, buildRouteResponse(ctx.getRequestId(), useB));
+                    ctx, buildRouteResponse(Long.parseLong(ctx.getRequestId()), useB));
         });
 
         // 3. Submit 4 requests — should alternate A, B, A, B
@@ -142,7 +142,7 @@ class MultipleWorkersTest extends FlexLBMockTestBase {
         }
         prefill.setDpRank(0);
         prefill.setGroup("test-group");
-        prefill.setRequestId(requestId);
+        prefill.setRequestId(String.valueOf(requestId));
 
         // Decode: shared decode worker (always worker A's decode)
         ServerStatus decode = new ServerStatus();
@@ -153,7 +153,7 @@ class MultipleWorkersTest extends FlexLBMockTestBase {
         decode.setGrpcPort(decodeGrpcPort);
         decode.setDpRank(0);
         decode.setGroup("test-group");
-        decode.setRequestId(requestId);
+        decode.setRequestId(String.valueOf(requestId));
 
         response.setServerStatus(List.of(prefill, decode));
         return response;

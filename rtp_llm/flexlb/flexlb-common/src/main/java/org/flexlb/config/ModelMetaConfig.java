@@ -59,6 +59,19 @@ public class ModelMetaConfig {
             throw new IllegalStateException(
                     "MODEL_SERVICE_CONFIG must declare at least one routable role");
         }
+        for (Endpoint endpoint : parsed.getAllEndpoints()) {
+            int count = endpoint.getMultiEngineNum();
+            Integer base = endpoint.getWorkerStatusPort();
+            if (count < 1 || (base == null && count > 1)
+                    || (base != null && (base < 1 || (long) base + count - 1 > 65535))) {
+                throw new IllegalArgumentException("Invalid multi_engine_num / worker_status_port for " + endpoint.getAddress());
+            }
+        }
+        var kvcm = parsed.getKvcm();
+        if (kvcm != null && (kvcm.getAddress() == null || kvcm.getAddress().isBlank()
+                || kvcm.getPort() < 1 || kvcm.getPort() > 65535)) {
+            throw new IllegalArgumentException("kvcm requires an address and a valid bootstrap port");
+        }
         this.serviceRoute = parsed;
         this.modelName = IdUtils.getModelNameByServiceId(parsed.getServiceId());
         this.requiredRoles = roles;

@@ -42,6 +42,8 @@ public class CostBasedPrefillStrategy {
     private final WorkerDirectory workerDirectory;
     private final CacheAwareService cacheAwareService;
     private final EngineHealthReporter engineHealthReporter;
+    @org.springframework.beans.factory.annotation.Autowired
+    private KvcmRoutingCache kvcmCache;
     private final EndpointRoundRobin tieRotation = new EndpointRoundRobin();
 
     public CostBasedPrefillStrategy(WorkerDirectory workerDirectory,
@@ -56,14 +58,14 @@ public class CostBasedPrefillStrategy {
             BalanceContext balanceContext,
             RoleType roleType,
             String group) {
-        long requestId = balanceContext.getRequestId();
+        String requestId = balanceContext.getRequestId();
         long seqLen = balanceContext.getRequest().getSeqLen();
         FlexlbConfig config = balanceContext.getConfig();
 
         // Cache matching sees every live Prefill, including busy or blocked workers.
         EndpointDiscovery discovery = discoverEndpoints(roleType, group);
-        Map<String, Integer> cacheMatchResults = discovery.directory().isEmpty() ? Map.of()
-                : getCacheMatchResults(balanceContext, roleType, discovery);
+        Map<String, ? extends Number> cacheMatchResults = discovery.directory().isEmpty() ? Map.of()
+                : getCacheMatchResults(balanceContext, roleType, group, discovery);
         if (discovery.candidates().isEmpty()) {
             return blockedWithDiagnostics(Response.error(roleType.getErrorType()),
                     new PlacementKey(roleType, group), 0, Map.of());
@@ -361,7 +363,7 @@ public class CostBasedPrefillStrategy {
     private PrefillCandidateSet evaluateCandidates(
             EndpointDiscovery discovery,
             BalanceContext balanceContext,
-            Map<String, Integer> cacheMatchResults,
+            Map<String, ? extends Number> cacheMatchResults,
             Map<String, Integer> rejections) {
         Request request = balanceContext.getRequest();
         int eligibleSize = discovery.candidates().size();
@@ -455,10 +457,14 @@ public class CostBasedPrefillStrategy {
         return new EndpointDiscovery(directory, matching);
     }
 
-    private Map<String, Integer> getCacheMatchResults(
+    private Map<String, ? extends Number> getCacheMatchResults(
             BalanceContext balanceContext,
             RoleType roleType,
+            String group,
             EndpointDiscovery discovery) {
+        if (kvcmCache != null && kvcmCache.enabled()) {
+            return kvcmCache.match(balanceContext, roleType, group, discovery.candidates());
+        }
         List<Long> blockCacheKeys = balanceContext.getRequest().getBlockCacheKeys();
         return cacheAwareService.findMatchingEngines(
                 blockCacheKeys, roleType, discovery.addresses());
@@ -474,7 +480,7 @@ public class CostBasedPrefillStrategy {
     private CacheTokenMatch calculateCacheMatch(
             PrefillEndpoint ep,
             String endpointAddress,
-            Map<String, Integer> cacheMatchResults,
+            Map<String, ? extends Number> cacheMatchResults,
             Request request) {
         if (cacheMatchResults == null || cacheMatchResults.isEmpty() || request == null) {
             return CacheTokenMatch.NONE;
@@ -483,13 +489,16 @@ public class CostBasedPrefillStrategy {
         if (seqLen <= 0L) {
             return CacheTokenMatch.NONE;
         }
-        Integer prefixMatchLength = cacheMatchResults.get(endpointAddress);
-        if (prefixMatchLength == null || prefixMatchLength <= 0) {
+        Number prefixMatchLength = cacheMatchResults.get(endpointAddress);
+        if (prefixMatchLength == null || prefixMatchLength.doubleValue() <= 0) {
             return CacheTokenMatch.NONE;
         }
         long blockSize = request.getCacheKeyBlockSize();
         WorkerStatus status = ep.getStatus();
         CacheStatus cacheStatus = status == null ? null : status.getCacheStatus();
+        if (blockSize <= 0L && status != null) {
+            blockSize = status.getBlockSize();
+        }
         if (blockSize <= 0L && cacheStatus != null) {
             blockSize = cacheStatus.getBlockSize();
         }
@@ -497,11 +506,14 @@ public class CostBasedPrefillStrategy {
             return CacheTokenMatch.NONE;
         }
         long rawHit;
-        try {
-            rawHit = Math.multiplyExact(
-                    blockSize, prefixMatchLength.longValue());
-        } catch (ArithmeticException overflow) {
-            rawHit = seqLen;
+        if (prefixMatchLength instanceof Integer localBlocks) {
+            try {
+                rawHit = Math.multiplyExact(blockSize, localBlocks.longValue());
+            } catch (ArithmeticException overflow) {
+                rawHit = seqLen;
+            }
+        } else {
+            rawHit = (long) (blockSize * prefixMatchLength.doubleValue());
         }
         long routingHit = Math.min(seqLen, Math.max(0L, rawHit));
         long effectiveHit = rawHit >= seqLen
@@ -550,7 +562,7 @@ public class CostBasedPrefillStrategy {
     private SelectedRole buildSelectedRole(
             PrefillEndpoint ep,
             RoleType roleType,
-            long requestId,
+            String requestId,
             long projectedTtftMs,
             long selectedPrefillMs,
             long bestCacheHit,
@@ -576,6 +588,9 @@ public class CostBasedPrefillStrategy {
             result.setGroup(topology.group());
             result.setServerIp(topology.ip());
             result.setHttpPort(topology.port());
+            if (topology.multiEngineNum() > 1) {
+                result.setEngineIndex(topology.engineIndex());
+            }
             result.setGrpcPort(CommonUtils.toGrpcPort(topology.port()));
             result.setDpRank(status.dpRank());
             result.setDebugInfo(debugInfo);

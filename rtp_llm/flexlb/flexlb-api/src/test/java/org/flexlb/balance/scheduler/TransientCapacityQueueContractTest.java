@@ -105,7 +105,7 @@ class TransientCapacityQueueContractTest {
                 awaitCapacityWaiters(fixture.runtime.scheduler(), 1);
                 assertFalse(b.isDone(), "lower priority must not bypass A");
                 assertEquals(0, d2.routingView().totalLoad());
-                fixture.runtime.scheduler().cancelRequest(996_001L, 0L, CancelReason.CLIENT_CANCELLED);
+                fixture.runtime.scheduler().cancelRequest("996001", 0L, CancelReason.CLIENT_CANCELLED);
                 assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
                 assertTrue(b.get(2, TimeUnit.SECONDS).isSuccess());
                 return;
@@ -167,8 +167,8 @@ class TransientCapacityQueueContractTest {
             assertEquals(List.of(999_003L), fixture.submission.requestIds());
             assertFalse(a.isDone());
             assertFalse(b.isDone());
-            fixture.runtime.scheduler().cancelRequest(999_002L, 0L, CancelReason.CLIENT_CANCELLED);
-            fixture.runtime.scheduler().cancelRequest(999_001L, 0L, CancelReason.CLIENT_CANCELLED);
+            fixture.runtime.scheduler().cancelRequest("999002", 0L, CancelReason.CLIENT_CANCELLED);
+            fixture.runtime.scheduler().cancelRequest("999001", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
             assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
@@ -224,7 +224,7 @@ class TransientCapacityQueueContractTest {
                 return;
             }
             if (recovery.equals("cancel_waiter")) {
-                fixture.runtime.scheduler().cancelRequest(993_102L, 0L, CancelReason.CLIENT_CANCELLED);
+                fixture.runtime.scheduler().cancelRequest("993102", 0L, CancelReason.CLIENT_CANCELLED);
                 assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
                 assertEquals(0, d2.resourceSnapshot().reserved().size());
             }
@@ -268,7 +268,7 @@ class TransientCapacityQueueContractTest {
                     fixture.prefillEndpoint.captureRouteProjectionInputs(),
                     "Decode heartbeats cannot invalidate a shared Prefill capacity wait");
             assertFalse(b.isDone());
-            fixture.runtime.scheduler().cancelRequest(999_102L, 0L, CancelReason.CLIENT_CANCELLED);
+            fixture.runtime.scheduler().cancelRequest("999102", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
         }
     }
@@ -329,7 +329,7 @@ class TransientCapacityQueueContractTest {
                 assertFalse(fixture.submission.awaitCommands(1, 100, TimeUnit.MILLISECONDS));
                 assertFalse(c.isDone(), "C must not pass a higher-priority intermediate blocker");
                 if (cancelMiddle) {
-                    fixture.runtime.scheduler().cancelRequest(997_002L, 0L, CancelReason.CLIENT_CANCELLED);
+                    fixture.runtime.scheduler().cancelRequest("997002", 0L, CancelReason.CLIENT_CANCELLED);
                     assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
                 } else {
                     fixture.runtime.applyStatus(d2.getStatus(), statusResponse(RoleType.DECODE, 3L, false));
@@ -340,7 +340,7 @@ class TransientCapacityQueueContractTest {
             assertFalse(a.isDone());
             if (middlePriority == 50) {
                 assertFalse(b.isDone());
-                fixture.runtime.scheduler().cancelRequest(997_002L, 0L, CancelReason.CLIENT_CANCELLED);
+                fixture.runtime.scheduler().cancelRequest("997002", 0L, CancelReason.CLIENT_CANCELLED);
                 assertFalse(b.get(2, TimeUnit.SECONDS).isSuccess());
             }
             fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 3L, false));
@@ -376,24 +376,24 @@ class TransientCapacityQueueContractTest {
         try (Fixture fixture = new Fixture(null, config)) {
             var low = fixture.runtime.scheduler().submit(fixture.context(990_001L, 20));
             awaitCondition(() -> fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
-            var oldReservation = fixture.decodeEndpoint.reservationHandle(990_001L);
+            var oldReservation = fixture.decodeEndpoint.reservationHandle("990001");
             var high = fixture.runtime.scheduler().submit(fixture.context(990_002L, 80));
-            awaitCondition(() -> fixture.decodeEndpoint.reservationHandle(990_002L) != null
-                    && fixture.decodeEndpoint.reservationHandle(990_001L) == null, 2_000L);
+            awaitCondition(() -> fixture.decodeEndpoint.reservationHandle("990002") != null
+                    && fixture.decodeEndpoint.reservationHandle("990001") == null, 2_000L);
             awaitCapacityWaiters(fixture.runtime.scheduler(), 1);
             assertFalse(low.isDone(), "local preemption must not return NO_AVAILABLE_WORKER");
             assertFalse(high.isDone());
             assertEquals(1, fixture.prefillEndpoint.queuedRequestCount());
             assertEquals(1, fixture.decodeEndpoint.routingView().totalLoad());
-            fixture.runtime.scheduler().cancelRequest(990_002L, 0L, CancelReason.CLIENT_CANCELLED);
+            fixture.runtime.scheduler().cancelRequest("990002", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(high.get(2, TimeUnit.SECONDS).isSuccess());
-            awaitCondition(() -> fixture.decodeEndpoint.reservationHandle(990_001L) != null
+            awaitCondition(() -> fixture.decodeEndpoint.reservationHandle("990001") != null
                     && fixture.prefillEndpoint.queuedRequestCount() == 1, 2_000L);
             assertFalse(low.isDone());
-            assertTrue(fixture.decodeEndpoint.reservationHandle(990_001L).reservationToken()
+            assertTrue(fixture.decodeEndpoint.reservationHandle("990001").reservationToken()
                     != oldReservation.reservationToken());
             assertEquals(List.of(), fixture.submission.requestIds(), "neither queued route was sent to the engine");
-            fixture.runtime.scheduler().cancelRequest(990_001L, 0L, CancelReason.CLIENT_CANCELLED);
+            fixture.runtime.scheduler().cancelRequest("990001", 0L, CancelReason.CLIENT_CANCELLED);
             assertFalse(low.get(2, TimeUnit.SECONDS).isSuccess());
             assertEquals(0, fixture.decodeEndpoint.routingView().totalLoad());
             assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
@@ -439,7 +439,7 @@ class TransientCapacityQueueContractTest {
             assertEquals(List.of(), fixture.submission.requestIds());
 
             if (cancel) {
-                fixture.runtime.scheduler().cancelRequest(994_001L, 0L, CancelReason.CLIENT_CANCELLED);
+                fixture.runtime.scheduler().cancelRequest("994001", 0L, CancelReason.CLIENT_CANCELLED);
                 assertFalse(response.get(2, TimeUnit.SECONDS).isSuccess());
                 assertEquals(0, fixture.prefillEndpoint.queuedRequestCount());
                 assertEquals(0, fixture.decodeEndpoint.resourceSnapshot().reserved().size());
@@ -536,7 +536,7 @@ class TransientCapacityQueueContractTest {
                 eContext.getRequest().setBlockCacheKeys(List.of(2L));
                 var e = fixture.runtime.scheduler().submit(eContext);
                 awaitCapacityWaiters(fixture.runtime.scheduler(), 2);
-                fixture.runtime.scheduler().cancelRequest(995_003L, 0L, CancelReason.CLIENT_CANCELLED);
+                fixture.runtime.scheduler().cancelRequest("995003", 0L, CancelReason.CLIENT_CANCELLED);
                 assertFalse(c.get(2, TimeUnit.SECONDS).isSuccess());
                 Response response = e.get(2, TimeUnit.SECONDS);
                 assertTrue(response.isSuccess());
@@ -559,7 +559,7 @@ class TransientCapacityQueueContractTest {
                 assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
             } else if (recovery.equals("cancel_waiter") || recovery.equals("expire_waiter")) {
                 if (recovery.equals("cancel_waiter")) {
-                    fixture.runtime.scheduler().cancelRequest(995_002L, 0L, CancelReason.CLIENT_CANCELLED);
+                    fixture.runtime.scheduler().cancelRequest("995002", 0L, CancelReason.CLIENT_CANCELLED);
                 }
                 assertFalse(b.get(3, TimeUnit.SECONDS).isSuccess());
                 fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 3L, false));
@@ -574,7 +574,7 @@ class TransientCapacityQueueContractTest {
                             .thenReturn(Map.of(Fixture.PREFILL_ADDRESS, 1, "127.0.0.2:18080", 9));
                 }
                 if (cancelHead) {
-                    fixture.runtime.scheduler().cancelRequest(995_001L, 0L, CancelReason.CLIENT_CANCELLED);
+                    fixture.runtime.scheduler().cancelRequest("995001", 0L, CancelReason.CLIENT_CANCELLED);
                     assertFalse(a.get(2, TimeUnit.SECONDS).isSuccess());
                 } else {
                     fixture.runtime.applyStatus(fixture.decodeStatus, statusResponse(RoleType.DECODE, 3L, false));
@@ -633,7 +633,7 @@ class TransientCapacityQueueContractTest {
             DecodeEndpoint.ReservationHandle settled;
             try (WorkerEndpoint.GenerationPin pin =
                          fixture.decodeEndpoint.tryPinGeneration()) {
-                settled = fixture.decodeEndpoint.reserve(pin, requestId, 128L, 136L, 50);
+                settled = fixture.decodeEndpoint.reserve(pin, String.valueOf(requestId), 128L, 136L, 50);
             }
             assertTrue(fixture.decodeEndpoint.release(settled, DecodeEndpoint.ReleaseReason.COUNTERPART_FINISHED).released());
             assertEquals(0, fixture.totalDecodeReservations());
@@ -807,13 +807,13 @@ class TransientCapacityQueueContractTest {
         for (int index = 0; index < contexts.size(); index++) {
             BalanceContext context = contexts.get(index);
             assertSame(futures.get(index),
-                    fixture.runtime.requestFuture(context.getRequestId()),
+                    fixture.runtime.requestFuture(Long.parseLong(context.getRequestId())),
                     "waiting must retain the canonical future");
             // A bounded planner frontier may not have observed every suffix
             // yet. Any request that was observed must retain its original
             // context and absolute deadline across exact-capacity retries.
             BalanceContext observed =
-                    fixture.metrics.context(context.getRequestId());
+                    fixture.metrics.context(Long.parseLong(context.getRequestId()));
             if (observed != null) {
                 assertSame(context, observed,
                         "placement retry replaced the BalanceContext");
@@ -821,7 +821,7 @@ class TransientCapacityQueueContractTest {
                         context.schedulingMetadata().expiresAtMs(),
                         "placement retry changed the absolute deadline");
                 assertEquals(absoluteDeadline,
-                        fixture.metrics.deadline(context.getRequestId()),
+                        fixture.metrics.deadline(Long.parseLong(context.getRequestId())),
                         "placement observed a different absolute deadline");
             }
         }
@@ -1613,7 +1613,7 @@ class TransientCapacityQueueContractTest {
         private BalanceContext context(
                 long requestId, int priority, long sequenceLength) {
             Request request = new Request();
-            request.setRequestId(requestId);
+            request.setRequestId(String.valueOf(requestId));
             request.setSeqLen(sequenceLength);
             request.setMaxNewTokens(8);
             request.setPriority(priority);
@@ -1696,7 +1696,7 @@ class TransientCapacityQueueContractTest {
                 new CopyOnWriteArrayList<>();
 
         private long placementStarted(BalanceContext context) {
-            long requestId = context.getRequestId();
+            long requestId = Long.parseLong(context.getRequestId());
             totalAttempts.incrementAndGet();
             placementRequestIds.add(requestId);
             attemptsByRequest.computeIfAbsent(
@@ -2007,7 +2007,7 @@ class TransientCapacityQueueContractTest {
                             submitted = true;
                             delivery.run((exactItems, batchId, predictedMs, decisionReason, observer) -> {
                                 for (ScheduledRequest item : exactItems) {
-                                    batchIds.put(item.requestId(), batchId);
+                                    batchIds.put(Long.parseLong(item.requestId()), batchId);
                                 }
                                 submittedItems.add(List.copyOf(exactItems));
                                 commandSignals.release();
@@ -2032,6 +2032,7 @@ class TransientCapacityQueueContractTest {
             return submittedItems.stream()
                     .flatMap(List::stream)
                     .map(ScheduledRequest::requestId)
+                    .map(Long::parseLong)
                     .toList();
         }
 

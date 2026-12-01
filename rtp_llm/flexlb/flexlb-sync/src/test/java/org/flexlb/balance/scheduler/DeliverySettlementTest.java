@@ -100,7 +100,7 @@ class DeliverySettlementTest {
                 RoleType.DECODE, null, "127.0.0.1", 8080, 8081, null), new EndpointEventProjector(registry, mock(StatusFailureReporter.class))));
         DecodeEndpoint.ReservationHandle reservation;
         try (var pin = decode.tryPinGeneration()) {
-            reservation = decode.reserveUnqueued(pin, 2L, 1L, 1L, 50);
+            reservation = decode.reserveUnqueued(pin, "2", 1L, 1L, 50);
         }
         assertNotNull(reservation);
         Member member = member(2L, 12L, decode, reservation);
@@ -133,7 +133,7 @@ class DeliverySettlementTest {
         try {
             DecodeEndpoint.ReservationHandle reservation;
             try (var pin = decode.tryPinGeneration()) {
-                reservation = decode.reserveUnqueued(pin, 4L, 1L, 1L, 50);
+                reservation = decode.reserveUnqueued(pin, "4", 1L, 1L, 50);
             }
             assertNotNull(reservation);
             FailedInputReferences input = rejectInputAwaitingDecode(
@@ -185,7 +185,7 @@ class DeliverySettlementTest {
         var item = new ScheduledRequest(context, future, new Response(), null, null,
                 prefill, decode, reservation, System.currentTimeMillis());
         RequestLifecycleTestSupport.bindRoute(registry, new RequestLifecycleTestSupport.Registered(item, future));
-        RequestSlot slot = registry.requestSlot(4L);
+        RequestSlot slot = registry.requestSlot("4");
         // Use the Slot's real claim boundary: a mocked BatchTransaction stores its
         // ScheduledRequest argument in Mockito's stubbing/invocation bookkeeping.
         RequestSlot.DeliveryClaim claim = slot.claimDelivery(item, DeliveryClaimKind.BATCH_ENQUEUE, 14L, () -> true);
@@ -726,7 +726,7 @@ class DeliverySettlementTest {
     }
 
     private Member member(long id, long batchId) {
-        return member(id, batchId, mock(DecodeEndpoint.class), new DecodeEndpoint.ReservationHandle(1L, id, id));
+        return member(id, batchId, mock(DecodeEndpoint.class), new DecodeEndpoint.ReservationHandle(1L, String.valueOf(id), id));
     }
 
     private Member member(long id, long batchId, DecodeEndpoint decode, DecodeEndpoint.ReservationHandle reservation) {
@@ -737,7 +737,7 @@ class DeliverySettlementTest {
         RequestLifecycleTestSupport.bindRoute(registry, new RequestLifecycleTestSupport.Registered(item, future));
         var claim = RequestLifecycleTestSupport.claimBatch(registry, item, batchId, () -> true);
         assertNotNull(claim);
-        return new Member(item, registry.requestSlot(id), claim);
+        return new Member(item, registry.requestSlot(String.valueOf(id)), claim);
     }
 
     private void reject(Member member) {

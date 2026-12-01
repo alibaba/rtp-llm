@@ -197,7 +197,7 @@ public class DecodeSelector {
     private SelectedRole buildSelectedRole(
             DecodeRoutingView selected,
             WorkerEndpoint.GenerationPin selectedPin,
-            long requestId) {
+            String requestId) {
         try {
             if (selectedPin.generationId() != selected.generationId()
                     || !(selectedPin.endpoint() instanceof DecodeEndpoint)) {
@@ -212,6 +212,9 @@ public class DecodeSelector {
             result.setRole(RoleType.DECODE);
             result.setServerIp(topology.ip());
             result.setHttpPort(topology.port());
+            if (topology.multiEngineNum() > 1) {
+                result.setEngineIndex(topology.engineIndex());
+            }
             result.setGrpcPort(CommonUtils.toGrpcPort(topology.port()));
             result.setDpRank(status.dpRank());
             result.setGroup(topology.group());

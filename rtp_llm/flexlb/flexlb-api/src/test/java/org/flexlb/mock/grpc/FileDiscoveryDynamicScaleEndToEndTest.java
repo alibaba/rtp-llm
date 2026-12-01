@@ -341,7 +341,7 @@ class FileDiscoveryDynamicScaleEndToEndTest extends FlexLBMockTestBase {
             // later marks queued; without it admission would hit NOT_QUEUED ->
             // OwnershipLost and the request would never complete.
             return admittedRoute(ctx,
-                    routeResponse(ctx.getRequestId(), ip, httpPort, httpPort + 1));
+                    routeResponse(Long.parseLong(ctx.getRequestId()), ip, httpPort, httpPort + 1));
         });
         return roundRobin;
     }
@@ -366,7 +366,7 @@ class FileDiscoveryDynamicScaleEndToEndTest extends FlexLBMockTestBase {
         status.setGrpcPort(grpcPort);
         status.setDpRank(0);
         status.setGroup("test-group");
-        status.setRequestId(requestId);
+        status.setRequestId(String.valueOf(requestId));
         return status;
     }
 

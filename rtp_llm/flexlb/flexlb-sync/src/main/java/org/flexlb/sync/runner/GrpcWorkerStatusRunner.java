@@ -1,5 +1,7 @@
 package org.flexlb.sync.runner;
 
+import com.google.protobuf.Int64Value;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.flexlb.balance.endpoint.EndpointRegistry;
 import org.flexlb.balance.endpoint.WorkerEndpoint;
 import org.flexlb.cache.service.CacheAwareService;
@@ -55,9 +57,8 @@ public class GrpcWorkerStatusRunner implements Runnable {
                                   CacheAwareService cacheAwareService,
                                   Executor callbackExecutor) {
         this.ipPort = ipPort;
-        String[] split = ipPort.split(":");
-        this.ip = split[0];
-        this.grpcPort = CommonUtils.toGrpcPort(Integer.parseInt(split[1]));
+        this.ip = workerStatus.getIp();
+        this.grpcPort = workerStatus.topologySnapshot().workerStatusPort();
         this.modelName = modelName;
         this.workerStatus = workerStatus;
         this.pollLease = Objects.requireNonNull(pollLease, "pollLease");
@@ -107,8 +108,7 @@ public class GrpcWorkerStatusRunner implements Runnable {
                         workerStatus.recordStatusRpcResult(pollLease, valid, alive, null);
                         if (valid && roleType == RoleType.VIT) {
                             workerStatus.recordVitLoad(pollLease,
-                                    alive && response.hasMmInflightInputs()
-                                            ? response.getMmInflightInputs().getValue() : null);
+                                    alive ? vitLoad(response) : null);
                         }
                     }
                     if (cause != null) {
@@ -194,6 +194,23 @@ public class GrpcWorkerStatusRunner implements Runnable {
             // Conversion will classify malformed metadata as a local failure.
             // Never let this scalar probe turn RPC=OK into a transport failure.
             return false;
+        }
+    }
+
+    private static Long vitLoad(EngineRpcService.WorkerStatusPB response) {
+        if (response.hasMmInflightInputs()) {
+            return response.getMmInflightInputs().getValue();
+        }
+        var oldLoads = response.getUnknownFields()
+                .getField(EngineRpcService.LegacyVitLoadPB.WRAPPED_LOAD_FIELD_NUMBER)
+                .getLengthDelimitedList();
+        if (oldLoads.size() != 1) {
+            return null;
+        }
+        try {
+            return Int64Value.parseFrom(oldLoads.get(0)).getValue();
+        } catch (InvalidProtocolBufferException malformed) {
+            return null;
         }
     }
 

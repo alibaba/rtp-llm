@@ -1,6 +1,7 @@
 package org.flexlb.util;
 
 import java.util.Comparator;
+import org.flexlb.dao.loadbalance.RequestIdOrder;
 
 /**
  * Single source of truth for priority-based queue ordering across all
@@ -49,14 +50,14 @@ public final class PriorityOrdering {
      */
     public static int compareWithRequestId(int leftPriority,
                                            long leftEnqueueSeq,
-                                           long leftRequestId,
+                                           String leftRequestId,
                                            int rightPriority,
                                            long rightEnqueueSeq,
-                                           long rightRequestId) {
+                                           String rightRequestId) {
         int strictOrder = compare(leftPriority, leftEnqueueSeq,
                 rightPriority, rightEnqueueSeq);
         return strictOrder != 0
-                ? strictOrder : Long.compare(leftRequestId, rightRequestId);
+                ? strictOrder : RequestIdOrder.INSTANCE.compare(leftRequestId, rightRequestId);
     }
 
     /**

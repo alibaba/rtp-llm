@@ -164,7 +164,7 @@ class WorkerBatcherRequestCapacityTest {
             assertEquals(64, admitted.size(), "waiting requests do not consume dispatch slots");
             assertEquals(64L, fixture.endpoint.observedRequestCount());
             ScheduledRequest first = admitted.getFirst();
-            assertFalse(fixture.endpoint.removeQueued(item(config, fixture.endpoint, first.requestId()), "stale identity"));
+            assertFalse(fixture.endpoint.removeQueued(item(config, fixture.endpoint, Long.parseLong(first.requestId())), "stale identity"));
             assertTrue(fixture.endpoint.canAcceptRequest());
             assertTrue(fixture.endpoint.removeQueued(first, "cancel exact queued request"));
             assertTrue(EndpointTestSupport.offer(fixture.endpoint, item(config, fixture.endpoint, 71L)));
@@ -257,7 +257,7 @@ class WorkerBatcherRequestCapacityTest {
 
     private static ScheduledRequest item(FlexlbConfig config, PrefillEndpoint endpoint, long requestId, int priority) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(100L);
         BalanceContext context = new BalanceContext(config);
         context.setRequest(request);

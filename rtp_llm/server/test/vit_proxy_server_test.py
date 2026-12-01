@@ -490,6 +490,43 @@ class VitProxyRpcServerStatusTest(TestCase):
             server._aggregate_worker_status(first).HasField("mm_inflight_inputs")
         )
 
+    def test_legacy_child_load_is_aggregated_without_leaking_its_old_tag(self):
+        # Legacy wrappers use wire type 2 at tag 23. The mainline block size
+        # uses wire type 0 at the same tag and must survive aggregation.
+        for payload, expected_sum in (
+            ("ba01020805", 12),
+            ("ba0100", 7),
+            ("ba0101ff", None),
+            ("ba0100ba01020805", None),
+            ("", None),
+            ("ba01020805e20100", 7),  # current field wins, even when zero
+        ):
+            with self.subTest(payload=payload):
+                first = WorkerStatusPB(
+                    role="VIT", alive=True, status_version=1, block_size=128
+                )
+                # The proxy must also preserve unrelated unknown field 100.
+                first.MergeFromString(bytes.fromhex(payload + "a00601"))
+                second = WorkerStatusPB(role="VIT", alive=True, status_version=1)
+                second.mm_inflight_inputs.value = 7
+                server = self._make_server(
+                    {
+                        "a": self._make_status_stub(first),
+                        "b": self._make_status_stub(second),
+                    }
+                )
+                with server._status_probes_lock:
+                    first = server._remember_worker_status_locked("a", first, False)
+                    server._remember_worker_status_locked("b", second, False)
+                result = server._aggregate_worker_status(first)
+                expected = WorkerStatusPB(
+                    role="VIT", alive=True, status_version=1, block_size=128
+                )
+                expected.MergeFromString(bytes.fromhex("a00601"))
+                if expected_sum is not None:
+                    expected.mm_inflight_inputs.value = expected_sum
+                self.assertEqual(result, expected)
+
     def test_transient_deadline_keeps_recent_health_but_not_stale_load(self):
         status = WorkerStatusPB(role="VIT", alive=True, status_version=1)
         status.mm_inflight_inputs.value = 5

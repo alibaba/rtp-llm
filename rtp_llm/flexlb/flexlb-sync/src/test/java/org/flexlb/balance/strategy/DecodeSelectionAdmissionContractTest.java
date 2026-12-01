@@ -65,9 +65,9 @@ class DecodeSelectionAdmissionContractTest {
                                 request.capacity());
                         assertNotNull(reservation, "the selected endpoint must pass the same placement gate");
                         try {
-                            assertEquals(requestId, reservation.requestId());
-                            assertTrue(endpoint.resourceSnapshot().isQueued(requestId));
-                            var reserved = endpoint.resourceSnapshot().reserved().get(requestId);
+                            assertEquals(String.valueOf(requestId), reservation.requestId());
+                            assertTrue(endpoint.resourceSnapshot().isQueued(String.valueOf(requestId)));
+                            var reserved = endpoint.resourceSnapshot().reserved().get(String.valueOf(requestId));
                             assertEquals(70, reserved.priority());
                             assertEquals(PROMPT_TOKENS, reserved.kvTokens());
                             assertEquals(EXPECTED_TOKENS, reserved.expectedKvTokens());
@@ -157,8 +157,8 @@ class DecodeSelectionAdmissionContractTest {
             long expectedKv = dimension == CapacityDimension.EXPECTED_KV ? 400L : 0L;
             try (WorkerEndpoint.GenerationPin pin = queued.tryPinGeneration()) {
                 assertNotNull(pin);
-                assertNotNull(queued.reserve(pin, 1L, 0L, expectedKv, 50));
-                assertNotNull(queued.reserve(pin, 2L, 0L, expectedKv, 50));
+                assertNotNull(queued.reserve(pin, "1", 0L, expectedKv, 50));
+                assertNotNull(queued.reserve(pin, "2", 0L, expectedKv, 50));
             }
         }
 
@@ -170,7 +170,7 @@ class DecodeSelectionAdmissionContractTest {
 
         private DecodeBinding request(long requestId) {
             Request request = new Request();
-            request.setRequestId(requestId);
+            request.setRequestId(String.valueOf(requestId));
             request.setSeqLen(100L);
             request.setMaxNewTokens(200);
             request.setPriority(70);
@@ -190,8 +190,8 @@ class DecodeSelectionAdmissionContractTest {
                 DecodeEndpoint.CapacityUsage queuedUsage, DecodeEndpoint.CapacityUsage freeUsage) {
             assertEquals(queuedUsage, queued.routingView().placementUsage());
             assertEquals(freeUsage, free.routingView().placementUsage());
-            assertFalse(queued.resourceSnapshot().isQueued(requestId));
-            assertFalse(free.resourceSnapshot().isQueued(requestId));
+            assertFalse(queued.resourceSnapshot().isQueued(String.valueOf(requestId)));
+            assertFalse(free.resourceSnapshot().isQueued(String.valueOf(requestId)));
         }
 
         @Override

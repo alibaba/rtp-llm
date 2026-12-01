@@ -92,7 +92,7 @@ public final class RoleTypeProtoConverter {
             case DECODE -> RoleType.DECODE;
             case VIT -> RoleType.VIT;
             case FRONTEND -> RoleType.FRONTEND;
-            case UNRECOGNIZED -> throw new IllegalArgumentException("unknown legacy RoleAddrPB role: " + role);
+            case ENCODER, UNRECOGNIZED -> throw new IllegalArgumentException("unknown legacy RoleAddrPB role: " + role);
         };
     }
 }

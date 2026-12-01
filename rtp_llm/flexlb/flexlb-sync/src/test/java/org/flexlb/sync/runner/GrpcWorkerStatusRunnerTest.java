@@ -67,16 +67,17 @@ class GrpcWorkerStatusRunnerTest {
 
     @Test
     void vitLoadWireContractMatchesPythonFixture() throws Exception {
-        // Shared with vit_rpc_control_test: field 23, Int64Value(7).
-        byte[] wire = java.util.HexFormat.of().parseHex("ba01020807");
+        // Shared with vit_rpc_control_test: block_size=128 at 23, Int64Value(7) at 28.
+        byte[] wire = java.util.HexFormat.of().parseHex("b8018001e201020807");
         var response = EngineRpcService.WorkerStatusPB.parseFrom(wire);
+        assertEquals(128L, response.getBlockSize());
         assertTrue(response.hasMmInflightInputs());
         assertEquals(7L, response.getMmInflightInputs().getValue());
         org.junit.jupiter.api.Assertions.assertArrayEquals(wire, response.toByteArray());
     }
 
     @Test
-    void vitLoadUpdatesAtTheSameStatusVersionAndPreservesUnknownVersusZero() {
+    void vitLoadUpdatesAtTheSameStatusVersionAndPreservesUnknownVersusZero() throws Exception {
         ConfigService config = mock(ConfigService.class);
         when(config.loadBalanceConfig()).thenReturn(org.flexlb.balance.scheduler.SchedulingTestConfig.newConfig());
         EndpointRegistry registry = RunnerTestSupport.endpointRegistry(config);
@@ -111,6 +112,22 @@ class GrpcWorkerStatusRunnerTest {
                             .setMmInflightInputs(com.google.protobuf.Int64Value.of(-1L)).build()));
             poll(status, directory, grpc, Runnable::run, 5L);
             assertNull(status.vitLoad(), "invalid load must not win least-load routing");
+            var hex = java.util.HexFormat.of();
+            record Sample(String wire, Long expectedLoad) {}
+            long cycle = 6L;
+            for (var sample : java.util.List.of(
+                    new Sample("b8018001", null),        // main block size alone
+                    new Sample("ba0100", 0L),            // legacy wrapper with an explicit zero
+                    new Sample("ba01020807", 7L),        // legacy worker or proxy
+                    new Sample("ba0101ff", null),        // malformed legacy wrapper
+                    new Sample("ba01020807e20100", 0L))) {
+                var message = response.clone().clearMmInflightInputs().mergeFrom(hex.parseHex(sample.wire())).build();
+                when(grpc.getWorkerStatusAsync(anyString(), anyInt(), anyLong(), anyLong(), any()))
+                        .thenReturn(CompletableFuture.completedFuture(message));
+                poll(status, directory, grpc, Runnable::run, cycle++);
+                var load = status.vitLoad();
+                assertEquals(sample.expectedLoad(), load == null ? null : Long.valueOf(load.inflightInputs()));
+            }
         } finally {
             registry.close();
         }
@@ -527,7 +544,7 @@ class GrpcWorkerStatusRunnerTest {
             DecodeEndpoint.ReservationHandle reservation = null;
             if (endpoint instanceof DecodeEndpoint decode) {
                 try (var pin = decode.tryPinSchedulingGeneration()) {
-                    reservation = decode.reserve(pin, 42L, 1L, 1L, 40);
+                    reservation = decode.reserve(pin, "42", 1L, 1L, 40);
                 }
             }
             when(grpc.getWorkerStatusAsync(anyString(), anyInt(), anyLong(), anyLong(), any()))
@@ -548,7 +565,7 @@ class GrpcWorkerStatusRunnerTest {
                 } else {
                     var decode = (DecodeEndpoint) endpoint;
                     var capacity = new DecodeEndpoint.AdmissionCapacity(0L, 100L);
-                    assertTrue(decode.shouldRetryDispatch(42L, capacity));
+                    assertTrue(decode.shouldRetryDispatch("42", capacity));
                     decode.release(reservation, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
                 }
                 return;
@@ -563,10 +580,10 @@ class GrpcWorkerStatusRunnerTest {
                 DecodeEndpoint.AdmissionCapacity capacity = new DecodeEndpoint.AdmissionCapacity(0L, 100L);
                 assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.CAPACITY_FULL,
                         decode.acquireDispatchPermit(reservation, capacity).status());
-                assertFalse(decode.shouldRetryDispatch(42L, capacity),
+                assertFalse(decode.shouldRetryDispatch("42", capacity),
                         "free Decode capacity cannot trigger retry for an unavailable worker");
                 decode.release(reservation, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
-                assertTrue(decode.shouldRetryDispatch(42L, capacity),
+                assertTrue(decode.shouldRetryDispatch("42", capacity),
                         "lost ownership must still wake a waiter for an unavailable worker");
             }
         } finally {
@@ -1190,7 +1207,7 @@ class GrpcWorkerStatusRunnerTest {
         verify(endpoint).observeStatusHeartbeat(
                 org.mockito.Mockito.eq(status), observation.capture());
         assertTrue(observation.getValue().runningTasks().values().stream()
-                .anyMatch(active -> active.requestId() == 123L));
+                .anyMatch(active -> active.requestId().equals("123")));
         assertTrue(projected.get());
         WorkerStatus.PollLease nextPoll = status.tryBeginStatusPoll(1L);
         assertNotNull(nextPoll, "the asynchronous owner must close the exact poll lease");

@@ -121,7 +121,7 @@ public final class RequestSlot {
     private final GlobalQueueCoordinator globalQueue;
     /** Used while active to capture PV evidence; released with the terminal record. */
     private BalanceContext context;
-    private final long requestId;
+    private final String requestId;
     private final long createdAtMs;
     private final RequestFuture future;
     private RequestState.Phase state = RequestState.Phase.QUEUED;
@@ -221,7 +221,7 @@ public final class RequestSlot {
 
     // ── 请求身份与状态：只读查询、生命周期条件和状态提交 ──
 
-    long requestId() {
+    String requestId() {
         return requestId;
     }
 
@@ -472,7 +472,7 @@ public final class RequestSlot {
                 || !isOpen()
                 || item != null
                 || admissionHandle == null
-                || candidate.requestId() != requestId
+                || !Objects.equals(candidate.requestId(), requestId)
                 || candidate.future() != future) {
             return false;
         }
@@ -1550,7 +1550,7 @@ public final class RequestSlot {
 
     private PreemptionRegistration exactPreemptionLocked(
             PreemptionRegistration claim) {
-        if (claim == null || claim.requestId() != requestId
+        if (claim == null || !Objects.equals(claim.requestId(), requestId)
                 || preemption != claim) {
             return null;
         }

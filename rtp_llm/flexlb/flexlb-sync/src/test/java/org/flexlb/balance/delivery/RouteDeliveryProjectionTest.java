@@ -33,7 +33,7 @@ class RouteDeliveryProjectionTest {
 
     private static GroupPlanner.Item item(long id, long seqLen) {
         return new GroupPlanner.Item(
-                id, 0, id, 1000L, 1_000_000L, seqLen, 0L);
+                String.valueOf(id), 0, id, 1000L, 1_000_000L, seqLen, 0L);
     }
 
     private static GroupPlanner.Plan<GroupPlanner.Item> plan(
@@ -208,8 +208,8 @@ class RouteDeliveryProjectionTest {
 
         @Override
         public long itemDurationMs(GroupPlanner.Item item) {
-            itemCalls.merge(item.requestId(), 1, Integer::sum);
-            if (failingIds.contains(item.requestId())) {
+            itemCalls.merge(Long.parseLong(item.requestId()), 1, Integer::sum);
+            if (failingIds.contains(Long.parseLong(item.requestId()))) {
                 throw new RuntimeException("fail " + item.requestId());
             }
             return item.seqLen(); // deterministic: seqLen as duration

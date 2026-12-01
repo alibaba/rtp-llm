@@ -64,6 +64,7 @@ public final class RoutingConfig {
 
         /** Minimum reusable-prefix percentage required before affinity applies. */
         private double minPrefixHitPercent = 5;
+        private double remoteDiscount = 0.2;
     }
 
     @Getter

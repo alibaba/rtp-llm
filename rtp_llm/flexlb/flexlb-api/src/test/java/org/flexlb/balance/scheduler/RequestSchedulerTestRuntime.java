@@ -118,13 +118,13 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
 
     /** Return the canonical request future retained by the exact test slot. */
     public CompletableFuture<Response> requestFuture(long requestId) {
-        RequestSlot slot = lifecycle.requestSlot(requestId);
+        RequestSlot slot = lifecycle.requestSlot(String.valueOf(requestId));
         return slot == null ? null : slot.future();
     }
 
     /** Return the exact item currently owned by a fixture request slot. */
     public RequestExecution activeItem(long requestId) {
-        RequestSlot slot = lifecycle.requestSlot(requestId);
+        RequestSlot slot = lifecycle.requestSlot(String.valueOf(requestId));
         if (slot == null) {
             return null;
         }

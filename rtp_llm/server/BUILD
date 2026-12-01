@@ -29,6 +29,7 @@ py_library(
         ":vit_rpc_control",
         "//rtp_llm:mm_download_domains",
         "//rtp_llm:oss_download_config",
+        "//rtp_llm:protobuf",
         "//rtp_llm:telemetry",
         "//rtp_llm:warmup",
         "//rtp_llm:vipserver",

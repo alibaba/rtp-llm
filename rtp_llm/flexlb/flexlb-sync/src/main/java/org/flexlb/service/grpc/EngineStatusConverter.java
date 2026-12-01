@@ -1,5 +1,6 @@
 package org.flexlb.service.grpc;
 
+import org.flexlb.engine.grpc.RequestId;
 import org.flexlb.dao.master.CacheStatus;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.master.WorkerStatus.EngineObservation;
@@ -15,6 +16,7 @@ import org.flexlb.cache.primitive.LongKeySet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.flexlb.enums.KvCacheGroupMode;
 
 /**
  * Converter between gRPC protobuf messages and Java objects for engine status
@@ -43,7 +45,13 @@ public class EngineStatusConverter {
                 workerStatusPB.getMaxSeqLen(),
                 workerStatusPB.getMaxBatchTokensSize(),
                 workerStatusPB.getRunningQueryLen(),
-                workerStatusPB.getWaitingQueryLen());
+                workerStatusPB.getWaitingQueryLen(),
+                switch (workerStatusPB.getKvCacheGroupMode()) {
+                    case KV_CACHE_GROUP_MODE_FULL_ATTENTION_ONLY -> KvCacheGroupMode.FULL_ATTENTION_ONLY;
+                    case KV_CACHE_GROUP_MODE_WITH_MAMBA -> KvCacheGroupMode.WITH_MAMBA;
+                    default -> KvCacheGroupMode.UNSPECIFIED;
+                },
+                workerStatusPB.getBlockSize(), workerStatusPB.getCacheMatchRollbackBlocks());
         return owner.bindStatusObservation(
                 engine,
                 workerStatusPB.getAlive(),
@@ -94,7 +102,7 @@ public class EngineStatusConverter {
             String errorMessage = errorCode == 0L
                     ? null : task.getErrorInfo().getErrorMessage();
             TaskObservation observation = new TaskObservation(
-                    task.getRequestId(),
+                    RequestId.parse(task),
                     task.getPrefixLength(),
                     0L,
                     task.getInputLength(),
@@ -115,7 +123,7 @@ public class EngineStatusConverter {
                         case PRIORITY_PREEMPTION_NONE, UNRECOGNIZED ->
                                 PriorityPreemptionProgress.NONE;
                     });
-            tasks.put(String.valueOf(task.getRequestId()), observation);
+            tasks.put(RequestId.parse(task), observation);
         }
         return Map.copyOf(tasks);
     }

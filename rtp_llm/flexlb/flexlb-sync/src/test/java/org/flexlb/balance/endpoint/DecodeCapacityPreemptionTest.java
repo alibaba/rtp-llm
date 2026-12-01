@@ -35,8 +35,8 @@ class DecodeCapacityPreemptionTest {
         long expectedKvTokens = 250L;
         DecodeEndpoint.ReservationHandle victim;
         try (var pin = endpoint.tryPinGeneration()) {
-            victim = endpoint.reserveUnqueued(pin, 1L, 100L, 200L, 30);
-            var reservation = endpoint.reserve(pin, 9L, hardKvTokens, expectedKvTokens, 70);
+            victim = endpoint.reserveUnqueued(pin, "1", 100L, 200L, 30);
+            var reservation = endpoint.reserve(pin, "9", hardKvTokens, expectedKvTokens, 70);
             assertNotNull(reservation);
             assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.CAPACITY_FULL,
                     endpoint.acquireDispatchPermit(reservation, policy).status());
@@ -47,13 +47,13 @@ class DecodeCapacityPreemptionTest {
         assertFalse(policy.evaluate(view.dispatchUsage(), hardKvTokens, expectedKvTokens).fits());
         DecodeEvictionProposal proposal = plan(endpoint, hardKvTokens, expectedKvTokens, policy, VictimStage.DECODE_ENGINE_OWNED);
         assertEquals(DecodeEvictionProposal.CASE_KV, proposal.evictionCase());
-        assertEquals(List.of(1L), proposal.victims().stream().map(DecodeEndpoint.DecodeRequestView::requestId).toList());
+        assertEquals(List.of("1"), proposal.victims().stream().map(DecodeEndpoint.DecodeRequestView::requestId).toList());
         if (usageChanged) { updateCapacity(endpoint, 250L); }
         assertEquals(usageChanged ? DecodeEndpoint.PreemptionBeginResult.INFEASIBLE
                         : DecodeEndpoint.PreemptionBeginResult.SUCCESS,
-                endpoint.beginPreemption(1L, List.of(victim), 9L, hardKvTokens, expectedKvTokens, 70, policy));
-        assertNotNull(endpoint.reservationHandle(1L));
-        if (usageChanged) { assertNull(endpoint.reservationHandle(9L)); }
+                endpoint.beginPreemption(1L, List.of(victim), "9", hardKvTokens, expectedKvTokens, 70, policy));
+        assertNotNull(endpoint.reservationHandle("1"));
+        if (usageChanged) { assertNull(endpoint.reservationHandle("9")); }
     }
 
     @Test
@@ -64,16 +64,16 @@ class DecodeCapacityPreemptionTest {
         long expectedKvTokens = 100L;
         DecodeEndpoint.ReservationHandle victim;
         try (var pin = endpoint.tryPinGeneration()) {
-            victim = endpoint.reserve(pin, 1L, 100L, 200L, 30);
-            assertNull(endpoint.reserve(pin, 9L, hardKvTokens, expectedKvTokens, 70, policy));
+            victim = endpoint.reserve(pin, "1", 100L, 200L, 30);
+            assertNull(endpoint.reserve(pin, "9", hardKvTokens, expectedKvTokens, 70, policy));
         }
         // The same queued reservation remains soft for ordinary Engine dispatch.
         assertTrue(policy.evaluate(endpoint.routingView().dispatchUsage(), hardKvTokens, expectedKvTokens).fits());
         DecodeEvictionProposal proposal = plan(endpoint, hardKvTokens, expectedKvTokens, policy, VictimStage.DECODE_RESERVED);
         assertEquals(DecodeEvictionProposal.CASE_SLOT, proposal.evictionCase());
-        assertTrue(endpoint.replaceQueuedRequests(List.of(victim), 9L, hardKvTokens, expectedKvTokens, 70, policy));
-        assertNull(endpoint.reservationHandle(1L));
-        assertNotNull(endpoint.reservationHandle(9L));
+        assertTrue(endpoint.replaceQueuedRequests(List.of(victim), "9", hardKvTokens, expectedKvTokens, 70, policy));
+        assertNull(endpoint.reservationHandle("1"));
+        assertNotNull(endpoint.reservationHandle("9"));
     }
 
     @Test
@@ -84,11 +84,11 @@ class DecodeCapacityPreemptionTest {
         long expectedKvTokens = 200L;
         DecodeEndpoint.ReservationHandle victim;
         try (var pin = endpoint.tryPinGeneration()) {
-            victim = endpoint.reserve(pin, 1L, 0L, 900L, 30);
+            victim = endpoint.reserve(pin, "1", 0L, 900L, 30);
         }
         DecodeEvictionProposal proposal = plan(endpoint, hardKvTokens, expectedKvTokens, policy, VictimStage.DECODE_RESERVED);
-        assertEquals(List.of(1L), proposal.victims().stream().map(DecodeEndpoint.DecodeRequestView::requestId).toList());
-        assertTrue(endpoint.replaceQueuedRequests(List.of(victim), 9L, hardKvTokens, expectedKvTokens, 70, policy));
+        assertEquals(List.of("1"), proposal.victims().stream().map(DecodeEndpoint.DecodeRequestView::requestId).toList());
+        assertTrue(endpoint.replaceQueuedRequests(List.of(victim), "9", hardKvTokens, expectedKvTokens, 70, policy));
         assertEquals(200L, endpoint.routingView().inflightExpectedKv());
     }
 

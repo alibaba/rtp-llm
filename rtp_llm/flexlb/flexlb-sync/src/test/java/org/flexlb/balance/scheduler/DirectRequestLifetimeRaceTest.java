@@ -56,7 +56,7 @@ class DirectRequestLifetimeRaceTest {
             var metadata = new ServerStatus();
             metadata.setSuccess(true);
             metadata.setRole(RoleType.PDFUSION);
-            metadata.setRequestId(101L);
+            metadata.setRequestId("101");
             metadata.setServerIp("127.0.0.1");
             metadata.setHttpPort(8080);
             metadata.setGrpcPort(8081);
@@ -82,11 +82,11 @@ class DirectRequestLifetimeRaceTest {
 
             AtomicBoolean lateConfirmation = new AtomicBoolean();
             doAnswer(invocation -> {
-                RequestSlot slot = requests.requestSlot(101L);
-                if (reason == CancelReason.CLIENT_CANCELLED) { requests.cancelRequest(101L, 0L, reason); }
+                RequestSlot slot = requests.requestSlot("101");
+                if (reason == CancelReason.CLIENT_CANCELLED) { requests.cancelRequest("101", 0L, reason); }
                 requests.expireInactiveRequest(slot, slot.createdAtMs()
                         + config.getRequestLifecycle().getRequest().getTimeoutMs());
-                assertTrue(requests.getRequestState(101L, 0L).state().isTerminal());
+                assertTrue(requests.getRequestState("101", 0L).state().isTerminal());
                 Object result = invocation.callRealMethod();
                 lateConfirmation.set(true);
                 return result;

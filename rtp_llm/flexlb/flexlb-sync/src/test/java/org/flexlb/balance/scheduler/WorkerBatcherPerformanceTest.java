@@ -254,7 +254,7 @@ class WorkerBatcherPerformanceTest {
             long enqueuedAtMs,
             long seqLen) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(seqLen);
         request.setPriority(priority);
         BalanceContext context = new BalanceContext(config);

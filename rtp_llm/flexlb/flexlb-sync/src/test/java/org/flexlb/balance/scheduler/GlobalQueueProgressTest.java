@@ -350,24 +350,24 @@ class GlobalQueueProgressTest {
             ConfigService service = mock(ConfigService.class);
             when(service.loadBalanceConfig()).thenReturn(config);
             DefaultRouter router = mock(DefaultRouter.class);
-            when(router.resolvePolicyGroup(any())).thenAnswer(i -> groups.get(((BalanceContext) i.getArgument(0)).getRequestId()));
+            when(router.resolvePolicyGroup(any())).thenAnswer(i -> groups.get(Long.parseLong(((BalanceContext) i.getArgument(0)).getRequestId())));
             EndpointRegistry endpoints = mock(EndpointRegistry.class);
             PrefillRoutingEntry a = endpoint("a");
             RequestRegistry lifecycle = mock(RequestRegistry.class);
             when(lifecycle.register(any())).thenAnswer(i -> {
                 BalanceContext context = i.getArgument(0);
                 CompletableFuture<Response> future = new CompletableFuture<>();
-                requests.put(context.getRequestId(), future);
+                requests.put(Long.parseLong(context.getRequestId()), future);
                 return future;
             });
-            when(lifecycle.claimAdmissionHandle(anyLong(), any())).thenAnswer(i -> {
+            when(lifecycle.claimAdmissionHandle(org.mockito.ArgumentMatchers.anyString(), any())).thenAnswer(i -> {
                 AdmissionHandle mutation = mock(AdmissionHandle.class);
-                mutations.put(i.getArgument(0), mutation);
+                mutations.put(Long.parseLong(i.getArgument(0)), mutation);
                 return mutation;
             });
             when(router.select(any(), nullable(String.class))).thenAnswer(i -> {
                 BalanceContext context = i.getArgument(0);
-                long id = context.getRequestId();
+                long id = Long.parseLong(context.getRequestId());
                 selected.add(id);
                 onSelection.accept(id);
                 if ("a".equals(groups.get(id)) && aSlots.get() == 0 && !preempt) {

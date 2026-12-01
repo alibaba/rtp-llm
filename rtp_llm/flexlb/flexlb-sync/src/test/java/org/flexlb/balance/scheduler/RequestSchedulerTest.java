@@ -89,7 +89,7 @@ class RequestSchedulerTest {
             BalanceContext pd = RequestLifecycleTestSupport.context(config, 918L);
             CompletableFuture<Response> pdFuture = new CompletableFuture<>();
             when(lifecycle.register(pd)).thenReturn(pdFuture);
-            when(lifecycle.claimAdmissionHandle(918L, pdFuture)).thenReturn(mock(AdmissionHandle.class));
+            when(lifecycle.claimAdmissionHandle("918", pdFuture)).thenReturn(mock(AdmissionHandle.class));
             when(router.select(pd)).thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
             when(router.select(pd, null)).thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.PREFILL, null)));
             assertSame(pdFuture, scheduler.submit(pd));
@@ -126,8 +126,8 @@ class RequestSchedulerTest {
         CompletableFuture<Response> second = new CompletableFuture<>();
         when(lifecycle.register(unavailable)).thenReturn(first);
         when(lifecycle.register(healthy)).thenReturn(second);
-        when(lifecycle.claimAdmissionHandle(910001L, first)).thenReturn(mock(AdmissionHandle.class));
-        when(lifecycle.claimAdmissionHandle(910002L, second)).thenReturn(mock(AdmissionHandle.class));
+        when(lifecycle.claimAdmissionHandle("910001", first)).thenReturn(mock(AdmissionHandle.class));
+        when(lifecycle.claimAdmissionHandle("910002", second)).thenReturn(mock(AdmissionHandle.class));
         when(router.resolvePolicyGroup(unavailable)).thenReturn("unavailable-group");
         when(router.resolvePolicyGroup(healthy)).thenReturn(healthyGroup);
         when(router.select(unavailable, "unavailable-group")).thenReturn(PlacementResult.blocked(new PlacementKey(RoleType.DECODE, "unavailable-group")));
@@ -165,7 +165,7 @@ class RequestSchedulerTest {
         BalanceContext context = context(config, 897L, 90);
         CompletableFuture<Response> future = new CompletableFuture<>();
         when(lifecycle.register(context)).thenReturn(future);
-        when(lifecycle.claimAdmissionHandle(897L, future)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("897", future)).thenReturn(
                 mock(AdmissionHandle.class));
 
         DecodeEndpoint selectedEndpoint = mock(DecodeEndpoint.class);
@@ -218,7 +218,7 @@ class RequestSchedulerTest {
         BalanceContext context = context(config, 899L);
         CompletableFuture<Response> future = new CompletableFuture<>();
         when(lifecycle.register(context)).thenReturn(future);
-        when(lifecycle.claimAdmissionHandle(899L, future)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("899", future)).thenReturn(
                 mock(AdmissionHandle.class));
         RouteAdmission route = mock(RouteAdmission.class);
         PrefillEndpoint endpoint = mockPrefillEndpoint("127.0.0.1", 8000);
@@ -269,7 +269,7 @@ class RequestSchedulerTest {
         BalanceContext context = context(config, 900L);
         CompletableFuture<Response> future = new CompletableFuture<>();
         when(lifecycle.register(context)).thenReturn(future);
-        when(lifecycle.claimAdmissionHandle(900L, future)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("900", future)).thenReturn(
                 mock(AdmissionHandle.class));
         when(router.select(context, null)).thenReturn(
                 PlacementResult.rejected(Response.buildErrorResponse(
@@ -308,7 +308,7 @@ class RequestSchedulerTest {
         CountDownLatch gatePlanningStarted = new CountDownLatch(1);
         CountDownLatch releaseGatePlanning = new CountDownLatch(1);
         when(lifecycle.register(gate)).thenReturn(gateFuture);
-        when(lifecycle.claimAdmissionHandle(900L, gateFuture)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("900", gateFuture)).thenReturn(
                 mock(AdmissionHandle.class));
         when(router.select(gate, null)).thenAnswer(invocation -> {
             gatePlanningStarted.countDown();
@@ -325,7 +325,7 @@ class RequestSchedulerTest {
             CompletableFuture<Response> future = new CompletableFuture<>();
             RouteAdmission route = mock(RouteAdmission.class);
             when(lifecycle.register(context)).thenReturn(future);
-            when(lifecycle.claimAdmissionHandle(requestId, future)).thenReturn(
+            when(lifecycle.claimAdmissionHandle(String.valueOf(requestId), future)).thenReturn(
                     mock(AdmissionHandle.class));
             when(router.select(context, null)).thenAnswer(invocation -> {
                 aggregatePlansStarted.countDown();
@@ -378,9 +378,9 @@ class RequestSchedulerTest {
         CompletableFuture<Response> highFuture = new CompletableFuture<>();
         when(lifecycle.register(lowPriority)).thenReturn(lowFuture);
         when(lifecycle.register(highPriority)).thenReturn(highFuture);
-        when(lifecycle.claimAdmissionHandle(910L, lowFuture)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("910", lowFuture)).thenReturn(
                 mock(AdmissionHandle.class));
-        when(lifecycle.claimAdmissionHandle(911L, highFuture)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("911", highFuture)).thenReturn(
                 mock(AdmissionHandle.class));
         when(router.select(lowPriority, null)).thenReturn(
                 PlacementResult.blocked(
@@ -432,9 +432,9 @@ class RequestSchedulerTest {
         CompletableFuture<Response> followerFuture = new CompletableFuture<>();
         when(lifecycle.register(expired)).thenReturn(expiredFuture);
         when(lifecycle.register(follower)).thenReturn(followerFuture);
-        when(lifecycle.claimAdmissionHandle(801L, expiredFuture)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("801", expiredFuture)).thenReturn(
                 mock(AdmissionHandle.class));
-        when(lifecycle.claimAdmissionHandle(802L, followerFuture)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("802", followerFuture)).thenReturn(
                 mock(AdmissionHandle.class));
         when(router.select(any())).thenReturn(
                 PlacementResult.blocked(blocker));
@@ -486,9 +486,9 @@ class RequestSchedulerTest {
         CompletableFuture<Response> independentFuture = new CompletableFuture<>();
         when(lifecycle.register(blocked)).thenReturn(blockedFuture);
         when(lifecycle.register(independent)).thenReturn(independentFuture);
-        when(lifecycle.claimAdmissionHandle(803L, blockedFuture)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("803", blockedFuture)).thenReturn(
                 mock(AdmissionHandle.class));
-        when(lifecycle.claimAdmissionHandle(804L, independentFuture)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("804", independentFuture)).thenReturn(
                 mock(AdmissionHandle.class));
 
         PrefillEndpoint fullEndpoint = mockPrefillEndpoint("full-prefill", 8080);
@@ -620,7 +620,7 @@ class RequestSchedulerTest {
                 status.setRole(RoleType.PREFILL);
                 when(item.prefill()).thenReturn(status);
                 when(route.tryEnqueue(request.context, request.future, fixture.lifecycle)).thenAnswer(i -> {
-                    fixture.admitted.add(request.context.getRequestId());
+                    fixture.admitted.add(Long.parseLong(request.context.getRequestId()));
                     fixture.pendingReports.add(request);
                     return PlacementResult.success(item);
                 });
@@ -736,7 +736,7 @@ class RequestSchedulerTest {
         BalanceContext context = context(config, 807L);
         CompletableFuture<Response> future = new CompletableFuture<>();
         when(lifecycle.register(context)).thenReturn(future);
-        when(lifecycle.claimAdmissionHandle(807L, future)).thenReturn(
+        when(lifecycle.claimAdmissionHandle("807", future)).thenReturn(
                 mock(AdmissionHandle.class),
                 mock(AdmissionHandle.class));
 
@@ -882,7 +882,7 @@ class RequestSchedulerTest {
     private static BalanceContext context(FlexlbConfig config, long requestId, int priority) {
         BalanceContext context = new BalanceContext(config);
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setPriority(priority);
         context.setRequest(request);
         context.setSchedulingMetadata(SchedulingMetadata.explicit(
@@ -940,13 +940,13 @@ class RequestSchedulerTest {
             // may be added concurrently later, through data rather than new stubbings.
             when(lifecycle.register(any(BalanceContext.class))).thenAnswer(invocation -> {
                 BalanceContext context = invocation.getArgument(0);
-                return requestsById.get(context.getRequestId()).future;
+                return requestsById.get(Long.parseLong(context.getRequestId())).future;
             });
-            when(lifecycle.claimAdmissionHandle(anyLong(), any())).thenReturn(mock(AdmissionHandle.class));
+            when(lifecycle.claimAdmissionHandle(org.mockito.ArgumentMatchers.anyString(), any())).thenReturn(mock(AdmissionHandle.class));
             when(router.select(any(BalanceContext.class), isNull())).thenAnswer(invocation -> {
                 BalanceContext context = invocation.getArgument(0);
-                CapacityRequest request = requestsById.get(context.getRequestId());
-                if (request.plans.incrementAndGet() == 2 && context.getRequestId() == 820L && pauseHeadRetry) {
+                CapacityRequest request = requestsById.get(Long.parseLong(context.getRequestId()));
+                if (request.plans.incrementAndGet() == 2 && context.getRequestId().equals("820") && pauseHeadRetry) {
                     headRetryStarted.countDown();
                     assertTrue(allowHeadRetry.await(5, TimeUnit.SECONDS),
                             "the cancelled active request's planning gate must be released");
@@ -1091,13 +1091,13 @@ class RequestSchedulerTest {
             when(configService.loadBalanceConfig()).thenReturn(config);
             when(context.getRequest()).thenReturn(new Request());
             when(context.getConfig()).thenReturn(config);
-            when(context.getRequestId()).thenReturn(requestId);
+            when(context.getRequestId()).thenReturn(String.valueOf(requestId));
             when(lifecycle.register(context))
                     .thenReturn(future);
-            when(lifecycle.claimAdmissionHandle(requestId, future)).thenReturn(
+            when(lifecycle.claimAdmissionHandle(String.valueOf(requestId), future)).thenReturn(
                     mock(AdmissionHandle.class));
             when(lifecycle.publishDecisionResponseAsync(
-                    anyLong(), any(), any())).thenAnswer(invocation -> {
+                    org.mockito.ArgumentMatchers.anyString(), any(), any())).thenAnswer(invocation -> {
                         @SuppressWarnings("unchecked")
                         CompletableFuture<Response> responseFuture =
                                 (CompletableFuture<Response>) invocation.getArgument(1);

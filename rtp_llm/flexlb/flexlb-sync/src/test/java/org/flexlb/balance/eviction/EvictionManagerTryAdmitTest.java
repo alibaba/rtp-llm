@@ -93,7 +93,7 @@ class EvictionManagerTryAdmitTest {
         var endpoint = mock(DecodeEndpoint.class);
         var routing = mock(DecodeEndpoint.DecodeRoutingView.class);
         var view = mock(DecodeEndpoint.LayeredAdmissionView.class);
-        var victim = new DecodeEndpoint.DecodeRequestView(901L, 30, 128L, 128L,
+        var victim = new DecodeEndpoint.DecodeRequestView("901", 30, 128L, 128L,
                 DecodeTaskPhase.ACCEPTED_NOT_RUNNING, true, 11L, false, false);
         when(endpoint.ipPort()).thenReturn("127.0.0.1:8080");
         when(endpoint.resourceSnapshot()).thenReturn(view);
@@ -106,14 +106,14 @@ class EvictionManagerTryAdmitTest {
         when(cancelChannel.isSupported(endpoint)).thenReturn(true);
         when(preemptionCoordinator.preempt(any())).thenReturn(new CompletableFuture<>());
         var incoming = new Request();
-        incoming.setRequestId(902L);
+        incoming.setRequestId("902");
         incoming.setSeqLen(128L);
         incoming.setPriority(70);
         var context = new BalanceContext(config);
         context.setRequest(incoming);
         context.setSchedulingMetadata(SchedulingMetadata.explicit(70, System.currentTimeMillis() + 60_000L));
         var future = new CompletableFuture<Response>();
-        when(requests.claimAdmissionHandle(902L, future)).thenReturn(mock(AdmissionHandle.class));
+        when(requests.claimAdmissionHandle("902", future)).thenReturn(mock(AdmissionHandle.class));
         var frozenRequest = DecodeBinding.capture(context);
         when(admission.decodeBinding()).thenReturn(frozenRequest);
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(99L);

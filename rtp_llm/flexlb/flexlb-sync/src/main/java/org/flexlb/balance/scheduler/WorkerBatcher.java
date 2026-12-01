@@ -37,6 +37,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
+import org.flexlb.dao.loadbalance.RequestIdOrder;
 
 /**
  * Per-worker scheduling queue that owns queue state, grouping, hard-capacity
@@ -212,7 +213,7 @@ public final class WorkerBatcher {
                     right.priority(), right.enqueueSeq(), right.requestId());
     private static final Comparator<GroupPlanner.Item> FIFO_PROJECTION_ORDER =
             Comparator.comparingLong(GroupPlanner.Item::enqueueSeq)
-                    .thenComparingLong(GroupPlanner.Item::requestId);
+                    .thenComparing(GroupPlanner.Item::requestId, RequestIdOrder.INSTANCE);
     private static final GroupPlanner.ItemAccess<ScheduledRequest>
             PLANNER_ITEM_ACCESS = new GroupPlanner.ItemAccess<>() {
                 @Override

@@ -91,7 +91,7 @@ class RequestResourceAccountingTest {
             TaskInfo task = task(ID);
             f.decodeStatus(Map.of("101", task), Map.of(), TOTAL_KV - HARD_KV);
             assertEquals(1, f.decode.resourceSnapshot().runningCount());
-            f.requests.cancelRequest(ID, 0, CancelReason.CLIENT_CANCELLED);
+            f.requests.cancelRequest(String.valueOf(ID), 0, CancelReason.CLIENT_CANCELLED);
             assertEquals(1, f.requests.liveRequestCount());
             applyStatus(f.prefill, status(RoleType.PREFILL, 2L, Map.of(), Map.of("101", task), TOTAL_KV));
             f.decodeStatus(Map.of(), Map.of("101", task), TOTAL_KV);
@@ -128,7 +128,7 @@ class RequestResourceAccountingTest {
         try (Fixture f = new Fixture()) {
             f.assertReserved();
             switch (end) {
-                case CANCEL -> f.requests.cancelRequest(ID, 0, CancelReason.CLIENT_CANCELLED);
+                case CANCEL -> f.requests.cancelRequest(String.valueOf(ID), 0, CancelReason.CLIENT_CANCELLED);
                 case FUTURE_CANCEL -> assertTrue(f.item.future().cancel(false));
                 case EXPIRE -> f.expire();
                 case SHUTDOWN -> {
@@ -147,7 +147,7 @@ class RequestResourceAccountingTest {
         try (Fixture f = new Fixture(true)) {
             f.assertReserved();
             if (reason == CancelReason.CLIENT_CANCELLED) {
-                f.requests.cancelRequest(ID, 0, reason);
+                f.requests.cancelRequest(String.valueOf(ID), 0, reason);
             } else {
                 f.expire();
             }
@@ -166,7 +166,7 @@ class RequestResourceAccountingTest {
             assertTrue(member.accepted());
             assertEquals(1, f.decode.resourceSnapshot().activeDispatchPermits());
             assertEquals(1, f.decode.routingView().engineCapacityUsed());
-            f.requests.cancelRequest(ID, 0, CancelReason.CLIENT_CANCELLED);
+            f.requests.cancelRequest(String.valueOf(ID), 0, CancelReason.CLIENT_CANCELLED);
             // The transaction's eventual rollback must remain harmless after request cleanup.
             assertNull(PrefillAdmissionResources.rollbackMember(member.value(), null));
             f.assertEmpty();
@@ -184,7 +184,7 @@ class RequestResourceAccountingTest {
                 assertTrue(f.item.future().get(2, TimeUnit.SECONDS).isSuccess());
             }
             f.assertHandedOff();
-            f.requests.cancelRequest(ID, 0, CancelReason.CLIENT_CANCELLED);
+            f.requests.cancelRequest(String.valueOf(ID), 0, CancelReason.CLIENT_CANCELLED);
             f.assertHandedOff();
             f.expire();
             f.assertEmpty();
@@ -200,7 +200,7 @@ class RequestResourceAccountingTest {
             assertEquals(DecodeEndpoint.EngineDispatchPermitTransferStatus.TRANSFERRED,
                     acquisition.permit().dispatch());
             // Endpoint ownership can advance before its notification reaches the slot.
-            f.requests.cancelRequest(ID, 0, CancelReason.CLIENT_CANCELLED);
+            f.requests.cancelRequest(String.valueOf(ID), 0, CancelReason.CLIENT_CANCELLED);
             assertEquals(0, f.requests.liveRequestCount());
             assertEquals(0, f.prefill.getLocallyOwnedRequestCount());
             assertEquals(HARD_KV, f.decode.routingView().inflightHardKv());
@@ -258,7 +258,7 @@ class RequestResourceAccountingTest {
             TaskInfo stillPresent = task(ID);
             stillPresent.setPhase(regressed);
             f.decodeStatus(Map.of("101", stillPresent), Map.of(), TOTAL_KV);
-            assertEquals(RequestState.Phase.ACKNOWLEDGED, f.requests.getRequestState(ID, 0).state());
+            assertEquals(RequestState.Phase.ACKNOWLEDGED, f.requests.getRequestState(String.valueOf(ID), 0).state());
             // No inactivity expiry, sweep, sleep or shutdown is allowed to make this assertion pass.
             f.decodeStatus(Map.of(), Map.of("101", task(ID)), TOTAL_KV);
             f.assertEmpty();
@@ -292,7 +292,7 @@ class RequestResourceAccountingTest {
                 if (replacementRef.get() != null) { return true; }
                 f.decode.evictExpiredRequests(0, ignored -> false);
                 try (var pin = f.decode.tryPinGeneration()) {
-                    replacementRef.set(f.decode.reserve(pin, ID, HARD_KV * 2, EXPECTED_KV * 2, 50));
+                    replacementRef.set(f.decode.reserve(pin, String.valueOf(ID), HARD_KV * 2, EXPECTED_KV * 2, 50));
                 }
                 return replacementRef.get() != null;
             });
@@ -304,7 +304,7 @@ class RequestResourceAccountingTest {
             assertFalse(f.decode.release(oldReservation, DecodeEndpoint.ReleaseReason.COUNTERPART_FINISHED).released());
             assertEquals(HARD_KV * 2, f.decode.routingView().inflightHardKv());
             assertEquals(EXPECTED_KV * 2, f.decode.routingView().inflightExpectedKv());
-            assertEquals(replacement, f.decode.reservationHandle(ID));
+            assertEquals(replacement, f.decode.reservationHandle(String.valueOf(ID)));
             f.decode.release(replacement, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
             f.assertEmpty();
         }
@@ -358,7 +358,7 @@ class RequestResourceAccountingTest {
             decode = new DecodeEndpoint(WorkerStatusTestFixtures.readyForScheduling(WorkerStatus.createDiscovered(RoleType.DECODE, "g", "127.0.0.2", 8080, 8081, "test")), projector);
             decodeStatus(Map.of(), Map.of(), TOTAL_KV);
             try (var pin = decode.tryPinGeneration()) {
-                reservation = decode.reserve(pin, ID, HARD_KV, EXPECTED_KV, 50);
+                reservation = decode.reserve(pin, String.valueOf(ID), HARD_KV, EXPECTED_KV, 50);
             }
             assertNotNull(reservation);
             var context = RequestLifecycleTestSupport.context(config, ID);
@@ -368,7 +368,7 @@ class RequestResourceAccountingTest {
             var future = requests.register(context);
             item = new ScheduledRequest(context, future, new Response(), null, null, prefill, decode, reservation, System.currentTimeMillis());
             var held = new AtomicReference<PrefillState.RouteReservation>();
-            admission = requests.claimAdmissionHandle(ID, future);
+            admission = requests.claimAdmissionHandle(String.valueOf(ID), future);
             assertNotNull(admission);
             try (var pin = prefill.tryPinGeneration()) {
                 assertTrue(requests.commitItemForPublication(item, () -> {
@@ -450,7 +450,7 @@ class RequestResourceAccountingTest {
 
         void assertCapacityReusable() {
             try (var pin = decode.tryPinGeneration()) {
-                var next = decode.reserve(pin, 999L, HARD_KV, EXPECTED_KV, 50);
+                var next = decode.reserve(pin, "999", HARD_KV, EXPECTED_KV, 50);
                 assertNotNull(next);
                 var permit = decode.acquireDispatchPermit(next, capacity);
                 assertEquals(DecodeEndpoint.EngineDispatchPermitAcquireStatus.ACQUIRED, permit.status());
@@ -469,7 +469,7 @@ class RequestResourceAccountingTest {
             assertEmpty();
         }
 
-        void expire() { requests.expireInactiveRequest(requests.requestSlot(ID), System.currentTimeMillis() + TTL + 1); }
+        void expire() { requests.expireInactiveRequest(requests.requestSlot(String.valueOf(ID)), System.currentTimeMillis() + TTL + 1); }
         void decodeStatus(Map<String, TaskInfo> running, Map<String, TaskInfo> finished, long freeKv) {
             applyStatus(decode, status(RoleType.DECODE, version++, running, finished, freeKv));
         }

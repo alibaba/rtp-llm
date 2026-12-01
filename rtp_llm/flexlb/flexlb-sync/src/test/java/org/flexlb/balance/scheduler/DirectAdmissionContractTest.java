@@ -106,8 +106,8 @@ class DirectAdmissionContractTest {
             assertEquals(48L, fixture.decode.routingView().inflightExpectedKv());
             assertEquals(0, fixture.decode.resourceSnapshot().queuedCount());
             assertEquals(1, fixture.scheduler.getInflightSize());
-            assertEquals(RequestState.Phase.ACKNOWLEDGED, fixture.scheduler.getRequestState(101L, 0L).state());
-            var reservation = fixture.decode.reservationHandle(101L);
+            assertEquals(RequestState.Phase.ACKNOWLEDGED, fixture.scheduler.getRequestState("101", 0L).state());
+            var reservation = fixture.decode.reservationHandle("101");
             assertNotNull(reservation);
             assertThrows(IllegalStateException.class, () -> fixture.decode.release(
                     reservation,
@@ -132,7 +132,7 @@ class DirectAdmissionContractTest {
             DecodeEndpoint.ReservationHandle occupant;
             try (var pin = fixture.decode.tryPinGeneration()) {
                 assertNotNull(pin);
-                occupant = fixture.decode.reserve(pin, 999L, 32L, 48L, 50);
+                occupant = fixture.decode.reserve(pin, "999", 32L, 48L, 50);
             }
             assertNotNull(occupant);
             var acquired = fixture.decode.acquireDispatchPermit(occupant, new DecodeEndpoint.AdmissionCapacity(1L, 90L));
@@ -146,8 +146,8 @@ class DirectAdmissionContractTest {
             assertFalse(response.isSuccess());
             assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
             fixture.assertNoPrefillOwnership();
-            assertNull(fixture.decode.reservationHandle(102L));
-            assertEquals(occupant, fixture.decode.reservationHandle(999L));
+            assertNull(fixture.decode.reservationHandle("102"));
+            assertEquals(occupant, fixture.decode.reservationHandle("999"));
             assertEquals(1, fixture.decode.routingView().engineCapacityUsed());
             assertEquals(48L, fixture.decode.routingView().inflightExpectedKv());
             assertEquals(0, fixture.decode.resourceSnapshot().queuedCount());
@@ -161,7 +161,7 @@ class DirectAdmissionContractTest {
             AtomicBoolean raced = new AtomicBoolean();
             doAnswer(call -> {
                 DecodeEndpoint.ReservationHandle reservation = call.getArgument(0);
-                assertEquals(103L, reservation.requestId());
+                assertEquals("103", reservation.requestId());
                 fixture.assertItemNotBound(103L);
                 fixture.observe(fixture.decode, Map.of("103", task(103L, TaskPhase.KV_ALLOCATED)), Map.of());
                 var acquired = (DecodeEndpoint.EngineDispatchPermitAcquisition) call.callRealMethod();
@@ -178,7 +178,7 @@ class DirectAdmissionContractTest {
             assertTrue(raced.get());
             assertFalse(response.isSuccess(), "an already ended request must not receive a new successful route");
             fixture.assertNoPrefillOwnership();
-            assertNull(fixture.decode.reservationHandle(103L));
+            assertNull(fixture.decode.reservationHandle("103"));
             assertEquals(0, fixture.decode.routingView().engineCapacityUsed());
             assertEquals(0L, fixture.decode.routingView().inflightExpectedKv());
             assertEquals(0, fixture.scheduler.getInflightSize());
@@ -240,14 +240,14 @@ class DirectAdmissionContractTest {
                 var pin = prefill.tryPinGeneration();
                 assertNotNull(pin);
                 return PlacementResult.success(SelectedRole.prefill(pin,
-                        metadata(prefill, context.getRequestId()), 30_000L, prefill.placementVersion()));
+                        metadata(prefill, Long.parseLong(context.getRequestId())), 30_000L, prefill.placementVersion()));
             });
             when(decodeSelector.select(any(), any())).thenAnswer(call -> {
                 var request = call.getArgument(0, ScheduledRequest.DecodeBinding.class);
                 var pin = decode.tryPinGeneration();
                 assertNotNull(pin);
                 return PlacementResult.success(SelectedRole.decode(pin,
-                        metadata(decode, request.requestId()), decode.placementVersion()));
+                        metadata(decode, Long.parseLong(request.requestId())), decode.placementVersion()));
             });
             var model = mock(ModelMetaConfig.class);
             when(model.requiredRoles()).thenReturn(List.of(RoleType.PREFILL, RoleType.DECODE));
@@ -277,7 +277,7 @@ class DirectAdmissionContractTest {
         }
 
         private void assertItemNotBound(long requestId) {
-            RequestSlot slot = requests.requestSlot(requestId);
+            RequestSlot slot = requests.requestSlot(String.valueOf(requestId));
             assertNotNull(slot);
             synchronized (slot) {
                 assertNull(slot.activeItem(), "this Engine observation must precede item binding");
@@ -332,7 +332,7 @@ class DirectAdmissionContractTest {
         private static ServerStatus metadata(WorkerEndpoint endpoint, long requestId) {
             var result = new ServerStatus();
             result.setSuccess(true);
-            result.setRequestId(requestId);
+            result.setRequestId(String.valueOf(requestId));
             result.setRole(endpoint.getStatus().getRole());
             result.setGroup("g1");
             result.setServerIp(endpoint.getIp());

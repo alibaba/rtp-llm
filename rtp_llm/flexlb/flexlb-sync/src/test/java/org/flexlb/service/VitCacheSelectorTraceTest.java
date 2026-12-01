@@ -75,7 +75,7 @@ class VitCacheSelectorTraceTest {
         ctx = new BalanceContext(new FlexlbConfig());
         ctx.getConfig().getRouter().getRoles().getVit().setCacheAffinityEnabled(false);
         Request request = new Request();
-        request.setRequestId(42);
+        request.setRequestId("42");
         request.setVitRouteOnly(true);
         request.setCacheAffinityKeys(List.of("private-url", "private-key"));
         ctx.setRequest(request);

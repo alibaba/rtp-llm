@@ -13,6 +13,15 @@ public class ServerStatus {
     @JsonProperty("worker_generation")
     @JsonInclude(JsonInclude.Include.NON_DEFAULT)
     private long workerGeneration;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    @JsonProperty("engine_index")
+    private Integer engineIndex;
+
+    public String routingAddress() {
+        String physical = serverIp + ":" + httpPort;
+        return engineIndex == null ? physical : physical + "@" + engineIndex;
+    }
+
     @JsonProperty("role")
     private RoleType role;
 
@@ -38,7 +47,7 @@ public class ServerStatus {
     private DebugInfo debugInfo;
 
     @JsonProperty("request_id")
-    private long requestId;
+    private String requestId;
 
     @JsonProperty("success")
     private boolean success;
@@ -63,6 +72,7 @@ public class ServerStatus {
         copy.serverIp = source.serverIp;
         copy.httpPort = source.httpPort;
         copy.grpcPort = source.grpcPort;
+        copy.engineIndex = source.engineIndex;
         copy.dpRank = source.dpRank;
         copy.prefillTime = source.prefillTime;
         copy.group = source.group;

@@ -23,6 +23,18 @@ public final class FlexlbConfig {
     private WorkerRegistryConfig workerRegistry = new WorkerRegistryConfig();
     private ObservabilityConfig observability = new ObservabilityConfig();
     private GrpcServerConfig grpcServer = new GrpcServerConfig();
+    private CacheMatchingConfig cacheMatching = new LocalSyncCacheMatchingConfig();
+
+    @JsonIgnore
+    public boolean isKvcmCacheMatching() {
+        return cacheMatching instanceof KvcmCacheMatchingConfig;
+    }
+
+    @JsonIgnore
+    public KvcmCacheMatchingConfig kvcmCacheMatching() {
+        return (KvcmCacheMatchingConfig) cacheMatching;
+    }
+
     private EngineGrpcConfig engineGrpc = new EngineGrpcConfig();
 
     @Getter

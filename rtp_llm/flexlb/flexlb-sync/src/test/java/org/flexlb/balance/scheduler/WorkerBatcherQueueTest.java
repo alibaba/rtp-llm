@@ -178,7 +178,7 @@ class WorkerBatcherQueueTest {
     private ScheduledRequest item(long requestId, int priority, long expiresAtMs,
                            long enqueuedAtMs, long seqLen) {
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(seqLen);
         request.setPriority(priority);
         BalanceContext context = new BalanceContext(config);
@@ -198,7 +198,7 @@ class WorkerBatcherQueueTest {
     }
 
     private static List<Long> requestIds(List<ScheduledRequest> items) {
-        return items.stream().map(ScheduledRequest::requestId).toList();
+        return items.stream().map(ScheduledRequest::requestId).map(Long::parseLong).toList();
     }
 
     private static PrefillEndpoint stablePrefillEndpoint() {

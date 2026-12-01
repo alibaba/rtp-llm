@@ -104,6 +104,8 @@
                         <configuration>
                             <target>
                                 <mkdir dir="${project.build.directory}/proto-java"/>
+                                <copy file="${project.basedir}/src/main/proto/kvcm_meta_service.proto"
+                                      todir="${project.build.directory}/proto-java"/>
                                 <copy file="${project.basedir}/../../cpp/model_rpc/proto/model_rpc_service.proto"
                                       tofile="${project.build.directory}/proto-java/engine_rpc_service.proto"/>
                                 <copy file="${project.basedir}/../../cpp/model_rpc/proto/flexlb_schedule_service.proto"

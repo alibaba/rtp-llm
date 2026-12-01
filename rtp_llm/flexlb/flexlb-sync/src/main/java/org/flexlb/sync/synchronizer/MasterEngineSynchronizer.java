@@ -143,7 +143,7 @@ public final class MasterEngineSynchronizer {
                         cacheIntervalService,
                         syncRequestTimeoutMs, syncCycleId, syncEngineStatusInterval,
                         flexlbConfig.getWorkerRegistry().getCacheStatus()
-                                .isFullSnapshotDebugMode()
+                                .isFullSnapshotDebugMode(), flexlbConfig.isKvcmCacheMatching()
                 );
                 engineSyncExecutor.submit(runner);
             }

@@ -920,7 +920,7 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
                 long requestId = firstRequestId + index;
                 System.out.printf(
                         "FlexLB Master exceptional request: request_id=%d state=%s%n",
-                        requestId, scheduler.getRequestState(requestId, 0L));
+                        requestId, scheduler.getRequestState(String.valueOf(requestId), 0L));
             }
             throw failure;
         }
@@ -1715,7 +1715,7 @@ class MasterBatchEndToEndPerformanceTest extends FlexLBMockTestBase {
             ResponseTiming timing = new ResponseTiming(
                     context.getBatchDispatchedNanos(), context.getAckAtNanos(), responseCompletedNanos);
             super.recordCompletion(context, responseCompletedNanos);
-            if (responseTimings.putIfAbsent(context.getRequestId(), timing) != null) {
+            if (responseTimings.putIfAbsent(Long.parseLong(context.getRequestId()), timing) != null) {
                 duplicateResponses.incrementAndGet();
             }
         }

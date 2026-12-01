@@ -1210,6 +1210,16 @@ class MockRpcServicer:
             "torch allocator dump is not implemented by the mock engine",
         )
 
+    async def PreparePDWriteLease(self, request, context):
+        import grpc
+
+        await context.abort(grpc.StatusCode.UNIMPLEMENTED, "mock engine has no PD write leases")
+
+    async def SealPDWriteLease(self, request, context):
+        import grpc
+
+        await context.abort(grpc.StatusCode.UNIMPLEMENTED, "mock engine has no PD write leases")
+
     async def UpdateSchedulerInfo(self, request, context):
         return self.pb2.EmptyPB()
 

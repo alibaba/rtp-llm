@@ -74,7 +74,7 @@ class DefaultRouterTest {
         configService = mock(ConfigService.class);
         modelMeta = mock(ModelMetaConfig.class);
         requests = mock(RequestRegistry.class);
-        when(requests.claimAdmissionHandle(anyLong(), any())).thenReturn(mock(AdmissionHandle.class));
+        when(requests.claimAdmissionHandle(org.mockito.ArgumentMatchers.anyString(), any())).thenReturn(mock(AdmissionHandle.class));
         when(requests.register(any())).thenReturn(new CompletableFuture<>());
         when(requests.commitRoute(any(), any())).thenAnswer(call ->
                 ((java.util.function.BooleanSupplier) call.getArgument(1)).getAsBoolean()
@@ -90,7 +90,7 @@ class DefaultRouterTest {
             }).when(requests).publishRoute(eq(claim), any(), anyLong());
             return claim;
         });
-        when(requests.publishDecisionResponseAsync(anyLong(), any(), any())).thenAnswer(call ->
+        when(requests.publishDecisionResponseAsync(org.mockito.ArgumentMatchers.anyString(), any(), any())).thenAnswer(call ->
                 call.getArgument(1, CompletableFuture.class).complete(call.getArgument(2)));
     }
 
@@ -119,7 +119,7 @@ class DefaultRouterTest {
         SelectionFixture prefill = selection(RoleType.PREFILL, 7L, "p", 8001, "g1");
         SelectionFixture decode = selection(RoleType.DECODE, 7L, "d", 8002, "g1");
         PrefillState.RouteReservation registration = mock(PrefillState.RouteReservation.class);
-        DecodeEndpoint.ReservationHandle reservation = new DecodeEndpoint.ReservationHandle(1L, 7L, 2L);
+        DecodeEndpoint.ReservationHandle reservation = new DecodeEndpoint.ReservationHandle(1L, "7", 2L);
         when(prefillSelector.select(context, RoleType.PREFILL, null))
                 .thenReturn(PlacementResult.success(prefill.selection));
         when(decodeSelector.select(DecodeBinding.capture(context), "g1"))
@@ -127,7 +127,7 @@ class DefaultRouterTest {
         stubPrefillCommit((PrefillEndpoint) prefill.endpoint);
         when(((PrefillEndpoint) prefill.endpoint).reserveUnqueuedRoute(eq(prefill.pin), any(ScheduledRequest.class), eq(1L)))
                 .thenReturn(new PrefillState.ReservationResult<>(PrefillState.CapacityStatus.ACQUIRED, registration));
-        when(((DecodeEndpoint) decode.endpoint).reserve(eq(decode.pin), eq(7L), eq(32L), eq(48L), eq(50)))
+        when(((DecodeEndpoint) decode.endpoint).reserve(eq(decode.pin), eq("7"), eq(32L), eq(48L), eq(50)))
                 .thenReturn(reservation);
         var permit = stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
 
@@ -153,13 +153,13 @@ class DefaultRouterTest {
         SchedulingTestConfig.useNonBatchDispatcher(context.getConfig());
         SelectionFixture prefill = selection(RoleType.PREFILL, 8L, "p", 8001, "g1");
         SelectionFixture decode = selection(RoleType.DECODE, 8L, "d", 8002, "g1");
-        DecodeEndpoint.ReservationHandle reservation = new DecodeEndpoint.ReservationHandle(1L, 8L, 2L);
+        DecodeEndpoint.ReservationHandle reservation = new DecodeEndpoint.ReservationHandle(1L, "8", 2L);
         when(prefillSelector.select(context, RoleType.PREFILL, null))
                 .thenReturn(PlacementResult.success(prefill.selection));
         when(decodeSelector.select(DecodeBinding.capture(context), "g1"))
                 .thenReturn(PlacementResult.success(decode.selection));
         stubPrefillCommit((PrefillEndpoint) prefill.endpoint);
-        when(((DecodeEndpoint) decode.endpoint).reserve(eq(decode.pin), eq(8L), eq(32L), eq(48L), eq(50)))
+        when(((DecodeEndpoint) decode.endpoint).reserve(eq(decode.pin), eq("8"), eq(32L), eq(48L), eq(50)))
                 .thenReturn(reservation);
         stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
         when(((PrefillEndpoint) prefill.endpoint).reserveUnqueuedRoute(eq(prefill.pin), any(ScheduledRequest.class), eq(1L)))
@@ -214,7 +214,7 @@ class DefaultRouterTest {
         try {
             SelectionFixture prefill = selection(RoleType.PREFILL, 9L, "p", 8001, "g1");
             SelectionFixture decode = selection(RoleType.DECODE, 9L, "d", 8002, "g1");
-            var reservation = new DecodeEndpoint.ReservationHandle(1L, 9L, 2L);
+            var reservation = new DecodeEndpoint.ReservationHandle(1L, "9", 2L);
             when(prefillSelector.select(context, RoleType.PREFILL, null))
                     .thenReturn(PlacementResult.success(prefill.selection));
             when(decodeSelector.select(DecodeBinding.capture(context), "g1"))
@@ -223,13 +223,13 @@ class DefaultRouterTest {
             when(((PrefillEndpoint) prefill.endpoint).reserveUnqueuedRoute(eq(prefill.pin), any(ScheduledRequest.class), eq(1L)))
                     .thenReturn(new PrefillState.ReservationResult<>(PrefillState.CapacityStatus.ACQUIRED,
                             mock(PrefillState.RouteReservation.class)));
-            when(((DecodeEndpoint) decode.endpoint).reserve(eq(decode.pin), eq(9L), eq(32L), eq(48L), eq(50))).thenReturn(reservation);
+            when(((DecodeEndpoint) decode.endpoint).reserve(eq(decode.pin), eq("9"), eq(32L), eq(48L), eq(50))).thenReturn(reservation);
             stubDecodePermit((DecodeEndpoint) decode.endpoint, reservation);
             when(((DecodeEndpoint) decode.endpoint).isAcceptedByEngine(reservation)).thenReturn(true);
 
             assertTrue(scheduler(router(), context).submit(context).get(2L, TimeUnit.SECONDS).isSuccess());
             assertTrue(context.getFuture().get(2L, TimeUnit.SECONDS).isSuccess());
-            RequestSlot slot = requests.requestSlot(9L);
+            RequestSlot slot = requests.requestSlot("9");
             synchronized (slot) {
                 assertTrue(RequestLifecycleTestSupport.<Boolean>inspect(slot, "decodeOwnsRequestLocked"));
                 assertTrue(slot.isLiveGeneration());
@@ -237,7 +237,7 @@ class DefaultRouterTest {
             }
             requests.expireInactiveRequest(slot, System.currentTimeMillis()
                     + context.getConfig().getRequestLifecycle().getRequest().getTimeoutMs());
-            assertEquals(RequestState.Phase.TIMED_OUT, requests.getRequestState(9L, 0L).state());
+            assertEquals(RequestState.Phase.TIMED_OUT, requests.getRequestState("9", 0L).state());
             assertEquals(0, requests.liveRequestCount());
             verify((DecodeEndpoint) decode.endpoint).release(reservation, DecodeEndpoint.ReleaseReason.EXPIRED);
             verify((PrefillEndpoint) prefill.endpoint).expireCommittedItem(any(RequestExecution.class));
@@ -273,7 +273,7 @@ class DefaultRouterTest {
             Response response = context.getFuture().get(2L, TimeUnit.SECONDS);
             assertEquals(8510, response.getCode());
             assertEquals("DISPATCH_FAILED", response.getErrorMessage());
-            assertEquals(RequestState.Phase.FAILED, requests.getRequestState(10L, 0L).state());
+            assertEquals(RequestState.Phase.FAILED, requests.getRequestState("10", 0L).state());
             verifyNoInteractions(decodeSelector, vitSelector);
         } finally {
             requests.closeAdmissionAndAwaitMutations();
@@ -303,8 +303,8 @@ class DefaultRouterTest {
         var prefill = selection(RoleType.PREFILL, 701L, "10.0.0.1", 8080, "g1");
         var selectedDecode = selection(RoleType.DECODE, 701L, "10.0.0.2", 8080, "g1");
         var decode = (DecodeEndpoint) selectedDecode.endpoint();
-        var reservation = new DecodeEndpoint.ReservationHandle(1L, 701L, 1L);
-        when(decode.reserve(any(), anyLong(), anyLong(), anyLong(), anyInt(), eq(frozen.capacity())))
+        var reservation = new DecodeEndpoint.ReservationHandle(1L, "701", 1L);
+        when(decode.reserve(any(), org.mockito.ArgumentMatchers.anyString(), anyLong(), anyLong(), anyInt(), eq(frozen.capacity())))
                 .thenReturn(reservation);
         when(decode.acquireDispatchPermit(reservation, frozen.capacity())).thenReturn(
                 new DecodeEndpoint.EngineDispatchPermitAcquisition(
@@ -339,10 +339,10 @@ class DefaultRouterTest {
             assertFalse(delivery.accepted());
             assertTrue(delivery.boundary().unavailable());
             assertFalse(delivery.boundary().availability().isAvailable());
-            verify(decode).shouldRetryDispatch(701L, frozen.capacity());
+            verify(decode).shouldRetryDispatch("701", frozen.capacity());
             verify(decode).acquireDispatchPermit(reservation, frozen.capacity());
-            verify(decode).reserve(any(), eq(701L), eq(hardKv), eq(expectedKv), eq(73), eq(frozen.capacity()));
-            verify(decode, never()).reserve(any(), anyLong(), anyLong(), anyLong(), anyInt());
+            verify(decode).reserve(any(), eq("701"), eq(hardKv), eq(expectedKv), eq(73), eq(frozen.capacity()));
+            verify(decode, never()).reserve(any(), org.mockito.ArgumentMatchers.anyString(), anyLong(), anyLong(), anyInt());
         }
         verify(decode).release(reservation, DecodeEndpoint.ReleaseReason.LOCAL_ROLLBACK);
     }
@@ -432,7 +432,7 @@ class DefaultRouterTest {
         DefaultRouter router = router();
         BalanceContext context = context(21L);
         SelectionFixture prefill = selection(
-                RoleType.PREFILL, context.getRequestId(), "p", 8001, "g1");
+                RoleType.PREFILL, Long.parseLong(context.getRequestId()), "p", 8001, "g1");
         when(prefillSelector.select(
                 context, RoleType.PREFILL, null))
                 .thenReturn(PlacementResult.success(prefill.selection));
@@ -675,7 +675,7 @@ class DefaultRouterTest {
         FlexlbConfig config = SchedulingTestConfig.batchConfig();
         SchedulingTestConfig.usePriorityQueue(config);
         Request request = new Request();
-        request.setRequestId(requestId);
+        request.setRequestId(String.valueOf(requestId));
         request.setSeqLen(32L);
         request.setMaxNewTokens(16);
         BalanceContext context = new BalanceContext(config);
@@ -701,7 +701,7 @@ class DefaultRouterTest {
         ServerStatus status = new ServerStatus();
         status.setSuccess(true);
         status.setRole(role);
-        status.setRequestId(requestId);
+        status.setRequestId(String.valueOf(requestId));
         status.setServerIp(ip);
         status.setHttpPort(httpPort);
         status.setGroup(group);

@@ -135,6 +135,7 @@ final class FlexlbConfigValidator {
         config.getDispatcher().validateFor(config.getScheduler());
         validateRequestLifecycle(config.getRequestLifecycle());
         validateRouting(config.getRouter());
+        validateCacheMatching(config.getCacheMatching());
         validateWorkerRegistry(config.getWorkerRegistry());
         validateObservability(config.getObservability());
         FlexlbConfig.GrpcServerConfig grpc = config.getGrpcServer();
@@ -213,6 +214,48 @@ final class FlexlbConfigValidator {
         }
     }
 
+    private static void validateCacheMatching(CacheMatchingConfig cacheMatching) {
+        if (!(cacheMatching instanceof KvcmCacheMatchingConfig kvcm)) {
+            return;
+        }
+        positive(kvcm.getRequestTimeoutMs(), "cacheMatching.requestTimeoutMs");
+        positive(kvcm.getLeaderRefreshIntervalMs(), "cacheMatching.leaderRefreshIntervalMs");
+        positive(kvcm.getHeartbeatFailureThreshold(), "cacheMatching.heartbeatFailureThreshold");
+        positive(kvcm.getQueryFailureThreshold(), "cacheMatching.queryFailureThreshold");
+        nonNegative(kvcm.getMaxQueryRetryCount(), "cacheMatching.maxQueryRetryCount");
+        positive(kvcm.getRecoverySuccessThreshold(), "cacheMatching.recoverySuccessThreshold");
+        nonNegative(kvcm.getGlobalKvsHostCount(), "cacheMatching.globalKvsHostCount");
+        require(
+                kvcm.getLocalStandby() != null,
+                "cacheMatching.localStandby",
+                "is required for KVCM");
+        validateLocalStandby(kvcm.getLocalStandby());
+    }
+
+    private static void validateLocalStandby(LocalStandbyConfig localStandby) {
+        positive(localStandby.getTtlMs(), "cacheMatching.localStandby.ttlMs");
+        positive(localStandby.getMinimumTtlMs(), "cacheMatching.localStandby.minimumTtlMs");
+        require(
+                localStandby.getMinimumTtlMs() <= localStandby.getTtlMs(),
+                "cacheMatching.localStandby.minimumTtlMs",
+                "must be less than or equal to ttlMs");
+        require(
+                Double.isFinite(localStandby.getTtlReductionStartRatio())
+                        && localStandby.getTtlReductionStartRatio() >= 0
+                        && localStandby.getTtlReductionStartRatio() <= 1,
+                "cacheMatching.localStandby.ttlReductionStartRatio",
+                "must be finite and in [0, 1]");
+        positive(localStandby.getMaximumEntries(), "cacheMatching.localStandby.maximumEntries");
+        require(
+                Double.isFinite(localStandby.getCapacityMultiplier())
+                        && localStandby.getCapacityMultiplier() >= 1,
+                "cacheMatching.localStandby.capacityMultiplier",
+                "must be finite and greater than or equal to 1");
+        positive(
+                localStandby.getAsyncQueueCapacity(),
+                "cacheMatching.localStandby.asyncQueueCapacity");
+    }
+
     private static void validateRouting(RoutingConfig routing) {
         require(routing.getRoles() != null, "router.roles", "is required");
         require(routing.getRoles().getVit() != null, "router.roles.vit", "is required");
@@ -245,6 +288,11 @@ final class FlexlbConfigValidator {
             range(affinity.getMinPrefixHitPercent(), 0,
                     RoutingConfig.PERCENTAGE_SCALE,
                     "router.roles.prefill.cacheAffinity.minPrefixHitPercent");
+        }
+
+        if (routing.getRoles().getPrefill().getCacheAffinity() != null) {
+            double discount = routing.getRoles().getPrefill().getCacheAffinity().getRemoteDiscount();
+            require(discount >= 0 && discount <= 1, "router.roles.prefill.cacheAffinity.remoteDiscount", "must be in [0, 1]");
         }
 
         require(routing.getRoles().getDecode() != null,

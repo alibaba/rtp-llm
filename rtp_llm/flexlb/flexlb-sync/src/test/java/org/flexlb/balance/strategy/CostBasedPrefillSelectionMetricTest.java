@@ -77,7 +77,7 @@ class CostBasedPrefillSelectionMetricTest {
                 new WorkerDirectory(registry), cache, reporter);
 
         Request request = new Request();
-        request.setRequestId(10_001L);
+        request.setRequestId("10001");
         request.setSeqLen(1_000L);
         request.setPriority(50);
         request.setBlockCacheKeys(List.of());
@@ -126,7 +126,7 @@ class CostBasedPrefillSelectionMetricTest {
         strategy = new CostBasedPrefillStrategy(new WorkerDirectory(registry), cache, reporter);
         PrefillEndpoint endpoint = (PrefillEndpoint) registry.get(RoleType.PREFILL, "10.0.0.1:8080");
         Request queuedRequest = new Request();
-        queuedRequest.setRequestId(9_001L);
+        queuedRequest.setRequestId("9001");
         queuedRequest.setSeqLen(1_000L);
         queuedRequest.setPriority(10);
         BalanceContext queuedContext = new BalanceContext(config);
@@ -206,7 +206,7 @@ class CostBasedPrefillSelectionMetricTest {
         try {
             for (long id = 31_001L; id <= 31_002L; id++) {
                 Request request = new Request();
-                request.setRequestId(id);
+                request.setRequestId(String.valueOf(id));
                 request.setSeqLen(10L);
                 BalanceContext ctx = new BalanceContext(config);
                 ctx.setRequest(request);
@@ -299,7 +299,7 @@ class CostBasedPrefillSelectionMetricTest {
         try {
             for (long id = 32_001L; id <= 32_002L; id++) {
                 Request request = new Request();
-                request.setRequestId(id);
+                request.setRequestId(String.valueOf(id));
                 request.setSeqLen(10L);
                 BalanceContext ctx = new BalanceContext(config);
                 ctx.setRequest(request);
@@ -358,7 +358,7 @@ class CostBasedPrefillSelectionMetricTest {
 
         Set<String> selectedIps = new HashSet<>();
         for (int index = 0; index < 3; index++) {
-            context.getRequest().setRequestId(30_000L + index);
+            context.getRequest().setRequestId(String.valueOf(30_000L + index));
             try (SelectedRole selected = select()) {
                 selectedIps.add(selected.serverStatus().getServerIp());
             }
@@ -457,7 +457,7 @@ class CostBasedPrefillSelectionMetricTest {
         try (SelectedRole selected = select()) {
             assertEquals("10.0.0.2", selected.serverStatus().getServerIp());
         }
-        context.getRequest().setRequestId(20_002L);
+        context.getRequest().setRequestId("20002");
 
         try (SelectedRole selected = select()) {
             assertEquals("10.0.0.2", selected.serverStatus().getServerIp());
@@ -494,7 +494,7 @@ class CostBasedPrefillSelectionMetricTest {
         }
         assertTrue(endpoint.captureRouteProjectionInputs().work().hasUnknownWork());
 
-        context.getRequest().setRequestId(40_001L);
+        context.getRequest().setRequestId("40001");
         var result = strategy.select(context, RoleType.PREFILL, null);
         assertEquals(PlacementResult.Status.SUCCESS, result.status());
         try (SelectedRole selected = result.value()) {
@@ -552,7 +552,7 @@ class CostBasedPrefillSelectionMetricTest {
         config.getRouter().getRoles().getPrefill().setCacheAffinity(affinity);
 
         publish("10.0.0.2", 8080);
-        context.getRequest().setRequestId(20_001L);
+        context.getRequest().setRequestId("20001");
         context.getRequest().setBlockCacheKeys(List.of(1L, 2L, 3L, 4L, 5L));
         context.getRequest().setCacheKeyBlockSize(100L);
         when(cache.findMatchingEngines(any(), any(), any()))

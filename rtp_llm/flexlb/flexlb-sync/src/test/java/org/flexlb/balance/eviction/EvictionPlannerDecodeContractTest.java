@@ -49,7 +49,7 @@ class EvictionPlannerDecodeContractTest {
 
                 @Override
                 public CompletableFuture<CancelAck> cancel(
-                        CancelTarget target, long a, long b) {
+                        CancelTarget target, String a, long b) {
                     return CompletableFuture.completedFuture(CancelAck.ACCEPTED);
                 }
             };
@@ -62,7 +62,7 @@ class EvictionPlannerDecodeContractTest {
 
     private static DecodeRequestView accepted(long id, int priority, long kvTokens) {
         return new DecodeRequestView(
-                id, priority, kvTokens, kvTokens,
+                String.valueOf(id), priority, kvTokens, kvTokens,
                 DecodeTaskPhase.ACCEPTED_NOT_RUNNING,
                 true, 0L, false, false);
     }
@@ -87,7 +87,7 @@ class EvictionPlannerDecodeContractTest {
     }
 
     private static List<Long> victimIds(DecodeEvictionProposal p) {
-        return p.victims().stream().map(DecodeRequestView::requestId).toList();
+        return p.victims().stream().map(DecodeRequestView::requestId).map(Long::parseLong).toList();
     }
 
     // ─── No deficit ─────────────────────────────────────────────────────

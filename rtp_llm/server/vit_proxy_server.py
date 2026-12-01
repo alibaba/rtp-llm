@@ -11,12 +11,16 @@ from collections import defaultdict
 from typing import NamedTuple, Optional
 
 import grpc
+from google.protobuf.message import DecodeError
+from google.protobuf.unknown_fields import UnknownFieldSet
+from google.protobuf.wrappers_pb2 import Int64Value
 
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
     CacheStatusPB,
     CacheVersionPB,
     EmptyPB,
+    LegacyVitLoadPB,
     MultimodalInputsPB,
     MultimodalOutputPB,
     ReleaseLeasePB,
@@ -60,6 +64,26 @@ LOAD_SNAPSHOT_MAX_AGE_SEC = 1.0
 RETRYABLE_WORKER_RPC_CODES = {
     grpc.StatusCode.UNAVAILABLE,
 }
+
+
+def _upgrade_legacy_vit_load(status: WorkerStatusPB) -> WorkerStatusPB:
+    if not UnknownFieldSet(status):
+        return status
+    legacy = LegacyVitLoadPB.FromString(status.SerializeToString())
+    if not legacy.wrapped_load:
+        return status
+
+    # The proxy copies the first healthy response before publishing the sum.
+    # Remove only its old child load so it cannot escape as the aggregate.
+    payload = legacy.wrapped_load[0] if len(legacy.wrapped_load) == 1 else None
+    legacy.ClearField("wrapped_load")
+    upgraded = WorkerStatusPB.FromString(legacy.SerializeToString())
+    if not upgraded.HasField("mm_inflight_inputs") and payload is not None:
+        try:
+            upgraded.mm_inflight_inputs.value = Int64Value.FromString(payload).value
+        except DecodeError:
+            pass  # A malformed load sample still carries valid worker health.
+    return upgraded
 
 
 def resolve_default_rpc_timeout_seconds(
@@ -669,6 +693,7 @@ class VitProxyRpcServer(MultimodalRpcServiceServicer):
         # refresh a sample; transport errors invalidate it immediately.
         now = time.monotonic()
         if worker_status is not None:
+            worker_status = _upgrade_legacy_vit_load(worker_status)
             self._last_worker_status[worker_address] = (now, worker_status)
         elif timed_out:
             previous = self._last_worker_status.get(worker_address)

@@ -59,10 +59,9 @@ public class GrpcCacheStatusCheckRunner implements Runnable {
                                       Executor callbackExecutor) {
 
         this.ipPort = ipPort;
-        String[] split = ipPort.split(":");
-        this.ip = split[0];
+        this.ip = workerStatus.getIp();
         this.roleType = roleType;
-        this.grpcPort = CommonUtils.toGrpcPort(Integer.parseInt(split[1]));
+        this.grpcPort = workerStatus.topologySnapshot().workerStatusPort();
         this.modelName = modelName;
         this.workerStatus = workerStatus;
         this.workerDirectory = Objects.requireNonNull(

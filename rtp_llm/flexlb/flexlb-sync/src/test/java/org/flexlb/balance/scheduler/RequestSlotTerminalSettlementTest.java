@@ -33,7 +33,7 @@ import static org.mockito.Mockito.when;
 
 class RequestSlotTerminalSettlementTest {
     private static final DecodeEndpoint.ReservationHandle RESERVATION =
-            new DecodeEndpoint.ReservationHandle(1L, 2L, 3L);
+            new DecodeEndpoint.ReservationHandle(1L, "2", 3L);
 
     @Test
     void latePlacementDiagnosticsCannotOverwriteQueueTimeoutEvidence() {
@@ -182,7 +182,7 @@ class RequestSlotTerminalSettlementTest {
 
     private static Fixture fixture(boolean finishAdmission) {
         var config = SchedulingTestConfig.newConfig();
-        BalanceContext context = RequestLifecycleTestSupport.context(config, RESERVATION.requestId());
+        BalanceContext context = RequestLifecycleTestSupport.context(config, Long.parseLong(RESERVATION.requestId()));
         var publisher = mock(RequestCompletionPublisher.class);
         var timer = mock(ExpirationTimer.class);
         RequestSlot slot = new RequestSlot(publisher, context, timer,

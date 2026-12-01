@@ -119,7 +119,8 @@ class FlexlbServiceImplTest {
         var config = configService.loadBalanceConfig();
         config.getDispatcher().setType(batch ? org.flexlb.config.DispatcherConfig.Type.BATCH
                 : org.flexlb.config.DispatcherConfig.Type.NON_BATCH);
-        var bytes = com.google.protobuf.ByteString.copyFrom(new byte[1024 * 1024]);
+        var bytes = org.flexlb.engine.grpc.EngineRpcService.GenerateInputPB.newBuilder()
+                .setRequestId(99999L).setClientId("x".repeat(1024 * 1024)).build().toByteString();
         var request = FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
                 .setRequestId(99999L).setSeqLen(2048).setGenerateInput(bytes).build();
         BalanceContext context = org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "buildContext", request);
@@ -160,13 +161,14 @@ class FlexlbServiceImplTest {
             verify(observer).onNext(any());
             verify(observer).onCompleted();
             inbound.cancel(null);
-            verify(routeService, never()).cancelRequest(anyLong(), anyLong(), any());
+            verify(routeService, never()).cancelRequest(org.mockito.ArgumentMatchers.anyString(), anyLong(), any());
         }
     }
 
     private java.lang.ref.WeakReference<com.google.protobuf.ByteString> scheduleWithReferencedInput(
             StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer) {
-        var input = com.google.protobuf.ByteString.copyFrom(new byte[1024 * 1024]);
+        var input = org.flexlb.engine.grpc.EngineRpcService.GenerateInputPB.newBuilder()
+                .setRequestId(99998L).setClientId("x".repeat(1024 * 1024)).build().toByteString();
         service.schedule(FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
                 .setRequestId(99998L).setSeqLen(2048).setGenerateInput(input).build(), observer);
         return new java.lang.ref.WeakReference<>(input);
@@ -194,8 +196,8 @@ class FlexlbServiceImplTest {
         response.setSuccess(true);
         response.setCode(200);
         pending.complete(response);
-        verify(routeService, never()).cancelRequest(anyLong(), anyLong(), any());
-        verify(routeService, never()).getRequestState(anyLong(), anyLong());
+        verify(routeService, never()).cancelRequest(org.mockito.ArgumentMatchers.anyString(), anyLong(), any());
+        verify(routeService, never()).getRequestState(org.mockito.ArgumentMatchers.anyString(), anyLong());
         verifyNoInteractions(observer);
     }
 
@@ -276,7 +278,7 @@ class FlexlbServiceImplTest {
         if (!duringPublication) { cancelTransport.run(); }
         // Context listener and the transport callback can both report the same cancel.
         listener.onCancel();
-        verify(routeService, times(1)).cancelRequest(99101L, 0L, CancelReason.CLIENT_CANCELLED);
+        verify(routeService, times(1)).cancelRequest("99101", 0L, CancelReason.CLIENT_CANCELLED);
         assertEquals(duringPublication ? 0 : 1, call.deliveredResponses);
     }
 
@@ -301,7 +303,7 @@ class FlexlbServiceImplTest {
         listener.onComplete();
         inbound.cancel(null);
         assertEquals(1, call.deliveredResponses);
-        verify(routeService, never()).cancelRequest(anyLong(), anyLong(), any());
+        verify(routeService, never()).cancelRequest(org.mockito.ArgumentMatchers.anyString(), anyLong(), any());
     }
 
     @Test
@@ -343,7 +345,7 @@ class FlexlbServiceImplTest {
         listener.onHalfClose();
         var ordered = inOrder(routeService);
         ordered.verify(routeService).route(any());
-        ordered.verify(routeService).cancelRequest(99104L, 0L, CancelReason.CLIENT_CANCELLED);
+        ordered.verify(routeService).cancelRequest("99104", 0L, CancelReason.CLIENT_CANCELLED);
     }
 
     @Test
@@ -364,7 +366,7 @@ class FlexlbServiceImplTest {
         verify(observer).onNext(any());
         verify(observer).onCompleted();
         inbound.cancel(null);
-        verify(routeService, never()).cancelRequest(anyLong(), anyLong(), any());
+        verify(routeService, never()).cancelRequest(org.mockito.ArgumentMatchers.anyString(), anyLong(), any());
     }
 
     @Test
@@ -382,7 +384,7 @@ class FlexlbServiceImplTest {
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer = mock(StreamObserver.class);
         org.mockito.Mockito.doThrow(deliveryFailure).when(observer).onNext(any());
         service.schedule(FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder().setRequestId(99106L).build(), observer);
-        verify(routeService).cancelRequest(99106L, 0L, CancelReason.CLIENT_CANCELLED);
+        verify(routeService).cancelRequest("99106", 0L, CancelReason.CLIENT_CANCELLED);
         assertEquals(1, deliveryFailure.getSuppressed().length);
         assertSame(telemetryFailure, deliveryFailure.getSuppressed()[0]);
     }
@@ -432,7 +434,7 @@ class FlexlbServiceImplTest {
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(false);
         CompletableFuture<Response> pendingRoute = new CompletableFuture<>();
         when(routeService.route(any(BalanceContext.class))).thenReturn(pendingRoute);
-        when(routeService.cancelRequest(12_356L, 0L, CancelReason.CLIENT_CANCELLED))
+        when(routeService.cancelRequest("12356", 0L, CancelReason.CLIENT_CANCELLED))
                 .thenReturn(null);
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =
                 mock(StreamObserver.class);
@@ -446,7 +448,7 @@ class FlexlbServiceImplTest {
         inbound.cancel(null);
 
         verify(routeService).cancelRequest(
-                12_356L, 0L, CancelReason.CLIENT_CANCELLED);
+                "12356", 0L, CancelReason.CLIENT_CANCELLED);
         verifyNoInteractions(observer);
 
         Response lateRoute = new Response();
@@ -475,7 +477,7 @@ class FlexlbServiceImplTest {
         var inOrder = inOrder(routeService);
         inOrder.verify(routeService).route(any(BalanceContext.class));
         inOrder.verify(routeService).cancelRequest(
-                12_357L, 0L, CancelReason.CLIENT_CANCELLED);
+                "12357", 0L, CancelReason.CLIENT_CANCELLED);
         verifyNoInteractions(observer);
     }
 
@@ -945,7 +947,7 @@ class FlexlbServiceImplTest {
                     nodeRejected(), "old:7001")); // Complete outside the original Context.
             ArgumentCaptor<BalanceContext> ctx = ArgumentCaptor.forClass(BalanceContext.class);
             verify(routeService).route(ctx.capture());
-            assertEquals(81, ctx.getValue().getRequestId());
+            assertEquals("81", ctx.getValue().getRequestId());
             verify(grpcForwarder, times(1)).forwardScheduleToMaster(any());
             verify(grpcForwarder, never()).forwardCancelToMaster(any());
         } finally {
@@ -1021,7 +1023,7 @@ class FlexlbServiceImplTest {
     void formerMasterDoesNotClaimAnOwnedRequestWasNeverAccepted() {
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(true);
         when(lbStatusConsistencyService.isMaster()).thenReturn(false);
-        when(routeService.getRequestState(88L, 0L)).thenReturn(new RequestState(88L,
+        when(routeService.getRequestState("88", 0L)).thenReturn(new RequestState("88",
                 RequestState.Phase.ACKNOWLEDGED, DeliveryClaimKind.BATCH_ENQUEUE,
                 1001L, 10L, 20L, "already dispatched"));
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer = mock(StreamObserver.class);
@@ -1040,15 +1042,15 @@ class FlexlbServiceImplTest {
     void followerQueriesAndCancelsItsLocalOwnerBeforeConsultingTheLeader() {
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(true);
         when(lbStatusConsistencyService.isMaster()).thenReturn(false);
-        RequestState owned = new RequestState(86L, RequestState.Phase.ACKNOWLEDGED,
+        RequestState owned = new RequestState("86", RequestState.Phase.ACKNOWLEDGED,
                 DeliveryClaimKind.BATCH_ENQUEUE, 1001L, 10L, 20L, "owned here");
-        when(routeService.getRequestState(86L, 1001L)).thenReturn(owned);
-        when(routeService.cancelRequest(86L, 1001L, CancelReason.CLIENT_CANCELLED)).thenReturn(owned);
+        when(routeService.getRequestState("86", 1001L)).thenReturn(owned);
+        when(routeService.cancelRequest("86", 1001L, CancelReason.CLIENT_CANCELLED)).thenReturn(owned);
         service.getRequestState(FlexlbScheduleProtocol.GetRequestStateRequestPB.newBuilder()
                 .setRequestId(86).setBatchId(1001).build(), mock(StreamObserver.class));
         service.cancel(FlexlbScheduleProtocol.FlexlbCancelRequestPB.newBuilder()
                 .setRequestId(86).setBatchId(1001).build(), mock(StreamObserver.class));
-        verify(routeService).cancelRequest(86L, 1001L, CancelReason.CLIENT_CANCELLED);
+        verify(routeService).cancelRequest("86", 1001L, CancelReason.CLIENT_CANCELLED);
         verifyNoInteractions(grpcForwarder);
     }
 
@@ -1503,7 +1505,7 @@ class FlexlbServiceImplTest {
         verify(observer, times(1)).onNext(any());
         verify(observer, never()).onCompleted();
         verify(routeService).cancelRequest(
-                88_001L, 0L, CancelReason.CLIENT_CANCELLED);
+                "88001", 0L, CancelReason.CLIENT_CANCELLED);
         assertPvContains("\"requestId\":88001");
         assertPvContains("\"scheduleOrigin\":\"LOCAL_STANDALONE\"");
     }
@@ -1610,8 +1612,8 @@ class FlexlbServiceImplTest {
         response.setSuccess(true);
         response.setCode(200);
         when(routeService.route(any())).thenReturn(CompletableFuture.completedFuture(response));
-        when(routeService.getRequestState(700L, 0)).thenReturn(
-                new RequestState(700L, RequestState.Phase.ACKNOWLEDGED,
+        when(routeService.getRequestState("700", 0)).thenReturn(
+                new RequestState("700", RequestState.Phase.ACKNOWLEDGED,
                         DeliveryClaimKind.BATCH_ENQUEUE, 1001L, 10L, 20L,
                         "engine acknowledged batch"));
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer = mock(StreamObserver.class);
@@ -1630,7 +1632,7 @@ class FlexlbServiceImplTest {
 
     @Test
     void testGetRequestState_rejectsStaleBatchIdAsNotFound() {
-        when(routeService.getRequestState(702L, 1002L)).thenReturn(null);
+        when(routeService.getRequestState("702", 1002L)).thenReturn(null);
         StreamObserver<FlexlbScheduleProtocol.GetRequestStateResponsePB> observer = mock(StreamObserver.class);
 
         service.getRequestState(FlexlbScheduleProtocol.GetRequestStateRequestPB.newBuilder()

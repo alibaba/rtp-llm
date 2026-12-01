@@ -74,13 +74,13 @@ public final class DeliveryStrategyTestSupport {
             long seqLen,
             long hitCache) {
         ScheduledRequest item = Mockito.mock(ScheduledRequest.class);
-        Mockito.when(item.requestId()).thenReturn(requestId);
+        Mockito.when(item.requestId()).thenReturn(String.valueOf(requestId));
         Mockito.when(item.priority()).thenReturn(priority);
         Mockito.when(item.enqueuedAtMs()).thenReturn(enqueuedAtMs);
         Mockito.when(item.seqLen()).thenReturn(seqLen);
         Mockito.when(item.hitCache()).thenReturn(hitCache);
         RequestExecution execution = Mockito.mock(RequestExecution.class);
-        Mockito.when(execution.requestId()).thenReturn(requestId);
+        Mockito.when(execution.requestId()).thenReturn(String.valueOf(requestId));
         Mockito.when(execution.priority()).thenReturn(priority);
         Mockito.when(execution.enqueuedAtMs()).thenReturn(enqueuedAtMs);
         Mockito.when(execution.seqLen()).thenReturn(seqLen);
@@ -183,22 +183,22 @@ public final class DeliveryStrategyTestSupport {
                     .thenAnswer(invocation -> reserveBatch());
             Mockito.when(decode.acquireDispatchPermit(Mockito.any(), Mockito.any()))
                     .thenAnswer(invocation -> acquirePermit(
-                            ((DecodeEndpoint.ReservationHandle) invocation.getArgument(0)).requestId()));
+                            Long.parseLong(((DecodeEndpoint.ReservationHandle) invocation.getArgument(0)).requestId())));
         }
 
         void bind(ScheduledRequest... items) {
             for (ScheduledRequest item : items) {
-                long requestId = item.requestId();
+                long requestId = Long.parseLong(item.requestId());
                 itemsByRequestId.put(requestId, item);
                 DecodeEndpoint.ReservationHandle reservation = Mockito.mock(
                         DecodeEndpoint.ReservationHandle.class);
-                Mockito.when(reservation.requestId()).thenReturn(requestId);
+                Mockito.when(reservation.requestId()).thenReturn(String.valueOf(requestId));
                 PrefillState.RouteReservation routeReservation = Mockito.mock(
                         PrefillState.RouteReservation.class);
                 routeReservations.put(item, routeReservation);
                 Mockito.when(item.prefillEp()).thenReturn(prefill);
                 ScheduledRequest.DecodeBinding binding = new ScheduledRequest.DecodeBinding(
-                        null, decode, reservation, requestId, item.priority(), item.seqLen(), item.seqLen(),
+                        null, decode, reservation, String.valueOf(requestId), item.priority(), item.seqLen(), item.seqLen(),
                         new DecodeEndpoint.AdmissionCapacity(0L, 100L),
                         ScheduledRequest.DecodeMode.WAIT_AT_PLACEMENT,
                         DecodeCostFormula.parse("kvcache_used_ratio"));

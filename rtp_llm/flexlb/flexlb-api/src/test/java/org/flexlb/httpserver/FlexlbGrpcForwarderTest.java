@@ -501,6 +501,7 @@ class FlexlbGrpcForwarderTest {
         channels(forwarder).put("10.0.0.2:7003", channel);
         var request = mock(FlexlbScheduleProtocol.FlexlbScheduleRequestPB.class);
         when(request.getRequestId()).thenReturn(88002L);
+        when(request.getRequestIdStr()).thenReturn("");
         when(request.getSerializedSize()).thenReturn(1024);
         var fatal = new AssertionError("protobuf preparation failed");
         when(request.toBuilder()).thenThrow(fatal);

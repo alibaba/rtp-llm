@@ -32,6 +32,7 @@ public class EngineSyncRunner implements Runnable {
 
     private static final Logger logger = LoggerFactory.getLogger("syncLogger");
 
+    private final boolean kvcmMode;
     private final String modelName;
 
     private final WorkerDirectory workerDirectory;
@@ -75,6 +76,27 @@ public class EngineSyncRunner implements Runnable {
                             long syncCycleId,
                             Long syncEngineStatusInterval,
                             boolean cacheFullSnapshotDebugMode) {
+        this(modelName, workerDirectory, workerAddressService, statusCheckExecutor,
+                cacheStatusExecutor, statusApplicationExecutor, engineHealthReporter, engineGrpcService, roleType,
+                cacheAwareService, cacheIntervalService, syncRequestTimeoutMs, syncCycleId, syncEngineStatusInterval, cacheFullSnapshotDebugMode, false);
+    }
+
+    public EngineSyncRunner(String modelName,
+                            WorkerDirectory workerDirectory,
+                            WorkerAddressService workerAddressService,
+                            ExecutorService statusCheckExecutor,
+                            ExecutorService cacheStatusExecutor,
+                            ExecutorService statusApplicationExecutor,
+                            EngineHealthReporter engineHealthReporter,
+                            EngineGrpcService engineGrpcService,
+                            RoleType roleType,
+                            CacheAwareService cacheAwareService,
+                            DynamicCacheIntervalService cacheIntervalService,
+                            long syncRequestTimeoutMs,
+                            long syncCycleId,
+                            Long syncEngineStatusInterval,
+                            boolean cacheFullSnapshotDebugMode, boolean kvcmMode) {
+        this.kvcmMode = kvcmMode;
 
         this.modelName = modelName;
         this.workerAddressService = workerAddressService;
@@ -111,7 +133,8 @@ public class EngineSyncRunner implements Runnable {
                 latestEngineWorkerList = cachedWorkerStatuses.values().stream().map(status -> {
                     WorkerStatus.TopologySnapshot topology = status.topologySnapshot();
                     return new WorkerHost(topology.ip(), topology.port(), topology.grpcPort(),
-                            topology.port() + 5, topology.site(), topology.group());
+                            topology.port() + 5, topology.workerStatusPort(), topology.site(), topology.group(),
+                            topology.deploymentName(), topology.engineIndex(), topology.multiEngineNum());
                 }).toList();
                 logger.warn("Service discovery failed; polling cached workers, model={}, role={}, workers={}, error={}",
                         modelName, roleType, latestEngineWorkerList.size(), failure.getMessage());
@@ -131,7 +154,7 @@ public class EngineSyncRunner implements Runnable {
 
             // Remove if not in latest engine list
             Set<String> latestValidIpPorts = latestEngineWorkerList.stream()
-                    .map(WorkerHost::getIpPort)
+                    .map(WorkerHost::routingAddress)
                     .collect(Collectors.toSet());
             logger.debug("Current cached worker size: {}, latest worker list size: {}", cachedWorkerStatuses.size(), latestEngineWorkerList.size());
             for (Map.Entry<String, WorkerStatus> entry: cachedWorkerStatuses.entrySet()) {
@@ -155,11 +178,11 @@ public class EngineSyncRunner implements Runnable {
                     || syncCycleId % Math.max(cacheIntervalService.getCurrentIntervalMs()
                             / syncEngineStatusInterval, 1L) == 0L;
             for (WorkerHost host : latestEngineWorkerList) {
-                String workerIpPort = host.getIpPort();
+                String workerIpPort = host.routingAddress();
                 String site = host.getSite();
 
                 WorkerStatus workerStatus = discoverySucceeded
-                        ? getOrCreateWorkerStatus(workerIpPort, site, host.getGroup())
+                        ? getOrCreateWorkerStatus(host)
                         : cachedWorkerStatuses.get(workerIpPort);
 
                 if (workerStatus == null) { continue; }
@@ -198,7 +221,7 @@ public class EngineSyncRunner implements Runnable {
                     logger.debug("Skip status check for worker: {}, previous request in progress", workerIpPort);
                 }
 
-                if (!pollCacheThisCycle) { continue; }
+                if (!pollCacheThisCycle || (kvcmMode && roleType.requiresCacheKeys())) { continue; }
                 WorkerStatus.PollLease cachePollLease =
                         workerStatus.tryBeginCachePoll(syncCycleId);
                 if (cachePollLease != null) {
@@ -309,17 +332,27 @@ public class EngineSyncRunner implements Runnable {
         }
     }
 
+    private static boolean sameControlEndpoint(WorkerStatus status, WorkerHost host) {
+        var topology = status.topologySnapshot();
+        return topology.workerStatusPort() == host.getWorkerStatusPort()
+                && Objects.equals(topology.deploymentName(), host.getDeploymentName());
+    }
+
     private WorkerStatus getOrCreateWorkerStatus(
-            String workerIpPort,
-            String site,
-            String group) {
+            WorkerHost host) {
+        String workerIpPort = host.routingAddress();
+        String site = host.getSite();
+        String group = host.getGroup();
         while (true) {
             WorkerStatus workerStatus = workerDirectory.currentOrDiscover(
                     roleType, workerIpPort,
-                    () -> createWorkerStatus(workerIpPort, site, group));
+                    () -> WorkerStatus.createDiscovered(roleType, new WorkerStatus.TopologySnapshot(
+                            group, host.getIp(), host.getHttpPort(), host.getGrpcPort(), site,
+                            host.getWorkerStatusPort(), host.getEngineIndex(), host.getMultiEngineNum(), host.getDeploymentName())));
 
             // Unchanged discovery must not wait for local status reduction.
             if (workerStatus.getRole() == roleType && Objects.equals(workerStatus.getGroup(), group)
+                    && sameControlEndpoint(workerStatus, host)
                     && Objects.equals(workerStatus.getSite(), site)) { return workerStatus; }
             EndpointRegistry.DetachedGeneration endpointToRetire = null;
             RoleType generationRole = null;
@@ -338,7 +371,7 @@ public class EngineSyncRunner implements Runnable {
                 String currentGroup = workerStatus.getGroup();
                 boolean roleChanged = currentRole != roleType;
                 boolean groupChanged = !Objects.equals(currentGroup, group);
-                if (!roleChanged && !groupChanged) {
+                if (!roleChanged && !groupChanged && sameControlEndpoint(workerStatus, host)) {
                     // Site changes do not change scheduling ownership. Publish
                     // the discovery labels atomically on the same generation.
                     workerStatus.updateDiscoveryLabels(site, group);
@@ -374,29 +407,6 @@ public class EngineSyncRunner implements Runnable {
             // real endpoint retirement removes this RETIRING holder.
             return workerStatus;
         }
-    }
-
-    private WorkerStatus createWorkerStatus(
-            String workerIpPort,
-            String site,
-            String group) {
-        int separator = workerIpPort.lastIndexOf(':');
-        if (separator <= 0 || separator == workerIpPort.length() - 1) {
-            throw new IllegalArgumentException(
-                    "Invalid worker address: " + workerIpPort);
-        }
-        String ip = workerIpPort.substring(0, separator);
-        int port = Integer.parseInt(workerIpPort.substring(separator + 1));
-        WorkerStatus discovered = WorkerStatus.createDiscovered(
-                roleType,
-                group,
-                ip,
-                port,
-                CommonUtils.toGrpcPort(port),
-                site);
-        logger.info("Created WorkerStatus generation {} for worker: {}",
-                discovered.getGenerationId(), workerIpPort);
-        return discovered;
     }
 
     private void retireMissingGeneration(
