@@ -115,7 +115,7 @@ aliyun-python-sdk-kms==2.16.4 \
     --hash=sha256:0d5bb165c07b6a972939753a128507393f48011792ee0ec4f59b6021eabd9752 \
     --hash=sha256:6d412663ef8c35dc3bb42be6a3ee76a9bc07acdadca6dd26815131062bedf4c5
     # via oss2
-amd-aiter @ https://amd-afde.top/home/bill/rtp/20261130/amd_aiter-0.1.30+rocm7.2.0.git1eb00dd-cp310-cp310-linux_x86_64.whl \
+amd-aiter @ https://sinian-metrics-platform.oss-cn-hangzhou.aliyuncs.com/kis/AMD/aiter/amd_aiter-0.1.30%2Brocm7.2.0.git1eb00dd-cp310-cp310-linux_x86_64.whl \
     --hash=sha256:b35a2febaff95d08d87c22c531fc2cc22b1f007a5c8e552c796613711943ba46
     # via -r requirements_rocm.txt
 amdsmi @ https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/rocm/amd_smi.tar \
@@ -188,7 +188,7 @@ async-timeout==4.0.3 \
     --hash=sha256:4640d96be84d82d02ed59ea2b7105a0f7b33abe8703703cd0ab0bf87c427522f \
     --hash=sha256:7405140ff1230c310e51dc27b3145b9092d659ce68ff733fb0cefe3ee42be028
     # via aiohttp
-atom @ https://search-ad.oss-cn-hangzhou-zmf-internal.aliyuncs.com/xingjunna/qwen4/rtpllm%2Batom/atom-0.1.12.dev4%2Bgeeadcef54-py3-none-any.whl \
+atom @ https://sinian-metrics-platform.oss-cn-hangzhou.aliyuncs.com/kis/AMD/atom/atom-0.1.12.dev4%2Bgeeadcef54-py3-none-any.whl \
     --hash=sha256:cd601af0a2379ff1cd0ba3c3f60d79361a8ed25b70a0f7016381fb5856834adc
     # via -r requirements_rocm.txt
 attrs==24.2.0 \
