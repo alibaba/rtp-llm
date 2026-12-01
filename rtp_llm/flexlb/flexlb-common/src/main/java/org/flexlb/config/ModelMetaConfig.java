@@ -60,11 +60,20 @@ public class ModelMetaConfig {
                     "MODEL_SERVICE_CONFIG must declare at least one routable role");
         }
         for (Endpoint endpoint : parsed.getAllEndpoints()) {
+            if (endpoint.getDiscovery() == null && endpoint.getLegacyType() != null
+                    && !endpoint.getLegacyType().isBlank()) {
+                throw new IllegalArgumentException("Unsupported endpoint type: " + endpoint.getLegacyType());
+            }
             int count = endpoint.getMultiEngineNum();
             Integer base = endpoint.getWorkerStatusPort();
             if (count < 1 || (base == null && count > 1)
                     || (base != null && (base < 1 || (long) base + count - 1 > 65535))) {
                 throw new IllegalArgumentException("Invalid multi_engine_num / worker_status_port for " + endpoint.getAddress());
+            }
+        }
+        for (Endpoint vit : parsed.getRoleEndpoints(RoleType.VIT)) {
+            if (vit.getMultiEngineNum() > 1) {
+                throw new IllegalArgumentException("vit_endpoint supports one worker per address: " + vit.getAddress());
             }
         }
         var kvcm = parsed.getKvcm();
