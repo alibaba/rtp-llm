@@ -232,6 +232,11 @@ public:
         return {};
     }
 
+    // The caller can own and complete each forward's publication independently.
+    virtual bool supportsDeferredPrefillCacheStore() const {
+        return false;
+    }
+
     // Optional spec-decode hand-off: target model exposes the pre-output-projection
     // residual buffer (DSv4: pre-``hc_head`` ``[T, hc*D]``) so MtpExecutor can
     // normalize it into ``GptModelOutputs::all_hidden_states`` instead of the

@@ -126,8 +126,10 @@ protected:
 
     bool isTpRank0() const;
     bool reduceDSparkCacheStoreStatus(bool local_ok);
-    bool finishDSparkPrefillCachePublication(const GptModelInputs&               model_input,
-                                             const std::list<GenerateStreamPtr>& streams);
+    bool finishDSparkPrefillCachePublication(bool                                pd_separation,
+                                             const std::list<GenerateStreamPtr>& streams,
+                                             const std::function<void()>&        target_finish = {},
+                                             const std::function<void()>&        draft_finish  = {});
 
     void maybeOverrideLastHiddenWithMtpBuffer(GptModelInputs& model_input,
                                               ModelBase&      source,
@@ -433,8 +435,13 @@ private:
     std::unique_ptr<SpecLogitsVerifyRunner> spec_logits_verify_runner_;
     AsyncRunner                             spec_logits_verify_async_runner_;
 
+    torch::Stream             dspark_cache_store_sync_stream_;
+    torch::Tensor             dspark_cache_store_status_;
+    std::function<bool(bool)> dspark_cache_store_status_reducer_for_test_;
+
     // Bookkeeping worker for stream-async decode dispatch. It owns a CUDA
     // stream + thread and runs D2H/specUpdate/KV release off the main thread.
+    // Join it before destroying the models and publication status state.
     AsyncRunner spec_bookkeeping_runner_;
     std::shared_future<std::shared_ptr<torch::Event>> ppu_verify_publication_;
     std::shared_ptr<torch::Event> ppu_verify_ready_;
@@ -470,9 +477,7 @@ private:
     std::function<void()> deferred_ppu_output_;
     std::optional<torch::Stream> ppu_output_copy_stream_;
     bool ppu_prefill_cross_round_overlap_ = false;
-
-    torch::Stream             dspark_cache_store_sync_stream_;
-    torch::Tensor             dspark_cache_store_status_;
-    std::function<bool(bool)> dspark_cache_store_status_reducer_for_test_;
+    bool ppu_prefill_cache_store_overlap_ = false;
+    bool prefill_cache_store_inflight_    = false;
 };
 }  // namespace rtp_llm

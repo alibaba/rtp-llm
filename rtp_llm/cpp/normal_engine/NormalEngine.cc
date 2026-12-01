@@ -367,7 +367,7 @@ void NormalEngine::initExecutor(const EngineInitParams&                        p
 #if USE_PPU
         const char* prefill_overlap = std::getenv("RTP_V41_PPU_PREFILL_OVERLAP");
         prefill_overlap_enabled_ = (prefill_overlap == nullptr || std::strcmp(prefill_overlap, "1") == 0)
-                                   && runtime_config.use_batch_decode_scheduler && pd_sep_config.role_type == RoleType::PREFILL
+                                   && pd_sep_config.role_type == RoleType::PREFILL
                                    && parallelism_config.tp_size == 1 && parallelism_config.dp_size == 8
                                    && parallelism_config.ep_size == 8
                                    && !model_config_.attn_config.v41_kv_source_layer_ids.empty();

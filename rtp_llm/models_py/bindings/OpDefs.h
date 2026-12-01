@@ -247,6 +247,8 @@ struct PyCacheStoreInputs {
     torch::Tensor request_id;             // int64, [context]
     torch::Tensor request_pd_separation;  // bool, [context]
     torch::Tensor cache_keys;             // int64, [context, global key width]
+    // Native eager Prefill supplied ready CPU metadata for these writes.
+    bool host_metadata_ready = false;
 };
 
 struct PyPrefillCudaGaphCopyParams {

@@ -43,6 +43,7 @@ public:
     // metadata may retain this writer after the native engine is destroyed;
     // those aliases must not keep allocator/network reporters alive past KMonitor.
     void shutdown();
+    std::shared_ptr<CacheStoreAsyncWriter> makeSibling() const;
 
     void                    init(bool track_store_completions = false);
     StoreCompletionCallback registerStoreCompletion(std::shared_ptr<KVCacheResource> publication_lease = nullptr);
@@ -124,6 +125,7 @@ private:
     std::shared_ptr<KVCacheManager>    cache_manager_;
     std::shared_ptr<const CacheConfig> cache_config_;
     size_t                             cache_model_id_{0};
+    std::optional<int>                 mtp_cache_config_index_;
     int                                cp_rank_{0};
     int                                cp_size_{1};
 

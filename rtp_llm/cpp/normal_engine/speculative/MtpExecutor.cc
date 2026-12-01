@@ -771,18 +771,26 @@ bool MtpExecutor::reduceDSparkCacheStoreStatus(bool local_ok) {
     return global_status.item<int32_t>() != 0;
 }
 
-bool MtpExecutor::finishDSparkPrefillCachePublication(const GptModelInputs&               model_input,
-                                                      const std::list<GenerateStreamPtr>& streams) {
-    if (!is_dspark_ || !model_input.pd_separation) {
+bool MtpExecutor::finishDSparkPrefillCachePublication(bool                                pd_separation,
+                                                      const std::list<GenerateStreamPtr>& streams,
+                                                      const std::function<void()>&        target_finish,
+                                                      const std::function<void()>&        draft_finish) {
+    if (!is_dspark_ || !pd_separation) {
         return true;
     }
 
     RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(dspark_cache_store_publication)");
-    auto wait_for_publication = [this](ModelBase* model, const char* role) {
+    auto wait_for_publication = [this](ModelBase*                  model,
+                                      const std::function<void()>& finish,
+                                      const char*                 role) {
         if (model == nullptr) {
             return std::string(role) + " cache-store publication model is unavailable";
         }
         try {
+            if (finish) {
+                finish();
+                return std::string();
+            }
             return model->waitCacheStorePublication();
         } catch (const std::exception& e) {
             RTP_LLM_LOG_ERROR(
@@ -797,8 +805,8 @@ bool MtpExecutor::finishDSparkPrefillCachePublication(const GptModelInputs&     
 
     // Both waits are attempted independently. No local exception may skip the
     // one status reduction that every TP rank must enter for this prefill step.
-    const std::string target_error = wait_for_publication(model_.get(), "target");
-    const std::string draft_error  = wait_for_publication(sp_prefill_draft_model_.get(), "draft");
+    const std::string target_error = wait_for_publication(model_.get(), target_finish, "target");
+    const std::string draft_error  = wait_for_publication(sp_prefill_draft_model_.get(), draft_finish, "draft");
     const bool        local_ok     = target_error.empty() && draft_error.empty();
     if (!local_ok) {
         RTP_LLM_LOG_ERROR("DSpARK cache-store publication failed on TP rank %d: target=[%s], draft=[%s]",
@@ -1255,8 +1263,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     draft_prefill_prepare_runner_(cuda_graph::graphGetStreamFromPool(false)),
     spec_logits_verify_runner_(std::make_unique<SpecLogitsVerifyRunner>()),
     spec_logits_verify_async_runner_(cuda_graph::graphGetStreamFromPool(true)),
-    spec_bookkeeping_runner_(cuda_graph::graphGetStreamFromPool(true)),
-    dspark_cache_store_sync_stream_(cuda_graph::graphGetStreamFromPool(true)) {
+    dspark_cache_store_sync_stream_(cuda_graph::graphGetStreamFromPool(true)),
+    spec_bookkeeping_runner_(cuda_graph::graphGetStreamFromPool(true)) {
     data_type_    = params.model_config_.data_type;
     hidden_size_  = params.model_config_.hidden_size * params.model_config_.hc_mult;
     propose_step_ = propose_params->gen_num_per_circle;
@@ -1266,9 +1274,20 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     draft_vocab_size_              = propose_params->getEngineInitParams().model_config_.vocab_size;
     is_dspark_                     = propose_params->sp_type == SP_TYPE_DSPARK;
     dspark_prefill_commit_only_    = is_dspark_ && role_type_ == RoleType::PREFILL;
+    const bool dspark_prefill_fifo = dspark_prefill_commit_only_ && !params.runtime_config.use_batch_decode_scheduler
+                                    && params.model_config_.model_type == "deepseek_v41";
+#if USE_PPU
+    const char* prefill_overlap = std::getenv("RTP_V41_PPU_PREFILL_OVERLAP");
+    const auto& topology = params.parallelism_config;
+    ppu_prefill_cache_store_overlap_ =
+        dspark_prefill_fifo && (prefill_overlap == nullptr || std::strcmp(prefill_overlap, "1") == 0)
+        && topology.tp_size == 1 && topology.dp_size == 8 && topology.ep_size == 8;
+    if (ppu_prefill_cache_store_overlap_) {
+        RTP_LLM_LOG_INFO("DSpARK Prefill CacheStore overlap enabled for TP1/DP8/EP8");
+    }
+#endif
     ppu_prefill_cross_round_overlap_ =
-        usePpuCrossRoundOverlap() && dspark_prefill_commit_only_ && !params.runtime_config.use_batch_decode_scheduler
-        && params.model_config_.model_type == "deepseek_v41";
+        dspark_prefill_fifo && (ppu_prefill_cache_store_overlap_ || usePpuCrossRoundOverlap());
     dspark_confidence_mode_        = params.sp_config.sp_dspark_confidence_mode;
     dspark_confidence_temperature_ = params.sp_config.sp_dspark_confidence_temperature;
     dspark_verify_budget_          = params.sp_config.sp_dspark_verify_budget;
@@ -1799,6 +1818,30 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 
     metrics_collector.not_skip = true;
 
+    const bool can_defer_prefill_output =
+        ppu_prefill_cross_round_overlap_ && model_input.pd_separation && !model_input.is_fake_stream
+        && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
+               const auto& config = *stream->generateConfig();
+               return stream->isContextStream() && stream->queryPdSep() && !config.return_logprobs
+                      && !stream->isPerfTest() && !stream->hasNumBeams() && stream->currentBatchSize() == 1
+                      && stream->nextBatchSize() == 1 && stream->getAllLogitsProcessorPtr().empty();
+           });
+    const bool defer_cache_store =
+        ppu_prefill_cache_store_overlap_ && can_defer_prefill_output && !streams.empty() && !enable_ffn_disaggregate_
+        && !target_only && !model_input.warmup && !model_input.capture_hidden_states
+        && model_->supportsDeferredPrefillCacheStore() && sp_prefill_draft_model_
+        && sp_prefill_draft_model_->supportsDeferredPrefillCacheStore();
+    model_input.defer_prefill_cache_store = defer_cache_store;
+    const auto retire_prefill_cache_store = [this] {
+        if (std::exchange(prefill_cache_store_inflight_, false)) {
+            spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+        }
+    };
+    if (!defer_cache_store) {
+        // The fallback may use the legacy writer also held by the previous forward.
+        retire_prefill_cache_store();
+    }
+
     // Any return or exception after DSpark PD work becomes possible must drain
     // local publication state. The normal path performs the TP-wide check below
     // and disarms this fallback; unwinding deliberately avoids collectives.
@@ -1835,7 +1878,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         void disarm() {
             armed = false;
         }
-    } cache_store_drain_guard{is_dspark_ && model_input.pd_separation, model_.get(), sp_prefill_draft_model_.get()};
+    } cache_store_drain_guard{is_dspark_ && model_input.pd_separation && !defer_cache_store,
+                              model_.get(),
+                              sp_prefill_draft_model_.get()};
 
     // release model input before forward
     releaseAllModelBuffers();
@@ -1993,8 +2038,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
             // are not persisted in stream or PD state.
             RTP_LLM_CHECK_WITH_INFO(sp_prefill_draft_model_ != nullptr,
                                     "DSpARK prefill requires a draft prefill model");
-            (void)forwardModel(sp_prefill_draft_model_.get(), model_input, ModelInputsModelRole::DRAFT_PREFILL);
-            draft_model_output = GptModelOutputs();
+            auto commit_output =
+                forwardModel(sp_prefill_draft_model_.get(), model_input, ModelInputsModelRole::DRAFT_PREFILL);
+            draft_model_output.finish_prefill_cache_store = std::move(commit_output.finish_prefill_cache_store);
         } else {
             draft_model_output = std::move(forwardModel(draft_model_.get(), model_input, ModelInputsModelRole::DRAFT));
         }
@@ -2006,7 +2052,16 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
         flushDeferredPpuOutput();
     }
 
-    const bool dspark_cache_store_ok = finishDSparkPrefillCachePublication(model_input, streams);
+    // Both next forwards now have their own writer cycles. Join the previous
+    // output before reusing either writer or releasing its host staging buffers.
+    retire_prefill_cache_store();
+    const auto finish_cache_store = [&] {
+        return finishDSparkPrefillCachePublication(model_input.pd_separation,
+                                                    streams,
+                                                    model_output.finish_prefill_cache_store,
+                                                    draft_model_output.finish_prefill_cache_store);
+    };
+    const bool dspark_cache_store_ok = defer_cache_store || finish_cache_store();
     cache_store_drain_guard.disarm();
     if (!dspark_cache_store_ok || alignment_only) {
         cudaSyncAndCheck();
@@ -2019,6 +2074,9 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
     // sticky fail-closed state preserves the capture error for the next request.
     if (auto deferred_capture_error = model_->takeDeferredHiddenStateCaptureError();
         deferred_capture_error.has_value()) {
+        if (defer_cache_store) {
+            finish_cache_store();
+        }
         if (metrics_reporter_) {
             collectPrefillMetrics(stream_groups, metrics_collector, schedule_time_us, model_forward_us);
         }
@@ -2084,30 +2142,43 @@ absl::Status MtpExecutor::prefillStep(const std::list<GenerateStreamPtr>& stream
 
     // DSpARK Prefill seeds the draft cache and returns a single target token
     // for PD handoff. The next prompt batch needs neither token nor CPU state.
-    if (ppu_prefill_cross_round_overlap_ && model_input.pd_separation && !target_logprobs.defined()
+    if (can_defer_prefill_output && !target_logprobs.defined()
         && std::none_of(sampler_output.processor_errors.begin(),
                         sampler_output.processor_errors.end(),
-                        [](const auto& error) { return error.has_value(); })
-        && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
-               const auto& config = *stream->generateConfig();
-               return stream->isContextStream() && config.pd_separation && !config.return_logprobs
-                      && !stream->isPerfTest() && !stream->hasNumBeams() && stream->currentBatchSize() == 1
-                      && stream->nextBatchSize() == 1 && stream->getAllLogitsProcessorPtr().empty();
-           })) {
+                        [](const auto& error) { return error.has_value(); })) {
         SamplerOutput output;
         output.token_ids = sampler_output.token_ids.select(1, sampler_output.token_ids.size(1) - 1).unsqueeze(1);
         output.success = sampler_output.success;
         auto copy_done = stagePpuOutputCopy({&output.token_ids, &output.success});
-        deferPpuPrefillOutput(stream_groups, [this, stream_groups, output = std::move(output), copy_done] {
+        deferPpuPrefillOutput(stream_groups, [this,
+                                             stream_groups,
+                                             output = std::move(output),
+                                             copy_done,
+                                             defer_cache_store,
+                                             target_finish = std::move(model_output.finish_prefill_cache_store),
+                                             draft_finish = std::move(draft_model_output.finish_prefill_cache_store)] {
             copy_done->synchronize();
+            if (defer_cache_store
+                && !finishDSparkPrefillCachePublication(true, stream_groups.allStreams(), target_finish, draft_finish)) {
+                return absl::OkStatus();
+            }
             return batch_stream_processor_->dispatchPrefill(stream_groups, {{}, output}, {});
         });
+        if (defer_cache_store) {
+            flushDeferredPpuOutput();
+            prefill_cache_store_inflight_ = true;
+        }
         releaseAllModelBuffers();
         return absl::OkStatus();
     }
 
     // dispatch
     {
+        if (defer_cache_store && !finish_cache_store()) {
+            cudaSyncAndCheck();
+            releaseAllModelBuffers();
+            return absl::OkStatus();
+        }
         RTP_LLM_PROFILE_SCOPE("executor.mtp.prefill_step(dispatch_output)");
         auto result =
             batch_stream_processor_->dispatchPrefill(stream_groups,

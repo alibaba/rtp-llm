@@ -48,7 +48,8 @@ CacheStoreAsyncWriter::CacheStoreAsyncWriter(int                                
     device_id_(device_id),
     store_completion_timeout_(resolveStoreCompletionTimeout(store_completion_timeout)),
     cache_manager_(std::move(cache_manager)),
-    cache_model_id_(cache_model_id) {
+    cache_model_id_(cache_model_id),
+    mtp_cache_config_index_(mtp_cache_config_index) {
     if (cache_manager_) {
         const CacheConfig* selected_config = &cache_manager_->cacheConfig();
         if (mtp_cache_config_index.has_value()) {
@@ -70,6 +71,11 @@ CacheStoreAsyncWriter::CacheStoreAsyncWriter(int                                
     auto pool = std::make_shared<autil::LockFreeThreadPool>(kThreadCount, kQueueSize, nullptr, "CacheStoreAsync");
     RTP_LLM_CHECK_WITH_INFO(pool->start(), "CacheStoreAsyncWriter: failed to start thread pool");
     thread_pool_ = std::move(pool);
+}
+
+std::shared_ptr<CacheStoreAsyncWriter> CacheStoreAsyncWriter::makeSibling() const {
+    return std::make_shared<CacheStoreAsyncWriter>(
+        device_id_, cache_manager_, cache_model_id_, mtp_cache_config_index_, store_completion_timeout_);
 }
 
 void CacheStoreAsyncWriter::completePendingTask() {

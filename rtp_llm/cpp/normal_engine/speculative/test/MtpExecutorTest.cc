@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <exception>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -384,6 +385,14 @@ public:
         return publication_error_;
     }
 
+    bool supportsDeferredPrefillCacheStore() const override {
+        return defer_cache_store_;
+    }
+
+    void enableDeferredCacheStore() {
+        defer_cache_store_ = true;
+    }
+
     void setPublicationResult(std::string error) {
         publication_error_ = std::move(error);
     }
@@ -560,6 +569,7 @@ private:
     vector<string>*                            forward_trace_ = nullptr;
     string                                     forward_trace_label_;
     bool                                       skip_input_check_ = false;
+    bool                                       defer_cache_store_ = false;
     size_t                                     forward_count_    = 0;
     std::optional<bool>                        expected_is_target_verify_;
     std::optional<std::string>                 deferred_hidden_state_capture_error_;
@@ -2099,6 +2109,81 @@ TEST_F(MtpExecutorTest, testDSparkPrefillCommitDoesNotUseTargetVerifyContract) {
               *publication_events);
     EXPECT_EQ((std::vector<int>{0, 1, 2, 3, 1}), stream->getCompleteTokenIds()->completeTokenIdsVec(0));
     EXPECT_TRUE(stream->getProposeToken().empty());
+}
+
+TEST_F(MtpExecutorTest, testDSparkPrefillOverlapsTrackedPublicationAndPreventsFailedHandoff) {
+    MtpExecutorTestConfig test_config;
+    test_config.gen_num_per_cycle    = 3;
+    test_config.vocab_size_override  = test_config.vocab_size;
+    test_config.sp_type              = SP_TYPE_DSPARK;
+    test_config.dspark_mask_token_id = 0;
+    test_config.role_type            = RoleType::PREFILL;
+    auto components                  = createMtpExecutorComponents(test_config);
+    auto resource_context            = components.resource_context;
+    resource_context.cache_manager   = components.executor->cache_manager_;
+    auto first = createContextStream(
+        components.model_config, components.runtime_config, resource_context, {0, 1, 2, 3});
+    auto second = createContextStream(
+        components.model_config, components.runtime_config, resource_context, {0, 1, 2, 3});
+    first->generateConfig()->pd_separation  = true;
+    second->generateConfig()->pd_separation = true;
+    ASSERT_TRUE(first->initKVBlock().ok());
+    ASSERT_TRUE(second->initKVBlock().ok());
+
+    auto next_draft = std::make_shared<std::promise<void>>();
+    auto next_draft_ready = next_draft->get_future().share();
+    auto draft_publications = std::make_shared<std::atomic<int>>(0);
+    GptModelOutputs target_output;
+    target_output.logits = torch::tensor({0.1f, 0.2f, 0.3f, 0.4f}).reshape({1, 4});
+    target_output.all_hidden_states = torch::zeros({4, 2});
+    auto failed_target = target_output;
+    failed_target.finish_prefill_cache_store = [first, next_draft_ready] {
+        EXPECT_EQ(next_draft_ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_FALSE(first->hasEvent(StreamEvents::NeedRemoteGenerate));
+        throw std::runtime_error("target publication failed");
+    };
+    target_output.finish_prefill_cache_store = [] {};
+    GptModelOutputs draft_output;
+    draft_output.finish_prefill_cache_store = [draft_publications] { ++(*draft_publications); };
+
+    auto* target = components.fake_target_model.get();
+    auto* draft = components.fake_draft_prefill_model.get();
+    target->enableDeferredCacheStore();
+    draft->enableDeferredCacheStore();
+    target->setSkipInputCheck(true);
+    draft->setSkipInputCheck(true);
+    target->setOutputs({failed_target, target_output});
+    draft->setOutputs({draft_output, draft_output});
+    draft->setForwardObserver([draft, next_draft] {
+        if (draft->forwardCount() == 2) {
+            next_draft->set_value();
+        }
+    });
+    auto sampler_input = SamplerInputs{target_output.logits};
+    auto sampler_output = SamplerOutput{torch::tensor({1}, torch::kInt32).reshape({1, 1})};
+    components.fake_sampler->setInputs({sampler_input, sampler_input});
+    components.fake_sampler->setOutputs({sampler_output, sampler_output});
+
+    auto& executor = *components.executor;
+    executor.ppu_prefill_cache_store_overlap_ = true;
+    executor.ppu_prefill_cross_round_overlap_ = true;
+    setupFakeModels(&executor,
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler),
+                    std::move(components.fake_draft_prefill_model));
+    const auto first_status = executor.process({first});
+    const auto second_status = executor.process({second});
+    executor.spec_bookkeeping_runner_.sync(cuda_graph::graphGetCurrentStream());
+    ASSERT_TRUE(first_status.ok()) << first_status.ToString();
+    ASSERT_TRUE(second_status.ok()) << second_status.ToString();
+    EXPECT_TRUE(first->hasError());
+    EXPECT_FALSE(first->hasEvent(StreamEvents::NeedRemoteGenerate));
+    EXPECT_FALSE(second->hasError());
+    EXPECT_TRUE(second->hasEvent(StreamEvents::NeedRemoteGenerate));
+    EXPECT_EQ(draft_publications->load(), 2);
 }
 
 TEST_F(MtpExecutorTest, testDSparkFakePrefillKeepsAlignmentWithoutDraftFeatures) {

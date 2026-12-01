@@ -7,6 +7,7 @@
 #include "rtp_llm/models_py/bindings/ParamsBase.h"
 #include "rtp_llm/models_py/bindings/core/TensorHolder.h"
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <memory>
@@ -117,6 +118,8 @@ struct GptModelInputs {
     // Logging-only full prefill sequences, including cached prefixes; aligned with request_id.
     std::optional<std::vector<torch::Tensor>> all_input_token_ids;
     std::optional<std::vector<bool>>          request_is_multimodal;
+    // This eager TP1 Prefill batch is handed to the async output dispatcher.
+    bool defer_prefill_cache_store = false;
 
 public:
     std::string debugString(bool force = false) const;
@@ -155,6 +158,9 @@ struct GptModelOutputs {
     // on every rank. A consumer must still complete its output stream.
     bool context_kv_has_rank_completion_dependency = false;
     torch::Tensor dspark_draft_tokens;
+
+    // Drain this forward's publication submissions before exposing its result.
+    std::function<void()> finish_prefill_cache_store{};
 };
 
 struct CopyParams {

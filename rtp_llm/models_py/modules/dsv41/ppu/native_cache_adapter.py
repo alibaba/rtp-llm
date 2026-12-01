@@ -371,13 +371,15 @@ class SharedNativeCache(NativeCacheBridge):
         self._local_producer_slot_stats["deferred"] = self._slots is None
 
     def _async_publication_calls(self):
-        if (optimization_env_value("RTP_V41_PPU_LOCAL_PREFILL_HOST_METADATA", "0") != "1"
-                or not self._local_source_native_read_business() or torch.is_grad_enabled()
-                or torch.device(self.device).type != "cuda"
-                or not self._local_source_native_read_enabled
-                or self._local_source_native_read_stats["closed"]
-                or self._local_source_native_read_nonce is not self._local_source_native_read_birth_nonce):
+        if (not self._local_source_native_read_business() or torch.is_grad_enabled()
+                or torch.device(self.device).type != "cuda"):
             return None
+        local_host_metadata = (
+            optimization_env_value("RTP_V41_PPU_LOCAL_PREFILL_HOST_METADATA", "0") == "1"
+            and self._local_source_native_read_enabled
+            and not self._local_source_native_read_stats["closed"]
+            and self._local_source_native_read_nonce is self._local_source_native_read_birth_nonce
+        )
         abi = _native_publication_abi()
         if abi is None:
             return None
@@ -394,6 +396,7 @@ class SharedNativeCache(NativeCacheBridge):
             params = getattr(meta, "cache_store_inputs", None)
             if (type(meta) is not meta_type or type(writer) is not writer_type
                     or type(params) is not params_type or type(pool.handle) is not handle_type
+                    or not (local_host_metadata or getattr(params, "host_metadata_ready", False))
                     or any(getattr(meta, flag, False) for flag in (
                         "is_cuda_graph", "is_target_verify", "is_packed_target_verify", "is_proposal",
                     ))

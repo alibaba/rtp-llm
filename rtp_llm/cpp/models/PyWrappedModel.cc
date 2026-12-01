@@ -86,6 +86,12 @@ public:
             writer_->sealSubmissions();
             active_ = false;
         } else {
+            drain();
+        }
+    }
+
+    void drain() {
+        if (active_) {
             active_ = false;
             writer_->waitAllDone();
         }
@@ -93,6 +99,11 @@ public:
 
     CacheStoreWriteCycleGuard(const CacheStoreWriteCycleGuard&)            = delete;
     CacheStoreWriteCycleGuard& operator=(const CacheStoreWriteCycleGuard&) = delete;
+
+    CacheStoreWriteCycleGuard(CacheStoreWriteCycleGuard&& other) noexcept:
+        writer_(std::move(other.writer_)),
+        active_(std::exchange(other.active_, false)),
+        track_store_completions_(other.track_store_completions_) {}
 
 private:
     std::shared_ptr<CacheStoreAsyncWriter> writer_;
@@ -366,6 +377,9 @@ PyWrappedModel::~PyWrappedModel() {
         // even when those Python aliases still own the writer itself.
         if (cache_store_async_writer_) {
             cache_store_async_writer_->shutdown();
+        }
+        if (prefill_overlap_cache_store_writer_) {
+            prefill_overlap_cache_store_writer_->shutdown();
         }
         py::gil_scoped_acquire gil;
         held_attn_pyobj_   = py::object();
@@ -890,13 +904,18 @@ bool PyWrappedModel::hasCacheStoreWork(const GptModelInputs& inputs) const {
     }
 #if USE_PPU
     static const auto overlap = prefillFlagOverride("RTP_V41_PPU_PREFILL_OVERLAP");
-    const bool v41_prefill = !description_.attention_conf.v41_kv_source_layer_ids.empty()
+    const bool v41_prefill = (!description_.attention_conf.v41_kv_source_layer_ids.empty()
+                              || inputs.defer_prefill_cache_store)
                              && inputs.sequence_lengths.defined() && inputs.sequence_lengths.numel() == 0
                              && !device_props_.enable_prefill_cp;
     const auto& requests = inputs.request_pd_separation;
     if (overlap.value_or(v41_prefill) && !inputs.is_target_verify && inputs.request_id.defined()
         && requests.defined() && requests.device().is_cpu() && requests.dim() == 1
         && requests.scalar_type() == torch::kBool && requests.numel() == inputs.request_id.numel()) {
+        if (inputs.defer_prefill_cache_store && inputs.cache_keys.defined() && inputs.cache_keys.dim() == 2
+            && inputs.cache_keys.size(0) == requests.numel() && inputs.cache_keys.size(1) == 0) {
+            return false;
+        }
         // The writer already skips these rows. Avoid creating events whose
         // wait would still serialize the full forward for local-only Prefill.
         const auto active = requests.accessor<bool, 1>();
@@ -946,6 +965,13 @@ std::string PyWrappedModel::waitCacheStorePublication() {
         RTP_LLM_LOG_ERROR("DSpARK cache-store publication failed with an unknown exception");
         return "unknown cache-store publication failure";
     }
+}
+
+bool PyWrappedModel::supportsDeferredPrefillCacheStore() const {
+    return device_props_.tp_size == 1 && !device_props_.enable_prefill_cp && !enable_cuda_graph_
+           && !generation_prefill_graph_runner_ && !(int(device_props_.enable_layer_micro_batch) && supports_micro_batch_)
+           && (dspark_model_role_ == DSparkModelRole::NONE
+               || (dspark_model_role_ == DSparkModelRole::COMMIT && track_cache_store_completion_));
 }
 
 GptModelOutputs PyWrappedModel::forwardMicroBatched(const GptModelInputs& inputs, bool capture_hidden_states) {
@@ -1451,8 +1477,10 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs&        inputs,
                 && has_context_request ?
             generation_prefill_cuda_graph_init_status_ :
             GenerationPrefillCudaGraphStatus::NOT_REQUESTED;
+    std::function<void()> finish_prefill_cache_store;
     const auto finalize_outputs = [&](GptModelOutputs outputs) {
         outputs.generation_prefill_cuda_graph_status = generation_prefill_cuda_graph_status;
+        outputs.finish_prefill_cache_store = std::move(finish_prefill_cache_store);
         // Multi-token target verify uses prefill-shaped attention inputs but is a decode step.
         expert_balancer_.step(inputs.warmup, has_context_request && !inputs.is_target_verify);
         return outputs;
@@ -1544,9 +1572,33 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs&        inputs,
                 }
             }
         }
-        const bool                has_cache_store_work = hasCacheStoreWork(inputs);
+        const bool has_cache_store_work = hasCacheStoreWork(inputs);
+        const bool defer_cache_store   = inputs.defer_prefill_cache_store && supportsDeferredPrefillCacheStore()
+                                         && !capture_hidden_states && !private_draft_stage && !inputs.is_target_verify;
+        auto cache_store_writer = cache_store_async_writer_;
+        if (defer_cache_store && has_cache_store_work) {
+            if (!prefill_overlap_cache_store_writer_) {
+                prefill_overlap_cache_store_writer_ = cache_store_async_writer_->makeSibling();
+            }
+            // The executor permits only one older output in flight. Its
+            // publication can continue on the other independently owned cycle.
+            if (use_alternate_prefill_writer_) {
+                cache_store_writer = prefill_overlap_cache_store_writer_;
+            }
+            use_alternate_prefill_writer_ = !use_alternate_prefill_writer_;
+            const auto bind_writer = [&](torch_ext::PyAttentionInputs& attn) {
+                if (attn.cache_store_inputs) {
+                    attn.cache_store_writer = cache_store_writer;
+                    attn.cache_store_inputs->host_metadata_ready = true;
+                }
+            };
+            bind_writer(attention_inputs_);
+            for (auto& [tag, attn] : attention_inputs_by_tag_) {
+                bind_writer(attn);
+            }
+        }
         CacheStoreWriteCycleGuard cache_store_write_cycle(
-            cache_store_async_writer_, has_cache_store_work, track_cache_store_completion_);
+            cache_store_writer, has_cache_store_work, track_cache_store_completion_);
 
         auto py_model_inputs = PyModelInputs({token_ids,
                                               input_hiddens,
@@ -1810,7 +1862,13 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs&        inputs,
             hidden_states = py_model_outputs.hidden_states.clone();
         }
 
-        cache_store_write_cycle.finish();
+        if (defer_cache_store) {
+            const auto publication =
+                std::make_shared<CacheStoreWriteCycleGuard>(std::move(cache_store_write_cycle));
+            finish_prefill_cache_store = [publication] { publication->drain(); };
+        } else {
+            cache_store_write_cycle.finish();
+        }
 
         RTP_LLM_LOG_DEBUG("Python object instance forward method called successfully.");
         auto attach_mtp_target_hidden_states = [&py_model_outputs](GptModelOutputs outputs) {

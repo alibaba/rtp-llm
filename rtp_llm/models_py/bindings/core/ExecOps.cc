@@ -196,8 +196,10 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
     // The event was recorded on the main stream AFTER both the async D2H
     // copies (metadata) and KV cache writes were enqueued, so blocking
     // here guarantees all pinned buffers are populated.
-    if (pre_created_event) {
+    bool gpu_ready = !pre_created_event;
+    if (!gpu_ready && !param.host_metadata_ready) {
         pre_created_event->synchronize();
+        gpu_ready = true;
     }
 
     RTP_LLM_CHECK_WITH_INFO(
@@ -465,6 +467,12 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
         }
 
         if (request_blocks->getBlocksCount() > 0) {
+            // Native CPU tables let the worker find an empty plan without
+            // waiting for the forward. A real store still waits for its KV.
+            if (!gpu_ready) {
+                pre_created_event->synchronize();
+                gpu_ready = true;
+            }
             CacheStoreCompletionCallback store_completion;
             if (register_store_completion) {
                 store_completion =

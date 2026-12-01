@@ -157,6 +157,7 @@ public:
     }
     void                       updateKVCacheKernelBlockId(const GptModelInputs& inputs) override;
     std::string                waitCacheStorePublication() override;
+    bool                       supportsDeferredPrefillCacheStore() const override;
     HiddenStateCaptureStats    hiddenStateCaptureStats() const;
     std::optional<std::string> takeDeferredHiddenStateCaptureError() override;
 
@@ -269,6 +270,8 @@ private:
 
     std::unique_ptr<IContextParallelProcessor> context_parallel_processor_{nullptr};
     std::shared_ptr<CacheStoreAsyncWriter>     cache_store_async_writer_;
+    std::shared_ptr<CacheStoreAsyncWriter>     prefill_overlap_cache_store_writer_;
+    bool                                       use_alternate_prefill_writer_ = false;
     bool                                       custom_output_enabled_ = false;
 
     // Accumulated H2D copies from tensorHoldHostAndToCuda(); flushed as one kernel per forward.

@@ -219,16 +219,17 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
     SamplerOutput   sampler_output;
     RTP_LLM_PROFILE_FUNCTION();
     last_step_deferred_prefill_output_ = false;
-    // Only one-token local terminal Prefill uses independent stream state.
-    // Multi-step requests, P/D handoffs and optional model outputs use the
-    // existing dispatch path.
+    // Final Prefill chunks have independent output state. A P/D request
+    // retires from the P scheduler after handing its first token to decode.
     const bool terminal_prefill =
         prefill_overlap_enabled_ && !streams.empty()
         && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
                const auto& config = *stream->generateConfig();
+               const bool local_terminal = config.max_new_tokens == 1
+                                           && !config.can_use_pd_separation && !config.pd_separation;
                return stream->isContextStream() && !stream->isFakeStream() && !stream->hasError()
                       && stream->currentBatchSize() == 1 && stream->nextBatchSize() == 1
-                      && config.max_new_tokens == 1 && !config.can_use_pd_separation && !config.pd_separation
+                      && !config.isPrefillOnly() && (local_terminal || stream->queryPdSep())
                       && !config.return_hidden_states && !config.return_all_hidden_states && !config.return_logits
                       && !config.return_prompt_logits && !config.calculate_loss
                       && stream->generateInput()->custom_output_token_position < 0
@@ -338,6 +339,7 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
             const auto role = is_propose_ ? ModelInputsModelRole::DRAFT : ModelInputsModelRole::NORMAL;
             model_inputs_logger_->log(model_input, role, model_->model_id_);
         }
+        model_input.defer_prefill_cache_store = terminal_prefill && model_input.pd_separation;
         model_output                        = std::move(model_->forward(model_input));
         executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
@@ -826,14 +828,28 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
         auto worker_streams = stream_groups_copy.allStreams();
         auto output_lease = std::move(lease);
 
-        // Queue a stream wait, then do pinned D2H on the worker stream while
-        // the main thread continues to the next gather.
-        if (sampler_event) {
-            sampler_event->block(cuda_graph::graphGetCurrentStream());
+        if (auto finish = std::move(model_output_copy.finish_prefill_cache_store)) {
+            try {
+                // Close this batch's submissions before dispatch can signal
+                // NeedRemoteGenerate on the P-side RPC stream.
+                finish();
+            } catch (const std::exception& error) {
+                for (const auto& stream : worker_streams) {
+                    stream->reportError(ErrorCode::EXECUTION_EXCEPTION, error.what());
+                }
+                if (on_complete) {
+                    on_complete();
+                }
+                return;
+            }
         }
 
         absl::Status status;
         try {
+            // Queue the sampler dependency on the output stream.
+            if (sampler_event) {
+                sampler_event->block(cuda_graph::graphGetCurrentStream());
+            }
             status = processor->dispatch(
                 stream_groups_copy, {std::move(model_output_copy), std::move(sampler_output_copy)});
         } catch (const std::exception& error) {

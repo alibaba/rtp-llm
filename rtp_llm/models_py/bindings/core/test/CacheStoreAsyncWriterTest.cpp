@@ -91,6 +91,25 @@ private:
 
 class CacheStoreAsyncWriterTest: public ::testing::Test {};
 
+TEST_F(CacheStoreAsyncWriterTest, SiblingCyclesKeepPublicationOwnershipIndependent) {
+    CacheStoreAsyncWriter first;
+    auto second = first.makeSibling();
+    first.init(/*track_store_completions=*/true);
+    second->init(/*track_store_completions=*/true);
+    auto first_completion = first.registerStoreCompletion();
+    auto second_completion = second->registerStoreCompletion();
+
+    first.sealSubmissions();
+    second->sealSubmissions();
+    second_completion(nullptr);
+    EXPECT_NO_THROW(second->waitStoreCompletions());
+
+    first_completion(std::make_exception_ptr(std::runtime_error("first batch publication failed")));
+    EXPECT_THROW(first.waitStoreCompletions(), std::runtime_error);
+    EXPECT_NO_THROW(second->init());
+    EXPECT_NO_THROW(second->waitAllDone());
+}
+
 static CacheConfig makeWriterTestCacheConfig(const std::string& tag, size_t kv_stride, uint32_t block_num = 1) {
     CacheConfig config;
     config.dtype              = DataType::TYPE_BF16;
