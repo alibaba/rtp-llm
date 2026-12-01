@@ -6,7 +6,7 @@
 
 - `RESULT_DIR` 指向完整的 Case 结果目录，即包含 `result.json` 的目录。要看指标曲线，保留其中的 `view.json` 和 `prometheus/`。
 - `PROMETHEUS_BIN` 指向 Prometheus 可执行文件，`GRAFANA_HOME` 指向包含 `bin/grafana`、`conf/` 和 `public/` 的 Grafana 安装目录。
-- 初次使用时按 [框架使用说明](../README.md#准备环境) 安装 Python 依赖。
+- 初次使用时，在框架目录执行 `uv sync --locked` 安装 Python 依赖。
 
 ## 2. 启动
 

@@ -1,6 +1,6 @@
 # 编写 Case 与扩展接口
 
-启动已有 Case 见 [README](../README.md#跑第一个-case)。本指南用于新增或评审 Case，以及在现有动作不足时扩展接口。
+启动已有 Case 见 [Case 运行指南](run-case.md#跑第一个-case)。本指南用于新增或评审 Case，以及在现有动作不足时扩展接口。
 
 ## 新增 Case
 
@@ -8,7 +8,7 @@
 2. 把本 Case 的角色配置放在 `configs/`，用 `config: configs/master.yaml` 等本地相对路径引用。借用其他 Case 的配置时先复制到本目录。少量参数可内联，空配置用 `config: {}`。提交检查和编译都会拒绝绝对路径及解析后落在 Case 目录外的配置引用。流量数据可继续引用共享目录。
 3. 在 `frontend/start/playback.args.requests_file` 引用 `.mckidx`，按实验目标选数据、安排预热和基线窗口。[流量数据与预热](#流量数据与预热)
 4. 按实验目的划分 Phase。用已有接口描述操作和可观测的通过条件。使用默认大盘时省略 `view`，自定义大盘才显式声明路径。[默认大盘](../views/README.md)
-5. 提交前在框架目录运行 `uv run --locked mock-case compile cases/<case_id>/case.yaml`。编译检查 YAML、组件配置、接口参数和引用。再按 README 运行完整 Case，核对门禁和请求证据。
+5. 提交前在框架目录运行 `uv run --locked mock-case compile cases/<case_id>/case.yaml`。编译检查 YAML、组件配置、接口参数和引用。再按 [Case 运行指南](run-case.md)运行完整 Case，核对门禁和请求证据。
 
 ## 流量数据与预热
 

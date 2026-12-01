@@ -203,4 +203,4 @@ WorkerStatus 从接入会话与 Scheduler 采集任务快照，`TaskHistory` 提
 
 调度器管理队列和状态转换，`EngineLoop` 驱动 Forward。每个 `LLMMockEngine` 持有并采集自己的 `RtpMetrics`，RTP Scheduler 在组批、Forward 完成和请求结束等时点记录数据。采集时直接读取调度队列和 KV 状态，再合并 RPC 指标。独立验证调度策略时可从 `LLMMockEngine.start(..., EngineScheduler.Factory)` 注入调度器。
 
-Java 测试覆盖组件状态与原生 RPC，Python 测试覆盖编译、协调、采集和跨语言接线。完整实验用 Case YAML 定义并通过 `mock-case run` 执行，构建及检查命令见 [使用说明](../README.md#开发检查与详细文档)。
+Java 测试覆盖组件状态与原生 RPC，Python 测试覆盖编译、协调、采集和跨语言接线。完整实验用 Case YAML 定义并通过 `mock-case run` 执行，构建和执行命令见 [Case 运行指南](run-case.md)，测试入口见 [项目导航](../README.md)。
