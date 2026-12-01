@@ -64,7 +64,12 @@ def _native_recipe(environment, *, master_main="org.flexlb.MasterMain"):
 
 @asynccontextmanager
 async def running_components(
-    directory, environment, *, suite, master_main="org.flexlb.MasterMain"
+    directory,
+    environment,
+    *,
+    suite,
+    master_main="org.flexlb.MasterMain",
+    prometheus=None,
 ):
     """Start the requested JVMs and close them even when a pytest assertion fails."""
     configuration = CompiledCase(
@@ -77,9 +82,10 @@ async def running_components(
         view=None,
         source=directory,
     )
-    launch = prepare_launch(
-        _native_recipe(environment, master_main=master_main), configuration, directory
-    )
+    recipe = _native_recipe(environment, master_main=master_main)
+    if prometheus is not None:
+        recipe["prometheus"] = prometheus
+    launch = prepare_launch(recipe, configuration, directory)
     records = StepTrace(directory / "result", configuration, launch)
     runtime = RunEnvironment(configuration, launch, records)
     passed = False

@@ -789,6 +789,39 @@ class PdGenerationTest {
         }
     }
 
+    @Test
+    void acceptedDecodeCancelKeepsPrefillResourcesUntilRunningForwardFinishes() throws Exception {
+        long requestId = 2300;
+        try (var p = node("prefill", 8, 1500); var d = node("decode", 8, 1)) {
+            var request = input(d, requestId, 5, 4, 5000, true);
+            assertEquals(1, enqueue(p, 2300, request).getSuccessesCount());
+            await(() -> p.status().getRunningTaskInfoList().stream()
+                .anyMatch(task -> task.getRequestId() == requestId && !task.getIsWaiting()));
+
+            var cancel = CancelRequestPB.newBuilder()
+                .setRequestId(requestId)
+                .setPrefillAddress(p.node.rpcAddress())
+                .build();
+            var decode = RpcServiceGrpc.newBlockingStub(d.channel).withDeadlineAfter(2, TimeUnit.SECONDS);
+            assertEquals(CancelStatusPB.CANCEL_STATUS_ACCEPTED, decode.cancel(cancel).getStatus());
+
+            // At the 500 ms preemption budget the forward still owns its KV.
+            TimeUnit.MILLISECONDS.sleep(500);
+            var running = p.status();
+            assertTrue(running.getAvailableKvCache() < 16);
+            assertTrue(running.getFinishedTaskListList().stream().noneMatch(task -> task.getRequestId() == requestId));
+
+            await(() -> p.status().getAvailableKvCache() == 16 && d.status().getAvailableKvCache() == 16);
+            var finished = p.status().getFinishedTaskListList().stream()
+                .filter(task -> task.getRequestId() == requestId)
+                .findFirst().orElseThrow();
+            assertEquals(8429, finished.getErrorInfo().getErrorCode());
+            assertEquals(PriorityPreemptionProgressPB.PRIORITY_PREEMPTION_CANCELED,
+                finished.getPriorityPreemptionProgress());
+            assertEquals(0, metric(p, "rtp_llm_forward_tokens_total", "kind=\"output\""));
+        }
+    }
+
     @Test void upstreamOutputDisconnectDoesNotCancelDCompute() throws Exception {
         try (var p = node("prefill", 8, 1); var d = node("decode", 8, 50); var call = new Call(p, input(d, 1, 5, 4, 3000, true))) {
             call.output(1, false, 1); await(() -> d.status().getRunningTaskInfoList().stream().filter(task -> !task.getIsWaiting()).count() == 1);

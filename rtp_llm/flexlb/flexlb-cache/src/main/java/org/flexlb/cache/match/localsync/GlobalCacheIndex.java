@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BiConsumer;
 import java.util.stream.IntStream;
 
 /**
@@ -109,6 +110,20 @@ public class GlobalCacheIndex {
 
     public long totalMappings() {
         return index.totalMappings.sum();
+    }
+
+    /**
+     * Visits each block key and its immutable worker set after releasing the shard lock.
+     * Shards are copied independently, so a traversal may observe different times across shards.
+     */
+    protected final void forEachIndexedBlock(BiConsumer<Long, Set<String>> visitBlock) {
+        for (var shard : index.shards) {
+            Map<Long, Set<String>> indexedBlocks;
+            synchronized (shard) {
+                indexedBlocks = new HashMap<>(shard);
+            }
+            indexedBlocks.forEach(visitBlock);
+        }
     }
 
     /**

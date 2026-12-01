@@ -43,6 +43,7 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
@@ -53,6 +54,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1269,25 +1271,68 @@ class FlexlbServiceImplTest {
         verify(observer, never()).onCompleted();
     }
 
-    @Test
-    void testSchedule_masterNotFoundRoutesLocallyAsFallback() {
-        // No Master address was selected, so no RPC was attempted.
+    static Stream<Arguments> localFallbackCases() {
+        return Stream.of(
+                Arguments.of(
+                        "leader not found", FlexlbGrpcForwarder.MasterForwardResult.noMaster()),
+                Arguments.of(
+                        "leader unreachable",
+                        FlexlbGrpcForwarder.MasterForwardResult.failed(
+                                Status.UNAVAILABLE
+                                        .withCause(new IOException("leader unreachable"))
+                                        .asRuntimeException(),
+                                "10.0.0.2:7001")));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("localFallbackCases")
+    void fallbackRoutesLocallyWithOriginalCacheInputs(
+            String failureCase, FlexlbGrpcForwarder.MasterForwardResult forwardResult) {
+        FlexlbConfig config = routingConfig();
+        config.setDispatcher(new DispatcherConfig());
+        when(configService.loadBalanceConfig()).thenReturn(config);
         when(lbStatusConsistencyService.isNeedConsistency()).thenReturn(true);
         when(lbStatusConsistencyService.isMaster()).thenReturn(false);
         when(grpcForwarder.forwardScheduleToMaster(any()))
-                .thenReturn(
-                        CompletableFuture.completedFuture(
-                                FlexlbGrpcForwarder.MasterForwardResult.noMaster()));
+                .thenReturn(CompletableFuture.completedFuture(forwardResult));
+
+        long requestId = 12345;
+        ByteString generateInput =
+                EngineRpcService.GenerateInputPB.newBuilder()
+                        .setRequestId(requestId)
+                        .addAllTokenIds(IntStream.range(0, 32).boxed().toList())
+                        .setGenerateConfig(
+                                EngineRpcService.GenerateConfigPB.newBuilder()
+                                        .setMaxNewTokens(2)
+                                        .setReuseCache(true))
+                        .build()
+                        .toByteString();
+        List<Long> blockCacheKeys = List.of(101L, 202L);
+        int cacheKeyBlockSize = 16;
 
         Response localResponse = new Response();
         localResponse.setSuccess(true);
         localResponse.setCode(200);
         when(routeService.route(any(BalanceContext.class)))
-                .thenReturn(CompletableFuture.completedFuture(localResponse));
+                .thenAnswer(
+                        invocation -> {
+                            BalanceContext local = invocation.getArgument(0);
+                            assertEquals(requestId, local.getOriginalNumericRequestId());
+                            assertEquals(blockCacheKeys, local.getRequest().getBlockCacheKeys());
+                            assertEquals(
+                                    cacheKeyBlockSize, local.getRequest().getCacheKeyBlockSize());
+                            assertEquals(generateInput, local.getGenerateInputPb());
+                            return CompletableFuture.completedFuture(localResponse);
+                        });
 
         FlexlbScheduleProtocol.FlexlbScheduleRequestPB request =
                 FlexlbScheduleProtocol.FlexlbScheduleRequestPB.newBuilder()
-                        .setRequestIdStr("12345")
+                        .setRequestId(requestId)
+                        .addAllBlockCacheKeys(blockCacheKeys)
+                        .setCacheKeyBlockSize(cacheKeyBlockSize)
+                        .setSeqLen(32)
+                        .setMaxNewTokens(2)
+                        .setGenerateInput(generateInput)
                         .build();
 
         StreamObserver<FlexlbScheduleProtocol.FlexlbScheduleResponsePB> observer =

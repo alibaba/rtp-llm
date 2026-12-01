@@ -4,12 +4,18 @@ import com.google.protobuf.ByteString;
 import org.flexlb.balance.PlacementResult;
 import org.flexlb.balance.endpoint.DecodeEndpoint;
 import org.flexlb.balance.endpoint.EncoderEndpoint;
+import org.flexlb.balance.endpoint.EndpointRegistry;
+import org.flexlb.balance.endpoint.PrefillEndpoint;
+import org.flexlb.balance.eviction.DecodePreemptionCoordinator;
+import org.flexlb.balance.eviction.EngineCancelChannel;
+import org.flexlb.balance.eviction.EvictionManager;
 import org.flexlb.balance.preemption.CancelTarget;
 import org.flexlb.balance.scheduler.RequestLifecycleTestSupport.Registered;
 import org.flexlb.balance.scheduler.RequestSlot.AdmissionHandle;
 import org.flexlb.balance.scheduler.RequestSlot.DeliveryClaim;
 import org.flexlb.config.ConfigService;
 import org.flexlb.config.FlexlbConfig;
+import org.flexlb.config.VictimStage;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.SchedulingMetadata;
 import org.flexlb.dao.loadbalance.Response;
@@ -17,6 +23,7 @@ import org.flexlb.dao.loadbalance.ServerStatus;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
 import org.flexlb.dao.master.WorkerStatus;
 import org.flexlb.dao.route.RequestPhase;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
 import org.junit.jupiter.api.AfterEach;
@@ -29,12 +36,14 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.flexlb.balance.scheduler.RequestLifecycleTestSupport.awaitCondition;
@@ -47,8 +56,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -790,6 +803,70 @@ class RequestRegistryTest {
                 lifecycle.register(expired).get(5, TimeUnit.SECONDS).getCode());
         assertFalse(low.isDone());
         assertEquals(1, lifecycle.trackedRequestCount());
+    }
+
+    @Test
+    void samePriorityRequestWaitsForPrefillCapacityAndTimesOut() throws Exception {
+        SchedulingTestConfig.preemption(config)
+                .setAllowedVictimStages(Set.of(VictimStage.DECODE_RESERVED));
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.loadBalanceConfig()).thenReturn(config);
+        DefaultRouter router = mock(DefaultRouter.class);
+        var reporter = mock(BatchSchedulerReporter.class);
+        var cancelChannel = mock(EngineCancelChannel.class);
+        var preemptionCoordinator = mock(DecodePreemptionCoordinator.class);
+        var eviction =
+                new EvictionManager(
+                        requestReporter, cancelChannel, preemptionCoordinator, lifecycle, reporter);
+        var availability = new PlacementAvailability();
+        var prefill = mock(PrefillEndpoint.class);
+        var blocker = PlacementKey.anyGroup(RoleType.PREFILL);
+        var route = mock(RouteAdmission.class);
+        AtomicBoolean waiterDeadlineReached = new AtomicBoolean();
+        BalanceContext waiter = spy(context(604L));
+        var decodeBinding = ScheduledRequest.DecodeBinding.capture(waiter);
+        when(waiter.requestExpired(anyLong())).thenAnswer(call -> waiterDeadlineReached.get());
+        when(router.select(waiter, null)).thenReturn(PlacementResult.success(route));
+        when(route.tryEnqueue(any(), any(), any())).thenReturn(PlacementResult.blocked(blocker));
+        when(route.blockedEndpoint()).thenReturn(prefill);
+        when(route.decodeBinding()).thenReturn(decodeBinding);
+
+        var scheduler =
+                new RequestScheduler(
+                        configService,
+                        router,
+                        mock(EndpointRegistry.class),
+                        reporter,
+                        eviction,
+                        lifecycle,
+                        availability);
+        try {
+            Registered incumbent = registerItem(603L);
+            assertEquals(PlacementResult.Status.SUCCESS, commitRoute(lifecycle, incumbent));
+            String incumbentId = incumbent.item().requestId();
+            var incumbentPhase = lifecycle.getRequestState(incumbentId, 0L).state();
+
+            CompletableFuture<Response> waiting = scheduler.submit(waiter);
+            awaitCondition(() -> scheduler.getBlockedRequestCount() == 1);
+            assertFalse(waiting.isDone());
+            assertFalse(incumbent.future().isDone());
+
+            waiterDeadlineReached.set(true);
+            availability.capacityChanged(blocker);
+
+            assertEquals(
+                    StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(),
+                    waiting.get(5, TimeUnit.SECONDS).getCode());
+            assertEquals(
+                    RequestState.Phase.TIMED_OUT,
+                    lifecycle.getRequestState(waiter.getRequestId(), 0L).state());
+            awaitCondition(() -> scheduler.getQueuedRequestCount() == 0);
+            assertEquals(incumbentPhase, lifecycle.getRequestState(incumbentId, 0L).state());
+            assertFalse(incumbent.future().isDone());
+            verifyNoInteractions(cancelChannel, preemptionCoordinator);
+        } finally {
+            scheduler.closePlacement();
+        }
     }
 
     @Test

@@ -226,13 +226,33 @@ class RtpSchedulerTest {
         var config = config("prefill", "1", 2, 100);
         try (var cache = new KvCacheManager(config.physicalBlockSize(), 12, 0);
              var scheduler = RtpTestMetrics.fifo(new Object(), config, cache)) {
-            var held = assertInstanceOf(Ready.class, cache.prepare(12L * config.physicalBlockSize(), List.of())).lease();
-            var first = new Listener(); scheduler.enqueue(input(1, false), first); scheduler.enqueue(input(2, false), new Listener());
-            assertNull(scheduler.schedule()); assertFalse(first.terminal.isDone());
-            held.close();
-            var batch = scheduler.schedule(); assertEquals(2, batch.batch().requests().size());
-            complete(scheduler, batch, config); drain(scheduler);
-            assertNull(first.terminal.get(1, TimeUnit.SECONDS)); assertEquals(12, cache.snapshot(0, false).availableBlocks());
+            for (long firstId : List.of(1L, 5L)) {
+                var listeners = List.of(new Listener(), new Listener(), new Listener(), new Listener());
+                // Each request arrives independently, with no Master group or batch ID.
+                try (var held = assertInstanceOf(Ready.class,
+                        cache.prepare(12L * config.physicalBlockSize(), List.of())).lease()) {
+                    for (int index = 0; index < listeners.size(); index++)
+                        scheduler.enqueue(input(firstId + index, false), listeners.get(index));
+                    assertNull(scheduler.schedule());
+                    assertEquals(new QueueSnapshot(4, 0, 0, 0), scheduler.queues());
+                }
+                for (int offset : List.of(0, 2)) {
+                    var batch = scheduler.schedule();
+                    var expectedRunning = List.of(firstId + offset, firstId + offset + 1);
+                    assertEquals(expectedRunning, ids(batch));
+                    assertEquals(expectedRunning, scheduler.tasks().stream()
+                        .filter(task -> task.phase() == EngineScheduler.ReportedPhase.RUNNING)
+                        .map(EngineScheduler.Task::requestId).sorted().toList());
+                    assertEquals(new QueueSnapshot(2 - offset, 2, 0, 0), scheduler.queues());
+                    complete(scheduler, batch, config);
+                    drain(scheduler);
+                }
+                for (var listener : listeners)
+                    assertNull(listener.terminal.get(1, TimeUnit.SECONDS));
+                assertEquals(new QueueSnapshot(0, 0, 0, 0), scheduler.queues());
+                assertTrue(scheduler.tasks().isEmpty());
+                assertEquals(12, cache.snapshot(0, false).availableBlocks());
+            }
         }
     }
 

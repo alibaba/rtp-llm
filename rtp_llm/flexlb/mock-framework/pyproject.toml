@@ -14,6 +14,10 @@ mock-view = "mock_framework.view.__main__:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<9", "zstandard>=0.23,<1"]
+master-integration = [
+    "grpcio>=1.81,<2",
+    "grpcio-tools>=1.81,<2",
+]
 
 [tool.setuptools.packages.find]
 where = ["python"]

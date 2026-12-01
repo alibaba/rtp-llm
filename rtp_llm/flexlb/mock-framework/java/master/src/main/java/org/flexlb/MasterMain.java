@@ -7,6 +7,7 @@ import org.flexlb.consistency.LBStatusConsistencyService;
 import org.flexlb.mock.master.LoopbackGrpcServer;
 import org.flexlb.mock.master.LoopbackLBStatusConsistencyService;
 import org.flexlb.mock.master.LoopbackZookeeperMasterElectService;
+import org.flexlb.mock.master.MockGlobalCacheIndex;
 import org.flexlb.mock.protocol.ControlHttpServer;
 import org.flexlb.mock.protocol.Role;
 import org.flexlb.service.grace.ApplicationLifecycle;
@@ -39,9 +40,8 @@ public final class MasterMain {
             run();
         } catch (Throwable error) {
             error.printStackTrace(System.err);
-            System.exit(
-                    1); // Native libraries may leave non-daemon threads after failed
-                        // initialization.
+            System.exit(1); // Native libraries may leave non-daemon threads after failed
+            // initialization.
         }
     }
 
@@ -55,7 +55,8 @@ public final class MasterMain {
         String host = required("FLEXLB_ADVERTISED_IP");
         if (!(InetAddresses.forString(host) instanceof Inet4Address ipv4)
                 || !ipv4.isLoopbackAddress()) {
-            throw new IllegalArgumentException("Local Mock Master requires an IPv4 loopback address");
+            throw new IllegalArgumentException(
+                    "Local Mock Master requires an IPv4 loopback address");
         }
         var election = json.readTree(required("FLEXLB_CONFIG")).path("consistency");
         if (!"ZOOKEEPER".equals(election.path("type").asText()))
@@ -79,6 +80,10 @@ public final class MasterMain {
                                             registry,
                                             "LBStatusConsistencyService",
                                             LoopbackLBStatusConsistencyService.class);
+                                    replaceBean(
+                                            registry,
+                                            "globalCacheIndex",
+                                            MockGlobalCacheIndex.class);
                                 }));
         application.setRegisterShutdownHook(false);
         var context =
@@ -94,6 +99,7 @@ public final class MasterMain {
             var consistency = context.getBean(LBStatusConsistencyService.class);
             var deploymentId = context.getBean(DeploymentIdentity.class).getDeploymentId();
             var workers = context.getBean(WorkerDirectory.class);
+            var cacheIndex = context.getBean(MockGlobalCacheIndex.class);
             lifecycle.online();
             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
             while (consistency.getMasterHostIpPort() == null) {
@@ -127,6 +133,11 @@ public final class MasterMain {
                                     EngineSelection.class,
                                     PerMasterEngines.class,
                                     reads::engines)
+                            .route(
+                                    "master/cache/index/get",
+                                    None.class,
+                                    MockGlobalCacheIndex.Snapshot.class,
+                                    args -> cacheIndex.readSnapshot())
                             .start()) {
                 String nativeUrl = "http://" + host + ":" + port;
                 json.writerWithDefaultPrettyPrinter()

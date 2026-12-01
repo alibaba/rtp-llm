@@ -22,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
@@ -239,40 +240,60 @@ class WorkerBatcherRequestCapacityTest {
         }
     }
 
-    @Test
-    void defaultBatchLimitAllowsTwoReservationsAndReopensAfterRelease() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = {1, 2, 4})
+    void batchAdmissionBlocksAtConfiguredLimitAndReopensAfterRelease(Integer configuredLimit) {
         FlexlbConfig config = productionConfig();
+        int expectedLimit = configuredLimit == null ? 2 : configuredLimit;
+        if (configuredLimit != null) {
+            config.getDispatcher().setMaxInflightPerPrefillWorker(configuredLimit);
+        }
         try (Fixture fixture = fixture(config)) {
-            var items = new ArrayList<ScheduledRequest>();
-            var reservations = new ArrayList<PrefillState.BatchReservation>();
+            PrefillEndpoint endpoint = fixture.endpoint;
+            var availability = endpoint.batchAdmissionAvailability(expectedLimit);
+            List<PrefillState.BatchReservation> reservations = new ArrayList<>();
             try {
-                for (long id = 1L; id <= 3L; id++) {
-                    ScheduledRequest queued = item(config, fixture.endpoint, id);
-                    items.add(queued);
-                    assertEquals(2, queued.maxInflightBatchesPerPrefillWorker());
+                for (int batch = 1; batch <= expectedLimit; batch++) {
+                    ScheduledRequest queued = item(config, endpoint, batch);
+                    assertEquals(expectedLimit, queued.maxInflightBatchesPerPrefillWorker());
+                    assertTrue(EndpointTestSupport.offer(endpoint, queued));
                     assertTrue(
-                            EndpointTestSupport.offer(fixture.endpoint, queued),
-                            "BATCH does not impose an additional request-count limit on the waiting queue");
-                }
-                for (int index = 0; index < 2; index++) {
+                            availability.isAvailable(),
+                            "a slot must be available before reserving the next batch");
                     var result =
-                            fixture.endpoint.reserveBatch(
-                                    items.get(index),
-                                    100L + index,
-                                    items.get(index).maxInflightBatchesPerPrefillWorker());
+                            endpoint.reserveBatch(
+                                    queued, batch, queued.maxInflightBatchesPerPrefillWorker());
                     assertEquals(PrefillState.CapacityStatus.ACQUIRED, result.status());
                     reservations.add(result.reservation());
                 }
+
+                long nextBatchId = expectedLimit + 1L;
+                ScheduledRequest waiting = item(config, endpoint, nextBatchId);
+                assertTrue(
+                        EndpointTestSupport.offer(endpoint, waiting),
+                        "a full batch limit must still allow requests into the waiting queue");
+                assertFalse(availability.isAvailable());
                 assertEquals(
                         PrefillState.CapacityStatus.CAPACITY_FULL,
-                        fixture.endpoint.reserveBatch(items.get(2), 102L, 2).status());
+                        endpoint.reserveBatch(
+                                        waiting,
+                                        nextBatchId,
+                                        waiting.maxInflightBatchesPerPrefillWorker())
+                                .status());
+
                 reservations.removeFirst().close();
-                var replacement = fixture.endpoint.reserveBatch(items.get(2), 102L, 2);
+                assertTrue(availability.isAvailable());
+                var replacement =
+                        endpoint.reserveBatch(
+                                waiting, nextBatchId, waiting.maxInflightBatchesPerPrefillWorker());
                 assertEquals(PrefillState.CapacityStatus.ACQUIRED, replacement.status());
                 reservations.add(replacement.reservation());
+                assertFalse(availability.isAvailable());
             } finally {
                 reservations.forEach(PrefillState.BatchReservation::close);
             }
+            assertTrue(availability.isAvailable());
         }
     }
 
