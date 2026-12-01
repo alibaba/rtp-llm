@@ -32,7 +32,10 @@ genrule(
     tools = ["@com_google_protobuf//:protoc", "@grpc//:grpc_cpp_plugin"],
     cmd = """
         set -eu
-        sed 's|"engine_rpc_service.proto"|"rtp_llm/cpp/model_rpc/proto/model_rpc_service.proto"|' \
+        # The native protoc predates proto3 optional. A oneof keeps presence
+        # and the same field number on the wire.
+        sed -e 's|"engine_rpc_service.proto"|"rtp_llm/cpp/model_rpc/proto/model_rpc_service.proto"|' \
+            -e 's|optional int64 computed_kv_end = 7;|oneof computed_kv_end_presence { int64 computed_kv_end = 7; }|' \
             $(location //rtp_llm/flexlb:mock-framework/java/protocol/src/main/proto/mock_engine.proto) > $(@D)/mock_engine.proto
         $(location @com_google_protobuf//:protoc) \
             -I "$(BINDIR)" -I . -I external/com_google_protobuf/src \
