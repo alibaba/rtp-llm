@@ -884,12 +884,36 @@ torch::Tensor PyWrappedModel::runCustomOutput(const torch::Tensor& rows) {
     return output;
 }
 
+bool PyWrappedModel::hasCacheStoreWork(const GptModelInputs& inputs) const {
+    if (inputs.warmup || inputs.skip_lm_head || !inputs.pd_separation) {
+        return false;
+    }
+#if USE_PPU
+    static const auto overlap = prefillFlagOverride("RTP_V41_PPU_PREFILL_OVERLAP");
+    const bool v41_prefill = !description_.attention_conf.v41_kv_source_layer_ids.empty()
+                             && inputs.sequence_lengths.defined() && inputs.sequence_lengths.numel() == 0
+                             && !device_props_.enable_prefill_cp;
+    const auto& requests = inputs.request_pd_separation;
+    if (overlap.value_or(v41_prefill) && !inputs.is_target_verify && inputs.request_id.defined()
+        && requests.defined() && requests.device().is_cpu() && requests.dim() == 1
+        && requests.scalar_type() == torch::kBool && requests.numel() == inputs.request_id.numel()) {
+        // The writer already skips these rows. Avoid creating events whose
+        // wait would still serialize the full forward for local-only Prefill.
+        const auto active = requests.accessor<bool, 1>();
+        for (int64_t index = 0; index < requests.numel(); ++index) {
+            if (active[index]) {
+                return true;
+            }
+        }
+        return false;
+    }
+#endif
+    return true;
+}
+
 std::optional<PyCacheStoreInputs> PyWrappedModel::prepareWriteCacheParams(const GptModelInputs& inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.prepareWriteCacheParams");
-    if (inputs.warmup || inputs.skip_lm_head) {
-        return std::nullopt;
-    }
-    if (!inputs.pd_separation || !inputs.request_id.defined() || inputs.request_id.numel() == 0) {
+    if (!hasCacheStoreWork(inputs) || !inputs.request_id.defined() || inputs.request_id.numel() == 0) {
         return std::nullopt;
     }
 
@@ -1520,7 +1544,7 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs&        inputs,
                 }
             }
         }
-        const bool                has_cache_store_work = !inputs.warmup && !inputs.skip_lm_head && inputs.pd_separation;
+        const bool                has_cache_store_work = hasCacheStoreWork(inputs);
         CacheStoreWriteCycleGuard cache_store_write_cycle(
             cache_store_async_writer_, has_cache_store_work, track_cache_store_completion_);
 
@@ -1748,10 +1772,11 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs&        inputs,
                 && inputs.engram_token_windows.device().is_cpu()) {
                 py_model_inputs.engram_token_windows_host = inputs.engram_token_windows;
 #if USE_PPU
-                static const bool check_host_tokens = [] {
-                    const char* value = std::getenv("RTP_V41_PPU_PREFILL_HOST_CONTROL");
-                    return value != nullptr && std::strcmp(value, "1") == 0;
-                }();
+                static const auto host_metadata = prefillFlagOverride("RTP_V41_PPU_LOCAL_PREFILL_HOST_METADATA");
+                static const bool host_control =
+                    prefillFlagOverride("RTP_V41_PPU_PREFILL_HOST_CONTROL").value_or(false);
+                const bool v41 = !description_.attention_conf.v41_kv_source_layer_ids.empty();
+                const bool check_host_tokens = host_control || (v41 && host_metadata.value_or(true));
                 const auto& windows = inputs.engram_token_windows;
                 if (check_host_tokens && !inputs.is_fake_stream && inputs.combo_tokens.device().is_cpu()
                     && !py_model_inputs.attention_inputs.context_parallel_info.has_value()

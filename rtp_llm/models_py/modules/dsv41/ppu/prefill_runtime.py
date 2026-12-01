@@ -1765,7 +1765,7 @@ class SharedForwardState:
             # counter when its request IDs will authorize host lookup.
             lookup = self._indexer_lookup_phase()
             if lookup:
-                size = sum(self.lengths) if len(self.lengths) > 1 and self._local_host_cu_matches_lengths() else None
+                size = sum(self.lengths) if self._local_host_cu_matches_lengths() else None
                 with torch.inference_mode(False), torch.no_grad():
                     requests = torch.repeat_interleave(
                         torch.arange(len(self.lengths), device=device), cu[1:] - cu[:-1], output_size=size,
@@ -2229,8 +2229,16 @@ class SharedForwardState:
             ):
                 comparison_ids = self.runtime.model._engram_input_ids(ids, image_rows)
             window = self.window_current_tokens
-            cp_all_live = self._cp_window_all_live_rows(ids, window, comparison_ids, real)
-            if (unmasked or cp_all_live) and all(
+            native = getattr(self, "native_engram_tokens", None)
+            native_match = (
+                native is not None and unmasked and comparison_ids is ids and window is native[2]
+                and _row_tensor_key(ids)[1:] == native[1] and _row_tensor_key(window) == native[3]
+            )
+            if native_match:
+                # The normal native entry checked the same IDs against the
+                # first column of the scheduler's Engram window on the host.
+                matches = True
+            elif (unmasked or self._cp_window_all_live_rows(ids, window, comparison_ids, real)) and all(
                 plain_ids(value) and value.shape == ids.shape and value.device == ids.device
                 for value in (window, comparison_ids)
             ):

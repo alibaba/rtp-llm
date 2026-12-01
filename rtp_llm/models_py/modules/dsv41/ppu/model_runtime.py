@@ -316,11 +316,19 @@ class SharedNativeRuntime:
         if getattr(self.model, "_image_plan", None) is not None:
             comparison_ids = self.model._engram_input_ids(comparison_ids)
         host_checked = (
-            getattr(self.model, "_prefill_host_control", False)
-            and self.current.prefill
+            self.current.prefill
+            and not idle
             and getattr(self.model, "_image_plan", None) is None
             and getattr(inputs, "engram_current_tokens_checked", False)
         )
+        if host_checked:
+            from rtp_llm.models_py.modules.dsv41.ppu.row_metadata import tensor_metadata_key
+
+            current = self.current.window_current_tokens
+            self.current.native_engram_tokens = (
+                comparison_ids, tensor_metadata_key(comparison_ids)[1:],
+                current, tensor_metadata_key(current),
+            )
         if not idle and not host_checked and not torch.equal(
             windows[:, 0].long(), comparison_ids.long()
         ):

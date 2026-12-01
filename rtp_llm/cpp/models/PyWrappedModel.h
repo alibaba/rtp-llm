@@ -169,6 +169,7 @@ private:
                                 bool                         identity_lm_rows = false,
                                 bool                         use_captured_sampler = false,
                                 const std::function<torch::Tensor()>& guarded_proposal_vote = {});
+    bool                             hasCacheStoreWork(const GptModelInputs& inputs) const;
     std::optional<PyCacheStoreInputs> prepareWriteCacheParams(const GptModelInputs& inputs);
 
 private:
