@@ -49,6 +49,9 @@ class WorkerInfo(object):
     def cache_store_rdma_listen_port(self) -> int:
         return self._base + 4
 
+    @property
+    def http_port(self) -> int:
+        return self._base + 5
 
     def equals(self, other) -> bool:
         """True if other is the same worker (same ip and world_rank)."""
@@ -63,4 +66,3 @@ class WorkerInfo(object):
             f"cache_store_listen_port={self.cache_store_listen_port} "
             f"cache_store_rdma_listen_port={self.cache_store_rdma_listen_port})"
         )
-

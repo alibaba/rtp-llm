@@ -167,6 +167,55 @@ _JIT_CACHE_SRCS = [
 _JIT_CACHE_ENV_SRCS = ["utils/jit_cache_env.py"]
 
 py_library(
+    name = "rl_rpc_client",
+    srcs = [
+        "rl/__init__.py",
+        "rl/control_client.py",
+        "rl/env.py",
+        "rl/launcher.py",
+        "rl/process_manager.py",
+        "rl/engine_client.py",
+        "rl/token_client.py",
+        "rl/topology.py",
+    ],
+    data = [
+        "rl/launch_native.sh",
+    ],
+    deps = [
+        ":grpcio-tools",
+        ":numpy",
+        ":protobuf",
+        ":psutil",
+        "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_py_proto",
+        "//rtp_llm/distribute:topology_primitives",
+    ],
+)
+
+py_test(
+    name = "rl_token_rpc_client_test",
+    srcs = ["rl/test/token_rpc_client_test.py"],
+    main = "rl/test/token_rpc_client_test.py",
+    deps = [":rl_rpc_client"],
+    env = {"CUDA_VISIBLE_DEVICES": ""},
+)
+
+py_test(
+    name = "rl_replica_rpc_client_test",
+    srcs = ["rl/test/replica_rpc_client_test.py"],
+    main = "rl/test/replica_rpc_client_test.py",
+    deps = [":rl_rpc_client"],
+    env = {"CUDA_VISIBLE_DEVICES": ""},
+)
+
+py_test(
+    name = "rl_runtime_test",
+    srcs = ["rl/test/test_rl_runtime.py"],
+    main = "rl/test/test_rl_runtime.py",
+    deps = [":rl_rpc_client"],
+    env = {"CUDA_VISIBLE_DEVICES": ""},
+)
+
+py_library(
     name = "utils",
     srcs = glob([
         "utils/**/*.py",
@@ -589,6 +638,7 @@ py_library(
 py_library(
     name = "rtp_llm_frontend_lib",
     deps = [
+        ":rl_rpc_client",
         ":utils",
         ":eplb",
         ":ops",
