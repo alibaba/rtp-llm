@@ -18,6 +18,9 @@ using flexlb::mock::engine::DecodeLayout;
 using flexlb::mock::engine::MockDecodePromptPB;
 using flexlb::mock::engine::RemoteStage;
 
+// GenerateResponseStream.MAX_FRAME_TOKENS in the Java Mock Decode protocol.
+constexpr int32_t kMaxDecodeFrameTokens = 4096;
+
 int32_t remainingTimeoutMs(std::chrono::system_clock::time_point deadline) {
     return clampRpcTimeoutMsToInt32(std::max<int64_t>(
         1, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::system_clock::now()).count()));
@@ -178,8 +181,9 @@ grpc::Status MockPrefillRpcServer::GenerateStreamCall(grpc::ServerContext*      
     if (!remote->Write(makeFrame(*request, RemoteStage::LOAD))) {
         return finish_incomplete();
     }
-    int32_t first_token;
-    std::memcpy(&first_token, flatten.output_ids().int32_data().data(), sizeof(first_token));
+    const auto first_token_bytes = flatten.output_ids().int32_data();
+    int32_t    first_token;
+    std::memcpy(&first_token, first_token_bytes.data(), sizeof(first_token));
     const AuxInfoPB prefill_aux  = flatten.aux_info(0);
     auto*           first_output = first.output.mutable_flatten_output();
     first_output->set_finished(0, false);
@@ -209,24 +213,45 @@ grpc::Status MockPrefillRpcServer::GenerateStreamCall(grpc::ServerContext*      
     }
     remote->WritesDone();
 
-    bool              finished = false;
+    bool              finished  = false;
+    int32_t           generated = 1;
     GenerateOutputsPB output;
     while (remote->Read(&output)) {
+        const auto& frame = output.flatten_output();
         if (finished || output.request_id() != request->request_id() || !output.has_flatten_output()
-            || output.flatten_output().finished_size() != 1) {
+            || frame.finished_size() != 1 || frame.aux_info_size() != 1 || frame.has_output_ids()) {
             decode_context->TryCancel();
             remote->Finish();
             return grpc::Status(grpc::StatusCode::DATA_LOSS, "Invalid Mock Decode output");
         }
-        for (auto& aux : *output.mutable_flatten_output()->mutable_aux_info()) {
-            attachPrefillAux(aux, prefill_aux);
+        auto&         aux   = *output.mutable_flatten_output()->mutable_aux_info(0);
+        const int32_t width = aux.step_output_len();
+        if (width < 0 || width > kMaxDecodeFrameTokens || aux.output_len() > config.max_new_tokens()
+            || static_cast<int64_t>(aux.output_len()) - generated != width || (width == 0 && !frame.finished(0))) {
+            decode_context->TryCancel();
+            remote->Finish();
+            return grpc::Status(grpc::StatusCode::DATA_LOSS, "Invalid Mock Decode token count");
         }
+        // The internal Decode stream sends lengths. The public RTP stream expects
+        // the token IDs for each step, as in the Java Mock Prefill relay.
+        auto& ids = *output.mutable_flatten_output()->mutable_output_ids();
+        ids.set_data_type(TensorPB::INT32);
+        ids.add_shape(1);
+        ids.add_shape(1);
+        ids.add_shape(width);
+        auto& bytes = *ids.mutable_int32_data();
+        bytes.resize(width * sizeof(first_token));
+        for (int32_t i = 0; i < width; ++i) {
+            std::memcpy(bytes.data() + i * sizeof(first_token), first_token_bytes.data(), sizeof(first_token));
+        }
+        attachPrefillAux(aux, prefill_aux);
         if (!writer->Write(output)) {
             decode_context->TryCancel();
             remote->Finish();
             return grpc::Status(grpc::StatusCode::CANCELLED, "Mock Decode response stream closed");
         }
-        finished = output.flatten_output().finished(0);
+        generated = aux.output_len();
+        finished  = frame.finished(0);
     }
     status = remote->Finish();
     return status.ok() && !finished ?
