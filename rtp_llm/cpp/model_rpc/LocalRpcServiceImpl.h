@@ -7,6 +7,7 @@
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.grpc.pb.h"
 #include "rtp_llm/cpp/model_rpc/proto/model_rpc_service.pb.h"
 #include "rtp_llm/cpp/model_rpc/LocalRpcServer.h"
+#include "rtp_llm/cpp/model_rpc/MockPrefillRpcServer.h"
 
 namespace rtp_llm {
 
@@ -17,15 +18,18 @@ public:
     virtual grpc::Status init(const EngineInitParams&                                maga_init_params,
                               std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
                               py::object                                             mm_process_engine) {
-        local_server_ = std::make_shared<LocalRpcServer>();
+        if (maga_init_params.mock_prefill) {
+            local_server_ = std::make_shared<MockPrefillRpcServer>();
+        } else {
+            local_server_ = std::make_shared<LocalRpcServer>();
+        }
         return local_server_->init(maga_init_params, std::move(propose_params), mm_process_engine);
     }
     grpc::Status init(const EngineInitParams&                                maga_init_params,
                       std::unique_ptr<rtp_llm::ProposeModelEngineInitParams> propose_params,
                       py::object                                             weight_manager,
                       py::object                                             mm_process_engine) {
-        local_server_ = std::make_shared<LocalRpcServer>();
-        return local_server_->init(maga_init_params, std::move(propose_params), mm_process_engine);
+        return LocalRpcServiceImpl::init(maga_init_params, std::move(propose_params), mm_process_engine);
     }
 
     grpc::Status GenerateStreamCall(grpc::ServerContext*                   context,

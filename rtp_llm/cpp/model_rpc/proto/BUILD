@@ -1,4 +1,4 @@
-load("//bazel:tf_proto.bzl", "tf_proto_library_cc")
+load("//bazel:tf_proto.bzl", "cc_proto_library", "tf_proto_library_cc")
 load("//bazel:py_proto.bzl", "generate_grpc_proto")
 
 exports_files(
@@ -13,6 +13,23 @@ tf_proto_library_cc(
     cc_grpc_version = True,
     default_header = True,
     # static = False,
+)
+
+genrule(
+    name = "mock_engine_proto_source",
+    srcs = ["//rtp_llm/flexlb:mock-framework/java/protocol/src/main/proto/mock_engine.proto"],
+    outs = ["mock_engine.proto"],
+    cmd = "sed 's|\"engine_rpc_service.proto\"|\"rtp_llm/cpp/model_rpc/proto/model_rpc_service.proto\"|' $< > $@",
+)
+
+cc_proto_library(
+    name = "mock_engine_cc_proto",
+    srcs = ["mock_engine.proto"],
+    protolib_deps = [":model_rpc_service_cc"],
+    deps = [":model_rpc_service_cc_proto", "@com_google_protobuf//:cc_wkt_protos"],
+    cc_libs = ["@com_google_protobuf//:protobuf"],
+    use_grpc_plugin = True,
+    visibility = ["//rtp_llm/cpp/model_rpc:__pkg__"],
 )
 
 py_binary(

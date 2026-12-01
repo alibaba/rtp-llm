@@ -1,3 +1,8 @@
+exports_files(
+    ["mock-framework/java/protocol/src/main/proto/mock_engine.proto"],
+    visibility = ["//rtp_llm/cpp/model_rpc/proto:__pkg__"],
+)
+
 config_setting(
     name = "prebuilt_smoke_jar",
     define_values = {"flexlb_prebuilt_jar": "true"},
