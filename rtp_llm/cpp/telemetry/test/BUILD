@@ -31,6 +31,7 @@ cc_test(
 # wait/prefill/decode INTERNAL spans carry correct timestamps and parentage.
 cc_test(
     name = "phase_span_synthesizer_test",
+    linkstatic = True,
     srcs = ["phase_span_synthesizer_test.cc"],
     copts = copts(),
     deps = [

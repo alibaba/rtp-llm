@@ -24,6 +24,7 @@ cc_library(
 
 cc_test(
     name = "rtp_llm_token_ps_metrics_collector_test",
+    linkstatic = True,
     srcs = [
         "RtpLLMTokenPSMetricsCollectorTest.cc",
     ],

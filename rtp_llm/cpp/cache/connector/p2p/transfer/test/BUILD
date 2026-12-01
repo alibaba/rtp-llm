@@ -7,6 +7,7 @@ test_copts = [
 
 cc_test(
     name = "transfer_task_store_test",
+    linkstatic = True,
     srcs = [
         "TransferTaskStoreTest.cc",
         "main.cc",
@@ -23,6 +24,7 @@ cc_test(
 
 cc_test(
     name = "transfer_task_test",
+    linkstatic = True,
     srcs = [
         "TransferTaskTest.cc",
         "main.cc",

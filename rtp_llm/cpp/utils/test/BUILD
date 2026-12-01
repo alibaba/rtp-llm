@@ -21,6 +21,7 @@ test_deps = [
 
 cc_test(
     name = "block_ref_counter_test",
+    linkstatic = True,
     srcs = ["BlockRefCounterTest.cc"],
     copts = test_copts,
     deps = google_test_deps + [

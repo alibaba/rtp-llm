@@ -287,6 +287,7 @@ cc_library(
 
 cc_test(
     name = "benchmark_cli_test",
+    linkstatic = True,
     srcs = ["BenchmarkCliTest.cc"],
     copts = copts(),
     data = ["//rtp_llm/cpp/cache/block_tree_cache/benchmark/profiles:deepseek_v4_pro_fp8_tp1_cp1"],
