@@ -75,6 +75,7 @@ def load_image_source(
     *,
     deadline=None,
     cancellation_event=None,
+    media=None,
 ):
     """Load original bytes in the backend, retaining the V4.1 HTTP contract.
 
@@ -112,6 +113,7 @@ def load_image_source(
             deadline,
             cancellation_event,
             v41=True,
+            media=media,
         )
 
     content, hit = url_data_cache_.get_or_load(
@@ -121,6 +123,7 @@ def load_image_source(
             url, download_headers, max_bytes, deadline, cancellation_event
         ),
         deadline,
+        media=media,
     )
     if hit:
         try:

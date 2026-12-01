@@ -247,6 +247,7 @@ class ImageEmbeddingInterface(MultiModalEmbeddingInterface):
         data = get_bytes_io_from_url(
             mm_inputs[0].url,
             vit_config.download_headers,
+            media=mm_inputs[0],
             max_file_size_kb=vit_config.mm_image_max_file_size_kb,
         )
         return Image.open(data).convert("RGB")
@@ -269,6 +270,7 @@ class AudioEmbeddingInterface(MultiModalEmbeddingInterface):
         data = get_bytes_io_from_url(
             mm_inputs[0].url,
             vit_config.download_headers,
+            media=mm_inputs[0],
             max_file_size_kb=vit_config.mm_image_max_file_size_kb,
         )
         return torchaudio.load(data)
@@ -291,6 +293,7 @@ class VideoEmbeddingInterface(MultiModalEmbeddingInterface):
         data = get_bytes_io_from_url(
             mm_inputs[0].url,
             vit_config.download_headers,
+            media=mm_inputs[0],
             max_file_size_kb=vit_config.mm_video_max_file_size_kb,
         )
         return VideoReader(data, ctx=cpu(0))

@@ -39,9 +39,9 @@ static at::Storage mapPreprocessStorage(int borrowed_fd, size_t nbytes) {
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "dup preprocess storage fd");
     }
-    auto close_fd = c10::make_scope_exit([fd] { close(fd); });
-    constexpr int flags = at::ALLOCATOR_MAPPED_SHAREDMEM | at::ALLOCATOR_MAPPED_NOCREATE
-                          | at::ALLOCATOR_MAPPED_KEEPFD | at::ALLOCATOR_MAPPED_FROMFD;
+    auto          close_fd = c10::make_scope_exit([fd] { close(fd); });
+    constexpr int flags = at::ALLOCATOR_MAPPED_SHAREDMEM | at::ALLOCATOR_MAPPED_NOCREATE | at::ALLOCATOR_MAPPED_KEEPFD
+                          | at::ALLOCATOR_MAPPED_FROMFD;
     auto data = at::MapAllocator::makeDataPtr(at::WITH_FD, "", fd, flags, nbytes, nullptr);
     close_fd.release();  // MapAllocator now owns the duplicate.
     return at::Storage(at::Storage::use_byte_size_t(), nbytes, std::move(data));
@@ -145,6 +145,7 @@ void registerMultimodal(py::module& m) {
         .def_readwrite("mm_timeout_ms", &MMPreprocessConfig::mm_timeout_ms)
         .def_readwrite("max_long_side_pixel", &MMPreprocessConfig::max_long_side_pixel)
         .def("to_string", &MMPreprocessConfig::to_string)
+        .def("shared_image_cache_key", &MMPreprocessConfig::shared_image_cache_key)
         .def(pybind11::pickle(
             [](const MMPreprocessConfig& m) {  // __getstate__
                 return py::make_tuple(m.width,
@@ -778,8 +779,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                          || (t.size() == 85 && t[1].cast<int>() == 15) || (t.size() == 86 && t[1].cast<int>() == 16)
                          || (t.size() == 90 && t[1].cast<int>() == 17) || (t.size() == 91 && t[1].cast<int>() == 18)
                          || (t.size() == 92 && t[1].cast<int>() == 19) || (t.size() == 94 && t[1].cast<int>() == 20)
-                         || (t.size() == 95 && t[1].cast<int>() == 21)
-                         || (t.size() == 96 && t[1].cast<int>() == 22)
+                         || (t.size() == 95 && t[1].cast<int>() == 21) || (t.size() == 96 && t[1].cast<int>() == 22)
                          || (t.size() == 97 && t[1].cast<int>() == 23))) {
                     throw std::runtime_error("invalid KVCacheConfig state");
                 }

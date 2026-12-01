@@ -2,7 +2,6 @@
 
 import asyncio
 import contextvars
-import hashlib
 import os
 import threading
 import time
@@ -15,6 +14,7 @@ import requests
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.mm_download_domains import blocked_download_domains
 from rtp_llm.multimodal.mm_error_messages import MMErr
+from rtp_llm.multimodal.url_cache import download_cache_key
 
 current_network = contextvars.ContextVar("vit_media_network", default=None)
 
@@ -153,16 +153,19 @@ class MediaNetwork:
         self.pool.close()
         self.thread.join()
 
-    def image(self, url, headers_text, max_bytes, deadline, region, *, v41=True):
+    def image(
+        self, url, headers_text, max_bytes, deadline, region, *, v41=True, media=None
+    ):
         from rtp_llm.multimodal.multimodal_util import _get_http_heads
         from rtp_llm.multimodal.vit_metrics import VIT_PHASE_METRICS
 
         req = self.native.Request()
+        network_url = url
         if not url.isascii():
             prepared = requests.PreparedRequest()
             prepared.prepare_url(url, None)
-            url = prepared.url
-        req.url = url
+            network_url = prepared.url
+        req.url = network_url
         req.headers = _get_http_heads(headers_text)
         if VIT_PHASE_METRICS and hasattr(req, "observe"):
             req.observe = True
@@ -173,10 +176,12 @@ class MediaNetwork:
             req.attempts = 3
         else:
             req.connect_ms = req.idle_ms = 10000
-        req.cache_key = hashlib.sha256(
-            headers_text.encode() + b"\0" + url.encode()
-        ).hexdigest()
-        if self.proxy_for is not None and (proxy := self.proxy_for(region, url)):
+        req.cache_key = download_cache_key(
+            url, headers_text, media, fallback_url=network_url
+        ).hex()
+        if self.proxy_for is not None and (
+            proxy := self.proxy_for(region, network_url)
+        ):
             req.proxy = proxy
             req.proxy_headers = self.proxy_headers
         via_proxy = bool(req.proxy)
@@ -270,7 +275,7 @@ def image_result(result, *, v41=True):
 
 
 def read_native_source(
-    network, url, headers, limit, deadline, cancellation_event, *, v41
+    network, url, headers, limit, deadline, cancellation_event, *, v41, media=None
 ):
     from concurrent.futures import TimeoutError as FutureTimeout
 
@@ -279,7 +284,7 @@ def read_native_source(
 
     deadline = deadline if deadline is not None else time.monotonic() + 30
     region = network.region.get() if network.proxy_for is not None else None
-    future = network.image(url, headers, limit, deadline, region, v41=v41)
+    future = network.image(url, headers, limit, deadline, region, v41=v41, media=media)
     try:
         while True:
             _check_download(deadline, cancellation_event)
@@ -323,6 +328,7 @@ class SourceBatch:
                         deadline,
                         item.region,
                         v41=v41,
+                        media=media,
                     )
                     self.jobs.append(future)
                     if index < len(getattr(item, "media_traces", ())):

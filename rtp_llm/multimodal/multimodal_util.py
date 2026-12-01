@@ -434,6 +434,7 @@ def get_bytes_io_from_url(
     *,
     deadline=None,
     cancellation_event=None,
+    media=None,
 ):
     """Get BytesIO from URL.
 
@@ -454,13 +455,13 @@ def get_bytes_io_from_url(
         _validate_file_size(len(data), max_file_size_kb)
         return BytesIO(data)
     return _load_url_source(
-        url, download_headers, max_file_size_kb, deadline, cancellation_event
+        url, download_headers, max_file_size_kb, deadline, cancellation_event, media
     )
 
 
 @vit_media.download
 def _load_url_source(
-    url, download_headers, max_file_size_kb, deadline, cancellation_event
+    url, download_headers, max_file_size_kb, deadline, cancellation_event, media=None
 ):
     from rtp_llm.multimodal.media_network import current_network, read_native_source
 
@@ -476,6 +477,7 @@ def _load_url_source(
             deadline,
             cancellation_event,
             v41=False,
+            media=media,
         )
 
     def load():
@@ -523,6 +525,7 @@ def _load_url_source(
         download_headers,
         load,
         deadline,
+        media=media,
     )
     if hit:
         _check_download(deadline, cancellation_event)

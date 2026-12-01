@@ -164,6 +164,21 @@ def _stop_cache(process, directory):
     directory.cleanup()
 
 
+def download_cache_key(url, headers, media=None, *, fallback_url=None):
+    identity = fallback_url or url
+    if url.startswith(("http://", "https://")) and "?" in url:
+        from rtp_llm.ops import MMPreprocessConfig
+
+        # URL-only callers have the default image preprocessing configuration.
+        config = MMPreprocessConfig() if media is None else media.mm_preprocess_config
+        mm_type = 1 if media is None else media.mm_type
+        tagged_key = config.shared_image_cache_key(url, mm_type)
+        if tagged_key:
+            # Domain-separate the shared identity from every literal URL/path.
+            identity = "\0" + tagged_key
+    return hashlib.sha256(headers.encode() + b"\0" + identity.encode()).digest()
+
+
 class URLDataCache:
     def __init__(self, cache_size, *, replace_existing=False):
         self._store = _ByteStore(cache_size, replace_existing=replace_existing)
@@ -187,7 +202,12 @@ class URLDataCache:
                     process = ctx.Process(
                         name="vit-url-cache",
                         target=_serve_cache,
-                        args=(path, shared_capacity, self._store.replace_existing, writer),
+                        args=(
+                            path,
+                            shared_capacity,
+                            self._store.replace_existing,
+                            writer,
+                        ),
                         daemon=True,
                     )
                     process.start()
@@ -254,11 +274,11 @@ class URLDataCache:
         else:
             self._exchange(key, source.getvalue(), deadline)
 
-    def get_or_load(self, url, headers, load, deadline=None):
+    def get_or_load(self, url, headers, load, deadline=None, *, media=None):
         if self._capacity <= 0 or self._address == "":
             return load(), False
         # The same URL can return different bytes under different credentials.
-        key = hashlib.sha256(headers.encode() + b"\0" + url.encode()).digest()
+        key = download_cache_key(url, headers, media)
         try:
             cached = self.check_cache(key, deadline)
         except (EOFError, OSError):

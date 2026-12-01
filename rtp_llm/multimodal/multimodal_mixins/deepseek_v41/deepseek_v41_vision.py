@@ -1480,6 +1480,7 @@ class DeepSeekV41VisionEmbedding(nn.Module, MultiModalEmbeddingInterface):
                         payload = load_image_source(
                             media.url,
                             vit_config.download_headers,
+                            media=media,
                             max_file_size_kb=vit_config.mm_image_max_file_size_kb,
                             deadline=deadline,
                         )

@@ -91,6 +91,7 @@ class Qwen3_VLImageEmbedding(Qwen2_5_VLImageEmbedding):
                 image_data = get_bytes_io_from_url(
                     mm_input.url,
                     vit_config.download_headers,
+                    media=mm_input,
                     max_file_size_kb=vit_config.mm_image_max_file_size_kb,
                 )
             with vit_preprocess_timer(GaugeMetrics.VIT_IMAGE_DECODE_RT_US_METRIC, tags):
@@ -159,6 +160,7 @@ class Qwen3_VLImageEmbedding(Qwen2_5_VLImageEmbedding):
                 video_data = get_bytes_io_from_url(
                     mm_input.url,
                     vit_config.download_headers,
+                    media=mm_input,
                     max_file_size_kb=vit_config.mm_video_max_file_size_kb,
                 )
             video = Qwen3_VLImageEmbedding.load_video(

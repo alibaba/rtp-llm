@@ -4,8 +4,11 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <torch/python.h>
+
+#include "rtp_llm/cache_policy/ImageSourceIdentity.h"
 
 namespace rtp_llm {
 struct MMPreprocessConfig {
@@ -54,6 +57,17 @@ struct MMPreprocessConfig {
     std::string to_string() const {
         return cache_key_string() + "_" + std::to_string(mm_timeout_ms);
     }
+
+    std::string shared_image_cache_key(std::string_view url, int32_t mm_type) const {
+        if (mm_type != 0 && mm_type != 1) {  // DEFAULT (image) or IMAGE
+            return {};
+        }
+        auto identity = imageSourceIdentity(url);
+        if (identity.empty()) {
+            return {};
+        }
+        return identity + "_" + std::to_string(mm_type) + "_" + cache_key_string();
+    }
 };
 
 class MultimodalInput {
@@ -100,6 +114,10 @@ public:
         return !url.empty();
     }
     std::string cache_key() const {
+        auto key = mm_preprocess_config.shared_image_cache_key(url, mm_type);
+        if (!key.empty() && (!tensor.defined() || tensor.numel() == 0)) {
+            return key;
+        }
         size_t url_hash = std::hash<std::string>{}(url);
         return std::to_string(url_hash) + "_" + std::to_string(mm_type) + "_" + mm_preprocess_config.cache_key_string();
     }

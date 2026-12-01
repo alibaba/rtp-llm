@@ -63,6 +63,7 @@ class Processor(AudioEmbeddingInterface):
         data = get_bytes_io_from_url(
             mm_inputs[0].url,
             vit_config.download_headers,
+            media=mm_inputs[0],
             max_file_size_kb=vit_config.mm_image_max_file_size_kb,
         )
         audio = librosa.load(data, sr=feature_extractor.sampling_rate)[0]

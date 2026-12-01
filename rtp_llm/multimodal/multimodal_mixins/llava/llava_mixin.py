@@ -306,6 +306,7 @@ class LlavaImageEmbedding(MultiModalEmbeddingInterface):
         data = get_bytes_io_from_url(
             mm_inputs[0].url,
             vit_config.download_headers,
+            media=mm_inputs[0],
             max_file_size_kb=max_file_size_kb,
         )
         load_data = LlavaImageEmbedding.load_from_bytes(

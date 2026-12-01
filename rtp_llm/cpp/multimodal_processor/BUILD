@@ -6,6 +6,7 @@ cc_library(
         "MultimodalInputClass.h",
         "MultimodalTokenUtils.h",
     ],
+    deps = ["@arch_config//:image_source_identity"],
     visibility = ["//visibility:public"],
 )
 

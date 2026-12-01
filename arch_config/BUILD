@@ -1,1 +1,8 @@
 exports_files(["arch_select.bzl"])
+
+cc_library(
+    name = "image_source_identity",
+    hdrs = ["ImageSourceIdentity.h"],
+    include_prefix = "rtp_llm/cache_policy",
+    visibility = ["//visibility:public"],
+)

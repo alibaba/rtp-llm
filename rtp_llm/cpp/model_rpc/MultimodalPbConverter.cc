@@ -25,8 +25,9 @@ std::vector<MultimodalInput> MultimodalPbConverter::mediaReferencesFromPb(const 
     media.reserve(inputs.multimodal_inputs_size());
     for (const auto& item : inputs.multimodal_inputs()) {
         const auto& config = item.mm_preprocess_config();
+        // A media reference contains a URL and config only, including when the remote cache is off.
         media.emplace_back(item.multimodal_url(),
-                           torch::empty(1),
+                           torch::empty({0}),
                            item.multimodal_type(),
                            config.width(),
                            config.height(),
