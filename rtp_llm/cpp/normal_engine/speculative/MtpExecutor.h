@@ -113,13 +113,14 @@ public:
                                                             int64_t                             max_accept_length);
 
     bool supportsCoordinatedSchedule(bool allow_decode_async = false) const {
-        return propose_step_ >= 1
+        return propose_step_ >= 1 && !is_eagle_
                && (is_block_draft_ ? (!is_dflash_ && propose_step_ <= kMaxCoordinatedDSparkTokens)
                                    : propose_step_ <= kMaxCoordinatedMtpTokens)
                && (allow_decode_async ? (!useDropBroadSync()
                                          || (useStreamAsync() && useDeviceInput() && useAsyncDeviceState())) :
                                         (!useStreamAsync() && !useDropBroadSync() && !useAsyncDeviceState()
-                                         && !useAsyncPrepare() && !useDeviceInput()));
+                                         && !useAsyncPrepare() && !useAsyncDraftPreparePostRejection()
+                                         && !useDeviceInput()));
     }
 
 protected:
@@ -371,6 +372,7 @@ private:
     bool is_dspark_      = false;
     bool is_block_draft_ = false;
     bool is_dflash_      = false;
+    bool is_eagle_       = false;
     // Dedicated PREFILL workers only seed DSpARK's draft feature KV and must
     // not construct proposal wrappers or require proposal-only Markov weights.
     bool          dspark_prefill_commit_only_ = false;

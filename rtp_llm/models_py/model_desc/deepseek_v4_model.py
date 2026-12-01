@@ -549,7 +549,11 @@ class DeepSeekV4Model(GptModelBase):
                 cp_padded_tokens_per_rank_bound(int(self._v4_args.max_seq_len), cp_size)
                 * self._max_context_batch_size
             )
-        return self._v4_args.max_seq_len * self._max_context_batch_size
+        full_capacity = int(self._v4_args.max_seq_len) * self._max_context_batch_size
+        budget = int(getattr(self.config, "moe_prefill_max_tokens_per_rank", 0) or 0)
+        if budget > 0:
+            return min(full_capacity, max(budget, int(self._v4_args.max_seq_len)))
+        return full_capacity
 
     def _resolve_mtp_hidden_token_capacity(self) -> int:
         return self._resolve_shared_token_capacity()

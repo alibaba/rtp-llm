@@ -256,27 +256,41 @@ void PDFusionGlobalCadence::finish(PDFusionPlan plan, int64_t count) {
 PDFusionScheduleCoordinator::Deadline PDFusionScheduleCoordinator::deadlineAfter(int timeout_ms) {
     return monotonicMs() + timeout_ms;
 }
-void PDFusionScheduleCoordinator::waitReady(int fd, short events, Deadline deadline) {
+bool PDFusionScheduleCoordinator::isStopSignaled() const {
+    if (stop_fd_ < 0) {
+        return false;
+    }
+    pollfd item{stop_fd_, POLLIN, 0};
+    return ::poll(&item, 1, 0) > 0 && (item.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+}
+void PDFusionScheduleCoordinator::waitReady(int fd, short events, Deadline deadline) const {
     for (;;) {
+        if (isStopSignaled()) {
+            fail("coordinator stopped");
+        }
         const auto left = deadline - monotonicMs();
         if (left <= 0) {
             fail("control deadline exceeded");
         }
-        pollfd    item{fd, events, 0};
-        const int result = ::poll(&item, 1, static_cast<int>(left));
+        pollfd    items[2] = {{fd, events, 0}, {stop_fd_, POLLIN, 0}};
+        const nfds_t nfds  = stop_fd_ >= 0 ? 2 : 1;
+        const int result   = ::poll(items, nfds, static_cast<int>(left));
         if (result < 0 && errno == EINTR) {
             continue;
         }
         if (result <= 0) {
             fail(result == 0 ? "control deadline exceeded" : "poll failed");
         }
-        if (item.revents & (POLLERR | POLLNVAL)) {
+        if (nfds == 2 && (items[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            fail("coordinator stopped");
+        }
+        if (items[0].revents & (POLLERR | POLLNVAL)) {
             fail("peer socket error");
         }
-        if (item.revents & events) {
+        if (items[0].revents & events) {
             return;
         }
-        if (item.revents & POLLHUP) {
+        if (items[0].revents & POLLHUP) {
             fail("peer disconnected");
         }
     }
@@ -324,6 +338,7 @@ PDFusionScheduleCoordinator::packet(int64_t epoch, int64_t phase, const PDFusion
     msg.rank_count     = rank_count_;
     msg.mtp_tokens     = mtp_tokens_;
     msg.spec_mode      = spec_mode_;
+    msg.decode_async   = decode_async_ ? 1 : 0;
     msg.cadence_config = cadence_config_;
     std::memcpy(msg.group_id, group_id_.c_str(), group_id_.size() + 1);
     msg.state = state;
@@ -332,7 +347,7 @@ PDFusionScheduleCoordinator::packet(int64_t epoch, int64_t phase, const PDFusion
 void PDFusionScheduleCoordinator::validate(const Packet& msg, int rank, int64_t epoch, int64_t phase) const {
     if (msg.magic != Packet{}.magic || msg.rank != rank || msg.epoch != epoch || msg.phase != phase
         || msg.decode_steps != decode_steps_ || msg.rank_count != rank_count_ || msg.mtp_tokens != mtp_tokens_
-        || msg.spec_mode != spec_mode_
+        || msg.spec_mode != spec_mode_ || msg.decode_async != (decode_async_ ? 1 : 0)
         || !(msg.cadence_config == cadence_config_) || std::memcmp(msg.group_id, packet(0, 0, {}).group_id, 64) != 0) {
         fail("group/rank/epoch/phase/config mismatch");
     }
@@ -343,20 +358,24 @@ void PDFusionScheduleCoordinator::validate(const Packet& msg, int rank, int64_t 
         fail("invalid prepared state");
     }
 }
-PDFusionScheduleCoordinator::PDFusionScheduleCoordinator(std::string           group_id,
-                                                         int                   rank,
-                                                         int64_t               decode_steps,
-                                                         int                   timeout_ms,
-                                                         int                   startup_timeout_ms,
-                                                         int                   rank_count,
-                                                         int                   mtp_tokens,
-                                                         PDFusionCadenceConfig cadence_config,
-                                                         std::optional<PDFusionSpecMode> spec_mode):
+PDFusionScheduleCoordinator::PDFusionScheduleCoordinator(std::string                     group_id,
+                                                         int                             rank,
+                                                         int64_t                         decode_steps,
+                                                         int                             timeout_ms,
+                                                         int                             startup_timeout_ms,
+                                                         int                             rank_count,
+                                                         int                             mtp_tokens,
+                                                         PDFusionCadenceConfig           cadence_config,
+                                                         std::optional<PDFusionSpecMode> spec_mode,
+                                                         bool                            decode_async,
+                                                         int                             stop_fd):
     group_id_(std::move(group_id)),
     rank_(rank),
     rank_count_(rank_count),
     mtp_tokens_(mtp_tokens),
     spec_mode_(resolveCoordinatedSpecMode(mtp_tokens, spec_mode)),
+    decode_async_(decode_async),
+    stop_fd_(stop_fd),
     decode_steps_(cadence_config.adaptive ? 1 : decode_steps),
     cadence_config_(cadence_config),
     timeout_ms_(timeout_ms) {
@@ -438,6 +457,9 @@ void PDFusionScheduleCoordinator::connectGroup(int startup_timeout_ms) {
         }
     } else {
         for (;;) {
+            if (isStopSignaled()) {
+                fail("coordinator stopped");
+            }
             if (monotonicMs() >= deadline) {
                 fail("startup connect deadline exceeded");
             }

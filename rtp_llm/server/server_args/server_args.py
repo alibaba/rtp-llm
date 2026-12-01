@@ -542,16 +542,23 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
 
     # 解析参数（会自动应用所有配置绑定）
     parsed_args = parser.parse_args(args)
+    from rtp_llm.config.pdfusion_coordination import (
+        is_pdfusion_cadence_adaptive_enabled,
+    )
+    from rtp_llm.config.py_config_modules import resolve_max_generate_batch_size
+    from rtp_llm.ops import RoleType
+
     fifo = py_env_configs.runtime_config.fifo_scheduler_config
     if (
-        os.environ.get("PDFUSION_CADENCE_ADAPTIVE", "0") == "1"
+        is_pdfusion_cadence_adaptive_enabled()
+        and py_env_configs.role_config.role_type == RoleType.PDFUSION
         and fifo.max_batch_tokens_size > 0
     ):
         # Adaptive selects the coordinator even when coord_mode is omitted.
         # MAX_CONTEXT_BATCH_SIZE is sizing metadata here, never an admission cap.
         # Normalize explicit legacy values as well as the default before spawn.
         fifo.max_context_batch_size = max(
-            1, py_env_configs.concurrency_config.concurrency_limit
+            1, resolve_max_generate_batch_size(py_env_configs)
         )
         logging.info(
             "Adaptive prefill uses packed token budget %s and total concurrency %s; "

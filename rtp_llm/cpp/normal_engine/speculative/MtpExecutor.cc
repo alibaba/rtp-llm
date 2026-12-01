@@ -750,6 +750,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
     draft_vocab_size_          = propose_params->getEngineInitParams().model_config_.vocab_size;
     is_block_draft_            = isBlockDraftType(propose_params->sp_type);
     is_dflash_                 = propose_params->sp_type == SP_TYPE_DFLASH;
+    is_eagle_                  = propose_params->sp_type == SP_TYPE_EAGLE;
     const auto& draft_config   = propose_params->getEngineInitParams().model_config_;
     const auto& draft_parallel = propose_params->getEngineInitParams().parallelism_config;
     // Block drafts (DSpark/DFlash) run their own propose/commit blocks and do
@@ -3413,14 +3414,10 @@ void MtpExecutor::drainAsyncBookkeeping() {
             }
         }
     };
-    if (useAsyncPrepare()) {
-        drain(target_verify_prepare_runner_);
-        drain(draft_prefill_prepare_runner_);
-    }
-    if (useStreamAsync()) {
-        drain(spec_logits_verify_async_runner_);
-        drain(spec_bookkeeping_runner_);
-    }
+    drain(target_verify_prepare_runner_);
+    drain(draft_prefill_prepare_runner_);
+    drain(spec_logits_verify_async_runner_);
+    drain(spec_bookkeeping_runner_);
     if (first_error) {
         std::rethrow_exception(first_error);
     }
@@ -3490,7 +3487,7 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
 
     if ((role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION)
         && (!schedule_output.coordinated || !prefill_streams.empty())) {
-        if (schedule_output.coordinated && !prefill_streams.empty() && (useStreamAsync() || useAsyncPrepare())) {
+        if (schedule_output.coordinated && !prefill_streams.empty()) {
             drainAsyncBookkeeping();
         }
         THROW_IF_STATUS_ERROR(prefillStep(prefill_streams, metrics_collector, schedule_time_us));

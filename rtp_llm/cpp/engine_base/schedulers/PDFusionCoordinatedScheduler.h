@@ -14,13 +14,17 @@ public:
                                  const kmonitor::MetricsReporterPtr     metrics_reporter = nullptr,
                                  int                                    mtp_tokens       = 0,
                                  PDFusionCadenceConfig           cadence_config = PDFusionCadenceConfig::fromEnv(),
-                                 std::optional<PDFusionSpecMode> spec_mode      = std::nullopt);
+                                 std::optional<PDFusionSpecMode> spec_mode      = std::nullopt,
+                                 bool                            decode_async   = false);
+    ~PDFusionCoordinatedScheduler() override;
     absl::StatusOr<ScheduleOutput> schedule() override;
     // No network in these methods. Shared pointers and allocated KV form the reservation.
     PDFusionPreparedState        prepareLocal(int64_t epoch);
     std::list<GenerateStreamPtr> commitLocal(int64_t epoch, PDFusionPlan plan);
     void                         completeModelStep(int64_t model_elapsed_us = -1);
+    absl::Status                 requestStop() override;
     absl::Status                 stop() override;
+    void                         abortCoordinator() noexcept;
     void                         releaseStoppedStreams();  // Engine calls only after joining its loop thread.
     const PDFusionPreparedState& lastPrepared() const {
         return last_prepared_;
@@ -72,6 +76,8 @@ private:
     std::string                                  group_id_;
     int                                          rank_, rank_count_, mtp_tokens_, timeout_ms_;
     PDFusionSpecMode                             spec_mode_;
+    bool                                         decode_async_ = false;
+    int                                          stop_pipe_[2] = {-1, -1};
     int64_t                                      decode_steps_;
     std::unique_ptr<PDFusionScheduleCoordinator> coordinator_;
     PDFusionCadenceConfig                        cadence_config_;

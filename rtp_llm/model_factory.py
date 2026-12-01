@@ -29,6 +29,7 @@ from rtp_llm.ops import (
     DataType,
     KvCacheDataType,
     ProfilingDebugLoggingConfig,
+    RoleType,
     SpeculativeType,
     TaskType,
     VitSeparation,
@@ -446,9 +447,13 @@ class ModelFactory:
         """
         finalize_pp_partition(engine_config.parallelism_config, model_config.num_layers)
 
+        from rtp_llm.config.pdfusion_coordination import (
+            is_pdfusion_cadence_adaptive_enabled,
+        )
+
         scheduler_config = engine_config.runtime_config.fifo_scheduler_config
         if (
-            os.environ.get("PDFUSION_CADENCE_ADAPTIVE", "0") == "1"
+            is_pdfusion_cadence_adaptive_enabled()
             and engine_config.pd_sep_config.role_type == RoleType.PDFUSION
         ):
             # A legacy request-count setting must not resize the adaptive token

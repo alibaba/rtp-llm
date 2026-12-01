@@ -166,7 +166,6 @@ PDFusionRatioScheduler::PDFusionRatioScheduler(const RuntimeConfig&             
                       metrics_reporter),
     current_kv_admission_(currentKVAdmissionFromEnv()),
     trace_enabled_(runtime_config.fifo_scheduler_config.pdfusion_schedule_trace),
-    late_multimodal_batch_limit_(std::max<int64_t>(1, runtime_config.fifo_scheduler_config.max_context_batch_size)),
     decode_prefill_step_(parseDecodePrefillRatio(runtime_config.fifo_scheduler_config.decode_prefill_ratio)),
     decode_since_prefill_(0),
     prefill_since_decode_(0),
@@ -271,75 +270,7 @@ bool PDFusionRatioScheduler::evaluatePrefillMemory(const list<GenerateStreamPtr>
 
 bool PDFusionRatioScheduler::waitPredicate() {
     return stop_ || schedule_trigger_ || !waiting_streams_.empty() || !loading_cache_streams_.empty()
-           || !running_streams_.empty() || !pending_decode_streams_.empty() || !new_streams_.empty() || late_multimodal_future_.valid();
-}
-
-void PDFusionRatioScheduler::advanceLateMultimodal(std::unique_lock<std::mutex>& lock, bool allow_prepare) {
-    if (late_multimodal_future_.valid()) {
-        if (late_multimodal_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-            return;
-        }
-        // Only the scheduling thread publishes prepared tensors/identities. The
-        // worker never mutates live inputs while admission reads their metadata.
-        auto completed = std::move(late_multimodal_future_);
-        lock.unlock();
-        try {
-            completed.get()();
-        } catch (const std::exception& error) {
-            for (const auto& stream : late_multimodal_streams_) {
-                stream->reportError(ErrorCode::MM_PROCESS_ERROR, error.what());
-            }
-        }
-        lock.lock();
-        late_multimodal_streams_.clear();
-    }
-    if (stop_ || !allow_prepare || !new_streams_.empty() || !loading_cache_streams_.empty()) {
-        return;
-    }
-    for (const auto& stream : waiting_streams_) {
-        if (!stream->hasError() && stream->generateInput()->multimodal_prepared_late) {
-            return;  // KV shortage must not grow a second prepared cohort.
-        }
-    }
-    size_t tokens = 0, sequences = 0;
-    const size_t inited = countInitedKVCacheStreams() + pending_decode_streams_.size();
-    for (const auto& stream : waiting_streams_) {
-        if (stream->hasError() || !stream->hasPendingMultimodal()) {
-            continue;
-        }
-        if (late_multimodal_streams_.size() >= late_multimodal_batch_limit_
-            || (max_inited_kv_cache_streams_ > 0
-                && inited + late_multimodal_streams_.size() >= max_inited_kv_cache_streams_)) {
-            break;
-        }
-        const auto width = static_cast<size_t>(std::max(stream->currentBatchSize(), 1));
-        const auto length = static_cast<size_t>(std::max(stream->contextLength(), 0));
-        if (width > max_generate_batch_size_ - sequences || tokens >= max_batch_tokens_size_
-            || length > (max_batch_tokens_size_ - tokens - 1) / width) {
-            // Preserve the non-GDN standalone context exception.
-            if (late_multimodal_streams_.empty()) {
-                late_multimodal_streams_.push_back(stream);
-            }
-            break;
-        }
-        tokens += length * width;
-        sequences += width;
-        late_multimodal_streams_.push_back(stream);
-    }
-    if (!late_multimodal_streams_.empty()) {
-        try {
-            RTP_LLM_LOG_INFO("LOCAL_MM_LATE_PREFILL prepare batch=%zu tokens=%zu",
-                             late_multimodal_streams_.size(), tokens);
-            late_multimodal_future_ = std::async(std::launch::async, [streams = late_multimodal_streams_] {
-                return GenerateStream::prepareLateMultimodalBatchDeferred(streams);
-            });
-        } catch (const std::exception& error) {
-            for (const auto& stream : late_multimodal_streams_) {
-                stream->reportError(ErrorCode::MM_PROCESS_ERROR, error.what());
-            }
-            late_multimodal_streams_.clear();
-        }
-    }
+           || !running_streams_.empty() || !pending_decode_streams_.empty() || !new_streams_.empty();
 }
 
 absl::StatusOr<ScheduleOutput> PDFusionRatioScheduler::schedule() {
@@ -364,7 +295,6 @@ absl::StatusOr<ScheduleOutput> PDFusionRatioScheduler::schedule() {
     made_progress |= refreshAndReapTerminalStreams(pending_decode_streams_);
 
     const RoundType round = chooseRound();
-    advanceLateMultimodal(lock, round == RoundType::PREFILL);
     if (trace_enabled_) {
         observation_                = {};
         observation_.valid          = true;
@@ -586,13 +516,23 @@ bool PDFusionRatioScheduler::tryAddToWeightedAdmissionPeakState(const GenerateSt
         const size_t initial_capacity = capacity.available_blocks > capacity.reserve_blocks ?
                                             capacity.available_blocks - capacity.reserve_blocks :
                                             0;
-        const auto   previous         = estimateApproximatePeak(state.streams, capacity.tag).need_blocks;
+        if (current_kv_admission_) {
+            if (enforce_capacity && initial > static_cast<int64_t>(initial_capacity)) {
+                return false;
+            }
+            continue;
+        }
+        const auto previous = estimateApproximatePeak(state.streams, capacity.tag).need_blocks;
         if (enforce_capacity
             && (initial > static_cast<int64_t>(initial_capacity)
                 || previous > static_cast<int64_t>(capacity.available_blocks))) {
             return false;
         }
         previous_peaks.push_back(previous);
+    }
+    if (current_kv_admission_) {
+        state.streams.push_back({new_stream, 0});
+        return true;
     }
     const AdmissionStreamInfo candidate{new_stream, remainingKVAllocationSteps(new_stream)};
     const auto                it = state.streams.insert(
@@ -617,19 +557,20 @@ bool PDFusionRatioScheduler::tryAdmitKVForPrefill(const GenerateStreamPtr& new_s
         buildAdmissionPeakState();
     }
 
-    const auto& weights = cache_manager_->cacheConfig().pool_block_weights;
+    const auto& weights  = cache_manager_->cacheConfig().pool_block_weights;
+    bool        admitted = false;
     if (std::any_of(weights.begin(), weights.end(), [](const auto& item) { return item.second != 1; })) {
-        return tryAddToWeightedAdmissionPeakState(new_stream);
+        admitted = tryAddToWeightedAdmissionPeakState(new_stream);
+    } else {
+        const size_t available        = cache_manager_->availableBlocksNum();
+        const size_t reserved         = cache_manager_->reserveBlocksNum();
+        const size_t initial_capacity = (available > reserved) ? (available - reserved) : 0;
+        // Grouped requests are best-effort grouping, not all-or-nothing admission. Members are
+        // checked individually against batch-size and prefill-token limits before KV admission;
+        // KV gating intentionally preserves that behavior.
+        admitted = tryAddToAdmissionPeakState(
+            new_stream, static_cast<int64_t>(initial_capacity), static_cast<int64_t>(available));
     }
-
-    const size_t available        = cache_manager_->availableBlocksNum();
-    const size_t reserved         = cache_manager_->reserveBlocksNum();
-    const size_t initial_capacity = (available > reserved) ? (available - reserved) : 0;
-    // Grouped requests are best-effort grouping, not all-or-nothing admission. Members are
-    // checked individually against batch-size and prefill-token limits before KV admission;
-    // KV gating intentionally preserves that behavior.
-    const bool admitted =
-        tryAddToAdmissionPeakState(new_stream, static_cast<int64_t>(initial_capacity), static_cast<int64_t>(available));
     if (trace_enabled_ && !admitted) {
         ++observation_.rejected_kv;
     }

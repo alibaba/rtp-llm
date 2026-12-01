@@ -754,4 +754,30 @@ TEST(PDFusionScheduleCoordinatorDSparkTest, WidthsAndHandshake) {
         exercise("spec_mode_mismatch", false, ranks, 3, PDFusionSpecMode::MTP);
     }
 }
+
+TEST(PDFusionScheduleCoordinatorStopTest, StopPipeInterruptsConnectImmediately) {
+    int stop_pipe[2] = {-1, -1};
+    ASSERT_EQ(::pipe(stop_pipe), 0);
+    const char byte = 1;
+    ASSERT_EQ(::write(stop_pipe[1], &byte, 1), 1);
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_THROW(
+        PDFusionScheduleCoordinator("stop-pipe-unit-test-" + std::to_string(::getpid()),
+                                    0,
+                                    1,
+                                    30000,
+                                    300000,
+                                    2,
+                                    0,
+                                    {},
+                                    PDFusionSpecMode::NONE,
+                                    false,
+                                    stop_pipe[0]),
+        std::runtime_error);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_LT(elapsed_ms, 1000);
+    ::close(stop_pipe[0]);
+    ::close(stop_pipe[1]);
+}
 }  // namespace rtp_llm

@@ -2608,6 +2608,11 @@ class ServerArgsSetTest(TestCase):
                 ["--pdfusion_coord_mode=cadence"]
             ).runtime_config.fifo_scheduler_config
             self.assertEqual(config.max_context_batch_size, 1)
+            # Non-PDFUSION roles must not have max_context_batch_size overwritten.
+            config = server_args.setup_args(
+                args + ["--role_type=PREFILL", "--max_context_batch_size=2"]
+            ).runtime_config.fifo_scheduler_config
+            self.assertEqual(config.max_context_batch_size, 2)
 
     def test_adaptive_token_only_environment_and_legacy_defaults(self):
         from rtp_llm.server.server_args import server_args

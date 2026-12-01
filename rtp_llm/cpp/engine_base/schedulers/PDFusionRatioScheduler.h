@@ -1,7 +1,6 @@
 #pragma once
 
 #include <list>
-#include <future>
 #include <memory>
 #include <string>
 
@@ -62,8 +61,7 @@ protected:
     // force_single_prefill admits at most one waiting candidate per prefill
     // round; this keeps the single slot reachable by the block-holding
     // candidates instead of a retry-failing fresh one.
-    void      prioritizeBlockHoldingWaitingStreams();
-    void      advanceLateMultimodal(std::unique_lock<std::mutex>& lock, bool allow_prepare);
+    void prioritizeBlockHoldingWaitingStreams();
 
     void                admitWaitingForCoordination(const std::list<GenerateStreamPtr>& ready_reservations = {});
     void                observeCommitted(const std::list<GenerateStreamPtr>& streams, bool prefill);
@@ -82,10 +80,6 @@ protected:
     // returned by the previous schedule round must be classified before it can be scheduled again.
     bool                         has_unclassified_prefill_batch_ = false;
     std::list<GenerateStreamPtr> pending_decode_streams_;
-    const size_t late_multimodal_batch_limit_;
-    // One preparation job per rank; retain its cohort until Prefill consumes it.
-    std::vector<GenerateStreamPtr> late_multimodal_streams_;
-    std::future<std::function<void()>> late_multimodal_future_;
     // Per-prefill-round scratch state, guarded by the scheduler lock.
     std::unique_ptr<AdmissionPeakState> admission_peak_state_;
     int64_t                             decode_prefill_step_  = 1;

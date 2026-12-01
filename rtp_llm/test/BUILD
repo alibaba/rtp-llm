@@ -549,5 +549,6 @@ py_test(
 py_test(
     name = "pdfusion_coordination_startup_test",
     srcs = ["pdfusion_coordination_startup_test.py"],
+    data = ["//:th_transformer_config"],
     deps = ["//rtp_llm:testlib"],
 )
