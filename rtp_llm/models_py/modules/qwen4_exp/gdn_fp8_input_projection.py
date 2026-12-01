@@ -1,7 +1,5 @@
 """Prepare both GDN FP8 input projections from one absmax pass."""
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -204,12 +202,7 @@ def try_project_pair(x, qkvz, ba, *, ba_stream=None, defer_ba_wait=False):
         and _unmodified(ba, ("forward",))
     ):
         return None
-    quant_kernel = os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
-    if quant_kernel not in ("auto", "legacy", "v2"):
-        return None
-    v2 = quant_kernel == "v2" or (
-        quant_kernel == "auto" and x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
-    )
+    v2 = x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
     backend = (
         qkvz._flashinfer_linear
         if qkvz._should_use_flashinfer(x)

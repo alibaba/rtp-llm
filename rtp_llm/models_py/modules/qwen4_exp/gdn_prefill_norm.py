@@ -1,7 +1,5 @@
 """Qwen4 GDN norm admission, fallback and projection dispatch."""
 
-import os
-
 import torch
 
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import FP8_GROUP_QUANT_V2_MIN_ELEMENTS
@@ -106,12 +104,9 @@ class Qwen4PrefillGatedNorm(torch.nn.Module):
         """Preserve the BF16 norm rounding and the selected FP8 quantizer."""
         capability = cached_device_capability(x.device)
         sm90 = capability == (9, 0)
-        quant_kernel = os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
-        if launch_norm_quant is None or quant_kernel not in ("auto", "legacy", "v2"):
+        if launch_norm_quant is None:
             return projection(self(x, gate))
-        v2 = quant_kernel == "v2" or (
-            quant_kernel == "auto" and x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
-        )
+        v2 = x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
         if sm90:
             if not (
                 torch.version.hip is None

@@ -1,12 +1,12 @@
 """Fixed-capacity MTP draft metadata and validation before graph replay."""
 
 from collections.abc import Mapping
-import os
 
 import torch
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_STATE_TAG
 
+from .qsa_cache_views import qsa_strict_validation_enabled
 from .state_cache_inputs import prepare_state_cache_inputs
 
 
@@ -75,7 +75,7 @@ class DraftPrefillGraphReplay(Mapping):
 
     def supports_device_cuda_graph_inputs(self) -> bool:
         """Allow zero-D2H graph-captured preparation unless strict host validation is requested."""
-        if os.getenv("RTP_QWEN4_STRICT_DRAFT_GRAPH_VALIDATE", "0") == "1":
+        if qsa_strict_validation_enabled():
             return False
         return bool(self.impls) and all(
             hasattr(impl, "supports_device_cuda_graph_inputs")
@@ -96,7 +96,7 @@ class DraftPrefillGraphReplay(Mapping):
             lengths.is_cuda
             and prefixes.is_cuda
             and getattr(cu, "is_cuda", False)
-            and os.getenv("RTP_QWEN4_STRICT_DRAFT_GRAPH_VALIDATE", "0") != "1"
+            and not qsa_strict_validation_enabled()
         ):
             for tag, impl in self.impls.items():
                 impl.prepare_cuda_graph(groups[tag])

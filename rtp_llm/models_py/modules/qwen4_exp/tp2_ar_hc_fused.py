@@ -173,7 +173,14 @@ class Qwen4Tp2ArHcWorkspace:
     max_rows = 12288
     max_packed_rows = 12288
 
-    def __init__(self, group, device: torch.device) -> None:
+    def __init__(
+        self,
+        group,
+        device: torch.device,
+        *,
+        max_single_rows: Optional[int] = None,
+        max_lamport_rows: int = 1024,
+    ) -> None:
         from flashinfer.comm import cuda_ipc
 
         from rtp_llm.models_py.distributed.tp2_p2p_all_gather import (
@@ -198,22 +205,19 @@ class Qwen4Tp2ArHcWorkspace:
                 self.signals = cuda_ipc.create_shared_buffer(
                     self.ops.tp2_ar_hc_meta_size(), group
                 )
-                self.buffers, self.buffer_bytes, max_single_rows = (
-                    acquire_tp2_shared_ipc_buffers(group, self.device)
+                self.buffers, self.buffer_bytes, resolved_max_rows = (
+                    acquire_tp2_shared_ipc_buffers(
+                        group, self.device, max_single_rows=max_single_rows
+                    )
                 )
-                self.max_rows = int(max_single_rows)
+                self.max_rows = int(resolved_max_rows)
                 self.max_packed_rows = self.max_rows
                 cuda_ipc.cudart.cudaMemset(
                     ctypes.c_void_p(self.signals[self.rank]),
                     0,
                     self.ops.tp2_ar_hc_meta_size(),
                 )
-                raw_lamp_rows = os.getenv("RTP_LLM_TP2_LAMPORT_MAX_ROWS", "1024").strip()
-                try:
-                    parsed_lamp_rows = int(raw_lamp_rows) if raw_lamp_rows else 1024
-                except ValueError:
-                    parsed_lamp_rows = 1024
-                req_lamp_rows = max(0, min(self.max_rows, parsed_lamp_rows))
+                req_lamp_rows = max(0, min(self.max_rows, int(max_lamport_rows)))
                 if req_lamp_rows > 0 and hasattr(self.ops, "tp2_ar_hc_lamport_buffer_size"):
                     self.max_lamport_rows = req_lamp_rows
                     self.lamport_buffer_bytes = int(

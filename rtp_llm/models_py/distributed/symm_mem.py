@@ -271,8 +271,7 @@ class TorchSymmMemCommunicator:
             self.world_size in self._WORLD_SIZES_MULTIMEM[self.device_capability]
         )
         local_multicast_ok = (
-            os.getenv("RTP_LLM_SYMM_MEM_DISABLE_MULTICAST", "0") != "1"
-            and handle.multicast_ptr != 0
+            handle.multicast_ptr != 0
             and hasattr(torch.ops.symm_mem, "multimem_all_gather_out")
         )
         local_ok = True

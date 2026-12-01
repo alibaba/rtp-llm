@@ -8,7 +8,6 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from types import SimpleNamespace
-import os
 import threading
 from typing import Optional
 
@@ -28,15 +27,6 @@ from .ple_state import (
     _PLETargetLayerStage,
     _PLETargetTransaction,
 )
-
-
-def async_ple_commit_disabled() -> bool:
-    """Emergency kill-switch to revert PLE target commit to synchronous verdict."""
-    return os.environ.get("RTP_QWEN4_DISABLE_ASYNC_PLE_COMMIT", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
 
 
 class PLETransactionCoordinator:
@@ -604,7 +594,6 @@ class PLETransactionCoordinator:
 
             can_defer = (
                 bool(defer_verdict)
-                and not async_ple_commit_disabled()
                 and resolution is not None
                 and all(
                     can_apply_commit_values_predicated(

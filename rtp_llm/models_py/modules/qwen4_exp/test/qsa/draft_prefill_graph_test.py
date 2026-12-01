@@ -227,7 +227,7 @@ class DraftPrefillGraphTest(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(hook.supports_device_cuda_graph_inputs())
         with patch.dict(
-            os.environ, {"RTP_QWEN4_STRICT_DRAFT_GRAPH_VALIDATE": "1"}, clear=True
+            os.environ, {"RTP_LLM_QSA_STRICT_VALIDATION": "1"}, clear=True
         ):
             self.assertFalse(hook.supports_device_cuda_graph_inputs())
         delegate.supports_device_cuda_graph_inputs.return_value = False

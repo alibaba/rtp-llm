@@ -43,14 +43,6 @@ def _is_high_vram_device(device: torch.device) -> bool:
 
 
 def _max_workspace_bytes_for_device(world_size: int, device: torch.device) -> int:
-    override = os.getenv("RTP_LLM_FLASHINFER_AR_WORKSPACE_MIB", "").strip()
-    if override:
-        try:
-            mib = int(override)
-            if mib > 0:
-                return mib * _MIB
-        except ValueError:
-            pass
     default_bytes = _MAX_WORKSPACE_BYTES[world_size]
     if world_size in _HIGH_VRAM_MAX_WORKSPACE_BYTES and _is_high_vram_device(device):
         return _HIGH_VRAM_MAX_WORKSPACE_BYTES[world_size]
@@ -155,13 +147,12 @@ class FlashInferAllReduce:
             if self.cpp_small_enabled and hidden_dim == 2560:
                 from .flashinfer_ipc_all_reduce import FlashInferIpcAllReduce
 
-                large_prefill = os.environ.get("QWEN4_TP_LARGE_PREFILL", "0") == "1"
                 workspace = FlashInferIpcAllReduce(
                     self.group,
                     self.device,
-                    max_bytes=128 * 1024 * 1024 if large_prefill else 32 * 2560 * 2,
+                    max_bytes=32 * 2560 * 2,
                 )
-                workspace.large_prefill = large_prefill
+                workspace.large_prefill = False
             else:
                 from flashinfer.comm.mnnvl import TorchDistBackend
 

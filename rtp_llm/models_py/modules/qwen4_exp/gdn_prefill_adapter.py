@@ -5,7 +5,6 @@ not replace installed FlashInfer or the speculative Decode state owner.
 """
 
 import logging
-import os
 from functools import lru_cache
 
 import torch
@@ -46,9 +45,7 @@ class Qwen4Sm120GdnPrefill(Qwen3NextGatedDeltaNetPrefill):
         super().__init__(*args, **kwargs)
         self.sm90_cp_prefill = True
         self.sm90_grouped_prepare = True
-        self.sm90_cp_extended = (
-            os.environ.get("RTP_QWEN4_SM90_GDN_EXTENDED", "1") == "1"
-        )
+        self.sm90_cp_extended = True
 
     def _fla(
         self,

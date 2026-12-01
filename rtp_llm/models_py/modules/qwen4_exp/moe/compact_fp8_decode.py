@@ -129,7 +129,6 @@ def _expert_gemm_configs(x, x_scale, weights_up, weights_down, top_k):
     experts, _, intermediate = weights_down[0].shape
     if (
         tokens not in (32, 64)
-        or os.environ.get("RTP_QWEN4_EXPERT_GEMM_TUNING", "1") != "1"
         or (experts, hidden, intermediate, top_k) != (256, 2560, 640, 10)
         or weights_up[0].shape != (256, 1280, 2560)
         or weights_down[0].shape != (256, 2560, 640)

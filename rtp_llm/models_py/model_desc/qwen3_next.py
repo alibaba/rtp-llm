@@ -1357,10 +1357,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 self._fp8_input_ba_stream = _gdn_ba_stream_for_device(
                     self.in_proj_ba.weight.device
                 )
-        extended_gdn = os.environ.get("RTP_QWEN4_SM90_GDN_EXTENDED", "1") == "1"
         if (
-            (self._qkvz_ba_fused or extended_gdn)
-            and norm_activation == "sigmoid"
+            norm_activation == "sigmoid"
             and (attn_tp_size, self.local_num_k_heads, self.local_num_v_heads)
             in ((1, 16, 48), (2, 8, 24), (4, 4, 12), (8, 2, 6))
             and self.head_k_dim == self.head_v_dim == 128
@@ -1388,8 +1386,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 ):
                     packed_decode = partial(try_packed_decode, tune_h20=True)
                 elif (
-                    os.environ.get("RTP_QWEN4_SM90_GDN_BF16_PACKED", "1") == "1"
-                    and self._qkvz_ba_fused
+                    self._qkvz_ba_fused
                     and not _is_rocm
                     and fused_w.is_cuda
                     and fused_w.dtype == torch.bfloat16
@@ -1401,7 +1398,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 ):
                     packed_decode = partial(try_packed_decode, tune_h20_bf16=True)
                 self.decode_gdn._packed_decode = packed_decode
-                self.decode_gdn._packed_verify = extended_gdn
+                self.decode_gdn._packed_verify = True
         self.norm = RmsNormGated(
             weights[W.linear_attn_norm_w],
             eps=layernorm_eps,

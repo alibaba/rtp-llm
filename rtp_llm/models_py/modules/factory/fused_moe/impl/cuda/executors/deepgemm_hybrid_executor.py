@@ -356,8 +356,7 @@ class DeepGemmHybridExecutor(FusedMoeExpertExecutor):
             and _native_contiguous_silu_fp8 is not None
         )
         self._h20_compact_fp8 = (
-            os.environ.get("RTP_LLM_H20_COMPACT_FP8_MOE", "1") == "1"
-            and self._sm90_mn_major_scales
+            self._sm90_mn_major_scales
             and config.tp_size == config.ep_size == 2
             and getattr(config, "dp_size", 0) == 1
             and getattr(getattr(config, "model_config", None), "_qwen4_full_fp8", False)

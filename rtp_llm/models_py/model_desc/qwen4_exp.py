@@ -1,6 +1,5 @@
 import json
 import logging
-import os
 import weakref
 from collections.abc import Mapping
 from typing import Any, Dict, Optional
@@ -47,7 +46,6 @@ from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_state import (
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_transaction import (
     PLETransactionCoordinator,
-    async_ple_commit_disabled,
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.qsa_cache_views import (
     qsa_strict_validation_enabled,
@@ -664,19 +662,10 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                         and hidden_states.ndim == 2
                         and 1 <= hidden_states.shape[0] <= max_overlap_rows
                         and cached_device_capability(hidden_states.device) == (9, 0)
-                        and (
-                            capturing
-                            or (
-                                not qsa_strict_validation_enabled()
-                                and os.getenv("RTP_QWEN4_DISABLE_QSA_EAGER_OVERLAP", "0")
-                                != "1"
-                            )
-                        )
+                        and (capturing or not qsa_strict_validation_enabled())
                     )
                     defer_decode_ok = (
                         not bool(fmha_impl.is_prefill)
-                        and os.environ.get("RTP_QWEN4_EXPERIMENT_H20_DIRECT_DECODE", "1")
-                        == "1"
                         and hidden_states.ndim == 2
                         and 1 <= hidden_states.shape[0] <= 512
                         and fmha_impl.head_num == 12
@@ -774,37 +763,27 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                             and "forward" not in self.o_proj.__dict__
                             and "_should_use_flashinfer" not in self.o_proj.__dict__
                         ):
-                            quant_kernel = (
-                                os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto")
-                                .strip()
-                                .lower()
+                            cand_backend = (
+                                self.o_proj._flashinfer_linear
+                                if self.o_proj._should_use_flashinfer(gate)
+                                else self.o_proj._deepgemm_linear
                             )
-                            if quant_kernel in ("auto", "legacy", "v2"):
-                                cand_backend = (
-                                    self.o_proj._flashinfer_linear
-                                    if self.o_proj._should_use_flashinfer(gate)
-                                    else self.o_proj._deepgemm_linear
+                            if (
+                                not getattr(cand_backend, "scale_ue8m0", False)
+                                and not cand_backend._forward_hooks
+                                and not cand_backend._forward_pre_hooks
+                                and all(
+                                    m not in cand_backend.__dict__
+                                    for m in (
+                                        "forward",
+                                        "quantize_input",
+                                        "forward_quantized",
+                                    )
                                 )
-                                if (
-                                    not getattr(cand_backend, "scale_ue8m0", False)
-                                    and not cand_backend._forward_hooks
-                                    and not cand_backend._forward_pre_hooks
-                                    and all(
-                                        m not in cand_backend.__dict__
-                                        for m in (
-                                            "forward",
-                                            "quantize_input",
-                                            "forward_quantized",
-                                        )
-                                    )
-                                ):
-                                    v2 = quant_kernel == "v2" or (
-                                        quant_kernel == "auto"
-                                        and gate.numel()
-                                        >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
-                                    )
-                                    o_proj_backend = cand_backend
-                                    qsa_fp8_req = QsaFp8OutputRequest(v2=v2)
+                            ):
+                                v2 = gate.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
+                                o_proj_backend = cand_backend
+                                qsa_fp8_req = QsaFp8OutputRequest(v2=v2)
                         norm_gate_forward = getattr(
                             fmha_impl, "forward_with_qk_norm_and_output_gate", None
                         )
@@ -1134,8 +1113,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             indexer = getattr(self.self_attn, "qsa_indexer", None)
             qk_proj = getattr(indexer, "qk_projection", None)
             if not (
-                os.getenv("RTP_QWEN4_DISABLE_QSA_TRIPLE_QUANT", "0") != "1"
-                and type(proj) is CudaFp8GEMMLinear
+                type(proj) is CudaFp8GEMMLinear
                 and proj.K == 2560
                 and proj.N > 0
                 and proj.bias is None
@@ -1151,13 +1129,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             proj._deepgemm_linear, "scale_ue8m0", False
         ):
             return None
-        quant_kernel = os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
-        if quant_kernel not in ("auto", "legacy", "v2"):
-            return None
-        v2 = quant_kernel == "v2" or (
-            quant_kernel == "auto"
-            and hyper_states.shape[0] * 2560 >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
-        )
+        v2 = hyper_states.shape[0] * 2560 >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
         return "attn_v2" if v2 else "attn_legacy"
 
     def _mlp_mix_reduce_fp8_mode(
@@ -1867,7 +1839,7 @@ class Qwen4ExpModel(Qwen35Model):
         return bool(self.ple_layers)
 
     def supports_async_speculative_target_verdict(self) -> bool:
-        return bool(self.ple_layers) and not async_ple_commit_disabled()
+        return bool(self.ple_layers)
 
     def reduce_speculative_target_prepare_status(self, local_ok: bool) -> bool:
         status = self.__dict__.get("_cpu_target_status")

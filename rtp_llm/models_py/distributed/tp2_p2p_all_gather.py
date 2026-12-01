@@ -20,16 +20,13 @@ import torch.distributed as dist
 
 from rtp_llm.models_py.distributed.collective_torch import custom_all_reduce_enabled
 from rtp_llm.models_py.distributed.symm_mem import _agree_across_group
+from rtp_llm.models_py.utils.device_capability import sm90_pdl_enabled
 
 _SHARED_IPC_BUFFERS = {}
 _H200_MIN_TOTAL_MEMORY_BYTES = 110 * (1024 ** 3)
 
 
 def default_tp2_ipc_max_single_rows(device: torch.device, total_memory_bytes: Optional[int] = None) -> int:
-    raw = os.getenv("RTP_LLM_TP2_IPC_MAX_ROWS", "").strip()
-    if raw:
-        val = max(128, min(12288, (int(raw) // 128) * 128))
-        return val
     if total_memory_bytes is None:
         total_memory_bytes = int(torch.cuda.get_device_properties(device).total_memory)
     # 140 GiB H200/L20X allocates the 120 MiB pool (12288 single / 6144 packed rows, 60 MiB/shard);
@@ -38,7 +35,9 @@ def default_tp2_ipc_max_single_rows(device: torch.device, total_memory_bytes: Op
     return 12288 if total_memory_bytes >= _H200_MIN_TOTAL_MEMORY_BYTES else 4096
 
 
-def acquire_tp2_shared_ipc_buffers(group, device: torch.device):
+def acquire_tp2_shared_ipc_buffers(
+    group, device: torch.device, *, max_single_rows: Optional[int] = None
+):
     from flashinfer.comm import cuda_ipc
 
     from rtp_llm.ops.compute_ops import rtp_llm_ops
@@ -50,7 +49,10 @@ def acquire_tp2_shared_ipc_buffers(group, device: torch.device):
         entry["refs"] += 1
         return entry["buffers"], entry["buffer_bytes"], entry["max_single_rows"]
 
-    local_rows = default_tp2_ipc_max_single_rows(dev)
+    if max_single_rows is not None:
+        local_rows = max(128, min(12288, (int(max_single_rows) // 128) * 128))
+    else:
+        local_rows = default_tp2_ipc_max_single_rows(dev)
     rows_t = torch.tensor([local_rows], device=dev, dtype=torch.int64)
     dist.all_reduce(rows_t, op=dist.ReduceOp.MIN, group=group)
     max_single_rows = int(rows_t.item())
@@ -112,10 +114,7 @@ class Tp2P2pAllGather:
         self.ipc = cuda_ipc
         self.ops = rtp_llm_ops
         self.disabled = False
-        self._pdl = (
-            os.getenv("RTP_LLM_SM90_PDL", "1") == "1"
-            and torch.cuda.get_device_capability(self.device) == (9, 0)
-        )
+        self._pdl = sm90_pdl_enabled(self.device)
         with torch.cuda.device(self.device):
             meta_bytes = self.ops.tp2_ar_hc_meta_size()
             self.signals = cuda_ipc.create_shared_buffer(meta_bytes, group)
@@ -177,9 +176,6 @@ def init_tp2_p2p_allgather(
     *,
     disable_custom_all_reduce: Optional[bool] = None,
 ) -> Optional[Tp2P2pAllGather]:
-    if os.getenv("RTP_LLM_DISABLE_TP2_P2P_ALL_GATHER", "0") == "1":
-        logging.info("TP2 P2P IPC AllGather disabled by RTP_LLM_DISABLE_TP2_P2P_ALL_GATHER=1")
-        return None
     if not custom_all_reduce_enabled(disable_custom_all_reduce):
         logging.info(
             "TP2 P2P IPC AllGather disabled by custom AR switch (override=%s, FT_DISABLE_CUSTOM_AR=%r)",

@@ -162,12 +162,8 @@ class Qwen4MoeLayer(GenericMoeLayer):
                         "MegaMoE prefill graphs require ordered layer initialization"
                     )
                 self._mega_prefill_graph = QwenMegaPrefillGraph(layer_idx, admission)
-        self._fuse_ep_shared_gate = (
-            os.environ.get("QWEN_MOE_SHARED_GATE_FUSION", "1") == "1"
-        )
-        if os.environ.get("RTP_LLM_H20_COMPACT_FP8_MOE", "1") == "1" and hasattr(
-            self, "_prepare_tp_fp8_shared_overlap"
-        ):
+        self._fuse_ep_shared_gate = True
+        if hasattr(self, "_prepare_tp_fp8_shared_overlap"):
             self._prepare_tp_fp8_shared_overlap()
         if os.environ.get("QWEN_MOE_EP_SHARED_OVERLAP", "0") == "1" and hasattr(
             self, "_prepare_ep_shared_overlap"

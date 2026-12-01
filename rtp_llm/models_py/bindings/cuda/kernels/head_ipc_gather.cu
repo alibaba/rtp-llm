@@ -6,7 +6,6 @@
 #include "rtp_llm/models_py/bindings/cuda/kernels/head_ipc_gather.h"
 #include <algorithm>
 #include <cfloat>
-#include <cstdlib>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -167,10 +166,6 @@ static DINLINE void pdl_trigger() {
 }
 
 static bool sm90_pdl_enabled(int dev) {
-    const char* env = std::getenv("RTP_LLM_DISABLE_PDL");
-    if (env != nullptr && env[0] == '1' && env[1] == '\0') {
-        return false;
-    }
     static int cached[16] = {0};
     if (dev >= 0 && dev < 16) {
         int v = cached[dev];

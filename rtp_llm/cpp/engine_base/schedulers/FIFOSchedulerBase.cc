@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
 #include <mutex>
 #include <unordered_set>
 #include <sstream>
@@ -316,10 +314,8 @@ size_t FIFOSchedulerBase::evaluateAndUpdateStreams(list<GenerateStreamPtr>&     
     // join the shared async bookkeeping worker once anyway. Coalesce one
     // lookahead block across the batch on that same join so staggered streams
     // do not trigger back-to-back pipeline drains on consecutive rounds.
-    const char* disable_env = std::getenv("RTP_LLM_DISABLE_COALESCED_MTP_KV_GROWTH");
-    const bool  disable_coalesced_mtp_growth = disable_env != nullptr && std::strcmp(disable_env, "1") == 0;
     bool coalesce_mtp_lookahead = false;
-    if (!admitted_streams && streams.size() > 1 && !disable_coalesced_mtp_growth) {
+    if (!admitted_streams && streams.size() > 1) {
         for (const auto& stream : streams) {
             if (stream->needsAsyncBookkeepingJoinForKvReservation()) {
                 coalesce_mtp_lookahead = true;

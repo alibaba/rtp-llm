@@ -10,7 +10,6 @@ guards decline without raising (guards always check ``is_cuda`` first, so the
 distinction is unreachable in practice).
 """
 
-import os
 from functools import lru_cache
 
 import torch
@@ -47,6 +46,5 @@ def sm90_pdl_enabled(device) -> bool:
     """Return True when Hopper Programmatic Dependent Launch is active."""
     return (
         torch.version.hip is None
-        and os.environ.get("RTP_LLM_DISABLE_PDL") != "1"
         and cached_device_capability(device) == (9, 0)
     )

@@ -23,7 +23,6 @@ target verification and bounded draft prefill support CUDA Graph. Layout and
 publication preflights complete before either side or main-cache writes.
 """
 
-import os
 from typing import Optional, Union
 
 import torch
@@ -870,10 +869,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 "kv_head_num": self.kv_head_num,
                 "output_gate": output_gate,
             }
-            if (
-                not self.is_prefill
-                and os.environ.get("RTP_QWEN4_EXPERIMENT_H20_DIRECT_DECODE", "1") == "1"
-            ):
+            if not self.is_prefill:
                 output = try_h20_direct_paged_decode(
                     *decode_args,
                     **decode_kwargs,

@@ -5416,16 +5416,6 @@ TEST_F(MtpExecutorTest, ProactiveMtpKvGrowthExpandsDeviceTablesIgnoringStaleSnap
     torch::Tensor phys   = torch::zeros({g, 2, 4}, cuda_i32);
     torch::Tensor kernel = torch::zeros({g, 2, 4}, cuda_i32);
 
-    // Kill-switch disables proactive growth.
-    {
-        setenv("RTP_LLM_DISABLE_PROACTIVE_MTP_KV_GROWTH", "1", 1);
-        auto unset_guard =
-            std::shared_ptr<void>(nullptr, [](void*) { unsetenv("RTP_LLM_DISABLE_PROACTIVE_MTP_KV_GROWTH"); });
-        EXPECT_FALSE(executor->proactivelyGrowMtpKvCacheForNextRound(groups, group_tags, phys, kernel));
-        EXPECT_EQ(s1->streamCacheResource().kvCache().blocks(0, "full1").size(), 1u);
-        EXPECT_EQ(s2->streamCacheResource().kvCache().blocks(0, "full1").size(), 1u);
-    }
-
     // Enabled: grows BOTH streams coalesced and returns fresh CUDA tables matching host blocks.
     ASSERT_TRUE(executor->proactivelyGrowMtpKvCacheForNextRound(groups, group_tags, phys, kernel));
     EXPECT_EQ(s1->streamCacheResource().kvCache().blocks(0, "full1").size(), 2u);

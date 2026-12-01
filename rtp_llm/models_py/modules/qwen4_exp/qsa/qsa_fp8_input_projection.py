@@ -13,8 +13,6 @@ then derives the exact per-tensor FP8 codes and scale for ``gate`` and
 inside ``qkv_proj``.
 """
 
-import os
-
 import torch
 
 from rtp_llm.models_py.kernels.cuda.fp8_kernel import FP8_GROUP_QUANT_V2_MIN_ELEMENTS
@@ -38,8 +36,6 @@ def try_prepare_qsa_triple(x: torch.Tensor, qkv_proj, gate, qk_proj):
 
     Returns ``(gate_out, qk_out, qkv_callable)`` or ``None`` when unsupported.
     """
-    if os.getenv("RTP_QWEN4_DISABLE_QSA_TRIPLE_QUANT", "0") == "1":
-        return None
     if not (
         x.ndim == 2
         and 1 <= x.shape[0] <= 32768
@@ -79,12 +75,7 @@ def try_prepare_qsa_triple(x: torch.Tensor, qkv_proj, gate, qk_proj):
     ):
         return None
 
-    quant_kernel = os.environ.get("DSV4_FP8_QUANT_KERNEL", "auto").strip().lower()
-    if quant_kernel not in ("auto", "legacy", "v2"):
-        return None
-    v2 = quant_kernel == "v2" or (
-        quant_kernel == "auto" and x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
-    )
+    v2 = x.numel() >= FP8_GROUP_QUANT_V2_MIN_ELEMENTS
     backend = (
         qkv_proj._flashinfer_linear
         if qkv_proj._should_use_flashinfer(x)

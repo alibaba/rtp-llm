@@ -38,13 +38,12 @@ def _tp2_worker(rank: int, port: int) -> None:
     ensure_engine_ops_loaded()
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
-    os.environ["RTP_LLM_TP2_IPC_MAX_ROWS"] = "12288"
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group("nccl", rank=rank, world_size=2)
     group = dist.group.WORLD
     try:
-        ws = Qwen4Tp2ArHcWorkspace(group, device)
+        ws = Qwen4Tp2ArHcWorkspace(group, device, max_single_rows=12288)
         head_ws = Qwen4HeadIpcGather(group, device, max_rows=256)
         try:
             g_gen = torch.Generator(device=device)
@@ -423,17 +422,12 @@ class Tp2ArHcFusedTest(unittest.TestCase):
             default_tp2_ipc_max_single_rows,
         )
 
-        old_env = os.environ.pop("RTP_LLM_TP2_IPC_MAX_ROWS", None)
-        try:
-            self.assertEqual(
-                default_tp2_ipc_max_single_rows(ws.device, 95 * (1024 ** 3)), 4096
-            )
-            self.assertEqual(
-                default_tp2_ipc_max_single_rows(ws.device, 140 * (1024 ** 3)), 12288
-            )
-        finally:
-            if old_env is not None:
-                os.environ["RTP_LLM_TP2_IPC_MAX_ROWS"] = old_env
+        self.assertEqual(
+            default_tp2_ipc_max_single_rows(ws.device, 95 * (1024 ** 3)), 4096
+        )
+        self.assertEqual(
+            default_tp2_ipc_max_single_rows(ws.device, 140 * (1024 ** 3)), 12288
+        )
 
     def test_two_gpu_p2p_fusion_and_argmax_parity(self):
         if (

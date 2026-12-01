@@ -4229,10 +4229,6 @@ bool MtpExecutor::proactivelyGrowMtpKvCacheForNextRound(const StreamGroups&     
         || !kv_cache_kernel_block_id.is_cuda()) {
         return false;
     }
-    const char* disable_env = std::getenv("RTP_LLM_DISABLE_PROACTIVE_MTP_KV_GROWTH");
-    if (disable_env != nullptr && std::strcmp(disable_env, "1") == 0) {
-        return false;
-    }
 
     const auto all_streams = stream_groups.allStreams();
     if (all_streams.empty()) {
