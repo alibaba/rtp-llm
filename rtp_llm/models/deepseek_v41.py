@@ -138,6 +138,24 @@ class DeepSeekV41(DeepSeekV4):
 
         configure_v41_kv_cache(model_config, kv_cache_config)
 
+    def _load(self, device: str):
+        w13_bank = None
+        if (
+            os.environ.get("RTP_V41_PPU_DECODE_W13_BANK", "1") == "1"
+            and v41_backend_for_config() == "ppu"
+            and self.hw_kernel_config.enable_cuda_graph
+        ):
+            from rtp_llm.models_py.modules.dsv41.ppu.moe import reserve_decode_w13_bank
+
+            w13_bank = reserve_decode_w13_bank(
+                device,
+                self.model_weights_loader.get_load_config(),
+                self.model_config.deepseek_v41_config,
+            )
+        super()._load(device)
+        if w13_bank is not None:
+            self.weight._ppu_decode_w13_bank = w13_bank
+
     def _create_python_model(self):
         from rtp_llm.models_py.model_desc.deepseek_v41_model import DeepSeekV41Model
 

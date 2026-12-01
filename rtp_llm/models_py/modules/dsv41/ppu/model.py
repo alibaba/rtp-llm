@@ -121,6 +121,11 @@ class DeepSeekV41PPUModel(DeepSeekV41Model):
                 mode=mode,
                 graph_safe=bool(getattr(self.py_hw_kernel_config, "enable_cuda_graph", False)),
             )
+        w13_bank = getattr(self.shared_weight_views.weights, "_ppu_decode_w13_bank", None)
+        if w13_bank is not None:
+            if not self._is_decode_role:
+                raise ValueError("reserved W13 bank requires the target Decode model")
+            ops.moe_engine.bind_decode_w13_bank(w13_bank)
         self._shared_ops = ops
         block_factory = SharedPPUTargetBlock if getattr(self, "_is_speculative", False) else self.build_weight_consumer
         self.v4 = SharedPPUTransformer(

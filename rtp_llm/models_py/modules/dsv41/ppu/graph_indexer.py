@@ -42,13 +42,16 @@ _JOURNAL_OVERLAP_PLAN = "verify_indexer_journal_overlap_plan"
 @contextmanager
 def verify_candidate_overlap(impl, shared):
     """Bind the side stream used by dense Verify Indexer scoring and selection."""
-    candidate_overlap = os.environ.get(_VERIFY_CANDIDATE_OVERLAP_ENV) == "1"
-    journal_overlap = os.environ.get(_VERIFY_JOURNAL_OVERLAP_ENV) == "1"
+    candidate_overlap = os.environ.get(_VERIFY_CANDIDATE_OVERLAP_ENV, "1") == "1"
+    batch_width = (getattr(impl, "batch_size", None), getattr(impl, "width", None))
+    journal_overlap = (
+        batch_width == (8, 4) and os.environ.get(_VERIFY_JOURNAL_OVERLAP_ENV) == "1"
+    )
     if (
         not (candidate_overlap or journal_overlap)
         or not _quant.is_ppu()
         or getattr(impl, "mode", None) != "dense"
-        or (impl.batch_size, impl.width) != (8, 4)
+        or batch_width not in ((8, 4), (16, 4), (32, 4))
         or not impl.visible_indexer
         or getattr(impl, "packed_attention", None) is None
     ):
@@ -204,7 +207,7 @@ def _score_inputs(query, head_weights, pool, physical_page, compact, quantized_q
 def _indexer_score_tiles(
     query, head_weights, *, cache, source_layer, ratio, visible, valid_mask,
     compact=False, fused_tiles=False, candidate_block_size=0, candidates=None, candidate_active=None,
-    candidate_flags_cache=None, quantized_query=None, tile_metadata_cache=None,
+    candidate_flags_cache=None, quantized_query=None, tile_metadata_cache=None, dense_output=False,
 ):
     """Score the visible prefix in capture-sized tiles.
 
@@ -235,6 +238,9 @@ def _indexer_score_tiles(
 
     capacity = min(max(1, cache.max_seq_len // ratio), table.shape[1] * logical_page)
     kernels = _compact_kernels() if compact or fused_tiles else None
+    merged = None
+    if dense_output and kernels is not None and capacity > _TOPK_TILE:
+        merged = torch.empty((query.shape[0], capacity), dtype=torch.float32, device=query.device)
     if kernels is None:
         visible = torch.where(valid_mask, visible.clamp(0, capacity).to(torch.int32), 0)
     packed_query, packed_pool, weights = _score_inputs(
@@ -286,14 +292,21 @@ def _indexer_score_tiles(
             first_page = start // logical_page
             pages = safe_pages[:, first_page:first_page + (width + logical_page - 1) // logical_page]
             local_lengths = tile_lengths[start // _TOPK_TILE]
-            logits = torch.empty((query.shape[0], width), dtype=torch.float32, device=query.device)
+            logits = (
+                merged[:, start:start + width] if merged is not None
+                else torch.empty((query.shape[0], width), dtype=torch.float32, device=query.device)
+            )
             kernels.write_logits[(query.shape[0], kernels.triton.cdiv(width, 1024))](
                 scores[:, start:], pages, local_lengths, allowed, candidate_active, logits,
                 scores.stride(0), pages.shape[1], logical_page, start, width,
                 candidate_block_size, 0 if allowed is None else allowed.shape[1], 1024,
                 PAGE_ROW_STRIDE=pages.stride(0),
+                OUTPUT_ROW_STRIDE=0 if merged is None else capacity,
             )
-            yield logits, local_lengths, scores.dtype == torch.bfloat16
+            if merged is None:
+                yield logits, local_lengths, scores.dtype == torch.bfloat16
+        if merged is not None:
+            yield merged, None, False
         return
     if kernels is None:
         rows = torch.arange(query.shape[0], dtype=torch.int32, device=query.device)
@@ -373,16 +386,21 @@ def _indexer_score_tiles(
         else:
             # Match the reference tile's logical width and row stride so the
             # native persistent TopK keeps the same launch/tie geometry.
-            logits = torch.empty(
-                (query.shape[0], width), dtype=torch.float32, device=query.device
+            logits = (
+                merged[:, start:start + width] if merged is not None
+                else torch.empty((query.shape[0], width), dtype=torch.float32, device=query.device)
             )
             grid = (query.shape[0], kernels.triton.cdiv(width, 1024))
             kernels.write_logits[grid](
                 scores, safe_pages, lengths, allowed, candidate_active, logits,
                 scores.stride(0), safe_pages.shape[1], logical_page, start, width,
                 candidate_block_size, 0 if allowed is None else allowed.shape[1], 1024,
+                OUTPUT_ROW_STRIDE=0 if merged is None else capacity,
             )
-            yield logits, lengths, scores.dtype == torch.bfloat16
+            if merged is None:
+                yield logits, lengths, scores.dtype == torch.bfloat16
+    if merged is not None:
+        yield merged, None, False
 
 
 @lru_cache(maxsize=1)
@@ -458,6 +476,7 @@ def _compact_kernels():
         candidate_block: tl.constexpr, candidate_stride: tl.constexpr,
         BLOCK: tl.constexpr,
         PAGE_ROW_STRIDE: tl.constexpr = 0,
+        OUTPUT_ROW_STRIDE: tl.constexpr = 0,
     ):
         row = tl.program_id(0)
         column = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
@@ -473,7 +492,10 @@ def _compact_kernels():
             )
             live = live & (~active | (permitted != 0))
         score = tl.load(source + row * score_stride + column, live, other=0).to(tl.float32)
-        tl.store(logits + row * width + column, tl.where(live, score, -float("inf")), column < width)
+        tl.store(
+            logits + row * (OUTPUT_ROW_STRIDE or width) + column,
+            tl.where(live, score, -float("inf")), column < width,
+        )
 
     @triton.jit
     def overlay_verify_tail(
@@ -748,11 +770,53 @@ def _compact_kernels():
         tl.store(lengths + row, tl.where(short, length, compact), tl.program_id(1) == 0)
 
     @triton.jit
-    def filter_sail_verify_topk(scores, lengths, output, width: tl.constexpr, topk: tl.constexpr):
+    def scan_sail_verify_fp32_tiles(
+        scores, lengths, flags, width: tl.constexpr, tiles: tl.constexpr, TILE: tl.constexpr,
+    ):
+        row, tile = tl.program_id(0), tl.program_id(1)
+        column = tile * TILE + tl.arange(0, TILE)
+        length = tl.load(lengths + row)
+        active = (column < width) & (column < length)
+        score = tl.load(scores + row * width + column, active, other=0.)
+        bits = score.to(tl.uint32, bitcast=True)
+        unusual = ((bits & 0x7FFFFFFF) > 0x7F800000) | (bits == 0x80000000)
+        tl.store(flags + row * tiles + tile, tl.max(unusual.to(tl.int32), axis=0))
+
+    @triton.jit
+    def pack_sail_verify_fp32_blocks(
+        scores, lengths, blocks, flags, retry_rows, packed, compact_lengths, retry_lengths,
+        scan_tiles: tl.constexpr, SCAN: tl.constexpr,
+        width: tl.constexpr, count: tl.constexpr, TILE: tl.constexpr,
+    ):
+        row, tile = tl.program_id(0), tl.program_id(1)
+        slot = tile * TILE + tl.arange(0, TILE)
+        length = tl.load(lengths + row)
+        aux = tl.arange(0, SCAN)
+        retry = tl.max(tl.load(flags + row * scan_tiles + aux, aux < scan_tiles, other=0), axis=0) != 0
+        packed_width: tl.constexpr = count * 8
+        compact = tl.where(retry, 0, tl.minimum(length, packed_width))
+        page = tl.load(blocks + row * count + slot // 8, slot < compact, other=-1)
+        column = page * 8 + slot % 8
+        score = tl.load(scores + row * width + column, (column >= 0) & (column < length),
+                        other=-float("inf"))
+        tl.store(packed + row * packed_width + slot, score, slot < packed_width)
+        if tile == 0:
+            tl.store(compact_lengths + row, compact)
+            tl.store(retry_lengths + row, tl.where(retry, length, 0))
+            tl.store(retry_rows + row, retry.to(tl.int32))
+
+    @triton.jit
+    def filter_sail_verify_topk(
+        scores, lengths, output, width: tl.constexpr, topk: tl.constexpr,
+        retry_lengths=None, retry_output=None,
+    ):
         row = tl.program_id(0)
         lane = tl.arange(0, topk)
         length = tl.load(lengths + row)
         picked = tl.load(output + row * topk + lane)
+        if retry_lengths is not None:
+            if tl.load(retry_lengths + row) != 0:
+                picked = tl.load(retry_output + row * topk + lane)
         keep = (picked >= 0) & (picked < length)
         score = tl.load(scores + row * width + picked, keep & (length > topk), other=0)
         keep = keep & ((length <= topk) | (tl.abs(score) < float("inf")))
@@ -963,6 +1027,8 @@ def _compact_kernels():
     return SimpleNamespace(
         triton=triton, prepare_tiles=prepare_tiles, write_logits=write_logits,
         overlay_verify_tail=overlay_verify_tail, reduce_verify_heads=reduce_verify_heads,
+        scan_sail_verify_fp32_tiles=scan_sail_verify_fp32_tiles,
+        pack_sail_verify_fp32_blocks=pack_sail_verify_fp32_blocks,
         prepare_sparse_candidates=prepare_sparse_candidates, pack_sparse_ranks=pack_sparse_ranks,
         finish_sparse_selection=finish_sparse_selection,
         pack_verify_compact=pack_verify_compact, finish_verify_compact=finish_verify_compact,
@@ -1610,7 +1676,7 @@ def verify_indexer_head_reduce(dots, weights_bf16, live):
 def _verify_score_tiles(
     query, head_weights, *, cache, source_layer, ratio, positions, valid_mask,
     fused, candidates=None, candidate_active=None, candidate_block_size=0, shared=None,
-    candidate_inactive_limit=None, topk=None,
+    candidate_inactive_limit=None, topk=None, dense_output=False,
 ):
     """Score the paged prefix and write the journal scores into their native tiles."""
     native = cache.native_cache
@@ -1661,7 +1727,7 @@ def _verify_score_tiles(
                 visible=first_tentative, valid_mask=valid_mask, fused_tiles=fused,
                 candidates=candidates, candidate_active=candidate_active,
                 candidate_block_size=candidate_block_size, candidate_flags_cache=shared,
-                quantized_query=quantized_query, tile_metadata_cache=shared,
+                quantized_query=quantized_query, tile_metadata_cache=shared, dense_output=dense_output,
             ))
         tentative = score_tentative()
     if fused:
@@ -1704,6 +1770,31 @@ def verify_indexer_scores(query, head_weights, *, cache, source_layer, ratio, po
     return torch.where(relative >= 0, tail, committed)
 
 
+def _select_sail_verify_compact_v1(scores, lengths, blocks, retry_rows):
+    from .local_prefill_sg_topk import _module, select_decode_tokens
+
+    kernels = _compact_kernels()
+    rows, width = scores.shape
+    count = blocks.shape[1]
+    scan_tiles = kernels.triton.cdiv(width, 2048)
+    flags = torch.empty((rows, scan_tiles), dtype=torch.int32, device=scores.device)
+    kernels.scan_sail_verify_fp32_tiles[(rows, scan_tiles)](scores, lengths, flags, width, scan_tiles, 2048)
+    packed = torch.empty((rows, count * 8), dtype=scores.dtype, device=scores.device)
+    compact_lengths = torch.empty_like(lengths)
+    retry_lengths = torch.empty_like(lengths)
+    kernels.pack_sail_verify_fp32_blocks[(rows, kernels.triton.cdiv(count * 8, 256))](
+        scores, lengths, blocks, flags, retry_rows, packed, compact_lengths, retry_lengths,
+        scan_tiles, kernels.triton.next_power_of_2(scan_tiles), width, count, 256,
+    )
+    selected = torch.empty((rows, 512), dtype=torch.int32, device=scores.device)
+    _module("decode").forward(packed, compact_lengths, blocks, selected, 8, None)
+    retry_output = select_decode_tokens(scores, retry_lengths, 512)
+    kernels.filter_sail_verify_topk[(rows,)](
+        scores, lengths, selected, width, 512, retry_lengths, retry_output,
+    )
+    return selected
+
+
 def select_verify_indices(
     query, head_weights, *, cache, source_layer, ratio, positions, valid_mask, topk,
     candidate_block_size=0, candidate_topk_blocks=0, candidates=None,
@@ -1734,12 +1825,30 @@ def select_verify_indices(
         )
         if selected is not None:
             return selected, None, shared[("verify_indexer_visible", id(positions), ratio)]
+    rows = query.shape[0]
+    dense_output = (
+        sail_topk and rows in (32, 64, 128) and candidates is None
+        and os.environ.get("RTP_V41_PPU_VERIFY_DENSE_SCORE_BUFFER", "1") == "1"
+    )
+    capacity = cache.native_cache.max_seq_len if dense_output else None
+    # C2048 contains every finite global K512 score (up to cutoff ties):
+    # each excluded token is bounded by its block maximum. Keep the
+    # native wide selector for NaNs and signed zero, whose order can differ.
+    # Keep this opt-in: token-by-token equivalence has not been verified.
+    compact_v1 = (
+        dense_output and (rows, capacity) in ((32, 139520), (64, 139520), (128, 134656))
+        and (candidate_topk_blocks == 0 or (candidate_block_size, candidate_topk_blocks) == (8, 2048))
+        and os.environ.get("RTP_V41_PPU_VERIFY_COMPACT_V1_TOPK", "0") == "1"
+    )
     tiles, _, _ = _verify_score_tiles(
         query, head_weights, cache=cache, source_layer=source_layer, ratio=ratio,
         positions=positions, valid_mask=valid_mask, fused=True,
         candidates=candidates, candidate_active=candidate_active,
         candidate_block_size=candidate_block_size, shared=shared,
         candidate_inactive_limit=candidate_inactive_limit, topk=topk,
+        # The dense Sail selector consumes one full FP32 score buffer. Write
+        # directly to it instead of concatenating separately materialized tiles.
+        dense_output=dense_output,
     )
     visible_key = ("verify_indexer_visible", id(positions), ratio)
     if visible_key not in shared:
@@ -1756,6 +1865,13 @@ def select_verify_indices(
             visible.stride(0), valid_mask.stride(0), width, 128,
         )
         sail_inputs = (scores, lengths)
+        if compact_v1 and width == capacity // ratio:
+            from .local_prefill_sg_topk import select_decode_blocks
+
+            blocks = select_decode_blocks(scores, lengths, 2048)
+            retry_rows = torch.empty_like(lengths)
+            selected = _select_sail_verify_compact_v1(scores, lengths, blocks, retry_rows)
+            return selected, blocks if candidate_topk_blocks else None, visible
     published = None
     if candidate_topk_blocks > 0:
         candidate_tiles = [(logits, lengths, False) for logits, lengths, _ in tiles]

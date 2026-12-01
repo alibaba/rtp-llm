@@ -45,6 +45,7 @@ module imports cleanly on a CPU host with no accelerator wheels.
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import threading
 import weakref
@@ -569,6 +570,7 @@ def _get_triton_kernels():
             deal_offset, K: tl.constexpr, BLOCK_K: tl.constexpr, SAIL: tl.constexpr,
             valid_rows=None, routed_count=None, M: tl.constexpr = 0, COUNT_BLOCK: tl.constexpr = 1,
             replica_draws=None, physical_ids=None, replica_rank=0,
+            replica_local_slots: tl.constexpr = 56,
         ):
             t = tl.program_id(0)
             j = tl.arange(0, BLOCK_K)
@@ -593,11 +595,13 @@ def _get_triton_kernels():
             tl.store(output_weights + offset, tl.where(live, 1.0 / K, 0.0), mask)
             if replica_draws is not None:
                 tl.static_assert(SAIL and K == 6)
+                tl.static_assert(replica_local_slots == 52 or replica_local_slots == 56)
                 draw = tl.load(replica_draws + offset, mask & live, other=0)
                 replica = gid + 384
-                own_master = gid // 56 == replica_rank
-                own_replica = replica // 56 == replica_rank
-                use_replica = (gid < 64) & (own_replica | (~own_master & ((draw & 1) != 0)))
+                own_master = gid // replica_local_slots == replica_rank
+                own_replica = replica // replica_local_slots == replica_rank
+                replica_count: tl.constexpr = 8 * replica_local_slots - 384
+                use_replica = (gid < replica_count) & (own_replica | (~own_master & ((draw & 1) != 0)))
                 physical = tl.where(use_replica, replica, gid)
                 tl.store(physical_ids + offset, tl.where(live, physical, -1), mask)
             if routed_count is not None:
@@ -1581,6 +1585,44 @@ class _PrefillFakePattern:
     keys: tuple
 
 
+_DECODE_W13_BANK_SHAPE = (40, 52, 4608, 2560)
+# Keep the bank inside the address span qualified on ZW-M890P.
+_DECODE_W13_BANK_END = 32 * 1024**3
+
+
+def reserve_decode_w13_bank(device, load_config, checkpoint_config):
+    """Reserve the packed payload storage before checkpoint allocations."""
+    env = os.environ
+    if (
+        env.get("ROLE_TYPE", "").upper() != "DECODE"
+        or env.get("EPLB_MODE", "NONE").upper() != "NONE"
+        or env.get("RTP_V41_PPU_GC_MOE_MODE", "off").lower() != "off"
+        or (moe_backend(env), moe_precision(env)) != ("megamoe", "w4a4")
+        or (load_config.tp_size, load_config.dp_size, load_config.ep_size) != (1, 8, 8)
+        or (load_config.num_layers, load_config.expert_num, load_config.phy_exp_num) != (40, 384, 416)
+        or (load_config.hidden_size, checkpoint_config.get("moe_intermediate_size")) != (5120, 2304)
+    ):
+        return None
+    device = torch.device(device)
+    if device.type != "cuda" or "M890P" not in torch.cuda.get_device_name(device).upper():
+        return None
+    try:
+        bank = torch.empty(_DECODE_W13_BANK_SHAPE, dtype=torch.uint8, device=device)
+    except torch.cuda.OutOfMemoryError:
+        logging.warning("V4.1 Decode W13 bank reservation failed on %s", device)
+        return None
+    start = bank.data_ptr()
+    end = start + bank.numel()
+    if end > _DECODE_W13_BANK_END:
+        del bank
+        with torch.cuda.device(device):
+            torch.cuda.empty_cache()
+        logging.warning("V4.1 Decode W13 bank on %s is outside the qualified span: %#x-%#x", device, start, end)
+        return None
+    logging.info("V4.1 Decode W13 bank reserved on %s: %#x-%#x", device, start, end)
+    return bank
+
+
 class PPUMoE:
     """Expert-parallel MoE for the PPU V4.1 strategy.
 
@@ -1698,6 +1740,7 @@ class PPUMoE:
         self.local_expert_end = self.local_expert_start + self.num_local_experts
         self._weights: Dict[int, Tuple[torch.Tensor, ...]] = {}
         self._processed: Dict[Tuple[int, torch.device], Tuple[torch.Tensor, ...]] = {}
+        self._decode_w13_bank = None
         self._eplb_layers = {}
         self._sail_replica_draws = None
         self._eplb_inventory = {}
@@ -1794,6 +1837,7 @@ class PPUMoE:
                 M=ids.shape[0], COUNT_BLOCK=kernels.triton.next_power_of_2(ids.shape[0]),
                 replica_draws=replica_draws, physical_ids=physical_ids,
                 replica_rank=self.ep_rank if replica_draws is not None else 0,
+                replica_local_slots=self.num_local_experts if replica_draws is not None else 56,
             )
             return ids, weights
         original = expert_ids[:, :top_k]
@@ -1932,6 +1976,18 @@ class PPUMoE:
 
     # -- weight binding ---------------------------------------------------
 
+    def bind_decode_w13_bank(self, bank):
+        if (
+            self._weights or self.gc_decode is not None
+            or (self.backend, self.precision, self.ep_size) != ("megamoe", "w4a4", 8)
+            or (self.num_local_experts, self.inter_dim, self.hidden_size) != (52, 2304, 5120)
+            or bank.dtype != torch.uint8 or not bank.is_cuda or not bank.is_contiguous()
+            or tuple(bank.shape) != _DECODE_W13_BANK_SHAPE
+            or bank.data_ptr() + bank.numel() > _DECODE_W13_BANK_END
+        ):
+            raise ValueError("incompatible Decode W13 bank or existing expert bindings")
+        self._decode_w13_bank = bank
+
     def bind_expert_weights(
         self,
         layer_id: int,
@@ -2061,6 +2117,15 @@ class PPUMoE:
                 (w13_u, _ue8m0_scale_bytes(w13_s).contiguous().view(torch.uint8)),
                 (w2_u, _ue8m0_scale_bytes(w2_s).contiguous().view(torch.uint8)),
             )
+            if self._decode_w13_bank is not None:
+                slot = self._decode_w13_bank[layer_id]
+                if (
+                    slot.device != w13_u.device or slot.dtype != w13_u.dtype
+                    or slot.shape != w13_u.shape or slot.stride() != w13_u.stride()
+                ):
+                    raise ValueError("native packed W13 layout does not match the Decode bank")
+                slot.copy_(w13_u)
+                w13_u = slot
             inv13 = inv2 = 1.0
         elif self.precision == "w4a8":
             import deep_gemm
