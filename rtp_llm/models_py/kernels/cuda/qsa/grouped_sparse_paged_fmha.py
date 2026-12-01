@@ -290,6 +290,14 @@ def grouped_sparse_paged_split(
     block_k = (
         128 if tuned and not fp16_pv and (batch, query_len) in ((1, 4), (4, 1)) else 64
     )
+    use_single_stage = (
+        fp8
+        and (batch, query_len, heads, kv_heads, page_size, block_k, splits)
+        in ((8, 1, 12, 1, 128, 64, 8), (16, 1, 12, 1, 128, 64, 8))
+        and width == 2051
+        and not fp16_pv
+        and torch.cuda.get_device_capability(q.device) == (12, 0)
+    )
     _grouped_sparse_paged_split_kernel[(batch, kv_heads * query_len, splits)](
         q,
         cache,
@@ -325,6 +333,6 @@ def grouped_sparse_paged_split(
         ROTATE_TILES=tuned,
         FP16_PV=fp16_pv,
         num_warps=4,
-        num_stages=2,
+        num_stages=1 if use_single_stage else 2,
         enable_fp_fusion=False,
     )

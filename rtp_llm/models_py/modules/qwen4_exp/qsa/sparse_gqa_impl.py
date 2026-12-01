@@ -77,6 +77,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._qsa_main_cache_mutation_started = False
         self._qsa_paged_visible_lengths = None
         self._qsa_main_geometry = None
+        self._decode_slot_stream: Optional[torch.cuda.Stream] = None
         self._validate_runtime_mode()
         rope_writer_cls = (
             FusedRopeKVCachePrefillOpQKVOut
@@ -547,7 +548,6 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         # Preparation above is read-only. Mark mutation immediately before the
         # native or fused KV/FP32-scale writer; partial launch failures retain
         # the existing fail-stop transaction contract.
-        self._qsa_main_cache_mutation_started = True
         pre_writer_shape = tuple(qkv.shape)
         if fused_writer is not None:
             from libth_transformer_config import get_rope_cache_once
@@ -559,11 +559,21 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             get_rope_cache_once(
                 self.attn_configs.rope_config, self.attn_configs.max_seq_len
             )
-        qkv = (
-            fused_writer.run()
-            if fused_writer is not None
-            else writer.forward(qkv, kv_cache, self.rope_params)
-        )
+        # Slot mapping only reads the immutable selection and page metadata.
+        # Join the auxiliary stream before attention or cache transaction cleanup.
+        slot_work = self._launch_decode_slots(paged_plan, kv_cache)
+        self._qsa_main_cache_mutation_started = True
+        try:
+            qkv = (
+                fused_writer.run()
+                if fused_writer is not None
+                else writer.forward(qkv, kv_cache, self.rope_params)
+            )
+        finally:
+            if slot_work is not None:
+                slots, main_stream, slot_stream = slot_work
+                main_stream.wait_stream(slot_stream)
+                slots.record_stream(main_stream)
         # The production decode writer returns [tokens, q_heads, head_dim] while
         # the paged kernels consume the flat [tokens, width] view.
         if qkv.dim() == 3 and int(qkv.numel()) == int(qkv.shape[0]) * self.q_width:
@@ -617,7 +627,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             common.apply_write_cache_store(
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
-            output = self._forward_paged(qkv, kv_cache, paged_plan, output_gate)
+            output = self._forward_paged(
+                qkv,
+                kv_cache,
+                paged_plan,
+                output_gate,
+                prepared_slots=slot_work[0] if slot_work is not None else None,
+            )
             if uses_stored_selection:
                 self._selected_indices = None
                 self._trusted_prefill_cu_seqlens = None
@@ -712,12 +728,65 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             self._trusted_prefill_cu_seqlens = None
         return output
 
+    def _launch_decode_slots(
+        self,
+        plan: PagedInputs | IncrementalPrefillInputs | None,
+        kv_cache: Optional[LayerKVCache],
+    ) -> tuple[torch.Tensor, torch.cuda.Stream, torch.cuda.Stream] | None:
+        if (
+            self.is_prefill
+            or self.is_target_verify
+            or self._is_mtp_draft
+            or not self.attn_inputs.is_cuda_graph
+            or not isinstance(plan, PagedInputs)
+            or kv_cache is None
+        ):
+            return None
+
+        from rtp_llm.models_py.kernels.cuda.qsa.sparse_paged_fmha import (
+            prepare_decode_physical_slots,
+            supports_b2_decode_slots,
+        )
+
+        selected = plan.selected_indices
+        cache = kv_cache.kv_cache_base
+        if not supports_b2_decode_slots(
+            selected,
+            cache,
+            q_heads=self.head_num,
+            kv_heads=self.kv_head_num,
+            head_dim=self.head_dim,
+            page_size=plan.page_size,
+        ):
+            return None
+
+        main_stream = torch.cuda.current_stream(selected.device)
+        if self._decode_slot_stream is None:
+            self._decode_slot_stream = torch.cuda.Stream(device=selected.device)
+        slot_stream = self._decode_slot_stream
+        slot_stream.wait_stream(main_stream)
+        try:
+            with torch.cuda.stream(slot_stream):
+                slots = prepare_decode_physical_slots(
+                    selected,
+                    plan.block_table,
+                    plan.kv_lens,
+                    cache_blocks=cache.shape[0],
+                    page_size=plan.page_size,
+                )
+        except BaseException:
+            main_stream.wait_stream(slot_stream)
+            raise
+        return slots, main_stream, slot_stream
+
     def _forward_paged(
         self,
         q: torch.Tensor,
         kv_cache: Optional[LayerKVCache],
         plan: PagedInputs | IncrementalPrefillInputs,
         output_gate: Optional[torch.Tensor] = None,
+        *,
+        prepared_slots: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run paged sparse GQA after the production decode RoPE/KV writer."""
         assert kv_cache is not None
@@ -757,6 +826,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             ),
             **self._paged_kv_scale_args(kv_cache),
             **({"graph_capture": True} if self.attn_inputs.is_cuda_graph else {}),
+            _prepared_decode_slots=prepared_slots,
             **(
                 {"_validated_plan": plan}
                 if plan.validated_cache_blocks is not None
