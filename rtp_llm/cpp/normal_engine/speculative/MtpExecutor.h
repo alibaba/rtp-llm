@@ -54,6 +54,8 @@ public:
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     ServingDeviceHealthPtr servingDeviceHealth() const override;
 
+    void drainAsyncBookkeeping() override;
+
     void setModelForwardCallbacks(std::function<void()> before, std::function<void()> after) {
         before_model_forward_ = std::move(before);
         after_model_forward_  = std::move(after);
@@ -110,12 +112,14 @@ public:
                                                             int64_t                             kernel_width,
                                                             int64_t                             max_accept_length);
 
-    bool supportsCoordinatedSchedule() const {
+    bool supportsCoordinatedSchedule(bool allow_decode_async = false) const {
         return propose_step_ >= 1
                && (is_block_draft_ ? (!is_dflash_ && propose_step_ <= kMaxCoordinatedDSparkTokens)
                                    : propose_step_ <= kMaxCoordinatedMtpTokens)
-               && !useStreamAsync() && !useDropBroadSync() && !useAsyncDeviceState() && !useAsyncPrepare()
-               && !useDeviceInput();
+               && (allow_decode_async ? (!useDropBroadSync()
+                                         || (useStreamAsync() && useDeviceInput() && useAsyncDeviceState())) :
+                                        (!useStreamAsync() && !useDropBroadSync() && !useAsyncDeviceState()
+                                         && !useAsyncPrepare() && !useDeviceInput()));
     }
 
 protected:

@@ -704,6 +704,9 @@ GenerateStreamPtr MtpExecutor::createMinFakeDecodeStream(int                    
         .accept_len_gpu               = std::move(accept_len_gpu),
         .accept_tokens_gpu            = std::move(accept_tokens_gpu),
         .next_seq_len_gpu             = std::move(next_seq_len_gpu),
+        .next_position_ids_gpu        = is_dspark ?
+                                            torch::zeros({model_config.attn_config.rope_config.index_factor}, int32_gpu) :
+                                            torch::Tensor(),
         .propose_tokens_gpu           = std::move(propose_tokens_gpu),
         .last_hidden_states_gpu       = is_dspark ? torch::Tensor() : sp_buffer->hidden_states,
         .draft_all_probs_gpu          = is_dspark ? torch::Tensor() : sp_buffer->all_probs,
@@ -3384,6 +3387,30 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
     reject_mixed_execution_modes(decode_streams);
 }
 
+void MtpExecutor::drainAsyncBookkeeping() {
+    std::exception_ptr first_error;
+    auto               drain = [&](AsyncRunner& runner) {
+        try {
+            runner.sync(cuda_graph::graphGetCurrentStream());
+        } catch (...) {
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    };
+    if (useAsyncPrepare()) {
+        drain(target_verify_prepare_runner_);
+        drain(draft_prefill_prepare_runner_);
+    }
+    if (useStreamAsync()) {
+        drain(spec_logits_verify_async_runner_);
+        drain(spec_bookkeeping_runner_);
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
 void MtpExecutor::beginProfiledWork() {
     if (!profile_work_started_ && before_model_forward_) {
         before_model_forward_();
@@ -3448,6 +3475,9 @@ absl::Status MtpExecutor::process(const ScheduleOutput& schedule_output, int64_t
 
     if ((role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION)
         && (!schedule_output.coordinated || !prefill_streams.empty())) {
+        if (schedule_output.coordinated && !prefill_streams.empty() && (useStreamAsync() || useAsyncPrepare())) {
+            drainAsyncBookkeeping();
+        }
         THROW_IF_STATUS_ERROR(prefillStep(prefill_streams, metrics_collector, schedule_time_us));
     }
 

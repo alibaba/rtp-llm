@@ -22,6 +22,7 @@ public:
     virtual ServingDeviceHealthPtr servingDeviceHealth() const {
         return nullptr;
     }
+    virtual void         drainAsyncBookkeeping() {}
     virtual absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) = 0;
     virtual HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t /*request_id*/,
                                                                            int64_t /*valid_tokens*/) {
