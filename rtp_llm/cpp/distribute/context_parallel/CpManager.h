@@ -35,6 +35,7 @@ public:
         int                  localAllocationTokens(const std::string& tag, int global_end) const;
         int                  canonicalTokenStride() const;
         int                  reuseBlockTokens() const;
+        bool                 supportsPrecisePrefixReuse() const;
         int                  reuseTokens(size_t canonical_keys) const;
         size_t               reusableKeyCount(size_t tokens) const;
         size_t               canonicalKeyCount(size_t base_key_count) const;

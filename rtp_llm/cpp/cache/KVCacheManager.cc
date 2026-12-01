@@ -18,6 +18,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <pthread.h>
 #include <shared_mutex>
 #include <sstream>
@@ -598,8 +599,58 @@ const CacheConfig& KVCacheManager::getMTPModuleCacheConfig(int mtp_module_id) co
     return *config_.mtp_sub_configs[mtp_module_id];
 }
 
-// 显存管理和缓存分配
+std::optional<PrefillEndpointCandidates> KVCacheManager::identifyPrefillEndpoints(const MallocInfo& request) const {
+    if (!kv_cache_config_.enablePrefillPreciseReuse() || !block_tree_cache_
+        || !cacheProjection().supportsPrecisePrefixReuse()) {
+        return std::nullopt;
+    }
 
+    auto&                     tokens = *request.complete_token_ids;
+    PrefillEndpointCandidates candidates;
+    candidates.original_tokens = tokens.completeTokenIdsVec(0);
+    candidates.original_keys   = request.batch_kv_cache_resource->cacheKeys(0);
+    const size_t length        = candidates.original_tokens.size();
+    const size_t canonical     = cacheProjection().reuseBlockTokens();
+    const auto   eligible      = [&](size_t end) { return end % canonical != 0 && tokens.isValidPrefillEndpoint(end); };
+
+    // Terminal and fork endpoints have priority over segment matches at the same position.
+    if (kv_cache_config_.enable_prefill_partial_tail_reuse && eligible(length)) {
+        candidates.token_ends.push_back(length);
+    }
+    if (kv_cache_config_.enable_prefill_common_prefix_recovery) {
+        candidates.prefix_probe_token_count = length;
+        const auto fork =
+            coordinator_manager_->probePrefix(tokens, candidates.original_keys, candidates.original_tokens)
+                .farthest_fork;
+        if (fork && *fork < length && eligible(*fork)) {
+            candidates.token_ends.push_back(*fork);
+        }
+    }
+
+    std::set<size_t> segment_ends;
+    const auto       collect = [&](const std::vector<std::vector<int>>& rules, bool after) {
+        for (const auto& rule : rules) {
+            if (rule.empty() || rule.size() > length) {
+                continue;
+            }
+            for (size_t start = 0; start <= length - rule.size(); ++start) {
+                const size_t end = after ? start + rule.size() : start;
+                if (std::equal(rule.begin(), rule.end(), candidates.original_tokens.begin() + start) && eligible(end)) {
+                    segment_ends.insert(end);
+                }
+            }
+        }
+    };
+    collect(kv_cache_config_.prefill_segment_before, false);
+    collect(kv_cache_config_.prefill_segment_after, true);
+    for (size_t end : candidates.token_ends) {
+        segment_ends.erase(end);
+    }
+    candidates.token_ends.insert(candidates.token_ends.end(), segment_ends.begin(), segment_ends.end());
+    return candidates;
+}
+
+// 显存管理和缓存分配
 MallocResult KVCacheManager::malloc(const MallocInfo& malloc_info) {
     RTP_LLM_PROFILE_FUNCTION();
     const int64_t malloc_begin_time_us = currentTimeUs();

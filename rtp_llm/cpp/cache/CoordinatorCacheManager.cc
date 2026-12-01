@@ -920,10 +920,19 @@ PrefixMatchProbe CoordinatorCacheManager::probePrefix(CompleteTokenIds& request,
     if (!block_tree_cache_ || request.batchSize() == 0) {
         return {};
     }
+    return probePrefix(request, base_keys, request.completeTokenIdsVec(0));
+}
+
+PrefixMatchProbe CoordinatorCacheManager::probePrefix(const CompleteTokenIds& request,
+                                                      const CacheKeysType&    base_keys,
+                                                      const std::vector<int>& original_tokens) const {
+    if (!block_tree_cache_) {
+        return {};
+    }
     const auto projection = cacheProjection();
     return block_tree_cache_->probePrefix(
         projection.routeCacheKeys(base_keys),
-        request.completeTokenIdsVec(0),
+        original_tokens,
         projection.canonicalTokenStride(),
         [&](size_t begin, const std::vector<int>& source, CacheKeyType key) {
             return matchesSourceCacheKey(

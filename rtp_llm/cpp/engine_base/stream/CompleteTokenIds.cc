@@ -91,6 +91,21 @@ std::vector<int32_t> CompleteTokenIds::multimodalCacheIdentity(int begin, int co
     return result;
 }
 
+bool CompleteTokenIds::isValidPrefillEndpoint(size_t token_end) const {
+    if (!token_end || token_end > static_cast<size_t>(seqLength())) {
+        return false;
+    }
+    if (multimodal_cache_spans_) {
+        for (const auto& span : *multimodal_cache_spans_) {
+            const int64_t delta = static_cast<int64_t>(token_end) - span.offset;
+            if (delta > 0 && static_cast<size_t>(delta) < span.row_hashes.size()) {
+                return false;
+            }
+        }
+    }
+    return isValidReuseLength(static_cast<int>(token_end));
+}
+
 bool CompleteTokenIds::isValidReuseLength(int reuse_length, int min_fresh_tokens) const {
     if (min_fresh_tokens > 0 && reuse_length > std::max(0, seqLength() - min_fresh_tokens)) {
         return false;

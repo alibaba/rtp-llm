@@ -46,6 +46,7 @@ std::shared_ptr<const CacheTopology> warmupCacheTopology() {
 }  // namespace
 
 void StreamCacheResource::init(int batch_size) {
+    prefill_endpoint_candidates_.reset();
     batch_kv_cache_resource_->resetBatchSize(batch_size);
     // cache manager is null when warmup
     const auto topology = resource_context_.cache_manager ?
@@ -161,6 +162,9 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
             if (target_tier != Tier::NONE) {
                 InsertInfo insert_info{
                     batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
+                if (prefill_endpoint_candidates_) {
+                    insert_info.prefix_probe_token_count = prefill_endpoint_candidates_->prefix_probe_token_count;
+                }
                 size_t resident_prefix_length = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }
@@ -269,6 +273,12 @@ absl::Status StreamCacheResource::initKVBlock() {
                           static_cast<int>(result.status),
                           malloc_info.request_id);
         return absl::InternalError("malloc failed with unknown status");
+    }
+
+    if (is_first_malloc && !prefill_endpoint_candidates_ && resource_context_.role_type == RoleType::PREFILL
+        && malloc_info.reuse_cache && (enableDeviceCache() || enableMemoryCache() || enableDiskCache())
+        && stream_->isContextStream() && stream_->seqLength() == stream_->inputLength()) {
+        prefill_endpoint_candidates_ = resource_context_.cache_manager->identifyPrefillEndpoints(malloc_info);
     }
 
     // HOST/DISK reuse is published after the asynchronous load completes.

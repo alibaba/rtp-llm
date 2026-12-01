@@ -64,6 +64,7 @@ def init_pd_separation_group_args(parser, pd_separation_config):
 
     pd_separation_group.add_argument(
         "--prefill_stop_stream_wait_timeout_ms",
+        "--prefill_s",  # Preserve the timeout abbreviation shared with the new segment option.
         env_name="PREFILL_STOP_STREAM_WAIT_TIMEOUT_MS",
         bind_to=(pd_separation_config, "prefill_stop_stream_wait_timeout_ms"),
         type=int,

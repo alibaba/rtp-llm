@@ -837,6 +837,11 @@ class KVCacheConfig:
     reco_vipserver_domain: str
     reserve_block_ratio: int
     reuse_cache: bool
+    enable_prefill_partial_tail_reuse: bool
+    enable_prefill_common_prefix_recovery: bool
+    prefill_segment_rules_file: str
+    prefill_segment_before: list[list[int]]
+    prefill_segment_after: list[list[int]]
     seq_size_per_block: int
     kernel_seq_size_per_block: int
     kv_cache_event_publisher_type: str
@@ -853,6 +858,8 @@ class KVCacheConfig:
     def __init__(self) -> None:
         ...
     def __setstate__(self, arg0: tuple) -> None:
+        ...
+    def enablePrefillPreciseReuse(self) -> bool:
         ...
     def insertMultiTaskPromptTokens(self, arg0: str, arg1: list[int]) -> None:
         ...

@@ -66,6 +66,13 @@ private:
     std::vector<PoolPins>                                 pools_;
 };
 
+struct PrefillEndpointCandidates {
+    std::vector<int>    original_tokens;
+    CacheKeysType       original_keys;
+    std::vector<size_t> token_ends;
+    size_t              prefix_probe_token_count{0};
+};
+
 class KVCacheManager {
 public:
     KVCacheManager(const CacheConfig&                 config,
@@ -103,6 +110,7 @@ public:
 
     // 显存管理和缓存分配
     MallocResult malloc(const MallocInfo& malloc_info);
+    std::optional<PrefillEndpointCandidates> identifyPrefillEndpoints(const MallocInfo& request) const;
     void         free(const FreeInfo& free_info);
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
     bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);

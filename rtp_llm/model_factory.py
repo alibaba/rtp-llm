@@ -28,6 +28,7 @@ from rtp_llm.device.device_type import is_hip
 from rtp_llm.model_factory_register import _model_factory, ensure_model_registered
 from rtp_llm.ops import (
     ProfilingDebugLoggingConfig,
+    RoleType,
     SpeculativeType,
     TaskType,
     VitSeparation,
@@ -86,6 +87,13 @@ class ModelFactory:
             engine_config.runtime_config.warm_up,
             engine_config.runtime_config.model_warm_up,
         )
+        if (
+            engine_config.kv_cache_config.prefill_segment_rules_file
+            and engine_config.pd_sep_config.role_type == RoleType.PREFILL
+        ):
+            engine_config.kv_cache_config.load_prefill_segment_rules(
+                model_config.input_vocab_size or model_config.vocab_size
+            )
         model_type = model_config.model_type
         model_cls = ModelFactory.get_model_cls(model_type)
 

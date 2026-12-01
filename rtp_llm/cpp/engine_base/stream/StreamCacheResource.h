@@ -155,6 +155,7 @@ private:
     GenerateStream*                stream_;
     BatchKVCacheResourcePtr        batch_kv_cache_resource_;
     ResourceContext                resource_context_;
+    std::optional<PrefillEndpointCandidates> prefill_endpoint_candidates_;
     std::vector<TaggedBlockIdPair> block_update_mapping_;
 
     bool                             need_release_resource_ = true;

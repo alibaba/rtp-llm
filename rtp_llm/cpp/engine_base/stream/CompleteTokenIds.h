@@ -53,6 +53,7 @@ public:
 
     std::vector<int32_t> multimodalCacheIdentity(int begin, int count) const;
     bool                 isValidReuseLength(int reuse_length, int min_fresh_tokens = 0) const;
+    bool                 isValidPrefillEndpoint(size_t token_end) const;
 
     int32_t* data(int batch_id);
 

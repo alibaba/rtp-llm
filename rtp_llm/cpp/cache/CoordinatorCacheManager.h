@@ -75,6 +75,9 @@ public:
     virtual int                     seqSizePerBlock() const;
     CpManager::CacheProjection      cacheProjection() const;
     PrefixMatchProbe                probePrefix(CompleteTokenIds& request, const CacheKeysType& base_keys) const;
+    PrefixMatchProbe                probePrefix(const CompleteTokenIds& request,
+                                                const CacheKeysType&    base_keys,
+                                                const std::vector<int>& original_tokens) const;
     virtual int
     singleBatchNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource, int seq_len, int reserve_step) const;
     // Common-prefix growth is charged once; non-common growth is charged once per target sequence.

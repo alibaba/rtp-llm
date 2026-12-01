@@ -92,6 +92,17 @@ int CpManager::CacheProjection::canonicalTokenStride() const {
     return static_cast<int>(cache_.seq_size_per_block) * cp_size_;
 }
 
+bool CpManager::CacheProjection::supportsPrecisePrefixReuse() const {
+    const size_t stride = canonicalTokenStride();
+    for (const auto& group : cache_.groups()) {
+        const size_t expected_page = usesRoundRobin(group.policy) ? stride / cp_size_ : stride;
+        if (group.policy.group_type == CacheGroupType::FULL && group.seqSizePerBlock() != expected_page) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int CpManager::CacheProjection::reuseBlockTokens() const {
     if (!isIdentity() && cache_.groupNums() != 0) {
         for (const auto& group : cache_.groups()) {

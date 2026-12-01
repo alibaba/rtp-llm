@@ -537,6 +537,50 @@ class CacheConfigArgumentsTest(TestCase):
             parser.parse_args(None if use_sys_argv else args)
         return config
 
+    def test_prefill_endpoint_options_survive_explicit_disable_and_worker_pickle(self):
+        names = (
+            "enable_prefill_partial_tail_reuse",
+            "enable_prefill_common_prefix_recovery",
+            "prefill_segment_rules_file",
+        )
+        defaults = self.parse_cache_config([], {})
+        self.assertEqual(tuple(getattr(defaults, n) for n in names), (False, False, ""))
+        for mask in range(8):
+            with self.subTest(mask=mask):
+                tail, fork, segment = (bool(mask & bit) for bit in (4, 2, 1))
+                expected = (tail, fork, "rules.json" if segment else "")
+                env = dict(zip((n.upper() for n in names), map(str, expected)))
+                opposite = (not tail, not fork, "" if segment else "env-rules.json")
+                opposite_env = dict(zip((n.upper() for n in names), map(str, opposite)))
+                args = [f"--{name}={value}" for name, value in zip(names, expected)]
+                for cfg in (
+                    self.parse_cache_config(None, env),
+                    self.parse_cache_config(args, opposite_env),
+                    self.parse_cache_config(args, opposite_env, use_sys_argv=True),
+                ):
+                    worker = pickle.loads(pickle.dumps(cfg))
+                    self.assertEqual(tuple(getattr(worker, n) for n in names), expected)
+
+    def test_prefill_stop_timeout_abbreviation_coexists_with_endpoint_options(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        env = {"PREFILL_STOP_STREAM_WAIT_TIMEOUT_MS": "987"}
+        for option in (
+            "--prefill_s",
+            "--prefill_st",
+            "--prefill_stop_stream_wait_timeout_ms",
+        ):
+            with self.subTest(option=option), patch.dict(os.environ, env, clear=True):
+                parsed = setup_args(
+                    [f"{option}=123", "--prefill_segment_rules_file=rules.json"]
+                )
+                self.assertEqual(
+                    parsed.pd_separation_config.prefill_stop_stream_wait_timeout_ms, 123
+                )
+                self.assertEqual(
+                    parsed.kv_cache_config.prefill_segment_rules_file, "rules.json"
+                )
+
     def test_disk_timeouts_support_independent_env_and_cli_overrides(self):
         cases = (
             ([], {}, (30000, -1)),

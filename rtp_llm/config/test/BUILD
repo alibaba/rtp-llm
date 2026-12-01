@@ -73,7 +73,7 @@ py_test(
     ],
     deps = [
         ":kv_cache_event_test_values",
-        "//rtp_llm:ops",
+        "//rtp_llm:config_ops",
     ],
 )
 

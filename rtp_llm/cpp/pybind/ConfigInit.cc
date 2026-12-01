@@ -539,6 +539,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
     py::class_<KVCacheConfig>(m, "KVCacheConfig")
         .def(py::init<>())
         .def_readwrite("reuse_cache", &KVCacheConfig::reuse_cache)
+        .def_readwrite("enable_prefill_partial_tail_reuse", &KVCacheConfig::enable_prefill_partial_tail_reuse)
+        .def_readwrite("enable_prefill_common_prefix_recovery", &KVCacheConfig::enable_prefill_common_prefix_recovery)
+        .def_readwrite("prefill_segment_rules_file", &KVCacheConfig::prefill_segment_rules_file)
+        .def_readwrite("prefill_segment_before", &KVCacheConfig::prefill_segment_before)
+        .def_readwrite("prefill_segment_after", &KVCacheConfig::prefill_segment_after)
         .def_readwrite("enable_remote_cache", &KVCacheConfig::enable_remote_cache)
         .def_readwrite("enable_device_cache", &KVCacheConfig::enable_device_cache)
         .def_readwrite("enable_crc", &KVCacheConfig::enable_crc)
@@ -665,6 +670,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("reco_client_config", &KVCacheConfig::kvcm_client_config)
         .def_readwrite("block_tree_full_prefix_scan_interval_ms",
                        &KVCacheConfig::block_tree_full_prefix_scan_interval_ms)
+        .def("enablePrefillPreciseReuse", &KVCacheConfig::enablePrefillPreciseReuse)
         .def("insertMultiTaskPromptTokens", &KVCacheConfig::insertMultiTaskPromptTokens)
         .def("to_string", &KVCacheConfig::to_string)
         .def_readwrite("kv_cache_event_publisher_type", &KVCacheConfig::kv_cache_event_publisher_type)
@@ -676,7 +682,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      24,
+                                      25,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -772,7 +778,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.block_tree_task_pool_size,
                                       self.block_tree_frozen_force_release_timeout_ms,
                                       self.kvcm_model_checkpoint_path,
-                                      self.btc_device_copy_backend);
+                                      self.btc_device_copy_backend,
+                                      self.enable_prefill_partial_tail_reuse,
+                                      self.enable_prefill_common_prefix_recovery,
+                                      self.prefill_segment_rules_file,
+                                      self.prefill_segment_before,
+                                      self.prefill_segment_after);
             },
             [](py::tuple t) {
                 if (t.size() < 2 || !py::isinstance<py::str>(t[0]) || !py::isinstance<py::int_>(t[1])
@@ -782,7 +793,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                          || (t.size() == 90 && t[1].cast<int>() == 17) || (t.size() == 91 && t[1].cast<int>() == 18)
                          || (t.size() == 92 && t[1].cast<int>() == 19) || (t.size() == 94 && t[1].cast<int>() == 20)
                          || (t.size() == 95 && t[1].cast<int>() == 21) || (t.size() == 96 && t[1].cast<int>() == 22)
-                         || (t.size() == 97 && t[1].cast<int>() == 23) || (t.size() == 98 && t[1].cast<int>() == 24))) {
+                         || (t.size() == 97 && t[1].cast<int>() == 23) || (t.size() == 98 && t[1].cast<int>() == 24)
+                         || (t.size() == 102 && t[1].cast<int>() == 24) || (t.size() == 103 && t[1].cast<int>() == 25))) {
                     throw std::runtime_error("invalid KVCacheConfig state");
                 }
 
@@ -893,10 +905,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (t.size() >= 96) {
                     c.block_tree_frozen_force_release_timeout_ms = t[95].cast<int64_t>();
                 }
-                if (t.size() >= 98)
+                if (t.size() == 98 || t.size() == 103)
                     c.btc_device_copy_backend = t[97].cast<std::string>();
                 if (t.size() >= 97) {
                     c.kvcm_model_checkpoint_path = t[96].cast<std::string>();
+                }
+                if (t.size() == 102 || t.size() == 103) {
+                    const size_t offset = t.size() - 5;
+                    c.enable_prefill_partial_tail_reuse     = t[offset].cast<bool>();
+                    c.enable_prefill_common_prefix_recovery = t[offset + 1].cast<bool>();
+                    c.prefill_segment_rules_file            = t[offset + 2].cast<std::string>();
+                    c.prefill_segment_before                = t[offset + 3].cast<std::vector<std::vector<int>>>();
+                    c.prefill_segment_after                 = t[offset + 4].cast<std::vector<std::vector<int>>>();
                 }
                 if (c.block_tree_frozen_recovery_interval_ms < 0
                     || c.block_tree_frozen_recovery_interval_ms > std::numeric_limits<int>::max()

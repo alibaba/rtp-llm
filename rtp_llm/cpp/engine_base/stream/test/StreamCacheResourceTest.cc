@@ -1105,6 +1105,110 @@ TEST_F(PublicationCallPointTest, PrefillRetainedPrefillAndToggleOffNeverCapture)
     }
 }
 
+TEST_F(StreamCacheResourceTest, PrefillEndpointMasksKeepCanonicalReuseAndFreezeOriginalIdentity) {
+    const std::vector<int>                 source{0, 1, 2, 3, 4, 5, 60, 70, 80, 90, 100, 110};
+    const std::vector<int>                 prompt{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::vector<std::vector<size_t>> ends{
+        {}, {2, 7}, {6}, {6, 2, 7}, {11}, {11, 2, 7}, {11, 6}, {11, 6, 2, 7}, {11, 6, 2, 7}};
+    for (size_t i = 0; i < ends.size(); ++i) {
+        SCOPED_TRACE(i);
+        const size_t  mask = i == 8 ? 7 : i;
+        KVCacheConfig config;
+        config.reuse_cache                           = true;
+        config.enable_prefill_partial_tail_reuse     = mask & 4;
+        config.enable_prefill_common_prefix_recovery = mask & 2;
+        if (mask & 1) {
+            config.prefill_segment_before = {{2}};
+            config.prefill_segment_after  = {{6}};
+            if (i == 8) {
+                config.prefill_segment_after = {{10}, {5}, {6}, {6}};
+            }
+        }
+        prepareResourceWithCacheConfig(
+            test::makeSimpleMhaCacheConfig(1, 32, 4, DataType::TYPE_INT8), source, true, RoleType::PREFILL, config, 1);
+        ASSERT_TRUE(stream_->streamCacheResource().initKVBlock().ok());
+        const auto context                = stream_->streamCacheResource().resourceContext();
+        stream_->generate_status_->status = StreamState::FINISHED;
+        stream_->fillSubGenerateStatus(StreamState::FINISHED);
+        stream_->releaseResource();
+
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::tensor(prompt, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        ModelConfig model_config;
+        model_config.max_seq_len                  = 32;
+        model_config.attn_config.tokens_per_block = 4;
+        stream_ = std::make_shared<NormalGenerateStream>(input, model_config, RuntimeConfig{}, context, nullptr);
+        stream_->generate_status_->status = StreamState::RUNNING;
+        auto&      resource               = stream_->streamCacheResource();
+        const auto nodes                  = cache_manager_->blockTreeCache()->tree()->size();
+        ASSERT_TRUE(resource.initKVBlock().ok());
+        EXPECT_EQ(stream_->reuseLength(), 4);
+        EXPECT_EQ(cache_manager_->blockTreeCache()->tree()->size(), nodes);
+        const auto& candidates = resource.prefill_endpoint_candidates_;
+        ASSERT_EQ(candidates.has_value(), mask != 0);
+        if (candidates) {
+            EXPECT_EQ(candidates->token_ends, ends[i]);
+            const auto original_keys                    = resource.cacheKeys(0);
+            stream_->completeTokenIdsPtr()->data(0)[11] = 99;
+            stream_->setSeqLength(12);
+            ASSERT_TRUE(resource.incrKVBlock().ok());
+            EXPECT_EQ(candidates->original_tokens, prompt);
+            EXPECT_EQ(candidates->original_keys, original_keys);
+            EXPECT_EQ(candidates->token_ends, ends[i]);
+        }
+        stream_->releaseResource();
+    }
+}
+
+TEST_F(StreamCacheResourceTest, PrefillSegmentEndsUseLogicalCpPageBoundaries) {
+    auto cache_config      = test::makeSimpleMhaCacheConfig(1, 32, 4, DataType::TYPE_INT8);
+    auto full_policy       = cache_config.topology().groups().front().policy;
+    full_policy.cp_mapping = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
+    test::setTestGroupPolicies(cache_config, {full_policy});
+    KVCacheConfig config;
+    config.reuse_cache                       = true;
+    config.enable_prefill_partial_tail_reuse = true;
+    config.prefill_segment_before            = {{4}, {8}};
+    prepareResourceWithCacheConfig(
+        cache_config, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, true, RoleType::PREFILL, config, 1, 2);
+    auto& resource = stream_->streamCacheResource();
+    ASSERT_TRUE(resource.initKVBlock().ok());
+    ASSERT_TRUE(resource.prefill_endpoint_candidates_);
+    EXPECT_EQ(resource.prefill_endpoint_candidates_->token_ends, (std::vector<size_t>{12, 4}));
+    stream_->releaseResource();
+}
+
+TEST_F(StreamCacheResourceTest, PrefillCandidatesRespectImageBoundariesRoleAndRequestCacheSwitch) {
+    const std::vector<int> prompt{0, 1, 2, 3, 4, 5, 6};
+    KVCacheConfig          config;
+    config.reuse_cache                           = true;
+    config.enable_prefill_partial_tail_reuse     = true;
+    config.enable_prefill_common_prefix_recovery = true;
+    config.prefill_segment_before                = {{2}, {3}, {4}, {5}};
+    for (auto role : {RoleType::PREFILL, RoleType::DECODE, RoleType::PDFUSION}) {
+        for (bool request_reuse : {false, true}) {
+            SCOPED_TRACE(static_cast<int>(role));
+            SCOPED_TRACE(request_reuse);
+            prepareResourceWithCacheConfig(
+                test::makeSimpleMhaCacheConfig(1, 32, 4, DataType::TYPE_INT8), prompt, true, role, config, 1);
+            auto input                          = stream_->generateInput();
+            input->generate_config->reuse_cache = request_reuse;
+            input->multimodal_cache_spans =
+                std::make_shared<MultimodalCacheSpans>(MultimodalCacheSpans{{2, {21, 22, 23}}});
+            stream_->completeTokenIdsPtr()->init(input);
+            auto& resource = stream_->streamCacheResource();
+            ASSERT_TRUE(resource.initKVBlock().ok());
+            const auto& candidates = resource.prefill_endpoint_candidates_;
+            ASSERT_EQ(candidates.has_value(), role == RoleType::PREFILL && request_reuse);
+            if (candidates) {
+                EXPECT_EQ(candidates->token_ends, (std::vector<size_t>{7, 2, 5}));
+            }
+            stream_->releaseResource();
+        }
+    }
+}
+
 TEST_F(StreamCacheResourceTest, testResourceContextReadsIgnoreRequestCacheSwitchesEnv) {
     {
         autil::EnvGuard env_guard("RTP_LLM_IGNORE_REQUEST_CACHE_SWITCHES", "0");
