@@ -243,10 +243,8 @@ def _pack_weight_scales(scale: torch.Tensor, experts: int, rows: int, cols: int)
     )
 
 
-def reorder_m3pro_nvfp4_checkpoint(w13, s13, g13, g2, input_g13, input_g2):
-    """Convert RTP [up|gate] stacks and inverse scales to DeepGEMM order."""
-    up_weight, gate_weight = w13.chunk(2, dim=1)
-    up_scale, gate_scale = s13.chunk(2, dim=1)
+def _m3pro_nvfp4_global_scales(g13, g2, input_g13, input_g2):
+    """Convert checkpoint inverse scales to DeepGEMM gate/up order."""
     inverse_gsf = torch.stack((g13[:, 1], g13[:, 0]), dim=1)
     for name, value in (
         ("L1 weight global scale", inverse_gsf),
@@ -259,12 +257,7 @@ def reorder_m3pro_nvfp4_checkpoint(w13, s13, g13, g2, input_g13, input_g2):
             raise ValueError(
                 f"M3Pro {name} input global scale is unsupported unless exactly 1"
             )
-    return (
-        torch.cat((gate_weight, up_weight), dim=1).contiguous(),
-        torch.cat((gate_scale, up_scale), dim=1).contiguous(),
-        inverse_gsf.reciprocal().contiguous(),
-        g2.reciprocal().contiguous(),
-    )
+    return inverse_gsf.reciprocal().contiguous(), g2.reciprocal().contiguous()
 
 
 class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
@@ -318,9 +311,7 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
         first_device = tensors["w13"][0].device
         if any(tensor.device != first_device for tensor, _, _ in tensors.values()):
             raise ValueError("M3Pro routed weights must share a device")
-        gate_up_w, gate_up_s, l1_gsf, l2_gsf = reorder_m3pro_nvfp4_checkpoint(
-            tensors["w13"][0],
-            tensors["s13"][0],
+        l1_gsf, l2_gsf = _m3pro_nvfp4_global_scales(
             tensors["g13"][0],
             tensors["g2"][0],
             tensors["i13"][0],
@@ -328,8 +319,9 @@ class M3ProNVFP4MegaExecutor(Fp8Fp4ExecutorBase):
         )
         parts = 1 if self.includes_shared_expert else _M3PRO_MOE_PARTS
         part_intermediate = intermediate // parts
-        gate_w, up_w = gate_up_w.chunk(2, dim=1)
-        gate_s, up_s = gate_up_s.chunk(2, dim=1)
+        # The checkpoint is [up|gate]. Reorder only the part being packed.
+        up_w, gate_w = tensors["w13"][0].chunk(2, dim=1)
+        up_s, gate_s = tensors["s13"][0].chunk(2, dim=1)
         self.l1_weights = []
         self.l2_weights = []
         with torch.cuda.device(first_device):
