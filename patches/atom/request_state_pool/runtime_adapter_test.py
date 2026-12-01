@@ -15,7 +15,7 @@ from types import MethodType, SimpleNamespace
 
 def patched_adapter_tree():
     path = Path("atom/plugin/rtpllm/utils/linear_double_buffer.py")
-    patch = Path(__file__).resolve().with_name("atom.patch")
+    patch = Path(__file__).resolve().parents[1] / "main_eeadcef54" / "rtp_qwen4.patch"
     with tempfile.TemporaryDirectory() as root:
         subprocess.run(
             ["git", "apply", f"--include={path}", str(patch)], cwd=root, check=True

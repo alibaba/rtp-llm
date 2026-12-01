@@ -1,9 +1,4 @@
-"""Apply the additive request-state patches to exactly reviewed dependencies.
-
-Run after apply_qwen38_dependency_patches.py. No dependency package is imported.
---root is a source-fixture override for CPU tests; normal installation resolves
-each package via its installed distribution metadata and checks pinned versions.
-"""
+"""Apply and verify the pinned ATOM and AITER ROCm overlays."""
 
 import argparse
 import hashlib
@@ -26,7 +21,7 @@ def apply(root=None, verify_only=False):
         if root is None:
             if importlib.metadata.version(package) != manifest[name + "_version"]:
                 raise RuntimeError(
-                    f"Unexpected {package} version for request-state patch"
+                    f"Unexpected {package} version for Qwen4 overlay"
                 )
             destination = Path(importlib.metadata.distribution(package).locate_file(""))
         else:
@@ -54,7 +49,7 @@ def apply(root=None, verify_only=False):
             continue
         if verify_only or current != spec["source_files_sha256"]:
             raise RuntimeError(
-                f"{name} source is not the reviewed request-state baseline"
+                f"{name} source is not the reviewed Qwen4 baseline"
             )
         # An overlay may live inside an unrelated Git worktree. Explicitly
         # anchor paths here; otherwise git apply silently skips patch paths
@@ -79,10 +74,10 @@ def apply(root=None, verify_only=False):
         }
         if actual != spec["patched_files_sha256"]:
             raise RuntimeError(
-                f"{name} output differs from reviewed request-state source"
+                f"{name} output differs from reviewed Qwen4 source"
             )
         print(
-            f"Request-state {name} patch verified ({'applied' if needed else 'present'})"
+            f"Qwen4 {name} patch verified ({'applied' if needed else 'present'})"
         )
 
 

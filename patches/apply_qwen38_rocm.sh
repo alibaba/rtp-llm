@@ -1,28 +1,26 @@
 #!/usr/bin/env bash
-# Install the production ATOM 0.1.1.dev1+g0189b3506 overlays in dependency order.
+# Install the production ATOM 0.1.12.dev4+geeadcef54 overlays in dependency order.
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 python=${1:?usage: apply_qwen38_rocm.sh PYTHON FLYDSL_WHEEL}
 wheel=${2:?provide the pinned FlyDSL wheel}
-base=("$python" "$root/apply_qwen38_dependency_patches.py" --atom-main-dir "$root/atom/main_0189b3506" --flydsl-wheel "$wheel")
-"${base[@]}"
-"${base[@]}" --verify-only
-site=$("$python" -c 'import importlib.metadata as m; print(m.distribution("atom").locate_file(""))')
-apply_atom_overlay() {
-    local patch="$root/atom/$1.patch"
-    git -C "$site" --work-tree="$site" apply --check "$patch"
-    git -C "$site" --work-tree="$site" apply "$patch"
-    git -C "$site" --work-tree="$site" apply --reverse --check "$patch"
-}
-for patch in topk512/topk512 draft_loop/draft_loop atom_rtp_model_api main_0189b3506/mtp_hc_sp; do
-    apply_atom_overlay "$patch"
-done
-for feature in ssm_state_compaction request_state_pool; do
-    "$python" "$root/atom/$feature/apply.py"
-    "$python" "$root/atom/$feature/apply.py" --verify-only
-done
-apply_atom_overlay main_0189b3506/native_pd_cache
-apply_atom_overlay topk512/verify_route
+echo "5e9c8b21161d9f1d559c532c71495c8e7af3f97238e768c1c8feb57643d1b8b4  $wheel" | sha256sum --check
+site=$("$python" - <<'PYVERS'
+import importlib.metadata as m
+for package, expected in {
+    "amd-aiter": "0.1.30+rocm7.2.0.git1eb00dd",
+    "atom": "0.1.12.dev4+geeadcef54",
+    "flydsl": "0.5.3",
+    "transformers": "5.2.0",
+}.items():
+    if m.version(package) != expected:
+        raise SystemExit(f"Expected {package} {expected}, found {m.version(package)}")
+print(m.distribution("atom").locate_file(""))
+PYVERS
+)
+library=$(readlink -f "${ROCM_PATH:-/opt/rocm}/lib/libhipblaslt.so.1")
+[[ ${library##*/} == libhipblaslt.so.1.2.70200 ]]
+"$python" "$root/atom/main_eeadcef54/apply.py"
 # Build the MI308X verifier kernel before runtime graph capture.
 route_source="$site/atom/plugin/rtpllm/utils/qwen4_verify_route"
 "${ROCM_PATH:-/opt/rocm}/bin/hipcc" --genco -O3 --offload-arch=gfx942 \
@@ -30,15 +28,9 @@ route_source="$site/atom/plugin/rtpllm/utils/qwen4_verify_route"
 # Compile the eight-row verifier separately to preserve the four-row code object.
 "${ROCM_PATH:-/opt/rocm}/bin/hipcc" --genco -O3 --offload-arch=gfx942 \
     -DQWEN4_VERIFY_EIGHT_ROWS "$route_source.hip" -o "${route_source}_m8.hsaco"
-apply_atom_overlay main_0189b3506/hc_verify
-apply_atom_overlay main_0189b3506/gdn_verify_input
 hc_source="$site/atom/model_ops/qwen4_exp/hc_verify"
 "${ROCM_PATH:-/opt/rocm}/bin/hipcc" --genco -O3 --offload-arch=gfx942 \
     "$hc_source.hip" -o "$hc_source.hsaco"
-apply_atom_overlay main_0189b3506/nonpd_verify_pack
-apply_atom_overlay main_0189b3506/nonpd_sp_collectives
-apply_atom_overlay main_0189b3506/nonpd_verify_windows
-apply_atom_overlay main_0189b3506/prefill_fast_launch
 pack_source="$site/aiter/qwen4_pack"
 "${ROCM_PATH:-/opt/rocm}/bin/hipcc" --genco -O3 --offload-arch=gfx942 \
     "$pack_source.hip" -o "$pack_source.hsaco"

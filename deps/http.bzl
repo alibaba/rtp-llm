@@ -137,9 +137,9 @@ def http_deps():
 
     http_archive(
         name = "aiter",
-        sha256 = "738225cdcb034addb8f571cbd3b4e1187128c8bfc88f8abd597f5e37de953c01",
+        sha256 = "b35a2febaff95d08d87c22c531fc2cc22b1f007a5c8e552c796613711943ba46",
         urls = [
-            "https://sinian-metrics-platform.oss-cn-hangzhou.aliyuncs.com/kis/AMD/aiter/amd_aiter-0.1.29%2Brocm7.2.0.git97d2389-cp310-cp310-linux_x86_64.whl",
+            "https://amd-afde.top/home/bill/rtp/20261130/amd_aiter-0.1.30+rocm7.2.0.git1eb00dd-cp310-cp310-linux_x86_64.whl",
         ],
         type = "zip",
         build_file = clean_dep("@rtp_llm//:BUILD.aiter"),

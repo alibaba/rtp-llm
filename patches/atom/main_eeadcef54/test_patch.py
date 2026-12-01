@@ -44,13 +44,6 @@ class DoubleBufferPatchTest(unittest.TestCase):
             def hashes():
                 return {path: APPLIER.digest(self.root / path) for path in paths}
 
-            if not env and name == "atom" and hashes() not in (paths, spec["patched_files_sha256"]):
-                # Undo later image overlays in reverse install order, in the fixture only.
-                for overlay in ("topk512/verify_route.patch", "main_0189b3506/native_pd_cache.patch"):
-                    subprocess.run(
-                        ["git", "apply", "--reverse", *(f"--include={path}" for path in paths),
-                         str(HERE.parent / overlay)], cwd=self.root, check=True,
-                    )
             if hashes() == spec["patched_files_sha256"]:
                 subprocess.run(
                     ["git", f"--work-tree={self.root}", "apply", "--reverse", str(HERE / spec["patch"])],
@@ -64,7 +57,8 @@ class DoubleBufferPatchTest(unittest.TestCase):
         APPLIER.apply(self.root, verify_only=True)
         for spec in self.manifest["components"].values():
             for path in spec["patched_files_sha256"]:
-                compile((self.root / path).read_text(), path, "exec")
+                if path.endswith(".py"):
+                    compile((self.root / path).read_text(), path, "exec")
 
     def test_unknown_source_rejected_before_any_component_is_modified(self):
         aiter = self.root / "aiter/ops/flydsl/kernels/gdr_decode.py"

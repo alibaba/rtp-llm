@@ -257,9 +257,9 @@ def whl_deps():
             "amdsmi@https://rtp-opensource.oss-cn-hangzhou.aliyuncs.com/rtp_llm/rocm/amd_smi.tar",
             # Keep the ROCm ATOM/AITER/FlyDSL pins synchronized with
             # deps/requirements{,_lock}_rocm.txt.
-            "amd-aiter==0.1.29+rocm7.2.0.git97d2389",
-            "atom==0.1.1.dev1+g0189b3506",
-            "flydsl==0.4.2",
+            "amd-aiter==0.1.30+rocm7.2.0.git1eb00dd",
+            "atom==0.1.12.dev4+geeadcef54",
+            "flydsl==0.5.3",
             "triton==3.8.0+amd.rocm7.2.0.git111ff227",
             "triton-kernels==1.0.0+amd.rocm7.2.0.git111ff227",
             "fast-safetensors==0.7.3+torch2.1.2.rocm",

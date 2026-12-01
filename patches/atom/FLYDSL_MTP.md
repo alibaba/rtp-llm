@@ -4,7 +4,7 @@ The ROCm image applies the overlays from the external checkout to the pinned
 ATOM and AITER wheels. To reproduce this on fresh wheels, run:
 
 ```sh
-bash patches/apply_qwen38_rocm.sh /opt/conda310/bin/python /path/to/flydsl-0.4.2-cp310-cp310-manylinux_2_27_x86_64.whl
+bash patches/apply_qwen38_rocm.sh /opt/conda310/bin/python /path/to/flydsl-0.5.3-cp310-cp310-manylinux_2_27_x86_64.whl
 ```
 
 On MI308X, Qwen4 uses fused routing and HC projection for eligible four- and
