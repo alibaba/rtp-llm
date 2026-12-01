@@ -72,6 +72,7 @@ cc_test(
 # Preserve the original Native A10 complete rule beside the current main H20_CU13 rule.
 cc_test(
     name = "tcp_task_context_test_native_a10",
+    linkstatic = True,
     srcs = [
         "TcpTaskContextTest.cc",
         "main.cc",
@@ -94,6 +95,7 @@ cc_test(
 # Preserve the original Native A10 complete rule beside the current main H20_CU13 rule.
 cc_test(
     name = "tcp_transfer_service_test_native_a10",
+    linkstatic = True,
     srcs = [
         "TcpTransferServiceTest.cc",
         "main.cc",
@@ -116,6 +118,7 @@ cc_test(
 # Preserve the original Native A10 complete rule beside the current main H20_CU13 rule.
 cc_test(
     name = "tcp_sender_receiver_test_native_a10",
+    linkstatic = True,
     srcs = [
         "TcpSenderReceiverTest.cc",
         "main.cc",
