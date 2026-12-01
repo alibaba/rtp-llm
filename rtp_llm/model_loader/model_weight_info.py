@@ -1,9 +1,21 @@
 import functools
 import logging
 import re
+import weakref
+from dataclasses import dataclass
 
 # Forward references for type hints
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -144,6 +156,9 @@ class ModelDeployWeightInfo:
         "MOE_MEGA_SHARED_EXPERT",
         "RTP_LLM_FP4_GEMM_BACKEND",
     )
+
+    def validate_rl_bf16_refit(self) -> None:
+        """Hook for model-specific RL BF16 in-place refit eligibility checks."""
 
     TRT_ENGINE_LAYER_WEIGHT_MAP = {
         W.pre_ln_beta: "transformer.layers.{i}.input_layernorm.bias",
@@ -827,6 +842,302 @@ class ModelDeployWeightInfo:
         return load_config
 
 
+def normalize_scope_to_layer_id(scope: Any) -> Optional[int]:
+    """Convert resident_weights ScopeKey ('global' or int) / RL layer_id (None or int) to layer_id."""
+    if scope is None or scope == "global":
+        return None
+    if isinstance(scope, int) and not isinstance(scope, bool):
+        return scope
+    raise TypeError(f"unsupported weight scope {scope!r}")
+
+
+def tensor_layout_signature(tensor: torch.Tensor) -> Tuple[Any, ...]:
+    """Stable layout/storage identity for verifying in-place compute-target invariance."""
+    storage = tensor.untyped_storage()
+    return (
+        int(tensor.data_ptr()),
+        int(storage.data_ptr()),
+        int(storage.nbytes()),
+        int(tensor.storage_offset()),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        str(tensor.dtype),
+        str(tensor.device),
+    )
+
+
+@dataclass(frozen=True)
+class RefitTarget:
+    """One transformed compute weight that receives streaming RL Refit writes in place.
+
+    Holds only a weak reference to ``owner`` (never a bound method) so executors that
+    reference ``ModelWeights`` cannot form reference cycles.
+    """
+
+    owner_ref: weakref.ReferenceType
+    reader: Callable[[Any], torch.Tensor]
+    writer: Callable[[Any, torch.Tensor], None]
+    expected_signature: Tuple[Any, ...]
+    post_check: Optional[Callable[[Any], None]] = None
+
+
+@dataclass(frozen=True)
+class ResolvedRefitTarget:
+    key: Tuple[Optional[int], str]
+    owner: Any
+    tensor: torch.Tensor
+    target: RefitTarget
+
+    def write(self, data: torch.Tensor) -> None:
+        self.target.writer(self.owner, data)
+
+    def verify_live(self) -> torch.Tensor:
+        live = self.target.reader(self.owner)
+        if not isinstance(live, torch.Tensor):
+            raise RuntimeError(
+                f"RL refit target {self.key!r} reader did not return a torch.Tensor"
+            )
+        if tensor_layout_signature(live) != self.target.expected_signature:
+            raise RuntimeError(
+                f"RL refit target {self.key!r} lost live storage/layout identity"
+            )
+        return live
+
+    def run_post_check(self) -> None:
+        if self.target.post_check is not None:
+            self.target.post_check(self.owner)
+
+
+@dataclass(frozen=True)
+class PausedInplaceViewPolicy:
+    """Declares that a restart-protected dict view may be updated in place during paused RL Refit.
+
+    Replaces monkey-patched ``_rtp_allow_paused_inplace_update`` / ``_rtp_merged_*``
+    attributes on ``torch.Tensor`` objects with a weak-owner registry entry verified
+    before and after the transaction.
+    """
+
+    owner_ref: weakref.ReferenceType
+    view_reader: Callable[[Any], torch.Tensor]
+    parent_reader: Callable[[Any], torch.Tensor]
+    expected_signature: Tuple[Any, ...]
+    expected_parent_storage_ptr: int
+    tail_start: Optional[int] = None
+
+
+class RefitTargetRegistry:
+    """Per-ModelWeights registry of transformed streaming RL Refit targets and view policies."""
+
+    def __init__(self) -> None:
+        self._targets: Dict[Tuple[Optional[int], str], RefitTarget] = {}
+        self._paused_inplace_views: Dict[
+            Tuple[Optional[int], str], PausedInplaceViewPolicy
+        ] = {}
+
+    def register(
+        self,
+        scope: Any,
+        name: str,
+        *,
+        owner: Any,
+        reader: Callable[[Any], torch.Tensor],
+        writer: Callable[[Any, torch.Tensor], None],
+        post_check: Optional[Callable[[Any], None]] = None,
+    ) -> None:
+        key = (normalize_scope_to_layer_id(scope), name)
+        if key in self._targets:
+            raise ValueError(f"duplicate RL refit target registration for {key!r}")
+        live = reader(owner)
+        if not isinstance(live, torch.Tensor):
+            raise TypeError(
+                f"RL refit target {key!r} reader must return a torch.Tensor, got {type(live).__name__}"
+            )
+        self._targets[key] = RefitTarget(
+            owner_ref=weakref.ref(owner),
+            reader=reader,
+            writer=writer,
+            expected_signature=tensor_layout_signature(live),
+            post_check=post_check,
+        )
+
+    def register_paused_inplace_view(
+        self,
+        scope: Any,
+        name: str,
+        *,
+        owner: Any,
+        view_reader: Callable[[Any], torch.Tensor],
+        parent_reader: Callable[[Any], torch.Tensor],
+        tail_start: Optional[int] = None,
+    ) -> None:
+        key = (normalize_scope_to_layer_id(scope), name)
+        if key in self._paused_inplace_views:
+            raise ValueError(f"duplicate paused-inplace view registration for {key!r}")
+        view = view_reader(owner)
+        parent = parent_reader(owner)
+        if not isinstance(view, torch.Tensor) or not isinstance(parent, torch.Tensor):
+            raise TypeError(
+                f"paused-inplace view {key!r} readers must return torch.Tensor"
+            )
+        parent_ptr = int(parent.untyped_storage().data_ptr())
+        if int(view.untyped_storage().data_ptr()) != parent_ptr:
+            raise RuntimeError(
+                f"paused-inplace view {key!r} is detached from its parent storage"
+            )
+        self._paused_inplace_views[key] = PausedInplaceViewPolicy(
+            owner_ref=weakref.ref(owner),
+            view_reader=view_reader,
+            parent_reader=parent_reader,
+            expected_signature=tensor_layout_signature(view),
+            expected_parent_storage_ptr=parent_ptr,
+            tail_start=None if tail_start is None else int(tail_start),
+        )
+
+    def allows_paused_inplace(self, layer_id: Optional[int], name: str) -> bool:
+        return (layer_id, name) in self._paused_inplace_views
+
+    def verify_paused_inplace_view(
+        self,
+        key: Tuple[Optional[int], str],
+        live_dict_tensor: torch.Tensor,
+        *,
+        check_zero_tail: bool = False,
+        checked_parents: Optional[set] = None,
+    ) -> None:
+        policy = self._paused_inplace_views.get(key)
+        if policy is None:
+            raise PermissionError(
+                f"target {key!r} requires a service restart and cannot be updated in-place"
+            )
+        owner = policy.owner_ref()
+        if owner is None:
+            raise RuntimeError(
+                f"paused-inplace view {key!r} owner was garbage-collected before refit"
+            )
+        view = policy.view_reader(owner)
+        parent = policy.parent_reader(owner)
+        if (
+            tensor_layout_signature(live_dict_tensor) != policy.expected_signature
+            or tensor_layout_signature(view) != policy.expected_signature
+            or int(parent.untyped_storage().data_ptr())
+            != policy.expected_parent_storage_ptr
+        ):
+            raise RuntimeError(
+                f"paused-inplace view {key!r} lost storage/layout identity"
+            )
+        if check_zero_tail and policy.tail_start is not None:
+            pid = id(parent)
+            if checked_parents is None or pid not in checked_parents:
+                if checked_parents is not None:
+                    checked_parents.add(pid)
+                if policy.tail_start < parent.shape[0] and bool(
+                    (parent[policy.tail_start :] != 0).any().item()
+                ):
+                    raise RuntimeError(
+                        f"merged view trailing padding rows became non-zero near {key!r}"
+                    )
+
+    def paused_inplace_keys(self):
+        return self._paused_inplace_views.keys()
+
+    def keys(self):
+        return self._targets.keys()
+
+    def __len__(self) -> int:
+        return len(self._targets)
+
+    def resolve_all(self) -> Dict[Tuple[Optional[int], str], ResolvedRefitTarget]:
+        resolved: Dict[Tuple[Optional[int], str], ResolvedRefitTarget] = {}
+        for key, target in self._targets.items():
+            owner = target.owner_ref()
+            if owner is None:
+                raise RuntimeError(
+                    f"RL refit target {key!r} owner was garbage-collected before refit"
+                )
+            entry = ResolvedRefitTarget(
+                key=key,
+                owner=owner,
+                tensor=target.reader(owner),
+                target=target,
+            )
+            entry.verify_live()
+            resolved[key] = entry
+        return resolved
+
+
+def ensure_weight_dicts(model_weights: "ModelWeights") -> List[Any]:
+    """Ensure every scope dict of ``model_weights`` is a ``WeightDict`` in place."""
+    from rtp_llm.resident_weights.store import GLOBAL_SCOPE
+    from rtp_llm.resident_weights.weights import WeightDict
+
+    dicts = []
+    for scope in list(range(len(model_weights.weights))) + [GLOBAL_SCOPE]:
+        current = (
+            model_weights.global_weights
+            if scope == GLOBAL_SCOPE
+            else model_weights.weights[scope]
+        )
+        if not isinstance(current, WeightDict):
+            wrapped = WeightDict(scope, current)
+            if scope == GLOBAL_SCOPE:
+                model_weights.global_weights = wrapped
+            else:
+                model_weights.weights[scope] = wrapped
+            current = wrapped
+        dicts.append(current)
+    return dicts
+
+
+def register_refit_target(
+    weight_dict: Mapping[str, torch.Tensor],
+    name: str,
+    *,
+    owner: Any,
+    reader: Callable[[Any], torch.Tensor],
+    writer: Callable[[Any, torch.Tensor], None],
+    post_check: Optional[Callable[[Any], None]] = None,
+) -> bool:
+    """Register a transformed streaming RL Refit target if ``weight_dict`` has an RL registry."""
+    registry = getattr(weight_dict, "refit_registry", None)
+    if registry is None:
+        return False
+    scope = getattr(weight_dict, "scope", "global")
+    registry.register(
+        scope,
+        name,
+        owner=owner,
+        reader=reader,
+        writer=writer,
+        post_check=post_check,
+    )
+    return True
+
+
+def register_paused_inplace_view(
+    weight_dict: Mapping[str, torch.Tensor],
+    name: str,
+    *,
+    owner: Any,
+    view_reader: Callable[[Any], torch.Tensor],
+    parent_reader: Callable[[Any], torch.Tensor],
+    tail_start: Optional[int] = None,
+) -> bool:
+    """Register a paused-inplace dict view policy when ``weight_dict`` has an RL registry."""
+    registry = getattr(weight_dict, "refit_registry", None)
+    if registry is None:
+        return False
+    scope = getattr(weight_dict, "scope", "global")
+    registry.register_paused_inplace_view(
+        scope,
+        name,
+        owner=owner,
+        view_reader=view_reader,
+        parent_reader=parent_reader,
+        tail_start=tail_start,
+    )
+    return True
+
+
 class ModelWeights:
     def __init__(self, num_layers: int, device: str, dtype: torch.dtype):
         self.device = device
@@ -837,6 +1148,18 @@ class ModelWeights:
         # tensors. Keep only metadata here so updates cannot recreate or write
         # an obsolete source allocation after it has been retired.
         self._retired_weights = {}
+        self._rl_refit_registry: Optional[RefitTargetRegistry] = None
+
+    def bind_rl_refit_registry(self) -> RefitTargetRegistry:
+        """Bind a per-ModelWeights streaming RL refit registry onto all WeightDicts."""
+        if self._rl_refit_registry is None:
+            self._rl_refit_registry = RefitTargetRegistry()
+        for weight_dict in ensure_weight_dicts(self):
+            weight_dict.bind_refit_registry(self._rl_refit_registry)
+        return self._rl_refit_registry
+
+    def get_refit_registry(self) -> Optional[RefitTargetRegistry]:
+        return getattr(self, "_rl_refit_registry", None)
 
     def set_layer_weight(self, layer_id: int, name: str, tensor: torch.Tensor):
         self.weights[layer_id][name] = tensor
@@ -863,7 +1186,14 @@ class ModelWeights:
         )
         del entries[name]
 
-    def update_layer_weight(self, layer_id: int, name: str, data: torch.Tensor):
+    def update_layer_weight(
+        self,
+        layer_id: int,
+        name: str,
+        data: torch.Tensor,
+        *,
+        allow_paused_inplace: bool = False,
+    ):
         if not isinstance(layer_id, int):
             raise TypeError(
                 f"Invalid 'layer_id' type. Expected an integer, but received {type(layer_id).__name__}.\n"
@@ -890,7 +1220,12 @@ class ModelWeights:
                 "Please check the provided weight 'name'."
             )
         ori_tensor = layer_weight_dict[name]
-        if getattr(ori_tensor, "_rtp_requires_restart_for_update", False):
+        registry = self.get_refit_registry()
+        if getattr(ori_tensor, "_rtp_requires_restart_for_update", False) and not (
+            allow_paused_inplace
+            and registry is not None
+            and registry.allows_paused_inplace(layer_id, name)
+        ):
             raise PermissionError(
                 f"shared projection {name!r} requires a service restart to update"
             )
@@ -909,7 +1244,13 @@ class ModelWeights:
     def get_global_weight(self, name: str) -> torch.Tensor:
         return self.global_weights[name]
 
-    def update_global_weight(self, name: str, data: torch.Tensor):
+    def update_global_weight(
+        self,
+        name: str,
+        data: torch.Tensor,
+        *,
+        allow_paused_inplace: bool = False,
+    ):
         if not isinstance(name, str):
             raise TypeError(
                 f"Invalid 'name' type. Expected a string, but received {type(name).__name__}.\n"
@@ -929,6 +1270,17 @@ class ModelWeights:
                 "If 'data' is a dictionary, its values must be PyTorch tensors."
             )
         original_global_tensor = self.global_weights[name]
+        registry = self.get_refit_registry()
+        if getattr(
+            original_global_tensor, "_rtp_requires_restart_for_update", False
+        ) and not (
+            allow_paused_inplace
+            and registry is not None
+            and registry.allows_paused_inplace(None, name)
+        ):
+            raise PermissionError(
+                f"global weight {name!r} requires a service restart to update"
+            )
         # Use the check_data method to validate shape, device, and dtype
         self.check_data(original_global_tensor, data)
         with torch.inference_mode():

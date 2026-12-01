@@ -192,19 +192,32 @@ class WeightDict(dict):
     def __init__(self, scope: ScopeKey = GLOBAL_SCOPE, mapping=()):
         super().__init__(mapping)
         self.scope: ScopeKey = scope
-        self._manager_ref: "Optional[weakref.ref[ResidentWeights]]" = None
+        self._manager_ref: Optional[weakref.ref] = None
+        self._refit_registry_ref: Optional[weakref.ref] = None
 
     @property
-    def manager(self) -> "Optional[ResidentWeights]":
+    def manager(self):
         return self._manager_ref() if self._manager_ref is not None else None
 
-    def bind(self, manager: "ResidentWeights") -> None:
+    def bind(self, manager) -> None:
         # A weak reference: a manager that is dropped mid-initialization must not be kept alive
         # by the dicts it was recording, and no cycle is formed for the collector to break.
         self._manager_ref = weakref.ref(manager)
 
     def unbind(self) -> None:
         self._manager_ref = None
+
+    @property
+    def refit_registry(self):
+        return (
+            self._refit_registry_ref() if self._refit_registry_ref is not None else None
+        )
+
+    def bind_refit_registry(self, registry) -> None:
+        self._refit_registry_ref = weakref.ref(registry)
+
+    def unbind_refit_registry(self) -> None:
+        self._refit_registry_ref = None
 
 
 @dataclass

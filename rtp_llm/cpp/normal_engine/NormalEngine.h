@@ -1,8 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
 #include "absl/status/status.h"
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/engine_base/TorchProfiler.h"
@@ -47,6 +50,16 @@ public:
     bool updateEplbConfig(const EPLBConfig& config) override;
     void startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) override;
 
+    bool         rlEnabled() const override;
+    bool         rlPaused() const override;
+    absl::Status rlPause(int64_t timeout_ms) override;
+    absl::Status rlResume(int64_t timeout_ms) override;
+    absl::Status rlSetModelVersion(const std::string& version, int64_t global_step) override;
+    std::string  rlModelVersion() const override;
+    absl::Status rlClearCache() override;
+    bool         rlKVCacheReady() const override;
+    size_t       rlKVCacheBytes() const override;
+
 private:
     static int calculateReserveStep(const EngineInitParams& params);
 
@@ -82,6 +95,10 @@ private:
     void          mayAddFakeStream(std::list<GenerateStreamPtr>& streams, bool global_prefill = false, bool coordinated = false);
 
     void initExecutor(const EngineInitParams& params);
+    void initRlMode(const EngineInitParams& params);
+
+    absl::Status rlCheckpoint();
+    bool         rlAdmitStreamLocked(const GenerateStreamPtr& stream);
 
     bool isMTPEagle() override;
     bool isEagle() override;
@@ -109,6 +126,21 @@ private:
     int64_t                                       trace_control_epoch_ = 0;
     int64_t                                       trace_model_step_id_ = 0;
     bool                                          mtp_profile_prefill_started_ = false;
+
+    struct RlRuntimeState {
+        mutable std::mutex      mutex;
+        std::condition_variable cv;
+        bool                    enabled             = false;
+        bool                    world_vote          = false;
+        bool                    pause_requested     = false;
+        bool                    paused              = false;
+        bool                    failed              = false;
+        bool                    kv_ready            = true;
+        bool                    weights_initialized = true;
+        std::string             model_version;
+        int64_t                 global_step         = 0;
+    };
+    RlRuntimeState rl_;
 };
 
 }  // namespace rtp_llm

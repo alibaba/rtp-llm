@@ -175,7 +175,7 @@ py_library(
         "utils/test/*.py",
         "utils/test/**/*.py",
     ]),
-    data = glob(["utils/moe_luts/*"]),
+    data = glob(["utils/moe_luts/*", "model_loader/tipc/csrc/*"]),
     deps = [
         ":jit_cache_env",
         ":torch",

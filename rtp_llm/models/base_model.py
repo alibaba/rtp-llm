@@ -102,6 +102,7 @@ class BaseModel(object):
         loader_recycle_handles: bool = False,
         moe_pure_tp_preshard: bool = False,
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
+        runtime_config: Optional[Any] = None,
     ) -> None:
         """Initialize BaseModel with independent configuration objects.
         Args:
@@ -131,6 +132,7 @@ class BaseModel(object):
         self.resident_weights_config = (
             resident_weights_config or ResidentWeightsConfig()
         )
+        self.runtime_config = runtime_config
         self._resident_weights: Optional[ResidentWeights] = None
         self.weight = None
         self.weight_manager = None
@@ -217,6 +219,11 @@ class BaseModel(object):
             self.model_weights_loader,
             non_owned_global_weights=self._weight_alias_names,
             resident_weights_enabled=self.resident_weights_config.enable,
+            rl_mode=bool(getattr(self.runtime_config, "rl_mode", False)),
+            rl_run_id=str(getattr(self.runtime_config, "rl_run_id", "") or ""),
+            rl_manifest_dir=str(
+                getattr(self.runtime_config, "rl_manifest_dir", "") or ""
+            ),
         )
         if skip_python_model:
             self._finish_resident_weights()
@@ -241,7 +248,12 @@ class BaseModel(object):
         # record device string for later use (e.g., WeightManager, python model init)
         self.device = device
         aliases = self._resolve_global_weight_aliases()
+        rl_mode_enabled = bool(getattr(self.runtime_config, "rl_mode", False))
+        if self.resident_weights_config.enable and rl_mode_enabled:
+            raise ValueError("resident_weights_mode cannot be combined with rl_mode")
         self.weight: ModelWeights = self._resident_or_loaded_weights(device, aliases)
+        if rl_mode_enabled:
+            self.weight.bind_rl_refit_registry()
         self._load_custom_module()
 
         # 清理checkpoint加载过程中使用的临时资源，释放host内存
@@ -501,6 +513,7 @@ class BaseModel(object):
         loader_recycle_handles: bool = False,
         moe_pure_tp_preshard: bool = False,
         resident_weights_config: Optional[ResidentWeightsConfig] = None,
+        runtime_config: Optional[Any] = None,
         weight_alias_owner: Optional["BaseModel"] = None,
         weight_alias_names: Sequence[str] = (),
     ) -> "BaseModel":
@@ -532,6 +545,7 @@ class BaseModel(object):
             loader_recycle_handles=loader_recycle_handles,
             moe_pure_tp_preshard=moe_pure_tp_preshard,
             resident_weights_config=resident_weights_config,
+            runtime_config=runtime_config,
         )
         if weight_alias_names and weight_alias_owner is None:
             raise ValueError(

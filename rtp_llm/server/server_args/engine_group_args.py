@@ -55,3 +55,27 @@ def init_engine_group_args(parser, runtime_config):
         default=0,
         help="输出分发器并行处理的 worker 数量，必须为非负整数，0 表示串行分发",
     )
+    engine_group.add_argument(
+        "--rl_mode",
+        env_name="RTP_LLM_RL_MODE",
+        bind_to=(runtime_config, "rl_mode"),
+        type=str2bool,
+        default=False,
+        help="是否以 RL rollout 模式启动引擎（启用 RlControl 生命周期与原地 Refit）",
+    )
+    engine_group.add_argument(
+        "--rl_run_id",
+        env_name="RTP_LLM_RL_RUN_ID",
+        bind_to=(runtime_config, "rl_run_id"),
+        type=str,
+        default="",
+        help="RL rollout 实例的 incarnation / run_id（rl_mode=True 时必填）",
+    )
+    engine_group.add_argument(
+        "--rl_manifest_dir",
+        env_name="RTP_WEIGHT_MANIFEST_DIR",
+        bind_to=(runtime_config, "rl_manifest_dir"),
+        type=str,
+        default="",
+        help="RL rollout 权重 manifest 输出目录（留空则不写文件）",
+    )

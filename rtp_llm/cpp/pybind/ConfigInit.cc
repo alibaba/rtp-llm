@@ -1545,6 +1545,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("worker_grpc_addrs", &RuntimeConfig::worker_grpc_addrs)
         .def_readwrite("worker_addrs", &RuntimeConfig::worker_addrs)
         .def_readwrite("specify_gpu_arch", &RuntimeConfig::specify_gpu_arch)
+        .def_readwrite("rl_mode", &RuntimeConfig::rl_mode)
+        .def_readwrite("rl_run_id", &RuntimeConfig::rl_run_id)
+        .def_readwrite("rl_manifest_dir", &RuntimeConfig::rl_manifest_dir)
         // Add sub-configs as properties that return references
         .def_property_readonly(
             "batch_decode_scheduler_config",
@@ -1570,10 +1573,13 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.worker_addrs,
                                       self.specify_gpu_arch,
                                       self.model_warm_up,
-                                      self.output_dispatcher_worker_count);
+                                      self.output_dispatcher_worker_count,
+                                      self.rl_mode,
+                                      self.rl_run_id,
+                                      self.rl_manifest_dir);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13 && t.size() != 14)
+                if (t.size() < 12 || t.size() > 17)
                     throw std::runtime_error("Invalid state!");
                 RuntimeConfig c;
                 try {
@@ -1594,6 +1600,15 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                     if (t.size() >= 14) {
                         c.output_dispatcher_worker_count = t[13].cast<int>();
+                    }
+                    if (t.size() >= 15) {
+                        c.rl_mode = t[14].cast<bool>();
+                    }
+                    if (t.size() >= 16) {
+                        c.rl_run_id = t[15].cast<std::string>();
+                    }
+                    if (t.size() >= 17) {
+                        c.rl_manifest_dir = t[16].cast<std::string>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("RuntimeConfig unpickle error: ") + e.what());

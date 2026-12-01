@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
 import re
 import threading
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import torch
@@ -102,7 +106,11 @@ class WeightManager:
         weight: ModelWeights,
         model_weights_loader: ModelLoader,
         non_owned_global_weights: Sequence[str] = (),
+        rl_vmm_weight_manager=None,
         resident_weights_enabled: bool = False,
+        rl_mode: bool = False,
+        rl_run_id: str = "",
+        rl_manifest_dir: str = "",
     ) -> None:
         """
         Initializes the WeightManager with a model's weights, device information, and weight loader.
@@ -120,6 +128,9 @@ class WeightManager:
         self._weights_loader: ModelLoader = model_weights_loader
         self._weight_module = self._weights_loader._model_weights_info
         self._non_owned_global_weights = frozenset(non_owned_global_weights)
+        self._rl_vmm_weight_manager = rl_vmm_weight_manager
+        self._rl_vmm_startup_inventory = None
+        self._rl_vmm_last_remap = None
         self._resident_weights_enabled = resident_weights_enabled
         self._working_stream: torch.cuda.Stream = torch.cuda.Stream(
             device=self._device,
@@ -128,6 +139,262 @@ class WeightManager:
         # serialized via the server's request handling, a per-update lock might
         # be redundant or require finer-grained locking within _weights.update_...
         self._lock = threading.Lock()
+        self._rl_mode = bool(rl_mode)
+        self._rl_run_id = str(rl_run_id or "")
+        self._rl_manifest_dir = str(rl_manifest_dir or "")
+        self._rl_update = None
+        self._rl_source_shapes = None
+        self._rl_source_dtypes = None
+        if self._rl_mode:
+            self._validate_rl_model_contract()
+            self._rl_required_names = self._weights_loader.get_rl_hf_source_names()
+            self._write_rl_manifest_if_configured()
+
+    def _validate_rl_model_contract(self) -> None:
+        config = self._weights_loader.model_config
+        if config.enable_fp32_lm_head:
+            raise ValueError(
+                "RL mode requires a BF16 LM head (enable_fp32_lm_head=False)"
+            )
+        if config.quant_algo.isQuant() or getattr(config, "online_mxfp8", False):
+            raise ValueError(
+                "RL in-place BF16 update rejects quantized / FP8 / MXFP8 / NVFP4 runtime weights"
+            )
+        validate_model_refit = getattr(
+            self._weights_loader, "validate_rl_bf16_refit", None
+        )
+        if callable(validate_model_refit):
+            validate_model_refit()
+        if (
+            self._non_owned_global_weights
+            or self._weights_loader.get_load_config().compute_dtype != torch.bfloat16
+        ):
+            raise ValueError("RL updates require owned BF16 weights")
+        lm_head = self._weights.get_global_weight_or_none("lm_head")
+        if lm_head is not None and lm_head.dtype != torch.bfloat16:
+            raise ValueError(f"RL mode requires live BF16 lm_head, got {lm_head.dtype}")
+
+    def _write_rl_manifest_if_configured(self) -> None:
+        directory = self._rl_manifest_dir
+        if not directory:
+            return
+        config = self._weights_loader.model_config
+        load = self._weights_loader.get_load_config()
+        tp_rank = int(load.tp_rank)
+        tp_size = int(load.tp_size)
+        dp_rank = int(getattr(load, "dp_rank", 0))
+        dp_size = int(getattr(load, "dp_size", 1))
+        world_rank = dp_rank * tp_size + tp_rank
+        world_size = tp_size * dp_size
+        record = {
+            "schema": "rtp-required-hf-v2",
+            "model_type": config.model_type,
+            "pid": os.getpid(),
+            "device": str(self._device),
+            "gpu_uuid": str(
+                getattr(torch.cuda.get_device_properties(self._device), "uuid", "")
+            ),
+            "world_rank": world_rank,
+            "world_size": world_size,
+            "tp_rank": tp_rank,
+            "tp_size": tp_size,
+            "dp_rank": dp_rank,
+            "dp_size": dp_size,
+            "ep_rank": int(getattr(load, "ep_rank", 0)),
+            "ep_size": int(getattr(load, "ep_size", 1)),
+            "pp_size": 1,
+            "is_request_entry": tp_rank == 0,
+            "num_nodes": int(load.num_nodes),
+            "local_world_size": world_size // max(1, int(load.num_nodes)),
+            "incarnation_id": self._rl_run_id,
+            "ffn_tp_size": int(getattr(load, "ffn_tp_size", tp_size)),
+            "names": list(self._rl_required_names),
+            "names_sha256": hashlib.sha256(
+                "\n".join(self._rl_required_names).encode()
+            ).hexdigest(),
+        }
+        if self._rl_vmm_weight_manager is not None:
+            record["rl_vmm"] = {
+                "initial_allocations": self._rl_vmm_weight_manager.inventory_summary(),
+                "startup_verification": self._rl_vmm_startup_inventory,
+                "last_remap_verification": self._rl_vmm_last_remap,
+            }
+        folder = Path(directory)
+        folder.mkdir(parents=True, exist_ok=True)
+        output = folder / f"rank-{world_rank:05d}.json"
+        temporary = output.with_name(output.name + f".writing-{os.getpid()}")
+        temporary.write_text(json.dumps(record, indent=2) + "\n")
+        temporary.replace(output)
+
+    def record_rl_vmm_startup(self, inventory: dict) -> None:
+        """Store the pre-graph stable-VA inventory in the existing RL weight manifest."""
+        if self._rl_vmm_weight_manager is None:
+            raise RuntimeError(
+                "RL VMM startup verification was reported without a VMM manager"
+            )
+        self._rl_vmm_startup_inventory = inventory
+        self._write_rl_manifest_if_configured()
+
+    def rl_unmap_weights(self) -> int:
+        """Release sleepable weight backing while retaining each target virtual address."""
+        if self._rl_vmm_weight_manager is None:
+            raise RuntimeError("RL VMM weight sleep was not enabled for this model")
+        if self._rl_update is not None:
+            raise RuntimeError(
+                "cannot sleep RL weights during an active refit transaction"
+            )
+        with self._lock:
+            released_bytes = self._rl_vmm_weight_manager.unmap_sleepable()
+            logging.info("RL VMM weights unmapped: released_bytes=%d", released_bytes)
+            self._write_rl_manifest_if_configured()
+            return released_bytes
+
+    def rl_remap_weights(self) -> None:
+        """Restore sleepable weight backing and verify the original live target addresses."""
+        if self._rl_vmm_weight_manager is None:
+            raise RuntimeError("RL VMM weight wake was not enabled for this model")
+        if self._rl_update is not None:
+            raise RuntimeError(
+                "cannot remap RL weights during an active refit transaction"
+            )
+        with self._lock:
+            self._rl_vmm_weight_manager.remap_sleepable()
+            self._rl_vmm_last_remap = (
+                self._rl_vmm_weight_manager.verify_remapped_weights(self._weights)
+            )
+            logging.info(
+                "RL VMM weights remapped and live tensor addresses verified: inventory_sha256=%s",
+                self._rl_vmm_last_remap["inventory_sha256"],
+            )
+            self._write_rl_manifest_if_configured()
+
+    def _load_rl_source_manifest(
+        self,
+    ) -> tuple[dict[str, tuple[int, ...]], dict[str, torch.dtype]]:
+        from safetensors import safe_open
+
+        config = self._weights_loader.model_config
+        checkpoint = Path(config.ckpt_path)
+        required = set(self._weights_loader.get_rl_hf_source_names())
+        index_path = checkpoint / "model.safetensors.index.json"
+        if index_path.is_file():
+            index = json.loads(index_path.read_text())["weight_map"]
+            missing_sources = required - set(index)
+            if missing_sources:
+                raise ValueError(
+                    f"RL source keys missing from checkpoint index: {sorted(missing_sources)}"
+                )
+            shard_files = sorted({index[name] for name in required})
+        else:
+            single_path = checkpoint / "model.safetensors"
+            if not single_path.is_file():
+                raise FileNotFoundError(
+                    f"RL checkpoint lacks both model.safetensors.index.json and model.safetensors: {checkpoint}"
+                )
+            index = None
+            shard_files = ["model.safetensors"]
+        dtype_map = {
+            "BF16": torch.bfloat16,
+            "F32": torch.float32,
+        }
+        shapes: dict[str, tuple[int, ...]] = {}
+        dtypes: dict[str, torch.dtype] = {}
+        for filename in shard_files:
+            with safe_open(
+                checkpoint / filename, framework="pt", device="cpu"
+            ) as handle:
+                for name in handle.keys():
+                    if name in required and (
+                        index is None or index.get(name) == filename
+                    ):
+                        sl = handle.get_slice(name)
+                        shapes[name] = tuple(sl.get_shape())
+                        dt = sl.get_dtype()
+                        if dt not in dtype_map:
+                            raise ValueError(
+                                f"Unsupported RL checkpoint dtype {dt!r} for {name}"
+                            )
+                        dtypes[name] = dtype_map[dt]
+        if set(shapes) != required:
+            missing = sorted(required - set(shapes))
+            raise ValueError(
+                f"checkpoint HF shape manifest is incomplete for required mutable weights: missing={missing[:8]}"
+            )
+        return shapes, dtypes
+
+    def rl_begin(
+        self,
+        max_buffer_bytes: int,
+        expected_source_names: Sequence[str] | None = None,
+    ) -> None:
+        """Called only by the native RL control RPC after engine quiescence."""
+        from rtp_llm.model_loader.rl_weight_update import RlWeightUpdate
+
+        if self._rl_update is not None:
+            raise RuntimeError("another RL weight transaction is active")
+        self._validate_rl_model_contract()
+        if max_buffer_bytes <= 0:
+            raise ValueError("max_buffer_bytes must be positive")
+        if self._rl_source_shapes is None or self._rl_source_dtypes is None:
+            self._rl_source_shapes, self._rl_source_dtypes = (
+                self._load_rl_source_manifest()
+            )
+        frozen_qsa_source_names = frozenset()
+        if expected_source_names is not None:
+            required_set = set(self._rl_source_shapes)
+            expected_set = set(expected_source_names)
+            frozen_qsa_source_names = (
+                self._weights_loader.validate_rl_frozen_qsa_source_names(
+                    required_set, expected_source_names
+                )
+            )
+            active_set = required_set - set(frozen_qsa_source_names)
+            if expected_set != active_set:
+                missing = sorted(active_set - expected_set)
+                extra = sorted(expected_set - active_set)
+                raise ValueError(
+                    f"BEGIN_UPDATE expected_source_names does not match native mutable manifest: "
+                    f"missing={len(missing)} ({missing[:5]}), extra={len(extra)} ({extra[:5]})"
+                )
+        source_shapes = {
+            name: shape
+            for name, shape in self._rl_source_shapes.items()
+            if name not in frozen_qsa_source_names
+        }
+        source_dtypes = {
+            name: dtype
+            for name, dtype in self._rl_source_dtypes.items()
+            if name not in frozen_qsa_source_names
+        }
+        self._rl_update = RlWeightUpdate(
+            self._weights_loader,
+            self._weights,
+            self._device,
+            source_shapes,
+            max_buffer_bytes,
+            borrow_singleton_sources=os.environ.get(
+                "RTP_RL_BORROW_SINGLETON_HF_SOURCES", "1"
+            )
+            != "0",
+            source_dtypes=source_dtypes,
+            frozen_qsa_source_names=frozen_qsa_source_names,
+        )
+
+    def rl_push(self, name: str, metadata: bytes, timeout: float) -> None:
+        from rtp_llm.utils.cuda_ipc import CudaIpcV2
+
+        if self._rl_update is None:
+            raise RuntimeError("no active RL weight transaction")
+        tensor = CudaIpcV2.import_tensor(metadata)
+        self._rl_update.push(name, tensor, timeout=timeout)
+
+    def rl_finish(self, timeout: float) -> dict:
+        if self._rl_update is None:
+            raise RuntimeError("no active RL weight transaction")
+        try:
+            return self._rl_update.finish(timeout=timeout)
+        finally:
+            self._rl_update = None
 
     def extract_layer_number(self, s: str) -> int | None:
         """

@@ -506,6 +506,11 @@ struct RuntimeConfig {
 
     std::string specify_gpu_arch = "";
 
+    // RL rollout mode configuration (bound via server_args CLI/env pairs).
+    bool        rl_mode         = false;
+    std::string rl_run_id       = "";
+    std::string rl_manifest_dir = "";
+
     std::string to_string() const;
 };
 

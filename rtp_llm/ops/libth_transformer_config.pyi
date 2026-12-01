@@ -1584,6 +1584,9 @@ class RuntimeConfig:
     model_name: str
     reserve_runtime_mem_mb: int
     specify_gpu_arch: str
+    rl_mode: bool
+    rl_run_id: str
+    rl_manifest_dir: str
     use_batch_decode_scheduler: bool
     warm_up: bool
     warm_up_with_loss: bool

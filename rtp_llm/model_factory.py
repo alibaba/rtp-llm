@@ -117,6 +117,7 @@ class ModelFactory:
             loader_recycle_handles=engine_config.load_config.loader_recycle_handles,
             moe_pure_tp_preshard=engine_config.load_config.moe_pure_tp_preshard,
             resident_weights_config=engine_config.load_config.resident_weights_config,
+            runtime_config=engine_config.runtime_config,
         )
         return model
 

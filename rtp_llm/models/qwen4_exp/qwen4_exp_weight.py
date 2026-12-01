@@ -272,6 +272,17 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
         ):
             self._align_size = 0
 
+    def validate_rl_bf16_refit(self) -> None:
+        if (
+            getattr(self.model_config, "_qwen4_full_fp8_nvfp4", False)
+            or getattr(self.model_config, "_qwen4_nvfp4_source", False)
+            or getattr(self.model_config, "_qwen4_mxfp4_source", False)
+            or getattr(self.model_config, "_qwen4_fp8_source", False)
+        ):
+            raise ValueError(
+                "RL in-place BF16 update rejects quantized / FP8 / MXFP4 / NVFP4 Qwen4 runtime weights"
+            )
+
     def _create_moe_expert_weights(self, moe_config):
         if not getattr(self.model_config, "_qwen4_mxfp4_source", False):
             return super()._create_moe_expert_weights(moe_config)
