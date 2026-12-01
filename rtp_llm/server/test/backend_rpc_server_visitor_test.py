@@ -47,6 +47,9 @@ class _FakeGenerateConfig:
         self.return_hidden_states = return_hidden_states
         self.return_all_hidden_states = return_all_hidden_states
 
+    def normalize_bounds(self, *, max_seq_len=None, prompt_len=0):
+        return None
+
     def validate(self):
         return None
 

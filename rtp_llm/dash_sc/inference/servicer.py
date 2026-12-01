@@ -46,12 +46,12 @@ from rtp_llm.config.generate_config import (
     ThinkingMode,
     thinking_mode_from_value,
 )
+from rtp_llm.config.generate_config_normalizer import GenerateConfigNormalizer
 from rtp_llm.config.response_format import normalize_think_tag
 from rtp_llm.config.response_format_compiler import (
     ReasoningFormat,
     restore_final_constraint,
 )
-from rtp_llm.config.thinking_mode import INT32_MAX
 from rtp_llm.dash_sc.access_log import emit_access_log, emit_query_log
 from rtp_llm.dash_sc.access_record import (
     GrpcAccessRecord,
@@ -86,6 +86,7 @@ from rtp_llm.dash_sc.codec import (
     parse_multimodal_parts_from_request,
     parse_v41_image_request,
     prepend_to_generated_ids_tensor,
+    resolve_prompt_and_cached_tokens,
 )
 from rtp_llm.dash_sc.grpc_metrics import (
     report_arrival_priority,
@@ -548,12 +549,36 @@ def _matched_echo_prefix_ids(
     return []
 
 
+def _prompt_has_unclosed_think_bos(
+    input_ids_list: list[int],
+    begin_think_tokens: list[int],
+    end_think_tokens: list[int],
+    close_token_id: Optional[int] = None,
+    turn_eos_token_id: Optional[int] = None,
+) -> bool:
+    if not input_ids_list or not begin_think_tokens:
+        return False
+    tail, start = list(input_ids_list[-32:]), 0
+    for marker in (
+        [turn_eos_token_id] if turn_eos_token_id is not None else (),
+        end_think_tokens,
+        [close_token_id] if close_token_id is not None else (),
+    ):
+        for idx in range(len(tail) - len(marker), start - 1, -1) if marker else ():
+            if tail[idx : idx + len(marker)] == marker:
+                start = idx + len(marker)
+                break
+    active, b = tail[start:], len(begin_think_tokens)
+    return (b <= len(active) and any(active[i : i + b] == begin_think_tokens for i in range(len(active) - b + 1))) or (b > 1 and begin_think_tokens[0] in active)
+
+
 def _dash_sc_reasoning_format(
     generate_env_config: GenerateEnvConfig,
     *,
     prompt_end_with_think: bool,
     think_runtime: Optional[_ThinkRuntime] = None,
-    tokenizer: BaseTokenizer | None = None,
+    tokenizer: Any = None,
+    begin_token_ids: tuple[int, ...] = (),
 ) -> ReasoningFormat:
     """Build the Dash-SC-local reasoning grammar envelope.
 
@@ -575,6 +600,7 @@ def _dash_sc_reasoning_format(
         )
     )
     tag_begin = ""
+    resolved_begin_tokens: tuple[int, ...] = ()
     if not prompt_end_with_think:
         tag_begin = _decode_env_tag(generate_env_config.think_start_tag)
         if not tag_begin:
@@ -583,11 +609,13 @@ def _dash_sc_reasoning_format(
                 "think_start_tag is required when thinking is enabled and "
                 "input_ids do not end with the think begin tokens",
             )
+        resolved_begin_tokens = tuple(begin_token_ids)
     return ReasoningFormat(
         tag_begin=tag_begin,
         tag_end=base_format.tag_end,
         suffix=base_format.suffix,
         no_think_excludes=base_format.no_think_excludes,
+        begin_token_ids=resolved_begin_tokens,
     )
 
 
@@ -981,8 +1009,7 @@ def _apply_dash_sc_controls_to_generate_config(
     if request_max_think is None:
         request_max_think = request_controls.max_new_think_tokens
     if request_max_think is not None:
-        max_think = int(request_max_think)
-        generate_config.max_thinking_tokens = INT32_MAX if max_think < 0 else max_think
+        generate_config.max_thinking_tokens = GenerateConfigNormalizer.normalize_thinking_budget(int(request_max_think))
     if request_max_think == 0 or request_controls.enable_thinking is False:
         thinking_mode = ThinkingMode.DISABLED
     elif request_controls.enable_thinking is True or request_max_think is not None:
@@ -1147,6 +1174,10 @@ async def iter_real_model_stream_infer(
                 v41_inputs.token_ids, dtype=torch.int32, device="cpu"
             )
             image_tokens = sum(image.length for image in v41_inputs.images)
+        try:
+            GenerateConfigNormalizer.validate_top_logprobs(sampling.top_logprobs, logprobs_enabled=sampling.logprobs, require_logprobs_enabled=False)
+        except ValueError as e:
+            raise FtRuntimeException(ExceptionType.ERROR_INPUT_FORMAT_ERROR, str(e)) from e
         generate_config = sampling.to_generate_config(request_controls=request_controls)
         generate_config.trace_id = trace_str
         default_thinking_mode = (
@@ -1161,9 +1192,7 @@ async def iter_real_model_stream_infer(
             else None
         )
         if env_budget is not None:
-            generate_config.max_thinking_tokens = (
-                INT32_MAX if int(env_budget) < 0 else int(env_budget)
-            )
+            generate_config.max_thinking_tokens = GenerateConfigNormalizer.normalize_thinking_budget(int(env_budget))
         _apply_dash_sc_controls_to_generate_config(
             generate_config,
             sampling,
@@ -1175,7 +1204,28 @@ async def iter_real_model_stream_infer(
         matched_think_bos_ids = matched_echo_ids or _matched_echo_prefix_ids(
             input_ids_list, begin_think_tokens
         )
-        if configured_thinking_mode == ThinkingMode.ADAPTIVE and matched_think_bos_ids:
+        unclosed_think_bos = not matched_think_bos_ids and _prompt_has_unclosed_think_bos(
+            input_ids_list, begin_think_tokens, list(runtime.eos_tokens), close_token_id=runtime.close_token_id, turn_eos_token_id=runtime.eos_token_id
+        )
+        engine_input_ids_list, engine_prompt_length, appended_prefix_len = input_ids_list, prompt_length, 0
+        if (
+            echo_prefix_ids and configured_thinking_mode == ThinkingMode.ENABLED and not matched_think_bos_ids and not unclosed_think_bos
+            and (max_seq_len is None or max_seq_len <= 0 or prompt_length + len(echo_prefix_ids) < max_seq_len)
+        ):
+            appended_prefix = list(echo_prefix_ids)
+            appended_prefix_len = len(appended_prefix)
+            if v41_inputs is not None:
+                from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import TEXT
+                v41_inputs = replace(v41_inputs, token_ids=tuple(v41_inputs.token_ids) + tuple(appended_prefix), token_types=v41_inputs.token_types + (TEXT,) * appended_prefix_len)
+                input_ids_tensor = torch.tensor(v41_inputs.token_ids, dtype=torch.int32, device="cpu")
+            else:
+                engine_input_ids_list = list(input_ids_list) + appended_prefix
+                if input_ids_tensor is not None:
+                    input_ids_tensor = torch.cat([input_ids_tensor, torch.tensor(appended_prefix, dtype=input_ids_tensor.dtype, device=input_ids_tensor.device)])
+            engine_prompt_length = prompt_length + appended_prefix_len
+            matched_echo_ids = matched_think_bos_ids = appended_prefix
+            should_echo = True
+        if configured_thinking_mode == ThinkingMode.ADAPTIVE and (matched_think_bos_ids or unclosed_think_bos):
             generate_config.thinking_mode = ThinkingMode.ENABLED
             generate_config.in_think_mode = True
             configured_thinking_mode = ThinkingMode.ENABLED
@@ -1189,10 +1239,8 @@ async def iter_real_model_stream_infer(
             ThinkingMode.ADAPTIVE,
         ):
             reasoning_format = _dash_sc_reasoning_format(
-                generate_env_config,
-                prompt_end_with_think=bool(matched_think_bos_ids),
-                think_runtime=runtime,
-                tokenizer=tokenizer,
+                generate_env_config, prompt_end_with_think=bool(matched_think_bos_ids or unclosed_think_bos),
+                think_runtime=runtime, tokenizer=tokenizer, begin_token_ids=tuple(echo_prefix_ids or ()),
             )
         if extra_stop_word_ids:
             existing = generate_config.stop_words_list
@@ -1209,6 +1257,9 @@ async def iter_real_model_stream_infer(
                 # any future engine-side mutation request-local; inner lists are
                 # shared (snapshot is read-only by contract).
                 generate_config.stop_words_list = list(extra_stop_word_ids)
+        GenerateConfigNormalizer.normalize(
+            generate_config, max_seq_len=max_seq_len, prompt_len=engine_prompt_length, explicit_top_k=sampling.explicit_top_k
+        )
         if generate_env_config is None:
             final_constraint = generate_config.finalize_response_format()
         else:
@@ -1244,7 +1295,7 @@ async def iter_real_model_stream_infer(
         generate_think_token_num: Optional[int] = None
         generate_input = _make_generate_input(
             request_id=rtp_llm_request_id,
-            input_ids_list=input_ids_list,
+            input_ids_list=engine_input_ids_list,
             generate_config=generate_config,
             invocation_metadata=invocation_metadata,
             request_headers=request_controls.request_headers,
@@ -1280,7 +1331,9 @@ async def iter_real_model_stream_infer(
             eos_token_id=eos_id,
             max_token_id=max_id,
             prompt_token_fallback=prompt_length,
+            prompt_token_offset=appended_prefix_len,
             image_tokens=image_tokens,
+            top_logprobs=sampling.top_logprobs,
         )
         chunk_idx = 0
         phase2_needed = False
@@ -1312,11 +1365,8 @@ async def iter_real_model_stream_infer(
                     go,
                     phase="phase1",
                 )
-            prompt_token_num = (
-                int(aux_info.input_len) if aux_info is not None else prompt_length
-            )
-            prompt_cached_token_num = (
-                int(aux_info.reuse_len) if aux_info is not None else 0
+            prompt_token_num, prompt_cached_token_num = resolve_prompt_and_cached_tokens(
+                aux_info, prompt_length, appended_prefix_len
             )
             if access_agg is not None:
                 access_agg.record_aux_info(aux_info)
@@ -1422,6 +1472,7 @@ async def iter_real_model_stream_infer(
                         ),
                         stream_finished=not will_do_phase2,
                         token_ids=list(runtime.eos_tokens),
+                        emit_logprobs=False,
                     )
                     eos_finished = not will_do_phase2
                     eos_finish_reason = (
@@ -1577,6 +1628,7 @@ async def iter_real_model_stream_infer(
                     token_types=v41_inputs.token_types[:prefix_length]
                     + (TEXT,) * len(runtime.empty_tokens),
                 )
+            GenerateConfigNormalizer.clamp_max_new_tokens(phase2_config, max_seq_len=max_seq_len, prompt_len=len(phase2_input_ids))
             phase2_request_id = (
                 phase2_request_id_factory()
                 if phase2_request_id_factory is not None
@@ -1619,6 +1671,7 @@ async def iter_real_model_stream_infer(
                 eos_token_id=eos_id,
                 max_token_id=max_id,
                 image_tokens=image_tokens,
+                top_logprobs=sampling.top_logprobs,
             )
             phase2_cumulative_sent_ids: list[int] = []
 

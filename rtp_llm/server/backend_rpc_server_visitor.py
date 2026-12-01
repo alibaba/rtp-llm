@@ -85,6 +85,8 @@ _TERMINAL_ROUTE_EXCEPTION_TYPES = frozenset(
 
 
 class BackendRPCServerVisitor:
+    max_seq_len: Optional[int] = None
+
     def __init__(
         self,
         max_seq_len: int,  # max_seq_len_ from ModelConfig
@@ -1104,6 +1106,16 @@ class BackendRPCServerVisitor:
                 f"request length is {input.prompt_length}, max_new_tokens is {max_new_tokens}",
             )
 
+    def _normalize_request_bounds(self, input: GenerateInput) -> None:
+        try:
+            prompt_len = input.prompt_length
+        except AttributeError:
+            prompt_len = 0
+        input.generate_config.normalize_bounds(
+            max_seq_len=self.max_seq_len,
+            prompt_len=prompt_len,
+        )
+
     @torch.inference_mode()
     async def enqueue(
         self, input: GenerateInput
@@ -1131,6 +1143,7 @@ class BackendRPCServerVisitor:
 
         try:
             self.fill_request_info(input)
+            self._normalize_request_bounds(input)
             input.generate_config.validate()
             self._validate_input(input)
             self.check_sp_supported(input)
@@ -1281,6 +1294,7 @@ class BackendRPCServerVisitor:
             return []
         for input in inputs:
             self.fill_request_info(input)
+            self._normalize_request_bounds(input)
             input.generate_config.validate()
             self._validate_input(input)
             self.check_sp_supported(input)

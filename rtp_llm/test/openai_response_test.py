@@ -702,6 +702,20 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
         ]
         return config, merge_stream_responses(chunks).choices[0].delta
 
+    async def test_extract_generation_config_clamps_max_new_tokens_to_max_seq_len(self):
+        _, renderer, endpoint = self._create_base_thinking_endpoint("disabled")
+        endpoint.max_seq_len = 32768
+        msgs = [ChatMessage(role=RoleEnum.user, content="hello")]
+        for kw, expected in (
+            ({"max_completion_tokens": 131072}, 32668),
+            ({"max_tokens": 99999999}, 32668),
+            ({"max_completion_tokens": 1024}, 1024),
+        ):
+            cfg = endpoint._extract_generation_config(
+                ChatCompletionRequest(messages=msgs, **kw), input_ids=[1] * 100, renderer=renderer
+            )
+            self.assertEqual(cfg.max_new_tokens, expected)
+
     async def test_adaptive_thinking_splits_reasoning_and_content(self):
         tokenizer, renderer = self._create_adaptive_qwen_renderer()
         start_ids = tokenizer.encode("<think>", add_special_tokens=False)

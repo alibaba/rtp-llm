@@ -83,6 +83,11 @@ class CompileExceptionReplyTest(unittest.TestCase):
             "structural tag syntax error at byte 4",
             "grammar parser error at byte 4",
             "regex lexer error at byte 4",
+            "[12:34:56] /project/cpp/json_schema_converter.cc:4944: enum array must not be empty",
+            "invalid schema: unsupported construct",
+            "unsupported schema feature",
+            "enum array must not be empty",
+            "properties must not be empty",
         )
         for message in messages:
             with self.subTest(message=message):

@@ -9,7 +9,15 @@ from pydantic import ValidationError
 from transformers import AutoTokenizer
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.config.generate_config import ThinkingMode, thinking_mode_from_value
+from rtp_llm.config.generate_config import (
+    ReturnAllProbsMode,
+    ThinkingMode,
+    thinking_mode_from_value,
+)
+from rtp_llm.config.generate_config_normalizer import (
+    INT64_MAX,
+    GenerateConfigNormalizer,
+)
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.py_config_modules import (
     GenerateEnvConfig,
@@ -2006,6 +2014,14 @@ class ResponseFormatProjectionTest(TestCase):
             ),
         )
 
+    def test_reasoning_begin_token_ids_emits_token_sequence(self):
+        fmt = ReasoningFormat(
+            tag_begin="<think>\n", tag_end={"type": "token", "token": 248069},
+            suffix="\n\n", begin_token_ids=(248068, 198),
+        )
+        elems = fmt.prefix_format(10)["elements"]
+        self.assertEqual((elems[0], elems[1], elems[2]["begin"]), ({"type": "token", "token": 248068}, {"type": "token", "token": 198}, ""))
+
     def test_reasoning_without_grammar_wraps_any_text_structural_tag(self):
         cfg = GenerateConfig(response_format={"type": "text"})
         reasoning_format = self._enable_thinking(cfg)
@@ -2233,6 +2249,34 @@ class RawUpdateAndGrammarConflictTest(TestCase):
             {"format": {"type": "regex", "pattern": "a"}},
         )
         self.assertEqual(remain, {"stranger": 1})
+
+    def test_generate_config_normalizer_shared_primitives_and_limits(self):
+        for fn, bad in (
+            (lambda v: GenerateConfigNormalizer.validate_float_field("temperature", v), float("nan")),
+            (lambda v: GenerateConfigNormalizer.validate_float_field("temperature", v), True),
+            (lambda v: GenerateConfigNormalizer.validate_float_field("top_p", v), 1.1),
+            (lambda v: GenerateConfigNormalizer.validate_float_field("repetition_penalty", v), 0.0),
+            (lambda v: GenerateConfigNormalizer.validate_int_field("top_k", v), -1),
+            (lambda v: GenerateConfigNormalizer.validate_int_field("random_seed", v), INT64_MAX + 1),
+            (GenerateConfigNormalizer.validate_prompt_logprobs, 0),
+            (GenerateConfigNormalizer.validate_stop_token_id, INT32_MAX + 1),
+        ):
+            with self.assertRaises(ValueError):
+                fn(bad)
+        self.assertEqual(GenerateConfigNormalizer.validate_top_logprobs(3, require_logprobs_enabled=False), 3)
+        with self.assertRaises(ValueError):
+            GenerateConfigNormalizer.validate_top_logprobs(3, logprobs_enabled=False, require_logprobs_enabled=True)
+        self.assertEqual(GenerateConfigNormalizer.normalize_thinking_budget(-1), INT32_MAX)
+        cfg = GenerateConfig(top_k=[5, INT32_MAX + 10], max_new_tokens=INT32_MAX + 10, temperature=0.0)
+        GenerateConfigNormalizer.normalize(cfg, max_seq_len=256, prompt_len=100, explicit_top_k=True)
+        self.assertEqual((cfg.top_k, cfg.max_new_tokens, cfg.do_sample), ([5, INT32_MAX], 156, False))
+        ap = GenerateConfig(temperature=0.0, return_all_probs=ReturnAllProbsMode.ORIGINAL)
+        GenerateConfigNormalizer.normalize(ap)
+        self.assertTrue(ap.do_sample and ap.top_k == 0)
+        for bad_cfg in (GenerateConfig(temperature=[0.5, 2.5]), GenerateConfig(stop_words_list=[[INT32_MAX + 1]]), GenerateConfig(max_thinking_tokens=INT32_MAX + 1)):
+            with self.assertRaises(FtRuntimeException) as err:
+                bad_cfg.validate()
+            self.assertEqual(err.exception.exception_type, ExceptionType.ERROR_INPUT_FORMAT_ERROR)
 
 
 if __name__ == "__main__":

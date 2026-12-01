@@ -17,6 +17,10 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
     # as ordinary text, so they must not become generation stop sequences.
     _LEGACY_EXTRA_STOP_WORD_IDS = ((37763, 367, 25), (151643,))
 
+    # Rendering and tokenization use only request-local state; offload to worker threads
+    # so large chat prompts do not stall the FastAPI/uvicorn asyncio loop.
+    render_chat_in_thread = True
+
     def __init__(
         self,
         tokenizer: BaseTokenizer,
@@ -68,6 +72,9 @@ class Qwen35Renderer(Qwen3CoderRenderer, Qwen2VLRenderer):
             request.extra_configs.add_vision_id if request.extra_configs else True,
         )
         input_ids = self.tokenizer.encode(prompt_and_mm_input.prompt)
+        request._rendered_prompt_ends_with_think = prompt_and_mm_input.prompt.endswith(
+            self.think_start_tag
+        )
         return RenderedInputs(
             input_ids=input_ids,
             input_urls=prompt_and_mm_input.urls,

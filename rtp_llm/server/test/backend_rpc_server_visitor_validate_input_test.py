@@ -186,6 +186,19 @@ class BackendRPCServerVisitorValidateInputTest(unittest.IsolatedAsyncioTestCase)
             )
         self.assertEqual(ctx.exception.exception_type, ExceptionType.LONG_PROMPT_ERROR)
 
+    async def test_enqueue_clamps_top_k_and_max_new_tokens(self):
+        input = _make_input(
+            prompt_length=10,
+            max_new_tokens=self.visitor.max_seq_len + 50,
+            top_k=10_000_000_000,
+        )
+        stream = await self.visitor.enqueue(input)
+        self.assertEqual([output async for output in stream], [])
+        self.assertEqual(input.generate_config.top_k, 2_147_483_647)
+        self.assertEqual(
+            input.generate_config.max_new_tokens, self.visitor.max_seq_len - 10
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

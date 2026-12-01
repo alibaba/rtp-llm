@@ -137,6 +137,7 @@ class StreamStatus:
     tokenizer = None
     responded_string = ""
     delta_output_string = ""
+    compact_logprobs: bool = False
     has_real_aux_info: bool = True
     matched_stop_sequence: Optional[str] = None
 
@@ -146,6 +147,7 @@ class StreamStatus:
         self.pending_logprob_positions = []
         self.compact_logprobs = False
         self.seen_logprob_positions = set()
+        self.stop_words_list: Optional[List[List[int]]] = None
         self.has_real_aux_info = True
         self._fallback_aux_info: Optional[AuxInfo] = None
         self.reasoning_logprob_text: str = ""
@@ -153,6 +155,8 @@ class StreamStatus:
         self.reasoning_logprob_context_ids: List[int] = []
         self.reasoning_logprob_stopped: bool = False
         self.matched_stop_sequence: Optional[str] = None
+        self.pending_token_probs: List[Tuple[int, torch.Tensor]] = []
+        self.emitted_logprobs_count = 0
 
     def update_output(
         self,
@@ -163,6 +167,14 @@ class StreamStatus:
         self.index += 1
         self.output = output
         delta_output_ids = output.output_ids.cpu().flatten().tolist()
+        has_compact = output.logprobs_count is not None or output.logprobs_offset is not None
+        if self.request.logprobs and not has_compact and not self.compact_logprobs:
+            if output.all_probs is None:
+                raise ValueError("logprobs require target probabilities")
+            rows = output.all_probs.reshape(-1, output.all_probs.shape[-1])
+            if len(delta_output_ids) != rows.shape[0]:
+                raise ValueError(f"target probability rows must match output tokens: rows={rows.shape[0]}, tokens={len(delta_output_ids)}")
+            self.pending_token_probs.extend(zip(delta_output_ids, rows.unbind(0)))
         self.output_ids_list = copy.deepcopy(self.output_ids_list + delta_output_ids)
         if output.aux_info is None:
             self.has_real_aux_info = False
@@ -176,12 +188,18 @@ class StreamStatus:
             self._fallback_aux_info.output_len = len(self.output_ids_list)
             self._fallback_aux_info.step_output_len = len(delta_output_ids)
             output.aux_info = self._fallback_aux_info
-        self.finish_reason = check_finish_func(
-            self.output_ids_list, self.input_token_length
-        )
-        self.output_ids = remove_stop_word_ids_func(
-            self.output_ids_list, delta_output_ids
-        )
+        stop_kwargs = {} if self.stop_words_list is None else {"stop_words_list": self.stop_words_list}
+        self.finish_reason = check_finish_func(self.output_ids_list, self.input_token_length, **stop_kwargs)
+        self.output_ids = remove_stop_word_ids_func(self.output_ids_list, delta_output_ids, **stop_kwargs)
+        if not has_compact and not self.compact_logprobs and self.finish_reason is None and not output.finished:
+            pending = 0
+            for stop_ids in self.stop_words_list or ():
+                for length in range(min(len(stop_ids) - 1, len(self.output_ids)), pending, -1):
+                    if self.output_ids[-length:] == stop_ids[:length]:
+                        pending = length
+                        break
+            if pending:
+                self.output_ids = self.output_ids[:-pending]
 
     def update_result(self):
         self.last_token_length = len(self.output_ids) - len(self.last_output_ids)
@@ -317,6 +335,14 @@ class OutputDelta:
     extra_outputs: Optional[ChatCompletionExtraOutputs] = None
     output_ids: List[int] = field(default_factory=list)
     think_tokens: Optional[int] = None
+
+    def logprobs_list(self) -> Optional[List[ChatCompletionTokenLogprob]]:
+        if self.logprobs is None:
+            return None
+        try:
+            return self.logprobs.to_logprob_list()
+        except AttributeError:
+            return self.logprobs
 
 
 @dataclass
@@ -534,7 +560,7 @@ class CustomChatRenderer:
     ) -> AsyncGenerator[StreamResponseObject, None]:
 
         token_type_ids = []
-        input_id_tensor = torch.Tensor(input_ids).int().unsqueeze(0)
+        input_id_tensor = torch.tensor(input_ids, dtype=torch.int32).unsqueeze(0)
         # Ask the backend for private counter progress frames while preserving the
         # public is_streaming flag, retry behavior, and renderer semantics.
         backend_generate_config = _make_frontend_metric_generate_config(
@@ -1016,45 +1042,27 @@ class CustomChatRenderer:
             return None
         if status.compact_logprobs:
             return self._take_compact_logprobs(status)
-        prob_return_num = status.request.top_logprobs or 1
-        all_probs = output.all_probs
-        output_id = output.output_ids
-        if output_id == None:
-            return None
-        selected_id = output_id[-1].item()
-        if all_probs == None:
-            raise Exception(
-                "all_probs is None when logprobs is true. There should be a internal bug."
-            )
-        all_probs = all_probs.squeeze()
-        non_zero_size = all_probs.nonzero().shape[0]
-        prob_return_num = min(prob_return_num, non_zero_size)
-        # 使用 topk 提高计算效率，只计算需要的前 k 个值
-        probs, tokens = all_probs.topk(
-            prob_return_num, dim=-1, largest=True, sorted=True
-        )
-        log_values = probs.log()
+        count = len(status.output_ids) - status.emitted_logprobs_count
+        drained = self._drain_token_probabilities(status, count)
+        if output.all_probs is not None and output.all_probs.dim() == 1 and count == 1 and not status.pending_token_probs:
+            return drained[0] if drained else None
+        return drained
 
-        selected_token = self.tokenizer.decode([selected_id])
-        chat_logprob = ChatCompletionTokenLogprob(
-            token=selected_token,
-            bytes=list(selected_token.encode("utf-8", errors="replace")),
-            logprob=all_probs[output_id].log().item(),
-            top_logprobs=[],
-        )
-        for i in range(prob_return_num):
-            token = self.tokenizer.decode(tokens[i].item())
-            chat_logprob.top_logprobs.append(
-                TopLogprob(
-                    token=token,
-                    logprob=log_values[i].item(),
-                    bytes=list(token.encode("utf-8", errors="replace")),
-                )
-            )
-
-        logging.debug("chat_logprob: %s", chat_logprob.model_dump_json(indent=4))
-
-        return chat_logprob
+    def _drain_token_probabilities(self, status: StreamStatus, count: int) -> List[ChatCompletionTokenLogprob]:
+        if count < 0 or count > len(status.pending_token_probs):
+            raise ValueError("target probabilities do not cover emitted tokens")
+        token_probs = status.pending_token_probs[:count]
+        del status.pending_token_probs[:count]
+        status.emitted_logprobs_count += count
+        result, req_top = [], (1 if status.request.top_logprobs is None else status.request.top_logprobs)
+        for tid, probs in token_probs:
+            if tid < 0 or tid >= probs.numel():
+                raise ValueError("output token is outside target vocabulary")
+            tok = self.tokenizer.decode([tid])
+            tp, tids = probs.topk(min(req_top, int(probs.count_nonzero())))
+            top = [TopLogprob(token=(s := self.tokenizer.decode([int(i)])), logprob=p.log().item(), bytes=list(s.encode("utf-8", errors="replace"))) for p, i in zip(tp, tids)]
+            result.append(ChatCompletionTokenLogprob(token=tok, bytes=list(tok.encode("utf-8", errors="replace")), logprob=probs[tid].log().item(), top_logprobs=top))
+        return result
 
     async def _generate_extra_outputs(
         self, output: GenerateOutput, generate_config: GenerateConfig
@@ -1208,6 +1216,14 @@ class CustomChatRenderer:
             status, output.output_ids, self._compact_payload(output)
         )
 
+    def _rewind_output_ids_to_visible(
+        self, status: StreamStatus, prefix_ids: List[int], begin: int, visible_length: int
+    ) -> None:
+        end = len(status.output_ids)
+        while end > begin and len(self.tokenizer.decode(prefix_ids + status.output_ids[begin:end])) > visible_length:
+            end -= 1
+        status.output_ids = status.output_ids[:end]
+
     async def _update_single_status(
         self,
         status: StreamStatus,
@@ -1247,6 +1263,12 @@ class CustomChatRenderer:
             self._trim_compact_logprobs(status, status.delta_output_string)
         if should_buffer:
             return await self._create_empty_delta(output.aux_info)
+
+        visible_length = len(decoded_prev_token) + len(status.delta_output_string)
+        if visible_length < len(decoded_string):
+            self._rewind_output_ids_to_visible(
+                status, status.prev_token_id, len(status.last_output_ids), visible_length
+            )
 
         # Build delta output
         if len(status.delta_output_string) > 0:
@@ -1670,6 +1692,22 @@ class CustomChatRenderer:
         # 留出方法给子类重写, 避免重复的think处理
         return self.in_think_mode(request)
 
+    def _resolve_stream_stop_word_ids(self, generate_config: GenerateConfig) -> Optional[List[List[int]]]:
+        """Keep leading-space stop variants on engine only so string matching preserves the space."""
+        ids, strs = generate_config.stop_words_list, generate_config.stop_words_str
+        if not ids or not strs:
+            return ids
+        stop_set, out = set(strs), []
+        for seq in ids:
+            try:
+                dec = self.tokenizer.decode(seq)
+                if dec not in stop_set and dec.startswith(" ") and dec[1:] in stop_set:
+                    continue
+            except Exception:
+                pass
+            out.append(seq)
+        return out
+
     async def render_response_stream(
         self,
         output_generator: AsyncGenerator[GenerateOutputs, None],
@@ -1688,6 +1726,9 @@ class CustomChatRenderer:
         )
         nums_output = last_num_beams if last_num_beams != 1 else nums_output
         status_list = await self._create_status_list(nums_output, request)
+        stream_stop_words_list = self._resolve_stream_stop_word_ids(generate_config)
+        for status in status_list:
+            status.stop_words_list = stream_stop_words_list
         index = 0
         resolved_thinking_mode = generate_config.thinking_mode
         if resolved_thinking_mode == ThinkingMode.ADAPTIVE:
@@ -1782,7 +1823,7 @@ class CustomChatRenderer:
     ) -> Optional[ChatCompletionTokenLogprob]:
         if not status.request.logprobs:
             return None
-        prob_return_num = status.request.top_logprobs or 1
+        prob_return_num = 1 if status.request.top_logprobs is None else status.request.top_logprobs
         all_probs = all_probs
         output_id = output_ids
         if output_id == None:
@@ -1917,7 +1958,7 @@ class CustomChatRenderer:
                     ),
                     logprobs=(
                         ChoiceLogprobs(
-                            content=[item.logprobs] if item.logprobs != None else None,
+                            content=item.logprobs_list(),
                             refusal=None,
                         )
                         if item.logprobs != None
@@ -2310,11 +2351,9 @@ class CustomChatRenderer:
         return chat_response.model_dump_json(exclude_none=True)
 
     def _check_finish_reason(
-        self, token_ids: List[int], input_token_length: int, max_new_tokens: int = -1
+        self, token_ids: List[int], input_token_length: int, max_new_tokens: int = -1, stop_words_list: Optional[List[List[int]]] = None
     ) -> Optional[FinisheReason]:
-        stop_word_ids_list_all = (
-            self.get_all_extra_stop_word_ids_list() + self.stop_words_id_list
-        )
+        stop_word_ids_list_all = self.get_all_extra_stop_word_ids_list() + self.stop_words_id_list if stop_words_list is None else stop_words_list
         if max_new_tokens > 0 and len(token_ids) >= max_new_tokens:
             return FinisheReason.length
         if len(token_ids) + input_token_length >= self.max_seq_len:
@@ -2329,7 +2368,7 @@ class CustomChatRenderer:
         return None
 
     def _remove_stop_word_ids(
-        self, output_ids: List[int], delta_output_ids: List[int]
+        self, output_ids: List[int], delta_output_ids: List[int], stop_words_list: Optional[List[List[int]]] = None
     ) -> List[int]:
         """
         Truncate token sequence at FIRST occurrence of stop word (eos or stop_word_ids).
@@ -2359,9 +2398,7 @@ class CustomChatRenderer:
             String-level truncation is still needed after this (see _process_stop_words)
             because stop words may span multiple tokens or appear mid-token.
         """
-        stop_word_ids_list_all = (
-            self.get_all_extra_stop_word_ids_list() + self.stop_words_id_list
-        )
+        stop_word_ids_list_all = self.get_all_extra_stop_word_ids_list() + self.stop_words_id_list if stop_words_list is None else stop_words_list
 
         # Find earliest position of any stop token (EOS or stop word sequence)
         min_stop_pos = len(output_ids)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from unittest import TestCase, main
 from unittest.mock import patch
 
 import torch
 
+from rtp_llm.config.generate_config import ReturnAllProbsMode
 from rtp_llm.dash_sc import codec
 from rtp_llm.dash_sc.client import build_model_infer_request
 from rtp_llm.dash_sc.codec import (
@@ -329,6 +331,18 @@ class DashScGrpcRequestTest(TestCase):
         self.assertEqual(sp.num_return_sequences, 1)
         self.assertEqual(sp.min_new_tokens, 2)
 
+    def test_logprobs_request_precedence_and_generate_config(self) -> None:
+        req = predict_v2_pb2.ModelInferRequest()
+        req.parameters["ds_header_attributes"].string_param = json.dumps({"parameters": {"logprobs": True, "top_logprobs": 2}})
+        sp = parse_sampling_params(req)
+        self.assertEqual((sp.logprobs, sp.top_logprobs, sp.to_generate_config().return_all_probs), (True, 2, ReturnAllProbsMode.ORIGINAL))
+        req.parameters["logprobs"].bool_param, req.parameters["top_logprobs"].int64_param = False, 3
+        self.assertEqual(parse_sampling_params(req).to_generate_config().return_all_probs, ReturnAllProbsMode.NONE)
+        _add_tensor(req, "logprobs", "BOOL", [1], b"\x01")
+        _add_tensor(req, "top_logprobs", "INT32", [1], struct.pack("<i", 4))
+        sp = parse_sampling_params(req)
+        self.assertEqual((sp.logprobs, sp.top_logprobs), (True, 4))
+
     def test_parse_sampling_response_format_parameters(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
         req.parameters["response_format"].string_param = json.dumps(
@@ -574,6 +588,16 @@ class DashScGrpcRequestTest(TestCase):
                 self.assertEqual(
                     config.structural_tag, {"type": "structural_tag", **tag}
                 )
+
+    def test_to_generate_config_structural_tag_precedence(self) -> None:
+        tag = _tool_call_structural_tag()
+        for fmt, exp_rf, exp_tag in (({"type": "text"}, None, tag), ({"type": "json_object"}, "json_object", None)):
+            req = predict_v2_pb2.ModelInferRequest()
+            req.parameters["response_format"].string_param = json.dumps(fmt)
+            req.parameters["tool_call_structural_tag"].string_param = json.dumps(tag, ensure_ascii=False)
+            cfg = parse_sampling_params(req).to_generate_config()
+            self.assertEqual(cfg.response_format.type if cfg.response_format else None, exp_rf)
+            self.assertEqual(cfg.structural_tag, exp_tag)
 
     def test_parse_sampling_normalizes_dashscope_sequence_structural_tag(self) -> None:
         tag = _dashscope_sequence_tool_call_structural_tag()
@@ -933,6 +957,11 @@ class DashScGrpcRequestTest(TestCase):
         req.parameters["top_k"].CopyFrom(p)
         sp = parse_sampling_params(req)
         self.assertEqual(sp.top_k, 88)
+        self.assertTrue(sp.explicit_top_k)
+        self.assertFalse(parse_sampling_params(predict_v2_pb2.ModelInferRequest()).explicit_top_k)
+        treq = predict_v2_pb2.ModelInferRequest()
+        _add_tensor(treq, "top_k", "INT32", [1], struct.pack("<i", 16))
+        self.assertEqual((parse_sampling_params(treq).top_k, parse_sampling_params(treq).explicit_top_k), (16, True))
 
     def test_parse_sampling_stop_words_list_2d(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
@@ -1443,6 +1472,22 @@ class DashScMultimodalRequestTest(TestCase):
 
 
 class BuildStreamResponseFromGenerateOutputsTest(TestCase):
+    def test_logprobs_frames_finite_and_alignment(self) -> None:
+        sp = parse_sampling_params(build_model_infer_request(request_id="prob", model_name="m", input_ids=[7], sampling=SamplingParams(logprobs=True, top_logprobs=1)))
+        builder = StreamResponseBuilder(dash_sc_request_id="prob", model_name="m", request_log_tag="prob", generate_config=sp.to_generate_config(), top_logprobs=sp.top_logprobs)
+        first = GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([0, 2]), all_probs=torch.tensor([[[0.3, 0.6, 0.1], [0.0, 0.0, 1.0]]]), aux_info=AuxInfo(input_len=1))])
+        rows = json.loads(builder.build(first).infer_response.parameters["logprobs"].string_param)
+        self.assertEqual((len(rows), set(rows[0]), rows[1]), (2, {"0", "1"}, {"2": 0.0}))
+        self.assertNotIn("logprobs", builder.build(first, token_ids=[99], emit_logprobs=False).infer_response.parameters)
+        second = GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([1]), all_probs=torch.tensor([[0.0, 0.8, float("nan")]]), aux_info=AuxInfo(input_len=1))])
+        srows = json.loads(builder.build(second).infer_response.parameters["logprobs"].string_param)
+        self.assertAlmostEqual(srows[0]["1"], math.log(0.8), places=6)
+        with self.assertRaisesRegex(RuntimeError, "cannot be aligned"):
+            builder.build(GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([1, 2]), all_probs=torch.tensor([[0.2, 0.8, 0.0]]), aux_info=AuxInfo(input_len=1))]))
+        infer = predict_v2_pb2.ModelInferResponse()
+        codec._append_logprobs_parameter(infer, GenerateOutput(output_ids=torch.tensor([0, 1]), all_probs=torch.tensor([[0.0, 0.0], [-0.1, float("inf")]])), [0, 1], 1)
+        self.assertTrue(all(math.isfinite(v) for row in json.loads(infer.parameters["logprobs"].string_param) for v in row.values()))
+
     def test_empty_generate_outputs_raises(self) -> None:
         go = GenerateOutputs(generate_outputs=[])
         builder = StreamResponseBuilder(
@@ -1987,6 +2032,13 @@ class PrependToGeneratedIdsTensorTest(TestCase):
             for i in range(len(infer.outputs))
         }
         self.assertEqual(_unpack_int32_le(by_name["generated_ids"]), [7, 8, 9])
+
+    def test_prepend_keeps_logprobs_aligned_with_echoed_tokens(self) -> None:
+        infer = self._build_infer_with_generated_ids([7, 8])
+        scores = [{"7": -0.1}, {"8": -0.2}]
+        infer.parameters["logprobs"].string_param = json.dumps(scores)
+        self.assertTrue(prepend_to_generated_ids_tensor(infer, [1, 2]))
+        self.assertEqual(json.loads(infer.parameters["logprobs"].string_param), [{"1": None}, {"2": None}, *scores])
 
     def test_prepend_to_empty_tensor_noop(self) -> None:
         infer = self._build_infer_with_generated_ids([])

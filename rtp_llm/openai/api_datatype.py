@@ -1,4 +1,3 @@
-import math
 import time
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
@@ -6,13 +5,19 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import (
     BaseModel,
     Field,
+    PrivateAttr,
     StrictInt,
     StrictStr,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
 
 from rtp_llm.config.generate_config import GenerateConfig, ThinkingMode
+from rtp_llm.config.generate_config_normalizer import (
+    INT64_MAX,
+    GenerateConfigNormalizer,
+)
 from rtp_llm.config.grammar_constraint import GRAMMAR_FIELD_NAMES
 from rtp_llm.config.response_format import ResponseFormat, parse_response_format
 from rtp_llm.utils.base_model_datatypes import AuxInfo, CustomOutput
@@ -92,62 +97,11 @@ class AudioURL(BaseModel):
     url: str
 
 
-_INT64_MAX = 9223372036854775807
-
-
 def _validate_cache_control(cache_control: Any) -> None:
     if not isinstance(cache_control, dict) or cache_control.get("type") != "ephemeral":
         raise ValueError(
             "If cache_control is provided, type is required and must be ephemeral"
         )
-
-
-def _reject_bool_field(value: Any, *, type_error_message: str) -> Any:
-    if isinstance(value, bool):
-        raise ValueError(type_error_message)
-    return value
-
-
-def _validate_float_range(
-    value: Optional[float],
-    *,
-    min_value: Optional[float],
-    max_value: Optional[float],
-    min_inclusive: bool,
-    max_inclusive: bool,
-    error_message: str,
-) -> Optional[float]:
-    if value is None:
-        return None
-    if not math.isfinite(value):
-        raise ValueError(error_message)
-    if min_value is not None:
-        if min_inclusive and value < min_value:
-            raise ValueError(error_message)
-        if not min_inclusive and value <= min_value:
-            raise ValueError(error_message)
-    if max_value is not None:
-        if max_inclusive and value > max_value:
-            raise ValueError(error_message)
-        if not max_inclusive and value >= max_value:
-            raise ValueError(error_message)
-    return value
-
-
-def _validate_int_range(
-    value: Optional[int],
-    *,
-    range_error_message: str,
-    min_value: Optional[int] = None,
-    max_value: Optional[int] = None,
-) -> Optional[int]:
-    if value is None:
-        return None
-    if min_value is not None and value < min_value:
-        raise ValueError(range_error_message)
-    if max_value is not None and value > max_value:
-        raise ValueError(range_error_message)
-    return value
 
 
 class ContentPart(BaseModel):
@@ -247,6 +201,8 @@ class ThinkingConfig(BaseModel):
 
 
 class ChatCompletionRequest(BaseModel):
+    _rendered_prompt_ends_with_think: Optional[bool] = PrivateAttr(default=None)
+
     model: Optional[str] = None
     messages: List[ChatMessage]
     functions: Optional[List[GPTFunctionDefinition]] = None
@@ -318,176 +274,26 @@ class ChatCompletionRequest(BaseModel):
     def _parse_response_format(cls, value):
         return parse_response_format(value)
 
-    @field_validator("temperature", mode="before")
+    @field_validator("temperature", "top_p", "presence_penalty", "frequency_penalty", "repetition_penalty", mode="before")
     @classmethod
-    def _reject_temperature_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(
-            value, type_error_message="'temperature' must be Float"
-        )
+    def _reject_float_bools(cls, value: Any, info: ValidationInfo) -> Any:
+        return GenerateConfigNormalizer.reject_bool(value, type_error_message=f"'{info.field_name}' must be Float")
 
-    @field_validator("temperature", mode="after")
+    @field_validator("temperature", "top_p", "presence_penalty", "frequency_penalty", "repetition_penalty", mode="after")
     @classmethod
-    def _validate_temperature(cls, value: Optional[float]) -> Optional[float]:
-        return _validate_float_range(
-            value,
-            min_value=0.0,
-            max_value=2.0,
-            min_inclusive=True,
-            max_inclusive=True,
-            error_message="Temperature should be in [0.0, 2.0]",
-        )
+    def _validate_float_fields(cls, value: Optional[float], info: ValidationInfo) -> Optional[float]:
+        return GenerateConfigNormalizer.validate_float_field(info.field_name, value)
 
-    @field_validator("top_p", mode="before")
+    @field_validator("top_k", "seed", "max_tokens", "max_completion_tokens", "n", mode="before")
     @classmethod
-    def _reject_top_p_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(value, type_error_message="'top_p' must be Float")
+    def _reject_int_bools(cls, value: Any, info: ValidationInfo) -> Any:
+        msg = f"'seed' must be Integer in [0, {INT64_MAX}]" if info.field_name == "seed" else f"'{info.field_name}' must be Integer"
+        return GenerateConfigNormalizer.reject_bool(value, type_error_message=msg)
 
-    @field_validator("top_p", mode="after")
+    @field_validator("top_k", "seed", "max_tokens", "max_completion_tokens", "n", mode="after")
     @classmethod
-    def _validate_top_p(cls, value: Optional[float]) -> Optional[float]:
-        return _validate_float_range(
-            value,
-            min_value=0.0,
-            max_value=1.0,
-            min_inclusive=True,
-            max_inclusive=True,
-            error_message="Range of top_p should be [0.0, 1.0]",
-        )
-
-    @field_validator("presence_penalty", mode="before")
-    @classmethod
-    def _reject_presence_penalty_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(
-            value, type_error_message="'presence_penalty' must be Float"
-        )
-
-    @field_validator("presence_penalty", mode="after")
-    @classmethod
-    def _validate_presence_penalty(cls, value: Optional[float]) -> Optional[float]:
-        return _validate_float_range(
-            value,
-            min_value=-2.0,
-            max_value=2.0,
-            min_inclusive=True,
-            max_inclusive=True,
-            error_message="Range of presence_penalty should be [-2.0, 2.0]",
-        )
-
-    @field_validator("frequency_penalty", mode="before")
-    @classmethod
-    def _reject_frequency_penalty_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(
-            value, type_error_message="'frequency_penalty' must be Float"
-        )
-
-    @field_validator("frequency_penalty", mode="after")
-    @classmethod
-    def _validate_frequency_penalty(cls, value: Optional[float]) -> Optional[float]:
-        return _validate_float_range(
-            value,
-            min_value=-2.0,
-            max_value=2.0,
-            min_inclusive=True,
-            max_inclusive=True,
-            error_message="Range of frequency_penalty should be [-2.0, 2.0]",
-        )
-
-    @field_validator("repetition_penalty", mode="before")
-    @classmethod
-    def _reject_repetition_penalty_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(
-            value, type_error_message="'repetition_penalty' must be Float"
-        )
-
-    @field_validator("repetition_penalty", mode="after")
-    @classmethod
-    def _validate_repetition_penalty(cls, value: Optional[float]) -> Optional[float]:
-        return _validate_float_range(
-            value,
-            min_value=0.0,
-            max_value=None,
-            min_inclusive=False,
-            max_inclusive=False,
-            error_message="Range of repetition_penalty should be (0.0, +inf)",
-        )
-
-    @field_validator("top_k", mode="before")
-    @classmethod
-    def _reject_top_k_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(value, type_error_message="'top_k' must be Integer")
-
-    @field_validator("top_k", mode="after")
-    @classmethod
-    def _validate_top_k(cls, value: Optional[int]) -> Optional[int]:
-        return _validate_int_range(
-            value,
-            range_error_message="Range of top_k should be >= 0",
-            min_value=0,
-        )
-
-    @field_validator("seed", mode="before")
-    @classmethod
-    def _reject_seed_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(
-            value, type_error_message=f"'seed' must be Integer in [0, {_INT64_MAX}]"
-        )
-
-    @field_validator("seed", mode="after")
-    @classmethod
-    def _validate_seed(cls, value: Optional[int]) -> Optional[int]:
-        return _validate_int_range(
-            value,
-            range_error_message=f"'seed' must be Integer in [0, {_INT64_MAX}]",
-            min_value=0,
-            max_value=_INT64_MAX,
-        )
-
-    @field_validator("max_tokens", mode="before")
-    @classmethod
-    def _reject_max_tokens_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(
-            value, type_error_message="'max_tokens' must be Integer"
-        )
-
-    @field_validator("max_tokens", mode="after")
-    @classmethod
-    def _validate_max_tokens(cls, value: Optional[int]) -> Optional[int]:
-        return _validate_int_range(
-            value,
-            range_error_message="Range of max_tokens should be [1, +inf)",
-            min_value=1,
-        )
-
-    @field_validator("max_completion_tokens", mode="before")
-    @classmethod
-    def _reject_max_completion_tokens_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(
-            value, type_error_message="'max_completion_tokens' must be Integer"
-        )
-
-    @field_validator("max_completion_tokens", mode="after")
-    @classmethod
-    def _validate_max_completion_tokens(cls, value: Optional[int]) -> Optional[int]:
-        return _validate_int_range(
-            value,
-            range_error_message="Range of max_completion_tokens should be [1, 131072]",
-            min_value=1,
-            max_value=131072,
-        )
-
-    @field_validator("n", mode="before")
-    @classmethod
-    def _reject_n_bool(cls, value: Any) -> Any:
-        return _reject_bool_field(value, type_error_message="'n' must be Integer")
-
-    @field_validator("n", mode="after")
-    @classmethod
-    def _validate_n(cls, value: Optional[int]) -> Optional[int]:
-        return _validate_int_range(
-            value,
-            range_error_message="Range of n should be >= 1",
-            min_value=1,
-        )
+    def _validate_int_fields(cls, value: Optional[int], info: ValidationInfo) -> Optional[int]:
+        return GenerateConfigNormalizer.validate_int_field(info.field_name, value)
 
     @field_validator("stop", mode="before")
     @classmethod
@@ -501,21 +307,17 @@ class ChatCompletionRequest(BaseModel):
                 continue
             if isinstance(item, bool) or not isinstance(item, int):
                 raise ValueError("stop items must be strings or integers")
-            if item < 0:
-                raise ValueError("stop token id must be >= 0")
+            GenerateConfigNormalizer.validate_stop_token_id(item)
         return value
 
     @model_validator(mode="after")
     def _check_tool_choice(self) -> "ChatCompletionRequest":
         if self.top_logprobs is not None:
-            if isinstance(self.top_logprobs, bool) or not isinstance(
-                self.top_logprobs, int
-            ):
-                raise ValueError("top_logprobs must be an integer between 0 and 20")
-            if not 0 <= self.top_logprobs <= 20:
-                raise ValueError("top_logprobs must be between 0 and 20")
-            if self.logprobs is not True:
-                raise ValueError("top_logprobs requires logprobs=true")
+            GenerateConfigNormalizer.validate_top_logprobs(
+                self.top_logprobs,
+                logprobs_enabled=self.logprobs,
+                require_logprobs_enabled=True,
+            )
         if self.tool_choice == "required" and not self.tools:
             raise ValueError("tool_choice='required' requires non-empty tools")
 
@@ -661,6 +463,10 @@ class ChatCompletionTokenLogprob(BaseModel):
     bytes: Optional[List[int]] = None
     logprob: float
     top_logprobs: List[TopLogprob]
+
+    def to_logprob_list(self) -> List["ChatCompletionTokenLogprob"]:
+        """Return a single-element list for uniform ChoiceLogprobs assembly."""
+        return [self]
 
 
 class ChoiceLogprobs(BaseModel):

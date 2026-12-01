@@ -39,6 +39,7 @@ from rtp_llm.openai.renderers.sglang_helpers.function_call.core_types import (
 )
 from rtp_llm.openai.renderers.sglang_helpers.reasoning_parser import ReasoningParser
 from rtp_llm.openai.renderers.sglang_helpers.token_normalizer import (
+    _MAX_UTF8_WINDOW,
     TokenNormalizer,
     expand_prev_window,
 )
@@ -581,7 +582,7 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
         for delta in deltas[1:]:
             self._merge_output_str(merged, delta)
             if delta.logprobs is not None:
-                merged.logprobs = delta.logprobs
+                merged.logprobs = delta.logprobs if merged.logprobs is None else (merged.logprobs_list() or []) + (delta.logprobs_list() or [])
 
         return merged
 
@@ -759,7 +760,7 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
         # If normalizer didn't yield anything (buffered for \uFFFD resolution),
         # don't update so next iteration has full context for sliding window.
         if normalizer_yielded and new_token_ids:
-            status.last_token_length = len(new_token_ids)
+            status.last_token_length = len(new_token_ids) if is_streaming else min(len(new_token_ids), _MAX_UTF8_WINDOW)
             status.last_output_ids = status.output_ids
             status.last_token_length = expand_prev_window(
                 self.tokenizer, status.last_output_ids, status.last_token_length
@@ -789,6 +790,28 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
         """
         normalizer_yielded = False
 
+        if status.request.logprobs and not status.compact_logprobs and any(stop_words_str):
+            prev = self.tokenizer.decode(status.prev_token_id)
+            dec = self.tokenizer.decode(status.prev_token_id + new_token_ids)
+            terminal = status.finish_reason is not None or bool(output.finished)
+            incomplete = dec.endswith("\ufffd")
+            if incomplete and is_streaming and not terminal:
+                return [], False
+            dec = dec.rstrip("\ufffd") if incomplete else dec
+            pending = status.delta_output_string
+            raw_text = pending + dec[len(prev) :]
+            text, should_buffer = self._process_stop_words(raw_text, stop_words_str, stop_word_slice_list, is_streaming and not terminal, status)
+            if should_buffer:
+                status.delta_output_string = text
+                return [], bool(new_token_ids)
+            if len(text) < len(raw_text) or incomplete:
+                self._rewind_output_ids_to_visible(status, [], 0, len(self.tokenizer.decode(status.last_output_ids)) - len(pending) + len(text))
+            status.delta_output_string = ""
+            if not text:
+                return [], False
+            delta = await self._process_single_token_delta(status, text, output, [], [], is_streaming=is_streaming)
+            return ([delta] if delta is not None else []), True
+
         if is_streaming:
             collected_deltas = []
             for delta_text in normalizer.normalize_tokens(
@@ -809,9 +832,9 @@ class ReasoningToolBaseRenderer(CustomChatRenderer, ABC):
                     break
             return collected_deltas, normalizer_yielded
 
-        # Non-streaming: accumulate all text first, then process once
-        all_text = "".join(
-            normalizer.normalize_tokens(status.prev_token_id, new_token_ids)
+        # Non-streaming: decode all tokens cleanly in O(N) without O(N^2) prefix slicing
+        all_text = normalizer.normalize_tokens_joined(
+            status.prev_token_id, new_token_ids
         )
         if not all_text:
             return [], False

@@ -126,6 +126,37 @@ class TokenNormalizer:
                 yield delta_text
                 yielded_length += len(delta_text)
 
+    def normalize_tokens_joined(
+        self, prev_token_ids: List[int], new_token_ids: List[int]
+    ) -> str:
+        """Return ``"".join(self.normalize_tokens(prev_token_ids, new_token_ids))`` in O(N)."""
+        if not new_token_ids:
+            return ""
+        prev_dec = self.tokenizer.decode(prev_token_ids) if prev_token_ids else ""
+        if not prev_dec.endswith("\uFFFD"):
+            delta = self.tokenizer.decode(prev_token_ids + new_token_ids)[len(prev_dec) :]
+            if "\uFFFD" not in delta:
+                return delta
+        if len(new_token_ids) <= 64:
+            return "".join(self.normalize_tokens(prev_token_ids, new_token_ids))
+        parts, idx, n, cur_prev = [], 0, len(new_token_ids), list(prev_token_ids)
+        while idx < n:
+            end = min(idx + 64, n)
+            if end < n:
+                for la in range(min(_MAX_UTF8_WINDOW, n - end) + 1):
+                    if not self.tokenizer.decode(cur_prev + new_token_ids[idx : end + la]).endswith("\uFFFD"):
+                        end += la
+                        break
+            chunk = new_token_ids[idx:end]
+            cp_dec = self.tokenizer.decode(cur_prev) if cur_prev else ""
+            cd = self.tokenizer.decode(cur_prev + chunk)[len(cp_dec) :] if not cp_dec.endswith("\uFFFD") else "\uFFFD"
+            parts.append(cd if "\uFFFD" not in cd else "".join(self.normalize_tokens(cur_prev, chunk)))
+            idx = end
+            seen = prev_token_ids + new_token_ids[:idx]
+            w = expand_prev_window(self.tokenizer, seen, min(len(seen), _MAX_UTF8_WINDOW))
+            cur_prev = seen[-w:] if w > 0 else []
+        return "".join(parts)
+
     def _calculate_yielded_length(self, prev_token_ids: List[int]) -> int:
         """
         Calculate the decoded offset of text handled in the previous pass.

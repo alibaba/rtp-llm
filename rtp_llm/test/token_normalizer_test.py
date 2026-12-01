@@ -459,6 +459,40 @@ class TestTokenNormalizerMockEdgeCases(unittest.TestCase):
             f"Space should be preserved: expected {repr(expected)}, got {repr(result)}",
         )
 
+    def test_normalize_tokens_joined_matches_streaming_and_is_linear(self):
+        class CountingMockTokenizer(MockTokenizer):
+            def __init__(self):
+                super().__init__()
+                self.token_map.update({8: b"\xF0", 9: b"\x9F", 10: b"\x98", 11: b"\x80", 12: b"\xFF"})
+                self.decode_calls = 0
+
+            def decode(self, token_ids):
+                self.decode_calls += 1
+                return super().decode(token_ids)
+
+        tok = CountingMockTokenizer()
+        norm = TokenNormalizer(tok)
+        long_clean = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] * 182
+        expected_clean = "".join(norm.normalize_tokens([], long_clean))
+        tok.decode_calls = 0
+        self.assertEqual(norm.normalize_tokens_joined([], long_clean), expected_clean)
+        self.assertLessEqual(tok.decode_calls, 2)
+        for prev_ids, new_ids in (
+            ([1], [2, 3, 4, 5, 6]), ([1, 2, 3], [4, 5, 6, 7]),
+            ([], [1] * 63 + [2, 3, 4] + [1] * 20), ([], [1] * 30 + [12] + [1] * 40 + [2, 3, 4, 8, 9]),
+        ):
+            self.assertEqual(norm.normalize_tokens_joined(prev_ids, new_ids), "".join(norm.normalize_tokens(prev_ids, new_ids)))
+        long_bad = [1] * 70 + [12] + [1] * 150
+        tok.decode_calls = 0
+        self.assertEqual(norm.normalize_tokens_joined([], long_bad), "".join(norm.normalize_tokens([], long_bad)))
+        calls_short = tok.decode_calls
+        tok.decode_calls = 0
+        self.assertEqual(norm.normalize_tokens_joined([], long_bad + [1] * 1000), "".join(norm.normalize_tokens([], long_bad)) + "Hello " * 1000)
+        self.assertLess(tok.decode_calls - calls_short, 100)
+
+        from rtp_llm.openai.renderers.qwen35_renderer import Qwen4Renderer, Qwen35Renderer
+        self.assertTrue(Qwen35Renderer.render_chat_in_thread and Qwen4Renderer.render_chat_in_thread)
+
 
 if __name__ == "__main__":
     unittest.main()

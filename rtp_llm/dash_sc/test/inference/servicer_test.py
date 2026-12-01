@@ -23,7 +23,12 @@ from rtp_llm.config.exceptions import (
     ExceptionType,
     FtRuntimeException,
 )
-from rtp_llm.config.generate_config import GenerateConfig, RoleAddr, ThinkingMode
+from rtp_llm.config.generate_config import (
+    GenerateConfig,
+    ReturnAllProbsMode,
+    RoleAddr,
+    ThinkingMode,
+)
 from rtp_llm.dash_sc import grpc_metrics
 from rtp_llm.dash_sc.access_log import DASH_SC_GRPC_ACCESS_LOGGER_NAME
 from rtp_llm.dash_sc.access_record import (
@@ -575,6 +580,27 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             _finish_reason(chunks[0]), DASH_ERROR_BAD_REQUEST.finish_reason
         )
+
+    async def test_invalid_sampling_and_normalization(self) -> None:
+        for bad in (
+            SamplingParams(temperature=float("nan")), SamplingParams(top_p=1.5),
+            SamplingParams(top_k=-1, explicit_top_k=True), SamplingParams(repetition_penalty=0.0),
+            SamplingParams(random_seed=-1), SamplingParams(top_logprobs=21),
+            SamplingParams(stop_words_list=((2_147_483_648,),)),
+        ):
+            v = _FakeVisitor(_FakeAsyncStream([]))
+            chunks = await _drain(iter_real_model_stream_infer(self._minimal_request(), [1], bad, DashScRequestControls(), v, rtp_llm_request_id=1))
+            self.assertEqual((v.enqueue_called, _finish_reason(chunks[0])), (0, DASH_ERROR_BAD_REQUEST.finish_reason))
+        for sp, exp_sample, exp_topk in (
+            (SamplingParams(temperature=0.0, top_k=10_000_000_000, explicit_top_k=True), False, 2_147_483_647),
+            (SamplingParams(temperature=0.0), False, 1),
+            (SamplingParams(temperature=0.0, logprobs=True), True, 0),
+            (SamplingParams(temperature=0.0, repetition_penalty=1.2), True, 1),
+        ):
+            v = _FakeVisitor(_FakeAsyncStream([GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([3]), finished=True, aux_info=AuxInfo(input_len=1))])]))
+            await _drain(iter_real_model_stream_infer(self._minimal_request(), [1], sp, DashScRequestControls(), v, rtp_llm_request_id=1))
+            cfg = v.last_generate_input.generate_config
+            self.assertEqual((cfg.do_sample, cfg.top_k), (exp_sample, exp_topk))
 
     async def test_multimodal_inputs_reach_backend_generate_input(self) -> None:
         req = self._minimal_request()
@@ -1622,6 +1648,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                     output_ids=torch.tensor([10, 11, 1, 99], dtype=torch.int32),
                     finished=False,
                     aux_info=AuxInfo(input_len=4, reuse_len=0),
+                    all_probs=torch.nn.functional.one_hot(torch.tensor([10, 11, 1, 99]), num_classes=100).float(),
                 )
             ]
         )
@@ -1631,6 +1658,7 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                     output_ids=torch.tensor([20, 21, 22], dtype=torch.int32),
                     finished=True,
                     aux_info=AuxInfo(input_len=4, reuse_len=0),
+                    all_probs=torch.nn.functional.one_hot(torch.tensor([20, 21, 22]), num_classes=100).float(),
                 )
             ]
         )
@@ -1667,6 +1695,8 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
                 [7, 8, 128821],
                 SamplingParams(
                     response_format=json.dumps({"type": "json_object"}),
+                    logprobs=True,
+                    top_logprobs=1,
                 ),
                 DashScRequestControls(enable_thinking=True),
                 visitor,
@@ -1697,6 +1727,9 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_gen_ids(chunks[0]), [128821, 10, 11])
         self.assertEqual(_gen_ids(chunks[1]), [128822, 271])
         self.assertEqual(_gen_ids(chunks[2]), [20, 21, 22])
+        self.assertEqual(json.loads(chunks[0].infer_response.parameters["logprobs"].string_param), [{"128821": None}, {"10": 0.0}, {"11": 0.0}])
+        self.assertNotIn("logprobs", chunks[1].infer_response.parameters)
+        self.assertEqual(json.loads(chunks[2].infer_response.parameters["logprobs"].string_param), [{"20": 0.0}, {"21": 0.0}, {"22": 0.0}])
         self.assertEqual(chunks[2].infer_response.id, "trace-real-2")
         # phase-2 trace_id mirrors phase-1 (no -2 suffix) so dashscope log search
         # finds both halves under a single trace.
@@ -1707,6 +1740,8 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(phase2_input_ids, [7, 8, 128821, 271, 128822, 271])
         phase1_config = visitor.generate_inputs[0].generate_config
         phase2_config = visitor.generate_inputs[1].generate_config
+        self.assertEqual(phase1_config.return_all_probs, ReturnAllProbsMode.ORIGINAL)
+        self.assertEqual(phase2_config.return_all_probs, ReturnAllProbsMode.ORIGINAL)
         self.assertIsNone(phase1_config.response_format)
         self.assertIsNotNone(phase1_config.structural_tag)
         self.assertIsNone(phase2_config.response_format)
@@ -1902,6 +1937,16 @@ class IterRealModelStreamInferTest(unittest.IsolatedAsyncioTestCase):
             chunks[1].infer_response.parameters["generate_think_token_num"].int64_param,
             10,
         )
+
+    async def test_phase2_clamps_max_new_tokens_by_max_seq_len(self) -> None:
+        p1 = GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([10, 1]), finished=False, aux_info=AuxInfo(input_len=2))])
+        p2 = GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([20]), finished=True, aux_info=AuxInfo(input_len=4))])
+        v, tok, env = _MultiStreamVisitor([_FakeAsyncStream([p1]), _FakeAsyncStream([p2])]), _dsv4_tokenizer(), _GenerateEnvCfg()
+        sp = SamplingParams(max_new_tokens=99999999, max_new_tokens_from_completion_alias=True)
+        rt = build_think_runtime(tok, env, "deepseek_v4")
+        chunks = await _drain(iter_real_model_stream_infer(self._minimal_request(), [1, 2], sp, DashScRequestControls(enable_thinking=True, max_new_think_tokens=10), v, rtp_llm_request_id=100, tokenizer=tok, generate_env_config=env, think_runtime=rt, phase2_request_id_factory=lambda: 200, max_seq_len=32))
+        self.assertFalse(any(c.error_message for c in chunks))
+        self.assertEqual((v.generate_inputs[0].generate_config.max_new_tokens, v.generate_inputs[1].generate_config.max_new_tokens), (30, 32 - v.generate_inputs[1].token_ids.numel()))
 
     async def test_phase2_completion_alias_budget_zero_does_not_enqueue_phase2(
         self,
@@ -2688,6 +2733,19 @@ class IterRealModelStreamInferEchoTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._gen_ids(chunks[0]), [])
         self.assertEqual(self._gen_ids(chunks[1]), [99, 100, 3, 4])
         self.assertEqual(self._gen_ids(chunks[2]), [5])
+
+    async def test_prefill_appended_echo_prefix_excluded_from_prompt_token_num(self) -> None:
+        prompt_ids, echo_prefix = [7, 8, 9], [128821, 198]
+        req = predict_v2_pb2.ModelInferRequest(id="echo-prompt-token-num", model_name="default")
+        _add_input_tensor(req, "input_ids", "INT32", [3], struct.pack("<3i", *prompt_ids))
+        c0 = GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([10]), finished=False, aux_info=AuxInfo(input_len=5, reuse_len=5))])
+        c1 = GenerateOutputs(generate_outputs=[GenerateOutput(output_ids=torch.tensor([11]), finished=True, aux_info=AuxInfo(input_len=5, reuse_len=2))])
+        v, tok, env = _FakeVisitor(_FakeAsyncStream([c0, c1])), _dsv4_tokenizer(), _GenerateEnvCfg()
+        items = await _drain(iter_real_model_stream_infer(req, prompt_ids, SamplingParams(), DashScRequestControls(enable_thinking=True), v, rtp_llm_request_id=101, echo_prefix_ids=echo_prefix, tokenizer=tok, generate_env_config=env, think_runtime=build_think_runtime(tok, env, "qwen3_next"), yield_access_stats=True))
+        self.assertEqual(v.last_generate_input.token_ids.tolist(), prompt_ids + echo_prefix)
+        for (resp, stats), exp_cached in zip(items, (3, 2)):
+            p = resp.infer_response.parameters
+            self.assertEqual((p["prompt_token_num"].int64_param, p["prompt_cached_token_num"].int64_param, stats[3], stats[4]), (3, exp_cached, 3, exp_cached))
 
 
 class IterRealModelStreamInferStopWordsTest(unittest.IsolatedAsyncioTestCase):
@@ -3923,6 +3981,22 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reasoning_tag["content"]["type"], "any_tokens")
         self.assertEqual(elements[1], {"type": "const_string", "value": "\n\n"})
 
+    async def test_dash_generation_unclosed_and_source_backend_think_prefill(self) -> None:
+        tok = _FakeTokenizer({"<think>\n": [128821, 198], "</think>\n\n": [128822, 271], "<think>\n\n</think>\n\n": [128821, 271, 128822, 271], "</think>": [128822]})
+        tok.eos_token_id, env = 999, _GenerateEnvCfg()
+        out = GenerateOutput(output_ids=torch.tensor([10, 128822, 271, 20]), finished=True, aux_info=AuxInfo(input_len=4))
+        for prompt_ids, exp_in, exp_out in (
+            ([7, 999, 128821, 198, 71, 72], [7, 999, 128821, 198, 71, 72], [10, 128822, 271, 20]),
+            ([128821, 271, 128822, 271, 999, 8, 9], [128821, 271, 128822, 271, 999, 8, 9, 128821, 198], [128821, 198, 10, 128822, 271, 20]),
+        ):
+            v = _FakeVisitor(_FakeAsyncStream([GenerateOutputs(generate_outputs=[out])]))
+            srv = DashScInferenceServicer(backend_visitor=v, tokenizer=tok, generate_env_config=env, echo_prefix_ids=[128821, 198], think_runtime=build_think_runtime(tok, env, "qwen3_moe", eos_token_id=999))
+            req = self._valid_infer_request()
+            req.inputs[0].shape[:], req.raw_input_contents[0] = [len(prompt_ids)], struct.pack(f"<{len(prompt_ids)}i", *prompt_ids)
+            req.parameters["enable_thinking"].bool_param = True
+            chunks = await _drain(srv.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+            self.assertEqual((v.last_generate_input.token_ids.tolist(), v.last_generate_input.generate_config.structural_tag["format"]["elements"][0]["begin"], _gen_ids(chunks[0])), (exp_in, "", exp_out))
+
     async def test_dash_grammar_request_rejects_its_own_multi_sequence(self) -> None:
         visitor = _FakeVisitor(_FakeAsyncStream([]))
         servicer = DashScInferenceServicer(backend_visitor=visitor)
@@ -4217,6 +4291,14 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(generate_config.max_new_tokens, 100)
         self.assertTrue(generate_config.in_think_mode)
         self.assertEqual(generate_config.max_thinking_tokens, 10)
+
+    async def test_max_completion_tokens_clamped_by_max_seq_len(self) -> None:
+        v, tok, env = _FakeVisitor(_FakeAsyncStream([])), _dsv4_tokenizer(), _GenerateEnvCfg()
+        srv = DashScInferenceServicer(backend_visitor=v, tokenizer=tok, generate_env_config=env, think_runtime=build_think_runtime(tok, env, "deepseek_v4"), max_seq_len=32768)
+        req = self._valid_infer_request()
+        req.parameters["max_completion_tokens"].int64_param = 99999999
+        await _drain(srv.ModelStreamInfer(_areq_iter([req]), MagicMock()))
+        self.assertEqual(v.last_generate_input.generate_config.max_new_tokens, 32767)
 
     async def test_real_mode_request_id_matches_generate_request_id(self) -> None:
         """Backend ``GenerateInput.request_id`` follows the same snowflake scheme as HTTP path."""

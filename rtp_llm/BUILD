@@ -315,7 +315,7 @@ py_library(
     srcs = glob([
         "multimodal/*.py",
         "multimodal/**/*.py",
-    ]),
+    ], exclude = ["multimodal/test/**"]),
     deps = [
         ":utils",
         ":Pillow",

@@ -47,6 +47,7 @@ class ReasoningFormat:
     tag_end: Union[str, List[str], Dict[str, Any]]
     suffix: str = ""
     no_think_excludes: Tuple[str, ...] = ()
+    begin_token_ids: Tuple[int, ...] = ()
 
     @classmethod
     def from_generate_env_config(
@@ -111,23 +112,26 @@ class ReasoningFormat:
         # TokenFormat end ids; any_tokens excludes detected end token ids so
         # natural early </think> immediately transitions to the final grammar.
         content_type = "any_tokens" if _is_token_format(self.tag_end) else "any_text"
-        think_tag = {
+        think_tag: Dict[str, Any] = {
             "type": "tag",
-            "begin": self.tag_begin,
+            "begin": "" if self.begin_token_ids else self.tag_begin,
             "content": {
                 "type": content_type,
                 "max_tokens": max_thinking_tokens,
             },
             "end": self.tag_end,
         }
-        if not self.suffix:
+        elements: List[Dict[str, Any]] = [
+            {"type": "token", "token": int(tid)} for tid in self.begin_token_ids
+        ]
+        elements.append(think_tag)
+        if self.suffix:
+            elements.append({"type": "const_string", "value": self.suffix})
+        if len(elements) == 1:
             return think_tag
         return {
             "type": "sequence",
-            "elements": [
-                think_tag,
-                {"type": "const_string", "value": self.suffix},
-            ],
+            "elements": elements,
         }
 
 
