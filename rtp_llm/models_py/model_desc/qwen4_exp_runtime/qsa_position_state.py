@@ -225,8 +225,7 @@ class QSAPositionState:
     def group_rope_inputs(self, config, dtype=torch.bfloat16, *, frequency=None):
         g = self.geometry
         if (
-            self.is_graph
-            and self.pool.is_cuda
+            self.pool.is_cuda
             and torch.version.hip is None
             and torch.cuda.get_device_capability(self.pool.device) in ((9, 0), (12, 0))
             and dtype == torch.bfloat16

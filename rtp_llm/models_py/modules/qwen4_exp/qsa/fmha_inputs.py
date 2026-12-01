@@ -260,25 +260,31 @@ def _prepare_paged_inputs(
             )
             | (invalid.any().to(torch.int32) << 2)
         )
-    verdict = verdict.item()
-    if verdict & 1:
-        raise ValueError("qwen4_exp sparse GQA sequence lengths must be non-negative")
-    if verdict & 2:
-        raise RuntimeError(
-            "qwen4_exp sparse GQA main block table does not cover the visible KV"
+    if not qsa_strict_validation_enabled() and verdict.is_cuda:
+        qsa_assert_valid(
+            verdict == 0,
+            "qwen4_exp sparse GQA paged inputs failed device invariant check",
         )
-    if verdict & 4:
-        raise RuntimeError(
-            "qwen4_exp sparse GQA visible KV resolves to an unallocated or "
-            "out-of-range physical block"
-        )
+    else:
+        verdict = verdict.item()
+        if verdict & 1:
+            raise ValueError("qwen4_exp sparse GQA sequence lengths must be non-negative")
+        if verdict & 2:
+            raise RuntimeError(
+                "qwen4_exp sparse GQA main block table does not cover the visible KV"
+            )
+        if verdict & 4:
+            raise RuntimeError(
+                "qwen4_exp sparse GQA visible KV resolves to an unallocated or "
+                "out-of-range physical block"
+            )
 
-    if verdict & 16:
-        raise ValueError("selected indices may only use -1 as padding")
-    if verdict & 32:
-        raise ValueError(
-            "selected indices contain a token outside the row's visible KV"
-        )
+        if verdict & 16:
+            raise ValueError("selected indices may only use -1 as padding")
+        if verdict & 32:
+            raise ValueError(
+                "selected indices contain a token outside the row's visible KV"
+            )
 
     return PagedInputs(
         **{
