@@ -2886,7 +2886,7 @@ index 661cc08..ad26e2d 100644
          )
          logger.info("Created ATOM Qwen4Exp MTP runtime for RTP plugin mode")
 diff --git a/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py b/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
-index 8642f10..813a475 100644
+index 8642f1091a..8ac08893bf 100644
 --- a/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
 +++ b/atom/plugin/rtpllm/models/qwen4_exp_mtp_hooks.py
 @@ -57,6 +57,7 @@ def _write_ple_conv_candidates(
@@ -2897,12 +2897,16 @@ index 8642f10..813a475 100644
      IN_STRIDE: tl.constexpr,
      SLOT_ROW_STRIDE: tl.constexpr,
      SLOT_COL_STRIDE: tl.constexpr,
-@@ -68,20 +69,19 @@ def _write_ple_conv_candidates(
+@@ -66,22 +67,21 @@ def _write_ple_conv_candidates(
+     req = tl.program_id(0)
+     c = tl.program_id(1) * BLOCK_CHANNELS + tl.arange(0, BLOCK_CHANNELS)
      j = tl.arange(0, BLOCK_HISTORY)
-     src = tl.load(In + req * IN_STRIDE)
+-    src = tl.load(In + req * IN_STRIDE)
++    src = tl.load(In + req * IN_STRIDE).to(tl.int64)
      has = tl.load(Has + req) & (src >= 0)
 -    for reverse in tl.static_range(1, QUERY):
 -        prefix = QUERY - reverse
+-        dst = tl.load(Slots + req * SLOT_ROW_STRIDE + (prefix - 1) * SLOT_COL_STRIDE)
 +    # A candidate slot may also contain the committed input history.
 +    # Read this request/channel tile once before publishing any candidates.
 +    prior = tl.load(
@@ -2911,7 +2915,7 @@ index 8642f10..813a475 100644
 +        has & (c[:, None] < CHANNELS) & (j[None, :] < HISTORY), 0,
 +    )
 +    for prefix in tl.static_range(1, QUERY + 1):
-         dst = tl.load(Slots + req * SLOT_ROW_STRIDE + (prefix - 1) * SLOT_COL_STRIDE)
++        dst = tl.load(Slots + req * SLOT_ROW_STRIDE + (prefix - 1) * SLOT_COL_STRIDE).to(tl.int64)
          position = prefix - HISTORY + j[None, :]
          valid = (dst >= 0) & (c[:, None] < CHANNELS) & (j[None, :] < HISTORY)
 -        old = tl.load(
