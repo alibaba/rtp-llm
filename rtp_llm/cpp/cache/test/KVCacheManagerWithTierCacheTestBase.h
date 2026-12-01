@@ -1395,6 +1395,8 @@ protected:
         EXPECT_EQ(errno, ENOENT);
     }
 
+    void verifyDiskPrefixReuseAfterWatermarkEviction();
+
     void initManager(uint32_t device_blocks, int64_t lower_cache_size_mb = 8, int cp_size = 1) {
         ASSERT_FALSE(disk_dir_.path().empty());
         cache_config_ = makeCompactDsv4CacheConfig(device_blocks, cp_size);
