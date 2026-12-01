@@ -80,6 +80,8 @@ public:
         int64_t backend_match_us;
         int64_t backend_read_us;
         int64_t join_wait_us;
+        int64_t memory_load_blocks;
+        int64_t remote_load_blocks;
     };
     LoadTiming loadTiming() const;
 
@@ -181,6 +183,7 @@ private:
     size_t                                                remaining_transfer_count_{0};
     size_t                    remaining_join_count_{0};
     StageTime                 memory_load_, disk_load_, backend_match_, backend_read_, join_wait_;
+    std::atomic<int64_t>      memory_load_blocks_{0}, remote_load_blocks_{0};
     bool                                                  has_local_failure_{false};
     bool                                                  has_host_failure_{false};
     bool                                                  local_load_succeeded_{false};

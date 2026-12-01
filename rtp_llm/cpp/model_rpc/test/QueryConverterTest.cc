@@ -471,7 +471,7 @@ TEST_F(QueryConverterTest, testTransOutput) {
     res.aux_info.speculative_accepted_tokens_per_pos  = {3, 2, 1};
     res.aux_info.generation_prefill_cuda_graph_status = "replayed";
     res.aux_info.xgrammar_update_timeout              = true;
-    res.aux_info.cache_timing                         = {10, 21, 32, 43, 54, 65, 76};
+    res.aux_info.cache_timing                         = {10, 21, 32, 43, 54, 65, 76, 8, 3};
     auto hidden_states_tensor                         = torch::empty({3, 2}, torch::kFloat32);
     auto hidden_states_data                           = hidden_states_tensor.data_ptr<float>();
     for (int i = 0; i < 6; ++i) {
@@ -506,6 +506,8 @@ TEST_F(QueryConverterTest, testTransOutput) {
     EXPECT_EQ(aux_info_pb.cache_timing().cache_load_wait_us(), 54);
     EXPECT_EQ(aux_info_pb.cache_timing().cache_join_wait_us(), 65);
     EXPECT_EQ(aux_info_pb.cache_timing().disk_cache_load_us(), 76);
+    EXPECT_EQ(aux_info_pb.cache_timing().memory_cache_load_blocks(), 8);
+    EXPECT_EQ(aux_info_pb.cache_timing().remote_cache_load_blocks(), 3);
     EXPECT_FALSE(aux_info_pb.has_decode_cache_timing());
     EXPECT_FALSE(aux_info_pb.has_prefill_batch());
     EXPECT_FALSE(aux_info_pb.has_pd_cache_load_time_us());

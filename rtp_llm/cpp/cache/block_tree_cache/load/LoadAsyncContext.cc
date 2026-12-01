@@ -150,11 +150,15 @@ LoadAsyncContext::LoadTiming LoadAsyncContext::loadTiming() const {
     const int64_t observed   = completion ? completion : currentTimeUs();
     // A late callback or delayed scheduler poll cannot extend the request's business deadline.
     const int64_t cutoff = deadlineExceeded() ? std::min(observed, backend_deadline_us_) : observed;
+    const auto    memory_end = memory_load_.end_us.load();
+    const auto    remote_end = backend_read_.end_us.load();
     return {memory_load_.elapsedUntil(cutoff),
             disk_load_.elapsedUntil(cutoff),
             backend_match_.elapsedUntil(cutoff),
             backend_read_.elapsedUntil(cutoff),
-            join_wait_.elapsedUntil(cutoff)};
+            join_wait_.elapsedUntil(cutoff),
+            memory_end && memory_end <= cutoff ? memory_load_blocks_.load() : 0,
+            remote_end && remote_end <= cutoff ? remote_load_blocks_.load() : 0};
 }
 
 void LoadAsyncContext::setMatchCallback(MatchCallback callback) {
@@ -263,9 +267,16 @@ void LoadAsyncContext::onBackendMatch(size_t                                   m
         return;
     }
     std::weak_ptr<LoadAsyncContext> weak = weak_from_this();
+    int64_t                         read_blocks = 0;
+    for (const auto& handles : storage_request_.handles) {
+        read_blocks += handles.size();
+    }
     backend_read_.begin_us.store(currentTimeUs());
-    storage_backend_->read(std::move(storage_request_), std::move(match_meta), [weak](ErrorInfo error) {
+    storage_backend_->read(std::move(storage_request_), std::move(match_meta), [weak, read_blocks](ErrorInfo error) {
         if (auto context = weak.lock()) {
+            if (error.ok()) {
+                context->remote_load_blocks_.store(read_blocks);
+            }
             context->backend_read_.finish(currentTimeUs());
             context->onBackendRead(std::move(error));
         }

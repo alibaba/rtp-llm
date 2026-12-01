@@ -249,6 +249,7 @@ TEST(LoadTaskRunnerTest, RequestHostAndDiskLoadTimesStopAtTheirOwnCallbacks) {
     EXPECT_FALSE(finished);
     const auto host_us = context->loadTiming().memory_load_us;
     EXPECT_GT(host_us, 0);
+    EXPECT_EQ(context->loadTiming().memory_load_blocks, 1);
     const auto pending_disk_us = context->loadTiming().disk_load_us;
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     engine->contexts_[1]->complete(ErrorInfo::OkStatus());

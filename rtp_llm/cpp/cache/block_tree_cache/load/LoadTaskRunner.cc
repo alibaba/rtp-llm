@@ -82,12 +82,29 @@ void LoadTaskRunner::runTransfer(TaskPtr                        task,
         if (task->context) {
             load_time = source_tier == Tier::HOST ? &task->context->memory_load_ : &task->context->disk_load_;
         }
-        auto complete = [this, task, transfers, &metrics_reporter, source_tier, load_time, observe_wait = workflow.enabled](
-                            TransferResult result, int64_t transfer_begin, bool transfer_started) {
-            if (load_time && transfer_started) {
-                load_time->finish(currentTimeUs());
-            }
+        auto complete = [this,
+                         task,
+                         transfers,
+                         &metrics_reporter,
+                         source_tier,
+                         load_time,
+                         observe_wait =
+                             workflow.enabled](TransferResult result, int64_t transfer_begin, bool transfer_started) {
             const auto& transfer = source_tier == Tier::HOST ? task->host_to_device_task : task->disk_to_device_task;
+            if (load_time && transfer_started) {
+                const auto end_us = currentTimeUs();
+                if (source_tier == Tier::HOST) {
+                    const auto descriptors = transfer.descriptors();
+                    int64_t    blocks      = 0;
+                    for (size_t i = 0; i < descriptors.size() && i < result.block_errors.size(); ++i) {
+                        if (result.block_errors[i] == CacheCopyError::NONE) {
+                            blocks += descriptors[i].target_blocks.size();
+                        }
+                    }
+                    task->context->memory_load_blocks_.store(blocks);
+                }
+                load_time->finish(end_us);
+            }
             auto        stage_context = CacheStageContext::forTransfer(metrics_reporter, transfer, "load");
             auto total = TransferStageTimer::scope(stage_context, "callback_total", "workflow_callback", result.ok());
             if (observe_wait && !task->host_to_device_task.descriptors().empty()

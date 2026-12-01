@@ -27,6 +27,8 @@
                 "required_aux_info": {
                     "cache_timing": {
                         "memory_cache_load_us": 0,
+                        "memory_cache_load_blocks": 0,
+                        "remote_cache_load_blocks": 0,
                         "disk_cache_load_us": 0,
                         "remote_cache_match_us": 0,
                         "remote_cache_read_us": 0
@@ -64,6 +66,8 @@
                 "required_aux_info": {
                     "cache_timing": {
                         "memory_cache_load_us": 0,
+                        "memory_cache_load_blocks": 0,
+                        "remote_cache_load_blocks": 0,
                         "disk_cache_load_us": 0,
                         "remote_cache_match_us": 0,
                         "remote_cache_read_us": 0
@@ -106,6 +110,8 @@
                 "required_aux_info": {
                     "cache_timing": {
                         "memory_cache_load_us": 0,
+                        "memory_cache_load_blocks": 0,
+                        "remote_cache_load_blocks": 0,
                         "disk_cache_load_us": 0,
                         "remote_cache_match_us": 0,
                         "remote_cache_read_us": 0
@@ -153,6 +159,10 @@
                         "memory_cache_load_us": {
                             "min": 1
                         },
+                        "memory_cache_load_blocks": {
+                            "min": 1
+                        },
+                        "remote_cache_load_blocks": 0,
                         "disk_cache_load_us": 0,
                         "remote_cache_match_us": 0,
                         "remote_cache_read_us": 0
@@ -201,6 +211,10 @@
                         "memory_cache_load_us": {
                             "min": 1
                         },
+                        "memory_cache_load_blocks": {
+                            "min": 1
+                        },
+                        "remote_cache_load_blocks": 0,
                         "disk_cache_load_us": 0,
                         "remote_cache_match_us": 0,
                         "remote_cache_read_us": 0

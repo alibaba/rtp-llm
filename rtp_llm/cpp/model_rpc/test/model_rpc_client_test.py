@@ -276,6 +276,8 @@ class BatchedTerminalOutputTest(TestCase):
             row.step_output_len = 1
             row.total_reuse_len = 2
             row.cache_timing.memory_cache_load_us = 8
+            row.cache_timing.memory_cache_load_blocks = 2
+            row.cache_timing.remote_cache_load_blocks = 3
             row.prefill_batch.batch_id = 42
         for streaming in (False, True):
             with self.subTest(streaming=streaming):
@@ -298,6 +300,8 @@ class BatchedTerminalOutputTest(TestCase):
                         (6, i + 1, 1, 2),
                     )
                     self.assertEqual(aux.cache_timing.memory_cache_load_us, 8)
+                    self.assertEqual(aux.cache_timing.memory_cache_load_blocks, 2)
+                    self.assertEqual(aux.cache_timing.remote_cache_load_blocks, 3)
                     self.assertEqual(aux.prefill_batch.batch_id, 42)
 
     def test_terminal_finished_check_keeps_batch_intact(self):

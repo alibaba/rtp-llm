@@ -400,6 +400,8 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
             cache_timing_.remote_cache_match_us += timing.backend_match_us;
             cache_timing_.remote_cache_read_us += timing.backend_read_us;
             cache_timing_.cache_join_wait_us += timing.join_wait_us;
+            cache_timing_.memory_cache_load_blocks += timing.memory_load_blocks;
+            cache_timing_.remote_cache_load_blocks += timing.remote_load_blocks;
         }
         cache_timing_.cache_load_wait_us += cache_reuse_metrics_.load_wait_latency_us;
     }

@@ -430,6 +430,8 @@ CacheTimingPB QueryConverter::transCacheTiming(const CacheTiming& timing) {
     output.set_local_cache_match_us(timing.local_cache_match_us);
     output.set_memory_cache_load_us(timing.memory_cache_load_us);
     output.set_disk_cache_load_us(timing.disk_cache_load_us);
+    output.set_memory_cache_load_blocks(timing.memory_cache_load_blocks);
+    output.set_remote_cache_load_blocks(timing.remote_cache_load_blocks);
     output.set_remote_cache_match_us(timing.remote_cache_match_us);
     output.set_remote_cache_read_us(timing.remote_cache_read_us);
     output.set_cache_load_wait_us(timing.cache_load_wait_us);

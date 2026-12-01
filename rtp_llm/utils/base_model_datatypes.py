@@ -131,7 +131,7 @@ class GenerateInput:
 
 @dataclass
 class CacheTiming:
-    """Request-local cache stage durations in microseconds. Stages may overlap."""
+    """Request-local cache stage times (microseconds) and loaded device block counts."""
 
     local_cache_match_us: int = 0
     memory_cache_load_us: int = 0
@@ -140,6 +140,8 @@ class CacheTiming:
     remote_cache_read_us: int = 0
     cache_load_wait_us: int = 0
     cache_join_wait_us: int = 0
+    memory_cache_load_blocks: int = 0
+    remote_cache_load_blocks: int = 0
 
 
 @dataclass

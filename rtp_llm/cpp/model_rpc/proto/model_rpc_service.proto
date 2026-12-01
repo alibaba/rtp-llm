@@ -326,6 +326,9 @@ message CacheTimingPB {
     int64 cache_load_wait_us = 5;
     int64 cache_join_wait_us = 6;
     int64 disk_cache_load_us = 7;
+    // Successfully loaded device blocks across KV groups, excluding joined transfers.
+    int64 memory_cache_load_blocks = 8;
+    int64 remote_cache_load_blocks = 9;
 }
 
 // Real prefill execution that produced this output frame.

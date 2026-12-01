@@ -210,6 +210,8 @@ struct CacheTiming {
     int64_t cache_load_wait_us    = 0;
     int64_t cache_join_wait_us    = 0;
     int64_t disk_cache_load_us    = 0;
+    int64_t memory_cache_load_blocks = 0;
+    int64_t remote_cache_load_blocks = 0;
 };
 
 // Physical prefill execution shared by all requests in this engine step.

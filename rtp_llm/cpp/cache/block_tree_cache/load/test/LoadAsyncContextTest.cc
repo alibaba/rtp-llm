@@ -604,6 +604,7 @@ TEST(LoadAsyncContextTest, BackendMatchClipsInvalidPrefixBeforeMaterialization) 
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     backend->completeRead();
     const auto timing = context->loadTiming();
+    EXPECT_EQ(timing.remote_load_blocks, 1);
     EXPECT_EQ(timing.backend_match_us, match_us);
     EXPECT_GT(timing.backend_read_us, 0);
     EXPECT_EQ(timing.memory_load_us, 0);
@@ -639,6 +640,7 @@ TEST(LoadAsyncContextTest, BackendReadFailureMarksCommittedContextFailedAndRelea
     EXPECT_EQ(pool->refCount(block), 2u);
     backend->failNextRead();
     backend->completeRead();
+    EXPECT_EQ(context->loadTiming().remote_load_blocks, 0);
 
     EXPECT_TRUE(context->done());
     EXPECT_FALSE(context->success());
@@ -905,6 +907,7 @@ TEST(LoadAsyncContextTest, WaitDoneExitsAtDeadlineBeforeQueuedReadRetires) {
     EXPECT_GT(read_us, 0);
     backend->completeRead();
     EXPECT_EQ(context->loadTiming().backend_read_us, read_us);
+    EXPECT_EQ(context->loadTiming().remote_load_blocks, 0);
     EXPECT_TRUE(backend->readKeys().empty());
     EXPECT_FALSE(context->success());
     EXPECT_EQ(context->errorInfo().code(), ErrorCode::DEADLINE_EXCEEDED);

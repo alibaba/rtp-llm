@@ -12,14 +12,14 @@ CACHE_TIMING_FIELDS = (
     "remote_cache_read_us",
     "cache_load_wait_us",
     "cache_join_wait_us",
+    "memory_cache_load_blocks",
+    "remote_cache_load_blocks",
 )
 
 
-def _check_microseconds(value, path):
+def _check_nonnegative_int(value, path):
     if type(value) is not int or value < 0:
-        raise AssertionError(
-            f"{path}: expected non-negative integer microseconds, got {value!r}"
-        )
+        raise AssertionError(f"{path}: expected non-negative integer, got {value!r}")
 
 
 def check_required_aux_info(actual, required, path="aux_info"):
@@ -51,11 +51,11 @@ def check_cache_timing(aux, *, expect_decode: bool):
         if not isinstance(timing, dict):
             raise AssertionError(f"aux_info.{name}: expected an object, got {timing!r}")
         for field in CACHE_TIMING_FIELDS:
-            _check_microseconds(timing.get(field), f"aux_info.{name}.{field}")
+            _check_nonnegative_int(timing.get(field), f"aux_info.{name}.{field}")
     if expect_decode:
         if aux.get("pd_sep") is not True:
             raise AssertionError("aux_info.pd_sep: expected a PD response")
-        _check_microseconds(
+        _check_nonnegative_int(
             aux.get("pd_cache_load_time_us"), "aux_info.pd_cache_load_time_us"
         )
     else:
