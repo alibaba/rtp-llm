@@ -1,4 +1,5 @@
 include CMakeLists.txt native_sources.bzl
+include integration/vllm/torchtpu/native/TpuDmaBatch.h
 recursive-include include *.h *.hpp
 recursive-include bindings/python *.py
 recursive-include tests/contract *.cc *.py

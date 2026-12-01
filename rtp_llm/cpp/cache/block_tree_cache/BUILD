@@ -90,7 +90,10 @@ cc_test(
 
 cc_test(
     name = "block_tree_cache_contract",
-    srcs = ["tests/contract/Contract.cc"],
+    srcs = [
+        "integration/vllm/torchtpu/native/TpuDmaBatch.h",
+        "tests/contract/Contract.cc",
+    ],
     deps = [":btc_core"],
 )
 

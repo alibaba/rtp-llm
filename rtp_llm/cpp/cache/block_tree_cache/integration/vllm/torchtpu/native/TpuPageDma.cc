@@ -14,9 +14,9 @@
 
 // Adapted from RTP-LLM commit eee89f6f89de, TpuPageDma.cc.
 #include "TpuPageDma.h"
+#include "TpuDmaBatch.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <cstdio>
@@ -66,63 +66,31 @@ void check(const PJRT_Api *api, PJRT_Error *error, const char *operation) {
   }
 }
 
-class PjrtBatchEvents {
-public:
-  PjrtBatchEvents(const PJRT_Api *api, std::size_t count,
-                  TpuDmaJob::Completion done, void *context)
-      : api_(api), done_(done), context_(context) {
-    events_.reserve(count);
-  }
+struct PjrtEvents {
+  using Event = PJRT_Event;
+  using Error = PJRT_Error;
 
-  bool record(PJRT_Error *error) noexcept {
-    if (!error)
-      return true;
-    ok_.store(false, std::memory_order_relaxed);
-    destroyError(api_, error);
-    return false;
-  }
+  const PJRT_Api *api;
 
-  bool track(PJRT_Event *event) noexcept {
-    events_.push_back(event);  // All capacity is reserved before the first DMA.
-    remaining_.fetch_add(1, std::memory_order_relaxed);
+  void discard(Error *error) const noexcept { destroyError(api, error); }
+
+  Error *onReady(Event *event, void (*callback)(Error *, void *),
+                 void *context) const noexcept {
     PJRT_Event_OnReady_Args args{
-        PJRT_Event_OnReady_Args_STRUCT_SIZE, nullptr, event,
-        [](PJRT_Error *error, void *context) {
-          auto *batch = static_cast<PjrtBatchEvents *>(context);
-          batch->record(error);
-          batch->release();
-        },
-        this};
-    if (record(api_->PJRT_Event_OnReady(&args)))
-      return true;
-    // Registration failed. This thread must obtain terminal proof for the
-    // still-live event before reporting failure.
-    PJRT_Event_Await_Args wait{PJRT_Event_Await_Args_STRUCT_SIZE, nullptr, event};
-    record(api_->PJRT_Event_Await(&wait));
-    release();
-    return false;
+        PJRT_Event_OnReady_Args_STRUCT_SIZE, nullptr, event, callback, context};
+    return api->PJRT_Event_OnReady(&args);
   }
 
-  void release() noexcept {
-    if (remaining_.fetch_sub(1, std::memory_order_acq_rel) != 1)
-      return;
-    std::unique_ptr<PjrtBatchEvents> retired(this);
-    for (auto *event : events_) {
-      PJRT_Event_Destroy_Args destroy{
-          PJRT_Event_Destroy_Args_STRUCT_SIZE, nullptr, event};
-      record(api_->PJRT_Event_Destroy(&destroy));
-    }
-    done_(context_, ok_.load(std::memory_order_relaxed));
+  Error *await(Event *event) const noexcept {
+    PJRT_Event_Await_Args args{PJRT_Event_Await_Args_STRUCT_SIZE, nullptr, event};
+    return api->PJRT_Event_Await(&args);
   }
 
-private:
-  const PJRT_Api *api_;
-  TpuDmaJob::Completion done_;
-  void *context_;
-  std::vector<PJRT_Event *> events_;
-  // The submission stack holds a reference while callbacks can run inline.
-  std::atomic<std::size_t> remaining_{1};
-  std::atomic<bool> ok_{true};
+  Error *destroy(Event *event) const noexcept {
+    PJRT_Event_Destroy_Args args{
+        PJRT_Event_Destroy_Args_STRUCT_SIZE, nullptr, event};
+    return api->PJRT_Event_Destroy(&args);
+  }
 };
 
 struct RawDeleter {
@@ -528,23 +496,11 @@ void TpuDmaJob::submit(std::size_t first_page, std::size_t page_count,
          page_count && page_count < s.span_starts.size() - first_page);
   const auto begin = s.span_starts[first_page];
   const auto end = s.span_starts[first_page + page_count];
-  if (begin == end) {
-    done(context, true);
-    return;
-  }
-  PjrtBatchEvents *events;
-  try {
-    events = new PjrtBatchEvents(s.region->api, end - begin, done, context);
-  } catch (...) {
-    done(context, false);  // No PJRT call was made.
-    return;
-  }
-  for (std::size_t i = begin; i < end; ++i) {
-    const auto &span = s.spans[i];
+  const auto launch = [&](std::size_t i, PJRT_Event *&event) {
+    const auto &span = s.spans[begin + i];
     auto *raw = s.storage[span.buffer_index]->raw.get();
     auto *host = s.region->base + span.host_offset;
     PJRT_Error *error = nullptr;
-    PJRT_Event *event = nullptr;
     if (s.direction == TpuCopyDirection::HostToDevice) {
       PJRT_RawBuffer_CopyRawHostToDevice_Args args{
           PJRT_RawBuffer_CopyRawHostToDevice_Args_STRUCT_SIZE,
@@ -568,21 +524,9 @@ void TpuDmaJob::submit(std::size_t first_page, std::size_t page_count,
       error = s.region->extension->PJRT_RawBuffer_CopyRawDeviceToHost(&args);
       event = args.event;
     }
-    const bool launched = events->record(error);
-    // A launch error leaves earlier segments and any returned event to drain.
-    if (launched && !event) {
-      // Successful async submission without the required completion
-      // event violates the PJRT ABI. Returning a receipt would authorize
-      // reuse of a buffer that may still have a writer.
-      std::fputs("BTC: PJRT accepted a DMA without a completion event\n",
-                 stderr);
-      std::terminate();
-    }
-    const bool tracked = event && events->track(event);
-    if (!launched || !tracked)
-      break;
-  }
-  events->release();
+    return error;
+  };
+  TpuDmaBatch<PjrtEvents>::submit({s.region->api}, end - begin, launch, done, context);
 }
 
 } // namespace vllm_torchtpu::btc

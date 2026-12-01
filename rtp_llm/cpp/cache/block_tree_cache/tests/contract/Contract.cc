@@ -1,9 +1,13 @@
 #include "block_tree_cache.hpp"
+#include "block_tree_cache_worker.h"
+#include "../../integration/vllm/torchtpu/native/TpuDmaBatch.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <set>
 #include <string>
@@ -440,6 +444,114 @@ void shared_load_unsafe_failure() {
           "late safety releases the failed target and retains the original Host allocation");
     cache.finish(release);
     cache.close();
+}
+
+// The TPU and PJRT libraries are unnecessary for this test. Only delivery of
+// device events is simulated; the batch, worker proof and cache are real.
+struct DeferredPjrtEvents {
+    struct Error {};
+    struct Event {
+        void (*ready)(Error*, void*) = nullptr;
+        void* context = nullptr;
+        bool destroyed = false;
+    };
+
+    Error* onReady(Event* event, void (*ready)(Error*, void*), void* context) const {
+        event->ready = ready;
+        event->context = context;
+        return nullptr;
+    }
+    Error* await(Event*) const { std::abort(); }  // Registration always succeeds.
+    void discard(Error*) const {}
+    Error* destroy(Event* event) const {
+        event->destroyed = true;
+        return nullptr;
+    }
+};
+
+struct DeferredTpuCopy {
+    std::array<DeferredPjrtEvents::Event, 2> events;
+    std::promise<void> submitted;
+
+    static void submit(void* opaque, size_t first, size_t count, btc_rank_copy_done_fn done, void* context) {
+        auto& copy = *static_cast<DeferredTpuCopy*>(opaque);
+        check(first == 0 && count == 1, "expected a single page split across two TPU buffers");
+        const auto launch = [&](size_t index, DeferredPjrtEvents::Event*& event) {
+            event = &copy.events[index];
+            return nullptr;
+        };
+        vllm_torchtpu::btc::TpuDmaBatch<DeferredPjrtEvents>::submit({}, copy.events.size(), launch, done, context);
+        copy.submitted.set_value();
+    }
+};
+
+void tpu_timeout_waits_for_dma_events(bool load, bool dma_success) {
+    using namespace std::chrono_literals;
+    const uint32_t rank = 0;
+    Cache cache({{0, BTC_FULL, 8, 0, 1, nullptr, 0, 0}}, 1, 0,
+                {{BTC_WORK_HOST_TO_DEVICE, &rank, 1}, {BTC_WORK_DEVICE_TO_HOST, &rank, 1}}, {}, true);
+    const Keys keys{"late-tpu-copy"};
+    const btc_page initial{10, 3, 1, 1}, destination{10, 4, 2, 2};
+    cache.publish(keys, {{{0, 8}, &initial, 1}});
+    cache.demote(initial);
+    auto batch = cache.poll();
+    Plan plan;
+    if (load) {
+        cache.finish(work(batch, BTC_WORK_DEVICE_TO_HOST, 1));
+        cache.finish_releases();
+        plan = cache.match(1, keys, 8);
+        const btc_binding binding{{0, 8}, &destination, 1};
+        check(btc_bind(cache.handle, plan.get(), &binding, 1) == BTC_WAITING, "bind TPU load");
+        batch = cache.poll();
+    }
+    const auto kind = load ? BTC_WORK_HOST_TO_DEVICE : BTC_WORK_DEVICE_TO_HOST;
+    const auto& copy = work(batch, kind, 1);
+    const auto id = copy.id;
+    const auto source = copy.pages[0].source[0];
+    const auto target = copy.pages[0].target[0];
+    check(btc_accept(cache.handle, id, rank) == BTC_OK, "accept TPU copy");
+
+    const btc_rank_worker_config config{BTC_RANK_WORKER_ABI_VERSION, rank, 1, 8, 1};
+    btc_rank_worker* worker = nullptr;
+    check(btc_rank_worker_open(&config, &worker) == BTC_OK, "open rank worker");
+    DeferredTpuCopy dma;
+    auto submitted = dma.submitted.get_future();
+    const btc_rank_page page{0, static_cast<int32_t>((load ? target : source).slot),
+                             static_cast<int32_t>((load ? source : target).slot)};
+    check(btc_rank_worker_submit(worker, id.operation, load, &page, 1, &dma, DeferredTpuCopy::submit, [](void*) {})
+              == BTC_OK, "submit TPU copy");
+    check(submitted.wait_for(5s) == std::future_status::ready, "DMA events registered");
+    cache.receipt(id, rank, BTC_TIMEOUT, false);
+    batch = cache.poll();
+    check(btc_batch_get(batch.get()).work_count == 1 && work(batch, kind, 1).id.operation == id.operation,
+          "timeout keeps the in-flight target");
+
+    dma.events[0].ready(nullptr, dma.events[0].context);
+    btc_rank_completion result{};
+    check(!dma.events[0].destroyed && btc_rank_worker_poll(worker, id.operation, &result) == BTC_PENDING,
+          "the first of two events cannot prove safety");
+    batch = cache.poll();
+    check(btc_batch_get(batch.get()).work_count == 1 && work(batch, kind, 1).id.operation == id.operation,
+          "no release while the second DMA event is outstanding");
+
+    auto completion = std::async(std::launch::async, [&] {
+        return btc_rank_worker_wait(worker, id.operation, &result);
+    });
+    DeferredPjrtEvents::Error error;
+    dma.events[1].ready(dma_success ? nullptr : &error, dma.events[1].context);
+    check(completion.wait_for(5s) == std::future_status::ready && completion.get() == BTC_OK,
+          "the last event wakes the rank worker waiter");
+    check(dma.events[0].destroyed && dma.events[1].destroyed && result.safe
+              && result.result == (dma_success ? BTC_SUCCESS : BTC_FAILED), "worker returns final DMA safety and status");
+    cache.receipt(id, rank, result.result, result.safe);
+    batch = cache.poll();
+    const auto& release = work(batch, BTC_WORK_RELEASE, 1);
+    const auto released = release.pages[0].source[0];
+    check(released.pool == target.pool && released.slot == target.slot && released.generation == target.generation
+              && released.hold == target.hold, "late worker proof releases the original timed-out target");
+    cache.finish(release);
+    cache.close();
+    check(btc_rank_worker_close(worker) == BTC_OK, "close rank worker");
 }
 
 void invalidate_inflight_target() {
@@ -1090,6 +1202,9 @@ int main() {
     related_reclaim_honors_cross_pool_selection();
     publication_and_load_move_only_the_selected_group();
     shared_load_unsafe_failure();
+    for (bool load : {false, true})
+        for (bool dma_success : {false, true})
+            tpu_timeout_waits_for_dma_events(load, dma_success);
     invalidate_inflight_target();
     remote_warm_and_shared_timeout();
     host_spill_failure_can_retry_after_access();
