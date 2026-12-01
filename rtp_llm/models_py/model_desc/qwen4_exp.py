@@ -505,6 +505,7 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
     ``input_layernorm`` / ``post_attention_layernorm``.
     """
 
+    _prefer_decode_gdn_nk = True
     _linear_factory = Qwen4LinearFactory
     _moe_layer_cls = Qwen4MoeLayer
 

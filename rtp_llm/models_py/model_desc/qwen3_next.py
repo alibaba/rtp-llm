@@ -1035,6 +1035,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         hw_kernel_config: Optional["HWKernelConfig"] = None,
         norm_activation: Optional[str] = None,
         linear_factory=None,
+        prefer_nk_layout: bool = False,
     ):
         super().__init__()
         self.linear_factory = linear_factory or LinearFactory
@@ -1071,12 +1072,19 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         if qkvz_is_bf16 and rocm_swizzle_enabled and not rocm_fused_layout_safe:
             _warn_qkvz_ba_swizzle_fallback(tuple(qkvz_w.shape), tuple(ba_w.shape))
 
+        use_nk = (
+            prefer_nk_layout
+            and not _is_rocm
+            and qkvz_is_bf16
+            and qkvz_w.dtype == ba_w.dtype == torch.bfloat16
+            and qkvz_w.is_cuda
+            and torch.cuda.get_device_capability(qkvz_w.device) == (12, 0)
+        )
         if self._qkvz_ba_fused:
             self._qkvz_size = qkvz_w.shape[1]
             self._ba_size = ba_w.shape[1]
-            if _is_rocm:
-                # ROCm: cat in [N, K] space then .t() to preserve column-major
-                # physical layout that hipb_mm / swizzle kernels expect.
+            if _is_rocm or use_nk:
+                # Keep [N, K] storage behind the logical [K, N] weight view.
                 fused_w = torch.cat([qkvz_w.t(), ba_w.t()], dim=0).t()
             else:
                 # CUDA: row-major contiguous buffer (cuBLAS compatible).
@@ -1134,6 +1142,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             group_size=linear_attn_config.linear_value_head_dim,
             activation=norm_activation or "silu",
         )
+        if use_nk and weights.get(W.linear_attn_out_s) is None:
+            out_w = weights[W.linear_attn_out_w]
+            if out_w.dtype == torch.bfloat16 and not out_w.t().is_contiguous():
+                # Retain the tensor owner used by the weight manager.
+                with torch.inference_mode():
+                    out_w.set_(out_w.t().contiguous().t())
         self.out_proj = self.linear_factory.create_linear_from_weights(
             weights,
             W.linear_attn_out_w,
@@ -1410,6 +1424,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
 
 
 class Qwen3NextDecoderLayer(nn.Module):
+    _prefer_decode_gdn_nk = False
     _linear_factory = LinearFactory
     _moe_layer_cls = GenericMoeLayer
 
@@ -1439,6 +1454,11 @@ class Qwen3NextDecoderLayer(nn.Module):
                 attention_quant_config,
                 hw_kernel_config=hw_kernel_config,
                 linear_factory=self._linear_factory,
+                prefer_nk_layout=(
+                    self._prefer_decode_gdn_nk
+                    and getattr(config, "_qwen4_dense_storage", None) == "source_bf16"
+                    and str(parallelism_config.role_type).rsplit(".", 1)[-1] == "DECODE"
+                ),
                 # Qwen4-Exp gates this norm with `output_gate_type` (sigmoid);
                 # Qwen3-Next checkpoints leave it unset and keep silu.
                 norm_activation=getattr(config, "linear_attn_norm_activation", None),
