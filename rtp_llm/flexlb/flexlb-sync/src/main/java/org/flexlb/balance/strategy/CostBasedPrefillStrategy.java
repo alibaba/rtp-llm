@@ -74,7 +74,7 @@ public class CostBasedPrefillStrategy {
         PrefillCandidateSet survivors = evaluateCandidates(
                 discovery, balanceContext, cacheMatchResults, rejections);
         if (survivors.size() == 0) {
-            return blockedWithDiagnostics(Response.error(StrategyErrorType.RESOURCE_EXHAUSTED),
+            return blockedWithDiagnostics(Response.error(StrategyErrorType.RESOURCE_EXHAUSTED).withExhaustedRole(roleType),
                     new PlacementKey(roleType, group), discovery.candidates().size(), rejections);
         }
 
@@ -95,7 +95,7 @@ public class CostBasedPrefillStrategy {
         long bestCacheHit = survivors.cacheHit(selectedIndex);
         long selectedPrefillMs = survivors.prefillMs(selectedIndex);
         // Check only the winner: temporary pressure must not send B to a colder Prefill.
-        String admissionBlock = survivors.admissionBlock(selectedIndex);
+        var admissionBlock = survivors.admissionBlock(selectedIndex);
         boolean directCapacityFull = admissionBlock == null
                 && config.isDirect() && !best.canAcceptRequest();
         WorkerEndpoint.GenerationPin selectedPin =
@@ -114,8 +114,8 @@ public class CostBasedPrefillStrategy {
         if (admissionBlock != null || directCapacityFull) {
             try (selectedPin) {
                 Response failure = admissionBlock == null
-                        ? admissionFailure(best, balanceContext.getPriority())
-                        : Response.error(StrategyErrorType.RESOURCE_EXHAUSTED);
+                        ? admissionFailure(best, balanceContext.getPriority()).withExhaustedRole(roleType)
+                        : Response.error(StrategyErrorType.RESOURCE_EXHAUSTED).withExhaustedRole(admissionBlock.exhaustedRole());
                 // The selected P owns queue progress, including head removal and Decode wakeups.
                 return PlacementResult.blocked(PlacementKey.exact(roleType,
                         best.getStatus().topologySnapshot().group(), survivors.endpointAddress(selectedIndex)), failure, Map.of(
@@ -124,7 +124,7 @@ public class CostBasedPrefillStrategy {
                         "selectedEndpoint", survivors.endpointAddress(selectedIndex),
                         "cacheHitTokens", bestCacheHit,
                         "projectedTtftMs", RouteProjection.Candidate.UNKNOWN,
-                        "reason", admissionBlock == null ? "PREFILL_CAPACITY" : admissionBlock));
+                        "reason", admissionBlock == null ? "PREFILL_CAPACITY" : admissionBlock.reason()));
             }
         }
         long selectedTtft = survivors.projectedTtftMs(selectedIndex);
@@ -418,16 +418,20 @@ public class CostBasedPrefillStrategy {
                 continue;
             }
 
-            String admissionBlock = null;
-            if (projectionInputs.queue().admissionBlock() != null) {
+            PrefillCandidateSet.AdmissionBlock admissionBlock = null;
+            var observedBlock = projectionInputs.queue().admissionBlock();
+            if (observedBlock != null) {
                 // Ordering is cache-independent. Reuse one probe across blocked endpoints.
                 if (admissionProbe == null) {
                     admissionProbe = new GroupPlanner.Item(request.getRequestId(),
                             balanceContext.getPriority(), enqueueSeq, enqueuedAtMs,
                             Long.MAX_VALUE, request.getSeqLen(), 0L);
                 }
-                admissionBlock = RouteProjection.admissionBlockReason(
+                String reason = RouteProjection.admissionBlockReason(
                         projectionInputs.queue(), projection, admissionProbe, planningAtMs);
+                if (reason != null) {
+                    admissionBlock = new PrefillCandidateSet.AdmissionBlock(reason, observedBlock.exhaustedRole());
+                }
             }
             candidates.addCandidate(endpointAddress, ep, projection, admissionBlock,
                     projectionInputs.ownershipVersion());

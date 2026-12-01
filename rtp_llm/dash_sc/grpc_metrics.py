@@ -140,12 +140,13 @@ def _report_rpc_done_common(
     elif status == "CANCELLED":
         kmonitor.report(AccMetrics.CANCEL_QPS_METRIC, 1, priority_tags)
     else:
-        error_code = record.backend_error_code or status
-        kmonitor.report(
-            AccMetrics.ERROR_QPS_METRIC,
-            1,
-            {**priority_tags, "error_code": error_code},
-        )
+        error_tags = {
+            **priority_tags,
+            "error_code": record.backend_error_code or status,
+        }
+        if record.resource_role is not None:
+            error_tags["resource_role"] = record.resource_role
+        kmonitor.report(AccMetrics.ERROR_QPS_METRIC, 1, error_tags)
 
 
 def _report_frontend_structured_metrics(

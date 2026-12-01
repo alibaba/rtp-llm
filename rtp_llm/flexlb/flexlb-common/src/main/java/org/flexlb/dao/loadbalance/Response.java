@@ -1,9 +1,13 @@
 package org.flexlb.dao.loadbalance;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.Setter;
+import org.flexlb.dao.route.RoleType;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -48,6 +52,17 @@ public class Response {
     @JsonProperty("admission_reject_reason")
     private AdmissionRejectReason admissionRejectReason = AdmissionRejectReason.UNSPECIFIED;
 
+    @JsonIgnore
+    @Setter(AccessLevel.NONE)
+    private RoleType exhaustedRole;
+
+    public Response withExhaustedRole(RoleType role) {
+        if (code == StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode()) {
+            exhaustedRole = role;
+        }
+        return this;
+    }
+
     /** Deep-copy all response data, preserving null collections and entries. */
     public static Response copyOf(Response source) {
         if (source == null) {
@@ -74,6 +89,7 @@ public class Response {
         }
         copy.ready = source.ready;
         copy.admissionRejectReason = source.admissionRejectReason;
+        copy.exhaustedRole = source.exhaustedRole;
         return copy;
     }
 

@@ -9,6 +9,7 @@ import org.flexlb.config.ConfigService;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.telemetry.FlexlbTrace;
 import org.flexlb.util.Logger;
@@ -371,7 +372,12 @@ final class GlobalQueueCoordinator implements AutoCloseable {
             PlacementResult<RouteAdmission, PlacementKey> result =
                     FlexlbTrace.stage(entry.context.getTraceContext(), "rtp_llm.flexlb.pd_decision",
                             () -> router.select(entry.context, entry.routingGroup));
-            handle.recordDiagnostics(result.diagnostics());
+            Response failure = result.failure();
+            RoleType blocker = result.blocker() == null ? null : result.blocker().role();
+            if (failure != null && failure.getCode() == StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode()) {
+                blocker = failure.getExhaustedRole();
+            }
+            handle.recordPlacement(blocker, result.diagnostics());
             FlexlbTrace.recordPlacement(entry.context.getTraceContext(), decisionStartedNanos,
                     result.status().name(), result.diagnostics(), null);
             if (result.status() == PlacementResult.Status.SUCCESS) {
@@ -429,6 +435,7 @@ final class GlobalQueueCoordinator implements AutoCloseable {
                 removeRequest(entry);
                 return Outcome.DONE;
             }
+            plan.handle.recordPlacement(publication.blocker().role(), publication.diagnostics());
             plan.blockedOn(publication.blocker());
             boolean staleSelection = admission.blockedEndpointChanged();
             if (!staleSelection && tryPriorityRescue(plan, admission.blockedEndpoint())) {

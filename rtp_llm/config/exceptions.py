@@ -186,10 +186,18 @@ class FtRuntimeException(Exception):
         admission_reject_reason: AdmissionRejectReason = (
             AdmissionRejectReason.UNSPECIFIED
         ),
+        resource_role: str | None = None,
     ):
         self.exception_type = exception_type
         self.message = message
         self.admission_reject_reason = AdmissionRejectReason(admission_reject_reason)
+        self.resource_role = None
+        if exception_type == ExceptionType.RESOURCE_EXHAUSTED:
+            self.resource_role = (
+                resource_role
+                if resource_role in ("vit", "prefill", "decode", "pdfusion")
+                else "unknown"
+            )
         super().__init__(self.message)
 
     def __reduce__(self):
@@ -197,4 +205,11 @@ class FtRuntimeException(Exception):
             self.exception_type,
             self.message,
             self.admission_reject_reason,
+            self.resource_role,
         )
+
+
+def resource_role_metric_tags(error: BaseException) -> dict[str, str]:
+    if isinstance(error, FtRuntimeException) and error.resource_role is not None:
+        return {"resource_role": error.resource_role}
+    return {}

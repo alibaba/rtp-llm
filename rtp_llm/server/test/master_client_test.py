@@ -17,6 +17,10 @@ from rtp_llm.cpp.model_rpc.proto.flexlb_schedule_service_pb2 import (
     RESOURCE_EXHAUSTED,
     SAME_PRIORITY_AHEAD,
     SCHEDULE_FAILURE_REASON_UNSPECIFIED,
+    SCHEDULE_ROLE_DECODE,
+    SCHEDULE_ROLE_ENCODER,
+    SCHEDULE_ROLE_PDFUSION,
+    SCHEDULE_ROLE_PREFILL,
     FlexlbCancelResponsePB,
     FlexlbScheduleRequestPB,
     FlexlbScheduleResponsePB,
@@ -26,6 +30,7 @@ from rtp_llm.cpp.model_rpc.proto.flexlb_schedule_service_pb2_grpc import (
     FlexlbServiceServicer,
     add_FlexlbServiceServicer_to_server,
 )
+from rtp_llm.metrics import AccMetrics
 from rtp_llm.server.master_client import FLEXLB_GRPC_PORT_OFFSET, MasterClient
 
 
@@ -528,8 +533,42 @@ class MasterClientBatchPayloadTest(unittest.IsolatedAsyncioTestCase):
                     raised.exception.admission_reject_reason,
                 )
                 self.assertEqual(
+                    raised.exception.resource_role,
+                    (
+                        "unknown"
+                        if exception_type == ExceptionType.RESOURCE_EXHAUSTED
+                        else None
+                    ),
+                )
+                self.assertEqual(
                     "private scheduler diagnostic",
                     raised.exception.message,
+                )
+
+    async def test_schedule_reports_bounded_exhausted_role(self):
+        for wire_role, tag in (
+            (SCHEDULE_ROLE_ENCODER, "vit"),
+            (SCHEDULE_ROLE_PREFILL, "prefill"),
+            (SCHEDULE_ROLE_DECODE, "decode"),
+            (SCHEDULE_ROLE_PDFUSION, "pdfusion"),
+            (0, "unknown"),  # An older master omits the field.
+            (999, "unknown"),
+        ):
+            with self.subTest(wire_role=wire_role):
+                response = FlexlbScheduleResponsePB(
+                    code=ExceptionType.RESOURCE_EXHAUSTED,
+                    admission_reject_reason=RESOURCE_EXHAUSTED,
+                    exhausted_role=wire_role,
+                )
+                client = _CaptureMasterClient(responses=[response])
+                with patch("rtp_llm.server.master_client.kmonitor.report") as report:
+                    with self.assertRaises(FtRuntimeException) as raised:
+                        await client.get_backend_role_addrs([], 1024, _FakeInput(), 104)
+                self.assertEqual(raised.exception.resource_role, tag)
+                report.assert_called_once_with(
+                    AccMetrics.MASTER_ROUTE_ERROR_QPS_METRIC,
+                    1,
+                    {"error_code": "8431", "resource_role": tag},
                 )
 
     async def test_missing_reason_field_falls_back_to_unspecified(self):

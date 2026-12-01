@@ -1,6 +1,7 @@
 package org.flexlb.dao.loadbalance;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.flexlb.dao.route.RoleType;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -84,6 +85,18 @@ class ResponseCopyTest {
         assertEquals(AdmissionRejectReason.UNSPECIFIED, failure.getAdmissionRejectReason());
         assertEquals(type.buildErrorMessage(null),
                 Response.buildErrorResponse(type, null).getErrorMessage());
+    }
+
+    @Test
+    void copiesExhaustedRoleForInternalMetricsOnly() {
+        Response failure = Response.error(StrategyErrorType.RESOURCE_EXHAUSTED);
+        String message = failure.getErrorMessage();
+        Response copy = Response.copyOf(failure.withExhaustedRole(RoleType.VIT));
+        assertEquals(RoleType.VIT, copy.getExhaustedRole());
+        assertEquals(message, copy.getErrorMessage());
+        assertFalse(mapper.valueToTree(copy).toString().contains("VIT"));
+        assertNull(Response.error(StrategyErrorType.NO_VIT_WORKER)
+                .withExhaustedRole(RoleType.VIT).getExhaustedRole());
     }
 
     @Test

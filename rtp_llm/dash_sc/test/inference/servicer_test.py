@@ -4839,6 +4839,33 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
             c for c in calls if c[0] == AccMetrics.QPS_METRIC and "priority" in c[2]
         ]
 
+    async def test_exhausted_role_only_reaches_error_metric(self) -> None:
+        visitor = self._terminal_visitor()
+        visitor.enqueue = AsyncMock(
+            side_effect=FtRuntimeException(
+                ExceptionType.RESOURCE_EXHAUSTED,
+                "private decode diagnostic",
+                admission_reject_reason=AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                resource_role="decode",
+            )
+        )
+        calls = self._capture_kmonitor_calls()
+        servicer = DashScInferenceServicer(backend_visitor=visitor)
+        responses = await _drain(
+            servicer.ModelStreamInfer(
+                _areq_iter([self._valid_infer_request()]), _FakeGrpcContext()
+            )
+        )
+        (response,) = responses
+        _, payload = _dash_error_payload(response)
+        self.assertEqual(payload["status_message"], "Service unavailable.")
+        self.assertNotIn(b"decode", response.SerializeToString())
+        (tags,) = [
+            tags for metric, _, tags in calls if metric == AccMetrics.ERROR_QPS_METRIC
+        ]
+        self.assertEqual(tags["error_code"], "8431_RESOURCE_EXHAUSTED")
+        self.assertEqual(tags["resource_role"], "decode")
+
     async def test_priority_arrival_reports_true_qos_exactly_once(self) -> None:
         # Normal RPC with a qos level: the tagged arrival fires once with
         # the true value (after the first frame parse), and the done-tail

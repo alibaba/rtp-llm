@@ -81,8 +81,10 @@ class DirectAdmissionContractTest {
             var responses = List.of(first.get(3L, TimeUnit.SECONDS), second.get(3L, TimeUnit.SECONDS));
 
             assertEquals(prefillCapacity, responses.stream().filter(Response::isSuccess).count());
-            responses.stream().filter(response -> !response.isSuccess()).forEach(response ->
-                    assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode()));
+            responses.stream().filter(response -> !response.isSuccess()).forEach(response -> {
+                assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
+                assertEquals(RoleType.PREFILL, response.getExhaustedRole());
+            });
             assertEquals(prefillCapacity, fixture.prefill.observedRequestCount());
             assertEquals(prefillCapacity, fixture.decode.routingView().engineCapacityUsed());
             assertEquals(48L * prefillCapacity, fixture.decode.routingView().inflightExpectedKv());
@@ -145,6 +147,7 @@ class DirectAdmissionContractTest {
 
             assertFalse(response.isSuccess());
             assertEquals(StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode(), response.getCode());
+            assertEquals(RoleType.DECODE, response.getExhaustedRole());
             fixture.assertNoPrefillOwnership();
             assertNull(fixture.decode.reservationHandle("102"));
             assertEquals(occupant, fixture.decode.reservationHandle("999"));

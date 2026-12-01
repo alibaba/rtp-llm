@@ -91,7 +91,7 @@ public class DefaultRouter {
         failure.setSuccess(false);
         failure.setCode(vit.getCode());
         failure.setErrorMessage(vit.getMessage());
-        return failure;
+        return failure.withExhaustedRole(RoleType.VIT);
     }
 
     public boolean selectedVitIsValid(BalanceContext context) {
@@ -146,6 +146,8 @@ public class DefaultRouter {
                     Logger.debug(
                             "Failed to select {} worker for request {}",
                             role.getCode(), context.getRequestId());
+                    // A Prefill placement may wait on the selected Decode engine or the shared dispatcher.
+                    if (result.failure() != null && !role.supportsPrefill()) { result.failure().withExhaustedRole(role); }
                     if (result.status() == PlacementResult.Status.REJECTED) {
                         return new PinnedRouting(
                                 selected, null, result.failure(), result.diagnostics());

@@ -8,6 +8,7 @@ import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.BalanceContext;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.ServerStatus;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.util.Prioritized;
 
 import java.util.Objects;
@@ -33,6 +34,7 @@ public final class ScheduledRequest implements Prioritized {
     private final BalanceContext ctx;
     private final CompletableFuture<Response> future;
     private final RequestExecution execution;
+    private volatile RoleType capacityWaitRole;
 
     public ScheduledRequest(BalanceContext ctx,
                      CompletableFuture<Response> future,
@@ -80,6 +82,8 @@ public final class ScheduledRequest implements Prioritized {
 
     /** Stable identity retained by endpoint state and request lifecycle tracking. */
     public RequestExecution execution() { return execution; }
+    RoleType capacityWaitRole() { return capacityWaitRole; }
+    void recordCapacityWait(RoleType role) { capacityWaitRole = role; }
 
     /** O(1) wire-size bound; grouping must not parse or copy GenerateInput payloads. */
     public long batchPayloadSizeUpperBound() {

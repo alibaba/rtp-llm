@@ -107,7 +107,7 @@ class CostBasedPrefillStrategyBlockerTest {
                 new QueueSnapshot(now, true, order,
                         new GroupPlanner.Constraints(3, 1000000L, 1000000L, 0L, collectionWindowMs),
                         active, new QueueSnapshot.AdmissionBlock(
-                                observedHead.requestId(), observedHead.enqueueSeq(), semantics)),
+                                observedHead.requestId(), observedHead.enqueueSeq(), semantics, RoleType.DECODE)),
                 new WorkSnapshot(now, List.of(), List.of(), 0L)));
         var delivery = new RouteDeliveryStrategy(
                 mock(RequestRegistry.class), mock(DeliveryMetrics.class)).projectionPolicy();
@@ -133,6 +133,7 @@ class CostBasedPrefillStrategyBlockerTest {
                         "a preceding probe must not wait for the head or restart its collection window");
             } else {
                 assertEquals("worker:8080", result.blocker().endpoint());
+                assertEquals(RoleType.DECODE, result.failure().getExhaustedRole());
             }
         }
         assertEquals(enqueueSequence, context.getWorkerEnqueueSequence(),
@@ -242,6 +243,7 @@ class CostBasedPrefillStrategyBlockerTest {
                     int expectedCode = first == AdmissionRejectReason.UNSPECIFIED ? 8432
                             : first == AdmissionRejectReason.RESOURCE_EXHAUSTED ? 8431 : 8430;
                     assertEquals(expectedCode, failure.getCode(), role + " " + first + " " + second);
+                    assertEquals(expectedCode == 8431 ? role : null, failure.getExhaustedRole());
                     assertEquals("first", result.diagnostics().get("selectedEndpoint"));
                     verify(directory).prefillRoutingSnapshot(role);
                     verify(outside, never()).admissionRejectReason(anyInt());

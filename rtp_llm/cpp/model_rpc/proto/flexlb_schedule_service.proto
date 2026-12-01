@@ -142,6 +142,8 @@ message FlexlbScheduleResponsePB {
     bool enqueued_by_master = 7;
     RequestLifecyclePB lifecycle = 8;
     ScheduleFailureReasonPB admission_reject_reason = 9;
+    // Internal metric dimension for code 8431; unspecified when the blocker is unknown.
+    ScheduleRolePB exhausted_role = 10;
 }
 
 message FlexlbCancelRequestPB {

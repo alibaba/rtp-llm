@@ -24,6 +24,7 @@ import org.flexlb.interceptor.GrpcQosHeaderInterceptor;
 import org.flexlb.interceptor.GrpcServerTimingInterceptor;
 import org.flexlb.interceptor.GrpcTraceInterceptor;
 import org.flexlb.schedule.grpc.FlexlbScheduleProtocol;
+import org.flexlb.schedule.grpc.FlexlbScheduleProtocol.ScheduleRolePB;
 import org.flexlb.schedule.grpc.FlexlbServiceGrpc;
 import org.flexlb.service.RouteService;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
@@ -1003,6 +1004,16 @@ public class FlexlbServiceImpl extends FlexlbServiceGrpc.FlexlbServiceImplBase {
         builder.setEnqueuedByMaster(response.isEnqueuedByMaster());
         builder.setAdmissionRejectReason(toProtoAdmissionRejectReason(
                 response.getAdmissionRejectReason()));
+        if (response.getCode() == StrategyErrorType.RESOURCE_EXHAUSTED.getErrorCode()
+                && response.getExhaustedRole() != null) {
+            builder.setExhaustedRole(switch (response.getExhaustedRole()) {
+                case VIT -> ScheduleRolePB.SCHEDULE_ROLE_ENCODER;
+                case PREFILL -> ScheduleRolePB.SCHEDULE_ROLE_PREFILL;
+                case DECODE -> ScheduleRolePB.SCHEDULE_ROLE_DECODE;
+                case PDFUSION -> ScheduleRolePB.SCHEDULE_ROLE_PDFUSION;
+                case FRONTEND -> ScheduleRolePB.SCHEDULE_ROLE_UNSPECIFIED;
+            });
+        }
 
         if (response.getServerStatus() != null) {
             for (ServerStatus ss : response.getServerStatus()) {

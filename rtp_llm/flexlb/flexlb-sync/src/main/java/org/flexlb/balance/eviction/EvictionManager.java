@@ -12,9 +12,9 @@ import org.flexlb.balance.scheduler.ScheduledRequest.DecodeMode;
 import org.flexlb.config.PreemptionConfig;
 import org.flexlb.config.VictimStage;
 import org.flexlb.dao.BalanceContext;
-import org.flexlb.dao.loadbalance.AdmissionRejectReason;
 import org.flexlb.dao.loadbalance.Response;
 import org.flexlb.dao.loadbalance.StrategyErrorType;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.enums.DecodeTaskPhase;
 import org.flexlb.service.monitor.BatchSchedulerReporter;
 import org.flexlb.service.monitor.RequestSchedulerReporter;
@@ -267,9 +267,7 @@ public class EvictionManager {
             DecodeEndpoint.ReservationHandle incoming =
                     decodeEp.reservationHandle(request.requestId());
             if (incoming == null) {
-                handle.terminate(admissionError(
-                        StrategyErrorType.RESOURCE_EXHAUSTED,
-                        AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                handle.terminate(resourceExhausted(RoleType.DECODE,
                         "Decode reservation disappeared before canonical placement"));
                 return true;
             }
@@ -293,18 +291,14 @@ public class EvictionManager {
             DecodeEndpoint.ReservationHandle reservation,
             RouteAdmission admission) {
         if (!admission.adoptDecodeReservation(endpoint, reservation)) {
-            return admissionError(
-                    StrategyErrorType.RESOURCE_EXHAUSTED,
-                    AdmissionRejectReason.RESOURCE_EXHAUSTED,
+            return resourceExhausted(RoleType.DECODE,
                     "Decode generation retired before canonical placement");
         }
         ScheduledRequest item = admission.createScheduledRequest(
                 context, future, System.currentTimeMillis());
         context.setRouteSubmittedNanos(System.nanoTime());
         if (!admission.commitQueuedRequest(requests, item)) {
-            return admissionError(
-                    StrategyErrorType.RESOURCE_EXHAUSTED,
-                    AdmissionRejectReason.RESOURCE_EXHAUSTED,
+            return resourceExhausted(admission.prefillEndpoint().getStatus().getRole(),
                     "selected Prefill capacity changed before canonical placement");
         }
         reportPlacement(context, item, "Decode eviction");
@@ -429,9 +423,7 @@ public class EvictionManager {
                                             + " request_id={} error={}",
                                     ctx.getRequestId(), callbackError.getMessage(),
                                     callbackError);
-                            terminal = admissionError(
-                                    StrategyErrorType.RESOURCE_EXHAUSTED,
-                                    AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                            terminal = resourceExhausted(RoleType.DECODE,
                                     "Decode eviction placement failed: "
                                             + callbackError.getMessage());
                         }
@@ -457,18 +449,14 @@ public class EvictionManager {
                     "[eviction-manager] cancel coordinator returned no typed result:"
                             + " request_id={} worker={}",
                     ctx.getRequestId(), proposal.endpointId(), error);
-            return admissionError(
-                    StrategyErrorType.RESOURCE_EXHAUSTED,
-                    AdmissionRejectReason.RESOURCE_EXHAUSTED,
+            return resourceExhausted(RoleType.DECODE,
                     "Decode eviction control failed before commit");
         }
         if (result.committed()) {
             DecodeEndpoint.ReservationHandle reservation =
                     decodeEp.reservationHandle(admission.decodeBinding().requestId());
             if (reservation == null) {
-                return admissionError(
-                        StrategyErrorType.RESOURCE_EXHAUSTED,
-                        AdmissionRejectReason.RESOURCE_EXHAUSTED,
+                return resourceExhausted(RoleType.DECODE,
                         "Decode reservation disappeared before placement");
             }
             reportCommittedEnginePreemption(ctx, proposal);
@@ -479,9 +467,7 @@ public class EvictionManager {
         if (result.controlFailure()) {
             reportCancelTimeout(ctx, proposal.endpointId());
         }
-        return admissionError(
-                StrategyErrorType.RESOURCE_EXHAUSTED,
-                AdmissionRejectReason.RESOURCE_EXHAUSTED,
+        return resourceExhausted(RoleType.DECODE,
                 result.detail());
     }
 
@@ -548,10 +534,8 @@ public class EvictionManager {
         }
     }
 
-    private static Response admissionError(StrategyErrorType errorType,
-                                           AdmissionRejectReason reason,
-                                           String message) {
-        return Response.error(errorType, reason, message);
+    private static Response resourceExhausted(RoleType role, String message) {
+        return Response.buildErrorResponse(StrategyErrorType.RESOURCE_EXHAUSTED, message).withExhaustedRole(role);
     }
 
 }

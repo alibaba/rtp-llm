@@ -63,12 +63,12 @@ public final class RequestSlot {
         }
 
         /** A late placement attempt must not overwrite the frozen cancellation evidence. */
-        void recordDiagnostics(Map<String, Object> diagnostics) {
-            if (diagnostics == null) { return; }
+        void recordPlacement(RoleType blocker, Map<String, Object> diagnostics) {
             synchronized (owner) {
                 if (!resolved.get() && owner.admissionHandle == this
                         && owner.cancellationResponse == null && owner.context != null) {
-                    owner.context.setSchedulingDiagnostics(diagnostics);
+                    owner.placementBlocker = blocker;
+                    if (diagnostics != null) { owner.context.setSchedulingDiagnostics(diagnostics); }
                 }
             }
         }
@@ -143,6 +143,7 @@ public final class RequestSlot {
     private EngineOwnership engineOwnership = EngineOwnership.DECODE_PENDING;
     /** Frozen with the first cancellation; later cleanup cannot reclassify it. */
     private Response cancellationResponse;
+    private RoleType placementBlocker;
     private CancelReason cancellationReason;
     /** One frontend result may win before its unlocked future completion runs. */
     private PublicationKind publicationWinner;
@@ -1142,18 +1143,22 @@ public final class RequestSlot {
         if (reason == CancelReason.DEADLINE_EXCEEDED && queueScheduling) {
             RequestExecution item = this.item;
             Map<String, Object> diagnostics;
+            RoleType exhaustedRole = null;
             if (deliveryClaimKind != DeliveryClaimKind.NONE) {
                 diagnostics = Map.of("cause", message);
             } else if (item != null && item.prefillEp() != null) {
                 diagnostics = item.prefillEp().queueWaitDiagnostics();
+                exhaustedRole = pendingItem == null ? null : pendingItem.capacityWaitRole();
             } else if (globalQueue != null) {
                 diagnostics = globalQueue.waitDiagnostics();
+                // The queue-wide snapshot can belong to an unrelated request.
+                exhaustedRole = placementBlocker;
             } else {
                 diagnostics = Map.of("cause", "waiting for placement");
             }
             cancellationResponse = Response.error(StrategyErrorType.RESOURCE_EXHAUSTED,
                     AdmissionRejectReason.RESOURCE_EXHAUSTED,
-                    String.valueOf(diagnostics.get("cause")));
+                    String.valueOf(diagnostics.get("cause"))).withExhaustedRole(exhaustedRole);
             if (context != null) { context.setSchedulingDiagnostics(diagnostics); }
         } else {
             cancellationResponse = buildErrorResponse(cancellationErrorTypeLocked(reason), message);

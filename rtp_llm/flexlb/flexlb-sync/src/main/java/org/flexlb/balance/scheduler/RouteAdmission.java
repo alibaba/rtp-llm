@@ -275,7 +275,7 @@ public final class RouteAdmission implements AutoCloseable {
                 return switch (attempt.boundary().status()) {
                     case UNAVAILABLE -> PlacementResult.blocked(decodePlacementKey());
                     case OWNERSHIP_LOST -> PlacementResult.rejected(
-                            Response.error(StrategyErrorType.RESOURCE_EXHAUSTED));
+                            Response.error(StrategyErrorType.RESOURCE_EXHAUSTED).withExhaustedRole(RoleType.DECODE));
                     case FAILED -> throw new IllegalStateException("route admission failed", attempt.boundary().cause());
                 };
             }
@@ -301,7 +301,8 @@ public final class RouteAdmission implements AutoCloseable {
                 PlacementResult.Status result = lifecycle.commitRoute(item, reservationAttempt);
                 if (result != PlacementResult.Status.SUCCESS) {
                     return result == PlacementResult.Status.CLOSED ? PlacementResult.closed()
-                            : PlacementResult.rejected(Response.error(reservationAttempt.failure()));
+                            : PlacementResult.rejected(Response.error(reservationAttempt.failure())
+                                    .withExhaustedRole(prefillStatus().getRole()));
                 }
                 var handoff = routeCommit.commit(List.of(item), List.of(reservationAttempt.reservation()));
                 admission.bindPrefillHandoff(handoff);

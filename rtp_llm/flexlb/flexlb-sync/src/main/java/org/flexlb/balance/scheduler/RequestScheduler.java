@@ -122,7 +122,8 @@ public final class RequestScheduler {
                             }
                             case REJECTED -> committed.failure();
                             case CLOSED -> Response.error(StrategyErrorType.REQUEST_CANCELLED);
-                            case BLOCKED -> Response.error(StrategyErrorType.RESOURCE_EXHAUSTED);
+                            case BLOCKED -> Response.error(StrategyErrorType.RESOURCE_EXHAUSTED)
+                                    .withExhaustedRole(committed.blocker().role());
                         };
                     }
                 }

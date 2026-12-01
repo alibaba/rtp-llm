@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import torch
 from pydantic import BaseModel
 
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.generate_config import GenerateConfig, RoleAddr
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
@@ -14,8 +15,10 @@ from rtp_llm.cpp.model_rpc.model_rpc_client import (
     _selected_pd_separation,
 )
 from rtp_llm.frontend.frontend_server import FrontendServer
+from rtp_llm.metrics import AccMetrics
 from rtp_llm.openai.api_datatype import ChatCompletionRequest, FinisheReason
 from rtp_llm.ops import RoleType
+from rtp_llm.structure.request_constants import request_id_field_name
 from rtp_llm.utils.base_model_datatypes import GenerateInput
 from rtp_llm.utils.complete_response_async_generator import (
     CompleteResponseAsyncGenerator,
@@ -109,6 +112,52 @@ class FrontendServerTest(TestCase):
         self.assertEqual(
             res.body.decode("utf-8"), '{"res":"hello"}', res.body.decode("utf-8")
         )
+
+    def test_resource_exhausted_role_only_appears_in_metrics(self):
+        error = FtRuntimeException(
+            ExceptionType.RESOURCE_EXHAUSTED,
+            "private decode worker diagnostic",
+            resource_role="decode",
+        )
+        request = {request_id_field_name: 1, "source": "test"}
+
+        async def failing_stream():
+            raise error
+            yield  # pragma: no cover - keeps this an async generator
+
+        async def stream_payload():
+            response = CompleteResponseAsyncGenerator(
+                failing_stream(), CompleteResponseAsyncGenerator.get_last_value
+            )
+            self.frontend_server._global_controller.increment()
+            frames = [
+                frame
+                async for frame in self.frontend_server.stream_response(
+                    request, response
+                )
+            ]
+            self.assertEqual(len(frames), 1)
+            return json.loads(frames[0].removeprefix("data:"))
+
+        with patch("rtp_llm.frontend.frontend_server.kmonitor.report") as report:
+            response = self.frontend_server._handle_exception(request, error)
+            self.assertEqual(response.status_code, 500)
+            payloads = [json.loads(response.body), asyncio.run(stream_payload())]
+        for payload in payloads:
+            self.assertEqual(
+                payload,
+                {
+                    "error_code": 8431,
+                    "error_code_str": "8431_RESOURCE_EXHAUSTED",
+                    "message": "Service unavailable.",
+                },
+            )
+        self.assertEqual(len(report.call_args_list), 2)
+        for call in report.call_args_list:
+            metric, value, tags = call.args
+            self.assertEqual((metric, value), (AccMetrics.ERROR_QPS_METRIC, 1))
+            self.assertEqual(tags["error_code"], "8431_RESOURCE_EXHAUSTED")
+            self.assertEqual(tags["resource_role"], "decode")
 
     def test_response_chunk_event_is_streaming_only(self):
         try:

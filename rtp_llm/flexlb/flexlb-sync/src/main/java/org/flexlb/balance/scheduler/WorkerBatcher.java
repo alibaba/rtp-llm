@@ -17,6 +17,7 @@ import org.flexlb.config.DecisionPolicyConfig;
 import org.flexlb.config.DispatcherConfig;
 import org.flexlb.config.FlexlbConfig;
 import org.flexlb.dao.master.WorkerStatus;
+import org.flexlb.dao.route.RoleType;
 import org.flexlb.util.Logger;
 import org.flexlb.util.PriorityNormalizer;
 import org.flexlb.util.PriorityOrdering;
@@ -140,7 +141,8 @@ public final class WorkerBatcher {
             long schedulingInputVersion,
             long wakeAtMs,
             int windowCandidateCount,
-            String waitReason) {
+            String waitReason,
+            RoleType capacityWaitRole) {
 
         private static final BatcherCycleResult NO_ACTION = simple(false);
         private static final BatcherCycleResult CAPACITY_CHANGED = simple(true);
@@ -161,7 +163,8 @@ public final class WorkerBatcher {
                     Objects.requireNonNull(item, "item"),
                     Objects.requireNonNull(unavailable, "unavailable"),
                     0L, 0L, 0L, 0, unavailable.projectionSemantics() == null
-                            ? "Prefill batch capacity exhausted" : unavailable.projectionSemantics().blockedDetail());
+                            ? "Prefill batch capacity exhausted" : unavailable.projectionSemantics().blockedDetail(),
+                    unavailable.availability().exhaustedRole());
         }
 
         private static BatcherCycleResult awaitingSchedulingChange(
@@ -170,15 +173,15 @@ public final class WorkerBatcher {
                 long schedulingInputVersion,
                 long wakeAtMs,
                 int windowCandidateCount,
-                String waitReason) {
+                String waitReason, RoleType capacityWaitRole) {
             return new BatcherCycleResult(false,
                     Objects.requireNonNull(head, "head"), null,
-                    queueVersion, schedulingInputVersion, wakeAtMs, windowCandidateCount, waitReason);
+                    queueVersion, schedulingInputVersion, wakeAtMs, windowCandidateCount, waitReason, capacityWaitRole);
         }
 
         private static BatcherCycleResult simple(boolean capacityChanged) {
             return new BatcherCycleResult(
-                    capacityChanged, null, null, 0L, 0L, 0L, 0, null);
+                    capacityChanged, null, null, 0L, 0L, 0L, 0, null, null);
         }
 
         private boolean capacityBlocked() {
@@ -462,7 +465,7 @@ public final class WorkerBatcher {
         return new AdmissionBlock(
                 activeIndex.peek().requestId(),
                 activeIndex.peek().enqueueSeq(),
-                blocked.unavailable().projectionSemantics());
+                blocked.unavailable().projectionSemantics(), blocked.capacityWaitRole());
     }
 
     public Throwable stopAndAwait() {
@@ -1604,7 +1607,7 @@ public final class WorkerBatcher {
         return BatcherCycleResult.awaitingSchedulingChange(
                 head, queueVersion, schedulingInputVersion,
                 Math.min(collectionDeadline, head.expiresAtMs()), windowCandidateCount,
-                "Prefill collection window");
+                "Prefill collection window", null);
     }
 
     private static BatcherCycleResult awaitPrefillKvCapacity(
@@ -1613,7 +1616,8 @@ public final class WorkerBatcher {
             long schedulingInputVersion) {
         return BatcherCycleResult.awaitingSchedulingChange(
                 head, queueVersion, schedulingInputVersion,
-                head.expiresAtMs(), 0, "Prefill KV capacity exhausted");
+                head.expiresAtMs(), 0, "Prefill KV capacity exhausted",
+                head.prefill() == null ? null : head.prefill().getRole());
     }
 
     private static ScheduledRequest firstExpiredMember(
@@ -1856,6 +1860,11 @@ public final class WorkerBatcher {
                 ? previous.unavailable().availability() : null;
         CapacityBoundary.Availability nextSource = nextCapacity
                 ? next.unavailable().availability() : null;
+        // An expired request must retain the capacity it was waiting on when its deadline fired.
+        if (previous != null && previous.capacityWaitRole() != null && !previous.request().requestExpired(now())) {
+            previous.request().recordCapacityWait(null);
+        }
+        if (next != null) { next.request().recordCapacityWait(next.capacityWaitRole()); }
         waitingDecision = next;
         if (previousCapacity || nextCapacity) { schedulingInputsChangedUnderLock(); }
         if (previousSource != nextSource) {

@@ -2,11 +2,14 @@ package org.flexlb.balance.strategy;
 
 import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.balance.projection.RouteProjection;
+import org.flexlb.dao.route.RoleType;
 
 import java.util.Arrays;
 
 /** Reusable columns for modeled Prefill candidates from one fleet snapshot. */
 final class PrefillCandidateSet {
+
+    record AdmissionBlock(String reason, RoleType exhaustedRole) { }
 
     private static final int INITIAL_CAPACITY = 16;
     private String[] endpointAddresses = new String[0];
@@ -16,7 +19,7 @@ final class PrefillCandidateSet {
     private long[] cacheHitTokens = new long[0];
     private long[] routingCacheMatchTokens = new long[0];
     private long[] ownershipVersions = new long[0];
-    private String[] admissionBlocks = new String[0];
+    private AdmissionBlock[] admissionBlocks = new AdmissionBlock[0];
     private int size;
     long minimumProjectedTtftMs;
     long maximumCacheHit;
@@ -41,7 +44,7 @@ final class PrefillCandidateSet {
 
     void addCandidate(String address, PrefillEndpoint endpoint,
                       RouteProjection.CandidateView candidate,
-                      String admissionBlock,
+                      AdmissionBlock admissionBlock,
                       long ownershipVersion) {
         if (!candidate.hasPrediction()) {
             throw new IllegalArgumentException("candidate requires a work prediction");
@@ -69,7 +72,7 @@ final class PrefillCandidateSet {
     long prefillMs(int index) { return incomingPrefillMs[index]; }
     long routingCacheMatchTokens(int index) { return routingCacheMatchTokens[index]; }
     long ownershipVersion(int index) { return ownershipVersions[index]; }
-    String admissionBlock(int index) { return admissionBlocks[index]; }
+    AdmissionBlock admissionBlock(int index) { return admissionBlocks[index]; }
     int size() { return size; }
 
     private void ensureCapacity(int expectedCapacity) {

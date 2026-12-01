@@ -1,6 +1,7 @@
 package org.flexlb.balance.projection;
 
 import org.flexlb.balance.planner.GroupPlanner;
+import org.flexlb.dao.route.RoleType;
 
 import java.util.Comparator;
 import java.util.List;
@@ -44,7 +45,11 @@ public record QueueSnapshot(
     public record AdmissionBlock(
             String requestId,
             long enqueueSeq,
-            RouteProjection.AdmissionBlockSemantics semantics) {
+            RouteProjection.AdmissionBlockSemantics semantics,
+            RoleType exhaustedRole) {
+        public AdmissionBlock(String requestId, long enqueueSeq, RouteProjection.AdmissionBlockSemantics semantics) {
+            this(requestId, enqueueSeq, semantics, null);
+        }
     }
 
 }
