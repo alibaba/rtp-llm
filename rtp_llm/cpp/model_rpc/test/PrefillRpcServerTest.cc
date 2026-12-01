@@ -291,6 +291,9 @@ TEST(PDCancelRegistryTest, RequestAndControlCapacityAreIndependent) {
     EXPECT_EQ(registry.admit(overflow_request, "capacity122", "", currentTimeMs() + 10000, overflow).code(),
               ErrorCode::CONCURRENCY_LIMIT_ERROR);
     EXPECT_FALSE(overflow);
+    // Decode admit capacity exhaustion must not publish an unqueued terminal or rejection fence.
+    EXPECT_TRUE(meta->getEngineScheduleInfo(-1).finished_task_info_list.empty());
+    EXPECT_TRUE(registry.rejection_fences_.empty());
     auto rejected = registry.cancel(122, {ErrorCode::CANCELLED, "not stored"});
     EXPECT_EQ(rejected.status().code(), absl::StatusCode::kResourceExhausted);
     EXPECT_EQ(registry.entries_.size(), 1u);
@@ -1089,6 +1092,148 @@ TEST(PDCancelRegistryTest, LateAdmissionRetainsOrdinaryCancellationCause) {
     PDCancelRegistry::Handle handle;
     EXPECT_EQ(registry.admit(request, "late109", "", currentTimeMs() + 1000, handle).code(),
               ErrorCode::GENERATE_TIMEOUT);
+}
+
+TEST(PDCancelRegistryTest, RejectionFenceCapacityExpiryAndCancelQueueIsolation) {
+    auto             meta = std::make_shared<RpcServerRuntimeMeta>();
+    PDCancelRegistry registry(meta);
+    registry.record_capacity_    = 0;
+    registry.control_capacity_   = 1;
+    registry.rejection_capacity_ = 1;
+
+    GenerateInputPB first_req;
+    first_req.set_request_id(201);
+    first_req.add_token_ids(1);
+    PDCancelRegistry::Handle handle;
+    EXPECT_EQ(registry.admitPrefill(first_req, "k201", currentTimeMs() + 10000, handle).code(),
+              ErrorCode::CONCURRENCY_LIMIT_ERROR);
+    EXPECT_EQ(registry.rejection_fences_.size(), 1u);
+    EXPECT_TRUE(registry.absent_fences_.empty());
+
+    // A second distinct rejection exceeds rejection_capacity_ but still publishes a terminal without consuming
+    // control_capacity_.
+    GenerateInputPB second_req;
+    second_req.set_request_id(202);
+    second_req.add_token_ids(2);
+    EXPECT_EQ(registry.admitPrefill(second_req, "k202", currentTimeMs() + 10000, handle).code(),
+              ErrorCode::CONCURRENCY_LIMIT_ERROR);
+    EXPECT_EQ(registry.rejection_fences_.size(), 1u);
+    EXPECT_EQ(registry.rejection_fences_.count(201), 1u);
+    EXPECT_EQ(registry.rejection_fences_.count(202), 0u);
+    EXPECT_EQ(meta->getEngineScheduleInfo(-1).finished_task_info_list.size(), 2u);
+
+    // Early cancel still fits inside its isolated control_capacity_.
+    const auto early = registry.cancel(203, {ErrorCode::PRIORITY_PREEMPTED, "early"});
+    ASSERT_TRUE(early.ok());
+    EXPECT_EQ(early.value(), CANCEL_STATUS_TOMBSTONED);
+    EXPECT_EQ(registry.absent_fences_.size(), 1u);
+
+    // Expiring the rejection fence reclaims rejection_capacity_ so another rejection can be fenced.
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex_);
+        const auto                  rejection_expiry = registry.rejection_fences_.at(201).expires_at_ms;
+        registry.trimLocked(rejection_expiry);
+        EXPECT_TRUE(registry.rejection_fences_.empty());
+        EXPECT_TRUE(registry.rejection_expirations_.empty());
+    }
+    GenerateInputPB third_req;
+    third_req.set_request_id(204);
+    third_req.add_token_ids(3);
+    EXPECT_EQ(registry.admitPrefill(third_req, "k204", currentTimeMs() + 10000, handle).code(),
+              ErrorCode::CONCURRENCY_LIMIT_ERROR);
+    EXPECT_EQ(registry.rejection_fences_.count(204), 1u);
+
+    // A spike of expiring rejection fences must not head-of-line block early-cancel expiration.
+    auto             iso_meta = std::make_shared<RpcServerRuntimeMeta>();
+    PDCancelRegistry iso_registry(iso_meta);
+    const size_t     spike = 2 * iso_registry.kMaxExpirationsPerPass;
+    for (size_t i = 0; i < spike; ++i) {
+        iso_registry.reportPrefillFailure(PDCancelRegistry::UnqueuedFailure{
+            static_cast<int64_t>(1000 + i), -1, 1, nullptr, {ErrorCode::INVALID_PARAMS, "spike"}});
+    }
+    ASSERT_TRUE(iso_registry.cancel(9999, {ErrorCode::PRIORITY_PREEMPTED, "early"}).ok());
+    {
+        std::lock_guard<std::mutex> lock(iso_registry.mutex_);
+        const auto                  expire_all_at = std::max(iso_registry.rejection_expirations_.rbegin()->first,
+                                            iso_registry.fence_expirations_.rbegin()->first);
+        iso_registry.trimLocked(expire_all_at);
+        EXPECT_TRUE(iso_registry.absent_fences_.empty());
+        EXPECT_TRUE(iso_registry.fence_expirations_.empty());
+        EXPECT_EQ(iso_registry.rejection_fences_.size(), spike - iso_registry.kMaxExpirationsPerPass);
+    }
+}
+
+TEST(PDCancelRegistryTest, RacingReportPrefillFailureAndPriorityCancelPublishOneTerminal) {
+    for (int iteration = 0; iteration < 32; ++iteration) {
+        auto             meta = std::make_shared<RpcServerRuntimeMeta>();
+        PDCancelRegistry registry(meta);
+        GenerateInputPB  request;
+        request.set_request_id(301);
+        request.mutable_group_id()->set_value(17);
+        request.add_token_ids(1);
+        PDCancelRegistry::Handle handle;
+        ASSERT_TRUE(registry.admitPrefill(request, "race-unqueued", currentTimeMs() + 10000, handle).ok());
+
+        std::atomic<bool> start{false};
+        CancelStatusPB    cancel_ack = CANCEL_STATUS_UNSPECIFIED;
+        bool              fenced     = false;
+        std::thread       fail_thread([&] {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            registry.reportPrefillFailure(request, handle, {ErrorCode::MM_PROCESS_ERROR, "mm failed"});
+        });
+        std::thread       cancel_thread([&] {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            cancel_ack =
+                registry.cancel(301, {ErrorCode::PRIORITY_PREEMPTED, "preempt"}, [&](const auto&) { fenced = true; })
+                    .value();
+        });
+        start.store(true, std::memory_order_release);
+        fail_thread.join();
+        cancel_thread.join();
+
+        registry.finishLocal(handle);
+        if (cancel_ack == CANCEL_STATUS_ACCEPTED) {
+            ASSERT_TRUE(registry.complete(handle));
+        }
+        EXPECT_TRUE(fenced);
+        const auto info = meta->getEngineScheduleInfo(-1);
+        EXPECT_TRUE(info.running_task_info_list.empty());
+        ASSERT_EQ(info.finished_task_info_list.size(), 1u);
+        const auto& terminal = info.finished_task_info_list.front();
+        if (cancel_ack == CANCEL_STATUS_ACCEPTED) {
+            EXPECT_EQ(terminal.error_code, static_cast<int64_t>(ErrorCode::PRIORITY_PREEMPTED));
+            EXPECT_EQ(terminal.priority_preemption_progress, PriorityPreemptionProgress::CANCELED);
+        } else {
+            EXPECT_EQ(cancel_ack, CANCEL_STATUS_NOT_FOUND);
+            EXPECT_EQ(terminal.error_code, static_cast<int64_t>(ErrorCode::MM_PROCESS_ERROR));
+            EXPECT_EQ(terminal.priority_preemption_progress, PriorityPreemptionProgress::NONE);
+        }
+    }
+}
+
+TEST(PDCancelRegistryTest, EarlyCancelTombstoneAndOkStatusDoNotPublishOrdinaryRejection) {
+    auto             meta = std::make_shared<RpcServerRuntimeMeta>();
+    PDCancelRegistry registry(meta);
+    ASSERT_EQ(registry.cancel(305, {ErrorCode::PRIORITY_PREEMPTED, "early cancel"}).value(), CANCEL_STATUS_TOMBSTONED);
+    registry.reportPrefillFailure(
+        PDCancelRegistry::UnqueuedFailure{305, 19, 4, nullptr, {ErrorCode::INVALID_PARAMS, "late reject"}});
+    EXPECT_EQ(registry.cancel(305, {ErrorCode::PRIORITY_PREEMPTED, "retry"}).value(), CANCEL_STATUS_TOMBSTONED);
+    EXPECT_TRUE(registry.rejection_fences_.empty());
+    EXPECT_TRUE(meta->getEngineScheduleInfo(-1).finished_task_info_list.empty());
+
+    // Reporting ErrorInfo::OkStatus() must be ignored on both handle and unqueued rejection paths.
+    GenerateInputPB request;
+    request.set_request_id(306);
+    request.add_token_ids(1);
+    registry.reportPrefillFailure(request, nullptr, ErrorInfo::OkStatus());
+    PDCancelRegistry::Handle handle;
+    ASSERT_TRUE(registry.admitPrefill(request, "ok-status", currentTimeMs() + 10000, handle).ok());
+    registry.reportPrefillFailure(PDCancelRegistry::UnqueuedFailure{306, -1, 1, handle, ErrorInfo::OkStatus()});
+    EXPECT_FALSE(handle->unqueued_failure_reported);
+    EXPECT_TRUE(registry.rejection_fences_.empty());
+    EXPECT_TRUE(meta->getEngineScheduleInfo(-1).finished_task_info_list.empty());
 }
 TEST(PrefillRpcServerTest, StartWriteBackRejectsMissingEngine) {
     PrefillRpcServer                     server;

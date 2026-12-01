@@ -42,6 +42,16 @@ public:
         enqueue(request_id, replacement_stream);
         commitDequeueSnapshot(request_id, stale_stream, stream_snapshot);
     }
+
+    void setFinishedCapacityForTest(int64_t capacity) {
+        std::unique_lock<std::shared_mutex> lock(read_write_lock_);
+        finished_capacity_ = capacity;
+    }
+
+    size_t finishedIndexSizeForTest() const {
+        std::shared_lock<std::shared_mutex> lock(read_write_lock_);
+        return finished_stream_counts_.size();
+    }
 };
 
 std::shared_ptr<RuntimeMetaTestStream> makeInitialCacheHitTestStream(int64_t request_id) {
@@ -447,6 +457,48 @@ TEST(RpcServerRuntimeMetaTest, ComputeExecutionTimeExcludesQueueWait) {
     EXPECT_EQ(RpcServerRuntimeMeta::computeExecutionTimeMs(
                   /*finish_time_ms=*/1800, /*begin_time_us=*/1'000'000, /*waiting_time_ms=*/0),
               800);
+}
+
+TEST(RpcServerRuntimeMetaTest, FinishUnqueuedTaskGuardsDedupAndCapacityEviction) {
+    TestableRpcServerRuntimeMeta meta;
+    meta.setFinishedCapacityForTest(2);
+
+    const ErrorInfo err(ErrorCode::CONCURRENCY_LIMIT_ERROR, "busy");
+    // Reject non-error status.
+    EXPECT_FALSE(meta.finishUnqueuedTask(TaskIdentity{501, 10}, 4, ErrorInfo::OkStatus()));
+
+    // Running stream blocks unqueued terminal publication.
+    auto running_input             = std::make_shared<GenerateInput>();
+    running_input->request_id      = 501;
+    running_input->group_id        = 10;
+    running_input->generate_config = std::make_shared<GenerateConfig>();
+    running_input->input_ids       = torch::tensor({1, 2, 3}, torch::kInt32);
+    auto running_stream            = std::make_shared<RuntimeMetaTestStream>(running_input);
+    meta.enqueue(TaskIdentity{501, 10}, running_stream);
+    EXPECT_FALSE(meta.finishUnqueuedTask(TaskIdentity{501, 10}, 3, err));
+    meta.dequeue(501, running_stream);
+
+    // Priority preemption overlay blocks unqueued terminal publication.
+    meta.markPriorityPreemptionCanceling(TaskIdentity{502, 11});
+    EXPECT_FALSE(meta.finishUnqueuedTask(TaskIdentity{502, 11}, 3, err));
+    ASSERT_TRUE(meta.markPriorityPreemptionCanceled(
+        502, static_cast<int64_t>(ErrorCode::PRIORITY_PREEMPTED), "preempted", nullptr));
+
+    // Normal publish, O(1) dedup for identical (request_id, batch_id), and distinct batch_id allowance.
+    EXPECT_TRUE(meta.finishUnqueuedTask(TaskIdentity{503, 12}, 5, err));
+    EXPECT_FALSE(meta.finishUnqueuedTask(TaskIdentity{503, 12}, 5, err));
+    EXPECT_TRUE(meta.finishUnqueuedTask(TaskIdentity{503, 13}, 5, err));
+
+    // Capacity=2 evicted (501, 10) and (502, 11), keeping only (503, 12) and (503, 13) in list & index.
+    auto info = meta.getEngineScheduleInfo(/*latest_finished_version=*/-1);
+    ASSERT_EQ(info.finished_task_info_list.size(), 2u);
+    EXPECT_EQ(info.finished_task_info_list[0].batch_id, 12);
+    EXPECT_EQ(info.finished_task_info_list[1].batch_id, 13);
+    EXPECT_EQ(meta.finishedIndexSizeForTest(), 2u);
+
+    // Priority cancel promotion removes from finished_streams_ and decrements the O(1) index.
+    meta.markPriorityPreemptionCanceling(TaskIdentity{503, 12});
+    EXPECT_EQ(meta.finishedIndexSizeForTest(), 1u);
 }
 
 }  // namespace rtp_llm::test

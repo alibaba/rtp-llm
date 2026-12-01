@@ -661,7 +661,7 @@ grpc::Status LocalRpcServer::GenerateStreamCall(grpc::ServerContext*            
 grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
                                                  const GenerateInputPB* request,
                                                  WriterInterface*       writer,
-                                                 PDCancelRegistry*      cancel_registry) try {
+                                                 PDCancelRegistry*      prefill_cancel_registry) try {
     RTP_LLM_PROFILE_SCOPE("rpc.generate_stream_call");
     c10::InferenceMode inference_guard(true);
     AtomicGuard        request_guard(onflight_requests_);
@@ -670,17 +670,24 @@ grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
     }
     auto request_id = request->request_id();
     RTP_LLM_LOG_DEBUG("receive request %ld", request_id);
-    PDCancelRegistry::Handle                   cancel_handle;
+    PDCancelRegistry::Handle cancel_handle;
+    // Declared before generate_context and rpc_completion_guard so unqueued
+    // failures are reported before CallGuard::~CallGuard() calls finishLocal.
     std::optional<PDCancelRegistry::CallGuard> cancel_guard;
     auto                                       generate_context =
         GenerateContext(request_id, request->generate_config().timeout_ms(), context, metrics_reporter_, meta_);
     generate_context.onflight_requests    = &onflight_requests_;
     const int         uncaught_exceptions = std::uncaught_exceptions();
-    autil::ScopeGuard rpc_completion_guard([&generate_context, uncaught_exceptions] {
-        if (std::uncaught_exceptions() == uncaught_exceptions) {
-            generate_context.markRpcHandlingCompleted();
-        }
-    });
+    autil::ScopeGuard rpc_completion_guard(
+        [&generate_context, prefill_cancel_registry, &cancel_handle, request, uncaught_exceptions] {
+            if (std::uncaught_exceptions() == uncaught_exceptions) {
+                generate_context.markRpcHandlingCompleted();
+            }
+            if (prefill_cancel_registry && cancel_handle && !generate_context.getStream()
+                && generate_context.error_info.hasError()) {
+                prefill_cancel_registry->reportPrefillFailure(*request, cancel_handle, generate_context.error_info);
+            }
+        });
     // gRPC SERVER span doubles as the request span on the fusion path; guard
     // destruction covers CHECK_ERROR_STATUS early returns.
     if (telemetry::TelemetryRuntime::isActive()) {
@@ -694,16 +701,17 @@ grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
     telemetry::PhaseSpanSynthesisScope phase_span_scope([&generate_context](bool exception_unwinding) {
         generate_context.synthesizeTracePhases(telemetry::PhaseRole::Fusion, exception_unwinding);
     });
-    if (cancel_registry) {
+    if (prefill_cancel_registry) {
         const auto timeout_ms = normalizeRpcTimeoutMs(request->generate_config().timeout_ms(),
                                                       maga_init_params_.pd_sep_config.max_rpc_timeout_ms);
         // A fallback has no P2P handoff key. Admission still fences a Cancel that arrived first.
-        const auto admission = cancel_registry->admit(*request, "", "", currentTimeMs() + timeout_ms, cancel_handle);
+        const auto admission =
+            prefill_cancel_registry->admitPrefill(*request, "", currentTimeMs() + timeout_ms, cancel_handle);
         if (!admission.ok()) {
             generate_context.recordRpcFailure(admission);
             return generate_context.error_status;
         }
-        cancel_guard.emplace(*cancel_registry, cancel_handle);
+        cancel_guard.emplace(*prefill_cancel_registry, cancel_handle);
     }
     std::shared_ptr<GenerateInput> input;
     {
@@ -732,17 +740,17 @@ grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
             serializeErrorMsg(generate_context.request_key, generate_context.request_info, generate_context.error_info);
         return generate_context.error_status;
     }
-    if (!engine_) {
-        throw std::runtime_error("LocalRpcServer engine is not initialized");
-    }
+    try {
+        if (!engine_) {
+            throw std::runtime_error("LocalRpcServer engine is not initialized");
+        }
 
-    RTP_LLM_LOG_DEBUG("request [%ld] trans to stream success", request_id);
-    {
+        RTP_LLM_LOG_DEBUG("request [%ld] trans to stream success", request_id);
         RTP_LLM_PROFILE_SCOPE("rpc.enqueue_engine");
         if (cancel_handle) {
             auto stream = engine_->makeStream(input);
             generate_context.setStream(stream);
-            cancel_registry->attach(cancel_handle, stream);
+            prefill_cancel_registry->attach(cancel_handle, stream);
             if (stream->hasError()) {
                 stream->finishWithoutGenerate();
             } else {
@@ -751,6 +759,17 @@ grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
         } else {
             generate_context.setStream(engine_->enqueue(input));
         }
+    } catch (const std::exception& error) {
+        if (cancel_guard && !generate_context.getStream()) {
+            generate_context.recordRpcFailure({ErrorCode::EXECUTION_EXCEPTION, error.what()});
+        }
+        throw;
+    } catch (...) {
+        if (cancel_guard && !generate_context.getStream()) {
+            generate_context.recordRpcFailure(
+                {ErrorCode::EXECUTION_EXCEPTION, "GenerateStreamCall failed with unknown exception"});
+        }
+        throw;
     }
     if (generate_context.getStream()->hasError()) {
         generate_context.error_status =
@@ -787,7 +806,7 @@ grpc::Status LocalRpcServer::BatchGenerateCall(grpc::ServerContext*        conte
 grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        context,
                                                 const BatchGenerateInputPB* request,
                                                 BatchGenerateOutputsPB*     response,
-                                                PDCancelRegistry*           cancel_registry) {
+                                                PDCancelRegistry*           prefill_cancel_registry) {
     grpc::Status rpc_status = grpc::Status::OK;
     auto         rpc_span =
         telemetry::startRpcServerSpan("rtp_llm.batch_generate_call", context, false, "RpcService/BatchGenerateCall");
@@ -859,17 +878,47 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
     std::vector<PDCancelRegistry::Handle> cancel_handles;
     // Destroy after the stream cleanup guard, including exception/early-return paths.
     autil::ScopeGuard       cancel_completion([&] {
-        if (!cancel_registry)
+        if (!prefill_cancel_registry)
             return;
         for (size_t i = 0; i < cancel_handles.size(); ++i) {
             if (!cancel_handles[i])
                 continue;
             if (i < streams.size() && streams[i])
                 meta_->dequeue(cancel_handles[i]->identity.request_id, streams[i]);
-            cancel_registry->finishLocal(cancel_handles[i]);
+            prefill_cancel_registry->finishLocal(cancel_handles[i]);
         }
     });
     BatchStreamCleanupGuard stream_cleanup_guard(streams);
+
+    const auto fail_batch = [&](const std::string& message) {
+        const int batch_size = request ? request->inputs_size() : 0;
+        RTP_LLM_LOG_ERROR("%s, batch_size=%d", message.c_str(), batch_size);
+        const ErrorInfo error(ErrorCode::EXECUTION_EXCEPTION, message);
+        if (prefill_cancel_registry && batch_size > 0) {
+            std::vector<PDCancelRegistry::UnqueuedFailure> failures;
+            failures.reserve(batch_size);
+            for (int i = 0; i < batch_size; ++i) {
+                const bool has_stream = static_cast<size_t>(i) < streams.size() && streams[i] != nullptr;
+                if (!has_stream) {
+                    const auto handle = static_cast<size_t>(i) < cancel_handles.size() ? cancel_handles[i] : nullptr;
+                    failures.push_back(
+                        PDCancelRegistry::UnqueuedFailure::fromRequest(request->inputs(i), handle, error));
+                }
+            }
+            prefill_cancel_registry->reportPrefillFailures(failures);
+        }
+        if (response == nullptr) {
+            return rpc_status = serializeErrorMsg("unknown", error);
+        }
+        response->clear_results();
+        for (int i = 0; i < batch_size; ++i) {
+            mark_item_error(i, error.code(), "Batch handler failed", "BusinessError");
+            auto* error_info = response->add_results()->mutable_error_info();
+            error_info->set_error_code(transErrorCodeToRPC(error.code()));
+            error_info->set_error_message(message);
+        }
+        return grpc::Status::OK;
+    };
 
     try {
         RTP_LLM_PROFILE_SCOPE("rpc.batch_generate_call");
@@ -894,24 +943,32 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
             auto err = prepareInput(request->inputs(i), input, item_guard(i).sharedSpan(), context);
             if (!err.ok()) {
                 // Fill error results for all requests (0..batch_size-1) to maintain 1:1 mapping.
-                const bool invalid_params = err.code() == ErrorCode::INVALID_PARAMS;
+                const bool                                     invalid_params = err.code() == ErrorCode::INVALID_PARAMS;
+                std::vector<PDCancelRegistry::UnqueuedFailure> failures;
+                if (prefill_cancel_registry) {
+                    failures.reserve(batch_size);
+                }
                 for (int j = 0; j < batch_size; j++) {
                     mark_item_error(
                         j, err.code(), "Batch input preparation failed", j == i ? "BusinessError" : "BatchAborted");
-                    auto* result = response->add_results();
-                    auto* err_pb = result->mutable_error_info();
-                    // Internal ErrorCode values and RPC enum values are independent wire contracts.
+                    auto* err_pb = response->add_results()->mutable_error_info();
                     err_pb->set_error_code(transErrorCodeToRPC(err.code()));
                     if (j == i) {
                         err_pb->set_error_message(invalid_params ? err.ToString() :
                                                                    "input preparation failed: " + err.ToString());
-                    } else if (invalid_params) {
-                        err_pb->set_error_message("batch aborted due to invalid parameters at index "
-                                                  + std::to_string(i));
                     } else {
-                        err_pb->set_error_message("batch aborted due to input preparation failure at index "
-                                                  + std::to_string(i));
+                        err_pb->set_error_message(
+                            std::string(invalid_params ? "batch aborted due to invalid parameters at index " :
+                                                         "batch aborted due to input preparation failure at index ")
+                            + std::to_string(i));
                     }
+                    if (prefill_cancel_registry) {
+                        failures.push_back(PDCancelRegistry::UnqueuedFailure::fromRequest(
+                            request->inputs(j), nullptr, {err.code(), err_pb->error_message()}));
+                    }
+                }
+                if (prefill_cancel_registry) {
+                    prefill_cancel_registry->reportPrefillFailures(failures);
                 }
                 return grpc::Status::OK;
             }
@@ -919,11 +976,22 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         }
 
         if (!engine_) {
+            std::vector<PDCancelRegistry::UnqueuedFailure> failures;
+            if (prefill_cancel_registry) {
+                failures.reserve(batch_size);
+            }
             for (int i = 0; i < batch_size; ++i) {
                 mark_item_error(i, ErrorCode::EXECUTION_EXCEPTION, "Batch engine is unavailable", "BusinessError");
                 auto* error_info = response->add_results()->mutable_error_info();
                 error_info->set_error_code(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION));
                 error_info->set_error_message("LocalRpcServer engine is not initialized");
+                if (prefill_cancel_registry) {
+                    failures.push_back(PDCancelRegistry::UnqueuedFailure::fromRequest(
+                        request->inputs(i), nullptr, {ErrorCode::EXECUTION_EXCEPTION, error_info->error_message()}));
+                }
+            }
+            if (prefill_cancel_registry) {
+                prefill_cancel_registry->reportPrefillFailures(failures);
             }
             return grpc::Status::OK;
         }
@@ -937,11 +1005,11 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         streams.resize(batch_size);
         std::vector<bool> enqueue_successes(batch_size, false);
         for (int i = 0; i < batch_size; ++i) {
-            if (cancel_registry) {
-                const auto timeout = normalizeRpcTimeoutMs(request->inputs(i).generate_config().timeout_ms(),
+            if (prefill_cancel_registry) {
+                const auto timeout  = normalizeRpcTimeoutMs(request->inputs(i).generate_config().timeout_ms(),
                                                            maga_init_params_.pd_sep_config.max_rpc_timeout_ms);
-                admission_errors[i] =
-                    cancel_registry->admit(request->inputs(i), "", "", currentTimeMs() + timeout, cancel_handles[i]);
+                admission_errors[i] = prefill_cancel_registry->admitPrefill(
+                    request->inputs(i), "", currentTimeMs() + timeout, cancel_handles[i]);
             }
             if (!admission_errors[i].ok()) {
                 streams[i] = engine_->makeStream(inputs[i]);
@@ -965,7 +1033,7 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
                 streams[i]           = enqueue_result.second[j];
                 if (cancel_handles[i] && streams[i]) {
                     meta_->enqueue(cancel_handles[i]->identity, streams[i]);
-                    cancel_registry->attach(cancel_handles[i], streams[i]);
+                    prefill_cancel_registry->attach(cancel_handles[i], streams[i]);
                 }
             }
         }
@@ -1021,35 +1089,9 @@ grpc::Status LocalRpcServer::generateLocalBatch(grpc::ServerContext*        cont
         RTP_LLM_LOG_INFO("batch generate done, batch_size=%d", batch_size);
         return grpc::Status::OK;
     } catch (const std::exception& e) {
-        const std::string error_message = "BatchGenerateCall failed with exception: " + std::string(e.what());
-        const int         batch_size    = request ? request->inputs_size() : 0;
-        RTP_LLM_LOG_ERROR("%s, batch_size=%d", error_message.c_str(), batch_size);
-        if (response == nullptr) {
-            return rpc_status = serializeErrorMsg("unknown", ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, error_message));
-        }
-        response->clear_results();
-        for (int i = 0; i < batch_size; ++i) {
-            mark_item_error(i, ErrorCode::EXECUTION_EXCEPTION, "Batch handler failed", "BusinessError");
-            auto* error_info = response->add_results()->mutable_error_info();
-            error_info->set_error_code(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION));
-            error_info->set_error_message(error_message);
-        }
-        return grpc::Status::OK;
+        return fail_batch("BatchGenerateCall failed with exception: " + std::string(e.what()));
     } catch (...) {
-        const std::string error_message = "BatchGenerateCall failed with unknown exception";
-        const int         batch_size    = request ? request->inputs_size() : 0;
-        RTP_LLM_LOG_ERROR("%s, batch_size=%d", error_message.c_str(), batch_size);
-        if (response == nullptr) {
-            return rpc_status = serializeErrorMsg("unknown", ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, error_message));
-        }
-        response->clear_results();
-        for (int i = 0; i < batch_size; ++i) {
-            mark_item_error(i, ErrorCode::EXECUTION_EXCEPTION, "Batch handler failed", "BusinessError");
-            auto* error_info = response->add_results()->mutable_error_info();
-            error_info->set_error_code(transErrorCodeToRPC(ErrorCode::EXECUTION_EXCEPTION));
-            error_info->set_error_message(error_message);
-        }
-        return grpc::Status::OK;
+        return fail_batch("BatchGenerateCall failed with unknown exception");
     }
 }
 

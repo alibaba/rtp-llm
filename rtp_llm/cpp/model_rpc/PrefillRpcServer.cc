@@ -459,12 +459,19 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
     telemetry::PhaseSpanSynthesisScope phase_span_scope([&generate_context](bool exception_unwinding) {
         generate_context.synthesizeTracePhases(telemetry::PhaseRole::Prefill, exception_unwinding);
     });
+    bool                               admission_attempted = false;
     const int                          uncaught_exceptions = std::uncaught_exceptions();
-    autil::ScopeGuard                  rpc_completion_guard([&generate_context, uncaught_exceptions] {
-        if (std::uncaught_exceptions() == uncaught_exceptions) {
-            generate_context.markRpcHandlingCompleted();
-        }
-    });
+    autil::ScopeGuard                  rpc_completion_guard(
+        [this, &generate_context, &cancel_handle, &admission_attempted, request, uncaught_exceptions] {
+            if (std::uncaught_exceptions() == uncaught_exceptions) {
+                generate_context.markRpcHandlingCompleted();
+            }
+            // A Prefill request that fails before stream creation has no dequeue to publish its terminal status.
+            if (!generate_context.getStream() && generate_context.error_info.hasError() && cancel_registry_
+                && (cancel_handle || !admission_attempted)) {
+                cancel_registry_->reportPrefillFailure(*request, cancel_handle, generate_context.error_info);
+            }
+        });
     try {
         auto handoff_status = validatePDHandoff(*request);
         if (!handoff_status.ok()) {
@@ -482,9 +489,14 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
                 serializeErrorMsg(generate_context.request_key, generate_context.request_info, registration_error);
             return generate_context.error_status;
         }
-        const auto admission = cancel_registry_->admit(
-            *request, request->generate_config().unique_key(), "", local_deadline, cancel_handle);
+        admission_attempted  = true;
+        const auto admission = cancel_registry_->admitPrefill(
+            *request, request->generate_config().unique_key(), local_deadline, cancel_handle);
         if (!admission.ok()) {
+            if (!cancel_registry_->find(request->request_id())) {
+                engine_->getCacheManager()->cancelPrefillRequest(request->generate_config().unique_key(),
+                                                                 local_deadline);
+            }
             generate_context.error_info = admission;
             generate_context.error_status =
                 serializeErrorMsg(generate_context.request_key, generate_context.request_info, admission);
@@ -519,6 +531,7 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
             });
         mm_cost_us = currentTimeUs() - phase_start;
         if (!preprocess_status.ok()) {
+            generate_context.error_info = preprocess_status;
             generate_context.error_status =
                 serializeErrorMsg(generate_context.request_key, generate_context.request_info, preprocess_status);
         }
@@ -684,15 +697,56 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
             }
         }
     }
+    const auto reject_pre_admission =
+        [this, request, response](const GenerateInputPB& source, ErrorCode code, const std::string& message) {
+            if (cancel_registry_ && source.request_id() > 0) {
+                bool is_active = false;
+                {
+                    std::lock_guard<std::mutex> lock(batch_mutex_);
+                    is_active = batch_entries_.count(masterEnqueuedHandoffUniqueKey(source.request_id())) != 0;
+                }
+                if (!is_active) {
+                    cancel_registry_->reportPrefillFailure(PDCancelRegistry::UnqueuedFailure{
+                        source.request_id(), request->batch_id(), source.token_ids_size(), nullptr, {code, message}});
+                }
+            }
+            addBatchError(response, source.request_id(), code, message);
+        };
+    const auto report_unadmitted_batch_rejection = [this, request](const ErrorInfo& error) {
+        if (!cancel_registry_) {
+            return;
+        }
+        std::vector<PDCancelRegistry::UnqueuedFailure> failures;
+        {
+            std::lock_guard<std::mutex> lock(batch_mutex_);
+            for (const auto& dp_slot : request->dp_slots()) {
+                for (const auto& external_input : dp_slot.requests()) {
+                    if (!external_input.has_input()) {
+                        continue;
+                    }
+                    const auto& source = external_input.input();
+                    if (source.request_id() <= 0
+                        || batch_entries_.count(masterEnqueuedHandoffUniqueKey(source.request_id())) != 0) {
+                        continue;
+                    }
+                    failures.push_back(PDCancelRegistry::UnqueuedFailure{
+                        source.request_id(), request->batch_id(), source.token_ids_size(), nullptr, error});
+                }
+            }
+        }
+        cancel_registry_->reportPrefillFailures(failures);
+    };
     if (duplicate_request_id) {
+        const ErrorInfo duplicate_error(ErrorCode::INVALID_PARAMS, "duplicate request_id in P2P EnqueueBatch");
         for (const auto& dp_slot : request->dp_slots()) {
             for (const auto& external_input : dp_slot.requests()) {
                 addBatchError(response,
                               external_input.has_input() ? external_input.input().request_id() : 0,
-                              ErrorCode::INVALID_PARAMS,
-                              "duplicate request_id in P2P EnqueueBatch");
+                              duplicate_error.code(),
+                              duplicate_error.ToString());
             }
         }
+        report_unadmitted_batch_rejection(duplicate_error);
         return grpc::Status::OK;
     }
 
@@ -704,18 +758,37 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
         batch_entries_.erase(masterEnqueuedHandoffUniqueKey(request_id));
     };
     const auto release_admitted_request_ids =
-        [this, &admitted_request_ids, &admitted_contexts](const ErrorInfo& error) {
+        [this, &admitted_request_ids, &inputs, &admitted_contexts](const ErrorInfo& error) {
             for (auto& context : admitted_contexts) {
                 if (context) {
                     context->recordRpcFailure(error);
                     context->markRpcHandlingCompleted();
                 }
             }
-            std::lock_guard<std::mutex> lock(batch_mutex_);
-            for (const auto request_id : admitted_request_ids) {
-                batch_entries_.erase(masterEnqueuedHandoffUniqueKey(request_id));
-                if (auto handle = cancel_registry_->find(request_id))
-                    cancel_registry_->finishLocal(handle);
+            {
+                std::lock_guard<std::mutex> lock(batch_mutex_);
+                for (const auto request_id : admitted_request_ids) {
+                    batch_entries_.erase(masterEnqueuedHandoffUniqueKey(request_id));
+                }
+            }
+            if (!cancel_registry_) {
+                return;
+            }
+            std::vector<PDCancelRegistry::UnqueuedFailure> failures;
+            std::vector<PDCancelRegistry::Handle>          handles;
+            failures.reserve(admitted_request_ids.size());
+            handles.reserve(admitted_request_ids.size());
+            for (size_t i = 0; i < admitted_request_ids.size(); ++i) {
+                if (auto handle = cancel_registry_->find(admitted_request_ids[i])) {
+                    const int64_t input_length = i < inputs.size() && inputs[i] ? inputs[i]->inputLength() : 0;
+                    failures.push_back(PDCancelRegistry::UnqueuedFailure{
+                        handle->identity.request_id, handle->identity.batch_id, input_length, handle, error});
+                    handles.push_back(std::move(handle));
+                }
+            }
+            cancel_registry_->reportPrefillFailures(failures);
+            for (const auto& handle : handles) {
+                cancel_registry_->finishLocal(handle);
             }
         };
     inputs.reserve(input_count);
@@ -730,33 +803,36 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
             const auto request_id = external_input.input().request_id();
             if (external_input.input().multimodal_inputs_size() != 0 || external_input.input().has_v41_inputs()
                 || external_input.input().has_multimodal_token_layout()) {
-                addBatchError(
-                    response, request_id, ErrorCode::INVALID_PARAMS, "EnqueueBatch does not support multimodal inputs");
+                reject_pre_admission(external_input.input(),
+                                     ErrorCode::INVALID_PARAMS,
+                                     "EnqueueBatch does not support multimodal inputs");
                 continue;
             }
             const auto& config = external_input.input().generate_config();
             if (config.num_beams() > 1 || config.variable_num_beams_size() != 0) {
-                addBatchError(
-                    response, request_id, ErrorCode::INVALID_PARAMS, "EnqueueBatch does not support beam search");
+                reject_pre_admission(
+                    external_input.input(), ErrorCode::INVALID_PARAMS, "EnqueueBatch does not support beam search");
                 continue;
             }
             if (config.num_return_sequences() > 1) {
-                addBatchError(response,
-                              request_id,
-                              ErrorCode::INVALID_PARAMS,
-                              "EnqueueBatch does not support multiple return sequences");
+                reject_pre_admission(external_input.input(),
+                                     ErrorCode::INVALID_PARAMS,
+                                     "EnqueueBatch does not support multiple return sequences");
                 continue;
             }
             if (dp_slot.dp_rank() != local_dp_rank) {
-                addBatchError(response,
-                              request_id,
-                              ErrorCode::INVALID_PARAMS,
-                              "P2P EnqueueBatch dp_rank mismatch, request dp_rank " + std::to_string(dp_slot.dp_rank())
-                                  + ", local dp_rank " + std::to_string(local_dp_rank));
+                reject_pre_admission(external_input.input(),
+                                     ErrorCode::INVALID_PARAMS,
+                                     "P2P EnqueueBatch dp_rank mismatch, request dp_rank "
+                                         + std::to_string(dp_slot.dp_rank()) + ", local dp_rank "
+                                         + std::to_string(local_dp_rank));
                 continue;
             }
             if (context && context->IsCancelled()) {
-                release_admitted_request_ids({ErrorCode::CANCELLED, "EnqueueBatch cancelled before admission"});
+                const ErrorInfo cancel_error(ErrorCode::CANCELLED, "EnqueueBatch cancelled before admission");
+                // Report unadmitted items before releasing admitted ones so active batch_entries_ skips admitted IDs.
+                report_unadmitted_batch_rejection(cancel_error);
+                release_admitted_request_ids(cancel_error);
                 trace_status = grpc::Status(grpc::StatusCode::CANCELLED, "P2P EnqueueBatch cancelled before admission");
                 return trace_status;
             }
@@ -774,15 +850,26 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
 
             PDCancelRegistry::Handle         cancel_handle;
             std::unique_ptr<GenerateContext> item_context;
-            const auto                       reject_item = [&](ErrorCode code, const std::string& message) {
+            bool                             admission_attempted = false;
+            const auto                       reject_item         = [&](ErrorCode code, const std::string& message) {
+                const ErrorInfo error(code, message);
                 if (item_context) {
-                    item_context->recordRpcFailure({code, message});
+                    item_context->recordRpcFailure(error);
                     item_context->markRpcHandlingCompleted();
                 }
                 if (cancel_handle) {
+                    cancel_registry_->reportPrefillFailure(
+                        PDCancelRegistry::UnqueuedFailure{request_id,
+                                                          request->batch_id(),
+                                                          external_input.input().token_ids_size(),
+                                                          cancel_handle,
+                                                          error});
                     cancel_registry_->finishLocal(cancel_handle);
                     cancel_registry_->finishDownstream(cancel_handle);
                     cancel_registry_->complete(cancel_handle);
+                } else if (cancel_registry_ && !admission_attempted) {
+                    cancel_registry_->reportPrefillFailure(PDCancelRegistry::UnqueuedFailure{
+                        request_id, request->batch_id(), external_input.input().token_ids_size(), nullptr, error});
                 }
                 release_request_id(request_id);
                 addBatchError(response, request_id, code, message);
@@ -821,9 +908,14 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
                     reject_item(ErrorCode::GENERATE_TIMEOUT, "P2P EnqueueBatch request expired before admission");
                     continue;
                 }
-                const auto admission =
-                    cancel_registry_->admit(item, config->unique_key(), "", input->request_deadline_ms, cancel_handle);
+                admission_attempted  = true;
+                const auto admission = cancel_registry_->admitPrefill(
+                    item, config->unique_key(), input->request_deadline_ms, cancel_handle);
                 if (!admission.ok()) {
+                    if (!cancel_registry_->find(request_id)) {
+                        engine_->getCacheManager()->cancelPrefillRequest(config->unique_key(),
+                                                                         input->request_deadline_ms);
+                    }
                     reject_item(admission.code(), admission.ToString());
                     continue;
                 }
@@ -907,21 +999,20 @@ grpc::Status PrefillRpcServer::EnqueueBatch(grpc::ServerContext*         context
             addBatchSuccess(response, admitted_request_ids[i]);
             continue;
         }
-        auto error = streams[i] ? streams[i]->statusInfo() : ErrorInfo(ErrorCode::UNKNOWN_ERROR, "null stream");
-        admitted_contexts[i]->recordRpcFailure(
-            error.hasError() ?
-                error :
-                ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED, "scheduler rejected request"));
+        const auto error = streams[i] ? streams[i]->statusInfo() : ErrorInfo(ErrorCode::UNKNOWN_ERROR, "null stream");
+        const auto item_error = error.hasError() ? error :
+                                                   ErrorInfo(ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
+                                                             "scheduler rejected request");
+        admitted_contexts[i]->recordRpcFailure(item_error);
         admitted_contexts[i]->markRpcHandlingCompleted();
         if (auto handle = cancel_registry_->find(admitted_request_ids[i])) {
+            cancel_registry_->reportPrefillFailure(PDCancelRegistry::UnqueuedFailure{
+                handle->identity.request_id, handle->identity.batch_id, inputs[i]->inputLength(), handle, item_error});
             cancel_registry_->finishLocal(handle);
             cancel_registry_->finishDownstream(handle);
         }
         release_request_id(admitted_request_ids[i]);
-        addBatchError(response,
-                      admitted_request_ids[i],
-                      error.hasError() ? error.code() : ErrorCode::P2P_CONNECTOR_SCHEDULER_CALL_WORKER_FAILED,
-                      error.hasError() ? error.ToString() : "scheduler rejected request");
+        addBatchError(response, admitted_request_ids[i], item_error.code(), item_error.ToString());
     }
     RTP_LLM_CHECK_WITH_INFO(response->successes_size() + response->errors_size() == input_count,
                             "P2P EnqueueBatch result size mismatch: request=%d response=%d",

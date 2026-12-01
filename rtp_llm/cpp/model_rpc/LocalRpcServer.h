@@ -126,15 +126,17 @@ public:
     typedef grpc::internal::WriterInterface<GenerateOutputsPB> WriterInterface;
 
 protected:
+    // Non-null `prefill_cancel_registry` is strictly for Prefill local-fallback and
+    // local-batch paths; it uses Prefill admission and early-failure terminal reporting.
     grpc::Status generateLocalBatch(grpc::ServerContext*        context,
                                     const BatchGenerateInputPB* request,
                                     BatchGenerateOutputsPB*     response,
-                                    PDCancelRegistry*           cancel_registry);
+                                    PDCancelRegistry*           prefill_cancel_registry);
 
     grpc::Status generateLocalStream(grpc::ServerContext*   context,
                                      const GenerateInputPB* request,
                                      WriterInterface*       writer,
-                                     PDCancelRegistry*      cancel_registry);
+                                     PDCancelRegistry*      prefill_cancel_registry);
 
     virtual bool isCancelled(grpc::ServerContext* context) const {
         return context && context->IsCancelled();
