@@ -303,6 +303,39 @@ def batch_invariant_enabled():
     return _options is not None and _options.batch_invariant
 
 
+_gather_buffers: dict[tuple, torch.Tensor] = {}
+# Buffers whose addresses have been recorded by a CUDA Graph capture. Retaining
+# them guarantees that a later eager prefill growing ``_gather_buffers`` (or a
+# post-refit ``torch.cuda.empty_cache()``) never frees or reuses a captured address.
+_captured_gather_buffers: dict[int, torch.Tensor] = {}
+
+
+def _gather_buffer(flat, world_size):
+    """Reuse one gather buffer per (device, dtype, world_size) with capture-safe lifetime.
+
+    CUDA Graph capture records the exact device pointers touched by NCCL and
+    ``_sum_rank_order``. If an eager prefill later requests a larger buffer,
+    ``_gather_buffers[key]`` is replaced with a bigger allocation while any
+    previously captured buffer stays pinned in ``_captured_gather_buffers`` so
+    already-captured decode graphs never dangle or alias live tensors.
+    """
+    needed = flat.numel() * world_size
+    key = (flat.device, flat.dtype, world_size)
+    capturing = torch.cuda.is_current_stream_capturing()
+    buffer = _gather_buffers.get(key)
+    if buffer is None or buffer.numel() < needed:
+        if capturing:
+            raise RuntimeError(
+                "batch-invariant all-reduce gather buffer must be sized before "
+                "CUDA Graph capture; run the capture warmup first"
+            )
+        buffer = flat.new_empty(needed)
+        _gather_buffers[key] = buffer
+    if capturing:
+        _captured_gather_buffers[buffer.data_ptr()] = buffer
+    return buffer[:needed].view(world_size, flat.numel())
+
+
 def batch_invariant_all_reduce(tensor, group, out):
     """Gather TP partials and round once after a fixed rank-order sum."""
     flat = tensor.contiguous().view(-1)
@@ -313,7 +346,7 @@ def batch_invariant_all_reduce(tensor, group, out):
 
     # NCCL only moves the partials. Its message-dependent partitioning cannot
     # change the arithmetic, which follows the same order for each element.
-    contributions = flat.new_empty((world_size, flat.numel()))
+    contributions = _gather_buffer(flat, world_size)
     dist.all_gather_into_tensor(contributions, flat, group=group)
     return _sum_rank_order(contributions, out)
 
@@ -333,6 +366,20 @@ def batch_invariant_reduce_scatter(tensor, group, out):
 
 
 def _sum_rank_order(contributions, out):
+    # One kernel instead of world_size-1 elementwise adds plus a cast. The BI
+    # all-reduce runs twice per layer, so at TP8 the eager chain cost nine
+    # launches of trivial work per reduce and the launches, not the bytes,
+    # dominated. Bit-identical to the eager chain below by construction:
+    # same ascending rank order, same single FP32 accumulator per element.
+    if contributions.shape[0] > 1:
+        from rtp_llm.models_py.triton_kernels.common.rank_order_sum import (
+            rank_order_sum,
+            supports,
+        )
+
+        flat = contributions.reshape(contributions.shape[0], -1)
+        if supports(flat, out):
+            return rank_order_sum(flat, out)
     first, *rest = contributions.unbind()
     acc = first if first.dtype == torch.float64 else first.float()
     for partial in rest:
@@ -382,4 +429,6 @@ def destroy_all_reduce():
             _canonical_p2p.close()
     finally:
         abort_graph_capture()
+        _gather_buffers.clear()
+        _captured_gather_buffers.clear()
         _communicator = _canonical_p2p = _group = _options = None

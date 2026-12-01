@@ -273,7 +273,8 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
                                                                  params.profiling_debug_logging_config,
                                                                  cache_config,
                                                                  warm_up_,
-                                                                 async_worker_count));
+                                                                 async_worker_count,
+                                                                 params.hw_kernel_config.batch_invariant));
     LogitsProcessorFactory::init(params.model_config_,
                                  params.grammar_config,
                                  params.sp_config.tree_decode_config,

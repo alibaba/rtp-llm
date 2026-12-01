@@ -14,7 +14,6 @@
 #include "rtp_llm/cpp/utils/TensorDebugUtils.h"
 #if USING_CUDA
 #include "rtp_llm/models_py/bindings/cuda/ops/StandaloneOps.h"
-#include "ATen/cuda/CUDAContext.h"
 #endif
 
 namespace rtp_llm {
@@ -23,6 +22,16 @@ namespace {
 bool asyncDebugEnabled() {
     const char* env = std::getenv("RTP_LLM_ASYNC_DEBUG");
     return env != nullptr && std::string(env) == "1";
+}
+
+torch::Tensor rowLogSumExp(const torch::Tensor& logits, bool batch_invariant) {
+#if USING_CUDA
+    if (batch_invariant && logits.is_cuda()) {
+        return cudaRowLogSumExp(logits);
+    }
+#endif
+    (void)batch_invariant;
+    return logits.logsumexp(-1, /*keepdim=*/true);
 }
 
 torch::Tensor copyToPinnedCpuAsync(const torch::Tensor& tensor, bool& need_sync) {
@@ -49,8 +58,10 @@ void syncPinnedCpuCopies(bool need_sync) {
 
 }  // namespace
 
-NormalOutputDispatcher::NormalOutputDispatcher(std::vector<int64_t> output_vocab_ids, int async_worker_count):
-    output_vocab_ids_(std::move(output_vocab_ids)) {
+NormalOutputDispatcher::NormalOutputDispatcher(std::vector<int64_t> output_vocab_ids,
+                                               int                  async_worker_count,
+                                               bool                 batch_invariant):
+    output_vocab_ids_(std::move(output_vocab_ids)), batch_invariant_(batch_invariant) {
     if (async_worker_count < 0) {
         throw std::invalid_argument("output_dispatcher_worker_count must be non-negative");
     }
@@ -80,7 +91,8 @@ std::optional<PromptLogitsOutput> makePromptLogitsOutput(const torch::Tensor& re
                                                          int                  top_k,
                                                          int                  start,
                                                          int                  end,
-                                                         bool                 return_target_logprob) {
+                                                         bool                 return_target_logprob,
+                                                         bool                 batch_invariant) {
     const int token_size = static_cast<int>(request_logits.size(0));
     const int start_pos  = std::clamp(start >= 0 ? start : 0, 0, token_size);
     const int end_pos    = std::clamp(end >= 0 ? end : token_size, start_pos, token_size);
@@ -95,7 +107,7 @@ std::optional<PromptLogitsOutput> makePromptLogitsOutput(const torch::Tensor& re
     /** Ranking raw logits preserves log-probability order. One log-normalizer reduction avoids
      * materializing the full [slice_len, vocab_size] probability tensor. */
     auto [topk_values_raw, topk_indices] = sliced_logits.topk(top_k, -1);
-    auto log_sum_exp                     = sliced_logits.logsumexp(-1, /*keepdim=*/true);
+    auto log_sum_exp                     = rowLogSumExp(sliced_logits, batch_invariant);
     auto topk_logprobs                   = topk_values_raw - log_sum_exp;
 
     torch::Tensor target_logprobs;
@@ -441,7 +453,8 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
                                              config->prompt_logits_top_k,
                                              config->prompt_logits_start,
                                              config->prompt_logits_end,
-                                             config->return_target_logprob);
+                                             config->return_target_logprob,
+                                             batch_invariant_);
         if (output.has_value()) {
             prompt_logits_output = std::move(output.value());
         }
