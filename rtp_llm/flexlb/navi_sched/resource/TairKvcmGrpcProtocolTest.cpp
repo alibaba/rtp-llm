@@ -1,5 +1,6 @@
 #include "aios/navi_sched/scheduler/TairKvcmGrpcProtocol.h"
 #include "autil/TimeUtility.h"
+#include "autil/legacy/jsonizable.h"
 #include "unittest/unittest.h"
 #include <limits>
 
@@ -142,4 +143,85 @@ TEST_F(TairKvcmGrpcProtocolTest, representativeProtobufPreparationCost)
                   << " bytes=" << payload.size() << std::endl;
     }
 }
+
+TEST_F(TairKvcmGrpcProtocolTest, queryAuditPreservesSignedKeysAndPerShardHitsAcrossChunks)
+{
+    auto query = input();
+    auto response = TairKvcmQueryResult();
+    response.status = TairKvcmQueryStatus::OK;
+    query.objects.clear();
+    for (size_t i = 0; i < TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK + 3; ++i) {
+        query.objects.push_back({i % 2 ? int64_t(-1) : std::numeric_limits<int64_t>::min(),
+                                 i % 2 ? "L0_N1" : "F3_N0,quoted\"\n"});
+        response.remoteHits.push_back(i % 3 == 0);
+    }
+    size_t decoded = 0;
+    for (size_t offset = 0; offset < query.objects.size();
+         offset += TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK) {
+        const auto encoded = formatTairKvcmQueryAuditChunk(query, response, offset);
+        EXPECT_EQ(std::string::npos, encoded.find('\n'));
+        EXPECT_LT(encoded.size(), 4096u);
+        autil::legacy::json::JsonMap chunk;
+        autil::legacy::FromJsonString(chunk, encoded);
+        EXPECT_EQ(query.policy->instanceId,
+                  autil::legacy::AnyCast<std::string>(chunk.at("instance_id")));
+        EXPECT_TRUE(autil::legacy::AnyCast<bool>(chunk.at("response_valid")));
+        const auto &keys = autil::legacy::AnyCast<autil::legacy::json::JsonArray>(chunk.at("block_keys"));
+        const auto &specs = autil::legacy::AnyCast<autil::legacy::json::JsonArray>(chunk.at("spec_names"));
+        const auto &hits = autil::legacy::AnyCast<std::string>(chunk.at("hit_bits"));
+        EXPECT_LE(keys.size(), TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK);
+        ASSERT_EQ(keys.size(), specs.size()); ASSERT_EQ(keys.size(), hits.size());
+        for (size_t i = 0; i < keys.size(); ++i) {
+            int64_t key = 0; autil::legacy::FromJson(key, keys[i]);
+            EXPECT_EQ(query.objects[decoded].blockKey, key);
+            EXPECT_EQ(query.objects[decoded].locationSpecName,
+                      autil::legacy::AnyCast<std::string>(specs[i]));
+            EXPECT_EQ(response.remoteHits[decoded] ? '1' : '0', hits[i]);
+            ++decoded;
+        }
+    }
+    EXPECT_EQ(query.objects.size(), decoded);
+    EXPECT_TRUE(formatTairKvcmQueryAuditChunk(query, response, decoded).empty());
+    EXPECT_EQ(TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK + 3, query.objects.size());
+    EXPECT_EQ(query.objects.size(), response.remoteHits.size());
+}
+
+TEST_F(TairKvcmGrpcProtocolTest, queryAuditDoesNotPresentMissingOrFailedRepliesAsCacheMisses)
+{
+    const auto query = input();
+    for (const auto status : {TairKvcmQueryStatus::OK, TairKvcmQueryStatus::RPC_ERROR}) {
+        TairKvcmQueryResult response;
+        response.status = status;
+        if (status != TairKvcmQueryStatus::OK) response.remoteHits.assign(query.objects.size(), 0);
+        autil::legacy::json::JsonMap chunk;
+        autil::legacy::FromJsonString(chunk, formatTairKvcmQueryAuditChunk(query, response, 0));
+        EXPECT_FALSE(autil::legacy::AnyCast<bool>(chunk.at("response_valid")));
+        const auto &hits = autil::legacy::AnyCast<std::string>(chunk.at("hit_bits"));
+        EXPECT_EQ(query.objects.size(), hits.size());
+        EXPECT_EQ(std::string(query.objects.size(), '?'), hits);
+    }
+}
+
+
+TEST_F(TairKvcmGrpcProtocolTest, queryAuditFormattingCostForTypicalAndMaximumQueries)
+{
+    for (size_t count : {size_t(400), size_t(4096), size_t(32768)}) {
+        auto query = input(); query.objects.assign(count, {int64_t(-1234567890123456789), "F3_N0"});
+        TairKvcmQueryResult response; response.status = TairKvcmQueryStatus::OK;
+        response.remoteHits.assign(count, 1);
+        const size_t rounds = count == 400 ? 100 : 5;
+        size_t bytes = 0;
+        const auto begin = autil::TimeUtility::monotonicTimeUs();
+        for (size_t round = 0; round < rounds; ++round)
+            for (size_t offset = 0; offset < count; offset += TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK)
+                bytes += formatTairKvcmQueryAuditChunk(query, response, offset).size();
+        const auto elapsedUs = autil::TimeUtility::monotonicTimeUs() - begin;
+        RecordProperty("audit_format_" + std::to_string(count) + "_us_per_query",
+                       std::to_string(double(elapsedUs) / rounds));
+        RecordProperty("audit_format_" + std::to_string(count) + "_bytes_per_query",
+                       std::to_string(bytes / rounds));
+        EXPECT_GT(bytes, count);
+    }
+}
+
 } // namespace navi_sched

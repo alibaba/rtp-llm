@@ -1,4 +1,6 @@
 #include "aios/navi_sched/scheduler/TairKvcmGrpcProtocol.h"
+#include "autil/legacy/fast_jsonizable.h"
+#include <algorithm>
 
 namespace navi_sched {
 namespace proto = kv_cache_manager::proto::meta;
@@ -11,6 +13,36 @@ bool TairKvcmGrpcEndpoint::valid() const
 {
     return !host.empty() && host.find_first_of(" :/\r\n\t?#@") == std::string::npos &&
            host.find('\0') == std::string::npos && port > 0 && port <= 65535;
+}
+
+
+std::string formatTairKvcmQueryAuditChunk(const TairKvcmQueryInput &input,
+                                        const TairKvcmQueryResult &result, size_t offset)
+{
+    if (offset >= input.objects.size()) return {};
+    const auto count = std::min(TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK,
+                                input.objects.size() - offset);
+    const bool responseValid = result.status == TairKvcmQueryStatus::OK &&
+                              result.remoteHits.size() == input.objects.size();
+    autil::legacy::json::JsonArray keys, specs;
+    keys.reserve(count); specs.reserve(count);
+    std::string hits; hits.reserve(count);
+    for (size_t i = offset; i < offset + count; ++i) {
+        keys.emplace_back(input.objects[i].blockKey);
+        specs.emplace_back(input.objects[i].locationSpecName);
+        hits.push_back(responseValid ? (result.remoteHits[i] ? '1' : '0') : '?');
+    }
+    autil::legacy::json::JsonMap chunk;
+    chunk["instance_id"] = input.policy ? input.policy->instanceId : std::string();
+    chunk["trace_id"] = input.traceId;
+    chunk["status"] = std::string(tairKvcmQueryStatusName(result.status));
+    chunk["physical_offset"] = uint64_t(offset);
+    chunk["physical_total"] = uint64_t(input.objects.size());
+    chunk["response_valid"] = responseValid;
+    chunk["block_keys"] = std::move(keys);
+    chunk["spec_names"] = std::move(specs);
+    chunk["hit_bits"] = std::move(hits);
+    return autil::legacy::FastToJsonString(chunk);
 }
 
 TairKvcmGrpcMessagePtr makeTairKvcmGrpcLeaderMessage(const std::string &traceId)

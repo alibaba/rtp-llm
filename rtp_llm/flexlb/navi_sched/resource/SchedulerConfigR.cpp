@@ -121,6 +121,7 @@ void SchedulerConfigR::Config::Jsonize(JsonWrapper &json)
     json.Jsonize("native_completion_forecast", completionForecast, completionForecast);
     json.Jsonize("peer_cache_enabled", peerCacheEnabled, peerCacheEnabled);
     json.Jsonize("cache_touch_enabled", cacheTouchEnabled, cacheTouchEnabled);
+    json.Jsonize("tair_query_audit_enabled", tairQueryAuditEnabled, tairQueryAuditEnabled);
     json.Jsonize("tair_query_max_objects", tairQueryMaxObjects, tairQueryMaxObjects);
     json.Jsonize("tair_query_max_http_bytes", tairQueryMaxHttpBytes, tairQueryMaxHttpBytes);
     json.Jsonize("peer_cache_ready_agents", peerCacheReadyAgents, peerCacheReadyAgents);
@@ -959,6 +960,7 @@ bool SchedulerConfigR::applyPatch(const Config &current, const std::string &conf
         "optimization_time_budget_us",
         "peer_cache_enabled",
         "cache_touch_enabled",
+        "tair_query_audit_enabled",
         "tair_query_max_objects",
         "tair_query_max_http_bytes",
         "peer_cache_ready_agents",

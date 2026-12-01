@@ -56,6 +56,7 @@ public:
         NaviSchedCompletionForecastConfig completionForecast;
         bool peerCacheEnabled = false;
         bool cacheTouchEnabled = true;
+        bool tairQueryAuditEnabled = false;
         size_t tairQueryMaxObjects = 32768;
         size_t tairQueryMaxHttpBytes = 4 * 1024 * 1024;
         std::vector<std::string> peerCacheReadyAgents;

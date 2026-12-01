@@ -2649,6 +2649,7 @@ bool NaviSchedScheduleContext::prepareResultNode(size_t nodeIndex, bool reuseAss
     if (reuseAssignedCache && !node.classifiesNewRequestKVLoad() &&
         !_scheduleViewActive && !_replay &&
         _replayMatchRequestIndexes.empty() && !node._peerCacheSuffixLookup &&
+        !node._remoteCacheReadyBlocks &&
         !std::atomic_load(&node._matchedBlockCounts) &&
         !NonLinearPrefillModelR::usesGeometryForVersion(node.getLatencyBinaryVersion())) {
         const auto blockSize = _requests[batchState.requestIndexes.front()].request.blockSize;

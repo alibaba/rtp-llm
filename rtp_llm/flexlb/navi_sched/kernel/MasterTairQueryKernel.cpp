@@ -1,4 +1,5 @@
 #include "aios/navi_sched/kernel/MasterTairQueryKernel.h"
+#include "aios/navi_sched/scheduler/TairKvcmGrpcProtocol.h"
 #include "autil/TimeUtility.h"
 #include <algorithm>
 
@@ -43,6 +44,16 @@ void MasterTairQueryKernel::applyResults()
             _pending->context->requestCount(), _pending->tairKvcmQueries[i].objects.size(),
             static_cast<size_t>(std::count(result.remoteHits.begin(), result.remoteHits.end(), uint8_t(1))),
             result.elapsedUs, result.requestBytes, result.responseBytes);
+        if (_pending->schedulerConfig && _pending->schedulerConfig->config.tairQueryAuditEnabled) {
+            const auto &input = _pending->tairKvcmQueries[i];
+            for (size_t offset = 0; offset < input.objects.size();
+                 offset += TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK) {
+                NAVI_KERNEL_LOG(INFO,
+                    "[navi-master-tair-query-audit] schedule_id=%lu query_index=%lu data=%s",
+                    _pending->context->_scheduleId, i,
+                    formatTairKvcmQueryAuditChunk(input, result, offset).c_str());
+            }
+        }
         if (result.status != TairKvcmQueryStatus::OK) continue;
         auto blocks = std::make_shared<const NaviSchedExternalCacheReadyBlocks>(
             getTairKvcmReadyBlocks(_pending->tairKvcmQueries[i], _pending->tairKvcmResults[i]));

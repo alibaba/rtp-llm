@@ -1992,10 +1992,15 @@ cc_test(
 
 cc_test(
     name = "tair_kvcm_query_test",
-    srcs = ["resource/TairKvcmQueryTest.cpp"],
+    srcs = [
+        "resource/TairKvcmQueryTest.cpp",
+        "test/TairKvcmGrpcTestServer.h",
+        "test/TairKvcmGigTestClient.h",
+    ],
     copts = ["-fno-access-control"],
     deps = [
         ":navi_sched_role_lib",
+        "//aios/kmonitor:kmonitor_cpp_test_helper",
         "//aios/navi:navi_ops_testlib",
         "//aios/unittest_framework",
     ],
@@ -2156,4 +2161,17 @@ cc_test(
     srcs = ["test/ClientGraphRunnerTest.cpp"],
     copts = ["-fno-access-control"],
     deps = [":navi_sched_role_lib", ":navi_sched_data_lib", "//aios/unittest_framework"],
+)
+
+cc_test(
+    name = "tair_kvcm_grpc_protocol_test",
+    srcs = ["resource/TairKvcmGrpcProtocolTest.cpp"],
+    deps = [":navi_sched_role_lib", "//aios/unittest_framework"],
+)
+
+cc_test(
+    name = "tair_kvcm_master_modes_test",
+    srcs = ["resource/TairKvcmMasterModesTest.cpp", "test/TairKvcmGrpcTestServer.h"],
+    copts = ["-fno-access-control"],
+    deps = [":navi_sched_role_lib", "//aios/unittest_framework"],
 )
