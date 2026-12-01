@@ -52,10 +52,10 @@ except ImportError:
 
     pytest = _NoOpPytest()
 
+from rtp_llm.models_py.modules.dsv4.fp8 import _indexer_score as _indexer_score_mod
 from rtp_llm.models_py.modules.dsv4.fp8._indexer_q_quant_triton import (
     indexer_q_fp8_quant_fold,
 )
-from rtp_llm.models_py.modules.dsv4.fp8 import _indexer_score as _indexer_score_mod
 from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
     fp8_paged_indexer_score,
     supports_paged_mqa_logits,
@@ -158,9 +158,8 @@ def _ref_indexer_score(Q_bf16, K_dequant_bf16, weights_fp32):
     return out
 
 
-# DeepGEMM ``get_paged_mqa_logits_metadata`` accepts ``block_kv == 64``
-# on SM90/SM100 and ``block_kv == 32`` on SM100 only.
-@pytest.mark.parametrize("block_size", [32, 64])
+# SM90 serves page64; SM100 serves pages 32, 64 and 128.
+@pytest.mark.parametrize("block_size", [32, 64, 128])
 def test_fp8_paged_indexer_score_via_deepgemm(block_size, monkeypatch):
     """rtp-llm 132B pool → DeepGEMM ``fp8_paged_mqa_logits`` ≈ bf16 reference."""
     if not torch.cuda.is_available():
@@ -184,9 +183,7 @@ def test_fp8_paged_indexer_score_via_deepgemm(block_size, monkeypatch):
     deepgemm = _CountingDeepGemm(_indexer_score_mod._deep_gemm)
     monkeypatch.setattr(_indexer_score_mod, "_deep_gemm", deepgemm)
     fallback = _CountingFallback(_legacy_fallback_mod.legacy_fp8_paged_mqa_logits)
-    monkeypatch.setattr(
-        _legacy_fallback_mod, "legacy_fp8_paged_mqa_logits", fallback
-    )
+    monkeypatch.setattr(_legacy_fallback_mod, "legacy_fp8_paged_mqa_logits", fallback)
 
     torch.manual_seed(0xDEAD)
     device = torch.device("cuda")
@@ -197,7 +194,8 @@ def test_fp8_paged_indexer_score_via_deepgemm(block_size, monkeypatch):
     D = INDEXER_HEAD_DIM
     # Each request gets a fresh K range; for simplicity all reqs use the
     # same context length and contiguous slot ids.
-    T_per_req = 32
+    # Align each request to whole physical pages and cross a 256-token split.
+    T_per_req = 384
 
     # ── Build per-request K (bf16), quantize, pack ──
     # Total slots: B requests × T_per_req tokens, ALL contiguous starting

@@ -8,6 +8,9 @@ from typing import Any, Optional
 
 import torch
 
+from rtp_llm.device.device_type import is_ppu
+from rtp_llm.models_py.utils.legacy_mqa import legacy_schedule_getter
+
 from .mega_csa_weights import (
     COMPRESS_RATIO,
     GEOMETRY_BY_DIM,
@@ -100,7 +103,6 @@ _REQUIRED_EXTENSION_PARAMETERS = {
 _DEEP_GEMM_SYMBOLS_BY_COMPONENT = {
     "csa": (
         "get_num_sms",
-        "get_paged_mqa_logits_metadata",
         "tf32_hc_prenorm_gemm",
     ),
     "hca": ("tf32_hc_prenorm_gemm",),
@@ -110,6 +112,12 @@ _REQUIRED_DEEP_GEMM_SYMBOLS = tuple(
         {name for names in _DEEP_GEMM_SYMBOLS_BY_COMPONENT.values() for name in names}
     )
 )
+
+
+def mega_schedule_getter(deep_gemm, block_kv: Optional[int] = None):
+    if is_ppu():
+        return getattr(deep_gemm, "get_paged_mqa_logits_metadata", None)
+    return legacy_schedule_getter(deep_gemm, block_kv, require_varlen=True)
 
 
 def _model_geometry_reason(args: Any) -> Optional[str]:
@@ -148,6 +156,7 @@ def _requirements(
 def _runtime_unavailable_reason(
     device: torch.device,
     components: Sequence[str],
+    indexer_block_kv: Optional[int] = None,
 ) -> tuple[Optional[str], Optional[Any]]:
     device = torch.device(device)
     if device.type != "cuda":
@@ -209,6 +218,15 @@ def _runtime_unavailable_reason(
     missing = [name for name in deep_gemm_symbols if not hasattr(deep_gemm, name)]
     if missing:
         return "DeepGEMM is missing required DSV4 API: " + ", ".join(missing), None
+    if (
+        "csa" in components
+        and mega_schedule_getter(deep_gemm, indexer_block_kv) is None
+    ):
+        return (
+            "DeepGEMM lacks a varlen split-256 paged MQA schedule for DSV4 Mega CSA"
+            f" (indexer block_kv={indexer_block_kv})",
+            None,
+        )
     return None, dsv4_mega
 
 
@@ -301,7 +319,9 @@ def mega_decode_unavailable_reason(args: Any, device: torch.device) -> Optional[
     )
     if not components:
         return "no CSA or HCA layers require Mega attention"
-    reason, dsv4_mega = _runtime_unavailable_reason(device, components)
+    reason, dsv4_mega = _runtime_unavailable_reason(
+        device, components, indexer_block_kv=kernel_tokens_per_block // COMPRESS_RATIO
+    )
     if reason is not None:
         return reason
     assert dsv4_mega is not None

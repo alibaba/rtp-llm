@@ -1830,11 +1830,13 @@ def _generate_mhc_prenorm_warmup_specs(
     return tuple((split, reps_by_split[split]) for split in sorted(reps_by_split))
 
 
-def _fp8_mqa_logits_available() -> bool:
+def _fp8_mqa_logits_available(device: torch.device, num_heads: int) -> bool:
     try:
         import deep_gemm
 
-        return hasattr(deep_gemm, "fp8_mqa_logits")
+        from rtp_llm.models_py.utils.legacy_mqa import supports_legacy_mqa
+
+        return supports_legacy_mqa(deep_gemm, device, num_heads)
     except Exception:
         return False
 
@@ -2168,11 +2170,12 @@ def warmup_fp8_mqa_logits_jit(
     device = torch.device(device)
     if not _is_cuda_device(device) or not shapes:
         return
-    if not _fp8_mqa_logits_available():
+    shape_keys = tuple(
+        key for key in sorted(shapes) if _fp8_mqa_logits_available(device, key[0])
+    )
+    if not shape_keys:
         return
     _assert_not_capturing()
-
-    shape_keys = tuple(sorted(shapes.keys()))
     warmup_key = (shape_keys, str(device))
     if warmup_key in _FP8_MQA_LOGITS_JIT_WARMED_KEYS:
         return
@@ -2640,6 +2643,5 @@ def _launch_dummy_fp8_mqa_logits(
         ks,
         ke,
         False,
-        0,
     )
     del q, k, k_scale, weights, ks, ke, logits

@@ -7,8 +7,6 @@ import torch
 
 device = torch.device("cuda")
 
-import deep_gemm
-
 
 def check_cuda_version() -> bool:
     """Check if CUDA version is >= 12.9"""
@@ -43,6 +41,11 @@ if CUDA_VERSION_OK:
 class PagedMqaContextLensCompatibilityTest(TestCase):
     def setUp(self):
         indexer_op_module._paged_mqa_context_lens_dim = None
+        architecture = mock.patch(
+            "rtp_llm.models_py.utils.legacy_mqa._cuda_major", return_value=10
+        )
+        architecture.start()
+        self.addCleanup(architecture.stop)
 
     def tearDown(self):
         indexer_op_module._paged_mqa_context_lens_dim = None
@@ -71,6 +74,7 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
             return torch.tensor([context_lens.dim(), max_context_len])
 
         return SimpleNamespace(
+            __version__="2.8.0",
             get_num_sms=lambda: 80,
             get_paged_mqa_logits_metadata=get_metadata,
             fp8_paged_mqa_logits=paged_logits,
@@ -80,7 +84,7 @@ class PagedMqaContextLensCompatibilityTest(TestCase):
 
     def _run_compat(self):
         return indexer_op_module._fp8_paged_mqa_logits_compat(
-            q=torch.empty(0),
+            q=torch.empty(2, 1, 32, 128),
             kv_cache=torch.empty(0),
             weights=torch.empty(0),
             context_lens=torch.tensor([7, 11], dtype=torch.int32),
@@ -429,11 +433,12 @@ class IndexerTest(TestCase):
         fmha_params = rtp_llm_ops.prepare_sparse_mla_params(
             attn_inputs, config.attn_config.tokens_per_block
         )
-        fmha_params.schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
-            fmha_params.kvlen_d.view(-1, 1),
-            config.attn_config.tokens_per_block,
-            deep_gemm.get_num_sms(),
-        )
+        if not is_prefill:
+            schedule = indexer_op_module._get_paged_mqa_logits_metadata_compat(
+                fmha_params.kvlen_d, config.attn_config.tokens_per_block
+            )
+            if schedule is not None:
+                fmha_params.schedule_metadata = schedule
         indexer_ref.prepare(attn_inputs)
 
         # Create KV cache

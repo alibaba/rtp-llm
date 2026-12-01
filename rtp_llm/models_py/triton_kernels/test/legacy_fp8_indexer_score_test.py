@@ -10,6 +10,52 @@ from rtp_llm.models_py.triton_kernels.legacy_fp8_indexer_score import (
 )
 
 
+class CompactLegacyFP8IndexerScoreTest(unittest.TestCase):
+    def test_compact_scores_use_each_rows_key_start(self):
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            with self.subTest(device=device):
+                keys, width = 295, 131
+                starts = torch.tensor(
+                    [3, 151, 220, 287], dtype=torch.int32, device=device
+                )
+                ends = torch.tensor(
+                    [134, 153, 220, 295], dtype=torch.int32, device=device
+                )
+                row_values = torch.arange(1, 5, device=device)
+                key_values = torch.arange(keys, device=device) % 5 + 1
+                q = (
+                    row_values[:, None, None]
+                    .expand(-1, 1, 256)
+                    .to(torch.float8_e4m3fn)[..., ::2]
+                )
+                k = key_values[:, None].expand(-1, 256).to(torch.float8_e4m3fn)[:, ::2]
+                scales = torch.arange(1, keys + 1, dtype=torch.float32, device=device)
+                weights = torch.ones((4, 1), device=device)
+                actual = legacy_fp8_mqa_logits(
+                    q, (k, scales), weights, starts, ends, max_seqlen_k=width
+                )
+                cols = starts[:, None] + torch.arange(width, device=device)
+                expected = (
+                    row_values[:, None] * (cols % 5 + 1) * (cols + 1) * 128
+                ).float()
+                expected.masked_fill_(cols >= ends[:, None], 0.0)
+                torch.testing.assert_close(actual, expected)
+
+    def test_compact_empty_inputs_and_clean_logits(self):
+        k = torch.empty(0, 128)
+        scales = torch.empty(0)
+        for rows in (0, 2):
+            q = torch.empty(rows, 1, 128)
+            weights = torch.empty(rows, 1)
+            lengths = torch.zeros(rows, dtype=torch.int32)
+            args = (q, (k, scales), weights, lengths, lengths)
+            with self.subTest(rows=rows):
+                actual = legacy_fp8_mqa_logits(*args, max_seqlen_k=3)
+                torch.testing.assert_close(actual, torch.zeros(rows, 3))
+                with self.assertRaisesRegex(ValueError, "clean_logits"):
+                    legacy_fp8_mqa_logits(*args, max_seqlen_k=3, clean_logits=True)
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class LegacyFP8IndexerScoreTest(unittest.TestCase):
     def setUp(self):

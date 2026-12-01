@@ -546,19 +546,12 @@ class SparseMlaImpl(MlaImplBase):
         the captured schedule tensor address stable, so replay updates it in
         place instead of replacing the tensor object.
         """
-        # Other architectures use the legacy/shape-probing indexer entry.
         if not is_sm10x():
             return
         if not (
             _is_multi_token_decode(attn_inputs)
             or not bool(getattr(attn_inputs, "is_prefill", False))
         ):
-            return
-        try:
-            import deep_gemm
-        except Exception:
-            return
-        if not hasattr(deep_gemm, "get_paged_mqa_logits_metadata"):
             return
 
         if _is_multi_token_decode(attn_inputs):
@@ -572,8 +565,10 @@ class SparseMlaImpl(MlaImplBase):
         )
 
         new_schedule = _get_paged_mqa_logits_metadata_compat(
-            lengths, self.seq_size_per_block, deep_gemm.get_num_sms()
+            lengths, self.seq_size_per_block
         )
+        if new_schedule is None:
+            return
 
         current = getattr(self.fmha_params, "schedule_metadata", None)
         has_current = False

@@ -56,3 +56,9 @@ py_test (
     },
     tags = ["L20_CU13"],
 )
+
+py_test(
+    name = "legacy_mqa_test",
+    srcs = ["legacy_mqa_test.py"],
+    deps = ["//rtp_llm/models_py:utils"],
+)

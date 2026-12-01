@@ -4,10 +4,6 @@ Validates the reference path bit-exactly against a pure-Python einsum
 oracle and (when ``deep_gemm.fp8_paged_mqa_logits`` is available) checks
 the FP8 fast path's topk against the reference via topk-IoU.
 
-Note: the fast-path FP8 paged layout integration is currently scaffolded
-but not numerically verified end-to-end; its IoU test is marked
-``@unittest.skip`` until the model integration site lands. See the
-top-of-file comment in ``indexer_decode_op.py`` for context.
 """
 
 import os
@@ -136,26 +132,23 @@ class TestIndexerDecodeOp(unittest.TestCase):
                 self.assertEqual(got, want, f"mismatch at b={b}, s={s}")
 
     # ----------------------------------------------------------------
-    # 2) Fast path topk-IoU vs reference  -- WIP: paged FP8 layout
+    # 2) Fast path vs reference over padded, multi-page requests.
     # ----------------------------------------------------------------
-    @unittest.skip(
-        "fast-path WIP: paged FP8 (data || scale) packed layout "
-        "needs end-to-end validation against deep_gemm. Reference "
-        "path is the source of truth for now; integration into "
-        "deepseek_v4_model.py will toggle the env flag once the "
-        "fast-path layout is verified."
-    )
     @unittest.skipUnless(torch.cuda.is_available(), "no cuda")
     @unittest.skipUnless(_fast_path_available(), "no deep_gemm fp8_paged_mqa_logits")
     def test_fast_path_topk_iou(self):
         device = torch.device("cuda:0")
-        B, Q, H, D = self.B, self.Q_LEN, self.H_IDX, self.D_IDX
-        T = self.T_COMPRESSED
-
-        q = (torch.randn(B, Q, H, D, device=device) * 0.1).to(torch.bfloat16)
-        kv = (torch.randn(B, T, D, device=device) * 0.1).to(torch.bfloat16)
-        weights = (torch.randn(B, Q, H, device=device) * 0.5).to(torch.bfloat16)
-        cmp_lens = torch.full((B,), T, dtype=torch.int32, device=device)
+        B, Q, H, D = 2, 3, self.H_IDX, self.D_IDX
+        T = 135
+        q = torch.randn(B, Q, H, D, device=device).to(torch.bfloat16)
+        kv = torch.randn(B, T, D, device=device).to(torch.bfloat16)
+        weights = torch.rand(B, Q, H, device=device).to(torch.bfloat16)
+        cmp_lens = torch.tensor([135, 75], dtype=torch.int32, device=device)
+        # Put a margin around the top-k cutoff: FP8 rounding may reorder
+        # nearly tied keys, while a wrong page or scale plane changes the set.
+        for b, length in enumerate((135, 75)):
+            hot = torch.randperm(length, device=device)[: self.K]
+            kv[b, hot] *= 4
 
         op = IndexerDecodeV4Op(
             index_n_heads=H,

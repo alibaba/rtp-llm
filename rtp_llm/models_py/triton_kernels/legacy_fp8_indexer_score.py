@@ -41,6 +41,7 @@ def _score_varlen(
     END,
     OUT,
     N,
+    WIDTH,
     H: tl.constexpr,
     Q_ROW: tl.constexpr,
     Q_HEAD: tl.constexpr,
@@ -48,7 +49,7 @@ def _score_varlen(
     S_ROW: tl.constexpr,
     W_ROW: tl.constexpr,
     W_HEAD: tl.constexpr,
-    CLEAN: tl.constexpr,
+    COMPACT: tl.constexpr,
     USE_FP8_DOT: tl.constexpr,
     BH: tl.constexpr,
     BN: tl.constexpr,
@@ -56,12 +57,11 @@ def _score_varlen(
 ):
     row = tl.program_id(0).to(tl.int64)
     chunk_idx = tl.program_id(1).to(tl.int64)
-    chunk_start = chunk_idx * (BN * K_TILES)
-    chunk_end = chunk_start + (BN * K_TILES)
-
     start = tl.load(START + row).to(tl.int64)
     end = tl.load(END + row).to(tl.int64)
-    padding = float("-inf") if CLEAN else 0.0
+    origin = start if COMPACT else 0
+    chunk_start = origin + chunk_idx * (BN * K_TILES)
+    chunk_end = tl.minimum(chunk_start + (BN * K_TILES), origin + WIDTH)
 
     # Skip chunks completely outside this row's [start, end) range; OUT is
     # pre-initialized with padding so off-diagonal varlen blocks do zero work.
@@ -80,7 +80,7 @@ def _score_varlen(
     eff_end = tl.minimum(chunk_end, tl.minimum(end, N))
     for k_base in range(eff_start, eff_end, BN):
         n = k_base + tl.arange(0, BN)
-        valid = (n < N) & (n >= start) & (n < end)
+        valid = (n >= tl.maximum(start, 0)) & (n < eff_end)
         # Coalesced [BN, 128] K load; K @ Q^T -> [BN, BH] enables warp-local
         # axis=1 reduction instead of cross-warp shared-memory reduction.
         k = tl.load(K + n[:, None] * K_ROW + d[None, :], valid[:, None], 0.0)
@@ -89,7 +89,7 @@ def _score_varlen(
         scale = tl.load(SCALE + n * S_ROW, valid, 0.0).to(tl.float32)
         dots = tl.dot(k, qt, out_dtype=tl.float32)
         scores = tl.sum(tl.maximum(dots, 0.0) * weight[None, :], axis=1) * scale
-        tl.store(OUT + row * N + n, tl.where(valid, scores, padding), n < N)
+        tl.store(OUT + row * WIDTH + (n - origin), scores, valid)
 
 
 @triton.jit
@@ -165,7 +165,11 @@ def _score_paged(
 def legacy_fp8_mqa_logits(
     q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False, max_seqlen_k=0
 ):
-    """Score the original FP8 K + one FP32 scale per 128-wide key format."""
+    """Score group-128 keys. A positive max_seqlen_k makes output columns row-relative."""
+    if max_seqlen_k < 0 or (max_seqlen_k and clean_logits):
+        raise ValueError(
+            "max_seqlen_k must be nonnegative and requires clean_logits=False when positive"
+        )
     k, scales = kv
     if q.dim() != 3 or k.dim() != 2 or q.shape[-1] != k.shape[-1]:
         raise ValueError("legacy MQA expects Q[M,H,D] and K[N,D]")
@@ -178,31 +182,41 @@ def legacy_fp8_mqa_logits(
     scales = scales.reshape(-1)
     m, h, _ = q.shape
     n = k.shape[0]
+    width = max_seqlen_k or n
     if m == 0 or n == 0:
-        return torch.empty((m, n), dtype=torch.float32, device=q.device)
+        return torch.zeros((m, width), dtype=torch.float32, device=q.device)
+    padding = -float("inf") if clean_logits else 0.0
     if not is_supported(q, weights):
-        output = torch.empty((m, n), dtype=torch.float32, device=q.device)
+        output = torch.empty((m, width), dtype=torch.float32, device=q.device)
+        columns = torch.arange(width, device=q.device)
+        # The full-width reference has historically masked unused columns with -inf.
+        reference_padding = padding if max_seqlen_k else -float("inf")
         # Reference fallback retains full precision, including FP32 scale/weights.
         for begin in range(0, m, 16):
             end = min(m, begin + 16)
-            dot = torch.einsum("mhd,nd->mhn", q[begin:end].float(), k.float())
-            values = (dot.relu() * weights[begin:end].float().unsqueeze(-1)).sum(
-                1
-            ) * scales.float()
-            columns = torch.arange(n, device=q.device)
-            valid = (columns >= cu_seqlen_ks[begin:end, None]) & (
-                columns < cu_seqlen_ke[begin:end, None]
+            starts = cu_seqlen_ks[begin:end, None]
+            if max_seqlen_k:
+                positions = columns + starts
+                indices = positions.clamp(0, n - 1)
+                keys = k.index_select(0, indices.flatten()).reshape(
+                    end - begin, width, 128
+                )
+                key_scales = scales[indices]
+            else:
+                positions, keys, key_scales = columns, k, scales
+            dot = q[begin:end].float() @ keys.float().transpose(-1, -2)
+            values = (dot.relu() * weights[begin:end].float().unsqueeze(-1)).sum(1)
+            valid = (positions >= starts.clamp_min(0)) & (
+                positions < cu_seqlen_ke[begin:end, None].clamp_max(n)
             )
-            output[begin:end] = values.masked_fill(~valid, -float("inf"))
+            output[begin:end] = (values * key_scales.float()).masked_fill(
+                ~valid, reference_padding
+            )
         return output
-    output = (
-        torch.full((m, n), float("-inf"), dtype=torch.float32, device=q.device)
-        if clean_logits
-        else torch.zeros((m, n), dtype=torch.float32, device=q.device)
-    )
+    output = torch.full((m, width), padding, dtype=torch.float32, device=q.device)
     q, k = q.contiguous(), k.contiguous()
-    bn, k_tiles, use_fp8_dot = _score_config(m, n, q.device, 32)
-    _score_varlen[(m, triton.cdiv(n, bn * k_tiles))](
+    bn, k_tiles, use_fp8_dot = _score_config(m, width, q.device, 32)
+    _score_varlen[(m, triton.cdiv(width, bn * k_tiles))](
         q,
         k,
         scales,
@@ -211,6 +225,7 @@ def legacy_fp8_mqa_logits(
         cu_seqlen_ke.contiguous(),
         output,
         n,
+        width,
         h,
         q.stride(0),
         q.stride(1),
@@ -218,7 +233,7 @@ def legacy_fp8_mqa_logits(
         scales.stride(0),
         weights.stride(0),
         weights.stride(1),
-        clean_logits,
+        bool(max_seqlen_k),
         use_fp8_dot,
         max(16, triton.next_power_of_2(h)),
         bn,

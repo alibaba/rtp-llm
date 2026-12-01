@@ -1,22 +1,18 @@
 """PPU overrides; unchanged behavior is inherited from the shared DSV4 implementation."""
 
 from __future__ import annotations
-from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
-    _sm100_needs_triton_fallback,
-    deepgemm_supports_block_kv,
-    supports_paged_mqa_logits,
-    supports_mqa_logits,
-    has_fp8_paged_mqa_logits,
-    has_fp8_mqa_logits,
-    _sched_cache,
-    _num_sms_cache,
-    _get_num_sms,
-)
+
 from typing import Optional
+
 import torch
+
 from rtp_llm.models_py.modules.dsv4.fp8._indexer_quant_triton import (
     INDEXER_ENTRY_BYTES,
     INDEXER_HEAD_DIM,
+)
+from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
+    has_fp8_mqa_logits,
+    has_fp8_paged_mqa_logits,
 )
 
 try:
@@ -44,6 +40,27 @@ except ImportError:
     _HAS_DEEP_GEMM = False
     _HAS_DEEP_GEMM_MQA = False
     _DEEP_GEMM_SM100_LEGACY_OK = False
+
+
+# The PPU wheel uses its own logits and schedule ABI.
+def supports_mqa_logits(device) -> bool:
+    return _HAS_DEEP_GEMM_MQA and (
+        torch.cuda.get_device_capability(device)[0] != 10 or _DEEP_GEMM_SM100_LEGACY_OK
+    )
+
+
+def supports_paged_mqa_logits(device, block_kv) -> bool:
+    if not _HAS_DEEP_GEMM:
+        return False
+    major = torch.cuda.get_device_capability(device)[0]
+    if major == 10 and not _DEEP_GEMM_SM100_LEGACY_OK:
+        return False
+    if block_kv == 32:
+        return major == 10
+    if block_kv == 64:
+        return major in (9, 10)
+    return True
+
 
 def fp8_paged_indexer_score(
     q_fp8: torch.Tensor,  # [B, next_n, H, D] float8_e4m3fn
@@ -111,7 +128,7 @@ def fp8_paged_indexer_score(
         return legacy_fp8_paged_mqa_logits(
             q_fp8, kv_4d, w_fold, context_lens, block_table, max_ctx_len
         )
-    num_sms = _get_num_sms(q_fp8.device)
+    num_sms = torch.cuda.get_device_properties(q_fp8.device).multi_processor_count
     schedule = _deep_gemm.get_paged_mqa_logits_metadata(
         context_lens, block_size, num_sms
     )
@@ -124,6 +141,7 @@ def fp8_paged_indexer_score(
         schedule,
         max_ctx_len,
     )
+
 
 def fp8_mqa_indexer_score(
     q_fp8: torch.Tensor,  # [M, H, D] float8_e4m3fn
@@ -174,4 +192,13 @@ def fp8_mqa_indexer_score(
             max_seqlen_k=max_seqlen_k,
         )
 
-    return platform_provider.run_fp8_mqa_logits(_deep_gemm.fp8_mqa_logits, q_fp8.contiguous(), (k_quant.contiguous(), k_scale.contiguous()), w_fold.contiguous(), cu_seqlen_ks.contiguous(), cu_seqlen_ke.contiguous(), clean_logits, max_seqlen_k)
+    return platform_provider.run_fp8_mqa_logits(
+        _deep_gemm.fp8_mqa_logits,
+        q_fp8.contiguous(),
+        (k_quant.contiguous(), k_scale.contiguous()),
+        w_fold.contiguous(),
+        cu_seqlen_ks.contiguous(),
+        cu_seqlen_ke.contiguous(),
+        clean_logits,
+        max_seqlen_k,
+    )

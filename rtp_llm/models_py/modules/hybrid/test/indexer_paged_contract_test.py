@@ -1,4 +1,5 @@
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -10,13 +11,24 @@ from rtp_llm.models_py.modules.hybrid import indexer as indexer_module
 from rtp_llm.models_py.modules.hybrid.indexer import Indexer
 
 
+@contextmanager
+def _mock_cuda_wheel(vendor, major=10):
+    # Keep tensor fixtures on CPU while exercising the wheel capability checks.
+    with (
+        patch.object(indexer_op, "deep_gemm", vendor),
+        patch.object(indexer_op, "is_sm10x", return_value=major == 10),
+        patch("rtp_llm.models_py.utils.legacy_mqa._cuda_major", return_value=major),
+    ):
+        yield
+
+
 class IndexerPagedContractTest(unittest.TestCase):
     def test_schedule_refresh_adapts_legacy_abi_and_preserves_capture_storage(self):
         from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
             flashmla_sparse_impl as sparse,
         )
 
-        for expected_dim in (1, 2):
+        for expected_dim, restored in ((1, False), (2, False), (2, True)):
             observed_dims = []
 
             def metadata(lengths, block, sms):
@@ -26,8 +38,17 @@ class IndexerPagedContractTest(unittest.TestCase):
                 return lengths.flatten().clone()
 
             vendor = SimpleNamespace(
-                get_paged_mqa_logits_metadata=metadata, get_num_sms=lambda: 1
+                __version__="2.8.0",
+                fp8_paged_mqa_logits=Mock(),
+                get_paged_mqa_logits_metadata=metadata,
+                get_num_sms=lambda: 1,
             )
+            if restored:
+                vendor.__version__ = "2.8.1"
+                vendor.get_legacy_paged_mqa_logits_metadata = metadata
+                vendor.get_paged_mqa_logits_metadata = Mock(
+                    side_effect=AssertionError("MX schedule used for legacy logits")
+                )
             for phase in ("decode", "target_verify", "draft_extend"):
                 impl = sparse.SparseMlaImpl.__new__(sparse.SparseMlaImpl)
                 impl.seq_size_per_block = 64
@@ -41,11 +62,12 @@ class IndexerPagedContractTest(unittest.TestCase):
                     is_draft_extend=phase == "draft_extend",
                 )
                 with (
-                    self.subTest(context_dim=expected_dim, phase=phase),
-                    patch.dict("sys.modules", {"deep_gemm": vendor}),
-                    patch.object(indexer_op, "deep_gemm", vendor),
-                    patch.object(indexer_op, "_paged_mqa_context_lens_dim", None),
+                    self.subTest(
+                        context_dim=expected_dim, restored=restored, phase=phase
+                    ),
+                    _mock_cuda_wheel(vendor),
                     patch.object(sparse, "is_sm10x", return_value=True),
+                    patch.object(indexer_op, "_paged_mqa_context_lens_dim", None),
                 ):
                     impl._refresh_paged_mqa_schedule_metadata(inputs, False)
                     captured = impl.fmha_params.schedule_metadata
@@ -69,7 +91,7 @@ class IndexerPagedContractTest(unittest.TestCase):
             seq_size_per_block=64,
             kv_cache_base=torch.zeros(1, 64 * 132, dtype=torch.uint8),
         )
-        for expected_dim in (1, 2):
+        for expected_dim, restored in ((1, False), (2, False), (2, True)):
             for precomputed in (False, True):
                 metadata = torch.ones(1, dtype=torch.int32)
                 params = SimpleNamespace(
@@ -88,14 +110,25 @@ class IndexerPagedContractTest(unittest.TestCase):
                     return torch.zeros(2, 64)
 
                 vendor = SimpleNamespace(
+                    __version__="2.8.0",
                     fp8_paged_mqa_logits=logits,
                     get_paged_mqa_logits_metadata=Mock(return_value=metadata),
                     get_num_sms=lambda: 1,
                 )
+                get_metadata = vendor.get_paged_mqa_logits_metadata
+                if restored:
+                    vendor.__version__ = "2.8.1"
+                    vendor.get_legacy_paged_mqa_logits_metadata = get_metadata
+                    vendor.get_paged_mqa_logits_metadata = Mock(
+                        side_effect=AssertionError("MX schedule used for legacy logits")
+                    )
                 with (
-                    self.subTest(context_dim=expected_dim, precomputed=precomputed),
-                    patch.object(indexer_op, "is_sm10x", return_value=True),
-                    patch.object(indexer_op, "deep_gemm", vendor),
+                    self.subTest(
+                        context_dim=expected_dim,
+                        restored=restored,
+                        precomputed=precomputed,
+                    ),
+                    _mock_cuda_wheel(vendor),
                     patch.object(indexer_op, "_paged_mqa_context_lens_dim", None),
                     patch.object(
                         indexer_op, "_get_topk_workspace", return_value=torch.empty(0)
@@ -103,8 +136,8 @@ class IndexerPagedContractTest(unittest.TestCase):
                 ):
                     for _ in range(2):
                         result = self.make_operator()._get_topk_paged(
-                            torch.zeros(2, 2, 128),
-                            torch.ones(2, 2, 1),
+                            torch.zeros(2, 32, 128),
+                            torch.ones(2, 32, 1),
                             cache,
                             params,
                             inputs,
@@ -114,6 +147,8 @@ class IndexerPagedContractTest(unittest.TestCase):
                         observed_dims, [2, 1, 1] if expected_dim == 1 else [2, 2]
                     )
                     if precomputed:
+                        get_metadata.assert_not_called()
+                    if restored:
                         vendor.get_paged_mqa_logits_metadata.assert_not_called()
 
     def test_stable_topk_dispatch_respects_architecture(self):
@@ -143,11 +178,16 @@ class IndexerPagedContractTest(unittest.TestCase):
             seq_size_per_block=64,
             kv_cache_base=torch.zeros(1, 64 * 132, dtype=torch.uint8),
         )
-        for sm10x in (False, True):
+        vendor = SimpleNamespace(
+            __version__="2.8.1",
+            get_num_sms=Mock(),
+            get_paged_mqa_logits_metadata=Mock(),
+            fp8_paged_mqa_logits=Mock(),
+        )
+        for wheel, major in ((None, 10), (vendor, 10), (vendor, 8)):
             with (
-                self.subTest(sm10x=sm10x),
-                patch.object(indexer_op, "is_sm10x", return_value=sm10x),
-                patch.object(indexer_op, "deep_gemm", None),
+                self.subTest(wheel=wheel, major=major),
+                _mock_cuda_wheel(wheel, major),
                 patch.object(
                     indexer_op,
                     "legacy_fp8_paged_mqa_logits",
@@ -158,11 +198,80 @@ class IndexerPagedContractTest(unittest.TestCase):
                 ),
             ):
                 result = operator._get_topk_paged(
-                    torch.zeros(2, 2, 128), torch.ones(2, 2, 1), cache, params, inputs
+                    torch.zeros(2, 32, 128), torch.ones(2, 32, 1), cache, params, inputs
                 )
                 self.assertEqual(result.shape, (2, 2))
                 legacy.assert_called_once()
                 torch.testing.assert_close(legacy.call_args.args[3].flatten(), lengths)
+                self.assertIsNone(
+                    indexer_op._get_paged_mqa_logits_metadata_compat(lengths, 64)
+                )
+        vendor.get_num_sms.assert_not_called()
+        vendor.get_paged_mqa_logits_metadata.assert_not_called()
+        vendor.fp8_paged_mqa_logits.assert_not_called()
+
+    def test_paged_fallback_scores_for_unsupported_page_or_architecture(self):
+        vendor = SimpleNamespace(
+            fp8_paged_mqa_logits=Mock(),
+            get_legacy_paged_mqa_logits_metadata=Mock(),
+        )
+        lengths = torch.tensor([[3]], dtype=torch.int32)
+        table = torch.tensor([[0]], dtype=torch.int32)
+        for major, page_size, heads in (
+            (10, 16, 32),
+            (9, 32, 32),
+            (8, 64, 32),
+            (10, 64, 2),
+        ):
+            q = torch.ones(1, 1, heads, 128).to(torch.float8_e4m3fn)
+            weights = torch.full((1, heads), 0.25 / heads)
+            with (
+                self.subTest(major=major, page_size=page_size, heads=heads),
+                _mock_cuda_wheel(vendor, major),
+            ):
+                k = torch.ones(page_size, 128).to(torch.float8_e4m3fn).view(torch.uint8)
+                scales = torch.arange(1, page_size + 1, dtype=torch.float32)
+                cache = torch.cat([k.flatten(), scales.view(torch.uint8)]).view(
+                    1, page_size, 1, 132
+                )
+                logits = indexer_op._fp8_paged_mqa_logits_compat(
+                    q,
+                    cache,
+                    weights,
+                    lengths,
+                    table,
+                    page_size,
+                    page_size,
+                    schedule_metadata=torch.empty(1, dtype=torch.int32),
+                )
+                self.assertEqual(logits.shape, (1, page_size))
+                torch.testing.assert_close(logits[0, :3], 32 * scales[:3])
+        vendor.fp8_paged_mqa_logits.assert_not_called()
+        vendor.get_legacy_paged_mqa_logits_metadata.assert_not_called()
+
+    def test_nonpaged_logits_selects_group_128_abi(self):
+        for version, restored, major, heads, expected_vendor in (
+            ("2.8.0", False, 10, 32, True),
+            ("2.8.1", False, 10, 32, False),
+            ("2.8.2", True, 10, 32, True),
+            ("2.8.2", True, 10, 2, False),
+            ("2.8.2", True, 9, 16, False),
+            ("2.8.2", True, 8, 32, False),
+        ):
+            q = torch.zeros(1, heads, 128)
+            vendor = SimpleNamespace(__version__=version, fp8_mqa_logits=Mock())
+            if restored:
+                vendor.get_legacy_paged_mqa_logits_metadata = Mock()
+            with (
+                self.subTest(version=version, restored=restored, major=major),
+                _mock_cuda_wheel(vendor, major),
+                patch.object(indexer_op, "legacy_fp8_mqa_logits") as fallback,
+            ):
+                args = (q, (q, q), q, q, q)
+                actual = indexer_op._fp8_mqa_logits_compat(*args, clean_logits=False)
+                selected = vendor.fp8_mqa_logits if expected_vendor else fallback
+                self.assertIs(actual, selected.return_value)
+                selected.assert_called_once_with(*args, clean_logits=False)
 
     def test_indexer_projection_accepts_compatible_fp8_and_falls_back(self):
         class Fp8Projection:
@@ -344,7 +453,7 @@ class IndexerPagedContractTest(unittest.TestCase):
     def make_operator(self):
         operator = indexer_op.IndexerOp.__new__(indexer_op.IndexerOp)
         nn.Module.__init__(operator)
-        operator.index_n_heads = 2
+        operator.index_n_heads = 32
         operator.index_head_dim = 128
         operator.index_topk = 2
         operator.blocksize = 64
@@ -413,16 +522,22 @@ class IndexerPagedContractTest(unittest.TestCase):
         logits = torch.zeros(rows, 128)
         kernel = Mock(return_value=logits)
         with (
-            patch.object(indexer_op, "is_sm10x", return_value=True),
-            patch.object(
-                indexer_op, "deep_gemm", SimpleNamespace(fp8_paged_mqa_logits=kernel)
+            _mock_cuda_wheel(
+                SimpleNamespace(
+                    fp8_paged_mqa_logits=kernel,
+                    get_legacy_paged_mqa_logits_metadata=Mock(),
+                )
             ),
             patch.object(
                 indexer_op, "_get_topk_workspace", return_value=torch.empty(0)
             ),
         ):
             result = operator._get_topk_paged(
-                torch.zeros(rows, 2, 128), torch.ones(rows, 2, 1), cache, params, inputs
+                torch.zeros(rows, 32, 128),
+                torch.ones(rows, 32, 1),
+                cache,
+                params,
+                inputs,
             )
 
         args = kernel.call_args.args
@@ -466,16 +581,18 @@ class IndexerPagedContractTest(unittest.TestCase):
         )
         kernel = Mock(return_value=torch.zeros(10, 192))
         with (
-            patch.object(indexer_op, "is_sm10x", return_value=True),
-            patch.object(
-                indexer_op, "deep_gemm", SimpleNamespace(fp8_paged_mqa_logits=kernel)
+            _mock_cuda_wheel(
+                SimpleNamespace(
+                    fp8_paged_mqa_logits=kernel,
+                    get_legacy_paged_mqa_logits_metadata=Mock(),
+                )
             ),
             patch.object(
                 indexer_op, "_get_topk_workspace", return_value=torch.empty(0)
             ),
         ):
             result = operator._get_topk_paged(
-                torch.zeros(10, 2, 128), torch.ones(10, 2, 1), cache, params, inputs
+                torch.zeros(10, 32, 128), torch.ones(10, 32, 1), cache, params, inputs
             )
         torch.testing.assert_close(kernel.call_args.args[4], table[mapping.long()])
         torch.testing.assert_close(kernel.call_args.args[3], lengths.reshape(-1, 1))
