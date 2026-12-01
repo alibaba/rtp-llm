@@ -2,6 +2,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -1164,6 +1165,11 @@ public:
             test_config.dspark_mask_token_id = 0;
         }
         auto components = createMtpExecutorComponents(test_config);
+        for (auto* model : {components.fake_target_model.get(),
+                            components.fake_draft_model.get(),
+                            components.fake_draft_prefill_model.get()}) {
+            model->setInputObserver([](const GptModelInputs& inputs) { EXPECT_FALSE(inputs.is_draft_extend); });
+        }
         if (simulate_multi_dp) {
             ASSERT_EQ(components.executor->parallelism_config_.tp_size, 1);
             components.executor->parallelism_config_.dp_size    = 2;
@@ -1700,6 +1706,47 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
 
 INSTANTIATE_TEST_SUITE_P(CacheTopology, MtpCacheStrideTest, ::testing::Values(0, 1, 2));
 
+TEST_F(MtpExecutorTest, testDraftExtendPrepareAndForwardAgreeBeforeHiddenStatesExist) {
+    for (const bool dspark : {false, true}) {
+        SCOPED_TRACE(dspark);
+        MtpExecutorTestConfig config;
+        config.sp_type                              = dspark ? SP_TYPE_DSPARK : SP_TYPE_MTP;
+        config.dspark_mask_token_id                 = 0;
+        auto                             components = createMtpExecutorComponents(config);
+        auto*                            executor   = components.executor.get();
+        auto*                            draft      = components.fake_draft_prefill_model.get();
+        std::vector<std::array<bool, 3>> observed;
+        draft->setInputObserver([&](const GptModelInputs& inputs) {
+            observed.push_back({inputs.is_draft_extend, inputs.is_target_verify, inputs.last_hidden_states.defined()});
+        });
+        draft->expectTargetVerify(dspark);
+        executor->setDraftPrefillModel(std::move(components.fake_draft_prefill_model));
+
+        const auto     cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        GptModelInputs input;
+        input.combo_tokens     = torch::zeros({8}, cuda_i32);
+        input.input_lengths    = torch::full({2}, 4, cuda_i32);
+        input.prefix_lengths   = torch::full({2}, 8, cuda_i32);
+        input.sequence_lengths = torch::empty({0}, cuda_i32);
+        input.is_target_verify = true;
+        if (executor->useAsyncPrepare()) {
+            executor->launchDraftPrefillPrepareAsync(input);
+            // Target verification fills the live input after the async copy.
+            input.last_hidden_states = torch::zeros({8, 2}, torch::TensorOptions().device(torch::kCUDA));
+            executor->draft_prefill_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
+            ASSERT_EQ(observed.size(), 1u);
+            EXPECT_EQ(observed.front(), (std::array<bool, 3>{!dspark, dspark, false}));
+        } else {
+            input.last_hidden_states = torch::zeros({8, 2}, torch::TensorOptions().device(torch::kCUDA));
+        }
+        draft->setInputs({input});
+        draft->setOutputs({GptModelOutputs{}});
+        executor->runDraftPrefillForward(input);
+        ASSERT_FALSE(observed.empty());
+        EXPECT_EQ(observed.back(), (std::array<bool, 3>{!dspark, dspark, true}));
+    }
+}
+
 TEST_F(MtpExecutorTest, MixedCacheSnapshotsPrepareTokensLengthsAndPositionsWithoutWaiting) {
     const char* previous = std::getenv("RTP_LLM_MTP_ASYNC_DEVICE_STATE");
     struct EnvGuard {
@@ -2021,6 +2068,13 @@ void MtpExecutorTest::runSingleBatchPrefillScenario(bool                        
 
     components.fake_draft_model->setInputs({draft_input});
     components.fake_draft_model->setOutputs({draft_output});
+
+    // Pure prompt prefill has no decode sequence_lengths. Both ordinary and
+    // CP draft seeding must keep prefill routing despite that empty tensor.
+    components.fake_draft_model->setInputObserver([](const GptModelInputs& inputs) {
+        EXPECT_TRUE(!inputs.sequence_lengths.defined() || inputs.sequence_lengths.numel() == 0);
+        EXPECT_FALSE(inputs.is_draft_extend);
+    });
 
     // set fake sampler outputs
     auto sampler_input  = SamplerInputs{target_output.logits};
@@ -5224,5 +5278,183 @@ TEST_F(MtpCacheSnapshotCapacityTest, FullAndReplayGroupsNeedNoProposalReserve) {
     types[linear_group_id]         = CacheGroupType::FULL;
     EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, types, 1, 1, 4));
 }
+
+#if USING_CUDA
+TEST_F(MtpExecutorTest, DispatchDecodeAsyncWaitsForDraftEventBeforeDeferredRelease) {
+    MtpExecutorTestConfig test_config;
+    test_config.sp_type                       = SP_TYPE_DSPARK;
+    test_config.gen_num_per_cycle             = 2;
+    test_config.dspark_mask_token_id          = 1;
+    test_config.role_type                     = RoleType::DECODE;
+    auto components                           = createMtpExecutorComponents(test_config);
+    components.resource_context.cache_manager = components.executor->cache_manager_;
+
+    const auto main_stream  = cuda_graph::graphGetStreamFromPool(/*is_high_priority=*/false);
+    const auto draft_stream = cuda_graph::graphGetStreamFromPool(/*is_high_priority=*/false);
+    ASSERT_NE(main_stream, draft_stream);
+
+    auto make_spec_update_info = []() {
+        auto stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
+        auto stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
+        auto stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
+        return StreamSpecUpdateInfo{
+            stream_new_tokens, 1, torch::Tensor(), stream_hidden_states, stream_draft_token_probs};
+    };
+
+    const auto cuda_i32               = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto       make_ready_spec_output = [&]() {
+        cuda_graph::GraphStreamGuard   guard(main_stream);
+        spec::SpeculativeSamplerOutput out;
+        out.accept_tokens_cpu = torch::tensor({{3, 4}}, torch::kInt32);
+        out.accept_len_cpu    = torch::tensor({2}, torch::kInt32);
+        out.accept_tokens     = out.accept_tokens_cpu.to(cuda_i32);
+        out.accept_len        = out.accept_len_cpu.to(cuda_i32);
+        out.transfer_done_event->record(main_stream);
+        out.transfer_done_event->synchronize();
+        return out;
+    };
+
+    auto rejection_event = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+    auto draft_event     = std::make_shared<torch::Event>(cuda_graph::makeGraphEvent());
+
+    // Warm CUDA kernels, caching allocator, event handles, and the bookkeeping worker
+    // before holding draft_stream with cudaLaunchHostFunc; lazy module load or allocation
+    // on a fresh process can synchronize all streams and deadlock against a live host gate.
+    {
+        cuda_graph::GraphStreamGuard guard(main_stream);
+        auto                         warmup_stream = createDecodeStream(components.model_config,
+                                                components.runtime_config,
+                                                components.resource_context,
+                                                                        {0, 1},
+                                                make_spec_update_info());
+        ASSERT_TRUE(warmup_stream->initKVBlock().ok());
+        auto warmup_output = make_ready_spec_output();
+        rejection_event->record(main_stream);
+        draft_event->record(draft_stream);
+        cuda_graph::graphDeviceSynchronize();
+        StreamGroups warmup_groups({warmup_stream});
+        ASSERT_TRUE(components.executor
+                        ->dispatchDecodeAsync(warmup_groups,
+                                              warmup_output,
+                                              /*verify_position_ids=*/torch::Tensor(),
+                                              /*kv_cache_block_id=*/torch::Tensor(),
+                                              /*kv_cache_kernel_block_id=*/torch::Tensor(),
+                                              MergedOutput{},
+                                              /*linear_replay=*/std::nullopt,
+                                              /*replay_rounds=*/{},
+                                              rejection_event,
+                                              draft_event,
+                                              /*target_logprobs=*/{})
+                        .ok());
+        components.executor->spec_bookkeeping_runner_.sync(main_stream);
+        warmup_stream->releaseResource();
+        cuda_graph::graphDeviceSynchronize();
+    }
+
+    GenerateStreamPtr stream = createDecodeStream(components.model_config,
+                                                  components.runtime_config,
+                                                  components.resource_context,
+                                                  {0, 1},
+                                                  make_spec_update_info());
+    ASSERT_TRUE(stream->initKVBlock().ok());
+    const int initial_blocks = stream->curBlocksNum();
+    ASSERT_GT(initial_blocks, 0);
+    const int seq_len_before = stream->seqLength();
+
+    auto spec_output = make_ready_spec_output();
+    rejection_event->record(main_stream);
+    rejection_event->synchronize();
+
+    struct Gate {
+        std::mutex              mu;
+        std::condition_variable cv;
+        bool                    started  = false;
+        bool                    released = false;
+        std::atomic<bool>       timed_out{false};
+        void                    release() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                released = true;
+            }
+            cv.notify_all();
+        }
+    };
+    auto gate = std::make_shared<Gate>();
+    struct GateReleaseGuard {
+        std::shared_ptr<Gate>   gate;
+        cuda_graph::GraphStream stream;
+        ~GateReleaseGuard() {
+            gate->release();
+            stream.synchronize();
+        }
+    } gate_guard{gate, draft_stream};
+
+    auto host_wait = [](void* user_data) {
+        auto*                        g = static_cast<Gate*>(user_data);
+        std::unique_lock<std::mutex> lk(g->mu);
+        g->started = true;
+        g->cv.notify_all();
+        g->timed_out.store(!g->cv.wait_for(lk, std::chrono::seconds(10), [g] { return g->released; }));
+    };
+    ASSERT_EQ(cudaLaunchHostFunc(draft_stream.stream(), host_wait, gate.get()), cudaSuccess);
+    draft_event->record(draft_stream);
+
+    // Wait until the host callback is actually holding draft_stream before launching the worker.
+    {
+        std::unique_lock<std::mutex> lk(gate->mu);
+        ASSERT_TRUE(gate->cv.wait_for(lk, std::chrono::seconds(5), [&] { return gate->started; }));
+    }
+
+    {
+        cuda_graph::GraphStreamGuard guard(main_stream);
+        StreamGroups                 stream_groups({stream});
+        ASSERT_TRUE(components.executor
+                        ->dispatchDecodeAsync(stream_groups,
+                                              spec_output,
+                                              /*verify_position_ids=*/torch::Tensor(),
+                                              /*kv_cache_block_id=*/torch::Tensor(),
+                                              /*kv_cache_kernel_block_id=*/torch::Tensor(),
+                                              MergedOutput{},
+                                              /*linear_replay=*/std::nullopt,
+                                              /*replay_rounds=*/{},
+                                              rejection_event,
+                                              draft_event,
+                                              /*target_logprobs=*/{})
+                        .ok());
+    }
+
+    // Simulate next-step schedule() deferring release while the draft tail is still on GPU.
+    stream->markDeferredRelease();
+
+    // Wait for dispatchDecode() to complete specUpdate() under stream->mutex_
+    // (specUpdate mutates complete_token_ids_ under the same mutex).
+    auto read_seq_len = [&]() {
+        std::lock_guard<std::mutex> lk(*stream->mutex_);
+        return stream->seqLength();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (read_seq_len() == seq_len_before && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(read_seq_len(), seq_len_before + 2);
+
+    // Give the worker a chance to unwind if it did NOT synchronize draft_event.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
+    {
+        std::lock_guard<std::mutex> lk(*stream->mutex_);
+        EXPECT_FALSE(stream->streamCacheResource().isResourceReleased());
+        EXPECT_EQ(stream->curBlocksNum(), initial_blocks);
+    }
+
+    // Completing draft_event must allow the worker to perform the deferred release.
+    gate->release();
+    components.executor->spec_bookkeeping_runner_.sync(main_stream);
+    EXPECT_FALSE(gate->timed_out.load());
+    EXPECT_FALSE(stream->hasPendingAsyncBookkeeping());
+    EXPECT_TRUE(stream->streamCacheResource().isResourceReleased());
+    EXPECT_EQ(stream->curBlocksNum(), 0);
+}
+#endif
 
 }  // namespace rtp_llm

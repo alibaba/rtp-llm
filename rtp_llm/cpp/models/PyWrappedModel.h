@@ -92,6 +92,9 @@ public:
     GptModelOutputs       forward(const GptModelInputs& inputs) override;
     PPIntermediateTensors makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp) override;
     void                  releaseBuffers() override;
+    bool usesSparseKvOffload() const override {
+        return check_sparse_offload_errors_;
+    }
     py::object&           getPyModel() {
         return py_model_;
     }
@@ -183,6 +186,8 @@ private:
     std::unique_ptr<GraphBase> generation_prefill_graph_runner_;
     py::object                 py_model_;
     py::object                 py_forward_method_;
+    bool                       check_sparse_offload_errors_ = false;
+    torch::Tensor              sparse_offload_error_;
     py::object                 held_attn_pyobj_;
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
@@ -442,6 +447,15 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                  dspark_model_role_ == DSparkModelRole::COMMIT  ? "forward_commit" :
                                                                                   "forward";
     py_forward_method_         = py_model_.attr(forward_method);
+    check_sparse_offload_errors_ =
+        py::hasattr(py_model_, "offload_plans") && py::len(py_model_.attr("offload_plans")) != 0;
+    sparse_offload_error_ = torch::Tensor();
+    if (check_sparse_offload_errors_ && py::hasattr(py_model_, "sparse_kv_offload_error_tensor")) {
+        py::object error_obj = py_model_.attr("sparse_kv_offload_error_tensor")();
+        if (!error_obj.is_none()) {
+            sparse_offload_error_ = error_obj.cast<torch::Tensor>();
+        }
+    }
     if (enable_cuda_graph_ && !params.kv_cache_layer_layout.has_value()) {
         // No published topology means there is no trustworthy model geometry
         // for any graph role (including prefill warmup). Keep the eager path.

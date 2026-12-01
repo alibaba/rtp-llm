@@ -641,7 +641,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             is_decode_forward=is_decode,
             synchronized_tokens=forward_plan[0] if forward_plan is not None else None,
         ):
-            enable_cmp = should_enable_glm5_cmp(
+            enable_cmp = not self.offload_plans and should_enable_glm5_cmp(
                 self.layers,
                 self.layer_num,
                 hidden_states,
@@ -659,7 +659,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                         and layer.self_attn.has_indexer
                         else ("default",)
                     )
-                    caches = get_layer_caches_for_groups(self.kv_cache, idx, tags)
+                    caches = self._get_sparse_mla_layer_caches(idx, tags)
                 result = layer(
                     hidden_states,
                     residual,

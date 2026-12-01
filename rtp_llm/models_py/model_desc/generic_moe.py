@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Dict, Optional
 
 import torch
@@ -485,6 +485,64 @@ class GenericMoeModel(GptModelBase):
             self.config.attn_config.use_mla and self.config.attn_config.is_sparse
         )
 
+    def initialize(self, init_resource) -> bool:
+        ok = super().initialize(init_resource)
+        if self.kv_cache is not None:
+            self._initialize_sparse_offload()
+        return ok
+
+    def _initialize_sparse_offload(self) -> None:
+        descs = self.config.kv_cache_spec_descs
+        if not any(
+            desc.offload is not None and desc.offload.enabled
+            for layer in descs
+            for desc in layer
+        ):
+            self.release_sparse_kv_offload()
+            return
+        from rtp_llm.models_py.modules.offload.plan import (
+            build_offload_plans,
+            offload_plan_signature,
+        )
+
+        max_write_rows = self.offload_max_write_rows()
+        storage_signature = offload_plan_signature(self.kv_cache, descs)
+        signature = (storage_signature, max_write_rows)
+        if self._offload_signature == signature:
+            return
+        if getattr(self, "_shares_offload_adapters", False):
+            raise ValueError("GLM MTP graph wrappers must share their KV storage")
+        # Drop every old adapter/writer reference before allocating a new
+        # metadata generation. Repeated graph-wrapper initialization reuses it.
+        self.release_sparse_kv_offload()
+        if storage_signature:
+            self.offload_plans = build_offload_plans(self.kv_cache, descs)
+        for (layer, tag), plan in self.offload_plans.items():
+            if not self._uses_sparse_mla() or tag != "default":
+                raise ValueError(
+                    f"GenericMoeModel has no offload attention adapter for {tag}"
+                )
+            self.layers[layer].self_attn.configure_offload(plan, max_write_rows)
+        self._offload_signature = signature
+
+    def release_model_offload_resources(self) -> None:
+        for layer, _tag in self.offload_plans:
+            attn = self.layers[layer].self_attn
+            attn.offload_plan = None
+            attn.offload_writer = None
+
+    def _get_sparse_mla_layer_caches(
+        self, layer_idx: int, tags: Sequence[str]
+    ) -> dict[str, Optional[LayerKVCache]]:
+        if (layer_idx, "default") not in self.offload_plans:
+            return get_layer_caches_for_groups(self.kv_cache, layer_idx, tags)
+        caches: dict[str, Optional[LayerKVCache]] = {"default": None}
+        if "indexer_kv" in tags:
+            caches["indexer_kv"] = self.kv_cache.get_layer_cache(
+                layer_idx, "indexer_kv"
+            )
+        return caches
+
     def _get_fmha_group_tags(self) -> Optional[list[str]]:
         if self._uses_sparse_mla():
             return ["default", "indexer_kv"]
@@ -513,9 +571,18 @@ class GenericMoeModel(GptModelBase):
                     "sparse MLA requires exactly attention input tags "
                     f"{sorted(required_tags)}; available tags={raw_tags}"
                 )
-        return super().prepare_fmha_impl(
+        result = super().prepare_fmha_impl(
             inputs, is_cuda_graph, cuda_graph_selection_mode
         )
+        if self.offload_plans:
+            from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.flashmla_sparse_impl import (
+                SparseMlaImpl,
+            )
+
+            default = select_fmha_impl_for_group(result, "default")
+            if not isinstance(default, SparseMlaImpl) or default.is_prefill:
+                raise ValueError("sparse KV offload requires SparseMlaImpl decode")
+        return result
 
     def embedding(self, inputs: PyModelInputs) -> torch.Tensor:
         """Build token embeddings and inject features for an MM request.
@@ -570,9 +637,7 @@ class GenericMoeModel(GptModelBase):
             if is_sparse_mla:
                 layer_fmha_impl = sparse_fmha_impl
                 layer_kv_cache = (
-                    get_layer_caches_for_groups(
-                        self.kv_cache, i, ("default", "indexer_kv")
-                    )
+                    self._get_sparse_mla_layer_caches(i, ("default", "indexer_kv"))
                     if self.kv_cache is not None
                     else None
                 )

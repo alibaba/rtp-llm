@@ -543,6 +543,41 @@ class DeepSeekV2Weight(ModelDeployWeightInfo):
 
 
 class DeepSeekV2(BaseModel):
+    def _configure_sparse_kv_offload(self) -> None:
+        from rtp_llm.ops import CacheOffloadPolicy
+
+        attn = self.model_config.attn_config
+        if not (attn.use_mla and attn.is_sparse):
+            raise ValueError("sparse KV offload requires sparse MLA")
+        selected = BaseModel._sparse_kv_offload_max_selected_rows(
+            int(self.kv_cache_config.sparse_kv_offload_hot_rows),
+            int(attn.indexer_topk),
+            self.max_generate_batch_size,
+            int(self.model_config.gen_num_per_cycle),
+        )
+        descs = self.model_config.kv_cache_spec_descs
+        source = None
+        for layer_id, layer in enumerate(descs):
+            tags = {desc.tag for desc in layer}
+            if "indexer_kv" in tags:
+                source = layer_id
+            if source is None or tags not in ({"default"}, {"default", "indexer_kv"}):
+                raise ValueError(
+                    "sparse MLA offload descriptors must match the indexer source layers"
+                )
+            for desc in layer:
+                if desc.tag == "default":
+                    policy = CacheOffloadPolicy()
+                    policy.enabled = True
+                    policy.max_selected_rows = selected
+                    policy.max_requests = self.max_generate_batch_size
+                    policy.eviction_policy = getattr(
+                        self.kv_cache_config, 'sparse_kv_offload_policy', 'rr'
+                    )
+                    policy.runtime_group = source
+                    desc.offload = policy
+        self.model_config.kv_cache_spec_descs = descs
+
     @classmethod
     def _post_build_model_config(cls, model_config: ModelConfig) -> None:
         if model_config.kv_cache_spec_descs:

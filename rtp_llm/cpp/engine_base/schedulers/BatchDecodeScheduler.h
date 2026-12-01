@@ -15,6 +15,9 @@
 #include <list>
 #include <exception>
 #include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
 
 namespace rtp_llm {
 
@@ -45,8 +48,21 @@ public:
         batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
         scheduler_type_   = SchedulerType::kBatchDecode;
         dp_rank_          = dp_rank;
+        if (cache_manager_ && cache_manager_->hasSparseKvOffload()) {
+            offload_max_batch_size_ = runtime_config.max_generate_batch_size;
+            validateOffloadBatchSize(runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size,
+                                     *offload_max_batch_size_);
+        }
     }
     virtual ~BatchDecodeScheduler() = default;
+
+    static void validateOffloadBatchSize(int64_t batch_size, int64_t max_requests) {
+        if (batch_size <= 0 || max_requests <= 0 || batch_size > max_requests) {
+            throw std::invalid_argument(
+                "sparse KV offload requires batch_decode_scheduler_batch_size in [1, max_generate_batch_size="
+                + std::to_string(max_requests) + " (concurrency_limit)], got " + std::to_string(batch_size));
+        }
+    }
 
     // Reject inputs longer than the KV cache can hold; mark the stream errored so the caller
     // sees the failure via collectStreamOutput / pollStreamOutput. Mirrors FIFOScheduler.
@@ -145,6 +161,9 @@ public:
         }
         if (config.mode_ != "decode" && config.mode_ != "prefill") {
             return absl::InvalidArgumentError("BatchDecodeScheduler mode must be decode or prefill");
+        }
+        if (offload_max_batch_size_ && (config.batch_size_ > *offload_max_batch_size_ || config.mode_ != "decode")) {
+            return absl::InvalidArgumentError("sparse KV offload requires decode mode and a batch within max_generate_batch_size");
         }
         if (cache_manager_) {
             const auto& replay = cache_manager_->cacheConfig().linear_replay;
@@ -427,6 +446,7 @@ private:
     std::list<GenerateStreamPtr> loading_cache_streams_;
     std::list<GenerateStreamPtr> running_streams_;
     uint32_t                     batch_size_;
+    std::optional<int64_t>       offload_max_batch_size_;
     bool                         reorder_request_;
     uint32_t                     current_step_         = 0;
     bool                         draining_mixed_modes_ = false;

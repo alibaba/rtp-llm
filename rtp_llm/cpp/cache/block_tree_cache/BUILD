@@ -2,6 +2,28 @@ load("//:def.bzl", "copts")
 load("//bazel:arch_select.bzl", "no_block_copy_link_deps", "torch_deps")
 
 cc_library(
+    name = "aligned_host_memory",
+    srcs = ["block_pool/AlignedHostMemory.cc"] + select({
+        "@//:using_cuda": ["block_pool/CudaHostMemoryRegistration.cc"],
+        "//conditions:default": ["block_pool/UnsupportedHostMemoryRegistration.cc"],
+    }),
+    hdrs = [
+        "block_pool/AlignedHostMemory.h",
+        "block_pool/HostMemoryRegistration.h",
+    ],
+    copts = copts(),
+    deps = [
+        "//rtp_llm/cpp/utils:core_utils",
+    ] + torch_deps() + select({
+        "@//:using_cuda": [
+            "@local_config_cuda//cuda:cuda_headers",
+            "@local_config_cuda//cuda:cudart",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+cc_library(
     name = "block_tree_cache_layout",
     srcs = ["BlockTreeCacheLayout.cc"],
     hdrs = ["BlockTreeCacheLayout.h"],
@@ -37,9 +59,11 @@ cc_library(
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [
+        ":aligned_host_memory",
         "//rtp_llm/cpp/cache:block_info",
         "//rtp_llm/cpp/cache:cache_types",
         "//rtp_llm/cpp/cache:memory_layout_strategy",
+        "//rtp_llm/models_py/bindings/core:type_convert",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
         "//rtp_llm/cpp/utils:core_utils",
     ] + torch_deps() + select({
@@ -116,13 +140,9 @@ cc_library(
         "transfer/CrcDumpWriterMetadata.cc",
         "block_pool/DiskBlockPool.cc",
         "block_pool/DiskMountGuard.cc",
-        "block_pool/AlignedHostMemory.cc",
         "block_pool/HostBlockPool.cc",
         "block_pool/HostStagingBlockPool.cc",
-    ] + select({
-        "@//:using_cuda": ["block_pool/CudaHostMemoryRegistration.cc"],
-        "//conditions:default": ["block_pool/UnsupportedHostMemoryRegistration.cc"],
-    }),
+    ],
     hdrs = [
         "BlockTree.h",
         "metrics/BlockTreeCacheMetricsReporter.h",
@@ -153,15 +173,14 @@ cc_library(
         "transfer/CompletionStage.h",
         "block_pool/DiskBlockPool.h",
         "block_pool/DiskMountGuard.h",
-        "block_pool/AlignedHostMemory.h",
         "block_pool/HostBlockPool.h",
         "block_pool/HostStagingBlockPool.h",
-        "block_pool/HostMemoryRegistration.h",
         "transfer/DiskTransferUtils.h",
     ],
     copts = copts(),
     visibility = ["//visibility:public"],
     deps = [
+        ":aligned_host_memory",
         "//rtp_llm/cpp/cache:pool_metrics",
         ":block_tree_cache_layout",
         "@havenask//aios/autil:common_macros",

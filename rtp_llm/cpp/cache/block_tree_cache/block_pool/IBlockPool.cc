@@ -67,7 +67,10 @@ std::optional<BlockIdList> IBlockPool::mallocNoLock(size_t n) {
     if (availableFreeBlocksNoLock() < n) {
         return std::nullopt;
     }
-    if (free_blocks_.size() - free_head_ < n) {
+    const bool need_lower_refill =
+        released_lower_blocks_ > 0
+        && (free_blocks_.size() - free_head_ < n || free_blocks_[free_head_ + n - 1] >= lower_tier_boundary_);
+    if (free_blocks_.size() - free_head_ < n || need_lower_refill) {
         refillAscendingFreeBlocksNoLock();
     }
 
@@ -81,6 +84,7 @@ std::optional<BlockIdList> IBlockPool::mallocNoLock(size_t n) {
         const bool was_available = isAvailableNoLock(block);
         assert(was_available);
         allocated_[block]      = 1;
+        onAllocatedNoLock(block);
         tree_refcounts_[block] = 0;
         for (std::vector<uint32_t>& typed_refcounts : tree_refcounts_by_type_) {
             typed_refcounts[block] = 0;
@@ -341,9 +345,16 @@ void IBlockPool::refillAscendingFreeBlocksNoLock() {
     merged.insert(merged.end(), released_blocks_.begin(), released_blocks_.end());
     std::sort(merged.begin(), merged.end());
     merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
-    free_blocks_ = std::move(merged);
-    free_head_   = 0;
+    free_blocks_           = std::move(merged);
+    free_head_             = 0;
+    released_lower_blocks_ = 0;
     released_blocks_.clear();
+}
+
+void IBlockPool::setLowerTierBoundaryNoLock(BlockIdxType boundary) {
+    RTP_LLM_CHECK(!initialized_ && lower_tier_boundary_ == 0);
+    RTP_LLM_CHECK(boundary > 0 && static_cast<size_t>(boundary) <= config_->physical_block_count);
+    lower_tier_boundary_ = boundary;
 }
 
 BlockIdxType IBlockPool::popFreeBlockNoLock() {
@@ -355,6 +366,9 @@ BlockIdxType IBlockPool::popFreeBlockNoLock() {
 }
 
 void IBlockPool::pushFreeBlockNoLock(BlockIdxType block) {
+    if (block < lower_tier_boundary_) {
+        ++released_lower_blocks_;
+    }
     released_blocks_.push_back(block);
 }
 

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -11,6 +12,8 @@
 #include <torch/torch.h>
 
 #include "rtp_llm/cpp/cache/BlockInfo.h"
+#include "rtp_llm/cpp/cache/BufferTypes.h"
+#include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/MemoryLayoutConfig.h"
 #include "rtp_llm/cpp/cache/MemoryLayoutStrategy.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/IBlockPool.h"
@@ -28,6 +31,9 @@ struct DeviceBlockPoolConfig: public BlockPoolConfigBase {
     std::vector<MemoryLayoutConfig> memory_layouts;
     bool                            use_pinned_cpu_backing{false};
     bool                            use_device_malloc_backing{false};
+    std::optional<TieredCacheConfig> offload;
+    CacheEntryLayout                 offload_layout;
+    bool                             offload_version_owner{true};
 };
 
 class DeviceBlockPool;
@@ -98,6 +104,12 @@ public:
     MemoryType                 where() const;
     std::vector<torch::Tensor> allLayerCacheBase() const;
     std::vector<torch::Tensor> allLayerScaleCacheBase() const;
+    bool                                          isOffload() const;
+    const std::vector<OffloadStoragePtr>&         allLayerOffloadStorage() const;
+    std::vector<std::pair<BlockIdxType, int64_t>> takeOffloadVersionUpdates();
+    void                                          markOffloadOverwrite(const BlockIdList& blocks);
+    size_t                                        offloadHostSizeBytes() const;
+    size_t                                        offloadDeviceSizeBytes() const;
 
     void    regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store = nullptr);
     void    deregUserMr();
@@ -126,6 +138,7 @@ public:
     std::string debugString() const override;
 
 protected:
+    void onAllocatedNoLock(BlockIdxType block) override;
     void onFirstTreeRefNoLock(BlockIdxType block) override;
     bool onLastTreeRefNoLock(BlockIdxType block) override;
     bool hasExternalRefNoLock(BlockIdxType block) const override;
@@ -142,7 +155,9 @@ private:
          normalizeConfig(const std::shared_ptr<const DeviceBlockPoolConfig>& config);
     void initializeCacheBuffer();
     void initializePinnedCpuBuffer();
-    void initializeDeviceMallocBuffer();
+    void initializeDeviceMallocBuffer(size_t bytes);
+    void initializeOffloadStorage();
+    void changeOffloadMr(const std::shared_ptr<MemoryUtil>& memory_util, bool registering);
     void initializeLayerMappings();
     void initializeLayoutStrategies();
 
@@ -180,6 +195,12 @@ private:
     std::array<size_t, kRefTypeCount>                referenced_block_counts_{};
 
     torch::Tensor cache_aligned_buffer_;
+    torch::Tensor                  offload_host_buffer_;
+    std::vector<OffloadStoragePtr> offload_storages_;
+    size_t                         offload_gpu_layer_stride_bytes_{0};
+    std::vector<int64_t>           offload_cpu_generations_;
+    std::vector<uint8_t>           offload_dirty_;
+    BlockIdList                    offload_dirty_blocks_;
     void*         cache_base_ptr_{nullptr};
     size_t        allocation_size_bytes_{0};
     bool          uses_dedicated_device_allocation_{false};

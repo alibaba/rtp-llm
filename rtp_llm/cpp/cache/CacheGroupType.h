@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -50,6 +51,15 @@ enum class CpBlockSliceMode : int8_t {
     PAYLOAD_BYTES = 2,
 };
 
+struct CacheOffloadPolicy {
+    bool                    enabled           = false;
+    uint32_t                max_selected_rows = 0;
+    uint32_t                max_requests      = 1;
+    std::string             eviction_policy   = "rr";
+    // Equal IDs within a tag share runtime metadata; unset means one runtime per storage.
+    std::optional<uint32_t> runtime_group;
+};
+
 struct CacheGroupPolicy {
     CacheGroupType       group_type             = CacheGroupType::FULL;
     bool                 enable_prefix_reuse    = true;
@@ -66,6 +76,7 @@ struct CacheGroupPolicy {
     int sliding_window_size = 0;
     // Share one state bank across logical blocks during chunked prefill.
     bool shared_chunk_state = false;
+    CacheOffloadPolicy offload;
 
     std::string policyFingerprint() const {
         std::ostringstream oss;
@@ -73,7 +84,8 @@ struct CacheGroupPolicy {
             << ':' << explicit_block_num << ':' << (charge_to_paged_budget ? 1 : 0) << ':'
             << static_cast<int>(memory_placement) << ':' << active_tail_blocks << ':' << (validate_tail_blocks ? 1 : 0)
             << ':' << static_cast<int>(cp_mapping) << ':' << static_cast<int>(cp_slice) << ':' << sliding_window_size
-            << ':' << (shared_chunk_state ? 1 : 0);
+            << ':' << (shared_chunk_state ? 1 : 0) << ':' << (offload.enabled ? 1 : 0) << ':'
+            << offload.max_selected_rows << ':' << offload.max_requests << ':' << offload.eviction_policy;
         return oss.str();
     }
 };

@@ -532,6 +532,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("seq_size_per_block", &KVCacheConfig::seq_size_per_block)
         .def_readwrite("kernel_seq_size_per_block", &KVCacheConfig::kernel_seq_size_per_block)
         .def_readwrite("test_block_num", &KVCacheConfig::test_block_num)
+        .def_readwrite("enable_sparse_kv_offload", &KVCacheConfig::enable_sparse_kv_offload)
+        .def_readwrite("sparse_kv_offload_host_mb_per_rank", &KVCacheConfig::sparse_kv_offload_host_mb_per_rank)
+        .def_readwrite("sparse_kv_offload_hot_rows", &KVCacheConfig::sparse_kv_offload_hot_rows)
+        .def_readwrite("sparse_kv_offload_policy", &KVCacheConfig::sparse_kv_offload_policy)
         .def_readwrite("enable_memory_cache", &KVCacheConfig::enable_memory_cache)
         .def_readwrite("enable_disk_cache", &KVCacheConfig::enable_disk_cache)
         .def_readwrite("device_eviction_policy", &KVCacheConfig::device_eviction_policy)
@@ -594,7 +598,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      29,
+                                      30,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -681,9 +685,25 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.device_cache_evict_max_pending_bytes,
                                       self.disk_cache_full_staging_block_count,
                                       self.disk_cache_swa_staging_block_count,
-                                      self.disk_cache_linear_staging_block_count);
+                                      self.disk_cache_linear_staging_block_count,
+                                      self.enable_sparse_kv_offload,
+                                      self.sparse_kv_offload_host_mb_per_rank,
+                                      self.sparse_kv_offload_hot_rows,
+                                      self.sparse_kv_offload_policy);
             },
             [](py::tuple t) {
+                // Main's v29 has three staging fields. The offload branch's v29
+                // instead appended four offload fields to v28. v30 carries both.
+                const int wire_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const bool has_v30_offload = wire_version == 30 && t.size() == 90;
+                const bool has_v29_offload = wire_version == 29 && t.size() == 87;
+                py::tuple  offload_fields;
+                if (has_v30_offload || has_v29_offload) {
+                    const auto offset = t.size() - 4;
+                    offload_fields    = t[py::slice(offset, t.size(), 1)].cast<py::tuple>();
+                    t                 = t[py::slice(0, offset, 1)].cast<py::tuple>();
+                    t[1]              = py::int_(has_v30_offload ? 29 : 28);
+                }
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
                 // v9  = ours enable_linear_cache_reclaim (size 71);
                 // v10 = ours reclaim + pool weights (size 72) or reclaim +
@@ -956,6 +976,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                         || c.linear_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())
                         || c.swa_pool_blocks > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
                         throw std::runtime_error("invalid KVCacheConfig tail or pool blocks");
+                    }
+                }
+                if (has_v30_offload || has_v29_offload) {
+                    c.enable_sparse_kv_offload           = offload_fields[0].cast<bool>();
+                    c.sparse_kv_offload_host_mb_per_rank = offload_fields[1].cast<int64_t>();
+                    c.sparse_kv_offload_hot_rows         = offload_fields[2].cast<int64_t>();
+                    if (c.sparse_kv_offload_hot_rows <= 0) {
+                        throw std::runtime_error("sparse_kv_offload_hot_rows must be positive");
+                    }
+                    c.sparse_kv_offload_policy = offload_fields[3].cast<std::string>();
+                    if (c.sparse_kv_offload_policy != "rr" && c.sparse_kv_offload_policy != "lru") {
+                        throw std::runtime_error("sparse_kv_offload_policy must be rr or lru");
                     }
                 }
                 return c;
@@ -2183,6 +2215,29 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 return c;
             }));
 
+    py::class_<CacheOffloadPolicy>(m, "CacheOffloadPolicy")
+        .def(py::init<>())
+        .def_readwrite("enabled", &CacheOffloadPolicy::enabled)
+        .def_readwrite("max_selected_rows", &CacheOffloadPolicy::max_selected_rows)
+        .def_readwrite("max_requests", &CacheOffloadPolicy::max_requests)
+        .def_readwrite("eviction_policy", &CacheOffloadPolicy::eviction_policy)
+        .def_readwrite("runtime_group", &CacheOffloadPolicy::runtime_group)
+        .def(py::pickle(
+            [](const CacheOffloadPolicy& self) {
+                return py::make_tuple(
+                    self.enabled, self.max_selected_rows, self.max_requests, self.eviction_policy, self.runtime_group);
+            },
+            [](py::tuple t) {
+                if (t.size() != 5) {
+                    throw std::runtime_error("Invalid CacheOffloadPolicy state!");
+                }
+                return CacheOffloadPolicy{t[0].cast<bool>(),
+                                          t[1].cast<uint32_t>(),
+                                          t[2].cast<uint32_t>(),
+                                          t[3].cast<std::string>(),
+                                          t[4].cast<std::optional<uint32_t>>()};
+            }));
+
     py::class_<KVCacheSpecDesc>(m, "KVCacheSpecDesc")
         .def(py::init<>())
         .def_readwrite("tag", &KVCacheSpecDesc::tag)
@@ -2206,6 +2261,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("memory", &KVCacheSpecDesc::memory)
         .def_readwrite("tail", &KVCacheSpecDesc::tail)
         .def_readwrite("cp", &KVCacheSpecDesc::cp)
+        .def_readwrite("offload", &KVCacheSpecDesc::offload)
         .def(py::pickle(
             [](const KVCacheSpecDesc& self) {
                 return py::make_tuple(self.tag,
@@ -2228,11 +2284,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.memory,
                                       self.tail,
                                       self.cp,
-                                      self.tp_transfer_mode);
+                                      self.tp_transfer_mode,
+                                      self.offload);
             },
             [](py::tuple t) {
                 KVCacheSpecDesc c;
-                if (t.size() != 20 && t.size() != 21)
+                if (t.size() != 20 && t.size() != 21 && t.size() != 22)
                     throw std::runtime_error("Invalid KVCacheSpecDesc state!");
                 c.tag                                  = t[0].cast<std::string>();
                 c.cache_type                           = t[1].cast<KVCacheSpecType>();
@@ -2254,8 +2311,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 c.memory                               = t[17].cast<std::optional<CacheMemoryPolicyDesc>>();
                 c.tail                                 = t[18].cast<std::optional<CacheTailPolicyDesc>>();
                 c.cp                                   = t[19].cast<std::optional<CacheCpPolicyDesc>>();
-                if (t.size() == 21) {
+                if (t.size() >= 21) {
                     c.tp_transfer_mode = t[20].cast<TpCacheTransferMode>();
+                }
+                if (t.size() == 22) {
+                    c.offload = t[21].cast<std::optional<CacheOffloadPolicy>>();
                 }
                 return c;
             }));

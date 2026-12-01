@@ -129,17 +129,34 @@ bool MtpExecutor::hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamP
     return true;
 }
 
-GptModelOutputs MtpExecutor::forwardModel(ModelBase* model, const GptModelInputs& inputs, ModelInputsModelRole role) {
+GptModelOutputs
+MtpExecutor::forwardModel(ModelBase* model, GptModelInputs& inputs, ModelInputsModelRole role, bool is_draft_extend) {
     RTP_LLM_CHECK_WITH_INFO(model != nullptr, "model is null before forward");
-    if (model_inputs_logger_) {
-        model_inputs_logger_->log(inputs, role, model->model_id_);
+    inputs.is_draft_extend = is_draft_extend;
+    if (cache_manager_ && cache_manager_->hasSparseKvOffload() && model->usesSparseKvOffload()) {
+        // Allocation, P/D loads and speculative cache swaps may invalidate
+        // resident rows. Publish those generations at the consuming forward.
+        torch::Tensor updates;
+        if (isTpRank0()) {
+            updates = cache_manager_->takeOffloadVersionUpdates();
+        }
+        tpSyncKvCacheGenerationUpdates(updates, inputs.kv_cache_group_tags, parallelism_config_);
+        if (updates.defined() && updates.numel() != 0) {
+            buffer_holder_.hold_host(updates);
+            cache_manager_->publishOffloadVersions(updates, inputs.kv_cache_group_tags);
+        }
     }
+
+    std::optional<GptModelInputs> draft_inputs;
     if (is_block_draft_ && role != ModelInputsModelRole::TARGET && inputs.engram_token_windows.defined()) {
-        auto draft_inputs                 = inputs;
-        draft_inputs.engram_token_windows = torch::Tensor();
-        return model->forward(draft_inputs);
+        draft_inputs.emplace(inputs);
+        draft_inputs->engram_token_windows = torch::Tensor();
     }
-    return model->forward(inputs);
+    const auto& forward_inputs = draft_inputs ? *draft_inputs : inputs;
+    if (model_inputs_logger_) {
+        model_inputs_logger_->log(forward_inputs, role, model->model_id_);
+    }
+    return model->forward(forward_inputs);
 }
 
 namespace {
@@ -1762,13 +1779,13 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         launch_spec_logits_phase();
     }
 
-    // Launch draft-prefill prepare BEFORE target verify forward so it overlaps
-    // with target verify GPU work instead of running serially after it. Sync
-    // on this prepare happens just before draft_model_forward below.
-    // DSpARK commit reuses the verify token/length geometry verbatim. Only its
-    // rank-local feature tensor is bound after target forward, so attention
-    // preparation can overlap target verification just like ordinary MTP.
-    launchDraftPrefillPrepareAsync(model_input);
+    // Only dense commit layouts preserve verify's token/length geometry.
+    // Ordinary host-state MTP compacts to accept_len after rejection; preparing
+    // its metadata now would retain rejected rows in RoPE and KV writes.
+    const bool draft_geometry_preserved = is_block_draft_ || useStreamAsync() || useAsyncDeviceState();
+    if (draft_geometry_preserved) {
+        launchDraftPrefillPrepareAsync(model_input);
+    }
 
     SpeculativeTargetCommitGuard target_commit_guard(model_.get());
 
@@ -2024,6 +2041,9 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     launchDraftPrefillPrepareAsync(model_input, /*post_rejection=*/true);
     broadcastPostRejectionInputs(model_input);
 
+    if (!draft_geometry_preserved) {
+        launchDraftPrefillPrepareAsync(model_input);
+    }
     draft_prefill_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
 
     {
@@ -2261,6 +2281,7 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
     model_input_copy.sequence_lengths =
         torch::empty({0}, torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA));
     model_input_copy.is_target_verify = true;
+    model_input_copy.is_draft_extend  = false;
     ensureModelInputsOnCuda(model_input_copy, "decode.target_prepare");
 
     // Device-first inputs are produced on the main stream; the async prepare
@@ -2732,6 +2753,7 @@ GptModelOutputs MtpExecutor::runDSparkProposeForward(GptModelInputs& model_input
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dspark_propose_forward)");
     maybePrintModelInput(model_input, "decode dspark propose model");
     model_input.is_target_verify = true;
+    model_input.is_draft_extend  = false;
     ensureModelInputsOnCuda(model_input, "decode.dspark_propose_forward");
     return draft_model_->forward(model_input);
 }
@@ -2819,7 +2841,8 @@ GptModelOutputs MtpExecutor::runDraftPrefillForward(GptModelInputs& model_input)
             draft_prefill_model->prepareAttentionInputs(model_input);
         }
     }
-    auto draft_prefill_model_output = draft_prefill_model->forward(model_input);
+    auto draft_prefill_model_output = forwardModel(
+        draft_prefill_model, model_input, ModelInputsModelRole::DRAFT_PREFILL, /*is_draft_extend=*/!is_block_draft_);
     // Ordinary MTP chains this output into the next autoregressive draft step.
     if (!is_block_draft_) {
         mtp::maybeOverrideLastHiddenWithMtpBuffer(draft_prefill_model_output, *draft_prefill_model);
@@ -3889,12 +3912,28 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(spec_bookkeeping_worker)");
 
         auto worker_streams = stream_groups_copy.allStreams();
+        auto tail_event        = draft_event ? draft_event : rejection_event;
+        bool tail_event_synced = false;
 
-        auto dec_guard = std::shared_ptr<void>(nullptr, [worker_streams](void*) {
-            for (auto& s : worker_streams) {
-                s->decPendingAsyncBookkeepingAndMaybeRelease();
+        struct PendingBookkeepingGuard {
+            std::list<GenerateStreamPtr>& streams;
+            std::shared_ptr<torch::Event> tail_event;
+            const bool&                   tail_event_synced;
+            ~PendingBookkeepingGuard() {
+                if (!tail_event_synced && tail_event) {
+                    try {
+                        tail_event->synchronize();
+                    } catch (const std::exception& e) {
+                        RTP_LLM_LOG_ERROR("[stream-async] tail event sync failed during unwind: %s", e.what());
+                    } catch (...) {
+                        RTP_LLM_LOG_ERROR("[stream-async] tail event sync failed during unwind with unknown exception");
+                    }
+                }
+                for (auto& s : streams) {
+                    s->decPendingAsyncBookkeepingAndMaybeRelease();
+                }
             }
-        });
+        } dec_guard{worker_streams, tail_event, tail_event_synced};
 
         if (rejection_event) {
             rejection_event->block(cuda_graph::graphGetCurrentStream());
@@ -3907,6 +3946,14 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
             stream_groups_copy, spec_decode_copy, draft_prefill_copy, std::move(target_logprobs));
         if (!status.ok()) {
             RTP_LLM_LOG_ERROR("[stream-async] dispatchDecode (worker) failed: %s", status.ToString().c_str());
+        }
+        // dispatchDecode synchronizes only transfer_done_event (recorded before
+        // runDraftPrefillForward). Finish waiting on draft_event before dropping
+        // pending async bookkeeping so neither deferred release nor the next
+        // schedule() can free/reuse KV blocks while draft extend/commit is in flight.
+        if (tail_event) {
+            tail_event_synced = true;
+            tail_event->synchronize();
         }
     });
 

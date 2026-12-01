@@ -114,6 +114,7 @@ cc_test(
         ":mock_engine",
         "//rtp_llm/cpp/cache",
         "//rtp_llm/cpp/engine_base/schedulers",
+        "//rtp_llm/cpp/normal_engine",
         "//rtp_llm/cpp/telemetry",
         "@io_opentelemetry_cpp//exporters/memory:in_memory_span_exporter",
     ] + torch_deps() + cuda13_torch_link_deps,

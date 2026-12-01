@@ -351,6 +351,9 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
         RTP_LLM_PROFILE_SCOPE("executor.tp_sync_input");
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
         model_input.skip_run  = streams.empty();
+        if (!model_input.skip_run && tp_rank_ == 0 && cache_manager_ && cache_manager_->hasSparseKvOffload()) {
+            model_input.kv_cache_generation_updates = cache_manager_->takeOffloadVersionUpdates();
+        }
 
         // Move metadata to CUDA before tpSyncModelInputs so broadcasts use the
         // GPU packed-buffer path instead of CPU execBroadcastCpu/unpack loops.
@@ -398,6 +401,12 @@ absl::Status NormalExecutor::process(const ScheduleOutput& schedule_output, int6
             cache_manager_->blockBatchCopyForForward(model_input.kv_cache_update_mapping,
                                                      model_input.kv_cache_group_tags,
                                                      model_input.kv_cache_copy_token_lengths);
+        }
+        if (model_input.kv_cache_generation_updates.defined()) {
+            RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(cache_manager_), "offload versions require a cache manager");
+            buffer_holder_.hold_host(model_input.kv_cache_generation_updates);
+            cache_manager_->publishOffloadVersions(model_input.kv_cache_generation_updates,
+                                                   model_input.kv_cache_group_tags);
         }
     }
     {
@@ -910,46 +919,58 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&            
     auto  model_output_copy   = std::move(model_output);
     auto  sampler_output_copy = std::move(sampler_output);
 
-    // Claim each stream's KV resource before handing work to the runner so
-    // releaseResource defers while the worker reads/updates those blocks.
-    auto streams_for_inc = stream_groups_copy.allStreams();
-    for (auto& s : streams_for_inc) {
-        s->incPendingAsyncBookkeeping();
-    }
+    struct PendingDispatch {
+        std::list<GenerateStreamPtr> streams;
+        std::shared_ptr<torch::Event> sampler_event;
+        bool                          sampler_done = false;
 
+        PendingDispatch(std::list<GenerateStreamPtr> streams, std::shared_ptr<torch::Event> sampler_event):
+            streams(std::move(streams)), sampler_event(std::move(sampler_event)) {
+            for (const auto& stream : this->streams) {
+                stream->incPendingAsyncBookkeeping();
+            }
+        }
+
+        ~PendingDispatch() {
+            if (!sampler_done && sampler_event) {
+                try {
+                    sampler_event->synchronize();
+                } catch (const std::exception& e) {
+                    RTP_LLM_LOG_ERROR("[normal-stream-async] sampler event sync failed during unwind: %s", e.what());
+                } catch (...) {
+                    RTP_LLM_LOG_ERROR("[normal-stream-async] sampler event sync failed during unwind");
+                }
+            }
+            for (const auto& stream : streams) {
+                stream->decPendingAsyncBookkeepingAndMaybeRelease();
+            }
+        }
+    };
+    auto pending = std::make_shared<PendingDispatch>(stream_groups_copy.allStreams(), std::move(sampler_event));
+    // Own the pending counts even if launch rethrows a previous worker error.
     dispatch_runner_.launch([processor,
                              stream_groups_copy  = std::move(stream_groups_copy),
                              model_output_copy   = std::move(model_output_copy),
                              sampler_output_copy = std::move(sampler_output_copy),
-                             sampler_event,
+                             pending             = std::move(pending),
                              recorded_batch = std::move(recorded_batch)]() mutable {
         RTP_LLM_PROFILE_SCOPE("executor.dispatch_output_worker");
+        auto batch_record = std::move(recorded_batch);
+        // Release before the runner marks the task done, including on exceptions.
+        auto bookkeeping = std::move(pending);
 
-        // Local ownership submits on normal return and on worker exceptions,
-        // without retaining the snapshot in AsyncRunner's stored callback.
-        auto batch_record   = std::move(recorded_batch);
-        auto worker_streams = stream_groups_copy.allStreams();
-
-        // RAII: every captured stream is decremented exactly once, and the
-        // value capture keeps GenerateStreamPtr alive until after dec runs.
-        auto dec_guard = std::shared_ptr<void>(nullptr, [worker_streams](void*) {
-            for (auto& s : worker_streams) {
-                s->decPendingAsyncBookkeepingAndMaybeRelease();
-            }
-        });
-
-        // Queue a stream wait, then do pinned D2H on the worker stream while
-        // the main thread continues to the next gather.
-        if (sampler_event) {
-            sampler_event->block(cuda_graph::graphGetCurrentStream());
+        if (bookkeeping->sampler_event) {
+            bookkeeping->sampler_event->block(cuda_graph::graphGetCurrentStream());
         }
 
+        // A successful dispatch waits for the CUDA token IDs' D2H on this stream.
+        const bool waits_for_tokens = sampler_output_copy.token_ids.defined() && sampler_output_copy.token_ids.is_cuda();
         auto status = processor->dispatch(stream_groups_copy,
                                           {std::move(model_output_copy), std::move(sampler_output_copy), batch_record});
+        bookkeeping->sampler_done = status.ok() && waits_for_tokens;
         if (!status.ok()) {
             RTP_LLM_LOG_ERROR("[normal-stream-async] dispatch (worker) failed: %s", status.ToString().c_str());
         }
-        // dec_guard destructs here, dec'ing each stream's pending count.
     });
 
     // Kineto requires profiler enable/disable on the same thread. Keep finish

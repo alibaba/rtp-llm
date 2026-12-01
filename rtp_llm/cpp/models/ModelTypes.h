@@ -147,6 +147,7 @@ enum GptModelInputIndex : size_t {
     mmFeaturesSpans,
     engramTokenWindowRows,
     engramTokenWindowWidth,
+    kvCacheGenerationUpdateNum,
     kvCacheCopyTokenLengths,
     recordExecutionId,
     p2pDeadlineSourceTimeMs,
@@ -179,6 +180,7 @@ enum GptModelInputDeviceBit : uint32_t {
     kDeviceBitRequestDeadlineMs   = 1u << 17,
     kDeviceBitEngramWindows       = 1u << 15,
     kDeviceBitMmFeaturesSpans     = 1u << 16,
+    kDeviceBitCacheGenerations    = 1u << 18,
 };
 
 enum GptModelInputControlFlag : uint32_t {
@@ -194,6 +196,7 @@ enum GptModelInputControlFlag : uint32_t {
     kControlShutdown            = 1u << 10,
     kControlMiddleChunkOnly     = 1u << 11,
     kControlDraftExtend         = 1u << 12,
+    kControlHasKvGenerations    = 1u << 13,
 };
 
 GptModelInputShapeHints getModelInputShapeHints(const GptModelInputs& inputs);
@@ -202,6 +205,9 @@ std::array<int64_t, 2>  decodeMtpHiddenStatesShape(int64_t total_numel, int64_t 
 std::vector<int64_t> decodeKvBlockTableShape(int64_t rank, int64_t group_num, int64_t batch_size, int64_t max_blocks);
 
 void tpSyncModelInputs(GptModelInputs& inputs, const ParallelismConfig& parallelism_config);
+void tpSyncKvCacheGenerationUpdates(torch::Tensor&                 updates,
+                                    const std::vector<std::string>& group_tags,
+                                    const ParallelismConfig&        parallelism_config);
 
 class ModelBase {
 public:
@@ -211,6 +217,9 @@ public:
     /** Builds rank-local PP warmup activations from full model inputs, applying CP padding when enabled. */
     virtual PPIntermediateTensors      makePPWarmUpInputTensors(const GptModelInputs& inputs, bool enable_cp);
     virtual void                       releaseBuffers() {}
+    virtual bool usesSparseKvOffload() const {
+        return false;
+    }
     virtual void                       prepareAttentionInputs(const GptModelInputs& inputs) {}
     virtual std::optional<std::string> takeDeferredHiddenStateCaptureError() {
         return std::nullopt;
