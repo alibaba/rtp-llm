@@ -2378,13 +2378,10 @@ protected:
             for (const auto* req : {&a, &b, &c, &d}) {
                 const auto path = cache->tree()->findNode(req->keys);
                 ASSERT_EQ(path.size(), 2u);
-                for (size_t block = 0; block < path.size(); ++block) {
-                    // FULL eviction starts at the leaf; its completion makes
-                    // the parent eligible for the next watermark pass.
-                    const auto expected = req->pattern_id <= 2 ? GroupSetTransferState::LOADING :
-                                          block == 1           ? GroupSetTransferState::EVICTING :
-                                                                 GroupSetTransferState::IDLE;
-                    EXPECT_EQ(path[block]->group_set_resources[0].transfer_state, expected);
+                const auto expected =
+                    req->pattern_id <= 2 ? GroupSetTransferState::LOADING : GroupSetTransferState::EVICTING;
+                for (const auto* node : path) {
+                    EXPECT_EQ(node->group_set_resources[0].transfer_state, expected);
                 }
             }
         }

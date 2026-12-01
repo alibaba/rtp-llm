@@ -677,8 +677,10 @@ protected:
         const size_t                               count = fully_cached ? keys_.size() : keys_.size() - 1;
         std::vector<std::vector<GroupSetResource>> slots(count, std::vector<GroupSetResource>(1));
         for (size_t i = 1; i < count; ++i) {
-            slots[i][0].host_block = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-            ASSERT_NE(slots[i][0].host_block, NULL_BLOCK_IDX);
+            const auto host_block = group->hostPool()->malloc();
+            ASSERT_TRUE(host_block.has_value());
+            group->hostPool()->incTreeRef(*host_block, BlockTreeRefType::CACHE);
+            slots[i][0].host_block = *host_block;
             const auto& device_blocks =
                 cache->tree()->findNode({keys_[0]}).front()->group_set_resources[group->groupSetId()].device_blocks;
             ASSERT_TRUE(

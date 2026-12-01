@@ -7,6 +7,7 @@
 
 namespace rtp_llm {
 namespace {
+using block_tree_cache_test::allocateBlockForTest;
 using block_tree_cache_test::BlockTreeCacheTestPeer;
 using block_tree_cache_test::makeBlockTreeCacheForTest;
 
@@ -60,8 +61,8 @@ TieredFullCache makeTieredFullCache(bool enable_lower_tiers = true) {
 }
 
 std::vector<TreeNode*> insertFullSandwich(TieredFullCache& environment) {
-    const BlockIdxType host_block = environment.full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-    const BlockIdxType disk_block = environment.full->allocateSingleBlock(Tier::DISK, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*environment.full, Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType disk_block = allocateBlockForTest(*environment.full, Tier::DISK, BlockTreeRefType::CACHE);
     RTP_LLM_CHECK(!isNullBlockIdx(host_block));
     RTP_LLM_CHECK(!isNullBlockIdx(disk_block));
 
@@ -77,8 +78,8 @@ std::vector<TreeNode*> insertFullSandwich(TieredFullCache& environment) {
 }
 
 std::vector<TreeNode*> insertFullLowerTierDescendants(TieredFullCache& environment) {
-    const BlockIdxType host_block = environment.full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-    const BlockIdxType disk_block = environment.full->allocateSingleBlock(Tier::DISK, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*environment.full, Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType disk_block = allocateBlockForTest(*environment.full, Tier::DISK, BlockTreeRefType::CACHE);
     RTP_LLM_CHECK(!isNullBlockIdx(host_block));
     RTP_LLM_CHECK(!isNullBlockIdx(disk_block));
 
@@ -154,14 +155,15 @@ TEST(FullEvictionRegressionTest, ExtendingExistingLeafRefreshesOnlyFullParent) {
     }
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, {100, 200, 300, 400}, initial_resources));
 
-    const auto before = cache->tree()->findNode({100, 200, 300, 400});
-    ASSERT_EQ(before.size(), 4u);
-    EvictionHeap* swa_heap = cache->evictor_.heapFor(/*group_set_id=*/1, Tier::DEVICE);
-    ASSERT_NE(swa_heap, nullptr);
-    for (TreeNode* node : before) {
-        swa_heap->erase(node);
+    {
+        auto       lock   = BlockTreeCacheTestPeer::lockForTest(*cache);
+        const auto before = cache->tree()->findNode({100, 200, 300, 400});
+        ASSERT_EQ(before.size(), 4u);
+        for (TreeNode* node : before) {
+            cache->evictor_.suspendCandidate(node, /*group_set_id=*/1, Tier::DEVICE);
+        }
+        ASSERT_EQ(cache->evictor_.candidateCount(/*group_set_id=*/1, Tier::DEVICE), 0u);
     }
-    ASSERT_EQ(cache->evictor_.candidateCount(/*group_set_id=*/1, Tier::DEVICE), 0u);
 
     std::vector<std::vector<GroupSetResource>> extended_resources(5, std::vector<GroupSetResource>(2));
     for (size_t index = 0; index < extended_resources.size(); ++index) {
@@ -170,14 +172,11 @@ TEST(FullEvictionRegressionTest, ExtendingExistingLeafRefreshesOnlyFullParent) {
     }
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, {100, 200, 300, 400, 500}, extended_resources));
 
+    auto       lock  = BlockTreeCacheTestPeer::lockForTest(*cache);
     const auto after = cache->tree()->findNode({100, 200, 300, 400, 500});
     ASSERT_EQ(after.size(), 5u);
     EXPECT_EQ(cache->evictor_.candidateCount(/*group_set_id=*/0, Tier::DEVICE), 1u);
-    EXPECT_EQ(cache->evictor_.candidateCount(/*group_set_id=*/1, Tier::DEVICE), 1u);
-    for (size_t index = 0; index < 4; ++index) {
-        EXPECT_FALSE(swa_heap->contains(after[index])) << "ancestor=" << index << " must not be re-scanned";
-    }
-    EXPECT_TRUE(swa_heap->contains(after[4]));
+    EXPECT_EQ(cache->evictor_.candidateNodes(/*group_set_id=*/1, Tier::DEVICE), std::vector<TreeNode*>{after[4]});
 }
 
 // ---------------------------------------------------------------------------
@@ -437,8 +436,8 @@ TEST(FullPruneTest, FullForceDropKeepsRequestHeldDescendantPhysicallyAlive) {
 TEST(FullPruneTest, PrunesBranchedFullSubtreeBottomUp) {
     TieredFullCache    environment      = makeTieredFullCache();
     const size_t       host_free_before = environment.host_pool->freeBlocksNum();
-    const BlockIdxType left_host_block  = environment.full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-    const BlockIdxType right_host_block = environment.full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType left_host_block  = allocateBlockForTest(*environment.full, Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType right_host_block = allocateBlockForTest(*environment.full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(left_host_block));
     ASSERT_FALSE(isNullBlockIdx(right_host_block));
 
@@ -515,7 +514,7 @@ TEST(FullPruneTest, PrunesCascadedDescendantGroupResourcesAndTopology) {
     auto                     cache = makeBlockTreeCacheForTest(std::move(group_sets), config);
     ASSERT_NE(cache, nullptr);
 
-    const BlockIdxType host_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(host_block));
     std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(2));
     resources[0][0].device_blocks = {10};
@@ -552,7 +551,7 @@ TEST(FullPruneTest, RemovesUnmatchableClosureRootAcrossFullGroups) {
     auto cache               = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full0, full1}, config);
     ASSERT_NE(cache, nullptr);
 
-    const BlockIdxType full0_host_block = full0->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType full0_host_block = allocateBlockForTest(*full0, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(full0_host_block));
     std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(2));
     resources[0][0].host_block    = full0_host_block;
@@ -596,8 +595,8 @@ TEST(FullPruneTest, DetachesBusyDescendantGroupResource) {
     auto cache               = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full, swa}, config);
     ASSERT_NE(cache, nullptr);
 
-    const BlockIdxType full_host_block = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-    const BlockIdxType swa_host_block  = swa->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType full_host_block = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType swa_host_block  = allocateBlockForTest(*swa, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(full_host_block));
     ASSERT_FALSE(isNullBlockIdx(swa_host_block));
     std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(2));
@@ -650,7 +649,7 @@ TEST(FullPruneTest, DetachesBusyClosureRootGroupResource) {
     auto cache               = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full, swa}, config);
     ASSERT_NE(cache, nullptr);
 
-    const BlockIdxType swa_host_block = swa->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType swa_host_block = allocateBlockForTest(*swa, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(swa_host_block));
     std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(2));
     resources[0][0].device_blocks = {10};
@@ -700,7 +699,7 @@ TEST(FullPruneTest, ReverseDirectDropPrunesCascadedFullSubtree) {
     auto cache               = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full, swa}, config);
     ASSERT_NE(cache, nullptr);
 
-    const BlockIdxType host_descendant = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_descendant = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(host_descendant));
     std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(2));
     resources[0][0].device_blocks = {10};
@@ -734,8 +733,8 @@ TEST(FullPruneTest, ReverseDirectDropAttachesOneClosureForMultipleFullGroups) {
     auto cache               = makeBlockTreeCacheForTest(std::vector<GroupSetPtr>{full0, full1, swa}, config);
     ASSERT_NE(cache, nullptr);
 
-    const BlockIdxType full0_host_descendant = full0->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
-    const BlockIdxType full1_host_descendant = full1->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType full0_host_descendant = allocateBlockForTest(*full0, Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType full1_host_descendant = allocateBlockForTest(*full1, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(full0_host_descendant));
     ASSERT_FALSE(isNullBlockIdx(full1_host_descendant));
     std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(3));
@@ -783,7 +782,7 @@ TEST(FullPruneTest, HostPruneKeepsRequestReferencedDeviceDescendantUntilRelease)
 
     const size_t       device_free_before = device_pool->freeBlocksNum();
     const size_t       host_free_before   = host_pool->freeBlocksNum();
-    const BlockIdxType host_block         = full->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const BlockIdxType host_block         = allocateBlockForTest(*full, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_FALSE(isNullBlockIdx(host_block));
 
     std::vector<std::vector<GroupSetResource>> resources(3, std::vector<GroupSetResource>(1));

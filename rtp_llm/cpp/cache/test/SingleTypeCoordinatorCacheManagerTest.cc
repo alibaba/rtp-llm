@@ -12,6 +12,7 @@
 #include <torch/torch.h>
 #include <dirent.h>
 #include <unistd.h>
+#include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
@@ -146,7 +147,7 @@ KVCacheConfig makeSingleTypeTieredConfig(Tier source_tier, const std::string& di
 
 BlockIdxType seedSingleTypeLowerTier(BlockTreeCache& cache, Tier source_tier, CacheKeyType key) {
     const auto& group        = cache.groupSets().front();
-    const auto  source_block = group->allocateSingleBlock(source_tier, BlockTreeRefType::CACHE);
+    const auto source_block = block_tree_cache_test::allocateBlockForTest(*group, source_tier, BlockTreeRefType::CACHE);
     EXPECT_NE(source_block, NULL_BLOCK_IDX);
     if (isNullBlockIdx(source_block)) {
         return source_block;
@@ -567,7 +568,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationLoadsLowerTierSu
         }
         std::vector<std::vector<GroupSetResource>> slots(3, std::vector<GroupSetResource>(1));
         for (size_t index = 1; index < slots.size(); ++index) {
-            const auto source = group->allocateSingleBlock(tier, BlockTreeRefType::CACHE);
+            const auto source = block_tree_cache_test::allocateBlockForTest(*group, tier, BlockTreeRefType::CACHE);
             ASSERT_NE(source, NULL_BLOCK_IDX);
             const auto staging = block_tree_cache_test::allocateDeviceBlocksForTest(*group, 1);
             ASSERT_EQ(staging.size(), 1u);
@@ -585,7 +586,9 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationLoadsLowerTierSu
             }
             EXPECT_EQ(offset, expected[index].size());
             const auto host =
-                tier == Tier::HOST ? source : group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+                tier == Tier::HOST ?
+                    source :
+                    block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_NE(host, NULL_BLOCK_IDX);
             const auto to_host = TransferDescriptor::deviceToHost(group->groupSetId(), staging.front(), host);
             const auto copied  = cache->executeTransfer(TransferTask({to_host}, std::chrono::seconds(5)));
@@ -696,7 +699,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalAllocationFailureAbortsPen
     ASSERT_TRUE(seedCompleteBlockTreePath(allocator_, {11}).success);
     const auto cache  = allocator_->blockTreeCacheOwner();
     const auto group  = cache->groupSets().front();
-    const auto source = group->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+    const auto source = block_tree_cache_test::allocateBlockForTest(*group, Tier::HOST, BlockTreeRefType::CACHE);
     ASSERT_NE(source, NULL_BLOCK_IDX);
     std::vector<std::vector<GroupSetResource>> slots(2, std::vector<GroupSetResource>(1));
     slots[1][0].host_block = source;

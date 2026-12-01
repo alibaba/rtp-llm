@@ -37,6 +37,7 @@
 
 namespace rtp_llm {
 namespace test {
+using block_tree_cache_test::allocateBlockForTest;
 using block_tree_cache_test::BlockTreeCacheTestPeer;
 
 using TestHybridPoolCoordinatorCacheManager = BlockTreeCacheTestAllocator<CoordinatorCacheManager>;
@@ -2116,7 +2117,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, InitMallocRollbackReleasesLowerTie
     for (const GroupSetPtr& group_set : cache->groupSets()) {
         ASSERT_NE(group_set->hostPool(), nullptr);
         for (size_t path_index = 0; path_index < cached_keys.size(); ++path_index) {
-            const BlockIdxType source_block = group_set->allocateSingleBlock(Tier::HOST, BlockTreeRefType::CACHE);
+            const BlockIdxType source_block = allocateBlockForTest(*group_set, Tier::HOST, BlockTreeRefType::CACHE);
             ASSERT_FALSE(isNullBlockIdx(source_block));
             slots[path_index][group_set->groupSetId()].host_block = source_block;
             host_sources.emplace_back(group_set, source_block);

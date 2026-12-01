@@ -32,6 +32,7 @@ struct EvictionDropTask {
     std::vector<TransferDescriptor>     dependent_prune_descs;
     std::vector<EvictionTimingMetrics>  dependent_prune_timings;
     std::vector<TreeNode*>              full_prune_nodes_bottom_up;
+    std::vector<std::pair<TreeNode*, size_t>> detached_resources;
 
     bool hasFullPrune() const {
         return !full_prune_nodes_bottom_up.empty();
