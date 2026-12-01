@@ -107,6 +107,41 @@ class Qwen4ExpAttention(Qwen3NextAttention):
         hw_kernel_config: Optional[HWKernelConfig] = None,
         layer_idx: int = 0,
     ) -> None:
+        projection_names = (W.attn_qkv_w, W.attn_gate_w, W.attn_o_w)
+        projections = tuple(weights.get(name) for name in projection_names)
+        if (
+            str(parallelism_config.role_type).rsplit(".", 1)[-1] == "DECODE"
+            and getattr(model_config, "enable_qwen4_qsa", False)
+            and not getattr(model_config, "is_mtp", False)
+            and getattr(model_config, "_qwen4_dense_storage", None) == "source_bf16"
+            and all(
+                weight is not None and weight.is_cuda and weight.dtype == torch.bfloat16
+                for weight in projections
+            )
+            and tuple(weight.shape for weight in projections)
+            == ((2560, 3584), (2560, 3072), (3072, 2560))
+            and all(
+                weights.get(name) is None
+                for name in (
+                    W.attn_qkv_s,
+                    W.attn_gate_s,
+                    W.attn_o_s,
+                    W.attn_qkv_b,
+                    W.attn_o_b,
+                )
+            )
+            and all(
+                weights.get(name + FP8_STORAGE_SCALE_SUFFIX) is None
+                for name in projection_names
+            )
+            and torch.cuda.get_device_capability(projections[0].device) == (12, 0)
+        ):
+            # Keep the checkpoint tensor owner and logical [K, N] shape. The
+            # transposed storage selects the BF16 TN GEMM.
+            with torch.inference_mode():
+                for projection in projections:
+                    if not projection.t().is_contiguous():
+                        projection.set_(projection.t().contiguous().t())
         super().__init__(
             attn_config,
             parallelism_config,

@@ -9,6 +9,32 @@ from rtp_llm.models_py.kernels.cuda.qsa.qsa_topk_triton import try_select_qsa_to
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
 class QsaCubTopkTest(unittest.TestCase):
+    def test_ordered_decode_ids_and_graph_replay(self):
+        for batch, columns in ((2, 2048), (4, 2144), (8, 4095), (16, 4096)):
+            with self.subTest(batch=batch, columns=columns):
+                scores = torch.randn(batch, columns, device="cuda")
+                lengths = torch.full(
+                    (batch,), 4 * columns - 1, dtype=torch.int32, device="cuda"
+                )
+                scores[0].zero_()
+                actual = cub.try_ordered_decode_qsa_tokens(scores, lengths)
+                self.assertIsNotNone(actual)
+                torch.testing.assert_close(
+                    actual, self.reference(scores, lengths), rtol=0, atol=0
+                )
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replayed = cub.try_ordered_decode_qsa_tokens(scores, lengths)
+                scores.normal_()
+                scores[0, ::7] = float("nan")
+                scores.view(torch.int32)[1, ::5] = -2147483648
+                lengths[0] = 1027
+                lengths[-1] = 0
+                graph.replay()
+                torch.testing.assert_close(
+                    replayed, self.reference(scores, lengths), rtol=0, atol=0
+                )
+
     def test_dense_unmasked_prefill_dispatch_owns_visibility_mask(self):
         for columns in (4096, 16384):
             # Match the actual 8K-token Prefill rows, including score

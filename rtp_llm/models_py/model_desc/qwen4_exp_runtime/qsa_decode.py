@@ -414,6 +414,20 @@ def select_decode_tokens(
         validate_block_table=False,
         max_ctx_len=host_max_compressed,
     )
+    if (
+        graph_decode
+        and raw_query
+        and not self.is_mtp_draft
+        and ratio == 4
+        and token_budget == 2048
+    ):
+        from rtp_llm.models_py.kernels.cuda.qsa.cub_topk import (
+            try_ordered_decode_qsa_tokens,
+        )
+
+        ordered = try_ordered_decode_qsa_tokens(block_logits, visible_token_lengths)
+        if ordered is not None:
+            return ordered
     return select_qsa_paged_tokens(
         block_logits,
         visible_token_lengths,

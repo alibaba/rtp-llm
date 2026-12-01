@@ -24,7 +24,7 @@ union QsaSortStorage {
     typename SelectedSort::TempStorage selected;
 };
 template<int N, int Threads, bool UseMerge = false, bool DraftPacked = false>
-__global__ __launch_bounds__(Threads) void qsaCubStableTopK(const float*   scores,
+__device__ __forceinline__ void qsaCubStableTopKBody(const float*   scores,
                                                             const int32_t* lengths,
                                                             int32_t*       output,
                                                             int            columns,
@@ -162,6 +162,27 @@ __global__ __launch_bounds__(Threads) void qsaCubStableTopK(const float*   score
         for (int j = 0; j < 3; ++j)
             output[output_row * 2051 + 2048 + j] = j < length - complete * 4 ? complete * 4 + j : -1;
     }
+}
+template<int N, int Threads, bool UseMerge = false, bool DraftPacked = false>
+__global__ __launch_bounds__(Threads) void qsaCubStableTopK(const float*   scores,
+                                                            const int32_t* lengths,
+                                                            int32_t*       output,
+                                                            int            columns,
+                                                            bool           finite_only,
+                                                            const int32_t* draft_lengths = nullptr,
+                                                            const int32_t* draft_cu      = nullptr,
+                                                            int            draft_batch   = 0
+#ifdef RTP_QSA_HISTOGRAM
+                                                            ,
+                                                            const bool* fallback = nullptr
+#endif
+) {
+    qsaCubStableTopKBody<N, Threads, UseMerge, DraftPacked>(
+        scores, lengths, output, columns, finite_only, draft_lengths, draft_cu, draft_batch
+#ifdef RTP_QSA_HISTOGRAM
+        , fallback
+#endif
+    );
 }
 }  // namespace rtp_llm
 
