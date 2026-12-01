@@ -339,6 +339,22 @@ void NormalEngine::initRlMode(const EngineInitParams& params) {
         rl_.global_step   = 0;
         rl_.kv_ready      = true;
     }
+
+    if (params.moe_config.enable_return_routed_experts) {
+        bool model_supports_r3 = false;
+        if (params.py_model && !params.py_model.is_none()) {
+            py::gil_scoped_acquire gil;
+            model_supports_r3 = py::hasattr(params.py_model, "supports_return_routed_experts")
+                                && params.py_model.attr("supports_return_routed_experts").cast<bool>();
+        }
+        RTP_LLM_CHECK_WITH_INFO(
+            rl_.enabled && model_supports_r3 && parallelism_config.pp_size == 1
+                && parallelism_config.world_size == parallelism_config.tp_size * parallelism_config.dp_size
+                && pd_sep_config.role_type == RoleType::PDFUSION,
+            "routed expert capture requires a colocated BF16 RL model declaring supports_return_routed_experts=True "
+            "with pp_size=1");
+        resource_context_.capture_routed_experts = parallelism_config.tp_rank == 0;
+    }
 }
 
 void NormalEngine::initExecutor(const EngineInitParams& params) {
@@ -910,6 +926,7 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                   nullptr;
     auto               config               = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
+    config.require_routed_experts = resource_context_.capture_routed_experts;
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
     const auto local_block_num = CacheConfigCreator::computeLocalBlockNum(

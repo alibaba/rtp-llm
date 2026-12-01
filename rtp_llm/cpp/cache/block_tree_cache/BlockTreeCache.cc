@@ -53,7 +53,8 @@ BlockTreeCache::BlockTreeCache(std::unique_ptr<BlockTree>                     tr
             config_.host_cache_sync_timeout_ms,
             config_.enable_device_cache,
             storage_backend_,
-            [this](bool check_watermark) { onWorkflowSettledLocked(check_watermark); }),
+            [this](bool check_watermark) { onWorkflowSettledLocked(check_watermark); },
+            config_.require_routed_experts),
     storer_(tree_.get(),
             evictor_,
             transfer_dispatcher_.get(),
@@ -167,7 +168,8 @@ void BlockTreeCache::insert(const CacheKeysType&                              ca
 size_t BlockTreeCache::insert(const CacheKeysType&                              cache_keys,
                               const std::vector<std::vector<GroupSetResource>>& resources,
                               Tier                                              target_tier,
-                              bool                                              is_resident) {
+                              bool                                              is_resident,
+                              const RoutedExpertPages&                          route_pages) {
     size_t           resident_prefix_length = 0;
     StorageWriteTask storage_write;
     {
@@ -175,7 +177,8 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
         if (commit_fenced_) {
             return 0;
         }
-        storage_write = storer_.storeLocked(cache_keys, resources, target_tier, is_resident, resident_prefix_length);
+        storage_write =
+            storer_.storeLocked(cache_keys, resources, target_tier, is_resident, resident_prefix_length, route_pages);
     }
     if (storage_write) {
         storage_backend_->write(std::move(storage_write));

@@ -16,6 +16,27 @@
 
 namespace rtp_llm {
 
+namespace {
+
+void truncateMissingRoutes(std::vector<TreeNode*>& path) {
+    // A later hybrid snapshot can repair a KV gap, but cannot supply an earlier missing route.
+    const auto gap = std::find_if(path.begin(), path.end(), [](TreeNode* node) { return !node->routed_experts; });
+    path.erase(gap, path.end());
+}
+
+RoutedExpertPages collectRoutePages(const std::vector<TreeNode*>& path, const BlockTreeMatchResult& result) {
+    const size_t count =
+        result.async_context ? result.async_context->localMatchedBlocks() : result.matched_device_blocks;
+    RoutedExpertPages pages;
+    pages.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        pages.push_back(path.at(i)->routed_experts);
+    }
+    return pages;
+}
+
+}  // namespace
+
 BlockTreeLoader::BlockTreeLoader(BlockTree*                      tree,
                                  BlockTreeEvictor&               evictor,
                                  BlockTransferDispatcher*        transfer_dispatcher,
@@ -26,7 +47,8 @@ BlockTreeLoader::BlockTreeLoader(BlockTree*                      tree,
                                  int                             host_timeout_ms,
                                  bool                            enable_device_cache,
                                  std::shared_ptr<StorageBackend> storage_backend,
-                                 SettledFn                       settled):
+                                 SettledFn                       settled,
+                                 bool                            require_routed_experts):
     tree_(tree),
     evictor_(evictor),
     transfer_dispatcher_(transfer_dispatcher),
@@ -34,6 +56,7 @@ BlockTreeLoader::BlockTreeLoader(BlockTree*                      tree,
     metrics_reporter_(metrics_reporter),
     mutex_(mutex),
     enable_device_cache_(enable_device_cache),
+    require_routed_experts_(require_routed_experts),
     storage_backend_(std::move(storage_backend)),
     settled_(std::move(settled)),
     load_task_runner_(tree_->groupSets(), host_timeout_ms, disk_timeout_ms),
@@ -44,7 +67,10 @@ BlockTreeLoader::BlockTreeLoader(BlockTree*                      tree,
             std::lock_guard<std::mutex> lock(mutex_);
             abortLoadLocked(
                 context.loadDescs(), context.joinedLoads(), 0, context.contextId(), /*release_transferred_refs=*/false);
-        })) {}
+        })) {
+    RTP_LLM_CHECK_WITH_INFO(!(require_routed_experts_ && storage_backend_),
+                            "routed expert prefix reuse does not support remote storage backend");
+}
 
 BlockTreeMatchResult BlockTreeLoader::matchLocked(const CacheKeysType&               cache_keys,
                                                   const std::function<bool(size_t)>& valid_prefix) {
@@ -53,8 +79,14 @@ BlockTreeMatchResult BlockTreeLoader::matchLocked(const CacheKeysType&          
         return {};
     }
 
-    std::vector<TreeNode*> path   = tree_->findNode(cache_keys);
-    BlockTreeMatchResult   result = createMatchResult(path, cache_keys, valid_prefix);
+    std::vector<TreeNode*> path = tree_->findNode(cache_keys);
+    if (require_routed_experts_) {
+        truncateMissingRoutes(path);
+    }
+    BlockTreeMatchResult result = createMatchResult(path, cache_keys, valid_prefix);
+    if (require_routed_experts_) {
+        result.matched_route_pages = collectRoutePages(path, result);
+    }
     RTP_LLM_LOG_DEBUG("matched %zu device blocks, cache_keys=%zu, tree_nodes=%zu",
                       result.matched_device_blocks,
                       cache_keys.size(),

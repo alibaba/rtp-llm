@@ -523,6 +523,7 @@ CoordinatorCacheManager::prepareKVCache(const CacheKeysType&                 cac
     BlockTreeMatchResult              match_result = block_tree_cache_->match(cache_keys, valid_prefix);
     std::shared_ptr<LoadAsyncContext> load_context = std::move(match_result.async_context);
     prepared.matched_device_blocks                 = match_result.matched_device_blocks;
+    prepared.matched_route_pages                   = std::move(match_result.matched_route_pages);
     prepared.total_logical_blocks =
         load_context ? load_context->localMatchedBlocks() : match_result.matched_device_blocks;
     const auto& group_sets = block_tree_cache_->groupSets();
@@ -650,6 +651,9 @@ MallocResult CoordinatorCacheManager::initMallocForCommonLen(const MallocInfo& m
 
     if (!materializeInitialBlocks(malloc_info, prepared, load_context.get(), prepared.total_logical_blocks)) {
         return rollback();
+    }
+    if (malloc_info.matched_route_pages != nullptr) {
+        *malloc_info.matched_route_pages = std::move(prepared.matched_route_pages);
     }
     MallocResult result{
         true, static_cast<int>(prepared.matched_device_blocks) * reuse_unit_tokens, match_cost_time_us, load_context};
@@ -1073,7 +1077,16 @@ void CoordinatorCacheManager::insertIntoCache(const InsertInfo& insert_info, siz
         }
         insert_keys.resize(publish_prefix);
         resources.resize(publish_prefix);
-        if (insert_info.is_resident) {
+        if (insert_info.route_pages) {
+            RTP_LLM_CHECK(batch_size == 1 && !cp_active && !insert_info.is_resident);
+            // The last sampled token has never been forwarded. Only complete executed pages are reusable.
+            const size_t count = std::min(insert_keys.size(), insert_info.route_pages->size());
+            insert_keys.resize(count);
+            resources.resize(count);
+            if (count > 0) {
+                block_tree_cache_->insert(insert_keys, resources, insert_info.target_tier, false, *insert_info.route_pages);
+            }
+        } else if (insert_info.is_resident) {
             const size_t batch_resident_prefix_length =
                 block_tree_cache_->insert(insert_keys, resources, insert_info.target_tier, true);
             resident_prefix_length += batch_resident_prefix_length;
@@ -1645,6 +1658,7 @@ bool CoordinatorCacheManager::doInit() {
                               group_id);
             return false;
         }
+        pool_config.use_rl_vmm_backing = config_.enable_rl_vmm_sleep && !pool_config.use_pinned_cpu_backing;
         const auto tag        = group.tag;
         const auto group_type = group.policy.group_type;
         appendPoolSummary(pool_summary, has_pool, group_id, tag, group_type, pool_config);

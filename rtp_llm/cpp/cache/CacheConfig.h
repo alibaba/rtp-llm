@@ -34,6 +34,7 @@ inline void checkGroupResidencyBudget(const CacheGroupPolicy& policy, const std:
 }
 
 struct CacheConfig {
+    bool require_routed_experts = false;
 private:
     std::shared_ptr<const CacheTopology> cache_topology;
 
