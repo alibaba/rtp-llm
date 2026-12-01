@@ -6802,6 +6802,27 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
 
         if local_batch_requests:
             batch_id = self._batch_id_prefix | next(self._batch_ids)
+            # A local batch describes one execution step. The same engine
+            # request may have several steps still waiting for their outputs.
+            step_request_ids = {
+                request_id: stable_request_id(
+                    f"local-prefill-step:{batch_id}:{request_id}"
+                )
+                for request_id, _, _, _ in local_batch_requests
+            }
+            local_batch_requests = [
+                (step_request_ids[request_id], total_tokens, block_size, block_hashes)
+                for request_id, total_tokens, block_size, block_hashes
+                in local_batch_requests
+            ]
+            local_request_stats = [
+                (step_request_ids[request_id], total_tokens, hit_tokens)
+                for request_id, total_tokens, hit_tokens in local_request_stats
+            ]
+            publication_prompt_tokens = {
+                step_request_ids[request_id]: prompt_tokens
+                for request_id, prompt_tokens in publication_prompt_tokens.items()
+            }
             if self._native_ingress:
                 handle = self._bridge.start_batch(
                     batch_id,
@@ -6810,6 +6831,16 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 )
             else:
                 handle = self._bridge.start_batch(batch_id, local_batch_requests)
+            self.on_request_lifecycle_event(
+                {
+                    "event": "local_prefill_step_batch",
+                    "event_time_us": time.time_ns() // 1000,
+                    "local_step_batch_id": batch_id,
+                    "request_ids": list(step_request_ids),
+                    "step_request_ids": list(step_request_ids.values()),
+                    "accepted": handle is not None,
+                }
+            )
             if handle is None:
                 logger.error("failed to start NaviSched batch %d", batch_id)
             else:

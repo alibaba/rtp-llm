@@ -530,6 +530,21 @@ class VLLMEngineObserverTest(unittest.TestCase):
                         self.assertEqual(0, emitter.failed)
                         self.assertFalse(emitter.loss_observed)
 
+    def local_step_request_id(self, observer, external_request_id, step_index=0):
+        events = [
+            event for event in observer._bridge.request_lifecycle_audits
+            if event["event"] == "local_prefill_step_batch"
+        ]
+        event = events[step_index]
+        self.assertTrue(event["accepted"])
+        self.assertEqual(observer._bridge.started[step_index][0], event["local_step_batch_id"])
+        request_id = stable_request_id(external_request_id)
+        index = event["request_ids"].index(request_id)
+        step_request_id = event["step_request_ids"][index]
+        self.assertGreater(step_request_id, 0)
+        self.assertNotEqual(request_id, step_request_id)
+        return step_request_id
+
     def test_pd_batch_waits_for_model_output_before_finishing(self):
         observer = VLLMEngineObserver.__new__(VLLMEngineObserver)
         observer._native_ingress = True
@@ -596,6 +611,99 @@ class VLLMEngineObserverTest(unittest.TestCase):
         self.assertEqual(1, len(observer._bridge.finished))
         observer.on_model_output(output)
         self.assertEqual(1, len(observer._bridge.finished))
+
+    def test_local_prefill_steps_can_finish_out_of_order_without_duplicate_requests(self):
+        for native_ingress, output_before_callback in (
+            (False, False), (False, True), (True, False), (True, True)
+        ):
+            with self.subTest(
+                native_ingress=native_ingress,
+                output_before_callback=output_before_callback,
+            ), mock.patch.dict(
+                os.environ,
+                {
+                    "VLLM_NAVI_SCHED_NATIVE_INGRESS": str(int(native_ingress)),
+                    "TPU_RAIDEN_JOB_NAME": "prefill",
+                },
+            ):
+                observer = VLLMEngineObserver(
+                    self.make_config(), self.make_kv_cache_config()
+                )
+                requests = [
+                    self.make_request(
+                        request_id=f"local-{index}",
+                        prompt_tokens=48,
+                        computed_tokens=0,
+                        cached_tokens=0,
+                        block_hashes=[bytes([value]) * 32 for value in range(3)],
+                    )
+                    for index in range(2)
+                ]
+                active = {}
+                publication_prompts = []
+                start_batch = observer._bridge.start_batch
+                finish_batch = observer._bridge.finish_batch
+
+                def start(batch_id, values, prefix_cache_prompt_tokens=None):
+                    request_ids = [value[0] for value in values]
+                    if any(request_id in active for request_id in request_ids):
+                        return None
+                    handle = start_batch(batch_id, values, prefix_cache_prompt_tokens)
+                    active.update((request_id, handle) for request_id in request_ids)
+                    publication_prompts.append(prefix_cache_prompt_tokens)
+                    return handle
+
+                def finish(handle, stats):
+                    for request_id, _, _ in stats:
+                        self.assertIs(handle, active.pop(request_id))
+                    return finish_batch(handle, stats)
+
+                observer._bridge.start_batch = start
+                observer._bridge.finish_batch = finish
+                pending = []
+                for index in range(3):
+                    for request in requests:
+                        request.num_computed_tokens = (index + 1) * 16
+                    output = SimpleNamespace(
+                        num_scheduled_tokens={request.request_id: 16 for request in requests}
+                    )
+                    future = Future()
+                    wrapped = observer.wrap_execute_model(
+                        lambda unused_output, non_block, _future=future: _future,
+                        SimpleNamespace(requests={r.request_id: r for r in requests}),
+                    )
+                    wrapped(output, non_block=True)
+                    pending.append((output, future))
+
+                self.assertEqual(3, len(observer._bridge.started))
+                self.assertEqual(6, len(active))
+                self.assertEqual([], observer._bridge.finished)
+                for index in (2, 0, 1):
+                    output, future = pending[index]
+                    if output_before_callback:
+                        observer.on_model_output(output)
+                        future.set_result("model-output")
+                    else:
+                        future.set_result("model-output")
+                        observer.on_model_output(output)
+                self.assertEqual({}, active)
+                self.assertEqual(3, len(observer._bridge.finished))
+                original_ids = {stable_request_id(r.request_id) for r in requests}
+                registered_ids = {
+                    value[0] for _, values, _ in observer._bridge.started for value in values
+                }
+                self.assertTrue(original_ids.isdisjoint(registered_ids))
+                observed_ids = {
+                    event["navi_request_id"]
+                    for event in observer._bridge.request_lifecycle_audits
+                    if event["event"] == "prefill_cache_observation"
+                }
+                self.assertEqual(original_ids, observed_ids)
+                if native_ingress:
+                    for (_, values, _), prompts in zip(
+                        observer._bridge.started, publication_prompts
+                    ):
+                        self.assertEqual({value[0]: 48 for value in values}, prompts)
 
     def test_native_none_result_cleans_local_request_between_prefill_chunks(self):
         for output_before_callback in (False, True):
@@ -814,7 +922,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
                     {request.request_id: request},
                 )
                 self.assertEqual(
-                    [(stable_request_id(request.request_id), 100, 20)],
+                    [(self.local_step_request_id(observer, request.request_id), 100, 20)],
                     observer._bridge.finished[0][1],
                 )
 
@@ -836,7 +944,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
         self.assertEqual(1, observer._agent.options["linear_step"])
         self.assertFalse(observer._agent.options["hybrid_tail_required"])
         _, requests, handle = observer._bridge.started[0]
-        request_id = stable_request_id("internal-request")
+        request_id = self.local_step_request_id(observer, "internal-request")
         self.assertEqual(
             [(request_id, 100, 16, [1736447835066146335])],
             requests,
@@ -1439,7 +1547,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
         self.assertEqual([], observer._bridge.finished)
         observer.on_model_output(output)
         self.assertEqual(
-            [(handle, [(stable_request_id(request.request_id), 100, 20)])],
+            [(handle, [(self.local_step_request_id(observer, request.request_id), 100, 20)])],
             observer._bridge.finished,
         )
         self.assertEqual([], observer._bridge.backend_batch_executions)
@@ -9104,7 +9212,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
 
         self.run_execution_step(observer, output, {request.request_id: request})
 
-        request_id = stable_request_id("internal-request")
+        request_id = self.local_step_request_id(observer, "internal-request")
         self.assertEqual(
             [(request_id, 100, 60)],
             observer._bridge.finished[0][1],
@@ -9177,7 +9285,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
         self.assertEqual("local", events[0]["sample_scope"])
         # Execution features retain prior chunk work as context.
         self.assertEqual(
-            [(stable_request_id(request.request_id), 100, 60)],
+            [(self.local_step_request_id(observer, request.request_id), 100, 60)],
             observer._bridge.finished[0][1],
         )
 
@@ -9208,7 +9316,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
         )
         self.assertEqual(96, event["shared_prefix_boundary"])
         self.assertEqual(
-            [(stable_request_id(request.request_id), 40, 0)],
+            [(self.local_step_request_id(observer, request.request_id), 40, 0)],
             observer._bridge.finished[0][1],
         )
         self.assertEqual(
@@ -9330,7 +9438,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
                     ),
                 )
                 self.assertEqual(
-                    [(stable_request_id(request.request_id), 100, 60)],
+                    [(self.local_step_request_id(observer, request.request_id), 100, 60)],
                     observer._bridge.finished[0][1],
                 )
 
@@ -9351,7 +9459,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
         output = SimpleNamespace(num_scheduled_tokens={request.request_id: 18432})
         self.run_execution_step(observer, output, {request.request_id: request})
         self.assertEqual(
-            {stable_request_id(request.request_id): 137565},
+            {self.local_step_request_id(observer, request.request_id): 137565},
             observer._bridge.prefix_cache_prompt_tokens,
         )
         self.assertEqual(18432, observer._bridge.started[0][1][0][1])
@@ -9659,7 +9767,7 @@ class VLLMEngineObserverTest(unittest.TestCase):
         self.assertEqual(
             [
                 (
-                    stable_request_id("internal-request"),
+                    self.local_step_request_id(observer, "internal-request"),
                     40,
                     16,
                     [
