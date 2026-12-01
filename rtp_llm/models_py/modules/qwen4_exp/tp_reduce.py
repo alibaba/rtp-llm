@@ -203,8 +203,11 @@ def log_comm_backend_summary(*, tp2_ar_hc=None, head_ipc=None, flashinfer_ar=Non
         else "disabled"
     )
     tp2_status = (
-        f"ready(max_rows={tp2_ar_hc.max_rows},"
-        f"lamport_rows={getattr(tp2_ar_hc, 'max_lamport_rows', 0)})"
+        f"ready(backend={getattr(tp2_ar_hc, 'backend_name', 'cute')},"
+        f"world={getattr(tp2_ar_hc, 'world_size', 2)},"
+        f"max_rows={tp2_ar_hc.max_rows},"
+        f"lamport_rows={getattr(tp2_ar_hc, 'max_lamport_rows', 0)},"
+        f"nvls={bool(getattr(tp2_ar_hc, 'multicast_ptr', 0))})"
         if tp2_ar_hc is not None
         else "disabled"
     )

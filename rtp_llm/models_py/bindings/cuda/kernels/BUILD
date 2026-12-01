@@ -427,9 +427,9 @@ cc_library(
 )
 
 cc_library(
-    name = "tp2_ar_hc_fused",
-    srcs = ["tp2_ar_hc_fused.cu"],
-    hdrs = ["tp2_ar_hc_fused.h"],
+    name = "tp2_p2p_all_gather",
+    srcs = ["tp2_p2p_all_gather.cu"],
+    hdrs = ["tp2_p2p_all_gather.h"],
     copts = cuda_copts() + ["-nvcc_options=ftz=false"],
     deps = torch_deps() + [
         "@local_config_cuda//cuda:cuda_headers",

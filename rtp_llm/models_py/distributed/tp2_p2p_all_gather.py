@@ -56,7 +56,7 @@ def acquire_tp2_shared_ipc_buffers(
     rows_t = torch.tensor([local_rows], device=dev, dtype=torch.int64)
     dist.all_reduce(rows_t, op=dist.ReduceOp.MIN, group=group)
     max_single_rows = int(rows_t.item())
-    buffer_bytes = int(rtp_llm_ops.tp2_ar_hc_buffer_size(max_single_rows))
+    buffer_bytes = int(rtp_llm_ops.tp2_p2p_gather_buffer_size(max_single_rows))
     with torch.cuda.device(dev):
         buffers = cuda_ipc.create_shared_buffer(buffer_bytes, group)
     _SHARED_IPC_BUFFERS[key] = {
@@ -116,7 +116,7 @@ class Tp2P2pAllGather:
         self.disabled = False
         self._pdl = sm90_pdl_enabled(self.device)
         with torch.cuda.device(self.device):
-            meta_bytes = self.ops.tp2_ar_hc_meta_size()
+            meta_bytes = self.ops.tp2_p2p_gather_meta_size()
             self.signals = cuda_ipc.create_shared_buffer(meta_bytes, group)
             self.buffers, self.buffer_bytes, _ = acquire_tp2_shared_ipc_buffers(
                 group, self.device

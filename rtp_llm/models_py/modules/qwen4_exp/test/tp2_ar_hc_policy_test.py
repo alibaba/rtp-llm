@@ -1,7 +1,7 @@
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -17,6 +17,10 @@ class Tp2ArHcPolicyTest(unittest.TestCase):
     def setUp(self):
         self.config = SimpleNamespace(hc_mult=4, hidden_size=2560)
         self.parallelism = SimpleNamespace(tp_size=2, dp_size=1, local_world_size=2)
+        tp2_ar_hc_fused._WORKSPACES.clear()
+
+    def tearDown(self):
+        tp2_ar_hc_fused._WORKSPACES.clear()
 
     def test_default_enabled_reaches_device_validation(self):
         for env in ({}, {"FT_DISABLE_CUSTOM_AR": "0"}):
@@ -57,11 +61,64 @@ class Tp2ArHcPolicyTest(unittest.TestCase):
                 ((4, 8), collective_torch.Group.TP, False),
             ],
         )
-        torch.testing.assert_close(out_packed, torch.full((4, 8), 6.0, dtype=torch.bfloat16))
-        torch.testing.assert_close(out_single, torch.full((4, 8), 2.0, dtype=torch.bfloat16))
+        torch.testing.assert_close(
+            out_packed, torch.full((4, 8), 6.0, dtype=torch.bfloat16)
+        )
+        torch.testing.assert_close(
+            out_single, torch.full((4, 8), 2.0, dtype=torch.bfloat16)
+        )
 
-    def test_workspace_init_failure_falls_back_cleanly_to_flashinfer(self):
-        env = {"FT_DISABLE_CUSTOM_AR": "0"}
+    def test_tp2_tp4_tp8_select_cute_workspace(self):
+        for tp_size in (2, 4, 8):
+            with self.subTest(tp_size=tp_size):
+                tp2_ar_hc_fused._WORKSPACES.clear()
+                fake_group = object()
+                fake_dev = torch.device("cuda", 0)
+                fake_ws = SimpleNamespace(
+                    backend_name="cute",
+                    world_size=tp_size,
+                    max_rows=4096,
+                    max_lamport_rows=512,
+                    multicast_ptr=0x1000 if tp_size > 2 else 0,
+                )
+                parallelism = SimpleNamespace(
+                    tp_size=tp_size, dp_size=1, local_world_size=tp_size
+                )
+                with (
+                    patch.dict(os.environ, {"FT_DISABLE_CUSTOM_AR": "0"}, clear=True),
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.device_count", return_value=tp_size),
+                    patch("torch.distributed.is_initialized", return_value=True),
+                    patch.object(collective_torch, "_initialized", True),
+                    patch.object(collective_torch, "_get_group", return_value=fake_group),
+                    patch.object(
+                        tp2_ar_hc_fused, "cached_device_capability", return_value=(9, 0)
+                    ),
+                    patch.object(
+                        tp2_ar_hc_fused, "_cute_ar_hc_available", return_value=True
+                    ),
+                    patch.object(
+                        tp2_ar_hc_fused, "_tp_peers_can_access", return_value=True
+                    ),
+                    patch(
+                        "rtp_llm.models_py.distributed.symm_mem._agree_across_group",
+                        side_effect=lambda g, ok, tag: bool(ok),
+                    ),
+                    patch.object(
+                        tp2_ar_hc_fused,
+                        "_create_cute_workspace",
+                        return_value=fake_ws,
+                    ) as create_cute,
+                ):
+                    ws = prepare_tp2_ar_hc_workspace(
+                        self.config, parallelism, device=fake_dev
+                    )
+                self.assertIs(ws, fake_ws)
+                create_cute.assert_called_once_with(
+                    fake_group, fake_dev, hidden_size=2560, hc_mult=4
+                )
+
+    def test_cute_unavailable_skips_cleanly(self):
         fake_group = object()
         fake_dev = torch.device("cuda", 0)
         votes = []
@@ -71,42 +128,73 @@ class Tp2ArHcPolicyTest(unittest.TestCase):
             return bool(local_ok)
 
         with (
-            patch.dict(os.environ, env, clear=True),
+            patch.dict(os.environ, {"FT_DISABLE_CUSTOM_AR": "0"}, clear=True),
             patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.device_count", return_value=2),
+            patch("torch.cuda.device_count", return_value=4),
             patch("torch.distributed.is_initialized", return_value=True),
             patch.object(collective_torch, "_initialized", True),
             patch.object(collective_torch, "_get_group", return_value=fake_group),
             patch.object(tp2_ar_hc_fused, "cached_device_capability", return_value=(9, 0)),
-            patch.object(tp2_ar_hc_fused, "_tp2_peers_can_access", return_value=True),
+            patch.object(tp2_ar_hc_fused, "_cute_ar_hc_available", return_value=False),
             patch(
                 "rtp_llm.models_py.distributed.symm_mem._agree_across_group",
                 side_effect=fake_agree,
             ),
-            patch.object(
-                tp2_ar_hc_fused,
-                "Qwen4Tp2ArHcWorkspace",
-                side_effect=RuntimeError("ipc error"),
-            ),
         ):
-            # Also mock flashinfer.comm.cuda_ipc and rtp_llm_ops for CPU-only test environments.
-            fake_ops = SimpleNamespace(
-                tp2_ar_hc_inject_norm=MagicMock(),
-                tp2_ar_hc_inject_only=MagicMock(),
+            ws = prepare_tp2_ar_hc_workspace(
+                self.config, self.parallelism, device=fake_dev
             )
-            with patch.dict(
-                "sys.modules",
-                {
-                    "flashinfer": SimpleNamespace(comm=SimpleNamespace(cuda_ipc=object())),
-                    "flashinfer.comm": SimpleNamespace(cuda_ipc=object()),
-                    "rtp_llm.ops.compute_ops": SimpleNamespace(rtp_llm_ops=fake_ops),
-                },
-            ):
-                ws = prepare_tp2_ar_hc_workspace(
-                    self.config, self.parallelism, device=fake_dev
-                )
         self.assertIsNone(ws)
-        self.assertEqual(votes, [("tp2_ar_hc_prereq", True), ("tp2_ar_hc_init", False)])
+        self.assertEqual(votes, [("tp2_ar_hc_prereq", False)])
+
+    def test_workspace_init_failure_falls_back_cleanly_to_flashinfer(self):
+        for tp_size in (2, 4):
+            with self.subTest(tp_size=tp_size):
+                tp2_ar_hc_fused._WORKSPACES.clear()
+                fake_group = object()
+                fake_dev = torch.device("cuda", 0)
+                votes = []
+
+                def fake_agree(group, local_ok, tag):
+                    votes.append((tag, local_ok))
+                    return bool(local_ok)
+
+                parallelism = SimpleNamespace(
+                    tp_size=tp_size, dp_size=1, local_world_size=tp_size
+                )
+                with (
+                    patch.dict(os.environ, {"FT_DISABLE_CUSTOM_AR": "0"}, clear=True),
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.device_count", return_value=tp_size),
+                    patch("torch.distributed.is_initialized", return_value=True),
+                    patch.object(collective_torch, "_initialized", True),
+                    patch.object(collective_torch, "_get_group", return_value=fake_group),
+                    patch.object(
+                        tp2_ar_hc_fused, "cached_device_capability", return_value=(9, 0)
+                    ),
+                    patch.object(
+                        tp2_ar_hc_fused, "_cute_ar_hc_available", return_value=True
+                    ),
+                    patch.object(
+                        tp2_ar_hc_fused, "_tp_peers_can_access", return_value=True
+                    ),
+                    patch(
+                        "rtp_llm.models_py.distributed.symm_mem._agree_across_group",
+                        side_effect=fake_agree,
+                    ),
+                    patch.object(
+                        tp2_ar_hc_fused,
+                        "_create_cute_workspace",
+                        side_effect=RuntimeError("ipc error"),
+                    ),
+                ):
+                    ws = prepare_tp2_ar_hc_workspace(
+                        self.config, parallelism, device=fake_dev
+                    )
+                self.assertIsNone(ws)
+                self.assertEqual(
+                    votes, [("tp2_ar_hc_prereq", True), ("tp2_ar_hc_init", False)]
+                )
 
 
 if __name__ == "__main__":

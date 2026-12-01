@@ -238,7 +238,7 @@ cc_library(
         "@//:using_ppu": [],
         "//conditions:default": [
             "//rtp_llm/models_py/bindings/cuda/kernels:head_ipc_gather",
-            "//rtp_llm/models_py/bindings/cuda/kernels:tp2_ar_hc_fused",
+            "//rtp_llm/models_py/bindings/cuda/kernels:tp2_p2p_all_gather",
         ],
     }),
     visibility = ["//visibility:public"],

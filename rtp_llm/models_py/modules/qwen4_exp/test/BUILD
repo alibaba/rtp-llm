@@ -967,3 +967,12 @@ py_test(
     srcs = ["tp2_ar_hc_policy_test.py"],
     deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
 )
+
+py_test(
+    name = "tp_ar_hc_cute_test",
+    srcs = ["tp_ar_hc_cute_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+    env = {"GPU_COUNT": "4"},
+    tags = ["H20_CU13"],
+    exec_properties = {"gpu": "H20_CU13", "gpu_count": "4"},
+)

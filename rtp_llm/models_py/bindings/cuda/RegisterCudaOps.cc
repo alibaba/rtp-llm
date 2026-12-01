@@ -5,7 +5,7 @@
 #include "rtp_llm/models_py/bindings/common/CpuTpStatus.h"
 #if !defined(USE_PPU)
 #include "rtp_llm/models_py/bindings/cuda/kernels/head_ipc_gather.h"
-#include "rtp_llm/models_py/bindings/cuda/kernels/tp2_ar_hc_fused.h"
+#include "rtp_llm/models_py/bindings/cuda/kernels/tp2_p2p_all_gather.h"
 #endif
 
 #if defined(ENABLE_FP4)
@@ -50,13 +50,7 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("valid_vocab_size") = 0);
     rtp_ops_m.def("head_ipc_close", &headIpcClose, py::arg("pointers"), py::arg("rank"));
 
-    rtp_ops_m.def("tp2_ar_hc_meta_size", &tp2ArHcMetaSize);
-    rtp_ops_m.def("tp2_ar_hc_buffer_size", &tp2ArHcBufferSize, py::arg("max_single_rows") = 12288);
-    rtp_ops_m.def("tp2_ar_hc_lamport_buffer_size", &tp2ArHcLamportBufferSize, py::arg("max_lamport_rows") = 1024);
-    rtp_ops_m.def("tp2_ar_hc_init_lamport_buffer",
-                  &tp2ArHcInitLamportBuffer,
-                  py::arg("buffer_ptr"),
-                  py::arg("buffer_bytes"));
+    rtp_ops_m.def("tp2_p2p_gather_meta_size", &tp2P2pGatherMetaSize);
     rtp_ops_m.def("tp2_p2p_gather_buffer_size", &tp2P2pGatherBufferSize, py::arg("max_single_rows") = 12288);
     rtp_ops_m.def("tp2_p2p_all_gather",
                   &tp2P2pAllGather,
@@ -66,68 +60,6 @@ void registerPyModuleOps(py::module& rtp_ops_m) {
                   py::arg("rank"),
                   py::arg("enable_pdl"),
                   py::arg("buffer_bytes") = 0);
-    rtp_ops_m.def("tp2_ar_hc_inject_norm",
-                  &tp2ArHcInjectNorm,
-                  py::arg("hyper_x"),
-                  py::arg("local_sub"),
-                  py::arg("gates"),
-                  py::arg("gamma"),
-                  py::arg("buffers"),
-                  py::arg("signals"),
-                  py::arg("rank"),
-                  py::arg("eps"),
-                  py::arg("packed_dual"),
-                  py::arg("collect_amax"),
-                  py::arg("enable_pdl"),
-                  py::arg("buffer_bytes")         = 0,
-                  py::arg("lamport_buffers")      = std::vector<int64_t>{},
-                  py::arg("lamport_buffer_bytes") = 0);
-    rtp_ops_m.def("tp2_ar_hc_inject_only",
-                  &tp2ArHcInjectOnly,
-                  py::arg("hyper_x"),
-                  py::arg("local_sub"),
-                  py::arg("gates"),
-                  py::arg("buffers"),
-                  py::arg("signals"),
-                  py::arg("rank"),
-                  py::arg("packed_dual"),
-                  py::arg("enable_pdl"),
-                  py::arg("buffer_bytes")         = 0,
-                  py::arg("lamport_buffers")      = std::vector<int64_t>{},
-                  py::arg("lamport_buffer_bytes") = 0);
-    rtp_ops_m.def("tp2_ar_hc_inject_norm_ep_gather",
-                  &tp2ArHcInjectNormEpGather,
-                  py::arg("hyper_x"),
-                  py::arg("down_out"),
-                  py::arg("shared_out"),
-                  py::arg("topk_ids"),
-                  py::arg("topk_weights"),
-                  py::arg("gates"),
-                  py::arg("gamma"),
-                  py::arg("lamport_buffers"),
-                  py::arg("signals"),
-                  py::arg("rank"),
-                  py::arg("global_start"),
-                  py::arg("num_local"),
-                  py::arg("eps"),
-                  py::arg("collect_amax"),
-                  py::arg("enable_pdl"),
-                  py::arg("lamport_buffer_bytes"));
-    rtp_ops_m.def("tp2_ar_hc_inject_only_ep_gather",
-                  &tp2ArHcInjectOnlyEpGather,
-                  py::arg("hyper_x"),
-                  py::arg("down_out"),
-                  py::arg("shared_out"),
-                  py::arg("topk_ids"),
-                  py::arg("topk_weights"),
-                  py::arg("gates"),
-                  py::arg("lamport_buffers"),
-                  py::arg("signals"),
-                  py::arg("rank"),
-                  py::arg("global_start"),
-                  py::arg("num_local"),
-                  py::arg("enable_pdl"),
-                  py::arg("lamport_buffer_bytes"));
 #endif
 
     rtp_ops_m.def("cublas_gemm_bf16_bf16_fp32",

@@ -11,7 +11,6 @@ from rtp_llm.models_py.modules.hybrid.gated_residual import inject_into_residual
 from rtp_llm.models_py.modules.qwen4_exp.head_ipc_gather import Qwen4HeadIpcGather
 from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
     DeferredTp2Sublayer,
-    Qwen4Tp2ArHcWorkspace,
     _DeferSlot,
     _attn_tp2_defer_slot,
     _moe_tp2_defer_slot,
@@ -20,6 +19,7 @@ from rtp_llm.models_py.modules.qwen4_exp.tp2_ar_hc_fused import (
     try_defer_moe_packed_tp2,
     try_defer_sublayer_tp2,
 )
+from rtp_llm.models_py.modules.qwen4_exp.tp_ar_hc_cute import TpArHcCuteWorkspace
 from rtp_llm.models_py.triton_kernels.gated_residual.prefill_inject_norm import (
     try_inject_grouped_norm,
 )
@@ -43,7 +43,9 @@ def _tp2_worker(rank: int, port: int) -> None:
     dist.init_process_group("nccl", rank=rank, world_size=2)
     group = dist.group.WORLD
     try:
-        ws = Qwen4Tp2ArHcWorkspace(group, device, max_single_rows=12288)
+        ws = TpArHcCuteWorkspace(
+            group, device, max_rows=12288, prefer_multicast=False
+        )
         head_ws = Qwen4HeadIpcGather(group, device, max_rows=256)
         try:
             g_gen = torch.Generator(device=device)
@@ -265,9 +267,8 @@ def _tp2_worker(rank: int, port: int) -> None:
             from rtp_llm.models_py.distributed.tp2_p2p_all_gather import Tp2P2pAllGather
 
             ag_ws = Tp2P2pAllGather(group, device)
-            assert ag_ws.buffers == ws.buffers, "Expected shared TP2 IPC buffer pool"
             try:
-                for rows in (1, 2, 8, 64, 4800, 5200):
+                for rows in (1, 2, 8, 64, 4800, 5200, 8192):
                     ag_gen = torch.Generator(device=device)
                     ag_gen.manual_seed(80000 + rows * 10 + rank)
                     shard_bf16 = torch.randn(
@@ -375,8 +376,14 @@ class Tp2ArHcFusedTest(unittest.TestCase):
         pc = SimpleNamespace(tp_size=1, dp_size=1, local_world_size=1)
         self.assertIsNone(prepare_tp2_ar_hc_workspace(cfg, pc))
 
-        ws = object.__new__(Qwen4Tp2ArHcWorkspace)
+        ws = object.__new__(TpArHcCuteWorkspace)
         ws.device = torch.device("cuda", torch.cuda.current_device())
+        ws.hidden_size = 2560
+        ws.hc_mult = 4
+        ws.hc_hidden_size = 10240
+        ws.max_rows = 12288
+        ws.max_packed_rows = 12288
+        ws.closed = False
         x = torch.zeros((8, 2560), device=ws.device, dtype=torch.bfloat16)
         packed = torch.zeros((16, 2560), device=ws.device, dtype=torch.bfloat16)
 
