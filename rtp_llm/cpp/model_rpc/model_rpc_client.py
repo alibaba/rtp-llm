@@ -1,8 +1,10 @@
+import array
 import asyncio
 import functools
 import json
 import logging
 import math
+import sys
 import time
 from dataclasses import replace
 from typing import Any, AsyncGenerator, Dict, Optional, Union
@@ -735,6 +737,24 @@ def _trans_jsonable_options(
     )
 
 
+TOKEN_IDS_BYTES_THRESHOLD = 1024
+
+
+def _pack_tensor_token_ids_bytes(token_ids: torch.Tensor) -> bytes:
+    arr = token_ids.detach().cpu().reshape(-1).int().contiguous().numpy()
+    return (arr.astype("<i4") if sys.byteorder != "little" or arr.dtype.byteorder == ">" else arr).tobytes()
+
+
+def _write_seq_token_ids_pb(pb: GenerateInputPB, token_ids: Sequence[int]) -> None:
+    if len(token_ids) >= TOKEN_IDS_BYTES_THRESHOLD and array.array("i").itemsize == 4:
+        arr = array.array("i", token_ids)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        pb.token_ids_bytes = arr.tobytes()
+    else:
+        pb.token_ids.extend(token_ids)
+
+
 def trans_input(input_py: GenerateInput):
     input_pb = GenerateInputPB()
     input_pb.request_id = input_py.request_id
@@ -743,10 +763,12 @@ def trans_input(input_py: GenerateInput):
     )
     expansion = input_py.mm_token_expansion
     if expansion is not None:
-        input_pb.token_ids.extend(expansion.token_ids)
+        _write_seq_token_ids_pb(input_pb, expansion.token_ids)
         input_pb.multimodal_token_layout.SetInParent()
         for offset, length in expansion.spans:
             input_pb.multimodal_token_layout.spans.add(offset=offset, length=length)
+    elif input_py.token_ids.numel() >= TOKEN_IDS_BYTES_THRESHOLD:
+        input_pb.token_ids_bytes = _pack_tensor_token_ids_bytes(input_py.token_ids)
     else:
         input_pb.token_ids.extend(input_py.token_ids.reshape(-1).tolist())
     prepared = getattr(input_py, "v41_inputs", None)
@@ -905,9 +927,16 @@ def trans_input(input_py: GenerateInput):
         input_py.generate_config.return_cum_log_probs
     )
     # dual-write: legacy bool (true if any probs requested) + new int32 mode (offset 1)
-    _rapm = input_py.generate_config.return_all_probs
-    generate_config_pb.return_all_probs = _rapm != ReturnAllProbsMode.NONE
-    generate_config_pb.return_all_probs_mode = _rapm + 1
+    mode = input_py.generate_config.return_all_probs
+    if input_py.speculative_return_all_probs and mode != ReturnAllProbsMode.NONE:
+        # Old SP backends must see NONE: their executors cannot return scores.
+        # Only backends that know the dedicated field enable SP probabilities.
+        generate_config_pb.return_all_probs = False
+        generate_config_pb.return_all_probs_mode = ReturnAllProbsMode.NONE + 1
+        generate_config_pb.speculative_return_all_probs_mode = mode + 1
+    else:
+        generate_config_pb.return_all_probs = mode != ReturnAllProbsMode.NONE
+        generate_config_pb.return_all_probs_mode = mode + 1
     generate_config_pb.return_logprobs = input_py.generate_config.return_logprobs
     generate_config_pb.top_logprobs = input_py.generate_config.top_logprobs
     generate_config_pb.return_softmax_probs = (
@@ -1245,6 +1274,17 @@ def trans_output(
         and output_pb.all_probs.shape[0] > 0
         else None
     )
+    if (
+        input_py.speculative_return_all_probs
+        and config.return_all_probs != ReturnAllProbsMode.NONE
+        and all_output_ids is not None
+        and all_output_ids.numel() > 0
+        and (all_all_probs is None or all_all_probs.numel() == 0)
+    ):
+        raise FtRuntimeException(
+            ExceptionType.UNSUPPORTED_OPERATION,
+            "selected backend does not support speculative probability output",
+        )
     all_custom_output = (
         trans_tensor(output_pb.custom_output)
         if output_pb.HasField("custom_output")

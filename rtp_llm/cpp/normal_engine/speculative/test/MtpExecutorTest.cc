@@ -3166,6 +3166,25 @@ TEST_F(MtpExecutorTest, testDecodeRoleRejectsPrefillOnlyWithoutModelWork) {
     EXPECT_EQ(target_sampler->forwardCount(), 0);
 }
 
+TEST_F(MtpExecutorTest, testPrepareStreamsRejectsReturnAllProbsWithoutModelWork) {
+    MtpExecutorTestConfig test_config;
+    test_config.role_type = RoleType::PDFUSION;
+    auto components       = createMtpExecutorComponents(test_config);
+    auto stream           = createContextStream(
+        components.model_config, components.runtime_config, components.resource_context, {0, 1, 2, 3}, 1);
+    stream->generateConfig()->return_all_probs = ReturnAllProbsMode::ORIGINAL;
+    auto* target_model                         = components.fake_target_model.get();
+    setupFakeModels(components.executor.get(),
+                    std::move(components.fake_target_model),
+                    std::move(components.fake_draft_model),
+                    std::move(components.fake_fast_topk_sampler),
+                    std::move(components.fake_speculative_sampler),
+                    std::move(components.fake_sampler));
+    ASSERT_TRUE(components.executor->process(ScheduleOutput{{stream}}).ok());
+    EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(target_model->forwardCount(), 0);
+}
+
 TEST_F(MtpExecutorTest, testPrepareStreamsRejectsMixedPrefillExecutionBatchPerRequest) {
     MtpExecutorTestConfig test_config;
     test_config.role_type = RoleType::PDFUSION;

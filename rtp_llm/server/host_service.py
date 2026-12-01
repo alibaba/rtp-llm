@@ -93,7 +93,9 @@ class RouteSnapshot:
 
 class VipServerWrapper:
     def __init__(self, domain: str, use_local: bool = False):
-        self.cnt = 0
+        # Seed with pid so multi-process frontend workers don't all start round-robin
+        # on the same host (stagger initial index per worker).
+        self.cnt = os.getpid()
         self.use_local = use_local
         self.domain = domain
         if not self.domain:

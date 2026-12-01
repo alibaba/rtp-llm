@@ -77,19 +77,14 @@ class BackendRPCServerVisitorValidateInputTest(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(await self.visitor.batch_enqueue(requests), [])
         self.assertEqual(self.model_rpc_client.batches, [requests])
 
-    async def test_sp_keeps_rejecting_legacy_full_probabilities(self):
+    async def test_sp_marks_guarded_full_probabilities_and_leaves_compact_unmarked(self):
         self.visitor.sp_config = SimpleNamespace(model_type="mtp")
-        self.visitor.check_sp_supported(_make_input(1, 1))
-        for mode in (ReturnAllProbsMode.DEFAULT, ReturnAllProbsMode.ORIGINAL):
-            with self.subTest(mode=mode):
-                with self.assertRaises(FtRuntimeException) as ctx:
-                    self.visitor.check_sp_supported(
-                        _make_input(1, 1, return_all_probs=mode)
-                    )
-                self.assertEqual(
-                    ctx.exception.exception_type, ExceptionType.UNSUPPORTED_OPERATION
-                )
-                self.assertIn("return_all_probs", str(ctx.exception))
+        for req in (_make_input(1, 1), _make_input(1, 1, return_logprobs=True, top_logprobs=3)):
+            self.visitor.check_sp_supported(req)
+            self.assertFalse(req.speculative_return_all_probs)
+        req = _make_input(1, 1, return_all_probs=ReturnAllProbsMode.ORIGINAL)
+        self.visitor.check_sp_supported(req)
+        self.assertTrue(req.speculative_return_all_probs)
 
     async def test_prefill_only_accepts_nonempty_prompt_without_generation_capacity(
         self,

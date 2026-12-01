@@ -2011,6 +2011,25 @@ class FrontendServerTest(TestCase):
         finally:
             self.frontend_server._infer_impl = original_impl
 
+    def test_chat_completion_skips_full_model_dump_when_access_log_inactive(self):
+        captured = {}
+        async def empty_gen():
+            if False:
+                yield None
+        fake_ep = SimpleNamespace(model_name="m", chat_completion_async=AsyncMock(return_value=CompleteResponseAsyncGenerator(empty_gen(), CompleteResponseAsyncGenerator.get_last_value)))
+        async def fake_wrap(req_dict, _raw, gen):
+            captured["d"] = req_dict
+            await gen(SimpleNamespace(observe_tps=lambda _: None))
+            return ORJSONResponse({"ok": True})
+
+        s, req = self.frontend_server, ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}], stream=True, extra_configs={"aux_info": False})
+        with patch.object(s, "_openai_endpoint", fake_ep), patch.object(s, "_infer_wrap", fake_wrap), patch.object(s, "_access_logger", SimpleNamespace(logger=None, query_logger=None)), patch.object(ChatCompletionRequest, "model_dump", side_effect=AssertionError("unexpected")):
+            self.assertEqual(asyncio.run(s.chat_completion(req, FakeRawRequest())).status_code, 200)
+            self.assertFalse(captured["d"]["aux_info"])
+        with patch.object(s, "_openai_endpoint", fake_ep), patch.object(s, "_infer_wrap", fake_wrap), patch.object(s, "_access_logger", SimpleNamespace(logger=object(), query_logger=None)):
+            self.assertEqual(asyncio.run(s.chat_completion(req, FakeRawRequest())).status_code, 200)
+            self.assertIn("messages", captured["d"])
+
 
 if __name__ == "__main__":
     main()

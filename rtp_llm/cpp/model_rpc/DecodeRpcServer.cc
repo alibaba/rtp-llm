@@ -691,13 +691,11 @@ grpc::Status DecodeRpcServer::preparePDRequest(const GenerateInputPB&          r
         && input->multimodal_features && input->mm_locs) {
         // Local ViT has already expanded the tokens used to register Decode's KV.
         // Prefill validates the same spans against its fetched embeddings.
-        const auto* token_ids = input->input_ids.data_ptr<int32_t>();
-        auto* wire_tokens = prefill_request.mutable_token_ids();
-        wire_tokens->Clear();
-        wire_tokens->Reserve(input->input_ids.numel());
-        for (int64_t i = 0; i < input->input_ids.numel(); ++i) {
-            wire_tokens->Add(token_ids[i]);
-        }
+        const auto ids_cpu = input->input_ids.to(torch::kCPU, torch::kInt32).contiguous();
+        QueryConverter::encodeTokenIds(ids_cpu.data_ptr<int32_t>(),
+                                       static_cast<size_t>(ids_cpu.numel()),
+                                       prefill_request.mutable_token_ids(),
+                                       prefill_request.mutable_token_ids_bytes());
         auto* layout = prefill_request.mutable_multimodal_token_layout();
         for (size_t i = 0; i < input->multimodal_features->size(); ++i) {
             auto* span = layout->add_spans();

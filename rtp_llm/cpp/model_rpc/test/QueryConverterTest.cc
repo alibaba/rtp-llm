@@ -58,6 +58,26 @@ TEST_F(QueryConverterTest, MainPrefillWireFieldsKeepTheirMeaningWithCompactLogpr
     EXPECT_FALSE(config->aux_info);
 }
 
+TEST(QueryConverterProbabilityModeTest, PreservesLegacyAndSpeculativeModes) {
+    struct Case { bool l; int lm, sm; ReturnAllProbsMode exp; };
+    constexpr Case cases[] = {
+        {false, 0, 0, ReturnAllProbsMode::NONE},    {true, 0, 0, ReturnAllProbsMode::DEFAULT},
+        {true, 1, 0, ReturnAllProbsMode::NONE},     {true, 2, 0, ReturnAllProbsMode::DEFAULT},
+        {true, 3, 0, ReturnAllProbsMode::ORIGINAL}, {true, 4, 0, ReturnAllProbsMode::NONE},
+        {false, 1, 2, ReturnAllProbsMode::DEFAULT}, {false, 1, 3, ReturnAllProbsMode::ORIGINAL},
+        {false, 1, 4, ReturnAllProbsMode::NONE},
+    };
+    for (const auto& c : cases) {
+        GenerateConfigPB sender, received;
+        sender.set_max_new_tokens(1);
+        sender.set_return_all_probs(c.l);
+        sender.set_return_all_probs_mode(c.lm);
+        sender.set_speculative_return_all_probs_mode(c.sm);
+        ASSERT_TRUE(received.ParseFromString(sender.SerializeAsString()));
+        EXPECT_EQ(QueryConverter::transGenerateConfig(&received)->return_all_probs, c.exp);
+    }
+}
+
 TEST_F(QueryConverterTest, PrefillOnlyFlagWithZeroMaxNewTokensMeansPrefillOnly) {
     for (const bool enable_disk_cache : {false, true}) {
         SCOPED_TRACE(enable_disk_cache);
@@ -976,6 +996,23 @@ TEST_F(QueryConverterTest, CompactTerminalMatchesLegacyProtocolIncludingAuxAndSc
             EXPECT_EQ(actual.SerializeAsString(), expected.SerializeAsString());
         }
     }
+}
+
+TEST_F(QueryConverterTest, TokenIdsBytesRoundTripThresholdAndValidation) {
+    std::vector<int32_t> tokens(1024, 7);
+    tokens[1023] = 1337;
+    GenerateInputPB bin_pb, wire, small_pb, bad_pb;
+    QueryConverter::encodeTokenIds(tokens.data(), 1024, bin_pb.mutable_token_ids(), bin_pb.mutable_token_ids_bytes());
+    EXPECT_EQ(bin_pb.token_ids_bytes().size(), 1024 * sizeof(int32_t));
+    ASSERT_TRUE(wire.ParseFromString(bin_pb.SerializeAsString()));
+    auto dec = QueryConverter::transQuery(&wire);
+    EXPECT_EQ(dec->input_ids.numel(), 1024);
+    EXPECT_EQ(dec->input_ids.data_ptr<int32_t>()[1023], 1337);
+    QueryConverter::encodeTokenIds(tokens.data(), 1023, small_pb.mutable_token_ids(), small_pb.mutable_token_ids_bytes());
+    EXPECT_EQ(small_pb.token_ids_size(), 1023);
+    EXPECT_TRUE(small_pb.token_ids_bytes().empty());
+    bad_pb.set_token_ids_bytes("12345");
+    EXPECT_THROW(QueryConverter::transQuery(&bad_pb), std::invalid_argument);
 }
 
 }  // namespace rtp_llm
