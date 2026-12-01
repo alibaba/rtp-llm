@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+from copy import copy
 import gc
 import logging
 import multiprocessing.pool
@@ -771,6 +772,7 @@ class MMProcessEngine:
         scheduler = MMScheduler
         direct_forward = False
         native_streams = vit_config.vit_cpp_streams
+        bundle = None
         if vit_config.vit_aoti_model or vit_config.vit_aoti_bridge:
             if not (
                 vit_config.vit_aoti_model
@@ -780,10 +782,26 @@ class MMProcessEngine:
                 raise ValueError(
                     "ViT AOTI requires a model, a bridge and positive vit_cpp_streams"
                 )
+        elif native_streams != 0:
+            from rtp_llm.multimodal.native_vit.bundles import select_bundle
+
+            bundle = select_bundle(model_config, mm_part, device)
+            if bundle is not None:
+                from rtp_llm.multimodal.native_vit.qwen_image_preprocess import (
+                    use_packaged_extension,
+                )
+
+                use_packaged_extension(bundle)
+                vit_config = copy(vit_config)
+                native_streams = native_streams or 1
+                vit_config.vit_cpp_streams = native_streams
+                vit_config.vit_aoti_bridge = str(bundle / "bridge.so")
+                vit_config.vit_aoti_model = str(bundle / "vit-dynamic.so")
+                self.vit_config = vit_config
         if native_streams:
-            if model_config.model_type not in (
-                "qwen4_exp",
-                "atom_qwen4_exp",
+            if (
+                bundle is None
+                and model_config.model_type not in ("qwen4_exp", "atom_qwen4_exp")
             ) or not hasattr(mm_part, "_encode_images"):
                 raise ValueError(
                     "vit_cpp_streams requires the ATOM qwen4_exp image embedding"

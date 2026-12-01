@@ -283,7 +283,13 @@ py_library(
         "multimodal/native_vit/*.cpp",
         "multimodal/native_vit/*.h",
         "multimodal/native_vit/*.sh",
-    ]) + ["//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto"],
+    ]) + select({
+        "@//:using_rocm": glob([
+            "multimodal/native_vit/precompiled/*/*.json",
+            "multimodal/native_vit/precompiled/*/*.so",
+        ]),
+        "//conditions:default": [],
+    }) + ["//rtp_llm/cpp/model_rpc/proto:model_rpc_service.proto"],
     deps = [
         ":utils",
         ":Pillow",

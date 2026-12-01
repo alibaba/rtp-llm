@@ -291,7 +291,7 @@ class VitEndpointServer:
             self.mm_process_engine,
             py_env_configs.vit_config.output_transport,
             local_device_id,
-            native_inline=bool(py_env_configs.vit_config.vit_cpp_streams),
+            native_inline=bool(vit_process_engine.vit_config.vit_cpp_streams),
         )
         self.rpc_server = create_rpc_server()
         add_MultimodalRpcServiceServicer_to_server(self.mm_rpc_server, self.rpc_server)

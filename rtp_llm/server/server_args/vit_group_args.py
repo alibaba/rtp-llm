@@ -109,8 +109,8 @@ def init_vit_group_args(parser, vit_config):
         env_name="RTP_VIT_CPP_STREAMS",
         bind_to=(vit_config, "vit_cpp_streams"),
         type=_non_negative_int,
-        default=0,
-        help="C++ forward lanes per Qwen4 ATOM worker process (0 uses the standard scheduler).",
+        default=None,
+        help="C++ forward lanes. Auto-select one lane for a matching packaged ViT; 0 disables native lanes.",
     )
     vit_group.add_argument(
         "--vit_aoti_bridge",
@@ -126,7 +126,7 @@ def init_vit_group_args(parser, vit_config):
         bind_to=(vit_config, "vit_aoti_model"),
         type=str,
         default="",
-        help="Fixed-grid ViT shared library built from the serving checkpoint.",
+        help="Explicit ViT graph override. Supply the matching bridge and a positive stream count.",
     )
     vit_group.add_argument(
         "--vit_cpp_proxy_bin",

@@ -85,8 +85,7 @@ For an independent ViT zone, start `rtp_llm.start_server` with `ROLE_TYPE=VIT` a
 `--vit_separation 1`. The example below uses one service process on the selected
 GPU. Its two C++ forward threads use distinct HIP streams and share the engine's
 weights and embedding cache. `--mm_preprocess_max_workers` controls the C++ image
-preprocessing pool independently. The first startup builds the Torch C++
-extension and requires a C++ compiler, Ninja and a writable Torch extensions cache.
+preprocessing pool independently.
 
 ```bash
 ROLE_TYPE=VIT HIP_VISIBLE_DEVICES=4 python -m rtp_llm.start_server \
@@ -96,17 +95,33 @@ ROLE_TYPE=VIT HIP_VISIBLE_DEVICES=4 python -m rtp_llm.start_server \
   --vit_cpp_streams 2 --mm_preprocess_max_workers 2
 ```
 
-The scheduler uses ATOM eager forward by default. To serve a compiled tower,
-export it from the **same checkpoint** in the target ROCm/PyTorch environment
-and build the bridge with the serving interpreter's Torch installation.
+The ROCm wheel includes the external-weight, dynamic image graph, runner bridge
+and preprocessing extension for Qwen3.8-Flash-Next-PTPC-FP8 on the validated
+MI308X runtime. The worker matches the checkpoint configuration, ATOM tower
+class, dtype, GPU target and framework build versions. A matching deployment
+needs no artifact paths, compiler or writable Torch extension cache for ViT.
+With no stream count configured it uses one native lane. Set
+`--vit_cpp_streams 4` for four lanes, or `--vit_cpp_streams 0` for the standard
+scheduler. Without a matching bundle the default is the standard scheduler.
+Explicit model and bridge paths together with a positive stream count still
+override discovery.
+
+For a release, precompile on the target ROCm stack before building the wheel.
+For another checkpoint supported by the current Qwen tower adapter, use a new
+directory name and validate outputs against the serving tower before release:
 
 ```bash
-python -m rtp_llm.multimodal.native_vit.export --checkpoint "$CHECKPOINT" --output "$ARTIFACT_DIR"
-rtp_llm/multimodal/native_vit/build_encoder_bridge.sh "$ARTIFACT_DIR/rtp_encoder.so"
+python -m rtp_llm.multimodal.native_vit.precompile \
+  --checkpoint "$CHECKPOINT" \
+  --output rtp_llm/multimodal/native_vit/precompiled/"$BUNDLE_NAME"
 ```
 
-Add `--vit_aoti_bridge "$ARTIFACT_DIR/rtp_encoder.so" --vit_aoti_model "$ARTIFACT_DIR/vit-external.so"`
-to the ViT command. Deploy the adjacent `vit-external.inputs.json` with the graph.
+Use a Python identifier as the directory name. Each directory contains the
+graph, its weight manifest, bridge, preprocessing extension and matching
+metadata. The ROCm wheel target collects those files automatically. A different
+vision architecture needs an exporter and compatible input/forward adapter
+before adding its first bundle. Compilation only runs in the release build.
+
 The graph binds its read-only inputs to the loaded ATOM tower at startup. Each
 C++ lane dequeues tensors, submits the graph on its HIP stream and records an
 event. RTP publishes embeddings to the cache and completes requests after that
@@ -117,9 +132,8 @@ Previously exported embedded graphs can still use the rebuilt bridge. Old
 bridges use the earlier Python callback path.
 
 The default export accepts one BF16 image grid of `[1, 40, 18]` per item.
-To export the dynamic still-image tower, add `--dynamic` to the export command
-and use `vit-dynamic.so` plus its adjacent `vit-dynamic.inputs.json` with the
-rebuilt bridge. The ViT processor supplies patches as `[N, 1536]` with
+To export the dynamic still-image tower, the release precompiler emits `vit-dynamic.so` and its adjacent
+`vit-dynamic.inputs.json`. The ViT processor supplies patches as `[N, 1536]` with
 `N = H * W` for grid `[1, H, W]`. H and W must both be positive and even.
 The graph accepts 8 through 65,536 patches in groups of four and returns
 `[N / 4, 2560]`. The runtime computes ATOM-compatible position and rotary tables for each image
@@ -138,8 +152,7 @@ health and profiling on the usual HTTP port.
 
 For two independent MI308X replicas behind the same C++ proxy, set
 `HIP_VISIBLE_DEVICES=4,5 CUDA_VISIBLE_DEVICES=4,5` and pass
-`--tp_size 1 --vit_server_count 2 --vit_cpp_streams 2` with the same compiled
-tower, bridge and proxy options above. The supervisor assigns visible device
+`--tp_size 1 --vit_server_count 2 --vit_cpp_streams 2` with the C++ proxy option above. The supervisor assigns visible device
 ordinals 0 and 1 in order. Each worker loads its own weights on its assigned
 GPU and shares its cache and weights between that worker's two forward threads.
 

@@ -1,17 +1,32 @@
 """In-process Qwen3.8 image preparation from encoded bytes to CPU tensors."""
 
 from functools import lru_cache
+from importlib import import_module
 from pathlib import Path
 import sys
 
 from PIL import Image
-from torch.utils.cpp_extension import load
+
+
+_packaged_extension = None
+
+
+def use_packaged_extension(bundle):
+    global _packaged_extension
+    _packaged_extension = import_module(
+        f".precompiled.{bundle.name}.mi308x_qwen_image_preprocess", __package__
+    )
+    load_extension.cache_clear()
 
 
 @lru_cache(maxsize=1)
 def load_extension():
     # Import registers the native image decoder with Torch's dispatcher.
     import torchvision.io  # noqa: F401
+
+    if _packaged_extension is not None:
+        return _packaged_extension
+    from torch.utils.cpp_extension import load
 
     return load(
         name="mi308x_qwen_image_preprocess",
