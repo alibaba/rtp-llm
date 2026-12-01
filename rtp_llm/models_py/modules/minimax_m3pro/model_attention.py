@@ -444,7 +444,7 @@ class M3ProModelAttention(nn.Module):
                     enable_decode_head_tile_16=head_tile_16,
                 )
             elif not meta.is_decode:
-                # The checked MSA prefill entry reads its validation status on the host.
+                # The public MSA prefill entry requires eager execution.
                 with torch.cuda.device(q_fp8.device):
                     capturing = torch.cuda.is_current_stream_capturing()
                 if not capturing:

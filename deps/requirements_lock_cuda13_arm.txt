@@ -703,8 +703,8 @@ flashinfer-python==0.6.9+8c4f4dcf \
     # via
     #   -r internal_source/deps/requirements_cuda13_arm.txt
     #   rtp-kernel
-fmha-sm100[main-decode, main-prefill] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+307f66b.cu132-py3-none-any.whl \
-    --hash=sha256:04daf2c70277106c91294b7f40e349813c7d181b534747db200df9bc9db55b2c
+fmha-sm100[main-decode, main-prefill] @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/fmha_sm100/fmha_sm100-0.1.1+9d4b360.cu132-py3-none-any.whl \
+    --hash=sha256:32ff1e581d07bb4ef12b47fb91d8db0eeee7bf8ec923d6edaab5bb813b34ce28
     # via -r deps/requirements_cuda13_arm.txt
 fonttools==4.63.0 \
     --hash=sha256:032038247a96c1690f9f31e377c389383c902531b085aa4e4dabd6f57f870e69 \
