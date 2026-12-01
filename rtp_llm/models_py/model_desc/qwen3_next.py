@@ -798,6 +798,53 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             self.local_num_k_heads * 2 + self.local_num_v_heads,
             self.head_k_dim,
         )
+        ssm_states = self._get_ssm_states(kv_cache_tensor)
+        block_map = attn_inputs.kv_cache_kernel_block_id_device
+        lengths = attn_inputs.sequence_lengths_plus_1_device
+        if (
+            getattr(self, "_use_packed_decode", False)
+            and not is_target_verify
+            and not attn_inputs.is_prefill
+            and seq == 1
+            and batch in (2, 4, 8, 16)
+            and mixed_qkv.dtype == a.dtype == b.dtype == torch.bfloat16
+            and mixed_qkv.shape[2:] == (40, 128)
+            and mixed_qkv.stride()[-2:] == (128, 1)
+            and a.shape == b.shape == (batch, 24)
+            and a.stride(1) == b.stride(1) == 1
+            and ssm_states.dtype == torch.float32
+            and ssm_states.shape[1:] == (24, 128, 128)
+            and ssm_states.stride()[1:] == (16384, 128, 1)
+            and self.alog.is_contiguous()
+            and self.dt_bias.is_contiguous()
+            and block_map is not None
+            and block_map.ndim == 2
+            and block_map.shape[0] == batch
+            and block_map.stride(1) == 1
+            and block_map.dtype == torch.int32
+            and lengths is not None
+            and lengths.shape == (batch,)
+            and lengths.is_contiguous()
+            and lengths.dtype == torch.int32
+            and block_map.device == lengths.device == mixed_qkv.device
+        ):
+            from rtp_llm.models_py.triton_kernels.fla.packed_gdn import (
+                packed_gdn_decode,
+            )
+
+            return packed_gdn_decode(
+                mixed_qkv.view(batch, -1),
+                a,
+                b,
+                self.alog,
+                self.dt_bias,
+                ssm_states,
+                block_map,
+                lengths,
+                seq_size_per_block,
+                bv=8,
+            ).squeeze(1)
+
         query, key, value = torch.split(
             mixed_qkv,
             [
@@ -808,8 +855,6 @@ class Qwen3NextGatedDeltaNetDecode(Qwen3NextGatedDeltaNetBase):
             dim=2,
         )
 
-        ssm_states = self._get_ssm_states(kv_cache_tensor)
-        block_map = attn_inputs.kv_cache_kernel_block_id_device
         cache_entry = None
         # The state-index adapter resolves one recurrent transition per request.
         # Target verification advances multiple tokens and retains Triton.
@@ -1136,6 +1181,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         self.decode_gdn = Qwen3NextGatedDeltaNetDecode(
             linear_attn_config, parallelism_config, weights
         )
+        self.decode_gdn._use_packed_decode = use_nk
         self.norm = RmsNormGated(
             weights[W.linear_attn_norm_w],
             eps=layernorm_eps,
