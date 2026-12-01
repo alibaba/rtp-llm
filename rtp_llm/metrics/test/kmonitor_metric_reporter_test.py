@@ -1,3 +1,4 @@
+import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -6,6 +7,7 @@ from unittest import mock
 from rtp_llm.aios.kmonitor.python_client.kmonitor.metrics.metric_factory import (
     MetricFactory,
 )
+from rtp_llm.aios.kmonitor.python_client.kmonitor.report_worker import report_worker
 from rtp_llm.metrics.emb_interval_metrics import (
     EmbLatencyMetric,
     EmbNativeWriteMetric,
@@ -16,6 +18,7 @@ from rtp_llm.metrics.kmonitor_metric_reporter import (
     GaugeMetrics,
     MetricReporter,
 )
+from rtp_llm.metrics.mint_slo_context import parse_mint_slo_context
 
 
 class MetricReporterTest(unittest.TestCase):
@@ -71,6 +74,51 @@ class MetricReporterTest(unittest.TestCase):
                 )
             ],
         )
+
+    def test_mint_series_render_and_reuse_counter_tags_across_flushes(self):
+        reporter, _ = self.make_reporter()
+        arrival = AccMetrics.QPS_METRIC
+        gauges = (
+            GaugeMetrics.RESPONSE_FIRST_PACKET_RT_METRIC,
+            GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH,
+            GaugeMetrics.PROMPT_CACHE_HIT_RATIO,
+        )
+        reporter.init(acc_metrics=(arrival,), gauge_metrics=gauges)
+        attrs = {
+            "x-dashscope-inner-request-slo-context": json.dumps(
+                {
+                    "v": 1,
+                    "traffic": "original",
+                    "request_model": "glm-5.3",
+                    "request_product_form": "api",
+                    "request_stream_mode": "sse",
+                    "request_modality": "text",
+                    "ptu_overflow": "not_applicable",
+                    "request_input_token_length_bucket": "128k+",
+                }
+            )
+        }
+        for _ in range(2):
+            for metadata in ((), (("x-dashscope-shadow", "true"),)):
+                tags = dict(parse_mint_slo_context(attrs, metadata, "alias"))
+                for metric in (arrival, *gauges):
+                    reporter.report(metric, 1, tags)
+            for metric in (arrival, *gauges):
+                points = reporter._matic_map[metric.value].fetch_reported_data()
+                self.assertEqual(len(points), 2)
+                traffic = set()
+                for point in points:
+                    fields = (
+                        report_worker.render_event(metric.value, 1, point)
+                        .body.decode()
+                        .split()
+                    )
+                    self.assertEqual(fields[0], metric.value)
+                    rendered = dict(field.split("=", 1) for field in fields[3:])
+                    self.assertEqual(rendered, point.tags)
+                    self.assertEqual(len(rendered), 7)
+                    traffic.add(rendered["traffic"])
+                self.assertEqual(traffic, {"original", "replica"})
 
     def test_cache_tokens_tracked_before_reporter_init(self):
         reporter, backend = self.make_reporter()

@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import multiprocessing
+import os
 import struct
 import threading
 import time
@@ -30,13 +31,19 @@ import requests
 import torch
 from aiohttp import web
 
+from rtp_llm.aios.kmonitor.python_client.kmonitor.kmonitor import KMonitor
+from rtp_llm.aios.kmonitor.python_client.kmonitor.report_worker import ReportWorker
+from rtp_llm.aios.kmonitor.python_client.kmonitor.utils.hippo_helper import HippoHelper
 from rtp_llm.config.exceptions import (
     AdmissionRejectReason,
     ExceptionType,
     FtRuntimeException,
 )
 from rtp_llm.config.generate_config import GenerateConfig, RoleAddr, ThinkingMode
-from rtp_llm.config.py_config_modules import GrammarAdmissionConfig
+from rtp_llm.config.py_config_modules import (
+    DASH_SC_GRPC_SERVER_PORT_OFFSET,
+    GrammarAdmissionConfig,
+)
 from rtp_llm.config.response_format_compiler import ReasoningFormat
 from rtp_llm.cpp.model_rpc.proto.flexlb_schedule_service_pb2 import (
     FlexlbScheduleResponsePB,
@@ -93,7 +100,11 @@ from rtp_llm.dash_sc.inference.servicer import (
 )
 from rtp_llm.dash_sc.inference.tpm_recheck import TpmRecheckResult, recheck_tpm
 from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
-from rtp_llm.metrics import AccMetrics
+from rtp_llm.dash_sc.proxy.service_route_config import SERVICE_ROUTE_ENV_KEY
+from rtp_llm.dash_sc.proxy.servicer import DashScProxyServicer
+from rtp_llm.metrics import AccMetrics, GaugeMetrics
+from rtp_llm.metrics.kmonitor_metric_reporter import MetricReporter
+from rtp_llm.metrics.mint_slo_context import MINT_USAGE_METADATA, MINT_USAGE_PARAMETER
 from rtp_llm.ops import GrammarConfig, RoleType
 from rtp_llm.server.master_client import FLEXLB_GRPC_PORT_OFFSET, MasterClient
 from rtp_llm.server.mm_cache_metadata import MMRoutingSnapshot
@@ -4907,6 +4918,309 @@ class DashScInferenceServicerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tagged), 1)
         self.assertEqual(tagged[0][2]["priority"], "0")
 
+    async def test_mint_arrival_precedes_parse_error_and_ignores_empty_rpc(self):
+        with patch.dict("os.environ", RTP_MINT_SLO_METRICS_ENABLED="1"):
+            servicer = DashScInferenceServicer(backend_visitor=self._terminal_visitor())
+        calls = self._capture_kmonitor_calls()
+        await _drain(servicer.ModelStreamInfer(_areq_iter([]), _FakeGrpcContext()))
+        self.assertFalse(any("traffic" in tags for _, _, tags in calls))
+        calls.clear()
+        bad = predict_v2_pb2.ModelInferRequest(model_name="rejected")
+        stream = servicer.ModelStreamInfer(_areq_iter([bad]), _FakeGrpcContext())
+        response = await stream.__anext__()
+        _assert_parameter_error_response(self, response, "input_ids")
+        self.assertEqual(len(self._tagged_arrivals(calls)), 1)
+        await stream.aclose()
+        self.assertEqual(len(self._tagged_arrivals(calls)), 1)
+        terminals = [
+            (metric, tags["traffic"], tags["request_model"])
+            for metric, _, tags in calls
+            if metric
+            in (
+                AccMetrics.SUCCESS_QPS_METRIC,
+                AccMetrics.CANCEL_QPS_METRIC,
+                AccMetrics.ERROR_QPS_METRIC,
+            )
+        ]
+        self.assertEqual(
+            terminals, [(AccMetrics.ERROR_QPS_METRIC, "unknown", "rejected")]
+        )
+        self.assertEqual(
+            sum(m == GaugeMetrics.RESPONSE_FIRST_PACKET_RT_METRIC for m, _, _ in calls),
+            1,
+        )
+        self.assertFalse(
+            any(m == GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC for m, _, _ in calls)
+        )
+
+    async def test_mint_bad_sampling_still_reports_valid_input(self):
+        with patch.dict("os.environ", RTP_MINT_SLO_METRICS_ENABLED="1"):
+            servicer = DashScInferenceServicer(backend_visitor=self._terminal_visitor())
+        req = self._valid_infer_request()
+        req.parameters["response_format"].string_param = "invalid"
+        calls = self._capture_kmonitor_calls()
+        frames = await _drain(
+            servicer.ModelStreamInfer(_areq_iter([req]), _FakeGrpcContext())
+        )
+        _assert_parameter_error_response(self, frames[0], "response_format")
+        expected = {
+            AccMetrics.QPS_METRIC: 1,
+            GaugeMetrics.INPUT_TOKEN_SIZE_METRIC: 1,
+            GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC: 0,
+            AccMetrics.ERROR_QPS_METRIC: 1,
+        }
+        for metric, expected_value in expected.items():
+            self.assertEqual(
+                [
+                    (v, tags["traffic"], tags["request_model"])
+                    for m, v, tags in calls
+                    if m == metric
+                ],
+                [(expected_value, "unknown", req.model_name)],
+            )
+        self.assertFalse(
+            any(
+                m in (AccMetrics.SUCCESS_QPS_METRIC, AccMetrics.CANCEL_QPS_METRIC)
+                for m, _, _ in calls
+            )
+        )
+
+    async def test_mint_cancel_before_token_after_token_and_after_terminal(self):
+        calls = self._capture_kmonitor_calls()
+        for finished, expected_terminal in (
+            (None, AccMetrics.CANCEL_QPS_METRIC),
+            (False, AccMetrics.CANCEL_QPS_METRIC),
+            (True, AccMetrics.SUCCESS_QPS_METRIC),
+        ):
+            with self.subTest(finished=finished):
+                calls.clear()
+                chunks = (
+                    []
+                    if finished is None
+                    else [
+                        GenerateOutputs(
+                            generate_outputs=[
+                                GenerateOutput(
+                                    output_ids=torch.tensor([7]), finished=finished
+                                )
+                            ]
+                        )
+                    ]
+                )
+                backend = _ControlledCancellationStream(chunks)
+                backend.release.set()
+                with patch.dict("os.environ", RTP_MINT_SLO_METRICS_ENABLED="1"):
+                    servicer = DashScInferenceServicer(
+                        backend_visitor=_FakeVisitor(backend)
+                    )
+                context = _FakeGrpcContext(
+                    (
+                        (
+                            "x-dashscope-inner-request-slo-context",
+                            '{"v":1,"traffic":"original","request_model":"cancel-test"}',
+                        ),
+                    )
+                )
+                with self.assertRaises(grpc.aio.AbortError):
+                    await _drain(
+                        servicer.ModelStreamInfer(
+                            _areq_iter([self._valid_infer_request()]), context
+                        )
+                    )
+                self.assertEqual(
+                    [
+                        (m, tags["traffic"], tags["request_model"])
+                        for m, _, tags in calls
+                        if m
+                        in (
+                            AccMetrics.QPS_METRIC,
+                            AccMetrics.SUCCESS_QPS_METRIC,
+                            AccMetrics.CANCEL_QPS_METRIC,
+                            AccMetrics.ERROR_QPS_METRIC,
+                        )
+                    ],
+                    [
+                        (AccMetrics.QPS_METRIC, "original", "cancel-test"),
+                        (expected_terminal, "original", "cancel-test"),
+                    ],
+                )
+                self.assertEqual(
+                    sum(
+                        m == GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC
+                        for m, _, _ in calls
+                    ),
+                    int(finished is not None),
+                )
+
+    async def test_mint_prefill_uses_first_real_phase_one_sample(self):
+        def chunk(ids, aux):
+            return GenerateOutputs(
+                generate_outputs=[
+                    GenerateOutput(
+                        output_ids=torch.tensor(ids, dtype=torch.int32),
+                        aux_info=aux,
+                        finished=True,
+                    )
+                ]
+            )
+
+        snapshot = MMRoutingSnapshot(
+            prompt_token_num=108, split_sizes=(), feature_hashes=()
+        )
+        empty = GenerateOutputs(
+            generate_outputs=[
+                GenerateOutput(
+                    output_ids=torch.tensor([], dtype=torch.int32), aux_info=None
+                )
+            ]
+        )
+        visitor = _MultiStreamVisitor(
+            [
+                _FakeAsyncStream(
+                    [
+                        snapshot,
+                        empty,
+                        chunk([10, 1], AuxInfo(input_len=100, reuse_len=40)),
+                    ]
+                ),
+                _FakeAsyncStream([chunk([20], AuxInfo(input_len=120, reuse_len=110))]),
+            ]
+        )
+        tok = _dsv4_tokenizer()
+        env_cfg = _GenerateEnvCfg()
+        with patch.dict(
+            "os.environ",
+            RTP_MINT_SLO_METRICS_ENABLED="1",
+            DASHSC_ENABLE_FAKE_FIRST_PACKET="1",
+        ):
+            servicer = DashScInferenceServicer(
+                backend_visitor=visitor,
+                tokenizer=tok,
+                generate_env_config=env_cfg,
+                think_runtime=build_think_runtime(tok, env_cfg, "deepseek_v4"),
+            )
+        req = self._valid_infer_request()
+        req.parameters["enable_thinking"].bool_param = True
+        req.parameters["ds_header_attributes"].string_param = json.dumps(
+            {
+                "x-dashscope-inner-enableestimatedusage": "true",
+                "x-dashscope-inner-support-frontend-estimatedusage": "true",
+            }
+        )
+        calls = self._capture_kmonitor_calls()
+        frames = await _drain(
+            servicer.ModelStreamInfer(
+                _areq_iter([req]), _FakeGrpcContext(((MINT_USAGE_METADATA, "1"),))
+            )
+        )
+        self.assertEqual(visitor.enqueue_called, 2)
+        self.assertTrue(
+            frames[0].infer_response.parameters["estimated_usage"].bool_param
+        )
+        self.assertEqual(frames[-1].infer_response.id, req.id + "-2")
+        marked = [
+            frame.infer_response
+            for frame in frames
+            if MINT_USAGE_PARAMETER in frame.infer_response.parameters
+        ]
+        self.assertEqual(marked, [frames[2].infer_response])
+        self.assertTrue(marked[0].parameters[MINT_USAGE_PARAMETER].bool_param)
+        self.assertEqual(marked[0].parameters["prompt_token_num"].int64_param, 100)
+        self.assertEqual(
+            marked[0].parameters["prompt_cached_token_num"].int64_param, 40
+        )
+        for metric, expected in (
+            (GaugeMetrics.INPUT_TOKEN_SIZE_METRIC, 1),
+            (GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH, 40),
+            (GaugeMetrics.PROMPT_CACHE_HIT_RATIO, 0.4),
+        ):
+            self.assertEqual(
+                [value for m, value, _ in calls if m == metric], [expected]
+            )
+
+    async def test_mint_fake_then_tpm_throttle_has_no_real_usage_or_ttft(self):
+        snapshot = MMRoutingSnapshot(
+            prompt_token_num=100, split_sizes=(), feature_hashes=()
+        )
+        with patch.dict(
+            "os.environ",
+            RTP_MINT_SLO_METRICS_ENABLED="1",
+            DASHSC_ENABLE_FAKE_FIRST_PACKET="1",
+        ):
+            servicer = DashScInferenceServicer(
+                backend_visitor=_FakeVisitor(_FakeAsyncStream([snapshot]))
+            )
+        req = self._valid_infer_request()
+        req.parameters["ds_header_attributes"].string_param = json.dumps(
+            {
+                "x-dashscope-inner-enableestimatedusage": "true",
+                "x-dashscope-inner-support-frontend-estimatedusage": "true",
+                "x-dashscope-inner-requestreadytime": "1",
+                "x-dashscope-inner-user-meta": {"enable_tpm_recheck_interval": 1},
+                "x-dashscope-inner-usage-callback": "http://callback.local/limits",
+                "x-ds-replicated": True,
+            }
+        )
+        calls = self._capture_kmonitor_calls()
+        with patch(
+            "rtp_llm.dash_sc.inference.servicer.recheck_tpm",
+            new=AsyncMock(
+                return_value=TpmRecheckResult(
+                    ok=False,
+                    callback_status_code=429,
+                    status_name="Throttling.ResourceExhausted",
+                    message="tpm exceeded",
+                )
+            ),
+        ):
+            frames = await _drain(
+                servicer.ModelStreamInfer(
+                    _areq_iter([req]), _FakeGrpcContext(((MINT_USAGE_METADATA, "1"),))
+                )
+            )
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(
+            frames[1].infer_response.parameters["status_code"].int64_param, 429
+        )
+        self.assertTrue(
+            all(
+                MINT_USAGE_PARAMETER not in frame.infer_response.parameters
+                for frame in frames
+            )
+        )
+        self.assertEqual(
+            [
+                (m, tags["traffic"])
+                for m, _, tags in calls
+                if m
+                in (
+                    AccMetrics.QPS_METRIC,
+                    AccMetrics.SUCCESS_QPS_METRIC,
+                    AccMetrics.ERROR_QPS_METRIC,
+                    AccMetrics.CANCEL_QPS_METRIC,
+                )
+            ],
+            [
+                (AccMetrics.QPS_METRIC, "replica"),
+                (AccMetrics.ERROR_QPS_METRIC, "replica"),
+            ],
+        )
+        self.assertEqual(
+            sum(m == GaugeMetrics.RESPONSE_FIRST_PACKET_RT_METRIC for m, _, _ in calls),
+            1,
+        )
+        self.assertFalse(
+            any(
+                m
+                in (
+                    GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH,
+                    GaugeMetrics.PROMPT_CACHE_HIT_RATIO,
+                    GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC,
+                )
+                for m, _, _ in calls
+            )
+        )
+
     async def test_missing_input_ids_error(self) -> None:
         servicer = DashScInferenceServicer(
             backend_visitor=_FakeVisitor(_FakeAsyncStream([]))
@@ -6449,6 +6763,162 @@ class _ControlledCancellationStream(_FakeAsyncStream):
     async def aclose(self):
         await super().aclose()
         self.closed.set()
+
+
+class MintSloGrpcTopologyTest(unittest.IsolatedAsyncioTestCase):
+    async def _serve(self, servicer):
+        server = grpc.aio.server()
+        predict_v2_pb2_grpc.add_GRPCInferenceServiceServicer_to_server(servicer, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        self.assertGreater(port, 0)
+        await server.start()
+        self.addAsyncCleanup(servicer.close)
+        self.addAsyncCleanup(server.stop, 0)
+        return port
+
+    async def _check_topology(self, proxy_enabled):
+        # Each stream yields one token then waits for its peer to reach the
+        # same point. Different input/cache lengths make swapped tags visible.
+        both_started = asyncio.Event()
+        started = 0
+
+        class Visitor:
+            async def enqueue(self, request):
+                async def stream():
+                    nonlocal started
+                    length = request.token_ids.numel()
+                    for finished in (False, True):
+                        yield GenerateOutputs(
+                            generate_outputs=[
+                                GenerateOutput(
+                                    output_ids=torch.tensor([42], dtype=torch.int32),
+                                    finished=finished,
+                                    aux_info=AuxInfo(input_len=100, reuse_len=length),
+                                )
+                            ]
+                        )
+                        if not finished:
+                            started += 1
+                            if started == 2:
+                                both_started.set()
+                            await both_started.wait()
+
+                return stream()
+
+        flag = "RTP_MINT_SLO_METRICS_ENABLED"
+        with patch.dict(os.environ, {flag: "0" if proxy_enabled else "1"}):
+            native = DashScInferenceServicer(backend_visitor=Visitor(), server_id="1")
+        port = await self._serve(native)
+        if proxy_enabled:
+            route = {
+                "type": "ip_port_list",
+                "address": f"127.0.0.1:{port - DASH_SC_GRPC_SERVER_PORT_OFFSET}",
+            }
+            with patch.dict(
+                os.environ, {flag: "1", SERVICE_ROUTE_ENV_KEY: json.dumps(route)}
+            ):
+                proxy = DashScProxyServicer(server_id="2")
+            await proxy.open()
+            port = await self._serve(proxy)
+
+        channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        self.addAsyncCleanup(channel.close)
+        stub = predict_v2_pb2_grpc.GRPCInferenceServiceStub(channel)
+        context = {"v": 1, "traffic": "original", "request_model": "mint.model-1"}
+
+        async def send(length, metadata):
+            req = predict_v2_pb2.ModelInferRequest(
+                id=f"req-{length}", model_name="alias"
+            )
+            _add_input_tensor(
+                req,
+                "input_ids",
+                "INT32",
+                [length],
+                struct.pack(f"<{length}i", *range(length)),
+            )
+            req.parameters["ds_header_attributes"].string_param = json.dumps(
+                {"x-dashscope-inner-request-slo-context": json.dumps(context)}
+            )
+            responses = [
+                frame
+                async for frame in stub.ModelStreamInfer(
+                    _areq_iter([req]), metadata=metadata, timeout=10
+                )
+            ]
+            self.assertGreaterEqual(len(responses), 2)
+            for frame in responses:
+                self.assertFalse(frame.error_message)
+                self.assertNotIn(MINT_USAGE_PARAMETER, frame.infer_response.parameters)
+
+        with patch.object(ReportWorker, "start"), patch.object(
+            HippoHelper, "is_hippo_env", return_value=False
+        ):
+            worker = ReportWorker()
+        backend = KMonitor()
+        backend.report_worker = worker
+        reporter = MetricReporter(backend)
+        reporter.init()
+        with patch.object(grpc_metrics, "kmonitor", wraps=reporter) as meter:
+            await asyncio.gather(send(2, ()), send(3, (("x-ds-replicated", "true"),)))
+        calls = [call.args for call in meter.report.call_args_list]
+        ingress_id = "2" if proxy_enabled else "1"
+        for traffic, length in (("original", 2), ("replica", 3)):
+            tagged = [(m, v) for m, v, t in calls if t.get("traffic") == traffic]
+            expected = {
+                AccMetrics.QPS_METRIC: 1,
+                AccMetrics.SUCCESS_QPS_METRIC: 1,
+                GaugeMetrics.INPUT_TOKEN_SIZE_METRIC: length,
+                GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC: 2,
+                GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH: length,
+                GaugeMetrics.PROMPT_CACHE_HIT_RATIO: length / 100,
+            }
+            for metric, expected_value in expected.items():
+                self.assertEqual(
+                    [v for m, v in tagged if m == metric], [expected_value], metric
+                )
+            for metric in (
+                GaugeMetrics.RESPONSE_FIRST_PACKET_RT_METRIC,
+                GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC,
+                GaugeMetrics.LANTENCY_METRIC,
+            ):
+                self.assertEqual(sum(m == metric for m, _ in tagged), 1, metric)
+            self.assertEqual(len(tagged), len(expected) + 3)
+        for metric, _, tags in calls:
+            if "traffic" in tags:
+                self.assertEqual(tags["request_model"], "mint.model-1")
+                self.assertEqual(tags["server_id"], ingress_id)
+            if metric in (
+                AccMetrics.ITER_QPS_METRIC,
+                GaugeMetrics.RESPONSE_ITER_RT_METRIC,
+                GaugeMetrics.RESPONSE_ITERATE_COUNT,
+            ):
+                self.assertEqual(
+                    set(tags), {"protocol", "rank_id", "server_id", "method"}
+                )
+        inner_arrivals = [
+            t for m, _, t in calls if m == AccMetrics.QPS_METRIC and "traffic" not in t
+        ]
+        self.assertEqual(len(inner_arrivals), 2 if proxy_enabled else 0)
+
+        # Apply the production traffic filter to the actual serialized events.
+        original = []
+        for event in worker.get_report_events():
+            name, _, value, *tags = event.body.decode().split()
+            if "traffic=original" in tags:
+                self.assertIn(f"server_id={ingress_id}", tags)
+                original.append((name, float(value)))
+        for metric in (AccMetrics.QPS_METRIC, AccMetrics.SUCCESS_QPS_METRIC):
+            self.assertEqual(
+                len([v for name, v in original if name == metric.value and v > 0]), 1
+            )
+        self.assertIn((GaugeMetrics.INPUT_TOKEN_SIZE_METRIC.value, 2), original)
+
+    async def test_direct_mint_ingress(self):
+        await self._check_topology(proxy_enabled=False)
+
+    async def test_proxy_to_native_mint_ingress(self):
+        await self._check_topology(proxy_enabled=True)
 
 
 class DashScInferenceCancellationRpcTest(unittest.IsolatedAsyncioTestCase):

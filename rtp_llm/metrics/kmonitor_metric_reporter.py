@@ -215,6 +215,7 @@ class GaugeMetrics(Enum):
     VIT_REMOTE_EMB_BUFFER_HOLD_COUNT_METRIC = (
         "py_rtp_vit_remote_embedding_cache_buffer_hold_count"
     )
+    RESPONSE_FIRST_PACKET_RT_METRIC = "py_rtp_response_first_packet_rt"
     RESPONSE_FIRST_TOKEN_RT_METRIC = "py_rtp_response_first_token_rt"
     RESPONSE_ITER_RT_METRIC = "py_rtp_response_iterate_rt"
     RESPONSE_ITERATE_COUNT = "py_rtp_response_iterate_count"
@@ -223,6 +224,8 @@ class GaugeMetrics(Enum):
     FT_ITERATE_COUNT_METRIC = "ft_iterate_count"
     INPUT_TOKEN_SIZE_METRIC = "ft_input_token_length"
     OUTPUT_TOKEN_SIZE_METRIC = "ft_output_token_length"
+    PROMPT_CACHED_TOKEN_LENGTH = "ft_prompt_cached_token_length"
+    PROMPT_CACHE_HIT_RATIO = "ft_prompt_cache_hit_ratio"
     PRE_PIPELINE_RT_METRIC = "ft_pre_pipeline_rt"
     POST_PIPELINE_RT_METRIC = "ft_post_pipeline_rt"
     NUM_BEAMS_METRIC = "ft_num_beams"

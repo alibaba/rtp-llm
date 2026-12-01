@@ -1013,8 +1013,42 @@ class GrpcMetricsTest(TestCase):
         self.assertNotIn(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC, metrics)
         self.assertNotIn(GaugeMetrics.TOOL_CALL_LOOP_CHECK_RT_METRIC, metrics)
 
+    def test_mint_cache_observations_require_valid_pair(self) -> None:
+        for usage, cached, ratios in (
+            (None, [], []),
+            ((0, 0), [0], []),
+            ((100, 0), [0], [0.0]),
+            ((100, 40), [40], [0.4]),
+            ((1, -1), [], []),
+            ((1, 2), [], []),
+        ):
+            with self.subTest(usage=usage):
+                self.calls.clear()
+                record = _make_record(
+                    mint_slo_tags={"traffic": "unknown", "request_model": "x"},
+                    mint_prefill_usage=usage,
+                )
+                grpc_metrics.report_frontend_rpc_done(
+                    record, rank_id=self.rank_id, server_id=self.server_id, status="OK"
+                )
+                self.assertEqual(
+                    [
+                        v
+                        for _, v, _ in self._for(
+                            GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH
+                        )
+                    ],
+                    cached,
+                )
+                self.assertEqual(
+                    [v for _, v, _ in self._for(GaugeMetrics.PROMPT_CACHE_HIT_RATIO)],
+                    ratios,
+                )
+
     def test_done_tool_call_loop_family(self) -> None:
-        rec = _make_record()
+        rec = _make_record(
+            mint_slo_tags={"traffic": "original", "request_model": "model"}
+        )
         # Monitor verdict is computed before report_frontend_rpc_done; here we stub it to
         # the "loop hit" shape and assert the metric projection.
         rec._repetition_monitor = SimpleNamespace(
@@ -1032,10 +1066,15 @@ class GrpcMetricsTest(TestCase):
         self.assertEqual(metrics.count(AccMetrics.TOOL_CALL_LOOP_QPS_METRIC), 1)
         self.assertEqual(metrics.count(GaugeMetrics.TOOL_CALL_LOOP_CHECK_RT_METRIC), 1)
         loop = self._for(AccMetrics.TOOL_CALL_LOOP_QPS_METRIC)[0]
-        self.assertEqual(loop[2]["action"], "metric")
+        self.assertEqual(loop[2], {**self.tags, "action": "metric"})
+        self.assertEqual(
+            self._for(GaugeMetrics.TOOL_CALL_LOOP_CHECK_RT_METRIC)[0][2], self.tags
+        )
 
     def test_done_output_repetition_family(self) -> None:
-        rec = _make_record()
+        rec = _make_record(
+            mint_slo_tags={"traffic": "replica", "request_model": "model"}
+        )
         rec._repetition_monitor = SimpleNamespace(
             output_repetition_check_ms=2.5,
             output_repetition_result=OutputRepetitionResult(
@@ -1063,8 +1102,12 @@ class GrpcMetricsTest(TestCase):
             metrics.count(GaugeMetrics.OUTPUT_REPETITION_CHECK_RT_METRIC), 1
         )
         output = self._for(AccMetrics.OUTPUT_REPETITION_QPS_METRIC)[0]
-        self.assertEqual(output[2]["kind"], "same_token_run")
-        self.assertEqual(output[2]["action"], "metric")
+        self.assertEqual(
+            output[2], {**self.tags, "kind": "same_token_run", "action": "metric"}
+        )
+        self.assertEqual(
+            self._for(GaugeMetrics.OUTPUT_REPETITION_CHECK_RT_METRIC)[0][2], self.tags
+        )
         self.assertEqual(
             self._for(GaugeMetrics.OUTPUT_REPETITION_DUPLICATE_TOKENS_METRIC)[0][1],
             9,

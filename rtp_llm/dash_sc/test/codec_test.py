@@ -1699,6 +1699,65 @@ class DashScGrpcRequestTest(TestCase):
         self.assertEqual(sp.top_k, 10)
         self.assertTrue(op.return_input_ids)
 
+    def test_input_count_requires_consistent_descriptor(self):
+        for dtype, shape, raw, expected in (
+            ("INT32", [1, 2], bytes(8), 2),
+            ("INT64", [2], bytes(16), 2),
+            ("INT32", [1, 0], b"", 0),
+            ("INT64", [1], bytes(4), None),
+            ("INT64", [], bytes(8), None),
+            ("INT32", [-1, -2], bytes(8), None),
+            ("INT32", [2], bytes(4), None),
+            ("FP32", [2], bytes(8), None),
+            ("INT32", [2], None, None),
+        ):
+            with self.subTest(dtype=dtype, shape=shape, raw=raw):
+                request = predict_v2_pb2.ModelInferRequest()
+                request.inputs.add(name="input_ids", datatype=dtype, shape=shape)
+                if raw is not None:
+                    request.raw_input_contents.append(raw)
+                self.assertEqual(codec.input_token_count(request), expected)
+
+    def test_outer_attributes_preserve_duplicate_headers_for_slo(self) -> None:
+        req = predict_v2_pb2.ModelInferRequest()
+        _add_tensor(req, "input_ids", "INT32", [1], struct.pack("<i", 5))
+        req.parameters["ds_header_attributes"].string_param = (
+            '{"x-ds-replicated":true,"x-ds-replicated":false,'
+            '"X-ds-replicated":false,"parameters":{"debug":true}}'
+        )
+        pairs = []
+        raw = codec.parse_raw_ds_header_attributes(req, header_pairs=pairs)
+        self.assertEqual(
+            pairs,
+            [
+                ("x-ds-replicated", True),
+                ("x-ds-replicated", False),
+                ("X-ds-replicated", False),
+                ("parameters", {"debug": True}),
+            ],
+        )
+        attrs = codec.normalize_ds_header_attributes(raw)
+        self.assertIs(attrs["x-ds-replicated"], False)
+        with patch.object(
+            codec, "parse_ds_header_attributes", side_effect=AssertionError
+        ):
+            ids, _, controls = parse_dash_sc_grpc_request(req, ds_attrs=attrs)
+        self.assertEqual(ids.values, [5])
+        self.assertTrue(controls.debug)
+
+    def test_bad_outer_attributes_leave_inference_and_slo_pairs_intact(self) -> None:
+        req = predict_v2_pb2.ModelInferRequest()
+        _add_tensor(req, "input_ids", "INT32", [1], struct.pack("<i", 5))
+        for value in ('{"oops"', '[{"x-ds-replicated":true}]', "42", "null"):
+            with self.subTest(value=value):
+                req.parameters["ds_header_attributes"].string_param = value
+                pairs = []
+                raw = codec.parse_raw_ds_header_attributes(req, header_pairs=pairs)
+                self.assertEqual(raw, {})
+                self.assertEqual(pairs, [])
+                ids, _, _ = parse_dash_sc_grpc_request(req, ds_attrs=raw)
+                self.assertEqual(ids.values, [5])
+
     def test_parse_dash_sc_grpc_request_no_input_ids(self) -> None:
         req = predict_v2_pb2.ModelInferRequest()
         ids, sp, op = parse_dash_sc_grpc_request(req)

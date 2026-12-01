@@ -6,3 +6,9 @@ py_test(
         "//rtp_llm/metrics:metrics",
     ],
 )
+
+py_test(
+    name = "mint_slo_context_test",
+    srcs = ["mint_slo_context_test.py"],
+    deps = ["//rtp_llm/metrics:metrics"],
+)

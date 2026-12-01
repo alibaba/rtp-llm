@@ -50,6 +50,12 @@ def _metric_tags(rank_id: Optional[int], server_id: Optional[int]) -> dict[str, 
     }
 
 
+def _request_tags(record: GrpcAccessRecord, tags: dict[str, str]) -> dict[str, str]:
+    if record.mint_slo_tags is None:
+        return tags
+    return {**tags, **record.mint_slo_tags}
+
+
 def _priority_tag(record: GrpcAccessRecord) -> str:
     """The kmonitor ``priority`` tag value for this RPC.
 
@@ -81,7 +87,7 @@ def report_arrival_priority(
     if record.priority_arrival_reported:
         return
     record.priority_arrival_reported = True
-    tags = _metric_tags(rank_id, server_id)
+    tags = _request_tags(record, _metric_tags(rank_id, server_id))
     kmonitor.report(
         AccMetrics.QPS_METRIC, 1, {**tags, "priority": _priority_tag(record)}
     )
@@ -104,9 +110,18 @@ def report_chunk(
     tags = _metric_tags(rank_id, server_id)
     if now is None:
         now = time.time()
+    if is_first and record.mint_slo_tags is not None:
+        kmonitor.report(
+            GaugeMetrics.RESPONSE_FIRST_PACKET_RT_METRIC,
+            (now - record.start_ts) * 1000.0,
+            _request_tags(record, tags),
+        )
     if is_first_token:
-        ttft_ms = (now - record.start_ts) * 1000.0
-        kmonitor.report(GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC, ttft_ms, tags)
+        kmonitor.report(
+            GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC,
+            (now - record.start_ts) * 1000.0,
+            _request_tags(record, tags),
+        )
     if not is_first:
         last = record.last_chunk_ts or record.first_resp_ts or record.start_ts
         iter_rt_ms = (now - last) * 1000.0
@@ -131,9 +146,10 @@ def _report_rpc_done_common(
     # Fallback for RPCs that never reached the first frame parse (frame-less /
     # parse error) — no-op when the servicer already reported the true value.
     report_arrival_priority(record, rank_id=rank_id, server_id=server_id)
-    priority_tags = {**tags, "priority": _priority_tag(record)}
+    request_tags = _request_tags(record, tags)
+    priority_tags = {**request_tags, "priority": _priority_tag(record)}
     total_ms = (time.time() - record.start_ts) * 1000.0
-    kmonitor.report(GaugeMetrics.LANTENCY_METRIC, total_ms, tags)
+    kmonitor.report(GaugeMetrics.LANTENCY_METRIC, total_ms, request_tags)
     kmonitor.report(GaugeMetrics.RESPONSE_ITERATE_COUNT, record.resp_count, tags)
     if status == "OK":
         kmonitor.report(AccMetrics.SUCCESS_QPS_METRIC, 1, priority_tags)
@@ -148,6 +164,21 @@ def _report_rpc_done_common(
         )
 
 
+def _report_token_usage(record: GrpcAccessRecord, tags: dict[str, str]) -> None:
+    tags = _request_tags(record, tags)
+    if record.input_len is not None:
+        kmonitor.report(GaugeMetrics.INPUT_TOKEN_SIZE_METRIC, record.input_len, tags)
+    kmonitor.report(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC, record.output_len, tags)
+    if record.mint_slo_tags is not None and record.mint_prefill_usage is not None:
+        prompt, cached = record.mint_prefill_usage
+        if 0 <= cached <= prompt:
+            kmonitor.report(GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH, cached, tags)
+            if prompt > 0:
+                kmonitor.report(
+                    GaugeMetrics.PROMPT_CACHE_HIT_RATIO, cached / prompt, tags
+                )
+
+
 def _report_frontend_structured_metrics(
     record: GrpcAccessRecord,
     *,
@@ -155,9 +186,7 @@ def _report_frontend_structured_metrics(
     server_id: Optional[int],
 ) -> None:
     tags = _metric_tags(rank_id, server_id)
-    if record.input_len is not None:
-        kmonitor.report(GaugeMetrics.INPUT_TOKEN_SIZE_METRIC, record.input_len, tags)
-    kmonitor.report(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC, record.output_len, tags)
+    _report_token_usage(record, tags)
     monitor = record.repetition_monitor
     if monitor.output_repetition_check_ms > 0:
         kmonitor.report(
@@ -240,5 +269,7 @@ def report_forwarder_rpc_done(
     server_id: Optional[int],
     status: str,
 ) -> None:
-    """Forwarder tail metrics: common RPC counters only, no token payload metrics."""
+    """Report forwarded token usage when this proxy owns the Mint ingress."""
     _report_rpc_done_common(record, rank_id=rank_id, server_id=server_id, status=status)
+    if record.mint_slo_tags is not None:
+        _report_token_usage(record, _metric_tags(rank_id, server_id))

@@ -14,6 +14,8 @@ import logging
 
 from rtp_llm.dash_sc.proxy.servicer import DashScProxyServicer
 from rtp_llm.dash_sc.server import DashScGrpcServer
+from rtp_llm.metrics import kmonitor
+from rtp_llm.metrics.mint_slo_context import mint_slo_metrics_enabled
 from rtp_llm.telemetry import init_telemetry, shutdown_telemetry
 
 
@@ -62,6 +64,8 @@ def main() -> None:
 
     _init_trace_telemetry()
     try:
+        if mint_slo_metrics_enabled():
+            kmonitor.init()
         asyncio.run(_run())
     finally:
         _shutdown_trace_telemetry()

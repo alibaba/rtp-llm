@@ -71,6 +71,12 @@ JSON 结构（逻辑上）包含：
 
 主程序解析后写入 `DashScGrpcConfig`（C++/pybind 与 Python 侧一致）。**不要**把 Model RPC 专用的 `max_server_pollers` 当成 DashSc 服务端线程数；二者用途不同。
 
+## Mint SLO 指标
+
+在直接接收 Mint 流量的 gRPC 进程设置 `RTP_MINT_SLO_METRICS_ENABLED=1`，重启后生效，默认关闭。Mint 直连原生推理时在原生进程启用。经过 DashSc 代理时仅在外层代理启用，先升级下游原生进程以支持首轮缓存用量透传。旧下游仍可提供请求计数、时延和 token 长度。混接 Mint 直连和转发流量的原生部署应先拆分入口。
+
+正式 SLO 查询使用 `protocol=grpc` 和 `traffic=original`。每个收到首帧的 RPC 计一次到达与一个终态。首包时延包含预估用量帧和错误帧，首 token 时延从 RPC 进入计到第一次发出正 token 增量。缓存命中率使用同一次实际 prefill 的 `cached/prompt`，缺少实测用量时跳过该样本。
+
 ## 使用自带 Python 客户端访问
 
 客户端模块：`rtp_llm.dash_sc.client`。需本地 tokenizer 与 checkpoint 路径与 Frontend 一致（`TokenizerFactory`）。

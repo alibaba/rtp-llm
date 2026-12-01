@@ -24,11 +24,24 @@ from rtp_llm.dash_sc.codec import (
     DASH_ERROR_BAD_REQUEST,
     DASH_ERROR_CAPACITY,
     build_dash_error_response,
+    input_token_count,
+    normalize_ds_header_attributes,
     parse_max_new_tokens_for_proxy,
+    parse_raw_ds_header_attributes,
 )
-from rtp_llm.dash_sc.grpc_metrics import report_chunk, report_forwarder_rpc_done
+from rtp_llm.dash_sc.grpc_metrics import (
+    report_arrival_priority,
+    report_chunk,
+    report_forwarder_rpc_done,
+)
 from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
 from rtp_llm.dash_sc.proxy.service_route import create_service_discovery_from_env
+from rtp_llm.metrics.mint_slo_context import (
+    MINT_USAGE_METADATA,
+    MINT_USAGE_PARAMETER,
+    mint_slo_metrics_enabled,
+    parse_mint_slo_context,
+)
 from rtp_llm.server.server_args.grpc_group_args import (
     DEFAULT_DASH_SC_GRPC_MAX_MESSAGE_BYTES,
 )
@@ -73,8 +86,33 @@ def _is_stream_done(resp: predict_v2_pb2.ModelStreamInferResponse) -> bool:
     return False
 
 
-def _invalid_max_new_tokens_message(request) -> str | None:
-    max_new_tokens, from_completion_alias = parse_max_new_tokens_for_proxy(request)
+def _consume_prefill_usage(record: GrpcAccessRecord, params) -> None:
+    marker = params.get(MINT_USAGE_PARAMETER)
+    if marker is None:
+        return
+    measured = marker.HasField("bool_param") and marker.bool_param
+    del params[MINT_USAGE_PARAMETER]
+    if (
+        not measured
+        or record.mint_slo_tags is None
+        or record.mint_prefill_usage is not None
+    ):
+        return
+    prompt = params.get("prompt_token_num")
+    cached = params.get("prompt_cached_token_num")
+    if (
+        prompt is not None
+        and prompt.HasField("int64_param")
+        and cached is not None
+        and cached.HasField("int64_param")
+    ):
+        record.mint_prefill_usage = (prompt.int64_param, cached.int64_param)
+
+
+def _invalid_max_new_tokens_message(request, ds_attrs=None) -> str | None:
+    max_new_tokens, from_completion_alias = parse_max_new_tokens_for_proxy(
+        request, ds_attrs
+    )
     if max_new_tokens > 0:
         return None
     param_name = "max_completion_tokens" if from_completion_alias else "max_new_tokens"
@@ -100,7 +138,9 @@ def _merge_trace_metadata(upstream_metadata, trace_metadata):
             key, value = entry
         except Exception:
             continue
-        if str(key).lower() not in replaced_keys:
+        # Usage negotiation belongs to this hop, even if the caller sent a value.
+        lower_key = str(key).lower()
+        if lower_key not in replaced_keys and lower_key != MINT_USAGE_METADATA:
             merged.append((key, value))
     merged.extend(trace_metadata)
     return tuple(merged)
@@ -210,6 +250,7 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         # intentionally NOT wired in: it lives only on the frontend inference
         # path; the transparent proxy keeps a forward summary without loop
         # detection.
+        self._mint_slo_enabled = mint_slo_metrics_enabled()
         self._rank_id = rank_id
         self._server_id = to_optional_int(server_id)
         logging.info("[DashScGrpc] DashScProxyServicer configured")
@@ -228,6 +269,7 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
 
     def _record_and_report_chunk(self, record: GrpcAccessRecord, resp) -> None:
         """Capture the frame and fan out per-chunk metrics (records, no log)."""
+        _consume_prefill_usage(record, resp.infer_response.parameters)
         is_first, is_first_token, now = record.record_response_chunk(resp)
         if _is_stream_done(resp):
             record.mark_terminal(now=now)
@@ -294,18 +336,32 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 record.mark_request_done("eof")
                 return
             record.req_count = 1
+            header_pairs = [] if self._mint_slo_enabled else None
+            raw_ds_attrs = parse_raw_ds_header_attributes(
+                first_request, header_pairs=header_pairs
+            )
+            ds_attrs = normalize_ds_header_attributes(raw_ds_attrs)
+            if header_pairs is not None:
+                record.mint_slo_tags = parse_mint_slo_context(
+                    header_pairs, invocation_metadata, first_request.model_name
+                )
+                report_arrival_priority(
+                    record, rank_id=self._rank_id, server_id=self._server_id
+                )
+                record.input_len = input_token_count(first_request)
             _ensure_span(extract_body_trace_headers(first_request))
             external_request_id = extract_span_external_request_id(
-                invocation_metadata, first_request
+                invocation_metadata, first_request, ds_attrs=ds_attrs
             )
-            record.record_request_frame(first_request)
+            record.record_request_frame(first_request, raw_ds_attrs=raw_ds_attrs)
             if server_state is not None:
                 server_state.set_attribute(
                     trace_attrs.RTP_LLM_EXTERNAL_REQUEST_ID,
                     external_request_id,
                 )
 
-            invalid_message = _invalid_max_new_tokens_message(first_request)
+            invalid_message = _invalid_max_new_tokens_message(first_request, ds_attrs)
+            del raw_ds_attrs, header_pairs, ds_attrs
             if invalid_message is not None:
                 record.mark_request_done("eof")
                 logging.warning(
@@ -408,6 +464,8 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             downstream_metadata = _merge_trace_metadata(
                 invocation_metadata, trace_metadata
             )
+            if self._mint_slo_enabled:
+                downstream_metadata += ((MINT_USAGE_METADATA, "1"),)
             strip_body_carrier = bool(trace_metadata)
             async for resp in self._forward(
                 stub,
@@ -497,7 +555,9 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     if first_response:
                         milestone("dash_sc.proxy.first_downstream_response_received")
                         first_response = False
-                    access_record.capture_backend_response_chunk(resp)
+                    access_record.capture_backend_response_chunk(
+                        resp, capture_error=not self._mint_slo_enabled
+                    )
                     yield resp
             except BaseException as e:
                 access_record.mark_backend_error(e)
@@ -668,10 +728,9 @@ class DashScProxyServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                 yield remaining
                 if _is_stream_done(remaining):
                     return
-        except GeneratorExit:
-            # Consumer called ``aclose()`` on the outer RPC generator —
-            # yielding is forbidden after GeneratorExit. The buffered frame
-            # is lost; there is no wire to flush to.
+        except (GeneratorExit, asyncio.CancelledError):
+            # grpc.aio cancels the handler when its peer disappears. Retrying
+            # this yield would count/send a frame after cancellation.
             if buffered is not None:
                 _set_stage("dropped_buffered_on_exception")
             raise

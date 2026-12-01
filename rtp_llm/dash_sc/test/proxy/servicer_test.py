@@ -29,11 +29,33 @@ from rtp_llm.dash_sc.proxy.service_route_config import (
     parse_service_route_config,
 )
 from rtp_llm.dash_sc.proxy.servicer import DashScProxyServicer, _merge_trace_metadata
+from rtp_llm.metrics import AccMetrics, GaugeMetrics
+from rtp_llm.metrics.mint_slo_context import MINT_USAGE_METADATA, MINT_USAGE_PARAMETER
 from rtp_llm.telemetry import tracing
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
 
 
 class StandaloneProxyTelemetryLifecycleTest(unittest.TestCase):
+    def test_mint_metrics_registered_before_serving_when_enabled(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), patch.dict(
+                os.environ, {"RTP_MINT_SLO_METRICS_ENABLED": str(int(enabled))}
+            ), patch.object(sys, "argv", ["dash-sc-proxy"]), patch.object(
+                proxy_main.kmonitor, "init"
+            ) as init_metrics, patch.object(
+                proxy_main, "_init_trace_telemetry"
+            ), patch.object(
+                proxy_main, "_shutdown_trace_telemetry"
+            ):
+
+                def start(coroutine):
+                    coroutine.close()
+                    self.assertEqual(init_metrics.call_count, int(enabled))
+
+                with patch.object(proxy_main.asyncio, "run", side_effect=start) as run:
+                    proxy_main.main()
+                    run.assert_called_once()
+
     def test_main_initializes_and_shutdowns_telemetry(self) -> None:
         def close_coroutine(coroutine):
             coroutine.close()
@@ -103,6 +125,23 @@ def _dash_error_payload(resp) -> tuple[int, dict]:
         infer.parameters["error_no"].int64_param,
         json.loads(infer.parameters["error_msg"].string_param),
     )
+
+
+def _make_token_frame(count, *, usage=None, marked=False, finished=False):
+    resp = (
+        _make_finished_response()
+        if finished
+        else predict_v2_pb2.ModelStreamInferResponse()
+    )
+    infer = resp.infer_response
+    infer.outputs.add(name="generated_ids", datatype="INT32", shape=[1, count])
+    infer.raw_output_contents.append(bytes(4 * max(count, 1)))
+    if usage is not None:
+        infer.parameters["prompt_token_num"].int64_param = usage[0]
+        infer.parameters["prompt_cached_token_num"].int64_param = usage[1]
+    if marked:
+        infer.parameters[MINT_USAGE_PARAMETER].bool_param = True
+    return resp
 
 
 class _AsyncIter:
@@ -845,6 +884,130 @@ class AccessLogDiagInjectionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self._record_of(ctx).buffered_stage, "dropped_buffered_on_exception"
         )
+
+
+class MintProxyMetricsTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        with patch.dict(os.environ, {"RTP_MINT_SLO_METRICS_ENABLED": "1"}):
+            self.servicer = _make_servicer(["127.0.0.1:1"])
+        self.addAsyncCleanup(self.servicer.close)
+        self.stub = MagicMock()
+        _install_mock_stub(self.servicer, self.stub)
+        self.addCleanup(_stop_mock_stub, self.servicer)
+        self.servicer._channel_pool.get = AsyncMock(return_value=_FakeChannel())
+        reporter = patch("rtp_llm.dash_sc.grpc_metrics.kmonitor.report")
+        self.report = reporter.start()
+        self.addCleanup(reporter.stop)
+        self.ctx = MagicMock()
+        self.ctx.code.return_value = grpc.StatusCode.OK
+        self.ctx.invocation_metadata.return_value = (
+            ("x-ds-replicated", "true"),
+            ("x-ds-replicated", "false"),
+            (MINT_USAGE_METADATA, "client-supplied"),
+        )
+        self.ctx.abort = AsyncMock()
+
+    def samples(self, metric):
+        return [
+            call.args[1]
+            for call in self.report.call_args_list
+            if call.args[0] == metric and call.args[2].get("traffic") == "replica"
+        ]
+
+    async def test_old_and_negotiated_usage(self):
+        for negotiated in (False, True):
+            with self.subTest(negotiated=negotiated):
+                self.report.reset_mock()
+                self.stub.ModelStreamInfer.return_value = _AsyncIter(
+                    [
+                        _make_token_frame(0, usage=(100, 0)),
+                        _make_token_frame(2, usage=(100, 40), marked=negotiated),
+                        _make_token_frame(1, usage=(102, 50), finished=True),
+                    ]
+                )
+                out = await _drain(
+                    self.servicer.ModelStreamInfer(
+                        _request_gen(_make_request()), self.ctx
+                    )
+                )
+                self.assertTrue(
+                    all(
+                        MINT_USAGE_PARAMETER not in frame.infer_response.parameters
+                        for frame in out
+                    )
+                )
+                md = self.stub.ModelStreamInfer.call_args.kwargs["metadata"]
+                self.assertEqual([v for k, v in md if k == MINT_USAGE_METADATA], ["1"])
+                self.assertEqual(self.samples(AccMetrics.QPS_METRIC), [1])
+                self.assertEqual(self.samples(AccMetrics.SUCCESS_QPS_METRIC), [1])
+                self.assertEqual(
+                    self.samples(GaugeMetrics.INPUT_TOKEN_SIZE_METRIC), [2]
+                )
+                self.assertEqual(
+                    self.samples(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC), [3]
+                )
+                self.assertEqual(
+                    len(self.samples(GaugeMetrics.RESPONSE_FIRST_PACKET_RT_METRIC)), 1
+                )
+                self.assertEqual(
+                    len(self.samples(GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC)), 1
+                )
+                self.assertEqual(
+                    self.samples(GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH),
+                    [40] if negotiated else [],
+                )
+                self.assertEqual(
+                    self.samples(GaugeMetrics.PROMPT_CACHE_HIT_RATIO),
+                    [0.4] if negotiated else [],
+                )
+
+    async def test_before_first_frame_and_local_errors(self):
+        self.assertEqual(
+            await _drain(self.servicer.ModelStreamInfer(_request_gen(), self.ctx)), []
+        )
+        self.assertFalse(
+            any("traffic" in call.args[2] for call in self.report.call_args_list)
+        )
+        for invalid in (True, False):
+            with self.subTest(invalid_parameter=invalid):
+                self.report.reset_mock()
+                request = _make_request()
+                if invalid:
+                    request.parameters["max_completion_tokens"].int64_param = -1
+                self.servicer._discovery.resolve = MagicMock(return_value=None)
+                stream = self.servicer.ModelStreamInfer(_request_gen(request), self.ctx)
+                response = await stream.__anext__()
+                self.assertEqual(
+                    _dash_error_payload(response)[1]["status_code"],
+                    400 if invalid else 503,
+                )
+                self.assertEqual(self.samples(AccMetrics.QPS_METRIC), [1])
+                # Closing after a terminal frame preserves its outcome.
+                await stream.aclose()
+                self.assertEqual(self.samples(AccMetrics.QPS_METRIC), [1])
+                self.assertEqual(self.samples(AccMetrics.ERROR_QPS_METRIC), [1])
+                self.assertEqual(self.samples(AccMetrics.CANCEL_QPS_METRIC), [])
+                self.assertEqual(
+                    self.samples(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC), [0]
+                )
+                self.assertEqual(
+                    self.samples(GaugeMetrics.RESPONSE_FIRST_TOKEN_RT_METRIC), []
+                )
+
+    async def test_peer_closes_after_first_token(self):
+        self.stub.ModelStreamInfer.return_value = _AsyncIter(
+            [
+                _make_token_frame(1, usage=(100, 0), marked=True),
+                _make_token_frame(2, finished=True),
+            ]
+        )
+        stream = self.servicer.ModelStreamInfer(_request_gen(_make_request()), self.ctx)
+        await stream.__anext__()
+        await stream.aclose()
+        self.assertEqual(self.samples(AccMetrics.CANCEL_QPS_METRIC), [1])
+        self.assertEqual(self.samples(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC), [1])
+        self.assertEqual(self.samples(GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH), [0])
+        self.assertEqual(self.samples(GaugeMetrics.PROMPT_CACHE_HIT_RATIO), [0.0])
 
 
 class MetadataPropagationTest(unittest.IsolatedAsyncioTestCase):
@@ -1788,6 +1951,7 @@ class StreamCloseTimingTest(unittest.IsolatedAsyncioTestCase):
 
 class ProxyCancellationRpcTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self.buffered_response = None
         self.backend_entered = asyncio.Event()
         self.backend_closed = asyncio.Event()
         self.release_backend = asyncio.Event()
@@ -1798,6 +1962,8 @@ class ProxyCancellationRpcTest(unittest.IsolatedAsyncioTestCase):
             try:
                 async for request in request_iterator:
                     self.backend_entered.set()
+                    if self.buffered_response is not None:
+                        yield self.buffered_response
                     await self.release_backend.wait()
                     yield _make_finished_response()
                     return
@@ -1869,6 +2035,34 @@ class ProxyCancellationRpcTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.backend_closed.wait(), timeout=5)
         await asyncio.wait_for(self.access_logged.wait(), timeout=5)
         self.assertEqual(self.access_records, [("CANCELLED", "CancelledError")])
+
+    async def test_mint_peer_cancels_after_prefetch(self):
+        self.servicer._mint_slo_enabled = True
+        self.buffered_response = _make_token_frame(2, usage=(100, 40), marked=True)
+        buffered = asyncio.Event()
+        original_capture = GrpcAccessRecord.capture_backend_response_chunk
+
+        def capture(record, response, **kwargs):
+            original_capture(record, response, **kwargs)
+            buffered.set()
+
+        with patch.object(
+            GrpcAccessRecord, "capture_backend_response_chunk", capture
+        ), patch("rtp_llm.dash_sc.grpc_metrics.kmonitor.report") as report:
+            call = await self._start_call()
+            await asyncio.wait_for(buffered.wait(), timeout=5)
+            self.assertTrue(call.cancel())
+            await asyncio.wait_for(self.access_logged.wait(), timeout=5)
+            await asyncio.wait_for(self.backend_closed.wait(), timeout=5)
+
+        samples = {}
+        for metric, value, tags in (call.args for call in report.call_args_list):
+            if "traffic" in tags:
+                samples.setdefault(metric, []).append(value)
+        self.assertEqual(samples[AccMetrics.CANCEL_QPS_METRIC], [1])
+        self.assertEqual(samples[GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC], [0])
+        self.assertNotIn(GaugeMetrics.RESPONSE_FIRST_PACKET_RT_METRIC, samples)
+        self.assertNotIn(GaugeMetrics.PROMPT_CACHED_TOKEN_LENGTH, samples)
 
     async def test_normal_completion_still_returns_ok(self):
         call = await self._start_call()

@@ -34,6 +34,7 @@ from rtp_llm.dash_sc.structural_tag import (
     structural_tag_from_response_format,
     validate_structural_tag_shape,
 )
+from rtp_llm.metrics.mint_slo_context import MINT_USAGE_PARAMETER
 from rtp_llm.server.request_headers import (
     extract_request_headers,
     extract_workspace_region,
@@ -47,6 +48,7 @@ from rtp_llm.utils.base_model_datatypes import (
 
 if TYPE_CHECKING:
     from rtp_llm.config.generate_config import GenerateConfig
+    from rtp_llm.utils.base_model_datatypes import AuxInfo
 
 _INT32_MIN = -2_147_483_648
 _DEFAULT_MAX_NEW_TOKENS = 32000
@@ -247,6 +249,27 @@ def _find_input_raw(request, tensor_name: str):
             return inp, None
         return inp, request.raw_input_contents[i]
     return None, None
+
+
+def input_token_count(request: predict_v2_pb2.ModelInferRequest) -> int | None:
+    """Count wire tokens without unpacking them when inference has no parsed IDs."""
+    tensor, raw = _find_input_raw(request, "input_ids")
+    if tensor is None or raw is None or not tensor.shape:
+        return None
+    width = {"INT32": 4, "INT64": 8}.get(tensor.datatype)
+    if width is None:
+        return None
+    count, remainder = divmod(len(raw), width)
+    if remainder or any(dim < 0 for dim in tensor.shape):
+        return None
+    if 0 in tensor.shape:
+        return 0 if count == 0 else None
+    elements = 1
+    for dim in tensor.shape:
+        elements *= dim
+        if elements > count:
+            return None
+    return count if elements == count else None
 
 
 def _parse_int_tensor_flat(inp, raw: bytes | None) -> list[int] | None:
@@ -521,14 +544,15 @@ def _parse_strict_int_control(
     return None, False
 
 
-def parse_ds_header_attributes(
+def parse_raw_ds_header_attributes(
     request: predict_v2_pb2.ModelInferRequest,
+    *,
+    header_pairs: list[tuple[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Parse ``ds_header_attributes`` into a lower-case-key dict.
+    """Decode the outer object once, preserving spelling for the access log.
 
-    The value is a JSON string produced by dashscope-serving. Returning an empty
-    dict on malformed input preserves inference while keeping the parser
-    defensive against partial or legacy requests.
+    SLO consumers can request the original top-level pairs so conflicting or
+    repeated headers survive ordinary dictionary key resolution.
     """
     if "ds_header_attributes" not in request.parameters:
         return {}
@@ -536,12 +560,28 @@ def parse_ds_header_attributes(
     if not p.HasField("string_param") or not p.string_param:
         return {}
     try:
-        attrs = json.loads(p.string_param)
+        if header_pairs is None:
+            attrs = json.loads(p.string_param)
+        else:
+            last_pairs: list[tuple[str, Any]] = []
+
+            def remember_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                nonlocal last_pairs
+                last_pairs = pairs
+                return dict(pairs)
+
+            # json's hook builds objects from the inside out. For an object
+            # root, the last invocation contains exactly the top-level pairs.
+            attrs = json.loads(p.string_param, object_pairs_hook=remember_pairs)
+            if isinstance(attrs, dict):
+                header_pairs.extend(last_pairs)
     except Exception as e:
         logging.warning("failed to parse ds_header_attributes: %s", e)
         return {}
-    if not isinstance(attrs, dict):
-        return {}
+    return attrs if isinstance(attrs, dict) else {}
+
+
+def normalize_ds_header_attributes(attrs: dict[str, Any]) -> dict[str, Any]:
     normalized = {str(k).lower(): v for k, v in attrs.items()}
     # Case folding can overwrite an explicitly lowercase estimated-usage key.
     for name in _ESTIMATED_USAGE_HEADERS:
@@ -550,6 +590,12 @@ def parse_ds_header_attributes(
     # Empty aliases from upstream must not erase a real request identity.
     normalized.update(extract_request_headers(attrs))
     return normalized
+
+
+def parse_ds_header_attributes(
+    request: predict_v2_pb2.ModelInferRequest,
+) -> dict[str, Any]:
+    return normalize_ds_header_attributes(parse_raw_ds_header_attributes(request))
 
 
 def _dict_get_case_insensitive(value: Any, key: str) -> Any:
@@ -843,9 +889,12 @@ def _parse_stop_words_list_input(
 
 def parse_max_new_tokens_for_proxy(
     request: predict_v2_pb2.ModelInferRequest,
+    ds_attrs: dict[str, Any] | None = None,
 ) -> tuple[int, bool]:
     """Read only max-token controls; proxy hot path must not parse grammar."""
-    max_new_tokens, from_completion_alias, _ = _parse_max_token_limits(request)
+    max_new_tokens, from_completion_alias, _ = _parse_max_token_limits(
+        request, ds_attrs
+    )
     return max_new_tokens, from_completion_alias
 
 
@@ -1525,6 +1574,7 @@ def parse_dash_sc_grpc_request(
     request: predict_v2_pb2.ModelInferRequest,
     model_type: str | None = None,
     *,
+    ds_attrs: dict[str, Any] | None = None,
     invocation_metadata: Iterable[tuple[object, object]] = (),
 ) -> tuple[ParsedInputIds | None, SamplingParams | None, DashScRequestControls | None]:
     """Parse one ``ModelInferRequest`` into ids, sampling, and request controls.
@@ -1535,7 +1585,8 @@ def parse_dash_sc_grpc_request(
     ids = _parse_input_ids_for_inference(request)
     if ids is None:
         return None, None, None
-    ds_attrs = parse_ds_header_attributes(request)
+    if ds_attrs is None:
+        ds_attrs = parse_ds_header_attributes(request)
     return (
         ids,
         parse_sampling_params(request, ds_attrs),
@@ -2802,6 +2853,7 @@ class StreamResponseBuilder:
         "_image_tokens",
         "_image_tokens_from_backend",
         "_prompt_token_fallback",
+        "_mark_prefill_usage",
         "_request_log_tag",
         "_request_input_ids",
         "_return_input_ids",
@@ -2841,6 +2893,7 @@ class StreamResponseBuilder:
         image_tokens: int | None = None,
         image_tokens_from_backend: bool = False,
         prompt_token_fallback: int | None = None,
+        mark_prefill_usage: bool = False,
     ) -> None:
         self._dash_sc_request_id = dash_sc_request_id
         self._model_name = model_name
@@ -2850,6 +2903,7 @@ class StreamResponseBuilder:
         self._image_tokens_from_backend = (
             image_tokens_from_backend and image_tokens is None
         )
+        self._mark_prefill_usage = mark_prefill_usage
         self._prompt_token_fallback = (
             len(request_input_ids or [])
             if prompt_token_fallback is None
@@ -2919,6 +2973,17 @@ class StreamResponseBuilder:
             eos_token_id=self._eos_token_id,
             max_token_id=self._max_token_id,
         )
+        return response
+
+    def _mark_measured_prefill(
+        self,
+        response: predict_v2_pb2.ModelStreamInferResponse,
+        aux_info: AuxInfo | None,
+    ) -> predict_v2_pb2.ModelStreamInferResponse:
+        # Add the one-shot signal after copying the reusable wire template.
+        if self._mark_prefill_usage and aux_info is not None:
+            response.infer_response.parameters[MINT_USAGE_PARAMETER].bool_param = True
+            self._mark_prefill_usage = False
         return response
 
     def build(
@@ -2996,7 +3061,7 @@ class StreamResponseBuilder:
                 response.infer_response.parameters["image_tokens"].int64_param = (
                     self._image_tokens
                 )
-            return response
+            return self._mark_measured_prefill(response, aux_info)
 
         if self._template is None:
             response = predict_v2_pb2.ModelStreamInferResponse()
@@ -3053,7 +3118,7 @@ class StreamResponseBuilder:
                 len(self._request_input_ids or []),
                 self._is_streaming,
             )
-            return response
+            return self._mark_measured_prefill(response, aux_info)
 
         response = predict_v2_pb2.ModelStreamInferResponse()
         response.CopyFrom(self._template)
@@ -3111,7 +3176,7 @@ class StreamResponseBuilder:
             len(self._request_input_ids or []),
             self._is_streaming,
         )
-        return response
+        return self._mark_measured_prefill(response, aux_info)
 
 
 def iter_fake_model_stream_infer(

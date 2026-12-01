@@ -33,7 +33,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import grpc
 from pydantic import TypeAdapter
@@ -45,6 +45,7 @@ from rtp_llm.dash_sc.codec import (
     _lookup_ds_request_control,
     parse_ds_header_attributes,
     parse_input_ids_from_request,
+    parse_raw_ds_header_attributes,
     parse_request_controls,
     parse_sampling_params,
 )
@@ -206,6 +207,7 @@ def extract_body_trace_headers(
 def extract_span_external_request_id(
     invocation_metadata: Sequence[tuple[object, object]],
     request: predict_v2_pb2.ModelInferRequest,
+    ds_attrs: dict[str, Any] | None = None,
 ) -> str:
     metadata_lookup: dict[str, str] = {}
     for entry in invocation_metadata or ():
@@ -221,7 +223,8 @@ def extract_span_external_request_id(
         if value:
             return span_external_request_id(value)
 
-    ds_attrs = parse_ds_header_attributes(request)
+    if ds_attrs is None:
+        ds_attrs = parse_ds_header_attributes(request)
     value = _lookup_ds_request_control(ds_attrs, "x-dashscope-requestid")
     if value:
         return span_external_request_id(value)
@@ -374,25 +377,6 @@ def _proto_parameter_value(key: Any, param) -> Any:
     return _control_value(str(param), key=key)
 
 
-def _parse_ds_header_attributes_for_log(
-    request: predict_v2_pb2.ModelInferRequest,
-) -> dict[str, Any]:
-    """Parse ds_header_attributes for logging, preserving upstream key spelling."""
-    try:
-        p = request.parameters.get("ds_header_attributes", None)
-    except Exception:
-        p = None
-    if p is None:
-        return {}
-    try:
-        if not p.HasField("string_param") or not p.string_param:
-            return {}
-        attrs = json.loads(p.string_param)
-    except Exception:
-        return {}
-    return attrs if isinstance(attrs, dict) else {}
-
-
 def _sampling_to_dict(sampling: SamplingParams) -> dict[str, Any]:
     d = dataclasses.asdict(sampling)
     # stop_words_list is tuple[tuple[int,...],...]; convert for stable JSON.
@@ -502,6 +486,10 @@ class GrpcAccessRecord:
     # after the first frame parse, or the "0" fallback at the finally tail) —
     # guarantees exactly one tagged arrival per RPC.
     priority_arrival_reported: bool = False
+    # Set once on the first request frame at the configured Mint ingress.
+    mint_slo_tags: Mapping[str, str] | None = None
+    # (prompt, cached) sampled together from the first actual prefill.
+    mint_prefill_usage: tuple[int, int] | None = None
     # Tool-call loop observability. The monitor owns detection and the flat
     # access-log fields; this record only feeds it request markers + the
     # generated token stream and reads back the result.
@@ -623,7 +611,10 @@ class GrpcAccessRecord:
         return self._repetition_monitor
 
     def record_request_frame(
-        self, request: predict_v2_pb2.ModelInferRequest | None
+        self,
+        request: predict_v2_pb2.ModelInferRequest | None,
+        *,
+        raw_ds_attrs: dict[str, Any] | None = None,
     ) -> None:
         """Capture transport-level request metadata."""
         if request is None:
@@ -641,18 +632,19 @@ class GrpcAccessRecord:
             controls = {}
             self.request_controls = controls
         if "parameters" not in controls and "ds_header_attributes" not in controls:
-            controls.update(self._build_request_controls(request))
+            controls.update(self._build_request_controls(request, raw_ds_attrs))
 
-    def _build_request_controls(self, request) -> dict[str, Any]:
+    def _build_request_controls(self, request, raw_ds_attrs) -> dict[str, Any]:
         parameters: dict[str, Any] = {}
         for key, param in getattr(request, "parameters", {}).items():
             if str(key) == "ds_header_attributes":
                 continue
             parameters[str(key)] = _proto_parameter_value(key, param)
-        ds_attrs = _parse_ds_header_attributes_for_log(request)
+        if raw_ds_attrs is None:
+            raw_ds_attrs = parse_raw_ds_header_attributes(request)
         return {
             "parameters": parameters,
-            "ds_header_attributes": _control_value(ds_attrs),
+            "ds_header_attributes": _control_value(raw_ds_attrs),
         }
 
     def capture_structured_request(
@@ -662,6 +654,7 @@ class GrpcAccessRecord:
         input_ids: list[int] | None = None,
         sampling: SamplingParams | None = None,
         request_controls: DashScRequestControls | None = None,
+        raw_ds_attrs: dict[str, Any] | None = None,
     ) -> None:
         """Capture structured request statistics.
 
@@ -673,7 +666,7 @@ class GrpcAccessRecord:
         """
         if request is None:
             return
-        self.record_request_frame(request)
+        self.record_request_frame(request, raw_ds_attrs=raw_ds_attrs)
         if self.input_len is None:
             if input_ids is None:
                 try:
@@ -759,7 +752,10 @@ class GrpcAccessRecord:
             self.backend_call_start_ts = time.time()
 
     def capture_backend_response_chunk(
-        self, resp: predict_v2_pb2.ModelStreamInferResponse
+        self,
+        resp: predict_v2_pb2.ModelStreamInferResponse,
+        *,
+        capture_error: bool = True,
     ) -> None:
         """Record backend-side receive timing and the protocol error channel.
 
@@ -771,7 +767,7 @@ class GrpcAccessRecord:
         self.backend_resp_count += 1
         if self.backend_first_resp_ts is None:
             self.backend_first_resp_ts = now
-        if resp.error_message and not self.error_message:
+        if capture_error and resp.error_message and not self.error_message:
             self.error_message = resp.error_message
 
     def mark_backend_error(self, exc: BaseException) -> None:
@@ -806,19 +802,24 @@ class GrpcAccessRecord:
         self.mark_first_resp(now)
         self.resp_count += 1
         self.capture_response_chunk(resp, now=now)
-        is_first_token = False
-        if self.first_token_ts is None:
-            if delta_len is None and resp is not None:
-                # The proxy has only the wire frame. Empty generated_ids may
-                # contain a padding word, so use the declared token count.
-                for output in resp.infer_response.outputs:
-                    if output.name in ("generated_ids", "token_ids") and output.shape:
-                        delta_len = output.shape[-1]
-                        break
-            if delta_len is not None and delta_len > 0:
-                self.first_token_ts = now
-                self.first_token_frame_len = delta_len
-                is_first_token = True
+        count_forwarded_tokens = self.raw_mode and self.mint_slo_tags is not None
+        if (
+            delta_len is None
+            and resp is not None
+            and (self.first_token_ts is None or count_forwarded_tokens)
+        ):
+            # A zero-length wire tensor can still contain a padding word.
+            for output in resp.infer_response.outputs:
+                if output.name in ("generated_ids", "token_ids") and output.shape:
+                    delta_len = max(0, output.shape[-1])
+                    break
+        delta_len = delta_len or 0
+        if count_forwarded_tokens:
+            self.output_len += delta_len
+        is_first_token = self.first_token_ts is None and delta_len > 0
+        if is_first_token:
+            self.first_token_ts = now
+            self.first_token_frame_len = delta_len
         return is_first, is_first_token, now
 
     def resolve_status(self, context, exc: Optional[BaseException]) -> float:

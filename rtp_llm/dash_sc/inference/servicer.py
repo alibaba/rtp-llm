@@ -83,9 +83,11 @@ from rtp_llm.dash_sc.codec import (
     _lookup_ds_request_control,
     _token_ids_list_from_generate_output,
     build_dash_error_response,
+    input_token_count,
+    normalize_ds_header_attributes,
     parse_dash_sc_grpc_request,
-    parse_ds_header_attributes,
     parse_multimodal_parts_from_request,
+    parse_raw_ds_header_attributes,
     prepend_to_generated_ids_tensor,
     unpack_int_tensor_flat,
 )
@@ -110,6 +112,11 @@ from rtp_llm.dash_sc.proto import predict_v2_pb2, predict_v2_pb2_grpc
 from rtp_llm.dash_sc.repetition_monitor import RequestRepetitionMonitorConfig
 from rtp_llm.frontend.request_id_generator import generate_request_id
 from rtp_llm.metrics import AccMetrics, kmonitor
+from rtp_llm.metrics.mint_slo_context import (
+    MINT_USAGE_METADATA,
+    mint_slo_metrics_enabled,
+    parse_mint_slo_context,
+)
 from rtp_llm.server.mm_cache_metadata import MMRoutingSnapshot
 from rtp_llm.server.request_headers import (
     extract_correlation_request_id,
@@ -1163,6 +1170,7 @@ async def iter_real_model_stream_infer(
     input_ids_tensor: Optional[torch.Tensor] = None,
     v41_image_token_id: Optional[int] = None,
     enable_fake_first_packet: bool = False,
+    mark_prefill_usage: bool = False,
 ) -> AsyncIterator[predict_v2_pb2.ModelStreamInferResponse]:
     """Run enqueue on ``backend_visitor`` and yield one proto per chunk as the backend streams.
 
@@ -1363,6 +1371,7 @@ async def iter_real_model_stream_infer(
                 eos_token_id=eos_id,
                 max_token_id=max_id,
                 prompt_token_fallback=prompt_length,
+                mark_prefill_usage=mark_prefill_usage,
                 image_tokens=image_tokens,
                 image_tokens_from_backend=v41_image_token_id is not None,
             )
@@ -1494,6 +1503,15 @@ async def iter_real_model_stream_infer(
             )
             if access_agg is not None:
                 access_agg.record_aux_info(aux_info)
+                if (
+                    (access_agg.mint_slo_tags is not None or mark_prefill_usage)
+                    and access_agg.mint_prefill_usage is None
+                    and aux_info is not None
+                ):
+                    access_agg.mint_prefill_usage = (
+                        prompt_token_num,
+                        prompt_cached_token_num,
+                    )
                 if aux_info is not None and aux_info.role_addrs:
                     # model_rpc_client copies the final submitted role_addrs here.
                     access_agg.record_role_addrs(aux_info.role_addrs, phase="phase1")
@@ -2192,6 +2210,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
         self._grammar_validator = grammar_validator
         self._v41_image_token_id = v41_image_token_id
         self._enable_fake_first_packet = _env_flag(_FAKE_FIRST_PACKET_ENV)
+        self._mint_slo_enabled = mint_slo_metrics_enabled()
 
     @traced_stage("dash_sc.grammar_validation")
     async def _validate_request_grammar(
@@ -2273,6 +2292,15 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             resp, delta_len=delta_len
         )
         if is_first:
+            # A rejected first frame has no parsed QoS. Count its arrival
+            # before yielding the error, even if the peer closes immediately.
+            if (
+                record.mint_slo_tags is not None
+                and not record.priority_arrival_reported
+            ):
+                report_arrival_priority(
+                    record, rank_id=self._rank_id, server_id=self._server_id
+                )
             milestone("dash_sc.first_response_frame_ready")
         if prompt_token_num is not None and record.backend_input_len is None:
             record.backend_input_len = prompt_token_num
@@ -2334,7 +2362,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
     async def ModelStreamInfer(self, request_iterator, context):
         timeline = RequestTimeline("dash_sc")
         try:
-            invocation_metadata = context.invocation_metadata()
+            invocation_metadata = context.invocation_metadata() or ()
         except Exception:
             invocation_metadata = ()
         metadata_headers = metadata_to_headers(invocation_metadata)
@@ -2392,10 +2420,19 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
             async for request in request_iterator:
                 timeline.frame_received()
                 record.req_count += 1
+                header_pairs = [] if first_request and self._mint_slo_enabled else None
+                raw_ds_attrs = parse_raw_ds_header_attributes(
+                    request, header_pairs=header_pairs
+                )
+                if header_pairs is not None:
+                    record.mint_slo_tags = parse_mint_slo_context(
+                        header_pairs, invocation_metadata, request.model_name
+                    )
+                ds_attrs = normalize_ds_header_attributes(raw_ds_attrs)
                 rtp_llm_request_id = self._next_rtp_llm_request_id()
                 current_rtp_llm_request_id = rtp_llm_request_id
                 current_external_request_id = extract_span_external_request_id(
-                    invocation_metadata, request
+                    invocation_metadata, request, ds_attrs=ds_attrs
                 )
                 logging.debug(
                     "[DashScGrpc] ModelInferRequest: id=%s model_name=%s",
@@ -2412,13 +2449,14 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         parsed_input_ids, sampling, request_controls = (
                             parse_dash_sc_grpc_request(
                                 request,
-                                invocation_metadata=invocation_metadata or (),
+                                invocation_metadata=invocation_metadata,
                                 model_type=model_type,
+                                ds_attrs=ds_attrs,
                             )
                         )
                     mm_inputs = _build_mm_inputs_from_request(request, model_type)
                     traceparent_new = _lookup_ds_request_control(
-                        parse_ds_header_attributes(request), "traceparent_new"
+                        ds_attrs, "traceparent_new"
                     )
                     if (
                         traceparent_new
@@ -2432,42 +2470,31 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     milestone(
                         "dash_sc.parse_rejected", **{"error.type": type(e).__name__}
                     )
-                    if first_request:
-                        record.record_request_frame(request)
-                        record.mark_request_done("eof")
-                        first_request = False
+                    parsed_input_ids = None
                     error_spec = (
                         DASH_ERROR_BAD_REQUEST
                         if isinstance(e, DashScParameterError)
                         else DASH_ERROR_INTERNAL
                     )
-                    resp = build_dash_error_response(
-                        str(request.id),
-                        request.model_name,
-                        error_spec=error_spec,
-                        status_message=str(e),
-                    )
-                    self._record_and_report_chunk(
-                        record,
-                        resp,
-                        delta_len=0,
-                        finished=True,
-                        finish_reason=error_spec.finish_reason,
-                    )
-                    yield resp
-                    return
-                if parsed_input_ids is None:
-                    milestone("dash_sc.parse_rejected", reason="missing_input_ids")
-                    if first_request:
-                        record.record_request_frame(request)
-                        record.mark_request_done("eof")
-                        first_request = False
+                    status_message = str(e)
+                else:
                     error_spec = DASH_ERROR_BAD_REQUEST
+                    status_message = (
+                        "input_ids not found or raw_input_contents mismatch"
+                    )
+                    if parsed_input_ids is None:
+                        milestone("dash_sc.parse_rejected", reason="missing_input_ids")
+                if parsed_input_ids is None:
+                    if first_request:
+                        record.record_request_frame(request, raw_ds_attrs=raw_ds_attrs)
+                        if record.mint_slo_tags is not None:
+                            record.input_len = input_token_count(request)
+                        record.mark_request_done("eof")
                     resp = build_dash_error_response(
                         str(request.id),
                         request.model_name,
                         error_spec=error_spec,
-                        status_message="input_ids not found or raw_input_contents mismatch",
+                        status_message=status_message,
                     )
                     self._record_and_report_chunk(
                         record,
@@ -2489,6 +2516,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         input_ids=input_ids_list,
                         sampling=sampling,
                         request_controls=request_controls,
+                        raw_ds_attrs=raw_ds_attrs,
                     )
                     record.mark_request_done("eof")
                     # Priority-tagged twin of the entry-point arrival: deferred
@@ -2500,6 +2528,9 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                         record, rank_id=self._rank_id, server_id=self._server_id
                     )
                     first_request = False
+                # The outer header object can contain the full nested request
+                # payload. Release its decoded copies before streaming tokens.
+                del raw_ds_attrs, ds_attrs, header_pairs
                 if (
                     not partial_metadata_sent
                     and request_controls is not None
@@ -2573,6 +2604,7 @@ class DashScInferenceServicer(predict_v2_pb2_grpc.GRPCInferenceServiceServicer):
                     yield_access_stats=True,
                     mm_inputs=mm_inputs,
                     enable_fake_first_packet=self._enable_fake_first_packet,
+                    mark_prefill_usage=metadata_headers.get(MINT_USAGE_METADATA) == "1",
                 )
                 try:
                     async for resp, stats in response_iter:
