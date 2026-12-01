@@ -206,6 +206,25 @@ class FrontendStreamingUtf8ReplayTest(IsolatedAsyncioTestCase):
         delta = await self._render_nonstream([9001, 9000])
         self.assertEqual(delta.output_str, "X")
 
+    async def test_nonstream_long_response_with_truncated_tail_stays_linear(self):
+        token_ids = [9001] * 32000 + [9000]
+        decode = self.tokenizer.decode
+        decoded_tokens = 0
+
+        def bounded_decode(ids):
+            nonlocal decoded_tokens
+            decoded_tokens += len(ids)
+            self.assertLessEqual(
+                decoded_tokens,
+                4 * len(token_ids),
+                "Truncated UTF-8 tail must not trigger O(N^2) prefix decoding",
+            )
+            return decode(ids)
+
+        self.tokenizer.decode = bounded_decode
+        delta = await self._render_nonstream(token_ids)
+        self.assertEqual(delta.output_str, "X" * 32000)
+
 
 if __name__ == "__main__":
     main()
