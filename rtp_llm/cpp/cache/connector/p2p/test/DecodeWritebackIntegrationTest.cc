@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <future>
 #include <numeric>
 #include <thread>
@@ -494,7 +495,11 @@ protected:
                         continue;
                     }
                     for (const auto& block : source_->convertIndexToBuffer(layer, group.tag, blocks[i], 1, 0)) {
-                        ASSERT_EQ(cudaMemset(block.addr, 10 * layer + i + 1, block.size_bytes), cudaSuccess);
+                        if (block.is_cuda) {
+                            ASSERT_EQ(cudaMemset(block.addr, 10 * layer + i + 1, block.size_bytes), cudaSuccess);
+                        } else {
+                            std::memset(block.addr, 10 * layer + i + 1, block.size_bytes);
+                        }
                     }
                 }
             }
@@ -748,6 +753,51 @@ protected:
         return config;
     }
 };
+
+class DecodeWritebackOffloadTest: public DecodeWritebackIntegrationTest {
+protected:
+    CacheConfig cacheConfig(RoleType role) const override {
+        KVCacheSpecDesc desc;
+        desc.tag               = "csa_kv";
+        desc.cache_type        = OpaqueKV;
+        desc.entry_elems       = 288;
+        desc.entry_dtype       = TYPE_UINT8;
+        desc.entry_count_mode  = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+        desc.compression_ratio = 2;
+        SpecBuildContext context;
+        context.seq_size_per_block      = 4;
+        context.kernel_tokens_per_block = 4;
+        auto config = test::makeSingleGroupCacheConfig(SpecBuilder::build(desc, context), CacheGroupType::FULL, 2, 16);
+        if (role == RoleType::DECODE) {
+            config.tiered_cache_configs.emplace(desc.tag, TieredCacheConfig{16, 3, 8});
+        }
+        return config;
+    }
+};
+
+TEST_F(DecodeWritebackOffloadTest, TcpWritesCsaSuffixFromHbmAndHost) {
+    prepare(13, 12, 4, /*reuse_cache=*/false);
+    ASSERT_GE(source_blocks_.size(), 3u);
+    for (size_t i : {1u, 2u}) {
+        const auto parts = source_->convertIndexToBuffer(0, "csa_kv", source_blocks_[i]);
+        ASSERT_EQ(parts.size(), 1u);
+        ASSERT_EQ(parts.front().is_cuda, i == 1);
+    }
+    finishStream();
+    auto write = awaitWriteStart();
+    ASSERT_NE(write, nullptr);
+    releaseAndExpectSuccess(write);
+
+    auto [reused, ids, result] = mallocPrefill();
+    ASSERT_TRUE(result.success);
+    ASSERT_EQ(result.reuse_len, 12);
+    for (int layer = 0; layer < 2; ++layer) {
+        for (size_t i : {1u, 2u}) {
+            expectBlockFilled(target_, layer, "csa_kv", reused->blocks(0, "csa_kv")[i], 10 * layer + i + 1);
+        }
+    }
+    prefill_->free(FreeInfo{reused, ids});
+}
 
 class DecodeWritebackCpIntegrationTest: public DecodeWritebackIntegrationTestBase<CoordinatorCacheManager> {
 protected:

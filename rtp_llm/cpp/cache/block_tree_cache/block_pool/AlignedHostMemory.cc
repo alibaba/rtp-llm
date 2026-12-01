@@ -122,6 +122,11 @@ torch::Tensor allocateRegisteredCpuTensor(size_t size_bytes, bool use_memfd, int
 
 }  // namespace
 
+torch::Tensor allocateRegisteredPinnedHostTensor(size_t bytes) {
+    int fd = -1;
+    return allocateRegisteredCpuTensor(bytes, /*use_memfd=*/false, &fd);
+}
+
 AlignedHostMemory::AlignedHostMemory(size_t usable_bytes, size_t alignment, const std::string& allocation_name) {
     if (alignment == 0) {
         throw std::invalid_argument("host memory alignment must be positive");

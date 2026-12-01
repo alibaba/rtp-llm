@@ -79,6 +79,10 @@ struct MLAKVCacheSpec: public KVCacheSpec {
         return dtype_;
     }
 
+    CacheEntryLayout entryLayout() const override {
+        return {kernel_seq_size_per_block, {{dtype_, 0, static_cast<int64_t>(elems_per_token)}}};
+    }
+
     KVCacheSpecPtr clone() const override {
         return std::make_shared<MLAKVCacheSpec>(*this);
     }

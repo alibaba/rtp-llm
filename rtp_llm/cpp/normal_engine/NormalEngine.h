@@ -58,6 +58,7 @@ public:
     static int calculateReserveStep(const EngineInitParams& params);
 
 private:
+    static void validateSparseKvOffloadConfig(const EngineInitParams& params, bool has_propose_model, bool is_cuda);
 #if USING_CUDA
     static std::vector<AccuracyScenario> accuracyScenariosForStartup(const ModelConfig& model_config,
                                                                     const RuntimeConfig& runtime_config,
@@ -68,7 +69,7 @@ private:
 
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
-    bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
+    bool validateStreamForScheduling(const GenerateStreamPtr& stream, bool require_decode = true) const;
     std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
     enqueuePreparedGroup(std::vector<GenerateStreamPtr> streams);
     std::shared_ptr<GenerateStream> createMinFakeStream(int32_t max_new_tokens);

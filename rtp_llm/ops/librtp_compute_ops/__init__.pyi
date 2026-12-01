@@ -192,6 +192,20 @@ class LayerKVCache:
         Sequence size per block
         """
 
+class OffloadStorage:
+    """Read-only tiered KV storage owned by the C++ cache layout."""
+
+    @property
+    def hbm_blocks(self) -> int: ...
+    @property
+    def rows_per_block(self) -> int: ...
+    @property
+    def generations(self) -> torch.Tensor: ...
+    @property
+    def host_planes(self) -> tuple[torch.Tensor, ...]: ...
+    @property
+    def resident_planes(self) -> tuple[torch.Tensor, ...]: ...
+
 class KVCache:
     """Read-only whole-model KV cache created by the C++ runtime."""
 
@@ -199,6 +213,7 @@ class KVCache:
     def group_tags(self) -> list[str]: ...
     @property
     def layer_count(self) -> int: ...
+    def get_offload_storage(self, layer_id: int, tag: str) -> OffloadStorage | None: ...
     @typing.overload
     def get_layer_cache(self, arg0: int) -> LayerKVCache:
         """Return a per-layer LayerKVCache for the given global layer id."""
