@@ -359,6 +359,37 @@ def validate_qsa_before_side_write(
     # Reuse this invocation's already validated side-plan producer in the main
     # Graph reader. It stays layer-local, is consumed once and is reset by the
     # main-cache transaction owner; no position or history survives a call.
+    if (
+        graph_capture
+        and not self.is_prefill
+        and not self.is_target_verify
+        and not getattr(qsa_runtime, "is_mtp_draft", False)
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability(hidden_states.device) == (12, 0)
+    ):
+        lengths = self.attn_inputs.sequence_lengths_plus_1_device
+        if (
+            lengths.dtype == torch.int32
+            and lengths.device == hidden_states.device
+            and lengths.shape == sequence_bases.shape
+            and lengths.is_contiguous()
+        ):
+            visible = lengths.view(-1, 1)
+            if self.attn_inputs.is_s_padded:
+                from rtp_llm.models_py.model_desc.qwen4_exp_runtime.step_metadata import (
+                    cached_main_padded_lengths,
+                )
+
+                visible = cached_main_padded_lengths(
+                    qsa_runtime,
+                    visible,
+                    self.attn_inputs.kv_cache_kernel_block_id_device,
+                )
+            self._qsa_paged_visible_lengths = (
+                self.attn_inputs,
+                int(hidden_states.shape[0]),
+                visible,
+            )
     plan = getattr(qsa_runtime, "_target_verify_plan", None)
     if self.is_target_verify and self.attn_inputs.is_cuda_graph and plan is not None:
         visible = plan.visible_lengths
@@ -370,7 +401,7 @@ def validate_qsa_before_side_write(
             visible = cached_main_padded_lengths(
                 qsa_runtime, visible, self.attn_inputs.kv_cache_kernel_block_id_device
             )
-        self._qsa_target_visible_lengths = (
+        self._qsa_paged_visible_lengths = (
             self.attn_inputs,
             int(hidden_states.shape[0]),
             visible,

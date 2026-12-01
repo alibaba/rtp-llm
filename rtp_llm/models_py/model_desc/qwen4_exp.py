@@ -189,8 +189,14 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                 for name in ("project", "project_raw", "split_projected")
             )
         )
+        decode_graph = (
+            not getattr(self, "is_mtp_draft", False)
+            and not qsa_runtime.main_inputs.is_prefill
+            and getattr(qsa_runtime.main_inputs, "is_cuda_graph", False)
+            and type(self.qsa_indexer) is Qwen4ExpQSAIndexer
+        )
         raw_query = (
-            (bool(qsa_runtime.main_inputs.is_target_verify) or raw_draft)
+            (bool(qsa_runtime.main_inputs.is_target_verify) or raw_draft or decode_graph)
             and callable(getattr(self.qsa_indexer, "project_raw", None))
             and hidden_states.is_cuda
             and torch.version.hip is None
@@ -227,6 +233,7 @@ class Qwen4ExpAttention(Qwen3NextAttention):
                 raw_keys,
                 indexer=self.qsa_indexer,
                 rope_config=self.qsa_rope_config,
+                **({"raw_query": True} if raw_query else {}),
             )
         if self.is_mtp_draft and bool(qsa_runtime.main_inputs.is_cuda_graph):
             return qsa_runtime.select_draft_graph_tokens(

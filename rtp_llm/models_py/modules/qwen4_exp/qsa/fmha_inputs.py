@@ -88,9 +88,9 @@ def _prepare_paged_inputs(
         raise RuntimeError("qwen4_exp sparse GQA Graph requires host lengths")
     if graph_paged and bool(torch.any(lengths_source < 0).item()):
         raise ValueError("qwen4_exp sparse GQA sequence lengths must be non-negative")
-    cached = getattr(self, "_qsa_target_visible_lengths", None)
-    self._qsa_target_visible_lengths = None
-    use_cached_lengths = graph_paged and self.is_target_verify and cached is not None
+    cached = getattr(self, "_qsa_paged_visible_lengths", None)
+    self._qsa_paged_visible_lengths = None
+    use_cached_lengths = graph_paged and cached is not None
     if use_cached_lengths:
         owner_inputs, owner_tokens, kv_lens = cached
         if not (
