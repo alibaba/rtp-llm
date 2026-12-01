@@ -1760,12 +1760,17 @@ class SharedForwardState:
         device = self.inputs.input_ids.device
         lookup = False
         if self.prefill:
-            cu = self.attn.cu_seqlens.to(device=device, dtype=torch.int64)
             # Preserve the original operation/allocation, but retain a version
             # counter when its request IDs will authorize host lookup.
             lookup = self._indexer_lookup_phase()
+            size = sum(self.lengths) if lookup and self._local_host_cu_matches_lengths() else None
+            if size is not None and device.type == "cuda":
+                from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_metadata import _upload
+
+                cu = _upload((0, *accumulate(self.lengths)), device, torch.int64)
+            else:
+                cu = self.attn.cu_seqlens.to(device=device, dtype=torch.int64)
             if lookup:
-                size = sum(self.lengths) if self._local_host_cu_matches_lengths() else None
                 with torch.inference_mode(False), torch.no_grad():
                     requests = torch.repeat_interleave(
                         torch.arange(len(self.lengths), device=device), cu[1:] - cu[:-1], output_size=size,
@@ -2067,14 +2072,24 @@ class SharedForwardState:
         # ids independently of their original int64 source.
         with torch.inference_mode(False) if host_geometry else nullcontext():
             identity_requests = requests.int()
+        cumulative = (0, *accumulate(self.lengths))
+        if host_geometry and device.type == "cuda":
+            from rtp_llm.models_py.modules.dsv41.fp8._v41_swa_metadata import _upload
+
+            batch = len(self.lengths)
+            packed = _upload((*self.query_prefixes, *self.lengths, *cumulative), device, torch.int64)
+            prefix_lengths, input_lengths, cu_seqlens = packed.split((batch, batch, batch + 1))
+        else:
+            prefix_lengths = torch.tensor(self.query_prefixes, device=device)
+            input_lengths = torch.tensor(self.lengths, device=device)
+            cu_seqlens = torch.tensor(cumulative, device=device)
         context = CPContext(
             cp_size=1, cp_rank=0, chunk_length=rows, padded_seq_len=rows,
             seq_len_full=rows, relative_positions=indices, prefix_length=self.query_prefixes[0],
             global_positions=positions, local_is_real=valid, unpad_restore=indices,
             seq_len_total=self.query_prefixes[0] + self.lengths[0], cp_info=info,
-            req_id_per_token=identity_requests, prefix_lengths=torch.tensor(self.query_prefixes, device=device),
-            input_lengths_global=torch.tensor(self.lengths, device=device),
-            cu_seqlens_global=torch.tensor([0, *torch.tensor(self.lengths).cumsum(0).tolist()], device=device),
+            req_id_per_token=identity_requests, prefix_lengths=prefix_lengths,
+            input_lengths_global=input_lengths, cu_seqlens_global=cu_seqlens,
             chunk_lengths_per_req=self.lengths, input_lengths_global_host=self.lengths,
             prefix_lengths_host=self.query_prefixes, first_position_host=self.query_prefixes[0],
         )
