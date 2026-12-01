@@ -16,7 +16,9 @@
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#define private public
 #include "rtp_llm/cpp/engine_base/schedulers/PDFusionCoordinatedScheduler.h"
+#undef private
 #include "rtp_llm/cpp/engine_base/stream/StreamGroups.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
@@ -30,6 +32,8 @@
 #include <memory>
 #include <pybind11/embed.h>
 #include <set>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace py = pybind11;
 
@@ -128,6 +132,115 @@ TEST_F(NormalEngineTest, testDisabledAdaptivePreservesFifoRatioAndExplicitCadenc
         parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = ranks;
         EXPECT_THROW(engine->initScheduler(), std::exception);
     }
+}
+
+TEST_F(NormalEngineTest, testCoordinatedDecodeAsyncOptIn) {
+    if (const char* scenario = std::getenv("CADENCE_ASYNC_ENGINE_CHILD")) {
+        AdaptiveEnvScope scope;
+        auto engine = createMockEngine(CustomConfig{}, /*start_loop=*/false);
+        auto& parallel = engine->parallelism_config;
+        parallel.tp_size = parallel.pp_size = 1;
+        parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = 4;
+        auto& fifo = engine->runtime_config.fifo_scheduler_config;
+        fifo.max_context_batch_size = 1;
+        fifo.pdfusion_coord_group_id = "async-gate-test";
+        fifo.pdfusion_scheduler_mode = "ratio";
+        fifo.pdfusion_coord_mode = "cadence";
+        fifo.decode_prefill_ratio = "1";
+        const bool allowed = std::string(scenario) == "allowed";
+        if (allowed) {
+            EXPECT_NO_THROW(engine->initScheduler());
+            EXPECT_TRUE(engine->coordinated_decode_async_);
+            fifo.prefill_async_scheduling = true;
+            EXPECT_THROW(engine->initScheduler(), std::exception);
+        } else {
+            EXPECT_THROW(engine->initScheduler(), std::exception);
+        }
+        return;
+    }
+    for (const char* scenario : {"default", "invalid", "allowed"}) {
+        SCOPED_TRACE(scenario);
+        const auto pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            setenv("CADENCE_ASYNC_ENGINE_CHILD", scenario, 1);
+            setenv("PDFUSION_CADENCE_DECODE_ASYNC", std::string(scenario) == "default" ? "0" : "1", 1);
+            setenv("RTP_LLM_STREAM_ASYNC", "1", 1);
+            setenv("RTP_LLM_DROP_BROAD_SYNC", "1", 1);
+            setenv("RTP_LLM_DEVICE_INPUT", std::string(scenario) == "allowed" ? "1" : "0", 1);
+            execl("/proc/self/exe", "engine_test_bin",
+                  "--gtest_filter=NormalEngineTest.testCoordinatedDecodeAsyncOptIn", nullptr);
+            _exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+}
+
+TEST_F(NormalEngineTest, testCoordinatedDecodeAsyncPhaseBoundaries) {
+    class ScriptedScheduler: public PDFusionCoordinatedScheduler {
+    public:
+        using PDFusionCoordinatedScheduler::PDFusionCoordinatedScheduler;
+        absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override {
+            plan_ = next_plan;
+            final_real_count_ = plan_ == PDFusionPlan::IDLE ? 0 : 1;
+            model_completed_ = false;
+            return std::list<GenerateStreamPtr>{};
+        }
+        PDFusionPlan next_plan = PDFusionPlan::DECODE;
+    };
+    class CountingExecutor: public Executor {
+    public:
+        absl::Status process(const std::list<GenerateStreamPtr>&, int64_t) override {
+            ++processes;
+            if (throw_error) throw std::runtime_error("process error");
+            return fail ? absl::InternalError("process error") : absl::OkStatus();
+        }
+        void drainAsyncBookkeeping() override { ++drains; }
+        int processes = 0, drains = 0;
+        bool fail = false, throw_error = false;
+    };
+    AdaptiveEnvScope scope;
+    auto engine = createMockEngine(CustomConfig{}, /*start_loop=*/false);
+    auto& parallel = engine->parallelism_config;
+    parallel.tp_size = parallel.pp_size = 1;
+    parallel.dp_size = parallel.ep_size = parallel.world_size = parallel.local_world_size = 4;
+    auto& fifo = engine->runtime_config.fifo_scheduler_config;
+    fifo.max_context_batch_size = 1;
+    fifo.pdfusion_coord_group_id = "async-boundary-test";
+    fifo.decode_prefill_ratio = "1";
+    auto scheduler = std::make_unique<ScriptedScheduler>(engine->runtime_config, engine->model_config_,
+        engine->pd_sep_config, parallel, engine->model_specific_config, engine->resource_context_.cache_manager);
+    auto* scripted = scheduler.get();
+    engine->scheduler_ = std::move(scheduler);
+    auto executor = std::make_unique<CountingExecutor>();
+    auto* counter = executor.get();
+    engine->executor_ = std::move(executor);
+    engine->coordinated_decode_async_ = true;
+    ASSERT_TRUE(engine->step().ok());
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_EQ(counter->drains, 0);
+    EXPECT_EQ(counter->processes, 2);
+    scripted->next_plan = PDFusionPlan::PREFILL;
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_EQ(counter->drains, 1);
+    scripted->next_plan = PDFusionPlan::DECODE;
+    ASSERT_TRUE(engine->step().ok());
+    scripted->next_plan = PDFusionPlan::IDLE;
+    ASSERT_TRUE(engine->step().ok());
+    EXPECT_EQ(counter->drains, 2);
+    scripted->next_plan = PDFusionPlan::DECODE;
+    counter->fail = true;
+    EXPECT_FALSE(engine->step().ok());
+    EXPECT_EQ(counter->drains, 3);
+    EXPECT_FALSE(engine->coordinated_async_decode_in_flight_);
+    counter->fail = false;
+    counter->throw_error = true;
+    EXPECT_THROW(engine->step(), std::runtime_error);
+    EXPECT_EQ(counter->drains, 4);
+    EXPECT_FALSE(engine->coordinated_async_decode_in_flight_);
 }
 
 TEST_F(NormalEngineTest, testFakePrefillParticipatesAsContextWhileDecodeRemainsDecode) {

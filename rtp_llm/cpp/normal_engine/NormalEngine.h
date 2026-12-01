@@ -101,6 +101,8 @@ private:
     std::atomic<bool>                                                  running_{false};
     bool                                                               cpu_tp_shutdown_ = false;
     std::unique_ptr<Executor>                                          executor_;
+    bool coordinated_decode_async_ = false;
+    bool coordinated_async_decode_in_flight_ = false;
     ModelConfig                                                        model_config_;
     py::object                                                         custom_output_selector_;
     ParallelismConfig                                                  parallelism_config;

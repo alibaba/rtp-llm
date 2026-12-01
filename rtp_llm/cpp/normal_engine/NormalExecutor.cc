@@ -205,6 +205,12 @@ NormalExecutor::NormalExecutor(const EngineInitParams&                params,
     cudaProfilerBegin();
 }
 
+void NormalExecutor::drainAsyncBookkeeping() {
+    if (useStreamAsync()) {
+        dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
+    }
+}
+
 absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& scheduled_streams, int64_t schedule_time_us) {
     const bool publication_frame = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE && !warm_up_ && !is_propose_;
     struct SubmissionFrame {

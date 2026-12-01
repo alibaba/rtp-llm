@@ -33,8 +33,11 @@ public:
     ~NormalExecutor();
     absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
 
-    bool supportsCoordinatedSchedule() const {
-        return !useStreamAsync() && !useDropBroadSync() && !useDeviceInput();
+    void drainAsyncBookkeeping() override;
+
+    bool supportsCoordinatedSchedule(bool allow_decode_async = false) const {
+        return allow_decode_async ? (!useDropBroadSync() || (useStreamAsync() && useDeviceInput())) :
+                                    (!useStreamAsync() && !useDropBroadSync() && !useDeviceInput());
     }
 
     void         reportMetrics(const StreamGroups&                        stream_groups,
