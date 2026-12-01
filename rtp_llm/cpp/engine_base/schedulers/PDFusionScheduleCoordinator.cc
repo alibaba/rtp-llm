@@ -21,6 +21,16 @@ int64_t monotonicMs() {
     throw std::runtime_error("PDFUSION_COORD group failure: " + reason);
 }
 }  // namespace
+bool PDFusionCadenceConfig::decodeAsyncFromEnv() {
+    const auto* value = std::getenv("PDFUSION_CADENCE_DECODE_ASYNC");
+    if (!value || std::strcmp(value, "0") == 0) {
+        return false;
+    }
+    if (std::strcmp(value, "1") == 0) {
+        return true;
+    }
+    fail("invalid PDFUSION_CADENCE_DECODE_ASYNC");
+}
 PDFusionCadenceConfig PDFusionCadenceConfig::fromEnv() {
     auto read = [](const char* name, int64_t fallback) {
         const auto* value = std::getenv(name);

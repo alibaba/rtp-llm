@@ -36,6 +36,7 @@ public:
     ModelBase* getModel() {
         return model_.get();
     }
+    void         drainAsyncBookkeeping() override;
     absl::Status process(const ScheduleOutput& schedule_output, int64_t schedule_time_us = 0) override;
     HiddenStateCaptureAdmissionResult tryReserveHiddenStateCapture(int64_t request_id, int64_t valid_tokens) override;
     ServingDeviceHealthPtr servingDeviceHealth() const override;
@@ -58,8 +59,9 @@ public:
     static ModelFactory test_model_factory;
 
 
-    bool supportsCoordinatedSchedule() const {
-        return !useStreamAsync() && !useDropBroadSync() && !useDeviceInput();
+    bool supportsCoordinatedSchedule(bool allow_decode_async = false) const {
+        return allow_decode_async ? (!useDropBroadSync() || (useStreamAsync() && useDeviceInput())) :
+                                    (!useStreamAsync() && !useDropBroadSync() && !useDeviceInput());
     }
 
 protected:
