@@ -76,6 +76,18 @@ public:
     // The new writer requires exclusive request ownership before acquiring its pin.
     RemotePublicationPin tryPinForPDLoad(BlockIdxType block);
 
+    struct ReferencePinDeleter {
+        BlockIdList           blocks;
+        DeviceBlockRefType    type = DeviceBlockRefType::REQUEST;
+        std::function<void()> notify;
+        void operator()(DeviceBlockPool* pool) const noexcept;
+    };
+    using ReferencePin = std::unique_ptr<DeviceBlockPool, ReferencePinDeleter>;
+    // The pin's owner keeps this pool alive. A batch is acquired all at once,
+    // and destroying the pin releases exactly those references without allocating.
+    ReferencePin pinReferences(BlockIdList blocks, DeviceBlockRefType type);
+    void setPdCapacityChangeCallback(std::weak_ptr<const std::function<void()>> callback);
+
     struct RequestReferenceUpdate {
         BlockIdxType block;
         int          old_count;
@@ -149,6 +161,8 @@ private:
     RemotePublicationPin pinForIONoLock(BlockIdxType block);
     void releaseIOPin(BlockIdxType block, DeviceBlockRefType type, const std::function<void()>& notify) noexcept;
     void decRefNoLock(BlockIdxType block, size_t type_index);
+    std::weak_ptr<const std::function<void()>> pd_capacity_changed_;
+    void incrementRefNoLock(BlockIdxType block, size_t type);
     bool                         hasRequestRefNoLock(BlockIdxType block) const;
     bool                         isExclusiveRequestBlockNoLock(BlockIdxType block) const;
     const DeviceBlockPoolConfig& config() const;

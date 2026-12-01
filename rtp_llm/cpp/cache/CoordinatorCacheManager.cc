@@ -1081,15 +1081,6 @@ std::shared_ptr<KVCacheResource> CoordinatorCacheManager::incrKVCacheRef(const K
         key_to_pos.emplace(resource_keys[i], i);
     }
 
-    const auto ref_type              = is_connector ? DeviceBlockRefType::PD_CONNECTOR : DeviceBlockRefType::REQUEST;
-    auto selected_resource_ptr = new KVCacheResource(kvcache_resource);
-    auto       deleter               = [self = shared_from_this(), ref_type](KVCacheResource* resource) {
-        self->decrKVCacheRef(*resource, ref_type);
-        delete resource;
-    };
-    std::shared_ptr<KVCacheResource> selected_resource(selected_resource_ptr, deleter);
-    selected_resource->initGroups(config_.topologyPtr());
-
     CacheKeysType                 selected_keys;
     BlockDependenciesType         selected_dependencies;
     std::vector<BlockIndicesType> selected_blocks(kv_cache_groups_.size());
@@ -1130,34 +1121,38 @@ std::shared_ptr<KVCacheResource> CoordinatorCacheManager::incrKVCacheRef(const K
         return nullptr;
     }
 
-    selected_resource->cacheKeys() = std::move(selected_keys);
-    selected_resource->setBlockDependencies(std::move(selected_dependencies));
-    for (int group_id = 0; group_id < config_.groupNums(); ++group_id) {
-        BlockIndicesType valid;
-        for (auto b : selected_blocks[static_cast<size_t>(group_id)]) {
-            if (!isNullBlockIdx(b) && b > 0) {
-                valid.push_back(b);
+    // The exported block table is a view. Only the allocation tickets
+    // acquired by this owner contribute to release, even during unwinding.
+    struct Selection {
+        Selection(std::shared_ptr<CoordinatorCacheManager> coordinator, const KVCacheResource& resource):
+            coordinator(std::move(coordinator)), resource(resource) {}
+
+        std::shared_ptr<CoordinatorCacheManager>   coordinator;
+        KVCacheResource                           resource;
+        std::vector<DeviceBlockPool::ReferencePin> pins;
+    };
+    auto selection = std::make_shared<Selection>(shared_from_this(), kvcache_resource);
+    auto& selected_resource = selection->resource;
+    selected_resource.initGroups(config_.topologyPtr());
+    selected_resource.cacheKeys() = std::move(selected_keys);
+    selected_resource.setBlockDependencies(std::move(selected_dependencies));
+
+    std::vector<BlockIndicesType> physical_blocks(groups.size());
+    selection->pins.reserve(groups.size());
+    for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
+        for (auto block : selected_blocks[group_id]) {
+            if (!isNullBlockIdx(block) && block > 0) {
+                physical_blocks[group_id].push_back(block);
             }
         }
-        kv_cache_groups_[static_cast<size_t>(group_id)]->reference(valid, ref_type);
-        selected_resource->mutableBlockIds(groups[static_cast<size_t>(group_id)].tag)
-            .assign(std::move(selected_blocks[static_cast<size_t>(group_id)]));
+        selected_resource.mutableBlockIds(groups[group_id].tag).assign(std::move(selected_blocks[group_id]));
     }
-    return selected_resource;
-}
-
-void CoordinatorCacheManager::decrKVCacheRef(const KVCacheResource& kvcache_resource, DeviceBlockRefType ref_type) {
-    const auto& groups = config_.topology().groups();
-    RTP_LLM_CHECK_WITH_INFO(kvcache_resource.groupNums() == config_.groupNums(),
-                            "cache resource and coordinator group counts differ");
-    std::vector<const BlockIndicesType*> blocks_by_group;
-    blocks_by_group.reserve(groups.size());
-    for (const auto& group : groups) {
-        blocks_by_group.push_back(&kvcache_resource.blocks(group.tag));
-    }
+    const auto ref_type = is_connector ? DeviceBlockRefType::PD_CONNECTOR : DeviceBlockRefType::REQUEST;
     for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
-        kv_cache_groups_[group_id]->unreference(*blocks_by_group[group_id], ref_type);
+        selection->pins.push_back(group_block_pools_[group_id]->pinReferences(std::move(physical_blocks[group_id]),
+                                                                             ref_type));
     }
+    return {selection, &selected_resource};
 }
 
 bool CoordinatorCacheManager::updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cache_resource,

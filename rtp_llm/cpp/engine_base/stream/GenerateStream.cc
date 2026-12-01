@@ -196,6 +196,7 @@ void GenerateStream::resetBeginTime(int64_t begin_time_us) {
     can_run_time_us_                   = 0;
     kv_ready_time_us_                  = 0;
     prefill_early_prepare_done_us_     = 0;
+    prefill_load_admission_time_us_   = 0;
     prefill_previous_release_us_       = 0;
     prefill_previous_release_recorded_ = false;
     loading_cache_start_time_us_       = 0;
@@ -704,6 +705,7 @@ void GenerateStream::incLastOutputPos() {
     last_output_pos_++;
 }
 
+
 bool GenerateStream::isContextStream() const {
     return is_context_stream_->load(std::memory_order_acquire);
 }
@@ -960,6 +962,13 @@ void GenerateStream::recordPrefillEarlyPrepareDoneTime(int64_t time_us) {
     }
 }
 
+void GenerateStream::recordPrefillLoadAdmissionTime(int64_t time_us) {
+    std::lock_guard<std::mutex> lock(*mutex_);
+    if (prefill_load_admission_time_us_ == 0) {
+        prefill_load_admission_time_us_ = time_us;
+    }
+}
+
 void GenerateStream::recordPrefillPreviousReleaseTime(int64_t time_us) {
     std::lock_guard<std::mutex> lock(*mutex_);
     if (!prefill_previous_release_recorded_) {
@@ -977,9 +986,10 @@ void GenerateStream::recordPrefillForwardTime(int64_t time_us) {
 
 void GenerateStream::startCacheExposedWait(int64_t time_us) {
     std::lock_guard<std::mutex> lock(*mutex_);
-    // FIFO calls this only for the current LOADING_CACHE attempt; an earlier
-    // retry may already have set the first-completion timestamp.
-    if (!generate_status_->waitingForMedia() && cache_exposed_wait_start_us_ == 0 && loading_cache_start_time_us_ > 0) {
+    // The Load Worker may have completed the observed attempt before this lock.
+    if (getStatus() == StreamState::LOADING_CACHE && !generate_status_->waitingForMedia()
+        && cache_exposed_wait_start_us_ == 0
+        && loading_cache_start_time_us_ > 0) {
         cache_exposed_wait_start_us_ = time_us;
     }
 }
@@ -2317,6 +2327,8 @@ GenerateStream::TimeInfo GenerateStream::getTimeInfo() {
     time_info.generation_done_time_us     = generation_done_time_us_;
     time_info.scheduler_enqueue_time_us   = scheduler_enqueue_time_us_;
     time_info.can_run_time_us             = can_run_time_us_;
+    time_info.prefill_load_admission_time_us = prefill_load_admission_time_us_;
+    time_info.loading_cache_start_time_us = loading_cache_start_time_us_;
     time_info.kv_ready_time_us            = kv_ready_time_us_;
     time_info.prefill_early_prepare_done_us = prefill_early_prepare_done_us_;
     time_info.prefill_previous_release_us   = prefill_previous_release_us_;

@@ -90,6 +90,11 @@ void GenerateStateMachine::handleWaiting() {
             // 当前decodeRpcServer会调用moveToNext，判断role type避免decodeRpcServer在enqueue前提早走到running状态
             transitionToRunning();
         }
+        if (stream_cache_resource_->resourceContext().role_type == RoleType::PREFILL) {
+            // Keep P/D LOAD eligible across LOADING_CACHE -> WAITING once the
+            // allocator accepts the initial request, including deferred materialization.
+            reportEvent(StreamEvents::PdKvTransferAllowed);
+        }
         return;
     }
 

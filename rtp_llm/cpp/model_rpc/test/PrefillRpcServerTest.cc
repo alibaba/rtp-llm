@@ -433,6 +433,22 @@ TEST_F(PrefillRpcServerTest, waitStreamBeforeRunUsesEachServerTimeout) {
     EXPECT_NE(second_error.ToString().find("7000 us"), std::string::npos);
 }
 
+TEST_F(PrefillRpcServerTest, asyncPrefillPdKvTransferRequiresInitializationPermission) {
+    TestPrefillRpcServer server;
+    server.setPrefillAsyncSchedulingForTest(true);
+    server.setPrefillMaxWaitTimeoutForTest(1);
+
+    auto initializing = makeWaitingStream();
+    initializing->reportEvent(StreamEvents::CanRun);
+    EXPECT_EQ(server.waitStreamBeforeRunForTest(initializing).code(), ErrorCode::WAIT_TO_RUN_TIMEOUT);
+
+    auto initialized = makeWaitingStream();
+    // A completed local load can have returned the stream to WAITING before
+    // the RPC observes it. Its one-time initialization permission still holds.
+    initialized->reportEvent(StreamEvents::PdKvTransferAllowed);
+    EXPECT_TRUE(server.waitStreamBeforeRunForTest(initialized).ok());
+}
+
 TEST_F(PrefillRpcServerTest, GenerateStreamCallRejectsNullRequestBeforeDereference) {
     TestPrefillRpcServer server;
     grpc::ServerContext  context;

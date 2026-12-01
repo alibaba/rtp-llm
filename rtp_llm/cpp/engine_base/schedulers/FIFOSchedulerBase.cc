@@ -96,7 +96,13 @@ absl::Status FIFOSchedulerBase::enqueue(const GenerateStreamPtr& stream) {
     }
     stream->recordSchedulerEnqueueTime(autil::TimeUtility::currentTimeInMicroSeconds());
     {
-        std::lock_guard<std::mutex> lock(lock_);
+        std::unique_lock<std::mutex> lock(lock_);
+        if (pd_sep_config_.role_type == RoleType::PREFILL && stop_) {
+            lock.unlock();
+            stream->reportError(ErrorCode::CANCELLED, "scheduler stopped");
+            stream->moveToNext();
+            return absl::CancelledError("scheduler stopped");
+        }
         waiting_streams_.emplace_back(stream);
         schedule_trigger_ = true;
     }
@@ -326,15 +332,19 @@ std::vector<EngineScheduleInfo::TaskInfo> FIFOSchedulerBase::runningTaskList() {
 void FIFOSchedulerBase::reportMetrics() {
     if (metrics_reporter_) {
         RtpLLMSchedulerMetricsCollector collector;
-        collector.wait_stream_size            = waiting_streams_.size() + cache_ready_streams_.size();
-        collector.running_stream_size         = running_streams_.size();
-        collector.loading_cache_stream_size   = loading_cache_streams_.size();
-        collector.admitted_context_batch_size = last_admitted_context_batch_size_;
-        collector.admitted_context_token_size = last_admitted_context_token_size_;
-        collector.waiting_oldest_age_us       = last_waiting_oldest_age_us_;
-        fillExtraMetrics(collector);
+        collectMetrics(collector);
         metrics_reporter_->report<RtpLLMSchedulerMetrics, RtpLLMSchedulerMetricsCollector>(nullptr, &collector);
     }
+}
+
+void FIFOSchedulerBase::collectMetrics(RtpLLMSchedulerMetricsCollector& collector) const {
+    collector.wait_stream_size            = waiting_streams_.size() + cache_ready_streams_.size();
+    collector.running_stream_size         = running_streams_.size();
+    collector.loading_cache_stream_size   = loading_cache_streams_.size();
+    collector.admitted_context_batch_size = last_admitted_context_batch_size_;
+    collector.admitted_context_token_size = last_admitted_context_token_size_;
+    collector.waiting_oldest_age_us       = last_waiting_oldest_age_us_;
+    fillExtraMetrics(collector);
 }
 
 }  // namespace rtp_llm

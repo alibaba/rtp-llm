@@ -1584,6 +1584,7 @@ TEST_F(StreamCacheResourceTest, testCacheLoadFailureKeepsDeviceReuseMetrics) {
 
     auto load_context = makeAllocatorLoadContext(/*matched_blocks=*/1, {Tier::HOST});
     stream_->recordLoadingCacheStartTime();
+    stream_->generate_status_->status = StreamState::LOADING_CACHE;
     const auto exposed_start_us = currentTimeUs();
     stream_->startCacheExposedWait(exposed_start_us);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2104,6 +2105,7 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadContextGatesReadinessUntilDone)
     EXPECT_TRUE(resource.asyncLoadCache());
     EXPECT_FALSE(resource.loadCacheDone());
     stream_->recordLoadingCacheStartTime();
+    stream_->generate_status_->status = StreamState::LOADING_CACHE;
     const auto exposed_start_us = currentTimeUs();
     stream_->startCacheExposedWait(exposed_start_us);
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2113,7 +2115,6 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadContextGatesReadinessUntilDone)
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     stream_->reportEvent(StreamEvents::CanRun);
     stream_->reportEvent(StreamEvents::LoadInitiated);
-    stream_->generate_status_->status = StreamState::LOADING_CACHE;
     EXPECT_EQ(stream_->moveToNext(), StreamState::WAITING);
     EXPECT_EQ(stream_->getTimeInfo().cache_exposed_wait_us, completed_us - exposed_start_us);
     EXPECT_EQ(resource.allocator_load_context_, nullptr);
