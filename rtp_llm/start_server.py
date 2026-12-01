@@ -1000,13 +1000,6 @@ def start_server(py_env_configs: PyEnvConfigs):
                 ),
             )
 
-            if (
-                py_env_configs.role_config.role_type == RoleType.PDFUSION
-                and py_env_configs.parallelism_config.world_size == 1
-            ):
-                server = py_env_configs.server_config
-                server.local_beam_metric_rpc_address = f"{server.ip}:{server.rpc_server_port}"
-
         if py_env_configs.role_config.role_type != RoleType.VIT:
             # vit has its own frontend server
             logging.info("start frontend server")

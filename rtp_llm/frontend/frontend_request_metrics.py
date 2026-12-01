@@ -164,9 +164,6 @@ def _request_snapshot(response: Any) -> Optional[_RequestSnapshot]:
     reuse_len = (
         _as_nonnegative_int(_field(aux_infos[0], "reuse_len")) if aux_infos else None
     )
-    beam_metrics = _field(response, "frontend_beam_metrics")
-    if beam_metrics is not None:
-        reuse_len = _as_nonnegative_int(_field(beam_metrics, "reuse_len"))
     output_len = 0
     has_output_len = False
     generate_token_num = 0
@@ -477,7 +474,6 @@ class FrontendRequestMetricState:
         self._finished = False
         self._parse_error_logged = False
         self._last_sp_tpot_sequence: Dict[Any, int] = {}
-        self._has_private_beam_metrics = False
 
     @property
     def enabled(self) -> bool:
@@ -575,8 +571,6 @@ class FrontendRequestMetricState:
         changed_snapshots = {}
         for unit_id, unit_response in _request_units(response):
             self._report_sp_tpot_samples(unit_id, unit_response)
-            if _field(unit_response, "frontend_beam_metrics") is not None:
-                self._has_private_beam_metrics = True
             snapshot = _request_snapshot(unit_response)
             if snapshot is not None:
                 self._observe_nonstream_first_token(
@@ -635,11 +629,6 @@ class FrontendRequestMetricState:
                 backend_first_token_estimates.append(
                     arrival_ms - (cost_ms - first_token_ms)
                 )
-        beam = _field(response, "frontend_beam_metrics")
-        if beam is not None and beam.cost_time_us >= beam.first_token_cost_time_us > 0:
-            backend_first_token_estimates.append(
-                arrival_ms - (beam.cost_time_us - beam.first_token_cost_time_us) / 1000.0
-            )
         if backend_first_token_estimates:
             first_output_ms = min(backend_first_token_estimates)
         first_output_ms = min(
@@ -652,8 +641,6 @@ class FrontendRequestMetricState:
             for aux in aux_infos
             if (_as_nonnegative_int(_field(aux, "output_len")) or 0) > 0
         )
-        if beam is not None:
-            first_token_count = beam.nonempty_beams
         if first_token_count <= 0:
             first_token_count = max(
                 _as_nonnegative_int(_field(response, "_frontend_output_batch_size"))
@@ -847,9 +834,7 @@ class FrontendRequestMetricState:
         backend_snapshot = _merge_snapshots(
             _latest_attempt_snapshots(self._tps_unit_snapshots)
         )
-        snapshot = _merge_snapshots(self._unit_snapshots.values())
-        if snapshot is None and self._has_private_beam_metrics:
-            snapshot = backend_snapshot
+        snapshot = _merge_snapshots(self._unit_snapshots.values()) or backend_snapshot
         if snapshot is None:
             return
         if backend_snapshot is not None:

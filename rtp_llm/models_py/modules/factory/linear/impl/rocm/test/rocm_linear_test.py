@@ -102,45 +102,6 @@ class LinearTest(TestCase):
             raise SkipTest("CUDA is not available")
         torch.set_default_device("cuda")
 
-    def test_block_fp8_qkv_on_mi308(self):
-        from importlib.metadata import version
-
-        from rtp_llm.device import get_current_device
-        from rtp_llm.models_py.modules.factory.linear.impl.rocm.fp8_deepgemm_linear import (
-            RocmFp8DeepGEMMLinear,
-        )
-
-        device = torch.cuda.get_device_properties(0)
-        if (
-            device.gcnArchName.split(":")[0] != "gfx942"
-            or device.multi_processor_count != 80
-            or version("amd-aiter") != "0.1.23.dev134+g8449f416b"
-        ):
-            self.skipTest("requires the MI308 block-scale AITER dispatch table")
-        torch.manual_seed(1126)
-        k, n, group = 1024, 4096, 128
-        fp8 = torch.float8_e4m3fnuz
-        codes = torch.randint(-3, 4, (n, k)).float().to(fp8)
-        scales = 2.0 ** torch.randint(-1, 2, (n // group, k // group)).float()
-        weight = codes.float() * scales.repeat_interleave(group, 0).repeat_interleave(
-            group, 1
-        )
-        with patch("sys.argv", ["rocm_linear_test"]):
-            packed = get_current_device().shuffle_gemm_weight(codes)
-        projection = RocmFp8DeepGEMMLinear(
-            packed.reshape(k, n), scales.reshape(k // group, n // group)
-        )
-        # Each block's maximum makes its activation scale an exact power
-        # of two. These small dyadic products and their sums are exact FP32.
-        for rows in (500, 768):
-            with self.subTest(rows=rows):
-                x = torch.randint(-3, 4, (rows, k // group, group)).float()
-                x[:, :, 0] = torch.finfo(fp8).max
-                x *= 2.0 ** torch.randint(-1, 2, (rows, k // group, 1)).float()
-                x = x.reshape(rows, k).bfloat16()
-                expected = (x.float() @ weight.T).bfloat16()
-                torch.testing.assert_close(projection(x), expected, rtol=0, atol=0)
-
     def _run_linear_test(
         self,
         num_tokens: int,

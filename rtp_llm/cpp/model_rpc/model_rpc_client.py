@@ -49,7 +49,6 @@ from rtp_llm.utils.base_model_datatypes import (
     GENERATION_PREFILL_CUDA_GRAPH_STATUS_NOT_REQUESTED,
     AuxInfo,
     BatchedTerminalOutputs,
-    FrontendBeamMetrics,
     GenerateConfig,
     GenerateInput,
     GenerateOutput,
@@ -1043,17 +1042,6 @@ def _trans_frontend_metric_envelope(outputs_pb: GenerateOutputsPB) -> GenerateOu
     """Decode wrapper-level private metrics even when the payload is empty."""
     return GenerateOutputs(
         frontend_metric_only=bool(outputs_pb.frontend_metric_only),
-        frontend_beam_metrics=(
-            FrontendBeamMetrics(
-                reuse_len=outputs_pb.frontend_beam_metrics.reuse_len,
-                nonempty_beams=outputs_pb.frontend_beam_metrics.nonempty_beams,
-                cost_time_us=outputs_pb.frontend_beam_metrics.cost_time_us,
-                first_token_cost_time_us=outputs_pb.frontend_beam_metrics.first_token_cost_time_us,
-                iter_count=outputs_pb.frontend_beam_metrics.iter_count,
-            )
-            if outputs_pb.HasField("frontend_beam_metrics")
-            else None
-        ),
         frontend_sp_tpot_samples=[
             (int(sample.sequence_id), float(sample.tpot_us))
             for sample in outputs_pb.frontend_sp_tpot_samples
@@ -1129,9 +1117,7 @@ def trans_output(
     num_outputs = len(output_pb.finished)
     outputs_py = _trans_frontend_metric_envelope(outputs_pb)
 
-    if num_outputs == 0 or (
-        outputs_py.frontend_metric_only and outputs_py.frontend_beam_metrics is not None
-    ):
+    if num_outputs == 0:
         return outputs_py
 
     first_output = not stream_state.seen_output

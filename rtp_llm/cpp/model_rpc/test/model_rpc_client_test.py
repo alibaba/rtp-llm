@@ -304,24 +304,6 @@ class BatchedTerminalOutputTest(TestCase):
         self.assertEqual(result.frontend_generate_token_num, 7)
         self.assertEqual(result.frontend_sp_tpot_samples, [(1, 12.5)])
 
-    def test_private_beam_observation_survives_empty_and_terminal_rows(self):
-        beam = self.pb.frontend_beam_metrics
-        beam.reuse_len, beam.nonempty_beams = 64, 4
-        beam.cost_time_us, beam.first_token_cost_time_us = 5000, 1200
-        terminal = trans_output(self.input, self.pb, StreamState())
-        self.assertIsInstance(terminal.generate_outputs, BatchedTerminalOutputs)
-        self.assertEqual(terminal.frontend_beam_metrics.reuse_len, 64)
-        self.assertEqual(terminal.frontend_beam_metrics.first_token_cost_time_us, 1200)
-        self.pb.frontend_metric_only = True
-        self.pb.flatten_output.ClearField("output_ids")
-        intermediate = trans_output(self.input, self.pb, StreamState())
-        self.assertFalse(intermediate.generate_outputs)
-        self.assertEqual(intermediate.frontend_beam_metrics.nonempty_beams, 4)
-        self.pb.ClearField("frontend_beam_metrics")
-        legacy = trans_output(self.input, self.pb, StreamState())
-        self.assertIsNone(legacy.frontend_beam_metrics)
-        self.assertEqual(len(legacy.generate_outputs), 4)
-
     def test_terminal_batch_owns_storage_after_protobuf_release(self):
         rows = trans_output(self.input, self.pb, StreamState()).generate_outputs
         self.assertIsInstance(rows, BatchedTerminalOutputs)

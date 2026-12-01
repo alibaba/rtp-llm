@@ -414,16 +414,6 @@ message GenerateOutputsPB {
     google.protobuf.Int64Value frontend_speculative_accepted_token_num = 21;
     google.protobuf.Int64Value frontend_speculative_proposed_draft_tokens = 22;
     repeated FrontendSpTpotSamplePB frontend_sp_tpot_samples = 23;
-    FrontendBeamMetricsPB frontend_beam_metrics = 24;
-}
-
-// One private observation per stream. Never serialized as public per-beam AuxInfo.
-message FrontendBeamMetricsPB {
-    int32 reuse_len = 1;
-    int32 nonempty_beams = 2;
-    int64 cost_time_us = 3;
-    int64 first_token_cost_time_us = 4;
-    uint64 iter_count = 5;
 }
 
 message FrontendSpTpotSamplePB {

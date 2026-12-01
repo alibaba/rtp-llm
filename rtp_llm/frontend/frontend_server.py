@@ -407,29 +407,6 @@ class FrontendServer(object):
         return True
 
     @staticmethod
-    def _copy_for_internal_aux_info(request: Dict[str, Any]) -> Dict[str, Any]:
-        """Copy only the dictionaries mutated by the private metrics path."""
-        copied = dict(request)
-        config_name = (
-            "generate_config" if "generate_config" in request else "generation_config"
-        )
-        config = request.get(config_name)
-        if isinstance(config, dict):
-            copied[config_name] = dict(config)
-        FrontendServer._force_internal_aux_info(copied)
-        return copied
-
-    @staticmethod
-    def _force_internal_aux_info(request: Dict[str, Any]) -> None:
-        config_name = (
-            "generate_config" if "generate_config" in request else "generation_config"
-        )
-        config = request.get(config_name)
-        if isinstance(config, dict):
-            config["aux_info"] = True
-        request["aux_info"] = True
-
-    @staticmethod
     def _hide_aux_info(response: Any) -> None:
         response_batch = (
             response.get("response_batch")
@@ -602,12 +579,6 @@ class FrontendServer(object):
             request_headers = extract_request_headers(
                 getattr(raw_request, "headers", None)
             )
-            generation_req = (
-                self._copy_for_internal_aux_info(req)
-                if self._request_metrics.enabled
-                and getattr(self._frontend_worker, "local_beam_metrics", False) is not True
-                else req
-            )
         except Exception as e:
             if acquired:
                 self._global_controller.decrement()
@@ -627,13 +598,13 @@ class FrontendServer(object):
             )
             if request_headers:
                 return self._frontend_worker.inference(
-                    **generation_req,
+                    **req,
                     headers=request_headers,
                     frontend_metric_tags=metric_tags,
                     frontend_metric_observer=metric_observer,
                 )
             return self._frontend_worker.inference(
-                **generation_req,
+                **req,
                 frontend_metric_tags=metric_tags,
                 frontend_metric_observer=metric_observer,
             )

@@ -84,8 +84,6 @@ class Pipeline(object):
         parallelism_config=None,
         prefill_cp_config=None,
     ):
-        local_address = getattr(server_config, "local_beam_metric_rpc_address", None)
-        self._shares_beam_metric_backend = bool(local_address and addresses == [local_address])
         self.pd_sep_config = pd_sep_config
         self.tokenizer = tokenizer
         self._special_tokens: SpecialTokens = special_tokens
@@ -562,10 +560,9 @@ class Pipeline(object):
         # Preserve the public streaming/retry contract while asking the backend
         # for private counter frames used by the frontend TPS accumulator.
         backend_generate_config = generate_config
-        compact_beam_metrics = kwargs.pop("_compact_http_beam_metrics", False)
         if frontend_metric_side_channel:
             backend_generate_config = generate_config.model_copy(
-                update={"frontend_metric_streaming": True, "aux_info": not compact_beam_metrics},
+                update={"frontend_metric_streaming": True},
                 deep=True,
             )
         context_batch_size = (
@@ -717,22 +714,19 @@ class Pipeline(object):
                     generate_outputs=generate_outputs_cache,
                     generate_texts=generate_texts,
                 )
-                rows = generate_outputs_cache.generate_outputs
-                beam = generate_outputs.frontend_beam_metrics if compact_beam_metrics else None
-                if (generate_config.aux_info or beam is not None) and (
-                    isinstance(rows, BatchedTerminalOutputs) or all(row.finished for row in rows)
+                if generate_config.aux_info and all(
+                    output.finished
+                    for output in generate_outputs_cache.generate_outputs
                 ):
-                    iter_count = beam.iter_count if beam is not None else rows[0].aux_info.iter_count
-                    kmonitor.report(GaugeMetrics.FT_ITERATE_COUNT_METRIC, iter_count)
-                    if output_lens:
-                        mean_length = sum(output_lens) / len(output_lens)
-                        if len(output_lens) != len(rows) and not generate_config.ignore_eos:
-                            # The formatter may decode only the best beam; this metric
-                            # still counts tokens before the first EOS across all beams.
-                            ids = (rows.output_ids if isinstance(rows, BatchedTerminalOutputs)
-                                   else torch.cat([row.output_ids for row in rows]))
-                            mean_length = ids.ne(self._special_tokens.eos_token_id).cumprod(-1).sum().item() / len(rows)
-                        kmonitor.report(GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC, mean_length)
+                    kmonitor.report(
+                        GaugeMetrics.FT_ITERATE_COUNT_METRIC,
+                        generate_outputs_cache.generate_outputs[0].aux_info.iter_count,
+                    )
+                    if len(output_lens) > 0:
+                        kmonitor.report(
+                            GaugeMetrics.OUTPUT_TOKEN_SIZE_METRIC,
+                            sum(output_lens) / len(output_lens),
+                        )
                     break
 
     @torch.inference_mode()
