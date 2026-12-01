@@ -446,15 +446,28 @@ class ModelFactory:
         """
         finalize_pp_partition(engine_config.parallelism_config, model_config.num_layers)
 
+        scheduler_config = engine_config.runtime_config.fifo_scheduler_config
+        if (
+            os.environ.get("PDFUSION_CADENCE_ADAPTIVE", "0") == "1"
+            and engine_config.pd_sep_config.role_type == RoleType.PDFUSION
+        ):
+            # A legacy request-count setting must not resize the adaptive token
+            # budget. Without an explicit budget retain one sequence's capacity.
+            if scheduler_config.max_batch_tokens_size == 0:
+                scheduler_config.max_batch_tokens_size = model_config.max_seq_len
+            # Keep warmup/workspace metadata large enough for token-packed batches.
+            scheduler_config.max_context_batch_size = max(
+                1, engine_config.runtime_config.max_generate_batch_size
+            )
+
         # Finalize scheduler config based on ModelConfig (only once, for main model)
         finalize_scheduler_config(
-            fifo_scheduler_config=engine_config.runtime_config.fifo_scheduler_config,
+            fifo_scheduler_config=scheduler_config,
             max_seq_len=model_config.max_seq_len,
             role_type=engine_config.pd_sep_config.role_type,
             use_batch_decode_scheduler=engine_config.runtime_config.use_batch_decode_scheduler,
             seq_size_per_block=model_config.attn_config.tokens_per_block,
         )
-        scheduler_config = engine_config.runtime_config.fifo_scheduler_config
         # Generic MoE executors allocate their fixed-capacity communication
         # buffers while the Python model is constructed. Preserve the finalized
         # scheduler prefill bound on the model config so those buffers cover a

@@ -2474,6 +2474,116 @@ class ServerArgsSetTest(TestCase):
             "0",
         )
 
+    def test_adaptive_token_only_prefill_configuration(self):
+        from rtp_llm.server.server_args import server_args
+
+        with patch.dict(os.environ, {"PDFUSION_CADENCE_ADAPTIVE": "1"}, clear=True):
+            args = [
+                "--pdfusion_coord_mode=cadence",
+                "--max_batch_tokens_size=65536",
+                "--concurrency_limit=8",
+            ]
+            config = server_args.setup_args(args).runtime_config.fifo_scheduler_config
+            self.assertEqual(config.max_context_batch_size, 8)
+            self.assertEqual(config.max_batch_tokens_size, 65536)
+            # Legacy count settings do not cap adaptive token packing.
+            for option in ("--max_context_batch_size", "--max_context_batch_siz"):
+                for limit in (1, 4):
+                    config = server_args.setup_args(
+                        args + [f"{option}={limit}"]
+                    ).runtime_config.fifo_scheduler_config
+                    self.assertEqual(config.max_context_batch_size, 8)
+            # Adaptive selects coordination automatically, without a mode flag.
+            config = server_args.setup_args(
+                ["--max_batch_tokens_size=65536", "--concurrency_limit=8"]
+            ).runtime_config.fifo_scheduler_config
+            self.assertEqual(config.max_context_batch_size, 8)
+            # A derived token budget must not silently opt in to larger batches.
+            config = server_args.setup_args(
+                ["--pdfusion_coord_mode=cadence"]
+            ).runtime_config.fifo_scheduler_config
+            self.assertEqual(config.max_context_batch_size, 1)
+
+    def test_adaptive_token_only_environment_and_legacy_defaults(self):
+        from rtp_llm.server.server_args import server_args
+
+        env = {
+            "PDFUSION_CADENCE_ADAPTIVE": "1",
+            "PDFUSION_COORD_MODE": "cadence",
+            "MAX_BATCH_TOKENS_SIZE": "65536",
+            "CONCURRENCY_LIMIT": "8",
+        }
+        for argv in (["server"], ["server", "--tp_size=1"]):
+            with self.subTest(argv=argv), patch.dict(
+                os.environ, env, clear=True
+            ), patch.object(sys, "argv", argv):
+                config = server_args.setup_args().runtime_config.fifo_scheduler_config
+                self.assertEqual(config.max_context_batch_size, 8)
+                restored = pickle.loads(pickle.dumps(config))
+                self.assertEqual(restored.max_context_batch_size, 8)
+                self.assertEqual(restored.max_batch_tokens_size, 65536)
+                with patch.dict(os.environ, {"MAX_CONTEXT_BATCH_SIZE": "1"}):
+                    config = (
+                        server_args.setup_args().runtime_config.fifo_scheduler_config
+                    )
+                    self.assertEqual(config.max_context_batch_size, 8)
+                    config = server_args.setup_args(
+                        ["--max_context_batch_size=4"]
+                    ).runtime_config.fifo_scheduler_config
+                    self.assertEqual(config.max_context_batch_size, 8)
+        for overrides in (
+            {"PDFUSION_CADENCE_ADAPTIVE": "0"},
+            {"MAX_BATCH_TOKENS_SIZE": "0"},
+        ):
+            with self.subTest(overrides=overrides), patch.dict(
+                os.environ, dict(env, **overrides), clear=True
+            ):
+                config = server_args.setup_args([]).runtime_config.fifo_scheduler_config
+                self.assertEqual(config.max_context_batch_size, 1)
+
+    def test_pdfusion_trace_config_and_pickle(self):
+        import rtp_llm.server.server_args.server_args
+
+        sys.argv = [
+            "prog",
+            "--pdfusion_schedule_trace",
+            "1",
+            "--pdfusion_trace_run_id",
+            "o0-b1",
+        ]
+        importlib.reload(rtp_llm.server.server_args.server_args)
+        config = (
+            rtp_llm.server.server_args.server_args.setup_args().runtime_config.fifo_scheduler_config
+        )
+        restored = pickle.loads(pickle.dumps(config))
+        self.assertTrue(restored.pdfusion_schedule_trace)
+        self.assertEqual(restored.pdfusion_trace_run_id, "o0-b1")
+        old = type(config).__new__(type(config))
+        old.__setstate__((1, 0, "ratio", "0", True, 0, 0, 0))
+        self.assertFalse(old.pdfusion_schedule_trace)
+        self.assertEqual(old.pdfusion_trace_run_id, "unset")
+
+    def test_pdfusion_internal_group_pickle_is_independent_of_trace(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with patch.dict(os.environ, {}, clear=True):
+            config = setup_args(
+                ["--pdfusion_coord_mode=cadence"]
+            ).runtime_config.fifo_scheduler_config
+        self.assertFalse(config.pdfusion_schedule_trace)
+        self.assertEqual(config.pdfusion_trace_run_id, "unset")
+        config.pdfusion_coord_group_id = "internal-group"
+        restored = pickle.loads(pickle.dumps(config))
+        self.assertEqual(restored.pdfusion_coord_group_id, "internal-group")
+        self.assertFalse(restored.pdfusion_schedule_trace)
+        self.assertEqual(restored.pdfusion_trace_run_id, "unset")
+
+    def test_pdfusion_internal_group_is_not_a_user_argument(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        with self.assertRaises(SystemExit):
+            setup_args(["--pdfusion_coord_group_id=user-supplied"])
+
     def test_pdfusion_scheduler_mode_rejects_unknown_value(self):
         """Test that pdfusion_scheduler_mode only accepts fixed scheduler patterns."""
         sys.argv = ["prog", "--pdfusion_scheduler_mode", "ratioo"]
