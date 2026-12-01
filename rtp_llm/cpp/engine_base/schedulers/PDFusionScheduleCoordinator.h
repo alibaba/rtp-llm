@@ -16,7 +16,7 @@ struct PDFusionPreparedState {
 inline constexpr int kMaxCoordinatedRanks = 8;
 inline constexpr int kMaxCoordinatedMtpTokens = 4;
 inline constexpr int kMaxCoordinatedDSparkTokens = 8;
-enum class PDFusionSpecMode : int64_t { NONE = 0, MTP = 1, DSPARK = 2 };
+enum class PDFusionSpecMode : int32_t { NONE = 0, MTP = 1, DSPARK = 2 };
 inline PDFusionSpecMode resolveCoordinatedSpecMode(int mtp_tokens, std::optional<PDFusionSpecMode> spec_mode) {
     return spec_mode.value_or(mtp_tokens > 0 ? PDFusionSpecMode::MTP : PDFusionSpecMode::NONE);
 }
@@ -82,15 +82,17 @@ public:
         PREPARE = 1,
         COMMIT  = 2
     };
-    PDFusionScheduleCoordinator(std::string           group_id,
-                                int                   rank,
-                                int64_t               decode_steps,
-                                int                   timeout_ms         = 30000,
-                                int                   startup_timeout_ms = 300000,
-                                int                   rank_count         = 4,
-                                int                   mtp_tokens         = 0,
-                                PDFusionCadenceConfig cadence_config     = {},
-                                std::optional<PDFusionSpecMode> spec_mode = std::nullopt);
+    PDFusionScheduleCoordinator(std::string                     group_id,
+                                int                             rank,
+                                int64_t                         decode_steps,
+                                int                             timeout_ms         = 30000,
+                                int                             startup_timeout_ms = 300000,
+                                int                             rank_count         = 4,
+                                int                             mtp_tokens         = 0,
+                                PDFusionCadenceConfig           cadence_config     = {},
+                                std::optional<PDFusionSpecMode> spec_mode          = std::nullopt,
+                                bool                            decode_async       = false,
+                                int                             stop_fd            = -1);
     ~PDFusionScheduleCoordinator();
     PDFusionScheduleCoordinator(const PDFusionScheduleCoordinator&)                    = delete;
     PDFusionScheduleCoordinator&         operator=(const PDFusionScheduleCoordinator&) = delete;
@@ -102,7 +104,8 @@ private:
         uint64_t              magic = 0x455044434f4f5239ULL;
         int64_t               rank = 0, epoch = 0, phase = 0, decode_steps = 0;
         int64_t               rank_count = 4, mtp_tokens = 0;
-        PDFusionSpecMode      spec_mode = PDFusionSpecMode::NONE;
+        PDFusionSpecMode      spec_mode    = PDFusionSpecMode::NONE;
+        int32_t               decode_async = 0;
         PDFusionCadenceConfig cadence_config;
         char                  group_id[64] = {};
         PDFusionPreparedState state;
@@ -119,11 +122,14 @@ private:
     void                  receivePacket(int fd, void* value, size_t bytes, Deadline deadline);
     void                  checkPeer(int fd);
     static Deadline       deadlineAfter(int timeout_ms);
-    static void           waitReady(int fd, short events, Deadline deadline);
+    void                  waitReady(int fd, short events, Deadline deadline) const;
+    bool                  isStopSignaled() const;
     std::string           group_id_;
     int                   rank_;
     int                   rank_count_, mtp_tokens_;
     PDFusionSpecMode      spec_mode_;
+    bool                  decode_async_ = false;
+    int                   stop_fd_      = -1;
     int64_t               decode_steps_;
     PDFusionCadenceConfig cadence_config_;
     int                   timeout_ms_;

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
 #include <thread>
@@ -33,7 +34,8 @@ PDFusionCoordinatedScheduler::PDFusionCoordinatedScheduler(const RuntimeConfig& 
                                                            const kmonitor::MetricsReporterPtr     reporter,
                                                            int                                    mtp_tokens,
                                                            PDFusionCadenceConfig                  cadence_config,
-                                                           std::optional<PDFusionSpecMode>        spec_mode):
+                                                           std::optional<PDFusionSpecMode>        spec_mode,
+                                                           bool                                   decode_async):
     PDFusionRatioScheduler(schedulerRuntime(runtime, cadence_config), model, pd, parallel, cache, reporter),
     group_id_(runtime.fifo_scheduler_config.pdfusion_coord_group_id),
     rank_(parallel.dp_rank),
@@ -41,10 +43,25 @@ PDFusionCoordinatedScheduler::PDFusionCoordinatedScheduler(const RuntimeConfig& 
     mtp_tokens_(mtp_tokens),
     timeout_ms_(runtime.fifo_scheduler_config.pdfusion_coord_timeout_ms),
     spec_mode_(resolveCoordinatedSpecMode(mtp_tokens, spec_mode)),
+    decode_async_(decode_async),
     decode_steps_(cadence_config.decodeSteps(runtime.fifo_scheduler_config.decode_prefill_ratio)),
     cadence_config_(cadence_config),
     cadence_(decode_steps_, rank_count_, cadence_config_),
     max_context_batch_size_(runtime.fifo_scheduler_config.max_context_batch_size) {
+    if (::pipe(stop_pipe_) == 0) {
+        for (int fd : stop_pipe_) {
+            const int flags = ::fcntl(fd, F_GETFL, 0);
+            if (flags >= 0) {
+                (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
+            const int fd_flags = ::fcntl(fd, F_GETFD, 0);
+            if (fd_flags >= 0) {
+                (void)::fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+            }
+        }
+    } else {
+        stop_pipe_[0] = stop_pipe_[1] = -1;
+    }
     if (runtime.fifo_scheduler_config.pdfusion_coord_timeout_ms < 1
         || runtime.fifo_scheduler_config.pdfusion_coord_timeout_ms > 600000) {
         throw std::invalid_argument("global control timeout outside [1,600000] ms");
@@ -72,6 +89,14 @@ PDFusionCoordinatedScheduler::PDFusionCoordinatedScheduler(const RuntimeConfig& 
                      cadence_config_.prefill_max_wait_ms,
                      cadence_config_.min_decode_share_pct,
                      max_context_batch_size_);
+}
+PDFusionCoordinatedScheduler::~PDFusionCoordinatedScheduler() {
+    for (int& fd : stop_pipe_) {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
 }
 bool PDFusionCoordinatedScheduler::observeDrainMarker() {
     if (draining_ || drain_file_.empty()) {
@@ -122,8 +147,10 @@ bool PDFusionCoordinatedScheduler::evaluateRunningMemory(const std::list<Generat
     }
     // A cache-loading reservation already passed admission and owns its initial KV.
     // Re-admitting it would count itself twice in the inherited peak snapshot.
-    if (candidate->hasEvent(StreamEvents::CanRun) && candidate->hasEvent(StreamEvents::LoadInitiated)
-        && candidate->curBlocksNum() > 0 && candidate->isContextStream()) {
+    // Note: LOADING_CACHE -> WAITING clears StreamEvents::CanRun, so match
+    // PDFusionRatioScheduler::isAdmittedWaitingStream() via LoadInitiated.
+    if (candidate->hasEvent(StreamEvents::LoadInitiated) && candidate->curBlocksNum() > 0
+        && candidate->isContextStream()) {
         return true;
     }
     if (!prefill_admit_allowed_) {
@@ -172,8 +199,14 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
     // already admitted async load or ready reservation. An empty local Decode
     // batch can always refill, including after cancellation and at the tail.
     prefill_admit_allowed_ = cadence_.prefillAdmissionAllowed() || running_streams_.empty();
-    // Never wait for media/ViT in the global PREPARE/COMMIT exchange.
-    advanceLateMultimodal(guard, prefill_admit_allowed_);
+    // Make committed linear-attention history genuinely available before
+    // building the admission forecast and reading capacity.
+    for (const auto& stream : running_streams_) {
+        stream->drainLinearHistoryForAdmission();
+    }
+    for (const auto& stream : pending_decode_streams_) {
+        stream->drainLinearHistoryForAdmission();
+    }
     if (cadence_config_.adaptive) {
         // Snapshot all existing reservations before evaluating fresh candidates.
         // evaluateWaitingStreams owns the CanRun/initKVBlock/LoadInitiated transitions.
@@ -181,8 +214,8 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
         std::unordered_set<GenerateStream*> included;
         for (const auto* queue : {&new_streams_, &loading_cache_streams_, &waiting_streams_}) {
             for (const auto& stream : *queue) {
-                if (stream->isContextStream() && stream->hasEvent(StreamEvents::CanRun)
-                    && stream->hasEvent(StreamEvents::LoadInitiated) && !stream->hasError()
+                if (stream->isContextStream() && stream->hasEvent(StreamEvents::LoadInitiated)
+                    && stream->curBlocksNum() > 0 && !stream->hasError()
                     && included.insert(stream.get()).second) {
                     prefill_reservations_.push_back(stream);
                 }
@@ -191,6 +224,7 @@ PDFusionPreparedState PDFusionCoordinatedScheduler::prepareLocal(int64_t epoch) 
         admitWaitingForCoordination(new_streams_);
         prefill_reservations_.clear();
     } else if (new_streams_.empty() && loading_cache_streams_.empty()) {
+        prioritizeBlockHoldingWaitingStreams();
         admitWaitingForCoordination();
     }
     const auto                          now = nowUs();
@@ -276,9 +310,27 @@ std::list<GenerateStreamPtr> PDFusionCoordinatedScheduler::commitLocal(int64_t e
     last_schedule_time_ = autil::TimeUtility::currentTimeInMilliSeconds();
     return committed_;
 }
+absl::Status PDFusionCoordinatedScheduler::requestStop() {
+    {
+        std::lock_guard<std::mutex> guard(lock_);
+        stop_ = true;
+    }
+    if (stop_pipe_[1] >= 0) {
+        const char byte = 1;
+        const auto ignored = ::write(stop_pipe_[1], &byte, 1);
+        (void)ignored;
+    }
+    cond_.notify_all();
+    return absl::OkStatus();
+}
 absl::Status PDFusionCoordinatedScheduler::stop() {
     std::lock_guard<std::mutex> guard(lock_);
     stop_ = true;
+    if (stop_pipe_[1] >= 0) {
+        const char byte = 1;
+        const auto ignored = ::write(stop_pipe_[1], &byte, 1);
+        (void)ignored;
+    }
     // Do not release reserved KV while the engine may be executing or waiting
     // for commit acknowledgements. Resource release follows engine-loop join.
     for (const auto* streams :
@@ -289,6 +341,11 @@ absl::Status PDFusionCoordinatedScheduler::stop() {
     }
     cond_.notify_all();
     return absl::OkStatus();
+}
+void PDFusionCoordinatedScheduler::abortCoordinator() noexcept {
+    if (coordinator_) {
+        coordinator_->abort();
+    }
 }
 void PDFusionCoordinatedScheduler::releaseStoppedStreams() {
     if (coordinator_) {
@@ -315,8 +372,17 @@ absl::StatusOr<ScheduleOutput> PDFusionCoordinatedScheduler::schedule() {
     try {
         // First connection happens on the engine loop, after normal warmup/capture.
         if (!coordinator_) {
-            coordinator_ = std::make_unique<PDFusionScheduleCoordinator>(
-                group_id_, rank_, decode_steps_, timeout_ms_, 300000, rank_count_, mtp_tokens_, cadence_config_, spec_mode_);
+            coordinator_ = std::make_unique<PDFusionScheduleCoordinator>(group_id_,
+                                                                         rank_,
+                                                                         decode_steps_,
+                                                                         timeout_ms_,
+                                                                         300000,
+                                                                         rank_count_,
+                                                                         mtp_tokens_,
+                                                                         cadence_config_,
+                                                                         spec_mode_,
+                                                                         decode_async_,
+                                                                         stop_pipe_[0]);
         }
         ++epoch_;
         const auto begin    = nowUs();

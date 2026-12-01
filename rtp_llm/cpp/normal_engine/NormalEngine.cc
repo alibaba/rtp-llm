@@ -374,7 +374,7 @@ void NormalEngine::initScheduler() {
                 && parallelism_config.world_size == parallelism_config.dp_size
                 && parallelism_config.local_world_size == parallelism_config.dp_size
                 && !parallelism_config.prefill_cp_config.is_enabled()
-                && (!propose_params_ || isMTPEagle())
+                && (!propose_params_ || sp_config.type == SP_TYPE_MTP || sp_config.type == SP_TYPE_DSPARK)
                 && !runtime_config.use_batch_decode_scheduler && fifo.prefill_chunk_size == 0
                 && (!deviceInputEnabled() || decode_async),
             "global cadence requires single-host synchronous TP1/DP2/EP2, TP1/DP4/EP4, or TP1/DP8/EP8 PDFUSION without chunked prefill");
@@ -386,19 +386,20 @@ void NormalEngine::initScheduler() {
             "global cadence requires synchronous host dispatch; MTP supports 1..4 and dense DSpARK supports 1..8 draft tokens");
         RTP_LLM_CHECK_WITH_INFO(!fifo.pdfusion_coord_group_id.empty(),
                                 "global cadence requires an internally initialized control group");
-        coordinated_decode_async_ = decode_async;
+        coordinated_decode_async_           = decode_async;
         coordinated_async_decode_in_flight_ = false;
-        scheduler_.reset(
-            new PDFusionCoordinatedScheduler(runtime_config,
-                                             model_config_,
-                                             pd_sep_config,
-                                             parallelism_config,
-                                             resource_context_.cache_manager,
-                                             metrics_reporter_,
-                                             propose_params_ ? static_cast<int>(sp_config.gen_num_per_cycle) : 0,
-                                             cadence_config,
-                                             !propose_params_ ? PDFusionSpecMode::NONE :
-                                                 (isDSpark() ? PDFusionSpecMode::DSPARK : PDFusionSpecMode::MTP)));
+        scheduler_.reset(new PDFusionCoordinatedScheduler(
+            runtime_config,
+            model_config_,
+            pd_sep_config,
+            parallelism_config,
+            resource_context_.cache_manager,
+            metrics_reporter_,
+            propose_params_ ? static_cast<int>(sp_config.gen_num_per_cycle) : 0,
+            cadence_config,
+            !propose_params_ ? PDFusionSpecMode::NONE :
+                               (sp_config.type == SP_TYPE_DSPARK ? PDFusionSpecMode::DSPARK : PDFusionSpecMode::MTP),
+            decode_async));
         RTP_LLM_LOG_INFO("create global PDFUSION cadence scheduler, group=%s", fifo.pdfusion_coord_group_id.c_str());
         return;
     }
@@ -673,10 +674,15 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
     const bool    use_global_budget_warmup =
         token_budget > 0 && !runtime_config.warm_up_with_loss;
     const int64_t token_heavy_seq_len = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
+    const int64_t max_batch_tokens    = runtime_config.fifo_scheduler_config.max_batch_tokens_size;
+    int64_t       warmup_batch_size   = runtime_config.fifo_scheduler_config.max_context_batch_size;
+    if (max_batch_tokens > 0 && warmup_batch_size > 1) {
+        warmup_batch_size =
+            std::max<int64_t>(1, std::min<int64_t>(warmup_batch_size, max_batch_tokens / token_heavy_seq_len));
+    }
 
-    auto fake_input = makeFakeInput(static_cast<size_t>(token_heavy_seq_len));
-    fake_input->generate_config->num_return_sequences =
-        use_global_budget_warmup ? 1 : runtime_config.fifo_scheduler_config.max_context_batch_size;
+    auto fake_input                                   = makeFakeInput(static_cast<size_t>(token_heavy_seq_len));
+    fake_input->generate_config->num_return_sequences = use_global_budget_warmup ? 1 : warmup_batch_size;
     fake_input->generate_config->calculate_loss = int(runtime_config.warm_up_with_loss);
     if (!use_global_budget_warmup) {
         const bool generation_prefill_cuda_graph_requested =
@@ -1193,6 +1199,7 @@ absl::Status NormalEngine::stop() {
     }
     absl::Status drain_status = absl::OkStatus();
     if (std::exchange(coordinated_async_decode_in_flight_, false)) {
+        setCurrentThreadDevice(getDeviceId());
         try {
             executor_->drainAsyncBookkeeping();
         } catch (const std::exception& error) {
@@ -1243,6 +1250,10 @@ void NormalEngine::loop() try {
         try {
             auto status = parallelism_config.pp_size > 1 ? pp_step() : step();
             if (!status.ok()) {
+                if (!running_.load()) {
+                    RTP_LLM_LOG_INFO("engine step exited during shutdown: %s", status.ToString().c_str());
+                    break;
+                }
                 RTP_LLM_LOG_ERROR("step running error: %s", status.ToString().c_str());
                 THROW_IF_STATUS_ERROR(trySaveStepError());
             }
@@ -1541,6 +1552,9 @@ std::vector<GenerateStreamPtr> NormalEngine::batchEnqueue(const std::vector<Gene
 
 absl::Status NormalEngine::step() try {
     RTP_LLM_PROFILE_SCOPE("engine.normal.step_work");
+    if (pause_ && std::exchange(coordinated_async_decode_in_flight_, false)) {
+        executor_->drainAsyncBookkeeping();
+    }
     while (pause_) {
         // wait 50ms if system paused.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1577,7 +1591,12 @@ absl::Status NormalEngine::step() try {
             if (coordinated_async_decode_in_flight_
                 && (coordinated->globalIdle() || coordinated->plan() == PDFusionPlan::PREFILL)) {
                 coordinated_async_decode_in_flight_ = false;
-                executor_->drainAsyncBookkeeping();
+                try {
+                    executor_->drainAsyncBookkeeping();
+                } catch (...) {
+                    coordinated->abortCoordinator();
+                    throw;
+                }
             }
             if (coordinated->globalIdle()) {
                 return absl::OkStatus();
@@ -1717,10 +1736,12 @@ absl::Status NormalEngine::step() try {
         }
     }
 
+    int64_t execute_elapsed_us = -1;
     {
         // Both executors drive profiling from actual model-work callbacks,
         // after TP input synchronization has rejected idle steps.
         RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.execute(stream_size=%zu)", streams.size());
+        const auto execute_begin = std::chrono::steady_clock::now();
         try {
             status = executor_->process(schedule_output, tps_schedule_time_us);
         } catch (...) {
@@ -1733,6 +1754,9 @@ absl::Status NormalEngine::step() try {
             }
             throw;
         }
+        execute_elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - execute_begin)
+                                 .count();
         if (coordinated && !status.ok() && (coordinated_async_decode_in_flight_ || coordinated_decode_async_)) {
             try {
                 executor_->drainAsyncBookkeeping();
@@ -1744,7 +1768,7 @@ absl::Status NormalEngine::step() try {
         }
     }
     if (coordinated && status.ok()) {
-        coordinated->completeModelStep();
+        coordinated->completeModelStep(execute_elapsed_us);
     }
 
     if (schedule_trace) {
