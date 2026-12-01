@@ -652,9 +652,12 @@ grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
         GenerateContext(request_id, request->generate_config().timeout_ms(), context, metrics_reporter_, meta_);
     generate_context.onflight_requests    = &onflight_requests_;
     const int         uncaught_exceptions = std::uncaught_exceptions();
-    autil::ScopeGuard rpc_completion_guard([&generate_context, uncaught_exceptions] {
+    autil::ScopeGuard rpc_completion_guard([&generate_context, &cancel_guard, request, uncaught_exceptions] {
         if (std::uncaught_exceptions() == uncaught_exceptions) {
             generate_context.markRpcHandlingCompleted();
+        }
+        if (cancel_guard && !generate_context.getStream() && generate_context.error_info.hasError()) {
+            cancel_guard->reportUnqueuedFailure(request->token_ids_size(), generate_context.error_info);
         }
     });
     // gRPC SERVER span doubles as the request span on the fusion path; guard
@@ -681,39 +684,38 @@ grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
         }
         cancel_guard.emplace(*cancel_registry, cancel_handle);
     }
-    std::shared_ptr<GenerateInput> input;
-    {
-        auto mm_res = prepareInput(*request,
+    try {
+        std::shared_ptr<GenerateInput> input;
+        auto                           mm_res = prepareInput(*request,
                                    input,
                                    generate_context.trace_span_guard ?
-                                       generate_context.trace_span_guard->sharedSpan() :
-                                       opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>{},
+                                                                 generate_context.trace_span_guard->sharedSpan() :
+                                                                 opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>{},
                                    context);
         if (!mm_res.ok()) {
             generate_context.error_info = mm_res;
             generate_context.error_status =
                 serializeErrorMsg(generate_context.request_key, generate_context.request_info, mm_res);
         }
-    }
-    if (input) {
-        generate_context.request_info = input->request_info;
-    }
-    if (cancel_handle && cancel_handle->canceled.load()) {
-        generate_context.recordRpcFailure(cancel_handle->cancel_reason);
-    }
-    CHECK_ERROR_STATUS(generate_context);
-    if (writer == nullptr) {
-        generate_context.error_info = ErrorInfo(ErrorCode::INVALID_PARAMS, "generate response writer must not be null");
-        generate_context.error_status =
-            serializeErrorMsg(generate_context.request_key, generate_context.request_info, generate_context.error_info);
-        return generate_context.error_status;
-    }
-    if (!engine_) {
-        throw std::runtime_error("LocalRpcServer engine is not initialized");
-    }
+        if (input) {
+            generate_context.request_info = input->request_info;
+        }
+        if (cancel_handle && cancel_handle->canceled.load()) {
+            generate_context.recordRpcFailure(cancel_handle->cancel_reason);
+        }
+        CHECK_ERROR_STATUS(generate_context);
+        if (writer == nullptr) {
+            generate_context.error_info =
+                ErrorInfo(ErrorCode::INVALID_PARAMS, "generate response writer must not be null");
+            generate_context.error_status = serializeErrorMsg(
+                generate_context.request_key, generate_context.request_info, generate_context.error_info);
+            return generate_context.error_status;
+        }
+        if (!engine_) {
+            throw std::runtime_error("LocalRpcServer engine is not initialized");
+        }
 
-    RTP_LLM_LOG_DEBUG("request [%ld] trans to stream success", request_id);
-    {
+        RTP_LLM_LOG_DEBUG("request [%ld] trans to stream success", request_id);
         RTP_LLM_PROFILE_SCOPE("rpc.enqueue_engine");
         if (cancel_handle) {
             auto stream = engine_->makeStream(input);
@@ -727,6 +729,17 @@ grpc::Status LocalRpcServer::generateLocalStream(grpc::ServerContext*   context,
         } else {
             generate_context.setStream(engine_->enqueue(input));
         }
+    } catch (const std::exception& error) {
+        if (cancel_guard && !generate_context.getStream()) {
+            generate_context.recordRpcFailure({ErrorCode::EXECUTION_EXCEPTION, error.what()});
+        }
+        throw;
+    } catch (...) {
+        if (cancel_guard && !generate_context.getStream()) {
+            generate_context.recordRpcFailure(
+                {ErrorCode::EXECUTION_EXCEPTION, "GenerateStreamCall failed with unknown exception"});
+        }
+        throw;
     }
     if (generate_context.getStream()->hasError()) {
         generate_context.error_status =

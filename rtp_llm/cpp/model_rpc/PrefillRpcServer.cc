@@ -462,9 +462,13 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
         generate_context.synthesizeTracePhases(telemetry::PhaseRole::Prefill, exception_unwinding);
     });
     const int                          uncaught_exceptions = std::uncaught_exceptions();
-    autil::ScopeGuard                  rpc_completion_guard([&generate_context, uncaught_exceptions] {
+    autil::ScopeGuard rpc_completion_guard([&generate_context, &cancel_guard, request, uncaught_exceptions] {
         if (std::uncaught_exceptions() == uncaught_exceptions) {
             generate_context.markRpcHandlingCompleted();
+        }
+        // An admitted request that never created a stream has no dequeue to report its terminal status.
+        if (cancel_guard && !generate_context.getStream() && generate_context.error_info.hasError()) {
+            cancel_guard->reportUnqueuedFailure(request->token_ids_size(), generate_context.error_info);
         }
     });
     try {
@@ -521,6 +525,7 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
             });
         mm_cost_us = currentTimeUs() - phase_start;
         if (!preprocess_status.ok()) {
+            generate_context.error_info = preprocess_status;
             generate_context.error_status =
                 serializeErrorMsg(generate_context.request_key, generate_context.request_info, preprocess_status);
         }

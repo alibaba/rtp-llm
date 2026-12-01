@@ -41,6 +41,9 @@ public:
         int64_t              retain_until_ms = 0;
         std::atomic<int64_t> cancel_retry_delay_ms{50};
         std::atomic<bool>    local_event_queued{false};
+
+        // Protected by the registry mutex.
+        bool unqueued_failure_reported = false;
     };
     using Handle = std::shared_ptr<Entry>;
 
@@ -91,6 +94,9 @@ public:
         ~CallGuard() {
             registry_.finishLocal(handle_);
         }
+        void reportUnqueuedFailure(int64_t input_length, const ErrorInfo& error) const noexcept {
+            registry_.reportUnqueuedFailure(handle_, input_length, error);
+        }
 
     private:
         PDCancelRegistry& registry_;
@@ -98,6 +104,8 @@ public:
     };
 
 private:
+    void reportUnqueuedFailure(const Handle& handle, int64_t input_length, const ErrorInfo& error) noexcept;
+
     void                                    scheduleLocalProgress(const Handle& handle);
     void                                    releaseFinishedStream(const Handle& handle);
     void                                    armExpirationLocked();

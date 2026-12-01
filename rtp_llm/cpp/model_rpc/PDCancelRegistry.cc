@@ -2,6 +2,7 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/RpcCompletionQueue.h"
 #include <chrono>
+#include <exception>
 #include <limits>
 
 namespace rtp_llm {
@@ -308,6 +309,23 @@ void PDCancelRegistry::finishLocal(const Handle& handle) {
     }
 }
 
+void PDCancelRegistry::reportUnqueuedFailure(const Handle&    handle,
+                                             int64_t          input_length,
+                                             const ErrorInfo& error) noexcept try {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto                  request_id = handle->identity.request_id;
+    const auto                  current    = entries_.find(request_id);
+    if (request_id <= 0 || current == entries_.end() || current->second != handle || handle->stream
+        || handle->unqueued_failure_reported
+        || (handle->canceled && handle->cancel_reason.code() == ErrorCode::PRIORITY_PREEMPTED)) {
+        return;
+    }
+    // Share the cancel latch's lock so ordinary failure and typed preemption cannot both win.
+    handle->unqueued_failure_reported = meta_->finishUnqueuedTask(handle->identity, input_length, error);
+} catch (const std::exception& e) {
+    RTP_LLM_LOG_WARNING("failed to report unqueued request [%ld]: %s", handle->identity.request_id, e.what());
+}
+
 absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                                   request_id,
                                                         const ErrorInfo&                          reason,
                                                         const std::function<void(const Handle&)>& fence_local_prefill) {
@@ -332,6 +350,9 @@ absl::StatusOr<CancelStatusPB> PDCancelRegistry::cancel(int64_t                 
         return CANCEL_STATUS_TOMBSTONED;
     }
     const auto& e = found->second;
+    if (reason.code() == ErrorCode::PRIORITY_PREEMPTED && e->unqueued_failure_reported) {
+        return CANCEL_STATUS_NOT_FOUND;
+    }
     if (fence_local_prefill) {
         if (e->terminal.load()) {
             return CANCEL_STATUS_NOT_FOUND;

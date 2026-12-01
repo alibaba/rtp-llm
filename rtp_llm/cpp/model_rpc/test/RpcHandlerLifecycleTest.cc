@@ -16,6 +16,7 @@
 #include "rtp_llm/cpp/model_rpc/PrefillRpcServer.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
+#include "rtp_llm/cpp/model_rpc/RpcErrorCode.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/testing/TestLogCapture.h"
@@ -107,6 +108,9 @@ public:
     }
 
     GenerateStreamPtr makeStream(const std::shared_ptr<GenerateInput>& input) override {
+        if (throw_on_make_stream) {
+            throw std::runtime_error(kFailureReason);
+        }
         stream = std::make_shared<HandlerTestStream>(input, parameters(), resource_context_, action_, polling);
         return stream;
     }
@@ -155,6 +159,7 @@ public:
 
     std::promise<void> polling;
     GenerateStreamPtr  stream;
+    bool               throw_on_make_stream = false;
 
 private:
     OutputAction action_;
@@ -182,6 +187,23 @@ public:
     bool throw_on_enqueue = false;
     bool mismatch_results = false;
     std::vector<std::shared_ptr<GenerateInput>> admitted_inputs;
+};
+
+class FailingMultimodalProcessor: public MultimodalProcessor {
+public:
+    explicit FailingMultimodalProcessor(ErrorCode code = ErrorCode::MM_PROCESS_ERROR):
+        MultimodalProcessor(py::object{}, MMModelConfig{true, {{1}}, false}, 32), code_(code) {}
+
+    int calls = 0;
+
+private:
+    ErrorResult<MultimodalOutput>
+    MultimodalEmbedding(const std::vector<MultimodalInput>, std::string, int64_t, grpc::ServerContext*) override {
+        ++calls;
+        return {code_, "injected multimodal processing failure"};
+    }
+
+    ErrorCode code_;
 };
 
 class LifecycleService: public RpcService::Service {
@@ -394,6 +416,158 @@ TEST_F(RpcHandlerLifecycleTest, PrefillEarlyFailurePreservesPriorityPreemption) 
 }
 TEST_F(RpcHandlerLifecycleTest, PrefillExceptionUnwindsAndDiagnosesOnce) {
     runSynchronousHandler(Handler::PREFILL, OutputAction::THROW);
+}
+
+TEST_F(RpcHandlerLifecycleTest, PrefillPublishesOneTerminalAfterMultimodalRetriesFail) {
+    auto             engine    = std::make_shared<SteppedEngine>(OutputAction::WAIT);
+    auto             meta      = std::make_shared<RpcServerRuntimeMeta>();
+    auto             processor = std::make_shared<FailingMultimodalProcessor>();
+    PrefillRpcServer server;
+    server.engine_             = engine;
+    server.meta_               = meta;
+    server.mm_processor_       = processor;
+    server.cancel_registry_    = std::make_unique<PDCancelRegistry>(meta);
+    auto& config               = server.maga_init_params_.pd_sep_config;
+    config.role_type           = RoleType::PREFILL;
+    config.prefill_retry_times = 1;
+
+    P2PConnectorConfig connector_config;
+    connector_config.role_type         = RoleType::PREFILL;
+    auto connector                     = std::make_shared<P2PConnector>(connector_config, nullptr, nullptr);
+    connector->prefill_                = std::make_unique<P2PConnectorPrefill>(connector_config, nullptr, nullptr);
+    connector->prefill_->stream_store_ = std::make_shared<P2PConnectorResourceStore>(nullptr);
+    engine->getCacheManager()->p2p_connector_ = connector;
+
+    auto request = lifecycleRequest();
+    request.mutable_generate_config()->set_unique_key("prefill-mm-failure");
+    request.add_multimodal_inputs()->set_multimodal_url("test-image");
+    grpc::ServerContext context;
+    const auto          status = server.GenerateStreamCall(nullptr, &request, nullptr);
+    EXPECT_EQ(errorInfoFromGrpcStatus(status).code(), ErrorCode::MM_PROCESS_ERROR);
+    EXPECT_EQ(processor->calls, 2);
+    EXPECT_EQ(engine->stream, nullptr);
+
+    StatusVersionPB since;
+    WorkerStatusPB  worker_status;
+    ASSERT_TRUE(server.GetWorkerStatus(&context, &since, &worker_status).ok());
+    EXPECT_EQ(worker_status.running_task_info_size(), 0);
+    ASSERT_EQ(worker_status.finished_task_list_size(), 1);
+    const auto& task = worker_status.finished_task_list(0);
+    EXPECT_EQ(task.request_id(), kRequestId);
+    EXPECT_EQ(task.batch_id(), kBatchId);
+    EXPECT_EQ(task.input_length(), request.token_ids_size());
+    EXPECT_EQ(task.error_info().error_code(), static_cast<int64_t>(ErrorCode::MM_PROCESS_ERROR));
+
+    const auto duplicate_status = server.GenerateStreamCall(nullptr, &request, nullptr);
+    EXPECT_EQ(errorInfoFromGrpcStatus(duplicate_status).code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(processor->calls, 2);
+    since.set_latest_finished_version(worker_status.latest_finished_version());
+    grpc::ServerContext updated_context;
+    WorkerStatusPB      updated_status;
+    ASSERT_TRUE(server.GetWorkerStatus(&updated_context, &since, &updated_status).ok());
+    EXPECT_EQ(updated_status.finished_task_list_size(), 0);
+}
+
+TEST_F(RpcHandlerLifecycleTest, PrefillFallbackPublishesOneTerminalWhenVitRejectsInput) {
+    auto             engine    = std::make_shared<SteppedEngine>(OutputAction::WAIT);
+    auto             meta      = std::make_shared<RpcServerRuntimeMeta>();
+    auto             processor = std::make_shared<FailingMultimodalProcessor>(ErrorCode::CONCURRENCY_LIMIT_ERROR);
+    PrefillRpcServer server;
+    server.engine_                                   = engine;
+    server.meta_                                     = meta;
+    server.mm_processor_                             = processor;
+    server.cancel_registry_                          = std::make_unique<PDCancelRegistry>(meta);
+    server.maga_init_params_.pd_sep_config.role_type = RoleType::PREFILL;
+
+    auto request = lifecycleRequest();
+    request.mutable_generate_config()->set_can_use_pd_separation(false);
+    request.add_multimodal_inputs()->set_multimodal_url("test-image");
+    const auto status = server.GenerateStreamCall(nullptr, &request, nullptr);
+    EXPECT_EQ(status.error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+    EXPECT_EQ(errorInfoFromGrpcStatus(status).code(), ErrorCode::CONCURRENCY_LIMIT_ERROR);
+    EXPECT_EQ(engine->stream, nullptr);
+    EXPECT_EQ(processor->calls, 1);
+
+    grpc::ServerContext context;
+    StatusVersionPB     since;
+    WorkerStatusPB      worker_status;
+    ASSERT_TRUE(server.GetWorkerStatus(&context, &since, &worker_status).ok());
+    EXPECT_EQ(worker_status.running_task_info_size(), 0);
+    ASSERT_EQ(worker_status.finished_task_list_size(), 1);
+    const auto& task = worker_status.finished_task_list(0);
+    EXPECT_EQ(task.request_id(), kRequestId);
+    EXPECT_EQ(task.batch_id(), kBatchId);
+    EXPECT_EQ(task.input_length(), request.token_ids_size());
+    EXPECT_EQ(task.error_info().error_code(), static_cast<int64_t>(ErrorCode::CONCURRENCY_LIMIT_ERROR));
+
+    const auto duplicate_status = server.GenerateStreamCall(nullptr, &request, nullptr);
+    EXPECT_EQ(errorInfoFromGrpcStatus(duplicate_status).code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(processor->calls, 1);
+    EXPECT_TRUE(meta->getEngineScheduleInfo(worker_status.latest_finished_version()).finished_task_info_list.empty());
+}
+
+TEST_F(RpcHandlerLifecycleTest, PrefillFallbackPublishesTerminalWhenStreamCreationThrows) {
+    auto             engine = std::make_shared<SteppedEngine>(OutputAction::WAIT);
+    auto             meta   = std::make_shared<RpcServerRuntimeMeta>();
+    PrefillRpcServer handler;
+    engine->throw_on_make_stream = true;
+    handler.engine_              = engine;
+    handler.meta_                = meta;
+    handler.cancel_registry_     = std::make_unique<PDCancelRegistry>(meta);
+
+    auto request = lifecycleRequest();
+    request.mutable_generate_config()->set_can_use_pd_separation(false);
+    LifecycleService service(handler);
+    ScopedRpcServer  server(&service);
+    auto stub = RpcService::NewStub(grpc::CreateChannel(server.address(), grpc::InsecureChannelCredentials()));
+    grpc::ClientContext client;
+    client.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
+    auto              reader = stub->GenerateStreamCall(&client, request);
+    GenerateOutputsPB response;
+    ASSERT_FALSE(reader->Read(&response));
+    EXPECT_EQ(errorInfoFromGrpcStatus(reader->Finish()).code(), ErrorCode::EXECUTION_EXCEPTION);
+    EXPECT_EQ(engine->stream, nullptr);
+    expectFinishedOnce(meta, ErrorCode::EXECUTION_EXCEPTION);
+}
+
+TEST(RpcHandlerLifecycle, UnqueuedFailureAndPriorityCancelPublishOneTerminal) {
+    for (bool cancel_first : {false, true}) {
+        SCOPED_TRACE(cancel_first);
+        auto                     meta = std::make_shared<RpcServerRuntimeMeta>();
+        PDCancelRegistry         registry(meta);
+        auto                     request = lifecycleRequest();
+        PDCancelRegistry::Handle handle;
+        ASSERT_TRUE(registry.admit(request, "", "", currentTimeMs() + 10000, handle).ok());
+        const ErrorInfo preempt(ErrorCode::PRIORITY_PREEMPTED, "priority cancel");
+        {
+            PDCancelRegistry::CallGuard guard(registry, handle);
+            if (cancel_first) {
+                const auto result = registry.cancel(kRequestId, preempt);
+                ASSERT_TRUE(result.ok());
+                EXPECT_EQ(result.value(), CANCEL_STATUS_ACCEPTED);
+            }
+            guard.reportUnqueuedFailure(request.token_ids_size(), {ErrorCode::CONCURRENCY_LIMIT_ERROR, "busy"});
+            if (!cancel_first) {
+                // A cancel can arrive before CallGuard marks the request locally done.
+                const auto result = registry.cancel(kRequestId, preempt);
+                ASSERT_TRUE(result.ok());
+                EXPECT_EQ(result.value(), CANCEL_STATUS_NOT_FOUND);
+            }
+        }
+        if (cancel_first) {
+            ASSERT_TRUE(registry.complete(handle));
+        }
+        const auto info = meta->getEngineScheduleInfo(-1);
+        EXPECT_TRUE(info.running_task_info_list.empty());
+        ASSERT_EQ(info.finished_task_info_list.size(), 1);
+        const auto& task = info.finished_task_info_list.front();
+        EXPECT_EQ(task.request_id, kRequestId);
+        EXPECT_EQ(task.batch_id, kBatchId);
+        const auto expected_error = cancel_first ? ErrorCode::PRIORITY_PREEMPTED : ErrorCode::CONCURRENCY_LIMIT_ERROR;
+        EXPECT_EQ(task.error_code, static_cast<int64_t>(expected_error));
+        EXPECT_EQ(task.priority_preemption_progress,
+                  cancel_first ? PriorityPreemptionProgress::CANCELED : PriorityPreemptionProgress::NONE);
+    }
 }
 
 TEST_F(RpcHandlerLifecycleTest, ProductionBatchCombinesValidationAndEngineAdmissionResults) {
