@@ -1,6 +1,7 @@
 """Qwen4-owned reduction dispatch; draft and eager paths keep their contract."""
 
 import logging
+import os
 from functools import partial
 
 import torch
@@ -174,4 +175,55 @@ def all_reduce_target_graph(tensor, group, *, inplace=True, hopper_communicator=
         return deferred
     return all_reduce_standalone(
         tensor, group, inplace=inplace, hopper_communicator=hopper_communicator
+    )
+
+
+def log_comm_backend_summary(*, tp2_ar_hc=None, head_ipc=None, flashinfer_ar=None) -> None:
+    """Emit a single rank-0 startup summary of active Qwen4 collective backends."""
+    parallelism_config = collective_torch._parallelism_config
+    if parallelism_config is None or parallelism_config.tp_size <= 1:
+        return
+    if parallelism_config.tp_rank != 0:
+        return
+    fi_status = (
+        flashinfer_ar.status_summary() if flashinfer_ar is not None else "disabled"
+    )
+    symm_comm = collective_torch._get_symm_mem().get_symm_mem_communicator()
+    if symm_comm is None or getattr(symm_comm, "disabled", True):
+        symm_status = "disabled"
+    else:
+        symm_status = (
+            f"ready(multicast={getattr(symm_comm, '_has_multicast', False)},"
+            f"one_shot={getattr(symm_comm, '_one_shot_copy_out', None) is not None})"
+        )
+    tp2_p2p_allgather = collective_torch._tp2_p2p_allgather
+    ag_status = (
+        f"ready(max_shard_mib={tp2_p2p_allgather.max_shard_bytes // (1024 * 1024)})"
+        if tp2_p2p_allgather is not None
+        else "disabled"
+    )
+    tp2_status = (
+        f"ready(max_rows={tp2_ar_hc.max_rows},"
+        f"lamport_rows={getattr(tp2_ar_hc, 'max_lamport_rows', 0)})"
+        if tp2_ar_hc is not None
+        else "disabled"
+    )
+    head_status = (
+        f"ready(max_rows={head_ipc.max_rows})" if head_ipc is not None else "disabled"
+    )
+    logging.info(
+        "[CommBackendSummary] tp=%s dp=%s local_world=%s "
+        "FT_DISABLE_CUSTOM_AR=%r cli_override=%s | "
+        "tp2_ar_hc_fused=%s | flashinfer_ar=%s | symm_mem=%s | "
+        "tp2_p2p_allgather=%s | head_ipc=%s",
+        parallelism_config.tp_size,
+        parallelism_config.dp_size,
+        parallelism_config.local_world_size,
+        os.getenv("FT_DISABLE_CUSTOM_AR"),
+        collective_torch._disable_custom_all_reduce_override,
+        tp2_status,
+        fi_status,
+        symm_status,
+        ag_status,
+        head_status,
     )

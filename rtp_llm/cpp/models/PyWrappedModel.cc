@@ -228,6 +228,10 @@ bool PyWrappedModel::supportsAsyncSpeculativeTargetVerdict() const {
     return supports_async_speculative_target_verdict_;
 }
 
+bool PyWrappedModel::supportsFastGreedyMtpSampling() const {
+    return supports_fast_greedy_mtp_sampling_;
+}
+
 std::optional<bool> PyWrappedModel::reduceSpeculativeTargetPrepareStatus(bool local_ok) {
     if (!has_speculative_target_status_reducer_) {
         return std::nullopt;
@@ -1183,12 +1187,10 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
             // Native preparation/replay may wait in CUDA. Leave the GIL to
             // async prepare/commit workers; the runner guards its Python callbacks.
             py_model_outputs                             = graph_runner->forward(py_model_inputs, graph_state);
-            {
+            if (has_activate_draft_lm_head_graph_ && !py_model_outputs.draft_token_ids.defined()
+                && !py_model_inputs.attention_inputs.is_prefill) {
                 py::gil_scoped_acquire gil;
-                if (!py_model_outputs.draft_token_ids.defined() && !py_model_inputs.attention_inputs.is_prefill
-                    && py::hasattr(py_model_, "activate_draft_lm_head_graph")) {
-                    py_model_.attr("activate_draft_lm_head_graph")(graph_state.current_real_graph_bs);
-                }
+                py_model_.attr("activate_draft_lm_head_graph")(graph_state.current_real_graph_bs);
             }
             if (is_generation_prefill_runner) {
                 generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
@@ -1334,8 +1336,8 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
 torch::Tensor PyWrappedModel::sampleDraftGraphTokens(const PyModelInputs& inputs, const PyModelOutputs& outputs) {
     // Share the ordinary head, TP gather and vocabulary mapping with eager
     // MTP. The sampler is deterministic and needs no dense proposal distribution.
-    py::gil_scoped_acquire gil;
-    if (py::hasattr(py_model_, "activate_draft_lm_head_graph")) {
+    if (has_activate_draft_lm_head_graph_) {
+        py::gil_scoped_acquire gil;
         py_model_.attr("activate_draft_lm_head_graph")(outputs.hidden_states.size(0));
     }
     GptModelInputs draft_inputs;
@@ -1359,12 +1361,10 @@ torch::Tensor PyWrappedModel::computeLogits(const torch::Tensor& hidden) {
     const auto&   head   = *weights_.lm_head;
     const auto&   kernel = head.kernel;
 #if USING_CUDA && defined(ENABLE_FP8)
-    if (kernel.scalar_type() == torch::kFloat8_e4m3fn && py_model_) {
+    if (has_fp8_lm_head_ && kernel.scalar_type() == torch::kFloat8_e4m3fn && py_model_) {
         py::gil_scoped_acquire gil;
-        if (py::hasattr(py_model_, "_fp8_lm_head")) {
-            const char* method = device_props_.tp_size > 1 ? "compute_fp8_lm_head_for_tp" : "compute_fp8_lm_head";
-            return py_model_.attr(method)(hidden).cast<torch::Tensor>();
-        }
+        const char* method = device_props_.tp_size > 1 ? "compute_fp8_lm_head_for_tp" : "compute_fp8_lm_head";
+        return py_model_.attr(method)(hidden).cast<torch::Tensor>();
     }
 #endif
     torch::Tensor logits;
@@ -1420,19 +1420,17 @@ torch::Tensor PyWrappedModel::tpSyncEmbeddingOrLogits(const torch::Tensor& input
     const auto cols        = input.size(1);
     if (fp32_logits) {
         TORCH_CHECK(input.scalar_type() == torch::kBFloat16, "FP8 TP head gather requires BF16 local logits");
-        {
+        if (has_try_gather_fp8_lm_head_for_tp_) {
             py::gil_scoped_acquire gil;
-            if (py::hasattr(py_model_, "try_gather_fp8_lm_head_for_tp")) {
-                auto result = py_model_.attr("try_gather_fp8_lm_head_for_tp")(input);
-                if (!result.is_none()) {
-                    auto logits = result.cast<torch::Tensor>();
-                    TORCH_CHECK(logits.is_cuda() && logits.device() == input.device()
-                                    && logits.scalar_type() == torch::kFloat32 && logits.dim() == 2
-                                    && logits.size(0) == rows && logits.size(1) == cols * static_cast<int64_t>(tp_size)
-                                    && logits.is_contiguous(),
-                                "Head IPC returned an invalid gathered tensor");
-                    return logits;
-                }
+            auto result = py_model_.attr("try_gather_fp8_lm_head_for_tp")(input);
+            if (!result.is_none()) {
+                auto logits = result.cast<torch::Tensor>();
+                TORCH_CHECK(logits.is_cuda() && logits.device() == input.device()
+                                && logits.scalar_type() == torch::kFloat32 && logits.dim() == 2
+                                && logits.size(0) == rows && logits.size(1) == cols * static_cast<int64_t>(tp_size)
+                                && logits.is_contiguous(),
+                            "Head IPC returned an invalid gathered tensor");
+                return logits;
             }
         }
         // Send local logits directly. A single strided copy both orders rank
@@ -1550,27 +1548,25 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
         bool tp_argmax_done = false;
         if (device_props_.tp_size > 1) {
             RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayers(tp_sync_logits)");
-            if (use_bf16_tp_head && !need_all_logits && dspark_model_role_ == DSparkModelRole::NONE) {
+            const char* argmax_method =
+                has_try_argmax_fp8_lm_head_for_tp_ ? "try_argmax_fp8_lm_head_for_tp" :
+                (inputs.lm_head_argmax_only && has_try_target_argmax_fp8_lm_head_for_tp_) ?
+                    "try_target_argmax_fp8_lm_head_for_tp" :
+                    nullptr;
+            if (use_bf16_tp_head && !need_all_logits && dspark_model_role_ == DSparkModelRole::NONE
+                && argmax_method != nullptr) {
                 py::gil_scoped_acquire gil;
-                const char* argmax_method = nullptr;
-                if (py::hasattr(py_model_, "try_argmax_fp8_lm_head_for_tp")) {
-                    argmax_method = "try_argmax_fp8_lm_head_for_tp";
-                } else if (inputs.lm_head_argmax_only && py::hasattr(py_model_, "try_target_argmax_fp8_lm_head_for_tp")) {
-                    argmax_method = "try_target_argmax_fp8_lm_head_for_tp";
-                }
-                if (argmax_method != nullptr) {
-                    auto argmax_res = py_model_.attr(argmax_method)(
-                        logits, static_cast<int64_t>(description_.output_vocab_size));
-                    if (!argmax_res.is_none()) {
-                        auto token_ids = argmax_res.cast<torch::Tensor>();
-                        TORCH_CHECK(token_ids.is_cuda() && token_ids.device() == logits.device()
-                                        && token_ids.scalar_type() == torch::kInt64 && token_ids.dim() == 2
-                                        && token_ids.size(0) == logits.size(0) && token_ids.size(1) == 1
-                                        && token_ids.is_contiguous(),
-                                    "Head IPC argmax returned an invalid tensor");
-                        logits         = std::move(token_ids);
-                        tp_argmax_done = true;
-                    }
+                auto argmax_res = py_model_.attr(argmax_method)(
+                    logits, static_cast<int64_t>(description_.output_vocab_size));
+                if (!argmax_res.is_none()) {
+                    auto token_ids = argmax_res.cast<torch::Tensor>();
+                    TORCH_CHECK(token_ids.is_cuda() && token_ids.device() == logits.device()
+                                    && token_ids.scalar_type() == torch::kInt64 && token_ids.dim() == 2
+                                    && token_ids.size(0) == logits.size(0) && token_ids.size(1) == 1
+                                    && token_ids.is_contiguous(),
+                                "Head IPC argmax returned an invalid tensor");
+                    logits         = std::move(token_ids);
+                    tp_argmax_done = true;
                 }
             }
             if (!tp_argmax_done) {
@@ -1633,21 +1629,19 @@ GptModelOutputs PyWrappedModel::forwardPostLayersLastHidden(torch::Tensor hidden
     bool tp_argmax_done = false;
     if (device_props_.tp_size > 1) {
         RTP_LLM_PROFILE_SCOPE("py_model.forwardPostLayersLastHidden(tp_sync_logits)");
-        if (use_bf16_tp_head && dspark_model_role_ == DSparkModelRole::NONE) {
+        if (has_try_argmax_fp8_lm_head_for_tp_ && use_bf16_tp_head && dspark_model_role_ == DSparkModelRole::NONE) {
             py::gil_scoped_acquire gil;
-            if (py::hasattr(py_model_, "try_argmax_fp8_lm_head_for_tp")) {
-                auto argmax_res = py_model_.attr("try_argmax_fp8_lm_head_for_tp")(
-                    logits, static_cast<int64_t>(description_.output_vocab_size));
-                if (!argmax_res.is_none()) {
-                    auto token_ids = argmax_res.cast<torch::Tensor>();
-                    TORCH_CHECK(token_ids.is_cuda() && token_ids.device() == logits.device()
-                                    && token_ids.scalar_type() == torch::kInt64 && token_ids.dim() == 2
-                                    && token_ids.size(0) == logits.size(0) && token_ids.size(1) == 1
-                                    && token_ids.is_contiguous(),
-                                "Head IPC argmax returned an invalid tensor");
-                    logits         = std::move(token_ids);
-                    tp_argmax_done = true;
-                }
+            auto argmax_res = py_model_.attr("try_argmax_fp8_lm_head_for_tp")(
+                logits, static_cast<int64_t>(description_.output_vocab_size));
+            if (!argmax_res.is_none()) {
+                auto token_ids = argmax_res.cast<torch::Tensor>();
+                TORCH_CHECK(token_ids.is_cuda() && token_ids.device() == logits.device()
+                                && token_ids.scalar_type() == torch::kInt64 && token_ids.dim() == 2
+                                && token_ids.size(0) == logits.size(0) && token_ids.size(1) == 1
+                                && token_ids.is_contiguous(),
+                            "Head IPC argmax returned an invalid tensor");
+                logits         = std::move(token_ids);
+                tp_argmax_done = true;
             }
         }
         if (!tp_argmax_done) {

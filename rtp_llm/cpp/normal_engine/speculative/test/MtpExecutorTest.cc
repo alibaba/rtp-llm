@@ -489,6 +489,14 @@ public:
         return async_speculative_target_verdict_enabled_;
     }
 
+    bool supportsFastGreedyMtpSampling() const override {
+        return fast_greedy_mtp_sampling_enabled_;
+    }
+
+    void setSupportsFastGreedyMtpSampling(bool enabled) {
+        fast_greedy_mtp_sampling_enabled_ = enabled;
+    }
+
     std::string prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) override {
         return prepareSpeculativeTargetCommit(accept_len, false);
     }
@@ -797,6 +805,7 @@ private:
     std::optional<bool>                        expected_is_target_verify_;
     std::optional<std::string>                 deferred_hidden_state_capture_error_;
     bool                                       async_speculative_target_verdict_enabled_ = false;
+    bool                                       fast_greedy_mtp_sampling_enabled_         = false;
     bool                                       last_prepare_defer_verdict_               = false;
     size_t                                     speculative_target_verdict_count_         = 0;
     std::function<std::string()>               speculative_target_verdict_hook_;
@@ -905,6 +914,7 @@ public:
 
     SamplerOutput forward(const SamplerInputs& inputs) override {
         ++forward_count_;
+        last_all_probs_defined_ = inputs.all_probs.defined();
         if (inputs.logits_processor_states_ptr) {
             inputs.logits_processor_states_ptr->batchProcess(inputs);
         }
@@ -914,6 +924,10 @@ public:
 
     size_t forwardCount() const {
         return forward_count_;
+    }
+
+    std::optional<bool> lastAllProbsDefined() const {
+        return last_all_probs_defined_;
     }
 
     void checkInputs(const SamplerInputs& inputs) {
@@ -934,6 +948,7 @@ private:
     TestDataHolder<SamplerInputs> input_holder;
     TestDataHolder<SamplerOutput> output_holder;
     size_t                        forward_count_ = 0;
+    std::optional<bool>           last_all_probs_defined_;
 };
 
 class RejectDraftTokenSpecProcessor: public BaseLogitsProcessor {
@@ -5416,6 +5431,13 @@ TEST_F(MtpExecutorTest, ProactiveMtpKvGrowthExpandsDeviceTablesIgnoringStaleSnap
     torch::Tensor phys   = torch::zeros({g, 2, 4}, cuda_i32);
     torch::Tensor kernel = torch::zeros({g, 2, 4}, cuda_i32);
 
+    // Non-handoff linear-attention models must not trigger proactive MTP KV growth.
+    executor->target_commit_runner_.reset();
+    EXPECT_FALSE(executor->proactivelyGrowMtpKvCacheForNextRound(groups, group_tags, phys, kernel));
+    EXPECT_EQ(s1->streamCacheResource().kvCache().blocks(0, "full1").size(), 1u);
+    EXPECT_EQ(s2->streamCacheResource().kvCache().blocks(0, "full1").size(), 1u);
+    executor->target_commit_runner_.emplace(cuda_graph::graphGetStreamFromPool(false));
+
     // Enabled: grows BOTH streams coalesced and returns fresh CUDA tables matching host blocks.
     ASSERT_TRUE(executor->proactivelyGrowMtpKvCacheForNextRound(groups, group_tags, phys, kernel));
     EXPECT_EQ(s1->streamCacheResource().kvCache().blocks(0, "full1").size(), 2u);
@@ -5437,6 +5459,94 @@ TEST_F(MtpExecutorTest, ProactiveMtpKvGrowthExpandsDeviceTablesIgnoringStaleSnap
 
     // A second call immediately after growth is a no-op.
     EXPECT_FALSE(executor->proactivelyGrowMtpKvCacheForNextRound(groups, group_tags, phys, kernel));
+}
+
+TEST_F(MtpExecutorTest, FastGreedyMtpSamplingRequiresModelOptIn) {
+    auto run_case = [this](bool model_opts_in) {
+        size_t                propose_step = 1;
+        size_t                vocab_size   = 4;
+        MtpExecutorTestConfig test_config;
+        test_config.gen_num_per_cycle   = propose_step;
+        test_config.vocab_size_override = vocab_size;
+        auto components                 = createMtpExecutorComponents(test_config);
+
+        auto                 stream_new_tokens        = torch::tensor({{2}}, torch::kInt32);
+        auto                 stream_hidden_states     = torch::tensor({{0.03f, 0.04f}});
+        auto                 stream_draft_token_probs = torch::tensor({{0.0f, 0.0f, 0.0f, 1.0f}});
+        StreamSpecUpdateInfo spec_update_info{
+            stream_new_tokens, 1, torch::tensor({3}, torch::kInt32), stream_hidden_states, stream_draft_token_probs};
+
+        GenerateStreamPtr stream = createDecodeStream(
+            components.model_config, components.runtime_config, components.resource_context, {0, 1}, spec_update_info);
+        stream->generateConfig()->do_sample = false;
+        stream->generateConfig()->top_k     = 1;
+
+        auto target_input              = GptModelInputs{};
+        auto target_output             = GptModelOutputs{};
+        target_input.combo_tokens      = torch::tensor({2, 3}, torch::kInt32);
+        target_input.input_lengths     = torch::tensor({2}, torch::kInt32);
+        target_input.prefix_lengths    = torch::tensor({2}, torch::kInt32);
+        target_input.lm_output_indexes = torch::tensor({0, 1}, torch::kInt32);
+        target_output.logits =
+            torch::tensor({0.1f, 0.9f, 0.2f, 0.3f, 0.7f, 0.2f, 0.1f, 0.0f}).reshape({2, 4}).to(torch::kCUDA);
+        target_output.all_hidden_states = torch::tensor({0.01f, 0.02f, 0.03f, 0.04f}).reshape({2, 2});
+
+        auto next_draft_input               = GptModelInputs{};
+        auto next_draft_output              = GptModelOutputs{};
+        next_draft_input.combo_tokens       = torch::tensor({3, 2}, torch::kInt32);
+        next_draft_input.input_lengths      = torch::tensor({2}, torch::kInt32);
+        next_draft_input.prefix_lengths     = torch::tensor({2}, torch::kInt32);
+        next_draft_input.lm_output_indexes  = torch::tensor({1}, torch::kInt32);
+        next_draft_input.last_hidden_states = target_output.all_hidden_states;
+        next_draft_output.logits            = torch::tensor({0.2f, 0.1f, 0.8f, 0.0f}).reshape({1, 4});
+        next_draft_output.all_hidden_states = torch::tensor({0.21f, 0.22f, 0.23f, 0.24f}).reshape({2, 2});
+
+        std::optional<bool> observed_argmax_only;
+        components.fake_target_model->setSupportsFastGreedyMtpSampling(model_opts_in);
+        components.fake_target_model->forward_hook = [&observed_argmax_only](GptModelInputs& inputs) {
+            observed_argmax_only = inputs.lm_head_argmax_only;
+        };
+        components.fake_target_model->setInputs({target_input});
+        components.fake_target_model->setOutputs({target_output});
+        components.fake_draft_model->setInputs({next_draft_input});
+        components.fake_draft_model->setOutputs({next_draft_output});
+
+        auto next_draft_sampler_output = spec::FastTopKSamplerOutput{
+            torch::tensor({0.0f, 0.0f, 1.0f, 0.0f}).reshape({1, 4}), torch::tensor({2}, torch::kInt32).reshape({1, 1})};
+        components.fake_fast_topk_sampler->setInputs({next_draft_output.logits});
+        components.fake_fast_topk_sampler->setOutputs({next_draft_sampler_output});
+
+        auto* sampler_ptr                = components.fake_sampler.get();
+        auto  target_sampler_output      = SamplerOutput{torch::tensor({1, 2}, torch::kInt32).reshape({2, 1})};
+        target_sampler_output.all_probs = torch::tensor({0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f}).reshape({2, 4});
+        components.fake_sampler->setInputs({SamplerInputs{target_output.logits.clone()}});
+        components.fake_sampler->setOutputs({target_sampler_output});
+
+        auto accept_tokens                           = torch::tensor({{3, 2}}, torch::kInt32);
+        auto speculative_sampler_output              = spec::SpeculativeSamplerOutput();
+        speculative_sampler_output.accept_tokens_cpu = accept_tokens;
+        speculative_sampler_output.accept_tokens     = accept_tokens.to(torch::kCUDA);
+        speculative_sampler_output.accept_len_cpu    = torch::tensor({2}, torch::kInt32);
+        speculative_sampler_output.accept_len        = speculative_sampler_output.accept_len_cpu.to(torch::kCUDA);
+        components.fake_speculative_sampler->setOutputs({speculative_sampler_output});
+
+        setupFakeModels(components.executor.get(),
+                        std::move(components.fake_target_model),
+                        std::move(components.fake_draft_model),
+                        std::move(components.fake_fast_topk_sampler),
+                        std::move(components.fake_speculative_sampler),
+                        std::move(components.fake_sampler));
+
+        auto status = components.executor->process(ScheduleOutput{{stream}});
+        ASSERT_TRUE(status.ok()) << status.ToString();
+        ASSERT_TRUE(observed_argmax_only.has_value());
+        EXPECT_EQ(*observed_argmax_only, model_opts_in);
+        ASSERT_TRUE(sampler_ptr->lastAllProbsDefined().has_value());
+        EXPECT_EQ(*sampler_ptr->lastAllProbsDefined(), !model_opts_in);
+    };
+
+    run_case(/*model_opts_in=*/false);
+    run_case(/*model_opts_in=*/true);
 }
 #endif
 

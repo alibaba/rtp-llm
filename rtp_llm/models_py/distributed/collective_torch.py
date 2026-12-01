@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from datetime import timedelta
-from typing import Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Union
 
 import torch
 import torch.distributed
@@ -39,6 +39,13 @@ _all_reduce_module = None
 _canonical_p2p = None
 _tp2_p2p_allgather = None
 _disable_custom_all_reduce_override: Optional[bool] = None
+_destroy_hooks: List[Callable[[], None]] = []
+
+
+def register_destroy_hook(hook: Callable[[], None]) -> None:
+    """Register a cleanup callback invoked during destroy_distributed_environment()."""
+    if hook not in _destroy_hooks:
+        _destroy_hooks.append(hook)
 
 
 def custom_all_reduce_enabled(
@@ -54,53 +61,6 @@ def custom_all_reduce_enabled(
         return not override
     value = os.getenv("FT_DISABLE_CUSTOM_AR")
     return value is None or value.strip().lower() not in ("1", "true", "on", "yes")
-
-
-def log_comm_backend_summary(*, tp2_ar_hc=None, head_ipc=None, flashinfer_ar=None) -> None:
-    """Emit a single rank-0 startup summary of active collective backends."""
-    if _parallelism_config is None or _parallelism_config.tp_size <= 1:
-        return
-    if _parallelism_config.tp_rank != 0:
-        return
-    fi_status = flashinfer_ar.status_summary() if flashinfer_ar is not None else "disabled"
-    symm_comm = _get_symm_mem().get_symm_mem_communicator()
-    if symm_comm is None or getattr(symm_comm, "disabled", True):
-        symm_status = "disabled"
-    else:
-        symm_status = (
-            f"ready(multicast={getattr(symm_comm, '_has_multicast', False)},"
-            f"one_shot={getattr(symm_comm, '_one_shot_copy_out', None) is not None})"
-        )
-    ag_status = (
-        f"ready(max_shard_mib={_tp2_p2p_allgather.max_shard_bytes // (1024 * 1024)})"
-        if _tp2_p2p_allgather is not None
-        else "disabled"
-    )
-    tp2_status = (
-        f"ready(max_rows={tp2_ar_hc.max_rows},"
-        f"lamport_rows={getattr(tp2_ar_hc, 'max_lamport_rows', 0)})"
-        if tp2_ar_hc is not None
-        else "disabled"
-    )
-    head_status = (
-        f"ready(max_rows={head_ipc.max_rows})" if head_ipc is not None else "disabled"
-    )
-    logging.info(
-        "[CommBackendSummary] tp=%s dp=%s local_world=%s "
-        "FT_DISABLE_CUSTOM_AR=%r cli_override=%s | "
-        "tp2_ar_hc_fused=%s | flashinfer_ar=%s | symm_mem=%s | "
-        "tp2_p2p_allgather=%s | head_ipc=%s",
-        _parallelism_config.tp_size,
-        _parallelism_config.dp_size,
-        _parallelism_config.local_world_size,
-        os.getenv("FT_DISABLE_CUSTOM_AR"),
-        _disable_custom_all_reduce_override,
-        tp2_status,
-        fi_status,
-        symm_status,
-        ag_status,
-        head_status,
-    )
 
 
 def _get_rocm_rccl():
@@ -918,14 +878,10 @@ def destroy_distributed_environment():
 
         destroy_user_buffers_communicator()
     _get_all_reduce_module().destroy_all_reduce()
-    try:
-        from rtp_llm.models_py.modules.qwen4_exp.moe.moe_tp_reduce import (
-            destroy_moe_communicators,
-        )
-
-        destroy_moe_communicators()
-    except ImportError:
-        pass
+    hooks = list(_destroy_hooks)
+    _destroy_hooks.clear()
+    for hook in hooks:
+        hook()
     try:
         from rtp_llm.models_py.distributed.flashinfer_all_reduce import (
             destroy_flashinfer_allreduce,

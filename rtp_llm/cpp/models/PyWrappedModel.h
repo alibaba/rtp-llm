@@ -111,6 +111,7 @@ public:
     bool                       hasSpeculativeTargetCommitHooks() const override;
     bool                       supportsDeviceSpeculativeHandoff() const override;
     bool                       supportsAsyncSpeculativeTargetVerdict() const override;
+    bool                       supportsFastGreedyMtpSampling() const override;
     std::string                prepareSpeculativeTargetCommit(const torch::Tensor& accept_len) override;
     std::string                prepareSpeculativeTargetCommit(const torch::Tensor& accept_len,
                                                               bool                 defer_verdict) override;
@@ -213,6 +214,12 @@ private:
     bool supports_device_speculative_handoff_{false};
     bool has_speculative_target_verdict_status_reducer_{false};
     bool supports_async_speculative_target_verdict_{false};
+    bool supports_fast_greedy_mtp_sampling_{false};
+    bool has_activate_draft_lm_head_graph_{false};
+    bool has_fp8_lm_head_{false};
+    bool has_try_gather_fp8_lm_head_for_tp_{false};
+    bool has_try_argmax_fp8_lm_head_for_tp_{false};
+    bool has_try_target_argmax_fp8_lm_head_for_tp_{false};
     bool check_nan_{false};
 
     std::unique_ptr<HiddenStateCapturePublisher> hidden_state_capture_publisher_;
@@ -447,9 +454,18 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         RTP_LLM_CHECK_WITH_INFO(!has_speculative_target_commit_hooks_ || params.parallelism_config.tp_size <= 1
                                     || has_speculative_target_status_reducer_,
                                 "speculative target transactions require a CPU TP status reducer");
+        if (py::hasattr(py_model_, "supports_fast_greedy_mtp_sampling")) {
+            supports_fast_greedy_mtp_sampling_ =
+                py_model_.attr("supports_fast_greedy_mtp_sampling")().cast<bool>();
+        }
     }
 
     supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
+    has_activate_draft_lm_head_graph_         = py::hasattr(py_model_, "activate_draft_lm_head_graph");
+    has_fp8_lm_head_                          = py::hasattr(py_model_, "_fp8_lm_head");
+    has_try_gather_fp8_lm_head_for_tp_        = py::hasattr(py_model_, "try_gather_fp8_lm_head_for_tp");
+    has_try_argmax_fp8_lm_head_for_tp_        = py::hasattr(py_model_, "try_argmax_fp8_lm_head_for_tp");
+    has_try_target_argmax_fp8_lm_head_for_tp_ = py::hasattr(py_model_, "try_target_argmax_fp8_lm_head_for_tp");
     synchronize_moe_forward_ =
         params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
         && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");

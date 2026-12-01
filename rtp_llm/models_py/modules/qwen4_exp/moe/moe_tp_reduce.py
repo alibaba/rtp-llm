@@ -77,6 +77,7 @@ def prepare_moe_communicator(device: torch.device, max_decode_rows: int = 128):
             return None
         comm.all_reduce(probe)  # Initialize/JIT on both ranks before capture.
     _COMMUNICATORS[key] = (group, comm)
+    collective_torch.register_destroy_hook(destroy_moe_communicators)
     logging.getLogger(__name__).info(
         "MoE private custom AR ready: backend=FlashInfer/TRTLLM device=%s "
         "tp=%s max_tokens=%s hidden=2560",

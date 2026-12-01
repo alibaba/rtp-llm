@@ -270,6 +270,12 @@ public:
         return false;
     }
 
+    // Opt-in fast greedy target argmax and point-mass rejection sampling.
+    // Non-opting models keep the full-vocab target sampling path unchanged.
+    virtual bool supportsFastGreedyMtpSampling() const {
+        return false;
+    }
+
     // Optional host consensus, selected collectively at model startup. nullopt
     // means the original device collective. A transport/protocol exception is
     // fail-stop and must propagate; asymmetric fallback is forbidden.

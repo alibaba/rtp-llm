@@ -1442,7 +1442,11 @@ class Qwen4ExpModel(Qwen35Model):
                 )
             if self._tp2_ar_hc is not None:
                 self._tp2_ar_hc._hopper_communicator = hopper_communicator
-            collective_torch.log_comm_backend_summary(
+            from rtp_llm.models_py.modules.qwen4_exp.tp_reduce import (
+                log_comm_backend_summary,
+            )
+
+            log_comm_backend_summary(
                 tp2_ar_hc=self._tp2_ar_hc,
                 head_ipc=self._head_ipc_gather,
                 flashinfer_ar=hopper_communicator,
@@ -1840,6 +1844,9 @@ class Qwen4ExpModel(Qwen35Model):
 
     def supports_async_speculative_target_verdict(self) -> bool:
         return bool(self.ple_layers)
+
+    def supports_fast_greedy_mtp_sampling(self) -> bool:
+        return not bool(getattr(self.config, "is_mtp", False))
 
     def reduce_speculative_target_prepare_status(self, local_ok: bool) -> bool:
         status = self.__dict__.get("_cpu_target_status")

@@ -1616,7 +1616,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
     // StreamGroups snapshots scheduling metadata. Wait for any mutable
     // bookkeeping/KV-swap state that has not yet reached a safe snapshot.
     waitPreviousBookkeepingBeforeStreamPreparation(streams);
-    if (useStreamAsync() && useDeviceInput() && is_linear_attention_model_) {
+    if (useStreamAsync() && target_commit_runner_.has_value() && useDeviceInput() && is_linear_attention_model_) {
         const auto snapshot_count = std::count_if(
             streams.begin(), streams.end(), [](const auto& stream) { return stream->hasMtpCacheSnapshot(); });
         if (snapshot_count > 0 && static_cast<size_t>(snapshot_count) != streams.size()) {
@@ -1772,7 +1772,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
                 }
 #if USING_CUDA
                 model_input.lm_head_argmax_only =
-                    !warm_up_ && !model_input.is_fake_stream && !streams.empty() && !hasSpecLogitsProcessor(streams)
+                    model_ && model_->supportsFastGreedyMtpSampling() && !warm_up_ && !model_input.is_fake_stream
+                    && !streams.empty() && !hasSpecLogitsProcessor(streams)
                     && !stream_groups.needReturnLogProbs()
                     && std::all_of(streams.begin(), streams.end(), [](const auto& s) {
                            const auto& cfg         = *s->generateConfig();
@@ -2065,7 +2066,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
 
                 // target model sample
 #if USING_CUDA
-                constexpr bool allow_point_mass_target_probs = true;
+                const bool allow_point_mass_target_probs = model_ && model_->supportsFastGreedyMtpSampling();
 #else
                 constexpr bool allow_point_mass_target_probs = false;
 #endif
@@ -4224,7 +4225,8 @@ bool MtpExecutor::proactivelyGrowMtpKvCacheForNextRound(const StreamGroups&     
                                                         const std::vector<std::string>& group_tags,
                                                         torch::Tensor&                  kv_cache_block_id,
                                                         torch::Tensor&                  kv_cache_kernel_block_id) {
-    if (!is_linear_attention_model_ || !useDeviceInput() || is_block_draft_ || group_tags.empty() || !batch_stream_processor_
+    if (!target_commit_runner_.has_value() || !is_linear_attention_model_ || !useDeviceInput() || is_block_draft_
+        || group_tags.empty() || !batch_stream_processor_
         || !kv_cache_block_id.defined() || !kv_cache_block_id.is_cuda() || !kv_cache_kernel_block_id.defined()
         || !kv_cache_kernel_block_id.is_cuda()) {
         return false;
