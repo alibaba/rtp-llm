@@ -516,7 +516,7 @@ void CacheConfigCreator::configureLinearReplay(CacheConfig&                     
     size_t           layer_count = 0;
     for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
         const auto& group = config.groups()[group_id];
-        if (group.policy.group_type != CacheGroupType::LINEAR
+        if (group.policy.group_type != CacheGroupType::LINEAR || group.spec->type != KVCacheSpecType::LinearAttention
             || group.policy.memory_placement != CacheMemoryPlacement::DEVICE) {
             continue;
         }
