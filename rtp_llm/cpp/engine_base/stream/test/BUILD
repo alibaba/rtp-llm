@@ -39,6 +39,7 @@ cc_test(
 )
 
 test_deps = [
+    "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
     "//rtp_llm/cpp/normal_engine:normal_engine",
     "//rtp_llm/cpp/engine_base:engine_base",
     "//rtp_llm/cpp/engine_base/stream:stream",

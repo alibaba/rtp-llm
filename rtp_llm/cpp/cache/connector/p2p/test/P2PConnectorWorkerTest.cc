@@ -1282,6 +1282,17 @@ TEST_F(LayerCacheBufferUtilTest, HasTransferableBlocksHonorsCpKeyBoundsAndValida
     EXPECT_TRUE(LayerCacheBufferUtil::hasTransferableBlocks(*resource, 0, tag, 0, -1, 0, 2));
 }
 
+TEST_F(LayerCacheBufferUtilTest, RoundRobinWindowSelectsOwnedKeysAndExcludesReservedSlots) {
+    auto resource = createResource(1, 7);
+    resource->mutableBlockIds("group0").assign({19, 21, 23});
+    const auto& tag = resource->soleGroupTagForLayer(0);
+    auto buffer = LayerCacheBufferUtil::convertLayer(*resource, 0, 0, tag, 1, -1, 1, 3);
+    ASSERT_NE(buffer, nullptr);
+    ASSERT_EQ(buffer->blockIdMap().size(), 1u);
+    EXPECT_EQ(buffer->blockIdMap().at(1004), 21);
+    EXPECT_FALSE(LayerCacheBufferUtil::hasTransferableBlocks(*resource, 0, tag, 2, -1, 1, 3));
+}
+
 TEST_F(LayerCacheBufferUtilTest, ConvertLayer_ReturnNull_StartIdxNegative) {
     auto resource = createResource(2, 3);
     auto buf      = LayerCacheBufferUtil::convertLayer(*resource, 0, 0, -1, -1);

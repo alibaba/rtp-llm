@@ -3,6 +3,7 @@
 #include <gmock/gmock.h>
 
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 
 namespace rtp_llm {
 
@@ -10,6 +11,8 @@ class MockCoordinatorCacheManager: public CoordinatorCacheManager {
 public:
     explicit MockCoordinatorCacheManager(const CacheConfig& config, AllocationType atype = AllocationType::DEVICE):
         CoordinatorCacheManager(config, atype) {}
+    MockCoordinatorCacheManager(const CacheConfig& config, std::shared_ptr<const CpManager> cp):
+        CoordinatorCacheManager(config, std::move(cp)) {}
     ~MockCoordinatorCacheManager() override = default;
 
 public:

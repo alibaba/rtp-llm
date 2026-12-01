@@ -16,6 +16,8 @@
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
+#include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/CacheStoreAsyncWriter.h"
 
@@ -338,8 +340,6 @@ TEST_F(CacheStoreAsyncWriterTest, SelectsRequestedMtpCacheConfig) {
     EXPECT_EQ(writer.cache_manager_, cache_manager);
     EXPECT_EQ(writer.cache_config_->groupTags(), std::vector<std::string>{"draft"});
     EXPECT_EQ(writer.cache_model_id_, 7);
-    EXPECT_EQ(writer.cp_rank_, 0);
-    EXPECT_EQ(writer.cp_size_, 1);
 }
 
 TEST_F(CacheStoreAsyncWriterTest, ShutdownReleasesAllocatorWhileAttentionAliasSurvives) {
@@ -378,35 +378,52 @@ TEST_F(CacheStoreAsyncWriterTest, ShutdownJoinsSubmittedWorkAndRejectsReuse) {
     EXPECT_ANY_THROW(writer.init());
 }
 
-TEST_F(CacheStoreAsyncWriterTest, UsesPhysicalCpTopologyFromAllocatorMapper) {
-    auto              config = makeWriterTestCacheConfig("default", /*kv_stride=*/16);
-    ParallelismConfig parallelism;
-    parallelism.tp_rank                            = 1;
-    parallelism.tp_size                            = 2;
-    parallelism.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
-    parallelism.prefill_cp_config.kv_cache_sharded = true;
-    auto cache_manager                             = std::make_shared<KVCacheManager>(
-        config, /*warmup=*/true, /*metrics_reporter=*/nullptr, KVCacheConfig{}, parallelism);
-    CacheStoreAsyncWriter writer(/*device_id=*/-1, cache_manager);
+TEST_F(CacheStoreAsyncWriterTest, PublishesSelectedPoolRankLocalPages) {
+    for (const int rank : {0, 1}) {
+        for (const bool sharded : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "rank=" << rank << " sharded=" << sharded);
+            auto main_config = makeWriterTestCacheConfig("main", 16);
+            main_config.local_kv_cache_sharded = !sharded;
+            auto draft = std::make_shared<CacheConfig>(makeWriterTestCacheConfig("draft", 16));
+            draft->local_kv_cache_sharded = sharded;
+            draft->use_opaque_kv_cache_store = true;
+            main_config.mtp_sub_configs.push_back(draft);
+            auto manager = std::make_shared<KVCacheManager>(main_config, std::make_shared<const CpManager>(rank, 2));
+            const auto store = std::make_shared<DelayedCacheStore>();
+            manager->setCacheStore(store);
 
-    EXPECT_EQ(writer.cp_rank_, 1);
-    EXPECT_EQ(writer.cp_size_, 2);
-}
+            torch_ext::PyCacheStoreInputs inputs;
+            inputs.input_lengths_host    = torch::tensor({3}, torch::kInt32);
+            inputs.prefix_lengths_host   = torch::tensor({0}, torch::kInt32);
+            inputs.host_kv_cache_offset  = torch::tensor({3, 1, 2}, torch::kInt32).reshape({1, 3});
+            inputs.request_id            = torch::tensor({int64_t{42}}, torch::kInt64);
+            inputs.request_pd_separation = torch::tensor({true}, torch::kBool);
+            inputs.cache_keys =
+                torch::tensor({int64_t{101}, int64_t{102}, int64_t{103}}, torch::kInt64).reshape({1, 3});
+            torch_ext::LayerKVCache layer;
+            layer.kv_cache_base      = torch::zeros({4, 16}, torch::kUInt8);
+            layer.seq_size_per_block = 1;
+            layer.layer_id           = 0;
+            layer.tag                = "draft";
 
-TEST_F(CacheStoreAsyncWriterTest, ForwardCpWithoutPhysicalShardingKeepsCompleteNamespace) {
-    for (size_t tp_rank = 0; tp_rank < 2; ++tp_rank) {
-        auto              config = makeWriterTestCacheConfig("default", /*kv_stride=*/16);
-        ParallelismConfig parallelism;
-        parallelism.tp_rank                            = tp_rank;
-        parallelism.tp_size                            = 2;
-        parallelism.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
-        parallelism.prefill_cp_config.kv_cache_sharded = false;
-        auto cache_manager                             = std::make_shared<KVCacheManager>(
-            config, /*warmup=*/true, /*metrics_reporter=*/nullptr, KVCacheConfig{}, parallelism);
-        CacheStoreAsyncWriter writer(/*device_id=*/-1, cache_manager);
-
-        EXPECT_EQ(writer.cp_rank_, 0) << "tp_rank=" << tp_rank;
-        EXPECT_EQ(writer.cp_size_, 1) << "tp_rank=" << tp_rank;
+            CacheStoreAsyncWriter writer(-1, manager, 7, 0);
+            writer.init();
+            writer.write(inputs, layer);
+            writer.waitAllDone();
+            ASSERT_TRUE(store->hasPendingStore());
+            const int physical_ids[] = {3, 1, 2};
+            for (int position = 0; position < 3; ++position) {
+                auto key = "kv_" + makeCacheKey(7, std::to_string(101 + position), 0, layer.tag);
+                const auto block = store->buffer_->getBlock(key);
+                const bool owned = !sharded || position % 2 == rank;
+                ASSERT_EQ(block != nullptr, owned);
+                if (owned) {
+                    const int slot = sharded ? position / 2 : position;
+                    EXPECT_EQ(block->addr.get(), layer.kv_cache_base.data_ptr<uint8_t>() + 16 * physical_ids[slot]);
+                }
+            }
+            EXPECT_TRUE(store->completeStore());
+        }
     }
 }
 

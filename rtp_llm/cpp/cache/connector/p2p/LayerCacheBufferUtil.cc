@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <optional>
 
+#include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
@@ -14,8 +15,7 @@ struct TransferWindow {
     const CacheKeysType*    cache_keys;
     size_t                  begin;
     size_t                  count;
-    size_t                  cp_rank;
-    size_t                  cp_size;
+    CpTransferPage          page;
 };
 
 std::optional<TransferWindow> getTransferWindow(const KVCacheResource& resource,
@@ -32,16 +32,11 @@ std::optional<TransferWindow> getTransferWindow(const KVCacheResource& resource,
         return std::nullopt;
     }
 
-    const auto& cache_keys                = resource.cacheKeys();
-    const auto& block_ids                 = resource.blocksForLayer(layer_id, cache_tag);
-    const auto  rank                      = static_cast<size_t>(cp_rank);
-    const auto  world_size                = static_cast<size_t>(cp_size);
-    size_t      max_local_blocks_for_keys = cache_keys.size();
-    if (world_size > 1) {
-        max_local_blocks_for_keys =
-            cache_keys.size() > rank ? (cache_keys.size() - rank + world_size - 1) / world_size : 0;
-    }
-    const size_t actual_block_count = std::min(block_ids.size(), max_local_blocks_for_keys);
+    const auto& cache_keys = resource.cacheKeys();
+    const auto& block_ids  = resource.blocksForLayer(layer_id, cache_tag);
+    const auto  page =
+        CpTransferPage::forEndpoint(defaultCacheGroupPolicy(CacheGroupType::FULL), 1, 1, cp_rank, cp_size);
+    const size_t actual_block_count = std::min(block_ids.size(), page.roundRobinLocalCount(cache_keys.size()));
     const auto   begin              = static_cast<size_t>(start_block_idx);
     if (begin >= actual_block_count) {
         return std::nullopt;
@@ -52,7 +47,7 @@ std::optional<TransferWindow> getTransferWindow(const KVCacheResource& resource,
     if (count == 0) {
         return std::nullopt;
     }
-    return TransferWindow{&block_ids, &cache_keys, begin, count, rank, world_size};
+    return TransferWindow{&block_ids, &cache_keys, begin, count, page};
 }
 
 }  // namespace
@@ -108,10 +103,7 @@ std::shared_ptr<LayerCacheBuffer> LayerCacheBufferUtil::convertLayer(KVCacheReso
     auto layer_cache_buffer = std::make_shared<LayerCacheBuffer>(layer_id, cache_tag);
     for (size_t i = 0; i < window->count; ++i) {
         const size_t local_idx   = window->begin + i;
-        const size_t logical_idx = window->cp_rank + local_idx * window->cp_size;
-        if (logical_idx >= window->cache_keys->size()) {
-            break;
-        }
+        const size_t logical_idx = window->page.roundRobinPosition(local_idx);
         if (isNullBlockIdx(window->block_ids->at(local_idx))) {
             continue;
         }
@@ -133,11 +125,7 @@ bool LayerCacheBufferUtil::hasTransferableBlocks(const KVCacheResource& resource
         return false;
     }
     for (size_t i = 0; i < window->count; ++i) {
-        const size_t local_idx   = window->begin + i;
-        const size_t logical_idx = window->cp_rank + local_idx * window->cp_size;
-        if (logical_idx >= window->cache_keys->size()) {
-            break;
-        }
+        const size_t local_idx = window->begin + i;
         if (!isNullBlockIdx(window->block_ids->at(local_idx))) {
             return true;
         }

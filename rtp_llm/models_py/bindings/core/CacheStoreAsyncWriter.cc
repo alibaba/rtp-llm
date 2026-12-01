@@ -1,4 +1,5 @@
 #include "rtp_llm/models_py/bindings/core/CacheStoreAsyncWriter.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 
@@ -10,7 +11,6 @@
 
 #include "autil/EnvUtil.h"
 #include "autil/LockFreeThreadPool.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/DevicePin.h"
@@ -55,14 +55,6 @@ CacheStoreAsyncWriter::CacheStoreAsyncWriter(int                                
             selected_config = &cache_manager_->getMTPModuleCacheConfig(*mtp_cache_config_index);
         }
         cache_config_ = std::shared_ptr<const CacheConfig>(cache_manager_, selected_config);
-
-        // Cache-store key/offset projection follows physical KV ownership, not
-        // forward-only CP execution. An unsharded allocator deliberately leaves
-        // this mapper null so every rank publishes the complete namespace.
-        if (const auto cp_slot_mapper = cache_manager_->cpSlotMapper()) {
-            cp_rank_ = cp_slot_mapper->cpRank();
-            cp_size_ = cp_slot_mapper->cpSize();
-        }
     }
 
     constexpr size_t kThreadCount = 3;
@@ -476,24 +468,28 @@ void CacheStoreAsyncWriter::write(const torch_ext::PyCacheStoreInputs& cache_sto
     }
     // Create the event on the main thread to avoid event-record contention in worker threads.
     auto event = runtimeCreateEvent();
-    auto run   = [captured_cache_store_inputs,
+    // The projection snapshots CP coordinates. The captured cache_config shares
+    // the pool's ownership and keeps its configuration alive until publication.
+    auto run = [captured_cache_store_inputs,
                 captured_layer_kv,
                 cache_config,
                 cache_store,
                 register_store_completion,
                 cache_model_id = cache_model_id_,
-                cp_rank        = cp_rank_,
-                cp_size        = cp_size_,
+                projection     = cache_manager_->cacheProjection(*cache_config),
                 event          = std::move(event)]() mutable {
-        runtimeWriteCacheStore(captured_cache_store_inputs,
-                               captured_layer_kv,
-                               *cache_config,
-                               cache_store,
-                               cache_model_id,
-                               cp_rank,
-                               cp_size,
-                               std::move(event),
-                               register_store_completion);
+        runtimeWriteCacheStore(
+            captured_cache_store_inputs,
+            captured_layer_kv,
+            *cache_config,
+            cache_store,
+            cache_model_id,
+            projection.cpSize(),
+            [projection](const CacheGroupPolicy& policy, size_t keys, size_t group_span, bool hybrid, size_t start) {
+                return projection.storePlan(policy, keys, group_span, hybrid, start);
+            },
+            std::move(event),
+            register_store_completion);
     };
     submit(std::move(run));
 }

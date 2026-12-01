@@ -934,7 +934,7 @@ TEST_F(FIFOSchedulerTest, testCheckInputLengthIgnoresBatchSizeFanOut) {
 }
 
 TEST_F(FIFOSchedulerTest, testCpForceSinglePrefillConfig) {
-    auto schedule_two_prefills = [](bool cp_force_single_prefill) {
+    auto schedule_two_prefills = [](CPRotateMethod method, int tp_size, bool cp_force_single_prefill) {
         CacheConfig                     cache_config  = makeMhaCacheConfig(1, 4, 1, 4, 8, rtp_llm::DataType::TYPE_FP16);
         std::shared_ptr<KVCacheManager> cache_manager = std::make_shared<KVCacheManager>(cache_config);
         EXPECT_TRUE(cache_manager->init());
@@ -950,7 +950,8 @@ TEST_F(FIFOSchedulerTest, testCpForceSinglePrefillConfig) {
         PDSepConfig         pd_sep_config;
         ParallelismConfig   parallelism_config;
         ModelSpecificConfig model_specific_config;
-        parallelism_config.prefill_cp_config.method = CPRotateMethod::ALL_GATHER;
+        parallelism_config.tp_size                  = tp_size;
+        parallelism_config.prefill_cp_config.method = method;
         FIFOScheduler scheduler(
             runtime_config, model_config, pd_sep_config, parallelism_config, model_specific_config, cache_manager);
 
@@ -968,8 +969,9 @@ TEST_F(FIFOSchedulerTest, testCpForceSinglePrefillConfig) {
         return streams_status.value().size();
     };
 
-    ASSERT_EQ(schedule_two_prefills(true), 1);
-    ASSERT_EQ(schedule_two_prefills(false), 2);
+    ASSERT_EQ(schedule_two_prefills(CPRotateMethod::ALL_GATHER, 1, true), 1);
+    ASSERT_EQ(schedule_two_prefills(CPRotateMethod::ALL_GATHER, 1, false), 2);
+    ASSERT_EQ(schedule_two_prefills(CPRotateMethod::PREFILL_CP, 2, true), 2);
 }
 
 // ---------------------------------------------------------------------------

@@ -121,6 +121,7 @@ cc_library(
         "ExecOps.h",
     ],
     deps = [
+        "//rtp_llm/cpp/cache:cache_group_type",
         ":op_data",
         ":device_data",
         "//rtp_llm/cpp/config:config_modules",
@@ -144,6 +145,7 @@ cc_library(
         "ExecOps.cc",
     ],
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_cache_store_plan",
         ":device_data",
         ":op_data",
         ":type_convert",
@@ -228,6 +230,7 @@ cc_library(
         "ExecOps.cc",
     ],
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_cache_store_plan",
         ":device_data",
         ":op_data",
         ":type_convert",
@@ -396,6 +399,7 @@ cc_library(
     hdrs = ["CacheStoreAsyncWriter.h"],
     srcs = ["CacheStoreAsyncWriter.cc"],
     deps = [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         ":exec_ops_hdr",
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/utils:core_utils",

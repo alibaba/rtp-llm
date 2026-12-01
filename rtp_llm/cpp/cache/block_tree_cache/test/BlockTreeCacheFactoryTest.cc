@@ -20,7 +20,7 @@
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/MemoryEvaluationHelper.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheLayout.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/FullCacheManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/AlignedHostMemory.h"
@@ -1111,8 +1111,10 @@ TEST_F(BlockTreeCacheFactoryTest, CpSwaWindowUsesCanonicalKeysWithoutChangingPhy
     }
     policies[0].sliding_window_size = 128;
     test::setTestGroupPolicies(config, policies);
-    auto allocator = initAllocator<CoordinatorCacheManager>(config);
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 16));
+    config.local_kv_cache_sharded = true;
+    auto allocator = std::make_shared<CoordinatorCacheManager>(config, std::make_shared<const CpManager>(0, 2));
+    allocator->setUseDeviceMallocBlockPool(true);
+    ASSERT_TRUE(allocator->init());
     auto cache = createBlockTreeCache(config, KVCacheConfig{}, allocator);
     ASSERT_NE(cache, nullptr);
     auto swa = std::dynamic_pointer_cast<SWAGroupSet>(cache->groupSets().front());

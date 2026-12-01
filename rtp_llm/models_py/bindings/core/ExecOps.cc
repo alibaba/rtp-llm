@@ -5,7 +5,7 @@
 #include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
-#include "rtp_llm/cpp/cache/CacheGroupType.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpCacheStorePlan.h"
 #include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -152,10 +152,11 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                             const CacheConfig&                   cache_config,
                             std::shared_ptr<CacheStore>          cache_store,
                             size_t                               cache_model_id,
-                            int                                  cp_rank,
                             int                                  cp_size,
+                            CacheStorePlanBuilder                build_plan,
                             std::shared_ptr<torch::Event>        pre_created_event,
                             CacheStoreCompletionRegistrar        register_store_completion) {
+    RTP_LLM_CHECK_WITH_INFO(static_cast<bool>(build_plan), "cache-store publication requires a pool mapping");
     const auto& param = cache_store_inputs;
     const auto  requireHostTensor =
         [](const torch::Tensor& tensor, const char* name, int64_t expected_dim, c10::ScalarType expected_type) {
@@ -302,16 +303,11 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
                                 seq_size_per_block,
                                 base_seq_size_per_block);
         const size_t key_blocks_per_group_block = seq_size_per_block / base_seq_size_per_block;
-        const bool   compact_cp_mapping =
-            group.policy.cp_mapping == CpBlockMappingMode::COMPACT_LAST_RANK && key_blocks_per_group_block > 1;
-        RTP_LLM_CHECK_WITH_INFO(!compact_cp_mapping || key_blocks_per_group_block == static_cast<size_t>(cp_size),
+        RTP_LLM_CHECK_WITH_INFO(isValidCacheStoreBlockScale(group.policy, key_blocks_per_group_block, cp_size),
                                 "cache-store tag=%s compact block scale=%zu does not match cp_size=%d",
                                 layer_kv.tag.c_str(),
                                 key_blocks_per_group_block,
                                 cp_size);
-        const int planner_cp_size =
-            group.policy.cp_mapping == CpBlockMappingMode::COMPACT_LAST_RANK && !compact_cp_mapping ? 1 : cp_size;
-
         const int prefix_length = prefix_lengths_host[context_index];
         RTP_LLM_CHECK_WITH_INFO(prefix_length % static_cast<int>(base_seq_size_per_block) == 0,
                                 "cache-store tag=%s prefix_length=%d is not aligned to base "
@@ -330,20 +326,15 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
         if (request_cache_key_count == 0) {
             continue;
         }
-        const size_t total_logical_blocks =
-            compact_cp_mapping ?
-                request_cache_key_count :
-                (request_cache_key_count + key_blocks_per_group_block - 1) / key_blocks_per_group_block;
-        const size_t key_blocks_per_logical_block = compact_cp_mapping ? 1 : key_blocks_per_group_block;
 
         const int64_t        request_id     = request_ids[context_index];
         auto                 event          = pre_created_event ? pre_created_event : runtimeCreateEvent();
         auto                 request_blocks = std::make_shared<RequestBlockBuffer>(std::to_string(request_id), event);
         std::vector<int64_t> publication_lease_keys;
         std::vector<int32_t> publication_lease_blocks;
-        RTP_LLM_LOG_DEBUG("write cache store, request id is %ld, blocks num is %zu",
+        RTP_LLM_LOG_DEBUG("write cache store, request id is %ld, key count is %zu",
                           static_cast<long>(request_id),
-                          total_logical_blocks);
+                          request_cache_key_count);
 
         auto addBlock = [&](int key_index, int offset_index) {
             RTP_LLM_CHECK_WITH_INFO(offset_index >= 0 && offset_index < static_cast<int>(max_blocks_per_batch),
@@ -362,49 +353,32 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
             const int32_t block_id = host_kv_cache_offset[input_index][static_cast<int64_t>(offset_index)];
             // Host block-offset tables use -1 as the null block sentinel.
             if (block_id == -1) {
-                RTP_LLM_LOG_DEBUG(
-                    "PD_CACHE_KEY_WRITE_SKIP_NULL key=kv_%s request_id=%ld tag=%s layer=%d cp_rank=%d cp_size=%d "
-                    "key_index=%d offset_index=%d block_id=%d",
-                    cache_key.c_str(),
-                    static_cast<long>(request_id),
-                    layer_kv.tag.c_str(),
-                    layer_kv.layer_id,
-                    cp_rank,
-                    cp_size,
-                    key_index,
-                    offset_index,
-                    block_id);
+                RTP_LLM_LOG_DEBUG("PD_CACHE_KEY_WRITE_SKIP_NULL key=kv_%s request_id=%ld tag=%s layer=%d "
+                                  "key_index=%d offset_index=%d block_id=%d",
+                                  cache_key.c_str(),
+                                  static_cast<long>(request_id),
+                                  layer_kv.tag.c_str(),
+                                  layer_kv.layer_id,
+                                  key_index,
+                                  offset_index,
+                                  block_id);
                 return;
             }
             publication_lease_keys.push_back(
                 cache_keys[static_cast<int64_t>(batch_id)][static_cast<int64_t>(key_index)]);
             publication_lease_blocks.push_back(block_id);
 
-            if (cp_size > 1 && group.policy.cp_slice != CpBlockSliceMode::NONE) {
-                RTP_LLM_CHECK_WITH_INFO(cp_rank >= 0 && cp_rank < cp_size,
-                                        "cache-store tag=%s invalid cp_rank=%d cp_size=%d",
-                                        layer_kv.tag.c_str(),
-                                        cp_rank,
-                                        cp_size);
-                // The prefill topology already materializes each rank's local
-                // STATE/SWA row. Send that complete local row from offset zero;
-                // decode applies the peer-rank offset in the corresponding
-                // full row. Dividing here would slice an already-sliced row.
-            }
-
             const bool use_opaque_key_prefix = cache_config.use_opaque_kv_cache_store || use_group_cache_transfer_policy
                                                || group.spec->type == KVCacheSpecType::MultiHeadLatentAttention;
             void*                 kv_addr = kv_cache_data + static_cast<size_t>(block_id) * kv_block_stride_bytes;
             std::shared_ptr<void> kv_block_addr(kv_cache_owner, kv_addr);
-            RTP_LLM_LOG_DEBUG("PD_CACHE_KEY_WRITE_BLOCK key=kv_%s request_id=%ld tag=%s layer=%d cp_rank=%d "
-                              "cp_size=%d cp_slice=%d key_index=%d offset_index=%d block_id=%d addr=%p "
+            RTP_LLM_LOG_DEBUG("PD_CACHE_KEY_WRITE_BLOCK key=kv_%s request_id=%ld tag=%s layer=%d "
+                              "cp_slice=%d key_index=%d offset_index=%d block_id=%d addr=%p "
                               "physical_stride=%zu len=%zu",
                               cache_key.c_str(),
                               static_cast<long>(request_id),
                               layer_kv.tag.c_str(),
                               layer_kv.layer_id,
-                              cp_rank,
-                              cp_size,
                               static_cast<int>(group.policy.cp_slice),
                               key_index,
                               offset_index,
@@ -452,14 +426,8 @@ void runtimeWriteCacheStore(const torch_ext::PyCacheStoreInputs& cache_store_inp
         // Under CP sharding, kv_cache_offset can be rank-local-compact while
         // cache_keys stays in the full logical namespace. The common cache
         // policy owns the key/offset projection for both legacy and sharded cases.
-        const auto block_plan = buildCacheStorePlan(group.policy,
-                                                    total_logical_blocks,
-                                                    /*reuse_block_size=*/0,
-                                                    use_group_cache_transfer_policy,
-                                                    cp_rank,
-                                                    planner_cp_size,
-                                                    key_blocks_per_logical_block,
-                                                    request_cache_key_count);
+        const auto block_plan = build_plan(group.policy, request_cache_key_count, key_blocks_per_group_block,
+                                           use_group_cache_transfer_policy, 0);
         for (const auto& pair : block_plan) {
             addBlock(pair.key_index, pair.offset_index);
         }

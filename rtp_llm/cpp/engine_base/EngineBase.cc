@@ -10,6 +10,7 @@ namespace rtp_llm {
 
 EngineBase::EngineBase(const EngineInitParams& params) {
     initRuntime(params);
+    cp_manager_ = std::make_shared<const CpManager>(params.parallelism_config);
 }
 
 EngineBase::~EngineBase() {}

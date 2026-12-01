@@ -17,7 +17,7 @@
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
@@ -417,10 +417,16 @@ static size_t validBlockCount(const BlockIndicesType& blocks) {
         std::count_if(blocks.begin(), blocks.end(), [](BlockIdxType block) { return !isNullBlockIdx(block); }));
 }
 
-static std::shared_ptr<TestHybridPoolCoordinatorCacheManager>
-makeAllocator(const CacheConfig& config, RoleType role_type = RoleType::PDFUSION, int64_t reserve_block_ratio = 0) {
+static std::shared_ptr<TestHybridPoolCoordinatorCacheManager> makeAllocator(const CacheConfig& config,
+                                                                            RoleType role_type = RoleType::PDFUSION,
+                                                                            int64_t  reserve_block_ratio        = 0,
+                                                                            std::shared_ptr<const CpManager> cp = {}) {
+    auto local_config = config;
+    if (cp) {
+        local_config.local_kv_cache_sharded = true;
+    }
     return std::make_shared<TestHybridPoolCoordinatorCacheManager>(
-        config, AllocationType::DEVICE, nullptr, reserve_block_ratio, role_type);
+        local_config, AllocationType::DEVICE, nullptr, reserve_block_ratio, role_type, std::move(cp));
 }
 
 class RecordingMemoryUtil: public MemoryUtil {
@@ -663,11 +669,13 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RecomputePreservesCompactCpReadyPr
             config.fromGroupedSpecs({spec}, {{0}}, {CacheGroupType::SWA}, {tag}, {SpecBuilder::groupPolicy(desc)});
             config.setGroupBlockLayout({tag}, {8}, {spec->block_size_bytes()}, {0});
             ASSERT_EQ(config.group(tag).seqSizePerBlock(), device_ready_reuse_length);
-            auto mapper = std::make_shared<CPSlotMapper>(0, cp_size, context.seq_size_per_block);
-            ASSERT_TRUE(mapper->compactLastRankGroup(config, tag));
-            auto allocator = makeAllocator(config, RoleType::PREFILL);
+            config.local_kv_cache_sharded = true;
+            const auto cp                 = std::make_shared<const CpManager>(0, cp_size);
+            const auto projection         = cp->projectCache(config);
+            ASSERT_TRUE(!projection.isIdentity()
+                        && config.group(tag).policy.cp_mapping == CpBlockMappingMode::COMPACT_LAST_RANK);
+            auto allocator = makeAllocator(config, RoleType::PREFILL, 0, cp);
             ASSERT_TRUE(allocator->init());
-            allocator->setCPSlotMapper(mapper);
             auto       resource = makeBatchResource(1, config);
             auto       tokens   = makeCompleteTokenIds(1, 2 * device_ready_reuse_length, context.seq_size_per_block);
             MallocInfo malloc_info{resource, tokens};
@@ -749,23 +757,22 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, ResidentInsertProtectsAllReusableG
     block_tree_cache_test::releaseRequestRefsForTest(*cache, match.matched_device_resources);
 }
 
-static void runStorageRoundTrip(const CacheConfig&                           config,
+static void runStorageRoundTrip(CacheConfig                                  config,
                                 const CacheKeysType&                         writer_keys,
                                 int                                          writer_seq_len,
                                 const CacheKeysType&                         reader_keys,
                                 int                                          reader_seq_len,
-                                const std::shared_ptr<CPSlotMapper>&         cp_mapper,
+                                std::shared_ptr<const CpManager>             cp,
                                 const std::vector<std::vector<std::string>>& expected_write_groups,
                                 const std::vector<std::vector<std::string>>& expected_read_groups) {
     auto          state          = std::make_shared<MemoryStorageState>();
     auto          writer_backend = std::make_shared<PolicyMemoryStorageBackend>(state);
-    auto          writer         = makeAllocator(config);
+    auto          writer         = makeAllocator(config, RoleType::PDFUSION, 0, cp);
     KVCacheConfig remote_config;
     remote_config.enable_remote_cache = true;
     writer->setBlockTreeCacheConfigForTest(remote_config);
     writer->setStorageBackendForTest(writer_backend);
     ASSERT_TRUE(writer->init());
-    writer->setCPSlotMapper(cp_mapper);
 
     auto writer_resource = makeBatchResource(/*batch_size=*/1, config);
     writer_resource->setBatchCacheKeys(0, writer_keys);
@@ -783,11 +790,10 @@ static void runStorageRoundTrip(const CacheConfig&                           con
     EXPECT_EQ(writer_backend->writeGroupTags(), expected_write_groups);
 
     auto reader_backend = std::make_shared<PolicyMemoryStorageBackend>(state);
-    auto reader         = makeAllocator(config);
+    auto reader         = makeAllocator(config, RoleType::PDFUSION, 0, cp);
     reader->setBlockTreeCacheConfigForTest(remote_config);
     reader->setStorageBackendForTest(reader_backend);
     ASSERT_TRUE(reader->init());
-    reader->setCPSlotMapper(cp_mapper);
 
     auto reader_resource = makeBatchResource(/*batch_size=*/1, config);
     reader_resource->setBatchCacheKeys(0, reader_keys);
@@ -824,7 +830,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, StorageRoundTripUsesSparseFullLine
                         /*writer_seq_len=*/16,
                         request_keys,
                         /*reader_seq_len=*/21,
-                        nullptr,
+                        {},
                         {{"full"}, {"full"}, {"linear", "full"}, {"linear", "full"}},
                         {{"full"}, {"full"}, {"full"}, {"linear", "full"}});
 }
@@ -838,7 +844,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, StorageRoundTripUsesFullSwaWindowS
                         /*writer_seq_len=*/16,
                         request_keys,
                         /*reader_seq_len=*/21,
-                        nullptr,
+                        {},
                         {{"full"}, {"full"}, {"full", "swa"}, {"full", "swa"}},
                         {{"full"}, {"full"}, {"full", "swa"}, {"full", "swa"}});
 }
@@ -847,13 +853,12 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, StorageRoundTripMapsCpCanonicalFul
     const auto          config = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/16, /*full_block_num=*/16);
     const CacheKeysType stored_keys{300, 301, 302, 303, 304, 305, 306, 307};
     const CacheKeysType request_keys{300, 301, 302, 303, 304, 305, 306, 307, 308, 309};
-    auto                cp_mapper = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4);
     runStorageRoundTrip(config,
                         stored_keys,
                         /*writer_seq_len=*/32,
                         request_keys,
                         /*reader_seq_len=*/41,
-                        cp_mapper,
+                        std::make_shared<const CpManager>(0, 2),
                         {{"full"}, {"full"}, {"full"}, {"linear", "full"}},
                         {{"full"}, {"full"}, {"full"}, {"linear", "full"}});
 }
@@ -1014,7 +1019,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, TokenAggregatorsUseCPVirtualBlockS
     EXPECT_EQ(allocator->maxAvailableTokensNum(), 7u * 4u);
     EXPECT_EQ(allocator->availableTokensNum(), 7u * 4u);
 
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4));
+    allocator = makeAllocator(config, RoleType::PDFUSION, 0, std::make_shared<const CpManager>(0, 2));
+    ASSERT_TRUE(allocator->init());
 
     EXPECT_EQ(allocator->maxAvailableTokensNum(), 7u * 8u);
     EXPECT_EQ(allocator->availableTokensNum(), 7u * 8u);
@@ -1630,13 +1636,13 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, NonReservableOnlyPoolsHaveDivision
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, ReserveBlocksUseCPShardedFullGroupNeed) {
     auto config    = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/20, /*full_block_num=*/6);
-    auto allocator = makeAllocator(config, RoleType::PDFUSION, /*reserve_block_ratio=*/1);
+    const auto cp        = std::make_shared<const CpManager>(0, 2);
+    auto       allocator = makeAllocator(config, RoleType::PDFUSION, 1, cp);
     ASSERT_TRUE(allocator->init());
 
     auto batch_res = makeBatchResource(/*batch_size=*/1, config);
     batch_res->setBatchCacheKeys(0, CacheKeysType{100, 101, 102, 103, 104, 105, 106, 107});
     auto token_ids = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/32, /*seq_size_per_block=*/4);
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4));
 
     MallocInfo malloc_info{batch_res, token_ids};
     malloc_info.enable_cache_lookup = false;
@@ -2527,7 +2533,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4AllLayerCacheBaseHasPerGroupTe
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedInsertThenReuseSamePrefix) {
     auto config    = makeDSV4HybridPoolConfig(/*block_num=*/64, /*cp_size=*/2);
-    auto allocator = makeAllocator(config);
+    const auto cp        = std::make_shared<const CpManager>(0, 2);
+    auto       allocator = makeAllocator(config, RoleType::PDFUSION, 0, cp);
     ASSERT_TRUE(allocator->init());
 
     const int spb     = static_cast<int>(config.seq_size_per_block);
@@ -2540,8 +2547,6 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedInsertThenReuseSamePr
     CacheKeysType request_keys = full_keys;
     request_keys.push_back(2000);  // partial tail key present on the incoming request.
 
-    auto cp_mapper = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, spb);
-    allocator->setCPSlotMapper(cp_mapper);
 
     auto seed_res = makeBatchResource(/*batch_size=*/1, config);
     seed_res->setBatchCacheKeys(0, full_keys);
@@ -2550,11 +2555,9 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedInsertThenReuseSamePr
     MallocInfo seed_malloc{seed_res, seed_tokens};
     seed_malloc.reuse_cache         = true;
     seed_malloc.enable_cache_lookup = false;
-    allocator->setCPSlotMapper(cp_mapper);
     ASSERT_TRUE(allocator->malloc(seed_malloc).success);
 
     InsertInfo insert_info{seed_res, seed_tokens, /*is_resident=*/false};
-    allocator->setCPSlotMapper(cp_mapper);
     {
         size_t resident_prefix_length = 0;
         allocator->insertIntoCache(insert_info, resident_prefix_length);
@@ -2570,8 +2573,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedInsertThenReuseSamePr
     MallocInfo hit_malloc{hit_res, hit_tokens};
     hit_malloc.reuse_cache         = true;
     hit_malloc.enable_cache_lookup = true;
-    allocator->setCPSlotMapper(cp_mapper);
-    auto result = allocator->malloc(hit_malloc);
+    auto result                    = allocator->malloc(hit_malloc);
 
     ASSERT_TRUE(result.success);
     // Ten full keys under cp_size=2 subsample to five canonical virtual blocks.
@@ -2585,7 +2587,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedInsertThenReuseSamePr
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedEvictionCascadesFromFullToLowerPriorityGroups) {
     auto config    = makeDSV4HybridPoolConfig(/*block_num=*/64, /*cp_size=*/2);
-    auto allocator = makeAllocator(config);
+    const auto cp        = std::make_shared<const CpManager>(0, 2);
+    auto       allocator = makeAllocator(config, RoleType::PDFUSION, 0, cp);
     ASSERT_TRUE(allocator->init());
 
     const int spb     = static_cast<int>(config.seq_size_per_block);
@@ -2596,8 +2599,6 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedEvictionCascadesFromF
         full_keys.push_back(1000 + i);
     }
 
-    auto cp_mapper = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, spb);
-    allocator->setCPSlotMapper(cp_mapper);
 
     auto seed_res = makeBatchResource(/*batch_size=*/1, config);
     seed_res->setBatchCacheKeys(0, full_keys);
@@ -2620,10 +2621,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4CPShardedEvictionCascadesFromF
     FreeInfo seed_free{seed_res, seed_tokens};
     allocator->free(seed_free);
 
-    KVCacheResource canonical_source;
-    canonical_source.setCacheKeys(full_keys);
-    const auto expected_canonical = canonical_source.localCacheKeys(cp_mapper->cpSize() - 1, cp_mapper->cpSize());
-    const auto before             = allocator->blockTreeCacheOwner()->getKeySnapshot();
+    const CacheKeysType expected_canonical{1001, 1003, 1005, 1007, 1009};
+    const auto before = allocator->blockTreeCacheOwner()->getKeySnapshot();
     EXPECT_EQ(before.keys, expected_canonical);
 
     const auto& group_sets      = allocator->blockTreeCacheOwner()->groupSets();

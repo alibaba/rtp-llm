@@ -1,11 +1,3 @@
-// CP-shard (Stage 5, Plan A) UTs for CoordinatorCacheManager.
-//
-// These exercise the cp_slot_mapper plumbing in initMallocForCommonLen,
-// incrMalloc, insertIntoCache, and getNeedBlocks. The shape of the tests
-// piggybacks on the helpers in HybridTypeCoordinatorCacheManagerTest.cc but
-// keeps the configuration self-contained so the two files build cleanly
-// alongside each other.
-
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -14,7 +6,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/test/BlockPoolTestHelper.h"
 #include "rtp_llm/cpp/cache/test/BlockTreeCacheAllocatorTestHelper.h"
@@ -101,6 +93,18 @@ BatchKVCacheResourcePtr makeBatchRes(int batch_size, const CacheConfig& config, 
     return res;
 }
 
+std::shared_ptr<TestHybridTypeCoordinatorCacheManager>
+makeCpAllocator(CacheConfig    config,
+                int            rank,
+                int            width,
+                AllocationType placement = AllocationType::DEVICE,
+                RoleType       role      = RoleType::PDFUSION) {
+    auto local_config                   = config;
+    local_config.local_kv_cache_sharded = width > 1;
+    return std::make_shared<TestHybridTypeCoordinatorCacheManager>(
+        local_config, placement, nullptr, 0, role, std::make_shared<const CpManager>(rank, width));
+}
+
 }  // namespace
 
 class HybridCoordinatorCacheManagerCPShardTest: public ::testing::Test {
@@ -114,9 +118,8 @@ protected:
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillNeedBlocksUsesEachGroupsReuseLength) {
     auto config                    = makeCPHybridConfig();
     config.reuse_cache_tail_blocks = 3;
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto allocator                 = makeCpAllocator(config, 0, 2);
     ASSERT_TRUE(allocator->init());
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     auto       resource    = makeBatchRes(1, config, {});
     auto       linear_pool = allocator->groupBlockPools()[0];
     auto       full_pool   = allocator->groupBlockPools()[1];
@@ -134,9 +137,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, PrefillNeedBlocksUsesEachGroups
 
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGroupCPMapping) {
     const auto config    = makeCPHybridConfig();
-    auto       allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto       allocator = makeCpAllocator(config, 0, 2);
     ASSERT_TRUE(allocator->init());
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     const auto linear_pool   = allocator->groupBlockPools()[0];
     const auto pool          = allocator->groupBlockPools()[1];
     auto       resource      = makeBatchRes(1, config, {100, 101, 102, 103});
@@ -157,7 +159,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGro
     auto held_blocks = pool->malloc(pool->freeBlocksNum());
     ASSERT_TRUE(held_blocks.has_value());
     pool->incRef(*held_blocks);
-    EXPECT_FALSE(allocator->detachSharedBlocksForRecompute(resource, /*reuse_length=*/8));
+    EXPECT_FALSE(allocator->detachSharedBlocksForRecompute(resource, 8));
     EXPECT_EQ(resource->blocks(0, "linear")[3], (*linear_blocks)[1]);
     EXPECT_EQ(resource->blocks(0, "full")[1], (*blocks)[1]);
     EXPECT_EQ(linear_pool->refCount((*linear_blocks)[1]), 2u);
@@ -165,7 +167,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGro
     EXPECT_EQ(pool->freeBlocksNum(), 0u);
     pool->decRef(*held_blocks);
 
-    ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(resource, /*reuse_length=*/8));
+    ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(resource, 8));
     EXPECT_EQ(resource->blocks(0, "linear")[0], NULL_BLOCK_IDX);
     EXPECT_EQ(resource->blocks(0, "linear")[1], (*linear_blocks)[0]);
     EXPECT_EQ(resource->blocks(0, "linear")[2], NULL_BLOCK_IDX);
@@ -184,9 +186,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RecomputeDetachesSuffixUsingGro
     EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
 }
 
-// 1) When cp_slot_mapper is null/passthrough, behavior is identical to the non-CP baseline:
-//    a request occupying 4 logical blocks allocates 4 blocks in the full group.
-TEST_F(HybridCoordinatorCacheManagerCPShardTest, NullMapperIsPassthrough) {
+// A single rank allocates one physical Full page per logical block.
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, SingleRankPreservesTokenBounds) {
     auto config    = makeCPHybridConfig();
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
@@ -197,18 +198,18 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, NullMapperIsPassthrough) {
     MallocInfo info{batch_res, tokens};
     info.enable_cache_lookup = false;
     info.reuse_cache         = false;
-    // cp_slot_mapper intentionally left null.
     auto result = allocator->malloc(info);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(batch_res->blocksNum(0, "full"), 4);
     EXPECT_EQ(result.device_input_length, 16);
 }
 
-// 2) With cp_slot_mapper(cp_rank=0, cp_size=2, block_size=4): a 4-block request allocates ceil(4/2)=2
+// 2) With cp_rank=0, cp_size=2, and block_size=4, a 4-block request allocates ceil(4/2)=2
 //    physical blocks on this rank for the full group.
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocHalvesFullGroup) {
     auto config    = makeCPHybridConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto allocator = makeCpAllocator(config, 0, 2);
+
     ASSERT_TRUE(allocator->init());
 
     auto batch_res = makeBatchRes(1, config, CacheKeysType{100, 101, 102, 103});
@@ -217,8 +218,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocHalvesFullGroup) {
     MallocInfo info{batch_res, tokens};
     info.enable_cache_lookup = false;
     info.reuse_cache         = false;
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4));
-    auto result = allocator->malloc(info);
+    auto result              = allocator->malloc(info);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(batch_res->blocksNum(0, "full"), 2)
         << "cp_size=2 should halve allocation to ceil(4/2)=2 physical blocks per rank";
@@ -237,7 +237,8 @@ void expectCpCanonicalReuse(int                  seq_len,
                             int                  expected_local_blocks,
                             int                  expected_input_length) {
     auto config    = makeCPHybridConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto allocator = makeCpAllocator(config, 0, 2);
+
     ASSERT_TRUE(allocator->init());
     ASSERT_TRUE(seedCompleteBlockTreePath(allocator, cached_canonical_keys).success);
 
@@ -247,8 +248,7 @@ void expectCpCanonicalReuse(int                  seq_len,
     MallocInfo info{batch_res, tokens};
     info.enable_cache_lookup = true;
     info.reuse_cache         = true;
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4));
-    auto result = allocator->malloc(info);
+    auto result              = allocator->malloc(info);
     ASSERT_TRUE(result.success);
 
     EXPECT_EQ(result.reuse_len, expected_reuse_len) << "seq_len=" << seq_len;
@@ -257,6 +257,66 @@ void expectCpCanonicalReuse(int                  seq_len,
     EXPECT_EQ(batch_res->cacheResource(0).reuseBlockNum(), static_cast<size_t>(expected_reuse_len / 8))
         << "seq_len=" << seq_len;
     EXPECT_EQ(batch_res->blocksNum(0, "full"), expected_local_blocks) << "seq_len=" << seq_len;
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, ReservedTailIsReusedBeforeNextStripeGrowth) {
+    for (int rank : {0, 1}) {
+        auto config    = makeCPHybridConfig();
+        auto allocator = makeCpAllocator(config, rank, 2);
+        ASSERT_TRUE(allocator->init());
+        auto       resource = makeBatchRes(1, config, {});
+        auto       tokens   = makeTokens(1, 20, 4);
+        MallocInfo request{resource, tokens};
+        request.enable_cache_lookup          = false;
+        request.enable_remove_skipped_blocks = false;
+        ASSERT_TRUE(allocator->malloc(request).success);
+        ASSERT_EQ(resource->blocksNum(0, "full"), 3);
+        const auto first = resource->blocks(0, "full");
+        tokens->setSeqLength(24);
+        ASSERT_TRUE(allocator->malloc(request).success);
+        EXPECT_EQ(resource->blocks(0, "full"), first);
+        tokens->setSeqLength(25);
+        ASSERT_TRUE(allocator->malloc(request).success);
+        ASSERT_EQ(resource->blocksNum(0, "full"), 4);
+        EXPECT_TRUE(std::equal(first.begin(), first.end(), resource->blocks(0, "full").begin()));
+        allocator->free({resource, tokens});
+    }
+}
+
+TEST_F(HybridCoordinatorCacheManagerCPShardTest, FailedGrowthPreservesEveryGroup) {
+    auto config = makeCPHybridConfig();
+    // Exhaust the second group after FULL grows to exercise rollback of the first group.
+    config.setTopology({config.group("full"), config.group("linear")}, config.topology().layers());
+    auto allocator = makeCpAllocator(config, 0, 2);
+    ASSERT_TRUE(allocator->init());
+    auto       resource = makeBatchRes(1, config, {});
+    auto       tokens   = makeTokens(1, 20, 4);
+    MallocInfo request{resource, tokens};
+    request.enable_cache_lookup          = false;
+    request.enable_remove_skipped_blocks = false;
+    ASSERT_TRUE(allocator->malloc(request).success);
+    const auto  original_linear = resource->blocks(0, "linear");
+    const auto  original_full   = resource->blocks(0, "full");
+    const auto& pools           = allocator->groupBlockPools();
+    const auto& full_pool       = pools[config.topology().groupIdForTag("full")];
+    const auto& linear_pool     = pools[config.topology().groupIdForTag("linear")];
+    ASSERT_LT(config.topology().groupIdForTag("full"), config.topology().groupIdForTag("linear"));
+    const auto held = linear_pool->malloc(linear_pool->freeBlocksNum());
+    ASSERT_TRUE(held.has_value());
+    linear_pool->incRef(*held);
+    const auto full_free = full_pool->freeBlocksNum();
+
+    request.incr_seq_len_override = 25;
+    const auto result             = allocator->malloc(request);
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.status, MallocStatus::INTERNAL_ERROR);
+    EXPECT_EQ(tokens->seqLength(), 20);
+    EXPECT_EQ(resource->blocks(0, "linear"), original_linear);
+    EXPECT_EQ(resource->blocks(0, "full"), original_full);
+    EXPECT_EQ(full_pool->freeBlocksNum(), full_free);
+    EXPECT_EQ(linear_pool->freeBlocksNum(), 0u);
+    linear_pool->decRef(*held);
+    allocator->free({resource, tokens});
 }
 
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, ReuseOnCanonicalKeysStaysBelowQueryLength) {
@@ -269,10 +329,11 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ReuseOnCanonicalKeysStaysBelowQ
         17, {100, 101, 102, 103, 104}, {101, 103}, /*reuse_len=*/16, /*local_blocks=*/3, /*input_length=*/20);
 }
 
-// 4) When reuse is disabled, cp_slot_mapper still translates seq_len for malloc and skips the match.
+// 4) When reuse is disabled, the cache projection still translates seq_len for malloc and skips the match.
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocSkipsReuseWhenDisabled) {
     auto config    = makeCPHybridConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto allocator = makeCpAllocator(config, 0, 2);
+
     ASSERT_TRUE(allocator->init());
 
     const auto seeded = seedCompleteBlockTreePath(allocator, CacheKeysType{101});
@@ -284,8 +345,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocSkipsReuseWhenDisab
     MallocInfo info{batch_res, tokens};
     info.enable_cache_lookup = false;
     info.reuse_cache         = false;
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
-    auto result = allocator->malloc(info);
+    auto result              = allocator->malloc(info);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(result.reuse_len, 0);
     EXPECT_EQ(batch_res->blocksNum(0, "full"), 2);
@@ -296,7 +356,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocSkipsReuseWhenDisab
 //    trimming before this allocator boundary.
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, InsertIntoCacheUsesCanonicalKeysAndVirtualBlockSize) {
     auto config    = makeCPHybridConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto allocator = makeCpAllocator(config, 0, 2);
+
     ASSERT_TRUE(allocator->init());
 
     auto batch_res = makeBatchRes(1, config, CacheKeysType{100, 101, 102, 103});
@@ -306,7 +367,6 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, InsertIntoCacheUsesCanonicalKey
     MallocInfo malloc_info{batch_res, tokens};
     malloc_info.enable_cache_lookup = false;
     malloc_info.reuse_cache         = false;
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     ASSERT_TRUE(allocator->malloc(malloc_info).success);
     ASSERT_EQ(batch_res->blocksNum(0, "full"), 2);
     const auto full_blocks = batch_res->blocks(0, "full");
@@ -329,8 +389,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, InsertIntoCacheUsesCanonicalKey
 
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonicalKeysForEachBatch) {
     const auto config = makeCPHybridConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(
-        config, AllocationType::DEVICE, nullptr, 0, RoleType::PREFILL);
+    auto       allocator = makeCpAllocator(config, 0, 2, AllocationType::DEVICE, RoleType::PREFILL);
     allocator->setSkipRemoteReusedWrite(true);
     auto backend = std::make_shared<CPRecordingBackend>();
     KVCacheConfig kv_config;
@@ -338,7 +397,6 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonica
     allocator->setBlockTreeCacheConfigForTest(kv_config);
     allocator->setStorageBackendForTest(backend);
     ASSERT_TRUE(allocator->init());
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, 2, 4));
     auto resource = makeBatchRes(3, config, {100, 101, 102, 103, 104, 105});
     const auto& pools = allocator->groupBlockPools();
     for (int batch = 0; batch < 3; ++batch) {
@@ -388,7 +446,8 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, RemoteReuseCountsFilterCanonica
 // 6) Two-malloc smoke: cp_size=4 sharding, request occupies 8 logical blocks ⇒ 2 per rank.
 TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocCpSize4) {
     auto config    = makeCPHybridConfig();
-    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
+    auto allocator = makeCpAllocator(config, 2, 4);
+
     ASSERT_TRUE(allocator->init());
 
     CacheKeysType keys;
@@ -401,8 +460,7 @@ TEST_F(HybridCoordinatorCacheManagerCPShardTest, ShardedAllocCpSize4) {
     MallocInfo info{batch_res, tokens};
     info.enable_cache_lookup = false;
     info.reuse_cache         = false;
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/2, /*cp_size=*/4, /*block_size=*/4));
-    auto result = allocator->malloc(info);
+    auto result              = allocator->malloc(info);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(batch_res->blocksNum(0, "full"), 2);  // ceil(8/4)=2
 }

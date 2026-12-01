@@ -24,7 +24,7 @@
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/events/KVCacheEventReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
@@ -1195,11 +1195,23 @@ TEST_F(KVCacheManagerTest, EventPublisherUsesCanonicalCpKeysAndKeepsDecodeOwners
             model.kv_cache_spec_descs = {{makeDsv4Desc("global_kv_1", "compressed_kv", 8, DataType::TYPE_UINT8),
                                            makeDsv4Desc("swa_kv", "sliding_window_kv", 8, DataType::TYPE_UINT8)}};
             const auto config = finalizeCacheConfig(CacheConfigCreator::createConfig(model, parallelism, {}), 32);
+            const auto cp = std::make_shared<const CpManager>(parallelism);
+            const auto projection = cp->projectCache(config);
             RuntimeConfig runtime;
             runtime.model_name = "event_cp_model";
-            KVCacheManager manager(config, false, nullptr, makeEventPublicationRuntimeConfig(), parallelism, runtime);
+            KVCacheManager manager(config,
+                                   false,
+                                   nullptr,
+                                   makeEventPublicationRuntimeConfig(),
+                                   parallelism,
+                                   runtime,
+                                   {},
+                                   {},
+                                   {},
+                                   false,
+                                   cp);
             ASSERT_TRUE(manager.init());
-            ASSERT_EQ(manager.cpSlotMapper() != nullptr, role == RoleType::PREFILL);
+            ASSERT_EQ(!projection.isIdentity(), role == RoleType::PREFILL);
             EXPECT_EQ(manager.cache_event_publisher_ != nullptr, rank == 0);
             if (rank != 0) {
                 continue;
@@ -1223,7 +1235,7 @@ TEST_F(KVCacheManagerTest, EventPublisherUsesCanonicalCpKeysAndKeepsDecodeOwners
             if (role == RoleType::DECODE) {
                 continue;
             }
-            EXPECT_EQ(manager.cpSlotMapper()->reuseBlockTokens(config), block_tokens);
+            EXPECT_EQ(projection.reuseBlockTokens(), block_tokens);
             auto resource = makeDSV4BatchResource(config);
             auto tokens = makeDSV4CompleteTokenIds(1024, 1024, 128);
             MallocInfo malloc_info{resource, tokens};
@@ -1232,7 +1244,7 @@ TEST_F(KVCacheManagerTest, EventPublisherUsesCanonicalCpKeysAndKeepsDecodeOwners
             const auto raw_keys = resource->cacheKeys(0);
             ASSERT_EQ(raw_keys.size(), 8u);
             const CacheKeysType expected_keys{raw_keys[3], raw_keys[7]};
-            EXPECT_EQ(manager.cpSlotMapper()->canonicalCacheKeys(raw_keys), expected_keys);
+            EXPECT_EQ(projection.routeCacheKeys(raw_keys), expected_keys);
             for (const auto& tag : config.groupTags()) {
                 EXPECT_EQ(resource->blocksNum(0, tag), 2);
             }
@@ -3827,17 +3839,16 @@ TEST_F(KVCacheManagerTest, GetKVCacheInfo_UsesSmallestFullGroupTokenCapacity) {
 TEST_F(KVCacheManagerTest, MaxAvailableTokensNumUsesCPVirtualBlockSizeForHybridPoolFullGroups) {
     auto cache_config = makeDSV4ConfigWithConcurrencyPool(/*full_block_num=*/16, /*swa_batch_size=*/3);
 
-    auto kv_cache_manager = std::make_shared<KVCacheManager>(cache_config);
+    size_t physical_capacity;
+    {
+        KVCacheManager physical(cache_config);
+        ASSERT_TRUE(physical.init());
+        physical_capacity = physical.maxAvailableTokensNum();
+    }
+    cache_config.local_kv_cache_sharded = true;
+    auto kv_cache_manager = std::make_shared<KVCacheManager>(cache_config, std::make_shared<const CpManager>(0, 2));
     ASSERT_TRUE(kv_cache_manager->init());
-
-    auto hybrid_allocator = std::dynamic_pointer_cast<CoordinatorCacheManager>(kv_cache_manager->coordinator_manager_);
-    ASSERT_NE(hybrid_allocator, nullptr);
-
-    const size_t physical_capacity = hybrid_allocator->maxAvailableTokensNum();
-    auto         cp_slot_mapper =
-        std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, static_cast<int>(cache_config.seq_size_per_block));
-    kv_cache_manager->cp_slot_mapper_ = cp_slot_mapper;
-    hybrid_allocator->setCPSlotMapper(cp_slot_mapper);
+    const auto& hybrid_allocator = kv_cache_manager->coordinator_manager_;
 
     size_t      expected_logical_capacity = std::numeric_limits<size_t>::max();
     const auto& pools                     = hybrid_allocator->groupBlockPools();

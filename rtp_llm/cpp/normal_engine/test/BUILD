@@ -93,6 +93,7 @@ cc_test(
     copts = test_copts,
     deps = [
         ":mock_engine",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/cache",
         "//rtp_llm/cpp/engine_base/schedulers",
         "//rtp_llm/cpp/telemetry",

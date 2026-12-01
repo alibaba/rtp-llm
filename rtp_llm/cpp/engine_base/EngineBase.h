@@ -1,6 +1,7 @@
 #pragma once
 
 #include <utility>
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 
 #include "absl/status/status.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
@@ -95,6 +96,7 @@ public:
     std::shared_ptr<KVCacheManager> getCacheManager() const;
 
 protected:
+    std::shared_ptr<const CpManager> cp_manager_;
     ResourceContext                resource_context_;
     MlaOpsType                     mla_ops_type_       = MlaOpsType::AUTO;
     int32_t                        kv_cache_group_num_ = 1;

@@ -2,7 +2,38 @@
 
 #include <algorithm>
 
+#include "rtp_llm/cpp/cache/CacheTopology.h"
+#include "rtp_llm/cpp/utils/AssertUtils.h"
+
 namespace rtp_llm {
+
+CpTransferSlice cacheTransferPeerSlice(const CacheGroupPolicy& policy, int peer, int width) {
+    if (width <= 1 || policy.group_type == CacheGroupType::FULL || policy.cp_slice == CpBlockSliceMode::NONE) {
+        return {};
+    }
+    return {policy.cp_slice, width, peer};
+}
+
+std::vector<BlockInfo>
+sliceCacheTransferBlock(const GroupBase& group, std::vector<BlockInfo> parts, int peer, int width) {
+    const auto slice = cacheTransferPeerSlice(group.policy, peer, width);
+    if (slice.mode == CpBlockSliceMode::NONE) {
+        return parts;
+    }
+    RTP_LLM_CHECK_WITH_INFO(parts.size() == 1 && parts.front().addr && group.spec,
+                            "invalid CP block for tag=%s", group.tag.c_str());
+    auto&      block   = parts.front();
+    const auto payload = slice.mode == CpBlockSliceMode::PAYLOAD_BYTES ? group.spec->k_block_payload_bytes() : 0;
+    const auto range   = slice.physicalRange(block.size_bytes, payload);
+    RTP_LLM_CHECK_WITH_INFO(range.has_value(),
+                            "invalid CP slice for tag=%s peer=%d width=%d",
+                            group.tag.c_str(),
+                            peer,
+                            width);
+    block.addr       = static_cast<char*>(block.addr) + range->offset;
+    block.size_bytes = range->size;
+    return parts;
+}
 
 std::vector<size_t> blockPositionsForCacheTransfer(size_t         block_num,
                                                    size_t         reuse_block_size,

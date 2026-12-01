@@ -14,7 +14,7 @@
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
 #include "rtp_llm/cpp/utils/DecodePublicationTest.h"
@@ -986,10 +986,11 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, InsertIntoCacheStopsAtFirstNullBlo
 }
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, CPInsertAndAllocatorMatchShareLastRankCanonicalKeys) {
-    const auto config = createSingleTypeTestConfig(/*layer_num=*/2, /*block_num=*/12, /*seq_size_per_block=*/4);
-    allocator_        = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
+    auto       config = createSingleTypeTestConfig(/*layer_num=*/2, /*block_num=*/12, /*seq_size_per_block=*/4);
+    config.local_kv_cache_sharded = true;
+    const auto cp                 = std::make_shared<const CpManager>(0, 2);
+    allocator_        = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config, cp);
     ASSERT_TRUE(allocator_->init());
-    allocator_->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/4));
 
     ASSERT_EQ(allocator_->groupBlockPools().size(), 1u);
     auto block_pool = allocator_->groupBlockPools().front();
@@ -2095,16 +2096,17 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, MaxSeqLen) {
 
 TEST_F(SingleTypeCoordinatorCacheManagerTest, CapacityAndNeedBlocksUseCPVirtualBlockSize) {
     auto config = createSingleTypeTestConfig(/*layer_num=*/4, /*block_num=*/10, /*seq_size_per_block=*/8);
-    allocator_  = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config);
+    config.local_kv_cache_sharded = true;
+    const auto cp                 = std::make_shared<const CpManager>(0, 2);
+    allocator_        = std::make_shared<TestSingleTypeCoordinatorCacheManager>(config, cp);
     ASSERT_TRUE(allocator_->init());
 
-    allocator_->setCPSlotMapper(std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/8));
 
     EXPECT_EQ(allocator_->maxAvailableTokensNum(), (10u - 1u) * 16u);
     EXPECT_EQ(allocator_->availableTokensNum(), (10u - 1u) * 16u);
 
     auto batch_resource = createBatchKVCacheResource(/*batch_size=*/1, config);
-    EXPECT_EQ(allocator_->singleBatchNeedBlocks(batch_resource, /*seq_len=*/65, /*reserve_step=*/0), 5);
+    EXPECT_EQ(allocator_->singleBatchNeedBlocks(batch_resource, 65, /*reserve_step=*/0), 5);
 }
 
 // Test boundary conditions

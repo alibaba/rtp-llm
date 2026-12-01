@@ -1,6 +1,7 @@
 #include <cctype>
 #include <exception>
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/KVCacheTransferPlanner.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/KVCMStorageBackend.h"
 
@@ -1462,7 +1463,6 @@ public:
                 return false;
             }
         } else {
-            CPSlotMapper mapper(0, target_physical_shards_, cache_config_.seq_size_per_block);
             buffers.reserve(blocks.size());
             // One immutable geometry lookup per distinct tag, not per page.
             std::unordered_map<std::string, std::pair<std::vector<int>, size_t>> geometry;
@@ -1485,8 +1485,10 @@ public:
                 iovs.reserve(layer_ids.size() * 2);
                 size_t bytes = 0;
                 for (int layer : layer_ids) {
-                    const auto parts =
-                        mapper.sliceBlockForPeer(cache_config_, tag, file_resolver_(layer, tag, blocks[member]), peer);
+                    const auto parts = sliceCacheTransferBlock(cache_config_.group(tag),
+                                                               file_resolver_(layer, tag, blocks[member]),
+                                                               peer,
+                                                               target_physical_shards_);
                     for (const auto& part : parts) {
                         if (!part.is_cuda || !part.addr || !part.size_bytes
                             || part.size_bytes > std::numeric_limits<size_t>::max() - bytes) {
@@ -2118,7 +2120,7 @@ private:
         const auto wire_tp = decode_publication_enabled_ && is_decode_role_ ? target_prefill_tp_ : parallelism_config_.tp_size;
         const auto wire_dp = decode_publication_enabled_ && is_decode_role_ ? 1 : parallelism_config_.dp_size;
         // Match the baseline P writer identity exactly. Canonical CP keys are
-        // selected by CPSlotMapper; the KVCM base block comes from CacheConfig.
+        // selected by the CP projection; the KVCM base block comes from CacheConfig.
         const auto        wire_block = cache_config_.seq_size_per_block;
         std::stringstream identity;
         identity << "instance_group: " << kv_cache_config_.kvcm_instance_group << ";block_size:" << wire_block

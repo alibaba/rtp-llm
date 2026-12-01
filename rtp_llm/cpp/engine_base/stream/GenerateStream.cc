@@ -1206,7 +1206,7 @@ bool GenerateStream::canReserveMtpCacheWithoutBookkeepingJoin(const MtpAsyncDevi
         return false;
     }
     const auto& manager = stream_cache_resource_->resourceContext().cache_manager;
-    if (!manager || (manager->cpSlotMapper() && manager->cpSlotMapper()->isSharded())) {
+    if (!manager || !manager->cacheProjection().supportsLinearHistoryReclaim()) {
         return false;
     }
     for (const auto& group : manager->cacheConfig().topology().groups()) {

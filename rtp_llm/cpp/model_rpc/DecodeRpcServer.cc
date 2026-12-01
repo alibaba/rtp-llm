@@ -18,7 +18,7 @@
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/cache/KVCacheTransferPlanner.h"
 #include "rtp_llm/cpp/utils/KVCacheUtils.h"
 #include "rtp_llm/cpp/utils/RemoteCacheConfig.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
@@ -1432,17 +1432,8 @@ DecodeRpcServer::loadCache(const LoadKVCacheContext&                         loa
         }
         return CacheGroupType::FULL;
     };
-    auto cpMapperForGroup = [&](const CacheConfig& cfg, const std::string& tag) {
-        return CPSlotMapper(load_context.prefill_cp_size - 1,
-                            load_context.prefill_cp_size,
-                            static_cast<int>(cfg.topology().group(tag).seqSizePerBlock()));
-    };
-    auto groupUsesCpSlice = [&](const CacheConfig& cfg, const std::string& tag) {
-        if (load_context.prefill_cp_size <= 1) {
-            return false;
-        }
-        return cpMapperForGroup(cfg, tag).layoutForGroup(cfg, tag).slice != CpBlockSliceMode::NONE;
-    };
+    const auto full_page = CpTransferPage::forEndpoint(
+        defaultCacheGroupPolicy(CacheGroupType::FULL), 1, 1, 0, is_page_level_rr ? load_context.prefill_cp_size : 1);
     auto shouldLoadGroupFromPeer =
         [&](const CacheConfig& cfg, CacheGroupType group_type, const std::string& tag, int peer_idx) {
             if (!is_page_level_rr) {
@@ -1454,22 +1445,24 @@ DecodeRpcServer::loadCache(const LoadKVCacheContext&                         loa
             // Some specs are CP-sliced inside one logical block on prefill, while
             // decode still owns the full block. Pull every peer slice and place it
             // into the destination offset declared by the spec.
-            return groupUsesCpSlice(cfg, tag) || peer_idx == 0;
+            return peer_idx == 0
+                   || cacheTransferPeerSlice(cfg.group(tag).policy, peer_idx, load_context.prefill_cp_size).mode
+                          != CpBlockSliceMode::NONE;
         };
     auto shouldLoadBlockFromPeer = [&](CacheGroupType group_type, size_t block_pos, int peer_idx) {
         if (!is_page_level_rr || group_type != CacheGroupType::FULL) {
             return true;
         }
-        return (static_cast<int>(block_pos) % load_context.prefill_cp_size) == peer_idx;
+        return full_page.roundRobinOwner(block_pos) == peer_idx;
     };
     auto sliceCpDestinationForPeer = [&](std::vector<BlockInfo> parts,
                                          const CacheConfig&     cfg,
                                          const std::string&     tag,
                                          int                    peer_idx) {
-        if (!is_page_level_rr || !groupUsesCpSlice(cfg, tag) || load_context.prefill_cp_size <= 1) {
+        if (!is_page_level_rr) {
             return parts;
         }
-        return cpMapperForGroup(cfg, tag).sliceBlockForPeer(cfg, tag, std::move(parts), static_cast<size_t>(peer_idx));
+        return sliceCacheTransferBlock(cfg.group(tag), std::move(parts), peer_idx, load_context.prefill_cp_size);
     };
     // Use the same projection for the allocator hold and both transport paths.
     auto groupLoadPlan = [&](const CacheConfig& cfg, const std::string& tag, size_t local_block_num) {

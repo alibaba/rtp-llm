@@ -21,6 +21,7 @@
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
 #include "rtp_llm/cpp/config/RoleTypes.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 
@@ -43,6 +44,30 @@ namespace {
 
 constexpr int kDsv4PoolNum        = 7;
 constexpr int kDsv4TokensPerBlock = 256;
+
+void writeCacheStoreWithCp(const torch_ext::PyCacheStoreInputs& inputs,
+                           const torch_ext::LayerKVCache&       layer_cache,
+                           const CacheConfig&                   cache_config,
+                           const std::shared_ptr<CacheStore>&   cache_store,
+                           size_t                               cache_model_id,
+                           int                                  cp_rank,
+                           int                                  cp_size,
+                           std::shared_ptr<torch::Event>        event) {
+    auto config                   = cache_config;
+    config.local_kv_cache_sharded = cp_size > 1;
+    const auto projection         = CpManager(cp_rank, cp_size).projectCache(config);
+    runtimeWriteCacheStore(
+        inputs,
+        layer_cache,
+        cache_config,
+        cache_store,
+        cache_model_id,
+        cp_size,
+        [projection](const CacheGroupPolicy& policy, size_t keys, size_t group_span, bool hybrid, size_t start) {
+            return projection.storePlan(policy, keys, group_span, hybrid, start);
+        },
+        std::move(event));
+}
 
 class CancellableDecodeLoad final: public DecodeGenerateContext {
 public:
@@ -1303,7 +1328,7 @@ TEST_F(PdSepKVCacheReleaseTest, testCpShardedCacheStoreTransfersRankMappedPhysic
         layer_cache.seq_size_per_block = spb;
         layer_cache.layer_id           = 0;
         layer_cache.tag                = "default";
-        runtimeWriteCacheStore(inputs,
+        writeCacheStoreWithCp(inputs,
                                layer_cache,
                                manager->cacheConfig(),
                                cache_store,
@@ -1481,7 +1506,7 @@ TEST_F(PdSepKVCacheReleaseTest, testDsv4CacheStorePDSepTransfersAllLayerRegions)
             layer_cache.layer_id           = layer_id;
             layer_cache.tag                = tag;
 
-            runtimeWriteCacheStore(inputs,
+            writeCacheStoreWithCp(inputs,
                                    layer_cache,
                                    cache_config,
                                    cache_store,
@@ -1624,7 +1649,7 @@ TEST_F(PdSepKVCacheReleaseTest, testDsv4DecoupledCacheStoreTransfersPhysicalBloc
             layer_cache.layer_id = layer_id;
             layer_cache.tag      = tag;
 
-            runtimeWriteCacheStore(inputs,
+            writeCacheStoreWithCp(inputs,
                                    layer_cache,
                                    cache_config,
                                    cache_store,
@@ -1776,7 +1801,7 @@ TEST_F(PdSepKVCacheReleaseTest, testDsv4CacheStorePDSepTransfersAllLayerRegionsW
             layer_cache.layer_id           = layer_id;
             layer_cache.tag                = tag;
 
-            runtimeWriteCacheStore(inputs,
+            writeCacheStoreWithCp(inputs,
                                    layer_cache,
                                    cache_config,
                                    cache_store,
@@ -1927,7 +1952,7 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStoreWithPinnedHostMetadataAndEven
         layer_cache.layer_id           = layer_id;
         layer_cache.tag                = "default";
 
-        runtimeWriteCacheStore(inputs,
+        writeCacheStoreWithCp(inputs,
                                layer_cache,
                                cache_config,
                                cache_store,
@@ -1975,7 +2000,7 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStoreUsesTensorDeviceForCpuKvBuffe
     layer_cache.tag                = "csa_state";
 
     auto cache_store = std::make_shared<MemoryBackedCacheStore>();
-    runtimeWriteCacheStore(inputs,
+    writeCacheStoreWithCp(inputs,
                            layer_cache,
                            config,
                            cache_store,
@@ -2086,7 +2111,7 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStorePreservesCpSwaOpaqueByteSlice
                 layer_cache.layer_id           = 0;
                 layer_cache.tag                = "swa_kv";
                 auto cache_store               = std::make_shared<MemoryBackedCacheStore>();
-                runtimeWriteCacheStore(inputs,
+                writeCacheStoreWithCp(inputs,
                                        layer_cache,
                                        prefill_config,
                                        cache_store,
@@ -2153,7 +2178,7 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStoreUsesTensorDeviceForCpuSplitKv
     layer_cache.tag                = "default";
 
     auto cache_store = std::make_shared<MemoryBackedCacheStore>();
-    runtimeWriteCacheStore(inputs,
+    writeCacheStoreWithCp(inputs,
                            layer_cache,
                            config,
                            cache_store,
@@ -2208,7 +2233,7 @@ TEST_F(PdSepKVCacheReleaseTest, testWriteCacheStoreUsesTensorDeviceForCpuKvScale
     layer_cache.tag                = "csa_state";
 
     auto cache_store = std::make_shared<MemoryBackedCacheStore>();
-    runtimeWriteCacheStore(inputs,
+    writeCacheStoreWithCp(inputs,
                            layer_cache,
                            config,
                            cache_store,

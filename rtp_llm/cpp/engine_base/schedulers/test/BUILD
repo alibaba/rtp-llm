@@ -48,6 +48,7 @@ cc_test(
     data = [],
     copts = copts() + ["-fno-access-control"],
     deps = test_deps + [
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/cpp/cache/test:cache_config_test_utils",
         "//rtp_llm/cpp/cache/test/mock:mock_allocator_lib",
         "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache",

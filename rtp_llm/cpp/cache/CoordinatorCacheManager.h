@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
+
 #include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
 
 #include <cstddef>
@@ -7,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,7 +28,6 @@
 
 namespace rtp_llm {
 
-class CPSlotMapper;
 class LoadAsyncContext;
 class BlockTreeCache;
 class StorageCompletionAdmission;
@@ -43,13 +45,13 @@ public:
                             AllocationType                     allocation_type     = AllocationType::DEVICE,
                             const kmonitor::MetricsReporterPtr metrics_reporter    = nullptr,
                             int64_t                            reserve_block_ratio = 0,
-                            RoleType                           role_type           = RoleType::PDFUSION):
-        config_(config),
-        allocation_type_(allocation_type),
-        metrics_reporter_(metrics_reporter),
-        reserve_block_ratio_(reserve_block_ratio),
-        role_type_(role_type) {}
+                            RoleType                           role_type           = RoleType::PDFUSION,
+                            std::shared_ptr<const CpManager>   cp_manager          = nullptr);
 
+    CoordinatorCacheManager(const CacheConfig&               config,
+                            std::shared_ptr<const CpManager> cp_manager,
+                            AllocationType                   allocation_type = AllocationType::DEVICE):
+        CoordinatorCacheManager(config, allocation_type, nullptr, 0, RoleType::PDFUSION, std::move(cp_manager)) {}
     virtual ~CoordinatorCacheManager();
 
     bool                           init();
@@ -71,6 +73,7 @@ public:
                                                   bool                            copy_last_block,
                                                   std::vector<TaggedBlockIdPair>& block_update_mapping);
     virtual int                     seqSizePerBlock() const;
+    CpManager::CacheProjection      cacheProjection() const;
     virtual int
     singleBatchNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource, int seq_len, int reserve_step) const;
     // Common-prefix growth is charged once; non-common growth is charged once per target sequence.
@@ -124,12 +127,8 @@ public:
         skip_remote_reused_write_ = skip_remote_reused_write;
     }
 
-    void setCPSlotMapper(std::shared_ptr<CPSlotMapper> cp_slot_mapper) {
-        cp_slot_mapper_ = std::move(cp_slot_mapper);
-    }
-
-    std::shared_ptr<CPSlotMapper> cpSlotMapper() const {
-        return cp_slot_mapper_;
+    const CacheConfig& cacheConfig() const {
+        return config_;
     }
 
     void setReserveBlocksNum(size_t reserve_block_num) {
@@ -211,9 +210,9 @@ protected:
 
     // Own the immutable configuration binding for all dense manager/pool rows.
     const CacheConfig                  config_;
+    const std::shared_ptr<const CpManager> cp_manager_;
     AllocationType                     allocation_type_;
     BlockTreeCachePtr                  block_tree_cache_;
-    std::shared_ptr<CPSlotMapper>      cp_slot_mapper_;
     const kmonitor::MetricsReporterPtr metrics_reporter_             = nullptr;
     bool                               use_device_malloc_block_pool_ = false;
 
@@ -238,7 +237,6 @@ protected:
 
     std::shared_ptr<LoadAsyncContext> prepareKVCache(const CacheKeysType&                 cache_keys,
                                                      BatchKVCacheResource&                kv_resource,
-                                                     const std::shared_ptr<CPSlotMapper>& cp_mapper,
                                                      PreparedKVCache&                     prepared,
                                                      const std::function<bool(size_t)>&   valid_prefix           = {},
                                                      bool                                 enable_storage_backend = true,
@@ -263,11 +261,6 @@ protected:
                                           int               failed_group,
                                           bool              incremental,
                                           int               failed_need_blocks) const;
-    size_t               loadTargetPosition(size_t                               path_index,
-                                            const std::string&                   tag,
-                                            const std::shared_ptr<CPSlotMapper>& mapper,
-                                            int                                  cp_scale) const;
-    bool                 cpCompactSwaGroup(const std::string& tag, const std::shared_ptr<CPSlotMapper>& mapper) const;
     void                 rollbackBlockIdsToSize(int group_id, BlockIds& block_ids, size_t original_size);
     void                 rollbackInitMalloc(BatchKVCacheResource&                kv_resource,
                                             const std::vector<BlockIndicesType>& referenced_blocks,

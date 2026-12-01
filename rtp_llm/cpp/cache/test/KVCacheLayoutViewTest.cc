@@ -10,7 +10,7 @@
 
 #include "rtp_llm/cpp/cache/BufferTypes.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
 #include "rtp_llm/cpp/cache/OpaqueKVCacheSpec.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 
@@ -174,7 +174,7 @@ TEST(KVCacheLayoutViewTest, CompressedSpecPreservesPaddingBetweenKernelPages) {
     ctx.kernel_tokens_per_block = 8;
     GroupBase group;
     group.tag               = desc.tag;
-    group.spec              = CompressedKVCacheSpec::build(desc, ctx);
+    group.spec              = SpecBuilder::build(desc, ctx);
     group.policy.group_type = CacheGroupType::FULL;
     group.block_num         = 3;
     ASSERT_EQ(group.kvBlockStrideBytes(), 32u);
@@ -210,7 +210,7 @@ TEST(KVCacheLayoutViewTest, Cp5ByteSlicedRingEntryCountExcludesAlignmentPadding)
     ctx.parallelism_config      = &parallelism;
     GroupBase group;
     group.tag               = desc.tag;
-    group.spec              = FixedStateCacheSpec::build(desc, ctx);
+    group.spec              = SpecBuilder::build(desc, ctx);
     group.policy.group_type = CacheGroupType::LINEAR;
     group.block_num         = 2;
     const auto stride       = group.kvBlockStrideBytes();
@@ -247,9 +247,9 @@ TEST(KVCacheLayoutViewTest, AlignedSwaRingSharesFullStrideAcrossPrefillAndDecode
         ctx.seq_size_per_block      = 128 * cp_size;
         ctx.kernel_tokens_per_block = 128;
         ctx.parallelism_config      = &prefill;
-        auto prefill_spec           = FixedStateCacheSpec::build(desc, ctx);
+        auto prefill_spec           = SpecBuilder::build(desc, ctx);
         ctx.parallelism_config      = &decode;
-        auto       decode_spec      = FixedStateCacheSpec::build(desc, ctx);
+        auto       decode_spec      = SpecBuilder::build(desc, ctx);
         const auto full_stride      = decode_spec->block_size_bytes();
         EXPECT_EQ(full_stride % 528, 0u) << cp_size;
         EXPECT_EQ(full_stride % cp_size, 0u) << cp_size;
@@ -270,22 +270,12 @@ TEST(KVCacheLayoutViewTest, AlignedSwaRingSharesFullStrideAcrossPrefillAndDecode
         }
         // EQUAL_BYTES transport must tile the complete destination exactly,
         // with every sender publishing its local physical stride.
-        group.spec            = decode_spec;
-        group.policy.cp_slice = CpBlockSliceMode::EQUAL_BYTES;
-        CacheConfig config;
-        config.seq_size_per_block = 128;
-        config.layer_num          = 1;
-        config.setTopology({group}, {{0, {desc.tag}}});
-        CPSlotMapper      mapper(0, cp_size, 128);
-        std::vector<char> destination(full_stride);
-        BlockInfo         block;
-        block.addr       = destination.data();
-        block.size_bytes = full_stride;
         for (uint32_t rank = 0; rank < cp_size; ++rank) {
-            const auto slices = mapper.sliceBlockForPeer(config, desc.tag, {block}, rank);
-            ASSERT_EQ(slices.size(), 1u);
-            EXPECT_EQ(slices[0].size_bytes, prefill_spec->block_size_bytes());
-            EXPECT_EQ(slices[0].addr, destination.data() + rank * prefill_spec->block_size_bytes());
+            const CpTransferSlice slice{CpBlockSliceMode::EQUAL_BYTES, static_cast<int>(cp_size), static_cast<int>(rank)};
+            const auto      range = slice.physicalRange(full_stride, decode_spec->k_block_payload_bytes());
+            ASSERT_TRUE(range);
+            EXPECT_EQ(range->size, prefill_spec->block_size_bytes());
+            EXPECT_EQ(range->offset, rank * prefill_spec->block_size_bytes());
         }
     }
 }

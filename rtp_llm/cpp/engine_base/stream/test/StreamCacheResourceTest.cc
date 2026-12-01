@@ -9,7 +9,7 @@
 #define private public
 #define protected public
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/KVCacheHashUtil.h"
@@ -323,12 +323,14 @@ protected:
                                        role_type);
     }
 
-    void prepareResourceWithCacheConfig(const CacheConfig&      cache_config,
+    void prepareResourceWithCacheConfig(CacheConfig             cache_config,
                                         const std::vector<int>& input_tokens,
                                         bool                    reuse_cache,
                                         RoleType                role_type,
                                         const KVCacheConfig&    kv_cache_config = {},
-                                        int                     return_sequences = 2) {
+                                        int                     return_sequences = 2,
+                                        int                     cp_size = 1) {
+        cache_config.local_kv_cache_sharded = cp_size > 1;
         PDSepConfig pd_sep_config;
         pd_sep_config.role_type = role_type;
         cache_manager_          = std::make_shared<KVCacheManager>(cache_config,
@@ -338,7 +340,10 @@ protected:
                                                           ParallelismConfig{},
                                                           RuntimeConfig{},
                                                           SpeculativeExecutionConfig{},
-                                                          pd_sep_config);
+                                                          pd_sep_config,
+                                                          CacheStoreConfig{},
+                                                          false,
+                                                          std::make_shared<const CpManager>(0, cp_size));
         ASSERT_TRUE(cache_manager_->init());
         size_t expected_free_blocks = 0;
         for (const auto& group : cache_manager_->cacheConfig().topology().groups()) {
@@ -457,6 +462,10 @@ protected:
     } while (0)
 
 protected:
+    int reuseBlockTokens() const {
+        return cache_manager_->cacheProjection().reuseBlockTokens();
+    }
+
     autil::EnvGuard                 perf_scope;
     GenerateStreamPtr               stream_;
     std::shared_ptr<KVCacheManager> cache_manager_;
@@ -2237,10 +2246,10 @@ TEST_F(StreamCacheResourceTest, RemoteReadFailurePublishesOnlyReadyLocalTiersWit
         SCOPED_TRACE(static_cast<int>(error));
         for (bool local_success : {false, true}) {
             SCOPED_TRACE(local_success);
-            prepareResourceWithInputTokens(std::vector<int>(16, 1), true, RoleType::PREFILL);
+            prepareResourceWithCacheConfig(
+                init_config(), std::vector<int>(16, 1), true, RoleType::PREFILL, {}, 2, 2);
             auto& resource                  = stream_->streamCacheResource();
-            cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(0, 2, 2);
-            const int reuse_unit            = resource.reuseBlockTokens();
+            const int reuse_unit            = reuseBlockTokens();
             auto      context         = makeAllocatorLoadContext(3, {Tier::DEVICE, Tier::HOST, Tier::DISK}, false);
             context->backend_pending_ = true;
             ASSERT_TRUE(context->commit());
@@ -2405,10 +2414,10 @@ TEST_F(StreamCacheResourceTest, testAllocatorLoadSuccessUsesCpGroupPolicyReuseUn
     ASSERT_EQ(policies.size(), 1u);
     policies.front().cp_mapping = CpBlockMappingMode::NONE;
     test::setTestGroupPolicies(cache_config, policies);
-    prepareResourceWithCacheConfig(cache_config, {1, 2, 3, 4, 5, 6}, /*reuse_cache=*/true, RoleType::PREFILL);
+    prepareResourceWithCacheConfig(
+        cache_config, {1, 2, 3, 4, 5, 6}, /*reuse_cache=*/true, RoleType::PREFILL, {}, 2, 2);
     auto& resource = stream_->streamCacheResource();
 
-    cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(/*cp_rank=*/0, /*cp_size=*/2, /*block_size=*/2);
     auto load_context = makeAllocatorLoadContext(/*matched_blocks=*/2, {Tier::DEVICE, Tier::HOST}, /*commit=*/false);
     auto allocator    = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(cache_manager_->config_);
     cache_manager_->coordinator_manager_ = allocator;
@@ -2570,10 +2579,9 @@ TEST_F(StreamCacheResourceTest, HostSuccessDiskFailureUsesJointPrefixWithCpReuse
         for (const bool host_success : {false, true}) {
             SCOPED_TRACE(host_first);
             SCOPED_TRACE(host_success);
-            prepareResourceWithInputTokens(std::vector<int>(16, 1), true, RoleType::PREFILL);
-            cache_manager_->cp_slot_mapper_ = std::make_shared<CPSlotMapper>(0, 2, 2);
+            prepareResourceWithCacheConfig(init_config(), std::vector<int>(16, 1), true, RoleType::PREFILL, {}, 2, 2);
             auto&                 resource  = stream_->streamCacheResource();
-            const int             unit      = resource.reuseBlockTokens();
+            const int             unit      = reuseBlockTokens();
             if (host_first || !host_success) {
                 kmonitor::MetricsTags tags;
                 stream_->setMetricsReporter(std::make_shared<kmonitor::MetricsReporter>("", "", tags));

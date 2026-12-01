@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -25,7 +26,6 @@
 
 namespace rtp_llm {
 
-class CPSlotMapper;
 class DSparkPublicationManagerAccess;
 class CacheStore;
 class BroadcastManager;
@@ -77,7 +77,10 @@ public:
                    const SpeculativeExecutionConfig&  sp_config                    = SpeculativeExecutionConfig{},
                    const PDSepConfig&                 pd_sep_config                = PDSepConfig{},
                    const CacheStoreConfig&            cache_store_config           = CacheStoreConfig{},
-                   bool                               use_device_malloc_block_pool = false);
+                   bool                               use_device_malloc_block_pool = false,
+                   std::shared_ptr<const CpManager>   cp_manager                   = nullptr);
+    KVCacheManager(const CacheConfig& config, std::shared_ptr<const CpManager> cp_manager, bool warmup = false):
+        KVCacheManager(config, warmup, nullptr, {}, {}, {}, {}, {}, {}, false, std::move(cp_manager)) {}
     ~KVCacheManager();
 
     // 初始化和配置相关
@@ -92,6 +95,10 @@ public:
     }
 
     const CacheConfig& cacheConfig() const;
+    CpManager::CacheProjection cacheProjection(const CacheConfig& pool) const;
+    CpManager::CacheProjection cacheProjection() const {
+        return cacheProjection(config_);
+    }
     const CacheConfig& getMTPModuleCacheConfig(int mtp_module_id) const;
 
     // 显存管理和缓存分配
@@ -223,12 +230,6 @@ public:
     std::shared_ptr<KVCacheResource>
     incrKVCacheRef(const KVCacheResource& resource, const CacheKeysType& cache_keys, bool is_connector = true);
 
-    // CP page-level RR sharding context. Returns nullptr when sharding is not active
-    // (single-rank or kv_cache_sharded=false).  Used by connector / cache_store to
-    // remap cacheKeys -> last-rank-key namespace.
-    std::shared_ptr<CPSlotMapper> cpSlotMapper() const {
-        return cp_slot_mapper_;
-    }
 
 private:
     template<typename ReadGroup>
@@ -253,6 +254,7 @@ private:
 
     // 成员变量
     CacheConfig                config_;
+    std::shared_ptr<const CpManager> cp_manager_;
     CoordinatorCacheManagerPtr coordinator_manager_;
     mutable std::atomic<bool>  decode_capture_stopped_{false};
 
@@ -268,7 +270,6 @@ private:
     void                               initCacheEventPublisher(std::shared_ptr<KVCacheEventReporter> reporter = nullptr);
     void                               stopCacheEventPublisher();
 
-    std::shared_ptr<CPSlotMapper>                   cp_slot_mapper_;
     std::unique_ptr<PrefillCacheHitMetricsReporter> prefill_cache_hit_metrics_reporter_;
 
     std::atomic<bool> stop_{false};

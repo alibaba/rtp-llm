@@ -10,7 +10,8 @@
 
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpTransferPage.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpManager.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
 #include "rtp_llm/cpp/cache/SingleTypeCacheManager.h"
 #include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
@@ -124,37 +125,17 @@ static size_t stateEntryBytesForTag(std::string_view tag) {
     return 0;
 }
 
-static CacheConfig makeSingleStateCpConfig(const KVCacheSpec& spec, int cp_size) {
-    CacheConfig config;
-    config.seq_size_per_block = std::max<size_t>(1, spec.seq_size_per_block / static_cast<size_t>(cp_size));
-    config.layer_num          = 1;
-    GroupBase group;
-    group.tag                        = spec.tag;
-    group.spec                       = spec.clone();
-    group.policy                     = defaultCacheGroupPolicy(CacheGroupType::SWA);
-    group.policy.enable_prefix_reuse = true;
-    group.policy.cp_slice = spec.block_size_bytes() == spec.block_payload_bytes() ? CpBlockSliceMode::PAYLOAD_BYTES :
-                                                                                    CpBlockSliceMode::EQUAL_BYTES;
-    LayerBase layer;
-    layer.layer_id   = 0;
-    layer.group_tags = {spec.tag};
-    config.setTopology({std::move(group)}, {std::move(layer)});
-    return config;
-}
-
-static std::vector<BlockInfo>
-sliceStateBlockForPeer(const KVCacheSpec& spec, std::vector<BlockInfo> parts, int cp_size, size_t peer_idx) {
-    auto         config = makeSingleStateCpConfig(spec, cp_size);
-    CPSlotMapper mapper(0, cp_size, static_cast<int>(config.seq_size_per_block));
-    return mapper.sliceBlockForPeer(config, spec.tag, std::move(parts), peer_idx);
+static std::optional<CpTransferSlice::ByteRange> sliceStateBlockForPeer(const KVCacheSpec& spec, int width, int peer) {
+    const size_t stride = spec.block_size_bytes();
+    const auto   mode =
+        stride == spec.block_payload_bytes() ? CpBlockSliceMode::PAYLOAD_BYTES : CpBlockSliceMode::EQUAL_BYTES;
+    return CpTransferSlice{mode, width, peer}.physicalRange(stride, spec.k_block_payload_bytes());
 }
 
 static std::vector<CacheStoreBlockPair>
 buildSwaStorePlan(size_t total_logical_blocks, size_t reuse_block_size, bool use_hybrid, int cp_size) {
-    auto         spec   = makeResolvedOpaqueSpec(/*state_cache=*/true, "swa", DataType::TYPE_UINT8, 2, 1);
-    auto         config = makeSingleStateCpConfig(*spec, cp_size);
-    CPSlotMapper mapper(/*cp_rank=*/0, cp_size, static_cast<int>(config.seq_size_per_block));
-    return mapper.buildStorePlan(config, spec->tag, total_logical_blocks, reuse_block_size, use_hybrid);
+    return buildCacheStorePlan(
+        defaultCacheGroupPolicy(CacheGroupType::SWA), total_logical_blocks, reuse_block_size, use_hybrid, 0, cp_size);
 }
 
 class DSV4CacheTestEnvironment: public ::testing::Environment {
@@ -918,7 +899,7 @@ TEST(CacheConfigCreatorTest, PrefillCpShardedSlicesFixedAndSwaPhysicalBlocks) {
     EXPECT_EQ(decode_config.group("swa_kv").spec->block_size_bytes(), 74880u);
 }
 
-TEST(CPSlotMapperTest, CpCompactSwaUsesCanonicalTailRows) {
+TEST(DSV4CacheStorePlanTest, CpCompactSwaUsesCanonicalTailRows) {
     auto plan = buildSwaStorePlan(/*total_logical_blocks=*/8,
                                   /*reuse_block_size=*/0,
                                   /*use_hybrid=*/true,
@@ -930,7 +911,7 @@ TEST(CPSlotMapperTest, CpCompactSwaUsesCanonicalTailRows) {
     EXPECT_EQ(plan[1].offset_index, 1);
 }
 
-TEST(CPSlotMapperTest, CpCompactSwaKeepsPartialTailRows) {
+TEST(DSV4CacheStorePlanTest, CpCompactSwaKeepsPartialTailRows) {
     {
         auto plan = buildSwaStorePlan(/*total_logical_blocks=*/1,
                                       /*reuse_block_size=*/0,
@@ -1256,36 +1237,21 @@ TEST(GenericOpaqueCacheSpecTest, FixedStateSpecCloneKeepsResolvedLayout) {
 TEST(GenericOpaqueCacheSpecTest, FixedStateSpecReportsGenericKindsAndSlicesByEntries) {
     auto spec = buildFixedStateSpec("tail_state", 32, 8, DataType::TYPE_FP32);
     ASSERT_NE(spec, nullptr);
-    char      storage[8 * 32 * 4] = {};
-    BlockInfo block;
-    block.addr       = storage;
-    block.size_bytes = sizeof(storage);
-
-    auto sliced = sliceStateBlockForPeer(*spec, {block}, 4, 2);
-    ASSERT_EQ(sliced.size(), 1u);
+    const auto slice = sliceStateBlockForPeer(*spec, 4, 2);
+    ASSERT_TRUE(slice);
     EXPECT_EQ(spec->type, KVCacheSpecType::OpaqueState);
-    EXPECT_EQ(sliced[0].addr, storage + 2 * 2 * 32 * 4);
-    EXPECT_EQ(sliced[0].size_bytes, 2u * 32u * 4u);
+    EXPECT_EQ(slice->offset, 2u * 2u * 32u * 4u);
+    EXPECT_EQ(slice->size, 2u * 32u * 4u);
 }
 
 TEST(GenericOpaqueCacheSpecTest, FixedStateSpecSlicesOverrideByBytes) {
     auto spec =
         buildFixedStateSpec("tail_bytes", kDsv4Fp8KvEntryBytes, kDsv4TokensPerBlock, DataType::TYPE_UINT8, 74880);
     ASSERT_NE(spec, nullptr);
-    char      storage[74880] = {};
-    BlockInfo block;
-    block.addr       = storage;
-    block.size_bytes = sizeof(storage);
-
-    auto sliced = sliceStateBlockForPeer(*spec, {block}, 4, 3);
-    ASSERT_EQ(sliced.size(), 1u);
-    EXPECT_EQ(sliced[0].addr, storage + 3 * (sizeof(storage) / 4));
-    EXPECT_EQ(sliced[0].size_bytes, sizeof(storage) / 4);
-
-    auto cp_sliced = sliceStateBlockForPeer(*spec, {block}, 4, 3);
-    ASSERT_EQ(cp_sliced.size(), 1u);
-    EXPECT_EQ(cp_sliced[0].addr, sliced[0].addr);
-    EXPECT_EQ(cp_sliced[0].size_bytes, sliced[0].size_bytes);
+    const auto slice = sliceStateBlockForPeer(*spec, 4, 3);
+    ASSERT_TRUE(slice);
+    EXPECT_EQ(slice->offset, 3u * (74880u / 4));
+    EXPECT_EQ(slice->size, 74880u / 4);
 }
 
 TEST(GenericOpaqueCacheSpecTest, FixedStateSpecSlicesAlignedBlockByPhysicalBytes) {
@@ -1299,15 +1265,10 @@ TEST(GenericOpaqueCacheSpecTest, FixedStateSpecSlicesAlignedBlockByPhysicalBytes
     ASSERT_NE(spec, nullptr);
     ASSERT_EQ(spec->block_size(), 77088u);
     ASSERT_EQ(spec->block_size_bytes(), 77184u);
-    char      storage[77184] = {};
-    BlockInfo block;
-    block.addr       = storage;
-    block.size_bytes = sizeof(storage);
-
-    auto sliced = sliceStateBlockForPeer(*spec, {block}, 2, 1);
-    ASSERT_EQ(sliced.size(), 1u);
-    EXPECT_EQ(sliced[0].addr, storage + 38592);
-    EXPECT_EQ(sliced[0].size_bytes, 38592u);
+    const auto slice = sliceStateBlockForPeer(*spec, 2, 1);
+    ASSERT_TRUE(slice);
+    EXPECT_EQ(slice->offset, 38592u);
+    EXPECT_EQ(slice->size, 38592u);
 }
 
 TEST(GenericOpaqueCacheSpecTest, SWAFp8StateSpecUsesPaddedPhysicalBlockSize) {
@@ -2720,12 +2681,13 @@ TEST_F(DSV4AllocatorTest, CompressedBlockCopyIncludesEveryPageAndPadding) {
 TEST_F(DSV4AllocatorTest, CpPageRrFixedAndSwaAllocateOneBlockPerVirtualBlock) {
     constexpr uint32_t cp_size   = 4;
     auto               config    = makeDSV4CpAllocatorConfig(cp_size);
-    auto               allocator = std::make_shared<TestDSV4HybridTypeAllocator>(config, AllocationType::DEVICE);
+    config.local_kv_cache_sharded = cp_size > 1;
+    const auto         cp         = std::make_shared<const CpManager>(0, cp_size);
+    auto               allocator = std::make_shared<TestDSV4HybridTypeAllocator>(config, cp, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
 
     const int spb     = allocator->seqSizePerBlock();
     const int seq_len = static_cast<int>(cp_size) * spb;
-    allocator->setCPSlotMapper(std::make_shared<CPSlotMapper>(0, static_cast<int>(cp_size), spb));
 
     auto batch_res = std::make_shared<BatchKVCacheResource>();
     batch_res->resetBatchSize(1);

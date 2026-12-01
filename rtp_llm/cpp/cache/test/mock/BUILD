@@ -11,6 +11,7 @@ cc_library(
     ],
     deps = [
         "//rtp_llm/cpp/cache:cache_core",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
     ],
     copts = test_copts,
     visibility = ["//visibility:public"],

@@ -40,6 +40,7 @@ cc_test(
 )
 
 exec_ops_test_deps = [
+    "//rtp_llm/cpp/distribute/context_parallel:cp_cache_store_plan",
     "//rtp_llm/cpp/cache/test:cache_config_test_utils",
     "//rtp_llm/cpp/cache:cache_config",
     "//rtp_llm/models_py/bindings:op_defs",
@@ -150,6 +151,7 @@ cc_test_wrapper(
         "//rtp_llm/cpp/cache:cache_config",
         "//rtp_llm/cpp/cache:coordinator_cache_manager",
         "//rtp_llm/cpp/disaggregate/cache_store:cache_store_interface",
+        "//rtp_llm/cpp/distribute/context_parallel:cp_manager",
         "//rtp_llm/models_py/bindings/core:cache_store_async_writer",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",

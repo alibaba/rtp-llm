@@ -8,6 +8,7 @@
 #include "rtp_llm/cpp/cache/CacheGroupType.h"
 #include "rtp_llm/cpp/cache/KVCacheSpecBase.h"
 #include "rtp_llm/cpp/config/ConfigModules.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpStorageGeometry.h"
 #include "rtp_llm/cpp/model_utils/AttentionConfig.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
 
@@ -17,12 +18,6 @@ enum class OpaqueBlockEntryCountMode : int8_t {
     EXPLICIT                = 0,
     KERNEL_BLOCK_COMPRESSED = 1,
     STATE_RING              = 2,
-};
-
-enum class CpPrefillSliceLayout : int8_t {
-    NONE         = 0,
-    PAYLOAD      = 1,
-    BLOCK_STRIDE = 2,
 };
 
 struct CacheReusePolicyDesc {
@@ -42,14 +37,6 @@ struct CacheMemoryPolicyDesc {
 struct CacheTailPolicyDesc {
     std::optional<uint32_t> active_tail_blocks;
     std::optional<bool>     validate_tail_blocks;
-};
-
-struct CacheCpPolicyDesc {
-    std::optional<CpBlockMappingMode>   mapping;
-    std::optional<CpBlockSliceMode>     slice;
-    std::optional<bool>                 scale_seq_size;
-    std::optional<bool>                 align_payload;
-    std::optional<CpPrefillSliceLayout> prefill_slice_layout;
 };
 
 struct KVCacheSpecDesc {

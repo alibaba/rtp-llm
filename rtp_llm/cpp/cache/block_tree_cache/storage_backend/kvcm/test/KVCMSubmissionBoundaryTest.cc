@@ -11,7 +11,6 @@
 #include <gtest/gtest.h>
 #include <cctype>
 #include <exception>
-#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/kvcm/SdkBufferSafety.h"
 #include <algorithm>

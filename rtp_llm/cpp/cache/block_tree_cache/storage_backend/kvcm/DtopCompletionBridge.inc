@@ -101,7 +101,6 @@ bool configureDecodePublication(const CacheTopology&                            
     target_prefill_tp_      = target_prefill_cp_;
     target_physical_shards_ = cp.kv_cache_sharded ? target_prefill_cp_ : 1;
     // CP is the target layout, DP is execution parallelism. They are independent.
-    // Geometry checks remain in CPSlotMapper / group projection, never a CP2/4 whitelist.
     const auto& tags = cache_config_.groupTags();
     // Cache tags come from configure_v41_kv_cache; the L prefix belongs only
     // to remote location-spec names, not to the target/draft pool topology.
@@ -208,23 +207,19 @@ size_t publicationWireBytes(const std::string& tag) const {
                                        == cache_config_.seq_size_per_block * target_physical_shards_,
                             "DTOP_GPU requires matching canonical state/SWA span, tag=%s",
                             tag.c_str());
+    const auto slice = cacheTransferPeerSlice(group.policy, 0, target_physical_shards_);
+    RTP_LLM_CHECK_WITH_INFO(slice.mode == CpBlockSliceMode::PAYLOAD_BYTES || slice.mode == CpBlockSliceMode::EQUAL_BYTES,
+                            "DTOP_GPU unsupported state slice, tag=%s",
+                            tag.c_str());
+    const auto payload = slice.mode == CpBlockSliceMode::PAYLOAD_BYTES ? group.spec->k_block_payload_bytes() : 0;
     size_t bytes = 0;
     for (const int layer : cache_config_.layerIdsForGroup(tag)) {
         const auto& physical = cache_config_.physicalGroupForLayer(layer, tag);
         RTP_LLM_CHECK_WITH_INFO(
             physical.kvScaleStrideBytes() == 0, "DTOP_GPU requires packed state/SWA, tag=%s", tag.c_str());
-        size_t payload = physical.kvBlockStrideBytes();
-        if (group.policy.cp_slice == CpBlockSliceMode::PAYLOAD_BYTES) {
-            payload = group.spec->k_block_payload_bytes();
-        } else {
-            RTP_LLM_CHECK_WITH_INFO(group.policy.cp_slice == CpBlockSliceMode::EQUAL_BYTES,
-                                    "DTOP_GPU unsupported state slice, tag=%s",
-                                    tag.c_str());
-        }
-        RTP_LLM_CHECK_WITH_INFO(payload > 0 && payload % target_physical_shards_ == 0,
-                                "DTOP_GPU invalid state payload, tag=%s",
-                                tag.c_str());
-        bytes += payload / target_physical_shards_;
+        const auto range = slice.physicalRange(physical.kvBlockStrideBytes(), payload);
+        RTP_LLM_CHECK_WITH_INFO(range.has_value(), "DTOP_GPU invalid state slice, tag=%s", tag.c_str());
+        bytes += range->size;
     }
     return bytes;
 }
@@ -251,7 +246,8 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     if (resource.batchSize() != 1 || computed_end == 0)
         return request;
     const size_t base           = cache_config_.seq_size_per_block;
-    const size_t canonical_unit = base * target_physical_shards_;
+    const auto   projection     = CpManager::projectRemoteCache(cache_config_, 0, target_physical_shards_);
+    const size_t canonical_unit = projection.canonicalTokenStride();
     const size_t actual_computed_end = computed_end;
     const auto endpoint = resource.decode_endpoint;
     const bool release_snapshot = endpoint && endpoint->release_snapshot;
@@ -297,7 +293,6 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
             full_prefix = prefix;
         }
     }
-    CPSlotMapper mapper(0, target_physical_shards_, static_cast<int>(base));
     size_t       end = (endpoint ? computed_end : std::min(computed_end, full_prefix * base)) / unit * unit;
     if (endpoint && end != endpoint->end) return request;
     for (; end > 0; end -= unit) {
@@ -353,7 +348,7 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     // Keep the terminal snapshot's native page pins alive after EOS.
     request.source_owner = endpoint;
     CacheKeysType complete_keys(source_keys.begin(), source_keys.begin() + end / base);
-    request.keys = std::make_shared<const CacheKeysType>(mapper.canonicalCacheKeys(complete_keys));
+    request.keys = std::make_shared<const CacheKeysType>(projection.routeCacheKeys(complete_keys));
     request.handles.resize(request.keys->size());
     request.decode_completion = true;
     auto peer_blocks = std::make_shared<DecodePeerBlocks>();

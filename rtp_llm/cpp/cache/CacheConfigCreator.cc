@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
+#include "rtp_llm/cpp/distribute/context_parallel/CpStorageGeometry.h"
 
 #include <algorithm>
 #include <cmath>
@@ -301,6 +302,7 @@ CacheConfig createConfigFromDescs(const ModelConfig&       model_config,
     config.layer_num               = static_cast<uint32_t>(model_config.num_layers);
     config.cache_min_replay_tokens = std::max(1, model_config.cache_min_replay_tokens);
     config.cache_key_hash_seed     = model_config.cache_key_hash_seed;
+    config.local_kv_cache_sharded  = CpStorageGeometry::localPageRoundRobin(parallelism_config, false);
 
     config.seq_size_per_block = seq_size;
     config.use_mla            = model_config.attn_config.use_mla;

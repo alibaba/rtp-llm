@@ -10,32 +10,29 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
         GTEST_SKIP() << "CP disk round-trip requires the HostDisk layout";
     }
 
-    ASSERT_NO_FATAL_FAILURE(initManager(/*device_blocks=*/8, /*lower_cache_size_mb=*/8, /*cp_size=*/2));
+    // Eight staging blocks split over two load workers allow four SWA descriptors per batch.
+    ASSERT_NO_FATAL_FAILURE(initManager(/*device_blocks=*/8, /*lower_cache_size_mb=*/8, /*cp_size=*/2, /*batch_limit=*/4));
     ASSERT_NE(manager_, nullptr);
     auto cache = manager_->blockTreeCache();
 
-    auto cp_mapper = std::make_shared<CPSlotMapper>(
-        /*cp_rank=*/0, /*cp_size=*/2, static_cast<int>(cache_config_.seq_size_per_block));
-    manager_->cp_slot_mapper_ = cp_mapper;
-    manager_->coordinator_manager_->setCPSlotMapper(cp_mapper);
-    ASSERT_EQ(manager_->cpSlotMapper(), cp_mapper);
-    ASSERT_TRUE(cp_mapper->isSharded());
+    const auto projection = manager_->cacheProjection();
+    ASSERT_FALSE(projection.isIdentity());
 
-    auto pausable_engine =
-        std::make_shared<PausableRecordingTransferEngine>(cache->groupSets(), cache->isDiskCacheEnabled());
+    // The recording engine uses four load workers and an eight-descriptor batch.
+    auto pausable_engine = std::make_shared<PausableRecordingTransferEngine>(
+        cache->groupSets(), cache->isDiskCacheEnabled(), /*device_disk_staging_block_count=*/32);
     BlockTreeCacheTestPeer::setPerRankBlockTransferEngineForTest(*cache, pausable_engine);
     transfer_engine_.reset();
 
     const auto initial_device = snapshotDevicePools(manager_);
     const auto initial_lower  = snapshotLowerPools(*cache, GetParam());
     auto       maybe_seed =
-        seedCpCanonicalDevicePrefix(manager_, cache_config_, cp_mapper, /*token_offset=*/0, /*logical_blocks=*/2);
+        seedCpCanonicalDevicePrefix(manager_, cache_config_, projection, /*token_offset=*/0, /*logical_blocks=*/2);
     ASSERT_TRUE(maybe_seed.has_value());
     auto seed = std::move(*maybe_seed);
 
     ASSERT_EQ(seed.full_cache_keys.size(), 2u);
     ASSERT_EQ(seed.cache_keys.size(), 1u);
-    EXPECT_EQ(seed.cache_keys, cp_mapper->canonicalCacheKeys(seed.full_cache_keys));
     EXPECT_EQ(seed.cache_keys.front(), seed.full_cache_keys.back());
     EXPECT_TRUE(seed.resource->lastBlockAligned());
     const auto key_snapshot = cache->getKeySnapshot();
@@ -51,15 +48,17 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
             const auto type = cache_config_.topology().group(tag).policy.group_type;
             if (type == CacheGroupType::FULL) {
                 saw_full = true;
-                EXPECT_TRUE(cp_mapper->blockRoundRobinGroup(cache_config_, tag));
-                EXPECT_FALSE(cp_mapper->compactLastRankGroup(cache_config_, tag));
+                EXPECT_TRUE(projection.usesRoundRobin(tag));
+                EXPECT_FALSE((!projection.isIdentity()
+                              && cache_config_.group(tag).policy.cp_mapping == CpBlockMappingMode::COMPACT_LAST_RANK));
             } else {
                 ASSERT_EQ(type, CacheGroupType::SWA);
                 saw_swa = true;
-                EXPECT_FALSE(cp_mapper->blockRoundRobinGroup(cache_config_, tag));
-                EXPECT_TRUE(cp_mapper->compactLastRankGroup(cache_config_, tag));
+                EXPECT_FALSE(projection.usesRoundRobin(tag));
+                EXPECT_TRUE((!projection.isIdentity()
+                             && cache_config_.group(tag).policy.cp_mapping == CpBlockMappingMode::COMPACT_LAST_RANK));
             }
-            const auto position = cpCanonicalBlockPosition(*cp_mapper, cache_config_, tag, 0);
+            const auto position = cpCanonicalBlockPosition(projection, tag, 0);
             ASSERT_TRUE(position.has_value());
             ASSERT_LT(*position, seed.blocks_by_group.at(tag).size());
             EXPECT_FALSE(isNullBlockIdx(seed.blocks_by_group.at(tag)[*position]));
@@ -67,7 +66,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
     }
     EXPECT_TRUE(saw_full);
     EXPECT_TRUE(saw_swa);
-    ASSERT_TRUE(fillCpCanonicalSeedPayload(manager_, cache_config_, *cp_mapper, seed));
+    ASSERT_TRUE(fillCpCanonicalSeedPayload(manager_, cache_config_, projection, seed));
     ASSERT_NO_FATAL_FAILURE(expectPathIdleAtDevice(*cache, seed.cache_keys));
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
 
@@ -111,7 +110,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
         const GroupSetPtr& group_set = cache->groupSets()[descriptor.group_set_id];
         BlockIndicesType   expected_blocks;
         for (const auto& tag : group_set->groupTags()) {
-            const std::optional<size_t> position = cpCanonicalBlockPosition(*cp_mapper, cache_config_, tag, 0);
+            const std::optional<size_t> position = cpCanonicalBlockPosition(projection, tag, 0);
             ASSERT_TRUE(position.has_value());
             expected_blocks.push_back(seed.blocks_by_group.at(tag)[*position]);
         }
@@ -204,7 +203,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
         ASSERT_EQ(group_set->groupTags().size(), group_set->devicePools().size());
         for (size_t member_index = 0; member_index < group_set->groupTags().size(); ++member_index) {
             const auto&                 tag      = group_set->groupTags()[member_index];
-            const std::optional<size_t> position = cpCanonicalBlockPosition(*cp_mapper, cache_config_, tag, 0);
+            const std::optional<size_t> position = cpCanonicalBlockPosition(projection, tag, 0);
             ASSERT_TRUE(position.has_value());
             const BlockIndicesType& blocks = load_resource->blocks(0, tag);
             ASSERT_LT(*position, blocks.size());
@@ -255,7 +254,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
     }
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(requestReusesExpectedCpCanonicalPath(
-        *cache, cache_config_, *cp_mapper, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
+        *cache, cache_config_, projection, seed.cache_keys, load_resource, /*logical_reuse_blocks=*/1));
 
     manager_->free(FreeInfo{load_resource, load_token_ids});
     const size_t submits_before_second_hit = pausable_engine->submittedDescriptorCount();
@@ -274,7 +273,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4CpCanonicalFullAndSwaRoundTripThroug
     EXPECT_EQ(pausable_engine->submittedDescriptorCount(), submits_before_second_hit);
     ASSERT_TRUE(pathDevicePayloadMatches(manager_, *cache, seed.cache_keys));
     ASSERT_TRUE(requestReusesExpectedCpCanonicalPath(
-        *cache, cache_config_, *cp_mapper, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
+        *cache, cache_config_, projection, seed.cache_keys, hit_resource, /*logical_reuse_blocks=*/1));
 
     manager_->free(FreeInfo{hit_resource, hit_token_ids});
     ASSERT_NO_FATAL_FAILURE(reclaimAndExpectInitialPools(manager_, initial_device, initial_lower, GetParam()));
@@ -822,7 +821,7 @@ TEST_P(KVCacheManagerWithTierCacheTest, DSV4LongDiskRoundTripExceedsStagingCapac
         ASSERT_GT(reuse_count, 0u);
         ASSERT_LE(reuse_count, static_cast<size_t>(logical_blocks));
         expected_load_descriptors += reuse_count;
-        const auto& staging = engine->load_loops_.front()->staging_.pool;
+        const auto& staging = engine->load_loops_.front()->staging_.pools[group_set->groupType() == CacheGroupType::SWA ? 1 : 0];
         ASSERT_NE(staging, nullptr);
         exceeds_staging_capacity = exceeds_staging_capacity || reuse_count > staging->capacity();
         const size_t reuse_begin = static_cast<size_t>(logical_blocks) - reuse_count;
