@@ -43,7 +43,7 @@ public final class FrontendProtocol {
                  long request_timeout_ms, long drain_timeout_ms,
                  @OptionalArgument Boolean reuse_cache,
                  @OptionalArgument Integer fallback_max_output_tokens,
-                 @OptionalArgument Warmup warmup) {
+                 @OptionalArgument InitialRate initial_rate) {
         public Start(List<String> masters, String requests_file, Double qps, Double replay_speed,
                      int total_concurrency, int queue_capacity, long request_timeout_ms, long drain_timeout_ms) {
             this(masters, requests_file, qps, replay_speed, total_concurrency, queue_capacity,
@@ -59,28 +59,26 @@ public final class FrontendProtocol {
      * Assigns one Frontend its request ordinals and concurrency budget for a replay.
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    public record FrontendReplayPlan(long sequence, @OptionalArgument List<String> masters, String requests_file,
-                 long count, long first_index, int stride, long first_request_id, String sha256,
+    public record FrontendReplayPlan(@OptionalArgument List<String> masters, String requests_file,
+                 long first_index, int stride, String sha256,
                  @OptionalArgument Double qps, @OptionalArgument Double replay_speed,
                  int concurrency, int queue_capacity, long request_timeout_ms, long drain_timeout_ms,
                  @OptionalArgument Boolean reuse_cache,
                  @OptionalArgument Integer fallback_max_output_tokens,
-                 @OptionalArgument Warmup warmup) {
-        public FrontendReplayPlan(long sequence, List<String> masters, String requests_file, long count, long first_index,
-                     int stride, long first_request_id, String sha256, Double qps, Double replay_speed,
+                 @OptionalArgument InitialRate initial_rate) {
+        public FrontendReplayPlan(List<String> masters, String requests_file, long first_index,
+                     int stride, String sha256, Double qps, Double replay_speed,
                      int concurrency, int queue_capacity, long request_timeout_ms, long drain_timeout_ms) {
-            this(sequence, masters, requests_file, count, first_index, stride, first_request_id, sha256, qps,
+            this(masters, requests_file, first_index, stride, sha256, qps,
                 replay_speed, concurrency, queue_capacity, request_timeout_ms, drain_timeout_ms, false, null, null);
         }
 
         public FrontendReplayPlan {
             masters = validateReplay(masters, requests_file, qps, replay_speed, concurrency, queue_capacity,
                 request_timeout_ms, drain_timeout_ms, fallback_max_output_tokens);
-            if (sequence < 1 || count < 1 || first_index < 0 || stride < 1 || first_index >= stride || first_request_id < 1
+            if (first_index < 0 || stride < 1 || first_index >= stride
                     || sha256 == null || !sha256.matches("[0-9a-f]{64}"))
                 throw new IllegalArgumentException("Invalid worker playback plan");
-            long last = Math.addExact(first_index, Math.multiplyExact(count - 1, stride));
-            Math.addExact(first_request_id, last);
         }
 
         static long requestCount(long total, long firstIndex, int stride) {
@@ -91,17 +89,41 @@ public final class FrontendProtocol {
     /**
      * Scales replay progress for a fixed amount of elapsed time from the common start.
      */
-    public record Warmup(long duration_ms, double rate_scale) {
-        public Warmup {
+    public record InitialRate(long duration_ms, double rate_scale) {
+        public InitialRate {
             if (duration_ms < 1 || duration_ms > 86_400_000 || !Double.isFinite(rate_scale)
                     || rate_scale <= 0 || rate_scale >= 1)
-                throw new IllegalArgumentException("Warmup requires duration_ms in [1,86400000] and 0 < rate_scale < 1");
+                throw new IllegalArgumentException("Initial rate requires duration_ms in [1,86400000] and 0 < rate_scale < 1");
         }
     }
 
-    public record Begin(long sequence, long start_epoch_ms) {}
+    public record Begin(long start_epoch_ms) {}
 
-    public record Sequence(long sequence) {}
+    /**
+     * Selects the new playback speed or aggregate request rate.
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record SetRate(@OptionalArgument Double speed, @OptionalArgument Double qps) {
+        public SetRate(double speed) {
+            this(speed, null);
+        }
+
+        public SetRate {
+            Double rate = speed == null ? qps : speed;
+            if ((speed == null) == (qps == null) || !Double.isFinite(rate) || rate <= 0)
+                throw new IllegalArgumentException("Supply exactly one positive finite speed or qps");
+        }
+    }
+
+    /**
+     * Carries the rate and its effective time relative to playback start.
+     */
+    public record WorkerRate(long elapsed_ms, double positions_per_ms) {
+        public WorkerRate {
+            if (!Double.isFinite(positions_per_ms) || positions_per_ms <= 0)
+                throw new IllegalArgumentException("Worker playback rate must be positive and finite");
+        }
+    }
 
     public record Ack(boolean accepted) {}
 

@@ -1,5 +1,6 @@
 package org.flexlb.mock.frontend;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.*;
 import java.time.*;
@@ -17,6 +18,8 @@ public final class KvcmMasterProbe {
         var json = new ObjectMapper();
         try (var frontend = new BackendRpcTransport(() -> List.of(args[0]), event -> {}, 1000, 0L, 1)) {
             BackendRpcTransport.Result last = null;
+            URI statsUri = args.length > 3 ? URI.create(args[3] + "/stats") : null;
+            JsonNode beforeWarmRoute = json.createObjectNode();
             for (long id : List.of(8001L, 8002L)) {
                 var input = GenerateInputPB.newBuilder().setRequestId(id)
                     .addAllTokenIds(java.util.stream.IntStream.range(1, 33).boxed().toList()).setTokenIds(8, 1000)
@@ -31,15 +34,26 @@ public final class KvcmMasterProbe {
                 last = result;
                 if (result.outcome() != BackendRpcTransport.Outcome.success || result.outputTokens() != 3)
                     throw new IllegalStateException("KVCM routed generation failed: " + result);
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-                while (id == 8001 && args.length > 3 && json.readTree(URI.create(args[3] + "/stats").toURL()).path("keys").asLong() == 0) {
-                    if (System.nanoTime() >= deadline) throw new IllegalStateException("Engine keys were not reported");
-                    Thread.sleep(20);
+                if (id == 8001 && statsUri != null) {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                    beforeWarmRoute = json.readTree(statsUri.toURL());
+                    while (beforeWarmRoute.path("keys").asLong() == 0) {
+                        if (System.nanoTime() >= deadline)
+                            throw new IllegalStateException("Engine keys were not reported");
+                        Thread.sleep(20);
+                        beforeWarmRoute = json.readTree(statsUri.toURL());
+                    }
                 }
             }
-            var stats = args.length > 3 ? json.readTree(URI.create(args[3] + "/stats").toURL()) : json.createObjectNode();
-            if (args.length > 3 && (stats.path("queries").asLong() < 2 || stats.path("positive_queries").asLong() < 1))
-                throw new IllegalStateException("KVCM route never matched Engine keys: " + stats);
+            var stats = statsUri == null ? json.createObjectNode() : json.readTree(statsUri.toURL());
+            if (statsUri != null
+                    && (stats.path("queries").asLong() <= beforeWarmRoute.path("queries").asLong()
+                            || stats.path("positive_queries").asLong()
+                                    <= beforeWarmRoute.path("positive_queries").asLong())) {
+                throw new IllegalStateException(
+                        "Warm route did not query and match reported Engine keys: "
+                                + beforeWarmRoute + " -> " + stats);
+            }
             json.writeValue(Path.of(args[2]).toFile(), Map.of("enqueued_by_master", false, "outcome", "success", "tokens", 3,
                     "ttft_ns", last.ttftNanos(), "elapsed_ns", last.elapsedNanos(), "kvcm_queries", stats.path("queries").asLong(), "positive_queries", stats.path("positive_queries").asLong()));
         }

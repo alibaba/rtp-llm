@@ -60,13 +60,12 @@ class VitConfigTest {
     @Test void nativeValuesHaveNoInventedUpperBounds() throws Exception {
         var root = root();
         var settings = (ObjectNode) root.path("component").path("config");
-        settings.put("gpu_max_batch_size", 2048).put("gpu_batch_wait_ms", 60001)
-            .put("mm_image_max_file_size_kb", -1).put("mm_timeout_ms", 0);
+        settings.put("gpu_max_batch_size", 2048).put("gpu_batch_wait_ms", 60001).put("mm_timeout_ms", 0);
         settings.put("patch_size", 2048).put("downsample_ratio", 64)
             .put("max_image_tokens", 1048577).put("hidden_size", 65537);
         var parsed = VitConfig.load(root);
         assertEquals(2048, parsed.batchSize()); assertEquals(60001, parsed.waitMs());
-        assertEquals(-1, parsed.maxFileSizeKb()); assertEquals(65537, parsed.hidden());
+        assertEquals(65537, parsed.hidden());
         assertEquals(0, parsed.timeoutMs());
         var image = VitTest.input("http://example/" + "x".repeat(5000)).getMultimodalInputs(0).toBuilder()
             .setMmPreprocessConfig(org.flexlb.engine.grpc.EngineRpcService.MMPreprocessConfigPB.newBuilder()

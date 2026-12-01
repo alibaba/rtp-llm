@@ -14,9 +14,41 @@ from .step.step_registry import Targets
 
 
 @dataclass(frozen=True)
+class MetricTime:
+    timestamp: str
+    offset: str = "0s"
+
+    def __post_init__(self):
+        millis = duration(self.offset, negative=True) * 1000
+        if millis != int(millis):
+            raise ValueError("Metric time offset must contain integral milliseconds")
+
+    def milliseconds(self):
+        return round(epoch(self.timestamp) * 1000) + int(
+            duration(self.offset, negative=True) * 1000
+        )
+
+
+@dataclass(frozen=True)
 class MetricArgs(Targets):
     range: Annotated[list[str], "range"] = field(default_factory=lambda: ["-60s", "0s"])
     mode: Literal["interval", "series"] = "interval"
+    start_at: MetricTime | None = None
+    end_at: MetricTime | None = None
+    window: Annotated[str, "duration"] | None = None
+    step: Annotated[str, "duration"] | None = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.mode != "series" and (self.window is not None or self.step is not None):
+            raise ValueError("window and step require series mode")
+        for value in (self.window, self.step):
+            if value is not None:
+                millis = duration(value, positive=True) * 1000
+                if millis < 1 or millis != int(millis):
+                    raise ValueError(
+                        "window and step must contain integral milliseconds"
+                    )
 
 
 @dataclass(frozen=True)
@@ -48,6 +80,15 @@ async def query_instant(ctx, expression, at):
 def query_window(ctx, args):
     end = epoch(ctx.query_time)
     start, stop = (duration(v, negative=True) for v in args.range)
+    if args.start_at is not None or args.end_at is not None:
+        # Align explicit timestamps to Prometheus' millisecond precision.
+        now = round(end * 1000)
+        fallback_start, fallback_end = (now + int(v * 1000) for v in (start, stop))
+        start_ms = args.start_at.milliseconds() if args.start_at else fallback_start
+        end_ms = args.end_at.milliseconds() if args.end_at else fallback_end
+        if not start_ms < end_ms <= now:
+            raise ExecutionError("Metric window must satisfy start < end <= query time")
+        return end_ms / 1000, end_ms - start_ms
     millis = (stop - start) * 1000
     if millis < 1 or millis != int(millis):
         raise ExecutionError("Metric window must contain integral milliseconds")
@@ -97,7 +138,9 @@ def _check_history(name, targets, series):
         raise ExecutionError("Incomplete metric coverage for selected instances")
 
 
-async def query_counter(ctx, args, role, numerator, denominator=None, *, kind=None):
+async def query_counter(
+    ctx, args, role, numerator, denominator=None, *, kind=None, unit_divisor=1
+):
     millis = counter_window_ms(ctx, args)
     labels, targets = select_metric_targets(ctx, args, role)
     numerator_labels = labels + (f",kind={json.dumps(kind)}" if kind else "")
@@ -112,6 +155,8 @@ async def query_counter(ctx, args, role, numerator, denominator=None, *, kind=No
         expression += " / " + aggregate(denominator, labels)
     else:
         expression += " / " + str(Decimal(millis) / 1000)
+    if unit_divisor != 1:
+        expression += f" / {unit_divisor}"
     return await query_metric_window(ctx, args, expression, histories)
 
 
@@ -126,6 +171,8 @@ def sample_period(ctx):
 def counter_window_ms(ctx, args):
     _, millis = query_window(ctx, args)
     if args.mode == "series":
+        if args.window is not None:
+            return int(duration(args.window) * 1000)
         return max(1, round(sample_period(ctx) * 1000))
     return millis
 
@@ -160,12 +207,17 @@ async def query_metric_window(ctx, args, expression, histories):
     at, millis = query_window(ctx, args)
     start = at - millis / 1000
     if args.mode == "series":
-        period = sample_period(ctx)
-        step = period / 4
-        count = int(millis / 1000 / step)
+        step = float(duration(args.step)) if args.step else sample_period(ctx) / 4
+        if args.step:
+            step_ms = int(duration(args.step) * 1000)
+            intervals = millis // step_ms
+            count = intervals + 1
+            at = (round(start * 1000) + intervals * step_ms) / 1000
+        else:
+            count = int(millis / 1000 / step)
+            start = at - (count - 1) * step
         if not 1 <= count <= 10000:
             raise ExecutionError("series requires 1–10000 sampling points")
-        start = at - (count - 1) * step
     ctx.records.emit(event="metric_window", start=start, end=at)
 
     if args.mode == "interval":
@@ -178,7 +230,7 @@ async def query_metric_window(ctx, args, expression, histories):
         if len(values) != 1 or not math.isfinite(values[0].value):
             raise ExecutionError("Metric query must return one finite sample")
         return values[0].value
-    period_millis = max(1, round(period * 1000))
+    period_millis = counter_window_ms(ctx, args)
     for name, labels, targets in histories:
         coverage = await series_query(
             ctx,
@@ -200,6 +252,10 @@ async def query_metric_window(ctx, args, expression, histories):
 
 
 async def query_gauge(ctx, args, role, name):
+    if args.window is not None:
+        raise ExecutionError(
+            "window is only supported for counter and histogram queries"
+        )
     _, millis = query_window(ctx, args)
     labels, targets = select_metric_targets(ctx, args, role)
     worker = f"sum by(instance)({name}{{{labels}}})"

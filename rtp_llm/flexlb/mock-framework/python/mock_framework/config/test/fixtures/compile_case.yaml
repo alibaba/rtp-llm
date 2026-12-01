@@ -13,7 +13,6 @@ environment:
 phases:
   - id: observe
     describe: Read and reuse results
-    timeout: 10s
     steps:
       - id: leader
         describe: Observe leadership

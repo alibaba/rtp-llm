@@ -17,7 +17,7 @@ dev = ["pytest>=8,<9", "zstandard>=0.23,<1"]
 
 [tool.setuptools.packages.find]
 where = ["python"]
-exclude = ["*.test", "*.test.*"]
+exclude = ["*.test", "*.test.*", "tests", "tests.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["python/mock_framework"]

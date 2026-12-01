@@ -131,7 +131,6 @@ def test_real_prometheus_ingestion_semantic_queries_and_recorded_gates(tmp_path,
             {
                 "id": "observe",
                 "describe": "检查已采集的实际事件",
-                "timeout": "20s",
                 "steps": [
                     {
                         "id": "targets",

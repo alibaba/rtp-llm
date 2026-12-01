@@ -1,0 +1,570 @@
+id: prefill_load_boundary
+name: Prefill 负载边界探测
+describe: 在完整性能回归拓扑下按固定 QPS 逐档加压，用 Prefill 命中率确认预热完成，按档检查实际发流、TPOT 和吞吐，探测当前 Prefill 配置的负载边界。View 保留 Prefill 平均排队和 TTFT。
+environment:
+  master:
+    deployment:
+      replicas: 2
+    config: configs/master.yaml
+  prefill:
+    engine: rtp
+    deployment:
+      replicas: 55
+    config: configs/prefill.yaml
+  decode:
+    engine: rtp
+    deployment:
+      replicas: 192
+    config: configs/decode.yaml
+  vit:
+    deployment:
+      replicas: 160
+    config: configs/vit.yaml
+  frontend:
+    deployment:
+      replicas: 4
+    config:
+      seq_size_per_block: 128
+      prefill_cp_size: 4
+      image_token_id: 129264
+      cache_key_hash_seed: "4923373599811257905"
+phases:
+  - id: startup
+    describe: 确认唯一主 Master 并等待发现。
+    steps:
+      - id: check_master_leader
+        describe: 双 Master 中恰有一个主节点。
+        interface: master/list/addresses
+        args:
+          is_leader: true
+        expect:
+          count: 1
+        wait_after: 10s
+  - id: replay
+    describe: 基线达标后按固定 QPS 逐档升压，各档通过门禁后继续，最高到 2200 QPS。
+    steps:
+      - id: start_frontend
+        describe: 以 360 QPS 起跑，100 秒后转 1200 QPS 继续预热。
+        interface: frontend/start/playback
+        args:
+          # 在 .cache/ 下链接外部数据集。
+          requests_file: .cache/deepseek-v4.1-40min.mckidx
+          reuse_cache: true
+          qps: 1200
+          initial_rate: { duration: 100s, rate_scale: 0.30 }
+          total_concurrency: 32000
+          queue_capacity: 48000
+          request_timeout: 120s
+          drain_timeout: 150s
+        timeout: 45s
+        wait_after: 434s
+      - id: check_baseline_cache_hit_rate
+        describe: 最近 60 秒的 Prefill 命中率达到 92.3% 后才升档。
+        interface: engine/query/cache_hit_rate
+        args: { range: [-65s, -5s] }
+        expect: { gte: 0.923 }
+      - id: set_rate_1300
+        describe: 在线切到 1300 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 1300 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_1300
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1287, lte: 1313 }
+        timeout: 5s
+      - id: check_tpot_mean_1300
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 7.45ms }
+        timeout: 5s
+      - id: check_tpot_p95_1300
+        describe: 本档成功多 token 请求的 TPOT P95。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: p95
+        expect: { lte: 9.8ms }
+        timeout: 5s
+      - id: check_prefill_tps_1300
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 7750000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_1300
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 107600000 }
+        timeout: 5s
+      - id: check_decode_tps_1300
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1297000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_1300
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9265 }
+        timeout: 5s
+      - id: check_success_rate_1300
+        describe: 本档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: set_rate_1400
+        describe: 在线切到 1400 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 1400 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_1400
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1386, lte: 1414 }
+        timeout: 5s
+      - id: check_tpot_mean_1400
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 7.70ms }
+        timeout: 5s
+      - id: check_tpot_p95_1400
+        describe: 本档成功多 token 请求的 TPOT P95。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: p95
+        expect: { lte: 9.8ms }
+        timeout: 5s
+      - id: check_prefill_tps_1400
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 7550000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_1400
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 112400000 }
+        timeout: 5s
+      - id: check_decode_tps_1400
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1410000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_1400
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9320 }
+        timeout: 5s
+      - id: check_success_rate_1400
+        describe: 本档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: set_rate_1500
+        describe: 在线切到 1500 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 1500 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_1500
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1485, lte: 1515 }
+        timeout: 5s
+      - id: check_tpot_mean_1500
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 7.85ms }
+        timeout: 5s
+      - id: check_tpot_p95_1500
+        describe: 本档成功多 token 请求的 TPOT P95。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: p95
+        expect: { lte: 9.8ms }
+        timeout: 5s
+      - id: check_prefill_tps_1500
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 7650000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_1500
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 122200000 }
+        timeout: 5s
+      - id: check_decode_tps_1500
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1493000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_1500
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9360 }
+        timeout: 5s
+      - id: check_success_rate_1500
+        describe: 本档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: set_rate_1600
+        describe: 在线切到 1600 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 1600 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_1600
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1584, lte: 1616 }
+        timeout: 5s
+      - id: check_tpot_mean_1600
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 8.15ms }
+        timeout: 5s
+      - id: check_tpot_p95_1600
+        describe: 本档成功多 token 请求的 TPOT P95。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: p95
+        expect: { lte: 9.8ms }
+        timeout: 5s
+      - id: check_prefill_tps_1600
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 8150000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_1600
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 129200000 }
+        timeout: 5s
+      - id: check_decode_tps_1600
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1607000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_1600
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9355 }
+        timeout: 5s
+      - id: check_success_rate_1600
+        describe: 本档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: set_rate_1700
+        describe: 在线切到 1700 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 1700 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_1700
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1683, lte: 1717 }
+        timeout: 5s
+      - id: check_tpot_mean_1700
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 8.40ms }
+        timeout: 5s
+      - id: check_tpot_p95_1700
+        describe: 本档成功多 token 请求的 TPOT P95。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: p95
+        expect: { lte: 9.8ms }
+        timeout: 5s
+      - id: check_prefill_tps_1700
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 8300000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_1700
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 140500000 }
+        timeout: 5s
+      - id: check_decode_tps_1700
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1694000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_1700
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9390 }
+        timeout: 5s
+      - id: check_success_rate_1700
+        describe: 本档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: set_rate_1850
+        describe: 在线切到 1850 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 1850 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_1850
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1832, lte: 1868 }
+        timeout: 5s
+      - id: check_tpot_mean_1850
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 8.90ms }
+        timeout: 5s
+      - id: check_tpot_p95_1850
+        describe: 本档成功多 token 请求的 TPOT P95。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: p95
+        expect: { lte: 9.80ms }
+        timeout: 5s
+      - id: check_prefill_tps_1850
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 9550000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_1850
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 153300000 }
+        timeout: 5s
+      - id: check_decode_tps_1850
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 1855000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_1850
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9370 }
+        timeout: 5s
+      - id: check_success_rate_1850
+        describe: 本档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: set_rate_2000
+        describe: 在线切到 2000 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 2000 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_2000
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1980, lte: 2020 }
+        timeout: 5s
+      - id: check_tpot_mean_2000
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 9.40ms }
+        timeout: 5s
+      - id: check_tpot_p95_2000
+        describe: 本档成功多 token 请求的 TPOT P95。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: p95
+        expect: { lte: 10.00ms }
+        timeout: 5s
+      - id: check_prefill_tps_2000
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 10200000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_2000
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 160000000 }
+        timeout: 5s
+      - id: check_decode_tps_2000
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 2013000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_2000
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9340 }
+        timeout: 5s
+      - id: check_success_rate_2000
+        describe: 本档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: set_rate_2200
+        describe: 在线切到 2200 QPS，继续回放后续请求。
+        interface: frontend/set/playback_rate
+        args: { qps: 2200 }
+        timeout: 10s
+        wait_after: 110s
+      - id: check_issued_qps_2200
+        describe: 检查本档 60 秒窗口的实际发流。
+        interface: frontend/query/qps
+        args: { range: [-65s, -5s] }
+        expect: { gte: 2178, lte: 2222 }
+        timeout: 5s
+      - id: check_tpot_mean_2200
+        describe: 本档成功多 token 请求的 TPOT 均值。
+        interface: frontend/query/tpot
+        args:
+          range: [-65s, -5s]
+          statistic: mean
+        expect: { lte: 10.10ms }
+        timeout: 5s
+      - id: check_prefill_tps_2200
+        describe: 本档实际计算的 Prefill TPS。
+        interface: engine/query/prefill_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 10850000 }
+        timeout: 5s
+      - id: check_prefill_tps_with_cache_2200
+        describe: 本档含缓存的 Prefill TPS。
+        interface: engine/query/prefill_tps_with_cache
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 175600000 }
+        timeout: 5s
+      - id: check_decode_tps_2200
+        describe: 本档 Decode 输出 TPS。
+        interface: engine/query/decode_tps
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 2199000 }
+        timeout: 5s
+      - id: check_cache_hit_rate_2200
+        describe: 本档 Prefill token 加权实际命中率。
+        interface: engine/query/cache_hit_rate
+        args:
+          range: [-65s, -5s]
+        expect: { gte: 0.9360 }
+        timeout: 5s
+      - id: check_success_rate_2200
+        describe: 最后一档观测窗口内的客户端终态成功率。
+        interface: frontend/query/success_rate
+        args: { range: [-65s, -5s] }
+        expect: { gte: 1 }
+        timeout: 5s
+      - id: drain_frontend
+        describe: 停止发流并等待已发出的请求结束。
+        interface: frontend/stop/playback
+        timeout: 190s
+  - id: check_load
+    describe: 检查整轮请求终态。
+    steps:
+      - id: check_total_success
+        describe: 检查含预热、切档和排空的整轮请求零失败。
+        interface: frontend/query/success_rate
+        args: { range: [-1600s, 0s] }
+        expect: { gte: 1 }

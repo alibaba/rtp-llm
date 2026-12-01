@@ -72,21 +72,13 @@ async def run_case(case, launch, directory):
         await runtime.start()
         records.emit(event="setup_finished")
         for phase in case.phases:
-            phase_deadline = time.monotonic() + float(duration(phase.timeout))
             records.emit(event="phase_started", phase_id=phase.id)
             phase_status = "ERROR"
             tasks = _PhaseTasks()
             try:
                 for step in phase.steps:
                     tasks.raise_background_errors()
-                    deadline = (
-                        min(
-                            phase_deadline,
-                            time.monotonic() + float(duration(step.within)),
-                        )
-                        if step.within
-                        else phase_deadline
-                    )
+                    deadline = time.monotonic() + float(duration(step.timeout))
                     context = StepContext(
                         runtime,
                         records,

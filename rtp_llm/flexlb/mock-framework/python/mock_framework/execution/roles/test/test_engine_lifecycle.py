@@ -12,17 +12,8 @@ from mock_framework.execution import ExecutionError
 from mock_framework.execution.launch import prepare_launch
 from mock_framework.execution.runner import run_case
 from mock_framework.execution.step.engine import EngineScaleArgs, engine_scale
-from mock_framework.execution.step.master import (
-    MasterListEnginesArgs,
-    master_list_engines,
-)
 from mock_framework.execution.step.step_registry import StepRegistry, register_step
 from mock_framework.execution.test.helpers import FRAMEWORK
-from mock_framework.execution.test.helpers.input import write_inputs
-from mock_framework.execution.test.helpers.zookeeper import command as zookeeper_command
-from mock_framework.execution.transport import invoke
-
-ROOT = FRAMEWORK
 
 
 @dataclass(frozen=True)
@@ -30,7 +21,7 @@ class Args:
     pass
 
 
-def setup_case(tmp_path, operation, *, invalid=False, traffic=False):
+def setup_case(tmp_path, operation, *, invalid=False):
     registry = StepRegistry.standard()
     registry.register(operation)
     config = {
@@ -50,25 +41,6 @@ def setup_case(tmp_path, operation, *, invalid=False, traffic=False):
     }
     if invalid:
         env["decode"]["config"]["test_block_num"] = 1
-    if traffic:
-        from mock_framework.execution.test.test_master import configuration
-
-        config = configuration()
-        config["FLEXLB_CONFIG"] = json.dumps(
-            {
-                "scheduler": {"type": "DIRECT"},
-                "dispatcher": {"type": "NON_BATCH"},
-                "requestLifecycle": {"request": {"timeoutMs": 3000}},
-                "grpcServer": {
-                    "executorCoreSize": 4,
-                    "executorMaxSize": 8,
-                    "executorQueueSize": 64,
-                    "shutdownQuietPeriodMs": 10,
-                },
-            }
-        )
-        env["master"] = {"config": config}
-        env["frontend"] = {}
     source = tmp_path / "case.yaml"
     source.write_text(
         yaml.safe_dump(
@@ -80,7 +52,6 @@ def setup_case(tmp_path, operation, *, invalid=False, traffic=False):
                     {
                         "id": "phase",
                         "describe": "instance operations",
-                        "timeout": "60s",
                         "steps": [
                             {
                                 "id": "exercise",
@@ -98,7 +69,7 @@ def setup_case(tmp_path, operation, *, invalid=False, traffic=False):
     command = [
         str(java),
         "-cp",
-        str(ROOT / "java/engine/target/mock-engine-service-1.0-SNAPSHOT-all.jar"),
+        str(FRAMEWORK / "java/engine/target/mock-engine-service-1.0-SNAPSHOT-all.jar"),
         "org.flexlb.mock.engine.EngineMain",
     ]
     raw = {
@@ -106,26 +77,6 @@ def setup_case(tmp_path, operation, *, invalid=False, traffic=False):
             role: {"command": command} for role in env if role in ("prefill", "decode")
         }
     }
-    if traffic:
-        classpath = os.pathsep.join(
-            [
-                str(ROOT / "java/master/target/classes"),
-                (ROOT / "java/master/target/dependencies.txt").read_text().strip(),
-            ]
-        )
-        prefix = [str(java), "-XX:ActiveProcessorCount=2", "-cp", classpath]
-        raw["components"]["master"] = {
-            "command": prefix + ["org.flexlb.MasterMain"],
-            "startup_timeout": "60s",
-        }
-        raw["zookeeper"] = {"command": zookeeper_command(ROOT, java)}
-        raw["components"]["frontend"] = {
-            "command": [
-                str(java),
-                "-jar",
-                str(ROOT / "java/frontend/target/mock-frontend-1.0-SNAPSHOT-all.jar"),
-            ]
-        }
     return case, prepare_launch(raw, case, tmp_path)
 
 
@@ -230,13 +181,25 @@ def test_initial_engine_start_shares_slots_across_roles(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
-def test_scale_updates_topology_and_preserves_instance_artifacts(tmp_path):
+def test_scale_updates_topology_and_preserves_instance_artifacts(tmp_path, monkeypatch):
     @register_step("probe/lifecycle", effect="write")
     async def exercise(ctx, args: Args) -> bool:
         original = ctx.list_rpc_addresses()["prefill"]
         retired = ctx.records.directory / "components/prefill-0"
         endpoints = (retired / "endpoints.json").read_bytes()
 
+        runtime = ctx.runtime
+        discovery = []
+        runtime.topology.set_discovery_publisher(discovery.append)
+        stop = runtime.supervisor.stop_intentionally
+
+        async def stop_after_unpublish(process_name):
+            assert discovery, "Engine discovery must be published before stopping the JVM"
+            assert process_name not in {node["id"] for node in discovery[-1]}
+            assert runtime.supervisor.child(process_name).returncode is None
+            return await stop(process_name)
+
+        monkeypatch.setattr(runtime.supervisor, "stop_intentionally", stop_after_unpublish)
         removed = await engine_scale(ctx, EngineScaleArgs(direction="in", count=1))
         assert json.loads(endpoints)["rpc"] == removed[0]
         assert set(ctx.list_rpc_addresses()["prefill"]) == set(original) - set(removed)
@@ -364,86 +327,3 @@ def test_partial_scale_failure_is_not_replayed_or_reported_as_success(
         {"create": 0, "stop": 1, "stop_after_exit": 2}[operation]
     )
     assert json.loads((output / "topology.json").read_text()) == []
-
-
-def test_real_master_routes_frontend_traffic_after_engine_scale(tmp_path, monkeypatch):
-    source = tmp_path / "traffic.mckidx"
-    write_inputs(
-        source,
-        [(3, 0, {"max_output_tokens": 3}, 50, [])] * 320,
-        chains=[(1, 0, 3)],
-    )
-
-    @register_step("probe/live_scale", effect="write")
-    async def exercise(ctx, args: Args) -> bool:
-        runtime = ctx.runtime
-        (master,) = ctx.list_rpc_addresses()["masters"]
-        (frontend,) = runtime.topology.list_active_endpoints("frontend")
-        await runtime.frontends.start_playback(
-            {
-                "requests_file": str(source),
-                "qps": 8,
-                "total_concurrency": 4,
-                "queue_capacity": 16,
-                "request_timeout_ms": 3000,
-                "drain_timeout_ms": 5000,
-            },
-            ctx.timeout,
-        )
-
-        async def state():
-            value = await invoke(
-                frontend["control"], "worker/state", {"sequence": 1}, ctx.timeout
-            )
-            assert not value["errors"], value
-            return value
-
-        async with asyncio.timeout(20):
-            while (before := await state())["outcomes"]["success"] < 5:
-                await asyncio.sleep(0.1)
-
-            original = ctx.list_rpc_addresses()["prefill"]
-            created = await engine_scale(ctx, EngineScaleArgs(direction="out"))
-            (master_process,) = runtime.supervisor.process_identities("master")
-            discovery_file = (
-                master_process.directory(ctx.records.directory) / "discovery.json"
-            )
-            stop_intentionally = runtime.supervisor.stop_intentionally
-            rpc_by_node = {
-                item["id"]: item["rpc"]
-                for item in runtime.topology.list_active_endpoints("prefill")
-            }
-
-            async def stop_after_unpublish(process_name):
-                discovered = json.loads(discovery_file.read_text())
-                assert all(
-                    rpc_by_node[process_name] not in addresses
-                    for addresses in discovered.values()
-                )
-                assert runtime.supervisor.child(process_name).returncode is None
-                return await stop_intentionally(process_name)
-
-            monkeypatch.setattr(
-                runtime.supervisor, "stop_intentionally", stop_after_unpublish
-            )
-            removed = await engine_scale(
-                ctx, EngineScaleArgs(direction="in", targets=original)
-            )
-            assert set(removed) == set(original)
-            assert ctx.list_rpc_addresses()["prefill"] == created
-
-            while await master_list_engines(ctx, MasterListEnginesArgs()) != {
-                master: created
-            }:
-                await asyncio.sleep(0.1)
-            assert (await state())["issued"] > before["issued"]
-            successful = (await state())["outcomes"]["success"]
-            while (await state())["outcomes"]["success"] < successful + 5:
-                await asyncio.sleep(0.1)
-        return True
-
-    case, launch = setup_case(tmp_path, exercise, traffic=True)
-    output = tmp_path / "result"
-    result = asyncio.run(run_case(case, launch, output))
-    assert result["status"] == "PASS", result
-    no_children(output)

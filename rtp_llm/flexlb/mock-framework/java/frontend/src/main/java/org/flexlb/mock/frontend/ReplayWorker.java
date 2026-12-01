@@ -3,6 +3,7 @@ package org.flexlb.mock.frontend;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import java.io.IOException;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.*;
@@ -15,7 +16,7 @@ import org.flexlb.mock.protocol.JsonFiles;
 import org.flexlb.schedule.grpc.FlexlbScheduleProtocol.FlexlbScheduleRequestPB;
 
 /**
- * Owns one round of local playback, from pacing through drain.
+ * Controls local playback, from pacing through drain.
  */
 final class ReplayWorker implements AutoCloseable {
     private static final ObjectWriter JSON = new ObjectMapper().writerWithDefaultPrettyPrinter();
@@ -34,10 +35,12 @@ final class ReplayWorker implements AutoCloseable {
     private final List<String> errors = new ArrayList<>();
     private final CompletableFuture<State> completion = new CompletableFuture<>();
 
+    private final long planned;
     private final int imageToken;
     private final int physicalBlockSize;
 
     private Thread player, dispatcher;
+    private ReplayClock clock;
 
     private boolean begun, producerDone;
     private volatile boolean stopped;
@@ -50,11 +53,14 @@ final class ReplayWorker implements AutoCloseable {
                  int imageToken, int physicalBlockSize, long seed, int prefillCpSize) throws Exception {
         this.imageToken = imageToken; this.physicalBlockSize = physicalBlockSize;
         this.plan = plan; this.metrics = metrics;
+        try (var indexed = new IndexedTrafficReader(Path.of(plan.requests_file()))) {
+            planned = shardCount(plan, indexed);
+        }
         resultFile = evidence.resolveSibling("result.json");
         queue = new ArrayBlockingQueue<>(plan.queue_capacity());
         for (var outcome : BackendRpcTransport.Outcome.values()) outcomes.put(outcome.name(), 0L);
         masterRoutes = new MasterRoutes(topology, plan.masters());
-        try { journal = new RequestJournal(evidence, id, plan); }
+        try { journal = new RequestJournal(evidence, id, plan, planned); }
         catch (Exception error) { masterRoutes.close(); throw error; }
         frontend = new BackendRpcTransport(journal::record, imageToken, seed, prefillCpSize, masterRoutes::routes);
         // A lost begin command must not leave a prepared worker alive forever.
@@ -70,60 +76,40 @@ final class ReplayWorker implements AutoCloseable {
         catch (Exception error) { dispatcher.interrupt(); }
     }
 
-    long sequence() { return plan.sequence(); }
-
     synchronized void begin(long epochMillis) {
         if (begun || stopped || completion.isDone()) throw new IllegalStateException("Frontend already begun or stopped");
         long delay = epochMillis - System.currentTimeMillis();
         if (delay < 0 || delay > 30000) throw new IllegalArgumentException("Start time must be within the next 30 seconds");
         begun = true;
         long start = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
+        clock = new ReplayClock(start, plan.qps(), plan.replay_speed(), plan.initial_rate());
+        var playbackClock = clock;
         player = Thread.ofVirtual().name("frontend-player").start(() -> {
-            try { play(plan, start, imageToken, this::offer); }
+            try { play(plan, playbackClock, planned, imageToken, this::offer); }
             catch (InterruptedException interrupted) { if (!stopped) fail("Player interrupted unexpectedly"); }
-            catch (java.io.InterruptedIOException interrupted) { if (!stopped) fail(interrupted.toString()); }
+            catch (java.io.InterruptedIOException | ClosedByInterruptException interrupted) { if (!stopped) fail(interrupted.toString()); }
             catch (java.io.IOException | RuntimeException error) { fail(error.toString()); }
             finally { synchronized (ReplayWorker.this) { finishInput(); } }
         });
         LockSupport.unpark(dispatcher);
     }
 
-    static void play(FrontendReplayPlan plan, long startNanos, int imageToken, Consumer<Item> submit) throws IOException, InterruptedException {
+    static void play(FrontendReplayPlan plan, ReplayClock clock, long planned, int imageToken,
+                     Consumer<Item> submit) throws IOException, InterruptedException {
         try (var indexed = new IndexedTrafficReader(Path.of(plan.requests_file()))) {
-            long expected = FrontendReplayPlan.requestCount(indexed.count, plan.first_index(), plan.stride());
-            if (!indexed.identity.equals(plan.sha256()) || expected != plan.count())
+            if (shardCount(plan, indexed) != planned)
                 throw new IOException("Indexed traffic changed after planning");
-            checkPlaybackEnd(indexed.count - 1, indexed.lastArrival, plan.qps(), plan.replay_speed(), plan.warmup());
-            for (long position = 0; position < plan.count(); position++) {
+            clock.checkPlaybackEnd(indexed.count - 1, indexed.lastArrival);
+            for (long position = 0; position < planned; position++) {
                 if (Thread.interrupted()) throw new InterruptedException();
                 long index = plan.first_index() + position * plan.stride();
                 var entry = indexed.entry(index, imageToken);
                 int outputLimit = playbackLimit(entry, plan.fallback_max_output_tokens());
-                long due = startNanos + delayNanos(index, entry.arrivalMs(), plan.qps(), plan.replay_speed(), plan.warmup());
-                long left;
-                while ((left = due - System.nanoTime()) > 0) TimeUnit.NANOSECONDS.sleep(left);
+                clock.awaitArrival(index, entry.arrivalMs());
                 if (Thread.interrupted()) throw new InterruptedException();
-                submit.accept(new Item(plan.first_request_id() + index, entry, outputLimit));
+                submit.accept(new Item(index + 1, entry, outputLimit));
             }
         }
-    }
-
-    static void checkPlaybackEnd(long index, long arrivalMs, Double qps, Double speed, Warmup warmup) throws IOException {
-        long end = delayNanos(index, arrivalMs, qps, speed, warmup);
-        if (warmup != null && end < TimeUnit.MILLISECONDS.toNanos(warmup.duration_ms()))
-            throw new IOException("Dataset ends during warmup; no requests remain at the formal rate");
-    }
-
-    static long delayNanos(long index, long arrivalMs, Double qps, Double speed, Warmup warmup) throws IOException {
-        double seconds = speed == null ? index / qps : arrivalMs / (1000.0 * speed);
-        if (warmup != null) {
-            double wallWarmup = warmup.duration_ms() / 1000.0;
-            double replayWarmup = wallWarmup * warmup.rate_scale();
-            seconds = seconds < replayWarmup ? seconds / warmup.rate_scale() : wallWarmup + (seconds - replayWarmup);
-        }
-        if (!Double.isFinite(seconds) || seconds < 0 || seconds > 86400)
-            throw new IOException("Playback exceeds 24 hours");
-        return (long) (seconds * 1_000_000_000.0);
     }
 
     static int playbackLimit(IndexedTrafficReader.Entry entry, Integer fallback) throws IOException {
@@ -147,12 +133,26 @@ final class ReplayWorker implements AutoCloseable {
         finishInput();
     }
 
+    synchronized double setRate(WorkerRate update) {
+        if (clock == null || stopped || producerDone || completion.isDone())
+            throw new IllegalStateException("Rate change requires active playback");
+        return clock.setRate(update.elapsed_ms(), update.positions_per_ms());
+    }
+
     State state() {
         var done = completion.getNow(null);
         return done == null ? snapshot(false) : done;
     }
 
     State await(long timeoutMillis) throws Exception { return completion.get(timeoutMillis, TimeUnit.MILLISECONDS); }
+
+    private static long shardCount(FrontendReplayPlan plan, IndexedTrafficReader indexed) throws IOException {
+        if (!indexed.identity.equals(plan.sha256()))
+            throw new IOException("Indexed traffic changed after planning");
+        long count = FrontendReplayPlan.requestCount(indexed.count, plan.first_index(), plan.stride());
+        if (count == 0) throw new IOException("Indexed traffic has no requests for this worker");
+        return count;
+    }
 
     private void offer(Item item) {
         if (stopped) return;
@@ -256,7 +256,7 @@ final class ReplayWorker implements AutoCloseable {
 
     private State snapshot(boolean done) {
         synchronized (stateLock) {
-            return new State(done, stopped, produced.get(), issued, finished, plan.count() - issued,
+            return new State(done, stopped, produced.get(), issued, finished, planned - issued,
                 queue.size(), Math.toIntExact(issued - finished), Map.copyOf(outcomes), List.copyOf(errors));
         }
     }

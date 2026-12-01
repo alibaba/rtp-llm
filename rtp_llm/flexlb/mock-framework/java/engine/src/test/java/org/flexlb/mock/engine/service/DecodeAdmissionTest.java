@@ -32,7 +32,7 @@ class DecodeAdmissionTest {
     @TempDir Path directory;
 
     @Test void allocateAcknowledgementOwnsKvAndCancellationReleasesItWithoutPublishing() throws Exception {
-        try (var node = node(false); var call = new Call(node, 0)) {
+        try (var node = node(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 0)); call.ack();
             var status = node.status(); assertEquals(10, status.getAvailableKvCache());
             assertEquals(TaskPhase.TASK_PHASE_KV_ALLOCATED, status.getRunningTaskInfo(0).getPhase());
@@ -44,7 +44,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void temporaryPressureWaitsPastOldRetryBudgetAndWakesOnRelease() throws Exception {
-        try (var node = node(false); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
+        try (var node = node(); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 0));
             await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 1);
             assertEquals(TaskPhase.TASK_PHASE_RECEIVED, node.status().getRunningTaskInfo(0).getPhase());
@@ -54,7 +54,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void waitingDeadlineHasNative603AndCannotAllocateAfterExpiry() throws Exception {
-        try (var node = node(false); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
+        try (var node = node(); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 50));
             assertEquals(603, engineCode(call.error(Status.Code.DEADLINE_EXCEEDED)));
             owner.close(); Thread.sleep(100);
@@ -64,7 +64,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void requestBudgetAlsoExpiresAnAlreadyAcknowledgedReservation() throws Exception {
-        try (var node = node(false); var call = new Call(node, 0)) {
+        try (var node = node(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 300)); call.ack();
             assertEquals(603, engineCode(call.error(Status.Code.DEADLINE_EXCEEDED)));
             assertEquals(16, node.status().getAvailableKvCache());
@@ -72,7 +72,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void rpcDeadlineReleasesAnUnboundedRequestReservation() throws Exception {
-        try (var node = node(false); var call = new Call(node, 500)) {
+        try (var node = node(); var call = new Call(node, 500)) {
             call.request.onNext(input("p", 1, 5, 0)); call.ack();
             call.error(Status.Code.DEADLINE_EXCEEDED);
             await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 0);
@@ -82,40 +82,38 @@ class DecodeAdmissionTest {
     }
 
     @Test void permanentCapacityFailureReturns602RatherThanWaitingForever() throws Exception {
-        try (var node = node(false); var call = new Call(node, 0)) {
+        try (var node = node(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 19, 0));
             assertEquals(602, engineCode(call.error(Status.Code.RESOURCE_EXHAUSTED)));
             assertEquals(16, node.status().getAvailableKvCache()); assertEquals(0, node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count());
         }
     }
 
-    @Test void compactDecodeSharesPromptBlocksWhenFirstMallocReuseIsEnabled() throws Exception {
-        for (boolean disabled : List.of(false, true)) {
-            try (var node = node(disabled); var first = new Call(node, 0); var second = new Call(node, 0)) {
-                var request = input("p", 1, 5, 0);
-                var prompt = request.getPrompt();
-                try (var lease = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(6, List.of())).lease()) {
-                    lease.publish(prompt.getBlockKeysList(), 5);
-                }
-                first.request.onNext(request); first.ack();
-                assertEquals(10, node.status().getAvailableKvCache());
-
-                second.request.onNext(input("p", 2, 5, 0)); second.ack();
-                var status = node.status();
-                assertEquals(2, status.getRunningTaskInfoCount());
-                for (var task : status.getRunningTaskInfoList())
-                    assertEquals(disabled ? 0 : 4, task.getPrefixLength());
-                assertEquals(disabled ? 4 : 8, status.getAvailableKvCache());
-
-                first.close(); second.close();
-                await(() -> node.status().getRunningTaskInfoCount() == 0);
-                assertEquals(Set.copyOf(prompt.getBlockKeysList()), cacheKeys(node.node));
+    @Test void compactDecodeSharesPromptBlocksWhenReuseCacheIsEnabled() throws Exception {
+        try (var node = node(); var first = new Call(node, 0); var second = new Call(node, 0)) {
+            var request = input("p", 1, 5, 0);
+            var prompt = request.getPrompt();
+            try (var lease = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(6, List.of())).lease()) {
+                lease.publish(prompt.getBlockKeysList(), 5);
             }
+            first.request.onNext(request); first.ack();
+            assertEquals(10, node.status().getAvailableKvCache());
+
+            second.request.onNext(input("p", 2, 5, 0)); second.ack();
+            var status = node.status();
+            assertEquals(2, status.getRunningTaskInfoCount());
+            for (var task : status.getRunningTaskInfoList())
+                assertEquals(4, task.getPrefixLength());
+            assertEquals(8, status.getAvailableKvCache());
+
+            first.close(); second.close();
+            await(() -> node.status().getRunningTaskInfoCount() == 0);
+            assertEquals(Set.copyOf(prompt.getBlockKeysList()), cacheKeys(node.node));
         }
     }
 
     @Test void duplicateIdentityDoesNotReplaceOwnerButDifferentClientCanUseSameId() throws Exception {
-        try (var node = node(false); var first = new Call(node, 0); var duplicate = new Call(node, 0); var other = new Call(node, 0)) {
+        try (var node = node(); var first = new Call(node, 0); var duplicate = new Call(node, 0); var other = new Call(node, 0)) {
             first.request.onNext(input("p1", 1, 5, 0)); first.ack();
             duplicate.request.onNext(input("p1", 1, 5, 0)); duplicate.error(Status.Code.ALREADY_EXISTS);
             other.request.onNext(input("p2", 1, 5, 0)); other.ack();
@@ -125,7 +123,7 @@ class DecodeAdmissionTest {
 
     @Test void completedDecodePublishesOnlyCompletePromptBlocks() throws Exception {
         for (boolean media : List.of(false, true)) {
-            try (var node = node(false); var call = new Call(node, 0)) {
+            try (var node = node(); var call = new Call(node, 0)) {
                 var promptBuilder = promptInput(71, 3, 3000).toBuilder();
                 promptBuilder.getGenerateConfigBuilder().setMaxNewTokens(5).setIgnoreEos(true);
                 var spans = new ArrayList<Span>();
@@ -166,7 +164,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void loadUsesTheExistingConnectionAndNeedsNoCallbackAddress() throws Exception {
-        try (var node = node(false); var call = new Call(node, 0)) {
+        try (var node = node(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 0)); call.ack();
             call.request.onNext(DecodeFrame.newBuilder().setRequestId(1).setStage(RemoteStage.LOAD).build());
             var loaded = call.replies.poll(3, TimeUnit.SECONDS);
@@ -181,7 +179,7 @@ class DecodeAdmissionTest {
 
     @Test void explicitPrefillHandoffRejectsUncomputedTokenAndWrongProducer() throws Exception {
         for (boolean wrongProducer : List.of(false,true)) {
-            try (var node = node(false); var call = new Call(node, 0)) {
+            try (var node = node(); var call = new Call(node, 0)) {
                 call.request.onNext(input("p", 1, 5, 0)); call.ack();
                 call.request.onNext(DecodeFrame.newBuilder().setRequestId(1).setStage(RemoteStage.LOAD).build());
                 assertInstanceOf(GenerateOutputsPB.class,call.replies.poll(3,TimeUnit.SECONDS));
@@ -195,7 +193,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void invalidFirstFrameHas605AndHalfCloseReleasesAnAcceptedReservation() throws Exception {
-        try (var node = node(false); var invalid = new Call(node, 0); var valid = new Call(node, 0)) {
+        try (var node = node(); var invalid = new Call(node, 0); var valid = new Call(node, 0)) {
             invalid.request.onNext(DecodeFrame.newBuilder().setStage(RemoteStage.ALLOCATE)
                 .setClientId("p").setRequestId(1).setInput(promptInput(1, 5, 0)).build());
             assertEquals(605, engineCode(invalid.error(Status.Code.INVALID_ARGUMENT)));
@@ -207,7 +205,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void cancellingCapacityWaitCannotResurrectAnAllocationOrReportForwardWork() throws Exception {
-        try (var node = node(false); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
+        try (var node = node(); var owner = assertInstanceOf(Ready.class, node.node.cacheManager().prepare(12, List.of())).lease(); var call = new Call(node, 0)) {
             call.request.onNext(input("p", 1, 5, 0)); await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 1);
             call.close(); await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 0);
             owner.close(); Thread.sleep(100);
@@ -221,7 +219,7 @@ class DecodeAdmissionTest {
     }
 
     @Test void nodeCloseReleasesAcknowledgedAndWaitingReservations() throws Exception {
-        try (var node = node(false); var first = new Call(node, 0); var waiting = new Call(node, 0)) {
+        try (var node = node(); var first = new Call(node, 0); var waiting = new Call(node, 0)) {
             first.request.onNext(input("p", 1, 9, 0)); first.ack();
             waiting.request.onNext(input("p", 2, 9, 0)); await(() -> node.status().getRunningTaskInfoList().stream().filter(task -> task.getIsWaiting()).count() == 2);
             node.node.close();
@@ -249,10 +247,9 @@ class DecodeAdmissionTest {
             .setGenerateConfig(GenerateConfigPB.newBuilder().setMaxNewTokens(4).setReuseCache(true).setTimeoutMs(timeout)).build();
     }
 
-    private Harness node(boolean disableReuse) throws Exception {
+    private Harness node() throws Exception {
         var json = new ObjectMapper(); ObjectNode root = json.valueToTree(LLMMockEngineTest.configuration("decode"));
-        ((ObjectNode) root.path("component").path("config")).put("seq_size_per_block", 2).put("reuse_cache", true)
-            .put("disable_decode_first_malloc_device_reuse", disableReuse);
+        ((ObjectNode) root.path("component").path("config")).put("seq_size_per_block", 2).put("reuse_cache", true);
         var path = directory.resolve("config.json"); json.writeValue(path.toFile(), root);
         return new Harness(LLMMockEngine.start(RtpConfig.load(path)));
     }

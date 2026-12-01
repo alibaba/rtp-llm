@@ -4,27 +4,37 @@
 
 ## 新增 Case
 
-1. 在 `cases/<case_id>/` 添加 `case.yaml`。基础收发参考 [Basic](../cases/basic/case.yaml)，故障恢复参考 [Master HA](../cases/master_ha_failover/case.yaml)，吞吐和延迟门禁参考 [性能回归](../cases/performance_regression/case.yaml)。
-2. 把本 Case 的角色配置放在 `configs/`，用 `config: configs/master.yaml` 等本地相对路径引用。借用其他 Case 的配置时先复制到本目录。少量参数可内联，空配置用 `config: {}`。
-3. 流量数据放在共享的 `data/traffic/`，在 `frontend/start/playback.args.requests_file` 引用 `.mckidx`。以 `data/` 开头的路径按共享根解析，默认是框架目录，可用 `--shared-root` 指定。其他相对路径从 Case 目录解析。Frontend 共用同一份数据，各自按索引读取。[回放格式](architecture.md#共享索引回放输入)
+1. 在 `cases/<case_id>/` 添加 `case.yaml`。基础收发参考 [Basic](../cases/basic/case.yaml)，故障恢复参考 [Master 滚动重启](../cases/master_rolling/case.yaml)，吞吐和延迟门禁参考 [性能回归](../cases/performance_regression/case.yaml)。
+2. 把本 Case 的角色配置放在 `configs/`，用 `config: configs/master.yaml` 等本地相对路径引用。借用其他 Case 的配置时先复制到本目录。少量参数可内联，空配置用 `config: {}`。提交检查和编译都会拒绝绝对路径及解析后落在 Case 目录外的配置引用。流量数据可继续引用共享目录。
+3. 在 `frontend/start/playback.args.requests_file` 引用 `.mckidx`，按实验目标选数据、安排预热和基线窗口。[流量数据与预热](#流量数据与预热)
 4. 按实验目的划分 Phase。用已有接口描述操作和可观测的通过条件。使用默认大盘时省略 `view`，自定义大盘才显式声明路径。[默认大盘](../views/README.md)
 5. 提交前在框架目录运行 `uv run --locked mock-case compile cases/<case_id>/case.yaml`。编译检查 YAML、组件配置、接口参数和引用。再按 README 运行完整 Case，核对门禁和请求证据。
+
+## 流量数据与预热
+
+共享流量数据放在 `data/traffic/`。以 `data/` 开头的路径按共享根解析，默认是框架目录，可用 `--shared-root` 指定。其他相对路径从 Case 目录解析。Frontend 共用同一份文件，各自按索引读取。[回放格式](architecture.md#共享索引回放输入)
+
+1. **分析原始流量。** 从文件开头按到达顺序累计已见前缀。假设缓存全局共享、容量无限，按实验的缓存块大小估算每个窗口的理论命中率，即可复用前缀 token 总量除以输入 token 总量。
+2. **估计流量的收敛位置。** 当前缀命中率结束持续爬升，连续几个窗口保持在相近水平时，记录该位置在文件里的时刻。选数据时给基线、伸缩和恢复留足后续流量。
+3. **安排 Case 的预热阶段。** 从一次顺序回放开始，`initial_rate` 可设置起步倍率和持续时间。切到原速后继续回放，把测量窗口安排在流量收敛位置之后。例如 `replay_speed: 1.0`、`initial_rate.duration: 120s`、`initial_rate.rate_scale: 0.25` 时，前 120 秒墙钟消费文件前 30 秒，切速后的文件时刻换算为墙钟时刻要加 90 秒。性能回归 Case 将预热、测量和排空写成独立阶段，共用一次回放。
 
 ## YAML 规范
 
 ### Case、Phase 和 Step
 
-| 层次  | 必填字段                                  | 可选字段                                               |
-| ----- | ----------------------------------------- | ------------------------------------------------------ |
-| Case  | `id`、`describe`、`environment`、`phases` | `name`、`view`                                         |
-| Phase | `id`、`describe`、`timeout`、`steps`      |                                                        |
-| Step  | `id`、`describe`、`interface`             | `args`、`expect`、`within`、`wait_after`、`background` |
+| 层次  | 必填字段                                  | 可选字段                                                |
+| ----- | ----------------------------------------- | ------------------------------------------------------- |
+| Case  | `id`、`describe`、`environment`、`phases` | `name`、`view`                                          |
+| Phase | `id`、`describe`、`steps`                 |                                                         |
+| Step  | `id`、`describe`、`interface`             | `args`、`expect`、`timeout`、`wait_after`、`background` |
 
 `environment` 按角色声明 `master`、`prefill`、`decode`、`vit`、`frontend`。P/D 必须写 `engine: rtp`。`deployment.replicas` 默认 1，表示独立 JVM 数。Frontend 的 `qps`、`total_concurrency` 是所有副本的合计，由 `frontend/start/playback` 的参数指定。本地启动器会拒绝当前无法落实的 `resources` 和 `heap` 限制。
 
-`config` 文件的内容就是角色配置 mapping。Master 的 `FLEXLB_CONFIG` 和 `MODEL_SERVICE_CONFIG` 使用原生 JSON 字符串。Mock 点分键由编译器展开。重复键、YAML merge 和点分路径冲突会报错。[组件参数](component-reference.md#engine-配置规则)
+`config` 文件的内容就是角色配置 mapping。Master 的 `FLEXLB_CONFIG` 和 `MODEL_SERVICE_CONFIG` 使用原生 JSON 字符串。Mock 点分键由编译器展开。重复键、YAML merge 和点分路径冲突会报错。[组件参数](component-config.md#engine-配置规则)
 
 ID 使用小写 `snake_case`，Case、Phase 和 Step 的 ID 在同一个 Case 中全局唯一。Case ID 与目录同名，Phase ID 描述阶段。Step ID 写成“动作 + 对象”，例如 `start_frontend`、`get_master_a`、`check_prefill_tps`、`check_frontend_success_rate_after_drain`。阈值放进 `expect`，场景意图放进 `describe`。改名时同步修改引用。
+
+每个 Step 从 `id` 开始，按 `id`、`describe`、`interface`、`args`、`expect`、`timeout`、`wait_after`、`background` 的顺序书写。可选字段按需填写。`mock-cases` 提交钩子检查本次暂存的 `case.yaml` 中 Step 的一级字段顺序。
 
 ### `targets`
 
@@ -48,14 +58,12 @@ ID 使用小写 `snake_case`，Case、Phase 和 Step 的 ID 在同一个 Case �
 phases:
   - id: startup
     describe: 确认主 Master 并记录它发现的 Prefill
-    timeout: 15s
     steps:
       - id: check_master_leader
         describe: 确认唯一主节点，等待发现传播
         interface: master/list/addresses
         args: { is_leader: true }
         expect: { count: 1 }
-        within: 10s
         wait_after: 2s
       - id: get_leader_prefill_engines
         describe: 读取主 Master 看到的 Prefill 地址
@@ -81,19 +89,23 @@ phases:
 
 `expect.eq` 比较结构和值，列表顺序参与比较。`count` 检查列表长度。`gte` 和 `lte` 检查数值，可组合成上下限。省略 `expect` 时只执行接口并保存返回值。
 
-- `timeout` 是整个 Phase 的预算，`within` 是单步上限，取其与 Phase 剩余预算的较小值。两者都使用正的带单位时长。
-- `wait_after` 在接口与断言成功后执行，默认 `0s`，计入 Step 和 Phase 预算。它不刷新结果。要验证等待后的状态，另写一个读取 Step。
+- 每个 Step 开始时独立计算 `timeout`，默认 `30s`。需要为排空、等待回放或其他长动作覆盖默认值时，填写正的带单位时长，例如 `190s`。
+- `wait_after` 在接口返回且断言通过后开始，默认 `0s`，独立于 `timeout`。等完才启动下一条串行 Step。要验证等待后的状态，另写一个读取 Step。
 - Step 默认按顺序执行。`background: true` 允许与同 Phase 的其他 Step 并行，Phase 结束前会收齐或取消这些任务。后台 Step 的结果不可用于 `ref`。
 
 ## 用现有接口写场景
 
-先从同类 Case 复用步骤。基础收发在回放结束后检查逐请求结果。性能回归在预热后检查绝对阈值。故障恢复先保存实际选举出的主备地址，再按地址执行故障步骤。操作回执之后，用独立的读取 Step 验证发现、选举和流量是否恢复。[Basic](../cases/basic/case.yaml) · [性能回归](../cases/performance_regression/case.yaml) · [Master HA](../cases/master_ha_failover/case.yaml)
+先从同类 Case 复用步骤。基础收发在回放结束后检查逐请求结果。性能回归在预热后检查绝对阈值。故障恢复先保存实际选举出的主备地址，再按地址执行故障步骤。操作回执之后，用独立的读取 Step 验证发现、选举和流量是否恢复。[Basic](../cases/basic/case.yaml) · [性能回归](../cases/performance_regression/case.yaml) · [Master 滚动重启](../cases/master_rolling/case.yaml)
 
 ### 指标门禁
+
+Case 门禁检查场景成立所需的运行状态和实验结果，例如主 Master 选举、回放排空和伸缩后流量恢复。避免重复校验配置，例如将启动配置中的副本数或单实例 KV 总容量抄成指标等值门禁。配置加载和参数换算由框架测试覆盖。若场景本身要验证容量变更或上报行为，再把相应的运行结果设为门禁。
 
 优先选择有明确单位和聚合方式的指标动作，用 `expect` 写绝对阈值。查询范围相对当前 Step 的固定查询时刻。比如 `range: [-60s, 0s]` 表示截至该时刻的最近 60 秒。安排预热和等待时，把所选窗口放在需要观察的阶段。
 
 支持 `mode` 的指标动作默认汇总整个区间。比例类指标分别汇总分子和分母，再相除。需要每个采样点都达标时，使用 `mode: series`，数值上下限会逐点检查。缺少样本或分母为零按查询错误处理。具体接口支持的参数和单位查动作源码，指标采样边界见 [指标覆盖](../views/coverage.md#指标口径)。
+
+计数器和直方图查询可在 `mode: series` 下用 `window` 指定每点的回看时长，用 `step` 指定采样间隔。显式设置 `step` 时从所选区间起点取第一点，只取区间内的采样点。用 `case/get/time` 记录故障动作前后的时间，指标查询可用 `start_at` 和 `end_at` 覆盖 `range` 的对应边界。两者接受 `timestamp` 和可选的带单位 `offset`。见 [Decode 缩容](../cases/decode_scale_in/case.yaml)。
 
 ## Step 函数规范
 

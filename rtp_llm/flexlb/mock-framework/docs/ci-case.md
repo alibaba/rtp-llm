@@ -56,7 +56,7 @@ PARAMS_FILE=$(mktemp)
 cat > "$PARAMS_FILE" <<EOF
 {
   "pre-jobs": "[\"mock-ci-case\"]",
-  "mock-cases": "[\"basic\", \"master_ha_failover@32-256Gi\"]",
+  "mock-cases": "[\"basic\", \"master_rolling@32-256Gi\"]",
   "github_source_repo": "${SOURCE_REPO:?}",
   "github_commit": "${SOURCE_SHA:?}",
   "mock-case-image": "${CASE_IMAGE:?}",

@@ -52,6 +52,7 @@ def prepare_dashboard(value):
     result = copy.deepcopy(value)
     result.pop("annotation_steps", None)
     result.update(uid="mock-experiment", id=None, editable=False, refresh="")
+    result.setdefault("graphTooltip", 1)
 
     def bind(panels):
         for panel in panels:
@@ -147,6 +148,7 @@ def provision(
     )
     embedded = copy.deepcopy(value)
     embedded["uid"] = "mock-experiment-embedded"
+    embedded["title"] = f"{value['title']} · 嵌入视图"
     for variable in embedded.get("templating", {}).get("list", []):
         if variable["name"] in filters or variable["name"] == "annotation_steps":
             variable["hide"] = 2  # Hide only the controls owned by the parent page.

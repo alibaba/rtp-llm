@@ -14,8 +14,8 @@ import org.flexlb.mock.engine.forward.ComputeModel;
  * Loads and validates effective configuration for an RTP mock engine.
  */
 public record RtpConfig(String id, Role role, int physicalBlockSize, int deviceBlocks, int totalCacheBlocks, int reserveBlocks,
-                        boolean reuseCache, boolean deviceCache, boolean disableDecodeFirstReuse, int maxSeqLen, int maxBatchTokens,
-                        int maxGenerateBatchSize, int maxInitedKvStreams, int maxUncachedBatchTokens, int cpSize,
+                        boolean reuseCache, boolean deviceCache, int maxSeqLen, int maxBatchTokens,
+                        int maxBatchKvLen, int maxGenerateBatchSize, int maxInitedKvStreams, int maxUncachedBatchTokens, int cpSize,
                         JsonNode business, ComputeModel compute, int imageToken, long cacheKeySeed, long maxRpcTimeoutMs) {
     private static final String PREFILL_OVERHEAD_MS = "mock.engine.prefill.overhead.ms";
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -25,7 +25,7 @@ public record RtpConfig(String id, Role role, int physicalBlockSize, int deviceB
         "RECO_SERVER_ADDRESS", "kvcm_server_address");
     private static final Set<String> COMMON = Set.of(
         "prefill_cp_size", "image_token_id", "cache_key_hash_seed", "test_block_num", "reserve_block_ratio", "seq_size_per_block", "reuse_cache",
-        "enable_device_cache", "disable_decode_first_malloc_device_reuse", "max_seq_len", "max_batch_tokens_size", "max_context_batch_size", "cp_force_single_prefill",
+        "enable_device_cache", "max_seq_len", "max_batch_tokens_size", "max_context_batch_size", "cp_force_single_prefill",
         "kv_cache_event_publisher_type", "kv_cache_event_manager_endpoint", "kv_cache_event_instance_id",
         "kv_cache_event_instance_group", "kv_cache_event_host_ip_port", "kv_cache_event_snapshot_interval_ms",
         "kvcm_enable_vipserver", "kvcm_vipserver_domain", "kvcm_server_address",
@@ -34,7 +34,8 @@ public record RtpConfig(String id, Role role, int physicalBlockSize, int deviceB
     public RtpConfig {
         if (id == null || id.isBlank() || (role != Role.prefill && role != Role.decode)
                 || physicalBlockSize < 1 || deviceBlocks < 1 || totalCacheBlocks < deviceBlocks || reserveBlocks < 0 || reserveBlocks > deviceBlocks
-                || maxSeqLen < 1 || maxBatchTokens < 0 || maxGenerateBatchSize < 1 || maxInitedKvStreams < 0 || maxUncachedBatchTokens < 0 || cpSize < 1)
+                || maxSeqLen < 1 || maxBatchTokens < 0 || maxBatchKvLen < 0 || maxGenerateBatchSize < 1
+                || maxInitedKvStreams < 0 || maxUncachedBatchTokens < 0 || cpSize < 1)
             throw new IllegalArgumentException("Invalid RTP node configuration");
         business = business.deepCopy();
         Objects.requireNonNull(compute);
@@ -99,8 +100,7 @@ public record RtpConfig(String id, Role role, int physicalBlockSize, int deviceB
         return new RtpConfig(root.path("id").textValue(), role,
             physicalBlockSize, blocks, totalBlocks, reserve,
             nativeBool(config, "reuse_cache", false), nativeBool(config, "enable_device_cache", true),
-            nativeBool(config, "disable_decode_first_malloc_device_reuse", false),
-            maxSeqLen, maxBatchTokens,
+            maxSeqLen, maxBatchTokens, nativeInt(config, "max_batch_kv_len", 0, 0, Integer.MAX_VALUE),
             nativeInt(config, "concurrency_limit", 32, 1, Integer.MAX_VALUE),
             nativeInt(config, "max_inited_kv_cache_streams", 0, 0, Integer.MAX_VALUE),
             nativeInt(config, "max_batch_tokens_without_cache", 0, 0, Integer.MAX_VALUE),
@@ -137,14 +137,14 @@ public record RtpConfig(String id, Role role, int physicalBlockSize, int deviceB
             .put("test_block_num", deviceBlocks + 1).put("device_blocks", deviceBlocks).put("reserve_blocks", reserveBlocks)
             .put("mock.cache.total.blocks", totalCacheBlocks)
             .put("reuse_cache", reuseCache).put("enable_device_cache", deviceCache)
-            .put("disable_decode_first_malloc_device_reuse", disableDecodeFirstReuse)
             .put("max_seq_len", maxSeqLen).put("max_batch_tokens_size", maxBatchTokens)
             .put("max_context_batch_size", business.path("max_context_batch_size").asInt())
             .put("cp_force_single_prefill", business.path("cp_force_single_prefill").asBoolean())
             .put("prefill_cp_size", cpSize)
             .put("cache_key_block_size", tokensPerCacheKey());
         if (role == Role.prefill) {
-            result.put("max_inited_kv_cache_streams", maxInitedKvStreams).put("max_batch_tokens_without_cache", maxUncachedBatchTokens); }
+            result.put("max_batch_kv_len", maxBatchKvLen).put("max_inited_kv_cache_streams", maxInitedKvStreams)
+                .put("max_batch_tokens_without_cache", maxUncachedBatchTokens); }
         if (business.has("image_token_id")) result.put("image_token_id", imageToken);
         result.put("concurrency_limit", maxGenerateBatchSize).put("cache_key_hash_seed", cacheKeySeed);
         String events = business.path("kv_cache_event_publisher_type").asText("none");
@@ -186,8 +186,6 @@ public record RtpConfig(String id, Role role, int physicalBlockSize, int deviceB
 
     static Set<String> environmentNames(Role role) {
         var names = new HashSet<>(nativeNames(role));
-        // These are real internal attributes, without public server ENV bindings.
-        names.remove("disable_decode_first_malloc_device_reuse");
         names.removeAll(KVCM_ENV_BINDINGS.values());
         return Set.copyOf(names);
     }
@@ -195,7 +193,7 @@ public record RtpConfig(String id, Role role, int physicalBlockSize, int deviceB
     static Set<String> nativeNames(Role role) {
         var names = new HashSet<>(COMMON);
         if (role == Role.prefill)
-            names.addAll(Set.of("max_batch_tokens_without_cache", "max_inited_kv_cache_streams", "max_rpc_timeout_ms"));
+            names.addAll(Set.of("max_batch_kv_len", "max_batch_tokens_without_cache", "max_inited_kv_cache_streams", "max_rpc_timeout_ms"));
         return Set.copyOf(names);
     }
 

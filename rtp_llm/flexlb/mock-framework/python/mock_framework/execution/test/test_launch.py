@@ -7,13 +7,12 @@ from mock_framework import case as case_cli
 from mock_framework.config import load_yaml
 from mock_framework.execution import ExecutionError
 from mock_framework.execution.launch import local_launch, prepare_launch
+from mock_framework.execution.test.helpers.master import master_configuration
 
 
 @pytest.fixture
 def case(case_data, compile_data):
-    from mock_framework.execution.test.test_master import configuration
-
-    case_data["environment"]["master"]["config"] = configuration()
+    case_data["environment"]["master"]["config"] = master_configuration()
     case_data["environment"]["decode"] = case_data["environment"]["prefill"]
     case_data["environment"]["frontend"] = {"config": {}}
     return compile_data(case_data)

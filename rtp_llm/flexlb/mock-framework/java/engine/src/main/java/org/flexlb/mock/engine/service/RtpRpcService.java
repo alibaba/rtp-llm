@@ -4,12 +4,10 @@ import io.grpc.BindableService;
 import io.grpc.Status;
 import io.prometheus.client.Collector.MetricFamilySamples;
 import io.prometheus.client.CollectorRegistry;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.flexlb.mock.metrics.MetricTags;
 import org.flexlb.mock.metrics.EventMetrics;
-import io.grpc.stub.ServerCallStreamObserver;
 import io.grpc.stub.StreamObserver;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
@@ -52,9 +50,7 @@ public final class RtpRpcService extends RpcServiceGrpc.RpcServiceImplBase imple
         this.config = config;
         this.groups = groups;
         this.cache = cache; this.finished = finished;
-        var tags = new HashMap<>(MetricTags.fromEnvironment(System.getenv()));
-        tags.put("dp_rank", "0");
-        metricTags = Map.copyOf(tags);
+        metricTags = Map.copyOf(MetricTags.rtpEngineTags(System.getenv()));
         rpcMetrics = new EventMetrics(config.role().name(), metricTags);
         rpcMetrics.register(rpcRegistry);
         prefill = config.role() == Role.prefill
@@ -164,7 +160,7 @@ public final class RtpRpcService extends RpcServiceGrpc.RpcServiceImplBase imple
             var result = WorkerStatusPB.newBuilder().setRole("RoleType." + role)
                 .setRoleType(RoleTypePB.valueOf("ROLE_TYPE_" + role)).setAlive(true).setKvCacheGroupMode(KvCacheGroupModePB.KV_CACHE_GROUP_MODE_FULL_ATTENTION_ONLY)
                 .setDpSize(1).setDpRank(0).setTpSize(config.cpSize()).setPrecision("FP16")
-                .setStatusVersion(version).setMaxSeqLen(config.maxSeqLen()).setMaxBatchTokensSize(config.maxBatchTokens())
+                .setStatusVersion(version).setMaxSeqLen(config.maxSeqLen()).setMaxBatchTokensSize(config.reportedBatchTokens())
                 .setTotalKvCache(tokens(snapshot.totalBlocks())).setAvailableKvCache(tokens(snapshot.availableBlocks()))
                 .addAllRunningTaskInfo(tasks.tasks().stream().map(RpcMessages::toTaskInfo).toList())
                 .addAllFinishedTaskList(tasks.finished().stream().map(RpcMessages::toTaskInfo).toList()).setLatestFinishedVersion(tasks.finishedVersion())
@@ -236,11 +232,11 @@ public final class RtpRpcService extends RpcServiceGrpc.RpcServiceImplBase imple
      * Validates the identity, limits, and cache-key layout of an RTP endpoint.
      */
     public record Config(String id, Role role, int physicalBlockSize, int maxSeqLen,
-                         int maxBatchTokens, ComputeModel compute, int imageToken, long cacheKeySeed, int cpSize,
+                         int reportedBatchTokens, ComputeModel compute, int imageToken, long cacheKeySeed, int cpSize,
                          long maxRpcTimeoutMs) {
         public Config {
             if (id == null || id.isBlank() || (role != Role.prefill && role != Role.decode)
-                    || physicalBlockSize < 1 || cpSize < 1 || maxSeqLen < 1 || maxBatchTokens < 0)
+                    || physicalBlockSize < 1 || cpSize < 1 || maxSeqLen < 1 || reportedBatchTokens < 0)
                 throw new IllegalArgumentException("Invalid RTP endpoint configuration");
             Objects.requireNonNull(compute);
         }
@@ -248,8 +244,13 @@ public final class RtpRpcService extends RpcServiceGrpc.RpcServiceImplBase imple
         public int tokensPerCacheKey() { return Math.multiplyExact(physicalBlockSize, cpSize); }
 
         public static Config from(RtpConfig config) {
+            int reportedBatchTokens = config.maxBatchTokens();
+            if (config.role() == Role.prefill && config.maxBatchKvLen() > 0) {
+                // Master has one batch budget. Keep it within both FIFO limits.
+                reportedBatchTokens = Math.max(1, Math.min(reportedBatchTokens, config.maxBatchKvLen()));
+            }
             return new Config(config.id(), config.role(), config.physicalBlockSize(), config.maxSeqLen(),
-                config.maxBatchTokens(), config.compute(), config.imageToken(), config.cacheKeySeed(), config.cpSize(),
+                reportedBatchTokens, config.compute(), config.imageToken(), config.cacheKeySeed(), config.cpSize(),
                 config.maxRpcTimeoutMs());
         }
     }

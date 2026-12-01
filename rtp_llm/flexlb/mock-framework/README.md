@@ -71,7 +71,7 @@ P/D/V、Master 和 Frontend 各实例直接启动独立 JVM。ZooKeeper 由单�
 
 检查 Frontend 的 issued、finished、success/error/timeout/cancelled，以及 queued、inflight、unissued。Case 主动提前停止播放时，未发送的输入不算失败；已发送请求是否收齐终态、请求证据是否完整，要分别确认。清理错误和采集错误也应单独报告，不能解释成请求失败或忽略后宣称 PASS。
 
-逐请求证据保存在 `components/<frontend>/playback/<轮次>/requests.jsonl`，供排查和测试。Frontend 收尾使用 Java 返回的最终汇总。详见 [Frontend 逐请求记录](docs/architecture.md#frontend-逐请求记录)。
+逐请求证据保存在 `components/<frontend>/playback/requests.jsonl`，供排查和测试。Frontend 收尾使用 Java 返回的最终汇总。详见 [Frontend 逐请求记录](docs/architecture.md#frontend-逐请求记录)。
 
 ## 查看报告
 
@@ -96,7 +96,7 @@ View 只读已完成实验，复制 TSDB 后启动独立指标服务，不重跑
 
 ## 运行其他 Case
 
-将上述 `CASE_FILE` 换成目标 Case 路径，并为新实验使用新的 `RUN_ROOT`。例如 `cases/master_ha_failover/case.yaml` 持续播放输入，依次故障与恢复两个 Master，检查接管和近期请求成功率。先阅读 Case，确认规模、等待时间和资源需求；不要直接把 basic 的资源预期套到 HA。
+将上述 `CASE_FILE` 换成目标 Case 路径，并为新实验使用新的 `RUN_ROOT`。例如 `cases/master_rolling/case.yaml` 持续播放输入，依次故障与恢复两个 Master，检查接管和近期请求成功率。先阅读 Case，确认规模、等待时间和资源需求；不要直接把 basic 的资源预期套到 HA。
 
 多 Master 使用不同的回环 IP、相同服务端口。Linux 默认支持 127/8；macOS 未配置所需回环别名时无法运行双 Master，不会自动修改系统网络。每次实验独占 ZK 和选举路径。
 
@@ -104,17 +104,21 @@ View 只读已完成实验，复制 TSDB 后启动独立指标服务，不重跑
 
 ## 开发检查与详细文档
 
-执行 Java 和 Python 检查：
+从 Mock Framework 目录分别运行框架测试和对接检查：
 
 ```sh
-PROMETHEUS_BIN="$PROMETHEUS_BIN" ./scripts/run-framework-tests.sh
+./scripts/run-framework-tests.sh
+./scripts/run-framework-tests.sh python/tests/interface_checks
 ```
 
-`run-framework-tests.sh` 会先调用 `build-mock-java-runtime.sh`，再运行 Python 测试。缺少 Prometheus 时会跳过真实采集集成测试；macOS 缺少回环别名时跳过双 Master 测试。报告检查结果时说明跳过项，测试通过不代替完整 Case 验收。
+- 框架测试（`python/mock_framework/`）验证 Mock Framework 自身行为。
+- 对接检查（`python/tests/interface_checks/`）验证 Mock 组件与真实 Master 的对接。
+
+未设置 `PROMETHEUS_BIN` 时跳过依赖真实采集的测试。macOS 缺少回环别名时跳过多 Master 测试。
 
 - [Case 指南](docs/case-guide.md)涵盖目录约定、YAML 字段、门禁和接口扩展。
 - [在 AoneCI 运行 Case](docs/ci-case.md)：构建环境镜像、指定源码和 Case、查看结果。
-- Master、RTP、ViT、KV、Compute 和 KVCM 参数见 [组件配置参考](docs/component-reference.md)。
+- Master、RTP、ViT、KV、Compute 和 KVCM 参数见 [组件配置参考](docs/component-config.md)。
 - [架构与设计边界](docs/architecture.md)：组件职责、Scheduler/EngineLoop、协议和资源生命周期、接口扩展。
 - [View 指南](docs/view-guide.md)：报告内容、事件标注、异常展示与服务生命周期。
 - [大盘说明](views/README.md)与[指标覆盖](views/coverage.md)：查询分区、标签与缺口。

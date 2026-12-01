@@ -19,6 +19,7 @@ import org.flexlb.mock.protocol.PromptCacheKeys;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
@@ -28,6 +29,33 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 class RtpSchedulerTest {
     @TempDir Path directory;
+
+    @Test void nextDeadlineExcludesCancelledRequestsWhileTransferStillHoldsKv() throws Exception {
+        var config = config("decode", "1", 2);
+        long firstDeadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1);
+        long laterDeadline = firstDeadline + TimeUnit.SECONDS.toNanos(1);
+        var cancellation = new RequestFailure(RequestFailure.Reason.CANCELLED, "test");
+        try (var cache = new KvCacheManager(config.physicalBlockSize(), 32, 0);
+             var scheduler = RtpTestMetrics.fifo(new Object(), config, cache)) {
+            scheduler.enqueue(input(1, false), new Listener());
+            var later = scheduler.enqueue(input(2, false, laterDeadline), new Listener());
+            var first = scheduler.enqueue(input(3, false, firstDeadline), new Listener());
+            var sameDeadline = scheduler.enqueue(input(4, false, firstDeadline), new Listener());
+            scheduler.prepareKvAndCheckTimeouts();
+            assertEquals(firstDeadline, scheduler.nextDeadline());
+
+            try (var transfer = scheduler.beginTransfer(first)) {
+                scheduler.abort(first, cancellation);
+                assertEquals(firstDeadline, scheduler.nextDeadline());
+                scheduler.abort(sameDeadline, cancellation);
+                assertTrue(scheduler.requests().contains(first));
+                assertEquals(laterDeadline, scheduler.nextDeadline());
+                scheduler.abort(first, cancellation);
+                scheduler.abort(later, cancellation);
+                assertEquals(Long.MAX_VALUE, scheduler.nextDeadline());
+            }
+        }
+    }
 
     @ParameterizedTest
     @CsvSource({"12,3,128,2", "2,5,128,1", "12,5,7,1"})
@@ -706,6 +734,59 @@ class RtpSchedulerTest {
         }
     }
 
+    @Test void prefillBatchChecksSeparateComputeAndKvTokenSums() throws Exception {
+        for (var quotas : List.of(List.of(21, 15, 2), List.of(20, 15, 1), List.of(21, 14, 1))) {
+            var json = new ObjectMapper();
+            ObjectNode root = json.valueToTree(LLMMockEngineTest.configuration("prefill"));
+            ((ObjectNode) root.path("component").path("config"))
+                .put("seq_size_per_block", 1).put("prefill_cp_size", 2)
+                .put("max_batch_tokens_size", quotas.get(0)).put("max_batch_kv_len", quotas.get(1))
+                .put("cp_force_single_prefill", false);
+            var config = RtpConfig.load(root);
+            try (var cache = new KvCacheManager(2, 20, 0);
+                 var scheduler = RtpTestMetrics.fifo(new Object(), config, cache)) {
+                scheduler.enqueue(sized(1, 5), new Listener());
+                scheduler.enqueue(sized(2, 9), new Listener());
+                var first = scheduler.schedule();
+                assertEquals(quotas.get(2).intValue(), ids(first).size());
+                complete(scheduler, first, config);
+                if (quotas.get(2) == 1) assertEquals(List.of(2L), ids(scheduler.schedule()));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = {0, 20})
+    void prefillChecksComputeBudgetBeforePreparingCandidateKv(Integer kvBudget) throws Exception {
+        var root = new ObjectMapper().<ObjectNode>valueToTree(LLMMockEngineTest.configuration("prefill"));
+        var settings = (ObjectNode) root.path("component").path("config");
+        settings.put("seq_size_per_block", 2).put("max_batch_tokens_size", 10).put("reuse_cache", true);
+        if (kvBudget != null) settings.put("max_batch_kv_len", kvBudget.intValue());
+        var config = RtpConfig.load(root);
+        var keys = new PromptCacheKeys(2, Collections.nCopies(9, 42), List.of());
+        try (var cache = new KvCacheManager(2, 20, 0);
+             var scheduler = RtpTestMetrics.fifo(new Object(), config, cache)) {
+            try (var lease = assertInstanceOf(Ready.class, cache.prepare(8, List.of())).lease()) {
+                assertTrue(lease.publish(keys.keys(), 8));
+            }
+            scheduler.enqueue(sized(1, 5), new Listener());
+            scheduler.enqueue(new EngineScheduler.Input("2", 2, 0, 9, 3, 0, System.nanoTime(),
+                Long.MAX_VALUE, keys, true, false, 0, false), new Listener());
+
+            var first = scheduler.schedule();
+            assertEquals(List.of(1L), ids(first));
+            assertEquals(EngineScheduler.ReportedPhase.RECEIVED,
+                scheduler.tasks().stream().filter(task -> task.requestId() == 2).findFirst().orElseThrow().phase());
+            complete(scheduler, first, config);
+            scheduler.enqueue(sized(3, 8), new Listener());
+
+            var second = scheduler.schedule();
+            assertEquals(8, second.batch().requests().getFirst().hitCacheTokens());
+            assertEquals(kvBudget != null && kvBudget > 0 ? List.of(2L, 3L) : List.of(2L), ids(second));
+        }
+    }
+
     @Test void decodeClampsRequestedLengthToContext() throws Exception {
         for (int width : List.of(1, 3)) {
             var config = boundaryConfig("decode", 10, width); var listener = new Listener();
@@ -858,7 +939,11 @@ class RtpSchedulerTest {
     }
 
     private static EngineScheduler.Input input(long id, boolean retained) {
-        return new EngineScheduler.Input(Long.toString(id), id, 0, 5, 3, 0, System.nanoTime(), Long.MAX_VALUE, new PromptCacheKeys(2, Collections.nCopies(5, 0), List.of()), false, retained, 0, false);
+        return input(id, retained, Long.MAX_VALUE);
+    }
+
+    private static EngineScheduler.Input input(long id, boolean retained, long deadline) {
+        return new EngineScheduler.Input(Long.toString(id), id, 0, 5, 3, 0, System.nanoTime(), deadline, new PromptCacheKeys(2, Collections.nCopies(5, 0), List.of()), false, retained, 0, false);
     }
 
     private static String completeAndCheckTpot(RtpFifoScheduler scheduler, EngineScheduler.Work work, RtpConfig config,

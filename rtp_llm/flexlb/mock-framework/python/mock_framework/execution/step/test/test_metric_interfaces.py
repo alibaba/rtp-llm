@@ -11,6 +11,7 @@ from mock_framework.execution.roles.prometheus import PrometheusRole, QuerySampl
 from mock_framework.execution.step.metrics.engine import (
     query_cache_hit_rate,
     query_prefill_tps,
+    query_prefill_wait_latency,
 )
 from mock_framework.execution.step.metrics.frontend import query_success_rate
 from mock_framework.execution.step.metrics.prometheus import (
@@ -386,6 +387,103 @@ def test_series_checks_every_point_and_each_instances_history(monkeypatch):
     assert not matches_expectation(values, {"gte": 0.8})
     assert matches_expectation(values, {"gte": 0.6, "lte": 1})
     assert not matches_expectation([], {"gte": 0})
+
+
+def test_series_uses_explicit_window_and_cadence_from_case_timestamps(monkeypatch):
+    from mock_framework.execution.step.step import matches_expectation
+    from mock_framework.execution.step.step_registry import StepRegistry
+
+    ctx = context()
+    ctx.query_time = "2026-10-28T00:05:00Z"
+    ctx.runtime.monitoring = SimpleNamespace(interval=5)
+    scale_end = "2026-10-28T00:00:00.123456Z"
+    first = metrics.epoch("2026-10-28T00:03:00.123Z")
+    sample_times = [first + offset for offset in (0, 15, 30)]
+    calls = []
+
+    async def series(ctx, expression, start, end, step):
+        calls.append(expression)
+        assert (start, end, step) == pytest.approx(
+            (first, first + 30, 15), abs=1e-6, rel=0
+        )
+        assert "[60000ms]" in expression
+        if expression.startswith("count_over_time"):
+            return [
+                [QuerySample({"instance": node["rpc"]}, 12, t) for t in sample_times]
+                for node in ctx.nodes
+            ]
+        return [
+            [
+                QuerySample({}, value, t)
+                for value, t in zip((0.94, 0.92, 0.94), sample_times)
+            ]
+        ]
+
+    monkeypatch.setattr(metrics, "series_query", series)
+    values = asyncio.run(
+        StepRegistry.standard()
+        .get("engine/query/cache_hit_rate")
+        .run_with_raw_args(
+            ctx,
+            {
+                "mode": "series",
+                "window": "60s",
+                "step": "15s",
+                "start_at": {"timestamp": scale_end, "offset": "180s"},
+                "end_at": {"timestamp": scale_end, "offset": "219s"},
+            },
+        )
+    )
+    assert len(calls) == 3
+    assert not matches_expectation(values, {"gte": 0.931})
+
+
+def test_interval_spans_scale_start_through_two_minutes_after_scale_end():
+    ctx = context()
+    ctx.query_time = "2026-10-28T00:05:00Z"
+    args = metrics.MetricArgs(
+        start_at=metrics.MetricTime("2026-10-28T00:00:00.100Z"),
+        end_at=metrics.MetricTime("2026-10-28T00:00:45.400Z", "120s"),
+    )
+    assert metrics.query_window(ctx, args) == (
+        metrics.epoch("2026-10-28T00:02:45.400Z"),
+        165300,
+    )
+    ctx.query_time = "2026-10-28T00:02:45Z"
+    with pytest.raises(ExecutionError, match="end <= query time"):
+        metrics.query_window(ctx, args)
+
+
+def test_prefill_wait_latency_uses_request_weights_and_seconds(monkeypatch):
+    ctx = context()
+    expressions = []
+    workers = {"127.0.0.1:1001", "127.0.0.1:1002"}
+    mean = 0.19
+
+    async def instant(ctx, expression, at):
+        expressions.append(expression)
+        if expression.startswith("count_over_time"):
+            return [QuerySample({"instance": worker}, 4, at) for worker in workers]
+        return [QuerySample({}, mean, at)]
+
+    monkeypatch.setattr(metrics, "query_instant", instant)
+    args = metrics.MetricArgs(range=["-65s", "-5s"])
+    assert asyncio.run(query_prefill_wait_latency(ctx, args)) == 0.19
+    selector = r'role="prefill",instance=~"127\\.0\\.0\\.1:1001|127\\.0\\.0\\.1:1002"'
+    latency_sum = f"rtp_llm_wait_latency_us_sum{{{selector}}}[60000ms]"
+    sample_count = f"rtp_llm_wait_latency_us_count{{{selector}}}[60000ms]"
+    assert expressions == [
+        f"count_over_time({latency_sum})",
+        f"count_over_time({sample_count})",
+        f"sum(increase({latency_sum})) / sum(increase({sample_count})) / 1000000",
+    ]
+
+    mean = float("nan")
+    with pytest.raises(ExecutionError, match="finite sample"):
+        asyncio.run(query_prefill_wait_latency(ctx, args))
+    workers.remove("127.0.0.1:1002")
+    with pytest.raises(ExecutionError, match="coverage"):
+        asyncio.run(query_prefill_wait_latency(ctx, args))
 
 
 def test_latency_interval_uses_request_weights_and_merges_histogram_buckets(

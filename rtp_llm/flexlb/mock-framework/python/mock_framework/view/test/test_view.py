@@ -197,7 +197,7 @@ def test_running_output_is_rejected(completed):
 
 def test_case_without_view_saves_framework_default_dashboard(tmp_path):
     case = compile_case(
-        ROOT / "cases/master_ha_failover/case.yaml", StepRegistry.standard()
+        ROOT / "cases/master_rolling/case.yaml", StepRegistry.standard()
     )
     assert case.view == ROOT / "views/default.json"
     records = StepTrace(tmp_path / "result", case, {})
@@ -1087,7 +1087,15 @@ def test_view_distinguishes_role_process_evidence_from_missing_roles(completed):
             "instance_id": "master-1",
             "pid": 43,
         },
-        {"event": "frontend_result", "result": {"frontends": {}, "errors": []}},
+        {
+            "event": "frontend_result",
+            "result": {"frontends": {}, "errors": ["Initial collection failed"]},
+        },
+        {
+            "event": "frontend_result",
+            "recorded_at": "2026-10-29T00:00:06Z",
+            "result": {"frontends": {}, "errors": []},
+        },
     ]
     with (completed / "events.jsonl").open("a") as stream:
         for event in rows:
@@ -1107,4 +1115,7 @@ def test_view_distinguishes_role_process_evidence_from_missing_roles(completed):
     )
     assert roles["prefill"]["state"] == "no_observation"
     assert roles["vit"]["state"] == "not_deployed"
-    assert roles["frontend"]["playback"][0]["result"]["errors"] == []
+    assert roles["frontend"]["playback"] == {
+        "time": "2026-10-29T00:00:06Z",
+        "result": {"frontends": {}, "errors": []},
+    }

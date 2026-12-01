@@ -43,7 +43,7 @@ class FrontendRole:
             records,
             monitoring,
         )
-        self.pending, self.stop_timeout = False, 30
+        self.pending, self.stop_timeout = False, None
 
     async def start(self):
         if self.role_config is None:
@@ -90,16 +90,22 @@ class FrontendRole:
         }
         if not available or "masters" in body and set(body["masters"]) - available:
             raise ExecutionError("Unknown Master address")
-        if self.pending:
-            raise ExecutionError(
-                "Collect previous playback with frontend/stop/playback before starting again"
-            )
+        if self.stop_timeout is not None:
+            raise ExecutionError("Frontend can start playback only once per Case")
         # A lost acknowledgement may still leave Java sending; teardown must attempt collection.
         self.pending = True
         self.stop_timeout = body["drain_timeout_ms"] / 1000 + 15 + len(frontends) * 6
         result = await self._control("frontend/start", body, timeout)
         if result != {"accepted": True}:
             raise ExecutionError("Invalid Frontend start acknowledgement")
+        return True
+
+    async def set_rate(self, rate_key, rate, timeout):
+        if not self.pending:
+            raise ExecutionError("No active Frontend playback")
+        result = await self._control("frontend/set_rate", {rate_key: rate}, timeout)
+        if result != {"accepted": True}:
+            raise ExecutionError("Invalid Frontend rate change acknowledgement")
         return True
 
     async def stop_playback(self, timeout=None):

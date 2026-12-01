@@ -38,6 +38,26 @@ async def master_list_engines(
     )
 
 
+@dataclass(frozen=True, kw_only=True)
+class MasterCheckEnginesArgs(MasterListEnginesArgs):
+    expected_engines: list[str]
+
+
+@register_step("master/check/engines", effect="read")
+async def master_check_engines(
+    ctx: StepContext, args: MasterCheckEnginesArgs
+) -> list[str]:
+    """Return Masters whose discovered addresses exactly match the expected Engines."""
+    observed = await master_list_engines(ctx, args)
+    expected = set(args.expected_engines)
+    ctx.records.emit(
+        event="master_engine_discovery", expected=sorted(expected), observed=observed
+    )
+    return [
+        master for master, addresses in observed.items() if set(addresses) == expected
+    ]
+
+
 @dataclass(frozen=True)
 class MasterStartArgs:
     count: Annotated[int, Bounds(1, 1024)] = 1

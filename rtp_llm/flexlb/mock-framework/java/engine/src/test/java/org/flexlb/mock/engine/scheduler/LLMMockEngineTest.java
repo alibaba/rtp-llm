@@ -11,6 +11,8 @@ import org.flexlb.mock.engine.config.RtpConfig;
 import org.flexlb.mock.engine.execution.LLMMockEngine;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.flexlb.mock.engine.cache.KvCacheManager.Ready;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -75,6 +77,21 @@ public class LLMMockEngineTest {
                 assertEquals(RoleTypePB.ROLE_TYPE_DECODE, rpc.getWorkerStatus(StatusVersionPB.getDefaultInstance()).getRoleType());
                 var error = assertThrows(StatusRuntimeException.class, () -> rpc.enqueueBatch(EnqueueBatchRequestPB.getDefaultInstance()));
                 assertEquals(Status.Code.UNIMPLEMENTED, error.getStatus().getCode());
+            } finally { channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS); }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 4096", "1024, 1024", "8192, 4096"})
+    void prefillReportsMasterBatchBudgetWithinBothFifoLimits(int kvBudget, int expected) throws Exception {
+        var root = JSON.<com.fasterxml.jackson.databind.node.ObjectNode>valueToTree(configuration("prefill"));
+        ((com.fasterxml.jackson.databind.node.ObjectNode) root.path("component").path("config"))
+            .put("max_batch_kv_len", kvBudget);
+        try (var node = LLMMockEngine.start(RtpConfig.load(root))) {
+            var channel = ManagedChannelBuilder.forTarget(node.rpcAddress()).usePlaintext().build();
+            try {
+                var rpc = RpcServiceGrpc.newBlockingStub(channel).withDeadlineAfter(2, TimeUnit.SECONDS);
+                assertEquals(expected, rpc.getWorkerStatus(StatusVersionPB.getDefaultInstance()).getMaxBatchTokensSize());
             } finally { channel.shutdownNow().awaitTermination(3, TimeUnit.SECONDS); }
         }
     }

@@ -21,7 +21,7 @@ class RequestJournalTest {
 
     @Test void backupAttemptsAndCancellationAreRecordedIncrementally() throws Exception {
         var path = directory.resolve("requests.jsonl");
-        var journal = new RequestJournal(path, "frontend-0", plan());
+        var journal = new RequestJournal(path, "frontend-0", plan(), 1);
         try (var first = new BackendRpcTransportTest.Harness(); var backup = new BackendRpcTransportTest.Harness();
              var frontend = new BackendRpcTransport(() -> List.of(first.endpoint().get("rpc"), backup.endpoint().get("rpc")), journal::record, MultimodalProtocol.IMAGE_TOKEN, 0L, 1)) {
             first.scheduleFailure = io.grpc.Status.UNAVAILABLE;
@@ -47,12 +47,12 @@ class RequestJournalTest {
             assertEquals(2, events.get(4).path("attempt").asInt()); assertEquals("OK", events.get(4).path("grpc_code").asText());
             assertEquals("cancelled", events.getLast().path("outcome").asText()); assertTrue(events.getLast().has("ttft_nanos"));
             assertEquals("1", rows.getLast().path("seal").path("finished").textValue());
-            assertThrows(FileAlreadyExistsException.class, () -> new RequestJournal(path, "frontend-0", plan()));
+            assertThrows(FileAlreadyExistsException.class, () -> new RequestJournal(path, "frontend-0", plan(), 1));
         }
     }
 
     static FrontendProtocol.FrontendReplayPlan plan() {
-        return new FrontendProtocol.FrontendReplayPlan(1, null, "/unused.mckidx", 1, 0, 1, 100, "0".repeat(64), 1.0, null, 1, 1, 3000, 1000);
+        return new FrontendProtocol.FrontendReplayPlan(null, "/unused.mckidx", 0, 1, "0".repeat(64), 1.0, null, 1, 1, 3000, 1000);
     }
 
     static List<JsonNode> read(Path path) throws IOException {
@@ -64,7 +64,7 @@ class RequestJournalTest {
 
     @Test void queueOverflowCannotSealOrSilentlyDrop() throws Exception {
         var path = directory.resolve("requests.jsonl");
-        var journal = new RequestJournal(path, "frontend-0", plan(), 1);
+        var journal = new RequestJournal(path, "frontend-0", plan(), 1, 1);
         journal.record(new ObjectMapper().createObjectNode().put("kind", "ISSUED").put("request_id", "100"));
         assertNotNull(journal.failure());
         assertThrows(IOException.class, () -> journal.finish(1, 1));
@@ -72,7 +72,7 @@ class RequestJournalTest {
     }
 
     @Test void ioFailureCannotReportSuccessfulClose() throws Exception {
-        var journal = new RequestJournal(directory.resolve("requests.jsonl"), "frontend-0", plan());
+        var journal = new RequestJournal(directory.resolve("requests.jsonl"), "frontend-0", plan(), 1);
         var field = RequestJournal.class.getDeclaredField("file"); field.setAccessible(true);
         ((FileChannel) field.get(journal)).close();
         assertThrows(IOException.class, () -> journal.finish(0, 0));
@@ -81,7 +81,7 @@ class RequestJournalTest {
 
     @Test void unfinishedRequestCannotSeal() throws Exception {
         var path = directory.resolve("requests.jsonl");
-        var journal = new RequestJournal(path, "frontend-0", plan());
+        var journal = new RequestJournal(path, "frontend-0", plan(), 1);
         assertThrows(IOException.class, () -> journal.finish(1, 0));
         assertTrue(read(path).stream().noneMatch(row -> row.has("seal")));
     }
@@ -94,13 +94,13 @@ class RequestJournalTest {
             new com.fasterxml.jackson.databind.ObjectMapper().writeValue(topology.toFile(), List.of(master.endpoint(),
                 Map.of("role", "frontend", "control", zero.url()), Map.of("role", "frontend", "control", one.url())));
             zero.startReplay(InputFixture.plan(directory, null, 100, 10, 4, 16, 3000, 1000));
-            PlaybackTest.eventually(() -> one.state(new FrontendProtocol.Sequence(1)).issued() > 0);
+            PlaybackTest.eventually(() -> one.state().issued() > 0);
             var workerField = FrontendNode.class.getDeclaredField("worker"); workerField.setAccessible(true);
             var journalField = ReplayWorker.class.getDeclaredField("journal"); journalField.setAccessible(true);
             var channelField = RequestJournal.class.getDeclaredField("file"); channelField.setAccessible(true);
             var journal = (RequestJournal) journalField.get(workerField.get(one));
             ((FileChannel) channelField.get(journal)).close();
-            PlaybackTest.eventually(() -> zero.state(new FrontendProtocol.Sequence(1)).done());
+            PlaybackTest.eventually(() -> zero.state().done());
             var result = zero.stopReplay(new FrontendProtocol.Empty());
             assertFalse(result.errors().isEmpty()); assertEquals(2, result.frontends().size());
             assertTrue(result.frontends().values().stream().allMatch(FrontendProtocol.State::done));
@@ -112,7 +112,7 @@ class RequestJournalTest {
     @Test void businessRejectionAndDeadlineKeepDistinctEvidence() throws Exception {
         for (boolean timeout : List.of(false, true)) {
             var path = directory.resolve(timeout ? "timeout.jsonl" : "rejection.jsonl");
-            var journal = new RequestJournal(path, "frontend-0", plan());
+            var journal = new RequestJournal(path, "frontend-0", plan(), 1);
             try (var master = new BackendRpcTransportTest.Harness();
                  var frontend = new BackendRpcTransport(() -> List.of(master.endpoint().get("rpc")), journal::record, MultimodalProtocol.IMAGE_TOKEN, 0L, 1)) {
                 if (timeout) master.scheduleDelay = 1000;
