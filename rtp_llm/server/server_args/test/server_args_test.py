@@ -856,6 +856,46 @@ class CacheConfigArgumentsTest(TestCase):
 class ServerArgsPyEnvConfigsTest(TestCase):
     """Test that environment variables and command line arguments are correctly set to py_env_configs structure."""
 
+    def test_download_concurrency_with_domain_limits(self):
+        from rtp_llm.server.server_args import server_args
+        from rtp_llm.server.server_args.generate_args_from_env_clean import (
+            generate_args_list,
+        )
+
+        flag = "--vit_source_download_concurrency"
+        env = "VIT_SOURCE_DOWNLOAD_CONCURRENCY"
+        structured = '{"total":8,"domains":{"A.example.":3,"b.example":2}}'
+        with patch.dict(os.environ, {env: structured}, clear=True):
+            config = server_args.setup_args([]).vit_config
+            self.assertEqual(config.vit_source_download_concurrency, 8)
+            self.assertEqual(
+                config.vit_source_download_domain_limits,
+                {"a.example": 3, "b.example": 2},
+            )
+            args = generate_args_list(only_env_vars=True)
+            override = server_args.setup_args([flag, "4"]).vit_config
+            self.assertEqual(override.source_download_pool, 4)
+            self.assertEqual(override.vit_source_download_domain_limits, {})
+
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                server_args.setup_args(args).vit_config.source_download_pool,
+                config.source_download_pool,
+            )
+            for value in (
+                '{"domains":{}}',
+                '{"total":true}',
+                '{"total":8,"domains":[]}',
+                '{"total":8,"domains":{"a":0}}',
+                '{"total":8,"domains":{"a":true}}',
+                '{"total":8,"domains":{"a":2,"A.":1}}',
+                '{"total":8,"domains":{"*.example":3}}',
+                '{"total":8,"domains":{"a":4,"b":4}}',
+                '{"total":8,"total":12}',
+            ):
+                with self.subTest(value=value), self.assertRaises(SystemExit):
+                    server_args.setup_args([flag, value])
+
     def test_download_range_config(self):
         from rtp_llm.server.server_args import server_args
 

@@ -50,6 +50,7 @@ struct Failure: std::runtime_error {
 struct Policy {
     std::unordered_set<std::string>            denied;
     Headers                                    group_hosts;
+    std::map<std::string, int>                 domain_limits;
     std::vector<std::pair<uint32_t, uint32_t>> blocked_networks;
     void                                       set_networks(const std::vector<std::string>& cidrs) {
         blocked_networks.clear();
@@ -70,7 +71,7 @@ struct Policy {
     bool                            internal    = false;
     bool                            rewrite_oss = false;
     std::string                     ca;
-    size_t                          range_chunk_bytes = 0;
+    size_t                          range_chunk_bytes     = 0;
     bool                            reserve_response_body = false;
 };
 struct Endpoint {
@@ -168,19 +169,22 @@ struct QueueSignal {
     }
 };
 
+struct DownloadLane;
+
 struct Job {
-    Request           req;
-    Clock::time_point submitted = Clock::now(), deadline, finished;
-    std::atomic<bool> canceled{false}, completed{false};
-    std::string       error;
-    Bytes             body;
+    DownloadLane*                lane = nullptr;
+    Request                      req;
+    Clock::time_point            submitted = Clock::now(), deadline, finished;
+    std::atomic<bool>            canceled{false}, completed{false};
+    std::string                  error;
+    Bytes                        body;
     std::optional<RangeMetadata> ranges;
     bool                         range_attempted = false;
     bool                         observe         = false;
     std::array<int64_t, 11>      phases_us{};
-    long              status  = 0;
-    bool              hit     = false;
-    int               retries = 0, connect_retries = 0, proxy_attempts = 0, fallbacks = 0;
+    long                         status  = 0;
+    bool                         hit     = false;
+    int                          retries = 0, connect_retries = 0, proxy_attempts = 0, fallbacks = 0;
     // One subscription per caller. Cancellation of the owner only stops the
     // shared transfer when every other caller has also cancelled.
     std::shared_ptr<std::atomic<size_t>> subscribers;
@@ -212,15 +216,15 @@ struct Transfer {
     explicit Transfer(Job& job): job(job) {}
     Job&                                            job;
     std::string                                     body;
-    Clock::time_point                               last_io           = Clock::now();
+    Clock::time_point                               last_io = Clock::now();
     Clock::time_point                               submitted, admitted;
     bool                                            large             = false;
     bool                                            received_response = false;
     long                                            status            = 0;
     std::string                                     content_encoding;
-    bool                                            has_encoding_header = false;
-    bool                                            headers_complete    = false;
-    size_t                                          content_length      = 0;
+    bool                                            has_encoding_header   = false;
+    bool                                            headers_complete      = false;
+    size_t                                          content_length        = 0;
     bool                                            reserve_response_body = false;
     std::unique_ptr<rtp_llm::media::ContentDecoder> decoder;
 
@@ -266,7 +270,7 @@ size_t write_body(char* data, size_t sz, size_t n, void* ptr) noexcept {
             t.decoder->write({data, count});
         else {
             constexpr size_t reserve_after = 128 * 1024;
-            constexpr size_t max_reserve    = 16 * 1024 * 1024;
+            constexpr size_t max_reserve   = 16 * 1024 * 1024;
             if (t.reserve_response_body && t.status == 200 && t.content_length <= max_reserve
                 && t.content_length > t.body.capacity() && t.body.size() < reserve_after
                 && count >= reserve_after - t.body.size()) {
@@ -309,8 +313,8 @@ size_t read_header(char* bytes, size_t size, size_t count, void* ptr) noexcept {
                    && !strncasecmp(bytes, "Accept-Ranges:", 14)) {
             const auto start = line.find_first_not_of(" \t", 14);
             if (start != line.npos) {
-                const auto end                 = line.find_last_not_of(" \t");
-                transfer.accepts_ranges        = lower(std::string(line.substr(start, end - start + 1))) == "bytes";
+                const auto end          = line.find_last_not_of(" \t");
+                transfer.accepts_ranges = lower(std::string(line.substr(start, end - start + 1))) == "bytes";
             }
         } else if ((transfer.range_chunk_bytes || transfer.range_length) && !transfer.headers_complete
                    && line.size() >= 5 && !strncasecmp(bytes, "ETag:", 5)) {
@@ -369,8 +373,7 @@ size_t read_header(char* bytes, size_t size, size_t count, void* ptr) noexcept {
                 if (value != line.npos)
                     transfer.content_encoding.append(line.substr(value));
             } else if ((transfer.job.req.limit || transfer.range_chunk_bytes || transfer.reserve_response_body)
-                       && line.size() >= 15
-                       && !strncasecmp(bytes, "Content-Length:", 15)) {
+                       && line.size() >= 15 && !strncasecmp(bytes, "Content-Length:", 15)) {
                 auto pos = line.find_first_not_of(" \t", 15);
                 if (pos != line.npos)
                     std::from_chars(bytes + pos, bytes + line.size(), transfer.content_length);
@@ -467,8 +470,10 @@ class CurlConnectionPool {
 public:
     using Completion = std::function<void(CURLcode)>;
 
-    explicit CurlConnectionPool(long capacity): capacity_(capacity), multi_(curl_multi_init(), curl_multi_cleanup) {
-        if (!multi_ || curl_multi_setopt(multi_.get(), CURLMOPT_MAXCONNECTS, capacity) != CURLM_OK)
+    CurlConnectionPool(long capacity, bool partitioned):
+        capacity_(capacity), multi_(curl_multi_init(), curl_multi_cleanup) {
+        if (!multi_ || curl_multi_setopt(multi_.get(), CURLMOPT_MAXCONNECTS, capacity) != CURLM_OK
+            || (partitioned && curl_multi_setopt(multi_.get(), CURLMOPT_MAX_TOTAL_CONNECTIONS, capacity) != CURLM_OK))
             throw Failure("curl connection pool initialization failed");
         io_ = std::thread([this] { drive(); });
     }
@@ -509,9 +514,9 @@ public:
 
 private:
     struct Pending {
-        CURL*                  easy;
-        Transfer&              transfer;
-        Completion             done;
+        CURL*      easy;
+        Transfer&  transfer;
+        Completion done;
     };
     struct Active {
         Transfer&  transfer;
@@ -521,7 +526,7 @@ private:
     void drive() {
         Transfers active;
         for (;;) {
-            int poll_ms = 60000;
+            int                                          poll_ms = 60000;
             std::vector<std::pair<Completion, CURLcode>> rejected;
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -771,12 +776,31 @@ std::string finish_exchange(CURL* curl, Transfer& transfer, CURLcode rc, const P
     return {};
 }
 
-void exchange(CurlConnectionPool& connections,
-              CURL*               curl,
-              Job&                job,
-              const Policy&       policy,
-              const std::string&  proxy,
-              size_t              range_chunk_bytes = 0) {
+using Pending = std::multimap<Clock::time_point, std::shared_ptr<Job>>;
+
+// Admission, blocking workers and reusable connections are isolated per configured host.
+struct DownloadLane {
+    DownloadLane(int slots, bool partitioned):
+        slots(slots), connections(std::make_unique<CurlConnectionPool>(slots, partitioned)) {}
+    int                                 slots;
+    int                                 active = 0;
+    std::unique_ptr<CurlConnectionPool> connections;
+    Pending                             direct, blocking;
+    std::condition_variable             direct_cv, blocking_cv;
+};
+using DownloadLanes = std::map<std::string, DownloadLane>;
+
+DownloadLane& lane_for(DownloadLanes& lanes, const std::string& host) {
+    auto it = lanes.find(host);
+    return it == lanes.end() ? lanes.at("") : it->second;
+}
+
+void exchange(DownloadLanes&     lanes,
+              CURL*              curl,
+              Job&               job,
+              const Policy&      policy,
+              const std::string& proxy,
+              size_t             range_chunk_bytes = 0) {
     auto&       req   = job.req;
     std::string url   = req.media ? rewrite(req.url, policy) : req.url;
     const auto  first = endpoint(url, policy, req.media);
@@ -800,7 +824,7 @@ void exchange(CurlConnectionPool& connections,
         transfer.range_chunk_bytes = range_chunk_bytes;
         HeaderList headers;
         configure_transfer(curl, transfer, headers, policy, url, proxy, strip);
-        auto rc = connections.submit(curl, transfer).get();
+        auto rc       = lane_for(lanes, dest.host).connections->submit(curl, transfer).get();
         auto redirect = finish_exchange(curl, transfer, rc, policy);
         if (redirect.empty()) {
             if (transfer.split_body) {
@@ -855,23 +879,33 @@ struct DirectDownload {
 
 class Network {
 public:
-    Network(int concurrency, size_t capacity, Policy policy):
-        capacity_(capacity), concurrency_(concurrency), policy_(std::move(policy)) {
+    Network(int concurrency, size_t capacity, Policy policy): capacity_(capacity), policy_(std::move(policy)) {
         if (concurrency < 1)
             throw std::invalid_argument("expected positive network concurrency");
         static const auto init = curl_global_init(CURL_GLOBAL_DEFAULT);
         if (init != CURLE_OK)
             throw Failure("curl initialization failed");
-        connections_ = std::make_unique<CurlConnectionPool>(concurrency);
+        int shared = concurrency;
+        for (const auto& [host, slots] : policy_.domain_limits) {
+            if (host.empty() || slots < 1 || slots >= shared)
+                throw std::invalid_argument("domain limits must be positive and leave at least one shared slot");
+            shared -= slots;
+        }
+        lanes_.try_emplace("", shared, !policy_.domain_limits.empty());
+        for (const auto& [host, slots] : policy_.domain_limits)
+            lanes_.try_emplace(host, slots, true);
         try {
             deadline_thread_ = std::thread([this] { expire_queued(); });
-            dispatcher_      = std::thread([this] {
-                while (auto job = take_ready(false))
-                    start_direct(job);
-            });
-            // These workers only handle proxy DNS and segmented responses.
-            for (int i = 0; i < std::min(concurrency, 8); ++i)
-                workers_.emplace_back([this] { work(); });
+            for (auto& item : lanes_) {
+                auto& lane = item.second;
+                workers_.emplace_back([this, &lane] {
+                    while (auto job = take_ready(lane, false))
+                        start_direct(job);
+                });
+                // Only proxy DNS and segmented responses need blocking workers.
+                for (int i = 0; i < std::min(lane.slots, 8); ++i)
+                    workers_.emplace_back([this, &lane] { work(lane); });
+            }
         } catch (...) {
             close();
             throw;
@@ -884,20 +918,23 @@ public:
         if (req.attempts < 1 || req.attempts > 3 || req.connect_ms <= 0 || req.idle_ms <= 0
             || (req.media ? req.method != "GET" : (req.method != "GET" && req.method != "POST" && req.method != "PUT")))
             throw std::invalid_argument("invalid network request options");
-        auto job      = std::make_shared<Job>();
+        auto job              = std::make_shared<Job>();
         job->queue_signal     = queue_signal_;
         job->deadline         = job->submitted + std::chrono::milliseconds(req.budget_ms);
         job->observe          = req.observe;
-        job->req      = std::move(req);
+        job->req              = std::move(req);
         const auto& request   = job->req;
         const bool  shareable = request.media && !request.cache_key.empty();
-        if (shareable) {
+        std::string host;
+        if (shareable || lanes_.size() > 1) {
             try {
-                endpoint(rewrite(request.url, policy_), policy_, true);
+                host =
+                    endpoint(request.media ? rewrite(request.url, policy_) : request.url, policy_, request.media).host;
             } catch (const Failure& error) {
                 job->error = error.what();
             }
         }
+        job->lane = &lane_for(lanes_, host);
         std::lock_guard<std::mutex> lock(mu_);
         if (closed_)
             throw Failure("network is closed");
@@ -909,9 +946,9 @@ public:
                 return job;
             }
         }
-        if (queue_.size() + blocking_queue_.size() + follower_count_ >= 4096) {
+        if (queued_deadlines_.size() + follower_count_ >= 4096) {
             discard_cancelled();
-            if (queue_.size() + blocking_queue_.size() + follower_count_ >= 4096)
+            if (queued_deadlines_.size() + follower_count_ >= 4096)
                 throw Failure("network queue full");
         }
         if (shareable) {
@@ -957,40 +994,42 @@ public:
             if (closed_)
                 return;
             closed_ = true;
-            for (const auto& entry : queue_)
-                cancel_group(*entry.second);
-            for (const auto& entry : blocking_queue_)
-                cancel_group(*entry.second);
+            for (const auto& entry : queued_deadlines_)
+                cancel_group(*entry.second->second);
             for (const auto& job : running_)
                 cancel_group(*job);
         }
-        cv_.notify_all();
-        blocking_cv_.notify_all();
+        for (auto& [host, lane] : lanes_) {
+            lane.direct_cv.notify_all();
+            lane.blocking_cv.notify_all();
+        }
         queue_signal_->notify();
         if (deadline_thread_.joinable())
             deadline_thread_.join();
-        connections_->stop();
-        if (dispatcher_.joinable())
-            dispatcher_.join();
+        for (auto& [host, lane] : lanes_)
+            lane.connections->stop();
         for (auto& worker : workers_)
             if (worker.joinable())
                 worker.join();
-        connections_.reset();
+        for (auto& [host, lane] : lanes_)
+            lane.connections.reset();
         done_cv_.notify_all();
     }
 
 private:
     using Entry = std::pair<std::string, Bytes>;
     // Fresh requests and retries compete by the time they became eligible.
-    using Pending = std::multimap<Clock::time_point, std::shared_ptr<Job>>;
     static bool blocking(const Job& job) {
         return !job.req.proxy.empty() || job.ranges.has_value();
     }
+    static Pending& queue_for(const Job& job) {
+        return blocking(job) ? job.lane->blocking : job.lane->direct;
+    }
     bool drained() const {
-        return closed_ && active_ == 0 && queue_.empty() && blocking_queue_.empty();
+        return closed_ && running_.empty() && queued_deadlines_.empty();
     }
     Pending::iterator queue_job(const std::shared_ptr<Job>& job) {
-        auto&      queue            = blocking(*job) ? blocking_queue_ : queue_;
+        auto&      queue            = queue_for(*job);
         const auto entry            = queue.emplace(job->queued_since, job);
         const bool earlier_deadline = queued_deadlines_.empty() || job->deadline < queued_deadlines_.begin()->first;
         try {
@@ -1001,14 +1040,15 @@ private:
         }
         if (earlier_deadline)
             queue_signal_->notify();
-        (blocking(*job) ? blocking_cv_ : cv_).notify_one();
+        (blocking(*job) ? job->lane->blocking_cv : job->lane->direct_cv).notify_one();
         return entry;
     }
     void remove_queued(Pending::iterator entry) {
         const auto [begin, end] = queued_deadlines_.equal_range(entry->second->deadline);
-        const auto expiry       = std::find_if(begin, end, [&](const auto& pair) { return pair.second == entry; });
+        const auto expiry =
+            std::find_if(begin, end, [&](const auto& pair) { return pair.second->second == entry->second; });
         queued_deadlines_.erase(expiry);
-        auto& queue = blocking(*entry->second) ? blocking_queue_ : queue_;
+        auto& queue = queue_for(*entry->second);
         queue.erase(entry);
     }
     void enqueue(const std::shared_ptr<Job>& job) {
@@ -1079,8 +1119,9 @@ private:
         }
     }
     bool read_ranges(Job& job, const RangeMetadata& meta, const std::string& proxy) {
+        auto&                                  lane   = lane_for(lanes_, endpoint(meta.url, policy_, true).host);
         const size_t                           total  = meta.length;
-        const size_t                           window = std::min<size_t>(4, concurrency_);
+        const size_t                           window = std::min(4, lane.slots);
         std::atomic_bool                       stop{false};
         std::deque<std::unique_ptr<RangePart>> pending;
         std::string                            body;
@@ -1104,11 +1145,12 @@ private:
                         part.curl.get(), part.transfer, part.headers, policy_, meta.url, proxy, meta.strip_headers);
                     auto done       = std::make_shared<std::promise<CURLcode>>();
                     auto completion = done->get_future();
-                    connections_->submit(part.curl.get(), part.transfer, [&part, &meta, &stop, done](CURLcode code) {
-                        if (!valid_range(part.transfer, code, meta.etag))
-                            stop = true;
-                        done->set_value(code);
-                    });
+                    lane.connections->submit(
+                        part.curl.get(), part.transfer, [&part, &meta, &stop, done](CURLcode code) {
+                            if (!valid_range(part.transfer, code, meta.etag))
+                                stop = true;
+                            done->set_value(code);
+                        });
                     part.done = std::move(completion);
                     next += length;
                 }
@@ -1143,7 +1185,7 @@ private:
     }
     void download(CURL* curl, Job& job, const std::string& proxy) {
         if (!job.ranges)
-            exchange(*connections_, curl, job, policy_, proxy, eligible_range_chunk(job, proxy));
+            exchange(lanes_, curl, job, policy_, proxy, eligible_range_chunk(job, proxy));
         if (job.ranges) {
             const auto meta = std::move(*job.ranges);
             job.ranges.reset();
@@ -1152,7 +1194,7 @@ private:
             if (job.observe)
                 job.phases_us[RANGE_DOWNLOAD] += elapsed_us(started);
             if (!read)
-                exchange(*connections_, curl, job, policy_, proxy);
+                exchange(lanes_, curl, job, policy_, proxy);
         }
     }
 
@@ -1279,16 +1321,14 @@ private:
     }
     void discard_cancelled() {
         auto now = Clock::now();
-        for (auto* queue : {&queue_, &blocking_queue_}) {
-            for (auto it = queue->begin(); it != queue->end();) {
-                auto entry = it++;
-                auto job   = entry->second;
-                if (job->stop_transfer()) {
-                    remove_queued(entry);
-                    account_queue(*job, now);
-                    job->error = "cancelled";
-                    complete(job, now);
-                }
+        for (auto it = queued_deadlines_.begin(); it != queued_deadlines_.end();) {
+            auto entry = (it++)->second;
+            auto job   = entry->second;
+            if (job->stop_transfer()) {
+                remove_queued(entry);
+                account_queue(*job, now);
+                job->error = "cancelled";
+                complete(job, now);
             }
         }
         for (auto& flight : flights_) {
@@ -1330,7 +1370,7 @@ private:
                     auto entry = first->second;
                     auto job   = entry->second;
                     queued_deadlines_.erase(first);
-                    auto& queue = blocking(*job) ? blocking_queue_ : queue_;
+                    auto& queue = queue_for(*job);
                     queue.erase(entry);
                     account_queue(*job, now);
                     job->error = job->stop_transfer() ? "cancelled" : "timeout";
@@ -1345,9 +1385,9 @@ private:
                 signal.cv.wait_until(lock, next, changed);
         }
     }
-    std::shared_ptr<Job> take_ready(bool blocking_worker) {
-        auto&                        queue = blocking_worker ? blocking_queue_ : queue_;
-        auto&                        cv    = blocking_worker ? blocking_cv_ : cv_;
+    std::shared_ptr<Job> take_ready(DownloadLane& lane, bool blocking_worker) {
+        auto&                        queue = blocking_worker ? lane.blocking : lane.direct;
+        auto&                        cv    = blocking_worker ? lane.blocking_cv : lane.direct_cv;
         std::unique_lock<std::mutex> lock(mu_);
         for (;;) {
             if (queue.empty()) {
@@ -1356,7 +1396,7 @@ private:
                 cv.wait(lock);
                 continue;
             }
-            if (!closed_ && active_ >= concurrency_) {
+            if (!closed_ && lane.active >= lane.slots) {
                 cv.wait(lock);
                 continue;
             }
@@ -1371,16 +1411,16 @@ private:
             remove_queued(entry);
             account_queue(*job, now);
             running_.insert(job);
-            ++active_;
+            ++lane.active;
             return job;
         }
     }
     void finish_attempt(const std::shared_ptr<Job>& job, bool retry) {
         std::lock_guard<std::mutex> lock(mu_);
         running_.erase(job);
-        --active_;
-        cv_.notify_one();
-        blocking_cv_.notify_one();
+        --job->lane->active;
+        job->lane->direct_cv.notify_one();
+        job->lane->blocking_cv.notify_one();
         const auto now = Clock::now();
         if (retry && !job->stop_transfer()) {
             if (now >= job->deadline)
@@ -1416,8 +1456,10 @@ private:
             state->headers.emplace();
             configure_transfer(
                 state->curl.get(), *state->transfer, *state->headers, policy_, state->url, "", state->strip);
-            connections_->submit(
-                state->curl.get(), *state->transfer, [this, state](CURLcode code) { direct_completed(state, code); });
+            lane_for(lanes_, dest.host)
+                .connections->submit(state->curl.get(), *state->transfer, [this, state](CURLcode code) {
+                    direct_completed(state, code);
+                });
         } catch (const std::exception& error) {
             direct_error(state->job, error.what());
         }
@@ -1444,8 +1486,8 @@ private:
                 job.queued_since = Clock::now();
                 queue_job(state->job);
                 running_.erase(state->job);
-                --active_;
-                cv_.notify_one();
+                --job.lane->active;
+                job.lane->direct_cv.notify_one();
                 return;
             }
         } catch (const std::exception& error) {
@@ -1480,9 +1522,9 @@ private:
             direct_error(job, error.what());
         }
     }
-    void work() {
+    void work(DownloadLane& lane) {
         std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
-        while (auto job = take_ready(true)) {
+        while (auto job = take_ready(lane, true)) {
             bool retry = false;
             try {
                 if (!curl)
@@ -1494,20 +1536,18 @@ private:
             finish_attempt(job, retry);
         }
     }
-    size_t capacity_, concurrency_, active_ = 0, follower_count_ = 0;
+    size_t                                                      capacity_, follower_count_ = 0;
     Policy                                                      policy_;
     std::unordered_multimap<std::string, std::shared_ptr<Job>>  flights_;
     bool                                                        closed_ = false;
     std::mutex                                                  mu_;
-    std::condition_variable                                     cv_, blocking_cv_, done_cv_;
+    std::condition_variable                                     done_cv_;
     std::shared_ptr<QueueSignal>                                queue_signal_ = std::make_shared<QueueSignal>();
-    Pending                                                     queue_, blocking_queue_;
     std::multimap<Clock::time_point, Pending::iterator>         queued_deadlines_;
     std::thread                                                 deadline_thread_;
-    std::thread                                                 dispatcher_;
     std::deque<std::shared_ptr<Job>>                            done_;
     std::unordered_set<std::shared_ptr<Job>>                    running_;
-    std::unique_ptr<CurlConnectionPool>                         connections_;
+    DownloadLanes                                               lanes_;
     std::vector<std::thread>                                    workers_;
     std::list<Entry>                                            lru_;
     std::unordered_map<std::string, std::list<Entry>::iterator> entries_;
@@ -1519,6 +1559,7 @@ PYBIND11_MODULE(_media_network, m) {
         .def(py::init<>())
         .def("set_networks", &Policy::set_networks)
         .def_readwrite("denied", &Policy::denied)
+        .def_readwrite("domain_limits", &Policy::domain_limits)
         .def_readwrite("group_hosts", &Policy::group_hosts)
         .def_readwrite("regions", &Policy::regions)
         .def_readwrite("region_list", &Policy::region_list)
@@ -1559,8 +1600,8 @@ PYBIND11_MODULE(_media_network, m) {
         if (!j.completed.load())
             throw std::logic_error("transfer still in progress");
         auto   delivery_started = j.observe ? Clock::now() : Clock::time_point{};
-        size_t size   = j.body && j.error.empty() ? j.body->size() : 0;
-        auto*  buffer = PyBytes_FromStringAndSize(nullptr, size);
+        size_t size             = j.body && j.error.empty() ? j.body->size() : 0;
+        auto*  buffer           = PyBytes_FromStringAndSize(nullptr, size);
         if (!buffer)
             throw py::error_already_set();
         auto bytes = py::reinterpret_steal<py::bytes>(buffer);

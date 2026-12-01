@@ -5,6 +5,7 @@ import time
 import unittest
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import requests
 from urllib3.exceptions import DecodeError
@@ -427,6 +428,76 @@ class MediaNetworkTest(unittest.TestCase):
         self.assertEqual(len(peers), 2)
         self.assertEqual(peers[0], peers[1])
 
+    def test_domain_limits_isolate_queues_and_reuse_connections(self):
+        # A single loopback proxy serves three hostnames; no external DNS or traffic.
+        peers = {}
+        started, release, redirected = (threading.Event() for _ in range(3))
+
+        class Proxy(Handler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                peers[path] = self.client_address
+                if path == "/busy":
+                    started.set()
+                    release.wait(5)
+                if path == "/redirect":
+                    self.reply(302, b"", "http://a.example/final")
+                    redirected.set()
+                else:
+                    self.reply(200, b"ok")
+
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+        self.addCleanup(proxy.server_close)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.addCleanup(proxy.shutdown)
+        policy = native.Policy()
+        policy.domain_limits = {"a.example": 1, "b.example": 1}
+        net = native.Network(3, 0, policy)
+        self.addCleanup(net.close)
+        self.addCleanup(release.set)
+
+        def submit(host, path):
+            req = native.Request()
+            req.url = f"http://{host}{path}"
+            req.proxy = f"http://127.0.0.1:{proxy.server_port}"
+            return net.submit(req)
+
+        busy = submit("a.example", "/busy")
+        self.assertTrue(started.wait(2))
+        queued = [submit("a.example", f"/queued{i}") for i in range(4)]
+        cancelled = submit("a.example", "/cancelled")
+        cancelled.cancel()
+        self.assertIs(net.next(), cancelled)
+        self.assertEqual(cancelled.result()[1], "cancelled")
+        for host in ("b.example", "other.example"):
+            job = submit(host, "/" + host)
+            self.assertIs(net.next(), job)
+            self.assertEqual(job.result()[:3], (200, "", b"ok"))
+        redirect = submit("b.example", "/redirect")
+        self.assertTrue(redirected.wait(2))
+        self.assertFalse(any(path.startswith("/queued") for path in peers))
+        release.set()
+        jobs = [busy, *queued, redirect]
+        self.assertCountEqual([net.next() for _ in jobs], jobs)
+        self.assertNotIn("/cancelled", peers)
+        for job in [busy, *queued, redirect]:
+            self.assertEqual(job.result()[:3], (200, "", b"ok"))
+        # The cross-host redirect also borrows A's original TCP connection.
+        for path in ["/final", *(f"/queued{i}" for i in range(4))]:
+            self.assertEqual(peers[path], peers["/busy"])
+        self.assertEqual(
+            len({peers["/busy"], peers["/b.example"], peers["/other.example"]}), 3
+        )
+
+    def test_domain_limits_leave_room_for_shared_pool(self):
+        policy = native.Policy()
+        for limits in ({"a": 0}, {"a": 1, "b": 1}, {"a": 3}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                policy.domain_limits = limits
+                native.Network(2, 0, policy)
+
     def test_close_cancels_active_transfers_and_drains_queue(self):
         jobs = []
         for path in ("/slow", "/hold", "/queued"):
@@ -743,7 +814,9 @@ class RangeDownloadTest(unittest.TestCase):
             self.assertEqual(result[:3], (200, "", self.body))
             self.assertTrue(self.occupied.is_set())
             self.assertLess(time.monotonic() - started, 1.5)
-            self.assertEqual(self.visits.count(("GET", "/reject-second-range", None)), 2)
+            self.assertEqual(
+                self.visits.count(("GET", "/reject-second-range", None)), 2
+            )
         finally:
             self.release.set()
 
@@ -754,6 +827,28 @@ class RangeDownloadTest(unittest.TestCase):
         busy = net.submit(req)
         try:
             self.assertTrue(self.occupied.wait(3))
+            self.assertEqual(self.fetch(net, "/queued", budget_ms=100)[1], "timeout")
+            self.assertFalse(any(path == "/queued" for _, path, _ in self.visits))
+        finally:
+            self.release.set()
+        self.assertIs(net.next(), busy)
+        self.assertEqual(busy.result()[:3], (200, "", self.body))
+
+    def test_range_fragments_use_the_destination_pool(self):
+        policy = native.Policy()
+        policy.range_chunk_bytes = 4
+        policy.domain_limits = {"127.0.0.1": 2}
+        net = native.Network(3, 0, policy)
+        self.addCleanup(net.close)
+        req = native.Request()
+        req.url = self.base + "/hold-ranges"
+        busy = net.submit(req)
+        try:
+            self.assertTrue(self.occupied.wait(3))  # Two A fragments in flight.
+            shared_url = f"http://localhost:{self.origin.server_port}/ignore"
+            self.assertEqual(
+                self.fetch(net, "/ignore", url=shared_url)[:3], (200, "", self.body)
+            )
             self.assertEqual(self.fetch(net, "/queued", budget_ms=100)[1], "timeout")
             self.assertFalse(any(path == "/queued" for _, path, _ in self.visits))
         finally:

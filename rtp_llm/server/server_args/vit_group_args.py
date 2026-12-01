@@ -2,6 +2,7 @@ import argparse
 import json
 import logging
 import os
+import re
 
 from rtp_llm.config.oss_download import (
     OSS_INTERNAL_REGION_ALLOWLIST_ENV,
@@ -134,6 +135,51 @@ _EMBEDDING_CACHE_FIELDS = {
 }
 
 
+def _unique_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate key: {key}")
+        result[key] = value
+    return result
+
+
+def parse_download_concurrency(value):
+    """Accept the legacy worker count or {"total": N, "domains": {host: slots}}."""
+    if not value.lstrip().startswith("{"):
+        return _non_negative_int(value)
+
+    try:
+        config = json.loads(value, object_pairs_hook=_unique_json_keys)
+        if "total" not in config or config.keys() - {"total", "domains"}:
+            raise ValueError("expected total and optional domains")
+        total = config["total"]
+        domains = config.get("domains", {})
+        if type(total) is not int or not 0 <= total < 2**31:
+            raise ValueError("total must be a nonnegative 32-bit integer")
+        if not isinstance(domains, dict):
+            raise ValueError("domains must map exact hostnames to slot counts")
+
+        limits = {}
+        for name, slots in domains.items():
+            host = name.lower().removesuffix(".")
+            if len(host) > 253 or not all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            ):
+                raise ValueError(f"expected an exact hostname, got {name!r}")
+            if host in limits or type(slots) is not int or not 0 < slots < 2**31:
+                raise ValueError(
+                    f"expected a unique host and a positive slot count for {name!r}"
+                )
+            limits[host] = slots
+        if total and sum(limits.values()) >= total:
+            raise ValueError("domain limits must leave at least one shared slot")
+        return {"total": total, "domains": limits}
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def parse_download_range_config(value):
     config = json.loads(value)
     if not isinstance(config, dict) or config.keys() - {"enable", "chunk_size_bytes"}:
@@ -152,16 +198,8 @@ def parse_download_range_config(value):
 def parse_embedding_cache_config(value):
     """Validate before binding; reject typos and bool-as-int silently disabling caches."""
 
-    def unique_object(pairs):
-        result = {}
-        for key, item in pairs:
-            if key in result:
-                raise ValueError(f"duplicate key: {key}")
-            result[key] = item
-        return result
-
     try:
-        config = json.loads(value, object_pairs_hook=unique_object)
+        config = json.loads(value, object_pairs_hook=_unique_json_keys)
         if not isinstance(config, dict):
             raise ValueError("expected an object with local/remote sections")
         fields = {}
@@ -182,7 +220,9 @@ def parse_embedding_cache_config(value):
                     "on_encode",
                     "on_evict",
                 ):
-                    raise ValueError("remote.write_policy must be on_encode or on_evict")
+                    raise ValueError(
+                        "remote.write_policy must be on_encode or on_evict"
+                    )
                 fields[field] = item
         return fields
     except (ValueError, TypeError) as error:
@@ -642,14 +682,14 @@ def init_vit_group_args(parser, vit_config):
     vit_group.add_argument(
         "--vit_source_download_concurrency",
         env_name="VIT_SOURCE_DOWNLOAD_CONCURRENCY",
-        bind_to=(vit_config, "vit_source_download_concurrency"),
-        type=int,
+        bind_to=(vit_config, "source_download_pool"),
+        type=parse_download_concurrency,
         default=0,
         help=(
-            "Source download concurrency per ViT engine. On the native network path this also "
-            "sizes the shared connection cache without creating one thread per download; "
-            "0 uses the preprocessing worker count. "
-            "On the Python path 0 shares the default I/O pool."
+            "Per-engine download concurrency, e.g. 200 or "
+            '{"total":200,"domains":{"a.example.com":80,"b.example.com":40}}. '
+            "Native downloads reserve slots per exact host after OSS rewrite and share the rest. "
+            "0 uses the preprocessing worker count on the native path and the default I/O pool on the Python path."
         ),
     )
 

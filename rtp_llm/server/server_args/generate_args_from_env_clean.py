@@ -6,6 +6,7 @@
 
 import argparse
 import datetime
+import json
 import os
 from ast import arg
 from typing import Any, List, Tuple
@@ -13,6 +14,7 @@ from typing import Any, List, Tuple
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.server.server_args.server_args import EnvArgumentParser
 from rtp_llm.server.server_args.util import str2bool
+from rtp_llm.server.server_args.vit_group_args import parse_download_concurrency
 
 
 def get_all_arguments_from_parser(
@@ -135,6 +137,10 @@ def generate_args_list(only_env_vars: bool = False) -> List[str]:
 
         # 检查环境变量是否存在
         env_var_exists = os.getenv(env_name) is not None
+        if env_var_exists and arg_type is parse_download_concurrency:
+            value = parse_download_concurrency(os.environ[env_name])
+            args_list.extend([long_option, json.dumps(value, separators=(",", ":"))])
+            continue
         # 如果default_value为None，只要环境变量存在就读取
         if default_value is None:
             if env_var_exists:

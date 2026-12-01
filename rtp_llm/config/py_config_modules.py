@@ -392,6 +392,7 @@ class VitConfig:
         self.vit_concurrency: int = 64
         self.vit_max_queue_size: int = 64
         self.vit_source_download_concurrency: int = 0
+        self.vit_source_download_domain_limits: Dict[str, int] = {}
         self.mm_download_range_config = {
             "enable": False,
             "chunk_size_bytes": self.DEFAULT_MM_DOWNLOAD_CHUNK_BYTES,
@@ -488,6 +489,25 @@ class VitConfig:
             result["low_load_batch_size"] = self.gpu_low_load_batch_size
         return result
 
+    @property
+    def source_download_pool(self):
+        if self.vit_source_download_domain_limits:
+            return {
+                "total": self.vit_source_download_concurrency,
+                "domains": self.vit_source_download_domain_limits,
+            }
+        return self.vit_source_download_concurrency
+
+    @source_download_pool.setter
+    def source_download_pool(self, value):
+        # Both executors consume the integer total. Only the native pool uses domains.
+        if isinstance(value, dict):
+            self.vit_source_download_concurrency = value["total"]
+            self.vit_source_download_domain_limits = value["domains"]
+        else:
+            self.vit_source_download_concurrency = value
+            self.vit_source_download_domain_limits = {}
+
     def to_string(self):
         transport = self.output_transport
         control = transport.control
@@ -533,7 +553,7 @@ class VitConfig:
             f"mm_preprocess_max_workers: {self.mm_preprocess_max_workers}\n"
             f"vit_concurrency: {self.vit_concurrency}\n"
             f"vit_max_queue_size: {self.vit_max_queue_size}\n"
-            f"vit_source_download_concurrency: {self.vit_source_download_concurrency}\n"
+            f"vit_source_download_concurrency: {self.source_download_pool}\n"
             f"mm_download_range_config: {self.mm_download_range_config}\n"
             f"biencoder_preprocess: {self.biencoder_preprocess}\n"
             f"extra_input_in_mm_embedding: {self.extra_input_in_mm_embedding}\n"
