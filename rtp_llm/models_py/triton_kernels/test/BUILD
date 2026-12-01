@@ -21,3 +21,19 @@ py_test(
     }),
     visibility = ["//visibility:public"],
 )
+
+py_test(
+    name = "qwen_replay_prepare_sm120_test",
+    srcs = ["qwen_replay_prepare_sm120_test.py"],
+    deps = [
+        "//rtp_llm/models_py/triton_kernels:triton_kernels",
+        "//rtp_llm:torch",
+        "//rtp_llm:triton",
+    ],
+    exec_properties = {"gpu": "RTX_5000_PRO_CU13", "gpu_count": "1"},
+    tags = ["RTX_5000_PRO_CU13"],
+    target_compatible_with = select({
+        "@//:using_cuda13_x86": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)

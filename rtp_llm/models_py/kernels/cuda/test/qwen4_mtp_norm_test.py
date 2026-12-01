@@ -5,6 +5,7 @@ import torch
 from rtp_llm.models_py.kernels.cuda.qwen4_mtp_norm import (
     _mtp_embedding_rms_norm,
     try_mtp_embedding_rms_norm,
+    try_mtp_hidden_rms_norm,
 )
 
 
@@ -88,6 +89,24 @@ class MtpEmbeddingNormTest(unittest.TestCase):
                 atol=0,
                 equal_nan=True,
             )
+
+    def test_hidden_norm_matches_full_width_reference(self):
+        for rows in (1, 2, 4, 8, 16, 32, 64):
+            x = torch.randn(rows, 10240, device="cuda", dtype=torch.bfloat16)
+            for dtype in (torch.float32, torch.bfloat16):
+                gamma = torch.randn(10240, device="cuda", dtype=dtype) * 0.03
+                fp = x.float()
+                expected = (
+                    (fp * torch.rsqrt(fp.square().mean(-1, keepdim=True) + 1e-6))
+                    * (1 + gamma.float())
+                ).bfloat16()
+                actual = try_mtp_hidden_rms_norm(x, gamma, 1e-6)
+                self.assertIsNotNone(actual)
+                torch.testing.assert_close(
+                    actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
+                )
+        x = torch.empty(65, 10240, device="cuda", dtype=torch.bfloat16)
+        self.assertIsNone(try_mtp_hidden_rms_norm(x, gamma, 1e-6))
 
     def test_unqualified_dtype_stride_grad_and_epsilon_decline(self):
         x = torch.empty(4, 2560, device="cuda", dtype=torch.bfloat16)
