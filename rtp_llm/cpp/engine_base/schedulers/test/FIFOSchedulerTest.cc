@@ -6,6 +6,7 @@
 #include <numeric>
 #include <future>
 #include <string>
+#include <thread>
 #include "torch/all.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
@@ -1290,7 +1291,7 @@ TEST_F(FIFOSchedulerTest, PDLinearTailSwitchCombinationsFinishLongRequestsWithin
                     EXPECT_EQ(stream->seqLength(), prompt_length + 33);
                 }
             }
-            scheduler.stop();
+            EXPECT_TRUE(scheduler.stop().ok());
             for (const auto& pool : resources.cache_manager->coordinator_manager_->groupBlockPools()) {
                 EXPECT_EQ(pool->referencedBlocksNum(), 0u);
             }
@@ -7961,6 +7962,159 @@ TEST_F(FIFOSchedulerTest, testGlobalChunkBudgetValidatesFanoutReuseAndShortFinal
     ASSERT_TRUE(unaligned_stream->hasError());
     ASSERT_TRUE(unaligned_stream->isFinished());
     ASSERT_EQ(short_stream->currentBatchSize(), 8);
+}
+
+TEST_F(FIFOSchedulerTest, testChunkedPrefillCoalescesPendingCacheLoadIntoUnderfilledBatch) {
+    ChunkSchedulerTestConfig             config;
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config);
+    env.resource_context.enable_memory_cache = true;
+    ASSERT_TRUE(env.init());
+    auto& scheduler                              = env.scheduler();
+    scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::milliseconds(0);
+
+    auto first = env.makeStream(std::vector<int>(20, 1));
+    ASSERT_TRUE(scheduler.enqueue(first).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {16}));
+    first->update(makeSingleTokenUpdate(101));
+
+    auto context                                   = setupPendingCacheLoad(env.cache_manager);
+    auto loading                                   = env.makeStream(std::vector<int>(20, 2));
+    loading->generateConfig()->reuse_cache         = true;
+    loading->generateConfig()->enable_memory_cache = true;
+    ASSERT_TRUE(scheduler.enqueue(loading).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {4}));
+    ASSERT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+
+    scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::milliseconds(500);
+    auto pending = std::async(std::launch::async, [&scheduler] { return scheduler.schedule(); });
+    EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+    EXPECT_TRUE(context->settle(true));
+    auto batch = pending.get();
+
+    ASSERT_TRUE(expectPrefillBatch(batch, {first, loading}, {4, 12}));
+    EXPECT_EQ(loading->getStatus(), StreamState::RUNNING);
+    EXPECT_TRUE(scheduler.loading_cache_streams_.empty());
+    EXPECT_FALSE(loading->hasError());
+}
+
+TEST_F(FIFOSchedulerTest, testChunkedPrefillCoalesceWaitFallsBackOnTimeout) {
+    ChunkSchedulerTestConfig             config;
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config);
+    env.resource_context.enable_memory_cache = true;
+    ASSERT_TRUE(env.init());
+    auto& scheduler                              = env.scheduler();
+    scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::milliseconds(8);
+
+    auto first = env.makeStream(std::vector<int>(20, 1));
+    ASSERT_TRUE(scheduler.enqueue(first).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {16}));
+    first->update(makeSingleTokenUpdate(101));
+
+    auto context                                   = setupPendingCacheLoad(env.cache_manager);
+    auto loading                                   = env.makeStream(std::vector<int>(20, 2));
+    loading->generateConfig()->reuse_cache         = true;
+    loading->generateConfig()->enable_memory_cache = true;
+    ASSERT_TRUE(scheduler.enqueue(loading).ok());
+
+    const auto start = std::chrono::steady_clock::now();
+    auto       batch = scheduler.schedule();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+
+    ASSERT_TRUE(expectPrefillBatch(batch, {first}, {4}));
+    EXPECT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+    EXPECT_GT(loading->curBlocksNum(), 0);
+    EXPECT_GE(elapsed.count(), 6);
+    ASSERT_TRUE(context->settle(true));
+}
+
+TEST_F(FIFOSchedulerTest, testChunkedPrefillSkipsCoalesceWaitWhenBatchAlreadyFillsChunkBudget) {
+    ChunkSchedulerTestConfig             config;
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config);
+    env.resource_context.enable_memory_cache = true;
+    ASSERT_TRUE(env.init());
+    auto& scheduler                              = env.scheduler();
+    scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::milliseconds(500);
+
+    auto first = env.makeStream(std::vector<int>(36, 1));
+    ASSERT_TRUE(scheduler.enqueue(first).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {16}));
+    first->update(makeSingleTokenUpdate(101));
+
+    auto context                                   = setupPendingCacheLoad(env.cache_manager);
+    auto loading                                   = env.makeStream(std::vector<int>(20, 2));
+    loading->generateConfig()->reuse_cache         = true;
+    loading->generateConfig()->enable_memory_cache = true;
+    ASSERT_TRUE(scheduler.enqueue(loading).ok());
+
+    const auto start = std::chrono::steady_clock::now();
+    auto       batch = scheduler.schedule();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+
+    ASSERT_TRUE(expectPrefillBatch(batch, {first}, {16}));
+    EXPECT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+    EXPECT_LT(elapsed.count(), 100);
+    ASSERT_TRUE(context->settle(true));
+}
+
+TEST_F(FIFOSchedulerTest, testChunkedPrefillCoalesceWaitIsInterruptedByStop) {
+    for (const bool request_only : {false, true}) {
+        ChunkSchedulerTestConfig             config;
+        ChunkSchedulerTestEnv<FIFOScheduler> env(config);
+        env.resource_context.enable_memory_cache = true;
+        ASSERT_TRUE(env.init());
+        auto& scheduler                              = env.scheduler();
+        scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::milliseconds(0);
+        auto first                                   = env.makeStream(std::vector<int>(20, 1));
+        ASSERT_TRUE(scheduler.enqueue(first).ok());
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {16}));
+        first->update(makeSingleTokenUpdate(101));
+
+        auto context                                   = setupPendingCacheLoad(env.cache_manager);
+        auto loading                                   = env.makeStream(std::vector<int>(20, 2));
+        loading->generateConfig()->reuse_cache         = true;
+        loading->generateConfig()->enable_memory_cache = true;
+        ASSERT_TRUE(scheduler.enqueue(loading).ok());
+        ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {4}));
+        scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::seconds(5);
+        auto pending = std::async(std::launch::async, [&scheduler] { return scheduler.schedule(); });
+        EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+        if (request_only) {
+            EXPECT_TRUE(scheduler.requestStop().ok());
+        } else {
+            EXPECT_TRUE(scheduler.stop().ok());
+        }
+        EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(500)), std::future_status::ready);
+        EXPECT_TRUE(pending.get().ok());
+        context->settle(true);
+    }
+}
+
+TEST_F(FIFOSchedulerTest, testChunkedPrefillCoalesceFailedLoadFallsBackToCompute) {
+    ChunkSchedulerTestConfig             config;
+    ChunkSchedulerTestEnv<FIFOScheduler> env(config);
+    env.resource_context.enable_memory_cache = true;
+    ASSERT_TRUE(env.init());
+    auto& scheduler                              = env.scheduler();
+    scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::milliseconds(0);
+    auto first                                   = env.makeStream(std::vector<int>(20, 1));
+    ASSERT_TRUE(scheduler.enqueue(first).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {16}));
+    first->update(makeSingleTokenUpdate(101));
+    auto context                                   = setupPendingCacheLoad(env.cache_manager);
+    auto loading                                   = env.makeStream(std::vector<int>(20, 2));
+    loading->generateConfig()->reuse_cache         = true;
+    loading->generateConfig()->enable_memory_cache = true;
+    ASSERT_TRUE(scheduler.enqueue(loading).ok());
+    ASSERT_TRUE(expectPrefillBatch(scheduler.schedule(), {first}, {4}));
+    scheduler.chunked_prefill_load_wait_timeout_ = std::chrono::milliseconds(500);
+    auto pending = std::async(std::launch::async, [&scheduler] { return scheduler.schedule(); });
+    EXPECT_EQ(pending.wait_for(std::chrono::milliseconds(10)), std::future_status::timeout);
+    EXPECT_TRUE(context->settle(false));
+    ASSERT_TRUE(expectPrefillBatch(pending.get(), {first, loading}, {4, 12}));
+    EXPECT_FALSE(loading->hasError());
+    EXPECT_FALSE(first->hasError());
 }
 
 }  // namespace rtp_llm

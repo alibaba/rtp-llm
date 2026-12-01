@@ -850,6 +850,189 @@ bool FIFOScheduler::partitionChunkContinuations(bool has_waiting_prefill) {
     return restored;
 }
 
+bool FIFOScheduler::canCoalescePendingChunkLoad() const {
+    if (stop_ || active_admission_lane_ != AdmissionLane::NORMAL || !usesChunkedPrefillAdmission()
+        || running_streams_.empty() || loading_cache_streams_.empty() || force_single_prefill_) {
+        return false;
+    }
+
+    // Mirror selectPrefillPrefix without assigning grants or advancing streams.
+    int64_t budget_left   = prefill_chunk_size_;
+    size_t  valid_running = 0;
+    for (const auto& stream : running_streams_) {
+        if (!stream || stream->hasError() || stream->hasEvent(StreamEvents::GenerateDone)) {
+            continue;
+        }
+        if (!stream->chunkedPrefillEnabled() || !stream->isContextStream()) {
+            return false;
+        }
+        const int64_t rows       = stream->currentBatchSize();
+        const int64_t reuse      = stream->reuseLength();
+        const int64_t remaining  = static_cast<int64_t>(stream->seqLength()) - reuse;
+        const int64_t block_size = stream->seqSizePerBlock();
+        if (rows <= 0 || remaining <= 0 || block_size <= 0 || reuse < 0 || reuse % block_size != 0) {
+            continue;
+        }
+        const int64_t grant = computeChunkGrant(budget_left, rows, remaining, block_size);
+        if (grant <= 0 || grant < remaining) {
+            return false;
+        }
+        ++valid_running;
+        budget_left -= grant * rows;
+    }
+    if (valid_running == 0 || budget_left <= 0) {
+        return false;
+    }
+
+    ScheduleRuntime                           runtime;
+    std::unordered_set<const GenerateStream*> reserved_requests;
+    const auto                                reserve_request = [&](const GenerateStreamPtr& stream) {
+        if (stream && reservesExecution(stream)) {
+            reserved_requests.insert(stream.get());
+        }
+    };
+    const auto account_prompt = [&](const GenerateStreamPtr& stream) {
+        const auto seq_len = prefillAdmissionSeqLen(stream, true);
+        const auto rows    = static_cast<size_t>(stream->maxBatchSize());
+        runtime.admitted_prefill_token_size_with_cache += seq_len * rows;
+        runtime.admitted_prefill_max_seq_len_with_cache =
+            std::max(runtime.admitted_prefill_max_seq_len_with_cache, seq_len);
+        runtime.admitted_prefill_sequence_count += rows;
+    };
+    for (const auto& stream : running_streams_) {
+        reserve_request(stream);
+        if (stream && stream->isContextStream() && reservesExecution(stream)) {
+            account_prompt(stream);
+            ++runtime.admitted_stream_count;
+            runtime.admitted_prefill_token_size_without_cache += prefillQueryTokens(stream, true);
+        }
+    }
+    runtime.admitted_prefill_token_size_without_cache =
+        std::min(runtime.admitted_prefill_token_size_without_cache, prefill_chunk_query_limit_);
+    for (const auto& stream : loading_cache_streams_) {
+        reserve_request(stream);
+        if (stream && stream->isContextStream() && reservesExecution(stream)) {
+            account_prompt(stream);
+        }
+    }
+    for (const auto& stream : pending_decode_streams_) {
+        reserve_request(stream);
+    }
+    for (const auto& group : loading_cache_group_queue_) {
+        for (const auto& stream : group) {
+            reserve_request(stream);
+        }
+    }
+    for (const auto& group : waiting_group_queue_) {
+        for (const auto& stream : group) {
+            if (stream->hasEvent(StreamEvents::CanRun)
+                && (stream->hasEvent(StreamEvents::LoadInitiated) || stream->curBlocksNum() > 0)) {
+                reserve_request(stream);
+            }
+        }
+    }
+    for (const auto& stream : waiting_streams_) {
+        if (stream && reservesExecution(stream) && isLoadedChunkContext(stream) && stream->curBlocksNum() > 0) {
+            reserve_request(stream);
+            account_prompt(stream);
+        }
+    }
+    if (reserved_requests.size() > max_generate_batch_size_
+        || (max_batch_tokens_without_cache_ > 0
+            && runtime.admitted_prefill_token_size_without_cache >= max_batch_tokens_without_cache_)) {
+        return false;
+    }
+
+    for (const auto& stream : loading_cache_streams_) {
+        if (!stream || stream->hasError() || !reservesExecution(stream) || !stream->chunkedPrefillEnabled()
+            || !stream->isContextStream() || isPrefillOnly(running_streams_.front()) != isPrefillOnly(stream)) {
+            continue;
+        }
+        // Its prompt KV and request slot are already reserved, just as they are
+        // when admitWaitingStreams restores a completed cache load.
+        if (fitsPrefillTokenLimits(runtime, stream, true, /*already_accounted=*/true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void FIFOScheduler::waitForPendingChunkLoad(unique_lock<mutex>& lock, bool group_barrier, bool& admitted_from_waiting) {
+    if (chunked_prefill_load_wait_timeout_ <= std::chrono::milliseconds::zero() || !usesChunkedPrefillAdmission()
+        || running_streams_.empty() || !running_streams_.front()->isContextStream() || loading_cache_streams_.empty()) {
+        return;
+    }
+    running_streams_.sort(earlierEnqueueTime);
+    if (!canCoalescePendingChunkLoad()) {
+        return;
+    }
+
+    RTP_LLM_PROFILE_SCOPE("scheduler.fifo.wait_pending_chunk_load");
+    const auto deadline = std::chrono::steady_clock::now() + chunked_prefill_load_wait_timeout_;
+    while (!stop_ && std::chrono::steady_clock::now() < deadline) {
+        if (!schedule_trigger_) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                break;
+            }
+            const auto wait_slice =
+                std::min<std::chrono::nanoseconds>(chunked_prefill_load_poll_interval_, deadline - now);
+            cond_.wait_for(lock, wait_slice, [this] { return stop_.load() || schedule_trigger_; });
+            if (stop_) {
+                break;
+            }
+        }
+
+        const bool triggered = schedule_trigger_;
+        schedule_trigger_    = false;
+
+        group_barrier = group_barrier || loadingGroupReady() || !waiting_group_queue_.empty();
+        if (group_barrier) {
+            prefer_group_next_ = true;
+        }
+
+        const size_t moved_loads = evaluateAndUpdateStreams(loading_cache_streams_);
+        refreshAndReapTerminalStreams(pending_decode_streams_);
+        const bool has_requeued =
+            moved_loads > 0 && std::any_of(waiting_streams_.begin(), waiting_streams_.end(), [](const auto& stream) {
+                return stream && !stream->hasError() && isLoadedChunkContext(stream);
+            });
+        partitionChunkContinuations(/*has_waiting_prefill=*/has_requeued || !loading_cache_streams_.empty());
+
+        if (moved_loads > 0 || (triggered && !group_barrier && !waiting_streams_.empty())) {
+            const size_t  waiting_before   = waiting_streams_.size();
+            const int64_t saved_batch_size = last_admitted_context_batch_size_;
+            const int64_t saved_token_size = last_admitted_context_token_size_;
+            admitWaitingStreams(waiting_streams_, new_streams_, /*prepared_only=*/group_barrier);
+            last_admitted_context_batch_size_ += saved_batch_size;
+            last_admitted_context_token_size_ += saved_token_size;
+            if (waiting_streams_.size() < waiting_before) {
+                admitted_from_waiting = true;
+            }
+            if (!new_streams_.empty()) {
+                running_streams_.insert(running_streams_.end(), new_streams_.begin(), new_streams_.end());
+                new_streams_.clear();
+            }
+            if (has_requeued) {
+                partitionChunkContinuations();
+            }
+        }
+
+        if (!running_streams_.empty() && running_streams_.front()->isContextStream()) {
+            running_streams_.sort(earlierEnqueueTime);
+        }
+        if (!canCoalescePendingChunkLoad()) {
+            break;
+        }
+    }
+
+    if (running_streams_.empty() || !running_streams_.front()->isContextStream()) {
+        if (partitionChunkContinuations()) {
+            evaluateAndUpdateStreams(running_streams_);
+        }
+    }
+}
+
 absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
     unique_lock<mutex> lock(lock_);
     const bool         pending_handoff = usesChunkedPrefillAdmission() && !pending_decode_streams_.empty();
@@ -994,10 +1177,14 @@ absl::StatusOr<ScheduleOutput> FIFOScheduler::schedule() {
     }
     running_streams_.insert(running_streams_.end(), new_streams_.begin(), new_streams_.end());
     new_streams_.clear();
+    bool admitted_from_waiting = waiting_streams_.size() < waiting_size_before_admission;
+    if (active_admission_lane_ == AdmissionLane::NORMAL) {
+        waitForPendingChunkLoad(lock, loadingGroupReady() || !waiting_group_queue_.empty(), admitted_from_waiting);
+    }
     updateCacheExposedWait();
 
     // If streams were scheduled, trigger next scheduling round
-    if (waiting_streams_.size() < waiting_size_before_admission) {
+    if (admitted_from_waiting) {
         schedule_trigger_ = true;
     }
 

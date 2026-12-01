@@ -1,8 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <list>
+#include <mutex>
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
@@ -122,6 +124,8 @@ private:
     void    fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector) const override;
     void    appendExtraRunningTaskList(std::vector<EngineScheduleInfo::TaskInfo>& task_list) const override;
     bool    partitionChunkContinuations(bool has_waiting_prefill = false);
+    bool    canCoalescePendingChunkLoad() const;
+    void waitForPendingChunkLoad(std::unique_lock<std::mutex>& lock, bool group_barrier, bool& admitted_from_waiting);
 
     // Explicit request groups (enqueueGroup). Each group is admitted as a whole
     // to an isolated execution boundary; a partially admitted group keeps its
@@ -135,6 +139,11 @@ private:
     const size_t max_batch_tokens_without_cache_ = 0;
     const size_t prefill_cp_size_                = 1;
     const size_t prefill_chunk_query_limit_;
+
+    // Bounded coalesce window when running chunked prefill is under-filled and
+    // compatible cache loads are already in flight.
+    std::chrono::milliseconds chunked_prefill_load_wait_timeout_{20};
+    std::chrono::milliseconds chunked_prefill_load_poll_interval_{1};
 
     // Consumed (exchanged to 0) from the const fillExtraMetrics() reporting hook.
     mutable std::atomic<int64_t> pending_group_fallback_count_ = 0;
