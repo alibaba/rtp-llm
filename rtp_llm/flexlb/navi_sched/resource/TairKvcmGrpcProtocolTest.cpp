@@ -224,4 +224,62 @@ TEST_F(TairKvcmGrpcProtocolTest, queryAuditFormattingCostForTypicalAndMaximumQue
     }
 }
 
+TEST_F(TairKvcmGrpcProtocolTest, residentAuditPreservesFullTailAndUnsignedHashes)
+{
+    const NaviSchedBlockHashes keys{0, 11, 22, std::numeric_limits<uint64_t>::max()};
+    autil::legacy::json::JsonMap chunk;
+    autil::legacy::FastFromJsonString(chunk, formatTairKvcmResidentAuditChunk(keys, {0, 1, 2, 3}, true, 0));
+    EXPECT_TRUE(autil::legacy::AnyCast<bool>(chunk.at("state_valid")));
+    EXPECT_EQ("0123", autil::legacy::AnyCast<std::string>(chunk.at("ready_bits")));
+    const auto &hashes = autil::legacy::AnyCast<autil::legacy::json::JsonArray>(chunk.at("block_hashes"));
+    ASSERT_EQ(4u, hashes.size());
+    EXPECT_EQ(std::numeric_limits<uint64_t>::max(), autil::legacy::AnyNumberCast<uint64_t>(hashes.back()));
+}
+
+TEST_F(TairKvcmGrpcProtocolTest, residentAuditUnknownIsNeverTreatedAsAbsent)
+{
+    const NaviSchedBlockHashes keys{11, 22};
+    for (const auto &states : {std::vector<uint8_t>{}, std::vector<uint8_t>{1}, std::vector<uint8_t>{0, 4}}) {
+        autil::legacy::json::JsonMap chunk;
+        autil::legacy::FastFromJsonString(chunk, formatTairKvcmResidentAuditChunk(keys, states, true, 0));
+        EXPECT_FALSE(autil::legacy::AnyCast<bool>(chunk.at("state_valid")));
+        EXPECT_EQ("??", autil::legacy::AnyCast<std::string>(chunk.at("ready_bits")));
+    }
+    autil::legacy::json::JsonMap chunk;
+    autil::legacy::FastFromJsonString(chunk, formatTairKvcmResidentAuditChunk(keys, {1, 3}, false, 0));
+    EXPECT_FALSE(autil::legacy::AnyCast<bool>(chunk.at("state_valid")));
+    EXPECT_EQ("??", autil::legacy::AnyCast<std::string>(chunk.at("ready_bits")));
+}
+
+TEST_F(TairKvcmGrpcProtocolTest, residentAuditChunksHaveExactBoundaries)
+{
+    NaviSchedBlockHashes keys(65, 11); std::vector<uint8_t> states(65, 1); states.back() = 3;
+    autil::legacy::json::JsonMap first, last;
+    autil::legacy::FastFromJsonString(first, formatTairKvcmResidentAuditChunk(keys, states, true, 0));
+    autil::legacy::FastFromJsonString(last, formatTairKvcmResidentAuditChunk(keys, states, true, 64));
+    EXPECT_EQ(std::string(64, '1'), autil::legacy::AnyCast<std::string>(first.at("ready_bits")));
+    EXPECT_EQ("3", autil::legacy::AnyCast<std::string>(last.at("ready_bits")));
+    EXPECT_EQ(64u, autil::legacy::AnyNumberCast<uint64_t>(last.at("logical_offset")));
+    EXPECT_TRUE(formatTairKvcmResidentAuditChunk(keys, states, true, 65).empty());
+    EXPECT_TRUE(formatTairKvcmResidentAuditChunk({}, {}, true, 0).empty());
+}
+
+TEST_F(TairKvcmGrpcProtocolTest, residentAuditFormattingCostIsMeasuredSeparately)
+{
+    for (const size_t count : {size_t(32), size_t(256), size_t(2048)}) {
+        NaviSchedBlockHashes keys(count); std::vector<uint8_t> states(count, 3);
+        for (size_t i = 0; i < count; ++i) keys[i] = uint64_t(i) * 11400714819323198485ull;
+        size_t bytes = 0;
+        const auto begin = autil::TimeUtility::monotonicTimeUs();
+        for (size_t repeat = 0; repeat < 20; ++repeat)
+            for (size_t node = 0; node < 3; ++node)
+                for (size_t offset = 0; offset < count; offset += TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK)
+                    bytes += formatTairKvcmResidentAuditChunk(keys, states, true, offset).size();
+        const auto elapsed = autil::TimeUtility::monotonicTimeUs() - begin;
+        EXPECT_GT(bytes, 0u);
+        printf("resident_audit_format logical_keys=%lu nodes=3 mean_us=%.3f mean_bytes=%lu excludes_log_io=1\n",
+               count, double(elapsed) / 20.0, bytes / 20);
+    }
+}
+
 } // namespace navi_sched

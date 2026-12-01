@@ -45,6 +45,29 @@ std::string formatTairKvcmQueryAuditChunk(const TairKvcmQueryInput &input,
     return autil::legacy::FastToJsonString(chunk);
 }
 
+std::string formatTairKvcmResidentAuditChunk(const NaviSchedBlockHashes &keys,
+    const std::vector<uint8_t> &states, bool valid, size_t offset)
+{
+    if (offset >= keys.size()) return {};
+    const auto count = std::min(TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK, keys.size() - offset);
+    const bool statesValid = valid && states.size() == keys.size() &&
+        std::all_of(states.begin(), states.end(), [](uint8_t state) { return state <= 3; });
+    autil::legacy::json::JsonArray hashes;
+    hashes.reserve(count);
+    std::string bits; bits.reserve(count);
+    for (size_t i = offset; i < offset + count; ++i) {
+        hashes.emplace_back(keys[i]);
+        bits.push_back(statesValid ? char('0' + states[i]) : '?');
+    }
+    autil::legacy::json::JsonMap chunk;
+    chunk["logical_offset"] = uint64_t(offset);
+    chunk["logical_total"] = uint64_t(keys.size());
+    chunk["state_valid"] = statesValid;
+    chunk["block_hashes"] = std::move(hashes);
+    chunk["ready_bits"] = std::move(bits);
+    return autil::legacy::FastToJsonString(chunk);
+}
+
 TairKvcmGrpcMessagePtr makeTairKvcmGrpcLeaderMessage(const std::string &traceId)
 {
     auto request = std::make_shared<proto::GetClusterInfoRequest>();

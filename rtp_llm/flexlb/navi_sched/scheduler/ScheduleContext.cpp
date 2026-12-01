@@ -20,6 +20,19 @@
 
 namespace navi_sched {
 
+bool NaviSchedScheduleNode::getReadyExternalCacheKeyStates(
+    const NaviSchedBlockHashes &keys, std::vector<uint8_t> &states,
+    NaviSchedCachePolicy &policy) const
+{
+    return _node->getReadyExternalCacheKeyStates(keys, states, policy);
+}
+
+bool NaviSchedScheduleNode::isPeerCacheReadAvailable() const
+{
+    return _info->peerCacheEnabled && _peerCacheReadAvailable;
+}
+
+
 
 int64_t NaviSchedScheduleContext::getScheduleTimeUs() const { return _scheduleTimeUs; }
 

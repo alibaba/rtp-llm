@@ -53,6 +53,29 @@ void MasterTairQueryKernel::applyResults()
                     _pending->context->_scheduleId, i,
                     formatTairKvcmQueryAuditChunk(input, result, offset).c_str());
             }
+            // This is a diagnostic read of the existing Master mirror. It does not
+            // publish state, add cache queries, or alter any matching inputs.
+            NaviSchedBlockHashes keys;
+            keys.reserve(input.objects.size());
+            for (const auto &group : input.logicalGroups)
+                keys.insert(keys.end(), group.blockHashes.begin(), group.blockHashes.end());
+            std::sort(keys.begin(), keys.end());
+            keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+            for (const auto n : _pending->tairKvcmNodeIndexes[i]) {
+                const auto &node = _pending->context->getNode(n);
+                std::vector<uint8_t> states;
+                NaviSchedCachePolicy policy;
+                const bool valid = node.getReadyExternalCacheKeyStates(keys, states, policy);
+                for (size_t offset = 0; offset < keys.size();
+                     offset += TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK) {
+                    NAVI_KERNEL_LOG(INFO,
+                        "[navi-master-v6d-ready-audit] schedule_id=%lu query_index=%lu "
+                        "agent=%s peer_read_available=%d data=%s",
+                        _pending->context->_scheduleId, i, node.getAgentId().c_str(),
+                        int(node.isPeerCacheReadAvailable()),
+                        formatTairKvcmResidentAuditChunk(keys, states, valid, offset).c_str());
+                }
+            }
         }
         if (result.status != TairKvcmQueryStatus::OK) continue;
         auto blocks = std::make_shared<const NaviSchedExternalCacheReadyBlocks>(

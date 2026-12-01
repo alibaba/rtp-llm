@@ -193,6 +193,10 @@ public:
     uint64_t getAgentIdHash() const;
     const std::string &getAgentId() const;
     std::shared_ptr<const NaviSchedTairKvcmConfig> getTairKvcmConfig() const;
+    bool getReadyExternalCacheKeyStates(const NaviSchedBlockHashes &keys,
+        std::vector<uint8_t> &states, NaviSchedCachePolicy &policy) const;
+    bool isPeerCacheReadAvailable() const;
+
     int64_t getTotalBlocks() const;
     int32_t getInflightRequests() const;
     double getInflightPredictedLatencySumMs() const;

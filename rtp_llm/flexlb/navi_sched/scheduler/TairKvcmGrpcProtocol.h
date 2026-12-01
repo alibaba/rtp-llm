@@ -19,6 +19,9 @@ constexpr size_t TAIR_KVCM_AUDIT_OBJECTS_PER_CHUNK = 64;
 // Diagnostic JSON only; call after checking the scheduler audit setting.
 std::string formatTairKvcmQueryAuditChunk(const TairKvcmQueryInput &input,
                                         const TairKvcmQueryResult &result, size_t offset);
+// READY physical V6D observations only; excludes pending estimates and Tair.
+std::string formatTairKvcmResidentAuditChunk(const NaviSchedBlockHashes &keys,
+    const std::vector<uint8_t> &states, bool valid, size_t offset);
 // Immutable after publication; retries reuse the same typed request payload.
 using TairKvcmGrpcMessagePtr = std::shared_ptr<google::protobuf::Message>;
 TairKvcmGrpcMessagePtr makeTairKvcmGrpcLeaderMessage(const std::string &traceId);
