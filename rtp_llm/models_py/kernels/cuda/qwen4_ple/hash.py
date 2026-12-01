@@ -51,6 +51,51 @@ def _hash_ngram_ids(
     )
 
 
+# Flat SM120 Decode layout adapted from SGLang (09a22d6e51d8).
+@triton.jit
+def _decode_ngram_ids(
+    contexts_ptr,
+    multipliers_ptr,
+    vocab_sizes_ptr,
+    offsets_ptr,
+    output_ptr,
+    num_outputs,
+    eos_token_id,
+    NGRAM_SIZE: tl.constexpr,
+    HEADS_PER_NGRAM: tl.constexpr,
+    NGRAM_HEADS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    output_idx = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = output_idx < num_outputs
+    token_idx = output_idx // NGRAM_HEADS
+    head_idx = output_idx % NGRAM_HEADS
+    context_base = token_idx * NGRAM_SIZE
+
+    token_0 = tl.load(contexts_ptr + context_base, mask=mask, other=0)
+    token_1 = tl.load(contexts_ptr + context_base + 1, mask=mask, other=0)
+    token_2 = tl.load(contexts_ptr + context_base + 2, mask=mask, other=0)
+    multiplier_0 = tl.load(multipliers_ptr)
+    multiplier_1 = tl.load(multipliers_ptr + 1)
+    multiplier_2 = tl.load(multipliers_ptr + 2)
+
+    # Only the final position of each three-token context is materialized.
+    previous_2 = tl.where(
+        (token_0 == eos_token_id) | (token_1 == eos_token_id),
+        eos_token_id,
+        token_0,
+    )
+    mixed = (token_2 * multiplier_0) ^ (token_1 * multiplier_1)
+    mixed_3 = mixed ^ (previous_2 * multiplier_2)
+    mixed = tl.where(head_idx < HEADS_PER_NGRAM, mixed, mixed_3)
+
+    vocab_size = tl.load(vocab_sizes_ptr + head_idx, mask=mask, other=1)
+    offset = tl.load(offsets_ptr + head_idx, mask=mask, other=0)
+    remainder = mixed % vocab_size
+    remainder = tl.where(remainder < 0, remainder + vocab_size, remainder)
+    tl.store(output_ptr + output_idx, remainder + offset, mask=mask)
+
+
 def try_hashed_ngram_ids(
     history,
     seq_len,
@@ -86,6 +131,27 @@ def try_hashed_ngram_ids(
     out = torch.empty(
         (history.shape[0], seq_len, 16), device=history.device, dtype=torch.int64
     )
+    if (
+        seq_len == 1
+        and history.shape[1] == 3
+        and history.is_contiguous()
+        and history.shape[0] <= 16
+    ):
+        _decode_ngram_ids[(1,)](
+            history,
+            multipliers,
+            vocab_sizes,
+            offsets,
+            out,
+            out.numel(),
+            eos_token_id,
+            NGRAM_SIZE=3,
+            HEADS_PER_NGRAM=8,
+            NGRAM_HEADS=16,
+            BLOCK_SIZE=256,
+            num_warps=4,
+        )
+        return out
     _hash_ngram_ids[(triton.cdiv(history.shape[0] * seq_len, 64),)](
         history,
         vocab_sizes,
