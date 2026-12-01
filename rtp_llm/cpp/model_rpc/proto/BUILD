@@ -1,4 +1,4 @@
-load("//bazel:tf_proto.bzl", "cc_proto_library", "tf_proto_library_cc")
+load("//bazel:tf_proto.bzl", "tf_proto_library_cc")
 load("//bazel:py_proto.bzl", "generate_grpc_proto")
 
 exports_files(
@@ -16,19 +16,41 @@ tf_proto_library_cc(
 )
 
 genrule(
-    name = "mock_engine_proto_source",
-    srcs = ["//rtp_llm/flexlb:mock-framework/java/protocol/src/main/proto/mock_engine.proto"],
-    outs = ["mock_engine.proto"],
-    cmd = "sed 's|\"engine_rpc_service.proto\"|\"rtp_llm/cpp/model_rpc/proto/model_rpc_service.proto\"|' $< > $@",
+    name = "mock_engine_proto_codegen",
+    srcs = [
+        "model_rpc_service.proto",
+        "//rtp_llm/flexlb:mock-framework/java/protocol/src/main/proto/mock_engine.proto",
+        "@com_google_protobuf//:well_known_protos",
+    ],
+    outs = [
+        "mock_engine.proto",
+        "mock_engine.pb.cc",
+        "mock_engine.pb.h",
+        "mock_engine.grpc.pb.cc",
+        "mock_engine.grpc.pb.h",
+    ],
+    tools = ["@com_google_protobuf//:protoc", "@grpc//:grpc_cpp_plugin"],
+    cmd = """
+        set -eu
+        sed 's|"engine_rpc_service.proto"|"rtp_llm/cpp/model_rpc/proto/model_rpc_service.proto"|' \
+            $(location //rtp_llm/flexlb:mock-framework/java/protocol/src/main/proto/mock_engine.proto) > $(@D)/mock_engine.proto
+        $(location @com_google_protobuf//:protoc) \
+            -I "$(BINDIR)" -I . -I external/com_google_protobuf/src \
+            --cpp_out="$(BINDIR)" --grpc_out="$(BINDIR)" \
+            --plugin=protoc-gen-grpc=$(location @grpc//:grpc_cpp_plugin) \
+            "$(@D)/mock_engine.proto"
+    """,
 )
 
-cc_proto_library(
+cc_library(
     name = "mock_engine_cc_proto",
-    srcs = ["mock_engine.proto"],
-    protolib_deps = [":model_rpc_service_cc"],
-    deps = [":model_rpc_service_cc_proto", "@com_google_protobuf//:cc_wkt_protos"],
-    cc_libs = ["@com_google_protobuf//:protobuf"],
-    use_grpc_plugin = True,
+    srcs = ["mock_engine.pb.cc", "mock_engine.grpc.pb.cc"],
+    hdrs = ["mock_engine.pb.h", "mock_engine.grpc.pb.h"],
+    deps = [
+        ":model_rpc_service_cc_proto",
+        "@com_google_protobuf//:protobuf",
+        "@grpc//:grpc++",
+    ],
     visibility = ["//rtp_llm/cpp/model_rpc:__pkg__"],
 )
 
