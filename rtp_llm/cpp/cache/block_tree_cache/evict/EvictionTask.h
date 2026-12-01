@@ -22,6 +22,14 @@ struct EvictionTransferTask {
     std::vector<EvictionTimingMetrics>  timings;
 };
 
+struct DropEvictionMetricRecord {
+    size_t                group_set_id{0};
+    Tier                  source_tier{Tier::NONE};
+    EvictionTimingMetrics timing;
+    const char*           trigger_type{"force_drop"};
+    bool                  success{true};
+};
+
 struct EvictionDropTask {
     TransferDescriptor                  primary_desc;
     EvictionTimingMetrics               primary_timing;

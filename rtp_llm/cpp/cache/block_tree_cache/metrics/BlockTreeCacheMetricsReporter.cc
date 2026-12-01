@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <exception>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 
@@ -10,6 +12,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
+#include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
@@ -373,17 +376,95 @@ void BlockTreeCacheMetricsReporter::reportEvictionFinished(const EvictionDropTas
     if (metrics_reporter_ == nullptr) {
         return;
     }
-    reportEvictionDescriptor(task.primary_desc, task.primary_timing, group_sets, trigger_type, true);
+    std::vector<DropEvictionMetricRecord> records;
+    records.reserve(1 + task.dependent_prune_descs.size() + task.cascade_descs.size());
+    records.push_back(DropEvictionMetricRecord{
+        task.primary_desc.group_set_id, task.primary_desc.source_tier, task.primary_timing, trigger_type, true});
     for (size_t desc_index = 0; desc_index < task.dependent_prune_descs.size(); ++desc_index) {
-        reportEvictionDescriptor(task.dependent_prune_descs[desc_index],
-                                 task.dependent_prune_timings[desc_index],
-                                 group_sets,
-                                 trigger_type,
-                                 true);
+        const auto& desc = task.dependent_prune_descs[desc_index];
+        records.push_back(DropEvictionMetricRecord{
+            desc.group_set_id, desc.source_tier, task.dependent_prune_timings[desc_index], trigger_type, true});
     }
     for (size_t desc_index = 0; desc_index < task.cascade_descs.size(); ++desc_index) {
-        reportEvictionDescriptor(
-            task.cascade_descs[desc_index], task.cascade_timings[desc_index], group_sets, trigger_type, true);
+        const auto& desc = task.cascade_descs[desc_index];
+        records.push_back(DropEvictionMetricRecord{
+            desc.group_set_id, desc.source_tier, task.cascade_timings[desc_index], trigger_type, true});
+    }
+    reportEvictionDropBatch(records, group_sets);
+}
+
+void BlockTreeCacheMetricsReporter::reportEvictionDropBatch(const std::vector<DropEvictionMetricRecord>& records,
+                                                            const std::vector<GroupSetPtr>& group_sets) const {
+    if (metrics_reporter_ == nullptr || records.empty()) {
+        return;
+    }
+    struct Bucket {
+        Tier                                     source_tier{Tier::NONE};
+        CacheGroupType                           group_type{CacheGroupType::FULL};
+        const char*                              trigger_type{"force_drop"};
+        bool                                     success{true};
+        int64_t                                  count{0};
+        std::vector<std::pair<int64_t, int64_t>> block_times_ms;
+    };
+    std::vector<Bucket> buckets;
+    for (const DropEvictionMetricRecord& record : records) {
+        if (record.group_set_id >= group_sets.size()) {
+            continue;
+        }
+        const GroupSetPtr& group_set = group_sets[record.group_set_id];
+        if (group_set == nullptr || group_set->groupSetId() != record.group_set_id) {
+            continue;
+        }
+        const CacheGroupType group_type   = group_set->groupType();
+        const char*          trigger_type = record.trigger_type != nullptr ? record.trigger_type : "force_drop";
+        auto                 it           = std::find_if(buckets.begin(), buckets.end(), [&](const Bucket& bucket) {
+            return bucket.source_tier == record.source_tier && bucket.group_type == group_type
+                   && bucket.success == record.success
+                   && std::string_view(bucket.trigger_type) == std::string_view(trigger_type);
+        });
+        if (it == buckets.end()) {
+            buckets.push_back(Bucket{record.source_tier, group_type, trigger_type, record.success, 0, {}});
+            it = std::prev(buckets.end());
+        }
+        ++it->count;
+        if (record.success) {
+            it->block_times_ms.emplace_back(
+                std::max<int64_t>(0, (record.timing.selected_time_us - record.timing.tier_enter_time_us) / 1000),
+                (record.timing.selected_time_us - record.timing.last_access_time_us) / 1000);
+        }
+    }
+    for (const Bucket& bucket : buckets) {
+        if (bucket.count == 0) {
+            continue;
+        }
+        RtpLLMCacheEvictionMetricsCollector collector;
+        collector.source_tier               = tierName(bucket.source_tier);
+        collector.group_type                = metricCacheGroupTypeName(bucket.group_type);
+        collector.trigger_type              = bucket.trigger_type;
+        collector.eviction_blocks           = bucket.count;
+        collector.eviction_success          = bucket.success;
+        collector.eviction_cancelled_blocks = 0;
+        collector.block_times_ms            = bucket.block_times_ms.data();
+        collector.block_times_count         = bucket.block_times_ms.size();
+        metrics_reporter_->report<RtpLLMCacheEvictionMetrics, RtpLLMCacheEvictionMetricsCollector>(nullptr, &collector);
+    }
+}
+
+void BlockTreeCacheMetricsReporter::reportEvictionDropBatchSafe(const std::vector<DropEvictionMetricRecord>& records,
+                                                                const std::vector<GroupSetPtr>& group_sets) const noexcept {
+    if (records.empty()) {
+        return;
+    }
+    try {
+        reportEvictionDropBatch(records, group_sets);
+    } catch (const std::exception& error) {
+        try {
+            RTP_LLM_LOG_WARNING("failed to report deferred drop metrics batch: %s", error.what());
+        } catch (...) {}
+    } catch (...) {
+        try {
+            RTP_LLM_LOG_WARNING("failed to report deferred drop metrics batch with unknown exception");
+        } catch (...) {}
     }
 }
 

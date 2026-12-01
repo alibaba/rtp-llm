@@ -1807,9 +1807,11 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.decode_step(decode_stream_size=%zu)", scheduled_streams.size());
 
     const bool publication_frame = remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE;
+    const bool use_release_publication =
+        publication_frame && isTpRank0() && is_dspark_
+        && (v41_async_cache_reservation_ || is_linear_attention_model_);
     const size_t dspark_publication_unit =
-        publication_frame && isTpRank0() && is_dspark_ && v41_async_cache_reservation_ ?
-            cache_manager_->decodePublicationUnit() : 0;
+        use_release_publication ? cache_manager_->decodePublicationUnit(/*allow_linear=*/true) : 0;
     struct SubmissionFrame {
         std::vector<GenerateStreamPtr> streams;
         bool handed_off{false};
@@ -1870,7 +1872,6 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
     GptModelOutputs model_output;
     GptModelOutputs draft_prefill_model_output;
     std::optional<GptModelInputs> publication_target;
-    MtpWriterHostRows writer_host_rows;
 
     SamplerOutput                         draft_sampler_output;
     speculative::SpeculativeSamplerOutput speculative_sampler_output;
@@ -1906,9 +1907,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
         int64_t start_time_us      = autil::TimeUtility::currentTimeInMicroSeconds();
         auto    model_input_status = alignment_only ?
                                          batch_stream_processor_->gatherModelInput(stream_groups, buffer_holder_) :
-                                         batch_stream_processor_->gatherDecodeModelInput(
-                                             stream_groups, buffer_holder_,
-                                             dspark_publication_unit ? &writer_host_rows : nullptr);
+                                         batch_stream_processor_->gatherDecodeModelInput(stream_groups, buffer_holder_);
         RETURN_IF_STATUS_OR_ERROR(model_input_status);
         model_input = std::move(model_input_status.value());
         executor_collector.gather_model_input_us += autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
@@ -2446,8 +2445,7 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& schedul
                              std::move(rejection_event),
                              std::move(draft_event),
                              engram_anchor_windows,
-                             next_history,
-                             writer_host_rows);
+                             next_history);
     if (frame) frame->handed_off = dispatch_result.ok();
     if (dispatch_result.ok() && dspark_budget_finish
         && std::none_of(speculative_sampler_output.processor_errors.begin(),
@@ -3303,8 +3301,7 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
                                                std::shared_ptr<torch::Event> rejection_event,
                                                std::shared_ptr<torch::Event> draft_event,
                                                const torch::Tensor&          engram_anchor,
-                                               torch::Tensor&                engram_output,
-                                               const MtpWriterHostRows& writer_host_rows) {
+                                               torch::Tensor&                engram_output) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dispatch_output)");
     absl::Status result;
     if (useStreamAsync()) {
@@ -3320,29 +3317,18 @@ absl::Status MtpExecutor::dispatchDecodeOutput(const StreamGroups&              
                                      std::move(rejection_event),
                                      std::move(draft_event),
                                      engram_anchor,
-                                     engram_output,
-                                     writer_host_rows);
+                                     engram_output);
     } else {
         MergedOutput draft_prefill_output{std::move(draft_prefill_model_output),
                                           std::move(draft_prefill_sampler_output)};
         if (remoteCacheDecodePublicationEnabled() && role_type_ == RoleType::DECODE) {
-            std::vector<DecodeWriterTables> writer_tables;
-            if (!writer_host_rows.empty()) {
-                writer_tables.reserve(writer_host_rows.size());
-                size_t row = 0;
-                for (const auto& stream : stream_groups.allStreams()) {
-                    writer_tables.push_back(row < writer_host_rows.size() ?
-                        writer_host_rows[row].ownTables(stream.get()) : DecodeWriterTables{});
-                    ++row;
-                }
-            }
             auto publication_output = speculative_sampler_output;
             publication_output.transfer_done_event = bookkeepingReadyEvent(
                 false, speculative_sampler_output.transfer_done_event, draft_event, true);
             // The original processor's single wait covers both accept D2H and
             // the final draft writer, as in the asynchronous dispatch path.
             result = batch_stream_processor_->dispatchDecode(
-                stream_groups, publication_output, draft_prefill_output, std::move(target_logprobs), writer_tables);
+                stream_groups, publication_output, draft_prefill_output, std::move(target_logprobs));
         } else {
             result = batch_stream_processor_->dispatchDecode(
                 stream_groups, speculative_sampler_output, draft_prefill_output, std::move(target_logprobs));
@@ -3905,8 +3891,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                                               std::shared_ptr<torch::Event>                rejection_event,
                                               std::shared_ptr<torch::Event>                draft_event,
                                               const torch::Tensor&                         engram_anchor,
-                                              torch::Tensor&                               engram_output,
-                                               const MtpWriterHostRows& writer_host_rows) {
+                                              torch::Tensor&                               engram_output) {
     RTP_LLM_PROFILE_SCOPE("executor.mtp.decode_step(dispatch_output_async)");
 
     const auto& accept_len_gpu_all     = spec_decode_output.accept_len;
@@ -4100,7 +4085,6 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
     }
 
     // 4. Assign per-stream views (narrow is metadata-only, no kernel launch)
-    std::vector<DecodeWriterTables> writer_tables(writer_host_rows.size());
     int64_t probs_batch_off = 0;
     int64_t idx             = 0;
     for (auto& stream : all_streams) {
@@ -4136,16 +4120,6 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         state.allow_async_cache_reservation = v41_async_cache_reservation_ && useDeviceInput();
         state.batch_cache_snapshot_upload   = state.allow_async_cache_reservation;
         state.max_mtp_advance               = static_cast<int>(propose_step_ + 1);
-        if (idx < static_cast<int64_t>(writer_host_rows.size())) {
-            auto& tables = writer_tables[idx];
-            tables = writer_host_rows[idx].ownTables(stream.get());
-            if (next_kv_cache_block_id.defined() && !is_linear_attention_model_ && tables[0].defined()) {
-                // Dispatch advances LINEAR tables only. The existing
-                // DSpark snapshot can share the writer's immutable CPU copy.
-                state.cache_snapshot_host_buffers = {tables[0], tables[1]};
-                state.cache_snapshot_host_row_compact = true;
-            }
-        }
         stream->setMtpAsyncDeviceState(std::move(state));
 
         probs_batch_off += next_batch_size;
@@ -4218,7 +4192,6 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
                                      spec_decode_copy     = std::move(spec_decode_copy),
                                      target_logprobs_copy = std::move(target_logprobs_copy),
                                      draft_prefill_copy   = std::move(draft_prefill_copy),
-                                     writer_tables        = std::move(writer_tables),
                                      rejection_event,
                                      draft_event]() mutable {
         retirement->entered.store(true); // Before any fallible profiling or worker preparation.
@@ -4248,7 +4221,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         // Move into dispatch so the worker closure itself does not retain the
         // full target tensor after selected-row statistics have been produced.
         auto status = processor->dispatchDecode(
-            stream_groups_copy, spec_decode_copy, draft_prefill_copy, std::move(target_logprobs_copy), writer_tables);
+            stream_groups_copy, spec_decode_copy, draft_prefill_copy, std::move(target_logprobs_copy));
         // The processor's existing host wait has already proved the writer.
         // Optional DSpark output copies do not consume the native KV pages.
         retirement->writer_wait_succeeded = retirement->reuse_writer_wait && status.ok();

@@ -107,7 +107,6 @@ struct StreamSpecUpdateInfo {
     // Target-verified draft candidates for this published row, excluding the
     // anchor/bonus and before EOS/window/output clipping. -1 means unknown.
     int64_t verified_draft_tokens = -1;
-    DecodeWriterTables decode_writer_tables;
 };
 
 struct SpeculativeExecutorStreamOutput {
@@ -723,7 +722,6 @@ public:
         int  max_mtp_advance               = 0;
         // Immutable pinned sources for an asynchronously published grown table.
         std::vector<torch::Tensor> cache_snapshot_host_buffers;
-        bool cache_snapshot_host_row_compact = false;
         // The MTP executor materializes these immutable host snapshots at its
         // batch boundary, before constructing StreamGroups or reading pages.
         bool batch_cache_snapshot_upload   = false;
@@ -824,7 +822,6 @@ public:
         mtp_async_state_.next_kv_cache_kernel_block_id_gpu = torch::Tensor();
         mtp_async_state_.cache_snapshot_upload_pending     = false;
         mtp_async_state_.cache_snapshot_host_buffers.clear();
-        mtp_async_state_.cache_snapshot_host_row_compact = false;
     }
     torch::Tensor getLastHiddenStatesGpu() const {
         std::lock_guard<std::mutex> lock(*mtp_async_state_mutex_);

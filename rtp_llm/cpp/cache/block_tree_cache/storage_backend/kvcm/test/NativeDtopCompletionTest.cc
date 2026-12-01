@@ -364,7 +364,7 @@ protected:
     };
 };
 
-static void verifyReleasedDsparkStatePublication(bool all_resident_state) {
+static void verifyReleasedDsparkStatePublication() {
     autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
     autil::EnvGuard budget("RTP_LLM_REMOTE_CACHE_DECODE_PENDING_MIB", "1");
     test::withDecodePublicationStartup([&] {
@@ -415,12 +415,10 @@ static void verifyReleasedDsparkStatePublication(bool all_resident_state) {
         resource.resetBatchSize(1);
         resource.initGroups(env.cache_config.topologyPtr());
         resource.setBatchCacheKeys(0, {101, 102, 103});
-        auto ids = torch::full({static_cast<int64_t>(tags.size()), 1, 3}, NULL_BLOCK_IDX, torch::kInt32);
         std::map<std::string, unsigned char> expected_bytes;
         for (size_t group = 0; group < tags.size(); ++group) {
             resource.setBatchBlocks(0, tags[group], blocks);
             for (size_t slot = 0; slot < blocks.size(); ++slot) {
-                ids.data_ptr<int32_t>()[group * 3 + slot] = blocks[slot];
                 const unsigned char value = 0x40 + 4 * group + slot;
                 expected_bytes.emplace("pace://endpoint/" + tags[group] + "/" + std::to_string(slot), value);
                 for (int layer : env.cache_config.layerIdsForGroup(tags[group]))
@@ -434,7 +432,7 @@ static void verifyReleasedDsparkStatePublication(bool all_resident_state) {
         ASSERT_EQ(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()), cudaSuccess);
         resource.dspark_decode_publication_unit = 8;
         resource.dspark_release_computed_end = 19;
-        resource.decode_endpoint = manager->retainReleasedDSparkPages(resource, ids, ids, all_resident_state);
+        resource.decode_endpoint = manager->retainReleasedDSparkPages(resource);
         ASSERT_TRUE(resource.decode_endpoint);
         std::weak_ptr<const DecodeEndpoint> endpoint = resource.decode_endpoint;
         block_tree_cache_test::CallbackBarrier barrier;
@@ -458,7 +456,7 @@ static void verifyReleasedDsparkStatePublication(bool all_resident_state) {
                     kv_cache_manager::Location row;
                     for (const auto& group : env.cache_config.topology().groups()) {
                         if (!group.policy.enable_prefix_reuse
-                            || (key == 0 && !all_resident_state && group.policy.group_type != CacheGroupType::FULL)) continue;
+                            || (key == 0 && group.policy.group_type != CacheGroupType::FULL)) continue;
                         row.push_back({specs.at(group.tag + "#cp0"),
                             "pace://endpoint/" + group.tag + "/" + std::to_string(key)});
                     }
@@ -491,7 +489,7 @@ static void verifyReleasedDsparkStatePublication(bool all_resident_state) {
                 EXPECT_EQ(std::get<kv_cache_manager::BlockMaskOffset>(mask), 2u);
                 EXPECT_EQ(locations.size(), 2u);
                 if (locations.size() == 2) {
-                    EXPECT_EQ(locations[0].size(), all_resident_state ? 3u : 1u);
+                    EXPECT_EQ(locations[0].size(), 1u);
                     EXPECT_EQ(locations[1].size(), 3u);
                 }
                 for (const auto& row : locations)
@@ -525,7 +523,7 @@ static void verifyReleasedDsparkStatePublication(bool all_resident_state) {
         barrier.release();
         ASSERT_TRUE(waitForBackendOperationsForTest(*backend.backend));
         backend->shutdown(); // Joins callbacks before checking final owner/ref release.
-        EXPECT_EQ(saved.load(), all_resident_state ? 6u : 4u);
+        EXPECT_EQ(saved.load(), 4u);
         EXPECT_EQ(finished.load(), 1u);
         EXPECT_TRUE(endpoint.expired());
         for (const auto& [tag, pool] : env.pools_by_tag) {
@@ -536,11 +534,208 @@ static void verifyReleasedDsparkStatePublication(bool all_resident_state) {
 }
 
 TEST(NativeEndpointPublicationTest, OnlyTerminalDsparkStateIsPublishedAndOutlivesTheStream) {
-    verifyReleasedDsparkStatePublication(false);
+    verifyReleasedDsparkStatePublication();
 }
 
-TEST(NativeEndpointPublicationTest, AllResidentDsparkStatesUseTheirOwnBytesInOnePublication) {
-    verifyReleasedDsparkStatePublication(true);
+TEST(NativeEndpointPublicationTest, DSparkLinearTerminalStatePublishesThroughProductionBackendAndRejectsShardedAndMtp) {
+    autil::EnvGuard enabled("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    autil::EnvGuard budget("RTP_LLM_REMOTE_CACHE_DECODE_PENDING_MIB", "1");
+    test::withDecodePublicationStartup([&] {
+        createDevice();
+        CacheConfig cache;
+        cache.dtype = DataType::TYPE_FP16;
+        cache.layer_num = 2;
+        cache.seq_size_per_block = 8;
+        const auto full = test::makeMhaSpec("csa_kv", 8, cache.dtype, 1, 2);
+        const auto linear = test::makeMhaSpec("linear_state", 8, cache.dtype, 1, 2);
+        const auto decoder = test::makeResolvedOpaqueSpec(true, "decoder_swa_kv", cache.dtype, 32, 8);
+        const auto full_policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+        auto linear_policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+        linear_policy.enable_prefix_reuse = true;
+        auto decoder_policy = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        decoder_policy.enable_prefix_reuse = false;
+        cache.fromGroupedSpecs({full, linear, decoder}, {{0}, {0}, {1}},
+            {CacheGroupType::FULL, CacheGroupType::LINEAR, CacheGroupType::SWA},
+            {"csa_kv", "linear_state", "decoder_swa_kv"},
+            {full_policy, linear_policy, decoder_policy});
+        CacheConfig draft;
+        draft.dtype = cache.dtype;
+        draft.layer_num = 1;
+        draft.seq_size_per_block = 8;
+        draft.fromGroupedSpecs({decoder}, {{0}}, {CacheGroupType::SWA}, {"decoder_swa_kv"}, {decoder_policy});
+        cache.mtp_sub_configs.push_back(cache.mergeMTPModule(draft, 0, cache.layer_num));
+        cache.finalizeBlockNums(16, RuntimeConfig{});
+
+        auto parallel = singleRankConfig();
+        parallel.role_type = RoleType::DECODE;
+        parallel.prefill_cp_config.prefill_cp_size = 1;
+        parallel.prefill_cp_config.kv_cache_sharded = false;
+        auto manager = std::make_shared<KVCacheManager>(cache, false, nullptr, KVCacheConfig{}, parallel,
+            RuntimeConfig{}, SpeculativeExecutionConfig{}, PDSepConfig{}, CacheStoreConfig{},
+            /*use_device_malloc_block_pool=*/true);
+        ASSERT_TRUE(manager->init());
+
+        BackendEnvironment env;
+        env.cache_config = manager->cacheConfig();
+        const auto& tags = env.cache_config.groupTags();
+        const auto& pools = manager->coordinator_manager_->groupBlockPools();
+        ASSERT_EQ(tags.size(), pools.size());
+        for (size_t group = 0; group < tags.size(); ++group)
+            env.pools_by_tag.emplace(tags[group], pools[group]);
+
+        auto pages = std::make_unique<ScopedReferencedBlocks>(env, 3);
+        const auto blocks = pages->get();
+        BatchKVCacheResource resource;
+        resource.resetBatchSize(1);
+        resource.initGroups(env.cache_config.topologyPtr());
+        resource.setBatchCacheKeys(0, {101, 102, 103});
+        std::map<std::string, unsigned char> expected_bytes;
+        for (size_t group = 0; group < tags.size(); ++group) {
+            resource.setBatchBlocks(0, tags[group], blocks);
+            for (size_t slot = 0; slot < blocks.size(); ++slot) {
+                const unsigned char value = 0x50 + 4 * group + slot;
+                expected_bytes.emplace("pace://endpoint/" + tags[group] + "/" + std::to_string(slot), value);
+                for (int layer : env.cache_config.layerIdsForGroup(tags[group]))
+                    for (const auto& part : environmentBuffers(env, layer, tags[group], blocks[slot]))
+                        ASSERT_EQ(cudaMemsetAsync(part.addr, value, part.size_bytes,
+                            at::cuda::getCurrentCUDAStream().stream()), cudaSuccess);
+            }
+        }
+        ASSERT_EQ(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream().stream()), cudaSuccess);
+        resource.dspark_decode_publication_unit = manager->decodePublicationUnit(/*allow_linear=*/true);
+        ASSERT_EQ(resource.dspark_decode_publication_unit, 8u);
+        resource.dspark_release_computed_end = 19;
+        resource.decode_endpoint = manager->retainReleasedDSparkPages(resource);
+        ASSERT_TRUE(resource.decode_endpoint);
+        EXPECT_EQ(resource.decode_endpoint->end, 16u);
+        EXPECT_EQ(resource.decode_endpoint->blocks.at("linear_state"),
+                  (BlockIndicesType{NULL_BLOCK_IDX, blocks[1]}));
+        std::weak_ptr<const DecodeEndpoint> endpoint = resource.decode_endpoint;
+
+        std::map<std::string, std::string> specs;
+        auto client = std::make_shared<MockClientWrapper>();
+        EXPECT_CALL(*client, initForPools(_, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, auto, const auto& registrations, const auto& registered_tags) {
+                for (size_t i = 0; i < registered_tags.size(); ++i)
+                    specs.emplace(registered_tags[i], registrations[i].location_spec_name);
+                return true;
+            }));
+        EXPECT_CALL(*client, shutdown()).Times(1);
+        EXPECT_CALL(*client, getWriteLocation(_, _, _, _, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto& keys, const auto&, const auto&, auto, auto) {
+                EXPECT_EQ(keys, (CacheKeysType{101, 102}));
+                kv_cache_manager::WriteLocation location;
+                location.write_session_id = "dspark-linear-endpoint";
+                location.block_mask = kv_cache_manager::BlockMaskOffset{0};
+                for (size_t key = 0; key < keys.size(); ++key) {
+                    kv_cache_manager::Location row;
+                    for (const auto& group : env.cache_config.topology().groups()) {
+                        if (!group.policy.enable_prefix_reuse
+                            || (key == 0 && group.policy.group_type != CacheGroupType::FULL)) continue;
+                        row.push_back({specs.at(group.tag + "#cp0"),
+                            "pace://endpoint/" + group.tag + "/" + std::to_string(key)});
+                    }
+                    location.locations.push_back(std::move(row));
+                }
+                return std::make_pair(true, location);
+            }));
+        std::atomic<size_t> saved{0}, finished{0};
+        EXPECT_CALL(*client, saveKvCachesForTag(_, _, _, _)).WillRepeatedly(Invoke(
+            [&](const auto&, const auto& uris, const auto& buffers, const auto&) {
+                EXPECT_EQ(uris.size(), buffers.size());
+                kv_cache_manager::UriStrVec actual;
+                for (size_t i = 0; i < uris.size(); ++i) {
+                    const auto uri = uris[i].substr(0, uris[i].find('?'));
+                    for (const auto& iov : buffers[i].iovs) {
+                        EXPECT_EQ(iov.type, kv_cache_manager::MemoryType::GPU);
+                        std::vector<unsigned char> bytes(iov.size);
+                        EXPECT_EQ(cudaMemcpy(bytes.data(), iov.base, iov.size, cudaMemcpyDeviceToHost), cudaSuccess);
+                        EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(),
+                            [&](auto byte) { return byte == expected_bytes.at(uri); }));
+                    }
+                    actual.push_back("actual_" + uris[i]);
+                }
+                saved += uris.size();
+                return std::make_pair(true, actual);
+            }));
+        EXPECT_CALL(*client, finishWrite(_, _, _, _, _)).WillOnce(Invoke(
+            [&](const auto&, const auto&, const auto&, const auto& mask, const auto& locations) {
+                EXPECT_EQ(std::get<kv_cache_manager::BlockMaskOffset>(mask), 2u);
+                EXPECT_EQ(locations.size(), 2u);
+                if (locations.size() == 2) {
+                    EXPECT_EQ(locations[0].size(), 1u);
+                    EXPECT_EQ(locations[1].size(), 2u);
+                }
+                ++finished;
+                return true;
+            }));
+
+        KVCacheConfig settings;
+        settings.kvcm_server_address = "unused-test-address";
+        settings.kvcm_model_sdk_config = R"([{"type":"pace"}])";
+        RuntimeConfig runtime;
+        runtime.model_name = "DeepSeekV41";
+        SpeculativeExecutionConfig speculation;
+        speculation.type = SP_TYPE_DSPARK;
+        BackendHandle backend(std::make_unique<MockQuiescentKVCMBackend>(
+            env.cache_config, settings, runtime, parallel, speculation, nullptr, true, nullptr, client));
+        ASSERT_TRUE(initSingleRank(*backend.backend, env));
+        ASSERT_TRUE(backend->captureCompletedDecode(resource, 19, true));
+        resource.clearBlocks();
+        pages.reset();
+        ASSERT_TRUE(waitForBackendOperationsForTest(*backend.backend));
+        backend->shutdown();
+        EXPECT_EQ(saved.load(), 3u);
+        EXPECT_EQ(finished.load(), 1u);
+        EXPECT_TRUE(endpoint.expired());
+        for (const auto& [tag, pool] : env.pools_by_tag) {
+            EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REMOTE_CONNECTOR), 0u) << tag;
+            EXPECT_EQ(pool->referencedBlocksNum(BlockTreeRefType::FROZEN), 0u) << tag;
+        }
+
+        auto expect_init_rejected = [&](const CacheConfig& bad_cache, const ParallelismConfig& bad_parallel,
+                                        const SpeculativeExecutionConfig& bad_spec) {
+            auto rejected_client = std::make_shared<MockClientWrapper>();
+            EXPECT_CALL(*rejected_client, initForPools(_, _, _, _)).Times(0);
+            EXPECT_CALL(*rejected_client, shutdown()).Times(1);
+            BackendHandle rejected(std::make_unique<MockQuiescentKVCMBackend>(
+                bad_cache, settings, runtime, bad_parallel, bad_spec, nullptr, true, nullptr, rejected_client));
+            EXPECT_FALSE(initSingleRank(*rejected.backend, env));
+        };
+
+        // 1. Sharded CP with LINEAR cannot safely publish until writer swap spans match CP geometry.
+        auto sharded_parallel = parallel;
+        sharded_parallel.prefill_cp_config.prefill_cp_size = 2;
+        sharded_parallel.prefill_cp_config.kv_cache_sharded = true;
+        expect_init_rejected(env.cache_config, sharded_parallel, speculation);
+
+        // 2. Ordinary MTP couples draft KV at slot H-1 to token H; reject at backend init.
+        auto mtp_spec = speculation;
+        mtp_spec.type = SP_TYPE_MTP;
+        expect_init_rejected(env.cache_config, parallel, mtp_spec);
+
+        // 3. Even DSpark must reject draft layers configured for prefix reuse.
+        auto reused_draft_policy = decoder_policy;
+        reused_draft_policy.enable_prefix_reuse = true;
+        CacheConfig reused_draft_cache;
+        reused_draft_cache.dtype = cache.dtype;
+        reused_draft_cache.layer_num = 2;
+        reused_draft_cache.seq_size_per_block = 8;
+        reused_draft_cache.fromGroupedSpecs({full, linear, decoder}, {{0}, {0}, {1}},
+            {CacheGroupType::FULL, CacheGroupType::LINEAR, CacheGroupType::SWA},
+            {"csa_kv", "linear_state", "decoder_swa_kv"},
+            {full_policy, linear_policy, reused_draft_policy});
+        CacheConfig reused_draft;
+        reused_draft.dtype = cache.dtype;
+        reused_draft.layer_num = 1;
+        reused_draft.seq_size_per_block = 8;
+        reused_draft.fromGroupedSpecs(
+            {decoder}, {{0}}, {CacheGroupType::SWA}, {"decoder_swa_kv"}, {reused_draft_policy});
+        reused_draft_cache.mtp_sub_configs.push_back(
+            reused_draft_cache.mergeMTPModule(reused_draft, 0, reused_draft_cache.layer_num));
+        reused_draft_cache.finalizeBlockNums(16, RuntimeConfig{});
+        expect_init_rejected(reused_draft_cache, parallel, speculation);
+    });
 }
 
 TEST_P(EosGpuCompletionTest, DisabledAtInitializationDoesNotPublishPinOrChangeNativePages) {

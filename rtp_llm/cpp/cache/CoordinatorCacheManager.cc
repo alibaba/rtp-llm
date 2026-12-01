@@ -806,7 +806,7 @@ MallocResult CoordinatorCacheManager::incrMalloc(const MallocInfo& malloc_info) 
                     const auto& filled = backfilled_positions[0][group_id];
                     if (filled.empty()) continue;
                     const auto& tag = config_.groupTags()[group_id];
-                    if (config_.topology().group(tag).policy.group_type != CacheGroupType::SWA) continue;
+                    if (config_.topology().group(tag).policy.group_type == CacheGroupType::FULL) continue;
                     for (size_t slot : filled)
                         kv_resource->dspark_state_backfills[tag][slot] = static_cast<size_t>(raw_seq_len);
                 }

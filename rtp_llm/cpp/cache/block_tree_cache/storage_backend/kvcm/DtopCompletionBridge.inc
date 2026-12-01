@@ -108,9 +108,32 @@ bool configureDecodePublication(const CacheTopology&                            
     const bool dsv41 = runtime_config_.model_name == "DeepSeekV41"
         && std::find(tags.begin(), tags.end(), "csa_state") != tags.end()
         && std::find(tags.begin(), tags.end(), "swa_kv") != tags.end();
-    const bool supported_speculation = dsv41 && sp_config_.type == SP_TYPE_DSPARK
-        && cache_config_.mtp_sub_configs.size() == 1 && cache_config_.mtp_sub_configs.front()
-        && cache_config_.mtp_sub_configs.front()->layer_num > 0;
+    const bool has_linear = std::any_of(
+        topology.groups().begin(), topology.groups().end(), [](const GroupBase& group) {
+            return group.policy.group_type == CacheGroupType::LINEAR;
+        });
+    const bool linear_spec_span_ok = std::all_of(
+        topology.groups().begin(), topology.groups().end(), [&](const GroupBase& group) {
+            if (!group.policy.enable_prefix_reuse || group.policy.group_type != CacheGroupType::LINEAR) return true;
+            return group.seqSizePerBlock() == cache_config_.seq_size_per_block;
+        });
+    const bool draft_not_prefix_reused = std::all_of(
+        cache_config_.mtp_sub_configs.begin(), cache_config_.mtp_sub_configs.end(), [](const auto& sub) {
+            if (!sub || sub->layer_num <= 0) return false;
+            return std::all_of(sub->topology().groups().begin(), sub->topology().groups().end(),
+                               [&sub](const GroupBase& group) {
+                                   return sub->layerIdsForGroup(group.tag).empty()
+                                          || !group.policy.enable_prefix_reuse;
+                               });
+        });
+    const bool supported_linear_dspark = has_linear && target_physical_shards_ == 1 && linear_spec_span_ok
+        && sp_config_.type == SP_TYPE_DSPARK && cache_config_.mtp_sub_configs.size() == 1
+        && draft_not_prefix_reused;
+    const bool supported_speculation =
+        (dsv41 && sp_config_.type == SP_TYPE_DSPARK && cache_config_.mtp_sub_configs.size() == 1
+         && cache_config_.mtp_sub_configs.front() && cache_config_.mtp_sub_configs.front()->layer_num > 0
+         && (!has_linear || (target_physical_shards_ == 1 && linear_spec_span_ok && draft_not_prefix_reused)))
+        || supported_linear_dspark;
     if (!pace_backend_ || target_prefill_cp_ < 1
         || cache_config_.seq_size_per_block < 1
         || static_cast<size_t>(target_prefill_cp_)
@@ -232,7 +255,7 @@ StorageRequest planCompletedDecode(const BatchKVCacheResource& resource, size_t 
     const size_t actual_computed_end = computed_end;
     const auto endpoint = resource.decode_endpoint;
     const bool release_snapshot = endpoint && endpoint->release_snapshot;
-    if (!cache_config_.mtp_sub_configs.empty()) {
+    if (!cache_config_.mtp_sub_configs.empty() || sp_config_.type != SP_TYPE_NONE) {
         if (!endpoint || endpoint->end > computed_end) return request;
         computed_end = endpoint->end;
     }

@@ -8,9 +8,11 @@
 #include <limits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CompletionStage.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
@@ -44,7 +46,12 @@ BlockTreeLoader::BlockTreeLoader(BlockTree*                      tree,
     load_context_coordinator_(std::make_shared<LoadContextCoordinator>(
         [this](const std::shared_ptr<LoadAsyncContext>& context) { return commitLoad(context); },
         [this](LoadAsyncContext& context) {
+            std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+            block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+                metrics_reporter_.reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+            });
             CacheLockGuard lock(mutex_, metrics_reporter_, "load_abort");
+            auto           metrics_scope = evictor_.deferDropMetricsLocked(deferred_drop_metrics);
             abortLoadLocked(
                 context.loadDescs(), context.joinedLoads(), 0, context.contextId(), /*release_transferred_refs=*/false);
         },
@@ -319,7 +326,12 @@ void BlockTreeLoader::shutdown() {
 }
 
 bool BlockTreeLoader::commitLoad(const std::shared_ptr<LoadAsyncContext>& context) {
+    std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+    block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+        metrics_reporter_.reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+    });
     CacheLockGuard                         lock(mutex_, metrics_reporter_, "load_prepare");
+    auto                                   metrics_scope       = evictor_.deferDropMetricsLocked(deferred_drop_metrics);
     const std::vector<TransferDescriptor>& load_descs          = context->loadDescs();
     const std::vector<bool>&               joined_loads        = context->joinedLoads();
     const uint64_t                         context_id          = context->contextId();
@@ -523,12 +535,17 @@ void BlockTreeLoader::scheduleContextSettlement(const LoadTaskRunner::TaskPtr&  
         block_tree_cache_detail::ScopeRollback finish([&] { timers.finish(success); });
         auto                                   execute =
             TransferStageTimer::scope(stage_context, "completion_execute", "business_completion", transfer_success);
-        bool                              settlement_success = context->localTransfersSucceeded();
-        bool                              host_success       = context->hostTransfersSucceeded();
-        std::vector<JoinedLoadCompletion> joined_contexts;
+        bool                                   settlement_success = context->localTransfersSucceeded();
+        bool                                   host_success       = context->hostTransfersSucceeded();
+        std::vector<JoinedLoadCompletion>      joined_contexts;
+        std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+        block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+            metrics_reporter_.reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+        });
         if (task) {
             {
                 CacheLockGuard lock(mutex_, "load_settle", stage_context);
+                auto           metrics_scope = evictor_.deferDropMetricsLocked(deferred_drop_metrics);
                 settlement_success =
                     settleLoadLocked(*task, settlement_success, host_success, joined_contexts, stage_context);
             }

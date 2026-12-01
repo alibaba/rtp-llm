@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <utility>
+#include <vector>
 
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/CacheLockGuard.h"
 
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/FullPrefixInvariantScanner.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
@@ -163,10 +165,15 @@ BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               ca
                                            const std::function<bool(size_t)>& valid_prefix,
                                            bool                               enable_storage_backend,
                                            std::optional<int64_t>             request_id) {
-    BlockTreeMatchResult result;
+    BlockTreeMatchResult                   result;
+    std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+    block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+        metrics_reporter_->reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+    });
     {
         CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
-        result = loader_.matchLocked(cache_keys, valid_prefix, enable_storage_backend, request_id);
+        auto           metrics_scope = evictor_.deferDropMetricsLocked(deferred_drop_metrics);
+        result                       = loader_.matchLocked(cache_keys, valid_prefix, enable_storage_backend, request_id);
     }
     metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics);
     return result;
@@ -185,11 +192,16 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
                               std::optional<int64_t>                            request_id,
                               size_t                                            remote_reuse_begin,
                               size_t                                            remote_reuse_end) {
-    size_t           resident_prefix_length = 0;
-    StorageWriteTask storage_write;
+    size_t                                 resident_prefix_length = 0;
+    StorageWriteTask                       storage_write;
+    std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+    block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+        metrics_reporter_->reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+    });
     {
         CacheLockGuard lock(mutex_, *metrics_reporter_, "insert");
-        storage_write = storer_.storeLocked(cache_keys,
+        auto           metrics_scope = evictor_.deferDropMetricsLocked(deferred_drop_metrics);
+        storage_write                = storer_.storeLocked(cache_keys,
                                             resources,
                                             target_tier,
                                             is_resident,
@@ -205,22 +217,31 @@ size_t BlockTreeCache::insert(const CacheKeysType&                              
 }
 
 int BlockTreeCache::evictForGroup(std::string_view group_tag, size_t num_blocks) {
-    CacheLockGuard lock(mutex_,
-                        "force_drop",
-                        CacheStageContext::forLock(metrics_reporter_.get(), "force_drop", Tier::DEVICE, Tier::NONE));
-    if (!config_.isTierEnabled(Tier::DEVICE)) {
-        return 0;
+    size_t                                 group_set_id = 0;
+    size_t                                 reclaimed    = 0;
+    std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+    block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+        metrics_reporter_->reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+    });
+    {
+        CacheLockGuard lock(mutex_,
+                            "force_drop",
+                            CacheStageContext::forLock(metrics_reporter_.get(), "force_drop", Tier::DEVICE, Tier::NONE));
+        if (!config_.isTierEnabled(Tier::DEVICE)) {
+            return 0;
+        }
+        const ReusableGroupLocation* location = tree_->reusableGroupLocation(group_tag);
+        if (location == nullptr) {
+            return 0;
+        }
+        group_set_id       = location->group_set_id;
+        auto metrics_scope = evictor_.deferDropMetricsLocked(deferred_drop_metrics);
+        reclaimed          = evictor_.reclaimDeviceBlocksLocked(group_set_id, location->member_group_id, num_blocks);
     }
-    const ReusableGroupLocation* location = tree_->reusableGroupLocation(group_tag);
-    if (location == nullptr) {
-        return 0;
-    }
-    const size_t reclaimed =
-        evictor_.reclaimDeviceBlocksLocked(location->group_set_id, location->member_group_id, num_blocks);
     RTP_LLM_LOG_DEBUG("tag=%.*s group_set[%zu] reclaimed %zu/%zu device blocks",
                       static_cast<int>(group_tag.size()),
                       group_tag.data(),
-                      location->group_set_id,
+                      group_set_id,
                       reclaimed,
                       num_blocks);
     return static_cast<int>(reclaimed);

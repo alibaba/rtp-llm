@@ -796,12 +796,16 @@ bool KVCacheManager::freezeUnknownDecodeWriter(const BatchKVCacheResource& resou
     return true;
 }
 
-size_t KVCacheManager::decodePublicationUnit() const {
+size_t KVCacheManager::decodePublicationUnit(bool allow_linear) const {
     const auto& cp = parallelism_config_.prefill_cp_config;
+    const bool cp_sharded = cp.kv_cache_sharded && cp.prefill_cp_size > 1;
     size_t unit = config_.seq_size_per_block * (cp.kv_cache_sharded ? cp.prefill_cp_size : 1);
     for (const auto& group : config_.topology().groups()) {
         if (!group.policy.enable_prefix_reuse || group.policy.group_type == CacheGroupType::FULL) continue;
-        if (group.policy.group_type == CacheGroupType::LINEAR) return 0;
+        if (group.policy.group_type == CacheGroupType::LINEAR
+            && (!allow_linear || cp_sharded || group.seqSizePerBlock() != config_.seq_size_per_block)) {
+            return 0;
+        }
         const auto span = group.seqSizePerBlock();
         const auto multiplier = span / std::gcd(unit, span);
         if (!unit || multiplier > std::numeric_limits<size_t>::max() / unit) return 0;
@@ -867,11 +871,12 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpointPages(
     // Decode owns the native pages locally; the existing D->P projection
     // performs the actual target-CP slicing at publication time.
     if (decode_capture_stopped_.load() || !isAllocatorOwner() || !coordinator_manager_ || !end) return {};
-    const auto unit = decodePublicationUnit();
+    const bool release_snapshot = release_state_slots != nullptr;
+    const auto unit = decodePublicationUnit(/*allow_linear=*/release_snapshot);
     if (!unit || end % unit) return {};
     auto endpoint = std::make_shared<DecodeEndpoint>();
     endpoint->end = end;
-    endpoint->release_snapshot = release_state_slots != nullptr;
+    endpoint->release_snapshot = release_snapshot;
     const auto& pools = coordinator_manager_->groupBlockPools();
     const size_t canonical = config_.seq_size_per_block *
         (parallelism_config_.prefill_cp_config.kv_cache_sharded ? parallelism_config_.prefill_cp_config.prefill_cp_size : 1);
@@ -879,7 +884,8 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpointPages(
         const auto& tag = config_.groupTags()[group_id];
         const auto& group = config_.topology().group(tag);
         if (!group.policy.enable_prefix_reuse) continue;
-        if (group.policy.group_type != CacheGroupType::FULL && group.policy.group_type != CacheGroupType::SWA)
+        if (group.policy.group_type != CacheGroupType::FULL && group.policy.group_type != CacheGroupType::SWA
+            && !(release_snapshot && group.policy.group_type == CacheGroupType::LINEAR))
             throw std::runtime_error("DSV4.1 endpoint requires native FULL/SWA pages");
         if (group_id >= pools.size()) return {};
         const auto& pool = pools[group_id];
@@ -1004,31 +1010,18 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainDecodeEndpointPages(
 }
 
 std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
-    const BatchKVCacheResource& resource, const torch::Tensor& physical_ids, const torch::Tensor& kernel_ids,
-    bool all_resident_state, std::shared_ptr<StorageCompletionAdmission>* admission) const {
+    const BatchKVCacheResource& resource, std::shared_ptr<StorageCompletionAdmission>* admission) const {
     const auto unit = resource.dspark_decode_publication_unit;
     const auto& tags = config_.groupTags();
-    const auto valid_table = [&tags](const torch::Tensor& table) {
-        return table.defined() && table.is_cpu() && table.scalar_type() == torch::kInt32 && table.dim() == 3
-               && static_cast<size_t>(table.size(0)) == tags.size() && table.size(1) == 1;
-    };
-    if (!unit || unit != decodePublicationUnit() || !coordinator_manager_ || resource.batchSize() != 1
-        || resource.dspark_release_provenance_lost
-        || !valid_table(physical_ids) || !valid_table(kernel_ids)) return {};
+    if (!unit || unit != decodePublicationUnit(/*allow_linear=*/true) || !coordinator_manager_
+        || resource.batchSize() != 1 || resource.dspark_release_provenance_lost) return {};
     if (admission && !coordinator_manager_->canStartDecodePublication(resource)) return {};
 
-    const auto physical = physical_ids.accessor<int32_t, 3>();
-    const auto kernel = kernel_ids.accessor<int32_t, 3>();
     const auto source_at = [&](size_t group, size_t slot) -> BlockIdxType {
-        const auto& row = *resource.groupBlockIds(0, tags[group]);
-        const size_t stride = row.kernelBlocksPerKvBlock();
-        if (slot >= row.blocksNum() || slot >= static_cast<size_t>(physical_ids.size(2))
-            || slot >= static_cast<size_t>(kernel_ids.size(2)) / stride) return NULL_BLOCK_IDX;
-        const auto block = row.blocks()[slot];
-        if (block <= 0 || physical[group][0][slot] != block) return NULL_BLOCK_IDX;
-        for (size_t at = slot * stride; at < (slot + 1) * stride; ++at)
-            if (kernel[group][0][at] != row.kernelBlocks()[at]) return NULL_BLOCK_IDX;
-        return block;
+        const auto row = resource.groupBlockIds(0, tags[group]);
+        if (!row || slot >= row->blocksNum()) return NULL_BLOCK_IDX;
+        const auto block = row->blocks()[slot];
+        return block > 0 ? block : NULL_BLOCK_IDX;
     };
 
     const size_t latest = resource.dspark_release_computed_end.value_or(0) / unit * unit;
@@ -1036,7 +1029,7 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
     const size_t canonical = config_.seq_size_per_block * (parallelism_config_.prefill_cp_config.kv_cache_sharded
         ? parallelism_config_.prefill_cp_config.prefill_cp_size : 1);
     std::unordered_map<std::string, std::vector<size_t>> state_slots;
-    std::vector<std::unordered_set<BlockIdxType>> aliased_state(tags.size());
+    std::vector<std::unordered_map<BlockIdxType, size_t>> last_slot(tags.size());
     for (size_t group = 0; group < tags.size(); ++group) {
         const auto& spec = config_.topology().group(tags[group]);
         if (!spec.policy.enable_prefix_reuse) continue;
@@ -1045,12 +1038,15 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
             size_t complete = 0;
             while (complete < end / span && !isNullBlockIdx(source_at(group, complete))) ++complete;
             end = std::min(end, complete * span / unit * unit);
-        } else if (spec.policy.group_type == CacheGroupType::SWA) {
+        } else if (spec.policy.group_type == CacheGroupType::SWA
+                   || spec.policy.group_type == CacheGroupType::LINEAR) {
             state_slots.try_emplace(tags[group]);
-            std::unordered_set<BlockIdxType> seen;
-            for (int64_t slot = 0; slot < physical_ids.size(2); ++slot) {
-                const auto block = physical[group][0][slot];
-                if (block > 0 && !seen.insert(block).second) aliased_state[group].insert(block);
+            const auto row = resource.groupBlockIds(0, tags[group]);
+            if (row) {
+                for (size_t slot = 0; slot < row->blocksNum(); ++slot) {
+                    const auto block = row->blocks()[slot];
+                    if (block > 0) last_slot[group][block] = slot;
+                }
             }
         } else {
             return {};
@@ -1058,19 +1054,22 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
     }
     if (!end || !canonical || end <= resource.dspark_decode_start) return {};
 
-    std::vector<std::pair<size_t, size_t>> candidate;
     // A clipped prefix before the newly computed decode span does not prove a
-    // source checkpoint. Every attached state slot must cover accepted rows.
-    for (size_t h = end; h > resource.dspark_decode_start; h -= unit) {
-        if (!all_resident_state && h != latest) break;
-        candidate.clear();
+    // source checkpoint. Publish state only for the terminal aligned checkpoint.
+    if (end == latest) {
+        std::vector<std::pair<size_t, size_t>> candidate;
         bool complete = true;
+        const size_t count = end / canonical;
         for (size_t group = 0; group < tags.size() && complete; ++group) {
             const auto& tag = tags[group];
             if (!state_slots.count(tag)) continue;
             const auto& spec = config_.topology().group(tag);
+            const bool is_linear = spec.policy.group_type == CacheGroupType::LINEAR;
+            if (is_linear && resource.dspark_release_stop_clipped) {
+                complete = false;
+                break;
+            }
             const auto span = spec.seqSizePerBlock();
-            const size_t count = h / canonical;
             const size_t required = std::min(count, spec.reuseBlockCount(count));
             const auto backfills = resource.dspark_state_backfills.find(tag);
             for (size_t key = count - required; key < count; ++key) {
@@ -1081,13 +1080,17 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
                 }
                 const size_t slot = checkpoint / span - 1;
                 const auto block = source_at(group, slot);
-                if (isNullBlockIdx(block) || aliased_state[group].count(block)) {
+                const auto latest_slot = last_slot[group].find(block);
+                if (isNullBlockIdx(block) || latest_slot == last_slot[group].end() || latest_slot->second != slot) {
                     complete = false;
                     break;
                 }
-                const size_t window = spec.policy.sliding_window_size > 0
+                const size_t window = !is_linear && spec.policy.sliding_window_size > 0
                     ? std::min(span, static_cast<size_t>(spec.policy.sliding_window_size)) : span;
-                if (checkpoint - window < resource.dspark_decode_start) {
+                const bool requires_handoff = is_linear
+                    ? resource.dspark_decode_start > 0
+                    : checkpoint - window < resource.dspark_decode_start;
+                if (requires_handoff) {
                     const auto handoff = resource.prefillComputedEnd();
                     if (!handoff || static_cast<size_t>(*handoff) < resource.dspark_decode_start) {
                         complete = false;
@@ -1106,7 +1109,6 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
         }
         if (complete)
             for (const auto& [group, slot] : candidate) state_slots.at(tags[group]).push_back(slot);
-        if (!all_resident_state) break;
     }
     for (auto& [tag, slots] : state_slots) {
         std::sort(slots.begin(), slots.end());
@@ -1146,14 +1148,13 @@ std::shared_ptr<const DecodeEndpoint> KVCacheManager::retainReleasedDSparkPages(
     return endpoint;
 }
 
-bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool append_only, bool all_resident_state) {
+bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool append_only) {
     auto& source = *free_info.batch_kv_cache_resource;
     const auto computed_end = source.dspark_release_computed_end.value_or(0);
     const auto unit = source.dspark_decode_publication_unit;
     if (!dspark_publication_access_ || !unit || source.batchSize() != 1
         || computed_end / unit <= source.dspark_decode_start / unit
-        || source.dspark_release_provenance_lost
-        || !source.dspark_release_writer_tables[0].defined() || !source.dspark_release_writer_tables[1].defined()) {
+        || source.dspark_release_provenance_lost) {
         return false;
     }
     const auto backend = block_tree_cache_->storageBackend();
@@ -1182,7 +1183,7 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
     }
 
     // CompleteTokenIds belongs to the live stream. Freeze only the CPU keys
-    // and move the remaining request references and writer tables as-is.
+    // and move the remaining request references as-is.
     auto keys = std::make_shared<const CacheKeysType>(buildDecodePublicationKeys(
         *free_info.complete_token_ids, config_.seq_size_per_block, computed_end, config_.cache_key_hash_seed,
         append_only ? &source : nullptr));
@@ -1202,7 +1203,7 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
     const bool queued = backend->enqueueCompletedDecode(
         detached, computed_end,
         [access = dspark_publication_access_, work, keys = std::move(keys),
-         queued_bytes, all_resident_state]() -> std::shared_ptr<const BatchKVCacheResource> {
+         queued_bytes]() -> std::shared_ptr<const BatchKVCacheResource> {
             block_tree_cache_detail::ScopeRollback release([&] { work->releaseRequestPages(); });
             RTP_LLM_PROFILE_SCOPE("cache.dspark.prepare_publication");
             auto& resource = *work->resource;
@@ -1210,10 +1211,9 @@ bool KVCacheManager::tryDeferDSparkPublication(const FreeInfo& free_info, bool a
             {
                 std::shared_lock lock(access->mutex);
                 if (!access->manager) return {};
-                const auto& tables = resource.dspark_release_writer_tables;
                 resource.dspark_release_admission = work->admission;
                 endpoint = access->manager->retainReleasedDSparkPages(
-                    resource, tables[0], tables[1], all_resident_state, &resource.dspark_release_admission);
+                    resource, &resource.dspark_release_admission);
             }
             if (!endpoint) return {};
             if (endpoint->retained_page_bytes > queued_bytes) {

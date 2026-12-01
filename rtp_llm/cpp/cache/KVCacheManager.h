@@ -104,9 +104,9 @@ public:
     bool captureCompletedDecode(const BatchKVCacheResource& resource, size_t computed_end, bool finished = true) const;
     // On success the preparation worker owns the request's block references.
     // The caller must not free them again. Rejection leaves the resource intact.
-    bool tryDeferDSparkPublication(const FreeInfo& free_info, bool append_only, bool all_resident_state);
+    bool tryDeferDSparkPublication(const FreeInfo& free_info, bool append_only);
 
-    size_t decodePublicationUnit() const;
+    size_t decodePublicationUnit(bool allow_linear = false) const;
     // No writer last-use proof: keep ownership and charge the existing frozen
     // pool guard rather than silently accumulating invisible request holds.
     // False means native custody was unavailable; keep ordinary ownership.
@@ -125,10 +125,9 @@ public:
     // stream. Read its host block map without another GPU metadata copy/wait.
     std::shared_ptr<const DecodeEndpoint> retainDecodeEndpoint(const BatchKVCacheResource& resource,
         size_t end, const std::shared_ptr<const DecodeEndpoint>& previous = {}) const;
-    // The final DSpark writer has retired. Validate still-owned pages against
-    // its immutable input tables before handing them to asynchronous storage.
+    // The final speculative writer has retired. Validate still-owned pages from
+    // the finalized BatchKVCacheResource before handing them to asynchronous storage.
     std::shared_ptr<const DecodeEndpoint> retainReleasedDSparkPages(const BatchKVCacheResource& resource,
-        const torch::Tensor& physical_ids, const torch::Tensor& kernel_ids, bool all_resident_state,
         std::shared_ptr<StorageCompletionAdmission>* admission = nullptr) const;
 
     // Decode-side P/D admission allocates destination blocks before cache handoff.  When pools are

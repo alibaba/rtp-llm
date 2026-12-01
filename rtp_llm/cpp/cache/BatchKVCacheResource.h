@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <memory>
 #include <chrono>
 #include <cstdint>
@@ -11,15 +10,12 @@
 #include <string>
 #include <vector>
 
-#include <torch/types.h>
-
 #include "rtp_llm/cpp/cache/KVCacheResource.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 
 namespace rtp_llm {
 class DeviceBlockPool;
 class StorageCompletionAdmission;
-using DecodeWriterTables = std::array<torch::Tensor, 2>;
 // A completed FULL prefix and the native state pages admitted for publication.
 struct DecodeEndpoint {
     size_t end{0};
@@ -246,10 +242,10 @@ public:
         std::swap(dspark_decode_publication_unit, other.dspark_decode_publication_unit);
         std::swap(dspark_decode_start, other.dspark_decode_start);
         std::swap(dspark_release_computed_end, other.dspark_release_computed_end);
-        dspark_release_writer_tables.swap(other.dspark_release_writer_tables);
         dspark_state_backfills.swap(other.dspark_state_backfills);
         dspark_release_admission.swap(other.dspark_release_admission);
         std::swap(dspark_release_provenance_lost, other.dspark_release_provenance_lost);
+        std::swap(dspark_release_stop_clipped, other.dspark_release_stop_clipped);
         std::swap(decode_completion_submitted_, other.decode_completion_submitted_);
         std::swap(decode_preparing_, other.decode_preparing_);
         std::swap(decode_attempts_, other.decode_attempts_);
@@ -330,12 +326,12 @@ public:
     size_t dspark_decode_publication_unit = 0;
     size_t dspark_decode_start = 0;
     std::optional<size_t> dspark_release_computed_end;
-    DecodeWriterTables dspark_release_writer_tables;
     // Sparse provenance for hole fills during decode. A recycled slot can
     // have the same numeric page ID, but cannot prove pre-allocation writes.
     std::unordered_map<std::string, std::unordered_map<size_t, size_t>> dspark_state_backfills;
     std::shared_ptr<StorageCompletionAdmission> dspark_release_admission;
     bool dspark_release_provenance_lost = false;
+    bool dspark_release_stop_clipped = false;
 
     // Scheduler-owned idempotency only. Payloads stay in their native GPU pools;
     // StorageBackend owns the retained references after EOS admission.
@@ -381,10 +377,10 @@ private:
         dspark_decode_publication_unit = 0;
         dspark_decode_start = 0;
         dspark_release_computed_end.reset();
-        dspark_release_writer_tables = {};
         dspark_state_backfills.clear();
         dspark_release_admission.reset();
         dspark_release_provenance_lost = false;
+        dspark_release_stop_clipped = false;
         decode_completion_submitted_ = decode_preparing_ = false;
         decode_attempts_ = 0;
         decode_eos_at_.reset(); decode_deadline_.reset(); prefill_computed_end_.reset();

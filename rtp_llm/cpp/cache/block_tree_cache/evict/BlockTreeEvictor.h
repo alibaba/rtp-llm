@@ -49,6 +49,30 @@ public:
     using IsTierEnabledFn = std::function<bool(Tier)>;
     using SettledFn       = std::function<void(bool check_watermark)>;
 
+    class ScopedDropMetrics {
+    public:
+        ScopedDropMetrics(BlockTreeEvictor& evictor, std::vector<DropEvictionMetricRecord>& out):
+            evictor_(&evictor), previous_(evictor.active_drop_metrics_) {
+            evictor_->active_drop_metrics_ = &out;
+        }
+        ~ScopedDropMetrics() {
+            if (evictor_ != nullptr) {
+                evictor_->active_drop_metrics_ = previous_;
+            }
+        }
+        ScopedDropMetrics(const ScopedDropMetrics&)            = delete;
+        ScopedDropMetrics& operator=(const ScopedDropMetrics&) = delete;
+        ScopedDropMetrics(ScopedDropMetrics&& other) noexcept:
+            evictor_(other.evictor_), previous_(other.previous_) {
+            other.evictor_ = nullptr;
+        }
+        ScopedDropMetrics& operator=(ScopedDropMetrics&&) = delete;
+
+    private:
+        BlockTreeEvictor*                      evictor_;
+        std::vector<DropEvictionMetricRecord>* previous_;
+    };
+
     BlockTreeEvictor(BlockTree*                     tree,
                      EvictionPolicy                 device_policy,
                      EvictionPolicy                 host_policy,
@@ -64,6 +88,10 @@ public:
                      SettledFn                      settled,
                      size_t                         disk_cache_evict_max_pending_bytes);
     ~BlockTreeEvictor();
+
+    ScopedDropMetrics deferDropMetricsLocked(std::vector<DropEvictionMetricRecord>& out) {
+        return ScopedDropMetrics(*this, out);
+    }
 
     // ---- Semantic events (must be called while holding BlockTreeCache mutex) ----
     void onInserted(const BlockTreeInsertResult& result);
@@ -189,6 +217,8 @@ private:
     void                            restoreSource(DescriptorView eviction_descs);
     void                            releaseTargetBlocks(DescriptorView descs);
     void                            completeDrop(const TransferDescriptor& desc);
+    void                            appendDropMetricRecordSafe(std::vector<DropEvictionMetricRecord>& out,
+                                                               const DropEvictionMetricRecord&        record) const noexcept;
     void                            completeEvict(DescriptorView descs);
     void                            settleEviction(DescriptorView descs);
     void                            settleSingleEviction(TreeNode* node);
@@ -208,6 +238,7 @@ private:
     size_t                              max_descriptors_per_batch_{32};
     size_t                              disk_cache_evict_max_pending_bytes_;
     size_t                              next_disk_evict_group_{0};
+    std::vector<DropEvictionMetricRecord>* active_drop_metrics_{nullptr};
 
     // Heap ownership: vector index is the declared group_set_id.
     std::vector<GroupSetTierHeaps>          heaps_;

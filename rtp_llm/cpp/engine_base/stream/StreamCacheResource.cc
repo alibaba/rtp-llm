@@ -168,8 +168,7 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 && stream_->hasEventWithoutLock(StreamEvents::GenerateDone)) {
                 try {
                     if (resource_context_.cache_manager->tryDeferDSparkPublication(
-                            free_info, stream_->maxBatchSize() == 1 && !stream_->hasNumBeams(),
-                            remoteCacheDecodePublishAllResidentState())) {
+                            free_info, stream_->maxBatchSize() == 1 && !stream_->hasNumBeams())) {
                         return total_blocks;
                     }
                 } catch (const std::exception& error) {

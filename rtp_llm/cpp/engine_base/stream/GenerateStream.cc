@@ -1226,7 +1226,6 @@ bool GenerateStream::replaceMtpCacheSnapshot(uint64_t                   expected
     mtp_async_state_.next_kv_cache_block_id_gpu        = std::move(physical);
     mtp_async_state_.next_kv_cache_kernel_block_id_gpu = std::move(kernel);
     mtp_async_state_.cache_snapshot_host_buffers       = std::move(host_buffers);
-    mtp_async_state_.cache_snapshot_host_row_compact   = false;
     mtp_async_state_.cache_snapshot_upload_pending     = upload_pending;
     return true;
 }
@@ -1758,8 +1757,8 @@ void GenerateStream::specUpdate(const StreamSpecUpdateInfo& update_info) {
             // The original processor fence proves both writers. Record the
             // clipped end for release without scanning pages or enqueuing I/O.
             if (finished && hasEventWithoutLock(StreamEvents::GenerateDone) && !hasErrorWithoutLock()) {
-                resource.dspark_release_writer_tables = update_info.decode_writer_tables;
                 resource.dspark_release_computed_end = final_computed;
+                resource.dspark_release_stop_clipped = nxt_cached_len > 0 && final_computed < static_cast<size_t>(nxt_cached_len);
             }
             return;
         }

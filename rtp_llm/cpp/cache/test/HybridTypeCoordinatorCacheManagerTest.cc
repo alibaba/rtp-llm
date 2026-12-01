@@ -2197,7 +2197,8 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DefaultHybridLinearPrefixReuseSupp
         config.mtp_sub_configs.push_back(config.mergeMTPModule(draft_config, 0, config.layer_num));
     }
     KVCacheManager manager(config);
-    EXPECT_EQ(manager.decodePublicationUnit(), 0u); // Optional DSV4.1 capture must never start for LINEAR.
+    EXPECT_EQ(manager.decodePublicationUnit(), 0u); // Optional DSV4.1 mid-step capture must never start for LINEAR.
+    EXPECT_GT(manager.decodePublicationUnit(/*allow_linear=*/true), 0u);
     ASSERT_EQ(config.groupNums(), 2);
     EXPECT_TRUE(config.group("linear").policy.enable_prefix_reuse);
 

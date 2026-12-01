@@ -367,11 +367,10 @@ bool BlockTreeEvictor::batchDropLocked(size_t  group_set_id,
     bool   processed       = false;
     size_t remaining_count = max_victim_count;
     EvictionBatchContext eviction_batch_context;
+    std::vector<size_t>  used_before(source_pools.size(), 0);
     while (remaining_count > 0) {
-        std::vector<size_t> used_before;
-        used_before.reserve(source_pools.size());
-        for (IBlockPool* pool : source_pools) {
-            used_before.push_back(pool->usedBlocksNum());
+        for (size_t pool_index = 0; pool_index < source_pools.size(); ++pool_index) {
+            used_before[pool_index] = source_pools[pool_index]->usedBlocksNum();
         }
         if (!dropLocked(group_set_id, source_tier, false, EvictionVictimTrigger::WATERMARK, &eviction_batch_context)) {
             break;
@@ -470,10 +469,15 @@ BlockTreeEvictor::batchEvictLocked(size_t group_set_id, Tier source_tier, size_t
                 // Continue only after physical reclamation, and let LOAD run between batches.
                 result.async_submitted =
                     task_pool_->submit(BlockTreeTaskClass::BACKGROUND, [this, group_set_id, source_tier] {
+                        std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+                        block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+                            metrics_reporter_->reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+                        });
                         CacheLockGuard lock(
                             *mutex_,
                             "watermark",
                             CacheStageContext::forLock(metrics_reporter_, "watermark", source_tier, Tier::NONE));
+                        auto metrics_scope = deferDropMetricsLocked(deferred_drop_metrics);
                         --heaps_[group_set_id].watermark_rounds[static_cast<size_t>(source_tier)].pending_count;
                         settled_(true);
                         finishWatermarkRoundLocked(group_set_id, source_tier);
@@ -591,8 +595,13 @@ void BlockTreeEvictor::scheduleEvictionSettlement(std::shared_ptr<const Eviction
         bool              has_valid_eviction         = false;
         std::vector<bool> skip_eviction_metrics;
         skip_eviction_metrics.reserve(task->descriptors().size());
+        std::vector<DropEvictionMetricRecord>  deferred_drop_metrics;
+        block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+            metrics_reporter_->reportEvictionDropBatchSafe(deferred_drop_metrics, tree_->groupSets());
+        });
         {
             CacheLockGuard lock(*mutex_, "watermark", stage_context);
+            auto           metrics_scope = deferDropMetricsLocked(deferred_drop_metrics);
             updatePendingRelease(task->descriptors(), false);
             for (const TransferDescriptor& desc : task->descriptors()) {
                 heaps_[desc.group_set_id].pending_timings.erase({desc.node, desc.generation});
@@ -1084,7 +1093,50 @@ void BlockTreeEvictor::runDropTask(TransferDescriptor    eviction_desc,
     if (notify_settled) {
         settled_(false);
     }
-    metrics_reporter_->reportEvictionFinished(task, tree_->groupSets(), trigger_type);
+    if (metrics_reporter_->enabled()) {
+        const auto append_records = [&](std::vector<DropEvictionMetricRecord>& out) noexcept {
+            appendDropMetricRecordSafe(
+                out,
+                DropEvictionMetricRecord{task.primary_desc.group_set_id,
+                                         task.primary_desc.source_tier,
+                                         task.primary_timing,
+                                         trigger_type,
+                                         true});
+            for (size_t desc_index = 0; desc_index < task.dependent_prune_descs.size(); ++desc_index) {
+                const auto& desc = task.dependent_prune_descs[desc_index];
+                appendDropMetricRecordSafe(out,
+                                           DropEvictionMetricRecord{desc.group_set_id,
+                                                                    desc.source_tier,
+                                                                    task.dependent_prune_timings[desc_index],
+                                                                    trigger_type,
+                                                                    true});
+            }
+            for (size_t desc_index = 0; desc_index < task.cascade_descs.size(); ++desc_index) {
+                const auto& desc = task.cascade_descs[desc_index];
+                appendDropMetricRecordSafe(
+                    out,
+                    DropEvictionMetricRecord{
+                        desc.group_set_id, desc.source_tier, task.cascade_timings[desc_index], trigger_type, true});
+            }
+        };
+        if (active_drop_metrics_ != nullptr) {
+            append_records(*active_drop_metrics_);
+        } else {
+            std::vector<DropEvictionMetricRecord> records;
+            try {
+                records.reserve(1 + task.dependent_prune_descs.size() + task.cascade_descs.size());
+            } catch (...) {}
+            append_records(records);
+            metrics_reporter_->reportEvictionDropBatchSafe(records, tree_->groupSets());
+        }
+    }
+}
+
+void BlockTreeEvictor::appendDropMetricRecordSafe(std::vector<DropEvictionMetricRecord>& out,
+                                                  const DropEvictionMetricRecord&        record) const noexcept {
+    try {
+        out.push_back(record);
+    } catch (...) {}
 }
 
 void BlockTreeEvictor::completeDrop(const TransferDescriptor& desc) {
@@ -1519,8 +1571,13 @@ EvictionDropTask BlockTreeEvictor::createDropTask(TransferDescriptor    eviction
                                 EvictionTimingMetrics(resource.candidate_meta);
         if (node == task.primary_desc.node && group_set_id == task.primary_desc.group_set_id) {
             task.primary_timing = timing;
-        } else {
-            metrics_reporter_->reportEvictionDescriptor(desc, timing, group_sets, trigger_type, true);
+        } else if (metrics_reporter_->enabled()) {
+            if (active_drop_metrics_ != nullptr) {
+                appendDropMetricRecordSafe(
+                    *active_drop_metrics_, DropEvictionMetricRecord{group_set_id, tier, timing, trigger_type, true});
+            } else {
+                metrics_reporter_->reportEvictionDescriptor(desc, timing, group_sets, trigger_type, true);
+            }
         }
         resource.transfer_detached = true;
         tree_->refreshPublishedState(node);

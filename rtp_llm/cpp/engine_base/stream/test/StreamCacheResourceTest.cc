@@ -799,20 +799,7 @@ TEST_F(PublicationCallPointTest, DSparkRemoteRejectionKeepsOriginalOpaqueLocalIn
             ASSERT_FALSE(HasFatalFailure());
             ASSERT_FALSE(resource.cacheKeys(0).empty());
             const auto original_key = resource.cacheKeys(0).front();
-            const auto& tags = cache_manager_->cacheConfig().groupTags();
-            const int64_t width = kv.curBlocksNum();
-            auto physical = torch::full({static_cast<int64_t>(tags.size()), 1, width}, NULL_BLOCK_IDX, torch::kInt32);
-            auto kernel = torch::full({static_cast<int64_t>(tags.size()), 1, 2 * width}, NULL_BLOCK_IDX, torch::kInt32);
-            for (size_t group = 0; group < tags.size(); ++group) {
-                const auto& blocks = kv.blocks(0, tags[group]);
-                const auto& kernel_blocks = kv.kernelBlocks(0, tags[group]);
-                ASSERT_LE(blocks.size(), static_cast<size_t>(width));
-                ASSERT_LE(kernel_blocks.size(), static_cast<size_t>(2 * width));
-                std::copy(blocks.begin(), blocks.end(), physical.data_ptr<int32_t>() + group * width);
-                std::copy(kernel_blocks.begin(), kernel_blocks.end(), kernel.data_ptr<int32_t>() + group * 2 * width);
-            }
             kv.dspark_release_computed_end = 257;
-            kv.dspark_release_writer_tables = {physical, kernel};
             backend_->allow_decode_preparation = true; // Reject before detaching the request pages.
             EXPECT_EQ(stream_->moveToNext(), StreamState::FINISHED);
             EXPECT_EQ(backend_->decode_reservations, enabled[0] == '1' ? 1u : 0u);

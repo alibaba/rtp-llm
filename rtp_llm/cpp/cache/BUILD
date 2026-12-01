@@ -291,7 +291,7 @@ cc_library(
         ":cache_config",
         ":cache_group_type",
         "//rtp_llm/cpp/utils:core_utils",
-    ] + torch_deps(),
+    ],
 )
 
 cc_library(

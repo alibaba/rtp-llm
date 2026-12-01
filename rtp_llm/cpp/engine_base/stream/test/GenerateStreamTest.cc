@@ -428,7 +428,6 @@ TEST_F(GenerateStreamTest, TerminalPublicationRespectsStopsWithoutChangingGenera
                 if (!unit) stream->setDecodePublicationCandidates({candidate});
 
                 StreamSpecUpdateInfo completion{torch::tensor(test.tokens, torch::kInt32).unsqueeze(0), 3, -1, {}, {}};
-                completion.decode_writer_tables = {torch::tensor({5}, torch::kInt32), torch::tensor({6}, torch::kInt32)};
                 stream->specUpdate(completion);
                 ASSERT_FALSE(stream->hasError());
                 EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
@@ -437,15 +436,14 @@ TEST_F(GenerateStreamTest, TerminalPublicationRespectsStopsWithoutChangingGenera
                     const size_t expected_end = 2u + test.publication_packet_end;
                     ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
                     EXPECT_EQ(*resource.dspark_release_computed_end, expected_end);
+                    EXPECT_EQ(resource.dspark_release_stop_clipped, expected_end < 5u);
                     // The sync-device path can replace the entire next-round
                     // state after dispatch. A stale round may also finish.
                     stream->setMtpAsyncDeviceState({});
                     StreamSpecUpdateInfo late{torch::tensor({{20}}, torch::kInt32), 1, -1, {}, {}};
-                    late.decode_writer_tables = {torch::tensor({7}, torch::kInt32), torch::tensor({8}, torch::kInt32)};
                     stream->specUpdate(late);
                     EXPECT_EQ(*resource.dspark_release_computed_end, expected_end);
-                    EXPECT_TRUE(resource.dspark_release_writer_tables[0].is_same(completion.decode_writer_tables[0]));
-                    EXPECT_TRUE(resource.dspark_release_writer_tables[1].is_same(completion.decode_writer_tables[1]));
+                    EXPECT_EQ(resource.dspark_release_stop_clipped, expected_end < 5u);
                     EXPECT_EQ(resource.decode_endpoint, earlier); // No capture or publication from bookkeeping.
                     EXPECT_FALSE(resource.decodeCompletionSubmitted());
                 } else {
@@ -455,6 +453,38 @@ TEST_F(GenerateStreamTest, TerminalPublicationRespectsStopsWithoutChangingGenera
                 EXPECT_FALSE(resource.dspark_release_provenance_lost);
             }
         }
+    });
+}
+
+TEST_F(GenerateStreamTest, MidPacketStopBelowMaxNewTokensMarksLinearReleaseClipped) {
+    autil::EnvGuard publish("RTP_LLM_REMOTE_CACHE_ENABLE_DECODE_PUBLISH", "1");
+    ::rtp_llm::test::withDecodePublicationStartup([&] {
+        auto builder = GenerateStreamBuilder();
+        ResourceContext context;
+        context.role_type = RoleType::DECODE;
+        context.cache_manager = std::make_shared<KVCacheManager>(builder.init_config());
+        ASSERT_TRUE(context.cache_manager->init());
+
+        auto stream = builder.createContextStream({1, 2, 3}, nullptr, context);
+        stream->generateConfig()->max_new_tokens = 10; // Budget remains so updateOutput clips seq_length_ in place.
+        stream->generateConfig()->stop_words_list = {{18}};
+        stream->generate_status_->status.store(StreamState::RUNNING);
+        auto output = std::make_shared<SpeculativeExecutorStreamOutput>();
+        output->tokens = torch::zeros({1, 1}, torch::kInt32);
+        stream->setSPOutputBuffer(output);
+
+        auto& resource = stream->kvCacheMutable();
+        resource.dspark_decode_publication_unit = 2;
+
+        // Pre-output nxt_cached_len is 5 (block boundary 4 crossed), then stop word 18 truncates seqLength to 5.
+        StreamSpecUpdateInfo completion{torch::tensor(std::vector<int>{17, 18, 19}, torch::kInt32).unsqueeze(0), 3, -1, {}, {}};
+        stream->specUpdate(completion);
+        ASSERT_FALSE(stream->hasError());
+        EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
+        EXPECT_EQ(stream->seqLength(), 5);
+        ASSERT_TRUE(resource.dspark_release_computed_end.has_value());
+        EXPECT_EQ(*resource.dspark_release_computed_end, 4u);
+        EXPECT_TRUE(resource.dspark_release_stop_clipped);
     });
 }
 

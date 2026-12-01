@@ -324,7 +324,7 @@ TEST_F(KVCacheManagerTest, EndpointReadsStridedCpuBlockTablesWithoutChangingPage
     EXPECT_EQ(f.refs(), baseline);
 }
 
-TEST_F(KVCacheManagerTest, DsparkReleaseSelectsCompleteResidentStateIndependently) {
+TEST_F(KVCacheManagerTest, DsparkReleaseSelectsCompleteTerminalStateIndependently) {
     EndpointHoldFixture f;
     const auto baseline = f.refs();
     BatchKVCacheResource resource;
@@ -337,44 +337,152 @@ TEST_F(KVCacheManagerTest, DsparkReleaseSelectsCompleteResidentStateIndependentl
     }
     resource.dspark_decode_publication_unit = 4;
     resource.dspark_release_computed_end = 13;
-    auto latest = f.manager->retainReleasedDSparkPages(resource, f.ids, f.ids, false);
+    auto latest = f.manager->retainReleasedDSparkPages(resource);
     ASSERT_TRUE(latest);
     EXPECT_EQ(latest->end, 12u);
+    EXPECT_EQ(latest->blocks.at("state"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, f.block("state", 2)}));
     EXPECT_EQ(latest->blocks.at("swa"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, f.block("swa", 2)}));
-    latest.reset();
-    auto all = f.manager->retainReleasedDSparkPages(resource, f.ids, f.ids, true);
-    ASSERT_TRUE(all);
-    EXPECT_EQ(all->blocks.at("state"), (BlockIndicesType{f.block("state", 0), f.block("state", 1), f.block("state", 2)}));
     EXPECT_EQ(f.refs("full", 0), 2u);
     EXPECT_EQ(f.refs("state", 2), 2u);
     EXPECT_EQ(f.refs("state", 3), 1u); // The incomplete fourth endpoint is never retained.
-    all.reset();
-
-    // A late backfill can have a perfectly matching numeric page ID. Reject H=8
-    // as a whole, and reject H=12 on an independent missing SWA slot.
-    resource.dspark_state_backfills["state"][1] = 8;
-    resource.mutableBlockIds(0, "swa").setAt(2, NULL_BLOCK_IDX);
-    auto earlier = f.manager->retainReleasedDSparkPages(resource, f.ids, f.ids, true);
-    ASSERT_TRUE(earlier);
-    EXPECT_EQ(earlier->end, 12u); // FULL publication is independent from missing state.
-    for (const auto& tag : {"state", "swa"}) {
-        EXPECT_EQ(earlier->blocks.at(tag), (BlockIndicesType{f.block(tag, 0), NULL_BLOCK_IDX, NULL_BLOCK_IDX}));
-        EXPECT_EQ(f.refs(tag, 0), 2u);
-        EXPECT_EQ(f.refs(tag, 1), 1u);
-    }
-    earlier.reset();
-    auto full_only = f.manager->retainReleasedDSparkPages(resource, f.ids, f.ids, false);
-    ASSERT_TRUE(full_only);
-    EXPECT_EQ(full_only->blocks.at("state"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
-    full_only.reset();
+    latest.reset();
     EXPECT_EQ(f.refs(), baseline);
+
+    // A late backfill or missing SWA slot omits terminal state while keeping FULL prefix.
+    resource.dspark_state_backfills["state"][2] = 12;
+    auto backfill_omits_state = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(backfill_omits_state);
+    EXPECT_EQ(backfill_omits_state->end, 12u);
+    EXPECT_EQ(backfill_omits_state->blocks.at("state"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    EXPECT_EQ(backfill_omits_state->blocks.at("swa"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    backfill_omits_state.reset();
 
     resource.dspark_state_backfills.clear();
+    resource.mutableBlockIds(0, "swa").setAt(2, NULL_BLOCK_IDX);
+    auto missing_swa_omits_state = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(missing_swa_omits_state);
+    EXPECT_EQ(missing_swa_omits_state->end, 12u); // FULL publication is independent from missing state.
+    EXPECT_EQ(missing_swa_omits_state->blocks.at("state"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    EXPECT_EQ(missing_swa_omits_state->blocks.at("swa"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    missing_swa_omits_state.reset();
+    EXPECT_EQ(f.refs(), baseline);
+
+    // Physical-block ring reuse: latest slot owning the reused physical ID passes,
+    // while a slot overwritten by a later tail slot (>= end/span) is rejected.
+    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 2));
     resource.mutableBlockIds(0, "swa").setAt(2, f.block("swa", 2));
+    auto ring_latest_ok = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(ring_latest_ok);
+    EXPECT_EQ(ring_latest_ok->blocks.at("swa"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, f.block("swa", 2)}));
+    ring_latest_ok.reset();
+
+    resource.mutableBlockIds(0, "swa").setAt(3, f.block("swa", 2));
+    auto tail_overwrote = f.manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(tail_overwrote);
+    EXPECT_EQ(tail_overwrote->blocks.at("swa"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    tail_overwrote.reset();
+    EXPECT_EQ(f.refs(), baseline);
+
+    resource.mutableBlockIds(0, "swa").setAt(0, f.block("swa", 0));
+    resource.mutableBlockIds(0, "swa").setAt(3, f.block("swa", 3));
     std::shared_ptr<StorageCompletionAdmission> admission;
-    EXPECT_FALSE(f.manager->retainReleasedDSparkPages(resource, f.ids, f.ids, false, &admission));
+    EXPECT_FALSE(f.manager->retainReleasedDSparkPages(resource, &admission));
     EXPECT_FALSE(admission);
     EXPECT_EQ(f.refs(), baseline);
+}
+
+TEST_F(KVCacheManagerTest, ReleaseSupportsPostSwapLinearPublicationAndGuardsBoundaries) {
+    CacheConfig config;
+    config.dtype = DataType::TYPE_FP16;
+    config.layer_num = 2;
+    config.seq_size_per_block = 4;
+    auto full = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    auto linear = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+    linear.enable_prefix_reuse = true;
+    config.fromGroupedSpecs({makeMhaSpec("full", 4, config.dtype, 1, 1),
+                             makeMhaSpec("linear", 4, config.dtype, 1, 1)},
+                            {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::LINEAR},
+                            {"full", "linear"}, {full, linear});
+    config.finalizeBlockNums(16, RuntimeConfig{});
+    ParallelismConfig parallel;
+    parallel.role_type = RoleType::DECODE;
+    parallel.prefill_cp_config.prefill_cp_size = 1;
+    auto manager = std::make_shared<KVCacheManager>(config, false, nullptr, KVCacheConfig{}, parallel);
+    ASSERT_TRUE(manager->init());
+    EXPECT_EQ(manager->decodePublicationUnit(), 0u);
+    EXPECT_EQ(manager->decodePublicationUnit(/*allow_linear=*/true), 4u);
+
+    auto sharded_parallel = parallel;
+    sharded_parallel.prefill_cp_config.prefill_cp_size = 2;
+    sharded_parallel.prefill_cp_config.kv_cache_sharded = true;
+    auto sharded_manager = std::make_shared<KVCacheManager>(config, false, nullptr, KVCacheConfig{}, sharded_parallel);
+    ASSERT_TRUE(sharded_manager->init());
+    EXPECT_EQ(sharded_manager->decodePublicationUnit(/*allow_linear=*/true), 0u);
+
+    const auto& group_pools = manager->coordinator_manager_->groupBlockPools();
+    std::vector<std::pair<DeviceBlockPoolPtr, BlockIdxType>> allocated;
+    allocated.reserve(8);
+    struct ScopedDecRef {
+        std::vector<std::pair<DeviceBlockPoolPtr, BlockIdxType>>& allocated;
+        ~ScopedDecRef() {
+            for (const auto& [pool, blk] : allocated) pool->decRef(blk, DeviceBlockRefType::REQUEST);
+        }
+    } dec_all{allocated};
+    auto alloc_blocks = [&](size_t group) {
+        BlockIndicesType out;
+        for (size_t i = 0; i < 4; ++i) {
+            auto blk = group_pools.at(group)->malloc();
+            if (!blk) throw std::runtime_error("linear endpoint test malloc failed");
+            group_pools.at(group)->incRef(*blk, DeviceBlockRefType::REQUEST);
+            allocated.emplace_back(group_pools.at(group), *blk);
+            out.push_back(*blk);
+        }
+        return out;
+    };
+    const auto full_blocks = alloc_blocks(0);
+    const auto linear_blocks = alloc_blocks(1);
+
+    BatchKVCacheResource resource;
+    resource.resetBatchSize(1);
+    resource.initGroups(manager->cacheConfig().topologyPtr());
+    resource.setBatchBlocks(0, "full", full_blocks);
+    resource.setBatchBlocks(0, "linear", linear_blocks);
+    resource.dspark_decode_publication_unit = 4;
+    resource.dspark_release_computed_end = 13;
+
+    auto terminal = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(terminal);
+    EXPECT_EQ(terminal->end, 12u);
+    EXPECT_EQ(terminal->blocks.at("linear"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, linear_blocks[2]}));
+    terminal.reset();
+
+    // Stop-word clipping inside a speculative packet omits post-swap LINEAR state.
+    resource.dspark_release_stop_clipped = true;
+    auto clipped = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(clipped);
+    EXPECT_EQ(clipped->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    clipped.reset();
+    resource.dspark_release_stop_clipped = false;
+
+    // Decode starting mid-sequence must prove Prefill handoff covered dspark_decode_start.
+    resource.dspark_decode_start = 4;
+    auto missing_handoff = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(missing_handoff);
+    EXPECT_EQ(missing_handoff->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    missing_handoff.reset();
+
+    resource.recordPrefillComputedEnd(4);
+    auto valid_handoff = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(valid_handoff);
+    EXPECT_EQ(valid_handoff->blocks.at("linear"), (BlockIndicesType{NULL_BLOCK_IDX, NULL_BLOCK_IDX, linear_blocks[2]}));
+    valid_handoff.reset();
+
+    // Backfilled LINEAR hole cannot publish terminal state.
+    resource.dspark_state_backfills["linear"][2] = 12;
+    auto backfilled = manager->retainReleasedDSparkPages(resource);
+    ASSERT_TRUE(backfilled);
+    EXPECT_EQ(backfilled->blocks.at("linear"), (BlockIndicesType(3, NULL_BLOCK_IDX)));
+    backfilled.reset();
 }
 
 TEST_F(KVCacheManagerTest, OrdinaryHostMapCaptureUsesTheSameNativePagesAndPreservesEarlierState) {
@@ -3176,8 +3284,14 @@ TEST_F(KVCacheManagerTest, CompletionForgetDeletesOnlySafeLocalEvidenceAndPreser
     ASSERT_EQ(retry.entries.size(), 2u);
     EXPECT_TRUE(retry.entries[0].all_done);
     EXPECT_TRUE(retry.entries[1].all_done);
-    EXPECT_EQ(registry.size(), 0u);
-    EXPECT_FALSE(registry.finish(uint64_t{41}, true));
+    EXPECT_EQ(registry.size(), 2u);
+    EXPECT_EQ(registry.queryLocal(std::vector<uint64_t>{41, 42, 43}),
+              (std::vector<TransferTaskRegistry::State>{TransferTaskRegistry::State::REJECTED,
+                                                      TransferTaskRegistry::State::UNKNOWN,
+                                                      TransferTaskRegistry::State::REJECTED}));
+    EXPECT_FALSE(registry.finish(uint64_t{42}, true));
+    EXPECT_TRUE(registry.finish(uint64_t{41}, true));
+    EXPECT_EQ(registry.queryLocal(std::vector<uint64_t>{41}).front(), TransferTaskRegistry::State::REJECTED);
 }
 
 TEST_F(KVCacheManagerTest, CompletionForgetRejectsOversizedBatchBeforeDeletingAnyRecord) {

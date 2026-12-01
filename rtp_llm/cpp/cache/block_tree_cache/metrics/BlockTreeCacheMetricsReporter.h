@@ -77,6 +77,10 @@ public:
     void reportEvictionFinished(const EvictionDropTask&         task,
                                 const std::vector<GroupSetPtr>& group_sets,
                                 const char*                     trigger_type) const;
+    void reportEvictionDropBatch(const std::vector<DropEvictionMetricRecord>& records,
+                                 const std::vector<GroupSetPtr>&              group_sets) const;
+    void reportEvictionDropBatchSafe(const std::vector<DropEvictionMetricRecord>& records,
+                                     const std::vector<GroupSetPtr>&              group_sets) const noexcept;
     void reportEvictionDescriptor(const TransferDescriptor&       desc,
                                   const EvictionTimingMetrics&    timing,
                                   const std::vector<GroupSetPtr>& group_sets,

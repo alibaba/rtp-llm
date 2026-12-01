@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -26,6 +27,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/EvictionTaskRunner.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/BlockTreeCacheMetricsReporter.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DeviceBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/LinearGroupSet.h"
@@ -394,6 +396,10 @@ public:
 
     std::shared_ptr<kmonitor::MetricsReporter> metricsReporter() const {
         return kmonitor_metrics_reporter_;
+    }
+
+    BlockTreeCacheMetricsReporter& cacheMetricsReporter() {
+        return metrics_reporter_;
     }
 
 private:
@@ -5662,6 +5668,195 @@ TEST(BlockTreeEvictorAsyncTest, DeviceStoreFailurePreservesDeviceSource) {
     environment.task_pool_->waitForIdle();
     EXPECT_TRUE(node->group_set_resources[0].isMatchUsable());
     EXPECT_TRUE(node->group_set_resources[0].hasTier(Tier::DEVICE));
+}
+
+TEST(BlockTreeEvictorCascadeTest, DeferredDropMetricsPreserveCountsAndBaselineReleaseGranularity) {
+    auto               groups = makeCascadeGroups();
+    BlockTree          tree(groups);
+    TestEvictorRuntime runtime;
+    auto               evictor = runtime.make(&tree);
+
+    std::vector<MultiNodeBlocks>               seed_blocks(groups.size());
+    std::vector<std::vector<GroupSetResource>> resources(2, std::vector<GroupSetResource>(groups.size()));
+    for (size_t g = 0; g < groups.size(); ++g) {
+        seed_blocks[g] = allocateDeviceBlocksForTest(*groups[g], 2, BlockTreeRefType::CACHE);
+        ASSERT_EQ(seed_blocks[g].size(), 2u);
+        resources[0][g].device_blocks = seed_blocks[g][0];
+        resources[1][g].device_blocks = seed_blocks[g][1];
+    }
+    const auto inserted = tree.insertNode({100, 200}, resources, /*collect_path=*/false, /*is_resident=*/false);
+    ASSERT_EQ(inserted.inserted_nodes.size(), 2u);
+    TreeNode* const non_leaf = inserted.inserted_nodes.front();
+    for (size_t g = 0; g < groups.size(); ++g) {
+        unreferenceDeviceBlocksForTest(*groups[g], seed_blocks[g], BlockTreeRefType::CACHE);
+        EXPECT_EQ(groups[g]->devicePools().front()->usedBlocksNum(), 2u);
+    }
+    evictor->onInserted(inserted);
+
+    size_t capacity_callbacks = 0;
+    groups[0]->devicePools().front()->setCapacityChangeCallback([&]() { ++capacity_callbacks; });
+
+    std::vector<DropEvictionMetricRecord> deferred;
+    {
+        auto metrics_scope = evictor->deferDropMetricsLocked(deferred);
+        // Single non-leaf FULL drop releases both child and parent FULL descriptors on groups[0].
+        BlockTreeEvictorTestPeer::runDropTask(
+            *evictor, makeSelectionDesc(non_leaf, /*group_set_id=*/0, Tier::DEVICE, Tier::NONE));
+    }
+    groups[0]->devicePools().front()->setCapacityChangeCallback({});
+
+    EXPECT_EQ(capacity_callbacks, 2u);
+    EXPECT_EQ(deferred.size(), 6u);
+    EXPECT_EQ(tree.size(), 0u);
+    for (size_t g = 0; g < groups.size(); ++g) {
+        EXPECT_EQ(groups[g]->devicePools().front()->usedBlocksNum(), 0u);
+    }
+
+    auto* metrics = runtime.metricsReporter()->getMetricsGroup<RtpLLMCacheEvictionMetrics>();
+    ASSERT_NE(metrics, nullptr);
+    const auto tags_for = [&](size_t g) {
+        kmonitor::MetricsTags tags("tier", tierName(Tier::DEVICE));
+        tags.AddTag("trigger_type", "force_drop");
+        tags.AddTag("group_type", metricCacheGroupTypeName(groups[g]->groupType()));
+        return tags;
+    };
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const auto tags          = tags_for(g);
+        const auto lifetime_tags = kmonTagsWithServiceStatus(&tags);
+        EXPECT_DOUBLE_EQ(snapshotQps(metrics->eviction_blocks_qps_metric, evictionBlockTags(tags, "total")), 0.0);
+        expectCountSamples(metrics->evicted_block_lifetime_ms_metric, lifetime_tags, 0u);
+        expectCountSamples(metrics->evicted_block_idletime_ms_metric, tags, 0u);
+    }
+
+    runtime.cacheMetricsReporter().reportEvictionDropBatchSafe(deferred, groups);
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const auto tags          = tags_for(g);
+        const auto lifetime_tags = kmonTagsWithServiceStatus(&tags);
+        EXPECT_DOUBLE_EQ(snapshotQps(metrics->eviction_blocks_qps_metric, evictionBlockTags(tags, "total")), 2.0);
+        EXPECT_DOUBLE_EQ(snapshotQps(metrics->eviction_blocks_qps_metric, evictionBlockTags(tags, "fail")), 0.0);
+        expectCountSamples(metrics->evicted_block_lifetime_ms_metric, lifetime_tags, 2u);
+        expectCountSamples(metrics->evicted_block_idletime_ms_metric, tags, 2u);
+    }
+}
+
+TEST(BlockTreeEvictorCascadeTest, DeferredDropMetricsFlushRunsSafelyOnUnwindAfterDrop) {
+    static_assert(noexcept(std::declval<const BlockTreeCacheMetricsReporter&>().reportEvictionDropBatchSafe(
+        std::declval<const std::vector<DropEvictionMetricRecord>&>(), std::declval<const std::vector<GroupSetPtr>&>())));
+
+    auto               groups = makeCascadeGroups();
+    BlockTree          tree(groups);
+    TestEvictorRuntime runtime;
+    auto               evictor = runtime.make(&tree);
+
+    std::vector<MultiNodeBlocks>  seed_blocks(groups.size());
+    std::vector<GroupSetResource> resources(groups.size());
+    for (size_t g = 0; g < groups.size(); ++g) {
+        seed_blocks[g] = allocateDeviceBlocksForTest(*groups[g], 1, BlockTreeRefType::CACHE);
+        ASSERT_EQ(seed_blocks[g].size(), 1u);
+        resources[g].device_blocks = seed_blocks[g].front();
+    }
+    const auto inserted = tree.insertNode({100}, {resources}, /*collect_path=*/false, /*is_resident=*/false);
+    for (size_t g = 0; g < groups.size(); ++g) {
+        unreferenceDeviceBlocksForTest(*groups[g], seed_blocks[g], BlockTreeRefType::CACHE);
+    }
+    evictor->onInserted(inserted);
+
+    const auto run_with_post_drop_failure = [&]() {
+        std::vector<DropEvictionMetricRecord>  deferred;
+        block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+            runtime.cacheMetricsReporter().reportEvictionDropBatchSafe(deferred, groups);
+        });
+        {
+            auto metrics_scope = evictor->deferDropMetricsLocked(deferred);
+            ASSERT_TRUE(evictor->dropLocked(0, Tier::DEVICE, false, EvictionVictimTrigger::FORCE_DROP));
+        }
+        throw std::runtime_error("simulated post-drop failure before normal return");
+    };
+    EXPECT_THROW(run_with_post_drop_failure(), std::runtime_error);
+
+    auto* metrics = runtime.metricsReporter()->getMetricsGroup<RtpLLMCacheEvictionMetrics>();
+    ASSERT_NE(metrics, nullptr);
+    for (size_t g = 0; g < groups.size(); ++g) {
+        kmonitor::MetricsTags tags("tier", tierName(Tier::DEVICE));
+        tags.AddTag("trigger_type", "force_drop");
+        tags.AddTag("group_type", metricCacheGroupTypeName(groups[g]->groupType()));
+        const auto lifetime_tags = kmonTagsWithServiceStatus(&tags);
+        EXPECT_DOUBLE_EQ(snapshotQps(metrics->eviction_blocks_qps_metric, evictionBlockTags(tags, "total")), 1.0);
+        expectCountSamples(metrics->evicted_block_lifetime_ms_metric, lifetime_tags, 1u);
+        expectCountSamples(metrics->evicted_block_idletime_ms_metric, tags, 1u);
+    }
+
+    // Verify internal reporter failure is isolated inside reportEvictionDropBatchSafe during unwind.
+    DisableCoreDumpGuard core_dump_guard;
+    const std::string    original_tag  = groups[0]->group_tags_.front();
+    groups[0]->group_tags_.front()     = "missing_group_tag_for_exception_test";
+    std::vector<DropEvictionMetricRecord> failing_records{
+        DropEvictionMetricRecord{0, Tier::DEVICE, EvictionTimingMetrics{}, "force_drop", true}};
+    EXPECT_ANY_THROW(runtime.cacheMetricsReporter().reportEvictionDropBatch(failing_records, groups));
+    EXPECT_NO_THROW(runtime.cacheMetricsReporter().reportEvictionDropBatchSafe(failing_records, groups));
+    const auto unwind_with_failing_reporter = [&]() {
+        block_tree_cache_detail::ScopeRollback flush_metrics([&]() noexcept {
+            runtime.cacheMetricsReporter().reportEvictionDropBatchSafe(failing_records, groups);
+        });
+        throw std::runtime_error("outer unwind preserved");
+    };
+    EXPECT_THROW(unwind_with_failing_reporter(), std::runtime_error);
+    groups[0]->group_tags_.front() = original_tag;
+}
+
+TEST(BlockTreeEvictorMetricsTest, DeferredDropMetricsUsesGeometricGrowthAcrossThousandIndependentDrops) {
+    constexpr size_t kLeafCount = 1000;
+    auto             pool       = makeTestDevicePool(1024, "block_tree_evictor_geometric_metrics");
+    ASSERT_NE(pool, nullptr);
+    auto group = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{pool}, nullptr, nullptr);
+    initializeFullGroup(group, pool);
+    std::vector<GroupSetPtr> groups = {group};
+    BlockTree                tree(groups);
+    TestEvictorRuntime       runtime;
+    auto                     evictor = runtime.make(&tree);
+
+    const auto blocks = allocateDeviceBlocksForTest(*group, kLeafCount, BlockTreeRefType::CACHE);
+    ASSERT_EQ(blocks.size(), kLeafCount);
+    for (size_t i = 0; i < kLeafCount; ++i) {
+        const auto res = tree.insertNode({static_cast<CacheKeyType>(i + 1)},
+                                         {{makeResource(Tier::DEVICE, blocks[i].front())}},
+                                         /*collect_path=*/false,
+                                         /*is_resident=*/false);
+        evictor->onInserted(res);
+    }
+    unreferenceDeviceBlocksForTest(*group, blocks, BlockTreeRefType::CACHE);
+    EXPECT_EQ(pool->usedBlocksNum(), kLeafCount);
+
+    std::vector<DropEvictionMetricRecord> deferred;
+    size_t                                capacity_growths = 0;
+    size_t                                prev_capacity    = deferred.capacity();
+    {
+        auto metrics_scope = evictor->deferDropMetricsLocked(deferred);
+        for (size_t i = 0; i < kLeafCount; ++i) {
+            ASSERT_TRUE(evictor->dropLocked(0, Tier::DEVICE, false, EvictionVictimTrigger::WATERMARK));
+            if (deferred.capacity() != prev_capacity) {
+                ++capacity_growths;
+                prev_capacity = deferred.capacity();
+            }
+        }
+    }
+
+    EXPECT_EQ(deferred.size(), kLeafCount);
+    EXPECT_LE(capacity_growths, 20u);
+    EXPECT_EQ(pool->usedBlocksNum(), 0u);
+    EXPECT_EQ(tree.size(), 0u);
+
+    runtime.cacheMetricsReporter().reportEvictionDropBatch(deferred, groups);
+    auto* metrics = runtime.metricsReporter()->getMetricsGroup<RtpLLMCacheEvictionMetrics>();
+    ASSERT_NE(metrics, nullptr);
+    kmonitor::MetricsTags tags("tier", tierName(Tier::DEVICE));
+    tags.AddTag("trigger_type", "watermark");
+    tags.AddTag("group_type", metricCacheGroupTypeName(CacheGroupType::FULL));
+    const auto lifetime_tags = kmonTagsWithServiceStatus(&tags);
+    EXPECT_DOUBLE_EQ(snapshotQps(metrics->eviction_blocks_qps_metric, evictionBlockTags(tags, "total")),
+                     static_cast<double>(kLeafCount));
+    expectCountSamples(metrics->evicted_block_lifetime_ms_metric, lifetime_tags, kLeafCount);
+    expectCountSamples(metrics->evicted_block_idletime_ms_metric, tags, kLeafCount);
 }
 
 }  // namespace
