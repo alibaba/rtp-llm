@@ -10,6 +10,7 @@ import os
 import torch
 import torch.distributed as dist
 
+from rtp_llm.config.v41_runtime import enum_name
 from rtp_llm.model_loader.model_weight_info import ModelWeights
 from rtp_llm.models_py.model_desc.deepseek_v41_cuda_model import DeepSeekV41Model
 from rtp_llm.models_py.modules.dsv41.ppu.engram import DistributedEnpmGroup
@@ -101,6 +102,12 @@ class DeepSeekV41PPUModel(DeepSeekV41Model):
             swiglu_limit=g.swiglu_limit, mhc_config=g.mhc_config(),
             enpm_group=enpm, deepep_group=group,
             sm_scale=g.sm_scale(), window=g.window,
+        )
+        # Prefill dispatches independent token rows per EP rank in DP and CP.
+        # Cache local candidate lists only when placement cannot change.
+        ops.moe_engine.prefer_local_replicas = (
+            enum_name(self.parallelism_config.role_type) == "PREFILL"
+            and enum_name(self.config.eplb_config.eplb_mode) in ("NONE", "STATS")
         )
         ops.moe_engine.configure_fake_balance(
             self._v4_args.fake_balance_expert,

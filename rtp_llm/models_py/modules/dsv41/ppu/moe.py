@@ -1681,6 +1681,7 @@ class PPUMoE:
         self.num_local_experts = int(num_local_experts)
         self.ep_rank = int(ep_rank)
         self.ep_size = int(ep_size)
+        self.prefer_local_replicas = False
         self.hidden_size = int(hidden_size)
         self.inter_dim = int(inter_dim)
         self.top_k = int(top_k)

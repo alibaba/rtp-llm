@@ -15,7 +15,7 @@ import torch
 
 from rtp_llm.eplb.runtime import EplbLayer
 from rtp_llm.models_py.modules.dsv41.ppu._quant import is_ppu
-from rtp_llm.models_py.modules.dsv41.ppu.eplb import _StaticPrefillR32Layer
+from rtp_llm.models_py.modules.dsv41.ppu.eplb import _StaticPrefillLayer, bind_layer
 from rtp_llm.models_py.modules.dsv41.ppu.moe import PPUMoE, _DPForwardMegaBuffer
 
 
@@ -57,23 +57,80 @@ def _ids(device="cpu", dtype=torch.int64):
     )
 
 
-def _r32_layer(ep_rank, device="cpu"):
+def _r32_layer(ep_rank, device="cpu", *, fused_remap=False):
     physical = list(range(384)) + list(range(32))
     # Expert 0 has two local copies on rank 7. The logical mapping still
     # covers every physical slot exactly once.
     physical[0], physical[370] = physical[370], physical[0]
     layer = _layer(physical)
-    return _StaticPrefillR32Layer(
+    return _StaticPrefillLayer(
         0,
         layer.logical_to_physical.to(device),
         layer.logical_count.to(device),
         [torch.empty(52, 1, device=device)],
         ep_rank=ep_rank,
         replica_offset=ep_rank,
+        fused_remap=fused_remap,
     )
 
 
 class MoERoutingContract(unittest.TestCase):
+    def test_static_prefill_local_selection_is_independent_of_r32_fusion(self):
+        def gather_invariants(output, value, *, group):
+            output[:] = [value] * len(output)
+
+        ids = torch.tensor([[0, -1], [0, -1]])
+        for redundant, fused, prefer_local in (
+            (0, "0", True),
+            (8, None, True),
+            (16, "1", True),
+            (32, None, True),
+            (32, "1", True),
+            (32, "0", True),
+            (64, "1", True),
+            (32, None, False),
+        ):
+            with self.subTest(redundant=redundant, fused=fused, prefer_local=prefer_local):
+                mapping = _layer(list(range(384)) + list(range(redundant)))
+                local = (384 + redundant) // 8
+                engine = _engine()
+                engine.ep_size, engine.ep_rank, engine.group = 8, min(384 // local, 7), None
+                engine.num_routed_experts, engine.num_physical_experts = 384, 384 + redundant
+                engine.num_local_experts, engine.precision = local, "w4a4"
+                engine.prefer_local_replicas = prefer_local
+                engine._weights[0] = tuple(torch.empty(local, 1) for _ in range(4))
+                engine._processed_weights = Mock(return_value=(*engine._weights[0], 1.0, 1.0))
+                engine._eplb_inventory, engine._eplb_invariants = {}, {}
+                env = {
+                    "ROLE_TYPE": "PREFILL",
+                    "EPLB_MODE": "NONE",
+                    "TP_SIZE": "1",
+                    "DP_SIZE": "8",
+                    "EP_SIZE": "8",
+                    "PREFILL_CP_SIZE": "1",
+                }
+                if fused is not None:
+                    env["RTP_V41_PPU_PREFILL_R32_FUSED_REMAP"] = fused
+                with patch.dict(os.environ, env, clear=True), patch(
+                    "torch.distributed.all_gather_object", side_effect=gather_invariants
+                ):
+                    layer = bind_layer(
+                        engine, 0, mapping.logical_to_physical, mapping.logical_count,
+                    )
+                expected = EplbLayer.map_ids(layer, ids)
+                if redundant and prefer_local:
+                    expected = torch.tensor([[384, -1], [384, -1]])
+                with patch(
+                    "rtp_llm.models_py.modules.dsv41.ppu.prefill_r32_remap.try_prefill_r32_remap",
+                    return_value=None,
+                ) as fused_remap:
+                    actual = engine._map_expert_ids(ids, (ids >= 0).float(), 0)
+                self.assertEqual(
+                    fused_remap.call_count,
+                    int(redundant == 32 and prefer_local and fused != "0"),
+                )
+                self.assertTrue(torch.equal(actual, expected))
+
     def test_static_r32_prefers_local_copies_and_rotates_when_there_is_a_choice(self):
         layer = _r32_layer(7)
         ids = torch.tensor([[0, 1, 31, 60, 100, -7], [0, 1, 31, 60, 100, -1]])
@@ -250,7 +307,8 @@ class MoERoutingDevice(unittest.TestCase):
         self.addCleanup(scope.__exit__, None, None, None)
 
     def test_static_r32_fused_remap_matches_local_first_fallback(self):
-        device_layer, reference_layer = _r32_layer(7, "cuda:0"), _r32_layer(7)
+        device_layer = _r32_layer(7, "cuda:0", fused_remap=True)
+        reference_layer = _r32_layer(7)
         source = torch.tensor([[0, 1, 31, 60, 100, -7, 384 - 1, -1]]).expand(16384, -1)
         for width in (6, 8):
             ids = source[:, :width].contiguous()

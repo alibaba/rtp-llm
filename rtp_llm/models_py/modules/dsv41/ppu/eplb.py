@@ -14,11 +14,12 @@ from functools import lru_cache
 from rtp_llm.eplb.runtime import EplbLayer
 
 
-class _StaticPrefillR32Layer(EplbLayer):
-    def __init__(self, *args, **kwargs):
+class _StaticPrefillLayer(EplbLayer):
+    def __init__(self, *args, fused_remap=False, **kwargs):
         super().__init__(*args, **kwargs)
         import torch
 
+        self._fused_remap = fused_remap
         # Static placement lets both mappers use a local candidate list without
         # adding per-token work or changing the canonical EPLB tables.
         mapping = self.logical_to_physical.cpu()
@@ -35,19 +36,19 @@ class _StaticPrefillR32Layer(EplbLayer):
         )
 
     def map_ids(self, ids):
-        from .prefill_r32_remap import try_prefill_r32_remap
+        if self._fused_remap:
+            from .prefill_r32_remap import try_prefill_r32_remap
 
-        physical = try_prefill_r32_remap(
-            ids, self._prefill_mapping, self._prefill_counts, self.replica_offset
-        )
-        if physical is not None:
-            return physical
+            physical = try_prefill_r32_remap(
+                ids, self._prefill_mapping, self._prefill_counts, self.replica_offset
+            )
+            if physical is not None:
+                return physical
         return self._map_ids_with_tables(ids, self._prefill_mapping, self._prefill_counts)
 
 
 def _static_prefill_r32_enabled(engine):
     flags = {
-        "RTP_V41_PPU_PREFILL_R32_FUSED_REMAP": "1",
         "ROLE_TYPE": "PREFILL",
         "EPLB_MODE": "NONE",
         "TP_SIZE": "1",
@@ -56,7 +57,8 @@ def _static_prefill_r32_enabled(engine):
         "PREFILL_CP_SIZE": "1",
     }
     return (
-        all(os.environ.get(key) == value for key, value in flags.items())
+        os.environ.get("RTP_V41_PPU_PREFILL_R32_FUSED_REMAP", "1") == "1"
+        and all(os.environ.get(key) == value for key, value in flags.items())
         and (engine.num_routed_experts, engine.num_physical_experts, engine.num_local_experts) == (384, 416, 52)
         and (engine.backend, engine.precision, engine.ep_size) == ("megamoe", "w4a4", 8)
     )
@@ -246,11 +248,19 @@ def bind_layer(engine, layer_id, mapping, counts, *, raw_tensors=()):
                 raise ValueError("partially overlapping EPLB views would shuffle executor bytes twice")
             regions.add(region)
             unique.append(view)
-    layer_type = _StaticPrefillR32Layer if _static_prefill_r32_enabled(engine) else EplbLayer
-    layer = layer_type(
-        layer_id, mapping, counts, unique,
-        ep_rank=engine.ep_rank, replica_offset=engine.ep_rank,
-    )
+    routing_options = dict(ep_rank=engine.ep_rank, replica_offset=engine.ep_rank)
+    if (
+        engine.prefer_local_replicas
+        and engine.num_physical_experts > engine.num_routed_experts
+        and os.environ.get("RTP_V41_PPU_SAIL_DYNAMIC_REPLICAS") != "1"
+    ):
+        layer = _StaticPrefillLayer(
+            layer_id, mapping, counts, unique,
+            fused_remap=_static_prefill_r32_enabled(engine),
+            **routing_options,
+        )
+    else:
+        layer = EplbLayer(layer_id, mapping, counts, unique, **routing_options)
     _configure_layer_routing(engine, layer)
     engine._eplb_inventory[layer_id] = tuple(inventory)
     engine._eplb_invariants[layer_id] = invariants
