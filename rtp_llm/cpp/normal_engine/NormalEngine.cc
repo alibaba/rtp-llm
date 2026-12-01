@@ -20,7 +20,6 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPromptConstructor.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
-#include "rtp_llm/cpp/models/logits_processor/LogitsProcessorFactory.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/DevicePin.h"
@@ -408,8 +407,6 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
 
 void NormalEngine::initExecutor(const EngineInitParams& params) {
     if (mock_prefill_) {
-        LogitsProcessorFactory::init(
-            params.model_config_, params.grammar_config, params.sp_config.tree_decode_config, metrics_reporter_);
         executor_ = std::make_unique<MockPrefillExecutor>(params.mock_prefill_overhead_ms, metrics_reporter_);
     } else if (parallelism_config.pp_size > 1) {
         executor_.reset(new PPExecutor(
