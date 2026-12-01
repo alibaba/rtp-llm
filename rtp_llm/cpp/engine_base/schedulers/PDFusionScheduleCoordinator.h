@@ -30,6 +30,7 @@ struct PDFusionCadenceConfig {
     int64_t                      adaptive = 0, decode_window = 64, low_water_pct = 50, prefill_max_wait_ms = 0;
     int64_t                      min_decode_share_pct = 25;
     static PDFusionCadenceConfig fromEnv();
+    static bool                  decodeAsyncFromEnv();
     void                         validate() const;
     bool usesCoordinator(const std::string& coord_mode, const std::string& scheduler_mode) const;
     // Adaptive mode has no legacy N: use a canonical value for the handshake.

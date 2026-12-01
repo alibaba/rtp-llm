@@ -926,6 +926,9 @@ GenerateStreamPtr MtpExecutor::createMinFakeDecodeStream(int                    
         .accept_len_gpu               = std::move(accept_len_gpu),
         .accept_tokens_gpu            = std::move(accept_tokens_gpu),
         .next_seq_len_gpu             = std::move(next_seq_len_gpu),
+        .next_position_ids_gpu        = is_dspark ?
+                                            torch::zeros({model_config.attn_config.rope_config.index_factor}, int32_gpu) :
+                                            torch::Tensor(),
         .propose_tokens_gpu           = std::move(propose_tokens_gpu),
         .last_hidden_states_gpu       = is_dspark ? torch::Tensor() : sp_buffer->hidden_states,
         .draft_all_probs_gpu          = is_dspark ? torch::Tensor() : sp_buffer->all_probs,
@@ -1139,7 +1142,8 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
                        cache_config.topology().groups().end(),
                        [](const GroupBase& group) { return group.policy.group_type == CacheGroupType::LINEAR; });
     v41_async_cache_reservation_ = v41AsyncCacheReservationAllowed(
-        params.model_config_.model_type, role_type_, params.parallelism_config.tp_size, is_linear_attention_model_);
+        params.model_config_.model_type, role_type_, params.parallelism_config.tp_size, is_linear_attention_model_,
+        coordinated_schedule_ && PDFusionCadenceConfig::decodeAsyncFromEnv());
     batch_stream_processor_.reset(new MtpBatchStreamProcessor(params.model_config_,
                                                               params.pd_sep_config,
                                                               params.profiling_debug_logging_config,
@@ -2474,8 +2478,11 @@ void MtpExecutor::waitPreviousBookkeepingBeforeStreamPreparation(const std::list
 bool MtpExecutor::v41AsyncCacheReservationAllowed(const std::string& model_type,
                                                   RoleType           role_type,
                                                   int                tp_size,
-                                                  bool               linear_attention) {
-    return model_type == "deepseek_v41" && role_type == RoleType::DECODE && tp_size == 1 && !linear_attention;
+                                                  bool               linear_attention,
+                                                  bool               allow_coordinated_pdfusion) {
+    return model_type == "deepseek_v41"
+           && (role_type == RoleType::DECODE || (allow_coordinated_pdfusion && role_type == RoleType::PDFUSION))
+           && tp_size == 1 && !linear_attention;
 }
 
 std::shared_ptr<torch::Event> MtpExecutor::bookkeepingReadyEvent(bool v41_async_reservation,
@@ -3429,6 +3436,30 @@ void MtpExecutor::prepareStreams(const std::list<GenerateStreamPtr>& streams,
     reject_mixed_execution_modes(decode_streams);
 }
 
+void MtpExecutor::drainAsyncBookkeeping() {
+    std::exception_ptr first_error;
+    auto drain = [&](AsyncRunner& runner) {
+        try {
+            runner.sync(cuda_graph::graphGetCurrentStream());
+        } catch (...) {
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
+        }
+    };
+    if (useAsyncPrepare()) {
+        drain(target_verify_prepare_runner_);
+        drain(draft_prefill_prepare_runner_);
+    }
+    if (useStreamAsync()) {
+        drain(spec_logits_verify_async_runner_);
+        drain(spec_bookkeeping_runner_);
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
 absl::Status MtpExecutor::process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us) {
     RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.mtp.process(stream_size=%zu,mtp_step=%zu)", streams.size(), propose_step_);
 
@@ -3466,6 +3497,9 @@ absl::Status MtpExecutor::process(const std::list<GenerateStreamPtr>& streams, i
 
     if ((role_type_ == RoleType::PREFILL || role_type_ == RoleType::PDFUSION)
         && (!coordinated_schedule_ || !prefill_streams.empty())) {
+        if (coordinated_schedule_ && !prefill_streams.empty() && (useStreamAsync() || useAsyncPrepare())) {
+            drainAsyncBookkeeping();
+        }
         THROW_IF_STATUS_ERROR(prefillStep(prefill_streams, metrics_collector, schedule_time_us));
     }
 

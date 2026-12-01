@@ -16,6 +16,7 @@ namespace rtp_llm {
 class Executor {
 public:
     Executor() {};
+    virtual void drainAsyncBookkeeping() {}
     virtual absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) = 0;
 
     void setNextPrefillPrepare(std::function<void()> prepare) {

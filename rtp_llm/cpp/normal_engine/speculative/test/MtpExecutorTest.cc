@@ -219,6 +219,13 @@ TEST(MtpExecutorPolicyTest, V41DecodeReservationKeepsGenericAndPrefillPolicies) 
     EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::DECODE, 1, true));
     EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v4", RoleType::DECODE, 1, false));
 
+    EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::PDFUSION, 1, false));
+    EXPECT_TRUE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::PDFUSION, 1, false, true));
+    EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::PDFUSION, 2, false, true));
+    EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::PDFUSION, 1, true, true));
+    EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v4", RoleType::PDFUSION, 1, false, true));
+    EXPECT_FALSE(MtpExecutor::v41AsyncCacheReservationAllowed("deepseek_v41", RoleType::PREFILL, 1, false, true));
+
     auto transfer = std::make_shared<torch::Event>(torch::kCUDA);
     auto commit   = std::make_shared<torch::Event>(torch::kCUDA);
     EXPECT_EQ(MtpExecutor::bookkeepingReadyEvent(true, transfer, commit), commit);
@@ -5450,6 +5457,126 @@ TEST_F(MtpExecutorTest, testDSparkAsyncFlagsRejectCoordinatedSchedule) {
     }
 }
 
+TEST_F(MtpExecutorTest, testDSparkAsyncOptInFlagCombinations) {
+    if (std::getenv("P3B_ASYNC_OPT_IN_CHILD")) {
+        MtpExecutorTestConfig config;
+        config.sp_type = SP_TYPE_DSPARK;
+        config.gen_num_per_cycle = 5;
+        config.vocab_size_override = config.vocab_size;
+        config.dspark_mask_token_id = 0;
+        auto components = createMtpExecutorComponents(config);
+        EXPECT_FALSE(components.executor->supportsCoordinatedSchedule());
+        EXPECT_EQ(components.executor->supportsCoordinatedSchedule(true),
+                  std::string(std::getenv("P3B_EXPECT_ALLOWED")) == "1");
+        return;
+    }
+    // Cover every MC/DC branch of !DROP_BROAD_SYNC || (STREAM_ASYNC && DEVICE_INPUT && ASYNC_DEVICE_STATE)
+    // plus ASYNC_PREPARE independence without spawning 31 sequential CUDA subprocesses past the 300s timeout.
+    for (int mask : {1, 8, 29, 2, 22, 19, 7, 23, 31}) {
+        SCOPED_TRACE(mask);
+        const auto pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            const char* flags[] = {"RTP_LLM_STREAM_ASYNC", "RTP_LLM_DROP_BROAD_SYNC",
+                                   "RTP_LLM_MTP_ASYNC_DEVICE_STATE", "RTP_LLM_MTP_ASYNC_PREPARE",
+                                   "RTP_LLM_DEVICE_INPUT"};
+            for (int i = 0; i < 5; ++i) {
+                setenv(flags[i], mask & (1 << i) ? "1" : "0", 1);
+            }
+            setenv("P3B_ASYNC_OPT_IN_CHILD", "1", 1);
+            setenv("P3B_EXPECT_ALLOWED", !(mask & 2) || (mask & 1 && mask & 4 && mask & 16) ? "1" : "0", 1);
+            execl("/proc/self/exe", "mtp_executor_test_bin",
+                  "--gtest_filter=MtpExecutorTest.testDSparkAsyncOptInFlagCombinations", nullptr);
+            _exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+}
+
+TEST_F(MtpExecutorTest, testCoordinatedPrefillDrainsAllDecodeWorkers) {
+    if (!std::getenv("P3B_PREFILL_FENCE_CHILD")) {
+        const auto pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            setenv("P3B_PREFILL_FENCE_CHILD", "1", 1);
+            for (const char* flag : {"RTP_LLM_STREAM_ASYNC", "RTP_LLM_DROP_BROAD_SYNC",
+                                     "RTP_LLM_MTP_ASYNC_DEVICE_STATE", "RTP_LLM_MTP_ASYNC_PREPARE",
+                                     "RTP_LLM_DEVICE_INPUT"}) {
+                setenv(flag, "1", 1);
+            }
+            execl("/proc/self/exe", "mtp_executor_test_bin",
+                  "--gtest_filter=MtpExecutorTest.testCoordinatedPrefillDrainsAllDecodeWorkers", nullptr);
+            _exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+        return;
+    }
+    MtpExecutorTestConfig config;
+    config.sp_type = SP_TYPE_DSPARK;
+    config.gen_num_per_cycle = 5;
+    config.vocab_size_override = config.vocab_size;
+    config.dspark_mask_token_id = 0;
+    auto components = createMtpExecutorComponents(config);
+    auto& executor = *components.executor;
+    executor.coordinated_schedule_ = true;
+    components.resource_context.cache_manager = executor.cache_manager_;
+    auto prefill = MtpExecutor::createMinFakePrefillStream(
+        1, components.model_config, components.runtime_config, components.resource_context);
+    std::atomic<int> completed{0};
+    executor.target_verify_prepare_runner_.launch([] { throw std::runtime_error("prepare failed"); });
+    executor.draft_prefill_prepare_runner_.launch([&] { ++completed; });
+    executor.spec_logits_verify_async_runner_.launch([&] { ++completed; });
+    executor.spec_bookkeeping_runner_.launch([&] { ++completed; });
+    EXPECT_THROW(executor.process({prefill}), std::runtime_error);
+    EXPECT_EQ(completed.load(), 3);
+}
+
+TEST_F(MtpExecutorTest, testDSparkFakeAndRealPositionStateContinuity) {
+    MtpExecutorTestConfig config;
+    config.sp_type = SP_TYPE_DSPARK;
+    config.gen_num_per_cycle = 3;
+    config.vocab_size_override = config.vocab_size;
+    config.dspark_mask_token_id = 0;
+    config.mm_position_ids_style = MROPE;
+    config.position_id_len_factor = 3;
+    auto components = createMtpExecutorComponents(config);
+    auto fake = MtpExecutor::createMinFakeDecodeStream(3, components.model_config, components.runtime_config,
+                                                       components.resource_context, config.vocab_size, true);
+    StreamSpecUpdateInfo update{torch::tensor({{2}}, torch::kInt32), 1, -1, torch::Tensor(), torch::Tensor()};
+    auto real = createDecodeStream(components.model_config, components.runtime_config,
+                                   components.resource_context, {0, 1}, update);
+    auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+    auto state = real->getMtpAsyncDeviceState();
+    state.next_position_ids_gpu = torch::tensor({10, 20, 30}, cuda_i32);
+    real->setMtpAsyncDeviceState(std::move(state));
+    TensorHolder holder;
+    class PositionProcessor: public MtpBatchStreamProcessor {
+    public:
+        using MtpBatchStreamProcessor::MtpBatchStreamProcessor;
+        using MtpBatchStreamProcessor::collectDSparkPositionBases;
+    };
+    auto model = components.model_config;
+    model.mm_model_config.mm_position_ids_style = MROPE;
+    SpeculativeExecutionConfig sp;
+    sp.type = SP_TYPE_DSPARK;
+    sp.gen_num_per_cycle = 3;
+    PositionProcessor processor(model, PDSepConfig{}, ProfilingDebugLoggingConfig{},
+                                components.resource_context.cache_manager->cacheConfig(), sp, false);
+    auto first = processor.collectDSparkPositionBases(StreamGroups({fake, real}), holder).cpu();
+    EXPECT_TRUE(torch::equal(first.reshape({-1}), torch::tensor({0, 0, 0, 10, 20, 30}, torch::kInt32)));
+    auto fake_state = fake->getMtpAsyncDeviceState();
+    fake_state.next_position_ids_gpu = torch::tensor({2, 2, 2}, cuda_i32);
+    fake->setMtpAsyncDeviceState(std::move(fake_state));
+    auto second = processor.collectDSparkPositionBases(StreamGroups({real, fake}), holder).cpu();
+    EXPECT_TRUE(torch::equal(second.reshape({-1}), torch::tensor({10, 20, 30, 2, 2, 2}, torch::kInt32)));
+}
+
 TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     constexpr int32_t gamma      = 3;
     constexpr int32_t vocab_size = 16;
@@ -5470,6 +5597,11 @@ TEST_F(MtpExecutorTest, testDSparkFakeDecodeStartsWithoutProposalState) {
     EXPECT_FALSE(sp_buffer->all_probs.defined());
     EXPECT_FALSE(sp_buffer->hidden_states.defined());
     EXPECT_FALSE(stream->getProposeTokensGpu().defined());
+    auto positions = stream->getNextPositionIdsGpu();
+    ASSERT_TRUE(positions.defined());
+    EXPECT_TRUE(positions.is_cuda());
+    EXPECT_EQ(positions.numel(), model_config.attn_config.rope_config.index_factor);
+    EXPECT_EQ(positions.item<int>(), 0);
 
     StreamSpecUpdateInfo update_info{
         torch::tensor({7}, torch::kInt32).reshape({1, 1}), 1, -1, torch::Tensor(), torch::Tensor()};

@@ -334,6 +334,7 @@ void NormalEngine::initScheduler() {
     const auto& fifo           = runtime_config.fifo_scheduler_config;
     const auto  cadence_config = PDFusionCadenceConfig::fromEnv();
     if (cadence_config.usesCoordinator(fifo.pdfusion_coord_mode, fifo.pdfusion_scheduler_mode)) {
+        const bool decode_async = PDFusionCadenceConfig::decodeAsyncFromEnv();
         RTP_LLM_CHECK_WITH_INFO(
             pd_sep_config.role_type == RoleType::PDFUSION && parallelism_config.tp_size == 1
                 && (parallelism_config.dp_size == 2 || parallelism_config.dp_size == 4 || parallelism_config.dp_size == 8)
@@ -344,15 +345,18 @@ void NormalEngine::initScheduler() {
                 && (!propose_params_ || propose_params_->sp_type == SP_TYPE_MTP
                     || propose_params_->sp_type == SP_TYPE_DSPARK)
                 && !ffn_disaggregate_config.enable_ffn_disaggregate && !runtime_config.use_batch_decode_scheduler
-                && !fifo.prefill_async_scheduling && !deviceInputEnabled(),
+                && !fifo.prefill_async_scheduling && (!deviceInputEnabled() || decode_async),
             "global cadence requires single-host synchronous TP1/DP2/EP2, TP1/DP4/EP4, or TP1/DP8/EP8 PDFUSION");
         auto* normal = dynamic_cast<NormalExecutor*>(executor_.get());
         auto* mtp    = dynamic_cast<MtpExecutor*>(executor_.get());
         RTP_LLM_CHECK_WITH_INFO(
-            (normal && normal->supportsCoordinatedSchedule()) || (mtp && mtp->supportsCoordinatedSchedule()),
+            (normal && normal->supportsCoordinatedSchedule(decode_async))
+                || (mtp && mtp->supportsCoordinatedSchedule(decode_async)),
             "global cadence requires synchronous host dispatch; MTP supports 1..4 and dense DSpARK supports 1..8 draft tokens");
         RTP_LLM_CHECK_WITH_INFO(!fifo.pdfusion_coord_group_id.empty(),
                                 "global cadence requires an internally initialized control group");
+        coordinated_decode_async_ = decode_async;
+        coordinated_async_decode_in_flight_ = false;
         scheduler_.reset(
             new PDFusionCoordinatedScheduler(runtime_config,
                                              model_config_,
@@ -793,13 +797,21 @@ absl::Status NormalEngine::stop() {
         prefill_prepare_pool_.reset();
     }
     // Join the async dispatch runner and release the dispatcher-owned worker pool.
+    absl::Status drain_status = absl::OkStatus();
+    if (std::exchange(coordinated_async_decode_in_flight_, false)) {
+        try {
+            executor_->drainAsyncBookkeeping();
+        } catch (const std::exception& error) {
+            drain_status = absl::InternalError(error.what());
+        }
+    }
     executor_.reset();
     const auto finalize_status = scheduler_->finalizeStop();
     if (!finalize_status.ok()) {
         RTP_LLM_LOG_ERROR("scheduler stop finalization failed: %s", finalize_status.ToString().c_str());
     }
     resource_context_.cache_manager->stopMetricsReporter();
-    return scheduler_status.ok() ? finalize_status : scheduler_status;
+    return !scheduler_status.ok() ? scheduler_status : (!drain_status.ok() ? drain_status : finalize_status);
 }
 
 void NormalEngine::loop() {
@@ -1051,11 +1063,26 @@ absl::Status NormalEngine::step() try {
                     }
                 }
             } else {
-                CHECK_AND_ASSIGN(streams, scheduler_->schedule());
+                auto scheduled = scheduler_->schedule();
+                if (!scheduled.ok()) {
+                    if (coordinated && std::exchange(coordinated_async_decode_in_flight_, false)) {
+                        try {
+                            executor_->drainAsyncBookkeeping();
+                        } catch (...) {
+                        }
+                    }
+                    return scheduled.status();
+                }
+                streams = std::move(scheduled.value());
             }
         }
         if (coordinated) {
             control_epoch = coordinated->controlEpoch();
+            if (coordinated_async_decode_in_flight_
+                && (coordinated->globalIdle() || coordinated->plan() == PDFusionPlan::PREFILL)) {
+                coordinated_async_decode_in_flight_ = false;
+                executor_->drainAsyncBookkeeping();
+            }
             if (coordinated->globalIdle()) {
                 return absl::OkStatus();
             }
@@ -1219,7 +1246,27 @@ absl::Status NormalEngine::step() try {
         RTP_LLM_PROFILE_SCOPE_DYNAMIC(
             "engine.normal.execute(step=%" PRId64 ",stream_size=%zu)", execute_step_, streams.size());
         const auto begin_us = autil::TimeUtility::monotonicTimeUs();
-        status              = executor_->process(streams, tps_schedule_time_us);
+        try {
+            status = executor_->process(streams, tps_schedule_time_us);
+        } catch (...) {
+            if (coordinated && (coordinated_async_decode_in_flight_ || coordinated_decode_async_)) {
+                try {
+                    executor_->drainAsyncBookkeeping();
+                } catch (...) {
+                }
+                coordinated_async_decode_in_flight_ = false;
+            }
+            throw;
+        }
+        if (coordinated && !status.ok() && (coordinated_async_decode_in_flight_ || coordinated_decode_async_)) {
+            try {
+                executor_->drainAsyncBookkeeping();
+            } catch (...) {
+            }
+            coordinated_async_decode_in_flight_ = false;
+        } else if (coordinated && status.ok() && coordinated->plan() == PDFusionPlan::DECODE) {
+            coordinated_async_decode_in_flight_ = coordinated_decode_async_;
+        }
         if (parallelism_config.tp_rank == 0) {
             step_idle_us = recordExecutorTime(begin_us, autil::TimeUtility::monotonicTimeUs(), streams.empty());
         }
@@ -1287,6 +1334,12 @@ absl::Status NormalEngine::step() try {
 
     return status;
 } catch (const std::exception& exception) {
+    if (std::exchange(coordinated_async_decode_in_flight_, false)) {
+        try {
+            executor_->drainAsyncBookkeeping();
+        } catch (...) {
+        }
+    }
     if (isTorchCudaOom(exception)) {
         dumpFatalTorchCudaOomDiagnostics(parallelism_config.local_rank, exception);
     }

@@ -50,13 +50,17 @@ public:
 
     absl::Status process(const std::list<GenerateStreamPtr>& streams, int64_t schedule_time_us = 0) override;
 
-    bool supportsCoordinatedSchedule() const {
+    void drainAsyncBookkeeping() override;
+
+    bool supportsCoordinatedSchedule(bool allow_decode_async = false) const {
         return propose_step_ >= 1
                && (is_dspark_ ? (propose_step_ <= kMaxCoordinatedDSparkTokens && !dspark_packed_verify_
                                   && dspark_confidence_mode_ == "off")
                               : propose_step_ <= kMaxCoordinatedMtpTokens)
-               && !useStreamAsync() && !useDropBroadSync()
-               && !useAsyncDeviceState() && !useAsyncPrepare() && !useDeviceInput();
+               && (allow_decode_async ? (!useDropBroadSync()
+                                          || (useStreamAsync() && useDeviceInput() && useAsyncDeviceState())) :
+                                         (!useStreamAsync() && !useDropBroadSync() && !useAsyncDeviceState()
+                                          && !useAsyncPrepare() && !useDeviceInput()));
     }
 
     void setTargetModel(std::unique_ptr<ModelBase> model) {
@@ -108,7 +112,8 @@ protected:
     static bool                          v41AsyncCacheReservationAllowed(const std::string& model_type,
                                                                          RoleType           role_type,
                                                                          int                tp_size,
-                                                                         bool               linear_attention);
+                                                                         bool               linear_attention,
+                                                                         bool allow_coordinated_pdfusion = false);
     static std::shared_ptr<torch::Event> bookkeepingReadyEvent(bool v41_async_reservation,
                                                                const std::shared_ptr<torch::Event>& transfer_event,
                                                                const std::shared_ptr<torch::Event>& draft_event,

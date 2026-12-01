@@ -487,6 +487,18 @@ private:
     bool        present_;
     std::string value_;
 };
+TEST(PDFusionScheduleCoordinatorTest, DecodeAsyncEnvironmentValidation) {
+    CadenceEnvScope flag("PDFUSION_CADENCE_DECODE_ASYNC");
+    EXPECT_FALSE(PDFusionCadenceConfig::decodeAsyncFromEnv());
+    ::setenv("PDFUSION_CADENCE_DECODE_ASYNC", "0", 1);
+    EXPECT_FALSE(PDFusionCadenceConfig::decodeAsyncFromEnv());
+    ::setenv("PDFUSION_CADENCE_DECODE_ASYNC", "1", 1);
+    EXPECT_TRUE(PDFusionCadenceConfig::decodeAsyncFromEnv());
+    for (const char* value : {"", "2", "true", "01", "-1"}) {
+        ::setenv("PDFUSION_CADENCE_DECODE_ASYNC", value, 1);
+        EXPECT_THROW(PDFusionCadenceConfig::decodeAsyncFromEnv(), std::runtime_error);
+    }
+}
 TEST(PDFusionScheduleCoordinatorTest, AdaptiveEnvironmentDefaultsAndValidation) {
     CadenceEnvScope flag("PDFUSION_CADENCE_ADAPTIVE"), window("PDFUSION_CADENCE_DECODE_WINDOW"),
         water("PDFUSION_CADENCE_LOW_WATER_PCT"), wait("PDFUSION_CADENCE_PREFILL_MAX_WAIT_MS"),
