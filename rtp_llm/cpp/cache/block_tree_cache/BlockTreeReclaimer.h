@@ -57,7 +57,7 @@ public:
 
     bool registerTask(TransferCompletionKey trace, Participants participants,
                       std::vector<TransferTargetBlock> targets, std::string backend = "local",
-                      std::function<void()> on_frozen_workers_safe = {}, TargetCustody custody = {});
+                      TargetCustody custody = {});
     void unregisterTask(const TransferCompletionKey& trace);
     void freezeTargetBlocksWithTraceIDAndStillIOWorkerID(const TransferCompletionKey& trace,
                                                          const std::vector<size_t>& pending_workers) noexcept;
@@ -101,7 +101,6 @@ private:
         std::vector<size_t> pending;
         Clock::time_point frozen_at;
         std::vector<std::function<void()>> release;
-        std::function<void()> on_frozen_workers_safe;
         TargetCustody custody;
     };
     using TaskMap = std::map<std::string, Task>;

@@ -370,17 +370,13 @@ TEST(KVCMSafetyTest, RpcTimeoutKeepsReadDestinationFrozenAndLeavesBothWriteSessi
         ASSERT_TRUE(initSingleRank(*backend.backend, environment));
         auto promise = std::make_shared<std::promise<StorageTransferOutcome>>();
         auto outcome_future = promise->get_future();
-        unsigned aborts = 0;
         if (is_write) {
             auto write_location      = singleWriteLocation();
             write_location.locations = tp2Locations();
             EXPECT_CALL(*wrapper, getWriteLocation(_, _, _, _, _, _, 0))
                 .WillOnce(Return(std::make_pair(true, write_location)));
             EXPECT_CALL(*wrapper, finishWrite(_, _, "safety_session", _, _)).Times(0);
-            EXPECT_CALL(*wrapper, abortWrite(_, _, "safety_session")).WillOnce(Invoke([&](const auto&...) {
-                ++aborts;
-                return true;
-            }));
+            EXPECT_CALL(*wrapper, abortWrite(_, _, "safety_session")).Times(0);
             auto request = makeStorageRequest(environment);
             request.positional_replicas = tracked_write;
             EXPECT_TRUE(backend->write(backend->prepareWrite(std::move(request)),
@@ -413,7 +409,6 @@ TEST(KVCMSafetyTest, RpcTimeoutKeepsReadDestinationFrozenAndLeavesBothWriteSessi
         auto outcome = await(outcome_future);
         EXPECT_EQ(outcome.error.code(), ErrorCode::DEADLINE_EXCEEDED);
         EXPECT_FALSE(outcome.safe);
-        EXPECT_EQ(aborts, 0u);
         EXPECT_EQ(outcome.recovery != nullptr, !is_write || tracked_write);
         if (outcome.recovery) {
             EXPECT_EQ(outcome.recovery->snapshot().state, FrozenTask::State::FROZEN);
@@ -446,10 +441,8 @@ TEST(KVCMSafetyTest, RpcTimeoutKeepsReadDestinationFrozenAndLeavesBothWriteSessi
         ASSERT_EQ(late_requests.size(), 1u);
         const auto& trace = late_requests.front().trace_id();
         EXPECT_FALSE(backend.reclaimer->markWorkerSafe(trace, 0));
-        EXPECT_EQ(aborts, 0u);
-        EXPECT_TRUE(backend.reclaimer->markWorkerSafe(trace, 1));
+        EXPECT_EQ(backend.reclaimer->markWorkerSafe(trace, 1), !is_write || tracked_write);
         EXPECT_FALSE(backend.reclaimer->markWorkerSafe(trace, 1));
-        EXPECT_EQ(aborts, is_write ? 1u : 0u);
         if (outcome.recovery) {
             EXPECT_EQ(outcome.recovery->snapshot().state, FrozenTask::State::RELEASED);
         }

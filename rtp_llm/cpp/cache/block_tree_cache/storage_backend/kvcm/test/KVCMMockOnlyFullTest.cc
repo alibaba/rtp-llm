@@ -731,8 +731,14 @@ TEST(KVCMMockOnlyFullTest, DeviceInsertWritesThroughKvcmAndPublishesActualUri) {
 
     EXPECT_CALL(*client_wrapper, initForPools(_, _, _, _)).WillOnce(Return(true));
     EXPECT_CALL(*client_wrapper, shutdown()).Times(1);
-    auto handle = makeBackend(environment, singleRankConfig(), client_wrapper);
-    auto backend = std::shared_ptr<KVCMStorageBackend>(std::move(handle.backend));
+    KVCacheConfig kvcm_config;
+    kvcm_config.kvcm_server_address = "unused-test-address";
+    RuntimeConfig runtime_config;
+    runtime_config.model_name = "kvcm_test_model";
+    // The cache factory installs its own reclaimer before initializing the backend.
+    auto backend = std::make_shared<KVCMStorageBackend>(environment.cache_config, kvcm_config, runtime_config,
+                                                        singleRankConfig(), SpeculativeExecutionConfig{}, nullptr,
+                                                        false, nullptr, client_wrapper);
     auto group = std::make_shared<FullGroupSet>(std::vector<DeviceBlockPoolPtr>{environment.device_pool}, nullptr, nullptr);
     group->initialize(0, environment.cache_config.topologyPtr(), {"default"});
     BlockTreeCacheConfig config;

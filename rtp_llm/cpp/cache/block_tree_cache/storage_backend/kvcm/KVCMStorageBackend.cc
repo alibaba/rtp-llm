@@ -240,23 +240,19 @@ public:
         trace.recovery = std::make_shared<FrozenTask>(FrozenTask::prepare(std::move(execution)), std::move(unknown));
     }
 
-    PayloadTracePtr registerPayload(const StorageRequest& request, const std::vector<FunctionRequestPB>& requests,
-                                    std::function<void()> abort_when_safe = {}) {
+    PayloadTracePtr registerPayload(const StorageRequest& request, const std::vector<FunctionRequestPB>& requests) {
         const auto& remote = requests.front().remote_request();
         auto trace = std::make_shared<PayloadTrace>();
         trace->id = remote.trace_id();
-        BlockTreeReclaimer::TargetCustody custody;
-        if (remote.op() != REMOTE_OPERATION_WRITE) {
-            prepareRecovery(request, requests, *trace);
-            // Both the receipt and reclaimer observe the same physical holds.
-            custody.freeze = [task = trace->recovery] { task->freeze(); };
-            custody.release = [task = trace->recovery] { task->unfreeze(); };
-        }
+        prepareRecovery(request, requests, *trace);
+        // The receipt and reclaimer share ownership of the physical holds.
+        BlockTreeReclaimer::TargetCustody custody{[task = trace->recovery] { task->freeze(); },
+                                                  [task = trace->recovery] { task->unfreeze(); }};
         const TransferCompletionKey key{trace->id, TransferCompletionKey::LegacyWireField::KVCM_TRACE_ID};
         const auto ranks = broadcast_manager_ ? broadcast_manager_->workerNum() : 1;
         auto targets = remote.op() == REMOTE_OPERATION_READ ? readTargets(requests) : std::vector<TransferTargetBlock>{};
         RTP_LLM_CHECK(reclaimer_->registerTask(key, {broadcast_manager_ != nullptr, ranks}, std::move(targets), "kvcm",
-                                               std::move(abort_when_safe), std::move(custody)));
+                                               std::move(custody)));
         return trace;
     }
 
@@ -996,12 +992,8 @@ public:
                 throw StorageOperationBufferSafeFailure("remote cache disabled by KVCM before write submission");
             }
             (void)remainingTimeout(request, "before write dispatch");
-            // No local write target needs freezing. The reclaimer owns the remote
-            // session's abort until every possibly active worker proves safety.
-            auto abort_when_safe = [client = client_wrapper_, id = write_location.write_session_id, trace_id] {
-                abortWriteSession(*client, trace_id + "_late_abort", id);
-            };
-            write_trace = registerPayload(request, requests, std::move(abort_when_safe));
+            if (tracksPayload(requests.front().remote_request()))
+                write_trace = registerPayload(request, requests);
             if (defer) {
                 auto prepare_completion = [&](auto collect) {
                     WriteResult finish =
@@ -1020,7 +1012,8 @@ public:
                                 if (!on_worker)
                                     std::rethrow_exception(buffer_safe_failure_);
                                 publishWrite(request, write, responses);
-                                reclaimer_->unregisterTask(write_trace->id);
+                                if (write_trace)
+                                    reclaimer_->unregisterTask(write_trace->id);
                             } catch (...) {
                                 settleFailedWrite(write, touched, on_worker, write_trace);
                                 rethrowWritePayloadFailure(touched, write_trace);
@@ -1040,7 +1033,8 @@ public:
             auto responses = dispatchRequests(requests, request, source_may_be_touched, sdk_failed, nullptr, write_trace);
             source_may_be_touched = false;
             publishWrite(request, publication, responses);
-            reclaimer_->unregisterTask(write_trace->id);
+            if (write_trace)
+                reclaimer_->unregisterTask(write_trace->id);
             return false;
         } catch (...) {
             settleFailedWrite(publication, source_may_be_touched, true, write_trace);
@@ -1104,9 +1098,10 @@ public:
     }
 
     void settleFailedWrite(WritePublication& write, bool touched, bool on_worker, const PayloadTracePtr& trace) {
-        if ((touched || !on_worker) && trace) {
-            // collectResponses may already have recorded the narrower set of pending ranks.
-            reclaimer_->freezeTargetBlocksWithTraceIDAndStillIOWorkerID(trace->id, {});
+        if (touched || !on_worker) {
+            // An uncertain write leaves the session open. A tracked receipt only records buffer safety.
+            if (trace)
+                reclaimer_->freezeTargetBlocksWithTraceIDAndStillIOWorkerID(trace->id, {});
             return;
         }
         if (trace)
@@ -1225,8 +1220,7 @@ public:
     }
 
     static bool tracksPayload(const RemoteOperationRequestPB& request) noexcept {
-        return request.op() == REMOTE_OPERATION_READ || request.op() == REMOTE_OPERATION_TRACKED_WRITE
-               || (request.op() == REMOTE_OPERATION_WRITE && !request.trace_id().empty());
+        return request.op() == REMOTE_OPERATION_READ || request.op() == REMOTE_OPERATION_TRACKED_WRITE;
     }
 
     static bool isPayload(RemoteOpType operation) noexcept {

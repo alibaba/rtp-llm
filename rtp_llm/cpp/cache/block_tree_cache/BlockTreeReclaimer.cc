@@ -81,7 +81,7 @@ void BlockTreeReclaimer::periodic(void (BlockTreeReclaimer::*work)(), int64_t in
 
 bool BlockTreeReclaimer::registerTask(TransferCompletionKey trace, Participants participants,
                                       std::vector<TransferTargetBlock> targets, std::string backend,
-                                      std::function<void()> on_frozen_workers_safe, TargetCustody custody) {
+                                      TargetCustody custody) {
     if (static_cast<bool>(custody.freeze) != static_cast<bool>(custody.release))
         return false;
     if (trace.trace_id.empty() || participants.ranks == 0 || (!participants.remote && participants.ranks != 1))
@@ -91,7 +91,6 @@ bool BlockTreeReclaimer::registerTask(TransferCompletionKey trace, Participants 
     task.targets = std::move(targets);
     task.backend = std::move(backend);
     task.custody = std::move(custody);
-    task.on_frozen_workers_safe = std::move(on_frozen_workers_safe);
     const auto& id = task.forget.front().trace.trace_id;
     std::lock_guard<std::mutex> lock(mutex_);
     return !frozen_.count(id) && registered_.try_emplace(id, std::move(task)).second;
@@ -171,10 +170,7 @@ bool BlockTreeReclaimer::forceRelease(const TransferCompletionKey& trace) {
     TaskMap::node_type task;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const auto it = frozen_.find(trace.trace_id);
-        if (it == frozen_.end() || it->second.on_frozen_workers_safe)
-            return false;
-        task = frozen_.extract(it);
+        task = frozen_.extract(trace.trace_id);
     }
     if (!task)
         return false;
@@ -193,9 +189,6 @@ void BlockTreeReclaimer::unregisterTask(TaskMap::node_type task, bool forced) {
         entry.forget.front().forced = forced;
         forget_queue_.splice(forget_queue_.end(), entry.forget);
     }
-    if (entry.on_frozen_workers_safe && entry.frozen_at != Clock::time_point{} && !forced) {
-        entry.on_frozen_workers_safe();
-    }
     if (metrics_ && entry.frozen_at != Clock::time_point{}) {
         try {
             metrics_->reportUnfreezeMetrics(entry.targets, entry.backend, forced);
@@ -213,7 +206,7 @@ void BlockTreeReclaimer::releaseExpired() {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto cutoff = Clock::now() - std::chrono::milliseconds(force_release_timeout_ms_);
         for (const auto& [id, task] : frozen_)
-            if (!task.on_frozen_workers_safe && task.frozen_at <= cutoff)
+            if (task.frozen_at <= cutoff)
                 expired.push_back(task.forget.front().trace);
     }
     for (const auto& trace : expired) {
