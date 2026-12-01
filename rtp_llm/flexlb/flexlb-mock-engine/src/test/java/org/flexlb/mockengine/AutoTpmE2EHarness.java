@@ -128,6 +128,8 @@ final class AutoTpmE2EHarness implements AutoCloseable {
     private final Object pumpLock = new Object();
     private ScheduledExecutorService pumpExecutor;
     private final Path tempDir;
+    private final long prefillMaxBatchTokensOverride;
+    private final List<PeerMaster> peerMasters = new CopyOnWriteArrayList<>();
 
     AutoTpmE2EHarness(int basePort, int nPrefill, int nDecode,
                       String prefillFormulaMs, double decodeStepMs,
@@ -178,6 +180,15 @@ final class AutoTpmE2EHarness implements AutoCloseable {
                       String prefillFormulaMs, double decodeStepMs, boolean realCancelChannel,
                       boolean autoTpm, DecisionPolicyConfig decisionPolicy, boolean productionRouting,
                       FlexlbConfig initialConfig, int poolBlocks) {
+        this(basePort, nPrefill, nDecode, prefillFormulaMs, decodeStepMs, realCancelChannel,
+                autoTpm, decisionPolicy, productionRouting, initialConfig, poolBlocks, -1L);
+    }
+
+    AutoTpmE2EHarness(int basePort, int nPrefill, int nDecode,
+                      String prefillFormulaMs, double decodeStepMs, boolean realCancelChannel,
+                      boolean autoTpm, DecisionPolicyConfig decisionPolicy, boolean productionRouting,
+                      FlexlbConfig initialConfig, int poolBlocks, long prefillMaxBatchTokensOverride) {
+        this.prefillMaxBatchTokensOverride = prefillMaxBatchTokensOverride;
         this.config = initialConfig == null ? new FlexlbConfig() : initialConfig;
         this.fixedWindowDecision = decisionPolicy.getType()
                 == DecisionPolicyConfig.Type.FIXED_WINDOW
@@ -356,14 +367,17 @@ final class AutoTpmE2EHarness implements AutoCloseable {
         return status;
     }
 
-    private static WorkerStatusResponse statusResponse(
+    private WorkerStatusResponse statusResponse(
             RoleType role, EngineRpcService.WorkerStatusPB snapshot) {
         WorkerStatusResponse response = new WorkerStatusResponse();
         response.setRole(role);
         response.setAlive(snapshot.getAlive());
         response.setAvailableKvCacheTokens(snapshot.getAvailableKvCache());
         response.setTotalKvCacheTokens(snapshot.getTotalKvCache());
-        response.setMaxBatchTokensSize(snapshot.getMaxBatchTokensSize());
+        response.setMaxBatchTokensSize(
+                role == RoleType.PREFILL && prefillMaxBatchTokensOverride >= 0L
+                        ? prefillMaxBatchTokensOverride
+                        : snapshot.getMaxBatchTokensSize());
         response.setMaxSeqLen(snapshot.getMaxSeqLen());
         response.setStatusVersion(snapshot.getStatusVersion());
         response.setLatestFinishedVersion(snapshot.getLatestFinishedVersion());
@@ -542,6 +556,104 @@ final class AutoTpmE2EHarness implements AutoCloseable {
             for (JavaMockEngineCluster.FastRpcService svc : services.values()) {
                 pumpEngine(svc);
             }
+            for (PeerMaster peer : peerMasters) {
+                peer.pumpOnce();
+            }
+        }
+    }
+
+    /** Attach an additional independent FlexLB Master sharing the exact same mock engine cluster. */
+    PeerMaster attachPeerMaster(FlexlbConfig peerConfig) {
+        PeerMaster peer = new PeerMaster(peerConfig);
+        peerMasters.add(peer);
+        return peer;
+    }
+
+    final class PeerMaster implements AutoCloseable {
+        final FlexlbConfig peerConfig;
+        final ConfigService peerConfigService = mock(ConfigService.class);
+        final CacheAwareService peerCache = mock(CacheAwareService.class);
+        final EngineHealthReporter peerHealthReporter = mock(EngineHealthReporter.class);
+        final BatchSchedulerReporter peerReporter = mock(BatchSchedulerReporter.class);
+        final RequestSchedulerReporter peerRequestReporter = mock(RequestSchedulerReporter.class);
+        final DefaultBatchDispatcher peerDispatcher;
+        final RequestSchedulerTestRuntime peerRuntime;
+        final EndpointRegistry peerEndpointRegistry;
+        final RequestScheduler peerScheduler;
+        private final Map<Integer, WorkerStatus> peerStatusByPort = new ConcurrentHashMap<>();
+        private final Map<Integer, String> peerIpPortByEnginePort = new ConcurrentHashMap<>();
+
+        PeerMaster(FlexlbConfig peerConfig) {
+            this.peerConfig = peerConfig;
+            peerConfig.getRequestLifecycle().getRequest().setTimeoutMs(3_600_000L);
+            peerConfig.getRequestLifecycle().getDecision().setLifetime(2.0);
+            when(peerConfigService.loadBalanceConfig()).thenReturn(peerConfig);
+            peerDispatcher = new DefaultBatchDispatcher(grpcClient, peerConfigService, null);
+            peerRuntime = new RequestSchedulerTestRuntime(
+                    peerConfigService,
+                    peerDispatcher::tryPrepareSubmission,
+                    peerReporter,
+                    peerRequestReporter,
+                    new UnsupportedCancelStub());
+            peerEndpointRegistry = peerRuntime.endpointRegistry();
+            peerScheduler = peerRuntime.scheduler();
+            for (JavaMockEngineCluster.FastRpcService svc : prefillEngines) {
+                registerPeerEndpoint(RoleType.PREFILL, svc);
+            }
+            for (JavaMockEngineCluster.FastRpcService svc : decodeEngines) {
+                registerPeerEndpoint(RoleType.DECODE, svc);
+            }
+            WorkerDirectory workers = new WorkerDirectory(peerEndpointRegistry);
+            when(peerCache.findMatchingEngines(any(), any(), any())).thenReturn(Map.of());
+            ModelMetaConfig modelMeta = mock(ModelMetaConfig.class);
+            when(modelMeta.requiredRoles()).thenReturn(List.of(RoleType.DECODE, RoleType.PREFILL));
+            peerRuntime.bindRouter(new DefaultRouter(
+                    new CostBasedPrefillStrategy(workers, peerCache, peerHealthReporter),
+                    new DecodeSelector(workers),
+                    new RandomStrategy(workers),
+                    peerConfigService,
+                    modelMeta));
+        }
+
+        private void registerPeerEndpoint(RoleType role, JavaMockEngineCluster.FastRpcService svc) {
+            int grpcPort = svc.getGrpcPort();
+            String ip = Boolean.getBoolean("flexlb.multiHotspotReplay")
+                    ? "127.0.1." + (1 + grpcPort % 200) : "127.0.0.1";
+            WorkerStatus status = WorkerStatus.createDiscovered(
+                    role, "g1", ip, httpPort(grpcPort), grpcPort, null);
+            WorkerStatusResponse initial = statusResponse(role, workerStatus(svc, 0L));
+            status.lock.lock();
+            try {
+                WorkerStatus.PreparedStatus prepared = WorkerStatusTestFixtures.prepare(
+                        status, WorkerStatusTestFixtures.observation(status, initial));
+                peerEndpointRegistry.publishPreparedEndpoint(status.getIpPort(), status, prepared);
+            } finally {
+                status.lock.unlock();
+            }
+            peerStatusByPort.put(grpcPort, status);
+            peerIpPortByEnginePort.put(grpcPort, status.getIpPort());
+        }
+
+        PrefillEndpoint prefillEndpoint(int index) {
+            return (PrefillEndpoint) peerEndpointRegistry.get(
+                    RoleType.PREFILL,
+                    peerIpPortByEnginePort.get(prefillEngines.get(index).getGrpcPort()));
+        }
+
+        void pumpOnce() {
+            for (JavaMockEngineCluster.FastRpcService svc : services.values()) {
+                WorkerStatus status = peerStatusByPort.get(svc.getGrpcPort());
+                EngineRpcService.WorkerStatusPB snapshot = workerStatus(
+                        svc, status.appliedStatusCursor().latestFinishedTaskVersion());
+                RoleType role = decodeEngines.contains(svc) ? RoleType.DECODE : RoleType.PREFILL;
+                peerRuntime.applyStatus(status, statusResponse(role, snapshot));
+            }
+        }
+
+        @Override
+        public void close() {
+            peerRuntime.close();
+            peerDispatcher.shutdown();
         }
     }
 
@@ -658,6 +770,10 @@ final class AutoTpmE2EHarness implements AutoCloseable {
     @Override
     public void close() {
         stopAutoPump();
+        for (PeerMaster peer : peerMasters) {
+            peer.close();
+        }
+        peerMasters.clear();
         schedulerRuntime.close();
         dispatcher.shutdown();
         for (JavaMockEngineCluster.FastRpcService svc : services.values()) {

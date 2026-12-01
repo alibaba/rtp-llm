@@ -249,6 +249,17 @@ public final class RequestSchedulerTestRuntime implements AutoCloseable {
             return requireBound().hasBetterResidentPrefix(item, policyGroup);
         }
 
+        @Override
+        List<org.flexlb.balance.endpoint.PrefillEndpoint> queuedMigrationSources(
+                org.flexlb.config.RoutingConfig.HotspotReleaseConfig config) {
+            return delegate == null ? List.of() : delegate.queuedMigrationSources(config);
+        }
+
+        @Override
+        SelectedRole selectQueuedMigration(ScheduledRequest item) {
+            return delegate == null ? null : delegate.selectQueuedMigration(item);
+        }
+
         private synchronized DefaultRouter requireBound() {
             if (delegate == null) {
                 throw new IllegalStateException("test router is not bound");

@@ -165,6 +165,61 @@ class PrefillDispatchSmoothnessEvalTest {
         printSummaryTable(label, scenarios, outputFile);
     }
 
+    @Test
+    @Timeout(420)
+    void runWhaleAlignedSuite() throws Exception {
+        String label = System.getProperty("flexlb.smoothnessEvalLabel", "whale_baseline");
+        boolean smooth = Boolean.getBoolean("flexlb.smoothPrefillDispatch");
+        List<TraceRow> source = loadTraceRows();
+
+        Map<String, Object> report = new LinkedHashMap<>();
+        report.put("label", label);
+        report.put("smoothPrefillDispatch", smooth);
+        report.put("mode", "NON_BATCH / QUEUE / SINGLE / WHALE_ALIGNED");
+        report.put("waitingMax", WAITING_MAX);
+        report.put("inflightMax", INFLIGHT_MAX);
+        report.put("statusPollMs", STATUS_POLL_MS);
+        report.put("engineFormulaMs", PREFILL_FORMULA_MS);
+        report.put("sourceTrace", "tools/online_eval/data/online_logs/trace_30min.jsonl");
+
+        Map<String, Object> scenarios = new LinkedHashMap<>();
+        // 1. Exact Whale production config: max_batch_tokens_size == 0 (count cap 64),
+        //    executionTimeEstimator = "sum(computeTokens) / 20000000" (returns 1ms!), prefillCostOrder = true.
+        scenarios.put("whale_countcap_1ms_pred", runScenario(
+                "whale_countcap_1ms_pred", 65100, 12, 6, true, 12,
+                buildHighScaleSkewedWorkload(source, 2400, 500.0, 12, 3, 800_000L),
+                true, "sum(computeTokens) / 20000000", 0L, 1));
+        // 2. Same broken 1ms Whale predictor, but with real engine max_batch_tokens_size (1M).
+        scenarios.put("whale_tokencap_1ms_pred", runScenario(
+                "whale_tokencap_1ms_pred", 65200, 12, 6, true, 12,
+                buildHighScaleSkewedWorkload(source, 2400, 500.0, 12, 3, 850_000L),
+                true, "sum(computeTokens) / 20000000", -1L, 1));
+        // 3. Severe 2.5x over-prediction error (tests calibration against inter-forward gaps).
+        scenarios.put("whale_overpred_2_5x", runScenario(
+                "whale_overpred_2_5x", 65300, 12, 6, true, 12,
+                buildHighScaleSkewedWorkload(source, 2400, 500.0, 12, 3, 900_000L),
+                true, "sum(computeTokens) / 214.0 + 37.5", -1L, 1));
+        // 4. Dual-Master sharing 12P + 6D with exact Whale config (count cap 64 + 1ms predictor + foreignWaiting).
+        scenarios.put("whale_dual_master_12p", runScenario(
+                "whale_dual_master_12p", 65400, 12, 6, true, 12,
+                buildHighScaleSkewedWorkload(source, 2400, 520.0, 12, 3, 950_000L),
+                true, "sum(computeTokens) / 20000000", 0L, 2));
+        // 5. Sustained-overload Dual-Master (8P + 4D, 2800 reqs @ 360 QPS > 2x capacity) matching online Whale
+        //    steady-state saturation where waiting sits near 64 and Master queues stay deep.
+        scenarios.put("whale_sustained_8p_2m", runScenario(
+                "whale_sustained_8p_2m", 65500, 8, 4, true, 8,
+                buildHighScaleSkewedWorkload(source, 2800, 360.0, 8, 3, 1_000_000L),
+                true, "sum(computeTokens) / 20000000", 0L, 2));
+        report.put("scenarios", scenarios);
+
+        Path outputDir = repoFlexlbRoot().resolve("outputs/smoothness-eval");
+        Files.createDirectories(outputDir);
+        Path outputFile = outputDir.resolve(label + ".json");
+        Files.writeString(outputFile, JSON.writeValueAsString(report));
+
+        printSummaryTable(label, scenarios, outputFile);
+    }
+
     private Map<String, Object> runScenario(
             String name,
             int basePort,
@@ -183,15 +238,37 @@ class PrefillDispatchSmoothnessEvalTest {
             boolean productionRouting,
             int warmupFamilies,
             List<TraceRow> workload) throws Exception {
+        return runScenario(name, basePort, nPrefill, nDecode, productionRouting, warmupFamilies,
+                workload, false, PREFILL_FORMULA_MS, -1L, 1);
+    }
 
-        FlexlbConfig config = buildConfig(productionRouting);
+    private Map<String, Object> runScenario(
+            String name,
+            int basePort,
+            int nPrefill,
+            int nDecode,
+            boolean productionRouting,
+            int warmupFamilies,
+            List<TraceRow> workload,
+            boolean whaleConfig,
+            String estimatorExpression,
+            long reportedMaxBatchTokensOverride,
+            int numMasters) throws Exception {
+
+        FlexlbConfig config = buildConfig(productionRouting, whaleConfig, estimatorExpression);
         Path eventsFile = Files.createTempFile("smoothness-eval-" + name + "-", ".jsonl");
 
         try (var h = new AutoTpmE2EHarness(basePort, nPrefill, nDecode, PREFILL_FORMULA_MS, DECODE_STEP_MS,
-                false, false, config.queueScheduler().getDecision(), productionRouting, config, POOL_BLOCKS);
+                false, false, config.queueScheduler().getDecision(), productionRouting, config, POOL_BLOCKS,
+                reportedMaxBatchTokensOverride);
              var eventLog = JavaMockEngineCluster.EngineEventLog.open(eventsFile.toString());
              var frontend = Executors.newVirtualThreadPerTaskExecutor();
              var cacheRefresher = Executors.newSingleThreadScheduledExecutor()) {
+
+            List<AutoTpmE2EHarness.PeerMaster> peers = new ArrayList<>();
+            for (int m = 1; m < numMasters; m++) {
+                peers.add(h.attachPeerMaster(buildConfig(productionRouting, whaleConfig, estimatorExpression)));
+            }
 
             if (warmupFamilies > 0) {
                 warmupPrefixFamilies(h, warmupFamilies);
@@ -203,10 +280,10 @@ class PrefillDispatchSmoothnessEvalTest {
 
             AtomicReference<Map<String, Set<Long>>> cacheIndexRef = new AtomicReference<>(Map.of());
             if (productionRouting) {
-                cacheIndexRef.set(buildCacheIndex(h));
-                installCacheIndex(h, cacheIndexRef);
+                cacheIndexRef.set(buildCacheIndex(h, peers));
+                installCacheIndex(h, peers, cacheIndexRef);
                 long cacheRefreshMs = nPrefill >= 12 ? 150L : 50L;
-                cacheRefresher.scheduleWithFixedDelay(() -> cacheIndexRef.set(buildCacheIndex(h)),
+                cacheRefresher.scheduleWithFixedDelay(() -> cacheIndexRef.set(buildCacheIndex(h, peers)),
                         cacheRefreshMs, cacheRefreshMs, TimeUnit.MILLISECONDS);
             }
 
@@ -221,6 +298,17 @@ class PrefillDispatchSmoothnessEvalTest {
                 }
                 return null;
             }).when(h.healthReporter).reportPrefillHotspotDecision(any(), any(), any());
+            for (var peer : peers) {
+                doAnswer(call -> {
+                    String reason = call.getArgument(2);
+                    if ("QUEUED_ROUTE_COMMITTED".equals(reason)) {
+                        queuedMoves.increment();
+                    } else if ("ROUTE_COMMITTED".equals(reason)) {
+                        newMoves.increment();
+                    }
+                    return null;
+                }).when(peer.peerHealthReporter).reportPrefillHotspotDecision(any(), any(), any());
+            }
 
             h.startAutoPump(STATUS_POLL_MS);
 
@@ -229,6 +317,7 @@ class PrefillDispatchSmoothnessEvalTest {
             long wallStartNanos = System.nanoTime();
             long wallStartEpochMs = System.currentTimeMillis();
 
+            int rowIdx = 0;
             for (TraceRow row : workload) {
                 long dueNanos = wallStartNanos + TimeUnit.MILLISECONDS.toNanos(row.atMs());
                 long sleepNanos = dueNanos - System.nanoTime();
@@ -237,10 +326,13 @@ class PrefillDispatchSmoothnessEvalTest {
                 }
 
                 long submitMs = System.currentTimeMillis();
-                BalanceContext ctx = buildContext(h, row);
+                int masterIdx = rowIdx++ % numMasters;
+                FlexlbConfig submitCfg = masterIdx == 0 ? config : peers.get(masterIdx - 1).peerConfig;
+                var submitScheduler = masterIdx == 0 ? h.scheduler : peers.get(masterIdx - 1).peerScheduler;
+                BalanceContext ctx = buildContext(h, submitCfg, row);
                 EngineRpcService.GenerateInputPB inputPb = buildInputPb(row);
 
-                futures.add(h.scheduler.submit(ctx).thenComposeAsync(route -> {
+                futures.add(submitScheduler.submit(ctx).thenComposeAsync(route -> {
                     long routeMs = System.currentTimeMillis();
                     if (!route.isSuccess()) {
                         clientRecords.put(row.id(), new ClientRecord(
@@ -356,9 +448,12 @@ class PrefillDispatchSmoothnessEvalTest {
         List<Double> perWorkerP95WaitTok = new ArrayList<>();
         long overallPeakWaitTok = 0L;
         long totalMillisAbove1M = 0L;
+        List<Double> perWorkerMeanWaitReq = new ArrayList<>();
+        long overallPeakWaitReq = 0L;
 
-        // Per-worker 200ms dispatch count burstiness.
+        // Per-worker 200ms and 1s dispatch count burstiness.
         List<Double> dispatchCountsPer200ms = new ArrayList<>();
+        List<Double> dispatchCountsPer1s = new ArrayList<>();
 
         // Sampled per-worker waiting tokens every 100ms for multi-worker outlier analysis.
         int sampleBins = Math.max(1, (int) ((maxTs - minTs) / 100L) + 1);
@@ -370,15 +465,39 @@ class PrefillDispatchSmoothnessEvalTest {
             List<PrefillEvent> engEvents = entry.getValue();
             computeTokensByWorker.put(engine, engEvents.stream().mapToLong(PrefillEvent::computeTokens).sum());
 
-            // Exact step-function timeline of waiting compute tokens on this worker.
+            // Exact step-function timeline of waiting compute tokens & request count on this worker.
             TreeMap<Long, Long> deltas = new TreeMap<>();
+            TreeMap<Long, Long> reqDeltas = new TreeMap<>();
             for (PrefillEvent e : engEvents) {
                 long tok = e.computeTokens();
                 if (tok > 0) {
                     deltas.merge(e.arrivalMs(), tok, Long::sum);
                     deltas.merge(e.startMs(), -tok, Long::sum);
                 }
+                reqDeltas.merge(e.arrivalMs(), 1L, Long::sum);
+                reqDeltas.merge(e.startMs(), -1L, Long::sum);
             }
+
+            long curReq = 0L;
+            long prevReqTs = minTs;
+            long weightedReqSum = 0L;
+            long peakReq = 0L;
+            for (var d : reqDeltas.entrySet()) {
+                long ts = d.getKey();
+                if (ts > prevReqTs) {
+                    weightedReqSum += curReq * (ts - prevReqTs);
+                    prevReqTs = ts;
+                }
+                curReq = Math.max(0L, curReq + d.getValue());
+                if (curReq > peakReq) {
+                    peakReq = curReq;
+                }
+            }
+            if (maxTs > prevReqTs) {
+                weightedReqSum += curReq * (maxTs - prevReqTs);
+            }
+            perWorkerMeanWaitReq.add((double) weightedReqSum / Math.max(1L, maxTs - minTs));
+            overallPeakWaitReq = Math.max(overallPeakWaitReq, peakReq);
 
             long curTok = 0L;
             long prevTs = minTs;
@@ -417,17 +536,24 @@ class PrefillDispatchSmoothnessEvalTest {
             overallPeakWaitTok = Math.max(overallPeakWaitTok, peak);
             totalMillisAbove1M += millisAbove1M;
 
-            // Dispatch burstiness in 200ms buckets during active window.
+            // Dispatch burstiness in 200ms and 1s buckets during active window.
             Map<Long, Integer> bucketCounts = new HashMap<>();
+            Map<Long, Integer> secCounts = new HashMap<>();
             long firstArr = engEvents.stream().mapToLong(PrefillEvent::arrivalMs).min().orElse(minTs);
             long lastArr = engEvents.stream().mapToLong(PrefillEvent::arrivalMs).max().orElse(maxTs);
             for (PrefillEvent e : engEvents) {
                 long b = (e.arrivalMs() - firstArr) / 200L;
                 bucketCounts.merge(b, 1, Integer::sum);
+                long sb = (e.arrivalMs() - firstArr) / 1_000L;
+                secCounts.merge(sb, 1, Integer::sum);
             }
             long nBuckets = Math.max(1L, (lastArr - firstArr) / 200L + 1);
             for (long b = 0; b < nBuckets; b++) {
                 dispatchCountsPer200ms.add((double) bucketCounts.getOrDefault(b, 0));
+            }
+            long nSecBuckets = Math.max(1L, (lastArr - firstArr) / 1_000L + 1);
+            for (long b = 0; b < nSecBuckets; b++) {
+                dispatchCountsPer1s.add((double) secCounts.getOrDefault(b, 0));
             }
 
             // Reconstruct forward batches on this worker.
@@ -464,6 +590,7 @@ class PrefillDispatchSmoothnessEvalTest {
 
         double[] offeredGapArr = offeredGaps.stream().mapToDouble(Double::doubleValue).sorted().toArray();
         double[] dispatchArr = dispatchCountsPer200ms.stream().mapToDouble(Double::doubleValue).sorted().toArray();
+        double[] dispatch1sArr = dispatchCountsPer1s.stream().mapToDouble(Double::doubleValue).sorted().toArray();
         double dispatchMean = mean(dispatchArr);
         double dispatchCv = dispatchMean > 0 ? stddev(dispatchArr, dispatchMean) / dispatchMean : 0.0;
 
@@ -492,10 +619,13 @@ class PrefillDispatchSmoothnessEvalTest {
         m.put("wait_tok_mean", Math.round(perWorkerMeanWaitTok.stream().mapToDouble(Double::doubleValue).average().orElse(0)));
         m.put("wait_tok_p95", Math.round(perWorkerP95WaitTok.stream().mapToDouble(Double::doubleValue).max().orElse(0)));
         m.put("wait_tok_peak", overallPeakWaitTok);
+        m.put("wait_req_mean", round1(perWorkerMeanWaitReq.stream().mapToDouble(Double::doubleValue).average().orElse(0)));
+        m.put("wait_req_peak", overallPeakWaitReq);
         m.put("millis_wait_tok_ge_1m", totalMillisAbove1M);
 
         m.put("dispatch_200ms_p95", round1(percentile(dispatchArr, 0.95)));
         m.put("dispatch_200ms_max", round1(max(dispatchArr)));
+        m.put("dispatch_1s_max", round1(max(dispatch1sArr)));
         m.put("dispatch_cv", round3(dispatchCv));
 
         // GPU continuity & batching
@@ -549,7 +679,7 @@ class PrefillDispatchSmoothnessEvalTest {
         return m;
     }
 
-    private FlexlbConfig buildConfig(boolean productionRouting) {
+    private FlexlbConfig buildConfig(boolean productionRouting, boolean whaleConfig, String estimatorExpression) {
         FlexlbConfig config = new FlexlbConfig();
         config.queueScheduler().setDecision(DecisionPolicyConfig.single());
         config.queueScheduler().setOrdering(new QueueOrderingConfig());
@@ -557,8 +687,11 @@ class PrefillDispatchSmoothnessEvalTest {
         config.getDispatcher().setSmoothPrefillDispatch(Boolean.getBoolean("flexlb.smoothPrefillDispatch"));
         config.getDispatcher().setMaxWaitingSizePrefillWorker(WAITING_MAX);
         config.getDispatcher().setMaxInflightPerPrefillWorker(INFLIGHT_MAX);
+        if (whaleConfig) {
+            config.getDispatcher().setPrefillCostOrder(true);
+        }
         config.getWorkerRegistry().getHealth().setStatusPollIntervalMs(STATUS_POLL_MS);
-        config.getRouter().getRoles().getPrefill().getExecutionTimeEstimator().setExpression(PREFILL_FORMULA_MS);
+        config.getRouter().getRoles().getPrefill().getExecutionTimeEstimator().setExpression(estimatorExpression);
         config.getRouter().getRoles().getDecode().getAvailability().setMaxEngineRequests(-1L);
 
         if (productionRouting) {
@@ -569,10 +702,20 @@ class PrefillDispatchSmoothnessEvalTest {
             prefill.setCacheAffinity(affinity);
             var release = prefill.getHotspotRelease();
             release.setEnabled(true);
-            release.setOutlierFactor(1.5);
-            release.setSustainedPressureMs(200L);
-            release.setMaxExtraComputePermille(50);
-            release.setQueuedRequestPolicy(RoutingConfig.QueuedRequestPolicy.LOWEST_HIT_RATE_FIRST);
+            if (whaleConfig) {
+                release.setOutlierFactor(1.75);
+                release.setSustainedPressureMs(0L);
+                release.setSetpointFloor(10);
+                release.setMaxExtraComputePermille(200);
+                release.setComputeTokenFloor(1000L);
+                release.setSourceTopK(5);
+                release.setQueuedRequestPolicy(RoutingConfig.QueuedRequestPolicy.MIN_SOURCE_CACHE_HIT_RATE);
+            } else {
+                release.setOutlierFactor(1.5);
+                release.setSustainedPressureMs(200L);
+                release.setMaxExtraComputePermille(50);
+                release.setQueuedRequestPolicy(RoutingConfig.QueuedRequestPolicy.LOWEST_HIT_RATE_FIRST);
+            }
         }
         return config;
     }
@@ -738,8 +881,14 @@ class PrefillDispatchSmoothnessEvalTest {
         }
     }
 
-    private BalanceContext buildContext(AutoTpmE2EHarness h, TraceRow row) {
+    private BalanceContext buildContext(AutoTpmE2EHarness h, FlexlbConfig cfg, TraceRow row) {
         BalanceContext ctx = h.context(row.id(), row.priority(), 0, 8);
+        if (cfg != h.config) {
+            BalanceContext peerCtx = new BalanceContext(cfg);
+            peerCtx.setRequest(ctx.getRequest());
+            peerCtx.setGenerateInputPb(ctx.getGenerateInputPb());
+            ctx = peerCtx;
+        }
         ctx.getRequest().setSeqLen(row.inputLen());
         ctx.getRequest().setBlockCacheKeys(row.keys());
         ctx.getRequest().setCacheKeyBlockSize((long) BLOCK_SIZE);
@@ -767,7 +916,8 @@ class PrefillDispatchSmoothnessEvalTest {
                 .getGrpcPort();
     }
 
-    private static Map<String, Set<Long>> buildCacheIndex(AutoTpmE2EHarness h) {
+    private static Map<String, Set<Long>> buildCacheIndex(
+            AutoTpmE2EHarness h, List<AutoTpmE2EHarness.PeerMaster> peers) {
         Map<String, Set<Long>> index = new HashMap<>();
         for (int i = 0; i < h.prefillEngines.size(); i++) {
             Set<Long> keys = new HashSet<>();
@@ -775,9 +925,6 @@ class PrefillDispatchSmoothnessEvalTest {
             for (Object key : (Collection<?>) snapshot.get("cache_key_set")) {
                 keys.add(((Number) key).longValue());
             }
-            var endpoint = h.prefillEndpoint(i);
-            index.put(endpoint.ipPort(), keys);
-            var status = endpoint.getStatus();
             var report = CacheStatus.builder()
                     .cachedKeys(keys)
                     .cacheKeySize(keys.size())
@@ -785,18 +932,33 @@ class PrefillDispatchSmoothnessEvalTest {
                     .availableKvCache(((Number) snapshot.get("available_kv_tokens")).longValue())
                     .totalKvCache(((Number) snapshot.get("total_kv_tokens")).longValue())
                     .build();
+            var endpoint = h.prefillEndpoint(i);
+            index.put(endpoint.ipPort(), keys);
+            var status = endpoint.getStatus();
             status.cacheMutationLock.lock();
             try {
                 status.publishCacheStatus(report);
             } finally {
                 status.cacheMutationLock.unlock();
             }
+            for (var peer : peers) {
+                var peerStatus = peer.prefillEndpoint(i).getStatus();
+                peerStatus.cacheMutationLock.lock();
+                try {
+                    peerStatus.publishCacheStatus(report);
+                } finally {
+                    peerStatus.cacheMutationLock.unlock();
+                }
+            }
         }
         return index;
     }
 
-    private static void installCacheIndex(AutoTpmE2EHarness h, AtomicReference<Map<String, Set<Long>>> index) {
-        when(h.cache.findMatchingEngines(any(), any(), any())).thenAnswer(call -> {
+    private static void installCacheIndex(
+            AutoTpmE2EHarness h,
+            List<AutoTpmE2EHarness.PeerMaster> peers,
+            AtomicReference<Map<String, Set<Long>>> index) {
+        org.mockito.stubbing.Answer<Map<String, Integer>> answer = call -> {
             List<Long> keys = call.getArgument(0);
             Map<String, Integer> matches = new HashMap<>();
             index.get().forEach((ip, resident) -> {
@@ -807,7 +969,11 @@ class PrefillDispatchSmoothnessEvalTest {
                 matches.put(ip, n);
             });
             return matches;
-        });
+        };
+        when(h.cache.findMatchingEngines(any(), any(), any())).thenAnswer(answer);
+        for (var peer : peers) {
+            when(peer.peerCache.findMatchingEngines(any(), any(), any())).thenAnswer(answer);
+        }
     }
 
     private static List<PrefillEvent> readPrefillEvents(Path eventsFile) throws Exception {

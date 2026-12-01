@@ -154,7 +154,12 @@ public final class PrefillState {
             long masterQueuedRequestCount,
             long runningBatchFirstSeenMs,
             int runningRequestCount,
-            PrefillBatchFeatures runningFeatures) {
+            PrefillBatchFeatures runningFeatures,
+            long runningBatchStartPendingInputTokens,
+            long runningBatchStartPendingCount,
+            long lastCompletedRunningBatchStartMs,
+            long lastCompletedRunningBatchDurationMs,
+            long lastCompletedRunningBatchComputeTokens) {
     }
 
     enum LeaseState {
@@ -667,6 +672,12 @@ public final class PrefillState {
     private Set<Long> currentRunningIds = Set.of();
     private long runningBatchFirstSeenMs;
     private PrefillBatchFeatures currentRunningFeatures;
+    private long runningBatchStartPendingInputTokens;
+    private long runningBatchStartPendingCount;
+    private boolean runningBatchOverlapped;
+    private long lastCompletedRunningBatchStartMs;
+    private long lastCompletedRunningBatchDurationMs;
+    private long lastCompletedRunningBatchComputeTokens;
 
     private volatile long occupiedRouteSlots;
     private final PrefillTokenWorkload tokenWorkload = new PrefillTokenWorkload();
@@ -689,7 +700,12 @@ public final class PrefillState {
                 activeIndex.size(),
                 runningBatchFirstSeenMs,
                 currentRunningIds.size(),
-                currentRunningFeatures);
+                currentRunningFeatures,
+                runningBatchStartPendingInputTokens,
+                runningBatchStartPendingCount,
+                lastCompletedRunningBatchStartMs,
+                lastCompletedRunningBatchDurationMs,
+                lastCompletedRunningBatchComputeTokens);
     }
 
     private void addActiveQueuedInputTokensUnderLock(RequestEntry entry) {
@@ -1811,15 +1827,34 @@ public final class PrefillState {
         });
         latestActivity = activity;
 
+        long totalPendingTokens = saturatedAdd(localPendingRouteInputTokens, activity.foreignWaitingInputTokens);
+        long totalPendingCount = saturatedAdd(localPendingRouteCount,
+                saturatedAdd(activity.foreignWaitingCount, activity.unreportedWaitingCount));
         if (activity.runningIds.isEmpty()) {
+            recordCompletedRunningBatchUnderLock(nowMs);
             currentRunningIds = Set.of();
             runningBatchFirstSeenMs = 0L;
             currentRunningFeatures = null;
+            runningBatchStartPendingInputTokens = 0L;
+            runningBatchStartPendingCount = 0L;
+            runningBatchOverlapped = false;
         } else {
             boolean newBatch = currentRunningIds.isEmpty()
                     || java.util.Collections.disjoint(currentRunningIds, activity.runningIds);
             if (newBatch) {
+                recordCompletedRunningBatchUnderLock(nowMs);
                 runningBatchFirstSeenMs = nowMs;
+                runningBatchStartPendingInputTokens = totalPendingTokens;
+                runningBatchStartPendingCount = totalPendingCount;
+                runningBatchOverlapped = false;
+            } else {
+                runningBatchStartPendingInputTokens =
+                        Math.min(runningBatchStartPendingInputTokens, totalPendingTokens);
+                runningBatchStartPendingCount =
+                        Math.min(runningBatchStartPendingCount, totalPendingCount);
+                if (!currentRunningIds.equals(activity.runningIds)) {
+                    runningBatchOverlapped = true;
+                }
             }
             if (!currentRunningIds.equals(activity.runningIds) || currentRunningFeatures == null) {
                 currentRunningIds = activity.runningIds;
@@ -1829,6 +1864,21 @@ public final class PrefillState {
 
         publishWaitingCapacityUnderLock();
         return new ActivityPublication(!wasAvailable && waitingCapacityAvailable, dispatchChanged);
+    }
+
+    private void recordCompletedRunningBatchUnderLock(long nowMs) {
+        if (runningBatchFirstSeenMs <= 0L || runningBatchOverlapped) {
+            return;
+        }
+        lastCompletedRunningBatchStartMs = runningBatchFirstSeenMs;
+        lastCompletedRunningBatchDurationMs = Math.max(0L, nowMs - runningBatchFirstSeenMs);
+        long computeTokens = 0L;
+        if (currentRunningFeatures != null) {
+            for (PrefillBatchFeatures.Item item : currentRunningFeatures.items()) {
+                computeTokens = saturatedAdd(computeTokens, Math.max(0L, item.seqLen() - item.hitCache()));
+            }
+        }
+        lastCompletedRunningBatchComputeTokens = computeTokens;
     }
 
     private ActiveObservations prepareActiveObservationsUnderLock(
@@ -2237,6 +2287,12 @@ public final class PrefillState {
             currentRunningIds = Set.of();
             runningBatchFirstSeenMs = 0L;
             currentRunningFeatures = null;
+            runningBatchStartPendingInputTokens = 0L;
+            runningBatchStartPendingCount = 0L;
+            runningBatchOverlapped = false;
+            lastCompletedRunningBatchStartMs = 0L;
+            lastCompletedRunningBatchDurationMs = 0L;
+            lastCompletedRunningBatchComputeTokens = 0L;
             unobservedDispatches = 0L;
             unknownEngineRequestCount = 0L;
             latestActivity = null;

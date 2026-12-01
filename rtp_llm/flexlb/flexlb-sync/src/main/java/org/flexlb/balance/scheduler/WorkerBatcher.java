@@ -305,6 +305,13 @@ public final class WorkerBatcher {
     private volatile boolean smoothDispatchWaiting;
     private PrefillBatchFeatures cachedRunningFeatures;
     private long cachedRunningPredictionMs;
+    private long cachedRunningComputeTokens;
+    private long trackedRunningBatchStartMs;
+    private long trackedRunningRawPredictionMs;
+    private long lastCalibratedBatchStartMs;
+    private double runningDurationCalibrationRatio = 1.0;
+    private long ewmaObservedRunningMs;
+    private double ewmaMsPerComputeToken;
     private final Runnable capacityAvailableSignal =
             this::signalCapacityAvailable;
     /** Exact decision whose capacity, KV or collection-window predicate is being awaited. */
@@ -1804,6 +1811,7 @@ public final class WorkerBatcher {
     private void awaitWork() throws InterruptedException {
         while (!stopped) {
             PrefillBatchFeatures featuresToPredict = null;
+            long featuresBatchStartMs = 0L;
             queueLock.lockInterruptibly();
             try {
                 while (!stopped && activeIndex.isEmpty()) {
@@ -1824,21 +1832,30 @@ public final class WorkerBatcher {
                 }
                 PrefillState.DirectPrefillDispatchSnapshot snapshot =
                         prefillState.directPrefillDispatchSnapshotUnderLock();
+                observeCompletedRunningBatch(snapshot);
                 PrefillBatchFeatures runningFeatures = snapshot.runningFeatures();
                 if (runningFeatures == null) {
                     cachedRunningFeatures = null;
                     cachedRunningPredictionMs = 0L;
+                    cachedRunningComputeTokens = 0L;
                 } else if (runningFeatures != cachedRunningFeatures) {
                     featuresToPredict = runningFeatures;
+                    featuresBatchStartMs = snapshot.runningBatchFirstSeenMs();
                 }
                 if (featuresToPredict == null) {
                     long maxBatchTokens = prefillEndpoint.getStatus()
                             .committedEngineObservation().maxBatchTokensSize();
+                    long calibratedRunningMs = PrefillSmoothDispatchPacer.calibrateDurationMs(
+                            cachedRunningPredictionMs,
+                            cachedRunningComputeTokens,
+                            runningDurationCalibrationRatio,
+                            ewmaObservedRunningMs,
+                            ewmaMsPerComputeToken);
                     PrefillSmoothDispatchPacer.Decision decision = PrefillSmoothDispatchPacer.evaluate(
                             snapshot,
                             maxBatchTokens,
                             smoothMaxWaitingCap,
-                            cachedRunningPredictionMs,
+                            calibratedRunningMs,
                             smoothPollIntervalMs,
                             nowMs);
                     if (decision.ready()) {
@@ -1866,10 +1883,38 @@ public final class WorkerBatcher {
                 queueLock.unlock();
             }
             if (featuresToPredict != null) {
-                cachedRunningPredictionMs = predictRunningBatchMs(featuresToPredict);
+                long rawPredictedMs = predictRunningBatchMs(featuresToPredict);
+                cachedRunningPredictionMs = rawPredictedMs;
+                cachedRunningComputeTokens = PrefillSmoothDispatchPacer.computeTokensOf(featuresToPredict);
                 cachedRunningFeatures = featuresToPredict;
+                if (featuresBatchStartMs > 0L) {
+                    trackedRunningBatchStartMs = featuresBatchStartMs;
+                    trackedRunningRawPredictionMs = rawPredictedMs;
+                }
             }
         }
+    }
+
+    private void observeCompletedRunningBatch(PrefillState.DirectPrefillDispatchSnapshot snapshot) {
+        long completedStartMs = snapshot.lastCompletedRunningBatchStartMs();
+        if (completedStartMs <= 0L || completedStartMs == lastCalibratedBatchStartMs) {
+            return;
+        }
+        long actualMs = snapshot.lastCompletedRunningBatchDurationMs();
+        if (completedStartMs == trackedRunningBatchStartMs) {
+            runningDurationCalibrationRatio = PrefillSmoothDispatchPacer.updateDurationCalibration(
+                    runningDurationCalibrationRatio, trackedRunningRawPredictionMs, actualMs);
+        }
+        if (actualMs >= PrefillSmoothDispatchPacer.MIN_CALIBRATION_SAMPLE_MS) {
+            ewmaObservedRunningMs = ewmaObservedRunningMs <= 0L
+                    ? actualMs
+                    : Math.round(ewmaObservedRunningMs
+                            + PrefillSmoothDispatchPacer.CALIBRATION_EWMA_ALPHA
+                                    * (actualMs - ewmaObservedRunningMs));
+            ewmaMsPerComputeToken = PrefillSmoothDispatchPacer.updateMsPerComputeToken(
+                    ewmaMsPerComputeToken, snapshot.lastCompletedRunningBatchComputeTokens(), actualMs);
+        }
+        lastCalibratedBatchStartMs = completedStartMs;
     }
 
     private long predictRunningBatchMs(PrefillBatchFeatures features) {
