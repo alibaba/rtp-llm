@@ -145,9 +145,7 @@ protected:
     // preserves the original PROFILE_SCOPE labels.
     void waitPreviousBookkeepingBeforeStreamPreparation(const std::list<GenerateStreamPtr>& streams);
     void launchTargetVerifyPrepareAsync(const GptModelInputs& model_input, size_t batch_size);
-    // post_rejection=true forks with the final post-commit input, which is
-    // safe under speculative target hooks; the default pre-rejection fork
-    // keeps its historical useAsyncPrepare() gate.
+    // Fork draft prepare only when the attention metadata is already final.
     void            launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection = false);
     GptModelOutputs runTargetVerifyForward(GptModelInputs& model_input, const StreamGroups& stream_groups);
     void            debugCheckLinearBlockMapAtKernelRead(const GptModelInputs& model_input,
@@ -235,10 +233,8 @@ protected:
                                     const std::vector<GenerateStream::LinearReplayRound>& rounds,
                                     const torch::Tensor&                                  accept_lengths);
 
-    // Opt-in gate for the post-rejection draft-prefill prepare fork. The
-    // forked input is final (post-commit), so the hooks-mode restriction of
-    // useAsyncPrepare() does not apply. Keep synchronous preparation by default
-    // until the shared speculative path is qualified; read once at first use.
+    // Opt-in to overlap post-rejection draft prepare with the TP broadcast
+    // when an earlier prepare was not launched.
     // Enable with RTP_LLM_MTP_ASYNC_DRAFT_PREPARE_POST_REJECTION=1.
     bool useAsyncDraftPreparePostRejection() const;
 

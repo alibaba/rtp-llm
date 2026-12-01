@@ -1690,12 +1690,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         launch_spec_logits_verify_async(draft_token_ids_t, std::move(draft_tokens_ready_event));
     }
 
-    // Launch draft-prefill prepare BEFORE target verify forward so it overlaps
-    // with target verify GPU work instead of running serially after it. Sync
-    // on this prepare happens just before draft_model_forward below.
-    // DSpARK commit reuses the verify token/length geometry verbatim. Only its
-    // rank-local feature tensor is bound after target forward, so attention
-    // preparation can overlap target verification just like ordinary MTP.
+    // Fixed-width MTP and block drafts can prepare attention in parallel with
+    // target verification because they keep the verify input lengths.
     launchDraftPrefillPrepareAsync(model_input);
 
     {
@@ -1865,14 +1861,8 @@ absl::Status MtpExecutor::decodeStep(const std::list<GenerateStreamPtr>& streams
         rejection_event->record(cuda_graph::graphGetCurrentStream());
     }
 
-    // The post-rejection input is final here: fork the draft-prefill prepare so
-    // its host work and mirror D2H waits overlap the post-rejection broadcast
-    // and the commit's GPU tail instead of serializing the step boundary. The
-    // runner joins below before runDraftPrefillForward; a worker failure
-    // surfaces at that sync, before the forward consumes the prepared state.
-    // The prepare reads only lengths/tables/metadata, all final at this point;
-    // the tensors the broadcast overwrites in place on non-root ranks are
-    // consumed inside the forward, after the join.
+    // Where the broadcast changes only value tensors, the optional
+    // post-rejection prepare can overlap it and the commit's GPU tail.
     launchDraftPrefillPrepareAsync(model_input, /*post_rejection=*/true);
     broadcastPostRejectionInputs(model_input);
 
@@ -2136,6 +2126,11 @@ void MtpExecutor::launchTargetVerifyPrepareAsync(const GptModelInputs& model_inp
 
 void MtpExecutor::launchDraftPrefillPrepareAsync(const GptModelInputs& model_input, bool post_rejection) {
     if (mtp_indexer_share_enabled_) {
+        return;
+    }
+    // COMPACT draft lengths are finalized by rejection sampling and TP input
+    // sync. Draft forward prepares from the final inputs after both.
+    if (!is_block_draft_ && batch_stream_processor_->draftInputLayout() == mtp::DraftInputLayout::COMPACT) {
         return;
     }
     if (post_rejection) {

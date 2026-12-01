@@ -1543,7 +1543,8 @@ TEST_P(MtpCacheStrideTest, ForwardAndPrepareUseSingleGroupStrideOnly) {
         executor->target_verify_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
         executor->draft_prefill_prepare_runner_.sync(cuda_graph::graphGetCurrentStream());
         EXPECT_TRUE(saw_target_prepare);
-        EXPECT_TRUE(saw_draft_prepare);
+        EXPECT_EQ(saw_draft_prepare,
+                  executor->batch_stream_processor_->draftInputLayout() == mtp::DraftInputLayout::FIXED_WIDTH);
         EXPECT_EQ(input.kv_block_stride_bytes, 999u);
         EXPECT_EQ(input.kv_scale_stride_bytes, 777u);
     }
@@ -3385,11 +3386,8 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
     next_draft_output.logits            = torch::tensor({0.2f, 0.1f, 0.8f, 0.0f}).reshape({1, 4});
     next_draft_output.all_hidden_states = torch::tensor({0.21f, 0.22f}).reshape({1, 2});
 
+    auto* draft_model = components.fake_draft_model.get();
     components.fake_draft_model->setInputs({draft_input_1, next_draft_input});
-    // Transactional targets disable the speculative early async prepare. The
-    // draft must instead prepare from the final post-rejection ragged input,
-    // after the accept-len cap changed the preliminary 3 to 1.
-    components.fake_draft_model->setPrepareInputs({next_draft_input});
     components.fake_draft_model->setOutputs({draft_output_1, next_draft_output});
     components.fake_target_model->setInputs({target_input});
     components.fake_target_model->setOutputs({target_output});
@@ -3412,9 +3410,8 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
     auto speculative_sampler_output              = spec::SpeculativeSamplerOutput();
     speculative_sampler_output.accept_tokens_cpu = forced_accept_tokens;
     speculative_sampler_output.accept_tokens     = forced_accept_tokens.to(torch::kCUDA);
-    // The rejection sampler initially accepts all rows; the logits processor
-    // cap lowers the final accepted length to one. The target transaction must
-    // observe the capped value, not this preliminary value.
+    // The rejection sampler initially accepts all rows. The logits processor
+    // caps the final draft input length at one.
     speculative_sampler_output.accept_len_cpu = torch::tensor({3}, torch::kInt32);
     speculative_sampler_output.accept_len     = speculative_sampler_output.accept_len_cpu.to(torch::kCUDA);
     components.fake_speculative_sampler->setOutputs({speculative_sampler_output});
@@ -3429,6 +3426,9 @@ TEST_F(MtpExecutorTest, testDecodeSpecLogitsCapReplacesInvalidDraftWithTargetTok
     auto status = components.executor->process(ScheduleOutput{{stream}});
     ASSERT_TRUE(status.ok());
 
+    // The COMPACT draft must receive the final one-row input without an
+    // executor-launched attention prepare from the three verify rows.
+    EXPECT_EQ(draft_model->prepareAttentionCount(), 0u);
     checkOutput(stream, {0, 1, 2, 1}, {1, 2}, {0.0, 0.0, 1.0, 0.0}, {0.21, 0.22});
 }
 
