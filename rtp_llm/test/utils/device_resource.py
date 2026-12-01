@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 from contextlib import ExitStack
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from filelock import FileLock, Timeout
 
@@ -609,7 +609,7 @@ class DeviceResource:
         self._lock_start_idx = (self._lock_start_idx + 1) % n
 
     def _locked_gpu_ids(self) -> List[int]:
-        """Visible GPUs currently held by someone else, for diagnostics only."""
+        """Snapshot of visible GPUs currently held by another lock user."""
         held = []
         for id in self.total_gpus:
             probe = FileLock(f"{self.gpu_status_root_path}/{id}")
@@ -927,11 +927,10 @@ class DeviceResource:
         return False
 
     def _lock_gpus(self):
-        candidate_groups = self._candidate_gpu_groups()
         preexisting_memory_seen = False
         with ExitStack() as stack:
             now = time.time()
-            for group in candidate_groups:
+            for group in self._lock_candidate_groups():
                 gpu_ids = []
                 with ExitStack() as group_stack:
                     for id in group:
@@ -987,6 +986,18 @@ class DeviceResource:
                 "memory allocations"
             )
         return False
+
+    def _lock_candidate_groups(self) -> Iterator[Sequence[int]]:
+        yield from self._candidate_gpu_groups()
+        if not 1 < self.required_gpu_count < len(self.total_gpus):
+            return
+        held = set(self._locked_gpu_ids())
+        if held:
+            # Try free devices across gaps only after the preferred groups fail.
+            # The acquisition loop still locks and checks every device in the group.
+            free = [gpu for gpu in self.total_gpus if gpu not in held]
+            for start in range(len(free) - self.required_gpu_count + 1):
+                yield free[start : start + self.required_gpu_count]
 
     def _candidate_gpu_groups(self) -> List[List[int]]:
         if self.candidate_groups is not None:

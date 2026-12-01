@@ -232,7 +232,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -606,6 +606,29 @@ class GpuRealIdleCheckTest(unittest.TestCase):
 
 
 class GpuAcquireRealIdleTest(unittest.TestCase):
+    def test_acquires_nonadjacent_free_devices_when_neighbors_are_locked(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(device_resource, "GPU_STATUS_ROOT", directory),
+            patch.object(
+                device_resource, "GPU_GLOBAL_LOCK_FILE", f"{directory}/global"
+            ),
+            patch.object(device_resource, "get_ip", return_value="worker"),
+            patch.object(device_resource, "_nvidia_smi", return_value=None),
+            patch.object(device_resource, "_remote_session_id", return_value=""),
+            ExitStack() as holders,
+        ):
+            resource = _make_resource(required=2, visible=range(8))
+            resource.acquire_timeout = 0
+            held = [0, 2, 3, 4, 6]
+            for gpu in held:
+                holders.enter_context(device_resource.FileLock(f"{directory}/{gpu}"))
+            with patch.object(resource, "_get_topology_numa_groups", return_value=[]):
+                with resource:
+                    self.assertEqual(resource.gpu_ids, ["1", "5"])
+                    self.assertEqual(resource._locked_gpu_ids(), sorted(held + [1, 5]))
+            self.assertEqual(resource._locked_gpu_ids(), held)
+
     def test_dirty_group_is_released_and_clean_retry_accepted(self):
         resource = _make_resource(required=1)
         attempts = []
