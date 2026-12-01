@@ -57,6 +57,10 @@ public:
     absl::Status rlSetModelVersion(const std::string& version, int64_t global_step) override;
     std::string  rlModelVersion() const override;
     absl::Status rlClearCache() override;
+    bool         rlWeightsMapped() const override;
+    bool         rlWeightsReady() const override;
+    void         rlSetWeightsMapped(bool mapped) override;
+    size_t       rlSetKVMapping(bool mapped) override;
     bool         rlKVCacheReady() const override;
     size_t       rlKVCacheBytes() const override;
 
@@ -136,6 +140,7 @@ private:
         bool                    paused              = false;
         bool                    failed              = false;
         bool                    kv_ready            = true;
+        bool                    weights_mapped      = true;
         bool                    weights_initialized = true;
         std::string             model_version;
         int64_t                 global_step         = 0;

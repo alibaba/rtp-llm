@@ -339,32 +339,23 @@ class WeightManager:
             self._rl_source_shapes, self._rl_source_dtypes = (
                 self._load_rl_source_manifest()
             )
-        frozen_qsa_source_names = frozenset()
+        frozen_source_names: frozenset[str] = frozenset()
+        frozen_target_keys: set[tuple[int, str]] = set()
         if expected_source_names is not None:
-            required_set = set(self._rl_source_shapes)
-            expected_set = set(expected_source_names)
-            frozen_qsa_source_names = (
-                self._weights_loader.validate_rl_frozen_qsa_source_names(
-                    required_set, expected_source_names
+            frozen_source_names, frozen_target_keys = (
+                self._weights_loader.resolve_rl_source_omissions(
+                    self._rl_source_shapes, expected_source_names
                 )
             )
-            active_set = required_set - set(frozen_qsa_source_names)
-            if expected_set != active_set:
-                missing = sorted(active_set - expected_set)
-                extra = sorted(expected_set - active_set)
-                raise ValueError(
-                    f"BEGIN_UPDATE expected_source_names does not match native mutable manifest: "
-                    f"missing={len(missing)} ({missing[:5]}), extra={len(extra)} ({extra[:5]})"
-                )
         source_shapes = {
             name: shape
             for name, shape in self._rl_source_shapes.items()
-            if name not in frozen_qsa_source_names
+            if name not in frozen_source_names
         }
         source_dtypes = {
             name: dtype
             for name, dtype in self._rl_source_dtypes.items()
-            if name not in frozen_qsa_source_names
+            if name not in frozen_source_names
         }
         self._rl_update = RlWeightUpdate(
             self._weights_loader,
@@ -377,7 +368,8 @@ class WeightManager:
             )
             != "0",
             source_dtypes=source_dtypes,
-            frozen_qsa_source_names=frozen_qsa_source_names,
+            frozen_source_names=frozen_source_names,
+            frozen_target_keys=frozen_target_keys,
         )
 
     def rl_push(self, name: str, metadata: bytes, timeout: float) -> None:

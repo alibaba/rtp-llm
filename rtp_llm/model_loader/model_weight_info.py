@@ -160,6 +160,22 @@ class ModelDeployWeightInfo:
     def validate_rl_bf16_refit(self) -> None:
         """Hook for model-specific RL BF16 in-place refit eligibility checks."""
 
+    def rl_expand_static_target_keys(
+        self, weight_name: str, entries: Mapping[str, Any]
+    ) -> Tuple[set[str], set[str]]:
+        """Map one static weight component onto ``(frozen_table_keys, frozen_meta_keys)``."""
+        if weight_name in entries:
+            return set(), {weight_name}
+        return set(), set()
+
+    def rl_frozen_source_group_target_names(self) -> frozenset[str]:
+        """Return target names that form a closed optionally-frozen RL source group per layer."""
+        return frozenset()
+
+    def rl_non_vmm_target_names(self) -> frozenset[str]:
+        """Return per-layer target names kept in original Torch storage outside sleepable VMM."""
+        return frozenset()
+
     TRT_ENGINE_LAYER_WEIGHT_MAP = {
         W.pre_ln_beta: "transformer.layers.{i}.input_layernorm.bias",
         W.pre_ln_gamma: "transformer.layers.{i}.input_layernorm.weight",

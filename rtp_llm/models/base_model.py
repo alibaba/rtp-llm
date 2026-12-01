@@ -136,6 +136,7 @@ class BaseModel(object):
         self._resident_weights: Optional[ResidentWeights] = None
         self.weight = None
         self.weight_manager = None
+        self._rl_vmm_weight_manager = None
         # Keep the owner alive for the complete lifetime of any non-owning
         # tensor aliases. The alias names are immutable construction metadata;
         # a draft must never silently become an owner during reload/update.
@@ -218,6 +219,7 @@ class BaseModel(object):
             self.weight,
             self.model_weights_loader,
             non_owned_global_weights=self._weight_alias_names,
+            rl_vmm_weight_manager=self._rl_vmm_weight_manager,
             resident_weights_enabled=self.resident_weights_config.enable,
             rl_mode=bool(getattr(self.runtime_config, "rl_mode", False)),
             rl_run_id=str(getattr(self.runtime_config, "rl_run_id", "") or ""),
@@ -226,12 +228,28 @@ class BaseModel(object):
             ),
         )
         if skip_python_model:
+            if self._rl_vmm_weight_manager is not None:
+                raise ValueError(
+                    "RL VMM sleep requires a Python model and its post-construction owner check"
+                )
             self._finish_resident_weights()
             return
         logging.info(
             f"Creating python model for {self.model_config.ckpt_path} on {device_str}"
         )
         self._create_python_model()
+        if self._rl_vmm_weight_manager is not None:
+            if self.py_model is None or not callable(
+                getattr(self.py_model, "initialize", None)
+            ):
+                raise RuntimeError(
+                    "RL VMM sleep requires a constructed Python model with initialize()"
+                )
+            self._rl_vmm_weight_manager.seal_after_initialize(
+                self.py_model,
+                self.weight,
+                self.weight_manager.record_rl_vmm_startup,
+            )
         self._finish_resident_weights()
 
     def _create_python_model(self):
@@ -248,12 +266,44 @@ class BaseModel(object):
         # record device string for later use (e.g., WeightManager, python model init)
         self.device = device
         aliases = self._resolve_global_weight_aliases()
+        vmm_sleep_enabled = bool(
+            getattr(self.kv_cache_config, "enable_rl_vmm_sleep", False)
+        )
         rl_mode_enabled = bool(getattr(self.runtime_config, "rl_mode", False))
-        if self.resident_weights_config.enable and rl_mode_enabled:
-            raise ValueError("resident_weights_mode cannot be combined with rl_mode")
+        if self.resident_weights_config.enable and (
+            rl_mode_enabled or vmm_sleep_enabled
+        ):
+            raise ValueError(
+                "resident_weights_mode cannot be combined with rl_mode or enable_rl_vmm_sleep"
+            )
+        if vmm_sleep_enabled:
+            if getattr(self.model_config, "is_mtp", False):
+                raise ValueError("RL VMM sleep does not support MTP draft models")
+            if not rl_mode_enabled:
+                raise ValueError(
+                    "RL VMM sleep requires runtime_config.rl_mode=True (--rl_mode / RTP_LLM_RL_MODE=1)"
+                )
+            if self.model_config.quant_algo.isQuant() or getattr(
+                self.model_config, "online_mxfp8", False
+            ):
+                raise ValueError(
+                    "RL VMM sleep currently requires unquantized BF16 weights"
+                )
+            load_config = self.model_weights_loader.get_load_config()
+            if load_config.compute_dtype != torch.bfloat16:
+                raise ValueError(
+                    f"RL VMM sleep requires BF16 weights, got {load_config.compute_dtype}"
+                )
+            from rtp_llm.model_loader.rl_vmm import RlVmmWeightManager
+
+            self._rl_vmm_weight_manager = RlVmmWeightManager(device)
         self.weight: ModelWeights = self._resident_or_loaded_weights(device, aliases)
         if rl_mode_enabled:
             self.weight.bind_rl_refit_registry()
+        if self._rl_vmm_weight_manager is not None:
+            self._rl_vmm_weight_manager.pack_model_weights(
+                self.weight, self.model_weights_loader
+            )
         self._load_custom_module()
 
         # 清理checkpoint加载过程中使用的临时资源，释放host内存

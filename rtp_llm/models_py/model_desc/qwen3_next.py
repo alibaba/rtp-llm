@@ -1050,43 +1050,93 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         # on Qwen3.5-9B TP=2 in the original session).
         # Fall back to two GEMMs when qkvz is quantized, or when ROCm swizzle
         # cannot represent both source weights and their fused output layout.
-        qkvz_w = weights[W.linear_attn_qkvz_w]
-        ba_w = weights[W.linear_attn_ba_w]
-        qkvz_is_bf16 = weights.get(W.linear_attn_qkvz_s) is None
+        from rtp_llm.model_loader.rl_vmm import register_compute_reader
+        from rtp_llm.resident_weights import resident_init_scalar, resident_init_tensors
+
         _is_rocm = hasattr(torch.version, "hip") and torch.version.hip is not None
         rocm_swizzle_enabled = (
             _is_rocm and hw_kernel_config is not None and hw_kernel_config.use_swizzleA
         )
-        rocm_fused_layout_safe = not rocm_swizzle_enabled or can_fuse_swizzled_kn(
-            qkvz_w, ba_w
+
+        def _should_fuse_qkvz_ba() -> bool:
+            qkvz_is_bf16 = weights.get(W.linear_attn_qkvz_s) is None
+            if not qkvz_is_bf16:
+                return False
+            qkvz_w = weights[W.linear_attn_qkvz_w]
+            ba_w = weights[W.linear_attn_ba_w]
+            rocm_fused_layout_safe = not rocm_swizzle_enabled or can_fuse_swizzled_kn(
+                qkvz_w, ba_w
+            )
+            if rocm_swizzle_enabled and not rocm_fused_layout_safe:
+                _warn_qkvz_ba_swizzle_fallback(tuple(qkvz_w.shape), tuple(ba_w.shape))
+            return bool(rocm_fused_layout_safe)
+
+        self._qkvz_ba_fused = bool(
+            resident_init_scalar(
+                weights, "gdn.in_proj_fused.enabled", _should_fuse_qkvz_ba
+            )
         )
-        self._qkvz_ba_fused = qkvz_is_bf16 and rocm_fused_layout_safe
-        if qkvz_is_bf16 and rocm_swizzle_enabled and not rocm_fused_layout_safe:
-            _warn_qkvz_ba_swizzle_fallback(tuple(qkvz_w.shape), tuple(ba_w.shape))
 
         if self._qkvz_ba_fused:
-            self._qkvz_size = qkvz_w.shape[1]
-            self._ba_size = ba_w.shape[1]
-            if _is_rocm:
-                # ROCm: cat in [N, K] space then .t() to preserve column-major
-                # physical layout that hipb_mm / swizzle kernels expect.
-                fused_w = torch.cat([qkvz_w.t(), ba_w.t()], dim=0).t()
-            else:
-                # CUDA: row-major contiguous buffer (cuBLAS compatible).
-                K = qkvz_w.shape[0]
-                fused_w = torch.empty(
-                    K,
-                    self._qkvz_size + self._ba_size,
-                    dtype=qkvz_w.dtype,
-                    device=qkvz_w.device,
+            self._qkvz_size = int(
+                resident_init_scalar(
+                    weights,
+                    "gdn.in_proj_fused.qkvz_size",
+                    lambda: int(weights[W.linear_attn_qkvz_w].shape[1]),
                 )
-                fused_w[:, : self._qkvz_size].copy_(qkvz_w)
-                fused_w[:, self._qkvz_size :].copy_(ba_w)
+            )
+            self._ba_size = int(
+                resident_init_scalar(
+                    weights,
+                    "gdn.in_proj_fused.ba_size",
+                    lambda: int(weights[W.linear_attn_ba_w].shape[1]),
+                )
+            )
+
+            def _build_fused_qkvz_ba():
+                qkvz_w = weights.pop(W.linear_attn_qkvz_w)
+                ba_w = weights.pop(W.linear_attn_ba_w)
+                if _is_rocm:
+                    # ROCm: cat in [N, K] space then .t() to preserve column-major
+                    # physical layout that hipb_mm / swizzle kernels expect.
+                    fused = torch.cat([qkvz_w.t(), ba_w.t()], dim=0).t()
+                else:
+                    # CUDA: row-major contiguous buffer (cuBLAS compatible).
+                    K = qkvz_w.shape[0]
+                    fused = torch.empty(
+                        K,
+                        self._qkvz_size + self._ba_size,
+                        dtype=qkvz_w.dtype,
+                        device=qkvz_w.device,
+                    )
+                    fused[:, : self._qkvz_size].copy_(qkvz_w)
+                    fused[:, self._qkvz_size :].copy_(ba_w)
+                del qkvz_w, ba_w
+                return (fused,)
+
+            (fused_w,) = resident_init_tensors(
+                weights,
+                transform_key=f"gdn.in_proj_fused:rocm={int(_is_rocm)}",
+                output_names=("gdn.in_proj_fused.weight",),
+                consumed_names=(W.linear_attn_qkvz_w, W.linear_attn_ba_w),
+                builder=_build_fused_qkvz_ba,
+            )
+            # Refit writes the qkvz/ba dictionary views below; the captured
+            # projection reads the same sleepable storage after those writes.
             weights[W.linear_attn_qkvz_w] = fused_w[:, : self._qkvz_size]
             weights[W.linear_attn_ba_w] = fused_w[:, self._qkvz_size :]
-            del qkvz_w, ba_w
             self.in_proj_fused = self.linear_factory.create_linear(
                 fused_w, None, None, quant_config, hw_kernel_config=hw_kernel_config
+            )
+            register_compute_reader(
+                weights,
+                "self_attn.in_proj_fused.weight",
+                owner=self,
+                reader=lambda owner: (
+                    owner.in_proj_fused.weight
+                    if owner.in_proj_fused is not None
+                    else None
+                ),
             )
             self.in_proj_qkvz = None
             self.in_proj_ba = None

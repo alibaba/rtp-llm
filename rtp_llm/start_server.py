@@ -875,6 +875,22 @@ def start_server(py_env_configs: PyEnvConfigs):
     dash_sc_enabled = py_env_configs.role_config.role_type != RoleType.VIT
     py_env_configs.server_config.validate_port_layout(dash_sc_enabled=dash_sc_enabled)
 
+    rl_enabled = (
+        getattr(py_env_configs.runtime_config, "rl_mode", False) is True
+        or getattr(py_env_configs.kv_cache_config, "enable_rl_vmm_sleep", False) is True
+    )
+    if rl_enabled:
+        if py_env_configs.load_config.resident_weights_config.enable:
+            raise ValueError(
+                "RL mode cannot be combined with resident_weights_mode != none"
+            )
+        if _engine_restart_enabled(py_env_configs):
+            raise ValueError(
+                "RL mode cannot be combined with in-place backend restart "
+                "(engine_restart_limit > 0); process incarnation and refit state "
+                "must be rebuilt by the RL controller"
+            )
+
     resident_store_name = (
         _claim_instance_resident_store(py_env_configs)
         if _owns_instance_resident_store(py_env_configs)

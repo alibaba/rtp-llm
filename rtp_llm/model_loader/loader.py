@@ -2,11 +2,7 @@ import gc
 import logging
 import os
 from collections import OrderedDict
-<<<<<<< HEAD
-from typing import Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
-=======
-from typing import Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
->>>>>>> b758a398b5e (feat(rl): add paused in-place BF16 rollout refit, manifest entry flag and prefix invalidation)
+from typing import Collection, Dict, Iterable, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 import safetensors
 import torch
@@ -24,7 +20,7 @@ from rtp_llm.model_loader.model_weight_info import (
 )
 from rtp_llm.model_loader.tensor_source import DatabaseTensorSource, TensorCollector
 from rtp_llm.model_loader.weight_module import CustomAtomicWeight, WeightModule
-from rtp_llm.ops import EplbMode, TaskType, VitSeparation
+from rtp_llm.ops import TaskType, VitSeparation
 from rtp_llm.resident_weights import GLOBAL_SCOPE, RestoredTensor
 from rtp_llm.utils.database import BaseDatabase, CkptDatabase
 from rtp_llm.utils.model_weight import W, WeightStyle, identity
@@ -697,7 +693,6 @@ class ModelLoader:
         _, static_groups = self._rl_mutable_groups()
         frozen_table_keys: set[Tuple[Optional[int], str]] = set()
         frozen_meta_keys: set[Tuple[Optional[int], str]] = set()
-        ple_shard_prefix = f"{W.qwen4_ple_ngram_shards}."
         for group in static_groups:
             layer_id = group.layer_id
             wname = getattr(group.weight, "name", "")
@@ -706,13 +701,123 @@ class ModelLoader:
                 if layer_id is None
                 else model_weights.weights[layer_id]
             )
-            if wname == W.qwen4_ple_ngram_shards:
-                for key in entries:
-                    if key.startswith(ple_shard_prefix) or key == W.qwen4_ple_ngram_scale:
-                        frozen_table_keys.add((layer_id, key))
-            elif wname in entries:
-                frozen_meta_keys.add((layer_id, wname))
+            table_names, meta_names = self._weights_info.rl_expand_static_target_keys(
+                wname, entries
+            )
+            for key in table_names:
+                frozen_table_keys.add((layer_id, key))
+            for key in meta_names:
+                frozen_meta_keys.add((layer_id, key))
         return frozen_table_keys, frozen_meta_keys
+
+    class _FrozenSourceGroup(NamedTuple):
+        source_names: frozenset[str]
+        target_keys: frozenset[Tuple[int, str]]
+
+    def _rl_frozen_source_groups(self) -> Dict[int, "_FrozenSourceGroup"]:
+        """Build each layer's closed optionally-frozen RL source group declared by the model."""
+        expected_targets = frozenset(
+            self._weights_info.rl_frozen_source_group_target_names()
+        )
+        if not expected_targets:
+            return {}
+        groups: Dict[int, Dict[str, str]] = {}
+        for layer_id in self._load_config.layer_range:
+            layer_weights = self._model_weights_info.layer_weights[layer_id]
+            modules = layer_weights if isinstance(layer_weights, list) else [layer_weights]
+            for module in modules:
+                for weight in module.get_components():
+                    if weight.name not in expected_targets:
+                        continue
+                    source_names = set(weight.get_tensor_names(layer_id, self._load_config))
+                    if len(source_names) != 1:
+                        raise ValueError(
+                            f"Frozen RL source-group target {weight.name!r} must have exactly one HF source, "
+                            f"got {sorted(source_names)}"
+                        )
+                    layer_group = groups.setdefault(layer_id, {})
+                    if weight.name in layer_group:
+                        raise ValueError(
+                            f"duplicate frozen RL source-group target {weight.name!r} in layer {layer_id}"
+                        )
+                    layer_group[weight.name] = next(iter(source_names))
+
+        result: Dict[int, ModelLoader._FrozenSourceGroup] = {}
+        for layer_id, targets in groups.items():
+            if set(targets) != expected_targets:
+                raise ValueError(
+                    f"Layer {layer_id} must contain the complete frozen RL source group; "
+                    f"got {sorted(targets)}"
+                )
+            source_names = frozenset(targets.values())
+            if len(source_names) != len(expected_targets):
+                raise ValueError(
+                    f"Layer {layer_id} must map {len(expected_targets)} distinct HF sources, "
+                    f"got {sorted(source_names)}"
+                )
+            result[layer_id] = self._FrozenSourceGroup(
+                source_names=source_names,
+                target_keys=frozenset((layer_id, name) for name in targets),
+            )
+        return result
+
+    def get_rl_non_vmm_target_keys(self) -> set[Tuple[int, str]]:
+        """Return per-layer target keys that stay in original Torch storage outside VMM."""
+        non_vmm_names = frozenset(self._weights_info.rl_non_vmm_target_names())
+        if not non_vmm_names:
+            return set()
+        result: set[Tuple[int, str]] = set()
+        for layer_id in self._load_config.layer_range:
+            layer_weights = self._model_weights_info.layer_weights[layer_id]
+            modules = layer_weights if isinstance(layer_weights, list) else [layer_weights]
+            for module in modules:
+                for weight in module.get_components():
+                    if weight.name in non_vmm_names:
+                        result.add((layer_id, weight.name))
+        return result
+
+    def resolve_rl_source_omissions(
+        self,
+        required_source_names: Collection[str],
+        expected_source_names: Collection[str],
+    ) -> Tuple[frozenset[str], set[Tuple[int, str]]]:
+        """Validate producer expected sources and resolve omitted frozen groups once.
+
+        Returns ``(frozen_source_names, frozen_target_keys)`` for all omitted declared groups.
+        """
+        required = set(required_source_names)
+        expected_list = list(expected_source_names)
+        expected = set(expected_list)
+        if len(expected_list) != len(expected):
+            raise ValueError("expected_source_names contains duplicates")
+        extra = expected - required
+        if extra:
+            raise ValueError(
+                f"expected_source_names has unknown sources: {sorted(extra)[:8]}"
+            )
+        missing = required - expected
+        if not missing:
+            return frozenset(), set()
+
+        frozen_sources: set[str] = set()
+        frozen_targets: set[Tuple[int, str]] = set()
+        for layer_id, group in self._rl_frozen_source_groups().items():
+            overlap = group.source_names & missing
+            if overlap and overlap != group.source_names:
+                raise ValueError(
+                    f"layer {layer_id}: frozen RL source group must be omitted whole; "
+                    f"partial omission={sorted(overlap)}"
+                )
+            if overlap:
+                frozen_sources.update(group.source_names)
+                frozen_targets.update(group.target_keys)
+        unsupported = missing - frozen_sources
+        if unsupported:
+            raise ValueError(
+                "may omit only complete declared frozen RL source groups; "
+                f"unsupported missing sources={sorted(unsupported)[:8]}"
+            )
+        return frozenset(frozen_sources), frozen_targets
 
     def prepare_weights_from_tensors(
         self,
@@ -722,14 +827,28 @@ class ModelLoader:
         max_buffer_bytes: int,
         borrow_singleton_sources: bool = True,
         stacked_experts: Optional[dict[str, range]] = None,
+        frozen_source_names: Collection[str] = (),
     ) -> Iterator[Tuple[Optional[int], str, torch.Tensor]]:
-        """Stream mutable HF inputs through the normal loader, skipping static PLE descriptors."""
+        """Stream mutable HF inputs through the normal loader, skipping static and frozen descriptors."""
         if max_buffer_bytes <= 0:
             raise ValueError("max_buffer_bytes must be positive")
         if self._load_config.is_ft_style_weight or self._load_config.merge_lora:
             raise NotImplementedError("tensor streaming requires unmerged HF weights")
-        groups, _ = self._rl_mutable_groups()
-        group_names = [self._get_rl_group_source_names(group) for group in groups]
+        all_groups, _ = self._rl_mutable_groups()
+        all_group_names = [self._get_rl_group_source_names(group) for group in all_groups]
+        frozen_sources = set(frozen_source_names)
+        groups, group_names = [], []
+        for group, names in zip(all_groups, all_group_names, strict=True):
+            overlap = names & frozen_sources
+            if overlap and overlap != names:
+                raise ValueError(
+                    f"a loader weight group cannot be partially frozen: group={sorted(names)}, "
+                    f"frozen={sorted(overlap)}"
+                )
+            if overlap:
+                continue
+            groups.append(group)
+            group_names.append(names)
         groups = [
             group._replace(
                 collector=TensorCollector(

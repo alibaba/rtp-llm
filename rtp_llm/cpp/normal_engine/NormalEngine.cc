@@ -926,7 +926,12 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result) 
                                                   nullptr;
     auto               config               = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
+    config.enable_rl_vmm_sleep    = kv_cache_config.enable_rl_vmm_sleep;
     config.require_routed_experts = resource_context_.capture_routed_experts;
+    RTP_LLM_CHECK_WITH_INFO(!config.enable_rl_vmm_sleep
+                                || (rl_.enabled && pd_sep_config.role_type == RoleType::PDFUSION
+                                    && !use_device_malloc_block_pool),
+                            "RL VMM sleep requires a local BF16 PDFUSION RL rollout without RDMA registration");
     auto block_tree_layout = planBlockTreeCacheLayout(config, kv_cache_config);
     RTP_LLM_CHECK_WITH_INFO(block_tree_layout != nullptr, "failed to plan BlockTreeCache layout");
     const auto local_block_num = CacheConfigCreator::computeLocalBlockNum(
@@ -1055,6 +1060,17 @@ absl::Status NormalEngine::trySaveStepError() const {
 
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
+        return false;
+    }
+    const auto& config = *stream->generateConfig();
+    if (config.return_routed_experts && !resource_context_.capture_routed_experts) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "enable_return_routed_experts is required on this replica");
+        return false;
+    }
+    if (resource_context_.capture_routed_experts &&
+        (config.num_beams != 1 || !config.variable_num_beams.empty() || config.num_return_sequences != 1
+         || (config.return_routed_experts && (config.isPrefillOnly() || !config.aux_info)))) {
+        stream->reportError(ErrorCode::INVALID_PARAMS, "routed expert capture requires a single generating sequence");
         return false;
     }
     if (pd_sep_config.role_type != RoleType::DECODE || !stream->generateConfig()->isPrefillOnly()) {
@@ -1528,6 +1544,47 @@ std::string NormalEngine::rlModelVersion() const {
     return rl_.model_version;
 }
 
+bool NormalEngine::rlWeightsMapped() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return rl_.weights_mapped;
+}
+
+bool NormalEngine::rlWeightsReady() const {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    return rl_.weights_mapped && rl_.weights_initialized && !rl_.failed;
+}
+
+void NormalEngine::rlSetWeightsMapped(bool mapped) {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    RTP_LLM_CHECK(rl_.enabled && rl_.paused && !rl_.failed);
+    if (mapped != rl_.weights_mapped) {
+        rl_.weights_mapped = mapped;
+        // Remapping restores addresses, but only a complete refit restores the policy.
+        rl_.weights_initialized = false;
+    }
+}
+
+size_t NormalEngine::rlSetKVMapping(bool mapped) {
+    std::lock_guard<std::mutex> lock(rl_.mutex);
+    RTP_LLM_CHECK(rl_.enabled && rl_.paused && !rl_.failed && resource_context_.cache_manager);
+    if (rl_.kv_ready == mapped) {
+        return 0;
+    }
+    try {
+        const auto released = resource_context_.cache_manager->setPhysicalResidency(mapped);
+#if USING_CUDA
+        if (mapped) {
+            RTP_LLM_CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        }
+#endif
+        rl_.kv_ready = mapped;
+        return released;
+    } catch (...) {
+        rl_.failed = true;
+        throw;
+    }
+}
+
 bool NormalEngine::rlKVCacheReady() const {
     std::lock_guard<std::mutex> lock(rl_.mutex);
     return rl_.kv_ready && !rl_.failed;
@@ -1583,6 +1640,15 @@ absl::Status NormalEngine::rlClearCache() {
     if (!resource_context_.cache_manager) {
         return absl::OkStatus();
     }
+    if (!rl_.kv_ready) {
+        // SLEEP cleared the tree before unmap; admission remains fenced through the refit.
+        auto tree = resource_context_.cache_manager->blockTreeCache();
+        if (tree && tree->getStats().tree_node_count != 0) {
+            rl_.failed = true;
+            return absl::InternalError("KV metadata was repopulated while its backing was unmapped");
+        }
+        return absl::OkStatus();
+    }
     const auto status = resource_context_.cache_manager->clearAllCachedBlocks();
     if (!status.ok()) {
         rl_.failed = true;
@@ -1593,7 +1659,8 @@ absl::Status NormalEngine::rlClearCache() {
 
 absl::Status NormalEngine::rlSetModelVersion(const std::string& version, int64_t global_step) {
     std::lock_guard<std::mutex> lock(rl_.mutex);
-    if (!rl_.enabled || !rl_.paused || rl_.failed || version.empty() || global_step < rl_.global_step) {
+    if (!rl_.enabled || !rl_.paused || rl_.failed || !rl_.weights_mapped || version.empty()
+        || global_step < rl_.global_step) {
         return absl::FailedPreconditionError("model version may only advance while safely paused");
     }
     rl_.model_version       = version;

@@ -725,6 +725,9 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
                     W.qwen4_hc_attn_inject,
                 )
             ),
+            weight_dict=weights,
+            weight_names=(W.qwen4_hc_attn_mix_down, W.qwen4_hc_attn_inject),
+            unit_name="attn_hyper_connection",
         )
         self.mlp_hyper_connection = GatedResidual(
             weights[W.qwen4_hc_mlp_norm],
@@ -743,6 +746,9 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
                     W.qwen4_hc_mlp_inject,
                 )
             ),
+            weight_dict=weights,
+            weight_names=(W.qwen4_hc_mlp_mix_down, W.qwen4_hc_mlp_inject),
+            unit_name="mlp_hyper_connection",
         )
         for unit in (self.attn_hyper_connection, self.mlp_hyper_connection):
             for projection in (
@@ -777,18 +783,34 @@ class Qwen4ExpDecoderLayer(Qwen3NextDecoderLayer):
             # and zero-padded trailing rows.
             unit.mix_down._rtp_requires_restart_for_update = True
             unit.inject._rtp_requires_restart_for_update = True
+            weights[down_name] = unit.mix_down
+            weights[inject_name] = unit.inject
             if (
                 merged.dtype == torch.bfloat16
                 and unit.down_projection is None
                 and unit.inject_projection is None
             ):
+                from rtp_llm.model_loader.model_weight_info import (
+                    register_paused_inplace_view,
+                )
+
                 tail_start = rank + unit.hc_mult
-                for view in (unit.mix_down, unit.inject):
-                    view._rtp_allow_paused_inplace_update = True
-                    view._rtp_merged_parent = merged
-                    view._rtp_merged_tail_start = tail_start
-            weights[down_name] = unit.mix_down
-            weights[inject_name] = unit.inject
+                register_paused_inplace_view(
+                    weights,
+                    down_name,
+                    owner=unit,
+                    view_reader=lambda u: u.mix_down,
+                    parent_reader=lambda u: u.merged_down_inject,
+                    tail_start=tail_start,
+                )
+                register_paused_inplace_view(
+                    weights,
+                    inject_name,
+                    owner=unit,
+                    view_reader=lambda u: u.inject,
+                    parent_reader=lambda u: u.merged_down_inject,
+                    tail_start=tail_start,
+                )
 
     def forward(
         self,
@@ -864,7 +886,9 @@ class _RoutedExpertsBatch:
 
     def begin(self, count):
         if count > self.workspace.shape[0]:
-            raise ValueError("Qwen4 route capture exceeds the configured token capacity")
+            raise ValueError(
+                "Qwen4 route capture exceeds the configured token capacity"
+            )
         self.rows = self.workspace[:count]
 
 
@@ -878,7 +902,9 @@ class _RouteRecordingTopk(torch.nn.Module):
     def forward(self, logits, ids, weights):
         self.router(logits, ids, weights)
         if ids.shape[0] != self.batch.rows.shape[0]:
-            raise RuntimeError("Qwen4 route capture requires complete token rows on the TP leader")
+            raise RuntimeError(
+                "Qwen4 route capture requires complete token rows on the TP leader"
+            )
         self.batch.rows[:, self.layer].copy_(ids)
 
 
@@ -892,6 +918,7 @@ class Qwen4ExpModel(Qwen35Model):
     """
 
     _decoder_layer_cls = Qwen4ExpDecoderLayer
+    supports_return_routed_experts = True
     # Regions that are not a layer's attention region. Every one must be listed or
     # `_attention_tag` sees more than one candidate and raises -- full-attention
     # layers own three regions once the indexer is enabled.
@@ -942,20 +969,33 @@ class Qwen4ExpModel(Qwen35Model):
         )
         self._route_capture = None
         if getattr(moe_config, "enable_return_routed_experts", False):
-            if (model_config.is_mtp or model_config.quant_config is not None
-                    or getattr(model_config, "online_mxfp8", False)
-                    or moe_config.fake_balance_expert or moe_config.hack_moe_expert):
-                raise ValueError("Qwen4 route capture requires the unquantized target router")
+            if (
+                model_config.is_mtp
+                or model_config.quant_config is not None
+                or getattr(model_config, "online_mxfp8", False)
+                or moe_config.fake_balance_expert
+                or moe_config.hack_moe_expert
+            ):
+                raise ValueError(
+                    "Qwen4 route capture requires the unquantized target router"
+                )
             if parallelism_config.tp_rank == 0:
                 prefill_rows = model_config.moe_prefill_max_tokens_per_rank
                 if not prefill_rows or prefill_rows < 1:
-                    raise ValueError("Route capture requires the finalized scheduler batch-token budget")
+                    raise ValueError(
+                        "Route capture requires the finalized scheduler batch-token budget"
+                    )
                 # The prefill bound already covers every context request. A mixed step may
                 # also contain one row per active decode sequence.
                 max_rows = max(
-                    prefill_rows + max_generate_batch_size, 1,
+                    prefill_rows + max_generate_batch_size,
+                    1,
                     *getattr(py_hw_kernel_config, "decode_capture_batch_sizes", ()),
-                    *getattr(py_hw_kernel_config, "generation_prefill_capture_token_buckets", ()),
+                    *getattr(
+                        py_hw_kernel_config,
+                        "generation_prefill_capture_token_buckets",
+                        (),
+                    ),
                 )
                 workspace = torch.empty(
                     (max_rows, len(self.layers), model_config.moe_k),
@@ -964,10 +1004,14 @@ class Qwen4ExpModel(Qwen35Model):
                 )
                 self._route_capture = _RoutedExpertsBatch(workspace)
                 for index, layer in enumerate(self.layers):
-                    if (getattr(layer.mlp.fused_moe, "supports_gate_pack", False)
-                            or not hasattr(layer.mlp, "select_topk")
-                            or layer.mlp.correction_bias is not None):
-                        raise ValueError("This Qwen4 expert backend bypasses the logical router capture point")
+                    if (
+                        getattr(layer.mlp.fused_moe, "supports_gate_pack", False)
+                        or not hasattr(layer.mlp, "select_topk")
+                        or layer.mlp.correction_bias is not None
+                    ):
+                        raise ValueError(
+                            "This Qwen4 expert backend bypasses the logical router capture point"
+                        )
                     layer.mlp.select_topk = _RouteRecordingTopk(
                         layer.mlp.select_topk, self._route_capture, index
                     )

@@ -33,7 +33,8 @@ class RlWeightUpdate:
         *,
         borrow_singleton_sources=True,
         source_dtypes=None,
-        frozen_qsa_source_names=(),
+        frozen_source_names=(),
+        frozen_target_keys=(),
     ):
         self.loader = loader
         self.weights = weights
@@ -50,17 +51,15 @@ class RlWeightUpdate:
             raise ValueError("HF source dtype contract must cover every source exactly")
         self.max_buffer_bytes = max_buffer_bytes
         self.borrow_singleton_sources = bool(borrow_singleton_sources)
-        self.frozen_qsa_source_names = frozenset(frozen_qsa_source_names)
+        self.frozen_source_names = frozenset(frozen_source_names)
 
         all_targets = self._live_targets()
         frozen_table_keys, frozen_meta_keys = loader.get_rl_static_target_keys(weights)
-        self.frozen_qsa_target_keys = loader.get_rl_frozen_qsa_target_keys(
-            self.frozen_qsa_source_names
-        )
+        self.frozen_target_keys = set(frozen_target_keys)
         self.static_table_keys = set(frozen_table_keys)
         self.static_meta_keys = set(frozen_meta_keys)
         self.static_keys = (
-            self.static_table_keys | self.static_meta_keys | self.frozen_qsa_target_keys
+            self.static_table_keys | self.static_meta_keys | self.frozen_target_keys
         )
         self.targets = {
             key: value
@@ -98,12 +97,11 @@ class RlWeightUpdate:
         self._static_meta_snapshots = {
             key: all_targets[key].detach().clone() for key in self.static_meta_keys
         }
-        self._frozen_qsa_snapshots = {
-            key: all_targets[key].detach().clone()
-            for key in self.frozen_qsa_target_keys
+        self._frozen_target_snapshots = {
+            key: all_targets[key].detach().clone() for key in self.frozen_target_keys
         }
         if self.device.type == "cuda" and (
-            self._static_meta_snapshots or self._frozen_qsa_snapshots
+            self._static_meta_snapshots or self._frozen_target_snapshots
         ):
             torch.cuda.current_stream(self.device).synchronize()
 
@@ -197,7 +195,7 @@ class RlWeightUpdate:
                     str(self.device),
                     max_buffer_bytes=self.max_buffer_bytes,
                     borrow_singleton_sources=self.borrow_singleton_sources,
-                    frozen_qsa_source_names=self.frozen_qsa_source_names,
+                    frozen_source_names=self.frozen_source_names,
                 ):
                     key = (layer, name)
                     if key in self.applied or key not in self.expected_target_keys:
@@ -252,14 +250,14 @@ class RlWeightUpdate:
                     for key, before in self._static_meta_snapshots.items()
                 ):
                     raise RuntimeError(
-                        "weight update modified immutable PLE hash metadata"
+                        "weight update modified immutable static metadata"
                     )
                 if any(
                     not torch.equal(live_targets[key], before)
-                    for key, before in self._frozen_qsa_snapshots.items()
+                    for key, before in self._frozen_target_snapshots.items()
                 ):
                     raise RuntimeError(
-                        "weight update modified a producer-declared frozen QSA indexer"
+                        "weight update modified a producer-declared frozen target"
                     )
 
                 for resolved in self.custom_targets.values():
@@ -272,12 +270,12 @@ class RlWeightUpdate:
                     "transformed_refit_targets": len(self.custom_targets),
                     "static_table_tensors": len(self.static_table_keys),
                     "static_meta_tensors": len(self.static_meta_keys),
-                    "static_qsa_tensors": len(self.frozen_qsa_target_keys),
+                    "frozen_group_tensors": len(self.frozen_target_keys),
                 }
                 if is_cuda:
                     torch.cuda.current_stream(self.device).synchronize()
                     self._static_meta_snapshots.clear()
-                    self._frozen_qsa_snapshots.clear()
+                    self._frozen_target_snapshots.clear()
                     before_trim = self._allocator_memory()
                     started = time.monotonic_ns()
                     gc.collect()
@@ -299,6 +297,9 @@ class RlWeightUpdate:
             self._done.set_exception(exc)
             if self._current is not None and not self._current.done():
                 self._current.set_exception(exc)
+        finally:
+            self.custom_targets.clear()
+            self._paused_inplace_view_keys.clear()
 
     def push(self, name, tensor, timeout=120):
         with self._lock:

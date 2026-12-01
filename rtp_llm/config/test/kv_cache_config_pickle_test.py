@@ -18,13 +18,15 @@ class KVCacheConfigPickleTest(TestCase):
         for enable_crc in (False, True):
             with self.subTest(enable_crc=enable_crc):
                 config.enable_crc = enable_crc
+                config.enable_rl_vmm_sleep = enable_crc
                 state = config.__getstate__()
-                self.assertEqual(len(state), 72)
-                self.assertEqual(state[:2], ("KVCacheConfig", 9))
+                self.assertEqual(len(state), 73)
+                self.assertEqual(state[:2], ("KVCacheConfig", 10))
                 self.assertEqual(
                     state[64:69], tuple(KV_CACHE_EVENT_FIELD_VALUES.values())
                 )
                 self.assertIs(state[69], enable_crc)
+                self.assertIs(state[72], enable_crc)
                 # Normalizing old fields must not mutate the supplied tuple.
                 original_state = tuple(list(state))
                 direct = KVCacheConfig.__new__(KVCacheConfig)
@@ -33,6 +35,7 @@ class KVCacheConfigPickleTest(TestCase):
                 self.assertEqual(direct.__getstate__(), original_state)
                 restored = pickle.loads(pickle.dumps(config))
                 self.assertIs(restored.enable_crc, enable_crc)
+                self.assertIs(restored.enable_rl_vmm_sleep, enable_crc)
                 self.assertEqual(restored.block_tree_transfer_worker_count, 7)
                 self.assertTrue(restored.enable_disk_cache)
                 self.assertEqual(restored.disk_cache_paths, "/tmp/cache")

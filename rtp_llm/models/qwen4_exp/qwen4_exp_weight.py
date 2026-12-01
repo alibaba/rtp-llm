@@ -272,6 +272,14 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
         ):
             self._align_size = 0
 
+    _RL_QSA_INDEXER_TARGET_NAMES = frozenset(
+        {
+            W.qwen4_indexer_qk_proj_w,
+            W.qwen4_indexer_q_ln_gamma,
+            W.qwen4_indexer_k_ln_gamma,
+        }
+    )
+
     def validate_rl_bf16_refit(self) -> None:
         if (
             getattr(self.model_config, "_qwen4_full_fp8_nvfp4", False)
@@ -282,6 +290,24 @@ class Qwen4ExpWeight(Qwen35MoeWeight):
             raise ValueError(
                 "RL in-place BF16 update rejects quantized / FP8 / MXFP4 / NVFP4 Qwen4 runtime weights"
             )
+
+    def rl_expand_static_target_keys(self, weight_name: str, entries):
+        if weight_name == W.qwen4_ple_ngram_shards:
+            ple_shard_prefix = f"{W.qwen4_ple_ngram_shards}."
+            table_keys = {
+                key
+                for key in entries
+                if key.startswith(ple_shard_prefix)
+                or key == W.qwen4_ple_ngram_scale
+            }
+            return table_keys, set()
+        return super().rl_expand_static_target_keys(weight_name, entries)
+
+    def rl_frozen_source_group_target_names(self) -> frozenset[str]:
+        return self._RL_QSA_INDEXER_TARGET_NAMES
+
+    def rl_non_vmm_target_names(self) -> frozenset[str]:
+        return self._RL_QSA_INDEXER_TARGET_NAMES
 
     def _create_moe_expert_weights(self, moe_config):
         if not getattr(self.model_config, "_qwen4_mxfp4_source", False):
