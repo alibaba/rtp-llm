@@ -33,8 +33,8 @@ fast-hadamard-transform==1.1.0+e7706fa.cu132.torch2.11.cxx11abitrue
 flash-attn==2.8.3.post1+cu13torch2.11cxx11abitrue.r1
 
 # Wheels built against torch 2.11+cu130.
-# DeepGEMM 522942a provides MX FP8 MQA and NVFP4 MegaMoE on SM100.
-http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep_gemm/deep_gemm-2.8.2+522942a.cu132-cp310-cp310-linux_x86_64.whl
+# DeepGEMM provides MX FP8 MQA and NVFP4 MegaMoE on SM100.
+http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep_gemm/deep_gemm-2.8.2+3e25596.cu132-cp310-cp310-linux_x86_64.whl
 flash-mla==1.0.0+9241ae3
 
 # Official DeepEP main@a56d6156 with legacy Buffer and V2 APIs.

@@ -167,7 +167,7 @@ def whl_deps():
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
             # Keep this wheel in sync with the CUDA 13 x86 lock for NVFP4 scale layout conversion.
-            "deep_gemm @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep_gemm/deep_gemm-2.8.2+522942a.cu132-cp310-cp310-linux_x86_64.whl#sha256=806896fa0e88c5c50f5f02bc1c0c72983506a9bc079bed4d6829b184e7e83957",
+            "deep_gemm @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep_gemm/deep_gemm-2.8.2+3e25596.cu132-cp310-cp310-linux_x86_64.whl#sha256=3a57a6582e8e7979d8d00fc73640733f5029945b6da2e431cd654fd8da43e2a3",
             "flash-mla==1.0.0+9241ae3",
             "deep-ep==2.1.0+a56d615",
             "fast-hadamard-transform==1.1.0+e7706fa.cu132.torch2.11.cxx11abitrue",
@@ -191,8 +191,7 @@ def whl_deps():
         "@rtp_llm//:using_cuda13_arm": [
             "torch==2.11.0+cu130",
             "torchvision==0.26.0+cu130",
-            # DeepGEMM opt_glm5 + SM12x, CI-built against torch 2.11+cu130.
-            "deep_gemm==2.8.1+057ca59",
+            "deep_gemm @ http://artlab.alibaba-inc.com/1/pypi/rtp_llm/deep_gemm/deep_gemm-2.8.2+3e25596.cu132-cp310-cp310-linux_aarch64.whl#sha256=cf779ac71afbb09f93eb8068f3396bb5638a030031e5a94687445dc946620b78",
             "flash-mla==1.0.0+2e5429f",
             "flash-mla-legacy==1.0.0+92fd68b.rtp1",
             "deep-ep==2.1.0+a56d615",
