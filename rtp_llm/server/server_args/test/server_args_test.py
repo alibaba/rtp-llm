@@ -2352,6 +2352,9 @@ class ServerArgsGrammarConfigTest(TestCase):
         g.compile_queue_size = 3
         g.update_timeout_ms = 1
         g.compiler_cache_bytes = 1
+        admission = cfgs.grammar_admission_config
+        admission.sandbox_process_memory_limit_mb = 1
+        admission.compiler_cache_bytes = 1
 
         parser = EnvArgumentParser()
         parser.set_root_config(cfgs)
@@ -2366,6 +2369,8 @@ class ServerArgsGrammarConfigTest(TestCase):
         self.assertEqual(g.compile_queue_size, 2)
         self.assertEqual(g.update_timeout_ms, 10)
         self.assertEqual(g.compiler_cache_bytes, 2 * 1024 * 1024 * 1024)
+        self.assertEqual(admission.sandbox_process_memory_limit_mb, 10240)
+        self.assertEqual(admission.compiler_cache_bytes, 1 << 30)
 
     def test_grammar_cmd_args(self):
         """Every CLI flag binds to the right config field, with correct types."""

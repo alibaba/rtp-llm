@@ -1,5 +1,9 @@
 import argparse
 
+from rtp_llm.config.py_config_modules import (
+    GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES,
+    GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB,
+)
 from rtp_llm.server.server_args.util import str2bool
 
 
@@ -126,19 +130,18 @@ def init_grammar_group_args(parser, grammar_config, grammar_admission_config):
         env_name="GRAMMAR_ADMISSION_SANDBOX_PROCESS_MEMORY_LIMIT_MB",
         bind_to=(grammar_admission_config, "sandbox_process_memory_limit_mb"),
         type=int,
-        default=1024,
-        help="Per-worker address-space headroom in MiB; <=0 disables the cap.",
+        default=GRAMMAR_ADMISSION_MEMORY_HEADROOM_MB,
+        help="Additional virtual address space per initialized sandbox worker in MiB (default 10240). Values <=0 disable this cap.",
     )
     grammar_group.add_argument(
         "--grammar_admission_compiler_cache_bytes",
         env_name="GRAMMAR_ADMISSION_COMPILER_CACHE_BYTES",
         bind_to=(grammar_admission_config, "compiler_cache_bytes"),
         type=int,
-        default=1024 * 1024 * 1024,
+        default=GRAMMAR_ADMISSION_DEFAULT_CACHE_BYTES,
         help=(
-            "Byte cap on each admission xgrammar compiler cache; <=0 is unlimited. "
-            "Sandbox workers compile without a cache, so this only bounds the parent "
-            "startup-check compiler and is kept for config compatibility."
+            "Per-worker xgrammar compiler cache budget in bytes (default 1 GiB). "
+            "Values <=0 disable the admission compiler cache."
         ),
     )
     grammar_group.add_argument(
