@@ -632,23 +632,39 @@ public:
             return false;
         }
         control_config_ = std::move(control_config);
+        BlockTreeTaskPool::QueueWaitObserver read_queue_wait_observer;
+        BlockTreeTaskPool::QueueWaitObserver write_queue_wait_observer;
         try {
             if (const auto reporter = remoteCachePayloadReporter(
-                    decode_publication_enabled_, parallelism_config_.tp_rank, metrics_reporter_)) {
+                    /*enabled=*/true, parallelism_config_.tp_rank, metrics_reporter_)) {
                 kmonitor::MetricsTags read_tags("mode", "read");
                 read_tags.AddTag("tp_rank", std::to_string(parallelism_config_.tp_rank));
                 read_tags.AddTag("dp_rank", std::to_string(parallelism_config_.dp_rank));
                 kmonitor::MetricsTags write_tags("mode", "write");
                 write_tags.AddTag("tp_rank", std::to_string(parallelism_config_.tp_rank));
                 write_tags.AddTag("dp_rank", std::to_string(parallelism_config_.dp_rank));
-                client_wrapper_->setTransferObserver(
-                    [reporter, read_tags, write_tags](bool read, size_t bytes, bool unknown) {
+                if (decode_publication_enabled_) {
+                    client_wrapper_->setTransferObserver(
+                        [reporter, read_tags, write_tags](bool read, size_t bytes, bool unknown) {
+                            RtpLLMRemoteCachePayloadMetricsCollector collector;
+                            collector.completed_payload_bytes = static_cast<int64_t>(bytes);
+                            collector.completion_unknown      = unknown;
+                            reporter->report<RtpLLMRemoteCachePayloadMetrics, RtpLLMRemoteCachePayloadMetricsCollector>(
+                                read ? &read_tags : &write_tags, &collector);
+                        });
+                }
+                const auto make_queue_wait_observer = [](const kmonitor::MetricsReporterPtr& reporter,
+                                                         const kmonitor::MetricsTags&         tags) {
+                    return [reporter, tags](int64_t wait_us) {
                         RtpLLMRemoteCachePayloadMetricsCollector collector;
-                        collector.completed_payload_bytes = static_cast<int64_t>(bytes);
-                        collector.completion_unknown      = unknown;
+                        collector.report_completed_payload   = false;
+                        collector.payload_queue_wait_time_us = wait_us;
                         reporter->report<RtpLLMRemoteCachePayloadMetrics, RtpLLMRemoteCachePayloadMetricsCollector>(
-                            read ? &read_tags : &write_tags, &collector);
-                    });
+                            &tags, &collector);
+                    };
+                };
+                read_queue_wait_observer  = make_queue_wait_observer(reporter, read_tags);
+                write_queue_wait_observer = make_queue_wait_observer(reporter, write_tags);
             }
         } catch (const std::exception& error) {
             // Optional telemetry allocation must not invalidate registered GPU
@@ -660,8 +676,10 @@ public:
             const auto capacity = kv_cache_config_.kvcm_asyncwrapper_queue_size;
             if (parallelism_config_.tp_size > 1) {
                 const auto workers  = kv_cache_config_.kvcm_storage_thread_num;
-                local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_read");
-                rank_write_pool_    = std::make_unique<BlockTreeTaskPool>(workers, capacity, "remote_write");
+                local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(
+                    workers, capacity, "remote_read", std::move(read_queue_wait_observer));
+                rank_write_pool_ = std::make_unique<BlockTreeTaskPool>(
+                    workers, capacity, "remote_write", std::move(write_queue_wait_observer));
             } else if (parallelism_config_.tp_size == 1 && !broadcast_manager_) {
                 local_payload_pool_ = std::make_unique<BlockTreeTaskPool>(
                     kv_cache_config_.kvcm_asyncwrapper_thread_num, capacity, "remote_payload");

@@ -1069,14 +1069,20 @@ void RtpLLMRemoteCacheWriteMetrics::report(const kmonitor::MetricsTags*         
 bool RtpLLMRemoteCachePayloadMetrics::init(kmonitor::MetricsGroupManager* manager) {
     REGISTER_QPS_MUTABLE_METRIC(completed_payload_bytes_qps_metric, "rtp_llm_remote_completed_payload_bytes_qps");
     REGISTER_QPS_MUTABLE_METRIC(completion_unknown_qps_metric, "rtp_llm_remote_payload_completion_unknown_qps");
+    REGISTER_GAUGE_MUTABLE_METRIC(payload_queue_wait_time_us_metric, "rtp_llm_remote_payload_queue_wait_time_us");
     return true;
 }
 
 void RtpLLMRemoteCachePayloadMetrics::report(const kmonitor::MetricsTags*              tags,
                                              RtpLLMRemoteCachePayloadMetricsCollector* collector) {
-    REPORT_MUTABLE_METRIC(completed_payload_bytes_qps_metric, collector->completed_payload_bytes);
+    if (collector->report_completed_payload) {
+        REPORT_MUTABLE_METRIC(completed_payload_bytes_qps_metric, collector->completed_payload_bytes);
+    }
     if (collector->completion_unknown)
         completion_unknown_qps_metric->Report(tags, 1);
+    if (collector->payload_queue_wait_time_us >= 0) {
+        RTP_REPORT_MUTABLE_METRIC(payload_queue_wait_time_us_metric, collector->payload_queue_wait_time_us);
+    }
 }
 
 bool RtpLLMRemoteCacheSDKMetrics::init(kmonitor::MetricsGroupManager* manager) {
@@ -1442,7 +1448,7 @@ remoteCachePayloadReporter(bool enabled, int64_t tp_rank, const kmonitor::Metric
             RTP_LLM_LOG_WARNING("KVCM payload metrics factory unavailable, tp_rank=%ld", tp_rank);
             return nullptr;
         }
-        // This reporter is captured only by the SDK observer. Never put it in
+        // This reporter is captured by the payload and queue observers. Never put it in
         // EngineInitParams or enable unrelated per-rank metrics/samplers.
         return std::make_shared<kmonitor::MetricsReporter>("", "", kmonitor::MetricsTags{});
     } catch (const std::exception& error) {

@@ -11,8 +11,12 @@
 
 namespace rtp_llm {
 
-BlockTreeTaskPool::BlockTreeTaskPool(size_t thread_count, size_t queue_size, std::string thread_name):
-    thread_count_(thread_count), queue_size_(queue_size), thread_name_(std::move(thread_name)) {}
+BlockTreeTaskPool::BlockTreeTaskPool(size_t thread_count, size_t queue_size, std::string thread_name,
+                                     QueueWaitObserver queue_wait_observer):
+    thread_count_(thread_count),
+    queue_size_(queue_size),
+    thread_name_(std::move(thread_name)),
+    queue_wait_observer_(std::move(queue_wait_observer)) {}
 
 BlockTreeTaskPool::~BlockTreeTaskPool() {
     shutdown();
@@ -55,6 +59,7 @@ bool BlockTreeTaskPool::submit(BlockTreeTaskClass               task_class,
         return false;
     }
 
+    auto submitted_at = queue_wait_observer_ ? std::optional<Clock::time_point>(Clock::now()) : std::nullopt;
     std::unique_lock<std::mutex> lock(lifecycle_mutex_);
     if (!started_ || admission_stopped_ || shutdown_) {
         return false;
@@ -76,7 +81,7 @@ bool BlockTreeTaskPool::submit(BlockTreeTaskClass               task_class,
     }
 
     auto& queue = task_class == BlockTreeTaskClass::LOAD ? load_queue_ : background_queue_;
-    queue.push_back(QueuedTask{std::move(task), std::move(on_timeout), std::move(deadline)});
+    queue.push_back(QueuedTask{std::move(task), std::move(on_timeout), std::move(deadline), submitted_at});
     taskStarted();
     queue_cv_.notify_one();
     return true;
@@ -153,6 +158,14 @@ void BlockTreeTaskPool::workerLoop() {
             }
         }
 
+        if (queued_task.submitted_at) {
+            const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     Clock::now() - *queued_task.submitted_at)
+                                     .count();
+            try {
+                queue_wait_observer_(wait_us);
+            } catch (...) {}
+        }
         try {
             task();
         } catch (...) {

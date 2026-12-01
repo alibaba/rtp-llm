@@ -663,8 +663,8 @@ def init_kv_cache_group_args(parser, kv_cache_config):
         env_name="RECO_STORAGE_THREAD_NUM",
         bind_to=(kv_cache_config, "kvcm_storage_thread_num"),
         type=int,
-        default=4,
-        help="KVCM SDK 任务池线程数。多 rank 普通 remote 搬运在每个 rank 使用独立的 RTP 读池和写池，各用此线程数。",
+        default=16,
+        help="KVCM SDK 任务池线程数。多 rank 普通 remote 搬运在每个 rank 使用独立的 RTP 读池和写池，与每个 TransferClient 的 SDK 池共用此线程数。",
     )
     kv_cache_group.add_argument(
         "--kvcm_storage_queue_size",

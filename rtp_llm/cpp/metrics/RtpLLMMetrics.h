@@ -1383,6 +1383,8 @@ class RtpLLMRemoteCachePayloadMetricsCollector final {
 public:
     int64_t completed_payload_bytes{0};
     bool    completion_unknown{false};
+    bool    report_completed_payload{true};
+    int64_t payload_queue_wait_time_us{-1};
 };
 
 class RtpLLMRemoteCachePayloadMetrics: public kmonitor::MetricsGroup {
@@ -1391,6 +1393,7 @@ public:
     void                     report(const kmonitor::MetricsTags*, RtpLLMRemoteCachePayloadMetricsCollector*);
     kmonitor::MutableMetric* completed_payload_bytes_qps_metric{nullptr};
     kmonitor::MutableMetric* completion_unknown_qps_metric{nullptr};
+    kmonitor::MutableMetric* payload_queue_wait_time_us_metric{nullptr};
 
 private:
     AUTIL_LOG_DECLARE();

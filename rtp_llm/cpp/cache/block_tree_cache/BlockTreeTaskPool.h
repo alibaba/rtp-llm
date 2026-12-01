@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -32,6 +33,7 @@ struct BlockTreeQueueSizes {
 class BlockTreeTaskPool {
 public:
     using Clock = std::chrono::steady_clock;
+    using QueueWaitObserver = std::function<void(int64_t wait_us)>;
 
     static constexpr size_t                    kDefaultQueueSize = 10000;
     static constexpr std::chrono::milliseconds kDefaultQueueWaitTimeout{30000};
@@ -41,7 +43,8 @@ public:
     // small pools never starve BACKGROUND.
     static constexpr size_t kLoadReservedSlots = 64;
 
-    BlockTreeTaskPool(size_t thread_count, size_t queue_size, std::string thread_name);
+    BlockTreeTaskPool(size_t thread_count, size_t queue_size, std::string thread_name,
+                      QueueWaitObserver queue_wait_observer = {});
     ~BlockTreeTaskPool();
 
     BlockTreeTaskPool(const BlockTreeTaskPool&)            = delete;
@@ -68,6 +71,7 @@ private:
         std::function<void()>            run;
         std::function<void()>            on_timeout;
         std::optional<Clock::time_point> deadline;
+        std::optional<Clock::time_point> submitted_at;
     };
 
     void       workerLoop();
@@ -80,6 +84,7 @@ private:
     const size_t      thread_count_;
     const size_t      queue_size_;
     const std::string thread_name_;
+    const QueueWaitObserver queue_wait_observer_;
 
     std::shared_ptr<autil::LockFreeThreadPool> thread_pool_;
     mutable std::mutex                         lifecycle_mutex_;

@@ -285,7 +285,7 @@ struct KVCacheConfig {
     uint32_t    kvcm_meta_channel_retry_time         = 3;
     uint32_t    kvcm_meta_channel_connection_timeout = 6000;
     uint32_t    kvcm_meta_channel_call_timeout       = 1500;
-    uint32_t    kvcm_storage_thread_num              = 4;
+    uint32_t    kvcm_storage_thread_num              = 16;
     uint32_t    kvcm_storage_queue_size              = 2000;
     int         kvcm_put_timeout_ms                  = 12000;
     int         kvcm_get_timeout_ms                  = 12000;
