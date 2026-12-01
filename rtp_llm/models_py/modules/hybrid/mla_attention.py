@@ -37,6 +37,9 @@ class MlaAttention(nn.Module):
     Whether to use Indexer is determined by attn_config.is_sparse.
     """
 
+    offload_plan = None
+    offload_writer = None
+
     def __init__(
         self,
         attn_config: AttentionConfigs,
@@ -66,6 +69,9 @@ class MlaAttention(nn.Module):
         self.softmax_scale = self.q_head_dim ** (-0.5)
         self.layer_idx = layer_idx
         self.token_per_block = attn_config.kernel_tokens_per_block
+        self.offload_plan = None
+        self.offload_writer = None
+
         self.has_indexer = (
             bool(attn_config.is_sparse) if has_indexer is None else has_indexer
         )
@@ -168,6 +174,53 @@ class MlaAttention(nn.Module):
             elif fused_strided_rmsnorm is not None:
                 self._fuse_q_a_norm_mode = "bf16"
 
+    def configure_offload(self, plan, max_write_rows: int) -> None:
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_write_op import (
+            MlaKVCacheWriteOp,
+        )
+
+        self.offload_plan = plan
+        self.offload_writer = MlaKVCacheWriteOp(self.attn_config.kv_cache_dtype)
+        self.offload_writer.configure_offload(plan.storage, max_write_rows)
+
+    def _begin_sparse_offload(
+        self,
+        hidden_states: torch.Tensor,
+        q_c: Optional[torch.Tensor],
+        indexer_q: torch.Tensor,
+        indexer_kv_cache: Optional[LayerKVCache],
+        indexer_fmha_impl: MlaImplBase,
+        default_fmha_impl: MlaImplBase,
+        x_fp8: Optional[torch.Tensor],
+        x_scale: Optional[torch.Tensor],
+        q_c_fp8: Optional[torch.Tensor],
+        q_c_scale: Optional[torch.Tensor],
+        prev_topk_indices: Optional[torch.Tensor],
+        force_reuse_topk_indices: bool,
+    ) -> Optional[torch.Tensor]:
+        topk_indices = self._run_sparse_indexer(
+            hidden_states,
+            q_c,
+            indexer_q,
+            indexer_kv_cache,
+            indexer_fmha_impl,
+            x_fp8,
+            x_scale,
+            q_c_fp8,
+            q_c_scale,
+            prev_topk_indices,
+            force_reuse_topk_indices,
+        )
+        if self.offload_plan.begin:
+            sparse_op = default_fmha_impl.fmha_impl
+            selection = sparse_op.translate_selection(topk_indices)
+            self.offload_plan.runtime.begin(
+                selection,
+                request_keys=sparse_op.block_table[:, 0],
+                request_ids=sparse_op.mla_params.batch_indice_d[: selection.shape[0]],
+            )
+        return topk_indices
+
     def _run_sparse_indexer(
         self,
         hidden_states: torch.Tensor,
@@ -186,10 +239,18 @@ class MlaAttention(nn.Module):
             if not fmha_impl.is_sparse():
                 return None
             if prev_topk_indices is None:
-                raise RuntimeError(
-                    f"DSA shared layer {self.layer_idx} needs previous top-k "
-                    "indices, but none were provided"
+                local_query_ids = getattr(fmha_impl.cp_params, "total_local_ids", None)
+                empty_cp_rank = (
+                    fmha_impl.attn_inputs.is_prefill
+                    and local_query_ids is not None
+                    and local_query_ids.numel() == 0
                 )
+                # Padding-only CP ranks have no top-k rows, but must still
+                # enter attention's KV collectives and cache writes below.
+                if not empty_cp_rank:
+                    raise RuntimeError(
+                        f"DSA shared layer {self.layer_idx} needs previous top-k"
+                    )
             return prev_topk_indices
 
         if self.indexer is None or kv_cache is None:
@@ -230,6 +291,7 @@ class MlaAttention(nn.Module):
         force_reuse_topk_indices: bool = False,
         return_topk: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
+        offload_plan = self.offload_plan
         if self.attn_config.is_sparse:
             required_tags = {"default", "indexer_kv"}
             if not isinstance(fmha_impl, Mapping) or set(fmha_impl) != required_tags:
@@ -251,7 +313,10 @@ class MlaAttention(nn.Module):
             ):
                 default_kv_cache = kv_cache["default"]
                 indexer_kv_cache = kv_cache.get("indexer_kv")
-                if not isinstance(default_kv_cache, LayerKVCache) or (
+                if (
+                    not isinstance(default_kv_cache, LayerKVCache)
+                    and not (default_kv_cache is None and offload_plan is not None)
+                ) or (
                     indexer_kv_cache is not None
                     and not isinstance(indexer_kv_cache, LayerKVCache)
                 ):
@@ -273,6 +338,7 @@ class MlaAttention(nn.Module):
         kv_cache = default_kv_cache
         input_shape = hidden_states.shape[:-1]
         q_c = None
+        topk_indices = None
         q_c_fp8 = None
         q_c_scale = None
         if self.q_lora_rank > 0:
@@ -310,6 +376,21 @@ class MlaAttention(nn.Module):
                 )
             else:
                 q_c = self.q_a_layernorm(q.contiguous())
+            if offload_plan is not None:
+                topk_indices = self._begin_sparse_offload(
+                    hidden_states,
+                    q_c,
+                    q_c,
+                    indexer_kv_cache,
+                    indexer_fmha_impl,
+                    default_fmha_impl,
+                    x_fp8,
+                    x_scale,
+                    q_c_fp8,
+                    q_c_scale,
+                    prev_topk_indices,
+                    force_reuse_topk_indices,
+                )
             q = (
                 self.q_b_proj(q_c_fp8, input_scales=q_c_scale)
                 if q_c_fp8 is not None
@@ -329,6 +410,21 @@ class MlaAttention(nn.Module):
                 ],
                 dim=-1,
             )
+            if offload_plan is not None:
+                topk_indices = self._begin_sparse_offload(
+                    hidden_states,
+                    None,
+                    q.reshape(-1, self.num_heads, self.q_head_dim),
+                    indexer_kv_cache,
+                    indexer_fmha_impl,
+                    default_fmha_impl,
+                    x_fp8,
+                    x_scale,
+                    None,
+                    None,
+                    prev_topk_indices,
+                    force_reuse_topk_indices,
+                )
         q_view = q.reshape(-1, self.num_heads, self.q_head_dim)
 
         compressed_kv, k_pe = torch.split(
@@ -345,8 +441,7 @@ class MlaAttention(nn.Module):
         else:
             compressed_kv = self.kv_a_layernorm(compressed_kv.contiguous())
 
-        topk_indices = None
-        if self.attn_config.is_sparse:
+        if self.attn_config.is_sparse and offload_plan is None:
             topk_indices = self._run_sparse_indexer(
                 hidden_states,
                 q_c,
@@ -364,6 +459,11 @@ class MlaAttention(nn.Module):
         # the local references here lets SparseMLA reuse their blocks;
         # q_view, compressed_kv and k_pe must stay live through attention.
         del q_c, q_c_fp8, q_c_scale
+        offload_args = (
+            {"offload_plan": offload_plan, "offload_writer": self.offload_writer}
+            if offload_plan is not None
+            else {}
+        )
         attn_output = fmha_impl.forward(
             q_view,
             compressed_kv,
@@ -371,6 +471,7 @@ class MlaAttention(nn.Module):
             kv_cache,
             self.layer_idx,
             topk_indices,
+            **offload_args,
         )
 
         # The sparse-attention launch has consumed these projections. PyTorch's

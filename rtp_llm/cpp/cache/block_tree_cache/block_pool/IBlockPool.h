@@ -109,6 +109,7 @@ protected:
     bool initialized() const;
 
     virtual void onFirstTreeRefNoLock(BlockIdxType) {}
+    virtual void onAllocatedNoLock(BlockIdxType) {}
     virtual bool onLastTreeRefNoLock(BlockIdxType) {
         return true;
     }
@@ -146,6 +147,7 @@ protected:
 
     // Helpers for derived-pool transactions; the caller holds mutex_.
     std::optional<BlockIdList> mallocNoLock(size_t n);
+    void                       setLowerTierBoundaryNoLock(BlockIdxType boundary);
     size_t                     availableFreeBlocksNoLock() const;
     TreeReferenceStats         treeReferenceStatsNoLock() const;
     void                       reserveReleasedBlocksNoLock(size_t additional) {
@@ -200,6 +202,8 @@ private:
     std::vector<BlockIdxType>                                 free_blocks_;
     std::vector<BlockIdxType>                                 released_blocks_;
     size_t                                                    free_head_{0};
+    BlockIdxType                                              lower_tier_boundary_{0};
+    size_t                                                    released_lower_blocks_{0};
     size_t                                                    active_blocks_num_{0};
     size_t                                                    available_blocks_num_{0};
 };

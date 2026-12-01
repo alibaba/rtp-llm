@@ -95,7 +95,10 @@ public:
     const torch::Tensor& proposalLogitsBuffer() const {
         return proposal_logits_buffer_;
     }
-    void                                  releaseBuffers() override;
+    void releaseBuffers() override;
+    bool usesSparseKvOffload() const override {
+        return check_sparse_offload_errors_;
+    }
     std::optional<DSparkCapturedCapacity> capturedDSparkCapacity(int64_t batch) const override;
     torch::Tensor                         getMtpTargetHiddenStates(int64_t num_tokens) override;
     torch::Tensor                         getMtpLastHiddenStates(int64_t num_tokens) override;
@@ -208,6 +211,8 @@ private:
     std::vector<DSparkBudgetGraph>     dspark_budget_graphs_;
     py::object                         py_model_;
     py::object                         py_forward_method_;
+    bool                               check_sparse_offload_errors_ = false;
+    torch::Tensor                      sparse_offload_error_;
     py::object                         held_attn_pyobj_;
     // Per-wrapper ownership, not the process-wide configuration request. Only
     // the normal main-generation wrapper can own this secondary runner.
@@ -480,6 +485,15 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         && params.sp_config.sp_dspark_verify_mode == "packed" && params.sp_config.sp_dspark_confidence_mode == "bounded"
         && (dspark_model_role_ == DSparkModelRole::COMMIT
             || (dspark_model_role_ == DSparkModelRole::NONE && is_target_verify_decode));
+    check_sparse_offload_errors_ =
+        py::hasattr(py_model_, "offload_plans") && py::len(py_model_.attr("offload_plans")) != 0;
+    sparse_offload_error_ = torch::Tensor();
+    if (check_sparse_offload_errors_ && py::hasattr(py_model_, "sparse_kv_offload_error_tensor")) {
+        py::object error_obj = py_model_.attr("sparse_kv_offload_error_tensor")();
+        if (!error_obj.is_none()) {
+            sparse_offload_error_ = error_obj.cast<torch::Tensor>();
+        }
+    }
     if (enable_cuda_graph_ && !params.kv_cache_layer_layout.has_value()) {
         // Synthetic no-cache memory warmup explicitly opts out of graphs at
         // construction. A served budget-graph model must not silently turn the

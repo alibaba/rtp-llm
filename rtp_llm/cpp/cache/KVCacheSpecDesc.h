@@ -79,6 +79,7 @@ struct KVCacheSpecDesc {
     std::optional<CacheTailPolicyDesc>     tail;
     std::optional<CacheCpPolicyDesc>       cp;
     TpCacheTransferMode                    tp_transfer_mode = TpCacheTransferMode::LEGACY;
+    std::optional<CacheOffloadPolicy>      offload;
 };
 
 struct SpecBuildContext {

@@ -214,6 +214,10 @@ struct KVCacheConfig {
     int         seq_size_per_block        = 0;
     int         kernel_seq_size_per_block = 0;
     int         test_block_num            = 0;
+    bool        enable_sparse_kv_offload           = false;
+    int64_t     sparse_kv_offload_host_mb_per_rank = 0;
+    int64_t     sparse_kv_offload_hot_rows         = 2048;
+    std::string sparse_kv_offload_policy           = "rr";
     bool        enable_device_cache       = true;
     bool        enable_memory_cache       = false;
     bool        enable_disk_cache         = false;

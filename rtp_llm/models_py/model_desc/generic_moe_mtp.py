@@ -130,8 +130,16 @@ class GenericMoeMTPModel(Glm5ModelBase):
         clone._mtp_indexer_share_enabled = self._mtp_indexer_share_enabled
         clone._mtp_indexer_role = _MTP_INDEXER_ROLE_NORMAL
         clone._mtp_shared_topk_indices = self._mtp_shared_topk_indices
+        if self.offload_plans:
+            clone.offload_plans = self.offload_plans
+            clone._offload_signature = self._offload_signature
+            clone._shares_offload_adapters = True
 
         return clone
+
+    def release_model_offload_resources(self) -> None:
+        if not getattr(self, "_shares_offload_adapters", False):
+            super().release_model_offload_resources()
 
     def set_mtp_indexer_role(self, role: int) -> None:
         if role not in (

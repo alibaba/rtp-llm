@@ -653,13 +653,17 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             is_decode_forward=is_decode,
             synchronized_tokens=forward_plan[0] if forward_plan is not None else None,
         ):
-            enable_cmp = expert_token_counts is None and should_enable_glm5_cmp(
-                self.layers,
-                self.layer_num,
-                hidden_states,
-                default_fmha,
-                self.kv_cache,
-                force_reuse_topk_indices=force_reuse_topk_indices,
+            enable_cmp = (
+                expert_token_counts is None
+                and not self.offload_plans
+                and should_enable_glm5_cmp(
+                    self.layers,
+                    self.layer_num,
+                    hidden_states,
+                    default_fmha,
+                    self.kv_cache,
+                    force_reuse_topk_indices=force_reuse_topk_indices,
+                )
             )
             residual = torch.zeros_like(hidden_states)
             for idx, layer in enumerate(self.layers[: self.layer_num]):
@@ -671,7 +675,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                         and layer.self_attn.has_indexer
                         else ("default",)
                     )
-                    caches = get_layer_caches_for_groups(self.kv_cache, idx, tags)
+                    caches = self._get_sparse_mla_layer_caches(idx, tags)
                 result = layer(
                     hidden_states,
                     residual,
