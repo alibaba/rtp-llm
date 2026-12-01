@@ -2175,3 +2175,13 @@ cc_test(
     copts = ["-fno-access-control"],
     deps = [":navi_sched_role_lib", "//aios/unittest_framework"],
 )
+
+cc_test(
+    name = "agent_cache_hit_path_test",
+    srcs = ["resource/AgentCacheHitPathTest.cpp"],
+    copts = ["-fno-access-control"],
+    deps = [
+        ":navi_sched_role_lib",
+        "//aios/unittest_framework:unittest_framework",
+    ],
+)

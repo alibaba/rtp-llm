@@ -107,6 +107,9 @@ struct NaviSchedBatchRequest {
     // Local chunk observation only; execution features still use totalTokenCount.
     int64_t cachePublicationTokenCount = -1;
     std::optional<bool> executionLoadIncluded;
+    // Existing batch callers supply predictions. Local step observation opts
+    // out explicitly; an absent prediction must not become a zero cache hit.
+    bool hasMasterCachePrediction = true;
 };
 
 struct NaviSchedRequestStats {

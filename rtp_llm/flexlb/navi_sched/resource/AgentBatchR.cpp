@@ -66,7 +66,7 @@ void logCacheKeyAudit(const navi::NaviObjectLogger &logger,
         "start_full_ready_blocks=%zu start_full_ready_checksum=%lu "
         "start_tail_ready_blocks=%zu start_tail_ready_checksum=%lu "
         "start_rtp_cached_blocks=%ld "
-        "block_size=%ld master_hit_tokens=%ld agent_hit_tokens=%ld "
+        "block_size=%ld master_prediction_valid=%d master_hit_tokens=%ld agent_hit_tokens=%ld "
         "agent_pending_aware_hit_tokens=%ld "
         "rtp_hit_tokens=%ld hybrid_candidate_blocks=%ld "
         "hybrid_flat_matched_blocks=%ld hybrid_min_full_reuse_blocks=%ld "
@@ -82,7 +82,8 @@ void logCacheKeyAudit(const navi::NaviObjectLogger &logger,
         record.audit.startCacheHashChecksum, record.audit.startFullReadyBlockCount,
         record.audit.startFullReadyHashChecksum, record.audit.startTailReadyBlockCount,
         record.audit.startTailReadyHashChecksum, record.audit.startRtpCachedBlockCount,
-        record.blockSize, record.masterHitTokens, record.agentPhysicalHitTokens,
+        record.blockSize, record.audit.hasMasterPrediction ? 1 : 0,
+        record.masterHitTokens, record.agentPhysicalHitTokens,
         record.agentPendingAwareHitTokens, record.actual.cacheHitTokenCount,
         record.actual.hybridCandidateBlockCount,
         record.actual.hybridFlatMatchedBlockCount,
@@ -734,6 +735,7 @@ bool AgentBatchR::finishBatch(int64_t batchId,
     auto batch = it->second;
     std::vector<CacheHitPathSample> cacheHitPathSamples;
     cacheHitPathSamples.reserve(batch->cacheHitPathTokens.size());
+    int32_t withoutMasterRequestCount = 0;
     if (completedRequests) {
         *completedRequests = requests;
     }
@@ -762,7 +764,6 @@ bool AgentBatchR::finishBatch(int64_t batchId,
         return false;
     }
     auditRecords.reserve(batch->cacheHitPathTokens.size());
-    ++_cacheHitPathStats.batchCount;
     for (const auto &entry : batch->cacheHitPathTokens) {
         const auto actualIt = completedRequestMap.find(entry.first);
         if (completedRequestMap.end() == actualIt) {
@@ -775,19 +776,22 @@ bool AgentBatchR::finishBatch(int64_t batchId,
         const auto rtpTokens = request.cacheHitTokenCount;
         const bool blockAligned = entry.second.blockSize > 0 &&
                                   entry.second.totalTokens % entry.second.blockSize == 0;
-        cacheHitPathSamples.emplace_back(CacheHitPathSample{
-            entry.first,
-            masterTokens,
-            agentPhysicalTokens,
-            agentPendingAwareTokens,
-            rtpTokens,
-            agentPhysicalTokens - masterTokens,
-            rtpTokens - agentPhysicalTokens,
-            agentPendingAwareTokens - masterTokens,
-            rtpTokens - agentPendingAwareTokens,
-            masterTokens - rtpTokens, // Final Bias: positive overprediction.
-            blockAligned,
-        });
+        if (entry.second.audit.hasMasterPrediction) {
+            if (cacheHitPathSamples.empty()) ++_cacheHitPathStats.batchCount;
+            cacheHitPathSamples.emplace_back(CacheHitPathSample{
+                entry.first,
+                masterTokens,
+                agentPhysicalTokens,
+                agentPendingAwareTokens,
+                rtpTokens,
+                agentPhysicalTokens - masterTokens,
+                rtpTokens - agentPhysicalTokens,
+                agentPendingAwareTokens - masterTokens,
+                rtpTokens - agentPendingAwareTokens,
+                masterTokens - rtpTokens, // Final Bias: positive overprediction.
+                blockAligned,
+            });
+        }
         if (entry.second.audit.arrivalTimeUs > 0) {
             auditRecords.emplace_back(CacheKeyAuditLogRecord{
                 entry.first,
@@ -807,6 +811,13 @@ bool AgentBatchR::finishBatch(int64_t batchId,
                 request,
                 "finished",
             });
+        }
+        // Local observed steps retain their execution/cache accounting and
+        // audit record, but have no Master decision for cache-path accuracy.
+        if (!entry.second.audit.hasMasterPrediction) {
+            ++withoutMasterRequestCount;
+            ++_cacheHitPathStats.withoutMasterPredictionRequestCount;
+            continue;
         }
         const auto masterToRtpAbsoluteError = std::abs(rtpTokens - masterTokens);
         if (masterToRtpAbsoluteError > 0) {
@@ -906,6 +917,7 @@ bool AgentBatchR::finishBatch(int64_t batchId,
     state.cacheHitAbsoluteErrorTokenCount = cacheHitAbsoluteErrorTokenCount;
     state.cacheHitMaxAbsoluteErrorTokenCount = cacheHitMaxAbsoluteErrorTokenCount;
     state.cacheHitPathSamples = std::move(cacheHitPathSamples);
+    state.cacheHitPathWithoutMasterRequestCount = withoutMasterRequestCount;
     state.batchRequestCount = static_cast<int32_t>(requests.size());
     state.latencySampleValid = batch->latencySampleValid;
     state.latencyValidationValid = batch->latencyValidationValid;

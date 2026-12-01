@@ -100,7 +100,8 @@ public:
     const std::string &getRuntimeBizName() const;
     static void reportCacheHitPathSamples(
         const std::shared_ptr<kmonitor::MetricsReporter> &reporter,
-        const std::vector<AgentBatchR::CacheHitPathSample> &samples);
+        const std::vector<AgentBatchR::CacheHitPathSample> &samples,
+    int32_t withoutMasterRequestCount);
     void stop() override;
 
 protected:

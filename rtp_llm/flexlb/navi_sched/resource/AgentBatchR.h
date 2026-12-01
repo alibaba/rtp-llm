@@ -55,6 +55,7 @@ public:
         int64_t cacheHitAbsoluteErrorTokenCount = 0;
         int64_t cacheHitMaxAbsoluteErrorTokenCount = 0;
         std::vector<CacheHitPathSample> cacheHitPathSamples;
+        int32_t cacheHitPathWithoutMasterRequestCount = 0;
         bool latencySampleValid = true;
         bool latencyValidationValid = true;
     };
@@ -147,6 +148,7 @@ public:
         int64_t promptTokens = 0;
         uint64_t batchCount = 0;
         uint64_t requestCount = 0;
+        uint64_t withoutMasterPredictionRequestCount = 0;
         int64_t masterPredictedTokens = 0;
         int64_t agentArrivalTokens = 0;
         int64_t agentPendingAwareTokens = 0;
@@ -174,6 +176,9 @@ public:
     };
 
     struct CacheKeyAudit {
+        // Existing batch APIs carry a prediction. The local step observer opts
+        // out explicitly because it has no Master decision to compare with.
+        bool hasMasterPrediction = true;
         NaviSchedBlockHashesConstPtr blockHashes;
         int64_t cachePublicationTokenCount = -1;
         int64_t physicalCacheHitTokenCount = -1;

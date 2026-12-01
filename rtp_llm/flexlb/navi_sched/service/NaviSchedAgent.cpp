@@ -125,7 +125,8 @@ bool reportPendingTerminal(const std::shared_ptr<AgentReportR> &report,
 
 void NaviSchedAgentImpl::reportCacheHitPathSamples(
     const std::shared_ptr<kmonitor::MetricsReporter> &reporter,
-    const std::vector<AgentBatchR::CacheHitPathSample> &samples)
+    const std::vector<AgentBatchR::CacheHitPathSample> &samples,
+    int32_t withoutMasterRequestCount)
 {
     if (!reporter) {
         return;
@@ -134,6 +135,11 @@ void NaviSchedAgentImpl::reportCacheHitPathSamples(
         reporter->report(value, name, kmonitor::MetricType::GAUGE, nullptr,
                          kmonitor::MetricLevel::FATAL);
     };
+    reporter->report(samples.size(), "agent.cache_hit_path_with_master_qps",
+                     kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(withoutMasterRequestCount,
+                     "agent.cache_hit_path_without_master_qps",
+                     kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
     for (const auto &sample : samples) {
         report("agent.cache_hit_path_master_predicted_tokens",
                sample.masterPredictedTokens);
@@ -430,7 +436,8 @@ struct NaviSchedBatchFinishReporter::State {
             batchR->recordBackendBatchExecution(*backendExecutionSample);
         }
         NaviSchedAgentImpl::reportCacheHitPathSamples(metricsReporter,
-                                                      executionState.cacheHitPathSamples);
+                                                      executionState.cacheHitPathSamples,
+                                                      executionState.cacheHitPathWithoutMasterRequestCount);
         bool pendingRefined = true;
         const auto externalPending =
             std::find(executionState.pendingCacheTypes.begin(),
@@ -1160,6 +1167,7 @@ bool NaviSchedAgentImpl::addBatchRequest(const NaviSchedBatchRequest &request,
     }
     const auto &requestStats = requestAudit.stats;
     AgentBatchR::CacheKeyAudit cacheKeyAudit;
+    cacheKeyAudit.hasMasterPrediction = request.hasMasterCachePrediction;
     cacheKeyAudit.blockHashes = request.blockHashes;
     cacheKeyAudit.cachePublicationTokenCount = request.cachePublicationTokenCount;
     cacheKeyAudit.physicalCacheHitTokenCount = requestAudit.physicalCacheHitTokenCount;
@@ -1417,6 +1425,7 @@ bool NaviSchedAgentImpl::submitForwardRequest(const NaviSchedForwardRequest &req
         return false;
     }
     NaviSchedBatchRequest batchRequest;
+    batchRequest.hasMasterCachePrediction = true;
     batchRequest.requestId = request.request.requestId;
     batchRequest.timeoutMs = request.request.timeoutMs;
     batchRequest.totalTokenCount = request.request.promptTokenCount;

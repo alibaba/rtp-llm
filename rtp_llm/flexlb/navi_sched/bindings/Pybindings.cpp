@@ -867,6 +867,7 @@ public:
         }
         for (const auto &value : requests) {
             NaviSchedBatchRequest request;
+            request.hasMasterCachePrediction = false;
             request.requestId = std::get<0>(value);
             request.totalTokenCount = std::get<1>(value);
             request.blockSize = std::get<2>(value);
