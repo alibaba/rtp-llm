@@ -610,6 +610,37 @@ class LocalSourceNativeReadCPU(_ReadCases, unittest.TestCase):
                     self.assertIsNone(cache._local_swa_read_rows)
 
     @torch.no_grad()
+    def test_queued_table_mirrors_recheck_source_before_publish(self):
+        for mutate in (False, True):
+            with self.subTest(mutate=mutate):
+                cache = fixture('cpu', ratios={2: 2, 8: 2, 14: 2, 20: 1})
+                key = (2, 'global_kv_2')
+                pool = cache.pools[key]
+                host = cache.inputs['csa_kv'].kv_cache_kernel_block_id
+                pending = []
+                empty_like = torch.empty_like
+
+                def unpinned(tensor, **kwargs):
+                    kwargs.pop('pin_memory')
+                    return empty_like(tensor, **kwargs)
+
+                with patch.object(torch, 'empty_like', side_effect=unpinned):
+                    self.assertIsNone(cache._verified_local_source_native_table(key, pool, pending=pending))
+                self.assertFalse(cache._local_source_native_read_mirrors)
+                self.assertEqual(cache._local_source_native_read_stats['mirrors'], 0)
+                if mutate:
+                    host.add_(1).sub_(1)
+                (mirror, validate), = pending
+                result = validate(mirror)
+                if mutate:
+                    self.assertIsNone(result)
+                    self.assertIn('csa_kv', cache._local_source_native_read_invalid)
+                else:
+                    self.assertIs(result, mirror)
+                    self.assertTrue(torch.equal(result, host))
+                    self.assertIs(cache._verified_local_source_native_table(key, pool), mirror)
+
+    @torch.no_grad()
     def test_prepare_tables_deduplicates_existing_proofs_before_all_consumers(self):
         with patch.dict(os.environ, {'RTP_V41_PPU_LOCAL_PREFILL_SWA_SEGMENTS': '1'}):
             cache = fixture('cpu', ratios={2: 2, 8: 2, 14: 2, 20: 1})

@@ -185,6 +185,35 @@ class DPPrefillCapacityCPU(unittest.TestCase):
             self.assertEqual([len(packet) for packet in world.packets], [9] + [1] * 40)
             self.assertEqual(world.engine._mega_generation, 1)
 
+    def test_joint_engram_control_reduces_once_and_checks_before_allocation(self):
+        with _CPUWorld() as world:
+            received = []
+
+            def accept_engram(values):
+                self.assertEqual(world.events, [])
+                received.extend(values)
+
+            fields = list(range(29))
+            receipt = world.engine.prepare_dp_prefill_forward(
+                DEVICE, 4096, supported=True, engram_control=(fields, accept_engram),
+            )
+            self.assertEqual(len(world.packets), 1)
+            self.assertEqual(world.packets[0], [4096, 0, 0, 0, 0, 0, 0, 0, 0] + fields)
+            self.assertEqual(received, fields)
+            self.assertEqual(receipt.bound, 4096)
+
+        with _CPUWorld() as world:
+            def reject_engram(values):
+                raise RuntimeError("Engram rejected before buffer allocation")
+
+            with self.assertRaisesRegex(RuntimeError, "Engram rejected"):
+                world.engine.prepare_dp_prefill_forward(
+                    DEVICE, 4096, supported=True, engram_control=(fields, reject_engram),
+                )
+            self.assertEqual(len(world.packets), 1)
+            self.assertEqual(world.events, [])
+            self.assertIsNone(world.engine._dp_active_preparation)
+
     def test_mismatch_and_fatal_precede_fallback_or_allocator(self):
         for field, value in ((4, 0), (5, 256), (7, 2), (2, 1)):
             with self.subTest(field=field), _CPUWorld() as world:

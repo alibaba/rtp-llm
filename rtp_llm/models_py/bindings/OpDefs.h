@@ -5,6 +5,7 @@
 #include <pybind11/embed.h>
 #include <torch/extension.h>
 #include <algorithm>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -273,6 +274,19 @@ struct PyContextParallelParams {
 
 // Naming convention: the host (pinned CPU) tensor uses the bare name; its device (CUDA)
 // counterpart carries a _device suffix.
+struct NativeBlockTableCopy {
+    torch::Tensor host;
+    torch::Tensor device;
+    uint32_t      host_version;
+    uint32_t      device_version;
+
+    bool matches(const torch::Tensor& live_host, const torch::Tensor& live_device) const {
+        return live_host.is_same(host) && live_device.is_same(device)
+               && host.unsafeGetTensorImpl()->version_counter().current_version() == host_version
+               && device.unsafeGetTensorImpl()->version_counter().current_version() == device_version;
+    }
+};
+
 struct PyAttentionInputs {
     bool          is_prefill{false};
     bool          is_target_verify{false};
@@ -288,6 +302,23 @@ struct PyAttentionInputs {
     // Shape: [batch, max_blocks].
     torch::Tensor    kv_cache_block_id;
     torch::Tensor    kv_cache_block_id_device;
+    // Set by the native tagged upload. Python can query the proof, but does
+    // not bind or replace the tensors retained by it.
+    std::optional<NativeBlockTableCopy> kernel_block_table_copy;
+    std::optional<NativeBlockTableCopy> physical_block_table_copy;
+
+    bool hasNativeBlockTableCopy(bool physical) const {
+        if (!is_prefill || is_target_verify || is_cuda_graph || context_parallel_info.has_value()) {
+            return false;
+        }
+        if (physical) {
+            return physical_block_table_copy
+                   && physical_block_table_copy->matches(kv_cache_block_id, kv_cache_block_id_device);
+        }
+        return kernel_block_table_copy
+               && kernel_block_table_copy->matches(kv_cache_kernel_block_id, kv_cache_kernel_block_id_device);
+    }
+
     caffe2::TypeMeta dtype;
     // Cumulative sequence lengths for attention kernels (e.g. FusedRopeKVCacheDecodeOp).
     // cu_seqlens_device lives on CUDA device; cu_seqlens is its pinned-memory CPU mirror
@@ -364,6 +395,7 @@ struct PyModelInputs {
     torch::Tensor        engram_token_windows;
     // CP-local CPU history owned by normal prefill; undefined for decode and graphs.
     torch::Tensor engram_token_windows_host;
+    bool          engram_current_tokens_checked = false;
     torch::Tensor prefill_replay_token_ids;
     bool          need_all_logits        = true;
     bool          need_all_hidden_states = true;

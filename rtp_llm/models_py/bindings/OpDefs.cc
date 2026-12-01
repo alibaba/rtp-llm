@@ -501,6 +501,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("kv_cache_kernel_block_id_device", &PyAttentionInputs::kv_cache_kernel_block_id_device)
         .def_readwrite("kv_cache_block_id", &PyAttentionInputs::kv_cache_block_id)
         .def_readwrite("kv_cache_block_id_device", &PyAttentionInputs::kv_cache_block_id_device)
+        .def("has_native_block_table_copy", &PyAttentionInputs::hasNativeBlockTableCopy, pybind11::arg("physical"))
         .def_readwrite("dtype", &PyAttentionInputs::dtype)
         .def_readwrite("cu_seqlens_device", &PyAttentionInputs::cu_seqlens_device)
         .def_readwrite("cu_seqlens", &PyAttentionInputs::cu_seqlens)
@@ -600,6 +601,7 @@ void registerPyOpDefs(pybind11::module& m) {
         .def_readwrite("engram_token_windows_host",
                        &PyModelInputs::engram_token_windows_host,
                        "CP-local host history retained only for normal prefill")
+        .def_readonly("engram_current_tokens_checked", &PyModelInputs::engram_current_tokens_checked)
         .def_readwrite("expert_token_counts", &PyModelInputs::expert_token_counts)
         .def_readwrite("input_ids", &PyModelInputs::input_ids, "Input token IDs tensor")
         .def_readwrite("request_id", &PyModelInputs::request_id, "Optional scheduler identities for speculative state")

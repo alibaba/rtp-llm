@@ -32,8 +32,9 @@ public:
                          const kmonitor::MetricsReporterPtr     metrics_reporter,
                          int                                    dp_rank   = 0,
                          RoleType                               role_type = RoleType::DECODE,
-                         bool                                   real_requests = false):
-        real_requests_(real_requests) {
+                         bool                                   real_requests = false,
+                         bool                                   prefill_overlap = false):
+        real_requests_(real_requests), prefill_overlap_(prefill_overlap) {
         cache_manager_    = cache_manager;
         metrics_reporter_ = metrics_reporter;
         batch_size_       = runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_batch_size;
@@ -123,6 +124,7 @@ public:
     void updateSchedulerInfo(const std::string& scheduler_info) override {
         BatchDecodeSchedulerConfigLocal config;
         autil::legacy::FromJsonString(config, scheduler_info);
+        std::lock_guard<std::mutex> lock(lock_);
         batch_size_ = config.batch_size_;
         if (config.mode_ == "decode") {
             scheduler_type_ = SchedulerType::kBatchDecode;
@@ -130,6 +132,7 @@ public:
             scheduler_type_ = SchedulerType::kBatchPrefill;
         }
         RTP_LLM_LOG_INFO("BatchDecodeScheduler update batch size to %d, mode to %d", batch_size_, int(scheduler_type_));
+        cond_.notify_all();
     }
 
     // 根据状态机转移后的目标状态，将 stream 路由到对应的队列
@@ -163,6 +166,21 @@ public:
                 it = streams.erase(it);
             } else {
                 it++;
+            }
+        }
+    }
+
+    void retirePrefillOutputs() {
+        for (auto it = prefill_output_streams_.begin(); it != prefill_output_streams_.end();) {
+            auto current = it++;
+            if (!(*current)->hasDeferredPrefillOutput()) {
+                running_streams_.splice(running_streams_.end(), prefill_output_streams_, current);
+            }
+        }
+        for (auto it = running_streams_.begin(); it != running_streams_.end();) {
+            auto current = it++;
+            if ((*current)->hasDeferredPrefillOutput()) {
+                prefill_output_streams_.splice(prefill_output_streams_.end(), running_streams_, current);
             }
         }
     }
@@ -265,6 +283,10 @@ public:
             return std::list<GenerateStreamPtr>{};
         }
 
+        if (prefill_overlap_) {
+            retirePrefillOutputs();
+        }
+
         // 统一通过状态机驱动各队列中 stream 的状态转移
         // LOADING_CACHE -> DONE/WAITING: error / load cache done
         evaluateAndUpdateStreams(loading_cache_streams_);
@@ -308,7 +330,7 @@ public:
             return absl::FailedPreconditionError("finalizeStop requires stop first");
         }
         // Called only after the engine loop joins and executor dispatch drains.
-        for (auto* streams : {&waiting_streams_, &loading_cache_streams_, &running_streams_}) {
+        for (auto* streams : {&waiting_streams_, &loading_cache_streams_, &running_streams_, &prefill_output_streams_}) {
             for (const auto& stream : *streams) {
                 if (!stream->isFinished() && !stream->hasEvent(StreamEvents::GenerateDone) && !stream->hasError()) {
                     stream->reportError(ErrorCode::CANCELLED, "scheduler stopped");
@@ -332,7 +354,8 @@ public:
 
     int64_t onflightStreams() override {
         std::lock_guard<std::mutex> lock(lock_);
-        return waiting_streams_.size() + loading_cache_streams_.size() + running_streams_.size();
+        return waiting_streams_.size() + loading_cache_streams_.size() + running_streams_.size()
+               + prefill_output_streams_.size();
     }
 
 private:
@@ -342,8 +365,10 @@ private:
     std::list<GenerateStreamPtr> waiting_streams_;
     std::list<GenerateStreamPtr> loading_cache_streams_;
     std::list<GenerateStreamPtr> running_streams_;
+    std::list<GenerateStreamPtr> prefill_output_streams_;
     uint32_t                     batch_size_;
     const bool                   real_requests_;
+    const bool                   prefill_overlap_;
     bool                         reorder_request_;
     uint32_t                     current_step_         = 0;
     bool                         draining_mixed_modes_ = false;

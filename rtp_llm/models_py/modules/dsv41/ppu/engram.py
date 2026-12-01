@@ -78,6 +78,8 @@ PAD_SCALE_BYTE = 0x7F
 # Upper bound on rows moved host->device in one copy batch.
 COPY_BATCH_ROWS = 4096
 LOCAL_PREFILL_ENGRAM_ROUNDS_ENV = "RTP_V41_PPU_LOCAL_PREFILL_ENGRAM_ROUNDS"
+JOINT_PREFILL_CONTROL_ENV = "RTP_V41_PPU_PREFILL_JOINT_CONTROL"
+PREFILL_HOST_CONTROL_ENV = "RTP_V41_PPU_PREFILL_HOST_CONTROL"
 LOCAL_PREFILL_ENGRAM_ROUND_CAP = 98304
 _ROW_ALIGNMENT = 256
 
@@ -971,6 +973,7 @@ def prepare_local_prefill_engram_schedule(
     device, *, requested, supported, epoch, process_group, fatal=False,
     round_cap=LOCAL_PREFILL_ENGRAM_ROUND_CAP, layers=(1, 14), evidence=None, bindings=None,
     local_flat_rows=None,
+    defer_exchange=False,
 ):
     """All P-role WORLD8 owners enter, even with the rollout flag disabled.
 
@@ -1000,14 +1003,31 @@ def prepare_local_prefill_engram_schedule(
     local_count = local_flat_rows if count_valid else 0
     captured, geometry, binding_bad = _capture_local_engram_bindings(bindings, dist.get_rank(dist.group.WORLD))
     dimensions = [item for value in geometry for item in (value, -value)]
-    packet = torch.tensor([enabled, -enabled, cap, -cap, generation, -generation,
-                           int(supported is not True), int(bool(fatal or invalid or (enabled and binding_bad))),
-                           *dimensions, local_count],
-                          dtype=torch.int64, device=device)
+    fields = [enabled, -enabled, cap, -cap, generation, -generation,
+              int(supported is not True), int(bool(fatal or invalid or (enabled and binding_bad))),
+              *dimensions, local_count]
+    if defer_exchange:
+        # Both control packets reduce over WORLD with MAX. The owner of the
+        # capacity exchange commits this decision before allocating a buffer.
+        from functools import partial
+
+        return fields, partial(
+            _finish_local_prefill_engram_schedule, evidence=evidence, generation=generation, cap=cap,
+            local_count=local_count, device=device, layers=layers, captured=captured,
+        )
+    packet = torch.tensor(fields, dtype=torch.int64, device=device)
     # The control group is WORLD even if a local binding is invalid. Peers
     # must reach the same reject decision, not enter different groups.
     dist.all_reduce(packet, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
-    values = packet.tolist()
+    return _finish_local_prefill_engram_schedule(
+        packet.tolist(), evidence=evidence, generation=generation, cap=cap, local_count=local_count,
+        device=device, layers=layers, captured=captured,
+    )
+
+
+def _finish_local_prefill_engram_schedule(values, *, evidence, generation, cap, local_count, device, layers, captured):
+    import torch.distributed as dist
+
     on, neg_on, maximum, neg_minimum, current, neg_previous, unsupported, rejected = values[:8]
     group_max_rows = values[-1]
     result = evidence if evidence is not None else {}

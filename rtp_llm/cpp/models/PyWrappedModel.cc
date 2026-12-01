@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 #include <unordered_set>
+#include <c10/core/InferenceMode.h>
 #include "rtp_llm/cpp/pybind/PyUtils.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include <cstdlib>
@@ -34,6 +35,16 @@ using namespace std;
 namespace rtp_llm {
 
 namespace {
+
+#if USE_PPU
+std::optional<bool> prefillFlagOverride(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    return std::strcmp(value, "1") == 0;
+}
+#endif
 
 // Pairs init() with a full drain on exceptional exits. DSpark's normal path
 // seals writer submissions here. Both GPU-ready workers and publication are
@@ -644,6 +655,8 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                                                const GptModelInputs&         inputs) {
     RTP_LLM_PROFILE_SCOPE("py_model.setupKVCacheForAttentionInputs");
     DevicePerfWrapper wrapper(enable_device_perf_, "py model setupKVCacheForAttentionInputs");
+    py_attn_inputs.kernel_block_table_copy.reset();
+    py_attn_inputs.physical_block_table_copy.reset();
     if (!inputs.kv_cache_kernel_block_id.defined()) {
         return {};
     }
@@ -709,15 +722,47 @@ PyWrappedModel::setupKVCacheForAttentionInputs(torch_ext::PyAttentionInputs& py_
                                     && inputs.kv_cache_block_id.size(1) == inputs.kv_cache_kernel_block_id.size(1)),
                             "physical KV block table must match kernel table group and batch dimensions");
 
+    bool certify_tables = false;
+#if USE_PPU
+    static const auto native_tables = prefillFlagOverride("RTP_V41_PPU_PREFILL_TRUST_NATIVE_TABLES");
+    const bool v41 = !description_.attention_conf.v41_kv_source_layer_ids.empty();
+    certify_tables = native_tables.value_or(v41) && py_attn_inputs.is_prefill && !enable_cuda_graph_ && !inputs.warmup
+                     && !inputs.is_fake_stream && !inputs.is_target_verify
+                     && !py_attn_inputs.context_parallel_info.has_value();
+#endif
+    const auto upload = [&](torch::Tensor& host,
+                            torch::Tensor& device,
+                            std::optional<torch_ext::NativeBlockTableCopy>& copy) {
+        if (!certify_tables || !host.device().is_cpu() || !host.is_contiguous() || host.numel() == 0
+            || (host.scalar_type() != torch::kInt32 && host.scalar_type() != torch::kInt64)) {
+            device = tensorHoldHostAndToCuda(host);
+            return;
+        }
+        // The engine uses InferenceMode. Own ordinary tensors for this pair
+        // so writes via PyTorch invalidate the proof on either side.
+        c10::InferenceMode track_versions(false);
+        auto snapshot = torch::empty(host.sizes(), host.options().pinned_memory(true));
+        snapshot.copy_(host);
+        host   = std::move(snapshot);
+        device = tensorHoldHostAndToCuda(host);
+        copy.emplace(torch_ext::NativeBlockTableCopy{
+            host, device, host.unsafeGetTensorImpl()->version_counter().current_version(),
+            device.unsafeGetTensorImpl()->version_counter().current_version()});
+    };
+
     torch_ext::AttentionInputsByTag by_tag;
     for (const auto& group : model_groups) {
         const auto payload_row  = std::find(group_tags.begin(), group_tags.end(), group.tag) - group_tags.begin();
         auto       group_inputs = py_attn_inputs;
-        group_inputs.kv_cache_kernel_block_id        = inputs.kv_cache_kernel_block_id[payload_row];
-        group_inputs.kv_cache_kernel_block_id_device = tensorHoldHostAndToCuda(group_inputs.kv_cache_kernel_block_id);
+        group_inputs.kv_cache_kernel_block_id = inputs.kv_cache_kernel_block_id[payload_row];
+        upload(group_inputs.kv_cache_kernel_block_id,
+               group_inputs.kv_cache_kernel_block_id_device,
+               group_inputs.kernel_block_table_copy);
         if (inputs.kv_cache_block_id.defined()) {
-            group_inputs.kv_cache_block_id        = inputs.kv_cache_block_id[payload_row];
-            group_inputs.kv_cache_block_id_device = tensorHoldHostAndToCuda(group_inputs.kv_cache_block_id);
+            group_inputs.kv_cache_block_id = inputs.kv_cache_block_id[payload_row];
+            upload(group_inputs.kv_cache_block_id,
+                   group_inputs.kv_cache_block_id_device,
+                   group_inputs.physical_block_table_copy);
             if (group_inputs.cache_store_inputs.has_value()) {
                 const auto& host_table = py_attn_inputs.cache_store_inputs->host_kv_cache_offset;
                 RTP_LLM_CHECK_WITH_INFO(host_table.device().is_cpu()
@@ -1702,6 +1747,19 @@ GptModelOutputs PyWrappedModel::forwardImpl(const GptModelInputs&        inputs,
                 && !py_model_inputs.attention_inputs.is_cuda_graph && inputs.engram_token_windows.defined()
                 && inputs.engram_token_windows.device().is_cpu()) {
                 py_model_inputs.engram_token_windows_host = inputs.engram_token_windows;
+#if USE_PPU
+                static const bool check_host_tokens = [] {
+                    const char* value = std::getenv("RTP_V41_PPU_PREFILL_HOST_CONTROL");
+                    return value != nullptr && std::strcmp(value, "1") == 0;
+                }();
+                const auto& windows = inputs.engram_token_windows;
+                if (check_host_tokens && !inputs.is_fake_stream && inputs.combo_tokens.device().is_cpu()
+                    && !py_model_inputs.attention_inputs.context_parallel_info.has_value()
+                    && windows.dim() == 2 && windows.size(1) > 0 && windows.size(0) == inputs.combo_tokens.numel()) {
+                    py_model_inputs.engram_current_tokens_checked =
+                        torch::equal(windows.select(1, 0), inputs.combo_tokens.flatten());
+                }
+#endif
             }
             py::gil_scoped_acquire gil;
             RTP_LLM_PROFILE_SCOPE("py_model.forward(normal)");

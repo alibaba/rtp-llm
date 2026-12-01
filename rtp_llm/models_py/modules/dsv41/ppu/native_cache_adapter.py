@@ -139,7 +139,8 @@ def _verified_cache_table(
     invalid_key,
     stats,
     counter,
-    mirror_keys=None
+    mirror_keys=None,
+    pending=None,
 ):
     """Validate a constructor-owned table and reuse one exact host mirror.
 
@@ -187,19 +188,38 @@ def _verified_cache_table(
             invalid.add(invalid_key)
             return None
         return mirror
-    mirror = device.detach().to(device="cpu", copy=True)
-    stats[counter] += 1
-    if "mirror_bytes" in stats:
-        stats["mirror_bytes"] += mirror.numel() * mirror.element_size()
-    if not current() or not torch.equal(host, mirror):
-        invalid.add(invalid_key)
+    abi = _native_publication_abi()
+    if abi is not None and type(meta) is abi[1][3]:
+        native_copy = getattr(meta, "has_native_block_table_copy", None)
+        if native_copy is not None and native_copy(field == "kv_cache_block_id"):
+            if mirror_keys is None:
+                mirrors[tag] = host, birth[0]
+            else:
+                mirrors[tag], mirror_keys[tag] = host, birth[0]
+            return host
+
+    def finish(mirror):
+        stats[counter] += 1
+        if "mirror_bytes" in stats:
+            stats["mirror_bytes"] += mirror.numel() * mirror.element_size()
+        if not current() or not torch.equal(host, mirror):
+            invalid.add(invalid_key)
+            return None
+        stamp = _source_tensor_key(mirror)
+        if mirror_keys is None:
+            mirrors[tag] = mirror, stamp
+        else:
+            mirrors[tag], mirror_keys[tag] = mirror, stamp
+        return mirror
+
+    if pending is not None:
+        mirror = torch.empty_like(device, device="cpu", pin_memory=True)
+        # Keep the destination and both original table owners alive if copy_
+        # fails after submitting any work to the current stream.
+        pending.append((mirror, finish))
+        mirror.copy_(device, non_blocking=True)
         return None
-    stamp = _source_tensor_key(mirror)
-    if mirror_keys is None:
-        mirrors[tag] = mirror, stamp
-    else:
-        mirrors[tag], mirror_keys[tag] = mirror, stamp
-    return mirror
+    return finish(device.detach().to(device="cpu", copy=True))
 
 
 def _local_pool_binding_valid(key, pool, binding, layout, invalid):
@@ -393,7 +413,7 @@ class SharedNativeCache(NativeCacheBridge):
         for writer, params, handle in calls:
             writer.write(params, handle)
 
-    def prepare_local_table_mirrors(self):
+    def prepare_local_table_mirrors(self, *, pending=None):
         """Finish existing table checks before any local Prefill layer work.
 
         This moves the first D2H/equality check; every consumer still checks
@@ -427,11 +447,11 @@ class SharedNativeCache(NativeCacheBridge):
             if not self._local_source_native_read_device(pool):
                 continue
             if kind == "full":
-                self._verified_local_source_native_table(key, pool)
+                self._verified_local_source_native_table(key, pool, pending=pending)
             elif kind == "csa_state":
-                self._verified_local_csa_native_table(key, pool)
+                self._verified_local_csa_native_table(key, pool, pending=pending)
             else:
-                self._verified_local_swa_write_table(pool)
+                self._verified_local_swa_write_table(pool, pending=pending)
 
     def _local_lazy_producer_slots_enabled(self):
         if (not self._local_producer_slot_stats["enabled"]
@@ -442,6 +462,7 @@ class SharedNativeCache(NativeCacheBridge):
         if not full or not self._local_source_native_read_device(full[0][1]):
             return False
         device = full[0][1].tensor.device
+        checked_sources = set()
         for key, pool in self.pools.items():
             if pool.tensor.device != device:
                 return False
@@ -456,17 +477,23 @@ class SharedNativeCache(NativeCacheBridge):
             if source is None:
                 return False
             meta, owners, birth = source
+            if (not _local_swa_raw_tensor(pool.table)
+                    or _source_tensor_key(pool.table) != birth[1]):
+                return False
+            source_key = pool.framework_tag, id(source)
+            if source_key in checked_sources:
+                continue
             host, target = owners
             if (self.inputs.get(pool.framework_tag) is not meta
-                    or not all(_local_swa_raw_tensor(value) for value in (*owners, pool.table))
+                    or not all(_local_swa_raw_tensor(value) for value in owners)
                     or tuple(_source_tensor_key(value) for value in owners) != birth
-                    or _source_tensor_key(pool.table) != birth[1]
                     or host.device.type != "cpu" or host.ndim != 2 or target.ndim != 2
                     or host.dtype not in (torch.int32, torch.int64) or target.dtype != host.dtype
                     or host.shape != target.shape or host.shape[0] < len(self.lengths)
                     or target.device != device
                     or any(stride <= 0 for stride in (*host.stride(), *target.stride()))):
                 return False
+            checked_sources.add(source_key)
         return True
 
     def _build_producer_slots(self):
@@ -829,7 +856,7 @@ class SharedNativeCache(NativeCacheBridge):
         if stats is not None:
             stats["closed"] = True
 
-    def _verified_local_csa_native_table(self, key, pool):
+    def _verified_local_csa_native_table(self, key, pool, *, pending=None):
         if not _local_pool_binding_valid(
             key, pool, self._local_csa_native_write_bindings.get(key),
             (pool.entries, pool.span, self.lengths), self._local_csa_native_write_invalid,
@@ -839,7 +866,7 @@ class SharedNativeCache(NativeCacheBridge):
             self, pool, source=self._local_csa_native_write_sources.get(pool.framework_tag),
             field="kv_cache_block_id", mirrors=self._local_csa_native_write_mirrors,
             invalid=self._local_csa_native_write_invalid, invalid_key=key,
-            stats=self._local_csa_native_write_stats, counter="table_mirrors",
+            stats=self._local_csa_native_write_stats, counter="table_mirrors", pending=pending,
         )
 
     def try_insert_local_csa_fields(self, layer, request, start, values, scores, *, proof, prefill_layout):
@@ -1024,14 +1051,14 @@ class SharedNativeCache(NativeCacheBridge):
             self._local_source_native_read_invalid_pools,
         )
 
-    def _verified_local_source_native_table(self, key, pool):
+    def _verified_local_source_native_table(self, key, pool, *, pending=None):
         if not self._local_source_native_binding_valid(key, pool):
             return None
         return _verified_cache_table(
             self, pool, source=self._local_source_native_read_sources.get(pool.framework_tag),
             field="kv_cache_kernel_block_id", mirrors=self._local_source_native_read_mirrors,
             invalid=self._local_source_native_read_invalid, invalid_key=pool.framework_tag,
-            stats=self._local_source_native_read_stats, counter="mirrors",
+            stats=self._local_source_native_read_stats, counter="mirrors", pending=pending,
         )
 
     def _try_read_local_source_pool(self, key, request, count, *, split_indexer=False):
@@ -1671,13 +1698,13 @@ class SharedNativeCache(NativeCacheBridge):
             return None
         return _LocalSwaWriteGeometry(0, pool.entries, pool.tensor.shape[1])
 
-    def _verified_local_swa_write_table(self, pool):
+    def _verified_local_swa_write_table(self, pool, *, pending=None):
         return _verified_cache_table(
             self, pool, source=self._local_swa_write_sources.get(pool.framework_tag),
             field="kv_cache_block_id", mirrors=self._local_swa_write_mirrors,
             mirror_keys=self._local_swa_write_mirror_keys,
             invalid=self._local_swa_write_invalid, invalid_key=pool.framework_tag,
-            stats=self._local_swa_native_write_stats, counter="mirrors",
+            stats=self._local_swa_native_write_stats, counter="mirrors", pending=pending,
         )
 
     def _checked_local_swa_ranges(self, layer, positions, requests, packed, prefixes,

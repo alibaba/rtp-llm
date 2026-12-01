@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <functional>
+#include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include "absl/status/status.h"
@@ -103,6 +105,13 @@ private:
     std::string                                   reference_perf_dir_;
     std::vector<ReferencePerfStep>                reference_perf_steps_;
     int64_t                                       reference_perf_index_ = 0;
+    struct ReferencePrefillOutput {
+        ReferencePerfStep                     step;
+        std::list<GenerateStreamPtr>           streams;
+        std::shared_ptr<std::atomic<int64_t>> completed_at;
+    };
+    void retireReferencePrefillOutput();
+    std::optional<ReferencePrefillOutput>          reference_prefill_output_;
     struct PpuLoopStopState {
         std::atomic<bool> requested{false};
         std::atomic<bool> observed{false};
@@ -111,6 +120,7 @@ private:
     autil::ThreadPtr                              loop_thread_;
     std::atomic<bool>                             running_{false};
     bool                                          cpu_tp_shutdown_ = false;
+    bool                                          prefill_overlap_enabled_ = false;
     std::unique_ptr<Executor>                     executor_;
     ModelConfig                                   model_config_;
     py::object                                    custom_output_selector_;

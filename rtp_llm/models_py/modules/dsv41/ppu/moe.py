@@ -2341,7 +2341,8 @@ class PPUMoE:
         if receipt is self._dp_active_preparation:
             self._dp_active_preparation = None
 
-    def prepare_dp_prefill_forward(self, device, local_bound, *, supported, fatal=False):
+    def prepare_dp_prefill_forward(self, device, local_bound, *, supported, fatal=False,
+                                   engram_control=None, host_group=None):
         """Agree once in WORLD8, including idle owners, before any layer loop.
 
         The caller's feature flag must be uniform across this eager role world.
@@ -2371,15 +2372,20 @@ class PPUMoE:
             or self.num_routed_experts != 384
         )
         invalid_bound = type(local_bound) is not int or not 1 <= local_bound < (1 << 62)
-        packet = torch.tensor(
-            [1 if invalid_bound else local_bound, int(not supported),
-             int(bool(fatal or lifecycle_bad or configuration_bad or invalid_bound)),
-             present, -present, capacity, -capacity,
-             self._mega_generation, -self._mega_generation],
-            dtype=torch.int64, device=device,
-        )
-        dist.all_reduce(packet, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
+        fields = [1 if invalid_bound else local_bound, int(not supported),
+                  int(bool(fatal or lifecycle_bad or configuration_bad or invalid_bound)),
+                  present, -present, capacity, -capacity,
+                  self._mega_generation, -self._mega_generation]
+        capacity_width = len(fields)
+        if engram_control is not None:
+            engram_fields, finalize_engram = engram_control
+            fields.extend(engram_fields)
+        packet = torch.tensor(fields, dtype=torch.int64, device=device if host_group is None else "cpu")
+        dist.all_reduce(packet, op=dist.ReduceOp.MAX, group=dist.group.WORLD if host_group is None else host_group)
         values = packet.tolist()
+        if engram_control is not None:
+            finalize_engram(values[capacity_width:])
+            values = values[:capacity_width]
         bound, unsupported, rejected, pmax, negpmin, cmax, negcmin, gmax, neggmin = values
         self._dp_capacity_evidence = dict(
             packet=values, epoch=self._dp_prepare_epoch, local_bound=local_bound,

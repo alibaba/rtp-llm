@@ -315,7 +315,13 @@ class SharedNativeRuntime:
         comparison_ids = inputs.input_ids.reshape(-1)
         if getattr(self.model, "_image_plan", None) is not None:
             comparison_ids = self.model._engram_input_ids(comparison_ids)
-        if not idle and not torch.equal(
+        host_checked = (
+            getattr(self.model, "_prefill_host_control", False)
+            and self.current.prefill
+            and getattr(self.model, "_image_plan", None) is None
+            and getattr(inputs, "engram_current_tokens_checked", False)
+        )
+        if not idle and not host_checked and not torch.equal(
             windows[:, 0].long(), comparison_ids.long()
         ):
             # CP padding may carry a clamped token; real rows still agree.
@@ -338,7 +344,7 @@ class SharedNativeRuntime:
             if type(schedule) is CP8PrefillEngramSchedule:
                 schedule.publish(layer_id, layer.engram_hashes)
 
-    def _prepare_engram_rounds(self, state):
+    def _prepare_engram_rounds(self, state, *, defer_exchange=False):
         from rtp_llm.models_py.modules.dsv41.ppu import engram
         from rtp_llm.models_py.modules.dsv41.ppu._quant import is_ppu
 
@@ -414,12 +420,13 @@ class SharedNativeRuntime:
             # Engram layers, before any L20 compaction. Idle owners include
             # their actual padded rows in the same agreement.
             local_flat_rows=state.inputs.input_ids.numel() * 24,
+            **({"defer_exchange": True} if defer_exchange else {}),
         )
         if cached_device or cached_pins:
             self._engram_evidence.update(entry_cache_device=cached_device, entry_cache_pins=pins_matched)
         return schedule
 
-    def _prepare_dp_prefill_mega_capacity(self, state):
+    def _prepare_dp_prefill_mega_capacity(self, state, *, engram_control=None, mirror_error=False):
         if not getattr(self, "dp_prefill_capacity_enabled", False):
             return
         model = self.model
@@ -431,7 +438,7 @@ class SharedNativeRuntime:
         policy = self.policy
         args, parallel = model._v4_args, model.parallelism_config
         static_bad = (
-            getattr(parallel, "tp_size", None) != 1
+            mirror_error or getattr(parallel, "tp_size", None) != 1
             or tuple(getattr(args, name, None) for name in ("tp_size", "dp_size", "ep_size")) != (1, 8, 8)
             or getattr(model, "_prefill_cp_size", None) != 1
             or getattr(args, "dp_rank", None) != getattr(args, "ep_rank", None)
@@ -462,6 +469,8 @@ class SharedNativeRuntime:
             bound, static_bad = 1, True
         state.dp_prefill_mega_buffer = model._shared_ops.moe_engine.prepare_dp_prefill_forward(
             self.device, bound, supported=supported, fatal=static_bad,
+            **({"engram_control": engram_control} if engram_control is not None else {}),
+            **({"host_group": _native_shutdown_group()} if getattr(model, "_prefill_host_control", False) else {}),
         )
 
     def dispatch(self, inputs, fmha_impl=None):
@@ -508,7 +517,9 @@ class SharedNativeRuntime:
         if gc_decode is not None and not model._is_decode_role:
             # EP ranks must enter the same collective even when some have no tokens.
             gc_blocked = not idle and (bool(attn.is_prefill) or rows > gc_decode.token_bound)
-        if gc_blocked is None:
+        if getattr(model, "_prefill_host_control", False):
+            has_work = self.vote(count, host=True, gc_blocked=gc_blocked)
+        elif gc_blocked is None:
             has_work = self.vote(count)
         else:
             has_work = self.vote(count, gc_blocked=gc_blocked)
@@ -582,10 +593,37 @@ class SharedNativeRuntime:
         counts_before = [(layer.attn_norm.calls, layer.ffn_norm.calls, layer.ffn.calls) for layer in model.v4.layers]
         mega_before = sum(model._shared_ops.mhc_execution_stats()["calls"].values())
         cross_success = False
+        pending_mirrors = []
+        queue_mirrors = (getattr(model, "_joint_prefill_control", False) and prefill and cache is not None
+                         and not getattr(model, "_prefill_host_control", False)
+                         and os.environ.get("RTP_V41_PPU_PREFILL_BATCH_TABLE_MIRRORS") == "1")
         try:
-            state.engram_round_schedule = self._prepare_engram_rounds(state)
-            self._prepare_dp_prefill_mega_capacity(state)
-            if prefill and cache is not None:
+            if getattr(model, "_joint_prefill_control", False):
+                mirror_error = False
+                if queue_mirrors:
+                    try:
+                        cache.prepare_local_table_mirrors(pending=pending_mirrors)
+                    except (RuntimeError, ValueError):
+                        logging.exception("Failed to queue native Prefill table mirrors")
+                        mirror_error = True
+                fields, finish = self._prepare_engram_rounds(state, defer_exchange=True)
+
+                def finish_engram(values):
+                    state.engram_round_schedule = finish(values)
+
+                self._prepare_dp_prefill_mega_capacity(
+                    state, engram_control=(fields, finish_engram), mirror_error=mirror_error,
+                )
+                # The blocking read of the joint vote follows the prequeued
+                # table copies on the engine stream. Check the completed bytes
+                # before admitting a mirror to the native cache fast path.
+                for mirror, validate in pending_mirrors:
+                    validate(mirror)
+                pending_mirrors.clear()
+            else:
+                state.engram_round_schedule = self._prepare_engram_rounds(state)
+                self._prepare_dp_prefill_mega_capacity(state)
+            if prefill and cache is not None and not queue_mirrors:
                 # Existing admission/count synchronization has completed.
                 # Verify the small native tables before queuing layer work.
                 cache.prepare_local_table_mirrors()
@@ -666,6 +704,8 @@ class SharedNativeRuntime:
                 transaction.abort()
             raise
         finally:
+            if pending_mirrors:
+                torch.cuda.current_stream(self.device).synchronize()
             cross_pending = state._cross_mhc_ticket is not None
             state.discard_next_attn_mhc("forward_exit")
             close_swa_reads = getattr(cache, "close_local_swa_native_reads", None)

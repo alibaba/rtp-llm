@@ -218,11 +218,32 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
     GptModelOutputs model_output;
     SamplerOutput   sampler_output;
     RTP_LLM_PROFILE_FUNCTION();
+    last_step_deferred_prefill_output_ = false;
+    // Only one-token local terminal Prefill uses independent stream state.
+    // Multi-step requests, P/D handoffs and optional model outputs use the
+    // existing dispatch path.
+    const bool terminal_prefill =
+        prefill_overlap_enabled_ && !streams.empty()
+        && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
+               const auto& config = *stream->generateConfig();
+               return stream->isContextStream() && !stream->isFakeStream() && !stream->hasError()
+                      && stream->currentBatchSize() == 1 && stream->nextBatchSize() == 1
+                      && config.max_new_tokens == 1 && !config.can_use_pd_separation && !config.pd_separation
+                      && !config.return_hidden_states && !config.return_all_hidden_states && !config.return_logits
+                      && !config.return_prompt_logits && !config.calculate_loss
+                      && stream->generateInput()->custom_output_token_position < 0
+                      && stream->contextLength() == stream->inputLength() - stream->prefixLength();
+           });
+    bool worker_synced = false;
+    if (prefill_output_inflight_ && !terminal_prefill) {
+        dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
+        prefill_output_inflight_ = false;
+        worker_synced = true;
+    }
     // Cap outstanding stream-async bookkeeping to one step unless DROP_BROAD_SYNC is on.
     // Still sync when gatherModelInput lacks NormalAsyncDeviceState; host
     // token/seq_len fallbacks race the previous worker.
-    bool worker_synced = false;
-    if (useStreamAsync() && !useDropBroadSync()) {
+    if (useStreamAsync() && !terminal_prefill && !worker_synced && !useDropBroadSync()) {
         RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.wait_prev_dispatch(stream_count=%zu)", streams.size());
         dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
         worker_synced = true;
@@ -231,7 +252,8 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
     StreamGroups stream_groups(streams);
     prepareGrpcNormalDeviceState(stream_groups);
 
-    if (useStreamAsync() && useDropBroadSync() && !gatherCanUseDeviceState(stream_groups)) {
+    if (useStreamAsync() && !terminal_prefill && !worker_synced && useDropBroadSync()
+        && !gatherCanUseDeviceState(stream_groups)) {
         RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.wait_prev_dispatch(stream_count=%zu)", streams.size());
         dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
         worker_synced = true;
@@ -341,6 +363,15 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
         return absl::OkStatus();
     }
 
+    if (prefill_output_inflight_) {
+        // The next forward is already submitted. Retire the previous sampler
+        // outputs before this step can reuse the sampling buffers.
+        RTP_LLM_PROFILE_SCOPE("executor.retire_prefill_output");
+        dispatch_runner_.sync(cuda_graph::graphGetCurrentStream());
+        prefill_output_inflight_ = false;
+        worker_synced = true;
+    }
+
     // Gather selects the execution mode from non-errored streams in model order.
     // Use that same decision: streams.front() may already have failed or be reordered.
     const bool zero_token_batch = model_input.skip_lm_head;
@@ -368,15 +399,14 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
         executor_collector.sample_input_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
     }
 
-    // Stream-async dispatch is opt-in and only useful for decode-only batches:
-    // the next iteration can overlap forward prep with worker D2H/update work.
-    // Prefill gets no overlap benefit and would only add worker startup cost.
+    // Decode may advance the same request with device state. Prefill uses the
+    // same dispatch worker with a distinct scheduler-owned in-flight batch.
     const bool is_decode_only = stream_groups.totalContextBatchSize() == 0 && stream_groups.totalDecodeBatchSize() > 0;
     StreamGroups::TokenCountsByPriority token_counts_by_priority;
     if (metrics_reporter_ && tp_rank_ == 0) {
         token_counts_by_priority = stream_groups.tokenCountsByPriority();
     }
-    if (useStreamAsync() && is_decode_only && !zero_token_batch) {
+    if ((terminal_prefill || (useStreamAsync() && is_decode_only)) && !zero_token_batch) {
         RTP_LLM_PROFILE_SCOPE("executor.dispatch_output(stream_async)");
         int64_t start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
 
@@ -394,11 +424,15 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& streams
         }
         reportMetrics(stream_groups, executor_collector, tps_collector, tps_execute_time_us, token_counts_by_priority);
 
-        return dispatchOutputAsync(stream_groups,
-                                   std::move(model_output),
-                                   std::move(sampler_output),
-                                   std::move(sampler_event),
-                                   profile_step_finish_);
+        auto status = dispatchOutputAsync(stream_groups,
+                                          std::move(model_output),
+                                          std::move(sampler_output),
+                                          std::move(sampler_event),
+                                          profile_step_finish_,
+                                          terminal_prefill);
+        prefill_output_inflight_ = terminal_prefill && status.ok();
+        last_step_deferred_prefill_output_ = prefill_output_inflight_;
+        return status;
     }
 
     {
@@ -748,10 +782,11 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
                                                  GptModelOutputs               model_output,
                                                  SamplerOutput                 sampler_output,
                                                  std::shared_ptr<torch::Event> sampler_event,
-                                                 std::function<void()>         profile_step_finish) {
+                                                 std::function<void()>         profile_step_finish,
+                                                 bool                          terminal_prefill) {
     RTP_LLM_PROFILE_SCOPE("executor.dispatch_output_async");
 
-    if (useDeviceInput()) {
+    if (useDeviceInput() && !terminal_prefill) {
         publishNormalDeviceState(stream_groups, sampler_output);
     }
 
@@ -765,24 +800,31 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
     auto streams_for_inc = stream_groups_copy.allStreams();
     for (auto& s : streams_for_inc) {
         s->incPendingAsyncBookkeeping();
+        if (terminal_prefill) {
+            s->setDeferredPrefillOutput(true);
+        }
     }
+    auto lease = std::shared_ptr<void>(nullptr, [streams = std::move(streams_for_inc), terminal_prefill](void*) {
+        for (const auto& stream : streams) {
+            stream->decPendingAsyncBookkeepingAndMaybeRelease();
+            if (terminal_prefill) {
+                stream->setDeferredPrefillOutput(false);
+            }
+        }
+    });
 
     dispatch_runner_.launch([processor,
                              stream_groups_copy  = std::move(stream_groups_copy),
                              model_output_copy   = std::move(model_output_copy),
                              sampler_output_copy = std::move(sampler_output_copy),
-                             sampler_event]() mutable {
+                             sampler_event,
+                             lease = std::move(lease),
+                             on_complete = terminal_prefill ? std::move(prefill_completion_observer_) : nullptr,
+                             terminal_prefill]() mutable {
         RTP_LLM_PROFILE_SCOPE("executor.dispatch_output_worker");
 
         auto worker_streams = stream_groups_copy.allStreams();
-
-        // RAII: every captured stream is decremented exactly once, and the
-        // value capture keeps GenerateStreamPtr alive until after dec runs.
-        auto dec_guard = std::shared_ptr<void>(nullptr, [worker_streams](void*) {
-            for (auto& s : worker_streams) {
-                s->decPendingAsyncBookkeepingAndMaybeRelease();
-            }
-        });
+        auto output_lease = std::move(lease);
 
         // Queue a stream wait, then do pinned D2H on the worker stream while
         // the main thread continues to the next gather.
@@ -790,12 +832,29 @@ absl::Status NormalExecutor::dispatchOutputAsync(const StreamGroups&           s
             sampler_event->block(cuda_graph::graphGetCurrentStream());
         }
 
-        auto status =
-            processor->dispatch(stream_groups_copy, {std::move(model_output_copy), std::move(sampler_output_copy)});
+        absl::Status status;
+        try {
+            status = processor->dispatch(
+                stream_groups_copy, {std::move(model_output_copy), std::move(sampler_output_copy)});
+        } catch (const std::exception& error) {
+            if (terminal_prefill) {
+                for (const auto& stream : worker_streams) {
+                    stream->reportError(ErrorCode::EXECUTION_EXCEPTION, error.what());
+                }
+            }
+            throw;
+        }
         if (!status.ok()) {
             RTP_LLM_LOG_ERROR("[normal-stream-async] dispatch (worker) failed: %s", status.ToString().c_str());
+            if (terminal_prefill) {
+                for (const auto& stream : worker_streams) {
+                    stream->reportError(ErrorCode::EXECUTION_EXCEPTION, status.ToString());
+                }
+            }
         }
-        // dec_guard destructs here, dec'ing each stream's pending count.
+        if (on_complete) {
+            on_complete();
+        }
     });
 
     // Kineto requires profiler enable/disable on the same thread. Keep finish

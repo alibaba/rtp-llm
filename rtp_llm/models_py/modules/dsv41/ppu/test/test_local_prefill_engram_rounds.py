@@ -214,6 +214,23 @@ class LocalPrefillEngramRoundsCPU(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "configuration/lifecycle disagreement"):
                     world.prepare(local_flat_rows=24)
 
+    def test_deferred_engram_control_keeps_ragged_and_fatal_semantics(self):
+        with _CPUWorld() as world:
+            (fields, finish), evidence = world.prepare(local_flat_rows=24, defer_exchange=True)
+            self.assertEqual(world.packets, [])
+            self.assertEqual(len(fields), 29)
+            fields[-1] = 96
+            schedule = finish(fields)
+            self.assertEqual((schedule.local_flat_rows, schedule.group_max_rows), (24, 96))
+            self.assertEqual(evidence["packet"], fields)
+            schedule.close()
+
+            (fields, finish), _ = world.prepare(local_flat_rows=24, defer_exchange=True)
+            fields[7] = 1
+            with self.assertRaisesRegex(RuntimeError, "configuration/lifecycle disagreement"):
+                finish(fields)
+            self.assertEqual(world.packets, [])
+
     def test_admitted_lookup_consumes_two_layers_without_per_layer_count_collectives(self):
         class CudaBranchTensor(torch.Tensor):
             @property

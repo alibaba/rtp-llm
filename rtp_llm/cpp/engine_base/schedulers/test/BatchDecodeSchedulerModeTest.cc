@@ -106,6 +106,34 @@ std::shared_ptr<LoadAsyncContext> makePendingShutdownLoad() {
     return context;
 }
 
+TEST(BatchDecodeSchedulerModeTest, PrefillOutputInFlightDoesNotResubmitContext) {
+    RuntimeConfig runtime;
+    runtime.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 1;
+    BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 0, RoleType::PREFILL, true, true);
+    auto first  = makeShutdownStream(StreamState::RUNNING);
+    auto second = makeShutdownStream(StreamState::RUNNING);
+    scheduler.running_streams_.push_back(first);
+    scheduler.waiting_streams_.push_back(second);
+    first->incPendingAsyncBookkeeping();
+    first->setDeferredPrefillOutput(true);
+
+    auto next = scheduler.schedule();
+    ASSERT_TRUE(next.ok());
+    ASSERT_EQ(next->size(), 1);
+    EXPECT_EQ(next->front(), second);
+    EXPECT_EQ(scheduler.onflightStreams(), 2);
+
+    first->reportEvent(StreamEvents::GenerateDone);
+    first->decPendingAsyncBookkeepingAndMaybeRelease();
+    first->setDeferredPrefillOutput(false);
+    next = scheduler.schedule();
+    ASSERT_TRUE(next.ok());
+    ASSERT_EQ(next->size(), 1);
+    EXPECT_EQ(next->front(), second);
+    EXPECT_EQ(first->getStatus(), StreamState::FINISHED);
+    EXPECT_EQ(scheduler.onflightStreams(), 1);
+}
+
 TEST(BatchDecodeSchedulerStopTest, StopRetainsAllQueuesUntilFinalizeAndPreservesCompletedResults) {
     RuntimeConfig        runtime;
     BatchDecodeScheduler scheduler(runtime, nullptr, nullptr, 0, RoleType::PREFILL);

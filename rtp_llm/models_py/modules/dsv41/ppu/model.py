@@ -144,7 +144,9 @@ class DeepSeekV41PPUModel(DeepSeekV41Model):
     def _initialize_impl(self, init_resource):
         from rtp_llm.models_py.model_desc.module_base import GptModelBase
         from rtp_llm.models_py.modules.dsv41.ppu.replay_policy import PrefillPolicy, SharedPrefillPolicy
-        from rtp_llm.models_py.modules.dsv41.ppu.model_runtime import SharedNativeRuntime
+        from rtp_llm.models_py.modules.dsv41.ppu.model_runtime import (
+            DP_PREFILL_FORWARD_MEGA_CAPACITY_ENV, SharedNativeRuntime,
+        )
 
         GptModelBase.initialize(self, init_resource)
         self._is_decode_role = bool(init_resource.is_decode_role)
@@ -178,6 +180,7 @@ class DeepSeekV41PPUModel(DeepSeekV41Model):
         # legacy generic KV dtype hint used by the common constructor.
         self._v4_args.fp8_kv_cache = self.fp8_kv_cache = True
         self.materialize_modules()
+        self._joint_prefill_control = False
         if self._is_decode_role and dist.is_initialized():
             from rtp_llm.models_py.modules.dsv41.ppu.engram_peer import engram_in_hbm_flag, prepare_peer_shards
 
@@ -198,7 +201,9 @@ class DeepSeekV41PPUModel(DeepSeekV41Model):
                 cp8_engram_prefill_profile,
                 cp8_engram_topology,
             )
-            from rtp_llm.models_py.modules.dsv41.ppu.engram import LOCAL_PREFILL_ENGRAM_ROUNDS_ENV
+            from rtp_llm.models_py.modules.dsv41.ppu.engram import (
+                JOINT_PREFILL_CONTROL_ENV, LOCAL_PREFILL_ENGRAM_ROUNDS_ENV, PREFILL_HOST_CONTROL_ENV,
+            )
             from rtp_llm.models_py.modules.dsv41.ppu.engram_peer import ENV, engram_in_hbm_flag, prepare_peer_shards
             from rtp_llm.models_py.modules.dsv41.ppu.optimization_config import env_value
 
@@ -219,11 +224,17 @@ class DeepSeekV41PPUModel(DeepSeekV41Model):
                     and args.dp_rank == args.ep_rank == rank
                     and env_value(LOCAL_PREFILL_ENGRAM_ROUNDS_ENV, "0") == "1"
                 )
-            prepare_peer_shards(
+            joint_control = os.environ.get(JOINT_PREFILL_CONTROL_ENV, "0") == "1"
+            host_control = os.environ.get(PREFILL_HOST_CONTROL_ENV, "0") == "1"
+            joint_eligible = self._prefill_cp_size == 1 and env_value(DP_PREFILL_FORWARD_MEGA_CAPACITY_ENV, "0") == "1"
+            self._joint_prefill_control = prepare_peer_shards(
                 self._shared_ops._engram, self.v4.embed.weight.device,
                 flag=flag,
-                eligible=not self._is_speculative and eligible,
+                eligible=not self._is_speculative and eligible and (not joint_control or joint_eligible),
+                joint_control=joint_control,
+                host_control=host_control,
             )
+            self._prefill_host_control = host_control
         self._bind_runtime_buffers(self.v4.embed.weight.device)
         self.shared_runtime = SharedNativeRuntime(self)
         if not self._is_decode_role and os.environ.get("RTP_V41_PPU_PTPC_WARMUP_MAX_ROWS", "0") != "0":

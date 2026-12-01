@@ -364,6 +364,14 @@ void NormalEngine::initExecutor(const EngineInitParams&                        p
         }
         executor_ = std::move(mtp_executor);
     } else {
+#if USE_PPU
+        const char* prefill_overlap = std::getenv("RTP_V41_PPU_PREFILL_OVERLAP");
+        prefill_overlap_enabled_ = (prefill_overlap == nullptr || std::strcmp(prefill_overlap, "1") == 0)
+                                   && runtime_config.use_batch_decode_scheduler && pd_sep_config.role_type == RoleType::PREFILL
+                                   && parallelism_config.tp_size == 1 && parallelism_config.dp_size == 8
+                                   && parallelism_config.ep_size == 8
+                                   && !model_config_.attn_config.v41_kv_source_layer_ids.empty();
+#endif
         auto normal_executor = std::make_unique<NormalExecutor>(
             params,
             resource_context_.cache_manager,
@@ -373,6 +381,7 @@ void NormalEngine::initExecutor(const EngineInitParams&                        p
             mla_ops_type_,
             [this]() { step_profiler_.startStep(); },
             [this]() { step_profiler_.finishStep(); });
+        normal_executor->setPrefillOverlapEnabled(prefill_overlap_enabled_);
         if (ppu_loop_stop_ && parallelism_config.tp_size > 1 && parallelism_config.dp_size == 1) {
             auto state = ppu_loop_stop_;
             normal_executor->setStopControl([state]() { return state->requested.load(); },
@@ -395,7 +404,8 @@ void NormalEngine::initScheduler() {
                                                   metrics_reporter_,
                                                   parallelism_config.dp_rank,
                                                   pd_sep_config.role_type,
-                                                  !reference_perf_dir_.empty()));
+                                                  !reference_perf_dir_.empty(),
+                                                  prefill_overlap_enabled_));
         RTP_LLM_LOG_INFO("create batch decode scheduler done");
     } else if (pdfusion_scheduler_mode == PDFusionSchedulerMode::RATIO
                && pd_sep_config.role_type == RoleType::PDFUSION) {
@@ -807,9 +817,10 @@ absl::Status NormalEngine::stop() {
         loop_thread_->join();
         loop_thread_.reset();
     }
-    flushReferencePerfSteps();
     // Join the async dispatch runner and release the dispatcher-owned worker pool.
     executor_.reset();
+    retireReferencePrefillOutput();
+    flushReferencePerfSteps();
     const auto finalize_status = scheduler_->finalizeStop();
     if (!finalize_status.ok()) {
         RTP_LLM_LOG_ERROR("scheduler stop finalization failed: %s", finalize_status.ToString().c_str());
@@ -1108,6 +1119,14 @@ absl::Status NormalEngine::step() try {
         }
         perf_step.start_ns = referencePerfClockNs();
     }
+    std::shared_ptr<std::atomic<int64_t>> prefill_completed_at;
+    auto* prefill_executor = prefill_overlap_enabled_ ? static_cast<NormalExecutor*>(executor_.get()) : nullptr;
+    if (prefill_executor != nullptr && capture_perf && perf_step.batch) {
+        prefill_completed_at = std::make_shared<std::atomic<int64_t>>(0);
+        prefill_executor->setPrefillCompletionObserver([completion = prefill_completed_at] {
+            completion->store(referencePerfClockNs(), std::memory_order_release);
+        });
+    }
     {
         // NormalExecutor drives startStep/finishStep via callbacks; MtpExecutor
         // has no callbacks yet, so bracket the propose path here on the engine
@@ -1121,7 +1140,11 @@ absl::Status NormalEngine::step() try {
             step_profiler_.finishStep();
         }
     }
-    if (capture_perf && perf_step.batch && status.ok()) {
+    retireReferencePrefillOutput();
+    if (prefill_completed_at && status.ok() && prefill_executor->lastStepDeferredPrefillOutput()) {
+        RTP_LLM_CHECK(!reference_prefill_output_.has_value());
+        reference_prefill_output_.emplace(ReferencePrefillOutput{perf_step, streams, std::move(prefill_completed_at)});
+    } else if (capture_perf && perf_step.batch && status.ok()) {
         perf_step.end_ns = referencePerfClockNs();
         for (const auto& stream : streams) {
             if (!stream->isFakeStream()) {
@@ -1161,6 +1184,29 @@ absl::Status NormalEngine::step() try {
         dumpFatalTorchCudaOomDiagnostics(parallelism_config.local_rank, exception);
     }
     throw;
+}
+
+void NormalEngine::retireReferencePrefillOutput() {
+    if (!reference_prefill_output_) {
+        return;
+    }
+    auto& pending = *reference_prefill_output_;
+    const auto end = pending.completed_at->load(std::memory_order_acquire);
+    if (end == 0) {
+        return;
+    }
+    auto& step = pending.step;
+    step.end_ns = end;
+    for (const auto& stream : pending.streams) {
+        const auto emitted = static_cast<int>(stream->outputTokenLenSnapshot());
+        step.cumulative_output_tokens += emitted;
+        step.output_max = std::max(step.output_max, emitted);
+    }
+    step.emitted_tokens = step.cumulative_output_tokens;
+    if (reference_perf_steps_.size() < kMaxReferencePerfSteps) {
+        reference_perf_steps_.push_back(step);
+    }
+    reference_prefill_output_.reset();
 }
 
 void NormalEngine::startTimelineProfiling(const std::string& trace_name, int start_step, int num_steps) {

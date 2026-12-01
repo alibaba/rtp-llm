@@ -220,6 +220,7 @@ class CacheStoreWriter:
 
 class PyAttentionInputs:
     def __init__(self) -> None: ...
+    def has_native_block_table_copy(self, physical: bool) -> bool: ...
     @property
     def cache_store_inputs(self) -> PyCacheStoreInputs | None: ...
     @property
@@ -311,6 +312,8 @@ class PyModelInputs:
     need_all_hidden_states: bool
     need_all_logits: bool
     engram_token_windows: torch.Tensor
+    @property
+    def engram_current_tokens_checked(self) -> bool: ...
     expert_token_counts: torch.Tensor | None
     @typing.overload
     def __init__(self) -> None: ...

@@ -51,6 +51,18 @@ public:
         stop_observed_  = std::move(observed);
     }
 
+    void setPrefillOverlapEnabled(bool enabled) {
+        prefill_overlap_enabled_ = enabled;
+    }
+
+    void setPrefillCompletionObserver(std::function<void()> observer) {
+        prefill_completion_observer_ = std::move(observer);
+    }
+
+    bool lastStepDeferredPrefillOutput() const {
+        return last_step_deferred_prefill_output_;
+    }
+
     // Test hook: if set, used to create model when py_model is None
     using ModelFactory = std::function<std::unique_ptr<ModelBase>(const GptModelInitParams&)>;
     static ModelFactory test_model_factory;
@@ -74,7 +86,8 @@ protected:
                                      GptModelOutputs               model_output,
                                      SamplerOutput                 sampler_output,
                                      std::shared_ptr<torch::Event> sampler_event,
-                                     std::function<void()>         profile_step_finish = nullptr);
+                                     std::function<void()>         profile_step_finish = nullptr,
+                                     bool                          terminal_prefill = false);
 
     bool has_engram_ = false;
     void publishNormalDeviceState(const StreamGroups& stream_groups, const SamplerOutput& sampler_output);
@@ -106,6 +119,9 @@ private:
     WallClockMetricsLoopReporter<RtpLLMWallClockTokenPSMetrics, RtpLLMTokenPSMetricsCollector> wall_tps_reporter_;
     bool enable_ffn_disaggregate_ = false;
     bool enable_detail_log_       = false;
+    bool prefill_overlap_enabled_ = false;
+    bool prefill_output_inflight_ = false;
+    bool last_step_deferred_prefill_output_ = false;
 
     bool                  is_propose_          = false;
     int                   propose_model_index_ = 0;
@@ -114,6 +130,7 @@ private:
     RoleType              role_type_ = RoleType::PDFUSION;
     std::function<void()> profile_step_start_;
     std::function<void()> profile_step_finish_;
+    std::function<void()> prefill_completion_observer_;
     std::function<bool()> stop_requested_;
     std::function<void()> stop_observed_;
 

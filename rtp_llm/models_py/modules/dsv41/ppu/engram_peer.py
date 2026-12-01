@@ -132,7 +132,7 @@ def _errors(votes, phase):
         raise RuntimeError(f"Engram peer shards {phase} failed: {errors}")
 
 
-def prepare_peer_shards(bindings, device, *, flag, eligible, decode=False):
+def prepare_peer_shards(bindings, device, *, flag, eligible, decode=False, joint_control=False, host_control=False):
     """Publish both layer mappings together after all owners are ready.
 
     Every member of the model world calls this once, even when disabled.
@@ -147,10 +147,19 @@ def prepare_peer_shards(bindings, device, *, flag, eligible, decode=False):
     def exchange(phase, payload):
         return _exchange(store, f"rtp_llm/ppu_engram_peer/{epoch}/{phase}", rank, world_size, payload)
 
-    modes = exchange("flag", {"flag": flag, "decode": decode})
+    modes = exchange("flag", {"flag": flag, "decode": decode, "joint_control": joint_control,
+                              "host_control": host_control})
     flags = [vote["flag"] for vote in modes]
+    if any(vote["joint_control"] != joint_control for vote in modes):
+        raise ValueError("Engram joint control must be uniform across the model world")
+    if any(vote.get("host_control", False) != host_control for vote in modes):
+        raise ValueError("Prefill host control must be uniform across the model world")
+    if host_control and not joint_control:
+        raise ValueError("Prefill host control requires joint control")
     if flags == ["0"] * world_size:
-        return
+        if joint_control:
+            raise ValueError("Engram joint control requires HBM peer shards")
+        return False
     if flags != ["1"] * world_size:
         raise ValueError(f"{ENV} must be uniformly 0 or 1 across the model world")
     if any(vote["decode"] != decode for vote in modes):
@@ -209,7 +218,7 @@ def prepare_peer_shards(bindings, device, *, flag, eligible, decode=False):
     if reuse:
         # PyWrappedModel initializes the same Python model for eager and Graph execution.
         logging.info("%s Engram peer shards reused for model reinitialization", "Decode" if decode else "Prefill")
-        return
+        return joint_control
 
     with torch.cuda.device(device), ExitStack() as owner:
         tables = []
@@ -250,3 +259,4 @@ def prepare_peer_shards(bindings, device, *, flag, eligible, decode=False):
             shard._peer_table = table
         logging.info("%s Engram peer shards ready: layers 1/14, FABRIC, %d local bytes",
                      "Decode" if decode else "Prefill", total_bytes)
+    return joint_control
