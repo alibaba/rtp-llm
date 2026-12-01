@@ -4784,8 +4784,13 @@ TEST_F(MtpCacheSnapshotCapacityTest, OnlyStateBlockGroupsNeedProposalReserve) {
 
     // An opaque PLE state group still needs candidate slots alongside replay.
     auto groups = config.groups();
-    groups[config.topology().groupIdForTag("full")].policy.speculative_state_blocks = true;
+    auto& group = groups[config.topology().groupIdForTag("full")];
+    auto state = test::makeTestFixedStateSpec(group.seqSizePerBlock());
+    state->tag = group.tag;
+    group.spec = std::move(state);
+    group.policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
     config.setTopology(std::move(groups), config.topology().layers());
+    stream = makeCapacityStream(config, /*seq_length=*/65537, {1, 1});
     EXPECT_FALSE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 36, 36, 4));
     stream->kvCacheMutable().setBatchBlocks(0, "full", BlockIndicesType(36, NULL_BLOCK_IDX));
     EXPECT_TRUE(MtpExecutor::hasLinearCacheSnapshotCapacity({stream}, config, 36, 36, 4));

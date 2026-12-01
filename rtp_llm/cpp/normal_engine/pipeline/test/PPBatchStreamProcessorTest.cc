@@ -2715,8 +2715,7 @@ TEST_F(PPBatchStreamProcessorTest, MtpDispatchCommitsAcceptedLinearState) {
         for (const std::string tag : {"ple_conv_state", "ple_ngram_ctx"}) {
             auto spec = test::makeTestFixedStateSpec(4);
             spec->tag = tag;
-            auto policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
-            policy.speculative_state_blocks = true;
+            const auto policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
             groups.push_back({tag, spec, policy, groups.front().block_num});
             layers.front().group_tags.push_back(tag);
         }

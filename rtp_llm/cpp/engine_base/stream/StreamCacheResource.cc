@@ -1349,7 +1349,7 @@ void StreamCacheResource::swapLinearBlocks(int32_t batch_id, size_t rhs, size_t 
     const auto& config = resource_context_.cache_manager->cacheConfig();
     for (size_t group_id = 0; group_id < config.groups().size(); ++group_id) {
         const auto& group = config.groups()[group_id];
-        if (config.usesSpeculativeStateBlocks(group_id)) {
+        if (config.isLegacyLinearGroup(static_cast<int>(group_id))) {
             batch_kv_cache_resource_->swapBlocks(batch_id, group.tag, rhs, lhs);
         }
     }

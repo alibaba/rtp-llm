@@ -1448,13 +1448,18 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, DeviceLoadSourceMatchRefBecomesReq
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearTailOnly) {
-    auto config    = makeTinyHybridConfig();
+    auto config = makeTinyHybridConfig();
+    auto groups = config.topology().groups();
+    auto layers = config.topology().layers();
+    for (const std::string tag : {"ple_conv_state", "ple_ngram_ctx"}) {
+        auto spec = makeTestFixedStateSpec(config.seq_size_per_block);
+        spec->tag = tag;
+        groups.push_back({tag, spec, defaultCacheGroupPolicy(CacheGroupType::LINEAR), groups.front().block_num});
+        layers.front().group_tags.push_back(tag);
+    }
+    config.setTopology(std::move(groups), std::move(layers));
     auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::DEVICE);
     ASSERT_TRUE(allocator->init());
-
-    // Config order: group_id=0 linear, group_id=1 full.
-    const int linear_group_id = 0;
-    const int full_group_id   = 1;
 
     // Seed through the allocator's normal insert path. First capture the resource
     // dependency chain, then deliberately replace it with inconsistent metadata:
@@ -1509,8 +1514,7 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearT
     block_tree_cache_test::releaseRequestRefsForTest(*allocator->blockTreeCacheOwner(),
                                                      seeded_match.matched_device_resources);
 
-    const auto& full_blocks   = seeded_blocks[static_cast<size_t>(full_group_id)];
-    const auto& linear_blocks = seeded_blocks[static_cast<size_t>(linear_group_id)];
+    const auto& full_blocks = seeded_blocks[config.topology().groupIdForTag("full1")];
 
     // Request has 4 keys, but allocator drops the last for matching.
     auto batch_res = makeBatchResource(/*batch_size=*/1, config, CacheKeysType{100, 101, 102, 103});
@@ -1531,12 +1535,16 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, JointReuseUsesFullPrefixAndLinearT
     EXPECT_EQ(full_out[1], full_blocks[1]);
     EXPECT_FALSE(isNullBlockIdx(full_out[2]));
 
-    // Linear group: only the tail resource of the reused prefix is filled; earlier resources stay NULL.
-    const auto& linear_out = batch_res->blocks(0, "linear");
-    ASSERT_EQ(linear_out.size(), 3u);
-    EXPECT_TRUE(isNullBlockIdx(linear_out[0]));
-    EXPECT_EQ(linear_out[1], linear_blocks.back());  // reused tail at pos=1
-    EXPECT_FALSE(isNullBlockIdx(linear_out[2]));     // allocated tail for common length
+    // Each state group restores only the checkpoint at the end of the prefix.
+    for (const std::string tag : {"linear", "ple_conv_state", "ple_ngram_ctx"}) {
+        SCOPED_TRACE(tag);
+        const auto& state_blocks = seeded_blocks[config.topology().groupIdForTag(tag)];
+        const auto& state_out    = batch_res->blocks(0, tag);
+        ASSERT_EQ(state_out.size(), 3u);
+        EXPECT_TRUE(isNullBlockIdx(state_out[0]));
+        EXPECT_EQ(state_out[1], state_blocks.back());
+        EXPECT_FALSE(isNullBlockIdx(state_out[2]));
+    }
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, DisableReuseKeepsOnlyLinearTailOnInitMalloc) {

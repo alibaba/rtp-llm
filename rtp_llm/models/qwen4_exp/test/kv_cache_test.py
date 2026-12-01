@@ -59,32 +59,11 @@ class FixedLinearCapacityTest(unittest.TestCase):
         }
         for layer in layers:
             for desc in layer:
-                uses_candidate_slots = desc.tag in (PLE_STATE_TAG, PLE_NGRAM_CTX_TAG)
                 desc.tag = "renamed_" + desc.tag
                 restored = pickle.loads(pickle.dumps(desc))
                 self.assertEqual(restored.tp_transfer_mode, expected[desc.cache_type])
                 self.assertEqual(restored.tag, desc.tag)
-                self.assertEqual(
-                    restored.speculative_state_blocks, uses_candidate_slots
-                )
-
-    def test_legacy_descriptor_pickle_restores_defaults(self):
-        layers = build_qwen4_exp_kv_cache_spec_descs(
-            _config(), [1], _PLE_KERNEL, _NGRAM, 128, 4
-        )
-        desc = next(d for d in layers[1] if d.tag == PLE_STATE_TAG)
-        state = desc.__getstate__()
-        self.assertEqual(len(state), 22)
-        for state_size, transfer_mode in (
-            (20, TpCacheTransferMode.LEGACY),
-            (21, TpCacheTransferMode.REPLICATED),
-        ):
-            with self.subTest(state_size=state_size):
-                restored = type(desc).__new__(type(desc))
-                restored.__setstate__(state[:state_size])
-                self.assertEqual(restored.tag, desc.tag)
-                self.assertEqual(restored.tp_transfer_mode, transfer_mode)
-                self.assertFalse(restored.speculative_state_blocks)
+                self.assertEqual(restored.group_type, desc.group_type)
 
     def test_common_planner_owns_linear_capacity_and_native_pickle_preserves_budget(
         self,
@@ -113,11 +92,7 @@ class PleStateDescTest(unittest.TestCase):
         self.assertEqual(desc.entry_elems, _HC * _HIDDEN)
         self.assertEqual(desc.entry_count_mode, OpaqueBlockEntryCountMode.EXPLICIT)
         self.assertEqual(desc.explicit_entry_count, 9)
-        # Page checkpoints the model resumes from, so the chain is materialized
-        # for the whole request length rather than tail-sparse.
-        self.assertEqual(desc.group_type, CacheGroupType.FULL)
-        self.assertTrue(desc.reuse.enable_prefix_reuse)
-        self.assertEqual(desc.tail.active_tail_blocks, 0)
+        self.assertEqual(desc.group_type, CacheGroupType.LINEAR)
 
     def test_rejects_degenerate_state_length(self):
         with self.assertRaisesRegex(ValueError, "state length must be positive"):
@@ -153,9 +128,7 @@ class BuildDescsTest(unittest.TestCase):
         self.assertEqual(ctx.entry_dtype, DataType.TYPE_INT64)
         self.assertEqual(ctx.entry_elems, 1)
         self.assertEqual(ctx.explicit_entry_count, _NGRAM - 1)
-        self.assertEqual(ctx.group_type, CacheGroupType.FULL)
-        self.assertTrue(ctx.reuse.enable_prefix_reuse)
-        self.assertEqual(ctx.tail.active_tail_blocks, 0)
+        self.assertEqual(ctx.group_type, CacheGroupType.LINEAR)
 
         non_ple = [
             d for d in descs[1] if d.tag not in (PLE_STATE_TAG, PLE_NGRAM_CTX_TAG)

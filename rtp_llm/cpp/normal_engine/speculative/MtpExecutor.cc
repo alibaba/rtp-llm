@@ -99,7 +99,7 @@ bool MtpExecutor::hasLinearCacheSnapshotCapacity(const std::list<GenerateStreamP
             return false;
         }
         for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
-            if (!cache_config.usesSpeculativeStateBlocks(group_id)) {
+            if (!cache_config.isLegacyLinearGroup(static_cast<int>(group_id))) {
                 continue;
             }
             const auto& group = groups[group_id];
@@ -804,7 +804,7 @@ MtpExecutor::MtpExecutor(const EngineInitParams&                        params,
         cache_config.groupNums() > 0
         && std::any_of(cache_config.topology().groups().begin(),
                        cache_config.topology().groups().end(),
-                       [](const GroupBase& group) { return group.policy.usesSpeculativeStateBlocks(); });
+                       [](const GroupBase& group) { return group.policy.group_type == CacheGroupType::LINEAR; });
     batch_stream_processor_.reset(new MtpBatchStreamProcessor(params.model_config_,
                                                               params.pd_sep_config,
                                                               params.profiling_debug_logging_config,
@@ -3402,7 +3402,7 @@ absl::Status MtpExecutor::dispatchDecodeAsync(const StreamGroups&               
         kernel_spans.reserve(groups.size());
         for (size_t group_id = 0; group_id < groups.size(); ++group_id) {
             const auto& group = groups[group_id];
-            const bool state_blocks = cache_config.usesSpeculativeStateBlocks(group_id);
+            const bool state_blocks = cache_config.isLegacyLinearGroup(static_cast<int>(group_id));
             state_block_groups.push_back(state_blocks);
             has_state_blocks |= state_blocks;
             physical_spans.push_back(static_cast<int64_t>(group.seqSizePerBlock()));

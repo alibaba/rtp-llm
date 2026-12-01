@@ -558,7 +558,6 @@ TEST(CacheConfigCreatorTest, ReplayRequiresCudaAndSelectsTargetLinearGroups) {
                 EXPECT_EQ(config.isLinearReplayGroup(group_id), replay);
                 EXPECT_EQ(config.isLegacyLinearGroup(group_id), group.tag == "draft_linear" || group.tag == "side_state");
             }
-            EXPECT_TRUE(config.usesSpeculativeStateBlocks(config.topology().groupIdForTag("side_state")));
             EXPECT_EQ(plan.slotCount(), 5);
             EXPECT_EQ(plan.maxSteps(), 4);
             const int64_t kg_slots = vector_gate ? 10 : 5;
