@@ -20,7 +20,6 @@ import org.flexlb.testfixture.TaskInfo;
 import org.flexlb.testfixture.WorkerStatusResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.TestReporter;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -37,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
@@ -48,13 +48,83 @@ import static org.mockito.Mockito.mock;
 /** The configured limit, real worker publication lock and canonical request ledger together. */
 class WorkerBatcherRequestCapacityTest {
 
-    @ParameterizedTest
-    @CsvSource({"false", "true"})
+    @Test
     @Timeout(10)
-    void detailOnlyNonBatchStatusReopensJustOneHardWaitingSlot(boolean pace) throws Exception {
+    void smoothPrefillDispatchRespectsInclusiveBudgetForeignWaitingAndWakesImmediatelyOnRelease() throws Exception {
         FlexlbConfig config = productionConfig();
         config.setDispatcher(DispatcherConfig.nonBatch());
-        config.getDispatcher().setPredictivePrefillRefill(pace);
+        config.getDispatcher().setSmoothPrefillDispatch(true);
+        config.getDispatcher().setMaxWaitingSizePrefillWorker(64);
+        config.getDispatcher().setMaxInflightPerPrefillWorker(128);
+        config.getWorkerRegistry().getHealth().setStatusPollIntervalMs(2_000);
+        config.getScheduler().setDecision(DecisionPolicyConfig.single());
+        Semaphore delivered = new Semaphore(0);
+        var runtime = new EndpointTestSupport.TestRequestRuntime() {
+            @Override
+            void onCompleted(DeliveryClaim claim, DeliveryResult result) {
+                delivered.release();
+            }
+        };
+        try (Fixture fixture = fixture(config, runtime)) {
+            PrefillEndpoint endpoint = fixture.endpoint;
+            DeliveryStrategy live = EndpointTestSupport.liveRouteStrategy(runtime);
+            doAnswer(call -> live.prepare(call.getArgument(0), call.getArgument(1), call.getArgument(2)))
+                    .when(fixture.delivery).prepare(anyList(), any(), any());
+
+            // Budget=150, each local item has seqLen=100.
+            // Item 1 (pending 0 < 150) -> admitted (pending=100);
+            // Item 2 (pending 100 < 150, inclusive crossing!) -> admitted (pending=200 >= 150);
+            // Item 3 (pending 200 >= 150) -> held in Master queue.
+            WorkerStatusResponse status = new WorkerStatusResponse();
+            status.setMaxBatchTokensSize(150L);
+            EndpointTestSupport.applyStatus(endpoint, status).run();
+
+            ScheduledRequest first = item(config, endpoint, 1L);
+            ScheduledRequest second = item(config, endpoint, 2L);
+            ScheduledRequest third = item(config, endpoint, 3L);
+            assertTrue(EndpointTestSupport.offer(endpoint, first));
+            assertTrue(EndpointTestSupport.offer(endpoint, second));
+            assertTrue(EndpointTestSupport.offer(endpoint, third));
+
+            assertTrue(delivered.tryAcquire(2, 2, TimeUnit.SECONDS));
+            assertFalse(delivered.tryAcquire(120, TimeUnit.MILLISECONDS));
+            assertEquals(1, endpoint.queuedRequestCount());
+
+            // Releasing item 1 drops pending 200 -> 100 < 150 and must wake immediately
+            // (well before the 2,000ms poll interval!).
+            long beforeRelease = System.nanoTime();
+            assertTrue(endpoint.releaseCommittedItem(first.execution()));
+            assertTrue(delivered.tryAcquire(500, TimeUnit.MILLISECONDS),
+                    "releaseCommittedItem must immediately wake smooth dispatch wait without polling");
+            long wakeMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - beforeRelease);
+            assertTrue(wakeMs < 500L, "wakeup should not stall on 2s poll interval: " + wakeMs);
+
+            // Foreign waiting task (160 tokens >= 150) from another Master must also hold local item 4.
+            assertTrue(endpoint.releaseCommittedItem(second.execution()));
+            assertTrue(endpoint.releaseCommittedItem(third.execution()));
+            TaskInfo foreignWaiting = new TaskInfo();
+            foreignWaiting.setRequestId(999L);
+            foreignWaiting.setInputLength(160L);
+            foreignWaiting.setPhase(TaskPhase.RECEIVED);
+            status.setRunningTaskInfo(Map.of("999", foreignWaiting));
+            EndpointTestSupport.applyHeartbeat(endpoint, status);
+            ScheduledRequest fourth = item(config, endpoint, 4L);
+            assertTrue(EndpointTestSupport.offer(endpoint, fourth));
+            assertFalse(delivered.tryAcquire(120, TimeUnit.MILLISECONDS),
+                    "foreign waiting tokens must count toward the 1-batch watermark");
+
+            // Once the foreign task transitions to RUNNING (no running prediction yet -> ready), item 4 dispatches.
+            foreignWaiting.setPhase(TaskPhase.RUNNING);
+            EndpointTestSupport.applyHeartbeat(endpoint, status);
+            assertTrue(delivered.tryAcquire(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    @Timeout(10)
+    void detailOnlyNonBatchStatusReopensJustOneHardWaitingSlot() throws Exception {
+        FlexlbConfig config = productionConfig();
+        config.setDispatcher(DispatcherConfig.nonBatch());
         config.getDispatcher().setMaxInflightPerPrefillWorker(3);
         config.getDispatcher().setMaxWaitingSizePrefillWorker(2);
         config.getScheduler().setDecision(DecisionPolicyConfig.single());
@@ -100,17 +170,13 @@ class WorkerBatcherRequestCapacityTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"false, true", "true, true", "true, false"})
+    @CsvSource({"true", "false"})
     @Timeout(10)
-    void dispatchesOnlyTheThreeReleasedSlotsAndSpacesRefillsWhenEnabled(boolean pace, boolean single,
-                                                                        TestReporter reporter)
-            throws Exception {
+    void dispatchesOnlyTheThreeReleasedSlots(boolean single) throws Exception {
         FlexlbConfig config = productionConfig();
         config.setDispatcher(DispatcherConfig.nonBatch());
-        config.getDispatcher().setPredictivePrefillRefill(pace);
         config.getDispatcher().setMaxInflightPerPrefillWorker(8);
         config.getDispatcher().setMaxWaitingSizePrefillWorker(4);
-        config.getWorkerRegistry().getHealth().setStatusPollIntervalMs(120);
         if (single) { config.getScheduler().setDecision(DecisionPolicyConfig.single()); }
         var sent = new LinkedBlockingQueue<Long>();
         var runtime = new EndpointTestSupport.TestRequestRuntime() {
@@ -137,15 +203,9 @@ class WorkerBatcherRequestCapacityTest {
             assertNull(sent.poll(240, TimeUnit.MILLISECONDS));
             status.setWaitingQueryLen(1);
             EndpointTestSupport.applyHeartbeat(fixture.endpoint, status);
-            long first = sent.poll(2, TimeUnit.SECONDS);
-            long second = sent.poll(2, TimeUnit.SECONDS);
-            long third = sent.poll(2, TimeUnit.SECONDS);
-            long spanMs = TimeUnit.NANOSECONDS.toMillis(third - first);
-            reporter.publishEntry("first_to_third_ms", Long.toString(spanMs));
-            if (pace) {
-                assertTrue(second - first >= TimeUnit.MILLISECONDS.toNanos(25));
-                assertTrue(third - second >= TimeUnit.MILLISECONDS.toNanos(25));
-            }
+            assertNotNull(sent.poll(2, TimeUnit.SECONDS));
+            assertNotNull(sent.poll(2, TimeUnit.SECONDS));
+            assertNotNull(sent.poll(2, TimeUnit.SECONDS));
             assertNull(sent.poll(100, TimeUnit.MILLISECONDS));
             assertEquals(1, fixture.endpoint.queuedRequestCount());
         }

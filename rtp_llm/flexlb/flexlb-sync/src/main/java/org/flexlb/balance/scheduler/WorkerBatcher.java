@@ -10,6 +10,7 @@ import org.flexlb.balance.endpoint.PrefillEndpoint;
 import org.flexlb.balance.endpoint.PrefillState;
 import org.flexlb.balance.planner.GroupPlanner;
 import org.flexlb.balance.prediction.InvalidPrefillPredictionException;
+import org.flexlb.balance.prediction.PrefillBatchFeatures;
 import org.flexlb.balance.prediction.PrefillPredictionBoundary;
 import org.flexlb.balance.prediction.PrefillTimePredictor;
 import org.flexlb.balance.projection.QueueSnapshot.AdmissionBlock;
@@ -298,7 +299,12 @@ public final class WorkerBatcher {
     private volatile RuntimeState runtimeState = RuntimeState.NEW;
     private Throwable stopFailure;
     private volatile boolean stopped;
-    private final PrefillDispatchPacer dispatchPacer;
+    private final boolean smoothPrefillDispatch;
+    private final long smoothPollIntervalMs;
+    private final int smoothMaxWaitingCap;
+    private volatile boolean smoothDispatchWaiting;
+    private PrefillBatchFeatures cachedRunningFeatures;
+    private long cachedRunningPredictionMs;
     private final Runnable capacityAvailableSignal =
             this::signalCapacityAvailable;
     /** Exact decision whose capacity, KV or collection-window predicate is being awaited. */
@@ -320,9 +326,9 @@ public final class WorkerBatcher {
         this.singleDecision = config.isSingleDecision();
         var dispatcher = config.getDispatcher();
         boolean directPrefill = !dispatcher.requiresGenerateInput() && prefillEp.getStatus().getRole() == RoleType.PREFILL;
-        this.dispatchPacer = directPrefill && dispatcher.isPredictivePrefillRefill()
-                ? new PrefillDispatchPacer(TimeUnit.MILLISECONDS.toNanos(
-                        config.getWorkerRegistry().getHealth().getStatusPollIntervalMs())) : null;
+        this.smoothPrefillDispatch = directPrefill && dispatcher.isSmoothPrefillDispatch();
+        this.smoothPollIntervalMs = Math.max(1L, config.getWorkerRegistry().getHealth().getStatusPollIntervalMs());
+        this.smoothMaxWaitingCap = dispatcher.getMaxWaitingSizePrefillWorker();
         DecisionPolicyConfig resolvedDecision = queueScheduling
                 ? config.decisionPolicy() : null;
         this.fixedWindowDecision = resolvedDecision != null
@@ -1169,7 +1175,7 @@ public final class WorkerBatcher {
             String decisionReason,
             PrefillTimePredictor.Evaluator evaluator,
             OptionalLong plannedCommittedPredictionMs) {
-        if (candidates.isEmpty() || !selectionStillOwned(candidates)) {
+        if (!allActiveAndUnexpired(candidates)) {
             return BatcherCycleResult.NO_ACTION;
         }
         try (DeliveryStrategy.Transaction transaction =
@@ -1229,8 +1235,7 @@ public final class WorkerBatcher {
         }
     }
 
-    private boolean selectionStillOwned(
-            List<ScheduledRequest> candidates) {
+    private boolean allActiveAndUnexpired(List<ScheduledRequest> candidates) {
         queueLock.lock();
         try {
             if (stopped) {
@@ -1238,8 +1243,7 @@ public final class WorkerBatcher {
             }
             long nowMs = now();
             for (ScheduledRequest item : candidates) {
-                if (!containsIdentity(item)
-                        || item.requestExpired(nowMs)) {
+                if (!containsIdentity(item) || item.requestExpired(nowMs)) {
                     return false;
                 }
             }
@@ -1277,7 +1281,6 @@ public final class WorkerBatcher {
                 dispatchedComputeTokens = PrefillQueueFlow.addComputeTokens(dispatchedComputeTokens, item);
             }
             precedingWork = transaction.commitUnderLock();
-            if (dispatchPacer != null) { dispatchPacer.committed(System.nanoTime()); }
             queueFlow.record(PrefillQueueFlow.Event.DISPATCH_COMMITTED, items.size(), dispatchedComputeTokens);
             try {
                 removedTerminalBoundary = removeSelectionBoundaryUnderLock(
@@ -1473,7 +1476,7 @@ public final class WorkerBatcher {
     private BatcherCycleResult processQueue() {
         return singleDecision
                 ? processSingleRequest()
-                : processFixedWindow(dispatchPacer != null && dispatchPacer.active() ? 1 : maxDecisionRequests());
+                : processFixedWindow(smoothPrefillDispatch ? 1 : maxDecisionRequests());
     }
 
     private BatcherCycleResult processSingleRequest() {
@@ -1771,7 +1774,7 @@ public final class WorkerBatcher {
     }
 
     private void runOneCycle() throws InterruptedException {
-        awaitDispatchTurn();
+        awaitWork();
         if (stopped) {
             return;
         }
@@ -1798,24 +1801,86 @@ public final class WorkerBatcher {
         }
     }
 
-    private void awaitDispatchTurn() throws InterruptedException {
-        queueLock.lockInterruptibly();
-        try {
-            while (!stopped) {
-                if (activeIndex.isEmpty()) {
-                    if (dispatchPacer != null) { dispatchPacer.reset(); }
+    private void awaitWork() throws InterruptedException {
+        while (!stopped) {
+            PrefillBatchFeatures featuresToPredict = null;
+            queueLock.lockInterruptibly();
+            try {
+                while (!stopped && activeIndex.isEmpty()) {
                     setWaitingDecisionUnderLock(null);
                     awaitStateChange();
-                } else {
-                    long delay = dispatchPacer == null ? 0L : dispatchPacer.delayNanos(System.nanoTime());
-                    if (delay <= 0L) { return; }
-                    long untilExpiry = dispatchHeadUnderLock().expiresAtMs() - now();
-                    if (untilExpiry <= 0L) { return; }
-                    stateChanged.awaitNanos(Math.min(delay, TimeUnit.MILLISECONDS.toNanos(untilExpiry)));
                 }
+                if (stopped || !smoothPrefillDispatch) {
+                    return;
+                }
+                ScheduledRequest head = dispatchHeadUnderLock();
+                if (head == null) {
+                    continue;
+                }
+                long nowMs = now();
+                long expiresAtMs = head.expiresAtMs();
+                if (expiresAtMs <= nowMs) {
+                    return;
+                }
+                PrefillState.DirectPrefillDispatchSnapshot snapshot =
+                        prefillState.directPrefillDispatchSnapshotUnderLock();
+                PrefillBatchFeatures runningFeatures = snapshot.runningFeatures();
+                if (runningFeatures == null) {
+                    cachedRunningFeatures = null;
+                    cachedRunningPredictionMs = 0L;
+                } else if (runningFeatures != cachedRunningFeatures) {
+                    featuresToPredict = runningFeatures;
+                }
+                if (featuresToPredict == null) {
+                    long maxBatchTokens = prefillEndpoint.getStatus()
+                            .committedEngineObservation().maxBatchTokensSize();
+                    PrefillSmoothDispatchPacer.Decision decision = PrefillSmoothDispatchPacer.evaluate(
+                            snapshot,
+                            maxBatchTokens,
+                            smoothMaxWaitingCap,
+                            cachedRunningPredictionMs,
+                            smoothPollIntervalMs,
+                            nowMs);
+                    if (decision.ready()) {
+                        return;
+                    }
+                    smoothDispatchWaiting = true;
+                    try {
+                        if (decision.waitForStateChange()) {
+                            if (expiresAtMs == Long.MAX_VALUE) {
+                                awaitStateChange();
+                            } else {
+                                awaitStateChangeUntil(expiresAtMs - nowMs);
+                            }
+                        } else {
+                            long waitMs = expiresAtMs == Long.MAX_VALUE
+                                    ? decision.waitMs()
+                                    : Math.min(decision.waitMs(), expiresAtMs - nowMs);
+                            awaitStateChangeUntil(waitMs);
+                        }
+                    } finally {
+                        smoothDispatchWaiting = false;
+                    }
+                }
+            } finally {
+                queueLock.unlock();
             }
-        } finally {
-            queueLock.unlock();
+            if (featuresToPredict != null) {
+                cachedRunningPredictionMs = predictRunningBatchMs(featuresToPredict);
+                cachedRunningFeatures = featuresToPredict;
+            }
+        }
+    }
+
+    private long predictRunningBatchMs(PrefillBatchFeatures features) {
+        try {
+            PrefillTimePredictor predictor = prefillEndpoint.getPredictor();
+            if (predictor == null) {
+                return 0L;
+            }
+            return PrefillPredictionBoundary.predictCommittedBatchMs(predictor.evaluator(), features);
+        } catch (RuntimeException failure) {
+            return 0L;
         }
     }
 
@@ -1844,11 +1909,6 @@ public final class WorkerBatcher {
             if (stopped) {
                 return;
             }
-            long pressureStart = System.nanoTime();
-            long maximum = config.getDispatcher().getMaxInflightPerPrefillWorker();
-            boolean paceRelease = dispatchPacer != null
-                    && blocked.unavailable().projectionSemantics() != PrefillAdmissionResources.DECODE_BLOCK
-                    && prefillState.availableRouteSlotsUnderLock(maximum) == 0L;
             setWaitingDecisionUnderLock(blocked);
             while (!stopped
                     && !activeIndex.isEmpty()
@@ -1876,9 +1936,6 @@ public final class WorkerBatcher {
                 } else {
                     awaitStateChangeUntil(expiresAtMs - nowMs);
                 }
-            }
-            if (paceRelease && !activeIndex.isEmpty() && blocked.unavailable().availability().isAvailable()) {
-                dispatchPacer.reopened(System.nanoTime() - pressureStart, prefillState.availableRouteSlotsUnderLock(maximum));
             }
         } finally {
             try {
@@ -1965,15 +2022,22 @@ public final class WorkerBatcher {
     public void signalDeliveryCapacityAvailable() {
         // Exact capacity notifications do not affect strategy waits.
         BatcherCycleResult waiting = waitingDecision;
-        if (waiting == null || !waiting.capacityBlocked()) { return; }
+        if ((waiting == null || !waiting.capacityBlocked()) && !smoothDispatchWaiting) { return; }
         queueLock.lock();
         try {
+            boolean signaled = false;
             if (waitingDecision != null && waitingDecision.capacityBlocked()) {
                 RouteDispatchTiming timing = waitingDecision.request().dispatchTiming();
                 if (timing != null && waitingDecision.unavailable().availability().isAvailable()) {
                     timing.enter(Stage.REOPEN_TO_RESUME, System.nanoTime());
                 }
                 schedulingInputsChangedUnderLock();
+                signaled = true;
+            } else if (smoothDispatchWaiting) {
+                schedulingInputsChangedUnderLock();
+                signaled = true;
+            }
+            if (signaled) {
                 stateChanged.signal();
             }
         } finally {

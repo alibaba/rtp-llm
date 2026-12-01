@@ -146,6 +146,17 @@ public final class PrefillState {
         }
     }
 
+    /** Exact non-RUNNING backlog, Master queue depth, and active RUNNING forward batch on a NON_BATCH Prefill worker. */
+    public record DirectPrefillDispatchSnapshot(
+            long pendingInputTokens,
+            long pendingRequestCount,
+            long masterQueuedInputTokens,
+            long masterQueuedRequestCount,
+            long runningBatchFirstSeenMs,
+            int runningRequestCount,
+            PrefillBatchFeatures runningFeatures) {
+    }
+
     enum LeaseState {
         OPEN,
         OWNED,
@@ -451,6 +462,12 @@ public final class PrefillState {
         private Reservation reservation;
         /** Outstanding uncached tokens accepted for this entry; released once at removal. */
         private long tokenWork;
+        /** Logical input length matching WorkerStatus.max_batch_tokens_size. */
+        private long inputTokens;
+        /** True while this queued entry is counted in activeQueuedInputTokens. */
+        private boolean countedInActiveInputTokens;
+        /** True while this committed individual route is counted in localPendingRoute*. */
+        private boolean countedInPendingRoute;
         private boolean awaitingEngineObservation;
         /** Last real per-request Engine phase, including members of a partially running batch. */
         private WorkerStatus.TaskObservation lastObservedTask;
@@ -641,10 +658,78 @@ public final class PrefillState {
     private ActiveObservations latestActivity;
     private int batchLeasesInUse;
     private long routeLeasesInUse;
+    /** Locally committed NON_BATCH work not yet observed RUNNING (in-transit + observed waiting). */
+    private long localPendingRouteInputTokens;
+    private long localPendingRouteCount;
+    /** Logical input tokens currently waiting in this endpoint's Master queue (activeIndex). */
+    private long activeQueuedInputTokens;
+    /** Current RUNNING forward batch identity and first-observed timestamp across local + foreign tasks. */
+    private Set<Long> currentRunningIds = Set.of();
+    private long runningBatchFirstSeenMs;
+    private PrefillBatchFeatures currentRunningFeatures;
+
     private volatile long occupiedRouteSlots;
     private final PrefillTokenWorkload tokenWorkload = new PrefillTokenWorkload();
     /** Engine waiting-queue admission gate; null when tokenBalance disables the gate. */
     private volatile EngineQueueAdmission engineQueueAdmission;
+
+    public DirectPrefillDispatchSnapshot directPrefillDispatchSnapshotUnderLock() {
+        requireLock();
+        ActiveObservations activity = latestActivity;
+        long foreignWaitingTokens = activity == null ? 0L : activity.foreignWaitingInputTokens;
+        long foreignWaitingCount = activity == null ? 0L : activity.foreignWaitingCount;
+        long unreportedWaitingCount = activity == null ? 0L : activity.unreportedWaitingCount;
+        long totalPendingTokens = saturatedAdd(localPendingRouteInputTokens, foreignWaitingTokens);
+        long totalPendingCount = saturatedAdd(localPendingRouteCount,
+                saturatedAdd(foreignWaitingCount, unreportedWaitingCount));
+        return new DirectPrefillDispatchSnapshot(
+                totalPendingTokens,
+                totalPendingCount,
+                activeQueuedInputTokens,
+                activeIndex.size(),
+                runningBatchFirstSeenMs,
+                currentRunningIds.size(),
+                currentRunningFeatures);
+    }
+
+    private void addActiveQueuedInputTokensUnderLock(RequestEntry entry) {
+        if (!entry.countedInActiveInputTokens) {
+            entry.countedInActiveInputTokens = true;
+            activeQueuedInputTokens = saturatedAdd(activeQueuedInputTokens, entry.inputTokens);
+        }
+    }
+
+    private void removeActiveQueuedInputTokensUnderLock(RequestEntry entry) {
+        if (entry.countedInActiveInputTokens) {
+            entry.countedInActiveInputTokens = false;
+            activeQueuedInputTokens = Math.max(0L, activeQueuedInputTokens - entry.inputTokens);
+        }
+    }
+
+    private void addPendingRouteUnderLock(RequestEntry entry) {
+        if (!entry.countedInPendingRoute) {
+            entry.countedInPendingRoute = true;
+            localPendingRouteInputTokens = saturatedAdd(localPendingRouteInputTokens, entry.inputTokens);
+            localPendingRouteCount++;
+        }
+    }
+
+    private void removePendingRouteUnderLock(RequestEntry entry) {
+        if (entry.countedInPendingRoute) {
+            entry.countedInPendingRoute = false;
+            localPendingRouteInputTokens = Math.max(0L, localPendingRouteInputTokens - entry.inputTokens);
+            localPendingRouteCount = Math.max(0L, localPendingRouteCount - 1L);
+        }
+    }
+
+    private void observeRoutePhaseUnderLock(RequestEntry entry, Phase phase, long nowMs) {
+        if (phase == Phase.ENGINE_RUNNING) {
+            removePendingRouteUnderLock(entry);
+        } else if (entry.individualPhase == Phase.ENGINE_RUNNING) {
+            addPendingRouteUnderLock(entry);
+        }
+        entry.observeIndividualPhase(phase, nowMs);
+    }
 
     /** Capture published ownership and outstanding plans at one instant. */
     public PrefillTokenWorkload.Snapshot tokenWorkloadSnapshot() {
@@ -834,11 +919,14 @@ public final class PrefillState {
         long tokens = Math.max(0L, item.seqLen() - item.hitCache());
         tokenWorkload.accept(tokens, item.prefillTokenReservation());
         entry.tokenWork = tokens;
+        entry.inputTokens = Math.max(0L, item.seqLen());
     }
 
     /** Caller holds {@link #lock}. */
     private void releaseTokenWorkUnderLock(RequestEntry entry) {
         requireLock();
+        removeActiveQueuedInputTokensUnderLock(entry);
+        removePendingRouteUnderLock(entry);
         if (entry.tokenWork > 0) {
             tokenWorkload.release(entry.tokenWork);
             entry.tokenWork = 0L;
@@ -929,6 +1017,7 @@ public final class PrefillState {
         try {
             acceptTokenWorkUnderLock(entry, item);
             activeIndex.add(item);
+            addActiveQueuedInputTokensUnderLock(entry);
         } catch (RuntimeException | Error failure) {
             removeRequestUnderLock(item.requestId(), entry);
             throw failure;
@@ -1026,6 +1115,7 @@ public final class PrefillState {
         requireState(removed,
                 "stopped canonical ACTIVE request has no queue index request_id="
                         + item.requestId());
+        removeActiveQueuedInputTokensUnderLock(entry);
         // The queue-index removal is the PNR. Every fallible validation is
         // complete; the sole remaining commit is this private field store.
         entry.queueMembership = QueueMembership.STOP_DETACHED;
@@ -1352,6 +1442,7 @@ public final class PrefillState {
             lease.state = LeaseState.OWNED;
             RequestEntry entry = requests.get(members.get(index).requestId());
             entry.commitIndividual(lease, nowMs);
+            addPendingRouteUnderLock(entry);
             entry.awaitingEngineObservation = maxWaitingSizePrefillWorker > 0;
         }
         committedWorkCapture = null;
@@ -1402,7 +1493,9 @@ public final class PrefillState {
         CommittedHandoff committedHandoff = new CommittedHandoff(openGenerationHandoff(lease),
                 capturePrecedingWorkUnderLock(members, nowMs));
         for (ScheduledRequest item : members) {
+            RequestEntry member = requests.get(item.requestId());
             removeValidatedActiveIndex(item);
+            removeActiveQueuedInputTokensUnderLock(member);
         }
         moveGenerationHandoffToOwnedUnderLock(lease, committedHandoff);
         for (ScheduledRequest item : members) {
@@ -1491,6 +1584,7 @@ public final class PrefillState {
         validateAdmissionIndexUnderLock(entry, item);
         if (entry.queueMembership == QueueMembership.WAITING) {
             removeValidatedActiveIndex(item);
+            removeActiveQueuedInputTokensUnderLock(entry);
         }
         // The caller removes this entry or commits it before releasing the lock.
         // Keep its admission origin until then: removing queued-only work must
@@ -1568,7 +1662,7 @@ public final class PrefillState {
             schedulingInputsChanged = nextUnknown != unknownEngineRequestCount;
             for (var observed : individualPhases.entrySet()) {
                 schedulingInputsChanged |= observed.getKey().individualPhase != observed.getValue();
-                observed.getKey().observeIndividualPhase(observed.getValue(), nowMs);
+                observeRoutePhaseUnderLock(observed.getKey(), observed.getValue(), nowMs);
             }
             for (var observed : batchPhases.entrySet()) {
                 schedulingInputsChanged |= observed.getKey().servicePhase != observed.getValue();
@@ -1576,7 +1670,9 @@ public final class PrefillState {
             }
             capacityReleased = nextUnknown < unknownEngineRequestCount;
             unknownEngineRequestCount = nextUnknown;
-            capacityReleased |= publishActivityUnderLock(activity);
+            ActivityPublication publication = publishActivityUnderLock(activity, nowMs);
+            capacityReleased |= publication.waitingReopened();
+            schedulingInputsChanged |= publication.dispatchInputsChanged();
             capacityReleased |= observeEngineQueueReleaseUnderLock(
                     activity.reportedWaiting, observation.statusVersion(), nowMs);
             if (schedulingInputsChanged) {
@@ -1681,23 +1777,58 @@ public final class PrefillState {
         }
     }
 
-    private record ActiveObservations(long unknownCount, long reportedWaiting, long reportedRunning,
-                                      Map<String, WorkerStatus.TaskObservation> owned,
-                                      Map<String, WorkerStatus.TaskObservation> foreign) {
+    private record ActiveObservations(
+            long unknownCount,
+            long reportedWaiting,
+            long reportedRunning,
+            Map<String, WorkerStatus.TaskObservation> owned,
+            Map<String, WorkerStatus.TaskObservation> foreign,
+            long foreignWaitingInputTokens,
+            long foreignWaitingCount,
+            long unreportedWaitingCount,
+            Set<String> runningIds,
+            PrefillBatchFeatures runningFeatures) {
+    }
+
+    private record ActivityPublication(boolean waitingReopened, boolean dispatchInputsChanged) {
     }
 
     /** Publish the waiting count and matching acknowledgements together, including on heartbeats. */
-    private boolean publishActivityUnderLock(ActiveObservations activity) {
+    private ActivityPublication publishActivityUnderLock(ActiveObservations activity, long nowMs) {
         requireLock();
         boolean wasAvailable = waitingCapacityAvailable;
+        ActiveObservations previous = latestActivity;
+        boolean dispatchChanged = previous == null
+                || previous.foreignWaitingInputTokens != activity.foreignWaitingInputTokens
+                || previous.foreignWaitingCount != activity.foreignWaitingCount
+                || previous.unreportedWaitingCount != activity.unreportedWaitingCount
+                || !currentRunningIds.equals(activity.runningIds);
+
         activity.owned.forEach((id, task) -> {
             RequestEntry entry = requests.get(id);
             entry.lastObservedTask = task;
             acknowledgeDispatchUnderLock(entry);
         });
         latestActivity = activity;
+
+        if (activity.runningIds.isEmpty()) {
+            currentRunningIds = Set.of();
+            runningBatchFirstSeenMs = 0L;
+            currentRunningFeatures = null;
+        } else {
+            boolean newBatch = currentRunningIds.isEmpty()
+                    || java.util.Collections.disjoint(currentRunningIds, activity.runningIds);
+            if (newBatch) {
+                runningBatchFirstSeenMs = nowMs;
+            }
+            if (!currentRunningIds.equals(activity.runningIds) || currentRunningFeatures == null) {
+                currentRunningIds = activity.runningIds;
+                currentRunningFeatures = activity.runningFeatures;
+            }
+        }
+
         publishWaitingCapacityUnderLock();
-        return !wasAvailable && waitingCapacityAvailable;
+        return new ActivityPublication(!wasAvailable && waitingCapacityAvailable, dispatchChanged);
     }
 
     private ActiveObservations prepareActiveObservationsUnderLock(
@@ -1772,7 +1903,51 @@ public final class PrefillState {
                 }
             }
         }
-        return new ActiveObservations(unknownCount, waiting, running, knownObserved, unknownDetailed);
+        long foreignWaitingInputTokens = 0L;
+        long foreignWaitingCount = 0L;
+        long detailedWaitingCount = 0L;
+        Set<Long> runningIds = new java.util.HashSet<>();
+        List<PrefillBatchFeatures.Item> runningItems = new ArrayList<>();
+        for (var ownedEntry : knownObserved.entrySet()) {
+            WorkerStatus.TaskObservation task = ownedEntry.getValue();
+            if (task.phase() == TaskPhase.RUNNING) {
+                runningIds.add(ownedEntry.getKey());
+                RequestEntry local = requests.get(ownedEntry.getKey());
+                long seqLen = task.inputLength() > 0L ? task.inputLength()
+                        : local != null ? local.inputTokens : 0L;
+                long hit = task.prefixLength() > 0L ? task.prefixLength()
+                        : local != null && local.committedItem != null ? local.committedItem.hitCache() : 0L;
+                hit = Math.max(0L, Math.min(hit, seqLen));
+                if (seqLen > 0L) {
+                    runningItems.add(new PrefillBatchFeatures.Item(seqLen, hit));
+                }
+            } else {
+                detailedWaitingCount++;
+            }
+        }
+        for (var foreignEntry : unknownDetailed.entrySet()) {
+            WorkerStatus.TaskObservation task = foreignEntry.getValue();
+            if (task.phase() == TaskPhase.RUNNING) {
+                runningIds.add(foreignEntry.getKey());
+                long seqLen = Math.max(0L, task.inputLength());
+                long hit = Math.max(0L, Math.min(task.prefixLength(), seqLen));
+                if (seqLen > 0L) {
+                    runningItems.add(new PrefillBatchFeatures.Item(seqLen, hit));
+                }
+            } else {
+                detailedWaitingCount++;
+                foreignWaitingCount++;
+                if (task.inputLength() > 0L) {
+                    foreignWaitingInputTokens = saturatedAdd(foreignWaitingInputTokens, task.inputLength());
+                }
+            }
+        }
+        long unreportedWaitingCount = Math.max(0L, waiting - detailedWaitingCount);
+        Set<Long> immutableRunningIds = runningIds.isEmpty() ? Set.of() : Set.copyOf(runningIds);
+        PrefillBatchFeatures runningFeatures = runningItems.isEmpty() ? null : new PrefillBatchFeatures(runningItems);
+        return new ActiveObservations(unknownCount, waiting, running, knownObserved, unknownDetailed,
+                foreignWaitingInputTokens, foreignWaitingCount, unreportedWaitingCount,
+                immutableRunningIds, runningFeatures);
     }
 
     private StatusReconciliation reconcileEngineStatus(
@@ -1842,8 +2017,7 @@ public final class PrefillState {
                         nowMs);
             }
             individualPhases.forEach(
-                    (entry, phase) -> entry.observeIndividualPhase(
-                            phase, nowMs));
+                    (entry, phase) -> observeRoutePhaseUnderLock(entry, phase, nowMs));
             batchPhases.forEach(
                     (batch, phase) -> batch.observePhase(phase, nowMs));
             predictions.forEach((batch, prediction) -> {
@@ -1853,7 +2027,7 @@ public final class PrefillState {
             });
             capacityReleased |= nextUnknown < unknownEngineRequestCount;
             unknownEngineRequestCount = nextUnknown;
-            capacityReleased |= publishActivityUnderLock(activity);
+            capacityReleased |= publishActivityUnderLock(activity, nowMs).waitingReopened();
             capacityReleased |= observeEngineQueueReleaseUnderLock(
                     activity.reportedWaiting, statusVersion, nowMs);
             // Status reduction changes counts after invalidating the old work revision.
@@ -2057,6 +2231,12 @@ public final class PrefillState {
             activeIndex.clear();
             batchLeasesInUse = 0;
             routeLeasesInUse = 0L;
+            localPendingRouteInputTokens = 0L;
+            localPendingRouteCount = 0L;
+            activeQueuedInputTokens = 0L;
+            currentRunningIds = Set.of();
+            runningBatchFirstSeenMs = 0L;
+            currentRunningFeatures = null;
             unobservedDispatches = 0L;
             unknownEngineRequestCount = 0L;
             latestActivity = null;

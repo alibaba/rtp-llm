@@ -100,6 +100,7 @@ final class AutoTpmE2EHarness implements AutoCloseable {
     final CacheAwareService cache = mock(CacheAwareService.class);
     final EngineGrpcClient grpcClient = mock(EngineGrpcClient.class);
     final BatchSchedulerReporter reporter = mock(BatchSchedulerReporter.class);
+    final EngineHealthReporter healthReporter = mock(EngineHealthReporter.class);
     final RequestSchedulerReporter requestReporter = mock(RequestSchedulerReporter.class);
 
     final Map<Integer, JavaMockEngineCluster.FastRpcService> services = new ConcurrentHashMap<>();
@@ -169,6 +170,14 @@ final class AutoTpmE2EHarness implements AutoCloseable {
                       boolean realCancelChannel, boolean autoTpm,
                       DecisionPolicyConfig decisionPolicy, boolean productionRouting,
                       FlexlbConfig initialConfig) {
+        this(basePort, nPrefill, nDecode, prefillFormulaMs, decodeStepMs, realCancelChannel,
+                autoTpm, decisionPolicy, productionRouting, initialConfig, 6144);
+    }
+
+    AutoTpmE2EHarness(int basePort, int nPrefill, int nDecode,
+                      String prefillFormulaMs, double decodeStepMs, boolean realCancelChannel,
+                      boolean autoTpm, DecisionPolicyConfig decisionPolicy, boolean productionRouting,
+                      FlexlbConfig initialConfig, int poolBlocks) {
         this.config = initialConfig == null ? new FlexlbConfig() : initialConfig;
         this.fixedWindowDecision = decisionPolicy.getType()
                 == DecisionPolicyConfig.Type.FIXED_WINDOW
@@ -185,7 +194,6 @@ final class AutoTpmE2EHarness implements AutoCloseable {
         // 100-block pool rejects past ~95 concurrent requests on the 5%
         // reserve watermark. These behavioral E2E tests treat KV capacity as
         // a non-constraint (the KV-rejection surface has dedicated tests).
-        final int poolBlocks = 6144;
         for (int i = 0; i < nPrefill; i++) {
             int port = basePort + i;
             JavaMockEngineCluster.FastRpcService svc = new JavaMockEngineCluster.FastRpcService(
@@ -317,11 +325,9 @@ final class AutoTpmE2EHarness implements AutoCloseable {
 
     private void registerEndpoint(RoleType role, JavaMockEngineCluster.FastRpcService svc) {
         int grpcPort = svc.getGrpcPort();
-        int httpPort = httpPort(grpcPort);
         WorkerStatus ws = publishEndpoint(role, svc);
-        String ipPort = "127.0.0.1:" + httpPort;
         statusByPort.put(grpcPort, ws);
-        ipPortByEnginePort.put(grpcPort, ipPort);
+        ipPortByEnginePort.put(grpcPort, ws.getIpPort());
     }
 
     private static int httpPort(int grpcPort) {
@@ -330,8 +336,12 @@ final class AutoTpmE2EHarness implements AutoCloseable {
 
     private WorkerStatus publishEndpoint(
             RoleType role, JavaMockEngineCluster.FastRpcService svc) {
+        // The migration reporter uses IP alone. Give each in-process worker a distinct
+        // loopback identity when measuring how many hotspot sources actually moved work.
+        String ip = Boolean.getBoolean("flexlb.multiHotspotReplay")
+                ? "127.0.1." + (1 + svc.getGrpcPort() % 200) : "127.0.0.1";
         WorkerStatus status = WorkerStatus.createDiscovered(
-                role, "g1", "127.0.0.1", httpPort(svc.getGrpcPort()), svc.getGrpcPort(), null);
+                role, "g1", ip, httpPort(svc.getGrpcPort()), svc.getGrpcPort(), null);
         // Discovery and polling share the Engine's version sequence. A synthetic
         // version can collide with the first real response and hide completions.
         WorkerStatusResponse initial = statusResponse(role, workerStatus(svc, 0L));
@@ -456,7 +466,6 @@ final class AutoTpmE2EHarness implements AutoCloseable {
         WorkerDirectory workers = new WorkerDirectory(endpointRegistry);
         when(cache.findMatchingEngines(any(), any(), any()))
                 .thenReturn(Map.of());
-        EngineHealthReporter healthReporter = mock(EngineHealthReporter.class);
         ModelMetaConfig modelMeta = mock(ModelMetaConfig.class);
         when(modelMeta.requiredRoles()).thenReturn(
                 List.of(RoleType.DECODE, RoleType.PREFILL));
@@ -562,6 +571,7 @@ final class AutoTpmE2EHarness implements AutoCloseable {
         TaskInfo info = new TaskInfo();
         info.setRequestId(task.getRequestId());
         info.setInputLength(task.getInputLength());
+        info.setPrefixLength(task.getPrefixLength());
         info.setBatchId(task.getBatchId());
         info.setErrorCode(task.getErrorInfo().getErrorCode());
         info.setErrorMessage(task.getErrorInfo().getErrorMessage());

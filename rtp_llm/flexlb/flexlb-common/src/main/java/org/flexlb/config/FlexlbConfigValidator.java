@@ -28,8 +28,8 @@ final class FlexlbConfigValidator {
         JsonNode dispatcher = document.path("dispatcher");
         if (dispatcher.isObject()) {
             rejectFieldsExcept(dispatcher, "dispatcher", "type", "maxInflightPerPrefillWorker",
-                    "maxWaitingSizePrefillWorker", "maxRunningSizePrefillWorker", "fetchAttachTimeoutMs", "prefillCostOrder",
-                    "predictivePrefillRefill");
+                    "maxWaitingSizePrefillWorker", "maxRunningSizePrefillWorker", "fetchAttachTimeoutMs",
+                    "prefillCostOrder", "smoothPrefillDispatch");
             require(!dispatcher.has("maxWaitingSizePrefillWorker") || !dispatcher.has("maxRunningSizePrefillWorker"),
                     "dispatcher.maxWaitingSizePrefillWorker", "specify only one name for the waiting limit");
         }
