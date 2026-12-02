@@ -2482,7 +2482,7 @@ index 467fc05..581ca4c 100644
          )
          logger.info("Created ATOM qwen3.5-moe runtime for rtp-llm plugin mode")
 diff --git a/atom/plugin/rtpllm/models/qwen4_exp.py b/atom/plugin/rtpllm/models/qwen4_exp.py
-index 661cc08..35292cf 100644
+index 661cc08..eb58cd4 100644
 --- a/atom/plugin/rtpllm/models/qwen4_exp.py
 +++ b/atom/plugin/rtpllm/models/qwen4_exp.py
 @@ -6,12 +6,19 @@ import inspect
@@ -2733,7 +2733,19 @@ index 661cc08..35292cf 100644
              if bool(
                  getattr(
                      getattr(
-@@ -664,14 +748,41 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -576,6 +660,11 @@ class _ATOMQwen4ExpRuntime(_ATOMQwen35MoeRuntime):
+ class ATOMQwen4Exp(ATOMQwen35Moe):
+     """Use ATOM's Qwen4Exp compute with RTP scheduling and token sampling."""
+ 
++    @staticmethod
++    def _is_external_plugin_mode() -> bool:
++        # RTP selects this plugin class before loading the target or draft.
++        return True
++
+     @classmethod
+     def _create_config(cls, ckpt_path: str) -> ModelConfig:
+         with open(os.path.join(ckpt_path, "config.json"), encoding="utf-8") as file:
+@@ -664,14 +753,41 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
  
      @classmethod
      def _post_build_model_config(cls, model_config: ModelConfig) -> None:
@@ -2779,7 +2791,7 @@ index 661cc08..35292cf 100644
          with open(
              os.path.join(model_config.ckpt_path, "config.json"), encoding="utf-8"
          ) as file:
-@@ -689,7 +800,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -689,7 +805,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
          )
          if len(layer_types) != model_config.num_layers:
              raise ValueError("Qwen4Exp QSA layer count differs from RTP model layers")
@@ -2787,7 +2799,7 @@ index 661cc08..35292cf 100644
          if block_size <= 0 or ratio <= 0 or block_size % ratio or index_dim <= 0:
              raise ValueError(
                  "Qwen4Exp QSA cache requires positive, ratio-aligned block geometry"
-@@ -698,46 +808,12 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -698,46 +813,12 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
              kv_cache_config, "multi_task_prompt_str", None
          ):
              raise ValueError("Qwen4Exp RTP plugin does not support cached task prompts")
@@ -2836,7 +2848,7 @@ index 661cc08..35292cf 100644
  
      def _create_python_model(self):
          from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
-@@ -803,7 +879,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -803,7 +884,6 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
              max_generate_batch_size=self.max_generate_batch_size,
              fmha_config=self.fmha_config,
              py_hw_kernel_config=self.hw_kernel_config,
@@ -2844,7 +2856,7 @@ index 661cc08..35292cf 100644
              atom_model=atom_model,
          )
          logger.info("Created ATOM Qwen4Exp runtime for RTP plugin mode")
-@@ -813,6 +888,41 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
+@@ -813,6 +893,41 @@ class ATOMQwen4Exp(ATOMQwen35Moe):
  class _ATOMQwen4ExpMTPRuntime(_ATOMQwen4ExpRuntime):
      """Bridge RTP's flat HC hand-off to ATOM's reusable QSA draft layer."""
  
@@ -2886,7 +2898,7 @@ index 661cc08..35292cf 100644
      @staticmethod
      def _draft_vision_embeddings(input_ids, embed_tokens, is_multimodal):
          if not is_multimodal or embed_tokens.tp_size != 1:
-@@ -917,7 +1027,11 @@ class _ATOMQwen4ExpMTPRuntime(_ATOMQwen4ExpRuntime):
+@@ -917,7 +1032,11 @@ class _ATOMQwen4ExpMTPRuntime(_ATOMQwen4ExpRuntime):
              from atom.utils.forward_context import get_forward_context
  
              get_forward_context().context.is_draft = True
@@ -2899,7 +2911,7 @@ index 661cc08..35292cf 100644
                  draft_embeds = self._draft_vision_embeddings(
                      input_ids, self.model.model.embed_tokens, is_multimodal
                  )
-@@ -1008,7 +1122,6 @@ class ATOMQwen4ExpMTP(ATOMQwen4Exp):
+@@ -1008,7 +1127,6 @@ class ATOMQwen4ExpMTP(ATOMQwen4Exp):
              max_generate_batch_size=self.max_generate_batch_size,
              fmha_config=self.fmha_config,
              py_hw_kernel_config=self.hw_kernel_config,
