@@ -39,12 +39,6 @@ public:
     virtual std::shared_ptr<HostPrefetchMatch> takeResidency() = 0;
 };
 
-struct HostMatchOptions {
-    size_t max_load_rows;
-    std::function<std::shared_ptr<HostMatchRead>(const BlockTreeKeys&, size_t local_rows)> lookup;
-    bool allow_preview = false;
-};
-
 struct MatchLoadOptions {
     std::vector<bool> groups;
     size_t max_pages = std::numeric_limits<size_t>::max();
@@ -206,8 +200,6 @@ private:
                                             bool                          require_device_prefix = true) const;
     void      scheduleCapacityCheck();
     friend class HostMatchContext;
-    BlockTreeMatchResult matchThroughHost(const BlockTreeKeys& keys, const std::function<bool(size_t)>& valid_prefix,
-        std::optional<int64_t> request_id, const MatchLoadOptions& load, bool enable_storage_backend);
     template<class Keys>
     size_t insertImpl(const Keys& cache_keys,
                       const std::vector<std::vector<GroupSetResource>>& resources,

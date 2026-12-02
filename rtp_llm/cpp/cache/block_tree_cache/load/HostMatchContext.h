@@ -3,12 +3,13 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/load/BlockTreeLoader.h"
 
 namespace rtp_llm {
-class HostMatchRead;
 // The transport binds the physical copy batches before committing this request.
 class HostMatchContext final: public LoadAsyncContext {
 public:
     ~HostMatchContext() override;
     bool empty() const override { return false; }
+    bool needBackendMatch() const override;
+    bool startBackendMatch() override;
     bool planReady() const override;
     using Submit = std::function<bool()>;
     void bind(Submit submit);
@@ -21,15 +22,16 @@ public:
 
 private:
     friend class BlockTreeLoader;
-    friend class BlockTreeCache;
-    void attach(std::shared_ptr<HostMatchRead> read, bool allow_preview);
+    using Lookup = std::function<std::shared_ptr<HostMatchRead>()>;
     HostMatchContext(std::shared_ptr<LocalMatchAdmission> selection,
                      const std::shared_ptr<LoadContextCoordinator>& coordinator,
-                     uint64_t id, StorageRequest request);
+                     uint64_t id, StorageRequest request, Lookup lookup, bool allow_preview);
     std::shared_ptr<LocalMatchAdmission> selection_;
+    Lookup lookup_;
+    bool starting_{false};
     std::shared_ptr<HostMatchRead> read_;
     std::shared_ptr<HostPrefetchPreview> preview_;
-    bool allow_preview_{false};
+    const bool allow_preview_;
     mutable std::mutex submission_mutex_;
     Submit submit_;
     bool submitted_{false};

@@ -167,10 +167,10 @@ void LoadAsyncContext::setSettlementReadyCallback(SettlementReadyCallback callba
     settlement_ready_callback_ = std::move(callback);
 }
 
-void LoadAsyncContext::startBackendMatch() {
+bool LoadAsyncContext::startBackendMatch() {
     BTC_CHECK(need_backend_match_ && match_callback_ && !backend_started_);
     if (done()) {
-        return;
+        return false;
     }
     backend_started_                     = true;
     std::weak_ptr<LoadAsyncContext> weak = weak_from_this();
@@ -181,6 +181,7 @@ void LoadAsyncContext::startBackendMatch() {
                 context->onBackendMatch(matched_blocks_num, std::move(match_meta), success);
             }
         });
+    return true;
 }
 
 void LoadAsyncContext::startBackendMatchPaused(MatchCallback callback) {

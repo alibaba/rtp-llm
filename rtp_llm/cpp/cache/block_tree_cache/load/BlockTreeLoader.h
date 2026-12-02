@@ -23,12 +23,19 @@ namespace rtp_llm {
 enum class DiskStage { None, Retry, Pending };
 
 class HostMatchContext;
+class HostMatchRead;
 class BlockTreeCache;
 class BlockTransferDispatcher;
 class BlockTreeTaskPool;
 class HostPrefetchMatch;
 class HostPrefetchPreview;
 struct CacheStageContext;
+
+struct HostMatchOptions {
+    size_t max_load_rows;
+    std::function<std::shared_ptr<HostMatchRead>(const BlockTreeKeys&, size_t local_rows)> lookup;
+    bool allow_preview = false;
+};
 
 struct BlockTreeMatchResult {
     ReuseAccounting                                     reuse_accounting;
@@ -107,7 +114,7 @@ public:
     BlockTreeMatchResult matchThroughHostLocked(
         const BlockTreeKeys& keys, const std::function<bool(size_t)>& valid_prefix,
         std::optional<int64_t> request_id, const std::vector<bool>& selected_groups,
-        size_t max_load_pages, size_t max_load_rows, bool allow_remote, size_t& lookup_end);
+        size_t max_load_pages, const HostMatchOptions& host, bool allow_remote);
     std::shared_ptr<LoadAsyncContext> prepareStagedRemoteLoadLocked(
         const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
         std::optional<int64_t> request_id);

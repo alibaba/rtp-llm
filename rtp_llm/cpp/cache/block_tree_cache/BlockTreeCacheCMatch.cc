@@ -241,9 +241,11 @@ void observeHostLoad(const std::shared_ptr<RequestState>& state, btc_cache& cach
 // Identical pending requests subscribe to one native prefetch. Membership
 // only controls scheduler notifications; the storage workflow owns its I/O.
 struct RemoteAttempt {
+    explicit RemoteAttempt(uint64_t request): waiters{request} {}
+
     bool attach(uint64_t request) {
         std::lock_guard lock(mutex);
-        if (finished) {
+        if (finished || waiters.empty()) {
             return false;
         }
         waiters.insert(request);
@@ -485,21 +487,18 @@ std::string prefetchIdentity(const BlockTreeKeys& keys, uint64_t local,
     return value;
 }
 
-bool startPrefetch(btc_cache& cache, MatchAdmission& request, const BlockTreeKeys& path, size_t local_rows) {
+std::shared_ptr<RemoteAttempt> startPrefetch(btc_cache& cache, const BlockTreeKeys& path, size_t local_rows,
+                                             uint64_t request, const MatchLimits& limits, size_t max_pages, bool overlap) {
     const auto& table = cache.requests;
-    const auto& plan = *request.plan;
-    const auto& limits = request.limits;
-    auto identity = prefetchIdentity(path, local_rows, limits, request.max_load_pages);
-    identity.push_back(request.overlap);
-    auto attempt = std::make_shared<RemoteAttempt>();
+    auto identity = prefetchIdentity(path, local_rows, limits, max_pages);
+    identity.push_back(overlap);
+    auto attempt = std::make_shared<RemoteAttempt>(request);
     {
         std::lock_guard lock(table->warm_mutex);
         auto& entry = table->warming[identity];
-        if (auto current = entry.lock(); current && current->attach(plan.request)) {
-            request.remote = std::move(current);
-            return true;
+        if (auto current = entry.lock(); current && current->attach(request)) {
+            return current;
         }
-        attempt->attach(plan.request);
         entry = attempt;
     }
 
@@ -513,25 +512,23 @@ bool startPrefetch(btc_cache& cache, MatchAdmission& request, const BlockTreeKey
             }
         }
     };
-    block_tree_cache_detail::ScopeRollback rollback(retire);
+    block_tree_cache_detail::ScopeRollback rollback([&] { attempt->detach(request); retire(); });
     BlockTreeLoader::RemotePrefetchPreview on_preview;
-    if (request.overlap) {
+    if (overlap) {
         on_preview = [attempt, &cache](auto value) { attempt->reserved(cache, std::move(value)); };
     }
     const bool started = cache.native->prefetchRemote(
-        path, local_rows, limits.boundary, limits.selected, request.max_load_pages,
-        static_cast<int64_t>(plan.request),
+        path, local_rows, limits.boundary, limits.selected, max_pages,
+        static_cast<int64_t>(request),
         [attempt] { return attempt->needed(); },
         [attempt, &cache](bool terminal) { attempt->progress(cache, terminal); },
         [attempt, &cache, retire](bool, std::shared_ptr<HostPrefetchMatch> residency) {
             attempt->progress(cache, true, std::move(residency));
             retire();
         }, std::move(on_preview), cache.storage_timeout);
-    if (started) {
-        request.remote = std::move(attempt);
-        rollback.dismiss();
-    }
-    return started;
+    if (!started) return {};
+    rollback.dismiss();
+    return attempt;
 }
 
 std::vector<btc_plan_page> pageViews(const std::vector<Row>& rows) {
@@ -702,8 +699,7 @@ bool projectNativeMatch(btc_cache& cache, const MatchLimits& limits, btc_plan& o
 
 DiskStage startDiskRestore(btc_cache& cache, MatchAdmission& request, const btc_plan& plan,
                            const std::vector<std::pair<size_t, size_t>>& positions) {
-    auto attempt = std::make_shared<RemoteAttempt>();
-    attempt->attach(plan.request);
+    auto attempt = std::make_shared<RemoteAttempt>(plan.request);
     const auto stage = cache.native->prefetchDisk(
         plan.keys, positions, static_cast<int64_t>(plan.request),
         [attempt, &cache](bool) {
@@ -842,13 +838,15 @@ bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, StagedHostAdmi
 btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
     auto& plan = *admission.plan;
     if (!admission.local) {
-        bool lookup_started = false;
         HostMatchOptions host{admission.max_load_rows, {}, admission.overlap};
         if (admission.allow_remote && cache.remote_to_host) {
-            host.lookup = [&](const BlockTreeKeys& path, size_t local) -> std::shared_ptr<HostMatchRead> {
-                if (!startPrefetch(cache, admission, path, local)) return {};
-                auto read = std::make_shared<PolledHostRead>(std::move(admission.remote), plan.request);
-                lookup_started = true;
+            host.lookup = [&cache, request = plan.request, limits = admission.limits, max_pages = admission.max_load_pages,
+                           overlap = admission.overlap](const BlockTreeKeys& path, size_t local) -> std::shared_ptr<HostMatchRead> {
+                auto attempt = startPrefetch(cache, path, local, request, limits, max_pages, overlap);
+                if (!attempt) return {};
+                block_tree_cache_detail::ScopeRollback detach([&] { attempt->detach(request); });
+                auto read = std::make_shared<PolledHostRead>(attempt, request);
+                detach.dismiss();
                 return read;
             };
         }
@@ -861,7 +859,8 @@ btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
             return snapshotMatch(cache, admission.limits, plan, std::move(matched)) ? BTC_OK : BTC_RETRY;
         }
         plan.native->device_refs = std::move(matched.matched_device_resources);
-        if (lookup_started) return BTC_PENDING;
+        const auto& ctx = matched.async_context;
+        if (ctx->needBackendMatch() && ctx->startBackendMatch()) return BTC_PENDING;
     }
     if (!admission.local->planReady()) return BTC_PENDING;
     plan.native = std::make_shared<RequestState>(cache);
@@ -939,9 +938,13 @@ btc_status advanceStagedAdmission(btc_cache& cache, MatchAdmission& admission, b
     }
     const auto local = plan.recoverable / cache.key_tokens;
     if (admission.allow_remote && admission.max_load_pages && !admission.remote && local < plan.keys.size()
-        && cache.remote_to_host && startPrefetch(cache, admission, plan.keys, local)) {
-        plan.native.reset();
-        return BTC_PENDING;
+        && cache.remote_to_host) {
+        admission.remote = startPrefetch(cache, plan.keys, local, plan.request, limits,
+                                         admission.max_load_pages, admission.overlap);
+        if (admission.remote) {
+            plan.native.reset();
+            return BTC_PENDING;
+        }
     }
     return BTC_OK;
 }

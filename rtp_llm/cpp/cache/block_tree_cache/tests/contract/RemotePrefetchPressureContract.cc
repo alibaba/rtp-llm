@@ -212,6 +212,10 @@ void four_pages_with_one_initial_slot() {
     cache.fillHost();
     const std::initializer_list<std::string_view> keys{"k1", "k2", "k3", "k4"};
     cache.match(1, keys, BTC_PENDING);
+    Fixture::only(cache.poll(), BTC_WORK_REMOTE_QUERY, 4);
+    cache.pollMatch(1, BTC_PENDING);
+    cache.match(1, keys, BTC_PENDING);
+    cache.pollMatch(1, BTC_PENDING);
     cache.match(2, keys, BTC_PENDING);
     cache.replyToQuery(4);
     auto batch = cache.poll();
@@ -520,8 +524,11 @@ void cancelled_read_cannot_notify_a_reused_request_id() {
     cache.replyToQuery(1);
     auto batch = cache.poll();
     const auto old = Fixture::only(batch, BTC_WORK_REMOTE_TO_HOST, 1).id;
-    check(btc_cancel(cache.handle, 7) == BTC_OK, "cancel the first remote Host read");
-    cache.match(7, {"new"}, BTC_PENDING);
+    const btc_bytes same_key[]{bytes("old")};
+    const btc_limits limits{1, nullptr, 0, nullptr, 0, SIZE_MAX, true};
+    btc_plan* replacement = nullptr;
+    check(btc_match_capped(cache.handle, 7, {same_key, 1}, &limits, 1, &replacement) == BTC_PENDING && !replacement,
+          "a changed load budget replaces the old admission even when its effective lookup keys are identical");
     batch = cache.poll();
     const auto query = Fixture::find(batch, BTC_WORK_REMOTE_QUERY).id;
     const auto delivered = btc_batch_get(batch.get());

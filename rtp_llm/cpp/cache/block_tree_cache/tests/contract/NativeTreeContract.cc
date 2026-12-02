@@ -225,27 +225,70 @@ void deferred_match_reports_device_pages_and_closes_its_context() {
     };
     std::weak_ptr<HostMatchRead> waiting;
     unsigned lookups = 0;
+    std::shared_ptr<LoadAsyncContext> context;
     HostMatchOptions host{1, [&](const BlockTreeKeys& query, size_t local) {
         ++lookups;
         check(local == 1 && query.size() == 2 && query.back().bytes() == "cold", "cap extends the ready prefix");
-        cache.visitTreeLocked([](const BlockTree&) {});  // The lookup can reenter the cache.
+        cache.visitTreeLocked([](const BlockTree&) {});
+        check(!context->planReady() && !context->startBackendMatch(), "a reentrant start cannot claim another lookup");
         auto read = std::make_shared<PendingRead>();
         waiting = read;
         return read;
     }};
-    auto result = cache.match(keys, {}, true, 17, false, {{}, SIZE_MAX, false, host});
-    check(lookups == 1 && result.matched_device_blocks == 1 && result.matched_recoverable_blocks == 1,
-          "one lookup and an immediate local boundary");
-    check(result.matched_device_resources.size() == 1
-              && result.matched_device_resources[0].node_blocks.front().second == BlockIdList{slot},
-          "the caller owns the ready device page while storage is pending");
-    group->unreferenceBlocks(result.matched_device_resources.front());
-    auto context = result.async_context;
-    check(context && !context->empty() && !context->planReady() && !context->done() && context->deviceReadyBlocks() == 1,
-          "the LoadAsyncContext distinguishes pending work from a device hit");
+    const auto match = [&](const BlockTreeKeys& path, bool remote, size_t pages) {
+        auto result = cache.match(path, {}, remote, 17, false, {{}, pages, false, host});
+        check(result.matched_device_blocks == 1 && result.matched_recoverable_blocks == 1,
+              "the caller knows the local boundary before starting a lookup");
+        check(result.matched_device_resources.size() == 1
+                  && result.matched_device_resources[0].node_blocks.front().second == BlockIdList{slot},
+              "the caller owns the selected device page");
+        group->unreferenceBlocks(result.matched_device_resources.front());
+        return result.async_context;
+    };
+    check(!match({keys.front()}, true, SIZE_MAX) && !match(keys, false, SIZE_MAX) && !match(keys, true, 0),
+          "ready-only, local-only and zero-page matches return the device hit directly");
+    host.max_load_rows = 0;
+    check(!match(keys, true, SIZE_MAX), "the ready boundary uses the full relative budget");
+    host.max_load_rows = 1;
+    context = match(keys, true, SIZE_MAX);
+    check(context && !context->empty() && context->needBackendMatch() && !context->planReady()
+              && !context->done() && context->deviceReadyBlocks() == 1 && lookups == 0,
+          "the match returns a protected local selection before issuing any remote lookup");
+    check(context->abortPending() && !context->startBackendMatch() && !context->planReady() && lookups == 0,
+          "a match cancelled before start never joins a read");
+    context = match(keys, true, SIZE_MAX);
+    check(context->startBackendMatch() && !waiting.expired() && !context->planReady()
+              && !context->startBackendMatch() && lookups == 1,
+          "one explicit start attaches one reader");
+    check(context->abortPending() && waiting.expired(), "cancelling an active match detaches its reader");
+
+    host.lookup = [](const BlockTreeKeys&, size_t) -> std::shared_ptr<HostMatchRead> { return {}; };
+    context = match(keys, true, SIZE_MAX);
+    check(!context->startBackendMatch() && context->planReady() && !context->needBackendMatch(),
+          "a declined lookup immediately permits a local plan");
+    context->abortPending();
+    host.lookup = [](const BlockTreeKeys&, size_t) -> std::shared_ptr<HostMatchRead> {
+        throw std::runtime_error("lookup failed");
+    };
+    context = match(keys, true, SIZE_MAX);
+    bool threw = false;
+    try {
+        context->startBackendMatch();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw && context->done() && !context->success(), "an exception cancels the selection before unwinding");
+
+    host.lookup = [&](const BlockTreeKeys&, size_t) {
+        cache.shutdownLoads();
+        auto read = std::make_shared<PendingRead>();
+        waiting = read;
+        return read;
+    };
+    context = match(keys, true, SIZE_MAX);
     unsigned terminal = 0;
     context->onDone([&](ErrorInfo error) { check(!error.ok(), "shutdown cancels pending work"); ++terminal; });
-    cache.shutdownLoads();
+    check(!context->startBackendMatch(), "shutdown during lookup rejects the arriving subscription");
     context->waitDone();
     check(context->done() && !context->planReady() && !context->success() && terminal == 1 && !context->abortPending() && waiting.expired(),
           "the request has one terminal result across shutdown and cancellation");

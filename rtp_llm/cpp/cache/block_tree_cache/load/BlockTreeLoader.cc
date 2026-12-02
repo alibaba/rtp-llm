@@ -368,13 +368,37 @@ BlockTreeMatchResult BlockTreeLoader::matchLocked(const BlockTreeKeys& cache_key
 
 HostMatchContext::HostMatchContext(std::shared_ptr<LocalMatchAdmission> selection,
                                    const std::shared_ptr<LoadContextCoordinator>& coordinator,
-                                   uint64_t id, StorageRequest request):
+                                   uint64_t id, StorageRequest request, Lookup lookup, bool allow_preview):
     LoadAsyncContext({}, {}, {}, selection->matchedRows(), selection->readyRows(), selection->matchedRows(),
                      {}, id, coordinator, nullptr, std::move(request)),
-    selection_(std::move(selection)) {}
+    selection_(std::move(selection)), lookup_(std::move(lookup)), allow_preview_(allow_preview) {}
 
 HostMatchContext::~HostMatchContext() {
     abortPending();
+}
+
+bool HostMatchContext::needBackendMatch() const {
+    std::lock_guard lock(submission_mutex_);
+    return bool(lookup_);
+}
+
+bool HostMatchContext::startBackendMatch() {
+    Lookup lookup;
+    {
+        std::lock_guard lock(submission_mutex_);
+        if (!lookup_) return false;
+        lookup.swap(lookup_);
+        starting_ = true;
+    }
+
+    block_tree_cache_detail::ScopeRollback failed([&] { abortPending(); });
+    auto read = lookup();
+    failed.dismiss();
+    std::lock_guard lock(submission_mutex_);
+    starting_ = false;
+    if (submitted_) return false;
+    read_ = std::move(read);
+    return bool(read_);
 }
 
 void HostMatchContext::bind(Submit submit) {
@@ -405,6 +429,7 @@ bool HostMatchContext::abortPending() {
         if (submitted_) return false;
         submitted_ = true;
         submit_ = {};
+        lookup_ = {};
         selection_.reset();
     }
     coordinator().forgetPendingContext(contextId());
@@ -426,7 +451,7 @@ void HostMatchContext::resolved(size_t device_rows, bool reusable) {
 BlockTreeMatchResult BlockTreeLoader::matchThroughHostLocked(
     const BlockTreeKeys& keys, const std::function<bool(size_t)>& valid_prefix,
     std::optional<int64_t> request_id, const std::vector<bool>& selected_groups,
-    size_t max_load_pages, size_t max_load_rows, bool allow_remote, size_t& lookup_end) {
+    size_t max_load_pages, const HostMatchOptions& host, bool allow_remote) {
     auto admission = std::shared_ptr<LocalMatchAdmission>(new LocalMatchAdmission);
     auto& state = *admission->state_;
     state.owner = load_context_coordinator_;
@@ -435,15 +460,20 @@ BlockTreeMatchResult BlockTreeLoader::matchThroughHostLocked(
     state.valid_prefix = valid_prefix;
     state.request_id = request_id;
     state.max_load_pages = max_load_pages;
-    state.max_load_rows = max_load_rows;
+    state.max_load_rows = host.max_load_rows;
     state.pages.resize(tree_->groupSets().size());
     state.local = matchLockedImpl(keys, valid_prefix, false, request_id, false, selected_groups,
-                                  max_load_pages, false, admission.get(), max_load_rows);
+                                  max_load_pages, false, admission.get(), host.max_load_rows);
     const auto ready = admission->readyRows();
     const auto local = admission->matchedRows();
-    const auto end = ready + std::min(keys.size() - ready, max_load_rows);
-    if (allow_remote && max_load_pages && local < end) {
-        lookup_end = end;
+    const auto end = ready + std::min(keys.size() - ready, host.max_load_rows);
+    const bool needs_lookup = allow_remote && host.lookup && max_load_pages && local < end;
+    HostMatchContext::Lookup lookup;
+    if (needs_lookup) {
+        lookup = [admission, start = host.lookup, end, local] {
+            const auto& keys = admission->state_->keys;
+            return end == keys.size() ? start(keys, local) : start(BlockTreeKeys(keys.begin(), keys.begin() + end), local);
+        };
     } else {
         // Selection and handoff happen under the same lock for an immediate result.
         auto result = completeHostAdmissionLocked(*admission, {});
@@ -460,10 +490,11 @@ BlockTreeMatchResult BlockTreeLoader::matchThroughHostLocked(
     const auto id = load_context_coordinator_->reserveContextId();
     if (!id) throw std::runtime_error("Host load coordinator is closed");
     auto context = std::shared_ptr<HostMatchContext>(
-        new HostMatchContext(std::move(admission), load_context_coordinator_, *id, std::move(request)));
+        new HostMatchContext(std::move(admission), load_context_coordinator_, *id, std::move(request),
+                             std::move(lookup), host.allow_preview));
     if (!load_context_coordinator_->registerContext(context)) throw std::runtime_error("Host load coordinator is closed");
     result.async_context = std::move(context);
-    if (lookup_end) {
+    if (needs_lookup) {
         block_tree_cache_detail::ScopeRollback release([&] {
             for (const auto& ref : result.matched_device_resources)
                 tree_->groupSets()[ref.group_set_id]->unreferenceBlocks(ref);

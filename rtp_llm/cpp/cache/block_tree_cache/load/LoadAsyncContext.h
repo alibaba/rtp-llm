@@ -76,14 +76,14 @@ public:
     size_t matchedBlocks(Tier tier, size_t prefix) const;
     size_t deviceReadyBlocks() const;
     bool   hostTransfersSucceeded() const;
-    bool   needBackendMatch() const;
+    virtual bool needBackendMatch() const;
     // True once the storage lookup permits allocation. Device readiness is
     // reported separately by deviceReadyBlocks()/onDone().
     virtual bool planReady() const;
 
     void                       setMatchCallback(MatchCallback callback);
     void                       setSettlementReadyCallback(SettlementReadyCallback callback);
-    void                       startBackendMatch();
+    virtual bool               startBackendMatch();
     void                       setTargetBlocks(size_t desc_index, std::vector<BlockIdxType> target_blocks);
     bool                       createLoadOperations(BlockTree& tree);
     const std::vector<size_t>& newLoadIndices() const {
