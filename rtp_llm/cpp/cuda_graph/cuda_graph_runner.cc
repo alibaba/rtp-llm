@@ -429,6 +429,12 @@ void CudaGraphRunner::prepareInputData(const PyModelInputs& inputs, CudaGraphSta
     }
 }
 
+bool CudaGraphRunner::skipsHostBlockTableMirrorD2H(const CudaGraphState& state) const {
+    const int graph_idx = is_prefill_cuda_graph_mode_ ? state.current_real_graph_seq_len : state.current_real_graph_bs;
+    const auto it       = graph_instances_.find(graph_idx);
+    return it != graph_instances_.end() && it->second.mem_hold_.skip_host_block_table_mirror_d2h_;
+}
+
 void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
                                              CudaGraphState&      state,
                                              bool                 skip_forward_event_sync) {

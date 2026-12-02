@@ -549,12 +549,7 @@ void execPackedCudaBroadcast(const std::vector<torch::Tensor*>& tensors, int roo
         return;
     }
 
-    thread_local torch::Tensor tl_packed_bcast;
-    if (!tl_packed_bcast.defined() || tl_packed_bcast.device() != first_dev || tl_packed_bcast.numel() < total_bytes) {
-        tl_packed_bcast = torch::empty({std::max<int64_t>(total_bytes, 65536)},
-                                       torch::TensorOptions(torch::kUInt8).device(first_dev));
-    }
-    auto  packed      = tl_packed_bcast.narrow(0, 0, total_bytes);
+    auto  packed      = torch::empty({total_bytes}, torch::TensorOptions(torch::kUInt8).device(first_dev));
     auto* packed_base = static_cast<uint8_t*>(packed.data_ptr());
 
     if (tp_rank == root) {

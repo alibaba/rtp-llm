@@ -448,8 +448,9 @@ torch_ext::PyAttentionInputs PyWrappedModel::buildPyAttentionInputs(const GptMod
         // prefix_lengths here is a source tensor (never a deferred H2D copy),
         // so summing it is safe; item() adds one stream sync on this path.
 #if USING_CUDA
-        if (enable_cuda_graph_ && !inputs.warmup && py_attn_inputs.prefix_lengths.defined()
-            && py_attn_inputs.prefix_lengths.numel() > 0 && py_attn_inputs.prefix_lengths.is_cuda()) {
+        if (enable_cuda_graph_ && !inputs.warmup && py_attn_inputs.is_target_verify
+            && py_attn_inputs.prefix_lengths.defined() && py_attn_inputs.prefix_lengths.numel() > 0
+            && py_attn_inputs.prefix_lengths.is_cuda()) {
             py_attn_inputs.context_total_kv_length = py_attn_inputs.total_tokens;
             deferred_context_total_kv_length_      = true;
         } else {
@@ -986,6 +987,24 @@ void PyWrappedModel::prepareAttentionInputs(const GptModelInputs& inputs, bool s
     auto& state           = selectGraphState(attention_inputs_);
     if (moe_forward_allows_graph_ && enable_cuda_graph_ && runner != nullptr
         && runner->canRun(py_model_inputs, state, CudaGraphCheckMode::PREPARE)) {
+        if (deferred_context_total_kv_length_ && !runner->skipsHostBlockTableMirrorD2H(state)) {
+            if (attention_inputs_.prefix_lengths.defined() && attention_inputs_.prefix_lengths.numel() > 0) {
+                const int full_kv =
+                    attention_inputs_.total_tokens
+                    + static_cast<int>(attention_inputs_.prefix_lengths.sum().item<int64_t>());
+                attention_inputs_.context_total_kv_length                = full_kv;
+                py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
+                for (auto& [tag, tagged_inputs] : attention_inputs_by_tag_) {
+                    (void)tag;
+                    tagged_inputs.context_total_kv_length = full_kv;
+                }
+                for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
+                    (void)tag;
+                    tagged_inputs.context_total_kv_length = full_kv;
+                }
+            }
+            deferred_context_total_kv_length_ = false;
+        }
         RTP_LLM_PROFILE_SCOPE("py_model.prepareAttentionInputs(cuda_graph_prepare)");
         runner->prepareAttentionInputs(py_model_inputs, state, skip_forward_event_sync);
     }
@@ -1153,8 +1172,22 @@ GptModelOutputs PyWrappedModel::forward(const GptModelInputs& inputs) {
                 py_model_inputs.attention_inputs.is_prefill,
                 graph_state.current_real_graph_bs);
             py_model_inputs.attention_inputs.is_s_padded = true;
-            deferred_context_total_kv_length_            = false;
-            py_model_outputs                             = graph_runner->forward(py_model_inputs, graph_state);
+            if (deferred_context_total_kv_length_) {
+                if (!graph_runner->skipsHostBlockTableMirrorD2H(graph_state)
+                    && py_model_inputs.attention_inputs.prefix_lengths.defined()
+                    && py_model_inputs.attention_inputs.prefix_lengths.numel() > 0) {
+                    const int full_kv =
+                        py_model_inputs.attention_inputs.total_tokens
+                        + static_cast<int>(py_model_inputs.attention_inputs.prefix_lengths.sum().item<int64_t>());
+                    py_model_inputs.attention_inputs.context_total_kv_length = full_kv;
+                    for (auto& [tag, tagged_inputs] : py_model_inputs.attention_inputs_by_tag) {
+                        (void)tag;
+                        tagged_inputs.context_total_kv_length = full_kv;
+                    }
+                }
+                deferred_context_total_kv_length_ = false;
+            }
+            py_model_outputs = graph_runner->forward(py_model_inputs, graph_state);
             if (is_generation_prefill_runner) {
                 generation_prefill_cuda_graph_status = GenerationPrefillCudaGraphStatus::REPLAYED;
             }
