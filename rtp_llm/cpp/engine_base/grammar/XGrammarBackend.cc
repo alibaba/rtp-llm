@@ -264,9 +264,10 @@ void XGrammarBackend::storeResult(const GrammarKeyCpp& key, const GrammarCompile
     }
 
     CacheEntry pending;
-    pending.compiled      = result.compiled;
-    pending.error_message = std::move(error_message);
-    pending.bytes         = bytes;
+    pending.compiled               = result.compiled;
+    pending.has_token_budget_rules = result.compiled && result.has_token_budget_rules.value_or(false);
+    pending.error_message          = std::move(error_message);
+    pending.bytes                  = bytes;
 
     int64_t dropped  = 0;
     int64_t resident = 0;
@@ -323,7 +324,8 @@ std::optional<GrammarCompileResult> XGrammarBackend::lookupVerdict(const std::st
     touchLocked(it->second);
     GrammarCompileResult cached;
     if (it->second.compiled) {
-        cached.compiled = it->second.compiled;
+        cached.compiled               = it->second.compiled;
+        cached.has_token_budget_rules = it->second.has_token_budget_rules;
     } else {
         cached.status = absl::InvalidArgumentError(it->second.error_message);
     }
@@ -333,7 +335,8 @@ std::optional<GrammarCompileResult> XGrammarBackend::lookupVerdict(const std::st
 GrammarCompileResult XGrammarBackend::invokeCompiler(const GrammarKeyCpp& key) {
     auto wrap = [](xgrammar::CompiledGrammar&& compiled) {
         GrammarCompileResult out;
-        out.compiled = std::make_shared<xgrammar::CompiledGrammar>(std::move(compiled));
+        out.compiled               = std::make_shared<xgrammar::CompiledGrammar>(std::move(compiled));
+        out.has_token_budget_rules = RtpGrammarMatcher::detectTokenBudgetRules(*out.compiled);
         return out;
     };
 
@@ -364,6 +367,8 @@ GrammarCompileResult XGrammarBackend::compileSync(const GrammarKeyCpp& key) {
         result = compile_fn_ ? compile_fn_(key) : invokeCompiler(key);
         if (!result.compiled && result.status.ok()) {
             result.status = absl::UnknownError("grammar compiler returned no result");
+        } else if (result.compiled && !result.has_token_budget_rules.has_value()) {
+            result.has_token_budget_rules = RtpGrammarMatcher::detectTokenBudgetRules(*result.compiled);
         }
     } catch (const std::bad_alloc& e) {
         result.status = absl::ResourceExhaustedError(std::string("grammar compile ran out of memory: ") + e.what());
@@ -575,43 +580,37 @@ GrammarCompileResult XGrammarBackend::compileNow(const GrammarKeyCpp& key) {
     return waitForCompile(handle);
 }
 
-absl::StatusOr<std::shared_ptr<xgrammar::CompiledGrammar>> XGrammarBackend::compile(const GrammarKeyCpp& key) {
-    auto result = compileNow(key);
-    if (result.compiled) {
-        return result.compiled;
-    }
-    return result.status.ok() ? absl::UnknownError("grammar compiler returned no result") : result.status;
-}
-
 absl::StatusOr<std::shared_ptr<RtpGrammarMatcher>> XGrammarBackend::createMatcherFromKey(const GrammarKeyCpp& key) {
-    auto compiled_or = compile(key);
-    if (!compiled_or.ok()) {
-        const std::string error = compiled_or.status().message().empty() ?
-                                      "unknown compile error" :
-                                      std::string(compiled_or.status().message());
-        return absl::Status(compiled_or.status().code(), "Failed to compile " + key.key_type + " grammar: " + error);
-    }
-    return createMatcher(std::move(compiled_or.value()));
+    return createMatcherFromResult(key, compileNow(key));
 }
 
 absl::StatusOr<std::shared_ptr<RtpGrammarMatcher>>
 XGrammarBackend::createMatcherFromHandle(GrammarCompileHandle& handle) {
-    auto result = waitForCompile(handle);
-    if (!result.compiled) {
-        const std::string error =
-            result.status.message().empty() ? "unknown compile error" : std::string(result.status.message());
-        return absl::Status(result.status.code(), "Failed to compile " + handle.key_.key_type + " grammar: " + error);
-    }
-    return createMatcher(std::move(result.compiled));
+    return createMatcherFromResult(handle.key_, waitForCompile(handle));
 }
 
 absl::StatusOr<std::shared_ptr<RtpGrammarMatcher>>
-XGrammarBackend::createMatcher(std::shared_ptr<xgrammar::CompiledGrammar> compiled) {
+XGrammarBackend::createMatcherFromResult(const GrammarKeyCpp& key, GrammarCompileResult result) {
+    if (!result.compiled) {
+        const absl::Status status =
+            result.status.ok() ? absl::UnknownError("grammar compiler returned no result") : result.status;
+        const std::string error = status.message().empty() ? "unknown compile error" : std::string(status.message());
+        return absl::Status(status.code(), "Failed to compile " + key.key_type + " grammar: " + error);
+    }
+    return createMatcher(std::move(result.compiled), result.has_token_budget_rules);
+}
+
+absl::StatusOr<std::shared_ptr<RtpGrammarMatcher>>
+XGrammarBackend::createMatcher(std::shared_ptr<xgrammar::CompiledGrammar> compiled,
+                               std::optional<bool>                        has_token_budget_rules) {
     if (!compiled) {
         return absl::InvalidArgumentError("createMatcher requires a non-null CompiledGrammar");
     }
     try {
-        return std::make_shared<RtpGrammarMatcher>(std::move(compiled), options_.terminate_without_stop_token);
+        return std::make_shared<RtpGrammarMatcher>(std::move(compiled),
+                                                   options_.terminate_without_stop_token,
+                                                   RtpGrammarMatcher::kDefaultMaxRollbackTokens,
+                                                   has_token_budget_rules);
     } catch (const std::exception& e) {
         return absl::InvalidArgumentError(std::string("grammar matcher install failed: ") + e.what());
     } catch (...) {

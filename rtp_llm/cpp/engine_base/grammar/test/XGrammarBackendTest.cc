@@ -800,5 +800,238 @@ TEST(RtpGrammarMatcherTest, RollbackRestoresAcceptedCount) {
     EXPECT_EQ(matcher->numAcceptedTokens(), 0);
 }
 
+TEST(RtpGrammarMatcherTest, HasTokenBudgetRulesDetectsBudgetGrammars) {
+    auto backend = makeBackend();
+    ASSERT_TRUE(backend);
+
+    auto json_matcher = backend->createMatcherFromKey(jsonKey(kSimpleSchema));
+    ASSERT_TRUE(json_matcher.ok()) << json_matcher.status().ToString();
+    EXPECT_FALSE(json_matcher.value()->hasTokenBudgetRules());
+
+    // A string literal containing "max_tokens=" in the rule body must not set
+    // hasTokenBudgetRules().
+    auto non_budget_ebnf = backend->createMatcherFromKey({"ebnf", R"(root ::= "max_tokens=" [a-z]+)"});
+    ASSERT_TRUE(non_budget_ebnf.ok()) << non_budget_ebnf.status().ToString();
+    EXPECT_FALSE(non_budget_ebnf.value()->hasTokenBudgetRules());
+
+    auto budget_ebnf = backend->createMatcherFromKey({"ebnf", "root ::= body \"!\"\nbody[max_tokens=2] ::= [a-z]*"});
+    ASSERT_TRUE(budget_ebnf.ok()) << budget_ebnf.status().ToString();
+    EXPECT_TRUE(budget_ebnf.value()->hasTokenBudgetRules());
+
+    const std::string tag        = R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+                                   R"({"type":"tag","begin":"","content":{"type":"any_text","max_tokens":2},)"
+                                   R"("end":"!"},{"type":"regex","pattern":"a"}]}})";
+    auto              budget_tag = backend->createMatcherFromKey({"structural_tag", tag});
+    ASSERT_TRUE(budget_tag.ok()) << budget_tag.status().ToString();
+    EXPECT_TRUE(budget_tag.value()->hasTokenBudgetRules());
+
+    const std::string any_tokens_tag    = R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+                                          R"({"type":"tag","begin":"","content":{"type":"any_tokens","max_tokens":2},)"
+                                          R"("end":{"type":"token","token":33}},{"type":"regex","pattern":"a"}]}})";
+    auto              budget_any_tokens = backend->createMatcherFromKey({"structural_tag", any_tokens_tag});
+    ASSERT_TRUE(budget_any_tokens.ok()) << budget_any_tokens.status().ToString();
+    EXPECT_TRUE(budget_any_tokens.value()->hasTokenBudgetRules());
+}
+
+TEST(RtpGrammarMatcherTest, CachedTokenBudgetFlagAvoidsReDetectionAndDirectCtorFallsBack) {
+    auto backend = makeBackend();
+    ASSERT_TRUE(backend);
+
+    const GrammarKeyCpp budget_key{"ebnf", "root ::= body \"!\"\nbody[max_tokens=2] ::= [a-z]*"};
+    const GrammarKeyCpp non_budget_key = jsonKey(kSimpleSchema);
+
+    auto budget_compiled = backend->compileNow(budget_key);
+    ASSERT_TRUE(budget_compiled.compiled);
+    ASSERT_TRUE(budget_compiled.has_token_budget_rules.has_value());
+    EXPECT_TRUE(*budget_compiled.has_token_budget_rules);
+
+    auto non_budget_compiled = backend->compileNow(non_budget_key);
+    ASSERT_TRUE(non_budget_compiled.compiled);
+    ASSERT_TRUE(non_budget_compiled.has_token_budget_rules.has_value());
+    EXPECT_FALSE(*non_budget_compiled.has_token_budget_rules);
+
+    // Cache-hit matcher creation via both createMatcherFromKey and prefetch/handle
+    // must preserve the cached flag without recompiling.
+    auto cached_key_matcher = backend->createMatcherFromKey(budget_key);
+    ASSERT_TRUE(cached_key_matcher.ok()) << cached_key_matcher.status().ToString();
+    EXPECT_TRUE(cached_key_matcher.value()->hasTokenBudgetRules());
+
+    auto handle                = backend->prefetch(budget_key);
+    auto cached_handle_matcher = backend->createMatcherFromHandle(handle);
+    ASSERT_TRUE(cached_handle_matcher.ok()) << cached_handle_matcher.status().ToString();
+    EXPECT_TRUE(cached_handle_matcher.value()->hasTokenBudgetRules());
+    EXPECT_EQ(backend->stats().compile_total, 2);
+    EXPECT_GE(backend->stats().cache_hit, 2);
+
+    // Direct construction without the cached flag falls back to grammar inspection.
+    RtpGrammarMatcher direct_budget(budget_compiled.compiled);
+    EXPECT_TRUE(direct_budget.hasTokenBudgetRules());
+    RtpGrammarMatcher direct_non_budget(non_budget_compiled.compiled);
+    EXPECT_FALSE(direct_non_budget.hasTokenBudgetRules());
+
+    // Direct construction with an explicit cached flag honors it without re-detecting.
+    RtpGrammarMatcher explicit_flag(
+        budget_compiled.compiled, false, RtpGrammarMatcher::kDefaultMaxRollbackTokens, false);
+    EXPECT_FALSE(explicit_flag.hasTokenBudgetRules());
+
+    // End-to-end: XGrammarBackend stores has_token_budget_rules in its verdict cache
+    // and passes it to RtpGrammarMatcher on both miss and cache-hit paths.
+    std::atomic<int> compile_calls{0};
+    auto             injected_backend = makeBackend();
+    injected_backend->setCompileFnForTest([&](const GrammarKeyCpp&) {
+        compile_calls.fetch_add(1, std::memory_order_relaxed);
+        GrammarCompileResult res;
+        res.compiled               = budget_compiled.compiled;
+        res.has_token_budget_rules = false;
+        return res;
+    });
+
+    auto miss_matcher = injected_backend->createMatcherFromKey(budget_key);
+    ASSERT_TRUE(miss_matcher.ok()) << miss_matcher.status().ToString();
+    EXPECT_FALSE(miss_matcher.value()->hasTokenBudgetRules());
+
+    auto hit_matcher = injected_backend->createMatcherFromKey(budget_key);
+    ASSERT_TRUE(hit_matcher.ok()) << hit_matcher.status().ToString();
+    EXPECT_FALSE(hit_matcher.value()->hasTokenBudgetRules());
+    EXPECT_EQ(compile_calls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(injected_backend->stats().cache_hit, 1);
+}
+
+// ---- Token budget + rollback regressions -------------------------------
+
+std::vector<int32_t> fillMatcherBitmask(RtpGrammarMatcher& matcher, int32_t vocab_size) {
+    const int32_t        words = (vocab_size + 31) / 32;
+    std::vector<int32_t> bitmask(static_cast<size_t>(words), -1);
+    int64_t              shape[2] = {1, static_cast<int64_t>(words)};
+    DLTensor             dl{};
+    dl.data        = bitmask.data();
+    dl.device      = DLDevice{kDLCPU, 0};
+    dl.ndim        = 2;
+    dl.dtype       = DLDataType{kDLInt, 32, 1};
+    dl.shape       = shape;
+    dl.strides     = nullptr;
+    dl.byte_offset = 0;
+    auto filled    = matcher.fillBitmask(&dl, 0);
+    EXPECT_TRUE(filled.ok()) << filled.status().ToString();
+    return bitmask;
+}
+
+TEST(RtpGrammarMatcherTest, RollbackThenDirectAcceptStillEnforcesEbnfTokenBudget) {
+    auto backend = makeBackend();
+    ASSERT_TRUE(backend);
+
+    auto matcher_or = backend->createMatcherFromKey({"ebnf", "root ::= body \"!\"\nbody[max_tokens=2] ::= [a-z]*"});
+    ASSERT_TRUE(matcher_or.ok()) << matcher_or.status().ToString();
+    auto matcher = matcher_or.value();
+    ASSERT_TRUE(matcher->hasTokenBudgetRules());
+
+    // Advance up to the token budget, then simulate speculative verify + rollback.
+    for (int tok : {'a', 'b'}) {
+        (void)fillMatcherBitmask(*matcher, 128);
+        auto accepted = matcher->acceptToken(tok);
+        ASSERT_TRUE(accepted.ok() && accepted.value());
+    }
+    (void)fillMatcherBitmask(*matcher, 128);
+    auto spec_end = matcher->acceptToken('!');
+    ASSERT_TRUE(spec_end.ok() && spec_end.value());
+    ASSERT_FALSE(matcher->rollback(1).hasError());
+    EXPECT_EQ(matcher->budgetBitmaskRefreshCountForTest(), 0);
+    EXPECT_EQ(matcher->scratchBitmaskCapacityForTest(), 0u);
+
+    // Direct acceptToken() without an intervening fillBitmask() must still
+    // enforce the expired budget (reject 'c', allow '!' end delimiter).
+    auto past_budget = matcher->acceptToken('c');
+    ASSERT_TRUE(past_budget.ok()) << past_budget.status().ToString();
+    EXPECT_FALSE(past_budget.value());
+    EXPECT_EQ(matcher->budgetBitmaskRefreshCountForTest(), 1);
+    const size_t scratch_capacity = matcher->scratchBitmaskCapacityForTest();
+    EXPECT_GT(scratch_capacity, 0u);
+
+    auto valid_end = matcher->acceptToken('!');
+    ASSERT_TRUE(valid_end.ok()) << valid_end.status().ToString();
+    EXPECT_TRUE(valid_end.value());
+    EXPECT_EQ(matcher->budgetBitmaskRefreshCountForTest(), 2);
+    EXPECT_EQ(matcher->scratchBitmaskCapacityForTest(), scratch_capacity);
+}
+
+TEST(RtpGrammarMatcherTest, NonBudgetRollbackDoesNotRefreshOrAllocateScratchBitmask) {
+    auto backend = makeBackend();
+    ASSERT_TRUE(backend);
+
+    // Regex non-budget grammar: rollback + direct acceptToken must not refresh or allocate scratch storage.
+    {
+        auto matcher_or = backend->createMatcherFromKey({"regex", "[a-z]+"});
+        ASSERT_TRUE(matcher_or.ok()) << matcher_or.status().ToString();
+        auto matcher = matcher_or.value();
+        ASSERT_FALSE(matcher->hasTokenBudgetRules());
+        EXPECT_EQ(matcher->budgetBitmaskRefreshCountForTest(), 0);
+        EXPECT_EQ(matcher->scratchBitmaskCapacityForTest(), 0u);
+
+        (void)fillMatcherBitmask(*matcher, 128);
+        auto accepted_a = matcher->acceptToken('a');
+        ASSERT_TRUE(accepted_a.ok() && accepted_a.value());
+        (void)fillMatcherBitmask(*matcher, 128);
+        auto accepted_b = matcher->acceptToken('b');
+        ASSERT_TRUE(accepted_b.ok() && accepted_b.value());
+        ASSERT_FALSE(matcher->rollback(1).hasError());
+
+        auto accepted_c = matcher->acceptToken('c');
+        ASSERT_TRUE(accepted_c.ok() && accepted_c.value());
+        auto accepted_d = matcher->acceptToken('d');
+        ASSERT_TRUE(accepted_d.ok() && accepted_d.value());
+        EXPECT_EQ(matcher->numAcceptedTokens(), 3);
+
+        ASSERT_FALSE(matcher->rollback(3).hasError());
+        auto accepted_z = matcher->acceptToken('z');
+        ASSERT_TRUE(accepted_z.ok() && accepted_z.value());
+        EXPECT_EQ(matcher->numAcceptedTokens(), 1);
+
+        EXPECT_EQ(matcher->budgetBitmaskRefreshCountForTest(), 0);
+        EXPECT_EQ(matcher->scratchBitmaskCapacityForTest(), 0u);
+    }
+
+    // Non-budget EBNF containing a "max_tokens=" string literal must also take the zero-allocation path.
+    {
+        auto matcher_or = backend->createMatcherFromKey({"ebnf", R"(root ::= "max_tokens=" [a-z]+)"});
+        ASSERT_TRUE(matcher_or.ok()) << matcher_or.status().ToString();
+        auto matcher = matcher_or.value();
+        ASSERT_FALSE(matcher->hasTokenBudgetRules());
+
+        (void)fillMatcherBitmask(*matcher, 128);
+        auto initial_m = matcher->acceptToken('m');
+        ASSERT_TRUE(initial_m.ok() && initial_m.value());
+        ASSERT_FALSE(matcher->rollback(1).hasError());
+        auto accepted_m = matcher->acceptToken('m');
+        ASSERT_TRUE(accepted_m.ok() && accepted_m.value());
+        auto accepted_a = matcher->acceptToken('a');
+        ASSERT_TRUE(accepted_a.ok() && accepted_a.value());
+
+        EXPECT_EQ(matcher->budgetBitmaskRefreshCountForTest(), 0);
+        EXPECT_EQ(matcher->scratchBitmaskCapacityForTest(), 0u);
+    }
+}
+
+TEST(RtpGrammarMatcherTest, DirectAcceptAfterTerminationOnBudgetGrammarDoesNotCrash) {
+    auto backend = makeBackend(/*terminate_without_stop_token=*/false);
+    ASSERT_TRUE(backend);
+
+    auto matcher_or = backend->createMatcherFromKey({"ebnf", "root ::= body \"!\"\nbody[max_tokens=1] ::= [a-z]*"});
+    ASSERT_TRUE(matcher_or.ok()) << matcher_or.status().ToString();
+    auto matcher = matcher_or.value();
+
+    for (const int32_t tok : {int32_t{'a'}, int32_t{'!'}, int32_t{0}}) {
+        auto accepted = matcher->acceptToken(tok);
+        ASSERT_TRUE(accepted.ok() && accepted.value()) << "failed at tok=" << tok;
+    }
+    auto terminated = matcher->isTerminated();
+    ASSERT_TRUE(terminated.ok() && terminated.value());
+
+    const int64_t refreshes_at_termination = matcher->budgetBitmaskRefreshCountForTest();
+    auto          after_stop               = matcher->acceptToken('b');
+    ASSERT_TRUE(after_stop.ok()) << after_stop.status().ToString();
+    EXPECT_FALSE(after_stop.value());
+    EXPECT_EQ(matcher->budgetBitmaskRefreshCountForTest(), refreshes_at_termination);
+}
+
 }  // namespace
 }  // namespace rtp_llm

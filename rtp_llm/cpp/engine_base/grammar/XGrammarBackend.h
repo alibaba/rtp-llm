@@ -49,6 +49,7 @@ struct GrammarKeyCpp {
 struct GrammarCompileResult {
     std::shared_ptr<xgrammar::CompiledGrammar> compiled;
     absl::Status                               status = absl::OkStatus();
+    std::optional<bool>                        has_token_budget_rules;
 };
 
 class GrammarCompileHandle {
@@ -135,6 +136,7 @@ private:
 
     struct CacheEntry {
         std::shared_ptr<xgrammar::CompiledGrammar> compiled;
+        bool                                       has_token_budget_rules = false;
         std::string                                error_message;
         int64_t                                    bytes = 0;
         std::list<std::string>::iterator           lru_it;
@@ -163,15 +165,16 @@ private:
 
     static Options optionsFromConfig(const GrammarConfig& cfg);
 
-    absl::StatusOr<std::shared_ptr<xgrammar::CompiledGrammar>> compile(const GrammarKeyCpp& key);
-    GrammarCompileResult                                       invokeCompiler(const GrammarKeyCpp& key);
-    GrammarCompileResult                                       compileSync(const GrammarKeyCpp& key);
+    GrammarCompileResult invokeCompiler(const GrammarKeyCpp& key);
+    GrammarCompileResult compileSync(const GrammarKeyCpp& key);
     GrammarCompileResult runCompileTask(const GrammarKeyCpp& key, const std::string& id);
     GrammarCompileHandle acquireCompile(const GrammarKeyCpp& key, bool is_prefetch);
     GrammarCompileResult waitForCompile(GrammarCompileHandle& handle);
 
+    absl::StatusOr<std::shared_ptr<RtpGrammarMatcher>> createMatcherFromResult(const GrammarKeyCpp& key,
+                                                                               GrammarCompileResult result);
     absl::StatusOr<std::shared_ptr<RtpGrammarMatcher>>
-    createMatcher(std::shared_ptr<xgrammar::CompiledGrammar> compiled);
+    createMatcher(std::shared_ptr<xgrammar::CompiledGrammar> compiled, std::optional<bool> has_token_budget_rules);
 
     std::optional<GrammarCompileResult> lookupVerdict(const std::string& id) const;
     void                                storeResult(const GrammarKeyCpp& key, const GrammarCompileResult& result);

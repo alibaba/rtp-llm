@@ -809,4 +809,218 @@ TEST(GrammarLogitsProcessorTest, StructuralTagReasoningBudgetForcesTokenEndAndFi
     EXPECT_EQ(proc.matcher->numAcceptedTokens(), 0);
 }
 
+namespace {
+
+// Minimal vocab where a dedicated closing token (id 3 = `</end>`) coexists
+// with BPE byte fragments (`<`, `/`, `</`, `end`, `>`, `</end`) that must be
+// masked once `max_tokens` expires.
+constexpr int kBudgetEos        = 0;
+constexpr int kBudgetEnd        = 3;
+constexpr int kBudgetBodyStart  = 4;
+constexpr int kBudgetLt         = 14;
+constexpr int kBudgetSlash      = 15;
+constexpr int kBudgetLtSlash    = 16;
+constexpr int kBudgetPartialEnd = 20;
+constexpr int kBudgetLBrace     = 23;
+constexpr int kBudgetRBrace     = 24;
+constexpr int kBudgetJsonField  = 25;
+constexpr int kBudgetVocabSize  = 26;
+
+xgrammar::TokenizerInfo makeBudgetTokenizerInfo() {
+    std::vector<std::string> vocab = {
+        "<eos>",    // 0 (stop)
+        "<term>",   // 1
+        "<open>",   // 2
+        "</end>",   // 3
+        "We",       // 4
+        " need",    // 5
+        " answer",  // 6
+        " in",      // 7
+        " detail",  // 8
+        ".",        // 9
+        " User",    // 10
+        " asks",    // 11
+        " about",   // 12
+        " items",   // 13
+        "<",        // 14
+        "/",        // 15
+        "</",       // 16
+        "end",      // 17
+        ">",        // 18
+        "end>",     // 19
+        "</end",    // 20
+        "\n",       // 21
+        "\n\n",     // 22
+        "{",        // 23
+        "}",        // 24
+        "\"a\":1",  // 25
+    };
+    return xgrammar::TokenizerInfo(vocab,
+                                   xgrammar::VocabType::RAW,
+                                   static_cast<int>(vocab.size()),
+                                   /*stop_token_ids=*/std::vector<int32_t>{kBudgetEos});
+}
+
+std::shared_ptr<XGrammarBackend> makeBudgetBackend(bool terminate_without_stop_token = false) {
+    return XGrammarBackend::create(makeBudgetTokenizerInfo().SerializeJSON(),
+                                   grammarConfig(terminate_without_stop_token));
+}
+
+std::string makeAnyTokensBudgetStructuralTag(int budget, const std::string& final_node_json) {
+    return R"({"type":"structural_tag","format":{"type":"sequence","elements":[)"
+           R"({"type":"tag","begin":"","content":{"type":"any_tokens","max_tokens":)"
+           + std::to_string(budget) + R"(},"end":{"type":"token","token":)" + std::to_string(kBudgetEnd) + R"(}},)"
+           + final_node_json + R"(]}})";
+}
+
+}  // namespace
+
+// Speculative verification calls fillBitmask + provisional acceptToken + rollback,
+// clearing XGrammar's internal pending-budget flag. Subsequent committed updates
+// crossing max_tokens must continue enforcing the budget via RtpGrammarMatcher.
+TEST(GrammarLogitsProcessorTest, SpeculativeRollbackThenMultiTokenCommitEnforcesTokenBudget) {
+    const std::vector<std::pair<std::string, bool>> cases = {
+        {R"({"type":"json_schema","json_schema":{"type":"object"}})", true},
+        {R"({"type":"any_text"})", false},
+    };
+
+    for (const auto& [final_node_json, is_json] : cases) {
+        SCOPED_TRACE(final_node_json);
+        auto backend = makeBudgetBackend(/*terminate_without_stop_token=*/is_json);
+        ASSERT_TRUE(backend);
+        auto proc = makeProcessorFromKey(
+            backend, {"structural_tag", makeAnyTokensBudgetStructuralTag(/*budget=*/10, final_node_json)});
+        ASSERT_TRUE(proc.proc);
+
+        const int    propose_step = 2;
+        const size_t words        = SpecLogitsProcessorRequest::bitmaskWordCount(kBudgetVocabSize);
+
+        auto run_spec = [&](const std::vector<int32_t>& draft, std::vector<int32_t>& bm) -> int {
+            bm.assign(static_cast<size_t>(propose_step + 1) * words, 0);
+            SpecLogitsProcessorRequest req;
+            req.draft_tokens       = draft.data();
+            req.propose_step       = propose_step;
+            req.bitmask_cpu_out    = bm.data();
+            req.bitmask_size_int32 = words;
+            req.vocab_size         = kBudgetVocabSize;
+            return expectCapOk(proc->prepareSpeculative(req));
+        };
+
+        std::vector<int32_t> bm;
+        EXPECT_EQ(run_spec({4, 5}, bm), 2);
+        ASSERT_FALSE(proc->updateStatus(torch::tensor({4, 5, 6, 7}, torch::kInt32).reshape({1, 4}), 4).has_value());
+
+        EXPECT_EQ(run_spec({8, 9}, bm), 2);
+        ASSERT_FALSE(proc->updateStatus(torch::tensor({8, 9, 10, 11}, torch::kInt32).reshape({1, 4}), 4).has_value());
+
+        EXPECT_EQ(run_spec({12, 13}, bm), 2);
+        EXPECT_TRUE(rowAllows(bm, words, 2, kBudgetEnd));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetLt));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetSlash));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetLtSlash));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetPartialEnd));
+        EXPECT_FALSE(rowAllows(bm, words, 2, kBudgetBodyStart));
+
+        ASSERT_FALSE(
+            proc->updateStatus(torch::tensor({12, 13, kBudgetEnd}, torch::kInt32).reshape({1, 3}), 3).has_value());
+
+        if (is_json) {
+            EXPECT_EQ(run_spec({kBudgetLBrace, kBudgetJsonField}, bm), 2);
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetLBrace));
+            EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetEnd));
+            EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetBodyStart));
+            ASSERT_FALSE(
+                proc->updateStatus(
+                        torch::tensor({kBudgetLBrace, kBudgetJsonField, kBudgetRBrace}, torch::kInt32).reshape({1, 3}),
+                        3)
+                    .has_value());
+            EXPECT_TRUE(matcherTerminated(*proc.matcher));
+        } else {
+            EXPECT_EQ(run_spec({kBudgetBodyStart, kBudgetBodyStart + 1}, bm), 2);
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetBodyStart));
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetBodyStart + 1));
+            EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetEos));
+        }
+    }
+}
+
+TEST(GrammarLogitsProcessorTest, SpeculativeRollbackThenSingleTokenCommitAtExactBudgetBoundary) {
+    auto backend = makeBudgetBackend(/*terminate_without_stop_token=*/true);
+    ASSERT_TRUE(backend);
+    auto proc = makeProcessorFromKey(
+        backend,
+        {"structural_tag",
+         makeAnyTokensBudgetStructuralTag(/*budget=*/2, R"({"type":"json_schema","json_schema":{"type":"object"}})")});
+    ASSERT_TRUE(proc.proc);
+
+    ASSERT_FALSE(proc->updateStatus(torch::tensor({4, 5}, torch::kInt32).reshape({1, 2}), 2).has_value());
+
+    const int            propose_step = 2;
+    const size_t         words        = SpecLogitsProcessorRequest::bitmaskWordCount(kBudgetVocabSize);
+    std::vector<int32_t> bm(static_cast<size_t>(propose_step + 1) * words, 0);
+    std::vector<int32_t> draft{kBudgetEnd, kBudgetLBrace};
+
+    SpecLogitsProcessorRequest req;
+    req.draft_tokens       = draft.data();
+    req.propose_step       = propose_step;
+    req.bitmask_cpu_out    = bm.data();
+    req.bitmask_size_int32 = words;
+    req.vocab_size         = kBudgetVocabSize;
+
+    EXPECT_EQ(expectCapOk(proc->prepareSpeculative(req)), 2);
+    EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetEnd));
+    EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetBodyStart));
+    EXPECT_TRUE(rowAllows(bm, words, 1, kBudgetLBrace));
+    EXPECT_FALSE(rowAllows(bm, words, 1, kBudgetEnd));
+
+    ASSERT_FALSE(proc->updateStatus(torch::tensor({kBudgetEnd}, torch::kInt32).reshape({1, 1}), 1).has_value());
+
+    auto logits = torch::zeros({1, kBudgetVocabSize}, torch::kFloat32);
+    ASSERT_FALSE(proc->process(makeSamplerInputs(logits), 0, 1).has_value());
+    auto values = logitsVec(logits);
+    expectTokenAllowed(values, kBudgetLBrace);
+    expectTokenMasked(values, kBudgetEnd);
+    expectTokenMasked(values, kBudgetBodyStart);
+}
+
+TEST(GrammarLogitsProcessorTest, ZeroBudgetAndCommitRollbackPreserveBudgetEnforcement) {
+    auto backend = makeBudgetBackend(/*terminate_without_stop_token=*/true);
+    ASSERT_TRUE(backend);
+    auto proc = makeProcessorFromKey(
+        backend,
+        {"structural_tag",
+         makeAnyTokensBudgetStructuralTag(/*budget=*/0, R"({"type":"json_schema","json_schema":{"type":"object"}})")});
+    ASSERT_TRUE(proc.proc);
+
+    const int            propose_step = 2;
+    const size_t         words        = SpecLogitsProcessorRequest::bitmaskWordCount(kBudgetVocabSize);
+    std::vector<int32_t> bm(static_cast<size_t>(propose_step + 1) * words, 0);
+    std::vector<int32_t> draft{kBudgetEnd, kBudgetLBrace};
+
+    SpecLogitsProcessorRequest req;
+    req.draft_tokens       = draft.data();
+    req.propose_step       = propose_step;
+    req.bitmask_cpu_out    = bm.data();
+    req.bitmask_size_int32 = words;
+    req.vocab_size         = kBudgetVocabSize;
+
+    EXPECT_EQ(expectCapOk(proc->prepareSpeculative(req)), 2);
+    EXPECT_TRUE(rowAllows(bm, words, 0, kBudgetEnd));
+    EXPECT_FALSE(rowAllows(bm, words, 0, kBudgetBodyStart));
+
+    auto err = proc->updateStatus(torch::tensor({kBudgetEnd, kBudgetBodyStart}, torch::kInt32).reshape({1, 2}), 2);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_EQ(err->code(), ErrorCode::GRAMMAR_PARSER_REJECTED_TOKEN);
+    EXPECT_EQ(proc->committedOutputLen().value(), 0);
+
+    ASSERT_FALSE(
+        proc->updateStatus(torch::tensor({kBudgetEnd, kBudgetLBrace}, torch::kInt32).reshape({1, 2}), 2).has_value());
+    auto logits = torch::zeros({1, kBudgetVocabSize}, torch::kFloat32);
+    ASSERT_FALSE(proc->process(makeSamplerInputs(logits), 0, 1).has_value());
+    auto values = logitsVec(logits);
+    expectTokenAllowed(values, kBudgetRBrace);
+    expectTokenAllowed(values, kBudgetJsonField);
+    expectTokenMasked(values, kBudgetEnd);
+}
+
 }  // namespace rtp_llm
