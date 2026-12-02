@@ -234,7 +234,7 @@ Python key 使用 NaviSchedCacheKey，设置 tenant_id、namespace_name、key �
 
 GIG 视图为空时，客户端通过现有 VIP SDK 查询注册中心状态，只向 SPI 错误附加白名单内的整数：registry_ok、registry_error、registry_nodes、registry_valid、gig_nodes。若注册中心查询失败，还会读取 SDK 已有日志 vipclient-logs/vip-client 的最后 64 KiB，按当前进程 PID 和配置的 jmenv 精确匹配，将最近一条 bootstrap curl 错误码作为 registry_log_curl_error 附加。日志目录遵循 SDK 的 VIPCLIENT_SET_LOG_PATH，未设置时使用当前目录。
 
-日志字段是历史辅助证据，不代替本次 SDK 状态；日志尚未刷新、文件不存在或没有匹配记录时不输出该字段。诊断不建立新连接、不启动线程、不返回原始日志、URL 或凭据。test/test_discovery.py 验证读取上限、进程和环境隔离、无效记录和敏感信息屏蔽；SPI 测试还验证只传递整数白名单。
+日志字段是历史辅助证据，不代替本次 SDK 状态；日志尚未刷新、文件不存在或没有匹配记录时不输出该字段。读取本地日志最多扫描 64 KiB。额外的注册中心状态来自 SDK 的一次查询，查询时限为 1000 毫秒。test/test_discovery.py 验证读取上限、进程和环境隔离、无效记录和敏感信息屏蔽；SPI 测试还验证只传递整数白名单。
 
 独立部署排查入口为 test/diagnose_discovery.py，使用已安装插件和系统 curl，对 SDK 日志中的引导 URL 分别做 1 秒、5 秒 HTTP 检查。GET_TEMP_DATA_PATH 指定独立工作目录，SDK 元数据和临时响应写入该目录。报告只输出状态码、地址、计数和摘要；URL 经 stdin 传给 curl，不输出 URL、响应正文或原始 SDK 日志。该入口和配套脱敏测试都不进入生产 wheel；诊断任务完成不等于 SPI 预检或 H3 抢占恢复通过。
 
@@ -242,7 +242,9 @@ HTTP 对照还包括去除 labels、固定同一引导 IP 的“原始／编码�
 
 ## 云上 SPI 串通验证（2026-12-02）
 
-Omega 实际环境中，默认 `/vipserver/serverlist` 返回 HTTP 400 / `no hosts for vipserver`；原始和编码后的 labels 请求均失败。现有 AI Infra 引导路径 `/vipserver/serverlist-ai-infra-zb?nofix=1` 返回 HTTP 200。缓存客户端镜像通过 SDK 公开环境变量 `VIPCLIENT_SET_SERVERLIST_PATH` 选择该路径；保留 `jmenv.tbsite.net`，不固定数据节点地址。存储部署保留原 VIP 发布，同时向 AI Infra 环境发布同一个缓存域。实例 6244345 / job 6244358 的实际 SDK 和 GIG 均发现三台节点。
+当前十节点集群由 Whale/Carbon 向原有 VIP 环境发布一次。H3 镜像通过 SDK 的 `VIPCLIENT_SET_SERVERLIST_PATH=/vipserver/serverlist-sh?nofix=1` 选择可访问同一注册数据的引导入口。客户端从 GIG 获取数据节点和端口。默认引导入口在部分 H3 worker 上返回过 HTTP 400 和空地址列表，单纯延长请求时限无法修复这种响应。
+
+早期三节点环境使用 AI Infra 引导并同时向对应环境发布，实例 6244345 / job 6244358 从 SDK 和 GIG 均看到了三台节点。本次十节点试验中，额外发布的十个地址全部未通过该环境的 TCP 检查，已撤回额外发布。现网验收核对注册中心有效节点数、GIG 快照节点数、跨客户端读写和冷客户端删除。
 
 H3 适配提交 `9623c73077c49bf8fe58489b4d4b6a008d76d78b` 只更新缓存 worker 基础镜像引用，业务侧仍只使用 checkpoint SPI。Omega 运行镜像 `h3_navicache_cloud_sdk_20261202` 的实例 6244574 / job 6244585 已成功完成字节和张量 SPI 预检：跨客户端读取并校验 25,600 字节、两个张量，再验证删除。独立 CPU 探测实例 6244547 / job 6244560 还通过三个节点的原生元数据请求、两次 append、跨客户端精确读取 50,176 字节和删除。后者显式使用测试地址，不能代替前者的真实服务发现验证；上述结果均不能代替真实 H3 推理被杀后的恢复验收。
 
@@ -254,6 +256,10 @@ H3 适配提交 `9623c73077c49bf8fe58489b4d4b6a008d76d78b` 只更新缓存 worke
 ## 客户端首次发现节点与查询时限
 
 缓存操作先从 GIG 快照取服务节点。目标服务暂无可用节点时，调用线程通过 GIG 的快照变更通知等待，直到出现带有效 gRPC 端口的节点，或达到 `NAVI_SCHED_CACHE_DISCOVERY_TIMEOUT_MS`。默认 15000 毫秒，设为 0 可立即返回发现错误。已有节点的快照直接使用。等待结束后仍无节点会上报发现错误，调用方可以据此与正常缓存未命中区分。注册和移除临时监听器仅发生在空快照路径。
+
+`NAVI_SCHED_CACHE_TIMEOUT_MS` 默认 5000 毫秒。单次读取在获取非空快照后开始计 RPC 预算，向所有节点查询元数据最多使用总预算的三分之一。数据阶段每块先读一个副本，失败时使用本次预算剩余时间换副本。客户端等待、哈希校验和 H3 SPI 的多次访问共同决定上层观察到的墙钟耗时。冷客户端整键删除要求所有当前节点完成元数据查询与删除，两步共享一次 RPC 预算。临时不可达会返回可重试的清理失败。
+
+本次十节点同机房基准使用默认时限，50,000 个独立的 256 KiB value 均通过二次增量写、独立读取逐字节对比及删除后未命中检查。32 并发时读取 P99 为 74.35 毫秒。64 MiB 单次顺序读取为 450 毫秒。该基准覆盖缓存数据面，跨机房的 H3 完整恢复耗时需按实际视频单独观测。
 
 `NAVI_SCHED_CACHE_TIMEOUT_MS` 默认 5000 毫秒，从取得节点后计算。读操作中的元数据查询最多占三分之一，后续分块读取和副本重试共享剩余时间。完整 Python 调用还包含发现、数据校验、重组等耗时。冷 append 查找已有前缀与后续写入各有时限。冷 delete 在同一时限内完成全节点元数据查询和 generation 删除确认。GIG 的订阅查询和 VIP SDK 的 HTTP 引导各自使用独立时限。
 
