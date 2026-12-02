@@ -84,6 +84,7 @@ public:
         json.Jsonize("cost_time", cost_time_ms, cost_time_ms);
         json.Jsonize("iter_count", iter_count, iter_count);
         json.Jsonize("input_len", input_len, input_len);
+        json.Jsonize("prefill_batch_context_tokens", prefill_batch_context_tokens, prefill_batch_context_tokens);
         json.Jsonize("prefix_len", prefix_len, prefix_len);
         json.Jsonize("reuse_len", reuse_len, reuse_len);
         json.Jsonize("output_len", output_len, output_len);

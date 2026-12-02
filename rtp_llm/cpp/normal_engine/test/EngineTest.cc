@@ -151,6 +151,7 @@ TEST_F(NormalEngineTest, PrefillBatchSnapshotPrecedesSingleTokenOutput) {
             streams.push_back(engine->enqueue(input));
         }
         constexpr int64_t expected_id = 1;
+        const int64_t     context_tokens = install_formula ? 2 + 3 + 2 * 4 : 2 + 3 + 4;
         ASSERT_TRUE(engine->step().ok());
         std::optional<double> actual;
         for (const auto& stream : streams) {
@@ -168,6 +169,8 @@ TEST_F(NormalEngineTest, PrefillBatchSnapshotPrecedesSingleTokenOutput) {
             EXPECT_EQ(batch->hit_tokens, 0);
             EXPECT_EQ(batch->computeTokens(), 9);
             for (const auto& row : frame.value().generate_outputs) {
+                EXPECT_EQ(row.aux_info.prefill_batch_context_tokens,
+                          stream->generateConfig()->aux_info ? context_tokens : 0);
                 ASSERT_TRUE(row.aux_info.prefill_batch);
                 EXPECT_EQ(row.aux_info.prefill_batch->batch_id, expected_id);
                 EXPECT_EQ(row.aux_info.prefill_batch->actual_ms, batch->actual_ms);
@@ -187,6 +190,7 @@ TEST_F(NormalEngineTest, PrefillBatchSnapshotPrecedesSingleTokenOutput) {
                 ASSERT_TRUE(final_frame.ok());
                 const auto& final_output = final_frame.value().generate_outputs.at(0);
                 EXPECT_TRUE(final_output.finished);
+                EXPECT_EQ(final_output.aux_info.prefill_batch_context_tokens, context_tokens);
                 EXPECT_FALSE(final_output.aux_info.prefill_batch);
             }
         }
@@ -1473,6 +1477,7 @@ TEST_F(NormalEngineTest, testParallelDispatchMultipleRequests) {
         ASSERT_EQ(output.value().generate_outputs.size(), 1u);
         EXPECT_EQ(output.value().generate_outputs[0].aux_info.input_len, 1);
         EXPECT_EQ(output.value().generate_outputs[0].aux_info.output_len, 2);
+        EXPECT_EQ(output.value().generate_outputs[0].aux_info.prefill_batch_context_tokens, 2);
         EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
     }
 
@@ -1605,6 +1610,7 @@ TEST_F(NormalEngineTest, testReuseCache) {
         ASSERT_EQ(output1.value().generate_outputs[0].aux_info.prefix_len, 0);
         ASSERT_EQ(output1.value().generate_outputs[0].aux_info.reuse_len, 4);
         ASSERT_EQ(output1.value().generate_outputs[0].aux_info.input_len, 7);
+        EXPECT_EQ(output1.value().generate_outputs[0].aux_info.prefill_batch_context_tokens, 3);
 
         ASSERT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
         auto output2 = stream->nextOutput();

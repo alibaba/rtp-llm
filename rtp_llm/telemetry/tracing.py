@@ -879,6 +879,10 @@ class ClientSpanHandle:
         self._finished = False
         self._lock = threading.Lock()
 
+    def is_recording(self) -> bool:
+        with self._lock:
+            return not self._finished and self._span.is_recording()
+
     def set_attribute(self, key: str, value: Any) -> None:
         try:
             with self._lock:

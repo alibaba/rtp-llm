@@ -1220,6 +1220,7 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
     prefill_stream->reportEvent(StreamEvents::NeedRemoteGenerate);
     prefill_stream->streamCacheResource().cache_timing_.memory_cache_load_us = 91;
     prefill_stream->setInitialReuseLength(1);
+    prefill_stream->setPrefillBatchContextTokens(16);
     if (GetParam() == DecodeOutputMetadata::CacheTiming || GetParam() == DecodeOutputMetadata::BasicAuxInfo) {
         prefill_stream->prefill_batch_ = PrefillBatchInfo{42, 3, 18, 2, 4.25, 5.25};
     }
@@ -1237,6 +1238,7 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
     const auto& local = writer.outputs.front().flatten_output().aux_info(0);
     EXPECT_EQ(local.cache_timing().memory_cache_load_us(), 91);
     EXPECT_EQ(local.input_len(), 2);
+    EXPECT_EQ(local.prefill_batch_context_tokens(), context->generate_input->generate_config->aux_info ? 16 : 0);
     EXPECT_EQ(local.output_len(), 1);
     EXPECT_EQ(local.step_output_len(), 1);
     EXPECT_EQ(local.total_reuse_len(), 1);
@@ -1265,6 +1267,7 @@ TEST_P(PollRemoteOutputTest, ForwardsChunksWithRequestCacheTiming) {
         ASSERT_EQ(output.flatten_output().aux_info_size(), 1);
         const auto& aux = output.flatten_output().aux_info(0);
         EXPECT_FALSE(aux.has_prefill_batch());
+        EXPECT_EQ(aux.prefill_batch_context_tokens(), context->generate_input->generate_config->aux_info ? 16 : 0);
         ASSERT_TRUE(aux.has_cache_timing());
         EXPECT_EQ(aux.cache_timing().memory_cache_load_us(), 91);
         if (GetParam() == DecodeOutputMetadata::CacheTiming) {

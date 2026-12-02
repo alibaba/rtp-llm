@@ -136,6 +136,7 @@ py_library(
     deps = [
         ":grpcio",
         ":replay_request_lib",
+        "//rtp_llm:pydantic",
         # model_rpc_client.py top-level hard-imports rtp_llm.telemetry; do not
         # rely on consumers' transitive closures to provide it.
         "//rtp_llm:telemetry",

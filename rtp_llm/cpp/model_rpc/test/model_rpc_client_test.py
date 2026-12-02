@@ -57,7 +57,7 @@ from rtp_llm.cpp.model_rpc.model_rpc_client import (
     ModelRpcClient,
     StreamState,
     _engine_reported_finished,
-    _record_client_span_latency,
+    _record_client_span_diagnostics,
     _record_client_span_usage,
     _request_completed_normally,
     _settle_client_span_after_rpc,
@@ -78,6 +78,7 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
 )
 from rtp_llm.telemetry import CURRENT_TRACE_STATE, tracing
 from rtp_llm.utils.base_model_datatypes import (
+    AuxInfo,
     BatchedTerminalOutputs,
     GenerateInput,
     GenerateOutputs,
@@ -310,6 +311,23 @@ class BatchedTerminalOutputTest(TestCase):
             BatchedTerminalOutputs, "__getitem__", side_effect=AssertionError("unbatch")
         ):
             self.assertTrue(_engine_reported_finished(result))
+
+    def test_partial_rpc_aux_keeps_sequence_positions_in_trace(self):
+        aux = self.pb.flatten_output.aux_info.add()
+        aux.output_len = 2
+        aux.first_token_cost_time_us = 8000
+        for full in (False, True):
+            with self.subTest(full=full):
+                self.input.generate_config.aux_info = full
+                outputs = trans_output(self.input, self.pb, StreamState())
+                span = _FakeClientSpan()
+                _record_client_span_diagnostics(span, outputs, full)
+                first, *missing = json.loads(span.attributes["rtp_llm.aux_info"])
+                self.assertEqual(first["output_len"], 2)
+                self.assertEqual(missing, [None, None, None])
+                self.assertNotIn(
+                    "rtp_llm.engine.time_to_first_token_ms", span.attributes
+                )
 
     def test_empty_responses_preserve_terminal_batching(self):
         state = StreamState()
@@ -1486,6 +1504,7 @@ class ModelRpcClientTest(TestCase):
                     aux.prefill_memory_reuse_len = prefill_reuse
                     aux.decode_total_reuse_len = 347136
                     aux.decode_local_reuse_len = 347136
+                    aux.prefill_batch_context_tokens = 400000
                     if prefill_reuse:
                         aux.cache_timing.memory_cache_load_us = 43
                         aux.cache_timing.disk_cache_load_us = 57
@@ -1511,6 +1530,7 @@ class ModelRpcClientTest(TestCase):
                     self.assertEqual(actual.prefill_memory_reuse_len, prefill_reuse)
                     self.assertEqual(actual.decode_total_reuse_len, 347136)
                     self.assertEqual(actual.decode_local_reuse_len, 347136)
+                    self.assertEqual(actual.prefill_batch_context_tokens, 400000)
                     self.assertEqual(actual.decode_memory_reuse_len, 0)
                     if prefill_reuse:
                         self.assertEqual(actual.cache_timing.memory_cache_load_us, 43)
@@ -2262,6 +2282,8 @@ class _MetadataCaptureServicer(model_rpc_service_pb2_grpc.RpcServiceServicer):
         aux_info = output.aux_info.add()
         aux_info.input_len = 3
         aux_info.output_len = 1
+        aux_info.first_token_cost_time_us = 8500
+        aux_info.prefill_batch_context_tokens = 8192
         return outputs
 
     async def GenerateStreamCall(self, request, context):
@@ -2439,7 +2461,7 @@ class ModelRpcClientGrpcMetadataTest(TestCase):
             client._channel_pool = _RealChannelPool(channel)
             input_py = GenerateInput(
                 token_ids=torch.tensor([1, 2, 3]),
-                generate_config=GenerateConfig(timeout_ms=1000),
+                generate_config=GenerateConfig(timeout_ms=1000, aux_info=False),
                 request_id=901,
                 mm_inputs=[],
             )
@@ -2455,10 +2477,20 @@ class ModelRpcClientGrpcMetadataTest(TestCase):
                 root.finish()
                 self.assertTrue(tracing.shutdown_telemetry())
                 spans = {span.name: span for span in exporter.get_finished_spans()}
-                self.assertIn("rtp_llm.generate_stream_call", spans)
+                call_span = spans["rtp_llm.generate_stream_call"]
                 self.assertEqual(
-                    spans["rtp_llm.generate_stream_call"].parent.span_id,
-                    spans["root"].context.span_id,
+                    json.loads(call_span.attributes["rtp_llm.aux_info"]),
+                    [
+                        {
+                            "input_len": 3,
+                            "output_len": 1,
+                            "step_output_len": 0,
+                            "reuse_len": 0,
+                        }
+                    ],
+                )
+                self.assertEqual(
+                    call_span.parent.span_id, spans["root"].context.span_id
                 )
             finally:
                 await channel.close()
@@ -2519,6 +2551,13 @@ class ModelRpcClientGrpcMetadataTest(TestCase):
                     fetch_span.attributes["rpc.response.status_code"], "OK"
                 )
                 self.assertEqual(fetch_span.attributes["gen_ai.usage.input_tokens"], 3)
+                (aux,) = json.loads(fetch_span.attributes["rtp_llm.aux_info"])
+                self.assertEqual(aux["prefill_batch_context_tokens"], 8192)
+                self.assertEqual(aux["first_token_cost_time"], 8.5)
+                self.assertEqual(aux["role_addrs"][0]["role"], "PREFILL")
+                self.assertEqual(
+                    fetch_span.attributes["rtp_llm.engine.time_to_first_token_ms"], 8.5
+                )
                 self.assertEqual(fetch_span.attributes["gen_ai.usage.output_tokens"], 1)
             finally:
                 await channel.close()
@@ -2617,16 +2656,6 @@ class ModelRpcClientGrpcMetadataTest(TestCase):
         asyncio.run(run())
 
 
-class _FakeAux:
-    def __init__(
-        self, input_len, output_len, first_token_cost_time=8.5, cost_time=20.0
-    ):
-        self.input_len = input_len
-        self.output_len = output_len
-        self.first_token_cost_time = first_token_cost_time
-        self.cost_time = cost_time
-
-
 class _FakeOut:
     def __init__(
         self,
@@ -2637,8 +2666,11 @@ class _FakeOut:
         cost_time=20.0,
     ):
         self.finished = finished
-        self.aux_info = _FakeAux(
-            input_len, output_len, first_token_cost_time, cost_time
+        self.aux_info = AuxInfo(
+            input_len=input_len,
+            output_len=output_len,
+            first_token_cost_time=first_token_cost_time,
+            cost_time=cost_time,
         )
 
 
@@ -2661,6 +2693,9 @@ class _FakeClientSpan:
         self.finish_calls = 0
         self.end_count = 0
         self.finished_event = asyncio.Event()
+
+    def is_recording(self):
+        return not self.finished
 
     def set_attribute(self, key, value):
         if not self.finished:
@@ -2964,12 +2999,67 @@ class ClientSpanSettlementTest(TestCase):
             )
         ]
 
-        _record_client_span_latency(span, outputs)
+        _record_client_span_diagnostics(span, outputs, full_aux_info=True)
 
         self.assertEqual(span.attributes["rtp_llm.engine.time_to_first_token_ms"], 8.5)
         self.assertEqual(
             span.attributes["rtp_llm.engine.time_per_output_token_ms"], 2.875
         )
+
+    def test_prefill_only_span_serializes_all_aux_rows(self):
+        first = _FakeOut(True, output_len=0)
+        second = _FakeOut(True, output_len=0)
+        first.aux_info.prefill_batch_context_tokens = 8192
+        first.aux_info.prefill_batch = PrefillBatchInfo(7, 2, 10240, 2048, 8192, 8.5)
+        first.aux_info.multimodal_lengths = {2: 64}
+        first.aux_info.cum_log_probs = [0.0, float("-inf")]
+        second.aux_info.softmax_probs = [0.25, 0.75]
+        outputs = GenerateOutputs(generate_outputs=[first, second])
+        span = _FakeClientSpan()
+
+        _record_client_span_diagnostics(span, outputs, full_aux_info=True)
+
+        first_row, second_row = json.loads(span.attributes["rtp_llm.aux_info"])
+        self.assertEqual(first_row["prefill_batch_context_tokens"], 8192)
+        self.assertEqual(first_row["prefill_batch"]["compute_tokens"], 8192)
+        self.assertEqual(first_row["multimodal_lengths"], {"2": 64})
+        self.assertEqual(first_row["cum_log_probs"], [0.0, None])
+        self.assertEqual(second_row["softmax_probs"], [0.25, 0.75])
+        self.assertNotIn("rtp_llm.engine.time_to_first_token_ms", span.attributes)
+
+    def test_nonrecording_span_skips_aux_serialization(self):
+        span = _FakeClientSpan()
+        outputs = GenerateOutputs(generate_outputs=[_FakeOut(True)])
+        with (
+            patch.object(span, "is_recording", return_value=False),
+            patch("pydantic.TypeAdapter.dump_json") as serialize,
+        ):
+            _record_client_span_diagnostics(span, outputs, full_aux_info=True)
+        serialize.assert_not_called()
+
+    def test_aux_serialization_failure_logs_exception_and_preserves_latency(self):
+        span = _FakeClientSpan()
+        outputs = GenerateOutputs(
+            generate_outputs=[
+                _FakeOut(True, output_len=5, first_token_cost_time=8, cost_time=20)
+            ]
+        )
+        error = ValueError("cannot serialize aux info")
+        with (
+            patch("pydantic.TypeAdapter.dump_json", side_effect=error),
+            self.assertLogs(
+                "rtp_llm.cpp.model_rpc.model_rpc_client", level="WARNING"
+            ) as logs,
+        ):
+            _record_client_span_diagnostics(span, outputs, full_aux_info=True)
+
+        (record,) = logs.records
+        self.assertIn("RPC client span diagnostics", record.getMessage())
+        self.assertIs(record.exc_info[1], error)
+        self.assertIsNotNone(record.exc_info[2])
+        self.assertEqual(span.attributes["rtp_llm.engine.time_to_first_token_ms"], 8)
+        self.assertEqual(span.attributes["rtp_llm.engine.time_per_output_token_ms"], 3)
+        self.assertNotIn("rtp_llm.aux_info", span.attributes)
 
     def test_engine_latency_attributes_require_coherent_aux_info(self):
         cases = (
@@ -2982,7 +3072,7 @@ class ClientSpanSettlementTest(TestCase):
             with self.subTest(output=output):
                 span = _FakeClientSpan()
                 outputs = GenerateOutputs(generate_outputs=[output])
-                _record_client_span_latency(span, outputs)
+                _record_client_span_diagnostics(span, outputs, full_aux_info=True)
                 if output.aux_info.output_len == 1:
                     self.assertEqual(
                         span.attributes["rtp_llm.engine.time_to_first_token_ms"],
@@ -2994,7 +3084,7 @@ class ClientSpanSettlementTest(TestCase):
                         8.5,
                     )
                 else:
-                    self.assertEqual(span.attributes, {})
+                    self.assertEqual(set(span.attributes), {"rtp_llm.aux_info"})
                 self.assertNotIn(
                     "rtp_llm.engine.time_per_output_token_ms", span.attributes
                 )
@@ -3008,7 +3098,7 @@ class ClientSpanSettlementTest(TestCase):
             _FakeOut(True, output_len=7, first_token_cost_time=8.5, cost_time=26.0),
         ]
 
-        _record_client_span_latency(span, outputs)
+        _record_client_span_diagnostics(span, outputs, full_aux_info=True)
 
         self.assertEqual(span.attributes["rtp_llm.engine.time_to_first_token_ms"], 8.5)
         self.assertNotIn("rtp_llm.engine.time_per_output_token_ms", span.attributes)
@@ -3021,9 +3111,9 @@ class ClientSpanSettlementTest(TestCase):
             _FakeOut(True, output_len=5, first_token_cost_time=9.5, cost_time=20.0),
         ]
 
-        _record_client_span_latency(span, outputs)
+        _record_client_span_diagnostics(span, outputs, full_aux_info=True)
 
-        self.assertEqual(span.attributes, {})
+        self.assertEqual(set(span.attributes), {"rtp_llm.aux_info"})
 
     def test_multi_return_with_one_empty_sequence_omits_latency(self):
         span = _FakeClientSpan()
@@ -3033,9 +3123,9 @@ class ClientSpanSettlementTest(TestCase):
             _FakeOut(True, output_len=0, first_token_cost_time=8.5, cost_time=20.0),
         ]
 
-        _record_client_span_latency(span, outputs)
+        _record_client_span_diagnostics(span, outputs, full_aux_info=True)
 
-        self.assertEqual(span.attributes, {})
+        self.assertEqual(set(span.attributes), {"rtp_llm.aux_info"})
 
     def test_greennet_gate_failure_finishes_client_span(self):
         for error in (
@@ -3601,6 +3691,8 @@ class ClientSpanSettlementTest(TestCase):
             await gen.aclose()
 
         asyncio.run(run())
+        (last_aux,) = json.loads(span.attributes["rtp_llm.aux_info"])
+        self.assertEqual(last_aux["iter_count"], 3)
         self.assertEqual(span.status, "OK")
         self.assertIsNone(span.error_type)
         self.assertEqual(span.attributes["rtp_llm.engine.time_to_first_token_ms"], 8.5)

@@ -778,6 +778,7 @@ absl::Status NormalModelInputGatherer::processContextStreams(GptModelInputs&    
 
         addCacheUpdateCopy(
             ctx, stream->streamCacheResource().getKVBlockUpdateMapping(), model_input.kv_cache_group_tags);
+        stream->setPrefillBatchContextTokens(stream_groups.contextExecuteTokenSize());
         stream->step();
     }
 

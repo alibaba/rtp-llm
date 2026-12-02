@@ -52,6 +52,8 @@ RTP_LLM_FRONTEND_TIME_PER_OUTPUT_TOKEN_MS = "rtp_llm.frontend.time_per_output_to
 # side (model_rpc_client divides the protobuf microseconds by 1000).
 RTP_LLM_ENGINE_TIME_TO_FIRST_TOKEN_MS = "rtp_llm.engine.time_to_first_token_ms"
 RTP_LLM_ENGINE_TIME_PER_OUTPUT_TOKEN_MS = "rtp_llm.engine.time_per_output_token_ms"
+# JSON array of the last engine response's aux_info, in output sequence order.
+RTP_LLM_AUX_INFO = "rtp_llm.aux_info"
 
 # Unit: NANOSECONDS. The platform expects nanoseconds for these two keys even
 # though TTFT above stays in milliseconds; verified against the LLM view.

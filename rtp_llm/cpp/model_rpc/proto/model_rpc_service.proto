@@ -393,6 +393,8 @@ message AuxInfoPB {
         int64 pd_cache_load_time_us = 38;
     }
     PrefillBatchInfoPB prefill_batch = 39;
+    // Context tokens executed across the request's first prefill batch, excluding cached and decode tokens.
+    int64 prefill_batch_context_tokens = 40;
 }
 
 message PromptLogitsOutputPB {

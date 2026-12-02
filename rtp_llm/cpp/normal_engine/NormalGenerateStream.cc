@@ -188,6 +188,7 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
         if (generate_input_->generate_config->aux_info) {
             generate_output.aux_info.cost_time_us = autil::TimeUtility::currentTimeInMicroSeconds() - begin_time_us_;
             generate_output.aux_info.first_token_cost_time_us = complete_token_ids_->firstTokenLatencyUs();
+            generate_output.aux_info.prefill_batch_context_tokens = prefillBatchContextTokens();
             generate_output.aux_info.wait_time_us             = wait_time_us_;
             generate_output.aux_info.prefix_len               = generate_input_->prefix_length;
             generate_output.aux_info.pd_sep           = queryPdSep();

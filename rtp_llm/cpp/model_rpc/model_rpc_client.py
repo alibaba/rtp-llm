@@ -2,7 +2,6 @@ import asyncio
 import functools
 import json
 import logging
-import math
 import time
 from dataclasses import fields, replace
 from typing import Any, AsyncGenerator, Dict, Optional, Union
@@ -11,6 +10,7 @@ import grpc
 import torch
 from google.protobuf.wrappers_pb2 import StringValue
 from grpc import StatusCode
+from pydantic import TypeAdapter
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.generate_config import ReturnAllProbsMode, RoleType
@@ -55,6 +55,7 @@ from rtp_llm.utils.base_model_datatypes import (
     GenerateOutputs,
     PrefillBatchInfo,
     RoleAddr,
+    response_aux_info,
 )
 from rtp_llm.utils.grpc_host_channel_pool import GrpcHostChannelPool
 from rtp_llm.utils.grpc_util import trans_option, trans_option_cast, trans_tensor
@@ -64,6 +65,7 @@ RPC_CLEANUP_TIMEOUT_SECONDS = 0.1
 RPC_SETTLE_TIMEOUT_SECONDS = 5.0
 JsonableOption = Optional[Union[str, Dict[str, Any], bool]]
 logger = logging.getLogger(__name__)
+_AUX_INFO_JSON = TypeAdapter(Any)
 
 
 def _selected_pd_separation(
@@ -147,6 +149,7 @@ async def _settle_client_span_after_rpc(  # noqa: C901 - request-local lifecycle
     abandoned_event: "asyncio.Event",
     active_deadline: Optional[float] = None,
     include_all_sequences: bool = True,
+    full_aux_info: bool = True,
 ) -> Any:
     """Settle a CLIENT span without letting observation own an active call.
 
@@ -230,7 +233,7 @@ async def _settle_client_span_after_rpc(  # noqa: C901 - request-local lifecycle
             _record_client_span_usage(
                 client_span, outputs, include_all_sequences=include_all_sequences
             )
-            _record_client_span_latency(client_span, outputs)
+            _record_client_span_diagnostics(client_span, outputs, full_aux_info)
             if status == StatusCode.OK or not can_observe_rpc_status:
                 client_span.finish()
             elif cleanup_timed_out:
@@ -249,7 +252,7 @@ async def _settle_client_span_after_rpc(  # noqa: C901 - request-local lifecycle
             _record_client_span_usage(
                 client_span, outputs, include_all_sequences=include_all_sequences
             )
-            _record_client_span_latency(client_span, outputs)
+            _record_client_span_diagnostics(client_span, outputs, full_aux_info)
             client_span.finish(error=cancellation, error_type="RpcSettlementCancelled")
         if abandoned_event.is_set():
             try:
@@ -334,10 +337,10 @@ def _record_client_span_usage(
         pass
 
 
-def _record_client_span_latency(
-    client_span: Any, outputs: Optional[GenerateOutputs]
+def _record_client_span_diagnostics(
+    client_span: Any, outputs: Optional[GenerateOutputs], full_aux_info: bool
 ) -> None:
-    """Writes Engine TTFT/TPOT on one physical engine CLIENT span.
+    """Records the last frame's aux_info and engine TTFT/TPOT on the CLIENT span.
 
     Multi-return (n>1) is served by a single physical stream, so every sequence
     shares the prefill that commits the first token: Engine TTFT is written only
@@ -346,50 +349,51 @@ def _record_client_span_latency(
     restricted to single-sequence streams instead of silently publishing
     sequence 0 as if it described the whole span.
     """
-    if client_span is None:
-        return
     try:
-        generate_outputs = outputs.generate_outputs if outputs is not None else []
-        if not generate_outputs:
+        if outputs is None or not client_span.is_recording():
             return
-        aux_infos = [out.aux_info for out in generate_outputs]
-        if any(
-            not isinstance(aux.output_len, int)
-            or isinstance(aux.output_len, bool)
-            or aux.output_len <= 0
+        rows = outputs.generate_outputs
+        aux_infos = (
+            rows.aux_info
+            if isinstance(rows, BatchedTerminalOutputs)
+            else [row.aux_info for row in rows]
+        )
+        # RPC aux rows are positional. Missing rows can only be a trailing suffix.
+        if not aux_infos or aux_infos[0] is None:
+            return
+
+        first = aux_infos[0]
+        ttft_ms = first.first_token_cost_time
+        if ttft_ms > 0 and all(
+            aux is not None
+            and aux.output_len > 0
+            and aux.first_token_cost_time == ttft_ms
             for aux in aux_infos
         ):
-            return
-        ttft_ms = aux_infos[0].first_token_cost_time
-        if (
-            not isinstance(ttft_ms, (int, float))
-            or isinstance(ttft_ms, bool)
-            or not math.isfinite(float(ttft_ms))
-            or ttft_ms <= 0
-            or any(aux.first_token_cost_time != ttft_ms for aux in aux_infos)
-        ):
-            return
-        client_span.set_attribute(
-            trace_attrs.RTP_LLM_ENGINE_TIME_TO_FIRST_TOKEN_MS, float(ttft_ms)
-        )
-
-        if len(aux_infos) != 1:
-            return
-        output_len = aux_infos[0].output_len
-        cost_ms = aux_infos[0].cost_time
-        if (
-            output_len > 1
-            and isinstance(cost_ms, (int, float))
-            and not isinstance(cost_ms, bool)
-            and math.isfinite(float(cost_ms))
-            and cost_ms >= ttft_ms
-        ):
             client_span.set_attribute(
-                trace_attrs.RTP_LLM_ENGINE_TIME_PER_OUTPUT_TOKEN_MS,
-                float(cost_ms - ttft_ms) / (output_len - 1),
+                trace_attrs.RTP_LLM_ENGINE_TIME_TO_FIRST_TOKEN_MS, float(ttft_ms)
             )
+            if (
+                len(aux_infos) == 1
+                and first.output_len > 1
+                and first.cost_time >= ttft_ms
+            ):
+                client_span.set_attribute(
+                    trace_attrs.RTP_LLM_ENGINE_TIME_PER_OUTPUT_TOKEN_MS,
+                    (first.cost_time - ttft_ms) / (first.output_len - 1),
+                )
+
+        payload = aux_infos
+        if not full_aux_info:
+            payload = [
+                response_aux_info(aux, full=False) if aux is not None else None
+                for aux in aux_infos
+            ]
+        client_span.set_attribute(
+            trace_attrs.RTP_LLM_AUX_INFO, _AUX_INFO_JSON.dump_json(payload).decode()
+        )
     except Exception:  # noqa: BLE001 - fail-open
-        pass
+        logger.warning("Failed to record RPC client span diagnostics", exc_info=True)
 
 
 class StreamState:
@@ -907,6 +911,7 @@ def _decode_aux_info(aux_info_pb, config: GenerateConfig) -> AuxInfo:
         **basic,
         cost_time=aux_info_pb.cost_time_us / 1000.0,
         first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,
+        prefill_batch_context_tokens=aux_info_pb.prefill_batch_context_tokens,
         wait_time=aux_info_pb.wait_time_us / 1000.0,
         decode_cache_timing=_aux_snapshot(
             aux_info_pb, "decode_cache_timing", CacheTiming
@@ -1406,6 +1411,7 @@ class ModelRpcClient(object):
             client_settlement_abandoned = asyncio.Event()
             # Bailian Unitrace index key (see rtp_llm/telemetry/attributes.py)
             client_span.set_attribute(trace_attrs.REQUEST_ID, str(input_py.request_id))
+        full_aux_info = input_py.generate_config.aux_info
         last_output = None
 
         try:
@@ -1474,6 +1480,7 @@ class ModelRpcClient(object):
                                 client_settlement_abandoned,
                                 active_deadline=rpc_deadline,
                                 include_all_sequences=include_all_sequences,
+                                full_aux_info=full_aux_info,
                             )
                         )
                         client_settlement_task.add_done_callback(
@@ -1496,7 +1503,7 @@ class ModelRpcClient(object):
                     last_output,
                     include_all_sequences=include_all_sequences,
                 )
-                _record_client_span_latency(client_span, last_output)
+                _record_client_span_diagnostics(client_span, last_output, full_aux_info)
                 client_span.finish(error=e, error_type="RpcError")
             if response_iterator:
                 response_iterator.cancel()
@@ -1541,11 +1548,10 @@ class ModelRpcClient(object):
                     last_output,
                     include_all_sequences=include_all_sequences,
                 )
+                _record_client_span_diagnostics(client_span, last_output, full_aux_info)
                 if engine_finished or _request_completed_normally(trace_state):
-                    _record_client_span_latency(client_span, last_output)
                     client_span.finish()
                 else:
-                    _record_client_span_latency(client_span, last_output)
                     client_span.finish(error=e, error_type="Cancelled")
             raise
         except Exception as e:
@@ -1567,7 +1573,7 @@ class ModelRpcClient(object):
                     last_output,
                     include_all_sequences=include_all_sequences,
                 )
-                _record_client_span_latency(client_span, last_output)
+                _record_client_span_diagnostics(client_span, last_output, full_aux_info)
                 client_span.finish(error=e)
             logging.error(
                 f"request: [{input_pb.request_id}] rpc to [{target_address}] unknown error: {str(e)}"
@@ -1605,7 +1611,9 @@ class ModelRpcClient(object):
                             last_output,
                             include_all_sequences=include_all_sequences,
                         )
-                        _record_client_span_latency(client_span, last_output)
+                        _record_client_span_diagnostics(
+                            client_span, last_output, full_aux_info
+                        )
                         # success/cancel fallback; idempotent with the error paths above
                         client_span.finish()
             except asyncio.CancelledError as cleanup_cancel:
@@ -1621,7 +1629,9 @@ class ModelRpcClient(object):
                         last_output,
                         include_all_sequences=include_all_sequences,
                     )
-                    _record_client_span_latency(client_span, last_output)
+                    _record_client_span_diagnostics(
+                        client_span, last_output, full_aux_info
+                    )
                     client_span.finish(error=cleanup_cancel, error_type="Cancelled")
                 raise
             should_cancel = (

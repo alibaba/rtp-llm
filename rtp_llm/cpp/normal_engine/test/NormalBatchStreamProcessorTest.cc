@@ -616,6 +616,8 @@ TEST_F(NormalBatchStreamProcessorTest, PrefillRetainsHostMetadataWithDeviceInput
             EXPECT_EQ(toVec<int32_t>(inputs->lm_output_indexes), (std::vector<int32_t>{2, 6}));
             EXPECT_EQ(toVec<int32_t>(inputs->kv_cache_block_id), (std::vector<int32_t>{1, 2, 3, 4}));
         } else if (kind == BatchKind::MIXED) {
+            EXPECT_EQ(short_stream->prefillBatchContextTokens(), 0);
+            EXPECT_EQ(long_stream->prefillBatchContextTokens(), 4);
             EXPECT_EQ(toVec<int32_t>(inputs->combo_tokens.cpu()), (std::vector<int32_t>{3, 6, 7, 8, 9}));
             EXPECT_EQ(toVec<int32_t>(inputs->input_lengths.cpu()), (std::vector<int32_t>{3, 4}));
             EXPECT_EQ(toVec<int32_t>(inputs->sequence_lengths.cpu()), (std::vector<int32_t>{2}));

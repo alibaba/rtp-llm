@@ -265,6 +265,7 @@ struct AuxInfo {
     std::map<int, int>           multimodal_lengths = {};
     CacheTiming                     cache_timing;
     std::optional<PrefillBatchInfo> prefill_batch;
+    int64_t                         prefill_batch_context_tokens = 0;
 };
 
 struct PromptLogitsOutput {

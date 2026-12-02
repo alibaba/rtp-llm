@@ -196,6 +196,12 @@ public:
     }
     CacheTiming cacheTiming() const;
     void        setPrefillBatchInfo(const PrefillBatchInfo& batch);
+    void        setPrefillBatchContextTokens(int64_t tokens) {
+        prefill_batch_context_tokens_ = tokens;
+    }
+    int64_t prefillBatchContextTokens() const {
+        return prefill_batch_context_tokens_;
+    }
 
     virtual void                             updateOutput(const StreamUpdateInfo& update_info) = 0;
     virtual GenerationPrefillCudaGraphStatus generationPrefillCudaGraphStatus() const {
@@ -1083,6 +1089,8 @@ protected:
     std::shared_ptr<std::condition_variable> consumer_cv_;
     // Consumed by the output update for this prefill forward under mutex_.
     std::optional<PrefillBatchInfo> prefill_batch_;
+    // Context tokens executed by the batch that produced the request's first token.
+    int64_t prefill_batch_context_tokens_ = 0;
 
     GenerateStreamPtr propose_stream_ = nullptr;
     GenerateStreamPtr score_stream_   = nullptr;

@@ -207,6 +207,7 @@ class AuxInfo:
     decode_cache_timing: Optional[CacheTiming] = None
     pd_cache_load_time_us: Optional[int] = None
     prefill_batch: Optional[PrefillBatchInfo] = None
+    prefill_batch_context_tokens: int = 0
 
 
 def response_aux_info(

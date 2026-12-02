@@ -862,6 +862,7 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
     const bool dump_aux_info = stream->generateConfig()->aux_info;
     const auto cache_timing = QueryConverter::transCacheTiming(stream->cacheTiming());
     auto       first_token_rt_us = stream->getTimeInfo().first_token_rt_us;
+    const auto prefill_batch_context_tokens = stream->prefillBatchContextTokens();
     while (prefill_context.client_stream->Read(&response)) {
         if (prefill_context.isRequestCancelled()) {
             RTP_LLM_LOG_WARNING("request [%ld] cancel by user", request_id);
@@ -881,6 +882,7 @@ void PrefillRpcServer::pollRemoteOutput(PrefillGenerateContext& prefill_context)
         for (auto& aux : *response.mutable_flatten_output()->mutable_aux_info()) {
             if (dump_aux_info) {
                 aux.set_first_token_cost_time_us(first_token_rt_us);
+                aux.set_prefill_batch_context_tokens(prefill_batch_context_tokens);
                 aux.set_cost_time_us(cost_time_us);
                 aux.set_generation_prefill_cuda_graph_status(generation_prefill_cuda_graph_status);
                 aux.set_pd_sep(true);
