@@ -200,14 +200,17 @@ void deferred_match_reports_device_pages_and_closes_its_context() {
     BlockTreeCacheConfig config;
     config.enable_host_cache = true;
     config.full_prefix_scan_interval_ms = 0;
-    BlockTreeCache cache(std::make_unique<BlockTree>(std::vector<GroupSetPtr>{group}, 1), config, nullptr,
-                         nullptr, std::make_unique<BlockTreeTaskPool>(1, 0, "match_test"), nullptr);
-    check(cache.init(), "initialize native cache");
     BlockTreeKeys keys{BlockTreeKey("ready"), BlockTreeKey("cold"), BlockTreeKey("over-budget")};
     Rows rows(1, std::vector<GroupSetResource>(1));
     const auto slot = device->malloc().value();
     rows[0][0].device_blocks = {slot};
-    cache.insert(BlockTreeKeys{keys.front()}, rows, Tier::DEVICE, false);
+    const std::vector<GroupSetPtr> groups{group};
+    auto tree = std::make_unique<BlockTree>(groups, 1);
+    tree->insertNode(BlockTreeKeys{keys.front()}, rows, false, false);
+    BlockTreeCache cache(std::move(tree), config, nullptr,
+                         std::make_unique<BlockTransferDispatcher>(groups, TransferTransport{}),
+                         std::make_unique<BlockTreeTaskPool>(1, 0, "match_test"), nullptr);
+    check(cache.init(), "initialize native cache");
 
     unsigned lookups = 0;
     HostMatchOptions host{1, [&](const BlockTreeKeys& query, size_t local) {

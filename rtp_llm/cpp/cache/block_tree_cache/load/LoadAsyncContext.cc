@@ -413,7 +413,14 @@ void LoadAsyncContext::finishAt(size_t ready_blocks, bool success) {
         std::lock_guard lock(mutex_);
         if (state_.load() != State::PENDING) return;
         matched_blocks_ = device_ready_blocks_ = ready_blocks;
-        if (!success) error_info_ = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "load did not recover a valid prefix");
+        settlement_ready_ = true;
+        local_load_succeeded_ = ready_blocks >= local_matched_blocks_ && (success || ready_blocks != 0);
+        has_host_failure_ = ready_blocks < matched_device_host_blocks_ || (!success && ready_blocks == 0);
+        has_local_failure_ = !local_load_succeeded_;
+        if (!success) {
+            error_info_ = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "requested load did not complete");
+            backend_error_ = error_info_;
+        }
         completion_time_us_.store(cacheNowUs());
         state_.store(success ? State::SUCCEEDED : State::FAILED);
     }
