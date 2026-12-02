@@ -22,6 +22,10 @@ PDSupportDecision checkPDSupport(const GenerateInputPB& request);
 ErrorInfo         validatePDHandoff(const GenerateInputPB& request);
 std::string       masterEnqueuedHandoffUniqueKey(int64_t request_id);
 
+ErrorInfo serializePrefillMultimodalPrompt(const GenerateInput& input, PrefillMultimodalPromptPB& prompt);
+ErrorInfo
+applyPrefillMultimodalPrompt(const PrefillMultimodalPromptPB& prompt, int64_t max_seq_len, GenerateInputPB& request);
+
 ErrorInfo updateMultimodalFeaturesWithTrace(
     MultimodalProcessor& processor,
     std::shared_ptr<GenerateInput>& input,

@@ -35,21 +35,29 @@ inline const char* vitSeparationName(VitSeparation separation) {
     return "UNKNOWN";
 }
 
-/** Later PP stages receive activations and do not create a local multimodal engine.
- *  Keep ingress ownership aligned with LanguageCppEngine in rpc_engine.py so those stages can initialize. */
-inline bool ownsMultimodalIngress(RoleType role_type, int64_t tp_rank, int64_t pp_rank, VitSeparation vit_separation) {
-    return pp_rank == 0 && tp_rank == 0
-           && (role_type == RoleType::PDFUSION || role_type == RoleType::PREFILL
-               || (role_type == RoleType::DECODE && vit_separation == VIT_SEPARATION_LOCAL));
+inline bool usesPrefillOwnedLocalVit(const std::string& model_type, VitSeparation separation) {
+    return model_type == "qwen4_exp" && separation == VitSeparation::VIT_SEPARATION_LOCAL;
 }
 
-inline MMProcessorKind resolveMMProcessorKind(bool          is_multimodal,
-                                              VitSeparation vit_separation,
-                                              bool          has_local_engine,
-                                              RoleType      role_type,
-                                              int64_t       tp_rank,
-                                              int64_t       pp_rank) {
-    const bool owns_ingress = is_multimodal && ownsMultimodalIngress(role_type, tp_rank, pp_rank, vit_separation);
+/** Later PP stages receive activations and do not create a local multimodal engine.
+ *  Keep ingress ownership aligned with LanguageCppEngine in rpc_engine.py so those stages can initialize. */
+inline bool ownsMultimodalIngress(
+    RoleType role_type, int64_t tp_rank, int64_t pp_rank, VitSeparation vit_separation, const std::string& model_type) {
+    return pp_rank == 0 && tp_rank == 0
+           && (role_type == RoleType::PDFUSION || role_type == RoleType::PREFILL
+               || (role_type == RoleType::DECODE && vit_separation == VitSeparation::VIT_SEPARATION_LOCAL
+                   && !usesPrefillOwnedLocalVit(model_type, vit_separation)));
+}
+
+inline MMProcessorKind resolveMMProcessorKind(bool               is_multimodal,
+                                              VitSeparation      vit_separation,
+                                              bool               has_local_engine,
+                                              RoleType           role_type,
+                                              int64_t            tp_rank,
+                                              int64_t            pp_rank,
+                                              const std::string& model_type = {}) {
+    const bool owns_ingress =
+        is_multimodal && ownsMultimodalIngress(role_type, tp_rank, pp_rank, vit_separation, model_type);
     if (has_local_engine && !owns_ingress) {
         return MMProcessorKind::INVALID;
     }
@@ -97,8 +105,8 @@ inline MMProcessorDecision resolveAndLogMMProcessorKind(bool               is_mu
                                                         const std::string& model_type,
                                                         const std::string& entry) {
     MMProcessorDecision decision;
-    decision.kind =
-        resolveMMProcessorKind(is_multimodal, vit_separation, has_local_engine, role_type, tp_rank, pp_rank);
+    decision.kind = resolveMMProcessorKind(
+        is_multimodal, vit_separation, has_local_engine, role_type, tp_rank, pp_rank, model_type);
 
     const std::string described = "entry=" + entry + ", vit_separation=" + vitSeparationName(vit_separation)
                                   + ", role_type=" + roleTypeToString(role_type)

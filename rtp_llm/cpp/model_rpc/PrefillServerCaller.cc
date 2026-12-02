@@ -175,7 +175,8 @@ PrefillServerCaller::callPrefill(const GenerateInputPB* request,
                                  uint32_t               port,
                                  const std::string&     unique_key,
                                  int64_t                request_deadline_ms,
-                                 const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& request_span) {
+                                 const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& request_span,
+                                 const grpc::ServerContext*                                          upstream_context) {
     if (request_deadline_ms <= currentTimeMs()) {
         return ErrorInfo(ErrorCode::GENERATE_TIMEOUT,
                          "Prefill GenerateStreamCall request deadline exceeded key=" + unique_key);
@@ -221,8 +222,21 @@ PrefillServerCaller::callPrefill(const GenerateInputPB* request,
     context->async_state_->request.mutable_generate_config()->set_can_use_pd_separation(true);
     context->async_state_->request.mutable_generate_config()->set_unique_key(unique_key);
 
-    context->async_state_->client_context->set_deadline(std::chrono::system_clock::time_point(
-        std::chrono::milliseconds(request_deadline_ms)));
+    auto deadline = std::chrono::system_clock::time_point(std::chrono::milliseconds(request_deadline_ms));
+    if (upstream_context) {
+        deadline = std::min(deadline, upstream_context->deadline());
+        // Prefill is the only local ViT caller on this path. Preserve the caller
+        // identity used by its content inspection hook.
+        for (const auto* key : {"x-dashscope-uid", "x-dashscope-service"}) {
+            const auto& metadata = upstream_context->client_metadata();
+            const auto  it       = metadata.find(key);
+            if (it != metadata.end()) {
+                context->async_state_->client_context->AddMetadata(key,
+                                                                   std::string(it->second.data(), it->second.size()));
+            }
+        }
+    }
+    context->async_state_->client_context->set_deadline(deadline);
 
     context->async_state_->reader = async_reader_factory_(context->async_state_->stub,
                                                           context->async_state_->client_context.get(),

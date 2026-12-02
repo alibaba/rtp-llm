@@ -12,6 +12,7 @@ from unittest import TestCase, main, mock
 
 import torch
 
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.metrics.kmonitor_metric_reporter import GaugeMetrics
 from rtp_llm.multimodal.mm_profiler import MMProfiler
@@ -358,6 +359,22 @@ class MMSchedulerTest(TestCase):
                 )
         finally:
             sched.close()
+
+    def test_cancelled_while_queued_does_not_run_encoder(self):
+        fake = _FakeMMPart()
+        sched = MMScheduler(fake, batch_wait_ms=5000, max_batch_size=8)
+        # The first check is before enqueue. The next check observes cancellation
+        # while the scheduler is still waiting to fill the batch.
+        is_cancelled = mock.Mock(side_effect=[False, True])
+        try:
+            with self.assertRaises(FtRuntimeException) as error:
+                sched.submit_and_wait(
+                    [_FakeWorkItem(timeout_ms=10000)], is_cancelled=is_cancelled
+                )
+            self.assertEqual(error.exception.exception_type, ExceptionType.CANCELLED)
+        finally:
+            sched.close()
+        self.assertEqual(fake.calls, [])
 
     def test_expired_request_deadline_never_enqueues_forward(self):
         fake = _FakeMMPart()

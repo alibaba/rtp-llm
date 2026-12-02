@@ -2,6 +2,8 @@
 
 #include "rtp_llm/cpp/multimodal_processor/MultimodalError.h"
 #include "rtp_llm/cpp/multimodal_processor/MultimodalProcessor.h"
+#include <algorithm>
+#include <chrono>
 
 namespace rtp_llm {
 
@@ -48,6 +50,15 @@ private:
                     mm_preprocess_configs.push_back(mm_preprocess_config);
                 }
 
+                int64_t timeout_ms = 0;
+                if (server_context && server_context->deadline() != std::chrono::system_clock::time_point::max()) {
+                    const auto remaining = server_context->deadline() - std::chrono::system_clock::now();
+                    if (remaining <= std::chrono::system_clock::duration::zero()) {
+                        return {ErrorCode::GENERATE_TIMEOUT, "local ViT RPC deadline exceeded"};
+                    }
+                    timeout_ms =
+                        std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count());
+                }
                 auto res = mm_process_engine_.attr("mm_embedding_cpp")(
                     urls,
                     types,
@@ -55,7 +66,9 @@ private:
                     mm_preprocess_configs,
                     request_id,
                     dashScopeMetadata(server_context, "x-dashscope-uid"),
-                    dashScopeMetadata(server_context, "x-dashscope-service"));
+                    dashScopeMetadata(server_context, "x-dashscope-service"),
+                    timeout_ms,
+                    py::cpp_function([server_context] { return server_context && server_context->IsCancelled(); }));
                 auto mm_embedding_vec = convertPyObjectToVec(res.attr("embeddings"));
 
                 MultimodalOutput           mm_embedding_res;

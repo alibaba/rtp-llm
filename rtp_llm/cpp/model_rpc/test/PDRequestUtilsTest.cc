@@ -234,6 +234,58 @@ TEST(PDRequestUtilsTest, DecodeConsumesFrontendExpandedIdsWithoutProcessor) {
     EXPECT_TRUE(input->generate_config->force_disable_sp_run);
 }
 
+TEST(PDRequestUtilsTest, PrefillOwnedPromptRoundTripKeepsDecodeMetadataOnly) {
+    auto request = makeMMRequest();
+    request.set_return_prefill_multimodal_prompt(true);
+    auto                    prefill = QueryConverter::transQuery(&request);
+    TestMultimodalProcessor processor;
+    ASSERT_TRUE(preprocessForPD(prefill, &processor, false, RoleType::PREFILL, nullptr, {}).ok());
+
+    PrefillMultimodalPromptPB prompt;
+    ASSERT_TRUE(serializePrefillMultimodalPrompt(*prefill, prompt).ok());
+    PrefillMultimodalPromptPB wire;
+    ASSERT_TRUE(wire.ParseFromString(prompt.SerializeAsString()));
+    auto decode_request = request;
+    decode_request.clear_multimodal_inputs();
+    EXPECT_EQ(applyPrefillMultimodalPrompt(wire, wire.token_ids_size(), decode_request).code(),
+              ErrorCode::MM_LONG_PROMPT_ERROR);
+    EXPECT_EQ(decode_request.token_ids_size(), request.token_ids_size());
+    ASSERT_TRUE(applyPrefillMultimodalPrompt(wire, 100, decode_request).ok());
+
+    auto decode = QueryConverter::transQuery(&decode_request);
+    ASSERT_TRUE(preprocessForPD(decode, nullptr, false, RoleType::DECODE, nullptr, {}).ok());
+    EXPECT_EQ(processor.calls, 1);
+    EXPECT_FALSE(decode->multimodal_features);
+    EXPECT_FALSE(decode->mm_position_ids);
+    ASSERT_TRUE(decode->mm_locs && prefill->mm_locs);
+    ASSERT_TRUE(decode->text_tokens_mask && prefill->text_tokens_mask);
+    EXPECT_TRUE(torch::equal(decode->input_ids, prefill->input_ids));
+    EXPECT_TRUE(torch::equal(*decode->mm_locs, *prefill->mm_locs));
+    EXPECT_TRUE(torch::equal(*decode->text_tokens_mask, *prefill->text_tokens_mask));
+
+    prefill->prefill_owned_multimodal_prompt = true;
+    decode->prefill_owned_multimodal_prompt  = true;
+    prefill->updatePrefix({7, 8});
+    decode->updatePrefix({7, 8});
+    EXPECT_TRUE(torch::equal(decode->input_ids, prefill->input_ids));
+    EXPECT_EQ(decode->mm_locs->item<int32_t>(), 3);
+    EXPECT_EQ(decode->text_tokens_mask->numel(), decode->input_ids.numel());
+}
+
+TEST(PDRequestUtilsTest, PrefillOwnedPromptDoesNotRetryEncoderFailure) {
+    auto request = makeMMRequest();
+    request.set_return_prefill_multimodal_prompt(true);
+    auto                    input = QueryConverter::transQuery(&request);
+    TestMultimodalProcessor processor;
+    processor.failures_remaining = 1;
+    processor.failure_code       = ErrorCode::MM_PROCESS_ERROR;
+    PDSepConfig config;
+    config.prefill_retry_times = 3;
+    EXPECT_EQ(preprocessPrefillWithRetry(request, input, &processor, false, config, nullptr, {}, {}).code(),
+              ErrorCode::MM_PROCESS_ERROR);
+    EXPECT_EQ(processor.calls, 1);
+}
+
 TEST(PDRequestUtilsTest, DecodeRejectsRawOrMalformedMultimodalIds) {
     auto request = makeMMRequest();
     auto input   = QueryConverter::transQuery(&request);

@@ -324,6 +324,8 @@ message GenerateInputPB {
     V41RequestInputsPB v41_inputs = 12;
     // Master has already admitted this request to the selected Prefill.
     bool enqueued_by_master = 13;
+    // Internal Decode-to-Prefill request for the canonical local-ViT prompt.
+    bool return_prefill_multimodal_prompt = 14;
 }
 
 message AuxInfoPB {
@@ -389,6 +391,14 @@ message FlattenOutputPB {
     repeated int32 logprobs_counts = 15;
 }
 
+message PrefillMultimodalPromptPB {
+    string handoff_key = 1;
+    repeated int32 token_ids = 2;
+    MultimodalTokenLayoutPB layout = 3;
+    // Tokens automatically inserted by Prefill's engine, separate from the expanded prompt.
+    repeated int32 system_prefix = 4;
+}
+
 message GenerateOutputsPB {
     int64 request_id = 1;
     FlattenOutputPB flatten_output = 2;
@@ -414,6 +424,8 @@ message GenerateOutputsPB {
     google.protobuf.Int64Value frontend_speculative_accepted_token_num = 21;
     google.protobuf.Int64Value frontend_speculative_proposed_draft_tokens = 22;
     repeated FrontendSpTpotSamplePB frontend_sp_tpot_samples = 23;
+    // Internal control frame, consumed by Decode before creating its stream.
+    PrefillMultimodalPromptPB prefill_multimodal_prompt = 24;
 }
 
 message FrontendSpTpotSamplePB {

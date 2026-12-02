@@ -38,6 +38,19 @@ TEST(MMProcessorConfigTest, downstreamPipelineStagesDoNotRequireMultimodalIngres
     }
 }
 
+TEST(MMProcessorConfigTest, qwen4LocalVitBelongsToPrefill) {
+    EXPECT_EQ(resolveMMProcessorKind(true, VIT_SEPARATION_LOCAL, false, DECODE, 0, 0, "qwen4_exp"),
+              MMProcessorKind::NONE);
+    EXPECT_EQ(resolveMMProcessorKind(true, VIT_SEPARATION_LOCAL, true, DECODE, 0, 0, "qwen4_exp"),
+              MMProcessorKind::INVALID);
+    EXPECT_EQ(resolveMMProcessorKind(true, VIT_SEPARATION_LOCAL, true, PREFILL, 0, 0, "qwen4_exp"),
+              MMProcessorKind::LOCAL);
+    EXPECT_EQ(resolveMMProcessorKind(true, VIT_SEPARATION_LOCAL, true, PDFUSION, 0, 0, "qwen4_exp"),
+              MMProcessorKind::LOCAL);
+    EXPECT_EQ(resolveMMProcessorKind(true, VIT_SEPARATION_REMOTE, false, PREFILL, 0, 0, "qwen4_exp"),
+              MMProcessorKind::REMOTE);
+}
+
 TEST(MMProcessorConfigTest, firstPipelineStageKeepsMultimodalValidation) {
     for (auto role_type : {PDFUSION, PREFILL}) {
         for (auto separation : {VIT_SEPARATION_LOCAL, VIT_SEPARATION_REMOTE}) {

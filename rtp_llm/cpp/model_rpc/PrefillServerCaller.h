@@ -26,12 +26,14 @@ class PrefillServerCaller {
 public:
     PrefillServerCaller();
 
-    ErrorResult<std::shared_ptr<PrefillServerCallerContext>> callPrefill(const GenerateInputPB* request,
-                                                                         const std::string&     ip,
-                                                                         uint32_t               port,
-                                                                         const std::string&     unique_key,
-                                                                         int64_t                request_deadline_ms,
-                                                                         const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& request_span);
+    ErrorResult<std::shared_ptr<PrefillServerCallerContext>>
+    callPrefill(const GenerateInputPB*                                              request,
+                const std::string&                                                  ip,
+                uint32_t                                                            port,
+                const std::string&                                                  unique_key,
+                int64_t                                                             request_deadline_ms,
+                const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& request_span,
+                const grpc::ServerContext*                                          upstream_context = nullptr);
 
     grpc::Status callPrefill(grpc::ServerContext*                   server_context,
                              const GenerateInputPB*                 request,

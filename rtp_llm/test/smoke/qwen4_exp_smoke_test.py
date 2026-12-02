@@ -408,10 +408,15 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
     def url(self, endpoint):
         return f"http://127.0.0.1:{self.server.port}{endpoint}"
 
-    def post(self, label, endpoint, query):
+    def post(self, label, endpoint, query, *, server=None):
         label = self._testMethodName + "_" + label
         query = routed_query(query, endpoint, self.pd_separation)
-        response = self.session.post(self.url(endpoint), json=query, timeout=600)
+        url = (
+            self.url(endpoint)
+            if server is None
+            else f"http://127.0.0.1:{server.port}{endpoint}"
+        )
+        response = self.session.post(url, json=query, timeout=600)
         (self.output_dir / f"{label}.http.txt").write_text(response.text)
         response.raise_for_status()
         actual = response.json()
@@ -616,6 +621,11 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
             decode_log = Path(self.graph_server.log_file_path).read_text(
                 errors="replace"
             )
+            self.assertIn(
+                "vit_separation=LOCAL, role_type=DECODE, tp_rank=0, pp_rank=0, "
+                "model_type=qwen4_exp, has_local_engine=false, kind=NONE",
+                decode_log,
+            )
             validate_gr_coverage(decode_log, self.gr_enabled, self.gr_mtp_enabled)
             if self.gr_enabled:
                 rank_pids = dict(
@@ -639,6 +649,11 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
                     if self.gr_mtp_enabled:
                         self.assertIn(1, rows, "No draft GR workspace")
             prefill_log = Path(self.server.log_file_path).read_text(errors="replace")
+            self.assertIn(
+                "vit_separation=LOCAL, role_type=PREFILL, tp_rank=0, pp_rank=0, "
+                "model_type=qwen4_exp, has_local_engine=true, kind=LOCAL",
+                prefill_log,
+            )
             self.assertNotIn("Qwen4 fused GR enabled:", prefill_log)
 
     @staticmethod
@@ -661,7 +676,7 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
     def media_request(
         self, label, parts, question, *, reuse=False, max_tokens=64, ignore_eos=False
     ):
-        return self.post(
+        actual = self.post(
             label,
             "/v1/chat/completions",
             {
@@ -677,7 +692,14 @@ class Qwen4SM120ScenariosTest(unittest.TestCase):
                 "max_tokens": max_tokens,
                 "extra_configs": {"reuse_cache": reuse, "ignore_eos": ignore_eos},
             },
+            server=self.servers["decode"] if self.pd_separation else None,
         )
+        if self.pd_separation and max_tokens > 1:
+            self.assertTrue(
+                actual["aux_info"]["pd_sep"], "Media request bypassed the P/D handoff"
+            )
+            self.assertTrue(actual["aux_info"]["multimodal_lengths"])
+        return actual
 
     @staticmethod
     def answer(actual):
