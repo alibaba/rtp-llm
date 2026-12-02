@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from btc_vllm.scheduler import step_device_slots
 
 if TYPE_CHECKING:
-    from btc_vllm.connector import BtcTpuConnector
+    from btc_vllm.connector import BtcConnector
     from btc_vllm.multi_connector import BtcProducerMultiConnector
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -35,7 +35,7 @@ class BtcSchedulerAdapter:
     def __init__(
         self,
         scheduler: Scheduler,
-        connector: BtcTpuConnector | BtcProducerMultiConnector,
+        connector: BtcConnector | BtcProducerMultiConnector,
     ) -> None:
         self._scheduler = scheduler
         self._connector = connector

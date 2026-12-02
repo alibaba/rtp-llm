@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "btc-vllm-adapter"
+version = "2.2.0"
+description = "BlockTreeCache vLLM engine and device adapters"
+requires-python = ">=3.10"
+dependencies = ["block-tree-cache==2.2.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["btc_vllm", "btc_vllm.*"]
