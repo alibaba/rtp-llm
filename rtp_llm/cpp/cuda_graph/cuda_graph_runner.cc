@@ -145,6 +145,31 @@ bool streamAsyncReplayPrepEnabled() {
     return enabled;
 }
 
+bool isAttnPrepareDeviceOnly(py::object attn_pyobj) {
+    if (!attn_pyobj || attn_pyobj.is_none()) {
+        return false;
+    }
+    auto check_one = [](py::handle obj) -> bool {
+        if (!obj || obj.is_none() || !py::hasattr(obj, "cuda_graph_prepare_device_only")) {
+            return false;
+        }
+        return py::cast<bool>(obj.attr("cuda_graph_prepare_device_only")());
+    };
+    if (py::isinstance<py::dict>(attn_pyobj)) {
+        auto impls = attn_pyobj.cast<py::dict>();
+        if (impls.empty()) {
+            return false;
+        }
+        for (auto item : impls) {
+            if (!check_one(item.second)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return check_one(attn_pyobj);
+}
+
 void callPrepareCudaGraph(py::object attn_pyobj, PyModelInputs& inputs) {
     if (!attn_pyobj || attn_pyobj.is_none()) {
         return;
@@ -565,15 +590,24 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // regather or the MTP device-state fast path), so a CUDA source becomes an
     // async strided D2H copy that the pre-callPrepareCudaGraph synchronize below
     // waits for; host sources keep main's synchronous row-by-row memcpy.
+    const bool skip_unused_host_mirror_d2h =
+        is_target_verify_ && !is_prefill_cuda_graph_mode_ && [&]() {
+            auto it = prepare_cuda_graph_device_only_.find(static_cast<int>(graph_idx));
+            return it != prepare_cuda_graph_device_only_.end() && it->second;
+        }();
     bool pending_host_mirror_d2h = false;
     // Records the stream position right after each async mirror D2H enqueue.
     // The consumer wait below synchronizes this event instead of the whole
     // stream, so it never blocks on kernels enqueued after the copies (fills,
     // dummy-row installs) that do not feed the host mirrors.
     torch::Event host_mirror_copy_event = cuda_graph::makeGraphEvent();
-    auto         stridedCopyHost        = [&pending_host_mirror_d2h, &host_mirror_copy_event](const torch::Tensor& src,
-                                                                               torch::Tensor&       dst) {
+    auto         stridedCopyHost = [&pending_host_mirror_d2h,
+                                    &host_mirror_copy_event,
+                                    skip_unused_host_mirror_d2h](const torch::Tensor& src, torch::Tensor& dst) {
         if (!dst.defined() || dst.is_cuda()) {
+            return;
+        }
+        if (skip_unused_host_mirror_d2h && src.defined() && src.is_cuda()) {
             return;
         }
         if (!src.defined() || src.numel() <= 0) {
@@ -911,7 +945,11 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
         // copies must land first. Main's host pipeline used synchronous host
         // memcpy here and never observed stale values.
         auto copyToHostMirror = [&pending_host_mirror_d2h,
-                                 &host_mirror_copy_event](const torch::Tensor& src, torch::Tensor& dst, size_t size) {
+                                 &host_mirror_copy_event,
+                                 skip_unused_host_mirror_d2h](const torch::Tensor& src, torch::Tensor& dst, size_t size) {
+            if (skip_unused_host_mirror_d2h && src.defined() && src.is_cuda() && dst.defined() && !dst.is_cuda()) {
+                return;
+            }
             optimizedCopyAsync(src, dst, size);
             if (src.defined() && src.numel() > 0 && src.is_cuda() && dst.defined() && !dst.is_cuda()) {
                 host_mirror_copy_event.record(cuda_graph::graphGetCurrentStream());
@@ -1076,15 +1114,17 @@ void CudaGraphRunner::prepareAttentionInputs(const PyModelInputs& inputs,
     // Keep the host mirrors consistent with the device-side replay contract.
     // CUDA/HIP device tails were already prepared by the single fused launch above.
     if (has_padded_rows && is_target_verify_) {
-        py_model_inputs_.attention_inputs.prefix_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
-            .fill_(0);
-        py_model_inputs_.attention_inputs.input_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
-            .fill_(num_tokens_per_bs_);
-        fillCumulativeDummyRows(py_model_inputs_.attention_inputs.cu_seqlens,
-                                state.current_batch_size,
-                                selected_graph_batch_size,
-                                state.seq_len_sum,
-                                num_tokens_per_bs_);
+        if (!skip_unused_host_mirror_d2h) {
+            py_model_inputs_.attention_inputs.prefix_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
+                .fill_(0);
+            py_model_inputs_.attention_inputs.input_lengths.slice(0, state.current_batch_size, selected_graph_batch_size)
+                .fill_(num_tokens_per_bs_);
+            fillCumulativeDummyRows(py_model_inputs_.attention_inputs.cu_seqlens,
+                                    state.current_batch_size,
+                                    selected_graph_batch_size,
+                                    state.seq_len_sum,
+                                    num_tokens_per_bs_);
+        }
 #if !USING_CUDA && !USING_ROCM
         py_model_inputs_.attention_inputs.prefix_lengths_device
             .slice(0, state.current_batch_size, selected_graph_batch_size)
@@ -2109,6 +2149,13 @@ void CudaGraphRunner::captureOneGraphInstance(int key, const char* key_type) {
     // WarmUp twice (params already prepared in attn impl __init__/create_params when instance was created)
     RTP_LLM_LOG_INFO("WarmUp for %s %d start.", key_type, key);
     auto attn_pyobj = graph_instances_[key].mem_hold_.attn_pyobj_;
+    const bool device_only_prepare       = isAttnPrepareDeviceOnly(attn_pyobj);
+    prepare_cuda_graph_device_only_[key] = device_only_prepare;
+    if (device_only_prepare) {
+        RTP_LLM_LOG_INFO("[cuda-graph] %s %d prepare_cuda_graph is device-only; skipping unused host mirror D2H",
+                         key_type,
+                         key);
+    }
     try {
         // Run the same backend that will be captured for this exact key.  In
         // particular, static torch.compile/Triton specializations must be

@@ -1258,7 +1258,17 @@ void MtpBatchStreamProcessor::updateProposeTokens(const StreamGroups&           
     torch::Tensor propose_token_ids_h;
     auto          ensure_cpu_mirror = [&]() -> const torch::Tensor& {
         if (!propose_token_ids_h.defined()) {
-            propose_token_ids_h = on_gpu ? propose_token_ids.cpu() : propose_token_ids;
+            if (on_gpu) {
+                propose_token_ids_h = torch::empty(
+                    propose_token_ids.sizes(),
+                    torch::TensorOptions().dtype(propose_token_ids.scalar_type()).device(torch::kCPU).pinned_memory(true));
+                propose_token_ids_h.copy_(propose_token_ids, /*non_blocking=*/true);
+                auto done_ev = cuda_graph::makeGraphEvent();
+                done_ev.record(cuda_graph::graphGetCurrentStream());
+                done_ev.synchronize();
+            } else {
+                propose_token_ids_h = propose_token_ids;
+            }
         }
         return propose_token_ids_h;
     };
@@ -1287,7 +1297,9 @@ void MtpBatchStreamProcessor::updateProposeTokens(const StreamGroups&           
         // the gRPC-visible one-step MTP proposal. PDFUSION consumes
         // draft_token_gpu and keeps this undefined, so ensure_cpu_mirror() stays
         // lazy. DSpARK never reaches this path for commit-only dispatches.
-        const bool need_cpu_int = !on_gpu || stream->queryPdSep();
+        // In PD-disaggregation, only prefill (context) streams need the gRPC CPU
+        // one-step proposal mirror for P->D handoff; decode workers consume draft_token_gpu.
+        const bool need_cpu_int = !on_gpu || (stream->queryPdSep() && stream->isContextStream());
         if (need_cpu_int) {
             const auto& cpu_ids = ensure_cpu_mirror();
             int         propose_token =
@@ -1829,9 +1841,32 @@ void MtpBatchStreamProcessor::preparePrefillSpecUpdateInfo(const StreamGroups&  
     // TODO(async): stream bookkeeping below still iterates token_ids/success
     // on CPU. Keep the .cpu() explicit until spec-update assembly is
     // device-native.
-    const torch::Tensor new_all_token_ids_cpu =
-        new_all_token_ids.is_cuda() ? new_all_token_ids.cpu() : new_all_token_ids;
-    const torch::Tensor success_cpu = sampler_output.success.defined() ? sampler_output.success.cpu() : torch::Tensor();
+    torch::Tensor new_all_token_ids_cpu;
+    torch::Tensor success_cpu;
+    bool          any_cuda = false;
+    if (new_all_token_ids.is_cuda()) {
+        new_all_token_ids_cpu = torch::empty(
+            new_all_token_ids.sizes(),
+            torch::TensorOptions().dtype(new_all_token_ids.scalar_type()).device(torch::kCPU).pinned_memory(true));
+        new_all_token_ids_cpu.copy_(new_all_token_ids, /*non_blocking=*/true);
+        any_cuda = true;
+    } else {
+        new_all_token_ids_cpu = new_all_token_ids;
+    }
+    if (sampler_output.success.defined() && sampler_output.success.is_cuda()) {
+        success_cpu = torch::empty(
+            sampler_output.success.sizes(),
+            torch::TensorOptions().dtype(sampler_output.success.scalar_type()).device(torch::kCPU).pinned_memory(true));
+        success_cpu.copy_(sampler_output.success, /*non_blocking=*/true);
+        any_cuda = true;
+    } else {
+        success_cpu = sampler_output.success.defined() ? sampler_output.success.cpu() : torch::Tensor();
+    }
+    if (any_cuda) {
+        auto done_ev = cuda_graph::makeGraphEvent();
+        done_ev.record(cuda_graph::graphGetCurrentStream());
+        done_ev.synchronize();
+    }
 
     int batch_idx_in      = 0;
     int batch_idx_out     = 0;

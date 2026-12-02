@@ -437,6 +437,10 @@ def _try_prepare_host_incremental_prefill(
     page_size, cache_blocks = _validate_main_cache_layout(
         self, cache.kv_cache_base, table, batch, qkv.device
     )
+    has_preflight_receipt = any(
+        receipt.matches(self, cache.kv_cache_base, table, prefixes, lengths)
+        for receipt in getattr(self, "_model_prefill_geometry", None) or ()
+    )
     visible = validate_prefill_inputs(
         selected,
         cu,
@@ -446,6 +450,7 @@ def _try_prepare_host_incremental_prefill(
         page_size,
         cache_blocks,
         bool(self.attn_inputs.is_s_padded),
+        defer_verdict=has_preflight_receipt,
     )
     requests = (
         [

@@ -1,10 +1,116 @@
 """Check one invocation's partition, selected tokens and physical page bounds."""
 
+from collections import deque
+import threading
+
 import torch
 import triton
 import triton.language as tl
 
 from rtp_llm.models_py.kernels.cuda.qsa.paged_validation import raise_geometry_error
+
+_MAX_INFLIGHT_PREFILL_VERDICTS = 16
+_VERDICT_LOCK = threading.Lock()
+_VERDICT_FREE = {}
+_VERDICT_INFLIGHT = {}
+
+
+def _raise_prefill_flags(flags: int) -> None:
+    if flags & 1:
+        raise ValueError(
+            "qwen4_exp incremental prefill cu_seqlens do not match input lengths"
+        )
+    raise_geometry_error(flags & (16 | 32))
+    if flags & 2:
+        raise ValueError("selected indices may only use -1 as padding")
+    if flags & 4:
+        raise ValueError(
+            "incremental prefill selected indices contain a token outside the row's visible KV"
+        )
+
+
+def _acquire_verdict_channel(device):
+    with _VERDICT_LOCK:
+        free = _VERDICT_FREE.get(device)
+        if free:
+            return free.pop()
+    return (
+        torch.empty(1, dtype=torch.int32, device="cpu", pin_memory=True),
+        torch.cuda.Event(),
+    )
+
+
+def _release_verdict_channel(device, pinned, event) -> None:
+    with _VERDICT_LOCK:
+        free = _VERDICT_FREE.setdefault(device, [])
+        if len(free) < _MAX_INFLIGHT_PREFILL_VERDICTS + 2:
+            free.append((pinned, event))
+
+
+def _check_and_release(device, pinned, event) -> None:
+    try:
+        flags = int(pinned[0].item())
+        if flags:
+            _raise_prefill_flags(flags)
+    finally:
+        _release_verdict_channel(device, pinned, event)
+
+
+def _poll_completed_verdicts(device) -> None:
+    completed = []
+    with _VERDICT_LOCK:
+        queue = _VERDICT_INFLIGHT.get(device)
+        while queue and queue[0][1].query():
+            completed.append(queue.popleft())
+    first_error = None
+    for pinned, event in completed:
+        try:
+            _check_and_release(device, pinned, event)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
+
+
+def _enqueue_verdict(device, pinned, event) -> None:
+    overflow = None
+    with _VERDICT_LOCK:
+        queue = _VERDICT_INFLIGHT.setdefault(device, deque())
+        queue.append((pinned, event))
+        if len(queue) > _MAX_INFLIGHT_PREFILL_VERDICTS:
+            overflow = queue.popleft()
+    if overflow is not None:
+        ov_pinned, ov_event = overflow
+        ov_event.synchronize()
+        _check_and_release(device, ov_pinned, ov_event)
+
+
+def drain_prefill_validation_verdicts(device=None) -> None:
+    """Synchronously drain and verify all pending async prefill verdicts."""
+    pending = []
+    with _VERDICT_LOCK:
+        if device is None:
+            for dev, queue in _VERDICT_INFLIGHT.items():
+                while queue:
+                    pinned, event = queue.popleft()
+                    pending.append((dev, pinned, event))
+        else:
+            queue = _VERDICT_INFLIGHT.get(device)
+            if queue:
+                while queue:
+                    pinned, event = queue.popleft()
+                    pending.append((device, pinned, event))
+    first_error = None
+    for dev, pinned, event in pending:
+        event.synchronize()
+        try:
+            _check_and_release(dev, pinned, event)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 @triton.jit(do_not_specialize=["B", "N", "K", "WIDTH", "PAGES", "TABLE_ROW"])
@@ -98,11 +204,23 @@ def _validate_packed_inputs(
 
 
 def validate_prefill_inputs(
-    selected, cu, lengths, prefixes, table, page_size, pages, padded
+    selected,
+    cu,
+    lengths,
+    prefixes,
+    table,
+    page_size,
+    pages,
+    padded,
+    *,
+    defer_verdict=False,
 ):
+    device = selected.device
+    if device.type == "cuda":
+        _poll_completed_verdicts(device)
     tokens, width = selected.shape
-    visible = torch.empty(tokens, dtype=torch.int32, device=selected.device)
-    flag = torch.zeros(1, dtype=torch.int32, device=selected.device)
+    visible = torch.empty(tokens, dtype=torch.int32, device=device)
+    flag = torch.zeros(1, dtype=torch.int32, device=device)
     _validate_packed_inputs[(tokens,)](
         selected,
         cu,
@@ -126,16 +244,13 @@ def validate_prefill_inputs(
         triton.next_power_of_2(lengths.numel()),
         num_warps=4,
     )
+    if device.type == "cuda" and defer_verdict:
+        pinned, event = _acquire_verdict_channel(device)
+        pinned.copy_(flag, non_blocking=True)
+        event.record(torch.cuda.current_stream(device))
+        _enqueue_verdict(device, pinned, event)
+        return visible
     flags = int(flag.item())
-    if flags & 1:
-        raise ValueError(
-            "qwen4_exp incremental prefill cu_seqlens do not match input lengths"
-        )
-    raise_geometry_error(flags & (16 | 32))
-    if flags & 2:
-        raise ValueError("selected indices may only use -1 as padding")
-    if flags & 4:
-        raise ValueError(
-            "incremental prefill selected indices contain a token outside the row's visible KV"
-        )
+    if flags:
+        _raise_prefill_flags(flags)
     return visible

@@ -6,6 +6,7 @@ and failure/rollback boundaries remain the responsibility of the coordinator.
 """
 
 import threading
+from collections import deque
 
 import torch
 import triton
@@ -15,6 +16,8 @@ from rtp_llm.models_py.kernels.cuda.qwen4_ple.commit_metadata import (
     _resolve_accepted_pair,
 )
 from rtp_llm.models_py.model_desc.qwen4_exp_runtime.ple_cache_views import PLECacheViews
+
+_MAX_INFLIGHT_ASYNC_VERDICTS = 8
 
 
 class AcceptedPairResolution:
@@ -69,9 +72,19 @@ class AcceptedPairResolution:
         # All prepare kernels have now been enqueued on this stream. One event
         # observes both their completion and the earlier verdict D2H copy.
         self.event.record(self.stream)
-        self.event.synchronize()
-        if int(self.pinned[0].item()):
-            self._raise_verdict()
+        try:
+            self.event.synchronize()
+            if int(self.pinned[0].item()):
+                self._raise_verdict()
+        finally:
+            _release_async_verdict_channel(
+                self.payload.device, self.pinned, self.event
+            )
+
+    def verify_async(self) -> None:
+        """Record completion on the stream and defer verdict check off-critical-path."""
+        self.event.record(self.stream)
+        _enqueue_async_verdict(self)
 
     def _raise_verdict(self):
         host = self.payload.tolist()
@@ -108,6 +121,8 @@ class AcceptedPairResolution:
 
 _VERDICT_CHANNEL_LOCK = threading.Lock()
 _VERDICT_CHANNEL = {}
+_ASYNC_VERDICT_FREE = {}
+_ASYNC_VERDICT_INFLIGHT = {}
 
 
 def _verdict_channel(device):
@@ -121,6 +136,83 @@ def _verdict_channel(device):
             )
             _VERDICT_CHANNEL[device] = channel
         return channel
+
+
+def _acquire_async_verdict_channel(device):
+    """Acquire an unaliased pinned flag buffer and event for async verification."""
+    with _VERDICT_CHANNEL_LOCK:
+        free = _ASYNC_VERDICT_FREE.get(device)
+        if free:
+            return free.pop()
+    return (
+        torch.empty(1, dtype=torch.int64, pin_memory=True),
+        torch.cuda.Event(),
+    )
+
+
+def _release_async_verdict_channel(device, pinned, event):
+    with _VERDICT_CHANNEL_LOCK:
+        free = _ASYNC_VERDICT_FREE.setdefault(device, [])
+        if len(free) < _MAX_INFLIGHT_ASYNC_VERDICTS + 2:
+            free.append((pinned, event))
+
+
+def _check_and_release_verdict(resolution: AcceptedPairResolution) -> None:
+    device = resolution.payload.device
+    try:
+        if int(resolution.pinned[0].item()):
+            resolution._raise_verdict()
+    finally:
+        _release_async_verdict_channel(device, resolution.pinned, resolution.event)
+
+
+def _poll_completed_async_verdicts(device) -> None:
+    """Non-blockingly retire completed async verdicts for ``device``."""
+    completed = []
+    with _VERDICT_CHANNEL_LOCK:
+        queue = _ASYNC_VERDICT_INFLIGHT.get(device)
+        while queue and queue[0].event.query():
+            completed.append(queue.popleft())
+    for item in completed:
+        _check_and_release_verdict(item)
+
+
+def _enqueue_async_verdict(resolution: AcceptedPairResolution) -> None:
+    device = resolution.payload.device
+    overflow = None
+    with _VERDICT_CHANNEL_LOCK:
+        queue = _ASYNC_VERDICT_INFLIGHT.setdefault(device, deque())
+        queue.append(resolution)
+        if len(queue) > _MAX_INFLIGHT_ASYNC_VERDICTS:
+            overflow = queue.popleft()
+    if overflow is not None:
+        overflow.event.synchronize()
+        _check_and_release_verdict(overflow)
+
+
+def drain_async_verdicts(device=None) -> None:
+    """Synchronously drain and verify all pending async verdicts."""
+    pending = []
+    with _VERDICT_CHANNEL_LOCK:
+        if device is None:
+            for queue in _ASYNC_VERDICT_INFLIGHT.values():
+                while queue:
+                    pending.append(queue.popleft())
+        else:
+            queue = _ASYNC_VERDICT_INFLIGHT.get(device)
+            if queue:
+                while queue:
+                    pending.append(queue.popleft())
+    first_error = None
+    for item in pending:
+        item.event.synchronize()
+        try:
+            _check_and_release_verdict(item)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def begin_accepted_pair_resolution(transaction, accept_len):
@@ -171,6 +263,7 @@ def begin_accepted_pair_resolution(transaction, accept_len):
     ):
         return None
     batch = accept_len.numel()
+    _poll_completed_async_verdicts(accept_len.device)
     payload = torch.empty(10 + 3 * batch, device=accept_len.device, dtype=torch.int64)
     _resolve_accepted_pair[(1,)](
         accept_len,
@@ -190,7 +283,7 @@ def begin_accepted_pair_resolution(transaction, accept_len):
         triton.next_power_of_2(batch),
         num_warps=4,
     )
-    pinned, event = _verdict_channel(accept_len.device)
+    pinned, event = _acquire_async_verdict_channel(accept_len.device)
     pinned.copy_(payload[:1], non_blocking=True)
     return AcceptedPairResolution(
         payload=payload,

@@ -1,8 +1,15 @@
 """Fixed-capacity MTP draft metadata and validation before graph replay."""
 
+from collections import deque
 from collections.abc import Mapping
+import threading
 
 import torch
+
+_MAX_INFLIGHT_DRAFT_VERDICTS = 8
+_INVALID_REPLAY_ERROR = (
+    "QSA draft graph has invalid raw-state pages, cu_seqlens or positions disagree with logical cache positions"
+)
 
 from rtp_llm.models.qwen4_exp.qwen4_exp_kv_cache import INDEXER_STATE_TAG
 
@@ -62,6 +69,9 @@ class DraftPrefillGraphReplay(Mapping):
         self.position_factor = position_factor
         self.token_capacity = token_capacity
         self.state_cache = state_cache
+        self._verdict_lock = threading.Lock()
+        self._verdict_free = {}
+        self._verdict_inflight = {}
 
     def __getitem__(self, key):
         return self.impls[key]
@@ -71,6 +81,82 @@ class DraftPrefillGraphReplay(Mapping):
 
     def __len__(self):
         return len(self.impls)
+
+    def _acquire_verdict_channel(self, device):
+        with self._verdict_lock:
+            free = self._verdict_free.get(device)
+            if free:
+                return free.pop()
+        return (
+            torch.zeros(1, dtype=torch.int32, device="cpu", pin_memory=True),
+            torch.cuda.Event(),
+        )
+
+    def _release_verdict_channel(self, device, pinned, event) -> None:
+        with self._verdict_lock:
+            free = self._verdict_free.setdefault(device, [])
+            if len(free) < _MAX_INFLIGHT_DRAFT_VERDICTS + 2:
+                free.append((pinned, event))
+
+    def _check_and_release_verdict(self, device, pinned, event) -> None:
+        try:
+            if int(pinned[0].item()):
+                raise RuntimeError(_INVALID_REPLAY_ERROR)
+        finally:
+            self._release_verdict_channel(device, pinned, event)
+
+    def _poll_completed_verdicts(self, device) -> None:
+        completed = []
+        with self._verdict_lock:
+            queue = self._verdict_inflight.get(device)
+            while queue and queue[0][1].query():
+                completed.append(queue.popleft())
+        first_error = None
+        for pinned, event in completed:
+            try:
+                self._check_and_release_verdict(device, pinned, event)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+    def _enqueue_verdict(self, device, pinned, event) -> None:
+        overflow = None
+        with self._verdict_lock:
+            queue = self._verdict_inflight.setdefault(device, deque())
+            queue.append((pinned, event))
+            if len(queue) > _MAX_INFLIGHT_DRAFT_VERDICTS:
+                overflow = queue.popleft()
+        if overflow is not None:
+            ov_pinned, ov_event = overflow
+            ov_event.synchronize()
+            self._check_and_release_verdict(device, ov_pinned, ov_event)
+
+    def drain_pending_verdicts(self, device=None) -> None:
+        pending = []
+        with self._verdict_lock:
+            if device is None:
+                for dev, queue in self._verdict_inflight.items():
+                    while queue:
+                        pinned, event = queue.popleft()
+                        pending.append((dev, pinned, event))
+            else:
+                queue = self._verdict_inflight.get(device)
+                if queue:
+                    while queue:
+                        pinned, event = queue.popleft()
+                        pending.append((device, pinned, event))
+        first_error = None
+        for dev, pinned, event in pending:
+            event.synchronize()
+            try:
+                self._check_and_release_verdict(dev, pinned, event)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
 
     def prepare_cuda_graph(self, groups):
         groups = prepare_state_cache_inputs(groups, self.state_cache)
@@ -225,9 +311,19 @@ class DraftPrefillGraphReplay(Mapping):
         )
         expected_cu = expected_cu.to(device=cu.device, non_blocking=True)
         invalid_replay = invalid_replay | torch.any(cu != expected_cu)
-        if bool(invalid_replay.item()):
-            raise RuntimeError(
-                "QSA draft graph has invalid raw-state pages, cu_seqlens or positions disagree with logical cache positions"
+        if invalid_replay.is_cuda:
+            device = invalid_replay.device
+            self._poll_completed_verdicts(device)
+            pinned, event = self._acquire_verdict_channel(device)
+            src = (
+                invalid_replay.reshape(1)
+                if invalid_replay.dtype == torch.int32
+                else invalid_replay.to(torch.int32).reshape(1)
             )
+            pinned.copy_(src, non_blocking=True)
+            event.record(torch.cuda.current_stream(device))
+            self._enqueue_verdict(device, pinned, event)
+        elif bool(invalid_replay.item()):
+            raise RuntimeError(_INVALID_REPLAY_ERROR)
         for tag, impl in self.impls.items():
             impl.prepare_cuda_graph(groups[tag])
