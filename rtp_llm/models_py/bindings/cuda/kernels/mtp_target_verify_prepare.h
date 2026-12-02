@@ -6,6 +6,13 @@
 
 namespace rtp_llm {
 
+// One correction or bonus follows the matching proposal prefix in every row.
+void invokeMtpGreedyVerifyAccept(const torch::Tensor& target,
+                                 const torch::Tensor& draft,
+                                 torch::Tensor&       tokens,
+                                 torch::Tensor&       lengths,
+                                 cudaStream_t         stream);
+
 void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
                                   torch::Tensor&       input_lengths,
                                   torch::Tensor&       prefix_lengths,

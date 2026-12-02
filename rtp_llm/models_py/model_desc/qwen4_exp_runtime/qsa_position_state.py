@@ -52,6 +52,7 @@ class QSAPositionState:
         self.ring_size = 2 * ratio
         self.ratio = ratio
         self.is_graph = bool(inputs.is_cuda_graph)
+        self.is_target_graph = self.is_graph and bool(inputs.is_target_verify)
         self.pool = _typed_2d_pool(
             cache,
             tag=INDEXER_ROPE_POS_TAG,
@@ -93,6 +94,7 @@ class QSAPositionState:
             ratio,
             self.pool.shape[0],
             self.is_graph,
+            self.is_target_graph,
             prefill,
             _tensor_key(inputs.combo_position_ids),
             _tensor_key(prefix_source),
@@ -107,6 +109,41 @@ class QSAPositionState:
             device=device, dtype=torch.int32, non_blocking=True
         ).reshape(-1, 3)
         count = positions.shape[0]
+        fused_geom = None
+        if self.is_target_graph and count > 0 and count % batch == 0:
+            from rtp_llm.models_py.kernels.cuda.qsa.position_state import (
+                try_build_target_position_geometry,
+            )
+
+            fused_geom = try_build_target_position_geometry(
+                positions,
+                prefix_source,
+                table,
+                cu_seqlens=cu_source,
+                query_len=count // batch,
+                page_size=self.page_size,
+                ratio=self.ratio,
+                pool_blocks=int(self.pool.shape[0]),
+            )
+        if fused_geom is not None:
+            slots, group_lookup, undo_slots = fused_geom
+            self.geometry = _PositionGeometry(
+                positions=positions,
+                table=table,
+                requests=None,
+                logical=None,
+                ends=None,
+                cu=None,
+                prefixes=None,
+                valid=None,
+                slots=slots,
+                invalid=None,
+                group_lookup=group_lookup,
+                undo_slots=undo_slots,
+            )
+            if metadata is not None:
+                metadata[key] = self.geometry
+            return
         prefixes = prefix_source.to(device=device, dtype=torch.long, non_blocking=True)
         if not prefill and self.is_graph:
             prefixes = prefixes - 1
@@ -300,6 +337,35 @@ class QSAPositionState:
                 )
 
                 return group_position_rope(*inputs)
+        if self.is_target_graph and self.pool.is_cuda:
+            from rtp_llm.models_py.kernels.cuda.qsa.rope_triton import (
+                try_build_group_mrope,
+                try_build_interleaved_mrope,
+            )
+
+            if group:
+                slots, in_current, current = self._group_lookup()
+                fused = try_build_group_mrope(
+                    self.pool,
+                    slots,
+                    in_current,
+                    current,
+                    config,
+                    dtype=dtype,
+                    device=self.pool.device,
+                )
+                if fused is not None:
+                    return fused
+            else:
+                fused = try_build_interleaved_mrope(
+                    g.positions,
+                    config,
+                    dtype=dtype,
+                    device=self.pool.device,
+                )
+                if fused is not None:
+                    g.rope_cache[key] = fused
+                    return fused
         positions = self.group_positions() if group else g.positions
         result = build_qsa_rope(
             positions.reshape(-1),
@@ -336,8 +402,22 @@ class QSAPositionState:
         if self.staged:
             return
         self.undo_slots = self.staging_slots()
-        self.original = self.pool.flatten(0, 1)[self.geometry.slots]
-        self._store(self.geometry.positions)
+        g = self.geometry
+        if self.is_target_graph and self.pool.is_cuda:
+            from rtp_llm.models_py.kernels.cuda.qsa.position_state import (
+                try_snapshot_and_store_positions,
+            )
+
+            original = try_snapshot_and_store_positions(
+                self.pool, g.slots, self.undo_slots, g.positions
+            )
+            if original is not None:
+                self.original = original
+                self.staged = True
+                return
+        # Advanced indexing already returns independent storage for undo.
+        self.original = self.pool.flatten(0, 1)[g.slots]
+        self._store(g.positions)
         self.staged = True
 
     def _store(self, values):

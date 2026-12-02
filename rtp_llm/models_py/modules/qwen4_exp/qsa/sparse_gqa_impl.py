@@ -73,9 +73,12 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._is_mtp_draft = False
         self._selected_indices: Optional[torch.Tensor] = None
         self._trusted_selected_indices = False
+        self._packed_qsa_decode_selection = False
         self._trusted_prefill_cu_seqlens: Optional[torch.Tensor] = None
+        self._prefill_has_prefix = None
         self._qsa_main_cache_mutation_started = False
         self._qsa_target_visible_lengths = None
+        self._qsa_target_visible_lengths_masked = False
         self._qsa_main_geometry = None
         self._validate_runtime_mode()
         rope_writer_cls = (
@@ -146,8 +149,10 @@ class SparseGqaFmhaImpl(FMHAImplBase):
 
     def begin_qsa_cache_transaction(self) -> None:
         """Reset the main-cache phase before the paired side-cache write."""
+        self._prefill_has_prefix = None
         self._qsa_main_cache_mutation_started = False
         self._qsa_target_visible_lengths = None
+        self._qsa_target_visible_lengths_masked = False
         self._qsa_main_geometry = None
 
     def qsa_main_cache_mutation_started(self) -> bool:
@@ -169,6 +174,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         )
 
     def _has_nonzero_prefill_prefix(self) -> bool:
+        if self._prefill_has_prefix is not None:
+            return self._prefill_has_prefix
         prefixes = self.attn_inputs.prefix_lengths
         return bool(prefixes.numel()) and bool(torch.any(prefixes != 0).item())
 
@@ -203,12 +210,15 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             self, qsa_runtime, indexer, hidden_states
         )
 
-    def set_selected_indices(self, selected_indices: torch.Tensor) -> None:
+    def set_selected_indices(
+        self, selected_indices: torch.Tensor, *, packed_qsa_decode: bool = False
+    ) -> None:
         """Set one layer's packed selection without widening the global FMHA ABI."""
         if self._selected_indices is not None:
             raise RuntimeError("qwen4_exp sparse GQA has an unconsumed selection")
         self._selected_indices = selected_indices
         self._trusted_selected_indices = False
+        self._packed_qsa_decode_selection = bool(packed_qsa_decode)
         self._trusted_prefill_cu_seqlens = None
 
     def set_trusted_selected_indices(
@@ -257,7 +267,15 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             and self._is_mtp_draft
         )
 
-    def _forward_draft_graph(self, qkv, kv_cache, selected_indices, output_gate=None):
+    def _forward_draft_graph(
+        self,
+        qkv,
+        kv_cache,
+        selected_indices,
+        output_gate=None,
+        *,
+        packed_qsa_tail=False,
+    ):
         from rtp_llm.models_py.kernels.cuda.qsa.draft_layout_triton import (
             try_pack_inputs,
             try_unpack_output,
@@ -304,6 +322,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             head_dim=self.head_dim,
             page_size=int(self.attn_configs.kernel_tokens_per_block),
             gate=output_gate,
+            packed_qsa_tail=packed_qsa_tail,
             **self._paged_kv_scale_args(kv_cache),
         )
         if direct is not None:
@@ -338,6 +357,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             page_size=int(self.attn_configs.kernel_tokens_per_block),
             kv_head_num=self.kv_head_num,
             **self._paged_kv_scale_args(kv_cache),
+            **({"packed_qsa_tail": True} if packed_qsa_tail else {}),
             graph_capture=True,
         )
         unpacked = try_unpack_output(output, inverse, valid, gate=output_gate)
@@ -418,6 +438,12 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         )
 
     def forward_with_output_gate(self, qkv, kv_cache, layer_idx, gate):
+        gate_strided = (
+            (not self.is_prefill or self._is_draft_graph())
+            and gate.ndim == 2
+            and gate.stride(1) == 1
+            and gate.stride(0) >= self.q_width
+        )
         if (
             (
                 self.is_target_verify
@@ -430,7 +456,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 )
             )
             and gate.dtype == torch.bfloat16
-            and gate.is_contiguous()
+            and (gate.is_contiguous() or gate_strided)
         ):
             return self.forward(qkv, kv_cache, layer_idx, output_gate=gate)
         return self.forward(qkv, kv_cache, layer_idx) * torch.sigmoid(gate)
@@ -455,7 +481,15 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             output_gate.shape == (qkv.shape[0], self.q_width)
             and output_gate.dtype == torch.bfloat16
             and output_gate.device == qkv.device
-            and output_gate.is_contiguous()
+            and (
+                output_gate.is_contiguous()
+                or (
+                    (not self.is_prefill or self._is_draft_graph())
+                    and output_gate.ndim == 2
+                    and output_gate.stride(1) == 1
+                    and output_gate.stride(0) >= self.q_width
+                )
+            )
             and (self.is_target_verify or not self.is_prefill or self._is_draft_graph())
         ):
             raise ValueError(
@@ -465,7 +499,9 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             raise RuntimeError("qwen4_exp sparse GQA received two selections")
         uses_stored_selection = selected_indices is None
         trusted_selected = uses_stored_selection and self._trusted_selected_indices
+        packed_qsa_decode = uses_stored_selection and self._packed_qsa_decode_selection
         self._trusted_selected_indices = False
+        self._packed_qsa_decode_selection = False
         if selected_indices is None:
             selected_indices = self._selected_indices
         if selected_indices is None:
@@ -477,7 +513,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         self._paged_kv_scale_args(kv_cache)
         if self._is_draft_graph():
             output = self._forward_draft_graph(
-                qkv, kv_cache, selected_indices, output_gate
+                qkv,
+                kv_cache,
+                selected_indices,
+                output_gate,
+                packed_qsa_tail=packed_qsa_decode,
             )
             if uses_stored_selection:
                 self._selected_indices = None
@@ -583,7 +623,11 @@ class SparseGqaFmhaImpl(FMHAImplBase):
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
             output = self._forward_paged(
-                qkv[:, : self.q_width], kv_cache, paged_plan, output_gate
+                qkv[:, : self.q_width],
+                kv_cache,
+                paged_plan,
+                output_gate,
+                packed_qsa_tail=packed_qsa_decode,
             )
             if uses_stored_selection:
                 self._selected_indices = None
@@ -623,7 +667,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             common.apply_write_cache_store(
                 self.write_cache_store_impl, self.attn_inputs, kv_cache
             )
-            output = self._forward_paged(qkv, kv_cache, paged_plan, output_gate)
+            output = self._forward_paged(
+                qkv,
+                kv_cache,
+                paged_plan,
+                output_gate,
+                packed_qsa_tail=packed_qsa_decode,
+            )
             if uses_stored_selection:
                 self._selected_indices = None
                 self._trusted_prefill_cu_seqlens = None
@@ -724,6 +774,8 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         kv_cache: Optional[LayerKVCache],
         plan: PagedInputs | IncrementalPrefillInputs,
         output_gate: Optional[torch.Tensor] = None,
+        *,
+        packed_qsa_tail: bool = False,
     ) -> torch.Tensor:
         """Run paged sparse GQA after the production decode RoPE/KV writer."""
         assert kv_cache is not None
@@ -744,6 +796,13 @@ class SparseGqaFmhaImpl(FMHAImplBase):
         )
 
         q = q.view(batch, query_len, self.head_num, self.head_dim).transpose(1, 2)
+        packed_kwargs = {}
+        if packed_qsa_tail:
+            if self.is_target_verify:
+                if batch in (8, 16) and query_len == 4:
+                    packed_kwargs["skip_empty_verify_tiles"] = True
+            else:
+                packed_kwargs["packed_qsa_tail"] = True
         output = sparse_paged_gqa_attn(
             q.contiguous(),
             kv_cache.kv_cache_base,
@@ -763,6 +822,7 @@ class SparseGqaFmhaImpl(FMHAImplBase):
             ),
             **self._paged_kv_scale_args(kv_cache),
             **({"graph_capture": True} if self.attn_inputs.is_cuda_graph else {}),
+            **packed_kwargs,
             **(
                 {"_validated_plan": plan}
                 if plan.validated_cache_blocks is not None

@@ -7,6 +7,7 @@ import torch
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer
 from rtp_llm.models_py.modules.base import FusedSiluAndMul, SigmoidGateScaleAdd
 from rtp_llm.models_py.modules.base.common.fp8_linear import Fp8Linear
+from rtp_llm.models_py.modules.factory.linear.impl.cuda.f16_linear import CudaF16Linear
 from rtp_llm.models_py.modules.qwen4_exp.dense_mlp import Qwen4DenseMLP as DenseMLP
 from rtp_llm.models_py.modules.qwen4_exp.moe.shared_overlap import (
     Qwen4MoeLayer,
@@ -14,7 +15,7 @@ from rtp_llm.models_py.modules.qwen4_exp.moe.shared_overlap import (
 )
 
 
-def make_layer():
+def make_layer(bf16=False):
     """Real shared FFN/gate/merge; isolate stream ownership from EP routing."""
     torch.manual_seed(600)
     layer = Qwen4MoeLayer.__new__(Qwen4MoeLayer)
@@ -23,10 +24,10 @@ def make_layer():
     torch.nn.Module.__init__(shared)
 
     def linear(n, k):
-        w = (torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.2).to(
-            torch.float8_e4m3fn
-        )
-        return Fp8Linear(w, torch.tensor([0.05], device="cuda"))
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.2
+        if bf16:
+            return CudaF16Linear(w.t())
+        return Fp8Linear(w.to(torch.float8_e4m3fn), torch.tensor([0.05], device="cuda"))
 
     shared.is_gated = True
     shared.up_proj = linear(1280, 2560)
@@ -47,6 +48,34 @@ def make_layer():
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class SharedExpertOverlapTest(unittest.TestCase):
+    def test_bf16_target_only_overlaps_qualified_verify_graphs(self):
+        layer = make_layer(bf16=True)
+        layer._bf16_verify_overlap = True
+        layer._shared_stream = _shared_stream_for_device(torch.cuda.current_device())
+        graphs = []
+        for rows in (4, 8, 16, 32, 64):
+            x = torch.randn(rows, 2560, device="cuda", dtype=torch.bfloat16)
+            with patch.object(torch.cuda, "stream", wraps=torch.cuda.stream) as stream:
+                layer(x)
+                stream.assert_not_called()
+                layer(x, is_target_verify=True)
+                if rows == 4:
+                    stream.assert_not_called()
+                    continue
+                stream.assert_called_once_with(layer._shared_stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                y = layer(x, is_target_verify=True)
+            graphs.append((graph, x, y))
+        for i in range(16):
+            graph, x, y = graphs[i % len(graphs)]
+            x.normal_()
+            x[-2:].zero_()
+            graph.replay()
+            self.assertTrue(torch.equal(y, GenericMoeLayer.forward(layer, x)))
+        for graph, _, _ in graphs:
+            graph.reset()
+
     def test_shared_dense_mlp_fuses_activation_and_quant_before_down_gemm(self):
         import flashinfer
 

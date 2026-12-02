@@ -65,7 +65,7 @@ struct GptModelInputs {
     // First token of this request's FULL cache-store write; zero on its first chunk.
     torch::Tensor p2p_final_prefill;
     torch::Tensor cache_store_publish_start_tokens;  // [context_batch_size], optional
-    torch::Tensor sequence_lengths_plus_1;  // optional CUDA mirror for target-verify linear attention
+    torch::Tensor sequence_lengths_plus_1;           // optional CUDA mirror for target-verify linear attention
     std::optional<LinearReplayInputs> linear_replay;
 
     torch::Tensor combo_tokens_type_ids;  // [cumulated_seq_len]
@@ -95,8 +95,8 @@ struct GptModelInputs {
     std::optional<std::vector<torch::Tensor>> input_embeddings;  // all input embeddings in gathered stream stored here
     torch::Tensor                             input_embeddings_locs;  // input embeddings index
 
-    torch::Tensor request_id;             // int64, [context_batch_size]
-    torch::Tensor request_deadline_ms;    // int64, [context_batch_size], absolute deadline in milliseconds
+    torch::Tensor request_id;           // int64, [context_batch_size]
+    torch::Tensor request_deadline_ms;  // int64, [context_batch_size], absolute deadline in milliseconds
     // Receiver-local clock offset for P2P layer retention. The tensor remains source identity.
     int64_t       p2p_deadline_clock_offset_ms = 0;
     torch::Tensor request_pd_separation;  // bool, [context_batch_size]
@@ -117,19 +117,21 @@ struct GptModelInputs {
     bool need_all_hidden_states = false;
     bool skip_lm_head           = false;
     // PP batch contains only middle chunks; all TP ranks follow the same sampling/draft path.
-    bool is_middle_chunk_only = false;
-    bool capture_hidden_states  = false;
-    bool need_moe_gating        = false;
-    bool warmup                 = false;
-    bool skip_run               = false;
-    bool shutdown               = false;
-    bool is_fake_stream         = false;
+    bool is_middle_chunk_only  = false;
+    bool capture_hidden_states = false;
+    bool need_moe_gating       = false;
+    bool warmup                = false;
+    bool skip_run              = false;
+    bool shutdown              = false;
+    bool is_fake_stream        = false;
 
     // Linear attention target verify should write draft tokens mamba states
     // to extra kv_cache blocks when normal inference only write last token mamba state.
     // So, the model has different inference logic for target verify and normal inference.
     // To select correct inference mode, we need to set this flag manually.
     bool is_target_verify = false;
+    // Root-owned eligibility, published to all TP ranks with the input metadata.
+    bool target_greedy_tokens_requested = false;
 
     /** Upstream stage activations; excluded from TP input synchronization. */
     std::map<std::string, torch::Tensor> pp_intermediates;
@@ -163,6 +165,8 @@ struct GptModelOutputs {
     // Request-ordered GLM-5.2 MTP indexer seed. It stays on the draft
     // device and is carried by GenerateStream between decode cycles.
     torch::Tensor mtp_indexer_topk;
+    // Optional [selected_rows, 1] int64 IDs from the target verification LM head.
+    torch::Tensor target_greedy_tokens;
 
     // Populated only by the optional whole-MTP-draft graph. Each entry owns
     // one step's output; later steps must not overwrite earlier probabilities.

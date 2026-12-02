@@ -5,10 +5,30 @@
 #include <algorithm>
 #include <limits>
 #include <math_constants.h>
+#include <c10/cuda/CUDAException.h>
 
 namespace rtp_llm {
 
 namespace {
+
+__global__ void mtpGreedyVerifyAcceptKernel(
+    const int64_t* target, const int32_t* draft, int32_t* tokens, int32_t* lengths, int width, int rows) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    const auto base       = static_cast<int64_t>(row) * width;
+    const auto draft_base = static_cast<int64_t>(row) * (width - 1);
+    int        length     = width;
+    for (int pos = 0; pos < width; ++pos) {
+        const int32_t id   = static_cast<int32_t>(target[base + pos]);
+        tokens[base + pos] = pos < length ? id : 0;
+        if (length == width && pos < width - 1 && id != draft[draft_base + pos]) {
+            length = pos + 1;
+        }
+    }
+    lengths[row] = length;
+}
 
 __global__ void mtpTargetVerifyPrepareKernel(const int32_t* __restrict__ sequence_lengths,
                                              int32_t* __restrict__ input_lengths,
@@ -145,6 +165,36 @@ __global__ void mtpAdvanceLinearCacheBlockTableKernel(const int32_t* current_tab
 }
 
 }  // namespace
+
+void invokeMtpGreedyVerifyAccept(const torch::Tensor& target,
+                                 const torch::Tensor& draft,
+                                 torch::Tensor&       tokens,
+                                 torch::Tensor&       lengths,
+                                 cudaStream_t         stream) {
+    TORCH_CHECK(draft.is_cuda() && draft.dim() == 2 && draft.size(1) > 0 && draft.is_contiguous()
+                    && draft.scalar_type() == torch::kInt32,
+                "greedy MTP draft must be contiguous CUDA int32 [B,gamma]");
+    const auto rows  = draft.size(0);
+    const auto width = draft.size(1) + 1;
+    TORCH_CHECK(target.device() == draft.device() && target.is_contiguous() && target.scalar_type() == torch::kLong
+                    && target.dim() == 2 && target.size(0) == rows && target.size(1) == width,
+                "greedy MTP target must be contiguous int64 [B,gamma+1] on the draft device");
+    TORCH_CHECK(tokens.device() == draft.device() && tokens.is_contiguous() && tokens.scalar_type() == torch::kInt32
+                    && tokens.sizes() == target.sizes() && lengths.device() == draft.device() && lengths.is_contiguous()
+                    && lengths.scalar_type() == torch::kInt32 && lengths.dim() == 1 && lengths.size(0) == rows,
+                "greedy MTP outputs must be contiguous int32 [B,gamma+1] and [B] on the draft device");
+    if (rows == 0) {
+        return;
+    }
+    constexpr int threads = 32;
+    mtpGreedyVerifyAcceptKernel<<<(rows + threads - 1) / threads, threads, 0, stream>>>(target.data_ptr<int64_t>(),
+                                                                                        draft.data_ptr<int32_t>(),
+                                                                                        tokens.data_ptr<int32_t>(),
+                                                                                        lengths.data_ptr<int32_t>(),
+                                                                                        target.size(1),
+                                                                                        rows);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 
 void invokeMtpTargetVerifyPrepare(const torch::Tensor& sequence_lengths,
                                   torch::Tensor&       input_lengths,

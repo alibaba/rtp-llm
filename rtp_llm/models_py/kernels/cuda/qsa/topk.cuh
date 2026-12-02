@@ -68,8 +68,36 @@ __global__ __launch_bounds__(Threads) void qsaCubStableTopK(const float*   score
 
     const int64_t length   = lengths[row];
     const int64_t complete = (length - (length < 0 ? 3 : 0)) / 4;
-    uint32_t      key[Items], index[Items];
-    bool          special = false;
+    if constexpr ((N == 4096 || N == 8192) && Threads == 512 && !UseMerge) {
+        // A short row has at most one visible score per lane. Sorting that
+        // prefix keeps the output order while skipping invisible columns.
+        if (complete >= 0 && complete <= 512) {
+            uint32_t col = threadIdx.x;
+            uint32_t bits =
+                (col < columns && col < complete) ? __float_as_uint(scores[row * columns + col]) : 0xff800000u;
+            bool isnan = (bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu);
+            if (!__syncthreads_or(isnan || bits == 0x80000000u)) {
+                uint32_t short_key[1] = {(bits & 0x80000000u) ? ~bits : bits ^ 0x80000000u};
+                uint32_t short_col[1] = {col};
+                SelectedSort(storage.selected).SortDescending(short_key, short_col);
+                uint32_t selected = short_col[0];
+                uint32_t ordered  = short_key[0];
+                bits              = (ordered & 0x80000000u) ? ordered ^ 0x80000000u : ~ordered;
+                bool valid        = selected < columns && selected < complete
+                             && ((bits & 0x7f800000u) != 0x7f800000u || (!finite_only && bits == 0x7f800000u));
+                int32_t* row_output = output + output_row * 2051;
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    row_output[threadIdx.x * 4 + j] = valid ? static_cast<int32_t>(selected * 4 + j) : -1;
+                if (threadIdx.x < 3)
+                    row_output[2048 + threadIdx.x] =
+                        threadIdx.x < length - complete * 4 ? static_cast<int32_t>(complete * 4 + threadIdx.x) : -1;
+                return;
+            }
+        }
+    }
+    uint32_t key[Items], index[Items];
+    bool     special = false;
 #pragma unroll
     for (int i = 0; i < Items; ++i) {
         uint32_t col = threadIdx.x * Items + i;
@@ -167,6 +195,9 @@ __global__ __launch_bounds__(Threads) void qsaCubStableTopK(const float*   score
 
 void qsa_cub_init() {
     C10_CUDA_CHECK(cudaFuncSetAttribute(rtp_llm::qsaCubStableTopK<8192, 512>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        sizeof(rtp_llm::QsaSortStorage<8192, 512, false>)));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(rtp_llm::qsaCubStableTopK<8192, 512, false, true>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         sizeof(rtp_llm::QsaSortStorage<8192, 512, false>)));
     C10_CUDA_CHECK(cudaFuncSetAttribute(rtp_llm::qsaCubStableTopK<16384, 512>,
@@ -279,17 +310,39 @@ void qsa_cub_topk_draft(
     TORCH_CHECK(scores.dim() == 2 && lengths.dim() == 1 && row_lengths.dim() == 1 && cu.dim() == 1
                 && output.dim() == 2);
     int rows = scores.size(0), cols = scores.size(1), batch = row_lengths.numel();
-    TORCH_CHECK(rows == batch * 4 && batch >= 1 && batch <= 8 && lengths.numel() == rows && output.size(0) == rows
-                && output.size(1) == 2051 && cu.numel() == batch + 1 && cols == 2144);
+    TORCH_CHECK(rows == batch * 4 && batch >= 1 && batch <= 16 && lengths.numel() == rows && output.size(0) == rows
+                && output.size(1) == 2051 && cu.numel() == batch + 1
+                && (cols == 2144 || (cols > 2144 && cols <= 8192)));
     c10::cuda::CUDAGuard guard(scores.device());
     auto                 stream = at::cuda::getCurrentCUDAStream().stream();
-    rtp_llm::qsaCubStableTopK<2304, 256, true, true><<<rows, 256, 0, stream>>>(scores.data_ptr<float>(),
-                                                                               lengths.data_ptr<int32_t>(),
-                                                                               output.data_ptr<int32_t>(),
-                                                                               cols,
-                                                                               true,
-                                                                               row_lengths.data_ptr<int32_t>(),
-                                                                               cu.data_ptr<int32_t>(),
-                                                                               batch);
+    if (cols == 2144) {
+        rtp_llm::qsaCubStableTopK<2304, 256, true, true><<<rows, 256, 0, stream>>>(scores.data_ptr<float>(),
+                                                                                   lengths.data_ptr<int32_t>(),
+                                                                                   output.data_ptr<int32_t>(),
+                                                                                   cols,
+                                                                                   true,
+                                                                                   row_lengths.data_ptr<int32_t>(),
+                                                                                   cu.data_ptr<int32_t>(),
+                                                                                   batch);
+    } else if (cols <= 4096) {
+        rtp_llm::qsaCubStableTopK<4096, 512, false, true><<<rows, 512, 0, stream>>>(scores.data_ptr<float>(),
+                                                                                    lengths.data_ptr<int32_t>(),
+                                                                                    output.data_ptr<int32_t>(),
+                                                                                    cols,
+                                                                                    true,
+                                                                                    row_lengths.data_ptr<int32_t>(),
+                                                                                    cu.data_ptr<int32_t>(),
+                                                                                    batch);
+    } else {
+        rtp_llm::qsaCubStableTopK<8192, 512, false, true>
+            <<<rows, 512, sizeof(rtp_llm::QsaSortStorage<8192, 512, false>), stream>>>(scores.data_ptr<float>(),
+                                                                                       lengths.data_ptr<int32_t>(),
+                                                                                       output.data_ptr<int32_t>(),
+                                                                                       cols,
+                                                                                       true,
+                                                                                       row_lengths.data_ptr<int32_t>(),
+                                                                                       cu.data_ptr<int32_t>(),
+                                                                                       batch);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

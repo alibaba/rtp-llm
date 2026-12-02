@@ -13,6 +13,9 @@
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
+#if USING_CUDA
+#include "rtp_llm/models_py/bindings/cuda/kernels/mtp_target_verify_prepare.h"
+#endif
 
 using namespace std;
 
@@ -140,6 +143,16 @@ void expectCappedOutput(const speculative::SpeculativeSamplerOutput& output, int
 }
 
 }  // namespace
+
+TEST_F(MtpComputeTest, GreedyVerifyReturnsPrefixAndOneTargetToken) {
+    auto target  = torch::tensor({{9, 2, 3, 4}, {1, 9, 3, 4}, {1, 2, 9, 4}, {1, 2, 3, 4}}, torch::kInt64).cuda();
+    auto draft   = torch::tensor({{1, 2, 3}, {1, 2, 3}, {1, 2, 3}, {1, 2, 3}}, torch::kInt32).cuda();
+    auto tokens  = torch::empty_like(target, draft.options());
+    auto lengths = torch::empty({4}, draft.options());
+    invokeMtpGreedyVerifyAccept(target, draft, tokens, lengths, at::cuda::getCurrentCUDAStream());
+    EXPECT_EQ(toVec<int32_t>(lengths), (std::vector<int32_t>{1, 2, 3, 4}));
+    EXPECT_EQ(toVec<int32_t>(tokens), (std::vector<int32_t>{9, 0, 0, 0, 1, 9, 0, 0, 1, 2, 9, 0, 1, 2, 3, 4}));
+}
 
 TEST_F(MtpComputeTest, RejectionWaitsForCapProducedOnAnotherStream) {
     const auto producer = cuda_graph::graphGetStreamFromPool(false);
@@ -400,20 +413,19 @@ TEST_F(MtpComputeTest, PrefillShiftsTokensAndPositionsWithoutMutatingSourceInput
     for (const auto& options : {host_options, host_options.pinned_memory(true), host_options.device(torch::kCUDA)}) {
         for (bool positions_on_device : {false, true}) {
             const auto position_options = positions_on_device ? host_options.device(torch::kCUDA) :
-                                                               host_options.pinned_memory(options.pinned_memory());
-            SCOPED_TRACE(::testing::Message() << "device=" << options.device()
-                                             << " pinned=" << options.pinned_memory()
-                                             << " positions_on_device=" << positions_on_device);
+                                                                host_options.pinned_memory(options.pinned_memory());
+            SCOPED_TRACE(::testing::Message() << "device=" << options.device() << " pinned=" << options.pinned_memory()
+                                              << " positions_on_device=" << positions_on_device);
             GptModelInputs draft_input;
             draft_input.combo_tokens       = torch::tensor({11, 21, 22}, options);
             draft_input.input_lengths      = torch::tensor({1, 2}, options);
             draft_input.prefix_lengths     = torch::tensor({0, 16}, options);
             draft_input.combo_position_ids = torch::tensor({5, 6, 7, 10, 11, 12, 11, 12, 13}, position_options);
-            const auto tokens_alias        = draft_input.combo_tokens;
-            const auto positions_alias     = draft_input.combo_position_ids;
-            const auto sampled_tokens      = torch::tensor({{-1, 12}, {-1, 23}}, torch::kInt32).cuda();
-            const auto next_positions      = torch::tensor({6, 7, 8, 12, 13, 14}, position_options);
-            const auto hidden_states       = torch::arange(6, torch::kFloat32).reshape({3, 2}).cuda();
+            const auto   tokens_alias      = draft_input.combo_tokens;
+            const auto   positions_alias   = draft_input.combo_position_ids;
+            const auto   sampled_tokens    = torch::tensor({{-1, 12}, {-1, 23}}, torch::kInt32).cuda();
+            const auto   next_positions    = torch::tensor({6, 7, 8, 12, 13, 14}, position_options);
+            const auto   hidden_states     = torch::arange(6, torch::kFloat32).reshape({3, 2}).cuda();
             TensorHolder holder;
 
             mtp::prepareDraftPrefillAfterTargetPrefill(
@@ -445,9 +457,9 @@ TEST_F(MtpComputeTest, PrefillSubmitsBeforeSampledTokensAreReady) {
     const auto consumer = cuda_graph::graphGetStreamFromPool(false);
     ASSERT_NE(producer, consumer);
     GptModelInputs source;
-    source.combo_tokens   = torch::tensor({10, 11, 12, 20, 21}, torch::kInt32).cuda();
-    source.input_lengths  = torch::tensor({3, 2}, torch::kInt32);
-    source.prefix_lengths = torch::tensor({0, 8}, torch::kInt32);
+    source.combo_tokens    = torch::tensor({10, 11, 12, 20, 21}, torch::kInt32).cuda();
+    source.input_lengths   = torch::tensor({3, 2}, torch::kInt32);
+    source.prefix_lengths  = torch::tensor({0, 8}, torch::kInt32);
     auto       sampled     = torch::zeros({2, 1}, torch::TensorOptions(torch::kInt32).device(torch::kCUDA));
     const auto next_tokens = torch::tensor({{13}, {22}}, torch::kInt32).cuda();
     const auto hidden      = torch::arange(10, torch::kFloat32).reshape({5, 2}).cuda();
@@ -455,7 +467,7 @@ TEST_F(MtpComputeTest, PrefillSubmitsBeforeSampledTokensAreReady) {
     ready->record(producer);
     GptModelInputs draft_input;
     TensorHolder   holder;
-    auto prepare = [&] {
+    auto           prepare = [&] {
         cuda_graph::GraphStreamGuard guard(cuda_graph::toGraphStream(consumer));
         draft_input = source;
         ready->block(consumer);
@@ -588,28 +600,21 @@ TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
     for (bool device_input : {false, true}) {
         const auto     device = device_input ? torch::kCUDA : torch::kCPU;
         GptModelInputs verify_input;
-        verify_input.is_target_verify    = true;
-        verify_input.combo_position_ids  = torch::tensor({10, 11, 12, 20, 21, 22}, torch::kInt32).to(device);
-        verify_input.prefix_lengths      = torch::tensor({10, 20}, torch::kInt32).to(device);
-        auto          hidden_states      = torch::arange(12, torch::kFloat32).reshape({6, 2}).cuda();
-        auto          accepted_lengths   = torch::tensor({1, 3}, torch::kInt32).to(device);
-        auto          accepted_token_ids = torch::tensor({{4, 0, 0}, {5, 6, 7}}, torch::kInt32).to(device);
-        auto          draft_input        = verify_input;
+        verify_input.is_target_verify   = true;
+        verify_input.combo_position_ids = torch::tensor({10, 11, 12, 20, 21, 22}, torch::kInt32).to(device);
+        verify_input.prefix_lengths     = torch::tensor({10, 20}, torch::kInt32).to(device);
+        auto hidden_states              = torch::arange(12, torch::kFloat32).reshape({6, 2}).cuda();
+        auto accepted_lengths           = torch::tensor({1, 3}, torch::kInt32).to(device);
+        auto accepted_token_ids         = torch::tensor({{4, 0, 0}, {5, 6, 7}}, torch::kInt32).to(device);
+        auto draft_input                = verify_input;
         speculative::SpeculativeSamplerOutput output;
         output.accept_tokens = accepted_token_ids;
         output.accept_len    = accepted_lengths;
         torch::Tensor hidden_states_d_t;
         TensorHolder  holder;
 
-        mtp::prepareDraftPrefillAfterVerify(draft_input,
-                                            hidden_states,
-                                            output,
-                                            2,
-                                            2,
-                                            mtp::DraftInputLayout::COMPACT,
-                                            1,
-                                            hidden_states_d_t,
-                                            holder);
+        mtp::prepareDraftPrefillAfterVerify(
+            draft_input, hidden_states, output, 2, 2, mtp::DraftInputLayout::COMPACT, 1, hidden_states_d_t, holder);
 
         EXPECT_EQ(toVec<int32_t>(draft_input.combo_tokens), (std::vector<int32_t>{4, 5, 6, 7}));
         EXPECT_EQ(toVec<int32_t>(draft_input.input_lengths), (std::vector<int32_t>{1, 3}));
@@ -632,26 +637,19 @@ TEST_F(MtpComputeTest, DraftPrefillAfterVerifyCompactsDifferentAcceptLengths) {
 TEST_F(MtpComputeTest, DraftPrefillAfterVerifyRejectsAcceptLengthBatchMismatch) {
     for (int length_count : {1, 3}) {
         SCOPED_TRACE(length_count);
-        GptModelInputs draft_input;
-        torch::Tensor  hidden_states_d_t;
-        TensorHolder   holder;
-        auto           hidden_states    = torch::zeros({6, 2});
-        auto           accepted_tokens  = torch::zeros({2, 3}, torch::kInt32);
-        auto           accepted_lengths = torch::ones({length_count}, torch::kInt32);
+        GptModelInputs                        draft_input;
+        torch::Tensor                         hidden_states_d_t;
+        TensorHolder                          holder;
+        auto                                  hidden_states    = torch::zeros({6, 2});
+        auto                                  accepted_tokens  = torch::zeros({2, 3}, torch::kInt32);
+        auto                                  accepted_lengths = torch::ones({length_count}, torch::kInt32);
         speculative::SpeculativeSamplerOutput output;
         output.accept_tokens = accepted_tokens;
         output.accept_len    = accepted_lengths;
 
         try {
-            mtp::prepareDraftPrefillAfterVerify(draft_input,
-                                                hidden_states,
-                                                output,
-                                                2,
-                                                2,
-                                                mtp::DraftInputLayout::COMPACT,
-                                                1,
-                                                hidden_states_d_t,
-                                                holder);
+            mtp::prepareDraftPrefillAfterVerify(
+                draft_input, hidden_states, output, 2, 2, mtp::DraftInputLayout::COMPACT, 1, hidden_states_d_t, holder);
             FAIL() << "Expected accept_len batch mismatch";
         } catch (const std::runtime_error& error) {
             EXPECT_NE(std::string(error.what()).find("accept_len batch mismatch"), std::string::npos);
@@ -776,18 +774,18 @@ TEST_F(MtpComputeTest, SharedDraftInputWaitsForHostTransferOnlyInCompactLayout) 
 
     for (bool fixed_width : {false, true}) {
         SCOPED_TRACE(fixed_width);
-        const auto layout = mtp::selectDraftInputLayout(fixed_width);
+        const auto                            layout = mtp::selectDraftInputLayout(fixed_width);
         speculative::SpeculativeSamplerOutput output;
         output.accept_tokens     = torch::tensor({{10, 11, 12}}, torch::kInt32).cuda();
         output.accept_len        = torch::tensor({3}, torch::kInt32).cuda();
         output.accept_tokens_cpu = torch::zeros({1, 3}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
         output.accept_len_cpu    = torch::ones({1}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
         /** CPU hidden rows isolate the host-read dependency from unrelated CUDA allocation waits. */
-        const auto target_hidden = torch::arange(6, torch::kFloat32).reshape({3, 2});
+        const auto     target_hidden = torch::arange(6, torch::kFloat32).reshape({3, 2});
         GptModelInputs draft_input;
         torch::Tensor  hidden_states_d_t;
         TensorHolder   holder;
-        auto prepare = [&] {
+        auto           prepare = [&] {
             cuda_graph::GraphStreamGuard guard(cuda_graph::toGraphStream(consumer));
             mtp::prepareDraftPrefillAfterVerify(
                 draft_input, target_hidden, output, 1, 2, layout, 1, hidden_states_d_t, holder);
@@ -807,7 +805,7 @@ TEST_F(MtpComputeTest, SharedDraftInputWaitsForHostTransferOnlyInCompactLayout) 
             output.transfer_done_event->record(producer);
         }
         std::promise<void> started;
-        auto completed = std::async(std::launch::async, [&] {
+        auto               completed = std::async(std::launch::async, [&] {
             started.set_value();
             prepare();
         });
@@ -834,13 +832,13 @@ TEST_F(MtpComputeTest, SharedAdvanceReusesHiddenStates) {
     for (bool device_input : {false, true}) {
         const auto     device = device_input ? torch::kCUDA : torch::kCPU;
         GptModelInputs input;
-        input.combo_tokens              = torch::tensor({1, 2}, torch::kInt32).to(device);
-        input.sequence_lengths          = torch::tensor({8, 10}, torch::kInt32).to(device);
-        input.combo_position_ids        = torch::tensor({7, 9}, torch::kInt32).to(device);
-        auto         original_lengths   = input.sequence_lengths;
-        auto         original_positions = input.combo_position_ids;
-        auto         hidden_buffer      = torch::ones({2, 2}, torch::TensorOptions().device(torch::kCUDA));
-        auto         draft_tokens       = torch::tensor({3, 4}, torch::kInt32).reshape({2, 1}).cuda();
+        input.combo_tokens       = torch::tensor({1, 2}, torch::kInt32).to(device);
+        input.sequence_lengths   = torch::tensor({8, 10}, torch::kInt32).to(device);
+        input.combo_position_ids = torch::tensor({7, 9}, torch::kInt32).to(device);
+        auto original_lengths    = input.sequence_lengths;
+        auto original_positions  = input.combo_position_ids;
+        auto hidden_buffer       = torch::ones({2, 2}, torch::TensorOptions().device(torch::kCUDA));
+        auto draft_tokens        = torch::tensor({3, 4}, torch::kInt32).reshape({2, 1}).cuda();
         mtp::advanceDraftInput(input, hidden_buffer, draft_tokens);
 
         EXPECT_EQ(toVec<int32_t>(input.combo_tokens), (std::vector<int32_t>{3, 4}));

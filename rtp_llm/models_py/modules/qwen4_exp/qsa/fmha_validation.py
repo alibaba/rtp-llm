@@ -276,6 +276,12 @@ def validate_qsa_before_side_write(
             token_count=int(hidden_states.shape[0]),
             device=hidden_states.device,
         )
+    if combined and self.is_prefill and not self.is_target_verify:
+        # Side-cache validation and selection already use this exact per-forward
+        # host snapshot. Both routing checks in this layer can consume it.
+        self._prefill_has_prefix = any(
+            qsa_runtime.host_values(self.attn_inputs.prefix_lengths)
+        )
     is_incremental_prefill = self._is_prefix_reuse_prefill()
     if self.is_prefill and not self.is_target_verify and not is_incremental_prefill:
         if combined:
@@ -375,6 +381,7 @@ def validate_qsa_before_side_write(
             int(hidden_states.shape[0]),
             visible,
         )
+        self._qsa_target_visible_lengths_masked = self.attn_inputs.is_s_padded
 
 
 def consume_main_geometry(self, cache, table, bases, tokens):

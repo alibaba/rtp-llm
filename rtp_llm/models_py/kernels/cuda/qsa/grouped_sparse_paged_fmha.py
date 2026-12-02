@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 
 
-def preferred_splits(q, cache, selected, *, page_size, block_k):
+def preferred_splits(q, cache, selected, *, page_size, block_k, packed_qsa_tail=False):
     """Measured FP8 TP2 shapes; keep the original split policy elsewhere."""
     if not (
         q.ndim == 4
@@ -16,8 +16,6 @@ def preferred_splits(q, cache, selected, *, page_size, block_k):
         and q.shape[1] == 12
         and q.shape[3] == 256
         and cache.shape[2] == 1
-        and q.shape[0] in (1, 4)
-        and q.shape[2] in (1, 4)
         and selected.shape[:2] == (q.shape[0], q.shape[2])
         and selected.shape[-1] in (2051, 2052)
         and page_size == 128
@@ -27,7 +25,16 @@ def preferred_splits(q, cache, selected, *, page_size, block_k):
         and torch.cuda.get_device_capability(q.device) == (12, 0)
     ):
         return None
-    return 32
+    if q.shape[0] in (1, 4) and q.shape[2] in (1, 4):
+        return 32
+    if (
+        packed_qsa_tail
+        and selected.shape[-1] == 2051
+        and q.shape[2] == 1
+        and 5 <= q.shape[0] <= 32
+    ):
+        return 16
+    return None
 
 
 def is_supported(
@@ -43,6 +50,7 @@ def is_supported(
     block_k,
     scale=None,
     selected_has_count=False,
+    packed_qsa_tail=False,
 ):
     if cache.ndim != 5 or q.ndim != 4:
         return False
@@ -91,13 +99,19 @@ def is_supported(
         and selected.dtype == torch.int32
         and partial.shape == (q.shape[0], heads, q.shape[2], splits, 258)
         and partial.dtype == torch.float32
-        and all(t.is_contiguous() for t in (q, table, lengths, selected, partial))
+        and q.stride(-1) == 1
+        and all(t.is_contiguous() for t in (table, lengths, selected, partial))
         and page_size == 128
         and (
             splits == 8
             or splits
             == preferred_splits(
-                q, cache, selected, page_size=page_size, block_k=block_k
+                q,
+                cache,
+                selected,
+                page_size=page_size,
+                block_k=block_k,
+                packed_qsa_tail=packed_qsa_tail,
             )
         )
         and block_k == 64
@@ -145,6 +159,8 @@ def _grouped_sparse_paged_split_kernel(
     DRAFT_QS: tl.constexpr = 0,
     DRAFT_LENGTHS=None,
     DRAFT_PREFIX=None,
+    PACKED_QSA_TAIL: tl.constexpr = False,
+    SKIP_EMPTY_VERIFY_TILES: tl.constexpr = False,
 ):
     batch = tl.program_id(0)
     group_query = tl.program_id(1)
@@ -181,17 +197,51 @@ def _grouped_sparse_paged_split_kernel(
     acc = tl.zeros((16, 256), tl.float32)
     # Round-robin tiles keep all useful splits active when 2051 slots need
     # 33 tiles. Contiguous ceil-sized partitions used only 17 of 32 splits.
-    if ROTATE_TILES:
+    if SKIP_EMPTY_VERIFY_TILES:
+        # Keep the original fixed split boundaries and original tile order.
+        # A packed target row has only a prefix and up to three tail entries.
+        first_tile = split * NB
+        tail_tile: tl.constexpr = 2048 // BK
+        prefix_tokens = tl.minimum(tl.maximum(length, 0) // 4 * 4, 2048)
+        prefix_count = tl.maximum(
+            0, tl.minimum(NB, tl.cdiv(prefix_tokens, BK) - first_tile)
+        )
+        has_tail = (length > 0) & ((length & 3) != 0)
+        tail_in_split = (first_tile <= tail_tile) & (tail_tile < first_tile + NB)
+        limit = prefix_count + (has_tail & tail_in_split).to(tl.int32)
+    elif PACKED_QSA_TAIL:
+        # QSA packed layout places scored blocks in [0 .. min((len//4)*4, 2048))
+        # and up to 3 unscored tail tokens in [2048 .. 2051). Skip empty middle
+        # tiles when length < 2048 without changing any scored/tail token read.
+        complete_tokens = tl.minimum((length >> 2) << 2, 2048)
+        scored_tiles = tl.cdiv(complete_tokens, BK)
+        has_tail = (length > 0) & ((length & 3) != 0)
+        total_tiles = tl.where(length > 0, scored_tiles + tl.where(has_tail, 1, 0), 0)
+        limit = tl.maximum(0, tl.cdiv(total_tiles - split, NS))
+    elif ROTATE_TILES:
         limit = tl.maximum(0, tl.cdiv(count - split * BK, NS * BK))
+        limit = tl.where(length > 0, limit, 0)
     else:
         limit = tl.maximum(0, tl.minimum(NB, tl.cdiv(count - split * NB * BK, BK)))
-    limit = tl.where(length > 0, limit, 0)
+        limit = tl.where(length > 0, limit, 0)
     for step in range(limit):
-        if ROTATE_TILES:
+        if SKIP_EMPTY_VERIFY_TILES:
+            tile = tl.where(step < prefix_count, first_tile + step, tail_tile)
+            offset = tile * BK + cols
+            in_tile = offset < count
+        elif PACKED_QSA_TAIL:
+            tile_idx = split + step * NS
+            is_tail_tile = tile_idx == scored_tiles
+            offset = tl.where(is_tail_tile, 2048 + cols, tile_idx * BK + cols)
+            tile_end = tl.where(is_tail_tile, WIDTH, complete_tokens)
+            in_tile = offset < tile_end
+        elif ROTATE_TILES:
             offset = (split + step * NS) * BK + cols
+            in_tile = offset < count
         else:
             offset = (split * NB + step) * BK + cols
-        token = tl.load(row + offset, mask=offset < count, other=-1)
+            in_tile = offset < count
+        token = tl.load(row + offset, mask=in_tile, other=-1)
         logical = token // PAGE
         physical = tl.load(
             table + batch * BTW + logical,
@@ -199,7 +249,7 @@ def _grouped_sparse_paged_split_kernel(
             other=0,
         ).to(tl.int64)
         valid = (
-            (offset < count)
+            in_tile
             & (token >= 0)
             & (token < length)
             & (logical < BTW)
@@ -269,6 +319,8 @@ def grouped_sparse_paged_split(
     scale=None,
     selected_has_count=False,
     fp16_pv=False,
+    packed_qsa_tail=False,
+    skip_empty_verify_tiles=False,
 ):
     """Write FP32 split states using the original merge layout.
 
@@ -282,13 +334,24 @@ def grouped_sparse_paged_split(
     kv_heads = cache.shape[2]
     fp8 = cache.dtype == torch.float8_e4m3fn
     strides = scale.stride() if fp8 else (0, 0, 0, 0)
+    use_packed_tail = bool(packed_qsa_tail and not selected_has_count and width == 2051)
     tuned = fp8 and splits == preferred_splits(
-        q, cache, selected, page_size=page_size, block_k=64
+        q,
+        cache,
+        selected,
+        page_size=page_size,
+        block_k=64,
+        packed_qsa_tail=use_packed_tail,
     )
     # The measured M4 target/draft domains benefit from wider KV tiles.
     # Keep per-token scales, BF16 dequant and compensated PV unchanged.
     block_k = (
-        128 if tuned and not fp16_pv and (batch, query_len) in ((1, 4), (4, 1)) else 64
+        128
+        if tuned
+        and not fp16_pv
+        and not use_packed_tail
+        and (batch, query_len) in ((1, 4), (4, 1))
+        else 64
     )
     _grouped_sparse_paged_split_kernel[(batch, kv_heads * query_len, splits)](
         q,
@@ -324,6 +387,18 @@ def grouped_sparse_paged_split(
         ST=strides[3],
         ROTATE_TILES=tuned,
         FP16_PV=fp16_pv,
+        PACKED_QSA_TAIL=use_packed_tail,
+        SKIP_EMPTY_VERIFY_TILES=(
+            skip_empty_verify_tiles
+            and batch in (8, 16)
+            and query_len == 4
+            and not selected_has_count
+            and width == 2051
+            and (heads, kv_heads, dim) == (12, 1, 256)
+            and splits == 8
+            and not tuned
+            and block_k == 64
+        ),
         num_warps=4,
         num_stages=2,
         enable_fp_fusion=False,

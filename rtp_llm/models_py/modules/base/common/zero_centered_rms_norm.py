@@ -80,6 +80,7 @@ class ZeroCenteredFusedQKRMSNorm(nn.Module):
             from rtp_llm.models_py.triton_kernels.common.zero_centered_rms_norm import (
                 is_small_qk_supported,
                 small_qk_rmsnorm_,
+                try_small_qk_rmsnorm_to_contiguous,
             )
 
             if is_small_qk_supported(
@@ -99,6 +100,18 @@ class ZeroCenteredFusedQKRMSNorm(nn.Module):
                     self.size_per_head,
                     self.eps,
                 )
+            if not hidden_states.is_contiguous():
+                normalized = try_small_qk_rmsnorm_to_contiguous(
+                    hidden_states,
+                    self.q_weight,
+                    self.k_weight,
+                    self.head_num,
+                    self.kv_head_num,
+                    self.size_per_head,
+                    self.eps,
+                )
+                if normalized is not None:
+                    return normalized
             from rtp_llm.models_py.triton_kernels.common.zero_centered_rms_norm import (
                 try_prefill_qk_rmsnorm_,
             )

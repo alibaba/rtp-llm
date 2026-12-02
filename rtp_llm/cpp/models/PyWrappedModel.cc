@@ -1492,6 +1492,37 @@ GptModelOutputs PyWrappedModel::forwardPostLayers(torch::Tensor         hidden,
             }
         }
         printTorchTensorData(logits, "logits");
+#if USING_CUDA
+        if (inputs.is_target_verify && inputs.target_greedy_tokens_requested && !need_all_logits && !check_nan_
+            && pp_size_ == 1 && device_props_.tp_size > 1 && logits.scalar_type() == torch::kBFloat16
+            && !custom_output_enabled_ && !inputs.capture_hidden_states) {
+            const auto vocab =
+                description_.output_vocab_size ? description_.output_vocab_size : description_.vocab_size;
+            // The two TP peers exchange the other half's rows of their original vocabulary shard.
+            // Each owner now has complete rows and can reproduce the sampler's rounded FP32
+            // softmax, including NaNs and near ties, without reading a flag back to the CPU.
+            const int  rank = device_props_.tp_rank;
+            const auto rows = logits.size(0);
+            if (device_props_.tp_size == 2 && rows >= 2 && rows % 2 == 0 && logits.is_contiguous() && vocab > 0
+                && vocab <= logits.size(1) * 2) {
+                RTP_LLM_PROFILE_SCOPE("py_model.mtp_target_row_split");
+                const auto half      = rows / 2;
+                auto       peer_rows = logits.narrow(0, (1 - rank) * half, half);
+                auto       exchange  = torch::empty_like(logits);
+                execAllGather({{exchange}, ParallelMode::TP, {peer_rows}, false});
+                auto peer          = exchange.narrow(0, (1 - rank) * half, half);
+                auto own           = logits.narrow(0, rank * half, half);
+                auto dense         = rank == 0 ? torch::cat({own, peer}, 1) : torch::cat({peer, own}, 1);
+                auto probabilities = torch::softmax(dense.narrow(1, 0, vocab).to(torch::kFloat32).contiguous(), -1);
+                auto tokens        = probabilities.argmax(-1, true);
+                outputs.target_greedy_tokens = torch::empty({rows, 1}, tokens.options());
+                execAllGather({{outputs.target_greedy_tokens}, ParallelMode::TP, {tokens}, false});
+                outputs.hidden_states     = last_hidden;
+                outputs.all_hidden_states = merged_eagle3_hidden.defined() ? merged_eagle3_hidden : hidden;
+                return outputs;
+            }
+        }
+#endif
         if (mtp_sharded_top1_ && !need_all_logits) {
             auto [tokens, probs]      = sampleMtpDraftTop1(logits, true);
             outputs.draft_top1_tokens = tokens;

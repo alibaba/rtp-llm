@@ -234,22 +234,23 @@ TEST_F(ModelDataTest, testTpSyncBlockTableShapesPreserve2DAnd3D) {
 
 TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
     GptModelInputs inputs;
-    inputs.need_all_logits           = true;
-    inputs.need_all_hidden_states    = true;
-    inputs.need_moe_gating           = true;
-    inputs.warmup                    = true;
-    inputs.skip_run                  = true;
-    inputs.shutdown                  = true;
-    inputs.is_fake_stream            = true;
-    inputs.is_target_verify          = true;
-    inputs.is_draft_extend           = true;
-    inputs.pd_separation             = true;
-    inputs.use_opaque_kv_cache_store = true;
-    inputs.kv_block_stride_bytes     = 4096;
-    inputs.kv_scale_stride_bytes     = 256;
-    inputs.seq_size_per_block        = 64;
-    inputs.kernel_seq_size_per_block = 16;
-    inputs.is_middle_chunk_only      = true;
+    inputs.need_all_logits                = true;
+    inputs.need_all_hidden_states         = true;
+    inputs.need_moe_gating                = true;
+    inputs.warmup                         = true;
+    inputs.skip_run                       = true;
+    inputs.shutdown                       = true;
+    inputs.is_fake_stream                 = true;
+    inputs.is_target_verify               = true;
+    inputs.target_greedy_tokens_requested = true;
+    inputs.is_draft_extend                = true;
+    inputs.pd_separation                  = true;
+    inputs.use_opaque_kv_cache_store      = true;
+    inputs.kv_block_stride_bytes          = 4096;
+    inputs.kv_scale_stride_bytes          = 256;
+    inputs.seq_size_per_block             = 64;
+    inputs.kernel_seq_size_per_block      = 16;
+    inputs.is_middle_chunk_only           = true;
 
     const auto hints = getModelInputShapeHints(inputs);
     const auto flags = static_cast<uint32_t>(hints[GptModelInputIndex::modelControlFlags]);
@@ -263,12 +264,13 @@ TEST_F(ModelDataTest, testShapeHintsCarryTpControlPlaneAndCacheGeometry) {
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlShutdown));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlFakeStream));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlTargetVerify));
+    EXPECT_TRUE(has(GptModelInputControlFlag::kControlTargetGreedyTokens));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlDraftExtend));
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlPdSeparation));
     // All current control flags are set; the removed decode-entrance bit 8 stays clear.
     EXPECT_EQ(flags,
               ((1u << 8) - 1u) | kControlOpaqueKvCacheStore | kControlShutdown | kControlMiddleChunkOnly
-                  | kControlDraftExtend);
+                  | kControlDraftExtend | kControlTargetGreedyTokens);
     EXPECT_TRUE(has(GptModelInputControlFlag::kControlOpaqueKvCacheStore));
     EXPECT_EQ(hints[GptModelInputIndex::kvBlockStrideBytes], 4096);
     EXPECT_EQ(hints[GptModelInputIndex::kvScaleStrideBytes], 256);
@@ -337,9 +339,10 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
         inputs.kv_cache_copy_token_lengths = empty_tables ? torch::Tensor() : torch::tensor({3, 0, 7}, torch::kInt32);
         inputs.cache_store_publish_start_tokens = torch::tensor({0, 8}, torch::kInt32);
         // Exercise both setting and clearing the flag on the reused non-root inputs.
-        inputs.is_middle_chunk_only              = !empty_tables;
-        inputs.p2p_final_prefill = torch::tensor({false, true}, torch::kBool);
-        inputs.request_deadline_ms = torch::tensor({123456, 123457}, torch::kInt64);
+        inputs.is_middle_chunk_only           = !empty_tables;
+        inputs.target_greedy_tokens_requested = empty_tables;
+        inputs.p2p_final_prefill              = torch::tensor({false, true}, torch::kBool);
+        inputs.request_deadline_ms            = torch::tensor({123456, 123457}, torch::kInt64);
     }
     const auto        original_physical = inputs.kv_cache_block_id;
     const auto        original_kernel   = inputs.kv_cache_kernel_block_id;
@@ -382,6 +385,7 @@ void checkGroupedTpRound(GptModelInputs&                 inputs,
     expectIntTensor(inputs.combo_tokens, torch::tensor({7, 8}, torch::kInt32));
     expectIntTensor(inputs.cache_store_publish_start_tokens, torch::tensor({0, 8}, torch::kInt32));
     EXPECT_EQ(inputs.is_middle_chunk_only, !empty_tables);
+    EXPECT_EQ(inputs.target_greedy_tokens_requested, empty_tables);
     ASSERT_TRUE(inputs.p2p_final_prefill.defined());
     EXPECT_TRUE(torch::equal(inputs.p2p_final_prefill, torch::tensor({false, true}, torch::kBool)));
     expectIntTensor(inputs.request_deadline_ms, torch::tensor({int64_t{123456}, int64_t{123457}}, torch::kInt64));

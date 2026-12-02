@@ -64,6 +64,9 @@ class Qwen4ExpQSARuntimeContext:
     _prewrite_checks: DeviceChecks | None = field(
         default=None, init=False, repr=False, compare=False
     )
+    _decode_main_kv_lens: Any = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def take_prewrite_checks(self) -> DeviceChecks:
         """Consume flags once; the side writer verifies them before any mutation."""
@@ -382,9 +385,15 @@ class Qwen4ExpQSARuntimeContext:
         *,
         indexer: Any,
         rope_config: Any,
+        raw_query: bool = False,
     ) -> torch.Tensor:
         return qsa_decode.select_decode_tokens(
-            self, q, raw_keys, indexer=indexer, rope_config=rope_config
+            self,
+            q,
+            raw_keys,
+            indexer=indexer,
+            rope_config=rope_config,
+            raw_query=raw_query,
         )
 
     def select_target_verify_tokens(

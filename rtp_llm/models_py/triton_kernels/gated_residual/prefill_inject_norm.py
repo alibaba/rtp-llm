@@ -51,11 +51,13 @@ def _hc_prefill_inject_norm(
         tl.store(AMAX + row * 4 + group, tl.max(absolute, 0))
 
 
-def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6):
+def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6, *, collect_scale=True):
     rows = x.numel() // 10240
     residual = torch.empty_like(x)
     norm = torch.empty_like(x)
-    collect = 7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384
+    collect = collect_scale and (
+        7 <= rows <= 32 or 4093 <= rows <= 4096 or 8192 <= rows <= 16384
+    )
     partial = (
         torch.empty(rows * 4, device=x.device, dtype=torch.float32)
         if collect
@@ -88,7 +90,7 @@ def _inject_grouped_norm(x, sublayer, gates, gamma, eps=1e-6):
     return residual, norm, scale
 
 
-def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
+def try_inject_grouped_norm(x, sublayer, gates, gamma, eps, *, collect_scale=True):
     if not (
         x.is_cuda
         and torch.version.hip is None
@@ -97,7 +99,10 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
         and sublayer.shape == (*x.shape[:-1], 2560)
         and gates.shape == (*x.shape[:-1], 4)
         and gamma.shape == (10240,)
-        and (1 <= x.numel() // 10240 <= 32 or 4093 <= x.numel() // 10240 <= 16384)
+        and (
+            1 <= x.numel() // 10240 <= (32 if collect_scale else 64)
+            or 4093 <= x.numel() // 10240 <= 16384
+        )
         and all(
             t.dtype == torch.bfloat16
             and t.device == x.device
@@ -111,4 +116,6 @@ def try_inject_grouped_norm(x, sublayer, gates, gamma, eps):
         and torch.cuda.get_device_capability(x.device) == (12, 0)
     ):
         return None
-    return _inject_grouped_norm(x, sublayer, gates, gamma, eps)
+    return _inject_grouped_norm(
+        x, sublayer, gates, gamma, eps, collect_scale=collect_scale
+    )
