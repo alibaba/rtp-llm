@@ -139,6 +139,30 @@ def configure_cache_observability(original):
                 panels[panels.index(existing)] = panel
             else:
                 panels.append(panel)
+        host_table = next((p for p in panels if p.get("description") == "navi_sched_cache_host_list"), None)
+        if host_table is None:
+            panel_id += 1
+            host_table = {"id": panel_id, "description": "navi_sched_cache_host_list"}
+            panels.append(host_table)
+        # The shared selector returns at most 100 suggestions. A grouped STATUS
+        # query can enumerate the actual hosts and link to the same variable.
+        role = "cache_server" if row["title"] == "缓存服务端" else "cache_client"
+        selection = ["${" + v["name"] + ":queryparam}" for v in dashboard["templating"]["list"]
+                     if v["name"] not in ("host", "client_host") and not v["name"].startswith(("cache_client_", "cache_server_"))]
+        link = ("/d/navi-sched-online/navisched-xian-shang-diao-du-yu-yu-ce-jing-du"
+                "?from=${__from}&to=${__to}&" + "&".join(selection) + "&var-host=${__cell:raw}")
+        host_table.update(
+            type="table-old", title="活跃主机", datasource=template.get("datasource"),
+            timeFrom="5m", hideTimeOverride=True, transform="timeseries_aggregations",
+            columns=[{"text": "Current", "value": "current"}], showHeader=True, pageSize=25,
+            styles=[{"pattern": "Metric", "alias": "Host", "type": "string", "filterable": True,
+                     "link": True, "linkUrl": link, "linkTargetBlank": False},
+                    {"pattern": "Current", "type": "hidden"}],
+            targets=[{"metric": "navi_sched.role.alive", "alias": "$tag_host_ip", "refId": "A",
+                      "tenant": "default", "tags": {"role": role}, "aggregator": "max",
+                      "downsampleAggregator": "max", "downsampleFillPolicy": "none",
+                      "granularity": "1m", "aggregateMethod": "highest average", "aggregateNumber": 2000,
+                      "cache_fixed_tags": {}}])
         for index, panel in enumerate(panels):
             panel["gridPos"] = dict(x=index % 2 * 12, y=row["gridPos"]["y"] + 1 + index // 2 * 8, w=12, h=8)
         y += 1 + (len(panels) + 1) // 2 * 8
@@ -195,7 +219,8 @@ def configure_cache_filters(original):
     def configure(panels):
         for panel in panels:
             for target in panel.get("targets", []):
-                if not target.get("metric", "").startswith("navi_sched.cache."):
+                host_list = panel.get("description") == "navi_sched_cache_host_list"
+                if not host_list and not target.get("metric", "").startswith("navi_sched.cache."):
                     continue
                 role = target.get("tags", {}).get("role")
                 if role not in ("cache_server", "cache_client"):
@@ -214,10 +239,14 @@ def configure_cache_filters(original):
                 prefix = target.get("alias", "").split(" / ")[0]
                 # OpenTSDB tags implicitly group by every wildcard. Use filters
                 # to aggregate selected nodes and keep only intentional dimensions.
-                grouped = {"operation", "status", "reason", "record_type"}
+                grouped = {"host_ip"} if host_list else {"operation", "status", "reason", "record_type"}
                 target["filters"] = [dict(tagk=name, type="wildcard" if value == "*" else "literal_or",
                                           filter=value, groupBy=name in grouped)
                                      for name, value in tags.items()]
+                if host_list:
+                    # KMon drops the shared "None" All value. Keep a grouping
+                    # wildcard first so an explicit selection can override it.
+                    target["filters"].insert(0, dict(tagk="host_ip", type="wildcard", filter="*", groupBy=True))
                 target["alias"] = prefix
                 if tags.get("status") == "*":
                     target["alias"] += " / status=$tag_status"

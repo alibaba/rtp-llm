@@ -92,6 +92,20 @@ class DashboardTest(unittest.TestCase):
                     self.assertNotIn('physical_host_ip', tags)
                     filters = {f['tagk']: f for f in target['filters']}
                     self.assertEqual(tags, {k: f['filter'] for k, f in filters.items()})
+                    if panel.get('description') == 'navi_sched_cache_host_list':
+                        self.assertEqual('navi_sched.role.alive', target['metric'])
+                        self.assertEqual('$tag_host_ip', target['alias'])
+                        self.assertEqual({'host_ip'}, {k for k, f in filters.items() if f['groupBy']})
+                        self.assertEqual({'tagk': 'host_ip', 'type': 'wildcard', 'filter': '*', 'groupBy': True},
+                                         target['filters'][0])
+                        self.assertEqual('[[host]]', filters['host_ip']['filter'])
+                        self.assertGreaterEqual(target['aggregateNumber'], 1500)
+                        link = panel['styles'][0]['linkUrl']
+                        self.assertTrue(link.startswith('/d/navi-sched-online/'))
+                        self.assertIn('${app:queryparam}', link)
+                        self.assertEqual(1, link.count('var-host='))
+                        self.assertIn('var-host=${__cell:raw}', link)
+                        continue
                     for tag in ('host_ip', 'container_ip', 'hippo_role', 'hippo_app', 'deployment_name'):
                         self.assertFalse(filters[tag]['groupBy'])
                     self.assertNotIn('$tag_host_ip', target['alias'])

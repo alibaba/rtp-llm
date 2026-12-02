@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796229517,
+  "updated_at_unix": 1796236320,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -5290,6 +5290,135 @@
       "running_instance_updated": false,
       "checkpoint_tests": 20,
       "behavior": "One additional asynchronous base commit on a retryable SPI exception while the session is open. A conditional bundle attempt gets an immutable name if its previous ACK was lost. The existing manifest wins. No retry on permanent errors or after observing shutdown."
+    }
+  },
+  "ramp_timeout_follow_up": {
+    "same_site_cpu_spi_comparison": {
+      "payload_mib": 320,
+      "by_rpc_budget_ms": {
+        "5000": {
+          "trials": 4,
+          "native_put_wall_ms": [
+            3198.32,
+            3169.23,
+            3162.92,
+            2954.6
+          ],
+          "median_ms": 3166.07,
+          "fresh_client_verified_trials": 4
+        },
+        "10000": {
+          "trials": 4,
+          "native_put_wall_ms": [
+            3169.3,
+            3328.63,
+            2890.3,
+            3245.11
+          ],
+          "median_ms": 3207.2,
+          "fresh_client_verified_trials": 4
+        }
+      },
+      "client_and_servers_same_site": true,
+      "independent_cpu_jobs": 2,
+      "future_template_source": "87b27ebbbfd17025b04f86d70fdce50a7707cf0e",
+      "running_instance_updated": false,
+      "scope": "Native tensor put wall time includes client work. Four trials per budget do not establish cross-site tail latency or an optimal deadline."
+    },
+    "indexed_upload_errors": {
+      "job": 6259751,
+      "indexed_log_records": 43,
+      "fetched": 43,
+      "events_without_timestamp": 0,
+      "interval_ms": [
+        1796229443481,
+        1796236265299
+      ],
+      "second_pass_ms": 1796234618037,
+      "all": {
+        "distinct_prefixes": 14,
+        "distinct_prefixes_per_error": {
+          "CheckpointNotFoundError": 6,
+          "CheckpointStorageError": 13
+        },
+        "unique_event_seconds_per_type": {
+          "CheckpointNotFoundError": 29,
+          "CheckpointStorageError": 14
+        }
+      },
+      "second_pass": {
+        "distinct_prefixes": 11,
+        "distinct_prefixes_per_error": {
+          "CheckpointNotFoundError": 3,
+          "CheckpointStorageError": 10
+        },
+        "unique_event_seconds_per_type": {
+          "CheckpointStorageError": 11,
+          "CheckpointNotFoundError": 14
+        }
+      },
+      "last_10m": {
+        "distinct_prefixes": 2,
+        "distinct_prefixes_per_error": {
+          "CheckpointNotFoundError": 2
+        },
+        "unique_event_seconds_per_type": {
+          "CheckpointNotFoundError": 2
+        }
+      },
+      "scope": "Event times parsed from each log line. Repeated messages for the same prefix/type/second deduplicated. Counts exclude events unavailable in the stage log index."
+    },
+    "natural_dataset_retry": {
+      "signal": "SIGTERM",
+      "exact_ray_node_exit_ms_before_dataset_failure": 342,
+      "ray_error": "ActorDiedError",
+      "processed_ids_at_retry": 8006,
+      "requeued_inputs": 41994,
+      "new_dataset_delay_s": 110.039,
+      "indexed_positive_restore_lineages_on_second": 95,
+      "matched_same_step_from_first_dataset": 2,
+      "verified_deliveries": [
+        {
+          "committed": true,
+          "handoff_verified": true,
+          "receipt_step": 3,
+          "earlier_logged_step": 3,
+          "executed": 1,
+          "total": 4,
+          "same_step": true,
+          "video_bytes": 5078702,
+          "winner_and_delivered_sha256_verified": true
+        }
+      ],
+      "scope": "Collector labels do not identify the recovery worker. The Ray node received SIGTERM. The platform-level origin of the signal is unverified."
+    },
+    "dashboard_active_hosts": {
+      "version": 128,
+      "picker_suggestion_limit": 100,
+      "active_table_limit": 2000,
+      "sample_distinct_hosts": 482,
+      "same_window_inventory_matches": 482,
+      "multi_app_offlist_selection_verified_on_both_panels": true
+    },
+    "memory_under_load": {
+      "read_at": "2026-12-02T18:29:14.216510+00:00",
+      "complete_20s_buckets": 323,
+      "max_pod_usage_gib": 88.018,
+      "min_remaining_spec_gib": 31.982,
+      "direct_process_rss_gib": {
+        "min": 58.532,
+        "p50": 59.555,
+        "p95": 61.148,
+        "max": 61.148
+      },
+      "scope": "Same pod IP and 20-second sample bucket, all ten nodes required. Platform series uses max; cache status series is a separate measurement. Their difference is not an allocator measurement or a prediction at full occupancy."
+    },
+    "fleet_at_observation": {
+      "at": "2026-12-03T02:31:17.116100+08:00",
+      "registered_gpu_workers": 466,
+      "peak_observed_registered_gpu_workers": 553,
+      "cache_nodes_ready": 10,
+      "requested_workers": 1500
     }
   }
 }

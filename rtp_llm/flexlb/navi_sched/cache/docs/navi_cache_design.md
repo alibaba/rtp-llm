@@ -107,7 +107,7 @@ get 每次向当前订阅快照的所有服务端查询该 key 的 chunk 信息�
 
 ## 内存与删除
 
-可用预算 = 容器内存规格 - 执行预留。复用 autil::MemUtil::getMachineTotalMem() 读取平台容器视角的 /proc/meminfo（与 free 的总内存来源一致），不自行解析 cgroup 布局。生产部署必须验证 MemTotal 与容器规格一致；未虚拟化该文件的裸机环境不属于此启动契约。读取失败或不大于运行预留时拒绝启动。执行预留覆盖 Navi/GIG、线程栈、在途收发、容器内其他开销及 allocator 峰值。缓存逐渐使用预算，不在启动时分配全部内存。
+可用预算 = 容器内存规格 - 执行预留。复用 autil::MemUtil::getMachineTotalMem() 读取平台容器视角的 /proc/meminfo（与 free 的总内存来源一致），不自行解析 cgroup 布局。生产部署必须验证 MemTotal 与容器规格一致；未虚拟化该文件的裸机环境不属于此启动契约。读取失败或不大于运行预留时拒绝启动。执行预留用于 Navi/GIG、线程栈、在途收发和分配器等开销。线上用平台 Pod 用量与进程 RSS 核对实际余量。十台实例的 MemAvailable 曾同时接近规格上限，期间实测进程 RSS 为 58.53–61.15 GiB。缓存逐渐使用预算，不在启动时分配全部内存。
 
 复用 autil LRU 的严格容量和引用记账，记录 charge 包含 payload、字符串及 entry 元数据，底层另计 key 和 LRU handle。正在读取的 handle 未释放前不能当作已经回收。目录、块和删除标记共用同一个 cache；没有另建无界 key 索引。
 
@@ -121,9 +121,9 @@ delete 操作指定 generation，向所有已订阅节点发送请求，清理�
 
 get 返回最长已验证的 bytes 前缀；miss 返回 None。单实例支持并发读取，每次调用有独立的 collector、请求身份和完成 closure；同一查询的写入仍要求调用方串行化。append 返回追加后的累计字节数。key 的 Python 字段采用 snake_case，类型名沿用 C++ 命名。
 
-独立安装入口为 navi-sched-cache-server，也支持 python -m navi_sched.cache.server。配置逐项读取环境变量。NaviSchedCacheServer 负责配置、容器规格、native runtime 生命周期、就绪后 VIPServer 发布及退出前撤销发布；Python 不承担块传输与 hash。SIGINT/SIGTERM 使用 sigwait 等待，不增加轮询线程。SIGUSR1 迁移流程按用户要求暂缓。
+独立安装入口为 navi-sched-cache-server，也支持 python -m navi_sched.cache.server。配置逐项读取环境变量。NaviSchedCacheServer 负责配置、容器规格、native runtime 生命周期和健康检查。Whale/Carbon 负责就绪后的 VIPServer 发布及退出时的摘除。Python 不承担块传输与 hash。SIGINT/SIGTERM 使用 sigwait 等待，不增加轮询线程。SIGUSR1 迁移流程按用户要求暂缓。
 
-配置包括 VIPServer 域、jmenv、发布地址、凭据环境变量名、监听端口、执行预留、TTL；不增加固定缓存容量。客户端配置含副本数、块大小、超时和批次上限。缺少生产发现配置时明确失败，不自动切换固定 IP。
+服务端逐项配置服务域、监听端口、执行预留和 TTL。客户端通过 VIPServer 域和 jmenv 配置 GIG 订阅。客户端配置含副本数、块大小、超时和批次上限。缺少生产发现配置时明确失败，不自动切换固定 IP。
 
 packaging/build_wheel.py 使用已经验证的原生构建及显式运行依赖生成平台 wheel；不在用户安装时重新编译整套 Navi。运行依赖与 ABI/平台须由安装产物测试验证。
 
@@ -256,6 +256,8 @@ H3 适配提交 `9623c73077c49bf8fe58489b4d4b6a008d76d78b` 只更新缓存 worke
 ## 空闲期间的 QPS 指标
 
 KMonitor 会回收连续超过 20 个采样周期未更新的 QPS 序列。启用 KMon 时，每个缓存运行时启动一张本地常驻图，每 5 秒由 Navi 定时 pipe 向已定义的 QPS 和字节速率累加零。业务事件仍正常累加。延迟、chunk 大小和成功读取的字节数只在实际发生相应操作时上报。运行时关闭时取消该图，关闭 KMon 时不创建该图。
+
+大盘的 Host 变量由客户端和服务端共用。线上数据源的变量建议最多返回 100 台。两个缓存分组的“活跃主机”表从最近 5 分钟的心跳按主机查询最多 2,000 台，点选主机会保留时间范围、应用和其他筛选条件。
 
 ## 客户端首次发现节点与查询时限
 
