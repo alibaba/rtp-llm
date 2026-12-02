@@ -8,8 +8,6 @@
 
 namespace rtp_llm {
 
-// RTP's startup options. BlockTreeCacheFactory validates and converts these
-// values when constructing the native cache and its backing pools.
 struct RtpBlockTreeCacheConfig {
     bool        enable_memory_cache  = false;
     bool        enable_disk_cache    = false;
@@ -17,7 +15,6 @@ struct RtpBlockTreeCacheConfig {
     std::string disk_cache_paths;
     int64_t     disk_cache_size_mb    = 0;
     bool        disk_cache_buffered_io = true;
-    // Usable HOST SWA blocks per FULL block; does not change checkpoint spacing.
     double memory_cache_swa_block_ratio = 1.0;
 
     int64_t device_host_timeout_ms                          = 10000;
@@ -44,7 +41,6 @@ struct RtpBlockTreeCacheConfig {
     double      block_tree_disk_evict_high_watermark_ratio       = kDefaultDiskHighWatermarkRatio;
 
     int64_t block_tree_frozen_force_release_timeout_ms = 300000;
-    // A zero interval disables the FULL prefix scanner.
     int64_t block_tree_full_prefix_scan_interval_ms = 30000;
 
     bool hasValidFrozenForceReleaseTimeout() const {
@@ -53,4 +49,4 @@ struct RtpBlockTreeCacheConfig {
     }
 };
 
-}  // namespace rtp_llm
+}

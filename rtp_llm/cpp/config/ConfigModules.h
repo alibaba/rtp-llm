@@ -156,7 +156,6 @@ struct FMHAConfig {
     std::string to_string() const;
 };
 
-// Inherit the BTC startup fields to preserve the flat C++ and Python config API.
 struct KVCacheConfig : RtpBlockTreeCacheConfig {
     bool                                    reuse_cache           = false;
     std::string                             multi_task_prompt     = "";

@@ -132,7 +132,6 @@ class TieredEvictionTest(unittest.TestCase):
             page = Page(0, i, 1, i + 1)
             cache.publish([bytes([65 + i])], 1, [Binding(Position(i % 2, 1), (page,))])
             cache.demote(0, 1, [page])
-            # Reserving the last Host slot can queue a writeback before the copy settles.
             batch = cache.poll().work
             self.assertTrue(
                 all(work.kind in (WorkKind.DEVICE_TO_HOST, WorkKind.HOST_TO_REMOTE) for work in batch)
@@ -143,8 +142,6 @@ class TieredEvictionTest(unittest.TestCase):
             for work in cache.poll().work:
                 if work.kind == WorkKind.RELEASE:
                     settle(cache, work)
-        # Unsettled writebacks are replayed by poll. Allow the background eviction
-        # task to publish its work if it has not yet done so.
         deadline = time.monotonic() + 2.0
         writes = cache.poll().work
         while not writes and time.monotonic() < deadline:
