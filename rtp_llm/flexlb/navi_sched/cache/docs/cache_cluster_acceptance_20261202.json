@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796228847,
+  "updated_at_unix": 1796229517,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -4692,26 +4692,26 @@
       "retryable_attempts_per_stage": 2,
       "retry_pause_s": 0.25,
       "shutdown_drain_s": 60,
-      "observed_at": "2026-12-03T00:27:14.613927+08:00",
+      "observed_at": "2026-12-03T00:37:56.084756+08:00",
       "current_attempt_log": {
-        "samples": 295,
-        "distinct_prefixes": 295,
+        "samples": 609,
+        "distinct_prefixes": 609,
         "after_grace_queue_delay_ms": {
-          "n": 295,
+          "n": 609,
           "median": 0.1,
           "p95": 0.1,
           "max": 2062.3
         },
         "cleanup_work_ms": {
-          "n": 295,
-          "median": 8.4,
-          "p95": 29.9,
+          "n": 609,
+          "median": 20.6,
+          "p95": 45.2,
           "max": 3304.2
         },
         "grace_plus_queue_and_cleanup_s": {
-          "n": 295,
-          "median": 30.01,
-          "p95": 30.03,
+          "n": 609,
+          "median": 30.02,
+          "p95": 30.05,
           "max": 33.3
         },
         "deferred_events": 0,
@@ -4731,6 +4731,16 @@
         "sampled_keys_without_completion_marker": 32,
         "keys_with_chunks": 30,
         "unique_GiB": 12.961
+      },
+      "after_all_64_acknowledgements": {
+        "time_utc": "2026-12-02T16:38:00.136852+00:00",
+        "independent_metadata_queries": 640,
+        "nodes": 10,
+        "keys": 64,
+        "replica_records": 0,
+        "unique_chunks": 0,
+        "unique_chunk_bytes": 0,
+        "mutations": 0
       }
     },
     "artifact_recovery": {
@@ -4756,13 +4766,20 @@
         "template": 1217262,
         "workflow": 1217263,
         "image_id": 2104,
-        "source": "99fd4477d2acde024c7760b8de14ce48123f2bd3",
+        "source": "9622735a0697873562843f1347b6393b5608ba30",
         "requested_workers": 1500,
         "original_parameters_preserved": true,
         "started_full_instance": false
       },
-      "focused_tests_133": 51,
-      "running_instance_source_changed": false
+      "focused_tests_133": 52,
+      "running_instance_source_changed": false,
+      "scheduled_after_reconciliation": [
+        {
+          "attempt": 1,
+          "pending": 43879,
+          "completed": 6121
+        }
+      ]
     },
     "storage_window": {
       "omega_job": 6259751,
@@ -4787,6 +4804,48 @@
       "minimum_node_remaining_cache_GiB": 56.863,
       "max_budget_identity_error_MiB": 0.0,
       "scope": "Each intersection timestamp covers ten verified storage pod IPs, all cache clients and existing cached data. Memory is the sampled platform pod gauge, distinct from cache charge. This window precedes GPU registration for job 6259751."
+    },
+    "real_node_change": {
+      "job": 6259751,
+      "before_utc": "2026-12-02T16:01:32.481225+00:00",
+      "after_utc": "2026-12-02T16:33:58.211060+00:00",
+      "endpoints_before": 10,
+      "endpoints_after": 10,
+      "shared_endpoint_count": 9,
+      "all_new_endpoints_matched_live_gig_and_whale": true,
+      "sampled_unfinished_keys": 32,
+      "nonempty_before_and_after": 30,
+      "unique_chunk_count_at_both_observations": 13958,
+      "unique_chunk_bytes_at_both_observations": 13916585397,
+      "replica_records_before": 27916,
+      "replica_records_after": 25268,
+      "sampled_restores": [
+        {
+          "bytes": 211309114,
+          "step": 1,
+          "total_steps": 4,
+          "before_ms": 1777.1,
+          "after_ms": 1708.35
+        },
+        {
+          "bytes": 535929501,
+          "step": 4,
+          "total_steps": 4,
+          "before_ms": 4623.97,
+          "after_ms": 4785.4
+        },
+        {
+          "bytes": 572240073,
+          "step": 4,
+          "total_steps": 4,
+          "before_ms": 4027.98,
+          "after_ms": 4308.52
+        }
+      ],
+      "validation": "The current GIG endpoint set exactly matched the ten Whale/Carbon serving addresses. Each payload read independently verified the chunk chain and the H3 manifest references for both conditioning and state. No node was stopped and no test key was mutated. These observations do not measure the live propagation interval or establish the cause of the replacement.",
+      "prior_pod_deletion": "2026-12-02T16:28:42Z",
+      "replacement_pod_created": "2026-12-02T16:26:38Z",
+      "same_server_image_digest": true
     }
   }
 }
