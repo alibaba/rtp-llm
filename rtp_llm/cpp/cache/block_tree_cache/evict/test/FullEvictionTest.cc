@@ -393,7 +393,7 @@ TEST(FullPruneTest, PrunesDependentFullSubtreeAcrossTiers) {
     ASSERT_EQ(environment.host_pool->freeBlocksNum(), host_free_before - 1);
     ASSERT_EQ(environment.disk_pool->freeBlocksNum(), disk_free_before - 1);
 
-    EXPECT_EQ(environment.cache->evictForGroup("group0", /*num_blocks=*/1), 2);
+    EXPECT_EQ(environment.cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 2);
 
     const auto remaining_path = environment.cache->tree()->findNode({100, 200, 300, 400, 500});
     ASSERT_EQ(remaining_path.size(), 1u);
@@ -417,7 +417,7 @@ TEST(FullPruneTest, FullForceDropKeepsRequestHeldDescendantPhysicallyAlive) {
     const size_t initial_free = environment.device_pool->freeBlocksNum();
     // FULL checks the primary block (11), not the complete prune closure.
     // The held descendant loses its CACHE reference but retains physical storage.
-    EXPECT_EQ(environment.cache->evictForGroup("group0", 1), 1);
+    EXPECT_EQ(environment.cache->evictForGroupSet({0, 0}, 1), 1);
     EXPECT_EQ(environment.cache->getStats().tree_node_count, 1u);
     EXPECT_EQ(environment.cache->getStats().device_heap_total_size, 1u);
     EXPECT_EQ(environment.device_pool->freeBlocksNum(), initial_free + 1);
@@ -429,7 +429,7 @@ TEST(FullPruneTest, FullForceDropKeepsRequestHeldDescendantPhysicallyAlive) {
     environment.device_pool->decRef(12);
     EXPECT_EQ(environment.device_pool->freeBlocksNum(), initial_free + 2);
     EXPECT_FALSE(environment.device_pool->isAllocated(12));
-    EXPECT_EQ(environment.cache->evictForGroup("group0", 1), 1);
+    EXPECT_EQ(environment.cache->evictForGroupSet({0, 0}, 1), 1);
     EXPECT_EQ(environment.cache->getStats().tree_node_count, 0u);
 }
 
@@ -453,7 +453,7 @@ TEST(FullPruneTest, PrunesBranchedFullSubtreeBottomUp) {
     right_resources[2][0].host_block    = right_host_block;
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*environment.cache, {100, 200, 400}, right_resources));
 
-    EXPECT_EQ(environment.cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(environment.cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
 
     EXPECT_EQ(environment.cache->tree()->findNode({100, 200, 300}).size(), 1u);
     EXPECT_EQ(environment.cache->tree()->findNode({100, 200, 400}).size(), 1u);
@@ -476,7 +476,7 @@ TEST(FullPruneTest, DetachesBusyClosureAndKeepsTransferSourceAlive) {
     alternative[0][0].device_blocks = {20};
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*environment.cache, {600}, alternative));
 
-    EXPECT_EQ(environment.cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(environment.cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
 
     EXPECT_EQ(environment.cache->tree()->findNode({100, 200, 300, 400}).size(), 1u);
     EXPECT_EQ(environment.cache->tree()->findNode({600}).size(), 1u);
@@ -525,7 +525,7 @@ TEST(FullPruneTest, PrunesCascadedDescendantGroupResourcesAndTopology) {
     resources[2][1].device_blocks = {22};
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, {100, 200, 300}, resources));
 
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
 
     const auto path = cache->tree()->findNode({100, 200, 300});
     ASSERT_EQ(path.size(), 1u);
@@ -614,7 +614,7 @@ TEST(FullPruneTest, DetachesBusyDescendantGroupResource) {
     GroupSetResource& busy_resource   = busy_descendant->group_set_resources[1];
     busy_resource.transfer_state      = GroupSetTransferState::LOAD_PENDING;
 
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
 
     path = cache->tree()->findNode({100, 200, 300});
     ASSERT_EQ(path.size(), 1u);
@@ -664,7 +664,7 @@ TEST(FullPruneTest, DetachesBusyClosureRootGroupResource) {
     GroupSetResource& busy_resource = busy_root->group_set_resources[1];
     busy_resource.transfer_state    = GroupSetTransferState::LOAD_PENDING;
 
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
 
     path = cache->tree()->findNode({100, 200});
     ASSERT_EQ(path.size(), 1u);
@@ -708,7 +708,7 @@ TEST(FullPruneTest, ReverseDirectDropPrunesCascadedFullSubtree) {
     resources[1][1].device_blocks = {21};
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, {100, 200, 300}, resources));
 
-    EXPECT_EQ(cache->evictForGroup("group1", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({1, 0}, /*num_blocks=*/1), 1);
 
     const auto remaining_path = cache->tree()->findNode({100, 200, 300});
     EXPECT_TRUE(remaining_path.empty());
@@ -747,7 +747,7 @@ TEST(FullPruneTest, ReverseDirectDropAttachesOneClosureForMultipleFullGroups) {
     resources[1][2].device_blocks = {31};
     ASSERT_TRUE(block_tree_cache_test::insertGroupSetResources(*cache, {100, 200, 300}, resources));
 
-    EXPECT_EQ(cache->evictForGroup("group2", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({2, 0}, /*num_blocks=*/1), 1);
 
     const auto remaining_path = cache->tree()->findNode({100, 200, 300});
     EXPECT_TRUE(remaining_path.empty());
@@ -760,7 +760,7 @@ TEST(FullPruneTest, OnDemandEvictionSelectsAndCommitsEachClosureSequentially) {
     const auto      path        = insertFullSandwich(environment);
     ASSERT_EQ(path.size(), 5u);
 
-    EXPECT_EQ(environment.cache->evictForGroup("group0", 2), 2);
+    EXPECT_EQ(environment.cache->evictForGroupSet({0, 0}, 2), 2);
 
     const auto remaining_path = environment.cache->tree()->findNode({100, 200, 300, 400, 500});
     ASSERT_EQ(remaining_path.size(), 1u);

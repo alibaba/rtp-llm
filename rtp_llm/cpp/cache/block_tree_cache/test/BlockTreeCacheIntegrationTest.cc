@@ -1212,7 +1212,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightEvictionAndDisca
     ASSERT_EQ(path.size(), 2u);
     EXPECT_EQ(path[1]->group_set_resources[0].transfer_state, GroupSetTransferState::EVICTING);
     const auto before_drop = cache->getKeySnapshot();
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
     EXPECT_TRUE(cache->tree()->findNode({100, 200}).empty());
     EXPECT_EQ(cache->tree()->size(), 0u);
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
@@ -1281,7 +1281,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesPendingLoadAndFailsForFa
     auto path = cache->tree()->findNode({100, 200});
     ASSERT_EQ(path.size(), 2u);
     EXPECT_EQ(path[1]->group_set_resources[0].transfer_state, GroupSetTransferState::LOAD_PENDING);
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
     EXPECT_TRUE(cache->tree()->findNode({100, 200}).empty());
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
     EXPECT_EQ(cache->tree()->pending_node_pool_.count(path[1]), 1u);
@@ -1346,7 +1346,7 @@ TEST_F(BlockTreeCacheIntegrationTest, AbortDetachedMultiGroupLoadDeletesPendingN
     EXPECT_EQ(context->loadDescs()[0].node, context->loadDescs()[1].node);
     releaseRequestRefsForTest(*cache, result.matched_device_resources);
 
-    ASSERT_EQ(cache->evictForGroup("group0", 1), 1);
+    ASSERT_EQ(cache->evictForGroupSet({0, 0}, 1), 1);
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
     const auto after_drop = cache->getKeySnapshot();
     EXPECT_TRUE(after_drop.keys.empty());
@@ -1402,7 +1402,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DirectDropDetachesInFlightLoadAndDiscardsI
     auto path = cache->tree()->findNode({100, 200});
     ASSERT_EQ(path.size(), 2u);
     EXPECT_EQ(path[1]->group_set_resources[0].transfer_state, GroupSetTransferState::LOADING);
-    EXPECT_EQ(cache->evictForGroup("group0", /*num_blocks=*/1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, /*num_blocks=*/1), 1);
     EXPECT_TRUE(cache->tree()->findNode({100, 200}).empty());
     ASSERT_EQ(cache->tree()->pending_node_pool_.size(), 1u);
     EXPECT_EQ(cache->tree()->pending_node_pool_.count(path[1]), 1u);
@@ -3352,7 +3352,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadRequestReleaseKeepsCandidateMemb
     context.reset();
     environment->releaseMatch(result);
     EXPECT_EQ(environment->cache->getStats().device_heap_total_size, device_candidates_after_release);
-    EXPECT_EQ(environment->cache->evictForGroup("group0", 2), 2);
+    EXPECT_EQ(environment->cache->evictForGroupSet({0, 0}, 2), 2);
     for (const auto& [pool, block] : device_sources) {
         EXPECT_FALSE(pool->isAllocated(block));
     }
@@ -3450,7 +3450,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadAsyncCompletionKeepsRequestSourc
     // FULL only checks its primary blocks. Freshly loaded SWA targets lose their
     // CACHE references during the cascade but stay allocated for the request.
     const auto version_before_drop = environment->cache->getKeySnapshot().version;
-    EXPECT_EQ(environment->cache->evictForGroup("group0", 2), 2);
+    EXPECT_EQ(environment->cache->evictForGroupSet({0, 0}, 2), 2);
     EXPECT_GT(environment->cache->getKeySnapshot().version, version_before_drop);
     EXPECT_EQ(environment->cache->getStats().tree_node_count, tree_nodes_before - 2);
     for (const auto& [pool, block] : request_target_blocks) {
@@ -3461,7 +3461,7 @@ TEST_F(BlockTreeCacheIntegrationTest, DeviceLoadAsyncCompletionKeepsRequestSourc
         EXPECT_FALSE(pool->isAllocated(block));
     }
     // The ready prefix still has two cached FULL blocks after dropping the suffix.
-    EXPECT_EQ(environment->cache->evictForGroup("group0", 2), 2);
+    EXPECT_EQ(environment->cache->evictForGroupSet({0, 0}, 2), 2);
     EXPECT_EQ(environment->cache->getStats().tree_node_count, 0u);
     for (const auto& [pool, block] : device_sources) {
         EXPECT_FALSE(pool->isAllocated(block));

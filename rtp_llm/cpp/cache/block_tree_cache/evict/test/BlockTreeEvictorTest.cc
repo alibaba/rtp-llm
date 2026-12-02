@@ -38,6 +38,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/DiskBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/test/PerRankBlockTransferEngineTestUtils.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/test/BlockDeleteTestPublisher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeReclaimer.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
@@ -1909,7 +1910,8 @@ class ScopedDeviceDropObserver final {
 public:
     ScopedDeviceDropObserver(BlockTree& tree, const GroupSet& group, std::function<void(CacheKeyType)> on_delete):
         tree_(tree) {
-        tree_.setEventPublisher(std::make_shared<Publisher>(std::move(on_delete)), {group.groupTags().front()});
+        tree_.setEventPublisher(std::make_shared<block_tree_cache_test::BlockDeleteTestPublisher>(std::move(on_delete)),
+                                {group.groupTags().front()});
     }
 
     ~ScopedDeviceDropObserver() {
@@ -1924,28 +1926,6 @@ public:
     }
 
 private:
-    class Publisher final: public KVCacheEventPublisher {
-    public:
-        explicit Publisher(std::function<void(CacheKeyType)> on_delete): on_delete_(std::move(on_delete)) {}
-
-        bool start() noexcept override {
-            return true;
-        }
-        void stop() noexcept override {}
-        PublisherStatus status() const noexcept override {
-            return {};
-        }
-        PublishResult tryPublish(KVCacheEvent event) noexcept override {
-            if (event.type == KVCacheEventType::BLOCK_DELETE) {
-                on_delete_(event.block_key);
-            }
-            return PublishResult::ACCEPTED;
-        }
-
-    private:
-        std::function<void(CacheKeyType)> on_delete_;
-    };
-
     BlockTree& tree_;
     bool       attached_{true};
 };

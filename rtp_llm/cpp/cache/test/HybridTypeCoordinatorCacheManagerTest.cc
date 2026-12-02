@@ -2192,9 +2192,9 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, LinearHistoryPrefixHitDoesNotRemat
     EXPECT_EQ(std::count_if(ids.begin(), ids.end(), [](auto id) { return !isNullBlockIdx(id); }), 2);
     // An evicted historical checkpoint must stay absent; this request never
     // recomputed it and cannot republish an allocated-but-uninitialized state.
-    EXPECT_EQ(allocator->blockTreeCacheOwner()->evictForGroup("linear", 5), 5);
-    allocator->reclaimLinearHistory(incoming, 28, true);
     const auto linear_set = groupSetIdForTag(*allocator->blockTreeCacheOwner(), "linear");
+    EXPECT_EQ(allocator->blockTreeCacheOwner()->evictForGroupSet({linear_set, 0}, 5), 5);
+    allocator->reclaimLinearHistory(incoming, 28, true);
     const auto path       = allocator->blockTreeCacheOwner()->tree()->findNode({100, 101, 102, 103, 104});
     ASSERT_EQ(path.size(), 5u);
     EXPECT_FALSE(path.back()->group_set_resources[linear_set].hasTier(Tier::DEVICE));

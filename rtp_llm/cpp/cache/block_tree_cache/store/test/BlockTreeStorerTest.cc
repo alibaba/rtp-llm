@@ -706,7 +706,7 @@ TEST(BlockTreeStorerTest, DeviceEvictionWaitsForPendingRemoteWriteReferences) {
         EXPECT_TRUE(pool->isAllocated(holder[0]));
         EXPECT_EQ(pool->refCount(holder[0]), 2u);
     }
-    EXPECT_EQ(env.cache->evictForGroup(env.groups[0]->groupTags().front(), 2), 0);
+    EXPECT_EQ(env.cache->evictForGroupSet({0, 0}, 2), 0);
     EXPECT_EQ(env.cache->getStats().tree_node_count, 2u);
     backend->finishWrite();
     EXPECT_EQ(uploaded_bytes, (std::vector<int>{17, 18}));
@@ -718,7 +718,7 @@ TEST(BlockTreeStorerTest, DeviceEvictionWaitsForPendingRemoteWriteReferences) {
     }
     BlockTreeCacheTestPeer::runMaintenanceForTest(*env.cache);
     EXPECT_EQ(env.cache->getStats().tree_node_count, 2u);
-    EXPECT_EQ(env.cache->evictForGroup(env.groups[0]->groupTags().front(), 2), 2);
+    EXPECT_EQ(env.cache->evictForGroupSet({0, 0}, 2), 2);
     EXPECT_EQ(env.cache->getStats().tree_node_count, 0u);
     for (const auto& holder : holders) {
         EXPECT_FALSE(pool->isAllocated(holder[0]));

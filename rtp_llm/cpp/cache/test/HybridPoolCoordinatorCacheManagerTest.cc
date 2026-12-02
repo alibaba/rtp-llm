@@ -7,12 +7,14 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
 
 #include "rtp_llm/cpp/cache/BatchKVCacheResource.h"
 #include "rtp_llm/cpp/cache/CacheConfig.h"
@@ -23,6 +25,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/test/BlockDeleteTestPublisher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
@@ -33,6 +36,7 @@
 #include "rtp_llm/cpp/disaggregate/cache_store/CacheStore.h"
 #include "rtp_llm/cpp/disaggregate/cache_store/MemoryUtil.h"
 #include "rtp_llm/cpp/engine_base/stream/CompleteTokenIds.h"
+#include "rtp_llm/cpp/testing/TestLogCapture.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 
 namespace rtp_llm {
@@ -840,8 +844,8 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, ResidentInsertProtectsAllReusableG
         EXPECT_TRUE(node->is_resident);
     }
     EXPECT_EQ(cache->getStats().device_heap_total_size, 0u);
-    EXPECT_EQ(cache->evictForGroup("full", 12), 0);
-    EXPECT_EQ(cache->evictForGroup("swa", 12), 0);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, 12), 0);
+    EXPECT_EQ(cache->evictForGroupSet({1, 0}, 12), 0);
     BlockTreeMatchResult match = cache->match({100, 200});
     EXPECT_EQ(match.matched_device_blocks, 2u);
     block_tree_cache_test::releaseRequestRefsForTest(*cache, match.matched_device_resources);
@@ -1274,6 +1278,112 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RegUserMrWithoutCacheStoreIsNoOpAn
 }
 
 // ---------------------------------------------------------------------------
+static CacheConfig makeTwoFullPoolConfig() {
+    CacheConfig config;
+    config.dtype              = DataType::TYPE_FP16;
+    config.layer_num          = 2;
+    config.seq_size_per_block = 4;
+    auto a                    = makeResolvedMhaSpec(config.dtype, 1, 1, 4, "a");
+    auto b                    = makeResolvedMhaSpec(config.dtype, 1, 1, 4, "b");
+    config.fromGroupedSpecs({a, b}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::FULL}, {"a", "b"});
+    config.setGroupBlockLayout({"a", "b"}, {12, 12}, {a->block_size_bytes(), b->block_size_bytes()}, {0, 0});
+    return config;
+}
+
+TEST_F(HybridPoolCoordinatorCacheManagerTest, MissingEvictCallbackWarnsOnlyForReusableGroups) {
+    auto config                  = makeTwoFullPoolConfig();
+    auto reusable                = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    auto disabled                = reusable;
+    disabled.enable_prefix_reuse = false;
+    setTestGroupPolicies(config, {disabled, reusable});
+    auto allocator = makeAllocator(config);
+    ASSERT_TRUE(allocator->init());
+    const auto  groups = allocator->cacheGroups();
+    const auto& a      = groups.at(config.topology().groupIdForTag("a"));
+    const auto& b      = groups.at(config.topology().groupIdForTag("b"));
+    b->setEvictCallback({});
+
+    TestLogCapture logs("missing_evict_callback");
+    EXPECT_TRUE(a->ensureFreeBlocks(a->freeBlocksNum()));
+    EXPECT_FALSE(a->ensureFreeBlocks(a->freeBlocksNum() + 1));
+    EXPECT_FALSE(a->ensureFreeBlocks(a->freeBlocksNum() + 1));
+    EXPECT_FALSE(b->ensureFreeBlocks(b->freeBlocksNum() + 1));
+    const auto content = logs.content();
+    EXPECT_EQ(content.find("no BlockTree eviction callback for tag=a,"), std::string::npos);
+    EXPECT_NE(content.find("no BlockTree eviction callback for tag=b,"), std::string::npos);
+}
+
+TEST_F(HybridPoolCoordinatorCacheManagerTest, SecondMemberEvictionUsesItsOwnFreeBlockCount) {
+    const auto config    = makeTwoFullPoolConfig();
+    auto       allocator = makeAllocator(config);
+    ASSERT_TRUE(allocator->init());
+    const auto& cache = allocator->blockTreeCacheOwner();
+    ASSERT_EQ(cache->groupSets().size(), 1u);
+    const auto& tags = cache->groupSets().front()->groupTags();
+    ASSERT_EQ(tags.size(), 2u);
+    ASSERT_TRUE(seedCompleteBlockTreePath(allocator, {10}).success);
+
+    const auto  groups      = allocator->cacheGroups();
+    const auto& first       = groups.at(config.topology().groupIdForTag(tags[0]))->blockPool();
+    const auto& second      = groups.at(config.topology().groupIdForTag(tags[1]));
+    const auto  first_free  = first->freeBlocksNum();
+    const auto  second_free = second->freeBlocksNum();
+    // A competing allocation consumes member 0's released block during the joint drop.
+    std::optional<BlockIdxType> held;
+    auto publisher = std::make_shared<block_tree_cache_test::BlockDeleteTestPublisher>([&](CacheKeyType) {
+        held = first->malloc();
+        ASSERT_TRUE(held.has_value());
+        first->incRef(*held);
+    });
+    cache->setEventPublisher(publisher, {tags[0]});
+    EXPECT_TRUE(second->ensureFreeBlocks(second_free + 1));
+    cache->setEventPublisher(nullptr, {});
+    ASSERT_TRUE(held.has_value());
+    EXPECT_EQ(first->freeBlocksNum(), first_free);
+    EXPECT_EQ(second->freeBlocksNum(), second_free + 1);
+    first->decRef(*held);
+}
+
+TEST_F(HybridPoolCoordinatorCacheManagerTest, InitAllocationEvictsOnlyForRemainingMemberShortfalls) {
+    const auto config = makeTwoFullPoolConfig();
+    for (const size_t second_pool_free : {3u, 1u}) {
+        SCOPED_TRACE(second_pool_free);
+        auto allocator = makeAllocator(config, RoleType::PDFUSION, /*reserve_block_ratio=*/5);
+        ASSERT_TRUE(allocator->init());
+        ASSERT_EQ(allocator->reserveBlocksNum(), 1u);
+        ASSERT_EQ(allocator->blockTreeCacheOwner()->groupSets().size(), 1u);
+        ASSERT_TRUE(seedCompleteBlockTreePath(allocator, {10, 20, 30, 40, 50}).success);
+        const auto&                   pools = allocator->groupBlockPools();
+        std::vector<BlockIndicesType> held;
+        for (size_t i = 0; i < pools.size(); ++i) {
+            const size_t free = i == 0 ? 3 : second_pool_free;
+            ASSERT_GT(pools[i]->freeBlocksNum(), free);
+            auto blocks = pools[i]->malloc(pools[i]->freeBlocksNum() - free);
+            ASSERT_TRUE(blocks.has_value());
+            pools[i]->incRef(*blocks);
+            held.push_back(std::move(*blocks));
+        }
+
+        MallocInfo info{makeBatchResource(1, config), makeCompleteTokenIds(1, 16, 4)};
+        info.enable_cache_lookup = false;
+        auto profile             = AsyncProfileSession::start(512);
+        ASSERT_NE(profile, nullptr);
+        const auto result = allocator->malloc(info);
+        const auto events = profile->finish();
+        const auto calls  = std::count_if(events.begin(), events.end(), [](const auto& event) {
+            return event.record.operation == "force_drop" && event.record.stage == "lock_hold";
+        });
+        EXPECT_TRUE(result.success);
+        EXPECT_EQ(calls, second_pool_free == 3 ? 1 : 2);
+        EXPECT_EQ(pools[0]->freeBlocksNum(), 3 - second_pool_free);
+        EXPECT_EQ(pools[1]->freeBlocksNum(), 0u);
+        allocator->free({info.batch_kv_cache_resource, info.complete_token_ids});
+        for (size_t i = 0; i < pools.size(); ++i) {
+            pools[i]->decRef(held[i]);
+        }
+    }
+}
+
 // hasAvailableBlocksForReserve via reserve_block_ratio
 // ---------------------------------------------------------------------------
 

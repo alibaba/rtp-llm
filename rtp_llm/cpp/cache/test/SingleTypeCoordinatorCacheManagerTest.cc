@@ -476,14 +476,14 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ExternalInsertRejectsInvalidTailWi
     EXPECT_TRUE(allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() - 1).hasError());
     EXPECT_EQ(allocator_->blockTreeCacheOwner()->tree()->findNode({11, 22, 33}).size(), 1u);
     const auto prefix = owner->blocks("default")[0];
-    EXPECT_EQ(allocator_->blockTreeCacheOwner()->evictForGroup("default", 1), 0);
+    EXPECT_EQ(allocator_->blockTreeCacheOwner()->evictForGroupSet({0, 0}, 1), 0);
     EXPECT_TRUE(allocator_->groupBlockPools().front()->isAllocated(prefix));
     ASSERT_EQ(allocator_->blockTreeCacheOwner()->tree()->findNode({11}).size(), 1u);
     // The current evictor skips request-held blocks. Drop only the prefix reference
     // to exercise publication against a lost prefix with the suffix still pinned.
     owner->mutableBlockIds("default").remove({0});
     allocator_->cacheGroups().front()->unreference({prefix});
-    ASSERT_EQ(allocator_->blockTreeCacheOwner()->evictForGroup("default", 1), 1);
+    ASSERT_EQ(allocator_->blockTreeCacheOwner()->evictForGroupSet({0, 0}, 1), 1);
     const auto lost = allocator_->commitWriteBackDecodeCache(*owner, 1, currentTimeMs() + 5000);
     EXPECT_TRUE(lost.hasError());
     EXPECT_EQ(lost.ToString(), "prefix_evicted_or_demoted");
@@ -1158,7 +1158,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, ResidentPrefixRemainsMatchableUnde
     pressure_malloc.enable_cache_lookup = false;
     EXPECT_FALSE(allocator_->malloc(pressure_malloc).success);
     EXPECT_EQ(pressure->curBlocksNum(), 0);
-    EXPECT_EQ(cache->evictForGroup("default", 1), 0);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, 1), 0);
     BlockTreeMatchResult match = cache->match({100});
     EXPECT_EQ(match.matched_device_blocks, 1u);
     EXPECT_EQ(cache->matchedBlocksForGroup("default", match.matched_device_resources), (BlockIndicesType{seed_block}));
@@ -1558,7 +1558,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, SuccessfulOuterAllocationCommitsLo
     EXPECT_EQ(cache->getStats().device_heap_total_size, 1u);
     const auto before_watermark_retry = cache->getKeySnapshot();
     // Both request holders protect the cache entry as well as its physical block.
-    EXPECT_EQ(cache->evictForGroup("default", 1), 0);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, 1), 0);
     EXPECT_EQ(cache->getKeySnapshot().version, before_watermark_retry.version);
     EXPECT_FALSE(cache->tree()->findNode(CacheKeysType{100}).empty());
     EXPECT_TRUE(device_pool->isAllocated(published_target));
@@ -1566,7 +1566,7 @@ TEST_F(SingleTypeCoordinatorCacheManagerTest, SuccessfulOuterAllocationCommitsLo
 
     allocator_->free(FreeInfo{resource, token_ids});
     EXPECT_EQ(device_pool->refCount(published_target), 1u);
-    EXPECT_EQ(cache->evictForGroup("default", 1), 1);
+    EXPECT_EQ(cache->evictForGroupSet({0, 0}, 1), 1);
     EXPECT_FALSE(device_pool->isAllocated(published_target));
     coordinator->commit_callback_ = std::move(original_commit);
 }

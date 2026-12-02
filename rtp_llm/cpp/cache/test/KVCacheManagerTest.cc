@@ -642,7 +642,7 @@ TEST_F(KVCacheManagerTest, EventPublisherWiresEligibleGroupsInTopologyOrder) {
             EXPECT_EQ(cache->logicalCacheSnapshot().block_groups,
                       (std::map<int64_t, std::vector<size_t>>{{100, {0}}, {200, {0, 1}}}));
             EXPECT_EQ(manager.cache_event_publisher_->status().accepted_count, 1u);
-            EXPECT_EQ(cache->evictForGroup("swa", 1), 1);
+            EXPECT_EQ(cache->evictForGroupSet({1, 0}, 1), 1);
             EXPECT_TRUE(cache->getKeySnapshot().keys.empty());
             EXPECT_TRUE(cache->logicalCacheSnapshot().block_groups.empty());
             EXPECT_EQ(manager.cache_event_publisher_->status().accepted_count, 4u);
@@ -729,7 +729,7 @@ TEST_F(KVCacheManagerTest, EventPublisherFiltersHostGroupsWithoutChangingDeviceS
                 const auto body = reporter->waitForRequest("EVENT_BLOCK_ADD", "rtp_llm_hbm_1_" + tag);
                 EXPECT_NE(body.find("\"block_key\":\"200\""), std::string::npos);
             }
-            EXPECT_EQ(cache->evictForGroup("full", 2), 2);
+            EXPECT_EQ(cache->evictForGroupSet({0, 0}, 2), 2);
             EXPECT_TRUE(cache->logicalCacheSnapshot().block_groups.empty());
             EXPECT_EQ(manager.cache_event_publisher_->status().accepted_count, 6u);
             for (const auto& tag : expected_tags) {
