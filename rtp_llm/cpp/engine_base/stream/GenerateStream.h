@@ -1,5 +1,6 @@
 #pragma once
 
+
 #include "rtp_llm/cpp/utils/AsyncProfilingScope.h"
 
 #include "absl/status/statusor.h"
@@ -327,6 +328,7 @@ public:
     void    recordKvReadyTime(int64_t time_us);
     void    recordRunningTime();
     void    recordPrefillEarlyPrepareDoneTime(int64_t time_us);
+    void    recordPrefillLoadAdmissionTime(int64_t time_us);
     void    recordPrefillPreviousReleaseTime(int64_t time_us);
     void    recordPrefillDispatchTime(int64_t time_us);
     void    recordPrefillForwardTime(int64_t time_us);
@@ -948,6 +950,8 @@ public:
         int64_t generation_done_time_us     = 0;
         int64_t scheduler_enqueue_time_us   = 0;
         int64_t can_run_time_us             = 0;
+        int64_t prefill_load_admission_time_us = 0;
+        int64_t loading_cache_start_time_us = 0;
         int64_t kv_ready_time_us            = 0;
         int64_t prefill_early_prepare_done_us = 0;
         int64_t prefill_previous_release_us   = 0;
@@ -1003,6 +1007,7 @@ protected:
     int64_t                               can_run_time_us_                   = 0;
     int64_t                               kv_ready_time_us_                  = 0;
     int64_t                               prefill_early_prepare_done_us_     = 0;
+    int64_t                               prefill_load_admission_time_us_  = 0;
     int64_t                               prefill_previous_release_us_       = 0;
     bool                                  prefill_previous_release_recorded_ = false;
     int64_t                               loading_cache_start_time_us_       = 0;

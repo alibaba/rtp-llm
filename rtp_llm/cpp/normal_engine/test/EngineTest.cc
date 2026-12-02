@@ -1,4 +1,5 @@
 #include "c10/util/intrusive_ptr.h"
+#include <c10/util/ScopeExit.h>
 #include "autil/TimeUtility.h"
 #include "autil/EnvUtil.h"
 #include "torch/all.h"
@@ -6,15 +7,18 @@
 #include <cstdlib>
 
 #define private public
+#define protected public
+#include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
+#undef protected
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
 #undef private
 
 #include "rtp_llm/models_py/bindings/core/Types.h"
+#include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/testing/TestBase.h"
 #include "rtp_llm/cpp/models/models_weight/W.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
-#include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/normal_engine/test/MockEngine.h"
 #include "rtp_llm/cpp/telemetry/PhaseSpanSynthesizer.h"
@@ -216,7 +220,7 @@ TEST_F(NormalEngineTest, testExecuteStepPersistsAcrossProfilerWindows) {
     }
 }
 
-TEST_F(NormalEngineTest, testPreparedPrefillTpsStartsAtConsumption) {
+TEST_F(NormalEngineTest, testStepTpsStartsAtConsumption) {
     class TimestampExecutor: public Executor {
     public:
         absl::Status process(const std::list<GenerateStreamPtr>&, int64_t schedule_time_us) override {
@@ -233,13 +237,6 @@ TEST_F(NormalEngineTest, testPreparedPrefillTpsStartsAtConsumption) {
     engine->executor_ = std::move(executor);
     // Empty TP batches still reach process(), without performing real collectives in this executor.
     engine->parallelism_config.tp_size = 2;
-    engine->prefill_prepare_pool_ = std::make_unique<autil::LockFreeThreadPool>(1, 1, nullptr, "PrefillPrepareTest");
-    ASSERT_TRUE(engine->prefill_prepare_pool_->start());
-    engine->prepared_prefill_batch_.emplace(
-        engine->prefill_prepare_pool_->async([&] { return engine->prepareNextPrefillBatch(); }));
-    engine->prepared_prefill_batch_->wait();
-
-    // Preparation happened before this consumer step, as it does while the previous batch runs.
     const auto consumer_start_us = autil::TimeUtility::currentTimeInMicroSeconds();
     ASSERT_TRUE(engine->step().ok());
     EXPECT_GE(observed->observed_schedule_time_us, consumer_start_us);
@@ -252,119 +249,6 @@ TEST_F(NormalEngineTest, testStepIdleTime) {
     EXPECT_EQ(engine->recordExecutorTime(105, 205, true), -1);
     EXPECT_EQ(engine->recordExecutorTime(212, 300, false), 12);  // Gaps of 5 and 7 us.
     EXPECT_EQ(engine->recordExecutorTime(300, 400, false), 0);
-}
-
-namespace {
-
-class EmptyThenReadyPrefillScheduler final: public SchedulerBase {
-public:
-    explicit EmptyThenReadyPrefillScheduler(GenerateStreamPtr stream): stream_(std::move(stream)) {}
-
-    absl::Status enqueue(const GenerateStreamPtr&) override {
-        return absl::OkStatus();
-    }
-    std::pair<std::vector<bool>, std::vector<GenerateStreamPtr>>
-    enqueueGroup(const std::vector<GenerateStreamPtr>& streams) override {
-        return {std::vector<bool>(streams.size(), false), streams};
-    }
-    absl::StatusOr<std::list<GenerateStreamPtr>> schedule() override {
-        if (calls.fetch_add(1) == 0) {
-            first_poll.set_value();
-            return std::list<GenerateStreamPtr>{};
-        }
-        retry_poll.set_value();
-        std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [&] { return runnable_ || stopped_; });
-        return stopped_ ? std::list<GenerateStreamPtr>{} : std::list<GenerateStreamPtr>{stream_};
-    }
-    absl::Status stop() override {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopped_ = true;
-        }
-        ready_.notify_all();
-        return absl::OkStatus();
-    }
-    void makeRunnable() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            runnable_ = true;
-        }
-        ready_.notify_all();
-    }
-    bool empty() override {
-        return true;
-    }
-    int64_t lastScheduleTime() override {
-        return 0;
-    }
-    int64_t onflightStreams() override {
-        return 0;
-    }
-
-    std::promise<void> first_poll;
-    std::promise<void> retry_poll;
-    std::atomic<int>   calls{0};
-
-private:
-    GenerateStreamPtr       stream_;
-    std::mutex              mutex_;
-    std::condition_variable ready_;
-    bool                    runnable_ = false;
-    bool                    stopped_  = false;
-};
-
-}  // namespace
-
-TEST_F(NormalEngineTest, testPrefillPrepareRetriesEmptyPollAndSealsReadyBatch) {
-    auto engine = createMockEngine(CustomConfig{});
-    ASSERT_TRUE(engine->stop().ok());
-    auto input                             = std::make_shared<GenerateInput>();
-    input->input_ids                       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
-    input->generate_config                 = std::make_shared<GenerateConfig>();
-    input->generate_config->max_new_tokens = 1;
-    auto  stream                           = engine->makeStream(input);
-    auto  scheduler                        = std::make_unique<EmptyThenReadyPrefillScheduler>(stream);
-    auto* observed_scheduler               = scheduler.get();
-    engine->scheduler_                     = std::move(scheduler);
-    engine->running_                       = true;
-    engine->prefill_prepare_pool_ = std::make_unique<autil::LockFreeThreadPool>(1, 1, nullptr, "PrefillRetryTest");
-    ASSERT_TRUE(engine->prefill_prepare_pool_->start());
-
-    telemetry::TelemetryRuntime::shutdown(5000);
-    std::shared_ptr<opentelemetry::exporter::memory::InMemorySpanData> span_data;
-    auto exporter = opentelemetry::exporter::memory::InMemorySpanExporterFactory::Create(span_data);
-    telemetry::TelemetryConfig trace_config;
-    trace_config.enabled = true;
-    ASSERT_TRUE(telemetry::TelemetryRuntime::initWithExporter(std::move(exporter), trace_config));
-    engine->startNextPrefillPrepare();
-    ASSERT_EQ(observed_scheduler->first_poll.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    observed_scheduler->makeRunnable();
-    // The preceding execution has not released its boundary. The worker must
-    // prepare newly ready work after the first scheduler poll returned empty.
-    ASSERT_TRUE(engine->prepared_prefill_batch_);
-    EXPECT_EQ(engine->prepared_prefill_batch_->wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    auto batch = engine->prepared_prefill_batch_->get();
-    EXPECT_EQ(batch.streams, std::list<GenerateStreamPtr>{stream});
-    EXPECT_GT(stream->getTimeInfo().prefill_early_prepare_done_us, 0);
-    EXPECT_EQ(observed_scheduler->calls.load(), 2);
-    engine->prepared_prefill_batch_.reset();
-    ASSERT_TRUE(engine->stop().ok());
-    EXPECT_TRUE(telemetry::TelemetryRuntime::shutdown(5000));
-}
-
-TEST_F(NormalEngineTest, testPrefillPrepareStopWakesEmptyRetry) {
-    auto engine = createMockEngine(CustomConfig{});
-    ASSERT_TRUE(engine->stop().ok());
-    auto scheduler                = std::make_unique<EmptyThenReadyPrefillScheduler>(nullptr);
-    auto retry                    = scheduler->retry_poll.get_future();
-    engine->scheduler_            = std::move(scheduler);
-    engine->running_              = true;
-    engine->prefill_prepare_pool_ = std::make_unique<autil::LockFreeThreadPool>(1, 1, nullptr, "PrefillRetryStopTest");
-    ASSERT_TRUE(engine->prefill_prepare_pool_->start());
-    engine->startNextPrefillPrepare();
-    EXPECT_EQ(retry.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    ASSERT_TRUE(engine->stop().ok());
 }
 
 TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
@@ -712,7 +596,7 @@ TEST_F(NormalEngineTest, testRejectUnsupportedPrefillAsyncBeforeWarmup) {
         }
         EXPECT_EQ(factory_calls, 0);
     };
-    for (int variant = 0; variant < 5; ++variant) {
+    for (int variant = 0; variant < 6; ++variant) {
         auto params = base;
         switch (variant) {
             case 0:
@@ -729,6 +613,10 @@ TEST_F(NormalEngineTest, testRejectUnsupportedPrefillAsyncBeforeWarmup) {
                 break;
             case 4:
                 params.runtime_config.use_batch_decode_scheduler = true;
+                break;
+            case 5:
+                params.pd_sep_config.role_type                                      = RoleType::PDFUSION;
+                params.runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode = "ratio";
                 break;
         }
         SCOPED_TRACE(variant);
@@ -778,11 +666,11 @@ TEST_F(NormalEngineTest, testPrefillAsyncIsolationLeavesOffConstructorUnchanged)
         }
     } factory_reset_guard;
     NormalEngine engine(params, nullptr, false);
-    EXPECT_FALSE(engine.prefill_prepare_pool_);
+    EXPECT_FALSE(engine.prefill_scheduler_thread_);
     EXPECT_TRUE(engine.stop().ok());
 }
 
-TEST_F(NormalEngineTest, testPrefillAsyncStopDrainsPreparedCancelledRequest) {
+TEST_F(NormalEngineTest, testPrefillAsyncStopDrainsCandidateAndReadyStreams) {
     CustomConfig config;
     config.role_type = RoleType::PREFILL;
     ModelConfig   model_config;
@@ -822,24 +710,38 @@ TEST_F(NormalEngineTest, testPrefillAsyncStopDrainsPreparedCancelledRequest) {
     auto a = engine.enqueue(request());
     ASSERT_EQ(entered_forward.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
     auto       b        = engine.enqueue(request());
+    auto       c        = engine.enqueue(request());
+    auto& fifo = static_cast<FIFOScheduler&>(engine.getScheduler());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!b->hasPendingAsyncBookkeeping() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    EXPECT_TRUE(b->hasPendingAsyncBookkeeping());
-    b->reportError(ErrorCode::CANCELLED, "cancel prepared request");
+    bool candidate_and_ready = false;
+    do {
+        {
+            std::lock_guard<std::mutex> lock(fifo.lock_);
+            std::lock_guard<std::mutex> queue_lock(fifo.prefill_queue_mutex_);
+            candidate_and_ready = fifo.prefill_queue_.size() == 1
+                                  && fifo.prefill_queue_.front().streams == std::list<GenerateStreamPtr>{b}
+                                  && fifo.cache_ready_streams_ == std::list<GenerateStreamPtr>{c};
+        }
+        if (!candidate_and_ready) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    } while (!candidate_and_ready && std::chrono::steady_clock::now() < deadline);
+    EXPECT_TRUE(candidate_and_ready);
     auto stopping = std::async(std::launch::async, [&] { return engine.stop(); });
     EXPECT_EQ(stopping.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
     EXPECT_TRUE(a->hasPendingAsyncBookkeeping());
     EXPECT_TRUE(b->hasPendingAsyncBookkeeping());
+    EXPECT_TRUE(c->hasPendingAsyncBookkeeping());
     release_forward.set_value();
     ASSERT_EQ(stopping.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_TRUE(stopping.get().ok());
     EXPECT_FALSE(a->hasPendingAsyncBookkeeping());
     EXPECT_FALSE(b->hasPendingAsyncBookkeeping());
+    EXPECT_FALSE(c->hasPendingAsyncBookkeeping());
     EXPECT_TRUE(b->hasError());
     EXPECT_EQ(a->curBlocksNum(), 0);
     EXPECT_EQ(b->curBlocksNum(), 0);
+    EXPECT_EQ(c->curBlocksNum(), 0);
     EXPECT_TRUE(engine.getScheduler().empty());
 }
 
@@ -898,8 +800,13 @@ TEST_F(NormalEngineTest, testPrefillAsyncRechecksPreparedCancellationAndTimeout)
         ASSERT_EQ(entered_a.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
         auto [accepted, b] = engine.enqueueMultiple({request({21, 22, 23}), request({31, 32, 33, 34, 35})});
         ASSERT_EQ(accepted, (std::vector<bool>{true, true}));
-        ASSERT_TRUE(engine.prepared_prefill_batch_);
-        ASSERT_EQ(engine.prepared_prefill_batch_->wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        const auto queued_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((!b[0]->hasPendingAsyncBookkeeping() || !b[1]->hasPendingAsyncBookkeeping())
+               && std::chrono::steady_clock::now() < queued_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_TRUE(b[0]->hasPendingAsyncBookkeeping());
+        ASSERT_TRUE(b[1]->hasPendingAsyncBookkeeping());
         if (variant == 2) {
             // Set an already expired deadline only after preparation, with no sleep race.
             for (const auto& stream : b) {
@@ -918,15 +825,15 @@ TEST_F(NormalEngineTest, testPrefillAsyncRechecksPreparedCancellationAndTimeout)
             const auto entered_b_status = entered_b.get_future().wait_for(std::chrono::seconds(5));
             EXPECT_EQ(entered_b_status, std::future_status::ready);
             if (entered_b_status == std::future_status::ready) {
-                EXPECT_TRUE(engine.prepared_prefill_batch_);
-                if (engine.prepared_prefill_batch_) {
-                    EXPECT_EQ(engine.prepared_prefill_batch_->wait_for(std::chrono::seconds(5)),
-                              std::future_status::ready);
-                }
+                EXPECT_TRUE(c->hasPendingAsyncBookkeeping());
             }
             release_b.set_value();
         }
         EXPECT_EQ(entered_c.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        if (variant == 2) {
+            EXPECT_EQ(b[0]->statusInfo().code(), ErrorCode::GENERATE_TIMEOUT);
+            EXPECT_EQ(b[1]->statusInfo().code(), ErrorCode::GENERATE_TIMEOUT);
+        }
         EXPECT_TRUE(engine.stop().ok());
         std::vector<std::vector<int32_t>> expected{{1, 2, 3, 4}};
         if (variant == 1) {

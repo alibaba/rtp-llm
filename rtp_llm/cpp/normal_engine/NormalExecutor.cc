@@ -354,8 +354,6 @@ absl::Status NormalExecutor::process(const std::list<GenerateStreamPtr>& schedul
             const auto role = is_propose_ ? ModelInputsModelRole::DRAFT : ModelInputsModelRole::NORMAL;
             model_inputs_logger_->log(model_input, role, model_->model_id_);
         }
-        // Input ownership is fixed; only independent next-batch host work overlaps.
-        startNextPrefillPrepare();
         if (telemetry::TelemetryRuntime::isActive()) {
             const auto forward_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
             for (const auto& stream : streams) {

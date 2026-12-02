@@ -333,6 +333,8 @@ public:
     int64_t admitted_context_token_size = 0;
     int64_t waiting_oldest_age_us       = 0;
     int64_t group_fallback_count        = 0;
+    bool    report_queues               = true;
+    bool    report_admission            = true;
 };
 
 class RtpLLMSchedulerCacheStallMetricsCollector final {

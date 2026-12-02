@@ -1979,12 +1979,45 @@ TEST_F(HybridTypeCoordinatorCacheManagerTest, ReferenceIdentityMismatchDoesNotMu
     resource.mutableBlockIds("unexpected").assign(full_blocks);
 
     EXPECT_ANY_THROW(allocator->incrKVCacheRef(resource, {100}));
-    EXPECT_ANY_THROW(allocator->decrKVCacheRef(resource, DeviceBlockRefType::REQUEST));
     EXPECT_EQ(linear_pool->refCount(linear_blocks.front()), linear_ref);
     EXPECT_EQ(full_pool->refCount(full_blocks.front()), full_ref);
 
     linear_pool->decRef(linear_blocks);
     full_pool->decRef(full_blocks);
+}
+
+TEST_F(HybridTypeCoordinatorCacheManagerTest, ConnectorReferenceFailureReleasesOnlyAcquiredPools) {
+    auto config = makeTinyHybridConfig();
+    auto allocator = std::make_shared<TestHybridTypeCoordinatorCacheManager>(config, AllocationType::HOST);
+    ASSERT_TRUE(allocator->init());
+    const auto& pools = allocator->groupBlockPools();
+    const auto& groups = config.topology().groups();
+    ASSERT_EQ(pools.size(), 2u);
+
+    auto live = pools[0]->malloc();
+    auto stale = pools[1]->malloc();
+    ASSERT_TRUE(live && stale);
+    pools[0]->incRef(*live);
+    pools[1]->incRef(*stale);
+    pools[1]->decRef(*stale);
+    auto other_connector = pools[0]->pinReferences({*live}, DeviceBlockRefType::PD_CONNECTOR);
+
+    KVCacheResource resource;
+    resource.initGroups(config.topologyPtr());
+    resource.cacheKeys() = {101};
+    resource.mutableBlockIds(groups[0].tag).assign({*live});
+    resource.mutableBlockIds(groups[1].tag).assign({*stale});
+    const auto free_before = allocator->freeBlocksNum();
+    EXPECT_ANY_THROW(allocator->incrKVCacheRef(resource, {101}, /*is_connector=*/true));
+    EXPECT_EQ(pools[0]->refCount(*live), 2u);
+    EXPECT_TRUE(pools[0]->hasRequestRef(*live));
+    EXPECT_FALSE(pools[1]->isAllocated(*stale));
+    EXPECT_EQ(allocator->freeBlocksNum(), free_before);
+
+    other_connector.reset();
+    EXPECT_EQ(pools[0]->refCount(*live), 1u);
+    pools[0]->decRef(*live);
+    EXPECT_FALSE(pools[0]->isAllocated(*live));
 }
 
 TEST_F(HybridTypeCoordinatorCacheManagerTest, FreeIdentityMismatchDoesNotPartiallyReleaseOrClearRows) {

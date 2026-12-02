@@ -3,6 +3,7 @@
 #include "rtp_llm/cpp/distribute/CpuTpBroadcaster.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
 #include "rtp_llm/cpp/normal_engine/NormalEngine.h"
+#include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/cpp/normal_engine/NormalGenerateStream.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
@@ -31,6 +32,7 @@
 #include <limits>
 #include <list>
 #include <memory>
+#include <new>
 #include <thread>
 #include <utility>
 #include <random>
@@ -296,16 +298,9 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     releaseHostMemoryCache();
 
     initScheduler();
-    if (runtime_config.fifo_scheduler_config.prefill_async_scheduling) {
-        if (parallelism_config.tp_rank == 0) {
-            prefill_prepare_pool_ = std::make_unique<autil::LockFreeThreadPool>(1, 1, nullptr, "PrefillPrepare");
-            RTP_LLM_CHECK_WITH_INFO(prefill_prepare_pool_->start(), "cannot start Prefill prepare worker");
-        }
-        RTP_LLM_LOG_INFO("Prefill async scheduling enabled: one execution and one host preparation");
-    }
     step_profiler_.configureFromConfig(profiling_debug_logging_config);
     if (start_loop) {
-        (void)startLoop();
+        THROW_IF_STATUS_ERROR(startLoop());
     }
     (void)construction_guard.release();
 }
@@ -731,8 +726,54 @@ absl::Status NormalEngine::startLoop() {
         RTP_LLM_LOG_INFO("init system prompt done");
     }
     RTP_LLM_LOG_INFO("start normal engine loop");
-    running_     = true;
-    loop_thread_ = autil::Thread::createThread(std::bind(&NormalEngine::loop, this), "normal_engine_loop");
+    const auto& fifo_config = runtime_config.fifo_scheduler_config;
+    const bool run_prefill_pipeline = fifo_config.prefill_async_scheduling && parallelism_config.tp_rank == 0;
+    if (run_prefill_pipeline) {
+        prefill_pipeline_scheduler_ = dynamic_cast<FIFOScheduler*>(scheduler_.get());
+        if (!prefill_pipeline_scheduler_) {
+            return absl::FailedPreconditionError("Prefill async scheduling requires a FIFO scheduler");
+        }
+    }
+    running_ = true;
+    if (auto* fifo_scheduler = prefill_pipeline_scheduler_) {
+        try {
+            fifo_scheduler->subscribePrefillCapacityChanges();
+        } catch (const std::bad_alloc&) {
+            RTP_LLM_LOG_WARNING("Prefill capacity subscription allocation failed; using polling");
+        }
+        try {
+            prefill_load_thread_ = autil::Thread::createThread([this, fifo_scheduler] {
+                c10::InferenceMode inference_guard;
+                setCurrentThreadDevice(getDeviceId());
+                fifo_scheduler->runPrefillLoad();
+            }, "prefill_load");
+            prefill_scheduler_thread_ = autil::Thread::createThread([this, fifo_scheduler] {
+                c10::InferenceMode inference_guard;
+                setCurrentThreadDevice(getDeviceId());
+                fifo_scheduler->runPrefillScheduling();
+            }, "prefill_sched");
+        } catch (const std::bad_alloc&) {
+            (void)stop();
+            return absl::UnavailableError("Prefill pipeline worker allocation failed");
+        }
+        if (!prefill_load_thread_ || !prefill_scheduler_thread_) {
+            (void)stop();
+            return absl::UnavailableError("Prefill pipeline worker startup failed");
+        }
+        RTP_LLM_LOG_INFO("Prefill async scheduling enabled: one queued batch");
+    }
+    try {
+        loop_thread_ = autil::Thread::createThread(std::bind(&NormalEngine::loop, this), "normal_engine_loop");
+    } catch (const std::bad_alloc&) {
+        if (fifo_config.prefill_async_scheduling) {
+            (void)stop();
+        }
+        throw;
+    }
+    if (!loop_thread_ && (fifo_config.prefill_async_scheduling)) {
+        (void)stop();
+        return absl::UnavailableError("Engine loop startup failed");
+    }
     return absl::OkStatus();
 }
 
@@ -748,11 +789,15 @@ absl::Status NormalEngine::stop() {
         loop_thread_->join();
         loop_thread_.reset();
     }
-    if (prefill_prepare_pool_) {
-        prefill_prepare_pool_->stop();
-        prepared_prefill_batch_.reset();
-        prefill_prepare_pool_.reset();
+    if (prefill_scheduler_thread_) {
+        prefill_scheduler_thread_->join();
+        prefill_scheduler_thread_.reset();
     }
+    if (prefill_load_thread_) {
+        prefill_load_thread_->join();
+        prefill_load_thread_.reset();
+    }
+    prefill_pipeline_scheduler_ = nullptr;
     // Join the async dispatch runner and release the dispatcher-owned worker pool.
     executor_.reset();
     const auto finalize_status = scheduler_->finalizeStop();
@@ -920,42 +965,6 @@ NormalEngine::enqueueMultiple(const std::vector<std::shared_ptr<GenerateInput>>&
     return {std::move(enqueue_successes), std::move(streams)};
 }
 
-void NormalEngine::startNextPrefillPrepare() {
-    if (!prefill_prepare_pool_ || prepared_prefill_batch_) {
-        return;
-    }
-    prepared_prefill_batch_.emplace(prefill_prepare_pool_->async([this] {
-        auto prepared = prepareNextPrefillBatch();
-        // An empty poll can start cache recovery. Keep preparing while it
-        // completes, and seal immediately when runnable work appears.
-        while (prepared.streams.empty() && running_) {
-            prepared = prepareNextPrefillBatch();
-        }
-        if (telemetry::TelemetryRuntime::isActive() && !prepared.streams.empty()) {
-            const auto prepared_us = autil::TimeUtility::currentTimeInMicroSeconds();
-            for (const auto& stream : prepared.streams) {
-                if (stream->isContextStream()) {
-                    stream->recordPrefillEarlyPrepareDoneTime(prepared_us);
-                }
-            }
-        }
-        return prepared;
-    }));
-}
-
-NormalEngine::PreparedPrefillBatch NormalEngine::prepareNextPrefillBatch() {
-    c10::InferenceMode             inference_guard;
-    at::DisableRecordFunctionGuard record_guard;
-    setCurrentThreadDevice(getDeviceId());
-    PreparedPrefillBatch prepared;
-    auto                 result = scheduler_->schedule();
-    THROW_IF_STATUS_ERROR(result.status());
-    prepared.streams = std::move(result.value());
-    // Cache admission and loading run ahead; pinned model-input allocation stays
-    // on the execution thread to avoid competing with the active GPU forward.
-    return prepared;
-}
-
 int64_t NormalEngine::recordExecutorTime(int64_t begin_us, int64_t end_us, bool empty_batch) {
     if (pending_idle_us_ >= 0) {
         pending_idle_us_ += begin_us - previous_executor_end_us_;
@@ -974,33 +983,24 @@ absl::Status NormalEngine::step() try {
     // Keep throughput intervals disjoint: background preparation may start during the preceding batch.
     int64_t                 tps_schedule_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
     list<GenerateStreamPtr> streams;
-    bool                    leased_prefill_batch = false;
+    std::optional<FIFOScheduler::QueuedPrefillBatch> prefill_batch;
     if (parallelism_config.tp_rank == 0 && !ffn_disaggregate_config.is_ffn_service()) {
         {
             RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.schedule(reserve_step=%d)", reserve_step_);
-            if (prefill_prepare_pool_) {
-                PreparedPrefillBatch prepared;
-                if (prepared_prefill_batch_) {
-                    RTP_LLM_PROFILE_SCOPE("engine.prefill.wait_prepared_batch");
-                    prepared = prepared_prefill_batch_->get();
-                    prepared_prefill_batch_.reset();
-                } else {
-                    // No preceding batch to overlap: keep idle/first-batch
-                    // preparation on the engine thread without a pool round trip.
-                    prepared = prepareNextPrefillBatch();
+            if (auto* fifo_scheduler = prefill_pipeline_scheduler_) {
+                {
+                    RTP_LLM_PROFILE_SCOPE("engine.prefill.claim_batch");
+                    prefill_batch = fifo_scheduler->claimQueuedPrefill();
                 }
-                auto* fifo_scheduler = static_cast<FIFOScheduler*>(scheduler_.get());
-                fifo_scheduler->pruneInvalidPreparedPrefill(prepared.streams);
-                fifo_scheduler->refreshPreparedPrefill(prepared.streams);
-                RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.prefill.prepared(streams=%zu)", prepared.streams.size());
-                streams = std::move(prepared.streams);
-                if (!streams.empty()) {
-                    leased_prefill_batch = static_cast<FIFOScheduler*>(scheduler_.get())->beginPrefillExecution();
-                    // Local Decode continuation keeps the serial scheduler lane.
-                    if (leased_prefill_batch && std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
-                            return stream->queryPdSep() || stream->generateConfig()->max_new_tokens <= 1;
-                        })) {
-                        executor_->setNextPrefillPrepare([this] { startNextPrefillPrepare(); });
+                if (prefill_batch) {
+                    for (const auto& stream : prefill_batch->streams) {
+                        if (!stream->checkTimeoutAndHasError()) {
+                            streams.push_back(stream);
+                        }
+                    }
+                    if (streams.empty()) {
+                        previous_execution_release_us_ = fifo_scheduler->completeQueuedPrefill(std::move(*prefill_batch));
+                        prefill_batch.reset();
                     }
                 }
             } else {
@@ -1019,7 +1019,8 @@ absl::Status NormalEngine::step() try {
     }
 
     if (telemetry::TelemetryRuntime::isActive()) {
-        const auto dispatch_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+        const auto dispatch_time_us = prefill_batch ? prefill_batch->claim_time_us :
+                                                       autil::TimeUtility::currentTimeInMicroSeconds();
         for (const auto& stream : streams) {
             if (stream->isContextStream()) {
                 stream->recordPrefillDispatchTime(dispatch_time_us);
@@ -1066,11 +1067,9 @@ absl::Status NormalEngine::step() try {
         }
     }
 
-    executor_->setNextPrefillPrepare(nullptr);
-    if (leased_prefill_batch) {
-        previous_execution_release_us_ = static_cast<FIFOScheduler*>(scheduler_.get())->completePrefillExecution();
-    }
-    if (!streams.empty() && !leased_prefill_batch) {
+    if (prefill_batch) {
+        previous_execution_release_us_ = prefill_pipeline_scheduler_->completeQueuedPrefill(std::move(*prefill_batch));
+    } else if (!streams.empty()) {
         previous_execution_release_us_ = autil::TimeUtility::currentTimeInMicroSeconds();
     }
 

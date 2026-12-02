@@ -126,6 +126,97 @@ void DeviceBlockPool::releaseIOPin(BlockIdxType                 block,
     }
 }
 
+DeviceBlockPool::ReferencePin DeviceBlockPool::pinReferences(BlockIdList blocks, DeviceBlockRefType type) {
+    if (blocks.empty()) {
+        return {};
+    }
+    {
+        auto sorted = blocks;
+        std::sort(sorted.begin(), sorted.end());
+        RTP_LLM_CHECK_WITH_INFO(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end(),
+                                "duplicate block id in pinned references for pool [%s]", poolName().c_str());
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    checkInitializedNoLock();
+    for (const auto block : blocks) {
+        checkAllocatedNoLock(block);
+    }
+    reserveAllReleasedBlocksNoLock();
+    const auto type_index = static_cast<size_t>(type);
+    RTP_LLM_CHECK(type_index < static_cast<size_t>(DeviceBlockRefType::COUNT));
+    ReferencePinDeleter release{std::move(blocks), type, capacityChangeCallbackNoLock()};
+    for (const auto block : release.blocks) {
+        incrementRefNoLock(block, type_index);
+    }
+    return ReferencePin(this, std::move(release));
+}
+
+void DeviceBlockPool::setPdCapacityChangeCallback(std::weak_ptr<const std::function<void()>> callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pd_capacity_changed_ = std::move(callback);
+}
+
+void DeviceBlockPool::ReferencePinDeleter::operator()(DeviceBlockPool* pool) const noexcept {
+    bool capacity_grew = false;
+    std::shared_ptr<const std::function<void()>> pd_notify;
+    {
+        std::lock_guard<std::mutex> lock(pool->mutex_);
+        const auto type_index = static_cast<size_t>(type);
+        const auto free_before = pool->availableFreeBlocksNoLock();
+        for (const auto block : blocks) {
+            // Validate the whole pin before changing any counts so an
+            // ownership violation preserves the state needed for diagnosis.
+            RTP_LLM_CHECK_WITH_INFO(pool->isAllocatedNoLock(block),
+                                    "retiring reference for unallocated block %d in pool [%s], type %zu",
+                                    static_cast<int>(block),
+                                    pool->poolName().c_str(),
+                                    type_index);
+            const auto references = pool->refcounts_by_type_[type_index][block];
+            RTP_LLM_CHECK_WITH_INFO(
+                references > 0,
+                "retiring reference without ownership for block %d in pool [%s], type %zu, refs %zu",
+                static_cast<int>(block),
+                pool->poolName().c_str(),
+                type_index,
+                static_cast<size_t>(references));
+        }
+        for (const auto block : blocks) {
+            const bool was_available = pool->isAvailableNoLock(block);
+            pool->decRefNoLock(block, type_index);
+            capacity_grew |= !was_available && pool->isAvailableNoLock(block);
+        }
+        capacity_grew |= pool->availableFreeBlocksNoLock() > free_before;
+        if (capacity_grew && type == DeviceBlockRefType::PD_CONNECTOR) {
+            pd_notify = pool->pd_capacity_changed_.lock();
+        }
+    }
+    if (capacity_grew && notify) {
+        try {
+            notify();
+        } catch (...) {
+            // Returning these references is already committed.
+        }
+    }
+    if (pd_notify) {
+        try {
+            (*pd_notify)();
+        } catch (...) {
+            // Prefill still observes capacity on its next poll.
+        }
+    }
+}
+
+void DeviceBlockPool::incrementRefNoLock(BlockIdxType block, size_t type) {
+    const bool was_active = isActiveNoLock(block);
+    const bool was_available = isAvailableNoLock(block);
+    ++refcounts_[block];
+    if (refcounts_by_type_[type][block]++ == 0) {
+        ++referenced_block_counts_[type];
+    }
+    updateActiveBlocksNumNoLock(block, was_active);
+    updateAvailableBlocksNumNoLock(block, was_available);
+}
+
 void DeviceBlockPool::incRef(BlockIdxType block, DeviceBlockRefType ref_type) {
     incRef(BlockIdList{block}, ref_type);
 }
@@ -135,16 +226,7 @@ void DeviceBlockPool::incRef(const BlockIdList& blocks, DeviceBlockRefType ref_t
     mutateAllocatedBlocks(
         blocks,
         [](BlockIdxType) {},
-        [this, type_index](BlockIdxType block) {
-            const bool was_active     = isActiveNoLock(block);
-            const bool was_available  = isAvailableNoLock(block);
-            ++refcounts_[block];
-            if (refcounts_by_type_[type_index][block]++ == 0) {
-                ++referenced_block_counts_[type_index];
-            }
-            updateActiveBlocksNumNoLock(block, was_active);
-            updateAvailableBlocksNumNoLock(block, was_available);
-        });
+        [this, type_index](BlockIdxType block) { incrementRefNoLock(block, type_index); });
 }
 
 void DeviceBlockPool::decRef(BlockIdxType block, DeviceBlockRefType ref_type) {

@@ -3,8 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <memory>
-#include <autil/LockFreeThreadPool.h>
 #include "absl/status/status.h"
 #include "kmonitor/client/MetricsReporter.h"
 #include "rtp_llm/cpp/engine_base/TorchProfiler.h"
@@ -16,7 +16,7 @@
 #include "rtp_llm/cpp/engine_base/Executor.h"
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/models_py/bindings/core/DeviceData.h"
-#include "rtp_llm/cpp/engine_base/schedulers/SchedulerBase.h"
+#include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPrompt.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 
@@ -53,11 +53,6 @@ public:
                                 bool               profile_light = false) override;
 
 private:
-    struct PreparedPrefillBatch {
-        std::list<GenerateStreamPtr> streams;
-    };
-    void                            startNextPrefillPrepare();
-    PreparedPrefillBatch            prepareNextPrefillBatch();
     void                            initScheduler();
     std::shared_ptr<GenerateStream> createStream(const std::shared_ptr<GenerateInput>& input);
     bool                            validateStreamForScheduling(const GenerateStreamPtr& stream) const;
@@ -92,9 +87,10 @@ private:
     bool isDSpark() override;
 
 private:
-    std::unique_ptr<autil::LockFreeThreadPool>                         prefill_prepare_pool_;
-    std::optional<autil::ThreadPoolBase::Future<PreparedPrefillBatch>> prepared_prefill_batch_;
-    int64_t                                                            previous_execution_release_us_ = 0;
+    FIFOScheduler*                                                     prefill_pipeline_scheduler_ = nullptr;
+    autil::ThreadPtr                                                   prefill_scheduler_thread_;
+    autil::ThreadPtr                                                   prefill_load_thread_;
+    std::atomic<int64_t>                                               previous_execution_release_us_{0};
     int64_t                                                            previous_executor_end_us_      = 0;
     int64_t                                                            pending_idle_us_               = -1;
     autil::ThreadPtr                                                   loop_thread_;

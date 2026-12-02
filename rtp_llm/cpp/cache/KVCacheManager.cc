@@ -683,6 +683,12 @@ bool KVCacheManager::waitForAllocationChange(uint64_t observed_generation,
     return state->generation.load(std::memory_order_acquire) != observed_generation;
 }
 
+void KVCacheManager::setPdCapacityChangeCallback(std::weak_ptr<const std::function<void()>> callback) {
+    for (const auto& pool : coordinator_manager_->groupBlockPools()) {
+        pool->setPdCapacityChangeCallback(callback);
+    }
+}
+
 std::function<void()> KVCacheManager::allocationChangeCallback() const {
     std::weak_ptr<KVCacheAllocationWaitState> weak_state = allocation_wait_state_;
     return [weak_state]() {

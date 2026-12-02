@@ -336,13 +336,14 @@ inline std::string StreamStateToString(StreamState state) {
 class StreamEvents {
 public:
     enum EventType : uint32_t {
-        None               = 0,
-        LoadInitiated      = 1 << 0,  // 已尝试加载缓存
-        CanRun             = 1 << 1,  // 调度器允许运行
-        GenerateDone       = 1 << 2,  // 本地生成完成（RUNNING -> FINISHED）
-        Error              = 1 << 3,  // 出错，任何状态 -> FINISHED
-        NeedRemoteGenerate = 1 << 4,  // 需要远程生成
-        CachePrepared      = 1 << 5,  // KV allocation/cache load completed by the enqueue-time worker
+        None                = 0,
+        LoadInitiated       = 1 << 0,  // 已尝试加载缓存
+        CanRun              = 1 << 1,  // 调度器允许运行
+        GenerateDone        = 1 << 2,  // 本地生成完成（RUNNING -> FINISHED）
+        Error               = 1 << 3,  // 出错，任何状态 -> FINISHED
+        NeedRemoteGenerate  = 1 << 4,  // 需要远程生成
+        CachePrepared       = 1 << 5,  // KV allocation/cache load completed by the enqueue-time worker
+        PdKvTransferAllowed = 1 << 6,  // Prefill RPC may start the P/D transfer handshake.
     };
 
     void append(EventType event) {

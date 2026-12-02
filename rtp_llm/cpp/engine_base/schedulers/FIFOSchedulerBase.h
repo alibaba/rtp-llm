@@ -46,6 +46,7 @@ public:
     std::vector<EngineScheduleInfo::TaskInfo> runningTaskList() override;
 
     void reportMetrics();
+    void collectMetrics(RtpLLMSchedulerMetricsCollector& collector) const;
 
     // for test
     int64_t waitingStreamsSize();

@@ -135,6 +135,7 @@ public:
     // Capture the generation before an allocation attempt; waitForAllocationChange() then cannot
     // miss a release racing with that attempt.
     uint64_t allocationGeneration() const;
+    void setPdCapacityChangeCallback(std::weak_ptr<const std::function<void()>> callback);
     bool     waitForAllocationChange(uint64_t observed_generation, int64_t timeout_ms, int64_t minimum_wait_ms = 0);
 
     int

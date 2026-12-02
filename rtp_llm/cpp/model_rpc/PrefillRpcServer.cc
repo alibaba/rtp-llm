@@ -232,8 +232,13 @@ grpc::Status PrefillRpcServer::init(const EngineInitParams&                     
 ErrorInfo PrefillRpcServer::waitStreamBeforeRun(std::shared_ptr<GenerateStream> stream) {
     const int64_t max_wait_timeout_us =
         static_cast<int64_t>(maga_init_params_.pd_sep_config.prefill_max_wait_timeout_ms) * 1000;
-    auto begin_time_us = currentTimeUs();
-    while (!stream->hasError() && stream->getStatus() == StreamState::WAITING) {
+    const bool async_prefill = maga_init_params_.runtime_config.fifo_scheduler_config.prefill_async_scheduling;
+    const auto awaiting_transfer_permission = [&] {
+        return async_prefill ? !stream->hasEvent(StreamEvents::PdKvTransferAllowed) :
+                               stream->getStatus() == StreamState::WAITING;
+    };
+    const auto begin_time_us = currentTimeUs();
+    while (!stream->hasError() && awaiting_transfer_permission()) {
         usleep(100);
         auto current_time_us = currentTimeUs();
         auto cost_time_us    = current_time_us - begin_time_us;
@@ -1097,31 +1102,43 @@ grpc::Status PrefillRpcServer::GenerateStreamCall(grpc::ServerContext*          
         if (!stream) {
             return;
         }
-        const auto             time_info  = stream->getTimeInfo();
-        const bool             request_ok = prefill_context.error_status.ok() && !exception_unwinding;
+        const auto time_info   = stream->getTimeInfo();
+        const bool request_ok  = prefill_context.error_status.ok() && !exception_unwinding;
+        auto       parent_span = prefill_context.trace_span_guard->sharedSpan();
+        parent_span->SetAttribute("rtp_llm.prefill.enqueue_us", time_info.scheduler_enqueue_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.load_admission_us", time_info.prefill_load_admission_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.load_worker_start_us", time_info.can_run_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.load_issued_us", time_info.loading_cache_start_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.ready_us", time_info.kv_ready_time_us);
+        if (time_info.prefill_early_prepare_done_us > 0) {
+            parent_span->SetAttribute("rtp_llm.prefill.candidate_join_us", time_info.prefill_early_prepare_done_us);
+        }
+        parent_span->SetAttribute("rtp_llm.prefill.claim_us", time_info.prefill_dispatch_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.forward_submit_us", time_info.prefill_forward_time_us);
+        parent_span->SetAttribute("rtp_llm.prefill.first_token_us", time_info.first_token_time_us);
         telemetry::PhaseTiming phase_timing;
-        phase_timing.begin_time_us               = time_info.begin_time_us;
-        phase_timing.running_started             = time_info.running_started;
-        phase_timing.running_started_time_us     = time_info.running_started_time_us;
-        phase_timing.first_token_committed       = time_info.first_token_committed;
-        phase_timing.first_token_time_us         = time_info.first_token_time_us;
-        phase_timing.generation_done             = time_info.generation_done;
-        phase_timing.generation_done_time_us     = time_info.generation_done_time_us;
-        phase_timing.synthesis_end_time_us       = currentTimeUs();
-        phase_timing.request_id                  = prefill_context.request_id;
-        phase_timing.scheduler_enqueue_time_us   = time_info.scheduler_enqueue_time_us;
-        phase_timing.can_run_time_us             = time_info.can_run_time_us;
-        phase_timing.kv_ready_time_us            = time_info.kv_ready_time_us;
+        phase_timing.begin_time_us                 = time_info.begin_time_us;
+        phase_timing.running_started               = time_info.running_started;
+        phase_timing.running_started_time_us       = time_info.running_started_time_us;
+        phase_timing.first_token_committed         = time_info.first_token_committed;
+        phase_timing.first_token_time_us           = time_info.first_token_time_us;
+        phase_timing.generation_done               = time_info.generation_done;
+        phase_timing.generation_done_time_us       = time_info.generation_done_time_us;
+        phase_timing.synthesis_end_time_us         = currentTimeUs();
+        phase_timing.request_id                    = prefill_context.request_id;
+        phase_timing.scheduler_enqueue_time_us     = time_info.scheduler_enqueue_time_us;
+        phase_timing.can_run_time_us               = time_info.can_run_time_us;
+        phase_timing.kv_ready_time_us              = time_info.kv_ready_time_us;
         phase_timing.prefill_early_prepare_done_us = time_info.prefill_early_prepare_done_us;
         phase_timing.prefill_previous_release_us   = time_info.prefill_previous_release_us;
-        phase_timing.prefill_dispatch_time_us    = time_info.prefill_dispatch_time_us;
-        phase_timing.prefill_forward_time_us     = time_info.prefill_forward_time_us;
-        phase_timing.cache_exposed_wait_us       = time_info.cache_exposed_wait_us;
-        phase_timing.error_type                  = request_ok ?
-                                                       nullptr :
-                                                       (!prefill_context.error_status.ok() ?
-                                                            telemetry::grpcStatusCodeName(prefill_context.error_status.error_code()) :
-                                                            "Exception");
+        phase_timing.prefill_dispatch_time_us      = time_info.prefill_dispatch_time_us;
+        phase_timing.prefill_forward_time_us       = time_info.prefill_forward_time_us;
+        phase_timing.cache_exposed_wait_us         = time_info.cache_exposed_wait_us;
+        phase_timing.error_type                    = request_ok ?
+                                                         nullptr :
+                                                         (!prefill_context.error_status.ok() ?
+                                                              telemetry::grpcStatusCodeName(prefill_context.error_status.error_code()) :
+                                                              "Exception");
         telemetry::synthesizePhaseSpans(
             prefill_context.trace_span_guard->sharedSpan(), phase_timing, telemetry::PhaseRole::Prefill, request_ok);
         if (request_ok && time_info.generation_done) {

@@ -8,6 +8,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include <c10/util/ScopeExit.h>
 #include "torch/all.h"
 #include "gmock/gmock-actions.h"
 #include "gmock/gmock-function-mocker.h"
@@ -76,16 +77,20 @@ protected:
                                                    size_t max_inited_kv_cache_streams    = 0,
                                                    size_t max_batch_tokens_without_cache = 0,
                                                    bool   prefill_async_scheduling       = false,
-                                                   size_t max_batch_tokens_size          = 8192) {
+                                                   size_t max_batch_tokens_size          = 8192,
+                                                   size_t max_seq_len                    = 8192) {
         ModelConfig model_config;
-        model_config.max_seq_len = 8192;
+        model_config.max_seq_len = max_seq_len;
         RuntimeConfig runtime_config;
         runtime_config.max_generate_batch_size                              = max_generate_batch_size;
         runtime_config.fifo_scheduler_config.prefill_async_scheduling       = prefill_async_scheduling;
         runtime_config.fifo_scheduler_config.max_batch_tokens_size          = max_batch_tokens_size;
         runtime_config.fifo_scheduler_config.max_inited_kv_cache_streams    = max_inited_kv_cache_streams;
         runtime_config.fifo_scheduler_config.max_batch_tokens_without_cache = max_batch_tokens_without_cache;
-        PDSepConfig         pd_sep_config;
+        PDSepConfig pd_sep_config;
+        if (prefill_async_scheduling) {
+            pd_sep_config.role_type = RoleType::PREFILL;
+        }
         ParallelismConfig   parallelism_config;
         ModelSpecificConfig model_specific_config;
         return std::make_shared<FIFOScheduler>(
@@ -205,6 +210,313 @@ protected:
     size_t                                                          insert_calls_{0};
 };
 
+namespace {
+
+struct RunningPrefillWorkers {
+    explicit RunningPrefillWorkers(FIFOScheduler&            scheduler,
+                                   std::chrono::milliseconds scheduling_poll = std::chrono::seconds(1),
+                                   std::chrono::milliseconds capacity_poll   = std::chrono::milliseconds(100),
+                                   std::chrono::milliseconds load_poll       = std::chrono::milliseconds(3)):
+        scheduler(scheduler),
+        scheduling([&scheduler, scheduling_poll, capacity_poll] {
+            scheduler.runPrefillScheduling(scheduling_poll, capacity_poll);
+        }),
+        loading([&scheduler, load_poll] { scheduler.runPrefillLoad(load_poll); }) {}
+
+    ~RunningPrefillWorkers() {
+        EXPECT_TRUE(scheduler.stop().ok());
+        scheduling.join();
+        loading.join();
+        EXPECT_TRUE(scheduler.finalizeStop().ok());
+    }
+
+    bool waitForCandidate() {
+        std::unique_lock<std::mutex> lock(scheduler.prefill_queue_mutex_);
+        return scheduler.prefill_queue_changed_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return !scheduler.prefill_queue_.empty(); });
+    }
+
+    FIFOScheduler& scheduler;
+    std::thread    scheduling;
+    std::thread    loading;
+};
+
+}  // namespace
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineIneligibleSingletonDoesNotReserveLoadCredit) {
+    auto scheduler = createScheduler(/*max_generate_batch_size=*/1,
+                                     /*max_inited_kv_cache_streams=*/1,
+                                     0,
+                                     /*prefill_async_scheduling=*/true,
+                                     /*max_batch_tokens_size=*/4,
+                                     /*max_seq_len=*/8);
+    auto oversized = createStream(std::vector<int>(8, 23), false, false, 0);
+    auto small     = createStream({41});
+    ASSERT_TRUE(scheduler->enqueue(oversized).ok());
+    ASSERT_TRUE(scheduler->enqueue(small).ok());
+    RunningPrefillWorkers workers(*scheduler);
+
+    ASSERT_TRUE(workers.waitForCandidate());
+    const auto before_claim_us = autil::TimeUtility::currentTimeInMicroSeconds();
+    auto       batch           = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_GE(batch->claim_time_us, before_claim_us);
+    EXPECT_LE(batch->claim_time_us, autil::TimeUtility::currentTimeInMicroSeconds());
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{small}));
+    EXPECT_FALSE(oversized->hasEvent(StreamEvents::CanRun));
+    small->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineExhaustedInitialAllocationDoesNotHoldOnlyCredit) {
+    auto scheduler = createScheduler(
+        /*max_generate_batch_size=*/1, /*max_inited_kv_cache_streams=*/1, 0, /*prefill_async_scheduling=*/true);
+    scheduler->subscribePrefillCapacityChanges();
+    auto pool = cache_manager_->coordinator_manager_->groupBlockPools().front();
+    // Leave a usable data page and the pool's reserved page.
+    auto held = pool->malloc(pool->freeBlocksNum() - 2);
+    ASSERT_TRUE(held && !held->empty());
+    pool->incRef(*held);
+    auto release_held = c10::make_scope_exit([&] {
+        if (!held->empty()) {
+            pool->decRef(*held);
+        }
+    });
+    auto large        = createStream({31, 32, 33});
+    auto small        = createStream({41}, false, false, 1);
+    ASSERT_TRUE(scheduler->enqueue(large).ok());
+    ASSERT_TRUE(scheduler->enqueue(small).ok());
+    RunningPrefillWorkers workers(*scheduler);
+
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{small}));
+    EXPECT_EQ(large->curBlocksNum(), 0);
+    small->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+
+    pool->decRef(*held);
+    held->clear();
+    scheduler->notifyPrefillCapacityChanged();
+    ASSERT_TRUE(workers.waitForCandidate());
+    batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{large}));
+    large->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineOversizedSingletonUsesLoadTokenBudgetAlone) {
+    auto scheduler = createScheduler(4, 0, 0, true, /*max_batch_tokens_size=*/4);
+    auto first     = createStream({1, 2, 3, 4, 5}, /*reuse_cache=*/true);
+    auto next      = createStream({6, 7, 8});
+    auto context   = makeControlledAllocatorContext();
+    installReadinessAllocator(
+        [context, first](const MallocInfo& info) { return info.request_id == first->streamId() ? context : nullptr; });
+    ASSERT_TRUE(scheduler->enqueue(first).ok());
+    ASSERT_TRUE(scheduler->enqueue(next).ok());
+    RunningPrefillWorkers workers(*scheduler);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (first->getStatus() == StreamState::WAITING && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(first->getStatus(), StreamState::LOADING_CACHE);
+    {
+        std::lock_guard<std::mutex> lock(scheduler->lock_);
+        EXPECT_EQ(scheduler->prefill_load_reserved_tokens_, 5);
+        EXPECT_EQ(scheduler->waiting_streams_, (std::list<GenerateStreamPtr>{next}));
+    }
+    ASSERT_TRUE(context->completeTransfers(1, true));
+    for (const auto& expected : {first, next}) {
+        ASSERT_TRUE(workers.waitForCandidate());
+        auto batch = scheduler->claimQueuedPrefill();
+        ASSERT_TRUE(batch);
+        EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{expected}));
+        expected->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*batch));
+    }
+    std::lock_guard<std::mutex> lock(scheduler->lock_);
+    EXPECT_EQ(scheduler->prefill_load_reserved_tokens_, 0);
+    EXPECT_TRUE(scheduler->prefill_load_token_charges_.empty());
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineContinuationPreservesPageForNextLocalStep) {
+    auto scheduler = createScheduler(
+        /*max_generate_batch_size=*/1, /*max_inited_kv_cache_streams=*/2, 0, /*prefill_async_scheduling=*/true);
+    auto pool = cache_manager_->coordinator_manager_->groupBlockPools().front();
+    auto held = pool->malloc(pool->freeBlocksNum() - 3);
+    ASSERT_TRUE(held && !held->empty());
+    pool->incRef(*held);
+    auto release_held = c10::make_scope_exit([&] { pool->decRef(*held); });
+
+    auto local = createStream({31}, false, false, 4, {}, RoleType::PREFILL);
+    auto later = createStream({41}, false, false, 1, {}, RoleType::PREFILL);
+    ASSERT_TRUE(scheduler->enqueue(local).ok());
+    ASSERT_TRUE(scheduler->enqueue(later).ok());
+    RunningPrefillWorkers workers(*scheduler);
+
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_TRUE(batch->serial);
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{local}));
+    EXPECT_FALSE(later->hasEvent(StreamEvents::CanRun));
+
+    local->setIsContextStream(false);
+    local->setSeqLength(3);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+    ASSERT_TRUE(workers.waitForCandidate());
+    batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{local}));
+    EXPECT_FALSE(local->hasError());
+    EXPECT_GE(local->curBlocksNum(), 2);
+    EXPECT_FALSE(later->hasEvent(StreamEvents::CanRun));
+    local->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+    ASSERT_TRUE(workers.waitForCandidate());
+    batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{later}));
+    later->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineLoadBudgetLetsOneFittingRequestPassTheBlockedHead) {
+    auto scheduler = createScheduler(4, 0, 0, true, /*max_batch_tokens_size=*/10);
+    auto pending   = createStream({1, 2, 3, 4, 5, 6});
+    auto head      = createStream({7, 8, 9, 10, 11});
+    auto fitting   = createStream({12, 13});
+    auto later     = createStream({14, 15});
+    ASSERT_TRUE(scheduler->enqueue(pending).ok());
+    scheduler->dispatchPrefillLoads();
+    ASSERT_TRUE(scheduler->enqueue(head).ok());
+    ASSERT_TRUE(scheduler->enqueue(fitting).ok());
+    ASSERT_TRUE(scheduler->enqueue(later).ok());
+    scheduler->dispatchPrefillLoads();
+    EXPECT_EQ(scheduler->prefill_load_jobs_, (std::list<GenerateStreamPtr>{pending, fitting}));
+    EXPECT_EQ(scheduler->prefill_load_reserved_tokens_, 8);
+
+    scheduler->dispatchPrefillLoads();
+    EXPECT_EQ(scheduler->waiting_streams_, (std::list<GenerateStreamPtr>{head, later}));
+    EXPECT_EQ(scheduler->prefill_load_reserved_tokens_, 8);
+    RunningPrefillWorkers workers(*scheduler);
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelinePendingGroupReservesCreditBeforePageMaterialization) {
+    auto scheduler = createScheduler(2, /*max_inited_kv_cache_streams=*/1, 0, true);
+    auto group     = createStream({1, 2, 3}, /*reuse_cache=*/true);
+    auto ordinary  = createStream({4, 5, 6});
+    auto context   = makeControlledAllocatorContext();
+    installReadinessAllocator([](const MallocInfo&) { return nullptr; });
+    EXPECT_CALL(*mock_allocator_, initMallocForCommonLen(testing::_))
+        .WillOnce(testing::Return(MallocResult{true, 0, 0, context}));
+    // This controlled context emulates an accepted initialization with no materialized pages.
+    EXPECT_CALL(*mock_allocator_, incrMalloc(testing::_)).WillOnce(testing::Return(MallocResult{true, 0, 0}));
+    ASSERT_EQ(scheduler->enqueueGroup({group}).first, std::vector<bool>({true}));
+    scheduler->evaluateWaitingGroupQueue();
+    ASSERT_EQ(group->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_EQ(group->curBlocksNum(), 0);
+    EXPECT_EQ(scheduler->countInitedKVCacheStreams(), 1);
+    ASSERT_TRUE(scheduler->enqueue(ordinary).ok());
+    scheduler->dispatchPrefillLoads();
+    EXPECT_TRUE(scheduler->prefill_load_jobs_.empty());
+    EXPECT_EQ(scheduler->waiting_streams_, (std::list<GenerateStreamPtr>{ordinary}));
+    EXPECT_TRUE(context->completeTransfers(1, true));
+    EXPECT_TRUE(scheduler->stop().ok());
+    EXPECT_TRUE(scheduler->finalizeStop().ok());
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineSerialContinuationCompletesWithoutOtherArrivals) {
+    auto scheduler = createScheduler(1, 0, 0, true);
+    auto stream    = createStream({31}, false, false, 4, {}, RoleType::PREFILL);
+    ASSERT_TRUE(scheduler->enqueue(stream).ok());
+    RunningPrefillWorkers workers(*scheduler);
+
+    for (int step = 0; step < 3; ++step) {
+        ASSERT_TRUE(workers.waitForCandidate());
+        auto batch = scheduler->claimQueuedPrefill();
+        ASSERT_TRUE(batch);
+        EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{stream}));
+        EXPECT_TRUE(batch->serial);
+        EXPECT_EQ(batch->leased, step == 0);
+        stream->setIsContextStream(false);
+        stream->setSeqLength(2 + step);
+        if (step == 2) {
+            stream->reportEvent(StreamEvents::GenerateDone);
+        }
+        scheduler->completeQueuedPrefill(std::move(*batch));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!stream->isFinished() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(stream->isFinished());
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineRetiresCancelledWaitersWhileLoadBudgetIsExhausted) {
+    auto scheduler = createScheduler(
+        /*max_generate_batch_size=*/1, /*max_inited_kv_cache_streams=*/1, 0, /*prefill_async_scheduling=*/true);
+    auto reserved = createStream();
+    ASSERT_TRUE(scheduler->enqueue(reserved).ok());
+    scheduler->dispatchPrefillLoads();
+    ASSERT_EQ(scheduler->prefill_load_reserved_, 1);
+
+    auto waiting = createStream({4, 5, 6});
+    auto grouped = createStream({7, 8, 9});
+    ASSERT_TRUE(scheduler->enqueue(waiting).ok());
+    ASSERT_EQ(scheduler->enqueueGroup({grouped}).first, std::vector<bool>({true}));
+    waiting->reportError(ErrorCode::CANCELLED, "cancelled ordinary waiter");
+    grouped->reportError(ErrorCode::CANCELLED, "cancelled group waiter");
+
+    auto       worker   = std::thread([&] { scheduler->runPrefillScheduling(std::chrono::milliseconds(10)); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while ((waiting->getStatus() != StreamState::FINISHED || grouped->getStatus() != StreamState::FINISHED)
+           && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(scheduler->stop().ok());
+    worker.join();
+    EXPECT_EQ(waiting->getStatus(), StreamState::FINISHED);
+    EXPECT_EQ(grouped->getStatus(), StreamState::FINISHED);
+    EXPECT_TRUE(scheduler->waiting_streams_.empty());
+    EXPECT_TRUE(scheduler->waiting_group_queue_.empty());
+    EXPECT_EQ(scheduler->prefill_load_jobs_.size(), 1);
+    EXPECT_TRUE(scheduler->finalizeStop().ok());
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PipelineCacheStallRequiresAnExecutorWaitingForWork) {
+    auto scheduler = createScheduler(/*max_generate_batch_size=*/2, 0, 0, /*prefill_async_scheduling=*/true);
+    auto loading   = createStream();
+    {
+        scheduler->prefill_load_reserved_ = 2;
+        scheduler->prefill_loading_cache_streams_.insert(loading);
+        RtpLLMSchedulerMetricsCollector collector;
+        scheduler->fillExtraMetrics(collector);
+        EXPECT_EQ(collector.loading_cache_stream_size, 1);
+        EXPECT_EQ(collector.wait_stream_size, 1);
+
+        scheduler->updateCacheExposedWait(/*pipeline=*/true);
+        EXPECT_FALSE(scheduler->cache_exposed_wait_start_);
+        scheduler->prefill_executor_waiting_ = true;
+        scheduler->updateCacheExposedWait(/*pipeline=*/true);
+        const auto start = scheduler->cache_exposed_wait_start_;
+        ASSERT_TRUE(start);
+        scheduler->updateCacheExposedWait(/*pipeline=*/true);
+        EXPECT_EQ(scheduler->cache_exposed_wait_start_, start);
+
+        scheduler->prefill_queue_.emplace_back();
+        scheduler->updateCacheExposedWait(/*pipeline=*/true);
+        EXPECT_FALSE(scheduler->cache_exposed_wait_start_);
+        scheduler->prefill_queue_.clear();
+        scheduler->prefill_loading_cache_streams_.clear();
+        scheduler->updateCacheExposedWait(/*pipeline=*/true);
+        EXPECT_FALSE(scheduler->cache_exposed_wait_start_);
+    }
+}
+
 TEST_F(FIFOSchedulerAsyncCacheTest, testScheduleNew_NoReuseCache_DirectlyRunning) {
     auto scheduler = createScheduler();
     auto stream    = createStream({1, 2, 3}, /*reuse_cache=*/false);
@@ -264,7 +576,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PrefillCacheCompletionReturnsWithinBoundedPo
     {
         std::lock_guard<std::mutex> lock(scheduler->lock_);
         completed        = context->completeTransfers(1, true);
-        callback_pending = scheduler->cache_load_completion_pending_.load(std::memory_order_acquire);
+        callback_pending = scheduler->scheduler_load_wakeup_requested_.load(std::memory_order_acquire);
     }
     if (!completed) {
         give_up.store(true);
@@ -315,7 +627,7 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PrefillGroupCacheCompletionReturnsWithinBoun
     {
         std::lock_guard<std::mutex> lock(scheduler->lock_);
         completed        = context->completeTransfers(1, true);
-        callback_pending = scheduler->cache_load_completion_pending_.load(std::memory_order_acquire);
+        callback_pending = scheduler->scheduler_load_wakeup_requested_.load(std::memory_order_acquire);
     }
     if (!completed) {
         give_up.store(true);
@@ -1527,18 +1839,26 @@ TEST_F(FIFOSchedulerAsyncCacheTest, OrdinaryLookaheadWakesForRequestBeforeExecut
 
 TEST_F(FIFOSchedulerAsyncCacheTest, CompletionKeepsCapacityVisibleUntilLeaseReleaseFinishes) {
     auto scheduler = createScheduler(1, 1, 0, true);
-    auto a         = createStream();
-    auto b         = createStream();
+    auto                  a         = createStream();
+    auto                  b         = createStream();
+    RunningPrefillWorkers workers(*scheduler);
     ASSERT_TRUE(scheduler->enqueue(a).ok());
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto claimed = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(claimed);
+    auto retire = c10::make_scope_exit([&] {
+        a->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*claimed));
+    });
+    ASSERT_EQ(claimed->streams, (std::list<GenerateStreamPtr>{a}));
     ASSERT_TRUE(scheduler->enqueue(b).ok());
-    ASSERT_EQ(scheduler->schedule()->front(), a);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
 
-    // Stop deferred resource release at the stream lock, after count reached zero.
+    a->reportEvent(StreamEvents::GenerateDone);
     a->markDeferredRelease();
     std::unique_lock<std::mutex> stream_lock(*a->mutex_);
-    auto       completed = std::async(std::launch::async, [&] { scheduler->completePrefillExecution(); });
-    const auto deadline  = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto completed = std::async(std::launch::async, [&] { scheduler->completeQueuedPrefill(std::move(*claimed)); });
+    retire.release();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (a->hasPendingAsyncBookkeeping() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
@@ -1547,17 +1867,20 @@ TEST_F(FIFOSchedulerAsyncCacheTest, CompletionKeepsCapacityVisibleUntilLeaseRele
     {
         std::lock_guard<std::mutex> scheduler_lock(scheduler->lock_);
         EXPECT_EQ(scheduler->countInitedKVCacheStreams(), 1);
-        EXPECT_EQ(scheduler->executing_prefill_streams_.size(), 1);
+        EXPECT_EQ(scheduler->pipeline_streams_, 1);
     }
     EXPECT_EQ(scheduler->onflightStreams(), 2);
-    EXPECT_TRUE(scheduler->schedule()->empty());
     EXPECT_EQ(b->curBlocksNum(), 0);
 
     stream_lock.unlock();
     EXPECT_EQ(completed.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     completed.get();
-    EXPECT_TRUE(scheduler->stop().ok());
-    EXPECT_TRUE(scheduler->finalizeStop().ok());
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto following = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(following);
+    EXPECT_EQ(following->streams, (std::list<GenerateStreamPtr>{b}));
+    b->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*following));
 }
 
 TEST_F(FIFOSchedulerAsyncCacheTest, LookaheadSealsAtPaddedTokenCapacityBeforeExecutionCompletes) {
@@ -1711,164 +2034,894 @@ TEST_F(FIFOSchedulerAsyncCacheTest, PrefillExecutionBoundaryRespectsBatchLimit) 
     ASSERT_TRUE(scheduler->finalizeStop().ok());
 }
 
-TEST_F(FIFOSchedulerAsyncCacheTest, PrefillExecutionBoundaryIncludesCompletedCacheLoad) {
-    auto scheduler = createScheduler(2, 0, 0, true);
-    auto a         = createStream();
-    auto ready     = createStream();
-    auto loading   = createStream({4, 5, 6}, /*reuse_cache=*/true);
-    ASSERT_TRUE(scheduler->enqueue(a).ok());
-    ASSERT_EQ(scheduler->schedule()->front(), a);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    auto context = makeControlledAllocatorContext();
-    installReadinessAllocator([context, loading](const MallocInfo& info) {
-        return info.request_id == loading->streamId() ? context : nullptr;
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineAdmitsOrdinaryBetweenFullGroups) {
+    auto scheduler = createScheduler(2, 2, 0, true);
+    auto first_a   = createStream({1, 2, 3});
+    auto first_b   = createStream({4, 5, 6});
+    auto ordinary  = createStream({7, 8, 9});
+    auto second_a  = createStream({10, 11, 12});
+    auto second_b  = createStream({13, 14, 15});
+    auto third_a   = createStream({16, 17, 18});
+    auto third_b   = createStream({19, 20, 21});
+    std::promise<void> ordinary_started;
+    auto started = ordinary_started.get_future();
+    installReadinessAllocator([&](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        if (info.request_id == ordinary->streamId()) {
+            ordinary_started.set_value();
+        }
+        return nullptr;
     });
-    ASSERT_TRUE(scheduler->enqueue(ready).ok());
-    ASSERT_TRUE(scheduler->enqueue(loading).ok());
-    auto prepared = scheduler->schedule();
-    ASSERT_TRUE(prepared.ok());
-    ASSERT_EQ(prepared->size(), 1);
-    EXPECT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
-    ASSERT_TRUE(context->completeTransfers(1, true));
-    a->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-
-    EXPECT_TRUE(scheduler->refreshPreparedPrefill(*prepared));
-    ASSERT_EQ(prepared->size(), 2);
-    EXPECT_EQ(prepared->front(), ready);
-    EXPECT_EQ(prepared->back(), loading);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    ready->reportEvent(StreamEvents::GenerateDone);
-    loading->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-    ASSERT_TRUE(scheduler->stop().ok());
-    ASSERT_TRUE(scheduler->finalizeStop().ok());
-}
-
-TEST_F(FIFOSchedulerAsyncCacheTest, PrefillBoundaryJoinsCompletedLoadAtExactTokenLimit) {
-    auto scheduler       = createScheduler(2, 0, 0, true, 7);
-    auto a               = createStream();
-    auto ready           = createStream({4, 5, 6}, /*reuse_cache=*/true);
-    auto loading         = createStream({7, 8, 9}, /*reuse_cache=*/true);
-    auto ready_context   = makeControlledAllocatorContext();
-    auto loading_context = makeControlledAllocatorContext();
-    const std::unordered_map<int64_t, std::shared_ptr<AsyncContext>> contexts{{ready->streamId(), ready_context},
-                                                                              {loading->streamId(), loading_context}};
-    installReadinessAllocator([contexts](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
-        const auto it = contexts.find(info.request_id);
-        return it == contexts.end() ? nullptr : it->second;
+    RunningPrefillWorkers workers(*scheduler);
+    ASSERT_EQ(scheduler->enqueueGroup({first_a, first_b}).first, (std::vector<bool>{true, true}));
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto first = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(first);
+    auto complete_first = c10::make_scope_exit([&] {
+        first_a->reportEvent(StreamEvents::GenerateDone);
+        first_b->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*first));
     });
+    ASSERT_EQ(first->streams, (std::list<GenerateStreamPtr>{first_a, first_b}));
+    ASSERT_TRUE(scheduler->enqueue(ordinary).ok());
+    ASSERT_EQ(scheduler->enqueueGroup({second_a, second_b}).first, (std::vector<bool>{true, true}));
+    ASSERT_EQ(scheduler->enqueueGroup({third_a, third_b}).first, (std::vector<bool>{true, true}));
 
-    ASSERT_TRUE(scheduler->enqueue(a).ok());
-    ASSERT_EQ(scheduler->schedule()->front(), a);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    ASSERT_TRUE(scheduler->enqueue(ready).ok());
-    ASSERT_TRUE(scheduler->enqueue(loading).ok());
-    ASSERT_TRUE(scheduler->schedule()->empty());
-    ASSERT_TRUE(ready_context->completeTransfers(1, true));
-    a->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-    auto prepared = scheduler->schedule();
-    ASSERT_TRUE(prepared.ok());
-    ASSERT_EQ(prepared->size(), 1);
-    ASSERT_EQ(scheduler->loading_cache_streams_.size(), 1);
-    ASSERT_TRUE(loading_context->completeTransfers(1, true));
-    EXPECT_TRUE(scheduler->refreshPreparedPrefill(*prepared));
-    ASSERT_EQ(prepared->size(), 2);
-    EXPECT_EQ(prepared->front(), ready);
-    EXPECT_EQ(prepared->back(), loading);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    ready->reportEvent(StreamEvents::GenerateDone);
-    loading->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-    ASSERT_TRUE(scheduler->stop().ok());
-    ASSERT_TRUE(scheduler->finalizeStop().ok());
-}
+    first_a->reportEvent(StreamEvents::GenerateDone);
+    first_b->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*first));
+    complete_first.release();
 
-TEST_F(FIFOSchedulerAsyncCacheTest, SlowCacheLoadDoesNotHoldReadyNextBatch) {
-    auto scheduler     = createScheduler(2, 0, 1, true);
-    auto a             = createStream();
-    auto ready         = createStream({4, 5, 6}, /*reuse_cache=*/true);
-    auto slow          = createStream({7, 8, 9}, /*reuse_cache=*/true);
-    auto ready_context = makeControlledAllocatorContext();
-    auto slow_context  = makeControlledAllocatorContext();
-    const std::unordered_map<int64_t, std::shared_ptr<AsyncContext>> contexts{{ready->streamId(), ready_context},
-                                                                              {slow->streamId(), slow_context}};
-    installReadinessAllocator([contexts](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
-        const auto it = contexts.find(info.request_id);
-        return it == contexts.end() ? nullptr : it->second;
-    });
-
-    ASSERT_TRUE(scheduler->enqueue(a).ok());
-    ASSERT_EQ(scheduler->schedule()->front(), a);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    ASSERT_TRUE(scheduler->enqueue(ready).ok());
-    ASSERT_TRUE(scheduler->enqueue(slow).ok());
-    auto pending = scheduler->schedule();
-    ASSERT_TRUE(pending.ok());
-    EXPECT_TRUE(pending->empty());
-    ASSERT_EQ(scheduler->loading_cache_streams_.size(), 2);
-
-    ASSERT_TRUE(ready_context->completeTransfers(1, true));
-    a->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-    auto next = scheduler->schedule();
-    ASSERT_TRUE(next.ok());
-    ASSERT_EQ(next->size(), 1);
-    EXPECT_EQ(next->front(), ready);
-    EXPECT_EQ(slow->getStatus(), StreamState::LOADING_CACHE);
-    auto shortest_boundary = std::chrono::steady_clock::duration::max();
-    for (int i = 0; i < 3; ++i) {
-        const auto boundary_start = std::chrono::steady_clock::now();
-        EXPECT_FALSE(scheduler->refreshPreparedPrefill(*next));
-        shortest_boundary = std::min(shortest_boundary, std::chrono::steady_clock::now() - boundary_start);
+    ASSERT_EQ(started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    for (size_t done = 0; done < 5;) {
+        ASSERT_TRUE(workers.waitForCandidate());
+        auto batch = scheduler->claimQueuedPrefill();
+        ASSERT_TRUE(batch);
+        for (const auto& stream : batch->streams) {
+            EXPECT_EQ(stream != ordinary, batch->grouped);
+            stream->reportEvent(StreamEvents::GenerateDone);
+        }
+        done += batch->streams.size();
+        scheduler->completeQueuedPrefill(std::move(*batch));
     }
-    EXPECT_LT(shortest_boundary, std::chrono::milliseconds(8));
-    EXPECT_EQ(next->size(), 1);
-    EXPECT_EQ(slow->getStatus(), StreamState::LOADING_CACHE);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-
-    ASSERT_TRUE(slow_context->completeTransfers(1, true));
-    auto later = scheduler->schedule();
-    ASSERT_TRUE(later.ok());
-    ASSERT_EQ(later->size(), 1);
-    EXPECT_EQ(later->front(), slow);
-    ready->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    slow->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-    ASSERT_TRUE(scheduler->stop().ok());
-    ASSERT_TRUE(scheduler->finalizeStop().ok());
 }
 
-TEST_F(FIFOSchedulerAsyncCacheTest, PrefillExecutionBoundaryPreservesGroupBarrier) {
-    auto scheduler = createScheduler(2, 0, 0, true);
-    auto a         = createStream();
-    auto ready     = createStream();
-    auto late      = createStream();
-    auto grouped   = createStream();
-    ASSERT_TRUE(scheduler->enqueue(a).ok());
-    ASSERT_EQ(scheduler->schedule()->front(), a);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    ASSERT_TRUE(scheduler->enqueue(ready).ok());
-    auto prepared = scheduler->schedule();
-    ASSERT_TRUE(prepared.ok());
-    ASSERT_EQ(prepared->size(), 1);
-    ASSERT_EQ(scheduler->enqueueGroup({grouped}).first, std::vector<bool>({true}));
-    ASSERT_TRUE(scheduler->enqueue(late).ok());
-    a->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineDrainsGroupsForOrdinaryLocalContinuation) {
+    auto scheduler = createScheduler(2, 6, 0, true, 7, 8);
+    auto first_a   = createStream({1, 2, 3});
+    auto first_b   = createStream({4, 5, 6});
+    auto oversized = createStream(std::vector<int>(8, 23), false, false, 0);
+    auto ordinary  = createStream({7, 8, 9}, false, false, 2, {}, RoleType::PREFILL);
+    auto second_a  = createStream({10, 11, 12});
+    auto second_b  = createStream({13, 14, 15});
+    installReadinessAllocator([](const MallocInfo&) { return nullptr; });
+    RunningPrefillWorkers workers(*scheduler);
 
-    EXPECT_FALSE(scheduler->refreshPreparedPrefill(*prepared));
-    ASSERT_EQ(prepared->size(), 1);
-    EXPECT_EQ(prepared->front(), ready);
-    EXPECT_EQ(scheduler->waitingStreamsSize(), 2);
-    ASSERT_TRUE(scheduler->beginPrefillExecution());
-    ready->reportEvent(StreamEvents::GenerateDone);
-    scheduler->completePrefillExecution();
-    ASSERT_TRUE(scheduler->stop().ok());
-    ASSERT_TRUE(scheduler->finalizeStop().ok());
+    ASSERT_EQ(scheduler->enqueueGroup({first_a, first_b}).first, (std::vector<bool>{true, true}));
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto first = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(first);
+    ASSERT_EQ(first->streams, (std::list<GenerateStreamPtr>{first_a, first_b}));
+    ASSERT_TRUE(scheduler->enqueue(oversized).ok());
+    ASSERT_TRUE(scheduler->enqueue(ordinary).ok());
+    ASSERT_EQ(scheduler->enqueueGroup({second_a, second_b}).first, (std::vector<bool>{true, true}));
+    EXPECT_FALSE(workers.waitForCandidate());
+
+    first_a->reportEvent(StreamEvents::GenerateDone);
+    first_b->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*first));
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->streams, (std::list<GenerateStreamPtr>{ordinary}));
+    EXPECT_TRUE(next->serial);
+    for (const auto& stream : next->streams) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*next));
+
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto last = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(last);
+    EXPECT_EQ(last->streams, (std::list<GenerateStreamPtr>{second_a, second_b}));
+    for (const auto& stream : last->streams) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*last));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineDrainsOrdinaryLoadsForGroupedLocalContinuation) {
+    auto scheduler = createScheduler(2, 6, 0, true);
+    auto first     = createStream({1, 2, 3});
+    auto grouped   = createStream({4, 5, 6}, false, false, 2, {}, RoleType::PREFILL);
+    auto waiting   = createStream({7, 8, 9});
+    installReadinessAllocator([](const MallocInfo&) { return nullptr; });
+    ASSERT_TRUE(scheduler->enqueue(first).ok());
+    ASSERT_EQ(scheduler->enqueueGroup({grouped}).first, (std::vector<bool>{true}));
+    RunningPrefillWorkers workers(*scheduler);
+
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto running = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(running);
+    ASSERT_EQ(running->streams, (std::list<GenerateStreamPtr>{first}));
+    ASSERT_TRUE(scheduler->enqueue(waiting).ok());
+    EXPECT_FALSE(workers.waitForCandidate());
+
+    first->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*running));
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->streams, (std::list<GenerateStreamPtr>{grouped}));
+    EXPECT_TRUE(next->serial);
+    EXPECT_TRUE(next->grouped);
+    for (const auto& stream : next->streams) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*next));
+
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto last = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(last);
+    EXPECT_EQ(last->streams, (std::list<GenerateStreamPtr>{waiting}));
+    for (const auto& stream : last->streams) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*last));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineLetsGroupProceedAfterOrdinaryAllocationRetry) {
+    auto scheduler = createScheduler(1, 1, 0, true);
+    auto first     = createStream({1, 2, 3}, false, false, 1, {}, RoleType::PREFILL);
+    auto waiting_a = createStream({4, 5, 6}, false, false, 1, {}, RoleType::PREFILL);
+    auto waiting_b = createStream({7, 8, 9}, false, false, 1, {}, RoleType::PREFILL);
+    auto group     = createStream({10, 11, 12}, false, false, 1, {}, RoleType::PREFILL);
+    std::atomic<int> ordinary_attempts{0};
+    std::promise<int> attempts_before_group;
+    auto observed = attempts_before_group.get_future();
+    installReadinessAllocator([](const MallocInfo&) { return nullptr; });
+    ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_))
+        .WillByDefault(testing::Invoke([&](const MallocInfo& info) {
+            if (info.request_id == waiting_a->streamId() || info.request_id == waiting_b->streamId()) {
+                ++ordinary_attempts;
+                return MallocResult{false, 0, 0, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED};
+            }
+            if (info.request_id == group->streamId()) {
+                attempts_before_group.set_value(ordinary_attempts.load());
+            }
+            return real_allocator_->initMallocForCommonLen(info);
+        }));
+    RunningPrefillWorkers workers(*scheduler);
+    ASSERT_EQ(scheduler->enqueueGroup({first}).first, (std::vector<bool>{true}));
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto running = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(running);
+    auto complete_first = c10::make_scope_exit([&] {
+        first->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*running));
+    });
+    ASSERT_EQ(running->streams, (std::list<GenerateStreamPtr>{first}));
+    ASSERT_TRUE(scheduler->enqueue(waiting_a).ok());
+    ASSERT_TRUE(scheduler->enqueue(waiting_b).ok());
+    ASSERT_EQ(scheduler->enqueueGroup({group}).first, (std::vector<bool>{true}));
+    first->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*running));
+    complete_first.release();
+
+    ASSERT_EQ(observed.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(observed.get(), 1);
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    EXPECT_TRUE(next->grouped);
+    EXPECT_EQ(next->streams, (std::list<GenerateStreamPtr>{group}));
+    for (const auto& stream : next->streams) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*next));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineAdmitsOrdinaryWhileGroupWaitsForCache) {
+    auto scheduler = createScheduler(2, 4, 0, true);
+    auto loading   = createStream({1, 2, 3}, /*reuse_cache=*/true);
+    auto following = createStream({4, 5, 6});
+    auto ordinary  = createStream({7, 8, 9});
+    auto context   = makeControlledAllocatorContext();
+    std::promise<void> group_started;
+    auto started = group_started.get_future();
+    installReadinessAllocator([&](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        if (info.request_id == loading->streamId()) {
+            group_started.set_value();
+            return context;
+        }
+        return nullptr;
+    });
+    RunningPrefillWorkers workers(*scheduler);
+    auto unblock_group = c10::make_scope_exit([&] { context->completeTransfers(1, true); });
+    ASSERT_EQ(scheduler->enqueueGroup({loading}).first, (std::vector<bool>{true}));
+    ASSERT_EQ(started.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(scheduler->enqueueGroup({following}).first, (std::vector<bool>{true}));
+    ASSERT_TRUE(scheduler->enqueue(ordinary).ok());
+    ASSERT_TRUE(workers.waitForCandidate());
+    auto batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    EXPECT_FALSE(batch->grouped);
+    EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{ordinary}));
+    EXPECT_EQ(loading->getStatus(), StreamState::LOADING_CACHE);
+    for (const auto& stream : batch->streams) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*batch));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineLoadsLateRequestWithFullCandidate) {
+    auto scheduler = createScheduler(1, 0, 0, true);
+    auto a         = createStream({1, 2, 3});
+    auto b         = createStream({4, 5, 6});
+    auto c         = createStream({7, 8, 9});
+    auto late      = createStream({10, 11, 12}, /*reuse_cache=*/true);
+    auto context   = makeControlledAllocatorContext();
+    installReadinessAllocator(
+        [context, late](const MallocInfo& info) { return info.request_id == late->streamId() ? context : nullptr; });
+
+    struct Workers {
+        FIFOScheduler& scheduler;
+        std::thread    scheduling;
+        std::thread    loading;
+        ~Workers() {
+            EXPECT_TRUE(scheduler.stop().ok());
+            scheduling.join();
+            loading.join();
+            EXPECT_TRUE(scheduler.finalizeStop().ok());
+        }
+    } workers{*scheduler, std::thread([&] { scheduler->runPrefillScheduling(); }), std::thread([&] {
+                  scheduler->runPrefillLoad();
+              })};
+    const auto wait_for_queued = [&](size_t depth) {
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        return scheduler->prefill_queue_changed_.wait_for(
+            lock, std::chrono::seconds(5), [&] { return scheduler->prefill_queue_.size() == depth; });
+    };
+
+    ASSERT_TRUE(scheduler->enqueue(a).ok());
+    ASSERT_TRUE(wait_for_queued(1));
+    auto executing = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(executing);
+    EXPECT_EQ(executing->streams, (std::list<GenerateStreamPtr>{a}));
+    EXPECT_TRUE(scheduler->enqueue(b).ok());
+    ASSERT_TRUE(wait_for_queued(1));
+    ASSERT_TRUE(scheduler->enqueue(c).ok());
+    ASSERT_TRUE(scheduler->enqueue(late).ok());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (late->getStatus() == StreamState::WAITING && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(late->getStatus(), StreamState::LOADING_CACHE);
+    EXPECT_TRUE(a->hasPendingAsyncBookkeeping());
+    a->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*executing));
+    EXPECT_TRUE(context->completeTransfers(1, true));
+
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->streams, (std::list<GenerateStreamPtr>{b}));
+    ASSERT_TRUE(wait_for_queued(1));
+    auto following = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(following);
+    EXPECT_EQ(following->streams, (std::list<GenerateStreamPtr>{c}));
+    ASSERT_TRUE(wait_for_queued(1));
+    auto last = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(last);
+    EXPECT_EQ(last->streams, (std::list<GenerateStreamPtr>{late}));
+    for (const auto& stream : {b, c, late}) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*next));
+    scheduler->completeQueuedPrefill(std::move(*following));
+    scheduler->completeQueuedPrefill(std::move(*last));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineCompletionWakesLoadWorkerBeforeFallbackPoll) {
+    auto scheduler = createScheduler(2, 0, 0, true);
+    auto a         = createStream({1, 2, 3});
+    auto b         = createStream({4, 5, 6});
+    auto late      = createStream({7, 8, 9}, /*reuse_cache=*/true);
+    auto context   = makeControlledAllocatorContext();
+    installReadinessAllocator(
+        [context, late](const MallocInfo& info) { return info.request_id == late->streamId() ? context : nullptr; });
+
+    struct Workers {
+        FIFOScheduler& scheduler;
+        std::thread    scheduling;
+        std::thread    loading;
+        ~Workers() {
+            EXPECT_TRUE(scheduler.stop().ok());
+            scheduling.join();
+            loading.join();
+            EXPECT_TRUE(scheduler.finalizeStop().ok());
+        }
+    } workers{*scheduler, std::thread([&] { scheduler->runPrefillScheduling(); }), std::thread([&] {
+                  scheduler->runPrefillLoad(std::chrono::minutes(1));
+              })};
+
+    const auto wait_for_head = [&](const std::list<GenerateStreamPtr>& expected) {
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        return scheduler->prefill_queue_changed_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return !scheduler->prefill_queue_.empty() && scheduler->prefill_queue_.front().streams == expected;
+        });
+    };
+    ASSERT_TRUE(scheduler->enqueue(a).ok());
+    ASSERT_TRUE(wait_for_head({a}));
+    auto executing = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(executing);
+    ASSERT_TRUE(scheduler->enqueue(b).ok());
+    ASSERT_TRUE(wait_for_head({b}));
+    ASSERT_TRUE(scheduler->enqueue(late).ok());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (late->getStatus() == StreamState::WAITING && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(late->getStatus(), StreamState::LOADING_CACHE);
+    ASSERT_TRUE(context->completeTransfers(1, true));
+    ASSERT_TRUE(wait_for_head({b, late}));
+    EXPECT_TRUE(a->hasPendingAsyncBookkeeping());
+
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->streams, (std::list<GenerateStreamPtr>{b, late}));
+    for (const auto& stream : {a, b, late}) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*executing));
+    scheduler->completeQueuedPrefill(std::move(*next));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, ReadyRequestJoinsCandidateWhileNextInitializationIsBlocked) {
+    auto               scheduler = createScheduler(2, 0, 0, true);
+    auto               a         = createStream({1, 2, 3});
+    auto               b         = createStream({4, 5, 6});
+    auto               ready     = createStream({7, 8, 9});
+    auto               slow      = createStream({10, 11, 12});
+    std::promise<void> slow_entered;
+    std::promise<void> release_slow;
+    auto               slow_gate = release_slow.get_future();
+    installReadinessAllocator([&](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        if (info.request_id == slow->streamId()) {
+            slow_entered.set_value();
+            slow_gate.wait();
+        }
+        return nullptr;
+    });
+    RunningPrefillWorkers workers(*scheduler, std::chrono::seconds(30));
+    const auto            wait_for_head = [&](const std::list<GenerateStreamPtr>& expected) {
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        return scheduler->prefill_queue_changed_.wait_for(lock, std::chrono::seconds(2), [&] {
+            return !scheduler->prefill_queue_.empty() && scheduler->prefill_queue_.front().streams == expected;
+        });
+    };
+
+    ASSERT_TRUE(scheduler->enqueue(a).ok());
+    ASSERT_TRUE(wait_for_head({a}));
+    auto executing = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(executing);
+    auto complete_a = c10::make_scope_exit([&] {
+        a->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*executing));
+    });
+    ASSERT_TRUE(scheduler->enqueue(b).ok());
+    ASSERT_TRUE(wait_for_head({b}));
+    auto release_on_exit = c10::make_scope_exit([&] { release_slow.set_value(); });
+    {
+        // Put both rows in a single worker pass in a known order.
+        std::lock_guard<std::mutex> lock(scheduler->lock_);
+        scheduler->waiting_streams_.push_back(ready);
+        scheduler->waiting_streams_.push_back(slow);
+        scheduler->dispatchPrefillLoads();
+    }
+    ASSERT_EQ(slow_entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_TRUE(wait_for_head({b, ready}));
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    auto complete_b = c10::make_scope_exit([&] {
+        b->reportEvent(StreamEvents::GenerateDone);
+        ready->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*next));
+    });
+    EXPECT_EQ(next->streams, (std::list<GenerateStreamPtr>{b, ready}));
+    EXPECT_TRUE(a->hasPendingAsyncBookkeeping());
+
+    release_slow.set_value();
+    release_on_exit.release();
+    ASSERT_TRUE(wait_for_head({slow}));
+    auto following = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(following);
+    slow->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*following));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, CompletedHostLoadJoinsCandidateBeforeStartingNewAllocation) {
+    auto               scheduler = createScheduler(2, 0, 0, true);
+    auto               a         = createStream({1, 2, 3});
+    auto               b         = createStream({4, 5, 6});
+    auto               ready     = createStream({7, 8, 9}, /*reuse_cache=*/true);
+    auto               gate_row  = createStream({13, 14, 15}, /*reuse_cache=*/true);
+    auto               ready_load = makeControlledAllocatorContext();
+    auto               gate_load = makeControlledAllocatorContext();
+    std::promise<void> gate_entered;
+    std::promise<void> release_gate;
+    auto               gate = release_gate.get_future();
+    auto               slow      = createStream({10, 11, 12});
+    std::promise<void> slow_entered;
+    std::promise<void> release_slow;
+    auto               slow_gate = release_slow.get_future();
+    installReadinessAllocator([&](const MallocInfo& info) -> std::shared_ptr<AsyncContext> {
+        if (info.request_id == ready->streamId()) {
+            return ready_load;
+        }
+        if (info.request_id == gate_row->streamId()) {
+            gate_entered.set_value();
+            gate.wait();
+            return gate_load;
+        }
+        if (info.request_id == slow->streamId()) {
+            slow_entered.set_value();
+            slow_gate.wait();
+        }
+        return nullptr;
+    });
+    // Polling must not make the old completion ordering pass by accident.
+    RunningPrefillWorkers workers(*scheduler,
+                                  std::chrono::seconds(30),
+                                  std::chrono::milliseconds(100),
+                                  std::chrono::seconds(30));
+    const auto            wait_for_head = [&](const std::list<GenerateStreamPtr>& expected) {
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        return scheduler->prefill_queue_changed_.wait_for(lock, std::chrono::seconds(2), [&] {
+            return !scheduler->prefill_queue_.empty() && scheduler->prefill_queue_.front().streams == expected;
+        });
+    };
+
+    ASSERT_TRUE(scheduler->enqueue(a).ok());
+    ASSERT_TRUE(wait_for_head({a}));
+    auto executing = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(executing);
+    auto complete_a = c10::make_scope_exit([&] {
+        a->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*executing));
+    });
+    ASSERT_TRUE(scheduler->enqueue(b).ok());
+    ASSERT_TRUE(wait_for_head({b}));
+    bool gate_released = false;
+    auto release_on_exit = c10::make_scope_exit([&] {
+        release_slow.set_value();
+        if (!gate_released) {
+            release_gate.set_value();
+        }
+        gate_load->completeTransfers(1, true);
+    });
+    {
+        // Process the host load first so its callback is registered before the gate.
+        std::lock_guard<std::mutex> lock(scheduler->lock_);
+        scheduler->waiting_streams_.push_back(ready);
+        scheduler->waiting_streams_.push_back(gate_row);
+        scheduler->waiting_streams_.push_back(slow);
+        scheduler->dispatchPrefillLoads();
+    }
+    ASSERT_EQ(gate_entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_TRUE(ready_load->completeTransfers(1, true));
+    release_gate.set_value();
+    gate_released = true;
+    ASSERT_EQ(slow_entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_TRUE(wait_for_head({b, ready}));
+    auto next = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(next);
+    auto complete_b = c10::make_scope_exit([&] {
+        b->reportEvent(StreamEvents::GenerateDone);
+        ready->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*next));
+    });
+    EXPECT_EQ(next->streams, (std::list<GenerateStreamPtr>{b, ready}));
+    EXPECT_TRUE(a->hasPendingAsyncBookkeeping());
+
+    release_slow.set_value();
+    release_on_exit.release();
+    ASSERT_TRUE(gate_load->completeTransfers(1, true));
+    for (const auto& stream : {slow, gate_row}) {
+        stream->reportError(ErrorCode::CANCELLED, "test complete");
+    }
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillWaitsForCapacityWithoutRetryingOnCachePolls) {
+    for (const bool with_notification : {false, true}) {
+        SCOPED_TRACE(with_notification);
+        auto scheduler = createScheduler(2, 0, 0, true);
+        if (with_notification) {
+            scheduler->subscribePrefillCapacityChanges();
+        }
+        auto candidate = createStream({31, 32, 33});
+        auto pool      = cache_manager_->coordinator_manager_->groupBlockPools().front();
+        auto blocks    = pool->malloc(pool->freeBlocksNum());
+        ASSERT_TRUE(blocks);
+        ASSERT_GT(blocks->size(), 3u);
+        pool->incRef(*blocks);
+        auto        unpin_request = c10::make_scope_exit([&] { pool->decRef(*blocks); });
+        BlockIdList connector_pages(blocks->begin(), blocks->begin() + 3);
+        auto        pd_pin = pool->pinReferences(connector_pages, DeviceBlockRefType::PD_CONNECTOR);
+
+        installReadinessAllocator([](const MallocInfo&) -> std::shared_ptr<AsyncContext> { return {}; });
+        auto restore_allocator = c10::make_scope_exit([&] { cache_manager_->coordinator_manager_ = real_allocator_; });
+        std::atomic<int>   attempts{0};
+        std::promise<void> retry;
+        auto               retry_seen = retry.get_future();
+        ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_)).WillByDefault([&](const MallocInfo& info) {
+            if (attempts.fetch_add(1) == 1) {
+                retry.set_value();
+            }
+            return real_allocator_->initMallocForCommonLen(info);
+        });
+
+        RunningPrefillWorkers workers(*scheduler, std::chrono::milliseconds(3), with_notification ? std::chrono::minutes(1) : std::chrono::milliseconds(100));
+        ASSERT_TRUE(scheduler->enqueue(candidate).ok());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool       parked   = false;
+        while (!parked && std::chrono::steady_clock::now() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(scheduler->lock_);
+                parked = !scheduler->prefill_kv_waiting_streams_.empty();
+            }
+            if (!parked) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        ASSERT_TRUE(parked);
+        if (with_notification) {
+            ASSERT_EQ(attempts.load(), 1);
+            EXPECT_EQ(retry_seen.wait_for(std::chrono::milliseconds(25)), std::future_status::timeout);
+        }
+
+        pool->decRef(*blocks);
+        unpin_request.release();
+        pd_pin.reset();
+        ASSERT_TRUE(workers.waitForCandidate());
+        auto batch = scheduler->claimQueuedPrefill();
+        ASSERT_TRUE(batch);
+        EXPECT_EQ(batch->streams, (std::list<GenerateStreamPtr>{candidate}));
+        EXPECT_GE(attempts.load(), 2);
+        candidate->reportEvent(StreamEvents::GenerateDone);
+        scheduler->completeQueuedPrefill(std::move(*batch));
+    }
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillGroupEnqueueRejectedAfterStopWithPipelineOnOrOff) {
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        ModelConfig model;
+        model.max_seq_len = 8192;
+        RuntimeConfig runtime;
+        runtime.max_generate_batch_size                        = 1;
+        runtime.fifo_scheduler_config.prefill_async_scheduling = enabled;
+        PDSepConfig pd;
+        pd.role_type = RoleType::PREFILL;
+        FIFOScheduler scheduler(runtime, model, pd, ParallelismConfig{}, ModelSpecificConfig{}, cache_manager_);
+        ASSERT_TRUE(scheduler.stop().ok());
+        auto single = createStream({1, 2, 3});
+        EXPECT_TRUE(absl::IsCancelled(scheduler.enqueue(single)));
+        EXPECT_TRUE(single->hasError());
+        for (size_t count : {1, 2}) {
+            std::vector<GenerateStreamPtr> group;
+            for (size_t row = 0; row < count; ++row) {
+                group.push_back(createStream({4, 5, 6}));
+            }
+            EXPECT_EQ(scheduler.enqueueGroup(group).first, std::vector<bool>(count, false));
+            for (const auto& member : group) {
+                EXPECT_TRUE(member->hasError());
+                EXPECT_EQ(member->getStatus(), StreamState::FINISHED);
+            }
+        }
+        EXPECT_TRUE(scheduler.empty());
+        EXPECT_TRUE(scheduler.finalizeStop().ok());
+    }
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, LastPdReferenceWakesActualPrefillAllocationBeforePoll) {
+    for (const bool grouped : {false, true}) {
+        SCOPED_TRACE(grouped);
+        auto scheduler = createScheduler(2, 0, 0, true);
+        scheduler->subscribePrefillCapacityChanges();
+        auto candidate = createStream({31, 32, 33});
+        auto other_waiter = grouped ? nullptr : createStream({1, 2, 3, 4, 5, 6, 7});
+        auto pool      = cache_manager_->coordinator_manager_->groupBlockPools().front();
+        auto allocated = pool->malloc(pool->freeBlocksNum());
+        // A three-token request consumes two pages; the pool retains one reserve page.
+        constexpr size_t connector_pages = 3;
+        ASSERT_TRUE(allocated && allocated->size() > connector_pages);
+        pool->incRef(*allocated);
+        BlockIdList held_by_connector(allocated->begin(), allocated->begin() + connector_pages);
+        BlockIdList reserved(allocated->begin() + connector_pages, allocated->end());
+        bool        request_released    = false;
+        auto        release_allocations = c10::make_scope_exit([&] {
+            if (!request_released) {
+                pool->decRef(held_by_connector);
+            }
+            pool->decRef(reserved);
+        });
+        auto        connector           = pool->pinReferences(held_by_connector, DeviceBlockRefType::PD_CONNECTOR);
+
+        installReadinessAllocator([](const MallocInfo&) -> std::shared_ptr<AsyncContext> { return {}; });
+        std::promise<MallocStatus> first_attempt;
+        auto                       initial_attempt = first_attempt.get_future();
+        std::atomic<int>           attempts{0};
+        std::promise<void>         return_initial_failure;
+        auto                       return_gate = return_initial_failure.get_future();
+        ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_)).WillByDefault([&](const MallocInfo& info) {
+            auto result = real_allocator_->initMallocForCommonLen(info);
+            if (info.request_id == candidate->streamId() && attempts.fetch_add(1) == 0) {
+                first_attempt.set_value(result.status);
+                // For ordinary loads, publish the release before the failed
+                // allocator result can be handed back to the Scheduler.
+                if (!grouped) {
+                    EXPECT_EQ(return_gate.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+                }
+            }
+            return result;
+        });
+
+        struct Workers {
+            FIFOScheduler& scheduler;
+            std::thread    scheduling;
+            std::thread    loading;
+            ~Workers() {
+                EXPECT_TRUE(scheduler.stop().ok());
+                scheduling.join();
+                loading.join();
+                EXPECT_TRUE(scheduler.finalizeStop().ok());
+            }
+        };
+        {
+            Workers workers{*scheduler,
+                            std::thread([&] { scheduler->runPrefillScheduling(std::chrono::minutes(1)); }),
+                            std::thread([&] { scheduler->runPrefillLoad(std::chrono::minutes(1)); })};
+            auto    release_on_exit = c10::make_scope_exit([&] { return_initial_failure.set_value(); });
+            if (grouped) {
+                ASSERT_EQ(scheduler->enqueueGroup({candidate}).first, (std::vector<bool>{true}));
+            } else {
+                ASSERT_TRUE(scheduler->enqueue(other_waiter).ok());
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                bool parked = false;
+                while (!parked && std::chrono::steady_clock::now() < deadline) {
+                    {
+                        std::lock_guard<std::mutex> lock(scheduler->lock_);
+                        parked = !scheduler->prefill_kv_waiting_streams_.empty()
+                                 && scheduler->prefill_kv_waiting_streams_.front() == other_waiter;
+                    }
+                    if (!parked) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                ASSERT_TRUE(parked);
+                ASSERT_TRUE(scheduler->enqueue(candidate).ok());
+            }
+            constexpr auto timeout = std::chrono::seconds(5);
+            ASSERT_EQ(initial_attempt.wait_for(timeout), std::future_status::ready);
+            ASSERT_EQ(initial_attempt.get(), MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED);
+            if (grouped) {
+                std::lock_guard<std::mutex> lock(scheduler->lock_);
+                ASSERT_TRUE(scheduler->prefill_group_waiting_for_capacity_);
+            }
+
+            pool->decRef(held_by_connector);
+            request_released = true;
+            EXPECT_EQ(pool->freeBlocksNum(), 0u);
+            EXPECT_EQ(attempts.load(), 1);
+            EXPECT_EQ(candidate->getStatus(), StreamState::WAITING);
+
+            connector.reset();
+            if (other_waiter) {
+                // The scheduler spends the wakeup on the existing waiter,
+                // which needs more pages than were released. The smaller
+                // request's failed allocation has not been published yet.
+                const auto deadline = std::chrono::steady_clock::now() + timeout;
+                bool reissued = false;
+                while (!reissued && std::chrono::steady_clock::now() < deadline) {
+                    {
+                        std::lock_guard<std::mutex> lock(scheduler->prefill_load_mutex_);
+                        const auto& jobs = scheduler->prefill_load_jobs_;
+                        reissued = std::find(jobs.begin(), jobs.end(), other_waiter) != jobs.end();
+                    }
+                    if (!reissued) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                ASSERT_TRUE(reissued);
+            }
+            return_initial_failure.set_value();
+            release_on_exit.release();
+            {
+                std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+                ASSERT_TRUE(scheduler->prefill_queue_changed_.wait_for(lock, timeout, [&] {
+                    return !scheduler->prefill_queue_.empty()
+                           && scheduler->prefill_queue_.front().streams == std::list<GenerateStreamPtr>{candidate};
+                }));
+            }
+            EXPECT_EQ(attempts.load(), 2);
+            const auto& row    = candidate->kvCache().cacheResource(0);
+            const auto& blocks = row.blocks(cache_config_.topology().groups().front().tag);
+            EXPECT_EQ(blocks.size(), 2u);
+            for (auto block : blocks) {
+                EXPECT_THAT(held_by_connector, testing::Contains(block));
+            }
+            EXPECT_EQ(pool->freeBlocksNum(), 1u);
+            auto ready = scheduler->claimQueuedPrefill();
+            ASSERT_TRUE(ready);
+            EXPECT_EQ(ready->grouped, grouped);
+            candidate->reportEvent(StreamEvents::GenerateDone);
+            scheduler->completeQueuedPrefill(std::move(*ready));
+        }
+        cache_manager_->coordinator_manager_ = real_allocator_;
+    }
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, CancelledUnclaimedReadyRequestWakesBlockedLoad) {
+    auto scheduler = createScheduler(2, 0, 0, true);
+    scheduler->subscribePrefillCapacityChanges();
+    auto ready = createStream({11, 12, 13, 14, 15});
+    ready->reportEvent(StreamEvents::CanRun);
+    ASSERT_EQ(ready->moveToNext(), StreamState::RUNNING);
+    ASSERT_TRUE(ready->tryHoldPrefillResources());
+    scheduler->cache_ready_streams_.push_back(ready);
+
+    auto pool     = cache_manager_->coordinator_manager_->groupBlockPools().front();
+    auto reserved = pool->malloc(pool->freeBlocksNum());
+    ASSERT_TRUE(reserved && !reserved->empty());
+    pool->incRef(*reserved);
+    auto release_reserved = c10::make_scope_exit([&] { pool->decRef(*reserved); });
+    auto blocked          = createStream({31, 32, 33});
+    installReadinessAllocator([](const MallocInfo&) -> std::shared_ptr<AsyncContext> { return {}; });
+    std::promise<MallocStatus> first_attempt;
+    auto                       initial_attempt = first_attempt.get_future();
+    std::atomic<int>           attempts{0};
+    ON_CALL(*mock_allocator_, initMallocForCommonLen(testing::_)).WillByDefault([&](const MallocInfo& info) {
+        auto result = real_allocator_->initMallocForCommonLen(info);
+        if (attempts.fetch_add(1) == 0) {
+            first_attempt.set_value(result.status);
+        }
+        return result;
+    });
+
+    ASSERT_TRUE(scheduler->enqueue(blocked).ok());
+    {
+        std::lock_guard<std::mutex> lock(scheduler->lock_);
+        scheduler->dispatchPrefillLoads();
+    }
+    struct Workers {
+        FIFOScheduler& scheduler;
+        std::thread    loading;
+        std::thread    scheduling;
+        ~Workers() {
+            EXPECT_TRUE(scheduler.stop().ok());
+            loading.join();
+            if (scheduling.joinable()) {
+                scheduling.join();
+            }
+            EXPECT_TRUE(scheduler.finalizeStop().ok());
+        }
+    } workers{*scheduler, std::thread([&] { scheduler->runPrefillLoad(std::chrono::minutes(1)); }), {}};
+
+    constexpr auto timeout = std::chrono::seconds(5);
+    ASSERT_EQ(initial_attempt.wait_for(timeout), std::future_status::ready);
+    ASSERT_EQ(initial_attempt.get(), MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED);
+    ASSERT_EQ(pool->freeBlocksNum(), 0u);
+    ready->reportError(ErrorCode::CANCELLED, "cancel ready request");
+    ASSERT_EQ(pool->freeBlocksNum(), 0u);
+    workers.scheduling = std::thread([&] { scheduler->runPrefillScheduling(std::chrono::minutes(1)); });
+
+    {
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        ASSERT_TRUE(scheduler->prefill_queue_changed_.wait_for(lock, timeout, [&] {
+            return !scheduler->prefill_queue_.empty()
+                   && scheduler->prefill_queue_.front().streams == std::list<GenerateStreamPtr>{blocked};
+        }));
+    }
+    EXPECT_EQ(ready->getStatus(), StreamState::FINISHED);
+    EXPECT_EQ(attempts.load(), 2);
+    EXPECT_EQ(pool->freeBlocksNum(), 1u);
+    auto batch = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(batch);
+    blocked->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*batch));
+}
+
+TEST_F(FIFOSchedulerAsyncCacheTest, PrefillPipelineReplacesCancelledCandidateBeforeClaim) {
+    std::atomic<bool> c3_waiting_for_pages{false};
+    std::atomic<bool> c2_pages_released{false};
+    auto              scheduler = createScheduler(/*max_generate_batch_size=*/2, 0, 0, true);
+    auto              a         = createStream({1, 2, 3});
+    auto              b1        = createStream({4, 5, 6});
+    auto              c2        = createStream({13, 14, 15}, /*reuse_cache=*/true);
+    auto              c3        = createStream({16, 17, 18});
+    auto              context   = makeControlledAllocatorContext();
+    installReadinessAllocator(
+        [context, c2](const MallocInfo& info) { return info.request_id == c2->streamId() ? context : nullptr; });
+
+    EXPECT_CALL(*mock_allocator_, free(testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mock_allocator_, initMallocForCommonLen(testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mock_allocator_, free(testing::Field(&FreeInfo::request_id, c2->streamId())))
+        .WillOnce(testing::Invoke([&](const FreeInfo& info) {
+            real_allocator_->free(info);
+            c2_pages_released.store(true);
+        }));
+    EXPECT_CALL(*mock_allocator_, initMallocForCommonLen(testing::Field(&MallocInfo::request_id, c3->streamId())))
+        .WillRepeatedly(testing::Invoke([&](const MallocInfo& info) {
+            if (!c2_pages_released.load()) {
+                c3_waiting_for_pages.store(true);
+                return MallocResult{false, 0, 0, MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED};
+            }
+            return real_allocator_->initMallocForCommonLen(info);
+        }));
+
+    struct Workers {
+        FIFOScheduler& scheduler;
+        std::thread    scheduling;
+        std::thread    loading;
+        ~Workers() {
+            EXPECT_TRUE(scheduler.stop().ok());
+            scheduling.join();
+            loading.join();
+            EXPECT_TRUE(scheduler.finalizeStop().ok());
+        }
+    } workers{*scheduler, std::thread([&] { scheduler->runPrefillScheduling(); }), std::thread([&] {
+                  scheduler->runPrefillLoad();
+              })};
+    const auto wait_for_candidate = [&](size_t depth, const std::list<GenerateStreamPtr>& members) {
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        return scheduler->prefill_queue_changed_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return scheduler->prefill_queue_.size() == depth && scheduler->prefill_queue_.back().streams == members;
+        });
+    };
+
+    ASSERT_TRUE(scheduler->enqueue(a).ok());
+    ASSERT_TRUE(wait_for_candidate(1, {a}));
+    auto executing = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(executing);
+    ASSERT_EQ(executing->streams, (std::list<GenerateStreamPtr>{a}));
+
+    ASSERT_TRUE(scheduler->enqueue(b1).ok());
+    ASSERT_TRUE(wait_for_candidate(1, {b1}));
+
+    EXPECT_TRUE(scheduler->enqueue(c2).ok());
+    EXPECT_TRUE(context->completeTransfers(1, true));
+    const bool candidate_refreshed_while_a_is_running = wait_for_candidate(1, {b1, c2});
+    bool       replacement_ready                      = false;
+    if (candidate_refreshed_while_a_is_running) {
+        EXPECT_TRUE(scheduler->enqueue(c3).ok());
+        {
+            std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+            EXPECT_TRUE(scheduler->prefill_queue_changed_.wait_for(
+                lock, std::chrono::seconds(5), [&] { return c3_waiting_for_pages.load(); }));
+        }
+        c2->reportError(ErrorCode::CANCELLED, "Cancel queued row");
+        std::unique_lock<std::mutex> lock(scheduler->prefill_queue_mutex_);
+        replacement_ready = scheduler->prefill_queue_changed_.wait_for(lock, std::chrono::seconds(5), [&] {
+            return scheduler->prefill_queue_.size() == 1
+                   && scheduler->prefill_queue_.back().streams == std::list<GenerateStreamPtr>{b1, c3}
+                   && c2_pages_released.load() && !c2->hasPendingAsyncBookkeeping();
+        });
+    }
+    EXPECT_TRUE(a->hasPendingAsyncBookkeeping());
+    a->reportEvent(StreamEvents::GenerateDone);
+    scheduler->completeQueuedPrefill(std::move(*executing));
+    ASSERT_TRUE(candidate_refreshed_while_a_is_running);
+    ASSERT_TRUE(replacement_ready);
+
+    auto b = scheduler->claimQueuedPrefill();
+    ASSERT_TRUE(b);
+    EXPECT_EQ(b->streams, (std::list<GenerateStreamPtr>{b1, c3}));
+    for (const auto& stream : {b1, c3}) {
+        stream->reportEvent(StreamEvents::GenerateDone);
+    }
+    scheduler->completeQueuedPrefill(std::move(*b));
+    std::lock_guard<std::mutex> lock(scheduler->lock_);
+    EXPECT_EQ(scheduler->pipeline_streams_, 0);
+    EXPECT_EQ(scheduler->pipeline_inited_streams_, 0);
 }
 
 }  // namespace rtp_llm
