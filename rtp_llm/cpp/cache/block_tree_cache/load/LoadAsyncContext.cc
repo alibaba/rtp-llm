@@ -408,6 +408,18 @@ bool LoadAsyncContext::commit() {
     return true;
 }
 
+void LoadAsyncContext::finishAt(size_t ready_blocks, bool success) {
+    {
+        std::lock_guard lock(mutex_);
+        if (state_.load() != State::PENDING) return;
+        matched_blocks_ = device_ready_blocks_ = ready_blocks;
+        if (!success) error_info_ = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "load did not recover a valid prefix");
+        completion_time_us_.store(cacheNowUs());
+        state_.store(success ? State::SUCCEEDED : State::FAILED);
+    }
+    notifyCompletion();
+}
+
 void LoadAsyncContext::markAborted() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -696,6 +708,12 @@ LoadContextCoordinator::LoadContextCoordinator(CommitCallback                   
     defer_cleanup_(std::move(defer_cleanup)),
     metrics_reporter_(metrics_reporter) {}
 
+std::optional<uint64_t> LoadContextCoordinator::reserveContextId() {
+    std::lock_guard lock(mutex_);
+    if (!accepting_) return std::nullopt;
+    return next_context_id_++;
+}
+
 std::shared_ptr<LoadAsyncContext>
 LoadContextCoordinator::create(std::vector<TransferDescriptor>             load_descs,
                                std::vector<bool>                           joined_load,
@@ -706,13 +724,9 @@ LoadContextCoordinator::create(std::vector<TransferDescriptor>             load_
                                std::function<bool(size_t)>                 valid_prefix,
                                std::shared_ptr<StorageBackend>             storage_backend,
                                StorageRequest                              storage_request) {
-    uint64_t context_id = 0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!accepting_) {
-            return nullptr;
-        }
-        context_id = next_context_id_++;
+    const auto context_id = reserveContextId();
+    if (!context_id) {
+        return nullptr;
     }
     auto context = std::make_shared<LoadAsyncContext>(std::move(load_descs),
                                                       std::move(joined_load),
@@ -721,20 +735,21 @@ LoadContextCoordinator::create(std::vector<TransferDescriptor>             load_
                                                       matched_device_blocks,
                                                       matched_device_host_blocks,
                                                       std::move(valid_prefix),
-                                                      context_id,
+                                                      *context_id,
                                                       shared_from_this(),
                                                       std::move(storage_backend),
                                                       std::move(storage_request),
                                                       metrics_reporter_);
     context->subscribeToJoinedLoads();
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!accepting_) {
-            return nullptr;
-        }
-        pending_contexts_.emplace(context_id, context);
+    if (!registerContext(context)) {
+        return nullptr;
     }
     return context;
+}
+
+bool LoadContextCoordinator::registerContext(const std::shared_ptr<LoadAsyncContext>& context) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return accepting_ && pending_contexts_.emplace(context->contextId(), context).second;
 }
 
 bool LoadContextCoordinator::forgetPendingContext(uint64_t context_id) {

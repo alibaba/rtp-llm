@@ -31,9 +31,9 @@ BlockTreeCache.cc
 
 ### 一次请求准入怎样完成匹配
 
-RTP 的 coordinator 调一次 `BlockTreeCache::match`，在远端结果回调中接着分配设备块。vLLM 通过 C 接口发起一次匹配，后续用同一准入编号领取结果。两端都由 `load/BlockTreeLoader.cc` 按组选择可复用的前缀。默认配置下，vLLM 按以下步骤完成准入。
+RTP 和 vLLM 都调用一次原生 `BlockTreeCache::match`，取得 `BlockTreeMatchResult`。结果给出当前可复用的前缀和设备页，需要等待时还带有 `LoadAsyncContext`。RTP 在远端结果回调里继续分配设备块。vLLM 的 C 适配层按准入编号保留这次匹配，在后续调度轮次领取计划。默认配置下，vLLM 按以下步骤完成准入。
 
-1. `prepareHostAdmission` 在树锁内选出本地 Device、Host 页并持有引用。需要访问 KVCM 时，C 接口保留这次准入并返回 `PENDING`。有加载 token 上限的请求在首次匹配时就传入上限，已就绪的设备前缀仍可全部复用。
+1. `match` 在树锁内选出本地 Device、Host 页并持有引用。本地结果足够时立即交给调用者。需要访问 KVCM 时，在释放树锁后发起目录查询，C 接口返回 `PENDING`。有加载 token 上限的请求在首次匹配时就传入上限，已就绪的设备前缀仍可全部复用。
 2. 调度器在后续轮次调 `btc_poll_match(request_id)`。KVCM 确认命中、BTC 预留好接收数据的 Host 槽后，vLLM 就可以领取计划。多个请求可共用一笔远端读取，各自绑定自己的设备目标。
 3. vLLM 安装请求块表，为缺失位置分配设备页，然后调 `btc_bind`。BTC 归还已由请求接管的设备引用。各 worker 通过 PerRank、WorkLoop 和 PJRT 执行拷贝，安全回执决定何时归还搬运引用。设备池分配失败或请求取消时，适配器撤销本次准入，后续重试会创建新的准入编号。
 

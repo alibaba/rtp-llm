@@ -62,7 +62,7 @@ public:
                      const CacheObserver*           metrics_reporter = nullptr);
     ~LoadAsyncContext() override;
 
-    bool                   empty() const;
+    virtual bool           empty() const;
     uint64_t               contextId() const;
     std::optional<int64_t> requestId() const {
         return request_id_;
@@ -99,9 +99,9 @@ public:
     const std::vector<bool>&                            joinedLoads() const;
     const std::vector<std::vector<StorageBlockHandle>>& backendHandles() const;
 
-    bool commit();
+    virtual bool commit();
 
-    bool abortPending();
+    virtual bool abortPending();
     bool completeTransfers(size_t                 count,
                            bool                   success,
                            Tier                   source_tier        = Tier::NONE,
@@ -126,6 +126,11 @@ public:
     ErrorInfo    errorInfo() const override;
     void         deferRelease(std::function<void()> release_refs);
     MallocStatus mallocStatus() const;
+
+protected:
+    // A composed load publishes one device-ready boundary after its child copies settle.
+    void finishAt(size_t ready_blocks, bool success);
+    LoadContextCoordinator& coordinator() const { return *coordinator_; }
 
 private:
     void markAborted();
@@ -206,6 +211,7 @@ public:
                            std::function<bool(std::function<void()>)> defer_cleanup    = {},
                            const CacheObserver*       metrics_reporter = nullptr);
 
+    std::optional<uint64_t> reserveContextId();
     std::shared_ptr<LoadAsyncContext> create(std::vector<TransferDescriptor>             load_descs,
                                              std::vector<bool>                           joined_load,
                                              std::vector<std::shared_ptr<LoadOperation>> load_operations,
@@ -215,6 +221,7 @@ public:
                                              std::function<bool(size_t)>                 valid_prefix    = {},
                                              std::shared_ptr<StorageBackend>             storage_backend = nullptr,
                                              StorageRequest                              storage_request = {});
+    bool                              registerContext(const std::shared_ptr<LoadAsyncContext>& context);
     bool                              forgetPendingContext(uint64_t context_id);
     bool                              commit(uint64_t context_id);
     bool                              abort(LoadAsyncContext& context) noexcept;

@@ -22,6 +22,8 @@ namespace rtp_llm {
 
 enum class DiskStage { None, Retry, Pending };
 
+class HostMatchContext;
+class BlockTreeCache;
 class BlockTransferDispatcher;
 class BlockTreeTaskPool;
 class HostPrefetchMatch;
@@ -87,10 +89,13 @@ public:
 
     // The caller must hold the shared BlockTreeCache mutex.
     BlockTreeMatchResult matchLocked(const CacheKeysType&               cache_keys,
-                                     const std::function<bool(size_t)>& valid_prefix           = {},
+                                     const std::function<bool(size_t)>& valid_prefix = {},
                                      bool                               enable_storage_backend = true,
-                                     std::optional<int64_t>             request_id             = {},
-                                     bool                               skip_linear            = false);
+                                     std::optional<int64_t>             request_id = {},
+                                     bool                               skip_linear = false,
+                                     const std::vector<bool>& selected_groups = {},
+                                     size_t max_load_pages = std::numeric_limits<size_t>::max(),
+                                     bool stage_disk_through_host = false);
     BlockTreeMatchResult matchLocked(const BlockTreeKeys& cache_keys,
                                      const std::function<bool(size_t)>& valid_prefix,
                                      bool enable_storage_backend,
@@ -99,14 +104,10 @@ public:
                                      const std::vector<bool>& selected_groups,
                                      size_t max_load_pages,
                                      bool stage_disk_through_host = false);
-    std::shared_ptr<LocalMatchAdmission> prepareHostAdmissionLocked(
+    BlockTreeMatchResult matchThroughHostLocked(
         const BlockTreeKeys& keys, const std::function<bool(size_t)>& valid_prefix,
         std::optional<int64_t> request_id, const std::vector<bool>& selected_groups,
-        size_t max_load_pages, bool stage_disk_through_host, size_t max_load_rows);
-    std::optional<BlockTreeMatchResult> completeHostAdmissionLocked(
-        LocalMatchAdmission& admission, const std::shared_ptr<HostPrefetchMatch>& warmed);
-    std::optional<StagedHostAdmission> stageHostAdmissionLocked(
-        LocalMatchAdmission& admission, const std::shared_ptr<HostPrefetchPreview>& preview);
+        size_t max_load_pages, size_t max_load_rows, bool allow_remote, size_t& lookup_end);
     std::shared_ptr<LoadAsyncContext> prepareStagedRemoteLoadLocked(
         const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
         std::optional<int64_t> request_id);
@@ -133,6 +134,11 @@ public:
     void failRemotePrefetchesLocked(const HostBlockPool& pool);
 
 private:
+    friend class HostMatchContext;
+    std::optional<BlockTreeMatchResult> completeHostAdmissionLocked(
+        LocalMatchAdmission& admission, const std::shared_ptr<HostPrefetchMatch>& warmed);
+    std::optional<StagedHostAdmission> stageHostAdmissionLocked(
+        LocalMatchAdmission& admission, const std::shared_ptr<HostPrefetchPreview>& preview);
     // A native Disk slot is pinned while its Host restore is in flight.
     std::map<std::pair<size_t, BlockIdxType>, std::vector<std::function<void(bool)>>> disk_waiters_;
     struct RemotePrefetch;

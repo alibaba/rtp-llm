@@ -27,10 +27,10 @@ bool commitLane(const std::shared_ptr<LoadAsyncContext>& context) {
 BoundOverlap::BoundOverlap(btc_cache& cache, uint64_t request, BlockTreeKeys keys, uint64_t ready, uint64_t local,
                            uint64_t recovery, std::vector<OverlapTarget> targets,
                            std::shared_ptr<LoadAsyncContext> local_load, std::shared_ptr<LoadAsyncContext> extension,
-                           std::shared_ptr<HostPrefetchPreview> preview, Collect collect):
+                           std::shared_ptr<HostPrefetchPreview> preview, Collect collect, std::shared_ptr<HostMatchContext> workflow):
     cache_(cache), request_(request), keys_(std::move(keys)), ready_(ready), local_(local), recovery_(recovery),
     targets_(std::move(targets)), local_load_(std::move(local_load)), extension_(std::move(extension)),
-    preview_(std::move(preview)), collect_(std::move(collect)), local_only_(!collect_) {
+    preview_(std::move(preview)), collect_(std::move(collect)), workflow_(std::move(workflow)), local_only_(!collect_) {
     for (auto& target : targets_) {
         if (target.from_remote) {
             remote_targets_.emplace(std::make_pair(target.group, target.row), &target);
@@ -68,7 +68,7 @@ bool BoundOverlap::startRemote(const std::shared_ptr<HostPrefetchMatch>& confirm
         const auto& target = *entry.second;
         if (!cache_.groups[target.group].set->canPublishDevice(target.blocks)) return false;
     }
-    auto context = cache_.native->prepareStagedRemoteLoad(preview_, confirmed, static_cast<int64_t>(request_));
+    auto context = workflow_->remoteCopy(*cache_.native, preview_, confirmed);
     if (!context) return false;
     const auto& descs = context->loadDescs();
     if (descs.size() != remote_targets_.size()) return false;
@@ -146,7 +146,8 @@ void BoundOverlap::finish(bool recovery_ok, bool local_ok) {
         }
     });
     const auto tokens = recovery_ok ? recovery_ : local_ok ? local_ : ready_ok ? ready_ : 0;
-    cache_.event(request_, (tokens || (recovery_ok && !recovery_)) ? BTC_EVENT_READY : BTC_EVENT_RECOMPUTE, tokens);
+    const bool reusable = tokens || (recovery_ok && !recovery_);
+    workflow_->resolved(tokens / cache_.key_tokens, reusable);
     finished_ = true;
 }
 }  // namespace rtp_llm::c_api

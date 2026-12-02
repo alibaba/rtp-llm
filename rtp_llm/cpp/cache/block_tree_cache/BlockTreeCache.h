@@ -30,6 +30,19 @@ class BlockTreeReclaimer;
 class BlockTreeTaskPool;
 class BlockTransferDispatcher;
 class FullPrefixInvariantScanner;
+// Called outside the tree lock. The reader may subscribe to an existing lookup.
+struct HostMatchOptions {
+    size_t max_load_rows;
+    std::function<void(const BlockTreeKeys&, size_t local_rows)> lookup;
+};
+
+struct MatchLoadOptions {
+    std::vector<bool> groups;
+    size_t max_pages = std::numeric_limits<size_t>::max();
+    bool stage_disk = false;
+    std::optional<HostMatchOptions> host;
+};
+
 struct CacheStats {
     size_t tree_node_count{0};
     size_t device_heap_total_size{0};
@@ -62,11 +75,14 @@ public:
     // Reject pending loads and wait for allocator callbacks before its members are destroyed.
     void shutdownLoads();
 
-    BlockTreeMatchResult match(const CacheKeysType&               cache_keys,
-                               const std::function<bool(size_t)>& valid_prefix           = {},
-                               bool                               enable_storage_backend = true,
-                               std::optional<int64_t>             request_id             = {},
-                               bool                               skip_linear            = false);
+    // Both key representations keep their original identity all the way to storage.
+    template<class Keys = CacheKeysType>
+    BlockTreeMatchResult match(const Keys& cache_keys,
+                               const std::function<bool(size_t)>& valid_prefix = {},
+                               bool enable_storage_backend = true,
+                               std::optional<int64_t> request_id = {},
+                               bool skip_linear = false,
+                               const MatchLoadOptions& load = {});
     ErrorInfo            matchForExternalInsert(const CacheKeysType&  cache_keys,
                                                 size_t                required_prefix_blocks,
                                                 BlockTreeMatchResult& match_result,
@@ -75,26 +91,6 @@ public:
                                               size_t                                            start_block,
                                               const std::vector<std::vector<GroupSetResource>>& resources,
                                               int64_t                                           deadline_ms);
-    BlockTreeMatchResult match(const BlockTreeKeys& cache_keys,
-                               const std::function<bool(size_t)>& valid_prefix,
-                               bool enable_storage_backend,
-                               std::optional<int64_t> request_id,
-                               bool skip_linear,
-                               const std::vector<bool>& selected_groups,
-                               size_t max_load_pages = std::numeric_limits<size_t>::max(),
-                               bool stage_disk_through_host = false);
-    std::shared_ptr<LocalMatchAdmission> prepareHostAdmission(
-        const BlockTreeKeys& keys, const std::function<bool(size_t)>& valid_prefix,
-        std::optional<int64_t> request_id, const std::vector<bool>& selected_groups,
-        size_t max_load_pages, bool stage_disk_through_host = false,
-        size_t max_load_rows = std::numeric_limits<size_t>::max());
-    std::optional<BlockTreeMatchResult> completeHostAdmission(
-        const std::shared_ptr<LocalMatchAdmission>& admission, const std::shared_ptr<HostPrefetchMatch>& warmed = {});
-    std::optional<StagedHostAdmission> stageHostAdmission(
-        const std::shared_ptr<LocalMatchAdmission>& admission, const std::shared_ptr<HostPrefetchPreview>& preview);
-    std::shared_ptr<LoadAsyncContext> prepareStagedRemoteLoad(
-        const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
-        std::optional<int64_t> request_id);
     bool prefetchRemote(const BlockTreeKeys& cache_keys,
                         size_t locally_matched_rows,
                         const std::function<bool(size_t)>& valid_prefix,
@@ -199,6 +195,9 @@ private:
                                             size_t                        required_prefix_blocks,
                                             bool                          require_device_prefix = true) const;
     void      scheduleCapacityCheck();
+    friend class HostMatchContext;
+    BlockTreeMatchResult matchThroughHost(const BlockTreeKeys& keys, const std::function<bool(size_t)>& valid_prefix,
+        std::optional<int64_t> request_id, const MatchLoadOptions& load, bool enable_storage_backend);
     template<class Keys>
     size_t insertImpl(const Keys& cache_keys,
                       const std::vector<std::vector<GroupSetResource>>& resources,

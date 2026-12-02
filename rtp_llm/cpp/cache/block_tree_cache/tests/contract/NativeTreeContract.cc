@@ -1,4 +1,6 @@
-#include "rtp_llm/cpp/cache/block_tree_cache/BlockTree.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeTaskPool.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/BlockTransferDispatcher.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/block_pool/HostBlockPool.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/FullGroupSet.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/group_set/LinearGroupSet.h"
@@ -191,6 +193,46 @@ void final_frozen_reference_retires_the_native_allocation() {
           "acknowledgment returns the slot for its next native generation");
 }
 
+void deferred_match_reports_device_pages_and_closes_its_context() {
+    const auto device = std::make_shared<MemoryPool>(2);
+    uint64_t bytes = 0;
+    const auto group = makeGroup<FullGroupSet>(0, {CacheGroupType::FULL, 1, 0}, {{device}, hostPool(bytes), {}});
+    BlockTreeCacheConfig config;
+    config.enable_host_cache = true;
+    config.full_prefix_scan_interval_ms = 0;
+    BlockTreeCache cache(std::make_unique<BlockTree>(std::vector<GroupSetPtr>{group}, 1), config, nullptr,
+                         nullptr, std::make_unique<BlockTreeTaskPool>(1, 0, "match_test"), nullptr);
+    check(cache.init(), "initialize native cache");
+    BlockTreeKeys keys{BlockTreeKey("ready"), BlockTreeKey("cold"), BlockTreeKey("over-budget")};
+    Rows rows(1, std::vector<GroupSetResource>(1));
+    const auto slot = device->malloc().value();
+    rows[0][0].device_blocks = {slot};
+    cache.insert(BlockTreeKeys{keys.front()}, rows, Tier::DEVICE, false);
+
+    unsigned lookups = 0;
+    HostMatchOptions host{1, [&](const BlockTreeKeys& query, size_t local) {
+        ++lookups;
+        check(local == 1 && query.size() == 2 && query.back().bytes() == "cold", "cap extends the ready prefix");
+        cache.visitTreeLocked([](const BlockTree&) {});  // The lookup can reenter the cache.
+    }};
+    auto result = cache.match(keys, {}, true, 17, false, {{}, SIZE_MAX, false, host});
+    check(lookups == 1 && result.matched_device_blocks == 1 && result.matched_recoverable_blocks == 1,
+          "one lookup and an immediate local boundary");
+    check(result.matched_device_resources.size() == 1
+              && result.matched_device_resources[0].node_blocks.front().second == BlockIdList{slot},
+          "the caller owns the ready device page while storage is pending");
+    group->unreferenceBlocks(result.matched_device_resources.front());
+    auto context = result.async_context;
+    check(context && !context->empty() && !context->done() && context->deviceReadyBlocks() == 1,
+          "the LoadAsyncContext distinguishes pending work from a device hit");
+    unsigned terminal = 0;
+    context->onDone([&](ErrorInfo error) { check(!error.ok(), "shutdown cancels pending work"); ++terminal; });
+    cache.shutdownLoads();
+    context->waitDone();
+    check(context->done() && !context->success() && terminal == 1 && !context->abortPending(),
+          "the request has one terminal result across shutdown and cancellation");
+}
+
 void growable_native_pool_preserves_live_slots() {
     MemoryPool pool(0, true);
     check(!pool.malloc(), "growable external adapter starts with no guessed Device capacity");
@@ -209,6 +251,7 @@ void growable_native_pool_preserves_live_slots() {
 }  // namespace
 
 int main() {
+    deferred_match_reports_device_pages_and_closes_its_context();
     opaque_keys_and_native_group_windows();
     retained_copy_has_independent_physical_lifetime();
     final_frozen_reference_retires_the_native_allocation();

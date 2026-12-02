@@ -82,6 +82,7 @@ BTC_NATIVE_HEADERS = [
     "include/block_tree_cache.hpp",
     "include/block_tree_cache_worker.h",
     "load/BlockTreeLoader.h",
+    "load/HostMatchContext.h",
     "load/LoadAsyncContext.h",
     "load/LoadOperation.h",
     "load/LoadTask.h",

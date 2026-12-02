@@ -1,7 +1,11 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/diagnostic/CacheDiagnostics.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
 
+#include "rtp_llm/cpp/cache/block_tree_cache/load/HostMatchContext.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/ScopeRollback.h"
+
 #include <algorithm>
+#include <type_traits>
 #include <stdexcept>
 #include <utility>
 
@@ -175,20 +179,6 @@ TransferResult BlockTreeCache::executeTransfer(TransferTask task) {
     return result;
 }
 
-BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&               cache_keys,
-                                           const std::function<bool(size_t)>& valid_prefix,
-                                           bool                               enable_storage_backend,
-                                           std::optional<int64_t>             request_id,
-                                           bool                               skip_linear) {
-    BlockTreeMatchResult result;
-    {
-        CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
-        result = loader_.matchLocked(cache_keys, valid_prefix, enable_storage_backend, request_id, skip_linear);
-    }
-    metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics);
-    return result;
-}
-
 ErrorInfo BlockTreeCache::matchForExternalInsert(const CacheKeysType&  cache_keys,
                                                  size_t                required_prefix_blocks,
                                                  BlockTreeMatchResult& match_result,
@@ -308,79 +298,98 @@ ErrorInfo BlockTreeCache::insertExternalBlocks(const CacheKeysType&             
     return ErrorInfo::OkStatus();
 }
 
-BlockTreeMatchResult BlockTreeCache::match(const BlockTreeKeys& cache_keys,
+template<class Keys>
+BlockTreeMatchResult BlockTreeCache::match(const Keys& keys,
                                            const std::function<bool(size_t)>& valid_prefix,
                                            bool enable_storage_backend,
                                            std::optional<int64_t> request_id,
                                            bool skip_linear,
-                                           const std::vector<bool>& selected_groups,
-                                           size_t max_load_pages,
-                                           bool stage_disk_through_host) {
-    if (!selected_groups.empty() && selected_groups.size() != tree_->groupSets().size()) {
+                                           const MatchLoadOptions& load) {
+    if (!load.groups.empty() && load.groups.size() != tree_->groupSets().size()) {
         throw std::invalid_argument("cache group selection does not match the tree topology");
+    }
+    if (load.host) {
+        if constexpr (std::is_same_v<Keys, BlockTreeKeys>) {
+            if (load.stage_disk || skip_linear
+                || std::any_of(keys.begin(), keys.end(), [](const auto& key) { return !key.isOpaque(); })) {
+                throw std::invalid_argument("Host admission requires opaque keys and Device/Host group selection");
+            }
+            return matchThroughHost(keys, valid_prefix, request_id, load, enable_storage_backend);
+        } else {
+            throw std::invalid_argument("Host admission requires opaque cache keys");
+        }
     }
     BlockTreeMatchResult result;
     {
         CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
-        result = loader_.matchLocked(cache_keys, valid_prefix, enable_storage_backend, request_id,
-                                     skip_linear, selected_groups, max_load_pages, stage_disk_through_host);
+        result = loader_.matchLocked(keys, valid_prefix, enable_storage_backend, request_id,
+                                     skip_linear, load.groups, load.max_pages, load.stage_disk);
     }
     metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics);
     return result;
 }
 
-std::shared_ptr<LocalMatchAdmission> BlockTreeCache::prepareHostAdmission(
-    const BlockTreeKeys& keys, const std::function<bool(size_t)>& valid_prefix,
-    std::optional<int64_t> request_id, const std::vector<bool>& selected_groups,
-    size_t max_load_pages, bool stage_disk_through_host, size_t max_load_rows) {
-    if (!selected_groups.empty() && selected_groups.size() != tree_->groupSets().size()) {
-        throw std::invalid_argument("cache group selection does not match the tree topology");
+template BlockTreeMatchResult BlockTreeCache::match(const CacheKeysType&, const std::function<bool(size_t)>&,
+    bool, std::optional<int64_t>, bool, const MatchLoadOptions&);
+template BlockTreeMatchResult BlockTreeCache::match(const BlockTreeKeys&, const std::function<bool(size_t)>&,
+    bool, std::optional<int64_t>, bool, const MatchLoadOptions&);
+
+BlockTreeMatchResult BlockTreeCache::matchThroughHost(const BlockTreeKeys& keys,
+    const std::function<bool(size_t)>& valid_prefix, std::optional<int64_t> request_id,
+    const MatchLoadOptions& load, bool enable_storage_backend) {
+    BlockTreeMatchResult result;
+    size_t lookup_end = 0;
+    const auto& host = *load.host;
+    {
+        CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
+        result = loader_.matchThroughHostLocked(keys, valid_prefix, request_id, load.groups, load.max_pages,
+            host.max_load_rows, enable_storage_backend && bool(host.lookup), lookup_end);
     }
-    if (std::any_of(keys.begin(), keys.end(), [](const auto& key) { return !key.isOpaque(); })) {
-        throw std::invalid_argument("Host admission requires opaque cache keys");
+    if (lookup_end) {
+        block_tree_cache_detail::ScopeRollback release([&] {
+            for (const auto& ref : result.matched_device_resources)
+                groupSets()[ref.group_set_id]->unreferenceBlocks(ref);
+        });
+        const auto local = result.matched_recoverable_blocks;
+        if (lookup_end == keys.size()) host.lookup(keys, local);
+        else host.lookup(BlockTreeKeys(keys.begin(), keys.begin() + lookup_end), local);
+        release.dismiss();
     }
-    CacheLockGuard lock(mutex_, *metrics_reporter_, "match");
-    return loader_.prepareHostAdmissionLocked(
-        keys, valid_prefix, request_id, selected_groups, max_load_pages, stage_disk_through_host, max_load_rows);
+    metrics_reporter_->reportCacheReuseTimeMetrics(result.reuse_time_metrics);
+    return result;
 }
 
-std::optional<BlockTreeMatchResult> BlockTreeCache::completeHostAdmission(
-    const std::shared_ptr<LocalMatchAdmission>& admission, const std::shared_ptr<HostPrefetchMatch>& warmed) {
-    if (!admission) {
-        throw std::invalid_argument("Missing local cache admission");
-    }
+std::optional<BlockTreeMatchResult> HostMatchContext::claim(
+    BlockTreeCache& cache, const std::shared_ptr<HostPrefetchMatch>& warmed) {
+    auto lease = selection();
+    if (!lease) return std::nullopt;
     std::optional<BlockTreeMatchResult> result;
     {
-        CacheLockGuard lock(mutex_, *metrics_reporter_, "complete_host_admission");
-        result = loader_.completeHostAdmissionLocked(*admission, warmed);
+        CacheLockGuard lock(cache.mutex_, *cache.metrics_reporter_, "complete_host_admission");
+        result = cache.loader_.completeHostAdmissionLocked(*lease, warmed);
     }
-    if (result) {
-        metrics_reporter_->reportCacheReuseTimeMetrics(result->reuse_time_metrics);
-    }
+    if (result) cache.metrics_reporter_->reportCacheReuseTimeMetrics(result->reuse_time_metrics);
     return result;
 }
 
-std::optional<StagedHostAdmission> BlockTreeCache::stageHostAdmission(
-    const std::shared_ptr<LocalMatchAdmission>& admission, const std::shared_ptr<HostPrefetchPreview>& preview) {
-    if (!admission || !preview) {
-        throw std::invalid_argument("Missing staged Host admission");
-    }
+std::optional<StagedHostAdmission> HostMatchContext::preview(
+    BlockTreeCache& cache, const std::shared_ptr<HostPrefetchPreview>& remote) {
+    auto lease = selection();
+    if (!lease) return std::nullopt;
     std::optional<StagedHostAdmission> result;
     {
-        CacheLockGuard lock(mutex_, *metrics_reporter_, "stage_host_admission");
-        result = loader_.stageHostAdmissionLocked(*admission, preview);
+        CacheLockGuard lock(cache.mutex_, *cache.metrics_reporter_, "stage_host_admission");
+        result = cache.loader_.stageHostAdmissionLocked(*lease, remote);
     }
-    if (result) {
-        metrics_reporter_->reportCacheReuseTimeMetrics(result->local.reuse_time_metrics);
-    }
+    if (result) cache.metrics_reporter_->reportCacheReuseTimeMetrics(result->local.reuse_time_metrics);
     return result;
 }
 
-std::shared_ptr<LoadAsyncContext> BlockTreeCache::prepareStagedRemoteLoad(
-    const std::shared_ptr<HostPrefetchPreview>& preview, const std::shared_ptr<HostPrefetchMatch>& confirmed,
-    std::optional<int64_t> request_id) {
-    CacheLockGuard lock(mutex_, *metrics_reporter_, "prepare_staged_remote_load");
-    return loader_.prepareStagedRemoteLoadLocked(preview, confirmed, request_id);
+std::shared_ptr<LoadAsyncContext> HostMatchContext::remoteCopy(
+    BlockTreeCache& cache, const std::shared_ptr<HostPrefetchPreview>& preview,
+    const std::shared_ptr<HostPrefetchMatch>& confirmed) {
+    CacheLockGuard lock(cache.mutex_, *cache.metrics_reporter_, "prepare_staged_remote_load");
+    return cache.loader_.prepareStagedRemoteLoadLocked(preview, confirmed, requestId());
 }
 
 bool BlockTreeCache::prefetchRemote(const BlockTreeKeys& cache_keys,

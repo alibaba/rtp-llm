@@ -157,6 +157,7 @@ struct RequestState {
             cancelled = true;
             pending = context;
         }
+        if (workflow && !workflow->abortPending() && active) workflow->resolved(0, false);
         if (pending && !submitted) {
             pending->abortPending();
         }
@@ -177,13 +178,16 @@ struct RequestState {
                 success = false;
             }
         }
-        std::lock_guard lock(mutex);
-        releaseRefs();
-        if (!cancelled) {
-            cache.event(request, success ? BTC_EVENT_READY : BTC_EVENT_RECOMPUTE,
-                        success ? recoverable : (context->hostTransfersSucceeded() ? host : ready));
+        const auto tokens = success ? recoverable : (context->hostTransfersSucceeded() ? host : ready);
+        {
+            std::lock_guard lock(mutex);
+            releaseRefs();
+            if (!workflow && !cancelled) {
+                cache.event(request, success ? BTC_EVENT_READY : BTC_EVENT_RECOMPUTE, tokens);
+            }
+            completed = true;
         }
-        completed = true;
+        if (workflow) workflow->resolved(tokens / cache.key_tokens, success);
     }
 
     void releaseRefs() {
@@ -210,6 +214,7 @@ struct RequestState {
     std::shared_ptr<LoadAsyncContext> context;
     std::vector<MultiNodeResource> device_refs;
     std::shared_ptr<SplitProposal> split;
+    std::shared_ptr<HostMatchContext> workflow;
     std::mutex mutex;
     bool submitted = false;  // written by the serial ABI thread before installing completion
     bool cancelled = false;
@@ -217,6 +222,20 @@ struct RequestState {
     std::atomic<bool> completed{false};
     std::atomic<size_t> remote_end{std::numeric_limits<size_t>::max()};
 };
+
+// The same request-level context reports the actual device boundary on all
+// Host-routed paths. Child completions only resolve that context.
+void observeHostLoad(const std::shared_ptr<RequestState>& state, btc_cache& cache, uint64_t request) {
+    state->workflow->onDone([owner = std::weak_ptr(state), &cache, request](ErrorInfo error) {
+        if (auto state = owner.lock()) {
+            std::lock_guard lock(state->mutex);
+            if (!state->cancelled) {
+                cache.event(request, error.ok() ? BTC_EVENT_READY : BTC_EVENT_RECOMPUTE,
+                            state->workflow->deviceReadyBlocks() * cache.key_tokens);
+            }
+        }
+    });
+}
 
 // Identical pending requests subscribe to one native prefetch. Membership
 // only controls scheduler notifications; the storage workflow owns its I/O.
@@ -304,7 +323,7 @@ struct SplitProposal {
     }
     uint64_t request = 0;
     MatchLimits limits;
-    std::shared_ptr<LocalMatchAdmission> local;
+    std::shared_ptr<HostMatchContext> local;
     std::shared_ptr<RemoteAttempt> attempt;
     std::shared_ptr<HostPrefetchPreview> preview;
     std::shared_ptr<RequestState> extension;
@@ -338,7 +357,7 @@ struct MatchAdmission {
     size_t max_load_pages;
     size_t max_load_rows;
     bool allow_remote;
-    std::shared_ptr<LocalMatchAdmission> local;
+    std::shared_ptr<HostMatchContext> local;
     std::shared_ptr<RemoteAttempt> remote;
     std::shared_ptr<RemoteAttempt> disk;
     bool direct_query = false;
@@ -415,6 +434,7 @@ void cancelRequest(btc_cache& cache, uint64_t request) {
     const bool proposed_cancelled = previous && previous->abandon();
     const auto& running = found->second.running;
     const auto& pending = found->second.pending;
+    if (pending && pending->local) pending->local->abortPending();
     if (pending && pending->remote) {
         pending->remote->detach(request);
     }
@@ -658,8 +678,8 @@ bool projectNativeMatch(btc_cache& cache, const MatchLimits& limits, btc_plan& o
     for (;;) {
         output.native = std::make_shared<RequestState>(cache);
         auto matched = cache.native->match(output.keys, limits.boundary, direct && load_limit,
-                                           static_cast<int64_t>(output.request), false, limits.selected, load_limit,
-                                           stage_disk_through_host);
+                                           static_cast<int64_t>(output.request), false,
+                                           {limits.selected, load_limit, stage_disk_through_host, {}});
         if (snapshotMatch(cache, limits, output, std::move(matched))) {
             return true;
         }
@@ -755,7 +775,7 @@ bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, const std::sha
     auto split = std::make_shared<SplitProposal>();
     split->extension = std::make_shared<RequestState>(cache);
     plan.native = std::make_shared<RequestState>(cache);
-    auto staged = cache.native->stageHostAdmission(admission.local, preview);
+    auto staged = admission.local->preview(*cache.native, preview);
     if (!staged) return false;
 
     split->extension->context = std::move(staged->extension);
@@ -821,20 +841,20 @@ bool snapshotOverlap(btc_cache& cache, MatchAdmission& admission, const std::sha
 btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
     auto& plan = *admission.plan;
     if (!admission.local) {
-        admission.local = cache.native->prepareHostAdmission(
-            plan.keys, admission.limits.boundary, static_cast<int64_t>(plan.request), admission.limits.selected,
-            admission.max_load_pages, false, admission.max_load_rows);
-        const auto ready = admission.local->readyRows();
-        const auto local = admission.local->matchedRows();
-        const auto end = ready + std::min(plan.keys.size() - ready, admission.max_load_rows);
-        if (admission.allow_remote && admission.max_load_pages && local < end
-            && cache.transfers->supports(BTC_WORK_REMOTE_TO_HOST)) {
-            const auto& path = plan.keys;
-            if (end == path.size() ? startPrefetch(cache, admission, path, local)
-                                   : startPrefetch(cache, admission, BlockTreeKeys(path.begin(), path.begin() + end), local)) {
-                return BTC_PENDING;
-            }
+        HostMatchOptions host{admission.max_load_rows, {}};
+        if (admission.allow_remote && cache.transfers->supports(BTC_WORK_REMOTE_TO_HOST)) {
+            host.lookup = [&](const BlockTreeKeys& path, size_t local) { startPrefetch(cache, admission, path, local); };
         }
+        plan.native = std::make_shared<RequestState>(cache);
+        auto matched = cache.native->match(plan.keys, admission.limits.boundary, admission.allow_remote,
+            static_cast<int64_t>(plan.request), false,
+            {admission.limits.selected, admission.max_load_pages, false, std::move(host)});
+        admission.local = std::dynamic_pointer_cast<HostMatchContext>(matched.async_context);
+        if (!admission.local) {
+            return snapshotMatch(cache, admission.limits, plan, std::move(matched)) ? BTC_OK : BTC_RETRY;
+        }
+        plan.native->device_refs = std::move(matched.matched_device_resources);
+        if (admission.remote) return BTC_PENDING;
     }
     if (admission.overlap && admission.remote) {
         if (auto preview = admission.remote->reservedPages()) {
@@ -852,7 +872,7 @@ btc_status advanceHostAdmission(btc_cache& cache, MatchAdmission& admission) {
     const auto warm = admission.remote ? admission.remote->takeResidency(plan.request) : nullptr;
     // Once the loader hands off physical references, adopting them must not allocate.
     plan.native = std::make_shared<RequestState>(cache);
-    auto matched = cache.native->completeHostAdmission(admission.local, warm);
+    auto matched = admission.local->claim(*cache.native, warm);
     return matched && snapshotMatch(cache, admission.limits, plan, std::move(*matched)) ? BTC_OK : BTC_RETRY;
 }
 
@@ -952,6 +972,7 @@ btc_status advanceAdmission(btc_cache& cache, uint64_t request, btc_plan** resul
         return status;
     }
     if (status == BTC_OK) {
+        pending.plan->native->workflow = pending.local;
         pending.plan->epoch = record.epoch = ++cache.requests->epoch;
         record.proposed = pending.plan->native;
         *result = pending.plan.release();
@@ -1027,16 +1048,21 @@ btc_status bindOverlap(btc_cache& cache, btc_plan& plan, PreparedPages& prepared
     }
     auto bound = std::make_unique<BoundOverlap>(cache, plan.request, plan.keys, plan.ready, plan.host, plan.recoverable,
         std::move(targets), state->context, split ? split->extension->context : nullptr,
-        split ? split->preview : nullptr, std::move(collect_remote));
+        split ? split->preview : nullptr, std::move(collect_remote), state->workflow);
     auto& table = *cache.requests;
     auto& record = table.requests.at(plan.request);
-    auto& running = table.overlaps.emplace(plan.request, std::move(bound)).first->second;
+    auto& workflow = state->workflow;
+    block_tree_cache_detail::ScopeRollback discard([&] { state->abandon(); });
+    observeHostLoad(state, cache, plan.request);
+    workflow->bind([copy = bound.get()] { copy->start(); return true; });
+    table.overlaps.emplace(plan.request, std::move(bound));
+    discard.dismiss();
     // All destinations and both fallback maps are owned before either copy can
     // be dispatched. There is no caller-side rollback after this point.
     prepared.adopt();
     record.proposed.reset();
     record.running = state;
-    running->start();
+    BTC_CHECK(workflow->commit());
     state->submitted = true;
     state->releaseRefs();
     if (split) {
@@ -1178,10 +1204,11 @@ btc_status btc_plan_use_local(btc_cache* cache, btc_plan* input, btc_plan** resu
         plan->request = old.request;
         plan->keys = old.keys;
         plan->signal_local = true;
+        plan->native->workflow = std::move(old.native->workflow);
         old.native->abandon();
         split->extension->abandon();
         block_tree_cache_detail::ScopeRollback rollback([&] { records.erase(found); });
-        auto matched = handle.native->completeHostAdmission(split->local);
+        auto matched = split->local->claim(*handle.native);
         if (!matched || !snapshotMatch(handle, split->limits, *plan, std::move(*matched))) return BTC_RETRY;
         plan->epoch = found->second.epoch = ++handle.requests->epoch;
         found->second.proposed = plan->native;
@@ -1254,11 +1281,17 @@ btc_status btc_bind(btc_cache* cache, btc_plan* input, const btc_binding* bindin
             throw std::invalid_argument("Unexpected BlockTreeCache device target");
         }
         if (!state->context) {
+            if (state->workflow) state->workflow->resolved(plan.ready / handle.key_tokens, true);
             state->abandon();
             requests.erase(found);
             return BTC_OK;
         }
-        if (!state->context->commit()) {
+        std::shared_ptr<LoadAsyncContext> execution = state->context;
+        if (state->workflow) {
+            state->workflow->bind([child = state->context] { return child->commit(); });
+            execution = state->workflow;
+        }
+        if (!execution->commit()) {
             return refuse();
         }
         state->submitted = true;
@@ -1268,6 +1301,7 @@ btc_status btc_bind(btc_cache* cache, btc_plan* input, const btc_binding* bindin
         state->releaseRefs();
         found->second.proposed.reset();
         found->second.running = state;
+        if (state->workflow) observeHostLoad(state, handle, plan.request);
         state->context->onDone([weak = std::weak_ptr(state), keep = remote ? state : nullptr,
                                 remote, &handle, request = plan.request, ready = plan.ready,
                                 host = plan.host, recoverable = plan.recoverable](ErrorInfo) {

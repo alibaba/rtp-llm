@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BlockTreeCacheCInternal.h"
+#include "load/HostMatchContext.h"
 
 #include <functional>
 #include <optional>
@@ -32,7 +33,7 @@ public:
     BoundOverlap(btc_cache& cache, uint64_t request, BlockTreeKeys keys, uint64_t ready, uint64_t local,
                  uint64_t recovery, std::vector<OverlapTarget> targets, std::shared_ptr<LoadAsyncContext> local_load,
                  std::shared_ptr<LoadAsyncContext> extension, std::shared_ptr<HostPrefetchPreview> preview,
-                 Collect collect);
+                 Collect collect, std::shared_ptr<HostMatchContext> workflow);
     ~BoundOverlap();
     BoundOverlap(const BoundOverlap&) = delete;
 
@@ -55,6 +56,7 @@ private:
     std::shared_ptr<LoadAsyncContext> local_load_, extension_, remote_load_;
     std::shared_ptr<HostPrefetchPreview> preview_;
     Collect collect_;
+    std::shared_ptr<HostMatchContext> workflow_;
     bool local_only_;
     bool remote_failed_ = false;
     bool finished_ = false;
