@@ -303,9 +303,10 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
                 )
                 for layer, storage in enumerate(runtime.storages):
                     values = tuple(
-                        torch.full(
+                        torch.randint(
+                            0,
+                            256,
                             (4, ref.shape[1] * ref.element_size()),
-                            17 + layer,
                             dtype=torch.uint8,
                             device="cuda",
                         ).view(ref.dtype)
@@ -600,7 +601,7 @@ class SparseOffloadRuntimeTest(_CudaStreamTestCase):
         with self.assertRaisesRegex(RuntimeError, "begin"):
             runtime.acquire(0)
         with self.assertRaisesRegex(ValueError, "max_selected_rows"):
-            runtime.begin(torch.zeros(62, dtype=torch.int32, device="cuda"))
+            self.begin(runtime, torch.zeros(62, dtype=torch.int32, device="cuda"))
         with self.assertRaisesRegex(ValueError, "int32"):
             self.begin(runtime, selection.long())
         with self.assertRaisesRegex(ValueError, "plane count"):
@@ -763,7 +764,9 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
         from rtp_llm.models_py.model_desc.glm5 import Glm5MoeModel
 
         def decode_resource(kv_cache):
-            return SimpleNamespace(kv_cache=kv_cache, is_speculative=True, is_decode_role=True)
+            return SimpleNamespace(
+                kv_cache=kv_cache, is_speculative=True, is_decode_role=True
+            )
 
         for model_type in (GenericMoeModel, Glm5MoeModel, GenericMoeMTPModel):
             with self.subTest(model=model_type.__name__):
@@ -1159,13 +1162,14 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
             torch.testing.assert_close(selection.flatten(), expected_ids)
             events.append("begin")
 
-        def pack(kv, rope, params):
+        def pack(kv, rope, params, *, backing_ids):
             self.assertIs(params, fmha.rope_params)
             self.assertIsNot(params.slot_mapping, indexer_fmha.rope_params.slot_mapping)
             torch.testing.assert_close(
                 params.slot_mapping, torch.tensor([263, 391, 519], device="cuda")
             )
-            return SimpleNamespace(backing_ids=params.slot_mapping, values=(kv, rope))
+            torch.testing.assert_close(backing_ids, params.slot_mapping.to(torch.int32))
+            return KVWrite(backing_ids, (kv, rope))
 
         # Keep the real SparseMlaImpl.forward so pack's parameter route is exercised.
         fmha.forward = MethodType(SparseMlaImpl.forward, fmha)
@@ -1174,9 +1178,12 @@ class SparseMlaOffloadTest(_CudaStreamTestCase):
         fmha._apply_input_bmm = lambda q, layer: q
         fmha._apply_output_bmm = lambda output, layer: output
         fmha.fmha_impl.forward_resident = lambda q, view, layer_id: forward(
-            q, view.values[0], None, None, layer_id, topk
+            q, view.planes[0], None, None, layer_id, topk
         )
-        attention.offload_writer = SimpleNamespace(pack=pack)
+        attention.offload_writer = SimpleNamespace(
+            pack_write_ids=lambda params, n: params.slot_mapping[:n].to(torch.int32),
+            pack=pack,
+        )
         runtime = SimpleNamespace(
             begin=begin,
             write=lambda index, data: writes.append(data),

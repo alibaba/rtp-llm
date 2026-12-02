@@ -19,7 +19,7 @@ from rtp_llm.models_py.modules.offload.plan import LayerOffloadPlan
 from rtp_llm.models_py.modules.offload.runtime import KVWrite, SparseOffloadRuntime
 
 
-def make_runtime(maximum=1024, page=32, total=16):
+def make_runtime(maximum=1024, page=32, total=16, max_requests=1):
     block, hbm = 64, 2
     stride = ((page * 584 + 575) // 576) * 576
 
@@ -44,7 +44,9 @@ def make_runtime(maximum=1024, page=32, total=16):
         generations=torch.ones(total, dtype=torch.int64, device="cuda"),
     )
     return (
-        SparseOffloadRuntime((storage,), max_selected_rows=maximum, max_requests=1),
+        SparseOffloadRuntime(
+            (storage,), max_selected_rows=maximum, max_requests=max_requests
+        ),
         host_raw,
         resident_raw,
     )
@@ -94,7 +96,8 @@ class Dsv4OffloadGpuTest(unittest.TestCase):
                             base + start,
                         )
                         for width, start in (
-                            (576, 0), (8, page * (576 + padding) * step)
+                            (576, 0),
+                            (8, page * (576 + padding) * step),
                         )
                     )
 
@@ -281,7 +284,9 @@ class Dsv4OffloadGpuTest(unittest.TestCase):
         pages = (batch_size + 2) * 2
         reference_raw = torch.zeros((pages, 19008), device="cuda", dtype=torch.uint8)
         reference = reference_raw.as_strided((pages, 32, 584), (19008, 584, 1))
-        state = torch.randn(2 * batch_size + 1, 256, 2048, device="cuda", dtype=torch.float32)
+        state = torch.randn(
+            2 * batch_size + 1, 256, 2048, device="cuda", dtype=torch.float32
+        )
         saved_state = state.clone()
         state_bt = torch.arange(
             1, 2 * batch_size + 1, device="cuda", dtype=torch.int32
@@ -298,7 +303,8 @@ class Dsv4OffloadGpuTest(unittest.TestCase):
             kv_tokens_per_block=128,
         )
         positions = (
-            123 + (torch.arange(batch_size, device="cuda") % 2)[:, None] * 128
+            123
+            + (torch.arange(batch_size, device="cuda") % 2)[:, None] * 128
             + torch.arange(4, device="cuda")
         ).flatten()
         b_idx = torch.arange(batch_size, device="cuda").repeat_interleave(4)

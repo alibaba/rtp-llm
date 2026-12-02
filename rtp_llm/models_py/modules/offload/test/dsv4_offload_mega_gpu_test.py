@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import torch
 
-from rtp_llm.models_py.modules.offload.test.dsv4_offload_gpu_test import make_runtime
 from rtp_llm.models_py.modules.offload.plan import LayerOffloadPlan
+from rtp_llm.models_py.modules.offload.test.dsv4_offload_gpu_test import make_runtime
 
 
 class Dsv4OffloadMegaGpuTest(unittest.TestCase):
@@ -36,6 +36,7 @@ class Dsv4OffloadMegaGpuTest(unittest.TestCase):
         from rtp_llm.models_py.modules.dsv4.fp8.decode.mega_csa_adapter import (
             MegaCSAAdapter,
         )
+
         hidden = torch.empty((150, 4, 1, 1), device="cuda")
         self.assertFalse(
             MegaCSAAdapter.supports_decode_shape(
@@ -54,8 +55,8 @@ class Dsv4OffloadMegaGpuTest(unittest.TestCase):
         )
         from rtp_llm.models_py.modules.dsv4.fp8.test.test_mega_csa_rtp_eager import (
             MegaCSARTPEagerTest,
-            _make_pools,
             _fill_random_context,
+            _make_pools,
         )
         from rtp_llm.models_py.modules.dsv4.kv_cache_utils import CSA_KV
 
@@ -68,7 +69,10 @@ class Dsv4OffloadMegaGpuTest(unittest.TestCase):
         _fill_random_context(native, device, seed=123)
         _fill_random_context(offloaded, device, seed=123)
         runtime, host_raw, resident_raw = make_runtime(
-            maximum=batch_size * 4 * 2048, page=64, total=offloaded.tensors[CSA_KV].shape[0]
+            maximum=batch_size * 4 * 2048,
+            page=64,
+            total=offloaded.tensors[CSA_KV].shape[0],
+            max_requests=batch_size,
         )
         host_raw.copy_(offloaded.tensors[CSA_KV][2:].cpu())
         resident_raw[:2].copy_(offloaded.tensors[CSA_KV][:2])
@@ -124,6 +128,7 @@ class Dsv4OffloadMegaGpuTest(unittest.TestCase):
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(captured, expected, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

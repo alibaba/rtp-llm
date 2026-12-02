@@ -27,6 +27,9 @@ cc_test(
         "@com_google_googletest//:gtest_main",
     ],
     env = {},
+    # The linked Torch libraries load libcuda.so.1 at process startup.
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
 )
 
 test_copts = [

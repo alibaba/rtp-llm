@@ -124,9 +124,7 @@ def _fetch_fp8_tiled(
         scales = tl.load(
             host_scales + src_scales[:, None] + s[None, :], scale_mask, other=0
         )
-        tl.store(
-            resident_scales + dst_scales[:, None] + s[None, :], scales, scale_mask
-        )
+        tl.store(resident_scales + dst_scales[:, None] + s[None, :], scales, scale_mask)
 
 
 @triton.jit
@@ -194,7 +192,12 @@ def _copy_unit(*planes: torch.Tensor) -> int:
 
 
 def _copy_strides(plane: torch.Tensor, unit: int) -> tuple[int, ...]:
-    return tuple(s * plane.element_size() // unit for s in plane.stride())
+    element_size = plane.element_size()
+    strides = tuple(s * element_size // unit for s in plane.stride())
+    if element_size < unit:
+        # _copy_unit packs adjacent elements into contiguous words along the last axis.
+        return (*strides[:-1], 1)
+    return strides
 
 
 class PagedRowLayout:
