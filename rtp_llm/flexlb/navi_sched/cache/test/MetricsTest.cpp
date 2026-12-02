@@ -58,7 +58,7 @@ TEST(CacheMetricsTest, ReportsBoundedOperationTagsAndCapacity) {
             "cache_metrics_test.cache.used_bytes", nullptr, 1024);
         kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
             "cache_metrics_test.cache.utilization_pct", nullptr, 25);
-        reportClientKeys(reporter, 2, 3072, 2048, true);
+        reportClientKeys({reporter, reporter}, 2, 3072, 2048, true);
         kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
             "cache_metrics_test.cache.client_written_keys", nullptr, 2);
         kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
@@ -96,6 +96,29 @@ public:
     void TearDown() override { kmonitor::KMonitorFactory::Shutdown(); }
 };
 
+TEST_F(CacheRuntimeMetricsTest, ClosedWritersRemainObservableThroughTheNextSample) {
+    autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
+    autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "custom_cache");
+    const kmonitor::MetricsTags writeTags(std::map<std::string, std::string>{
+        {"operation", "0"}, {"status", "0"}});
+    std::weak_ptr<kmonitor::MetricsReporter> closedClient;
+    {
+        auto writer = createMetrics("cache_client");
+        reportClientOperation(writer.events, 0, 0, 25600, 1.0);
+        reportClientKeys(writer, 1, 25600, 25600, true);
+        closedClient = writer.live;
+    }
+    ASSERT_TRUE(closedClient.expired());
+    auto reader = createMetrics("cache_client");
+    kmonitor::MetricsTestUtil::checkMetricWithValue(reader.events.get(),
+        "custom_cache.cache.client_operation_qps", &writeTags, 1);
+    kmonitor::MetricsTestUtil::checkMetricWithValue(reader.events.get(),
+        "custom_cache.cache.client_new_key_qps", nullptr, 1);
+    reportClientKeys(reader, 0, 0, 0, false);
+    kmonitor::MetricsTestUtil::checkMetricWithValue(reader.live.get(),
+        "custom_cache.cache.client_written_keys", nullptr, 0);
+}
+
 TEST_F(CacheRuntimeMetricsTest, SharedApplicationIndexKeepsIdentityWhileIdle) {
     autil::EnvGuard enabled("NAVI_SCHED_CACHE_KMON_ENABLE", "true");
     autil::EnvGuard service("NAVI_SCHED_CACHE_KMON_SERVICE", "navi_sched");
@@ -105,7 +128,8 @@ TEST_F(CacheRuntimeMetricsTest, SharedApplicationIndexKeepsIdentityWhileIdle) {
     autil::EnvGuard pod("POD_IP", "10.0.0.2");
     autil::EnvGuard deployment("NAVI_SCHED_CACHE_DEPLOYMENT_NAME", "cache-tag-test-deployment");
     for (const auto &name : {"cache_server", "cache_client"}) {
-        auto reporter = createMetrics(name);
+        auto metrics = createMetrics(name);
+        const auto &reporter = metrics.live;
         ASSERT_TRUE(reporter);
         const kmonitor::MetricsTags expected(std::map<std::string, std::string>{
             {"hippo_app", "cache-tag-test-app"}, {"hippo_role", "cache-tag-test-pod-role"},
@@ -114,9 +138,9 @@ TEST_F(CacheRuntimeMetricsTest, SharedApplicationIndexKeepsIdentityWhileIdle) {
         ASSERT_EQ(expected.Hashcode(), reporter->_tags.Hashcode());
         kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.role.alive", nullptr, 1);
         const kmonitor::MetricsTags idleWriteTags(std::map<std::string, std::string>{{"operation", "0"}, {"status", "0"}});
-        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.cache.operation_qps", &idleWriteTags, 0);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(metrics.events.get(), "navi_sched.cache.operation_qps", &idleWriteTags, 0);
         if (std::string(name) == "cache_client") {
-            kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.cache.client_read_success_qps", nullptr, 0);
+            kmonitor::MetricsTestUtil::checkMetricWithValue(metrics.events.get(), "navi_sched.cache.client_read_success_qps", nullptr, 0);
         } else {
             const kmonitor::MetricsTags idleEvictionTags(std::map<std::string, std::string>{{"reason", "eviction"}, {"record_type", "chunk"}});
             kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(), "navi_sched.cache.reclaim_qps", &idleEvictionTags, 0);
@@ -144,7 +168,7 @@ TEST_F(CacheRuntimeMetricsTest, MissingPodEnvDoesNotUsePhysicalHostAsContainer) 
     std::string actual;
     ASSERT_TRUE(kmonitor::Util::GetHostIP(actual));
     ASSERT_NE("192.0.2.1", actual);
-    auto reporter = createMetrics("cache_server");
+    auto reporter = createMetrics("cache_server").live;
     ASSERT_TRUE(reporter);
     const auto &tags = reporter->_tags.GetTagsMap();
     ASSERT_EQ(actual, tags.at("host_ip"));
@@ -169,11 +193,11 @@ TEST_F(CacheRuntimeMetricsTest, InjectsReporterIntoServerStore) {
     })";
     Runtime runtime;
     runtime.start("cache_metrics_runtime_test", biz, config, 0);
-    ASSERT_TRUE(runtime._metrics);
+    ASSERT_TRUE(runtime._metrics.live);
     // Drive KMonitor's real series recycling, then wait for the Navi timer
     // without touching the store or registering the missing series from the test.
     kmonitor::MetricsData *rates = nullptr;
-    kmonitor::MetricsTestUtil::getMetricsData(runtime._metrics.get(), "navi_sched.cache.reclaim_qps", rates);
+    kmonitor::MetricsTestUtil::getMetricsData(runtime._metrics.live.get(), "navi_sched.cache.reclaim_qps", rates);
     ASSERT_NE(nullptr, rates);
     const auto sampleEviction = [&]() -> double {
         kmonitor::MetricsCollector collector;
@@ -203,17 +227,17 @@ TEST_F(CacheRuntimeMetricsTest, InjectsReporterIntoServerStore) {
     const auto store = std::dynamic_pointer_cast<StoreR>(found->second);
     ASSERT_TRUE(store);
     ASSERT_TRUE(store->_metricsReporterR);
-    ASSERT_EQ(runtime._metrics, store->_metricsReporterR->getReporter());
-    kmonitor::MetricsTestUtil::checkMetricWithValue(runtime._metrics.get(),
+    ASSERT_EQ(runtime._metrics.live, store->_metricsReporterR->getReporter());
+    kmonitor::MetricsTestUtil::checkMetricWithValue(runtime._metrics.live.get(),
         "navi_sched.cache.budget_bytes", nullptr, 3072);
-    kmonitor::MetricsTestUtil::checkMetricWithValue(runtime._metrics.get(),
+    kmonitor::MetricsTestUtil::checkMetricWithValue(runtime._metrics.live.get(),
         "navi_sched.cache.remaining_bytes", nullptr, 3072);
     OperationData request;
     request.action = Action::CAPACITY;
     ASSERT_EQ(3072, store->execute(request)->availableBytes);
     const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
         {"operation", std::to_string(static_cast<uint32_t>(Action::CAPACITY))}, {"status", "0"}});
-    kmonitor::MetricsTestUtil::checkMetricWithFunc(runtime._metrics.get(),
+    kmonitor::MetricsTestUtil::checkMetricWithFunc(runtime._metrics.live.get(),
         "navi_sched.cache.operation_latency_ms", &tags, [](double value) { EXPECT_GE(value, 0.0); });
 }
 } // namespace cache

@@ -51,7 +51,7 @@ private:
     std::shared_ptr<multi_call::GigRpcServer> _server;
     std::shared_ptr<multi_call::SearchService> _search;
     std::shared_ptr<ChannelR> _channels;
-    kmonitor::MetricsReporterPtr _metrics;
+    CacheMetrics _metrics;
     std::shared_ptr<navi::NaviUserResult> _metricsGraph;
 };
 } // namespace cache

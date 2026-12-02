@@ -76,14 +76,14 @@ void Runtime::start(const std::string &name, const std::string &biz, const std::
         if (!_server->startHttpArpcServer(http)) { throw std::runtime_error("Navi HTTP listen failed"); }
         _navi = std::make_shared<navi::Navi>(name);
         _metrics = createMetrics(biz == "navi_sched.cache.client" ? "cache_client" : "cache_server");
-        if (_metrics) { _navi->initMetrics(*_metrics); }
+        if (_metrics.live) { _navi->initMetrics(*_metrics.live); }
         // Cache shutdown closes streams and drains bounded operation graphs;
         // it does not need the scheduler's additional idle-traffic wait.
         _navi->setWaitNoQuery(false);
         if (!_navi->initWithGigRpcServer("", _server)) { throw std::runtime_error("Navi initialization failed"); }
         navi::NaviConfig naviConfig;
         navi::ResourceMap root;
-        if (_metrics) { root.addResource(std::make_shared<kmonitor::MetricsReporterR>(_metrics)); }
+        if (_metrics.live) { root.addResource(std::make_shared<kmonitor::MetricsReporterR>(_metrics.live)); }
         if (biz == "navi_sched.cache.client") {
             _channels = std::make_shared<ChannelR>();
             root.addResource(_channels);
@@ -91,7 +91,7 @@ void Runtime::start(const std::string &name, const std::string &biz, const std::
         if (!naviConfig.loadConfig(config)) {
             throw std::runtime_error("Navi cache configuration failed");
         }
-        if (_metrics) {
+        if (_metrics.live) {
             auto it = naviConfig.bizMap.find(biz);
             if (it != naviConfig.bizMap.end()) {
                 it->second.kernels.insert("navi_sched.cache.metrics_refresh_k");
@@ -100,7 +100,7 @@ void Runtime::start(const std::string &name, const std::string &biz, const std::
         if (!_navi->update(naviConfig, root)) {
             throw std::runtime_error("Navi cache configuration failed");
         }
-        if (_metrics) {
+        if (_metrics.live) {
             auto graph = std::make_unique<navi::GraphDef>();
             navi::GraphBuilder builder(graph.get());
             auto local = builder.newSubGraph(biz);
@@ -110,7 +110,9 @@ void Runtime::start(const std::string &name, const std::string &biz, const std::
             navi::GraphBuilder::fillHashKey(graph.get());
             navi::RunGraphParams params;
             params.setTimeoutMs(int64_t(10) * 365 * 24 * 60 * 60 * 1000);
-            _metricsGraph = _navi->runLocalGraphAsync(graph.release(), params, root, nullptr);
+            navi::ResourceMap resources;
+            resources.addResource(std::make_shared<kmonitor::MetricsReporterR>(_metrics.events));
+            _metricsGraph = _navi->runLocalGraphAsync(graph.release(), params, resources, nullptr);
         }
         navi::ResourceMap resources;
         if (!_navi->createResource(biz, 1, 0, {navi::GigClientR::RESOURCE_ID}, resources)) {
@@ -234,11 +236,11 @@ std::map<std::string, int64_t> Runtime::discoveryStats(const std::string &domain
 }
 
 void Runtime::reportClientOperation(uint32_t action, uint32_t status, size_t bytes, double latencyMs) {
-    cache::reportClientOperation(_metrics, action, status, bytes, latencyMs);
+    cache::reportClientOperation(_metrics.events, action, status, bytes, latencyMs);
 }
 
 void Runtime::reportClientReadSuccess(size_t chunks, size_t bytes) {
-    cache::reportClientReadSuccess(_metrics, chunks, bytes);
+    cache::reportClientReadSuccess(_metrics.events, chunks, bytes);
 }
 
 void Runtime::reportClientKeys(size_t keys, size_t bytes, size_t keyBytes, bool firstWrite) {
@@ -260,7 +262,7 @@ std::vector<std::shared_ptr<OperationData>> Runtime::call(
     const auto latencyMs = (autil::TimeUtility::monotonicTimeUs() - begin) / 1000.0;
     for (size_t index = 0; index < replies.size(); ++index) {
         const auto &reply = replies[index];
-        reportOperation(_metrics, static_cast<uint32_t>(requests[index]->action),
+        reportOperation(_metrics.events, static_cast<uint32_t>(requests[index]->action),
                         reply ? reply->status : 100,
                         reply && reply->status == 0 ? requests[index]->bytes.size() + reply->bytes.size() : 0,
                         latencyMs);

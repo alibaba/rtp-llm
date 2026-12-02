@@ -6,6 +6,7 @@
 
 #include "common/Metrics.h"
 #include "autil/EnvUtil.h"
+#include "kmonitor/client/KMonitor.h"
 #include "kmonitor/client/KMonitorFactory.h"
 #include "kmonitor/client/common/Util.h"
 #include "kmonitor/client/core/MetricsConfig.h"
@@ -17,9 +18,27 @@ std::string setting(const char *name, const std::string &fallback = {}) {
     return autil::EnvUtil::getEnv(name, fallback);
 }
 void stopOwnedMetrics() { kmonitor::KMonitorFactory::Shutdown(); }
+// Called under the lock in createMetrics.
+kmonitor::MetricsReporterPtr clientEventReporter(const std::string &service, const kmonitor::MetricsTags &tags) {
+    // A short-lived writer can close before KMonitor samples its first write.
+    // Let the factory own the source so its pending observations survive close.
+    auto *source = kmonitor::KMonitorFactory::GetKMonitor("navi_sched.cache." + service);
+    static std::map<std::string, kmonitor::MetricsTagsPtr> configuredSources;
+    auto &configured = configuredSources[service];
+    // KMonitor interns tags per source. This handle identifies a new factory
+    // lifetime even if the allocator reuses the source's previous address.
+    const auto sourceTags = source->GetMetricsTags({});
+    if (configured != sourceTags) {
+        source->SetServiceName(service);
+        configured = sourceTags;
+    }
+    kmonitor::KMonitorPtr factorySource(configured, source);
+    return std::make_shared<kmonitor::MetricsReporter>(factorySource, "", tags);
+}
+
 } // namespace
 
-kmonitor::MetricsReporterPtr createMetrics(const std::string &role) {
+CacheMetrics createMetrics(const std::string &role) {
     if (!autil::EnvUtil::getEnv("NAVI_SCHED_CACHE_KMON_ENABLE", false)) { return {}; }
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
@@ -59,12 +78,13 @@ kmonitor::MetricsReporterPtr createMetrics(const std::string &role) {
     if (!physical.empty()) { tags["physical_host_ip"] = physical; }
     const auto deployment = setting("NAVI_SCHED_CACHE_DEPLOYMENT_NAME", setting("DEPLOYMENT_NAME", setting("HIPPO_ROLE")));
     if (!deployment.empty()) { tags["deployment_name"] = deployment; }
-    auto reporter = std::make_shared<kmonitor::MetricsReporter>(service, "", kmonitor::MetricsTags(tags), "");
+    auto live = std::make_shared<kmonitor::MetricsReporter>(service, "", kmonitor::MetricsTags(tags), "");
+    auto events = role == "cache_client" ? clientEventReporter(service, live->getTags()) : live;
     // Share NaviSched's application-discovery metric. STATUS retains the tag
     // series while an idle process is running, without a new timer or thread.
-    reporter->report(1, "role.alive", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
-    refreshIdleRates(reporter);
-    return reporter;
+    live->report(1, "role.alive", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    refreshIdleRates(events);
+    return {live, events};
 }
 
 void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter) {
@@ -141,16 +161,16 @@ void reportClientReadSuccess(const kmonitor::MetricsReporterPtr &reporter, size_
     reporter->report(bytes, "cache.client_read_success_bytes", kmonitor::MetricType::GAUGE, nullptr, kmonitor::MetricLevel::FATAL);
 }
 
-void reportClientKeys(const kmonitor::MetricsReporterPtr &reporter, size_t keys, size_t bytes,
+void reportClientKeys(const CacheMetrics &metrics, size_t keys, size_t bytes,
                       size_t keyBytes, bool firstWrite) {
-    if (!reporter) { return; }
-    reporter->report(keys, "cache.client_written_keys", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
-    reporter->report(bytes, "cache.client_written_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    if (!metrics.live) { return; }
+    metrics.live->report(keys, "cache.client_written_keys", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    metrics.live->report(bytes, "cache.client_written_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
     if (keyBytes) {
-        reporter->report(keyBytes, "cache.client_written_key_bytes", kmonitor::MetricType::GAUGE, nullptr, kmonitor::MetricLevel::FATAL);
+        metrics.events->report(keyBytes, "cache.client_written_key_bytes", kmonitor::MetricType::GAUGE, nullptr, kmonitor::MetricLevel::FATAL);
     }
     if (firstWrite) {
-        reporter->report(1, "cache.client_new_key_qps", kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
+        metrics.events->report(1, "cache.client_new_key_qps", kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
     }
 }
 

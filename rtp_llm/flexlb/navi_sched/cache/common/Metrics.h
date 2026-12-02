@@ -8,14 +8,18 @@
 
 namespace navi_sched {
 namespace cache {
-kmonitor::MetricsReporterPtr createMetrics(const std::string &role);
+struct CacheMetrics {
+    kmonitor::MetricsReporterPtr live;
+    kmonitor::MetricsReporterPtr events;
+};
+CacheMetrics createMetrics(const std::string &role);
 void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter);
 void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
                      uint32_t status, size_t bytes, double latencyMs);
 void reportClientOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
                            uint32_t status, size_t bytes, double latencyMs);
 void reportClientReadSuccess(const kmonitor::MetricsReporterPtr &reporter, size_t chunks, size_t bytes);
-void reportClientKeys(const kmonitor::MetricsReporterPtr &reporter, size_t keys, size_t bytes,
+void reportClientKeys(const CacheMetrics &metrics, size_t keys, size_t bytes,
                       size_t keyBytes, bool firstWrite);
 void reportRemoval(const kmonitor::MetricsReporterPtr &reporter, const std::string &reason,
                    size_t bytes, bool chunk);
