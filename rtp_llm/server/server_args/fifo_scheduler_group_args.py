@@ -52,10 +52,10 @@ def init_fifo_scheduler_group_args(parser, fifo_scheduler_config):
         env_name="PDFUSION_SCHEDULER_MODE",
         bind_to=[(fifo_scheduler_config, "pdfusion_scheduler_mode")],
         type=str,
-        choices=["", "ratio"],
+        choices=["", "ratio", "mixed"],
         default="",
-        help="PDFUSION 调度器选择。默认空字符串使用 decode-first FIFO 调度；显式设置为 'ratio' 时启用 "
-        "PDFusionRatioScheduler，并使用 decode_prefill_ratio 控制 prefill/decode 轮次比例。",
+        help="PDFUSION 调度器选择。默认空字符串使用 decode-first FIFO 调度；'ratio' 启用 "
+        "PDFusionRatioScheduler；'mixed' 允许 FIFOScheduler 将等待中的 prefill 与在途 decode 混批调度。",
     )
     fifo_scheduler_group.add_argument(
         "--decode_prefill_ratio",

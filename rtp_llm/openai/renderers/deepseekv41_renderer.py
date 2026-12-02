@@ -7,10 +7,6 @@ import uuid
 
 from rtp_llm.config.dsv41_config import V41Config
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
-    V41ImageProcessorConfig,
-    prepare_vl_inputs,
-)
 from rtp_llm.openai.api_datatype import (
     DeltaMessage,
     FinisheReason,
@@ -36,6 +32,18 @@ from rtp_llm.openai.renderers.v41_recipe import (
 from rtp_llm.openai.renderers.v41_stream import V41StreamParser
 
 
+def _load_v41_processor():
+    try:
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
+            V41ImageProcessorConfig,
+            prepare_vl_inputs,
+        )
+
+        return V41ImageProcessorConfig, prepare_vl_inputs
+    except (ImportError, NameError, RuntimeError):
+        return None, None
+
+
 class V41StreamStatus(StreamStatus):
     def __init__(self, request, options):
         super().__init__(request)
@@ -55,6 +63,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     parses_user_stop_sequences = True
     # Rendering downloads and preprocesses images using only request-local state.
     render_chat_in_thread = True
+    image_processor_config = None
 
     def _load_encoding_module(self, ckpt_path: str):
         script = os.path.join(ckpt_path, "encoding", "encoding.py")
@@ -68,8 +77,11 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
-        self.image_processor_config = V41ImageProcessorConfig.from_model_config(
-            V41Config.from_path(ckpt_path)
+        cfg_cls, _ = _load_v41_processor()
+        self.image_processor_config = (
+            cfg_cls.from_model_config(V41Config.from_path(ckpt_path))
+            if cfg_cls is not None
+            else None
         )
         return module
 
@@ -102,9 +114,17 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             else ThinkingMode.DISABLED
         )
 
+    def _default_thinking(self) -> bool:
+        from rtp_llm.config.generate_config import (
+            ThinkingMode,
+            thinking_mode_from_value,
+        )
+
+        return thinking_mode_from_value(self.think_mode) == ThinkingMode.ENABLED
+
     def in_think_mode(self, request):
         try:
-            return resolve_thinking(self._request_dict(request), self.think_mode)[0]
+            return resolve_thinking(self._request_dict(request), self._default_thinking())[0]
         except (TypeError, ValueError) as error:
             raise FtRuntimeException(
                 ExceptionType.INVALID_PARAMS, str(error)
@@ -113,7 +133,7 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
     def _recipe_request(self, request):
         try:
             return convert_request(
-                self._request_dict(request), default_thinking=self.think_mode
+                self._request_dict(request), default_thinking=self._default_thinking()
             )
         except (TypeError, ValueError) as error:
             raise FtRuntimeException(
@@ -133,6 +153,9 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         The backend must transport this metadata through its typed V4.1 input
         contract. It must not discard it via the generic RenderedInputs path.
         """
+        _, prepare_vl_inputs = _load_v41_processor()
+        if prepare_vl_inputs is None or self.image_processor_config is None:
+            raise ImportError("V4.1 multimodal processor dependencies are unavailable")
         prompt, media = self._encode_request(request)
         if output_budget is None:
             output_budget = request.max_completion_tokens
@@ -153,6 +176,16 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
             ) from error
 
     def render_chat(self, request):
+        if self.image_processor_config is None:
+            prompt, media = self._encode_request(request)
+            if media["images"]:
+                raise ImportError(
+                    "V4.1 multimodal processor dependencies are unavailable"
+                )
+            return RenderedInputs(
+                input_ids=list(self.tokenizer.encode(prompt)),
+                rendered_prompt=prompt,
+            )
         prepared = self.prepare_v41_inputs(request)
         return RenderedInputs(
             input_ids=list(prepared.token_ids),

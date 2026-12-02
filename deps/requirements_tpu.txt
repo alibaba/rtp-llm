@@ -1,0 +1,48 @@
+# TPU worker virtualenv dependencies (Python 3.12).
+# Isolated from engine dependencies (deps/requirements_torch_cpu.txt, Python 3.10).
+# Pin torch to 2.10.0+cpu for compatibility with jax 0.11.2 / torchax 0.0.13.
+
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.10.0+cpu
+jax==0.11.2
+jaxlib==0.11.2
+libtpu==0.0.48
+torchax==0.0.13
+safetensors==0.7.0
+
+# Upstream TPU Pallas kernel wheels (installed with --no-deps to avoid pulling
+# vllm / gcsfs / numba / duckdb / google-cloud-storage; minimal verified runtime
+# deps are pinned explicitly below).
+tokamax==0.0.18.dev20261116
+tpu-inference==0.34.0
+xprof==2.24.3
+
+# Minimal runtime dependencies verified for tokamax + tpu_inference.kernels imports
+annotated-types==0.8.0
+chex==0.1.92
+einshape==1.0
+etils==1.15.0
+fire==0.7.1
+flax==0.12.10
+immutabledict==4.3.1
+jaxtyping==0.3.11
+markdown-it-py==4.3.0
+mdurl==0.1.2
+msgpack==1.2.4
+optax==0.2.9
+packaging==26.4
+protobuf==7.36.2
+pydantic==2.14.4
+pydantic-core==2.50.5
+Pygments==2.21.0
+PyYAML==6.0.4
+qwix==0.1.2
+rich==15.0.0
+six==1.17.0
+tensorboardX==2.6.5
+termcolor==3.3.0
+toolz==1.2.0
+tqdm==4.70.1
+treescope==0.1.11
+typing-inspection==0.4.5
+wadler-lindig==0.1.8

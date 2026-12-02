@@ -4,6 +4,7 @@ import os
 import pathlib
 import sys
 import threading
+import time
 import traceback
 from typing import List, Optional
 
@@ -16,19 +17,58 @@ parent_dir = os.path.dirname(current_dir)
 libs_path = os.path.join(parent_dir, "libs")
 SO_NAME = "libth_transformer_config.so"
 
+_UPPER_SO_SKIP_DIRS = frozenset(
+    {".git", "__pycache__", ".cache", "node_modules", "build_logs", "3rdparty", "docs"}
+)
+_WORKSPACE_BOUNDARY_MARKERS = ("WORKSPACE", "WORKSPACE.bazel", ".git")
+
+
+def _is_workspace_boundary(path: pathlib.Path) -> bool:
+    for marker in _WORKSPACE_BOUNDARY_MARKERS:
+        try:
+            if (path / marker).exists():
+                return True
+        except OSError:
+            continue
+    return False
+
 
 # for py test
 def find_upper_so(current_dir: str):
+    """Search ancestor directories within workspace bounds for libth_transformer_config.so."""
     logging.info(f"find_upper_so: {current_dir}")
     p = pathlib.Path(current_dir).resolve()
-    while p != p.parent:
+    prev_name: Optional[str] = None
+    deadline = time.monotonic() + 15.0
+    max_levels = 8
+    level = 0
+    while p != p.parent and level < max_levels:
         if p.exists():
-            for root, _, files in os.walk(p):
+            root_str = str(p)
+            for root, dirs, files in os.walk(p):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"timed out finding {SO_NAME} within workspace from {current_dir} "
+                        "(build //:th_transformer_config or check PYTHONPATH)"
+                    )
+                if root == root_str and prev_name is not None:
+                    dirs[:] = [
+                        d for d in dirs if d not in _UPPER_SO_SKIP_DIRS and d != prev_name
+                    ]
+                else:
+                    dirs[:] = [d for d in dirs if d not in _UPPER_SO_SKIP_DIRS]
                 logging.info(f"find_upper_so: {root}, {files}")
                 if SO_NAME in files:
                     return root
+            if _is_workspace_boundary(p):
+                break
+        prev_name = p.name
         p = p.parent
-    raise Exception(f"failed to find {SO_NAME} in {current_dir}")
+        level += 1
+    raise Exception(
+        f"failed to find {SO_NAME} within workspace from {current_dir} "
+        "(build //:th_transformer_config or check PYTHONPATH)"
+    )
 
 
 def find_th_transformer(current_dir: str):

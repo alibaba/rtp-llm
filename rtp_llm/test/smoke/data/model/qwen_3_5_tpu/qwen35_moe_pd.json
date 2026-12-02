@@ -1,0 +1,205 @@
+{
+  "tokenizer_path": "/models/Qwen3.5-35B-A3B-FP8",
+  "model_type": "qwen_3_5_tpu",
+  "model_path": "/models/Qwen3.5-35B-A3B-FP8",
+  "tpu_case": {
+    "description": "qwen_3_5_tpu (Qwen3.5-35B-A3B-FP8) dual-card Prefill/Decode separation E2E smoke case: sequential short prompt, streaming SSE response, and determinism pair across P(card 0)->D(card 1) with full-attn KV transfer + GDN recurrent-state RPC handoff.",
+    "kw_ratio": 0.5,
+    "min_stream_chunks": 2,
+    "model_name": "qwen3.5-35b-a3b-fp8",
+    "qwen35": {
+      "target_model_type": "qwen_3_5_tpu",
+      "vocab_size": 248320,
+      "hidden_size": 2048,
+      "num_hidden_layers": 40,
+      "is_moe": true,
+      "tie_word_embeddings": false,
+      "num_experts": 256,
+      "num_experts_per_tok": 8,
+      "moe_intermediate_size": 512,
+      "shared_expert_intermediate_size": 512,
+      "layer_table": {
+        "gdn_layers": 30,
+        "full_attn_layers": 10,
+        "full_attention_interval": 4
+      },
+      "full_attn_geometry": {
+        "num_heads": 16,
+        "num_kv_heads": 2,
+        "head_dim": 256
+      },
+      "gdn_geometry": {
+        "num_k_heads": 16,
+        "num_v_heads": 32,
+        "head_k_dim": 128,
+        "head_v_dim": 128,
+        "conv_kernel": 4
+      },
+      "pool_tags": [
+        "gdn_state",
+        "full_attn_kv"
+      ],
+      "block_size": 128,
+      "mtp_enabled": false,
+      "mtp_num_hidden_layers": 1
+    }
+  },
+  "query_result": [
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话介绍你自己。"
+      },
+      "result": {
+        "response": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Task: Introduce myself in one sentence (用一句话介绍你自己).\n",
+        "keywords": [
+          "1",
+          "analyze",
+          "introduce",
+          "myself",
+          "one",
+          "process",
+          "request",
+          "sentence",
+          "task",
+          "the",
+          "thinking",
+          "一句",
+          "介绍",
+          "你自",
+          "句话",
+          "用一",
+          "绍你",
+          "自己",
+          "话介"
+        ],
+        "iter_count": 32,
+        "finish_reason": "length",
+        "finished": true
+      },
+      "tpu": {
+        "scenario": "a_prefill_short",
+        "label": "p1"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "List the three primary colors and explain what they are in one sentence."
+      },
+      "result": {
+        "response": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Task: List the three primary colors.\n    *   Task: Explain",
+        "keywords": [
+          "task",
+          "the",
+          "1",
+          "analyze",
+          "colors",
+          "explain",
+          "list",
+          "primary",
+          "process",
+          "request",
+          "thinking",
+          "three"
+        ],
+        "iter_count": 32,
+        "finish_reason": "length",
+        "finished": true
+      },
+      "tpu": {
+        "scenario": "c_stream",
+        "label": "s1",
+        "stream": true
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话解释什么是递归。"
+      },
+      "result": {
+        "response": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Task: Explain what recursion is (什么是递归).\n    *   Constraint",
+        "keywords": [
+          "1",
+          "analyze",
+          "constraint",
+          "explain",
+          "process",
+          "recursion",
+          "request",
+          "task",
+          "the",
+          "thinking",
+          "what",
+          "什么",
+          "是递",
+          "递归"
+        ],
+        "iter_count": 32,
+        "finish_reason": "length",
+        "finished": true
+      },
+      "tpu": {
+        "scenario": "d_determinism",
+        "label": "r1",
+        "exclusive": true,
+        "determinism_group": "g_recursion_q35_pd"
+      }
+    },
+    {
+      "query": {
+        "generate_config": {
+          "max_new_tokens": 32,
+          "top_k": 1,
+          "top_p": 0,
+          "temperature": 0.0
+        },
+        "prompt": "用一句话解释什么是递归。"
+      },
+      "result": {
+        "response": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Task: Explain what recursion is (什么是递归).\n    *   Constraint",
+        "keywords": [
+          "1",
+          "analyze",
+          "constraint",
+          "explain",
+          "process",
+          "recursion",
+          "request",
+          "task",
+          "the",
+          "thinking",
+          "what",
+          "什么",
+          "是递",
+          "递归"
+        ],
+        "iter_count": 32,
+        "finish_reason": "length",
+        "finished": true
+      },
+      "tpu": {
+        "scenario": "d_determinism",
+        "label": "r2",
+        "exclusive": true,
+        "determinism_group": "g_recursion_q35_pd"
+      }
+    }
+  ]
+}

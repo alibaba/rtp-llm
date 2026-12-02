@@ -136,6 +136,23 @@ cc_test(
     tags = ["L20_CU13"],
 )
 
+# Exercise packed-mask logits through ExecOpsCpuStubs under --config=cpu.
+cc_test(
+    name = "packed_mask_logits_cpu_stubs_test",
+    srcs = ["PackedMaskLogitsCpuFallbackTest.cc"],
+    deps = [
+        "//rtp_llm/models_py/bindings/core:exec_ctx_cpu_stubs",
+        "//rtp_llm/models_py/bindings/core:generic_sampler_fallback",
+        "@com_google_googletest//:gtest_main",
+    ] + torch_deps(),
+    copts = test_copts,
+    tags = ["cpu"],
+    target_compatible_with = select({
+        "@//:using_cpu": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
 cc_test(
     name = "sample_from_probs_test",
     srcs = ["SampleFromProbsTest.cc"],

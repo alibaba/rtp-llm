@@ -52,8 +52,25 @@ def _load_internal_legacy_renderers() -> None:
         _internal_legacy_renderers_loaded = True
 
 
+def _resolve_model_family(model_type: Optional[str]) -> Optional[str]:
+    if not model_type:
+        return model_type
+    try:
+        from rtp_llm.model_factory_register import resolve_model_family
+    except ModuleNotFoundError as exc:
+        if exc.name in ("rtp_llm.model_factory_register", "rtp_llm"):
+            return model_type
+        raise
+    return resolve_model_family(model_type)
+
+
 def _should_try_internal_legacy_renderer(renderer_type: str) -> bool:
-    from rtp_llm.model_factory_register import get_lazy_model_module_path
+    try:
+        from rtp_llm.model_factory_register import get_lazy_model_module_path
+    except ModuleNotFoundError as exc:
+        if exc.name in ("rtp_llm.model_factory_register", "rtp_llm"):
+            return True
+        raise
 
     model_module_path = get_lazy_model_module_path(renderer_type)
     return model_module_path is None or model_module_path.startswith("internal_source.")
@@ -62,24 +79,41 @@ def _should_try_internal_legacy_renderer(renderer_type: str) -> bool:
 def ensure_renderer_registered(renderer_type: Optional[str]) -> bool:
     if not renderer_type:
         return False
+
     _load_internal_lazy_renderers()
+    candidates = [renderer_type]
+    canonical = _resolve_model_family(renderer_type)
+    if canonical and canonical != renderer_type:
+        candidates.append(canonical)
     with _renderer_registry_lock:
-        if renderer_type in _renderer_factory:
+        if any(candidate in _renderer_factory for candidate in candidates):
             return True
-    module_path = _lazy_renderer_registry.get_module_path(renderer_type)
-    if not module_path:
-        if not _should_try_internal_legacy_renderer(renderer_type):
-            return False
-        _load_internal_legacy_renderers()
-        with _renderer_registry_lock:
-            if renderer_type in _renderer_factory:
-                return True
-        module_path = _lazy_renderer_registry.get_module_path(renderer_type)
-        if not module_path:
-            return False
-    _import_renderer_module(module_path)
+    for candidate in candidates:
+        module_path = _lazy_renderer_registry.get_module_path(candidate)
+        if not module_path and _should_try_internal_legacy_renderer(candidate):
+            _load_internal_legacy_renderers()
+            with _renderer_registry_lock:
+                if any(c in _renderer_factory for c in candidates):
+                    return True
+            module_path = _lazy_renderer_registry.get_module_path(candidate)
+        if module_path:
+            _import_renderer_module(module_path)
+            with _renderer_registry_lock:
+                if any(c in _renderer_factory for c in candidates):
+                    return True
+    return False
+
+
+def get_renderer_cls(renderer_type: Optional[str]) -> Optional[Type[Any]]:
+    if not renderer_type:
+        return None
+    ensure_renderer_registered(renderer_type)
+    canonical = _resolve_model_family(renderer_type)
     with _renderer_registry_lock:
-        return renderer_type in _renderer_factory
+        cls = _renderer_factory.get(renderer_type)
+        if cls is None and canonical:
+            cls = _renderer_factory.get(canonical)
+        return cls
 
 
 def ensure_all_renderers_registered() -> None:
@@ -97,7 +131,8 @@ def _register_builtin_lazy_renderers() -> None:
         ["chatglm4", "chatglm4v"], "rtp_llm.openai.renderers.chatglm4_renderer"
     )
     register_lazy_renderer(
-        ["glm4_moe", "glm_5"], "rtp_llm.openai.renderers.chatglm45_renderer"
+        ["glm4_moe", "glm_5"],
+        "rtp_llm.openai.renderers.chatglm45_renderer",
     )
     register_lazy_renderer(
         ["glm47_moe", "glm4_moe_lite"], "rtp_llm.openai.renderers.chatglm47_renderer"
@@ -109,7 +144,8 @@ def _register_builtin_lazy_renderers() -> None:
         ["deepseek_v31"], "rtp_llm.openai.renderers.deepseekv31_renderer"
     )
     register_lazy_renderer(
-        ["deepseek_v32"], "rtp_llm.openai.renderers.deepseekv32_renderer"
+        ["deepseek_v32"],
+        "rtp_llm.openai.renderers.deepseekv32_renderer",
     )
     register_lazy_renderer(
         ["deepseek_v4"], "rtp_llm.openai.renderers.deepseekv4_renderer"

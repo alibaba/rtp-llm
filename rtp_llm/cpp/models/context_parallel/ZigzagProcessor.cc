@@ -2,6 +2,7 @@
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
 #include <ATen/ops/searchsorted.h>
 #include <numeric>
@@ -82,8 +83,8 @@ torch::Tensor ZigZagProcessor::generateQKVRestoreIndices(const torch::Tensor& pr
         chunk_offset += chunk_length;
         seq_offset += prefill_qkv_len;
     }
-    torch::Tensor sorted_indices = torch::empty(
-        {cp_size * total_token_size}, torch::TensorOptions(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+    torch::Tensor sorted_indices =
+        torch::empty({cp_size * total_token_size}, maybePinnedHostOptions(torch::kInt32));
     int* indices_data = sorted_indices.data_ptr<int>();
 
     for (int flat_idx = 0; flat_idx < cp_size * total_token_size; flat_idx++) {
@@ -106,8 +107,7 @@ torch::Tensor ZigZagProcessor::generateQKVPaddingMask(const torch::Tensor& prefi
 
     // Optimized: Initialize with 1s (valid tokens) first, then overwrite padding with 0s
     // This is faster than separate fill operations for large sequences
-    torch::Tensor padding_mask =
-        torch::empty({total_size}, torch::TensorOptions(torch::kInt32).device(torch::kCPU).pinned_memory(true));
+    torch::Tensor padding_mask = torch::empty({total_size}, maybePinnedHostOptions(torch::kInt32));
     int* mask_data = padding_mask.data_ptr<int>();
 
     // Only fill padding regions (typically smaller than valid regions)

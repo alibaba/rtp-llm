@@ -7,7 +7,7 @@
 #include <limits>
 #include <memory>
 #include <ATen/Generator.h>
-#if defined(USING_CUDA) || defined(USING_ROCM)
+#if USING_CUDA || USING_ROCM
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #endif
 #include "autil/EnvUtil.h"
@@ -15,6 +15,7 @@
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/metrics/RtpLLMMetrics.h"
 #include "rtp_llm/models_py/bindings/core/Types.h"
@@ -205,7 +206,7 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     }
 
     if (generateConfig()->random_seed.has_value()) {
-#if defined(USING_CUDA) || defined(USING_ROCM)
+#if USING_CUDA || USING_ROCM
         sampling_state_.generator = torch::make_generator<torch::CUDAGeneratorImpl>();
 #else
         sampling_state_.generator = torch::make_generator<torch::CPUGeneratorImpl>();
@@ -1359,7 +1360,7 @@ bool GenerateStream::prepareMtpCacheForNextStep() {
         }
     }
 
-    const auto pinned_i32 = torch::TensorOptions().dtype(torch::kInt32).pinned_memory(true);
+    const auto pinned_i32 = maybePinnedHostOptions(torch::kInt32);
     auto       rebuild    = [&](bool kernel) {
         int64_t width = 0;
         for (const auto& tag : tags) {

@@ -45,6 +45,20 @@ def _detect_repetition(text: str, window: int = 20) -> Optional[str]:
     return None
 
 
+def _iter_sse_payloads(curl_response: Any) -> List[str]:
+    payloads: List[str] = []
+    for response in filter(None, curl_response):
+        text = (
+            response.decode("utf-8") if type(response) is bytes else str(response)
+        )
+        if not text.startswith("data:"):
+            continue
+        payload = text[6:] if text.startswith("data: ") else text[5:]
+        if payload.strip() != "[DONE]":
+            payloads.append(payload)
+    return payloads
+
+
 class OpenaiComparer(BaseComparer):
     def __init__(self, *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
@@ -78,13 +92,11 @@ class OpenaiComparer(BaseComparer):
         self, query_info: ChatCompletionRequest, curl_response: Any
     ) -> Dict[str, Any]:
         if self.is_stream:
-            responses = list(filter(None, curl_response))
+            responses = _iter_sse_payloads(curl_response)
             choices = []
             usage = None
-            for response in responses:
-                response_json = json.loads(
-                    response.decode("utf-8")[6:]
-                )  # remove `data: `
+            for payload in responses:
+                response_json = json.loads(payload)
                 res_choices = response_json.get("choices")
                 if choices == []:
                     choices = res_choices

@@ -356,6 +356,18 @@ class MultimodalRpcServer(MultimodalRpcServiceServicer):
                 res = merge_embedding_results(results)
             output_pb = self._transport.transfer(multimodal_inputs, res)
             add_multimodal_feature_hashes(output_pb, res.embeddings, res.feature_hashes)
+            is_v41 = multimodal_inputs.HasField("v41_inputs")
+            img_cnt = (
+                len(multimodal_inputs.v41_inputs.images)
+                if is_v41
+                else len(multimodal_inputs.multimodal_inputs)
+            )
+            logging.info(
+                "[VIT-RPC] RemoteMultimodalEmbedding served v41=%s images=%d request_id=%s",
+                is_v41,
+                img_cnt,
+                multimodal_inputs.request_id,
+            )
             kmonitor.report(
                 GaugeMetrics.VIT_RPC_SERVER_HANDLER_RT_US_METRIC,
                 _now_us() - start_us,

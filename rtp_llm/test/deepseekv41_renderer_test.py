@@ -181,6 +181,19 @@ class V41OfficialEncodingTest(unittest.TestCase):
                     actual.input_ids, fast.encode(expected, add_special_tokens=False)
                 )
 
+    def test_default_thinking_normalization(self):
+        renderer = DeepseekV41Renderer.__new__(DeepseekV41Renderer)
+        for val, expected in (
+            ("disabled", False),
+            ("0", False),
+            (False, False),
+            ("enabled", True),
+            ("1", True),
+            (True, True),
+        ):
+            renderer.think_mode = val
+            self.assertIs(renderer._default_thinking(), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,8 @@
 #include "rtp_llm/cpp/utils/ErrorCode.h"
 #include "autil/LockFreeThreadPool.h"
 #include <algorithm>
+#include <cstdint>
+#include <map>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -362,6 +364,7 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
     std::vector<int>                active_route_ids;
     std::vector<PrefillRouteKeysPB> prefill_route_keys;
     uint64_t                       plan_digest = 0;
+    std::map<std::string, std::set<int32_t>> imported_blocks_by_tag;
     const size_t                   worker_num  = config_.worker_grpc_addrs.size();
     if (!no_transfer) {
         const auto& pc = config_.parallelism_config;
@@ -392,6 +395,20 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
         }
         rank_routes = std::move(routes.value());
 
+        // External execution backends (TPU) import only the pages the routes actually
+        // selected: union of per-layer decode block ids across every projected route,
+        // keyed by cache tag (the load plan carried the same tag/block identity).
+        for (const auto& worker_routes : rank_routes) {
+            for (const auto& route : worker_routes) {
+                for (const auto& layer_block : route.layer_blocks()) {
+                    auto& tag_blocks = imported_blocks_by_tag[layer_block.cache_tag()];
+                    for (const auto block_id : layer_block.block_ids()) {
+                        tag_blocks.insert(static_cast<int32_t>(block_id));
+                    }
+                }
+            }
+        }
+
         std::set<int> active_route_id_set;
         for (const auto& worker_routes : rank_routes) {
             for (const auto& route : worker_routes) {
@@ -417,6 +434,7 @@ P2PSchedulerDecodeRead::AsyncReadResult P2PSchedulerDecodeRead::asyncRead(
                                                                         no_transfer,
                                                                         request_deadline_ms,
                                                                         transfer_deadline_ms);
+    async_context->setImportedBlocksByTag(std::move(imported_blocks_by_tag));
 
     const auto enqueue_time_us = currentTimeUs();
     auto       submit_result   = async_read_pool_->pushTask(

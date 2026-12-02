@@ -65,7 +65,10 @@ from rtp_llm.server.server_args.speculative_decoding_group_args import (
     init_speculative_decoding_group_args,
 )
 from rtp_llm.server.server_args.vit_group_args import init_vit_group_args
-from rtp_llm.utils.backend_registry import ensure_backend_entrypoint_loaded
+from rtp_llm.utils.backend_registry import (
+    ensure_backend_entrypoint_loaded,
+    run_backend_registrations,
+)
 from rtp_llm.utils.kvcm_address import normalize_kvcm_address
 
 _T = TypeVar("_T")
@@ -511,6 +514,12 @@ def init_all_group_args(
     init_pd_separation_group_args(parser, py_env_configs.pd_separation_config)
     init_model_grpc_group_args(parser, py_env_configs.grpc_config)
     init_dash_sc_grpc_group_args(parser, py_env_configs.dash_sc_grpc_config)
+    run_backend_registrations(
+        "server_args",
+        repeatable=True,
+        parser=parser,
+        py_env_configs=py_env_configs,
+    )
 
 
 def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
@@ -542,6 +551,11 @@ def setup_args(args: Optional[Sequence[str]] = None) -> PyEnvConfigs:
 
     # 解析参数（会自动应用所有配置绑定）
     parsed_args = parser.parse_args(args)
+    run_backend_registrations(
+        "post_setup_args",
+        repeatable=True,
+        py_env_configs=py_env_configs,
+    )
     py_env_configs.server_config.validate_allocator_dump_config()
     kv_cache_config = py_env_configs.kv_cache_config
     server_address, vipserver_domain = normalize_kvcm_address(

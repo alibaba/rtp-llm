@@ -2,6 +2,7 @@
 #include "autil/TimeUtility.h"
 #include "torch/all.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <future>
 #include <limits>
@@ -1244,6 +1245,84 @@ TEST_F(NormalEngineTest, testPipelineParallelismRejectsCompactLogprobsBeforeSche
     query->generate_config->return_all_probs = ReturnAllProbsMode::DEFAULT;
     EXPECT_FALSE(engine->makeStream(query)->hasError());
 }
+
+TEST_F(NormalEngineTest, testModelRequestRejectionDoesNotStopEngine) {
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    KVCacheConfig kv_cache_config;
+    auto          params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    params.runtime_config.warm_up = false;
+    auto calls = std::make_shared<std::atomic<int>>(0);
+    NormalExecutor::test_model_factory = [calls, vocab_size = model_config.vocab_size](const GptModelInitParams&) {
+        return std::make_unique<MockModel>(vocab_size, [calls](const GptModelInputs&) {
+            if (calls->fetch_add(1) == 0) {
+                throw ModelRequestError("input rejected before execution");
+            }
+        });
+    };
+    struct FactoryResetGuard {
+        ~FactoryResetGuard() {
+            NormalExecutor::test_model_factory = nullptr;
+        }
+    } factory_reset_guard;
+    auto engine = std::make_shared<NormalEngine>(params, nullptr);
+    auto make_query = []() {
+        auto query                             = std::make_shared<GenerateInput>();
+        query->input_ids                       = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+        query->generate_config                 = std::make_shared<GenerateConfig>();
+        query->generate_config->max_new_tokens = 1;
+        return query;
+    };
+    auto rejected = engine->enqueue(make_query());
+    EXPECT_FALSE(rejected->nextOutput().ok());
+    EXPECT_TRUE(rejected->hasError());
+
+    auto following = engine->enqueue(make_query());
+    auto output = following->nextOutput();
+    ASSERT_TRUE(output.ok());
+    EXPECT_FALSE(following->hasError());
+    ASSERT_EQ(output.value().generate_outputs.size(), 1u);
+    EXPECT_TRUE(output.value().generate_outputs[0].finished);
+    EXPECT_EQ(calls->load(), 2);
+}
+
+TEST_F(NormalEngineTest, testMixedSchedulerModeFallsBackWithoutModelSupport) {
+    ModelConfig   model_config;
+    RuntimeConfig runtime_config;
+    runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode = "mixed";
+    runtime_config.warm_up                                       = false;
+    KVCacheConfig kv_cache_config;
+    auto          params = createEngineInitParams(CustomConfig{}, model_config, runtime_config, kv_cache_config);
+    NormalExecutor::test_model_factory = [vocab_size = model_config.vocab_size](const GptModelInitParams&) {
+        return std::make_unique<MockModel>(vocab_size);
+    };
+    struct FactoryResetGuard {
+        ~FactoryResetGuard() {
+            NormalExecutor::test_model_factory = nullptr;
+        }
+    } factory_reset_guard;
+    auto  engine    = std::make_shared<NormalEngine>(params, nullptr);
+    auto* scheduler = dynamic_cast<FIFOScheduler*>(&engine->getScheduler());
+    ASSERT_NE(scheduler, nullptr);
+    EXPECT_FALSE(scheduler->allow_mixed_prefill_decode_);
+}
+
+#if !USING_CUDA && !USING_ROCM
+TEST_F(NormalEngineTest, testBeamSearchRejectedWithoutDeviceBackend) {
+    auto engine                              = createMockEngine(CustomConfig{});
+    auto query                               = make_shared<GenerateInput>();
+    query->input_ids                         = torch::tensor({1, 2, 3, 4}, torch::kInt32);
+    query->generate_config                   = make_shared<GenerateConfig>();
+    query->generate_config->num_beams        = 2;
+    query->generate_config->max_new_tokens   = 2;
+
+    auto stream = engine->enqueue(query);
+    ASSERT_NE(stream, nullptr);
+    EXPECT_TRUE(stream->hasError());
+    EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(engine->getScheduler().onflightStreams(), 0);
+}
+#endif
 
 TEST_F(NormalEngineTest, testDecodeRoleRejectsPrefillOnlyBeforeScheduling) {
     CustomConfig config;

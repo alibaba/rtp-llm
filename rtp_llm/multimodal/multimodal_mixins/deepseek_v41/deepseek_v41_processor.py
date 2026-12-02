@@ -14,10 +14,16 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import torch
-from PIL import Image, ImageOps
-from pillow_heif import register_heif_opener
+try:
+    from PIL import Image, ImageOps
+except ImportError:  # pragma: no cover - optional for text-only bundles
+    Image = ImageOps = None  # type: ignore[assignment]
+try:
+    from pillow_heif import register_heif_opener
 
-register_heif_opener()
+    register_heif_opener()
+except ImportError:  # pragma: no cover - optional for text-only bundles
+    pass
 
 TEXT = -1
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
@@ -246,6 +252,8 @@ def prepare_vl_inputs_from_token_ids(
         data = load_image_bytes(next(records), url_loader=url_loader)
         if max_image_bytes is not None and len(data) > max_image_bytes:
             raise ValueError("Multimodal file size is too large")
+        if Image is None:
+            raise ImportError("Pillow is required for V4.1 image inputs")
         try:
             with Image.open(io.BytesIO(data)) as image:
                 patches, vit_h, vit_w, llm_h, llm_w = preprocess_image(image, config)

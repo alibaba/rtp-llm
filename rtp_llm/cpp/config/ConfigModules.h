@@ -478,7 +478,8 @@ struct BatchDecodeSchedulerConfig {
 enum class PDFusionSchedulerMode {
     DEFAULT = 0,
     RATIO   = 1,
-    UNKNOWN = 2,
+    MIXED   = 2,
+    UNKNOWN = 3,
 };
 
 PDFusionSchedulerMode parsePDFusionSchedulerMode(const std::string& mode);
@@ -489,6 +490,7 @@ struct FIFOSchedulerConfig {
     // PDFUSION scheduler mode. Supported values:
     //   ""      -> default FIFO/decode-first scheduler
     //   "ratio" -> PDFusionRatioScheduler with decode_prefill_ratio
+    //   "mixed" -> FIFOScheduler allowing mixed prefill+decode batches on PDFUSION
     std::string pdfusion_scheduler_mode = "";
     // PDFusionRatioScheduler cadence knob, as a decode:prefill round ratio string.
     //   "0"   -> always try PREFILL first when a waiting stream exists.

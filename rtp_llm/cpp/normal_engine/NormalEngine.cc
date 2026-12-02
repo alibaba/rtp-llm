@@ -15,30 +15,40 @@
 #include "rtp_llm/cpp/engine_base/schedulers/BatchDecodeScheduler.h"
 #include "rtp_llm/cpp/engine_base/schedulers/SchedulerUtils.h"
 #include "rtp_llm/cpp/telemetry/TelemetryRuntime.h"
+#include "rtp_llm/cpp/cache/AsyncContext.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/PPTopologyValidator.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCacheFactory.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPromptConstructor.h"
 #include "rtp_llm/cpp/models/GenerationPrefillCudaGraphEligibility.h"
+#include "rtp_llm/cpp/models/PyWrappedModel.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
 #include "rtp_llm/cpp/utils/DevicePin.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
+#include "rtp_llm/cpp/utils/TimeUtil.h"
 #include "rtp_llm/cpp/utils/TorchCudaOom.h"
 #include "rtp_llm/models_py/bindings/OpDefs.h"
+#include <pybind11/stl.h>
 #include "autil/TimeUtility.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpExecutor.h"
 #include <c10/core/InferenceMode.h>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <list>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
 #include <random>
 #include <stdexcept>
@@ -189,6 +199,265 @@ int NormalEngine::calculateReserveStep(const EngineInitParams& params) {
     return static_cast<int>(std::max(main_reserve, static_cast<size_t>(pp_reserve)));
 }
 
+class ExternalKvImportAsyncContext final: public AsyncContext {
+public:
+    void waitDone() override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return done_; });
+    }
+
+    void onDone(DoneCallback callback) override {
+        if (!callback) {
+            return;
+        }
+        ErrorInfo result;
+        bool      already_done = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (done_) {
+                already_done = true;
+                result       = error_info_;
+            } else {
+                callbacks_.push_back(std::move(callback));
+            }
+        }
+        if (already_done) {
+            callback(result);
+        }
+    }
+
+    bool done() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return done_;
+    }
+
+    bool success() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return done_ && !error_info_.hasError();
+    }
+
+    ErrorInfo errorInfo() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_info_;
+    }
+
+    void complete(ErrorInfo error_info) {
+        std::vector<DoneCallback> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (done_) {
+                return;
+            }
+            error_info_ = std::move(error_info);
+            done_       = true;
+            callbacks.swap(callbacks_);
+        }
+        cv_.notify_all();
+        for (auto& callback : callbacks) {
+            if (callback) {
+                callback(error_info_);
+            }
+        }
+    }
+
+private:
+    mutable std::mutex        mutex_;
+    std::condition_variable   cv_;
+    bool                      done_{false};
+    ErrorInfo                 error_info_{ErrorInfo::OkStatus()};
+    std::vector<DoneCallback> callbacks_;
+};
+
+class NormalEngine::ExternalKvImportWorker {
+public:
+    ExternalKvImportWorker(std::shared_ptr<py::object> py_model, int64_t max_import_timeout_ms):
+        py_model_(std::move(py_model)),
+        max_import_timeout_ms_(std::max<int64_t>(1, max_import_timeout_ms)),
+        worker_([this] { runLoop(); }) {}
+
+    ~ExternalKvImportWorker() {
+        stop();
+    }
+
+    std::shared_ptr<AsyncContext> submit(int64_t                                         request_id,
+                                         const std::map<std::string, std::set<int32_t>>& blocks_by_tag,
+                                         int64_t                                         request_deadline_ms,
+                                         std::shared_ptr<void>                           resource_pin) {
+        return enqueueTask(
+            Task::Kind::IMPORT, request_id, blocks_by_tag, request_deadline_ms, std::move(resource_pin), {});
+    }
+
+    std::shared_ptr<AsyncContext> submitExport(int64_t                                         request_id,
+                                               const std::map<std::string, std::set<int32_t>>& blocks_by_tag,
+                                               int64_t                                         timeout_ms,
+                                               std::shared_ptr<void>                           resource_pin,
+                                               std::function<void()>                           on_exported) {
+        return enqueueTask(Task::Kind::EXPORT,
+                           request_id,
+                           blocks_by_tag,
+                           timeout_ms,
+                           std::move(resource_pin),
+                           std::move(on_exported));
+    }
+
+    void stop() {
+        std::deque<Task> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                return;
+            }
+            stopping_ = true;
+            dropped.swap(queue_);
+        }
+        cv_.notify_all();
+        for (auto& task : dropped) {
+            task.on_success = nullptr;
+            task.resource_pin.reset();
+            task.context->complete(ErrorInfo(ErrorCode::CANCELLED, "external KV transfer cancelled during engine stop"));
+        }
+        if (worker_.joinable()) {
+            // Release the Python GIL before joining if stop() was called from Python,
+            // because the worker acquires the GIL to invoke on_kv_cache_loaded/export.
+            if (Py_IsInitialized() && PyGILState_Check()) {
+                py::gil_scoped_release release;
+                worker_.join();
+            } else {
+                worker_.join();
+            }
+        }
+        py_model_.reset();
+    }
+
+private:
+    struct Task {
+        enum class Kind {
+            IMPORT,
+            EXPORT,
+        };
+
+        Kind                                          kind{Kind::IMPORT};
+        int64_t                                       request_id{0};
+        std::map<std::string, std::set<int32_t>>      blocks_by_tag;
+        int64_t                                       request_deadline_ms{0};
+        std::shared_ptr<void>                         resource_pin;
+        std::function<void()>                         on_success;
+        std::shared_ptr<ExternalKvImportAsyncContext> context;
+    };
+
+    std::shared_ptr<AsyncContext> enqueueTask(Task::Kind                                      kind,
+                                              int64_t                                         request_id,
+                                              const std::map<std::string, std::set<int32_t>>& blocks_by_tag,
+                                              int64_t                                         deadline_or_timeout_ms,
+                                              std::shared_ptr<void>                           resource_pin,
+                                              std::function<void()>                           on_success) {
+        auto context = std::make_shared<ExternalKvImportAsyncContext>();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                return std::make_shared<CompletedAsyncContext>(
+                    ErrorInfo(ErrorCode::CANCELLED, "external KV worker stopped"));
+            }
+            queue_.push_back(Task{kind,
+                                  request_id,
+                                  blocks_by_tag,
+                                  deadline_or_timeout_ms,
+                                  std::move(resource_pin),
+                                  std::move(on_success),
+                                  context});
+        }
+        cv_.notify_one();
+        return context;
+    }
+
+    void runLoop() {
+        while (true) {
+            Task task;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+                if (stopping_ && queue_.empty()) {
+                    return;
+                }
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            ErrorInfo result = executeTask(task);
+            if (task.kind == Task::Kind::EXPORT && result.ok() && task.on_success) {
+                try {
+                    task.on_success();
+                } catch (const std::exception& error) {
+                    result = ErrorInfo(ErrorCode::EXECUTION_EXCEPTION,
+                                       std::string("external KV export post-hook failed: ") + error.what());
+                }
+            }
+            // Release block refs only after transfer (and any cache admission) finishes.
+            task.on_success = nullptr;
+            task.resource_pin.reset();
+            task.context->complete(std::move(result));
+        }
+    }
+
+    ErrorInfo executeTask(const Task& task) {
+        const bool  is_export = task.kind == Task::Kind::EXPORT;
+        std::string transfer_error;
+        if (!is_export && task.request_deadline_ms > 0 && task.request_deadline_ms - currentTimeMs() <= 0) {
+            return ErrorInfo(ErrorCode::LOAD_KV_CACHE_FAILED,
+                             "external KV import failed: KV import cancelled or loading deadline exceeded");
+        }
+        {
+            py::gil_scoped_acquire gil;
+            const auto&            model = *py_model_;
+            try {
+                const int64_t now_ms     = currentTimeMs();
+                const int64_t timeout_ms = is_export ?
+                                               (task.request_deadline_ms > 0 ?
+                                                    std::min(task.request_deadline_ms, max_import_timeout_ms_) :
+                                                    max_import_timeout_ms_) :
+                                               (task.request_deadline_ms > 0 ?
+                                                    std::min(task.request_deadline_ms - now_ms, max_import_timeout_ms_) :
+                                                    max_import_timeout_ms_);
+                if (timeout_ms <= 0) {
+                    transfer_error = "KV import cancelled or loading deadline exceeded";
+                } else {
+                    py::dict blocks;
+                    for (const auto& [tag, ids] : task.blocks_by_tag) {
+                        blocks[py::str(tag)] = py::cast(std::vector<int32_t>(ids.begin(), ids.end()));
+                    }
+                    model.attr(is_export ? "on_kv_cache_export" : "on_kv_cache_loaded")(
+                        task.request_id, blocks, timeout_ms);
+                    if (!is_export && task.request_deadline_ms > 0 && currentTimeMs() >= task.request_deadline_ms) {
+                        transfer_error = "KV import completed after cancellation or loading deadline";
+                    }
+                }
+            } catch (const py::error_already_set& error) {
+                // Destroy the Python exception while the GIL is still held.
+                transfer_error = error.what();
+            } catch (const std::exception& error) {
+                transfer_error = error.what();
+            }
+        }
+        if (!transfer_error.empty()) {
+            if (is_export) {
+                RTP_LLM_LOG_WARNING("external KV export failed, request_id=%ld error=%s",
+                                    task.request_id,
+                                    transfer_error.c_str());
+                return ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, "external KV export failed: " + transfer_error);
+            }
+            return ErrorInfo(ErrorCode::LOAD_KV_CACHE_FAILED, "external KV import failed: " + transfer_error);
+        }
+        return ErrorInfo::OkStatus();
+    }
+
+    std::shared_ptr<py::object> py_model_;
+    const int64_t               max_import_timeout_ms_;
+    std::mutex                  mutex_;
+    std::condition_variable     cv_;
+    bool                        stopping_{false};
+    std::deque<Task>            queue_;
+    std::thread                 worker_;
+};
+
 NormalEngine::NormalEngine(const EngineInitParams&                       params,
                            std::unique_ptr<ProposeModelEngineInitParams> propose_params):
     EngineBase(params),
@@ -208,6 +477,10 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     RTP_LLM_LOG_INFO(__PRETTY_FUNCTION__);
     // As in PyWrappedModel, failed construction must release Python references under the GIL.
     auto cleanup_on_failure = [](NormalEngine* engine) noexcept {
+        if (engine->external_kv_import_worker_) {
+            engine->external_kv_import_worker_->stop();
+            engine->external_kv_import_worker_.reset();
+        }
         if (engine->custom_output_selector_) {
             py::gil_scoped_acquire gil;
             engine->custom_output_selector_ = py::object();
@@ -217,8 +490,63 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     resource_context_.defer_grammar_to_pp_tail = parallelism_config.pp_size > 1 && parallelism_config.pp_rank == 0;
     if (params.py_model && !params.py_model.is_none()) {
         py::gil_scoped_acquire gil;
+        model_supports_mixed_prefill_decode_ = resolveModelSupportsMixedPrefillDecode(params.py_model);
         if (py::hasattr(params.py_model, "custom_output_handler")) {
             custom_output_selector_ = params.py_model.attr("custom_output_handler").attr("select_token_position");
+        }
+        const bool has_kv_import = py::hasattr(params.py_model, "on_kv_cache_loaded");
+        const bool has_kv_export = py::hasattr(params.py_model, "on_kv_cache_export");
+        if (has_kv_import || has_kv_export) {
+            // External execution backends (TPU) stage peer and local-tier KV in C++ host pages
+            // and transfer them with their worker pools asynchronously on a dedicated FIFO
+            // thread so loadCacheDone()/tryReleaseKVBlock() never hold stream/scheduler locks
+            // or the GIL across RPC.
+            auto held_py_model = std::shared_ptr<py::object>(new py::object(params.py_model), [](py::object* obj) {
+                py::gil_scoped_acquire gil;
+                delete obj;
+            });
+            constexpr int64_t kDefaultExternalKvImportTimeoutMs = 5000;
+            const int64_t     max_import_timeout_ms =
+                pd_sep_config.load_cache_timeout_ms > 0 ? pd_sep_config.load_cache_timeout_ms :
+                                                          kDefaultExternalKvImportTimeoutMs;
+            external_kv_import_worker_ =
+                std::make_shared<ExternalKvImportWorker>(std::move(held_py_model), max_import_timeout_ms);
+            std::weak_ptr<ExternalKvImportWorker> weak_worker = external_kv_import_worker_;
+            if (has_kv_import) {
+                resource_context_.external_kv_import =
+                    [weak_worker](int64_t                                         request_id,
+                                  const std::map<std::string, std::set<int32_t>>& blocks_by_tag,
+                                  int64_t                                         request_deadline_ms,
+                                  std::shared_ptr<void>                           resource_pin)
+                    -> std::shared_ptr<AsyncContext> {
+                    auto worker = weak_worker.lock();
+                    if (!worker) {
+                        return std::make_shared<CompletedAsyncContext>(
+                            ErrorInfo(ErrorCode::CANCELLED, "external KV import worker stopped"));
+                    }
+                    return worker->submit(request_id, blocks_by_tag, request_deadline_ms, std::move(resource_pin));
+                };
+            }
+            if (has_kv_export) {
+                resource_context_.external_kv_export =
+                    [weak_worker](int64_t                                         request_id,
+                                  const std::map<std::string, std::set<int32_t>>& blocks_by_tag,
+                                  int64_t                                         timeout_ms,
+                                  std::shared_ptr<void>                           resource_pin,
+                                  std::function<void()>                           on_exported)
+                    -> std::shared_ptr<AsyncContext> {
+                    auto worker = weak_worker.lock();
+                    if (!worker) {
+                        return std::make_shared<CompletedAsyncContext>(
+                            ErrorInfo(ErrorCode::CANCELLED, "external KV export worker stopped"));
+                    }
+                    return worker->submitExport(request_id,
+                                                blocks_by_tag,
+                                                timeout_ms,
+                                                std::move(resource_pin),
+                                                std::move(on_exported));
+                };
+            }
         }
     }
     // Reject an explicitly requested generation-prefill/speculative combination
@@ -274,10 +602,12 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     }
     reserve_step_ = calculateReserveStep(params);
     RTP_LLM_LOG_INFO("normal engine speculative reserve_step is %d", reserve_step_);
-#if !USING_CUDA
+#if USING_ROCM
     // On ROCm, this constructor runs on a gRPC handler thread that defaults to
     // GPU 0. Set the correct device so all GPU allocations (KV cache, etc.) go
     // to the right device.  The guard is scoped to the constructor body.
+    // 原 `#if !USING_CUDA` 写法把 CPU/TPU 构建也带进来：CPU-only torch 构造
+    // kCUDA DeviceGuard 直接抛 "not linked with support for cuda devices"。
     c10::DeviceGuard ctor_device_guard(
         c10::Device(c10::kCUDA, static_cast<c10::DeviceIndex>(parallelism_config.local_rank)));
     RTP_LLM_LOG_INFO("ROCm NormalEngine ctor: set device to %d", parallelism_config.local_rank);
@@ -362,13 +692,16 @@ void NormalEngine::initScheduler() {
     const auto pdfusion_scheduler_mode =
         parsePDFusionSchedulerMode(runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode);
     if (pdfusion_scheduler_mode == PDFusionSchedulerMode::UNKNOWN) {
-        RTP_LLM_LOG_WARNING("unknown pdfusion_scheduler_mode [%s], expected '' or 'ratio'; mode will be ignored",
+        RTP_LLM_LOG_WARNING("unknown pdfusion_scheduler_mode [%s], expected '', 'ratio', or 'mixed'; mode will be ignored",
                             runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode.c_str());
     }
     if (parallelism_config.pp_size > 1) {
         if (pdfusion_scheduler_mode == PDFusionSchedulerMode::RATIO) {
             RTP_LLM_LOG_WARNING(
                 "pdfusion_scheduler_mode [ratio] is ignored because pipeline parallelism uses PPScheduler");
+        } else if (pdfusion_scheduler_mode == PDFusionSchedulerMode::MIXED) {
+            RTP_LLM_LOG_WARNING(
+                "pdfusion_scheduler_mode [mixed] is ignored because pipeline parallelism uses PPScheduler");
         }
         scheduler_.reset(new PPScheduler(runtime_config,
                                          model_config_,
@@ -395,13 +728,23 @@ void NormalEngine::initScheduler() {
         if (pdfusion_scheduler_mode == PDFusionSchedulerMode::RATIO) {
             RTP_LLM_LOG_WARNING("pdfusion_scheduler_mode [ratio] is ignored because role_type [%d] is not PDFUSION",
                                 static_cast<int>(pd_sep_config.role_type));
+        } else if (pdfusion_scheduler_mode == PDFusionSchedulerMode::MIXED
+                   && pd_sep_config.role_type != RoleType::PDFUSION) {
+            RTP_LLM_LOG_WARNING("pdfusion_scheduler_mode [mixed] is ignored because role_type [%d] is not PDFUSION",
+                                static_cast<int>(pd_sep_config.role_type));
+        } else if (pdfusion_scheduler_mode == PDFusionSchedulerMode::MIXED && !model_supports_mixed_prefill_decode_) {
+            RTP_LLM_LOG_WARNING(
+                "pdfusion_scheduler_mode [mixed] is ignored because the loaded model does not declare "
+                "supports_mixed_prefill_decode=True; falling back to decode-first FIFO");
         }
         scheduler_.reset(new FIFOScheduler(runtime_config,
                                            model_config_,
                                            pd_sep_config,
                                            parallelism_config,
                                            resource_context_.cache_manager,
-                                           metrics_reporter_));
+                                           metrics_reporter_,
+                                           /*max_score_len=*/1,
+                                           model_supports_mixed_prefill_decode_));
         RTP_LLM_LOG_INFO("create fifo scheduler done");
     }
 }
@@ -409,6 +752,10 @@ void NormalEngine::initScheduler() {
 NormalEngine::~NormalEngine() {
     RTP_LLM_LOG_INFO("destory normal engine");
     (void)stop();
+    if (external_kv_import_worker_) {
+        external_kv_import_worker_->stop();
+        external_kv_import_worker_.reset();
+    }
     if (custom_output_selector_) {
         py::gil_scoped_acquire gil;
         custom_output_selector_ = py::object();
@@ -821,7 +1168,7 @@ std::shared_ptr<GenerateStream> NormalEngine::createMinFakeStream(int32_t max_ne
                                      torch::Tensor(),
                                      false};
         stream->update(update_info);
-        const auto cuda_i32 = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
+        const auto cuda_i32 = preferredDeviceOptions(torch::kInt32);
         stream->setNormalAsyncDeviceState(GenerateStream::NormalAsyncDeviceState{
             .epoch                 = 0,
             .last_sample_token_gpu = torch::zeros({1}, cuda_i32),
@@ -1144,6 +1491,10 @@ absl::Status NormalEngine::stop() {
     if (!finalize_status.ok()) {
         RTP_LLM_LOG_ERROR("scheduler stop finalization failed: %s", finalize_status.ToString().c_str());
     }
+    if (external_kv_import_worker_) {
+        external_kv_import_worker_->stop();
+        external_kv_import_worker_.reset();
+    }
     resource_context_.cache_manager->stopP2PConnector();
     resource_context_.cache_manager->stopMetricsReporter();
     if (!scheduler_status.ok()) {
@@ -1189,6 +1540,11 @@ absl::Status NormalEngine::trySaveStepError() const {
 
 bool NormalEngine::validateStreamForScheduling(const GenerateStreamPtr& stream) const {
     if (stream->hasError()) {
+        return false;
+    }
+    if (!kHasDeviceBackend && stream->hasNumBeams()) {
+        stream->reportError(ErrorCode::INVALID_PARAMS,
+                            "beam search is not supported without a CUDA/ROCm device backend");
         return false;
     }
     if (parallelism_config.pp_size > 1 && stream->generateConfig()->return_logprobs) {

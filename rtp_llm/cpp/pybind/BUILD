@@ -90,6 +90,10 @@ cc_library(
         "//rtp_llm/cpp/utils:debug_utils",
         "@havenask//aios/autil:base64",
         "@havenask//aios/autil:zlib",
+        # CacheStore 数据面写路径正典实现（三种构建共用；见 models_py/bindings/core
+        # 的 exec_ops_cache_store）——与 exec_ctx_cpu_stubs（CPU 符号提供方）同库链接，
+        # runtimeCreateEvent 在 CPU 构建由 stub 的 nullptr 版本解析。
+        "//rtp_llm/models_py/bindings/core:exec_ops_cache_store",
     ] + torch_deps() + select_py_bindings() + select({
         "@//:using_cuda12": [
             "//rtp_llm/cpp/utils:device_pin",
@@ -98,6 +102,14 @@ cc_library(
             "//rtp_llm/models_py/bindings/cuda/ops:gpu_base",
         ],
         "@//:using_rocm": ["//rtp_llm/models_py/bindings/core:exec_ctx_rocm"],
+        "@//:using_cpu": [
+            # CPU/TPU 构建：exec_ctx_state/exec_ctx_rocm 均未链接，ExecOps 符号
+            # 由退化 stub 提供（否则 libth_transformer.so dlopen 报未解析符号）；
+            # generic_sampler_fallback 提供纯 torch 的 sampleGreedy/
+            # mappingDraft2Target 实现供 stub 转发。
+            "//rtp_llm/models_py/bindings/core:exec_ctx_cpu_stubs",
+            "//rtp_llm/models_py/bindings/core:generic_sampler_fallback",
+        ],
         "//conditions:default": [],
     }) + no_block_copy_link_deps(),
     copts = copts(),

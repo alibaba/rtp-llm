@@ -291,3 +291,11 @@ cc_library(
     copts = copts(),
     visibility = ["//visibility:public"],
 )
+
+cc_library(
+    name = "device_tensor_utils",
+    hdrs = ["DeviceTensorUtils.h"],
+    deps = torch_deps(),
+    copts = copts(),
+    visibility = ["//visibility:public"],
+)

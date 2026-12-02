@@ -3,6 +3,7 @@ import logging
 from setproctitle import setproctitle
 
 from rtp_llm.config.engine_config import EngineConfig
+from rtp_llm.device.device_type import default_torch_device
 from rtp_llm.config.log_config import setup_logging
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.server_config_setup import setup_cuda_device_and_accl_env
@@ -29,8 +30,12 @@ def vit_start_server(
     from rtp_llm.metrics import kmonitor
 
     kmonitor.bind_service_draining(service_draining)
-    # Set server_id on the passed config
+    # Set server_id and vit_server_count on the passed configs
     py_env_configs.server_config.vit_server_id = server_id
+    py_env_configs.vit_config.vit_server_id = server_id
+    py_env_configs.vit_config.vit_server_count = (
+        py_env_configs.server_config.vit_server_count
+    )
     if rdma_port is not None:
         py_env_configs.vit_config.output_transport.rdma.port = rdma_port
     setproctitle(f"rtp_llm_vit_server_{server_id}")
@@ -69,9 +74,10 @@ def vit_start_server(
         model_config=model_config,
         engine_config=engine_config,
         vit_config=py_env_configs.vit_config,
-        device=f"cuda:{local_rank}",
+        device=default_torch_device(local_rank),
         server_id=server_id,
         is_proxy_mode=is_proxy_mode,
+        vit_server_count=py_env_configs.server_config.vit_server_count,
     )
 
     logging.info(

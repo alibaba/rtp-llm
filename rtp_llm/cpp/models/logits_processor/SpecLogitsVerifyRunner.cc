@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 
 #include <algorithm>
 #include <limits>
@@ -95,7 +96,7 @@ void SpecLogitsVerifyRunner::ensureBuffersFit(const VerifyShape& shape) {
     const int64_t W    = static_cast<int64_t>(shape.bitmask_words);
 
     auto cpu_i32    = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCPU);
-    auto pinned_i32 = cpu_i32.pinned_memory(true);
+    auto pinned_i32 = maybePinnedHostOptions(torch::kInt32);
 
     if (!has2DCapacity(draft_tokens_cpu_, B, P)) {
         draft_tokens_cpu_ = torch::empty({B, P}, pinned_i32);
@@ -253,7 +254,7 @@ SpecLogitsVerifyRunner::LaunchResult SpecLogitsVerifyRunner::run(const LaunchTas
         // Pinned scratch is reused across rounds; wait for the previous
         // consumer's recorded GPU work before overwriting it. An event the
         // consumer never recorded completes immediately.
-        last_consumed_event_->synchronize();
+        synchronizeTorchEvent(*last_consumed_event_);
         last_consumed_event_.reset();
     }
 #endif

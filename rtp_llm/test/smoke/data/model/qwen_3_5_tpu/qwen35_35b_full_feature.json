@@ -1,0 +1,635 @@
+{
+    "tokenizer_path": "/models/Qwen3.5-35B-A3B-FP8",
+    "model_type": "qwen_3_5_tpu",
+    "model_path": "/models/Qwen3.5-35B-A3B-FP8",
+    "tpu_case": {
+        "description": "qwen_3_5_tpu (35B) full-feature E2E smoke case: baseline text, VL multimodal image+MRoPE, 4-way staggered concurrent mixed P+D isolation, sequential prefix reuse_cache (>=320 tokens / >=2 blocks), determinism, and SSE streaming.",
+        "model_name": "qwen3.5-35b-a3b-fp8",
+        "kw_ratio": 0.5,
+        "min_stream_chunks": 4
+    },
+    "query_result": [
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "用一句话介绍你自己。",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "我是 Qwen3.5，阿里巴巴最新推出的通义千问大语言模型，具备强大的语言理解、逻辑推理及多模态分析能力，",
+                "keywords": [
+                    "语言",
+                    "3.5",
+                    "qwen3",
+                    "义千",
+                    "具备",
+                    "出的",
+                    "分析",
+                    "千问",
+                    "及多",
+                    "备强",
+                    "多模",
+                    "大的",
+                    "大语",
+                    "巴巴",
+                    "巴最",
+                    "强大",
+                    "态分",
+                    "推出",
+                    "推理",
+                    "新推",
+                    "最新",
+                    "析能",
+                    "模型",
+                    "模态"
+                ],
+                "iter_count": 32,
+                "finish_reason": "length",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "a_baseline_text",
+                "label": "t1"
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 48,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "rtp_llm/test/smoke/data/model/qwen_vl/1.jpeg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Describe the main object and scene in this image concisely."
+                            }
+                        ]
+                    }
+                ],
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "A woman and her yellow Labrador Retriever are sitting on a sandy beach at sunset, sharing a joyful moment as the dog gives her its paw. The warm golden light bathes the scene, with gentle ocean waves rolling in the background.",
+                "keywords": [
+                    "the",
+                    "her",
+                    "and",
+                    "are",
+                    "background",
+                    "bathes",
+                    "beach",
+                    "dog",
+                    "gentle",
+                    "gives",
+                    "golden",
+                    "its",
+                    "joyful",
+                    "labrador",
+                    "light",
+                    "moment",
+                    "ocean",
+                    "paw",
+                    "retriever",
+                    "rolling",
+                    "sandy",
+                    "scene",
+                    "sharing",
+                    "sitting"
+                ],
+                "iter_count": 48,
+                "finish_reason": "length",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "b_vision_vl",
+                "label": "v1"
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "rtp_llm/test/smoke/data/model/qwen_vl/1.jpeg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "What animal appears in this image and where is it located? Answer briefly."
+                            }
+                        ]
+                    }
+                ],
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "A dog is sitting on the sand at a beach.",
+                "keywords": [
+                    "beach",
+                    "dog",
+                    "sand",
+                    "sitting",
+                    "the"
+                ],
+                "iter_count": 12,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "b_vision_vl",
+                "label": "v2"
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 48,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "Start your response immediately with the word ALPHA. What is the capital city of France?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "ALPHA The capital city of France is Paris.",
+                "keywords": [
+                    "alpha",
+                    "capital",
+                    "city",
+                    "france",
+                    "paris",
+                    "the"
+                ],
+                "iter_count": 11,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "c_multibatch_mixed_pd",
+                "label": "m1",
+                "mode": "concurrent",
+                "start_delay_ms": 0,
+                "marker": "ALPHA",
+                "expect_keywords": [
+                    "ALPHA"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 48,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "Start your response immediately with the word BETA. What does 2 + 2 equal?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "BETA 2 + 2 equals 4.",
+                "keywords": [
+                    "2",
+                    "4",
+                    "beta",
+                    "equals"
+                ],
+                "iter_count": 12,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "c_multibatch_mixed_pd",
+                "label": "m2",
+                "mode": "concurrent",
+                "start_delay_ms": 0,
+                "marker": "BETA",
+                "expect_keywords": [
+                    "BETA"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "Start your response immediately with the word GAMMA. At what temperature in Celsius does water boil at sea level?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "GAMMA Water boils at 100 degrees Celsius at sea level.",
+                "keywords": [
+                    "100",
+                    "boils",
+                    "celsius",
+                    "degrees",
+                    "gamma",
+                    "level",
+                    "sea",
+                    "water"
+                ],
+                "iter_count": 17,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "c_multibatch_mixed_pd",
+                "label": "m3",
+                "mode": "concurrent",
+                "start_delay_ms": 150,
+                "marker": "GAMMA",
+                "expect_keywords": [
+                    "GAMMA"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "Start your response immediately with the word DELTA. What color is a clear daytime sky?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "DELTA The color of a clear daytime sky is blue.",
+                "keywords": [
+                    "blue",
+                    "clear",
+                    "color",
+                    "daytime",
+                    "delta",
+                    "sky",
+                    "the"
+                ],
+                "iter_count": 13,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "c_multibatch_mixed_pd",
+                "label": "m4",
+                "mode": "concurrent",
+                "start_delay_ms": 300,
+                "marker": "DELTA",
+                "expect_keywords": [
+                    "DELTA"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "You are a concise technical reference assistant answering factual questions across physics, computer architecture, chemistry, planetary science, and mathematics. Follow these rules strictly: first, read the shared reference specification carefully; second, ground every numerical answer in standard scientific conventions; third, respond directly in one or two clear sentences without unnecessary preamble. Reference Specification Section A (Orbital Mechanics and Astronomy): Earth orbits the Sun at an average distance of one astronomical unit, roughly 149.6 million kilometers, completing one sidereal orbit in 365.256 days. Mercury is the innermost planet with a 58.6-day rotation period, while Jupiter is the largest planet in the solar system with a mass exceeding twice that of all other planets combined. Saturn has a prominent icy ring system and over one hundred confirmed moons, including Titan with its dense nitrogen atmosphere. Reference Specification Section B (Chemistry and Materials): Pure water at standard sea-level atmospheric pressure of 101.325 kilopascals freezes at 0 degrees Celsius and boils at 100 degrees Celsius. Carbon has atomic number 6 and forms diamond, graphite, graphene, and fullerenes through covalent bonding. Sodium chloride forms a face-centered cubic crystal lattice with alternating sodium and chloride ions. Reference Specification Section C (Computing and Systems): A byte consists of eight bits capable of representing 256 distinct unsigned integer values from zero through 255. Binary search locates an element in a sorted array of N items in logarithmic O(log N) comparisons, whereas hash tables provide average constant-time O(1) lookup under low load factors and uniform hashing. Prefix KV caching stores computed attention keys and values per fixed-size block so subsequent requests sharing an identical leading token sequence skip redundant prefill computation for all matched full blocks.\n\nQuestion: According to Section A, which planet is the largest in the solar system?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "According to Section A, Jupiter is the largest planet in the solar system. It has a mass exceeding twice that of all other planets combined.",
+                "keywords": [
+                    "the",
+                    "according",
+                    "all",
+                    "combined",
+                    "exceeding",
+                    "has",
+                    "jupiter",
+                    "largest",
+                    "mass",
+                    "other",
+                    "planet",
+                    "planets",
+                    "section",
+                    "solar",
+                    "system",
+                    "that",
+                    "twice"
+                ],
+                "iter_count": 29,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "d_reuse_cache_prefix",
+                "label": "q_cache_warm",
+                "prompt_tokens_min": 256,
+                "expect_keywords": [
+                    "Jupiter"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "You are a concise technical reference assistant answering factual questions across physics, computer architecture, chemistry, planetary science, and mathematics. Follow these rules strictly: first, read the shared reference specification carefully; second, ground every numerical answer in standard scientific conventions; third, respond directly in one or two clear sentences without unnecessary preamble. Reference Specification Section A (Orbital Mechanics and Astronomy): Earth orbits the Sun at an average distance of one astronomical unit, roughly 149.6 million kilometers, completing one sidereal orbit in 365.256 days. Mercury is the innermost planet with a 58.6-day rotation period, while Jupiter is the largest planet in the solar system with a mass exceeding twice that of all other planets combined. Saturn has a prominent icy ring system and over one hundred confirmed moons, including Titan with its dense nitrogen atmosphere. Reference Specification Section B (Chemistry and Materials): Pure water at standard sea-level atmospheric pressure of 101.325 kilopascals freezes at 0 degrees Celsius and boils at 100 degrees Celsius. Carbon has atomic number 6 and forms diamond, graphite, graphene, and fullerenes through covalent bonding. Sodium chloride forms a face-centered cubic crystal lattice with alternating sodium and chloride ions. Reference Specification Section C (Computing and Systems): A byte consists of eight bits capable of representing 256 distinct unsigned integer values from zero through 255. Binary search locates an element in a sorted array of N items in logarithmic O(log N) comparisons, whereas hash tables provide average constant-time O(1) lookup under low load factors and uniform hashing. Prefix KV caching stores computed attention keys and values per fixed-size block so subsequent requests sharing an identical leading token sequence skip redundant prefill computation for all matched full blocks.\n\nQuestion: According to Section B, what is the atomic number of carbon?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "According to Section B, the atomic number of carbon is 6.",
+                "keywords": [
+                    "6",
+                    "according",
+                    "atomic",
+                    "carbon",
+                    "number",
+                    "section",
+                    "the"
+                ],
+                "iter_count": 15,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "d_reuse_cache_prefix",
+                "label": "q_cache_hit_1",
+                "prompt_tokens_min": 256,
+                "expect_keywords": [
+                    "6"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "You are a concise technical reference assistant answering factual questions across physics, computer architecture, chemistry, planetary science, and mathematics. Follow these rules strictly: first, read the shared reference specification carefully; second, ground every numerical answer in standard scientific conventions; third, respond directly in one or two clear sentences without unnecessary preamble. Reference Specification Section A (Orbital Mechanics and Astronomy): Earth orbits the Sun at an average distance of one astronomical unit, roughly 149.6 million kilometers, completing one sidereal orbit in 365.256 days. Mercury is the innermost planet with a 58.6-day rotation period, while Jupiter is the largest planet in the solar system with a mass exceeding twice that of all other planets combined. Saturn has a prominent icy ring system and over one hundred confirmed moons, including Titan with its dense nitrogen atmosphere. Reference Specification Section B (Chemistry and Materials): Pure water at standard sea-level atmospheric pressure of 101.325 kilopascals freezes at 0 degrees Celsius and boils at 100 degrees Celsius. Carbon has atomic number 6 and forms diamond, graphite, graphene, and fullerenes through covalent bonding. Sodium chloride forms a face-centered cubic crystal lattice with alternating sodium and chloride ions. Reference Specification Section C (Computing and Systems): A byte consists of eight bits capable of representing 256 distinct unsigned integer values from zero through 255. Binary search locates an element in a sorted array of N items in logarithmic O(log N) comparisons, whereas hash tables provide average constant-time O(1) lookup under low load factors and uniform hashing. Prefix KV caching stores computed attention keys and values per fixed-size block so subsequent requests sharing an identical leading token sequence skip redundant prefill computation for all matched full blocks.\n\nQuestion: According to Section C, how many distinct unsigned values can one byte represent?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "According to Section C, one byte consisting of eight bits can represent 256 distinct unsigned integer values ranging from zero through 255.",
+                "keywords": [
+                    "255",
+                    "256",
+                    "according",
+                    "bits",
+                    "byte",
+                    "can",
+                    "consisting",
+                    "distinct",
+                    "eight",
+                    "from",
+                    "integer",
+                    "one",
+                    "ranging",
+                    "represent",
+                    "section",
+                    "through",
+                    "unsigned",
+                    "values",
+                    "zero"
+                ],
+                "iter_count": 31,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "d_reuse_cache_prefix",
+                "label": "q_cache_hit_2",
+                "prompt_tokens_min": 256,
+                "expect_keywords": [
+                    "256"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "You are a concise technical reference assistant answering factual questions across physics, computer architecture, chemistry, planetary science, and mathematics. Follow these rules strictly: first, read the shared reference specification carefully; second, ground every numerical answer in standard scientific conventions; third, respond directly in one or two clear sentences without unnecessary preamble. Reference Specification Section A (Orbital Mechanics and Astronomy): Earth orbits the Sun at an average distance of one astronomical unit, roughly 149.6 million kilometers, completing one sidereal orbit in 365.256 days. Mercury is the innermost planet with a 58.6-day rotation period, while Jupiter is the largest planet in the solar system with a mass exceeding twice that of all other planets combined. Saturn has a prominent icy ring system and over one hundred confirmed moons, including Titan with its dense nitrogen atmosphere. Reference Specification Section B (Chemistry and Materials): Pure water at standard sea-level atmospheric pressure of 101.325 kilopascals freezes at 0 degrees Celsius and boils at 100 degrees Celsius. Carbon has atomic number 6 and forms diamond, graphite, graphene, and fullerenes through covalent bonding. Sodium chloride forms a face-centered cubic crystal lattice with alternating sodium and chloride ions. Reference Specification Section C (Computing and Systems): A byte consists of eight bits capable of representing 256 distinct unsigned integer values from zero through 255. Binary search locates an element in a sorted array of N items in logarithmic O(log N) comparisons, whereas hash tables provide average constant-time O(1) lookup under low load factors and uniform hashing. Prefix KV caching stores computed attention keys and values per fixed-size block so subsequent requests sharing an identical leading token sequence skip redundant prefill computation for all matched full blocks.\n\nQuestion: According to Section A, which moon of Saturn has a dense nitrogen atmosphere?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "According to Section A, Titan is the moon of Saturn that possesses a dense nitrogen atmosphere.",
+                "keywords": [
+                    "according",
+                    "atmosphere",
+                    "dense",
+                    "moon",
+                    "nitrogen",
+                    "possesses",
+                    "saturn",
+                    "section",
+                    "that",
+                    "the",
+                    "titan"
+                ],
+                "iter_count": 19,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "d_reuse_cache_prefix",
+                "label": "q_cache_hit_3",
+                "prompt_tokens_min": 256,
+                "expect_keywords": [
+                    "Titan"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "You are a concise technical reference assistant answering factual questions across physics, computer architecture, chemistry, planetary science, and mathematics. Follow these rules strictly: first, read the shared reference specification carefully; second, ground every numerical answer in standard scientific conventions; third, respond directly in one or two clear sentences without unnecessary preamble. Reference Specification Section A (Orbital Mechanics and Astronomy): Earth orbits the Sun at an average distance of one astronomical unit, roughly 149.6 million kilometers, completing one sidereal orbit in 365.256 days. Mercury is the innermost planet with a 58.6-day rotation period, while Jupiter is the largest planet in the solar system with a mass exceeding twice that of all other planets combined. Saturn has a prominent icy ring system and over one hundred confirmed moons, including Titan with its dense nitrogen atmosphere. Reference Specification Section B (Chemistry and Materials): Pure water at standard sea-level atmospheric pressure of 101.325 kilopascals freezes at 0 degrees Celsius and boils at 100 degrees Celsius. Carbon has atomic number 6 and forms diamond, graphite, graphene, and fullerenes through covalent bonding. Sodium chloride forms a face-centered cubic crystal lattice with alternating sodium and chloride ions. Reference Specification Section C (Computing and Systems): A byte consists of eight bits capable of representing 256 distinct unsigned integer values from zero through 255. Binary search locates an element in a sorted array of N items in logarithmic O(log N) comparisons, whereas hash tables provide average constant-time O(1) lookup under low load factors and uniform hashing. Prefix KV caching stores computed attention keys and values per fixed-size block so subsequent requests sharing an identical leading token sequence skip redundant prefill computation for all matched full blocks.\n\nQuestion: According to Section C, what is the comparison complexity of binary search?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "According to Section C, binary search locates an element in a sorted array of N items with a comparison complexity of O(log N).",
+                "keywords": [
+                    "according",
+                    "array",
+                    "binary",
+                    "comparison",
+                    "complexity",
+                    "element",
+                    "items",
+                    "locates",
+                    "log",
+                    "search",
+                    "section",
+                    "sorted",
+                    "with"
+                ],
+                "iter_count": 28,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "e_reuse_determinism",
+                "label": "r1",
+                "exclusive": true,
+                "determinism_group": "g_reuse_det_q35",
+                "prompt_tokens_min": 256,
+                "expect_keywords": [
+                    "O(log N)",
+                    "log N",
+                    "logarithmic"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "You are a concise technical reference assistant answering factual questions across physics, computer architecture, chemistry, planetary science, and mathematics. Follow these rules strictly: first, read the shared reference specification carefully; second, ground every numerical answer in standard scientific conventions; third, respond directly in one or two clear sentences without unnecessary preamble. Reference Specification Section A (Orbital Mechanics and Astronomy): Earth orbits the Sun at an average distance of one astronomical unit, roughly 149.6 million kilometers, completing one sidereal orbit in 365.256 days. Mercury is the innermost planet with a 58.6-day rotation period, while Jupiter is the largest planet in the solar system with a mass exceeding twice that of all other planets combined. Saturn has a prominent icy ring system and over one hundred confirmed moons, including Titan with its dense nitrogen atmosphere. Reference Specification Section B (Chemistry and Materials): Pure water at standard sea-level atmospheric pressure of 101.325 kilopascals freezes at 0 degrees Celsius and boils at 100 degrees Celsius. Carbon has atomic number 6 and forms diamond, graphite, graphene, and fullerenes through covalent bonding. Sodium chloride forms a face-centered cubic crystal lattice with alternating sodium and chloride ions. Reference Specification Section C (Computing and Systems): A byte consists of eight bits capable of representing 256 distinct unsigned integer values from zero through 255. Binary search locates an element in a sorted array of N items in logarithmic O(log N) comparisons, whereas hash tables provide average constant-time O(1) lookup under low load factors and uniform hashing. Prefix KV caching stores computed attention keys and values per fixed-size block so subsequent requests sharing an identical leading token sequence skip redundant prefill computation for all matched full blocks.\n\nQuestion: According to Section C, what is the comparison complexity of binary search?",
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "According to Section C, binary search locates an element in a sorted array of N items with a comparison complexity of O(log N).",
+                "keywords": [
+                    "according",
+                    "array",
+                    "binary",
+                    "comparison",
+                    "complexity",
+                    "element",
+                    "items",
+                    "locates",
+                    "log",
+                    "search",
+                    "section",
+                    "sorted",
+                    "with"
+                ],
+                "iter_count": 28,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "e_reuse_determinism",
+                "label": "r2",
+                "exclusive": true,
+                "determinism_group": "g_reuse_det_q35",
+                "prompt_tokens_min": 256,
+                "expect_keywords": [
+                    "O(log N)",
+                    "log N",
+                    "logarithmic"
+                ]
+            }
+        },
+        {
+            "query": {
+                "generate_config": {
+                    "max_new_tokens": 32,
+                    "top_k": 1,
+                    "top_p": 0,
+                    "temperature": 0.0
+                },
+                "prompt": "Count from 1 to 10, one number per line.",
+                "yield_generator": true,
+                "chat_template_kwargs": {
+                    "enable_thinking": false
+                }
+            },
+            "result": {
+                "response": "1\n2\n3\n4\n5\n6\n7\n8\n9\n10",
+                "keywords": [
+                    "1",
+                    "10",
+                    "2",
+                    "3",
+                    "4",
+                    "5",
+                    "6",
+                    "7",
+                    "8",
+                    "9"
+                ],
+                "iter_count": 21,
+                "finish_reason": "stop",
+                "finished": true
+            },
+            "tpu": {
+                "scenario": "f_stream_sse",
+                "label": "s1",
+                "stream": true
+            }
+        }
+    ]
+}

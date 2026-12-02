@@ -1,9 +1,11 @@
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #if USING_ROCM
 #include <hip/hip_runtime.h>
-#else
+#elif USING_CUDA
 #include <c10/cuda/CUDACachingAllocator.h>
 #include "rtp_llm/models_py/bindings/cuda/cuda_host_utils.h"
+#else
+#include <cstring>
 #endif
 
 namespace rtp_llm {
@@ -14,7 +16,7 @@ namespace {
 inline void graphCheck(hipError_t result, const char* call_expr) {
     RTP_LLM_CHECK_WITH_INFO(result == hipSuccess, "%s failed: %s", call_expr, hipGetErrorString(result));
 }
-#else
+#elif USING_CUDA
 inline void graphCheck(cudaError_t result, const char* call_expr) {
     (void)call_expr;
     check_cuda_value(result);
@@ -93,9 +95,11 @@ void enter_graph_capture(GraphNcclCaptureContext* ctx) {
         RTP_LLM_LOG_WARNING("Failed to enter graph capture mode: %s", e.what());
         throw;
     }
-#else
+#elif USING_CUDA
     (void)ctx;
     CaptureCheck::in_cuda_graph_capture = true;
+#else
+    (void)ctx;
 #endif
 }
 
@@ -128,9 +132,11 @@ void exit_graph_capture(GraphNcclCaptureContext* ctx) {
         throw;
     }
     rocm::setHipGraphCaptureEnabled(false);
-#else
+#elif USING_CUDA
     (void)ctx;
     CaptureCheck::in_cuda_graph_capture = false;
+#else
+    (void)ctx;
 #endif
 }
 
@@ -143,7 +149,7 @@ void graphMemcpyAsync(void* dst, const void* src, size_t size, GraphMemcpyKind k
         hip_kind = hipMemcpyHostToDevice;
     }
     graphCheck(hipMemcpyAsync(dst, src, size, hip_kind, static_cast<hipStream_t>(stream)), "hipMemcpyAsync");
-#else
+#elif USING_CUDA
     cudaMemcpyKind cuda_kind = cudaMemcpyDeviceToDevice;
     if (kind == GraphMemcpyKind::D2H) {
         cuda_kind = cudaMemcpyDeviceToHost;
@@ -151,22 +157,32 @@ void graphMemcpyAsync(void* dst, const void* src, size_t size, GraphMemcpyKind k
         cuda_kind = cudaMemcpyHostToDevice;
     }
     graphCheck(cudaMemcpyAsync(dst, src, size, cuda_kind, static_cast<cudaStream_t>(stream)), "cudaMemcpyAsync");
+#else
+    (void)kind;
+    (void)stream;
+    std::memcpy(dst, src, size);
 #endif
 }
 
 void graphDeviceSynchronize() {
 #if USING_ROCM
     graphCheck(hipDeviceSynchronize(), "hipDeviceSynchronize");
-#else
+#elif USING_CUDA
     graphCheck(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+#else
+    // No GPU stream to synchronize in CPU/TPU builds.
 #endif
 }
 
 void graphMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
 #if USING_ROCM
     graphCheck(hipMemGetInfo(free_bytes, total_bytes), "hipMemGetInfo");
-#else
+#elif USING_CUDA
     graphCheck(cudaMemGetInfo(free_bytes, total_bytes), "cudaMemGetInfo");
+#else
+    // Device memory is managed externally on CPU/TPU builds.
+    *free_bytes = 0;
+    *total_bytes = 0;
 #endif
 }
 
@@ -200,6 +216,7 @@ GraphPoolHandle graphPoolHandle() {
 #endif
 }
 
+#if USING_CUDA || USING_ROCM
 void graphCaptureBegin(at::cuda::CUDAGraph& graph, GraphPoolHandle pool) {
 #if USING_CUDA
     graph.capture_begin(pool);
@@ -208,6 +225,7 @@ void graphCaptureBegin(at::cuda::CUDAGraph& graph, GraphPoolHandle pool) {
     graph.capture_begin();
 #endif
 }
+#endif  // USING_CUDA || USING_ROCM
 
 void finish_capture_session() {
 #if USING_ROCM

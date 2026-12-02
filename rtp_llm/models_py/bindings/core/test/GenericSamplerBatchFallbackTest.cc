@@ -8,7 +8,9 @@
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 
 namespace rtp_llm {
-GreedyOutput sampleGreedy(const GreedyParams& params);
+GreedyOutput  sampleGreedy(const GreedyParams& params);
+torch::Tensor sampleFromProbs(const torch::Tensor& probabilities);
+void          rejectionSampling(const RejectionSamplingParams& params);
 }
 
 namespace {
@@ -250,6 +252,102 @@ TEST(GenericSamplerBatchFallbackTest, PureTopPExcludesOutsideNucleus) {
               makeGenerators(std::vector<uint64_t>(32, 17)));
 
     EXPECT_TRUE(token_ids.eq(0).logical_or(token_ids.eq(1)).all().item<bool>());
+}
+
+TEST(GenericSamplerBatchFallbackTest, RejectionSamplingGreedyAcceptAllIncludesBonus) {
+    auto draft_tokens  = torch::tensor({{4, 7}}, torch::kInt32);
+    auto target_tokens = torch::tensor({{10, 4}, {11, 7}, {12, 9}}, torch::kInt32);
+    auto target_probs  = torch::full({1, 3, 16}, 1.0f / 16.0f, torch::kFloat32);
+    auto uniforms      = torch::zeros({1, 3}, torch::kFloat32);
+    auto do_sample     = torch::tensor({false}, torch::kBool);
+    auto output_tokens = torch::zeros({1, 3}, torch::kInt32);
+    auto accept_len    = torch::zeros({1}, torch::kInt32);
+
+    rejectionSampling(
+        {{}, draft_tokens, uniforms, target_probs, target_tokens, output_tokens, accept_len, do_sample, true});
+
+    EXPECT_TRUE(torch::equal(accept_len, torch::tensor({3}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(output_tokens, torch::tensor({{4, 7, 9}}, torch::kInt32)));
+}
+
+TEST(GenericSamplerBatchFallbackTest, RejectionSamplingGreedyEarlyRejectPadsTail) {
+    auto draft_tokens  = torch::tensor({{4, 7, 2}}, torch::kInt32);
+    auto target_tokens = torch::tensor({{4}, {5}, {2}, {9}}, torch::kInt32);
+    auto target_probs  = torch::full({1, 4, 16}, 1.0f / 16.0f, torch::kFloat32);
+    auto uniforms      = torch::zeros({1, 4}, torch::kFloat32);
+    auto do_sample     = torch::tensor({false}, torch::kBool);
+    auto output_tokens = torch::zeros({1, 4}, torch::kInt32);
+    auto accept_len    = torch::zeros({1}, torch::kInt32);
+
+    rejectionSampling(
+        {{}, draft_tokens, uniforms, target_probs, target_tokens, output_tokens, accept_len, do_sample, true});
+
+    EXPECT_TRUE(torch::equal(accept_len, torch::tensor({2}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(output_tokens, torch::tensor({{4, 5, -1, -1}}, torch::kInt32)));
+}
+
+TEST(GenericSamplerBatchFallbackTest, RejectionSamplingStochasticPointMassResidual) {
+    auto draft_tokens  = torch::tensor({{1, 2}}, torch::kInt32);
+    auto target_tokens = torch::tensor({{0}, {0}, {0}}, torch::kInt32);
+    auto target_probs  = torch::zeros({1, 3, 4}, torch::kFloat32);
+    // Step 0 accepted: q[1]=0.8 > u=0.5; step 1 rejected: q[2]=0.1 < u=0.5, residual on [0]=0.2, [3]=0.7.
+    target_probs[0][0][1] = 0.8f;
+    target_probs[0][1][0] = 0.2f;
+    target_probs[0][1][2] = 0.1f;
+    target_probs[0][1][3] = 0.7f;
+    // Uniform row: step 0 u=0.5 (accept), step 1 u=0.5 (reject), residual draw at index min(pos+1, steps)=2 -> 0.5*0.9=0.45 -> token 3.
+    auto uniforms      = torch::tensor({{0.5f, 0.5f, 0.5f}}, torch::kFloat32);
+    auto do_sample     = torch::tensor({true}, torch::kBool);
+    auto output_tokens = torch::zeros({1, 3}, torch::kInt32);
+    auto accept_len    = torch::zeros({1}, torch::kInt32);
+
+    rejectionSampling(
+        {{}, draft_tokens, uniforms, target_probs, target_tokens, output_tokens, accept_len, do_sample, true});
+
+    EXPECT_TRUE(torch::equal(accept_len, torch::tensor({2}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(output_tokens, torch::tensor({{1, 3, -1}}, torch::kInt32)));
+}
+
+TEST(GenericSamplerBatchFallbackTest, RejectionSamplingDenseDraftAndMixedBatch) {
+    // Row 0 stochastic reject at step 0 with dense draft_probs; Row 1 greedy reject at step 1.
+    auto draft_probs   = torch::zeros({2, 2, 4}, torch::kFloat32);
+    draft_probs[0][0]  = torch::tensor({0.0f, 0.8f, 0.2f, 0.0f});
+    draft_probs[0][1]  = torch::tensor({0.25f, 0.25f, 0.25f, 0.25f});
+    draft_probs[1][0]  = torch::tensor({1.0f, 0.0f, 0.0f, 0.0f});
+    draft_probs[1][1]  = torch::tensor({0.0f, 1.0f, 0.0f, 0.0f});
+    auto draft_tokens  = torch::tensor({{1, 2}, {0, 1}}, torch::kInt32);
+    auto target_tokens = torch::tensor({{3}, {0}, {0}, {0}, {3}, {2}}, torch::kInt32);
+    auto target_probs  = torch::zeros({2, 3, 4}, torch::kFloat32);
+    // Row 0 step 0: q=[0.1, 0.2, 0.6, 0.1], p=[0.0, 0.8, 0.2, 0.0], residual sum=0.1+0+0.4+0.1=0.6.
+    // Reject since u=0.5 * p[1]=0.4 >= q[1]=0.2. Draw at index min(pos+1,2)=1: 0.4 * 0.6 = 0.24 -> cdf[0]=0.1, cdf[2]=0.5 > 0.24 -> token 2.
+    target_probs[0][0] = torch::tensor({0.1f, 0.2f, 0.6f, 0.1f});
+    target_probs[1][0] = torch::tensor({1.0f, 0.0f, 0.0f, 0.0f});
+    target_probs[1][1] = torch::tensor({0.0f, 0.0f, 0.0f, 1.0f});
+    auto uniforms      = torch::tensor({{0.5f, 0.4f, 0.0f}, {0.9f, 0.9f, 0.0f}}, torch::kFloat32);
+    auto do_sample     = torch::tensor({true, false}, torch::kBool);
+    auto output_tokens = torch::zeros({2, 3}, torch::kInt32);
+    auto accept_len    = torch::zeros({2}, torch::kInt32);
+
+    rejectionSampling({draft_probs,
+                       draft_tokens,
+                       uniforms,
+                       target_probs,
+                       target_tokens,
+                       output_tokens,
+                       accept_len,
+                       do_sample,
+                       false});
+
+    EXPECT_TRUE(torch::equal(accept_len, torch::tensor({1, 2}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(output_tokens, torch::tensor({{2, -1, -1}, {0, 3, -1}}, torch::kInt32)));
+}
+
+TEST(GenericSamplerBatchFallbackTest, SampleFromProbsSamplesCpuDistribution) {
+    auto probs = torch::tensor({{0.0f, 0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f, 0.0f}}, torch::kFloat32);
+    auto out   = sampleFromProbs(probs);
+    EXPECT_EQ(out.scalar_type(), torch::kInt32);
+    EXPECT_TRUE(out.device().is_cpu());
+    EXPECT_TRUE(torch::equal(out, torch::tensor({2, 0}, torch::kInt32)));
 }
 
 }  // namespace

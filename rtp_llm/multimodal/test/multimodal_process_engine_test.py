@@ -215,6 +215,24 @@ class MMProcessEngineTest(TestCase):
         self.assertEqual(res.embeddings, [torch.tensor(0)])
         self.assertEqual(res.position_ids, [])
 
+    def test_submit_v41_uses_four_arg_multimodal_input(self):
+        fake_emb = torch.zeros(2, 4)
+        self.mm_process_engine.mm_part.validate_prepared_images = (
+            lambda imgs: list(imgs)
+        )
+        with patch.object(
+            self.mm_process_engine,
+            "_compute_embeddings",
+            return_value=([fake_emb], [], []),
+        ) as compute:
+            res = self.mm_process_engine.submit_v41([{"dummy": 1}], timeout_ms=500)
+        self.assertEqual(len(res.embeddings), 1)
+        items = compute.call_args.args[0]
+        self.assertEqual(len(items), 1)
+        self.assertIsInstance(items[0].mm_inputs[0], MultimodalInput)
+        self.assertEqual(items[0].mm_inputs[0].url, "")
+        self.assertEqual(items[0].mm_inputs[0].mm_type, MMUrlType.IMAGE)
+
     @patch("rtp_llm.multimodal.mm_process_engine.kmonitor.report")
     def test_embedding_length_metric_sums_a_request(self, report):
         """A multi-image request emits one gauge containing all visual tokens."""

@@ -804,6 +804,8 @@ class ModelLoader:
         if self._load_config.force_cpu_load_weights:
             logging.warning("force_cpu_load_weights is enabled, load weights to cpu")
             return "cpu"
+        if str(current_device) == "cpu":
+            return "cpu"
         non_expert_mem, expert_mem = self._eval_local_model_weight_memory()
         device_mem_info = self._load_config.exported_device.get_mem_info()
         if device_mem_info is None:

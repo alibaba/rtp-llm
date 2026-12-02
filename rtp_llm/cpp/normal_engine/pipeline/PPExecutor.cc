@@ -31,6 +31,7 @@
 #include "rtp_llm/cpp/normal_engine/pipeline/PPBatchStreamProcessor.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpCompute.h"
 #include "rtp_llm/cpp/utils/AssertUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/cpp/utils/StatusUtil.h"
@@ -470,21 +471,22 @@ PPExecutor::PPExecutor(const EngineInitParams&                params,
             RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.defined() && dspark_markov_w2_.defined(),
                                     "PP DSpARK requires markov_w1 and markov_w2 weights");
             const int64_t padded_draft_vocab_size = (static_cast<int64_t>(draft_vocab_size_) + 127) / 128 * 128;
-            RTP_LLM_CHECK_WITH_INFO(dspark_markov_w1_.is_cuda() && dspark_markov_w2_.is_cuda()
-                                        && dspark_markov_w1_.dim() == 2 && dspark_markov_w2_.dim() == 2
+            RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(dspark_markov_w1_)
+                                        && tensorOnPreferredDevice(dspark_markov_w2_) && dspark_markov_w1_.dim() == 2
+                                        && dspark_markov_w2_.dim() == 2
                                         && dspark_markov_w1_.size(1) == dspark_markov_w2_.size(1)
                                         && dspark_markov_w1_.size(0) >= params.model_config_.vocab_size
                                         && dspark_markov_w2_.size(0) >= static_cast<int64_t>(draft_vocab_size_)
                                         && dspark_markov_w2_.size(0) <= padded_draft_vocab_size
                                         && dspark_markov_w1_.scalar_type() == dspark_markov_w2_.scalar_type(),
-                                    "PP DSpARK Markov weights must be CUDA [target_vocab,rank] and "
+                                    "PP DSpARK Markov weights must be preferred-device [target_vocab,rank] and "
                                     "[draft_vocab,rank] tensors with matching rank and dtype");
             dspark_markov_w2_ = dspark_markov_w2_.narrow(0, 0, static_cast<int64_t>(draft_vocab_size_));
             if (draft_vocab_size_ != static_cast<size_t>(params.model_config_.vocab_size)) {
-                RTP_LLM_CHECK_WITH_INFO(d2t_map_.defined() && d2t_map_.is_cuda() && d2t_map_.dim() == 1
+                RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(d2t_map_) && d2t_map_.dim() == 1
                                             && d2t_map_.scalar_type() == torch::kInt64
                                             && d2t_map_.numel() == static_cast<int64_t>(draft_vocab_size_),
-                                        "reduced-vocabulary PP DSpARK requires a CUDA int64 d2t map");
+                                        "reduced-vocabulary PP DSpARK requires a preferred-device int64 d2t map");
                 const auto d2t_min = d2t_map_.min().item<int64_t>();
                 const auto d2t_max = d2t_map_.max().item<int64_t>();
                 RTP_LLM_CHECK_WITH_INFO(d2t_min >= 0 && d2t_max < params.model_config_.vocab_size,
@@ -531,7 +533,7 @@ PPExecutor::~PPExecutor() {
     }
     stopResultSender();
     /** Finish local model-buffer consumers before destroying the models. */
-    last_compute_done_.synchronize();
+    cuda_graph::graphEventSynchronize(last_compute_done_);
     cudaProfilerEnd();
 }
 
@@ -542,7 +544,7 @@ void PPExecutor::waitLastRun() {
         std::unique_lock<std::mutex> lock(result_send_mutex_);
         result_send_cv_.wait(lock, [this] { return !result_send_task_; });
     } else {
-        last_compute_done_.synchronize();
+        cuda_graph::graphEventSynchronize(last_compute_done_);
     }
 }
 
@@ -583,6 +585,9 @@ void PPExecutor::releaseAllModelBuffers() {
 }
 
 void PPExecutor::ensureModelInputOnGpu(GptModelInputs& model_input) {
+    if (!kHasDeviceBackend) {
+        return;
+    }
     /** Keep CPU multimodal tensors alive until their asynchronous H2D copies finish. */
     for (auto* tensors : {&model_input.multimodal_features, &model_input.mm_extra_input}) {
         if (!tensors->has_value()) {
@@ -971,8 +976,8 @@ PPDraftOutput PPExecutor::runDraftStep(const PPExecutionPlan&  plan,
                         plan.middle_chunk_boundary_tokens);
                 }
             } else if (is_verify && draft_input_layout_ == mtp::DraftInputLayout::FIXED_WIDTH) {
-                /** Fixed-width rejection sync skips shape exchange; allocate peer buffers for its CUDA broadcasts. */
-                const auto cuda_i32            = torch::TensorOptions(torch::kInt32).device(torch::kCUDA);
+                /** Fixed-width rejection sync skips shape exchange; allocate peer buffers for its broadcasts. */
+                const auto cuda_i32            = preferredDeviceOptions(torch::kInt32);
                 draft_input.is_target_verify   = false;
                 draft_input.combo_tokens       = torch::empty({request_batch_size * (propose_step_ + 1)}, cuda_i32);
                 draft_input.lm_output_indexes  = torch::empty({request_batch_size}, cuda_i32);
@@ -1252,58 +1257,84 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
     mtp::DSparkCacheStoreDrainGuard cache_store_drain_guard{
         track_dspark_cache_store_, model_.get(), draft_commit_model_.get()};
     if (!model_input.skip_run) {
-        ensureModelInputOnGpu(model_input);
+        std::string step_request_error = std::move(input_tensors.request_error);
+        const auto  make_step_error_result = [&](const std::string& message) {
+            PPPendingResult error_pending;
+            error_pending.result.request_ids = plan.request_ids.clone();
+            const auto stream_count          = static_cast<size_t>(plan.request_ids.numel());
+            error_pending.result.request_outputs.resize(stream_count);
+            error_pending.result.request_errors.assign(
+                stream_count, ErrorInfo(ErrorCode::EXECUTION_EXCEPTION, message));
+            return error_pending;
+        };
+
         std::optional<GrammarPrefetchContext> grammar_prefetch;
-        if (isLastStage() && isStageRoot() && !prefill_only && !model_input.is_fake_stream
-            && !model_input.is_middle_chunk_only) {
-            RTP_LLM_PROFILE_SCOPE("executor.pp.grammar_prefetch");
-            grammar_prefetch =
-                batch_stream_processor_->prepareLogitsProcessorsAsync(plan.sampling_plan, sampling_states_);
-        }
-        if (cache_manager_) {
-            RTP_LLM_PROFILE_SCOPE("executor.pp.kv_cache_update");
-            if (model_input.kv_cache_update_mapping.defined()) {
-                cache_manager_->blockBatchCopyByGroup(
-                    decodeCacheUpdateMapping(model_input.kv_cache_update_mapping,
-                                             model_input.kv_cache_group_tags));
+        GptModelOutputs                       model_output;
+        if (step_request_error.empty()) {
+            ensureModelInputOnGpu(model_input);
+            if (isLastStage() && isStageRoot() && !prefill_only && !model_input.is_fake_stream
+                && !model_input.is_middle_chunk_only) {
+                RTP_LLM_PROFILE_SCOPE("executor.pp.grammar_prefetch");
+                grammar_prefetch =
+                    batch_stream_processor_->prepareLogitsProcessorsAsync(plan.sampling_plan, sampling_states_);
             }
-        }
+            if (cache_manager_) {
+                RTP_LLM_PROFILE_SCOPE("executor.pp.kv_cache_update");
+                if (model_input.kv_cache_update_mapping.defined()) {
+                    cache_manager_->blockBatchCopyByGroup(
+                        decodeCacheUpdateMapping(model_input.kv_cache_update_mapping,
+                                                 model_input.kv_cache_group_tags));
+                }
+            }
 
-        const bool force = isStageRoot() && enable_detail_log_;
-        if (force) {
-            RTP_LLM_LOG_INFO("model_input: %s", model_input.debugString(force).c_str());
-        } else {
-            RTP_LLM_LOG_TRACE("model_input: %s", model_input.debugString(force).c_str());
-        }
-        if (model_inputs_logger_) {
-            model_inputs_logger_->log(model_input, ModelInputsModelRole::NORMAL, model_->model_id_);
-        }
+            const bool force = isStageRoot() && enable_detail_log_;
+            if (force) {
+                RTP_LLM_LOG_INFO("model_input: %s", model_input.debugString(force).c_str());
+            } else {
+                RTP_LLM_LOG_TRACE("model_input: %s", model_input.debugString(force).c_str());
+            }
+            if (model_inputs_logger_) {
+                model_inputs_logger_->log(model_input, ModelInputsModelRole::NORMAL, model_->model_id_);
+            }
 
-        GptModelOutputs model_output;
-        {
-            /** Keep target CP field updates and upstream activations out of draft inputs. */
-            auto target_input             = model_input;
-            target_input.pp_intermediates = std::move(input_tensors.tensors);
             {
-                RTP_LLM_PROFILE_SCOPE_DYNAMIC("executor.pp.target_forward(verify=%d,batch=%" PRId64 ",tokens=%" PRId64 ")",
-                                              model_input.is_target_verify,
-                                              model_input.input_lengths.numel(),
-                                              model_input.combo_tokens.numel());
-                const auto start_time_us            = autil::TimeUtility::currentTimeInMicroSeconds();
-                model_output                        = model_->forward(target_input);
-                executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
-            }
+                /** Keep target CP field updates and upstream activations out of draft inputs. */
+                auto target_input             = model_input;
+                target_input.pp_intermediates = std::move(input_tensors.tensors);
+                try {
+                    RTP_LLM_PROFILE_SCOPE_DYNAMIC(
+                        "executor.pp.target_forward(verify=%d,batch=%" PRId64 ",tokens=%" PRId64 ")",
+                        model_input.is_target_verify,
+                        model_input.input_lengths.numel(),
+                        model_input.combo_tokens.numel());
+                    const auto start_time_us            = autil::TimeUtility::currentTimeInMicroSeconds();
+                    model_output                        = model_->forward(target_input);
+                    executor_collector.model_forward_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+                } catch (const ModelRequestError& error) {
+                    releaseAllModelBuffers();
+                    step_request_error = error.what();
+                }
 
-            if (expert_balancer_) {
-                RTP_LLM_PROFILE_SCOPE("executor.pp.eplb_step");
-                const auto start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
-                expert_balancer_->stepForward(*model_, executor_collector, !model_input.is_fake_stream);
-                executor_collector.eplb_step_latency_us =
-                    autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+                if (step_request_error.empty() && expert_balancer_) {
+                    RTP_LLM_PROFILE_SCOPE("executor.pp.eplb_step");
+                    const auto start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+                    expert_balancer_->stepForward(*model_, executor_collector, !model_input.is_fake_stream);
+                    executor_collector.eplb_step_latency_us =
+                        autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+                }
             }
         }
 
-        if (!isLastStage()) {
+        if (!step_request_error.empty()) {
+            if (!isLastStage()) {
+                PPIntermediateTensors output_tensors{{}, step_request_error};
+                const auto            start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
+                asyncSendTensors(output_tensors, inflight.activation_sends);
+                executor_collector.send_activation_us = autil::TimeUtility::currentTimeInMicroSeconds() - start_time_us;
+            } else if (isStageRoot()) {
+                pending_result = make_step_error_result(step_request_error);
+            }
+        } else if (!isLastStage()) {
             PPIntermediateTensors output_tensors{std::move(model_output.pp_intermediates)};
             const auto            start_time_us = autil::TimeUtility::currentTimeInMicroSeconds();
             asyncSendTensors(output_tensors, inflight.activation_sends);
@@ -1321,16 +1352,25 @@ absl::Status PPExecutor::processImpl(const ScheduleOutput& schedule_output, int6
                 const bool cp_enabled = parallelism_config_.prefill_cp_config.is_enabled();
                 mtp::maybeOverrideLastHiddenWithMtpBuffer(
                     model_output, *model_, cp_enabled ? -1 : model_input.combo_tokens.numel());
-                draft_output = runDraftStep(plan, model_output, sampling_output);
+                try {
+                    draft_output = runDraftStep(plan, model_output, sampling_output);
+                } catch (const ModelRequestError& error) {
+                    releaseAllModelBuffers();
+                    step_request_error = error.what();
+                }
             }
 
             if (isStageRoot()) {
-                pending_result =
-                    batch_stream_processor_->submitExecutionResult(plan, model_output, sampling_output, draft_output);
+                if (!step_request_error.empty()) {
+                    pending_result = make_step_error_result(step_request_error);
+                } else {
+                    pending_result = batch_stream_processor_->submitExecutionResult(
+                        plan, model_output, sampling_output, draft_output);
+                }
             }
         }
-        if (cache_manager_ && model_input.pd_separation && !model_input.warmup && !model_input.is_fake_stream
-            && !model_input.skip_lm_head) {
+        if (step_request_error.empty() && cache_manager_ && model_input.pd_separation && !model_input.warmup
+            && !model_input.is_fake_stream && !model_input.skip_lm_head) {
             cache_manager_->finishP2PPublication(model_input.p2p_final_prefill,
                                                 model_input.request_pd_separation,
                                                 model_input.request_id,
@@ -1418,7 +1458,7 @@ void PPExecutor::resultSendLoop() {
 }
 
 void PPExecutor::processResultAndSend(ResultSendTask& task) {
-    last_compute_done_.synchronize();
+    cuda_graph::graphEventSynchronize(last_compute_done_);
     const auto& plan   = task.plan;
     auto&       result = task.pending.result;
     batch_stream_processor_->finishExecutionResult(plan, task.pending);

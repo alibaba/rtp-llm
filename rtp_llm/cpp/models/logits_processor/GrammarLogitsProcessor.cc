@@ -1,4 +1,5 @@
 #include "rtp_llm/cpp/models/logits_processor/GrammarLogitsProcessor.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -233,7 +234,7 @@ private:
     torch::Tensor prepareMask(int32_t grammar_vocab_size) {
         const int32_t words = (grammar_vocab_size + 31) / 32;
         if (!reusable_bitmask_cpu_.defined() || reusable_mask_words_ < words) {
-            reusable_bitmask_cpu_ = at::full({1, words}, -1, at::dtype(at::kInt)).pin_memory();
+            reusable_bitmask_cpu_ = at::full({1, words}, -1, maybePinnedHostOptions(at::kInt));
             reusable_mask_words_  = words;
         } else {
             reusable_bitmask_cpu_.fill_(-1);

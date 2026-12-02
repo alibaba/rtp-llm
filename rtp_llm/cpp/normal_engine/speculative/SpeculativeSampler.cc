@@ -4,6 +4,7 @@
 #include <vector>
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
 #include "rtp_llm/cpp/utils/DebugUtils.h"
+#include "rtp_llm/cpp/utils/DeviceTensorUtils.h"
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 
@@ -36,18 +37,18 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
                                                     const torch::Tensor& markov_w2,
                                                     size_t               draft_vocab_size) const {
     RTP_LLM_PROFILE_SCOPE("speculative_sampler.sample_dspark_draft");
-    RTP_LLM_CHECK_WITH_INFO(temperature.defined() && temperature.is_cuda() && temperature.is_contiguous()
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(temperature) && temperature.is_contiguous()
                                 && temperature.scalar_type() == torch::kFloat32 && temperature.dim() == 1,
-                            "DSpARK draft temperatures must be contiguous CUDA FP32 [B]");
+                            "DSpARK draft temperatures must be contiguous preferred-device FP32 [B]");
     const auto batch_size = temperature.numel();
-    RTP_LLM_CHECK_WITH_INFO(base_logits.defined() && base_logits.is_cuda() && base_logits.is_contiguous()
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(base_logits) && base_logits.is_contiguous()
                                 && base_logits.scalar_type() == torch::kFloat32 && base_logits.dim() == 2
                                 && base_logits.size(0) == batch_size * static_cast<int64_t>(propose_step_)
                                 && base_logits.size(1) >= static_cast<int64_t>(draft_vocab_size),
-                            "DSpARK C++ lm_head must emit contiguous CUDA FP32 [B*gamma,vocab_padded] logits with "
-                            "vocab_padded >= draft vocab size");
-    RTP_LLM_CHECK_WITH_INFO(anchors.defined() && anchors.is_cuda() && anchors.numel() == batch_size,
-                            "DSpARK anchors must be a CUDA tensor with one token per request");
+                            "DSpARK C++ lm_head must emit contiguous preferred-device FP32 [B*gamma,vocab_padded] "
+                            "logits with vocab_padded >= draft vocab size");
+    RTP_LLM_CHECK_WITH_INFO(tensorOnPreferredDevice(anchors) && anchors.numel() == batch_size,
+                            "DSpARK anchors must be a preferred-device tensor with one token per request");
 
     auto previous_tokens = anchors.reshape({batch_size}).to(torch::kLong);
     auto all_probabilities =
@@ -62,10 +63,15 @@ SamplerOutput SpeculativeSampler::sampleDSparkDraft(const torch::Tensor& base_lo
         base_logits.narrow(1, 0, draft_vocab_size)
             .view({batch_size, static_cast<int64_t>(propose_step_), static_cast<int64_t>(draft_vocab_size)});
     auto temperature_column = temperature.unsqueeze(1);
+    const bool promote_cpu_fp16 = !kHasDeviceBackend && markov_w1.scalar_type() == torch::kFloat16;
+    auto       markov_w2_t      = promote_cpu_fp16 ? markov_w2.to(torch::kFloat32).transpose(0, 1) : markov_w2.transpose(0, 1);
 
     for (int64_t step = 0; step < static_cast<int64_t>(propose_step_); ++step) {
         auto markov_embedding = markov_w1.index_select(0, previous_tokens);
-        auto markov_bias      = torch::mm(markov_embedding, markov_w2.transpose(0, 1)).to(torch::kFloat32);
+        if (promote_cpu_fp16) {
+            markov_embedding = markov_embedding.to(torch::kFloat32);
+        }
+        auto markov_bias = torch::mm(markov_embedding, markov_w2_t).to(torch::kFloat32);
         auto logits           = proposal_logits.select(1, step) + markov_bias;
 
         // Draft q applies request temperature only. Materialize that exact
@@ -264,7 +270,7 @@ void SpeculativeSampler::batchSample(SpeculativeSamplerOutput&        sample_out
         int idx = 0;
         for (const auto& gen : params.generators) {
             if (gen.defined()) {
-                uniform_samples_d[idx] = torch::rand({(long)propose_step_ + 1}, gen, std::nullopt, rand_options);
+                uniform_samples_d[idx] = torch::rand({(long)propose_step_ + 1}, gen, rand_options);
             }
             idx++;
         }

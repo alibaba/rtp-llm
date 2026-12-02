@@ -7,9 +7,7 @@ import psutil
 import torch
 
 from rtp_llm.device.device_base import DeviceBase, MemInfo
-from rtp_llm.ops.compute_ops import (
-    preprocess_weight_scale,
-)
+from rtp_llm.ops.compute_ops import preprocess_weight_scale
 from rtp_llm.utils.model_weight import W
 from rtp_llm.utils.swizzle_utils import should_swizzle_linear_attn_ba, swizzle_tensor
 
@@ -38,6 +36,20 @@ class CpuImpl(DeviceBase):
     def _get_mem_info(self) -> MemInfo:
         vmem = psutil.virtual_memory()
         return MemInfo(vmem.used, vmem.free)
+
+    # Identity weight transforms for CPU/TPU host builds without GPU MoE/FP8 layouts.
+    def shuffle_moe_weight(
+        self, x: torch.Tensor, datatype: torch.dtype, name: str
+    ) -> torch.Tensor:
+        return x
+
+    def shuffle_gemm_weight(self, x: torch.Tensor) -> torch.Tensor:
+        return x
+
+    def convert_fp8_weight_params(
+        self, weight: torch.Tensor, weight_scale: torch.Tensor
+    ):
+        return [weight, weight_scale]
 
 
 class ArmCpuImpl(CpuImpl):

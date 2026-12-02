@@ -6,6 +6,7 @@ belongs to each model adapter.
 
 from functools import lru_cache
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -13,6 +14,29 @@ from torch import nn
 
 @lru_cache(32)
 def _vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float, device: str):
+    if device == "cpu" or device.startswith("cpu:"):
+        # Avoid PyTorch CPU multi-threaded transcendental/OpenMP nondeterminism on
+        # large vision grids; single-threaded NumPy float32 is bit-deterministic.
+        inv_freq = np.float32(1.0) / (
+            np.float32(theta)
+            ** (np.arange(0, dim, 2, dtype=np.float32) / np.float32(dim))
+        )
+        hpos = np.broadcast_to(
+            np.arange(n_h, dtype=np.float32)[:, None], (n_h, n_w)
+        )
+        wpos = np.broadcast_to(
+            np.arange(n_w, dtype=np.float32)[None, :], (n_h, n_w)
+        )
+        freqs = (
+            np.stack([hpos, wpos], axis=-1).reshape(-1, 2, 1) * inv_freq
+        ).reshape(-1, inv_freq.size * 2)
+        cos = torch.from_numpy(
+            np.ascontiguousarray(np.cos(freqs, dtype=np.float32))
+        ).unsqueeze(1)
+        sin = torch.from_numpy(
+            np.ascontiguousarray(np.sin(freqs, dtype=np.float32))
+        ).unsqueeze(1)
+        return cos, sin
     inv_freq = 1.0 / (
         theta ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
     )

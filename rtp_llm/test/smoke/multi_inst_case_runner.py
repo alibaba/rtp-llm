@@ -14,6 +14,11 @@ from typing import Any, Dict, List, Union
 
 from smoke.case_runner import CaseRunner
 from smoke.task_info import TaskInfo, TaskStates
+from smoke.tpu_support import (
+    is_tpu_card,
+    tpu_multi_port_worker_context,
+    verify_tpu_ple_placement,
+)
 
 from rtp_llm.config.py_config_modules import MIN_WORKER_INFO_PORT_NUM
 from rtp_llm.server.host_service import EndPoint, GroupEndPoint, ServiceRoute
@@ -461,29 +466,32 @@ class SeparatedCaseRunner(CaseRunner):
             )
         )
         required_gpus = pd_size + sum(sizes[role] for role in self.vit_roles)
-        gpu_ids = [str(gpu) for gpu in get_gpu_ids()]
-        if len(gpu_ids) < required_gpus:
-            raise RuntimeError(
-                f"separated smoke needs {required_gpus} GPUs; available pool is {gpu_ids}"
-            )
+        is_tpu = is_tpu_card(self.gpu_card)
         ports = {role: int(MagaServerManager.get_free_port()) for role in backend_roles}
-        if share_pd:
-            pd_devices = gpu_ids[:pd_size]
-            envs[PREFILL_ROLE_NAME]["CUDA_VISIBLE_DEVICES"] = ",".join(pd_devices)
-            envs[DECODE_ROLE_NAME]["CUDA_VISIBLE_DEVICES"] = ",".join(pd_devices)
-        else:
-            offset = 0
-            for role in backend_roles[:2] if has_pd else [LLM_ROLE_NAME]:
+        if not is_tpu:
+            gpu_ids = [str(gpu) for gpu in get_gpu_ids()]
+            if len(gpu_ids) < required_gpus:
+                raise RuntimeError(
+                    f"separated smoke needs {required_gpus} GPUs; available pool is {gpu_ids}"
+                )
+            if share_pd:
+                pd_devices = gpu_ids[:pd_size]
+                envs[PREFILL_ROLE_NAME]["CUDA_VISIBLE_DEVICES"] = ",".join(pd_devices)
+                envs[DECODE_ROLE_NAME]["CUDA_VISIBLE_DEVICES"] = ",".join(pd_devices)
+            else:
+                offset = 0
+                for role in backend_roles[:2] if has_pd else [LLM_ROLE_NAME]:
+                    envs[role]["CUDA_VISIBLE_DEVICES"] = ",".join(
+                        gpu_ids[offset : offset + sizes[role]]
+                    )
+                    offset += sizes[role]
+            offset = pd_size
+            for role in self.vit_roles:
                 envs[role]["CUDA_VISIBLE_DEVICES"] = ",".join(
                     gpu_ids[offset : offset + sizes[role]]
                 )
                 offset += sizes[role]
-        offset = pd_size
         for role in self.vit_roles:
-            envs[role]["CUDA_VISIBLE_DEVICES"] = ",".join(
-                gpu_ids[offset : offset + sizes[role]]
-            )
-            offset += sizes[role]
             envs[role]["VIT_SEPARATION"] = "1"
             envs[role]["ROLE_TYPE"] = "VIT"
 
@@ -582,7 +590,13 @@ class SeparatedCaseRunner(CaseRunner):
         managers = {}
         master = None
         master_stream = None
+        tpu_worker_ctx = tpu_multi_port_worker_context(
+            self.smoke_args, envs, self.task_info.model_type, enabled=is_tpu
+        )
+        tpu_entered = False
         try:
+            tpu_worker_ctx.__enter__()
+            tpu_entered = True
             if enable_remote_cache:
                 self.remote_kvcm_server = self._start_remote_kvcm_server()
                 assert self.remote_kvcm_server is not None
@@ -667,6 +681,8 @@ class SeparatedCaseRunner(CaseRunner):
         finally:
             for manager in reversed(list(managers.values())):
                 manager.stop_server()
+            if tpu_entered:
+                tpu_worker_ctx.__exit__(None, None, None)
             if master is not None:
                 master.terminate()
                 try:
@@ -735,7 +751,8 @@ class DpSeperationCaseRunner(CaseRunner):
         share_gpu = _consume_pd_share_gpu(prefill_envs, decode_envs)
         prefill_port = MagaServerManager.get_free_port()
         decode_port = MagaServerManager.get_free_port()
-        gpu_ids = [str(x) for x in get_gpu_ids()]
+        is_tpu = is_tpu_card(self.gpu_card)
+        gpu_ids = [] if is_tpu else [str(x) for x in get_gpu_ids()]
 
         def role_addresses(base_port, world_size, args, envs):
             return ",".join(
@@ -792,18 +809,19 @@ class DpSeperationCaseRunner(CaseRunner):
             )
 
         # prepare server configurations for parallel start
-        if share_gpu:
-            shared_gpu_size = max(prefill_gpu_size, decode_gpu_size)
-            if len(gpu_ids) < shared_gpu_size:
-                raise RuntimeError(
-                    f"SMOKE_PD_SHARE_GPU needs {shared_gpu_size} GPUs, got {len(gpu_ids)}"
-                )
-            shared_visible_devices = ",".join(gpu_ids[:shared_gpu_size])
-            decode_envs["CUDA_VISIBLE_DEVICES"] = shared_visible_devices
-            prefill_envs["CUDA_VISIBLE_DEVICES"] = shared_visible_devices
-        else:
-            decode_envs["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_ids[:decode_gpu_size])
-            prefill_envs["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_ids[decode_gpu_size:])
+        if not is_tpu:
+            if share_gpu:
+                shared_gpu_size = max(prefill_gpu_size, decode_gpu_size)
+                if len(gpu_ids) < shared_gpu_size:
+                    raise RuntimeError(
+                        f"SMOKE_PD_SHARE_GPU needs {shared_gpu_size} GPUs, got {len(gpu_ids)}"
+                    )
+                shared_visible_devices = ",".join(gpu_ids[:shared_gpu_size])
+                decode_envs["CUDA_VISIBLE_DEVICES"] = shared_visible_devices
+                prefill_envs["CUDA_VISIBLE_DEVICES"] = shared_visible_devices
+            else:
+                decode_envs["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_ids[:decode_gpu_size])
+                prefill_envs["CUDA_VISIBLE_DEVICES"] = ",".join(gpu_ids[decode_gpu_size:])
         decode_envs["REMOTE_RPC_SERVER_IP"] = "localhost"
         decode_envs["REMOTE_SERVER_PORT"] = prefill_port
         decode_envs["MODEL_SERVICE_CONFIG"] = service_route.model_dump_json()
@@ -832,7 +850,17 @@ class DpSeperationCaseRunner(CaseRunner):
             started.append(frontend_server_manager)
         if enable_remote_cache and self.remote_kvcm_server is not None:
             started.append(self.remote_kvcm_server)
+        tpu_worker_ctx = tpu_multi_port_worker_context(
+            self.smoke_args,
+            {PREFILL_ROLE_NAME: prefill_envs, DECODE_ROLE_NAME: decode_envs},
+            self.task_info.model_type,
+            enabled=is_tpu,
+        )
+        tpu_worker_ports: Dict[str, int] = {}
+        tpu_entered = False
         try:
+            tpu_worker_ports = tpu_worker_ctx.__enter__()
+            tpu_entered = True
             server_managers, task_states_list = self.start_servers_parallel(
                 server_configs
             )
@@ -907,6 +935,8 @@ class DpSeperationCaseRunner(CaseRunner):
                     SMOKE_ROLE_RPC_READY_TIMEOUT_S,
                     "frontend http",
                 )
+            if is_tpu:
+                verify_tpu_ple_placement(tpu_worker_ports)
 
             curl_server_mgr = (
                 decode_server_manager
@@ -962,6 +992,8 @@ class DpSeperationCaseRunner(CaseRunner):
                     logging.warning(
                         "failed to stop %r during cleanup", manager, exc_info=True
                     )
+            if tpu_entered:
+                tpu_worker_ctx.__exit__(None, None, None)
 
 
 class FrontAppSeperationCaseRunner(CaseRunner):

@@ -19,6 +19,7 @@ cc_library(
         "//rtp_llm/cpp/cache:kv_cache_specs",
         "//rtp_llm/cpp/model_utils",
         "//rtp_llm/cpp/utils:core_utils",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
     ],
     visibility = ["//visibility:public"],
     alwayslink = 1,

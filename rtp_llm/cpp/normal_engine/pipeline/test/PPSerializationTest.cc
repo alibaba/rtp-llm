@@ -430,7 +430,18 @@ TEST_F(PPSerializationTest, TensorDTypesHaveStableWireValues) {
         const auto            received = pp_serialization::deserializeTensorsMetadata(metadata, backing_buffers);
         EXPECT_EQ(received.tensors.at("hidden_states").scalar_type(), dtype);
         EXPECT_TRUE(received.tensors.at("hidden_states").is_cuda());
+        EXPECT_TRUE(received.request_error.empty());
     }
+}
+
+TEST_F(PPSerializationTest, IntermediateMetadataRoundTripsRequestError) {
+    PPIntermediateTensors tensors;
+    tensors.request_error = "input rejected before execution";
+    const auto metadata   = pp_serialization::serializeTensorsMetadata(tensors);
+    PPIntermediateTensors backing_buffers;
+    const auto            received = pp_serialization::deserializeTensorsMetadata(metadata, backing_buffers);
+    EXPECT_TRUE(received.tensors.empty());
+    EXPECT_EQ(received.request_error, "input rejected before execution");
 }
 
 TEST_F(PPSerializationTest, WriterRejectsTensorDTypeOutsidePPProtocol) {

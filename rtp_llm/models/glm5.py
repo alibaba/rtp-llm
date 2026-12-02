@@ -40,6 +40,24 @@ class Glm5(DeepSeekV2):
             config.index_skip_topk_offset = architecture.get("index_skip_topk_offset")
             config.index_topk_pattern = architecture.get("index_topk_pattern")
             config.indexer_types = architecture.get("indexer_types")
+            if config.config_dtype is None:
+                config.config_dtype = architecture.get("dtype")
+            config.index_share_for_mtp_iteration = bool(
+                architecture.get("index_share_for_mtp_iteration", False)
+            )
+            config.num_nextn_predict_layers = int(
+                architecture.get("num_nextn_predict_layers", 0) or 0
+            )
+            if (
+                config.indexer_types is not None
+                or config.index_topk_pattern is not None
+                or int(config.index_topk_freq or 1) > 1
+            ):
+                config.indexer_full_layers = [
+                    layer_id
+                    for layer_id in range(int(config.num_layers))
+                    if dsa_layer_has_indexer(config, layer_id)
+                ]
         return config
 
     @classmethod

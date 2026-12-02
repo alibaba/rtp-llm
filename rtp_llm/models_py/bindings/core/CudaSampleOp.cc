@@ -1,6 +1,8 @@
 #include "rtp_llm/models_py/bindings/core/OpData.h"
 #include "rtp_llm/models_py/bindings/core/CommonDefines.h"
 
+#include <algorithm>
+#include <cmath>
 #include <limits>
 
 #if USING_CUDA
@@ -27,11 +29,13 @@ namespace rtp_llm {
 
 namespace {
 
-#if USING_CUDA || USING_ROCM
-
 void checkRejectionSamplingTensor(const torch::Tensor& tensor, const char* name, c10::ScalarType dtype, int64_t dim) {
     RTP_LLM_CHECK_WITH_INFO(tensor.defined(), "%s must be defined", name);
+#if USING_CUDA || USING_ROCM
     RTP_LLM_CHECK_WITH_INFO(tensor.is_cuda(), "%s must be on CUDA/HIP device", name);
+#else
+    RTP_LLM_CHECK_WITH_INFO(tensor.device().is_cpu(), "%s must be on CPU device", name);
+#endif
     RTP_LLM_CHECK_WITH_INFO(tensor.scalar_type() == dtype, "%s dtype mismatch", name);
     RTP_LLM_CHECK_WITH_INFO(tensor.dim() == dim,
                             "%s must be %ld-D, got %ld-D",
@@ -118,8 +122,6 @@ RejectionSamplingLaunchConfig validateRejectionSamplingParams(const RejectionSam
             static_cast<int>(target_vocab_size),
             static_cast<int>(target_token_stride)};
 }
-
-#endif  // USING_CUDA || USING_ROCM
 
 }  // anonymous namespace
 
@@ -1022,7 +1024,25 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
                     params.temperature.data_ptr<float>() + batch_size,
                     [](auto temperature) { return temperature != 1.0f; })) {
         auto temperature = params.temperature.to(device).reshape({batch_size, 1});
-        params.logits.div_(temperature);
+        // temperature==0 的语义是贪心（argmax）。直接 div_(0) 会产生 ±inf，
+        // softmax 后变 NaN，multinomial 抛 "probability tensor contains
+        // inf/nan"（上游潜伏 bug：do_sample 默认 true 且温度原样透传）。
+        // 把 0 行温度视作 1（logits 不缩放），同时将这些行 top_k 置 1 走
+        // 确定性路径（top-k 过滤后单选 = argmax，混合批也正确）。
+        // greedy_rows 形状必须与 temperature ([B,1]) 对齐后再 where/div——
+        // [B] 与 [B,1] 直接 where 会广播成 [B,B]（B>1 混批形状错）。
+        auto greedy_rows = params.temperature.to(device).le(0.0f).reshape({batch_size, 1});
+        if (greedy_rows.any().item<bool>()) {
+            auto safe_temperature = torch::where(greedy_rows, torch::ones_like(temperature), temperature);
+            params.logits.div_(safe_temperature);
+            auto top_k_device  = params.top_k.to(device);
+            auto greedy_rows_b = greedy_rows.reshape({batch_size});
+            params.top_k.copy_(torch::where(greedy_rows_b,
+                                            torch::ones_like(top_k_device),
+                                            top_k_device));
+        } else {
+            params.logits.div_(temperature);
+        }
     }
 
     if (params.repetition_penalty.has_value()) {
@@ -1206,8 +1226,84 @@ GreedyOutput sampleGreedy(const GreedyParams& params) {
     return GreedyOutput{};
 }
 
-void rejectionSampling(const RejectionSamplingParams&) {
-    RTP_LLM_CHECK_WITH_INFO(false, "rejection sampling is not supported on this device");
+torch::Tensor sampleFromProbs(const torch::Tensor& probabilities) {
+    RTP_LLM_CHECK_WITH_INFO(probabilities.defined() && probabilities.device().is_cpu() && probabilities.dim() == 2
+                                && probabilities.scalar_type() == torch::kFloat32 && probabilities.is_contiguous(),
+                            "probability sampling expects contiguous CPU FP32 [batch,vocab] probabilities");
+    return torch::multinomial(probabilities, 1, /*replacement=*/false).squeeze(-1).to(torch::kInt32);
+}
+
+void rejectionSampling(const RejectionSamplingParams& params) {
+    const auto         config     = validateRejectionSamplingParams(params);
+    const int          batch_size = config.batch_size;
+    const int          steps      = config.num_speculative_tokens;
+    const int          vocab      = config.target_vocab_size;
+    const int          stride     = config.target_token_stride;
+    const bool         point_mass = params.draft_probs_point_mass;
+    const float*       draft_p    = point_mass ? nullptr : params.draft_probs_d.data_ptr<float>();
+    const int32_t*     draft_ids  = params.draft_token_ids_d.data_ptr<int32_t>();
+    const float*       uniforms   = params.uniform_samples_d.data_ptr<float>();
+    const float*       target_p   = params.target_probs_d.data_ptr<float>();
+    const int32_t*     target_ids = params.target_token_ids_d.data_ptr<int32_t>();
+    int32_t*           output_ids = params.output_token_ids_d.data_ptr<int32_t>();
+    int32_t*           accepted   = params.output_accepted_token_num_d.data_ptr<int32_t>();
+    const bool*        do_sample  = params.do_sample_d.data_ptr<bool>();
+
+    for (int row = 0; row < batch_size; ++row) {
+        int        pos        = steps;
+        const bool stochastic = do_sample[row];
+        for (int i = 0; i < steps; ++i) {
+            const int32_t draft = draft_ids[row * steps + i];
+            RTP_LLM_CHECK_WITH_INFO(
+                draft >= 0 && draft < vocab, "rejectionSampling draft token %d out of range [0, %d)", draft, vocab);
+            const int32_t target = target_ids[(row * (steps + 1) + i) * stride + stride - 1];
+            const float   q      = target_p[(row * (steps + 1) + i) * vocab + draft];
+            const float   u      = uniforms[row * (steps + 1) + i];
+            const float   p      = point_mass ? 1.0f : draft_p[(row * steps + i) * vocab + draft];
+            const bool    accept = (stochastic && u * p < q) || (!stochastic && target == draft);
+            if (accept) {
+                output_ids[row * (steps + 1) + i] = draft;
+            } else {
+                pos = i;
+                if (!stochastic) {
+                    output_ids[row * (steps + 1) + i] = target;
+                    for (int j = i + 1; j <= steps; ++j) {
+                        output_ids[row * (steps + 1) + j] = -1;
+                    }
+                }
+                break;
+            }
+        }
+        accepted[row] = pos + 1;
+        if (pos == steps) {
+            output_ids[row * (steps + 1) + pos] = target_ids[(row * (steps + 1) + pos) * stride + stride - 1];
+        } else if (stochastic) {
+            const float*  q_row          = target_p + (row * (steps + 1) + pos) * vocab;
+            const float*  p_row          = point_mass ? nullptr : (draft_p + (row * steps + pos) * vocab);
+            const int32_t rejected_draft = draft_ids[row * steps + pos];
+            float         sum            = 0.0f;
+            for (int v = 0; v < vocab; ++v) {
+                const float p_val = point_mass ? (v == rejected_draft ? 1.0f : 0.0f) : p_row[v];
+                sum += std::max(q_row[v] - p_val, 0.0f);
+            }
+            const float draw    = uniforms[row * (steps + 1) + std::min(pos + 1, steps)] * sum;
+            float       cdf     = 0.0f;
+            int         sampled = vocab - 1;
+            for (int v = 0; v < vocab; ++v) {
+                const float p_val = point_mass ? (v == rejected_draft ? 1.0f : 0.0f) : p_row[v];
+                const float res   = std::max(q_row[v] - p_val, 0.0f);
+                cdf += res;
+                if (res > 0.0f && cdf > draw) {
+                    sampled = v;
+                    break;
+                }
+            }
+            output_ids[row * (steps + 1) + pos] = sampled;
+            for (int j = pos + 1; j <= steps; ++j) {
+                output_ids[row * (steps + 1) + j] = -1;
+            }
+        }
+    }
 }
 
 void mappingDraft2Target(const MappingDraft2TargetParams& params) {

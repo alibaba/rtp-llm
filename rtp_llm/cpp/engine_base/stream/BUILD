@@ -69,6 +69,7 @@ cc_library(
         "@havenask//aios/autil:synchronized_queue",
         "//:rtp_compute_ops",
         "//rtp_llm/cpp/utils:async_profiling_scope",
+        "//rtp_llm/cpp/utils:device_tensor_utils",
         "//rtp_llm/cpp/utils:linear_blocks_util",
     ],
     visibility = ["//visibility:public"],

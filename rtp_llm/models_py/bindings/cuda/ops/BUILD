@@ -76,6 +76,7 @@ cc_library(
         ":gpu_base",
         "//rtp_llm/cpp/utils:debug_utils",
         "//rtp_llm/models_py/bindings/common/kernels:vocab_prune_kernels",
+        "//rtp_llm/models_py/bindings/core:exec_ops_packed_mask",
         "//rtp_llm/models_py/bindings/core:tensor_holder",
         "//rtp_llm/models_py/bindings/core/ops:torch_beam_search_op_impl",
         "//rtp_llm/models_py/bindings/cuda/kernels:kernels_speculative_sampling",

@@ -1,4 +1,5 @@
 import functools
+import logging
 from typing import Any, Collection, Dict, List
 
 import torch
@@ -36,6 +37,8 @@ from rtp_llm.utils.model_weight import (
     transpose_pad,
     transpose_stack_moe_w1,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def split_q_gate(ts: List[torch.Tensor], head_num: int, head_dim: int, part: int):
@@ -556,26 +559,58 @@ class Qwen3NextWeight(Qwen3NextBaseWeight):
 
 
 class Qwen35MoeWeight(Qwen3NextBaseWeight):
-    """Qwen3.5 MoE weight loading (dynamic prefix detection, separate weight format, stacked support)."""
+    """Qwen3.5 MoE weight loading (dynamic prefix detection, separate weight format, stacked support).
+
+    The prefix detection also accepts the qwen4_exp multimodal-wrapper layout:
+    the text tower is namespaced under ``model.language_model.`` and has no
+    plain per-layer layernorm (hyper-connection sites instead), so the wrapper
+    form anchors on the layer-0 attention hyper-connection norm.  Tower keys
+    outside the text stack (``model.visual.*``, ``mtp.*``) are outside this
+    adapter's mapping scope and are skipped with an explicit log line instead
+    of crashing the meta scan; consuming them belongs to the multimodal/TPU
+    tracks that own those towers.
+    """
+
+    #: prefix anchors in priority order: qwen3.5 flat checkpoint first, then
+    #: the qwen4_exp multimodal wrapper (text tower).  Only one anchor can
+    #: match a given family; mtp draft keys mirror trunk names and are skipped.
+    _PREFIX_ANCHORS = (
+        "layers.0.input_layernorm.weight",
+        "layers.0.attn_hyper_connection.hc_norm.weight",
+    )
 
     def __init__(self, *args: List[Any], **kwargs: Dict[str, Any]):
         super().__init__(*args, **kwargs)
         self._has_stacked_ckpt = False
 
     def _process_meta(self, meta_dict: Any, weight_keys: Collection[str]):
-        # detect prefix from layer-0 input_layernorm; skip mtp draft keys (unique match)
-        suffix = "layers.0.input_layernorm.weight"
-        for key in weight_keys:
-            if key.endswith(suffix) and "mtp." not in key:
-                self.prefix = key[: -len(suffix)]
-                break
+        # detect prefix from layer-0 anchors; skip mtp draft keys (unique match)
+        for suffix in self._PREFIX_ANCHORS:
+            for key in weight_keys:
+                if key.endswith(suffix) and "mtp." not in key:
+                    self.prefix = key[: -len(suffix)]
+                    break
+            else:
+                continue
+            break
         else:
             raise ValueError(
                 f"Qwen35MoeWeight: cannot determine prefix, no non-mtp key ending "
-                f"with {suffix!r} in {len(weight_keys)} ckpt keys"
+                f"with any of {self._PREFIX_ANCHORS!r} in {len(weight_keys)} ckpt keys"
             )
         if self._contains(weight_keys, "layers.0.mlp.experts.gate_up_proj"):
             self._has_stacked_ckpt = True
+        # qwen4_exp multimodal wrapper: conservative text-tower scope — count and
+        # log the out-of-scope towers (vision / mtp draft head) instead of letting
+        # them surface as unexplained unknown names downstream.
+        vision_keys = sum(1 for key in weight_keys if key.startswith("model.visual."))
+        mtp_keys = sum(1 for key in weight_keys if key.startswith("mtp."))
+        if vision_keys or mtp_keys:
+            logger.info(
+                "Qwen35MoeWeight: multimodal checkpoint detected (prefix %r) — "
+                "mapping the text tower only; skipping %d vision and %d mtp "
+                "draft keys (outside this adapter's scope)",
+                self.prefix, vision_keys, mtp_keys)
 
     def _get_moe_config(self) -> MoeConfig:
         return MoeConfig(

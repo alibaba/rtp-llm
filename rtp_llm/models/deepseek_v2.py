@@ -485,7 +485,10 @@ class DeepSeekV2Weight(ModelDeployWeightInfo):
                     dim=config.attn_config.rope_config.dim,
                     max_position_embeddings=config.max_seq_len,
                     base=config.attn_config.rope_config.base,
-                    device="cuda",
+                    # Keep "cuda" when a GPU runtime is available so GPU RoPE
+                    # cos/sin tables stay bit-identical to upstream GPU math;
+                    # fall back to host (None) on CPU-only / TPU engine builds.
+                    device="cuda" if torch.cuda.is_available() else None,
                 )
             else:
                 # Use YaRN RoPE (DeepSeek V2/V3 style) - has rope_scaling in config.json

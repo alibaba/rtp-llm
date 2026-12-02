@@ -2416,6 +2416,18 @@ class ServerArgsSetTest(TestCase):
             "0",
         )
 
+        sys.argv = [
+            "prog",
+            "--pdfusion_scheduler_mode",
+            "mixed",
+        ]
+        importlib.reload(rtp_llm.server.server_args.server_args)
+        py_env_configs = rtp_llm.server.server_args.server_args.setup_args()
+        self.assertEqual(
+            py_env_configs.runtime_config.fifo_scheduler_config.pdfusion_scheduler_mode,
+            "mixed",
+        )
+
     def test_pdfusion_scheduler_mode_rejects_unknown_value(self):
         """Test that pdfusion_scheduler_mode only accepts fixed scheduler patterns."""
         sys.argv = ["prog", "--pdfusion_scheduler_mode", "ratioo"]
