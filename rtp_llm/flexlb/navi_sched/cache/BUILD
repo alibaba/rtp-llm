@@ -43,7 +43,7 @@ cc_library(
 
 cc_library(
     name = "cache_navi",
-    srcs = ["data/OperationData.cpp", "resource/StoreR.cpp", "kernel/OperationKernel.cpp", "kernel/HealthKernel.cpp"],
+    srcs = ["data/OperationData.cpp", "resource/StoreR.cpp", "kernel/OperationKernel.cpp", "kernel/HealthKernel.cpp", "kernel/MetricsRefreshKernel.cpp"],
     hdrs = ["data/OperationData.h", "resource/StoreR.h"],
     includes = ["."],
     deps = [":cache_storage", ":cache_metrics", ":cache_health_proto_cc_proto", "//aios/kmonitor:metrics_report_navi_resource", "//aios/navi:navi", "//aios/autil:data_buffer", "//aios/autil:time", "//aios/network/gig:multi_call"],

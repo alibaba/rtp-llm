@@ -11,7 +11,7 @@
 #include "data/OperationData.h"
 
 namespace multi_call { class GigRpcServer; class SearchService; }
-namespace navi { class Navi; }
+namespace navi { class Navi; class NaviUserResult; }
 namespace navi_sched {
 namespace cache {
 struct Node {
@@ -52,6 +52,7 @@ private:
     std::shared_ptr<multi_call::SearchService> _search;
     std::shared_ptr<ChannelR> _channels;
     kmonitor::MetricsReporterPtr _metrics;
+    std::shared_ptr<navi::NaviUserResult> _metricsGraph;
 };
 } // namespace cache
 } // namespace navi_sched

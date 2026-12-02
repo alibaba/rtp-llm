@@ -63,7 +63,13 @@ kmonitor::MetricsReporterPtr createMetrics(const std::string &role) {
     // Share NaviSched's application-discovery metric. STATUS retains the tag
     // series while an idle process is running, without a new timer or thread.
     reporter->report(1, "role.alive", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
-    // Register counters with zero so idle and never-failed paths show zero QPS.
+    refreshIdleRates(reporter);
+    return reporter;
+}
+
+void refreshIdleRates(const kmonitor::MetricsReporterPtr &reporter) {
+    const auto &role = reporter->getTags().GetTagsMap().at("role");
+    // Adding zero preserves events already accumulated in the current QPS interval.
     // Durations and sizes remain absent until there is an actual sample.
     for (uint32_t action : {0, 1, 2, 3, 4, 5}) {
         for (uint32_t status : {0, 1, 2, 3, 4, 100}) {
@@ -97,7 +103,6 @@ kmonitor::MetricsReporterPtr createMetrics(const std::string &role) {
             }
         }
     }
-    return reporter;
 }
 
 void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,

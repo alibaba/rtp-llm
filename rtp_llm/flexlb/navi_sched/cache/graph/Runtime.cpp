@@ -88,8 +88,29 @@ void Runtime::start(const std::string &name, const std::string &biz, const std::
             _channels = std::make_shared<ChannelR>();
             root.addResource(_channels);
         }
-        if (!naviConfig.loadConfig(config) || !_navi->update(naviConfig, root)) {
+        if (!naviConfig.loadConfig(config)) {
             throw std::runtime_error("Navi cache configuration failed");
+        }
+        if (_metrics) {
+            auto it = naviConfig.bizMap.find(biz);
+            if (it != naviConfig.bizMap.end()) {
+                it->second.kernels.insert("navi_sched.cache.metrics_refresh_k");
+            }
+        }
+        if (!_navi->update(naviConfig, root)) {
+            throw std::runtime_error("Navi cache configuration failed");
+        }
+        if (_metrics) {
+            auto graph = std::make_unique<navi::GraphDef>();
+            navi::GraphBuilder builder(graph.get());
+            auto local = builder.newSubGraph(biz);
+            builder.subGraph(local).location(biz, 1, 0);
+            builder.node(local, "metrics").kernel("navi_sched.cache.metrics_refresh_k")
+                .out("closed").asGraphOutput("closed");
+            navi::GraphBuilder::fillHashKey(graph.get());
+            navi::RunGraphParams params;
+            params.setTimeoutMs(int64_t(10) * 365 * 24 * 60 * 60 * 1000);
+            _metricsGraph = _navi->runLocalGraphAsync(graph.release(), params, root, nullptr);
         }
         navi::ResourceMap resources;
         if (!_navi->createResource(biz, 1, 0, {navi::GigClientR::RESOURCE_ID}, resources)) {
@@ -109,13 +130,16 @@ void Runtime::stop() {
     std::shared_ptr<navi::Navi> navi;
     std::shared_ptr<multi_call::GigRpcServer> server;
     std::shared_ptr<ChannelR> channels;
+    std::shared_ptr<navi::NaviUserResult> metricsGraph;
     {
         autil::ScopedLock lock(_stateLock);
+        metricsGraph.swap(_metricsGraph);
         _search.reset();
         channels.swap(_channels);
         navi.swap(_navi);
         server.swap(_server);
     }
+    if (metricsGraph) { metricsGraph->abort(navi::EC_ABORT); }
     if (channels) { channels->stop(); }
     if (navi) { navi->stop(); }
     if (server) { server->release(); }

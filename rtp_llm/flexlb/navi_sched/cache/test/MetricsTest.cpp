@@ -1,10 +1,15 @@
+#include <chrono>
+#include <thread>
+
 #include "unittest/unittest.h"
 #include "autil/EnvUtil.h"
+#include "autil/TimeUtility.h"
 #include "common/Metrics.h"
 #include "graph/Runtime.h"
 #include "resource/StoreR.h"
 #include "kmonitor/client/KMonitorFactory.h"
 #include "kmonitor/client/core/MetricsConfig.h"
+#include "kmonitor/client/core/MetricsCollector.h"
 #include "kmonitor/client/common/Util.h"
 #include "kmonitor/client/test/MetricsTestUtil.h"
 #include "navi/engine/Navi.h"
@@ -165,6 +170,32 @@ TEST_F(CacheRuntimeMetricsTest, InjectsReporterIntoServerStore) {
     Runtime runtime;
     runtime.start("cache_metrics_runtime_test", biz, config, 0);
     ASSERT_TRUE(runtime._metrics);
+    // Drive KMonitor's real series recycling, then wait for the Navi timer
+    // without touching the store or registering the missing series from the test.
+    kmonitor::MetricsData *rates = nullptr;
+    kmonitor::MetricsTestUtil::getMetricsData(runtime._metrics.get(), "navi_sched.cache.reclaim_qps", rates);
+    ASSERT_NE(nullptr, rates);
+    const auto sampleEviction = [&]() -> double {
+        kmonitor::MetricsCollector collector;
+        rates->Snapshot(&collector, autil::TimeUtility::currentTimeInMilliSeconds());
+        for (const auto *record : collector.GetRecords().getRecords()) {
+            const auto &tags = record->Tags()->GetTagsMap();
+            if (tags.at("reason") == "eviction" && tags.at("record_type") == "chunk"
+                && !record->Values().empty()) {
+                return std::stod(record->Values().front()->Value());
+            }
+        }
+        return -1;
+    };
+    for (int i = 0; i < 30; ++i) { sampleEviction(); }
+    ASSERT_LT(sampleEviction(), 0);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    double idleRate = -1;
+    while (idleRate < 0 && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        idleRate = sampleEviction();
+    }
+    ASSERT_EQ(0, idleRate);
     navi::ResourceMap resources;
     ASSERT_TRUE(runtime._navi->createResource(biz, 1, 0, {StoreR::RESOURCE_ID}, resources));
     const auto found = resources.getMap().find(StoreR::RESOURCE_ID);
