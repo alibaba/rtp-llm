@@ -263,8 +263,6 @@ class FusedRopeKVCachePrefillOpQOut(FusedRopeKVCachePrefillOpBase):
 
 
 class FusedRopeKVCacheDecodeOp:
-    supports_device_plus_1_refresh = True
-
     def __init__(self, attn_configs: AttentionConfigs) -> None:
         self.attn_configs = attn_configs
         self._dummy_scale: Optional[torch.Tensor] = None
