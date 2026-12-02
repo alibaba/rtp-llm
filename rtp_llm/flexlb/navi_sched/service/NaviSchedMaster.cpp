@@ -22,6 +22,7 @@
 #include "autil/legacy/fast_jsonizable_dec.h"
 #include "kmonitor/client/core/MetricsTags.h"
 #include "navi/resource/GigClientR.h"
+#include "autil/NetUtil.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -562,7 +563,10 @@ bool NaviSchedMaster::onUpdated()
     }
     _collectorManager = std::make_shared<MasterCollectorManager>(
         navi, _masterStateR, _masterBizName, getConfig().enableVis,
-        _collectorTaskQueueNames);
+        _collectorTaskQueueNames,
+        getGrpcPort() > 0 ? autil::NetUtil::getBindIp() + ":" +
+                                std::to_string(getGrpcPort())
+                          : std::string());
     auto gigIt = resourceMap.getMap().find(navi::GigClientR::RESOURCE_ID);
     if (resourceMap.getMap().end() == gigIt) {
         return false;

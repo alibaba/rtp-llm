@@ -1,4 +1,5 @@
 #include "aios/navi_sched/service/NaviSchedClient.h"
+#include "aios/navi_sched/resource/AgentInstanceR.h"
 #include "aios/navi_sched/config/NaviSchedConfigBuilder.h"
 #include "aios/navi_sched/data/ClientRequestToMasterData.h"
 #include "aios/navi_sched/graph/ClientGraphRunner.h"
@@ -206,8 +207,13 @@ NaviSchedScheduleResult NaviSchedClient::scheduleRequest(
             return result;
         }
     }
+    auto effectiveMasterAddress = masterAddress;
+    if (effectiveMasterAddress.empty() && !hasDiscoveredMasterBiz(masterBizName)) {
+        effectiveMasterAddress = AgentInstanceR::getMasterAddress(masterBizName);
+    }
     auto result = _runner->schedule(request, masterBizName, timeoutMs,
-                                    expectResponseStream, masterAddress, waitForDecision);
+                                    expectResponseStream, effectiveMasterAddress,
+                                    waitForDecision);
     if (!waitForDecision && result.errorCode == navi::EC_NONE) {
         return makeScheduleResult(result);
     }
@@ -522,6 +528,14 @@ bool NaviSchedClient::hasMasterBiz(const std::string &masterBizName) const
 {
     const auto &effectiveMasterBizName =
         masterBizName.empty() ? _defaultMasterBizName : masterBizName;
+    return hasDiscoveredMasterBiz(effectiveMasterBizName) ||
+           !AgentInstanceR::getMasterAddress(effectiveMasterBizName).empty();
+}
+
+bool NaviSchedClient::hasDiscoveredMasterBiz(const std::string &masterBizName) const
+{
+    const auto &effectiveMasterBizName =
+        masterBizName.empty() ? _defaultMasterBizName : masterBizName;
     if (effectiveMasterBizName.empty()) {
         return false;
     }
@@ -535,7 +549,7 @@ bool NaviSchedClient::hasMasterBiz(const std::string &masterBizName) const
     }
     const auto snapshot = searchService->getSearchServiceSnapshot();
     if (!snapshot) {
-        return true;
+        return false;
     }
     return snapshot->hasBiz(effectiveMasterBizName);
 }

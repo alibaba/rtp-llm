@@ -126,7 +126,7 @@ bool MasterCollectorManager::isAgentOffline(const MasterStateRPtr &masterStateR,
 std::unique_ptr<navi::GraphDef> MasterCollectorManager::buildAgentCollectorGraph(
     const std::string &masterBizName, const std::string &agentBizName,
     const std::string &directHost, int32_t grpcStreamPort, const std::string &agentId,
-    const std::string &collectorId)
+    const std::string &collectorId, const std::string &masterAddress)
 {
     auto graphDef = std::make_unique<navi::GraphDef>();
     navi::GraphBuilder builder(graphDef.get());
@@ -141,6 +141,8 @@ std::unique_ptr<navi::GraphDef> MasterCollectorManager::buildAgentCollectorGraph
         builder.node(AGENT_SOURCE_NODE)
             .kernel("navi_sched.agent_report_source_k")
             .attr("collector_id", collectorId)
+            .attr("master_biz_name", masterBizName)
+            .attr("master_address", masterAddress)
             .integerAttr("ordered_report_version", NAVI_SCHED_AGENT_UPDATE_BATCH_VERSION);
     auto ackNode = builder.node(agentGraphId, "navi_sched_agent_stop_ack")
                        .kernel("navi_sched.agent_stop_ack_k");
@@ -190,10 +192,11 @@ void MasterCollectorManager::abortAndWait(
 MasterCollectorManager::MasterCollectorManager(
     const navi::NaviPtr &navi, const MasterStateRPtr &masterStateR,
     const std::string &masterBizName, bool enableVis,
-    const std::vector<std::string> &taskQueueNames)
+    const std::vector<std::string> &taskQueueNames, const std::string &masterAddress)
     : _navi(navi)
     , _masterStateR(masterStateR)
     , _masterBizName(masterBizName)
+    , _masterAddress(masterAddress)
     , _taskQueueNames(taskQueueNames)
 {
     if (enableVis) {
@@ -230,7 +233,8 @@ bool MasterCollectorManager::openRoute(const std::string &routeId,
     }
     auto collectorId = makeCollectorId(routeId);
     auto graphDef = buildAgentCollectorGraph(_masterBizName, agentBizName, directHost,
-                                             grpcStreamPort, agentId, collectorId);
+                                             grpcStreamPort, agentId, collectorId,
+                                             _masterAddress);
     if (!graphDef) {
         if (automatic) {
             requestRetry();

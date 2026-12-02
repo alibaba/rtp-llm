@@ -84,9 +84,9 @@ class NaviSchedAdapterConfig:
                     self.master_spectrum_service_id,
                 )
             )
-            != 1
+            > 1
         ):
-            raise ValueError("exactly one NaviSched Master discovery mode is required")
+            raise ValueError("at most one NaviSched Master discovery mode is allowed")
         if (
             self.master_spectrum_service_id
             and not self.master_spectrum_service_id.startswith("v-")

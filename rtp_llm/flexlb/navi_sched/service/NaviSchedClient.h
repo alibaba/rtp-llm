@@ -78,6 +78,7 @@ private:
         FailureType failureType = FailureType::OTHER;
     };
 
+    bool hasDiscoveredMasterBiz(const std::string &masterBizName) const;
     NaviSchedScheduleResult scheduleRequest(
         const std::shared_ptr<const ClientRequestToMasterData> &request,
         const std::string &masterBizName, int64_t timeoutMs,

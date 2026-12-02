@@ -53,7 +53,8 @@ class MasterCollectorManager {
 public:
     MasterCollectorManager(const navi::NaviPtr &navi, const MasterStateRPtr &masterStateR,
                            const std::string &masterBizName, bool enableVis = false,
-                           const std::vector<std::string> &taskQueueNames = {});
+                           const std::vector<std::string> &taskQueueNames = {},
+                           const std::string &masterAddress = {});
     ~MasterCollectorManager();
 
 public:
@@ -85,7 +86,7 @@ private:
     static std::unique_ptr<navi::GraphDef> buildAgentCollectorGraph(
         const std::string &masterBizName, const std::string &agentBizName,
         const std::string &directHost, int32_t grpcStreamPort, const std::string &agentId,
-        const std::string &collectorId);
+        const std::string &collectorId, const std::string &masterAddress = {});
     static void abortAndWait(const navi::NaviUserResultPtr &userResult,
                              const std::shared_ptr<CollectorResultClosure> &closure);
     bool openRoute(const std::string &routeId, const std::string &agentId,
@@ -103,6 +104,7 @@ private:
     navi::NaviPtr _navi;
     MasterStateRPtr _masterStateR;
     std::string _masterBizName;
+    std::string _masterAddress;
     std::vector<std::string> _taskQueueNames;
     multi_call::SearchServicePtr _searchService;
     uint64_t _snapshotChangeListenerId = 0;

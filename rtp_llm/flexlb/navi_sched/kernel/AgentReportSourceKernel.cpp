@@ -1,5 +1,6 @@
 #include "aios/navi_sched/data/AgentUpdateToMasterData.h"
 #include "aios/navi_sched/resource/AgentReportR.h"
+#include "aios/navi_sched/resource/AgentInstanceR.h"
 #include "navi/engine/Kernel.h"
 
 namespace navi_sched {
@@ -21,6 +22,9 @@ private:
 private:
     KERNEL_DEPEND_ON(AgentReportR, _agentReportR);
     std::string _collectorId;
+    std::string _masterBizName;
+    std::string _masterAddress;
+    std::shared_ptr<const std::string> _masterAddressRegistration;
     int64_t _orderedReportVersion = 0;
     navi::AsyncPipePtr _asyncPipe;
 };
@@ -43,6 +47,8 @@ void AgentReportSourceKernel::def(navi::KernelDefBuilder &builder) const
 bool AgentReportSourceKernel::config(navi::KernelConfigContext &ctx)
 {
     NAVI_JSONIZE(ctx, "collector_id", _collectorId);
+    NAVI_JSONIZE(ctx, "master_biz_name", _masterBizName, _masterBizName);
+    NAVI_JSONIZE(ctx, "master_address", _masterAddress, _masterAddress);
     NAVI_JSONIZE(ctx, "ordered_report_version", _orderedReportVersion, _orderedReportVersion);
     return !_collectorId.empty();
 }
@@ -65,6 +71,8 @@ navi::ErrorCode AgentReportSourceKernel::init(navi::KernelInitContext &ctx)
                         _agentReportR->getSubscriberCount());
         return navi::EC_ABORT;
     }
+    _masterAddressRegistration =
+        AgentInstanceR::registerMasterAddress(_masterBizName, _masterAddress);
     return navi::EC_NONE;
 }
 
@@ -76,6 +84,9 @@ navi::ErrorCode AgentReportSourceKernel::compute(navi::KernelComputeContext &ctx
         return navi::EC_NONE;
     }
     auto update = std::dynamic_pointer_cast<AgentUpdateToMasterData>(data);
+    if (eof) {
+        _masterAddressRegistration.reset();
+    }
     if (data && !update) {
         NAVI_KERNEL_LOG(ERROR,
                         "invalid Agent report source payload, collectorId [%s], "

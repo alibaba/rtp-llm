@@ -674,6 +674,7 @@ cc_test(
         "scheduler/ScheduleContextReplayTest.cpp",
         "test/CostSchedulerIncidentTest.cpp",
         "test/NaviSchedClientTest.cpp",
+        "test/NaviSchedMasterDiscoveryTest.cpp",
         "test/NaviSchedMasterQueueTest.cpp",
         "test/ScheduleReplayRunner.cpp",
         "test/ScheduleReplayRunner.h",
