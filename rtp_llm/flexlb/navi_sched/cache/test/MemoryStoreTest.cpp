@@ -1,9 +1,54 @@
+#include <vector>
 #include "common/NaviSchedCacheKey.h"
 #include "storage/MemoryStore.h"
 #include "unittest/unittest.h"
 
 namespace navi_sched {
 namespace cache {
+TEST(MemoryStoreTest, RemovalReasonsExcludeReplacementRetriesAndShutdown) {
+    std::vector<std::string> reasons;
+    std::vector<size_t> sizes;
+    const std::string value(1000, 'x');
+    {
+        MemoryStore store(2048, [&](const std::string &reason, size_t bytes, bool chunk) {
+            EXPECT_TRUE(chunk);
+            reasons.push_back(reason);
+            sizes.push_back(bytes);
+        });
+        ASSERT_EQ(StoreResult::OK, store.put("chunk:a", value, sha256(value), 100));
+        ASSERT_EQ(StoreResult::OK, store.put("chunk:a", value, sha256(value), 100));
+        EXPECT_TRUE(reasons.empty());
+        ASSERT_EQ(StoreResult::OK, store.put("chunk:b", value, sha256(value), 100));
+        EXPECT_EQ(std::vector<std::string>({"eviction"}), reasons);
+        std::string output;
+        EXPECT_EQ(StoreResult::MISS, store.get("chunk:a", sha256(value), 1, output));
+        EXPECT_EQ(StoreResult::OK, store.get("chunk:b", sha256(value), 1, output));
+        store.erase("chunk:b");
+        store.erase("chunk:b");
+        EXPECT_EQ(std::vector<std::string>({"eviction", "delete"}), reasons);
+        EXPECT_EQ(std::vector<size_t>({1000, 1000}), sizes);
+        ASSERT_EQ(StoreResult::OK, store.put("chunk:c", "a", sha256("a"), 100));
+        ASSERT_EQ(StoreResult::OK, store.put("chunk:c", "b", sha256("b"), 100, true));
+        EXPECT_EQ(2, reasons.size());
+    }
+    EXPECT_EQ(2, reasons.size());
+}
+
+TEST(MemoryStoreTest, SessionFailureIsNotCapacityEvictionOrSuccessfulCommit) {
+    std::vector<std::string> reasons;
+    MemoryStore store(32768, [&](const std::string &reason, size_t, bool chunk) {
+        EXPECT_FALSE(chunk);
+        reasons.push_back(reason);
+    });
+    const std::string value(1000, 'x');
+    ASSERT_EQ(StoreResult::OK, store.reserve("a", "data:a", sha256(value), 1000, 1, 100, 9));
+    store.releaseSession(9);
+    EXPECT_EQ(std::vector<std::string>({"session_failed"}), reasons);
+    ASSERT_EQ(StoreResult::OK, store.reserve("b", "data:b", sha256(value), 1000, 1, 100, 10));
+    ASSERT_EQ(StoreResult::OK, store.put("data:b", value, sha256(value), 100, false, "b", 2));
+    EXPECT_EQ(1, reasons.size());
+}
+
 TEST(MemoryStoreTest, ImmutableCheckedRecords) {
     MemoryStore store(16384);
     std::string output;

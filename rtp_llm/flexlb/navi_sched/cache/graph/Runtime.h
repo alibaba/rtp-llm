@@ -36,6 +36,8 @@ public:
     std::vector<std::shared_ptr<OperationData>> call(
         const std::vector<Node> &nodes, const std::vector<std::shared_ptr<OperationData>> &requests,
         int64_t timeoutMs);
+    void reportClientOperation(uint32_t action, uint32_t status, size_t bytes, double latencyMs);
+    void reportClientKeys(size_t keys, size_t bytes, size_t keyBytes, bool firstWrite);
     std::map<std::string, uint64_t> connectionStats() const;
     std::map<std::string, int64_t> discoveryStats(const std::string &domain,
                                                 const std::string &jmenvDomain) const;

@@ -238,6 +238,35 @@ class MemorySpecTest(unittest.TestCase):
 
 
 class NativeClusterTest(unittest.TestCase):
+    def test_logical_metrics_count_append_once_and_keep_key_size_through_retries_and_delete(self):
+        operations, keys = [], []
+        key = _key("logical-metrics")
+        with NaviSchedCacheClient(self.config()) as client:
+            client._report_client_operation = lambda *args: operations.append(args)
+            client._report_client_keys = lambda *args: keys.append(args)
+            self.assertEqual(3, client.append(key, b"abc"))
+            self.assertEqual((1, 3, 3, True), keys[-1])
+            self.assertEqual(5, client.append(key, b"de"))
+            self.assertEqual((1, 5, 5, False), keys[-1])
+            self.assertEqual([(0, 0, 3), (0, 0, 2)], [args[:3] for args in operations])
+            self.assertEqual(b"abcde", client.get(key))
+            self.assertEqual((2, 0, 5), operations[-1][:3])
+            with patch.object(client, "_reserve_and_write", side_effect=ConnectionError("lost ack")):
+                with self.assertRaises(ConnectionError):
+                    client.append(key, b"f")
+            self.assertEqual((0, 100, 0), operations[-1][:3])
+            self.assertEqual((1, 5, 5, False), keys[-1])
+            self.assertEqual(6, client.append(key, b"f"))
+            self.assertEqual((1, 6, 6, False), keys[-1])
+            client.delete(key)
+            self.assertEqual((0, 0, 0, False), keys[-1])
+            self.assertEqual((3, 0, 0), operations[-1][:3])
+            client.delete(key)
+            self.assertEqual((3, 1, 0), operations[-1][:3])
+            self.assertIsNone(client.get(key))
+            self.assertEqual((2, 1, 0), operations[-1][:3])
+            self.assertTrue(all(args[3] >= 0 for args in operations))
+
     def test_cold_delete_does_not_fetch_payload_or_delete_another_tenant(self):
         config = self.config()
         key, other = _key("cold-delete"), _key("other-tenant")

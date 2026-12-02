@@ -48,6 +48,24 @@ TEST(CacheMetricsTest, ReportsBoundedOperationTagsAndCapacity) {
         ASSERT_NO_FATAL_FAILURE(checkIdleSnapshots("cache_metrics_test.cache.remaining_bytes", 3072));
         reportCapacity(reporter, 4096, 0);
         ASSERT_NO_FATAL_FAILURE(checkIdleSnapshots("cache_metrics_test.cache.remaining_bytes", 0));
+        reportCapacity(reporter, 4096, 3072);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
+            "cache_metrics_test.cache.used_bytes", nullptr, 1024);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
+            "cache_metrics_test.cache.utilization_pct", nullptr, 25);
+        reportClientKeys(reporter, 2, 3072, 2048, true);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
+            "cache_metrics_test.cache.client_written_keys", nullptr, 2);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
+            "cache_metrics_test.cache.client_written_key_bytes", nullptr, 2048);
+        reportClientOperation(reporter, 0, 0, 1024, 33.5);
+        const kmonitor::MetricsTags writeTags(std::map<std::string, std::string>{
+            {"operation", "0"}, {"status", "0"}});
+        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
+            "cache_metrics_test.cache.client_operation_latency_ms", &writeTags, 33.5);
+        reportOperation(reporter, 0, 0, 1024, 1.5);
+        kmonitor::MetricsTestUtil::checkMetricWithValue(reporter.get(),
+            "cache_metrics_test.cache.chunk_write_bytes", &writeTags, 1024);
         reportOperation(reporter, 1, 100, 0, 12.5);
         const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
             {"operation", "1"}, {"status", "100"}});

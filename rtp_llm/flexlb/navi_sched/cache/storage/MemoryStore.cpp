@@ -6,20 +6,24 @@
 namespace navi_sched {
 namespace cache {
 
-MemoryStore::MemoryStore(size_t capacityBytes)
-    : _cache(autil::NewLRUCache(capacityBytes, 0, true)) {}
-
-MemoryStore::~MemoryStore() {
-    while (!_leases.empty()) { releaseLease(_leases.begin()); }
+MemoryStore::MemoryStore(size_t capacityBytes, RemovalCallback onRemoval)
+    : _cache(autil::NewLRUCache(capacityBytes, 0, true)), _removals(std::make_shared<RemovalObserver>()) {
+    _removals->callback = std::move(onRemoval);
 }
 
-void MemoryStore::releaseLease(Leases::iterator lease) {
+MemoryStore::~MemoryStore() {
+    _removals->enabled = false;
+    while (!_leases.empty()) { releaseLease(_leases.begin()); }
+    _cache.reset();
+}
+
+void MemoryStore::releaseLease(Leases::iterator lease, const std::string &reason) {
     auto owner = _sessionLeases.find(lease->second.session);
     if (owner != _sessionLeases.end()) {
         owner->second.erase(lease->first);
         if (owner->second.empty()) { _sessionLeases.erase(owner); }
     }
-    _cache->Erase(lease->first);
+    eraseEntry(lease->first, reason);
     _cache->Release(lease->second.handle);
     _deadlines.erase(lease->second.expiry);
     _leases.erase(lease);
@@ -29,14 +33,14 @@ void MemoryStore::releaseSession(uint64_t session) {
     autil::ScopedLock lock(_writeLock);
     auto owner = _sessionLeases.find(session);
     while (owner != _sessionLeases.end()) {
-        releaseLease(_leases.find(*owner->second.begin()));
+        releaseLease(_leases.find(*owner->second.begin()), "session_failed");
         owner = _sessionLeases.find(session);
     }
 }
 
 void MemoryStore::expireLeases(int64_t nowUs) {
     while (!_deadlines.empty() && _deadlines.begin()->first <= nowUs) {
-        releaseLease(_leases.find(_deadlines.begin()->second));
+        releaseLease(_leases.find(_deadlines.begin()->second), "quota_expired");
     }
 }
 
@@ -68,6 +72,8 @@ StoreResult MemoryStore::reserve(const std::string &reservationId, const std::st
     }
     auto entry = std::make_unique<Entry>();
     entry->expiresAtUs = expiresAtUs;
+    entry->observer = _removals;
+    entry->removalReason = "quota_commit";
     autil::CacheBase::Handle *handle = nullptr;
     if (!_cache->Insert(reservationId, entry.get(), bytes + overhead, &MemoryStore::destroy, &handle)) {
         return StoreResult::FULL;
@@ -93,7 +99,13 @@ StoreResult MemoryStore::reserve(const std::string &reservationId, const std::st
 }
 
 void MemoryStore::destroy(const autil::StringView &, void *value, const autil::CacheAllocatorPtr &) {
-    delete static_cast<Entry *>(value);
+    auto *entry = static_cast<Entry *>(value);
+    const auto observer = entry->observer;
+    if (observer && observer->enabled && observer->callback && entry->removalReason != "replace"
+        && entry->removalReason != "quota_commit") {
+        observer->callback(entry->removalReason, entry->bytes.size(), entry->chunk);
+    }
+    delete entry;
 }
 
 StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
@@ -106,6 +118,8 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
     // allocations belong to execution reserve until the cache accepts them.
     if (bytes.size() > _cache->GetCapacity()) { return StoreResult::FULL; }
     auto entry = std::make_unique<Entry>();
+    entry->observer = _removals;
+    entry->chunk = id.compare(0, 6, "chunk:") == 0;
     entry->bytes = bytes;
     entry->hash = expectedHash;
     entry->expiresAtUs = expiresAtUs;
@@ -126,7 +140,7 @@ StoreResult MemoryStore::put(const std::string &id, const std::string &bytes,
             }
             return same ? StoreResult::OK : StoreResult::CONFLICT;
         }
-        _cache->Erase(id);
+        eraseEntry(id, "replace");
     }
     if (!reservationId.empty()) {
         auto lease = _leases.find(reservationId);
@@ -175,9 +189,17 @@ StoreResult MemoryStore::get(const std::string &id, const std::string &expectedH
     return result;
 }
 
+void MemoryStore::eraseEntry(const std::string &id, const std::string &reason) {
+    auto *handle = _cache->Lookup(id);
+    if (!handle) { return; }
+    static_cast<Entry *>(_cache->Value(handle))->removalReason = reason;
+    _cache->Erase(id);
+    _cache->Release(handle);
+}
+
 void MemoryStore::erase(const std::string &id) {
     autil::ScopedLock lock(_writeLock);
-    _cache->Erase(id);
+    eraseEntry(id, "delete");
 }
 
 void MemoryStore::setCapacity(size_t capacityBytes) {

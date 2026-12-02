@@ -48,8 +48,7 @@ def main():
                   'base': args.base, 'wheel': args.wheel.name,
                   'wheel_sha256': hashlib.sha256(args.wheel.read_bytes()).hexdigest(),
                   'python_version': run([str(args.python_home/'bin/python3.12'), '--version']),
-                  'requires_dadi_conversion': any('dadi.image.layer.v1.digest' in layer.get('annotations', {})
-                                                  for layer in manifest['layers'])}
+                  'requires_dadi_conversion': True}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='navi-cache-image-', dir=args.output.parent) as temporary:
         layer = Path(temporary)/'cache.tar'

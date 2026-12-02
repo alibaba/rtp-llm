@@ -1,7 +1,7 @@
 {
   "schema": "navisched-cache-cluster-acceptance/v2",
   "status": "IN_PROGRESS",
-  "updated_at_unix": 1796197885,
+  "updated_at_unix": 1796203062,
   "requirements": {
     "site": "na61",
     "same_site_as_h3": true,
@@ -14,7 +14,11 @@
     "memory_gib_per_node": 120,
     "execution_reserve_gib_per_node": 5,
     "cache_budget_gib_per_node": 115,
-    "publication_owner": "Whale/Carbon"
+    "publication_owner": "Whale/Carbon",
+    "h3_full_input": true,
+    "h3_input_records": 50000,
+    "h3_gpu_worker_target": 1500,
+    "h3_actor_target": 1500
   },
   "deployment": {
     "id": "6b0e80f1cba97b58196ddafe",
@@ -75,19 +79,26 @@
     "commit": "6232f296800581e0fa9d35f6f842f71f881a88e3"
   },
   "client_configuration": {
-    "status": "SUBMITTED_FULL_INPUT_NO_FAULT",
+    "status": "RUNNING_INITIALIZING_1500_TARGET",
     "job_id": 1217262,
     "workflow_id": 1217263,
-    "workflow_instance_id": 6255223,
-    "job_instance_id": 6255237,
+    "workflow_instance_id": 6255582,
     "image_center_id": 2098,
     "image_name": "h3_navicache_cpu10_20261202",
     "h3_commit": "a541653dee139ffbe87597195a7fa64feafef602",
     "input_limit": 0,
     "fault_after_step": 0,
-    "gpu_resource_configuration_preserved": true
+    "prior_workflow_instance_id": 6255223,
+    "prior_job_instance_id": 6255237,
+    "prior_instance_status": "STOPPED_BY_USER_AUTHORIZED_REBUILD",
+    "worker_target": 1500,
+    "actor_minimum": 1500,
+    "actor_maximum": 1500,
+    "job_instance_id": 6255595,
+    "per_worker_resource_configuration_preserved": true
   },
   "pending": [
+    "verify actual allocation and readiness of requested 1500 H3 GPU workers",
     "observe full-input H3 generation and sustained real checkpoint writes on the final cache cluster",
     "verify current H3 client metric tags and error/capacity trends under real business writes"
   ],
@@ -2912,5 +2923,259 @@
   ],
   "current_na61_server_processes_unchanged_during_load": true,
   "current_na61_peak_server_rss_mib": 142.2109375,
-  "user_steering": "Do not intentionally terminate H3; run full input first and observe sustained writes. The fault-injection launcher was superseded without starting a workflow."
+  "user_steering": "User authorized rebuilding H3 for 1500 workers. Both platform worker target and H3 actor minimum/maximum are 1500; intentional fault injection remains disabled. The prior 1-worker instance was explicitly stopped before submitting the replacement.",
+  "current_h3_submission": {
+    "verified_at_unix": 1796199817,
+    "workflow_instance_id": 6255582,
+    "job_instance_id": 6255595,
+    "coral_job_id": 2596525,
+    "cluster": "asi_zjk_hhpai_na61_02",
+    "status": "RUNNING",
+    "actual_instance_configuration": {
+      "resourceArgs": {
+        "worker.nums": "1500"
+      },
+      "runtimeArgs": {
+        "WORKER_REPLICAS": "1500",
+        "WM_WORKER_REPLICAS_MIN": "1500",
+        "WM_WORKER_REPLICAS_INITIAL": "1500",
+        "WM_INPUT_LIMIT": "0",
+        "WM_CHECKPOINT_FAULT_AFTER_STEP": "0"
+      }
+    },
+    "worker_ready_count_not_yet_verified": true,
+    "target_workers": 1500,
+    "observed_worker_pods": 447,
+    "observed_running_workers": 434,
+    "observed_ready_workers": 432,
+    "observed_business_checkpoint_step": "4/4",
+    "observed_checkpoint_bytes": 20127913,
+    "checkpoint_gc_grace_seconds": 30
+  },
+  "current_cache_observability": {
+    "dashboard_version": 122,
+    "shared_variables": 10,
+    "new_cache_variables": 0,
+    "app_multi_select": true,
+    "container_role_all": "*",
+    "query_grouping": "Explicit OpenTSDB filters, identity groupBy=false; 20s-avg",
+    "rendered_datasource_verification": {
+      "capacity_series_names": [
+        "可用预算",
+        "剩余容量"
+      ],
+      "capacity_target_mapping": [
+        0,
+        1
+      ],
+      "budget_bytes": 1234803097600
+    },
+    "native_metrics": {
+      "native_tests_passed": 19,
+      "python_packaged_tests_passed": true,
+      "native_build_directory": "build-1796202502728379668",
+      "wheel_sha256": "0d888053d9460eb18b9ceaf0a868cbebddaf55baff7dbc7a2ebd908498287b60",
+      "online_deployment": "PENDING"
+    },
+    "automatic_client_service_association": "PENDING",
+    "known_client_app": "omega-ai-1217262-6255595-20261202162141",
+    "known_client_deployment": "h3_checkpoint_canary",
+    "actual_client_hippo_role": "worker",
+    "prior_error": "Old role All filtered workers, and wildcard identity tags produced duplicate series with missing legend labels",
+    "actual_dashboard_datasource_checks": {
+      "status": "PASS",
+      "dashboard_version": 122,
+      "host_count": 10,
+      "checks": {
+        "all": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 1234803097600
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 1210913539380
+            }
+          ]
+        },
+        "single": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 123480309760
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 121065025009
+            }
+          ]
+        },
+        "multi": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 246960619520
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 242257282853
+            }
+          ]
+        },
+        "container_ip": {
+          "names": [
+            "可用预算",
+            "剩余容量"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.budget_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 123480309760
+            },
+            {
+              "metric": "navi_sched.cache.remaining_bytes",
+              "tags": {},
+              "points": 16,
+              "last": 121065025009
+            }
+          ]
+        },
+        "wrong_app": {
+          "names": [],
+          "series": []
+        },
+        "client": {
+          "names": [
+            "QPS / operation=2 / status=0",
+            "QPS / operation=0 / status=0",
+            "QPS / operation=4 / status=0",
+            "QPS / operation=1 / status=0"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "2",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 256
+            },
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "0",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 50
+            },
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "4",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 50
+            },
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "1",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 20
+            }
+          ]
+        },
+        "client_wrong_master_role": {
+          "names": [],
+          "series": []
+        },
+        "client_and_server_apps": {
+          "names": [
+            "QPS / operation=2 / status=0",
+            "QPS / operation=0 / status=0",
+            "QPS / operation=4 / status=0",
+            "QPS / operation=1 / status=0"
+          ],
+          "series": [
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "2",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 256
+            },
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "0",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 50
+            },
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "4",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 50
+            },
+            {
+              "metric": "navi_sched.cache.operation_qps",
+              "tags": {
+                "operation": "1",
+                "status": "0"
+              },
+              "points": 16,
+              "last": 20
+            }
+          ]
+        }
+      }
+    }
+  },
+  "current_h3_final_image_conversion": {
+    "pipeline_run": 96842158,
+    "pipeline_status": "SUCCESS",
+    "input_image": "hub.docker.alibaba-inc.com/aone-base/aios-docker-hub-online_52616:h3_navicache_cpu10_20261202_20261202145409",
+    "output_image": "hub.docker.alibaba-inc.com/aone-base/aios-docker-hub-online_52616:h3_navicache_cpu10_20261202_20261202145409_accelerated",
+    "manifest_verification": "PENDING: personal registry pull is UNAUTHORIZED",
+    "running_job_image_reference_updated": false
+  }
 }

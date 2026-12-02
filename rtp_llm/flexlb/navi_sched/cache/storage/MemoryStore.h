@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -18,7 +20,9 @@ enum class StoreResult { OK, MISS, CORRUPT, CONFLICT, FULL };
 // All record categories share one budget, including blocks and manifests.
 class MemoryStore {
 public:
-    explicit MemoryStore(size_t capacityBytes);
+    // Reasons are bounded: eviction, delete, replace, quota_commit, quota_expired, session_failed.
+    using RemovalCallback = std::function<void(const std::string &, size_t, bool)>;
+    explicit MemoryStore(size_t capacityBytes, RemovalCallback onRemoval = {});
     ~MemoryStore();
     StoreResult reserve(const std::string &reservationId, const std::string &dataId,
                         const std::string &expectedHash, size_t bytes,
@@ -35,7 +39,14 @@ public:
     size_t remainingBytes() const;
 
 private:
+    struct RemovalObserver {
+        RemovalCallback callback;
+        std::atomic<bool> enabled{true};
+    };
     struct Entry {
+        std::shared_ptr<RemovalObserver> observer;
+        std::string removalReason = "eviction";
+        bool chunk = false;
         std::string bytes;
         std::string hash;
         int64_t expiresAtUs = 0;
@@ -51,11 +62,13 @@ private:
         uint64_t session;
     };
     using Leases = std::map<std::string, Lease>;
-    void releaseLease(Leases::iterator lease);
+    void releaseLease(Leases::iterator lease, const std::string &reason = "quota_commit");
+    void eraseEntry(const std::string &id, const std::string &reason);
     void expireLeases(int64_t nowUs);
 
     autil::ThreadMutex _writeLock;
     std::shared_ptr<autil::CacheBase> _cache;
+    std::shared_ptr<RemovalObserver> _removals;
     Leases _leases;
     Deadlines _deadlines;
     std::map<uint64_t, std::set<std::string>> _sessionLeases;

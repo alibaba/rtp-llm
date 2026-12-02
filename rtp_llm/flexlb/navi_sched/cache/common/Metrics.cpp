@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -73,15 +74,56 @@ void reportOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t acti
     reporter->report(1, "cache.operation_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
     reporter->report(bytes, "cache.payload_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
     reporter->report(latencyMs, "cache.operation_latency_ms", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    if (action == 0 && status == 0) {
+        reporter->report(bytes, "cache.chunk_write_bytes", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    }
     if (status) {
         reporter->report(1, "cache.failure_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
     }
+}
+
+void reportClientOperation(const kmonitor::MetricsReporterPtr &reporter, uint32_t action,
+                           uint32_t status, size_t bytes, double latencyMs) {
+    if (!reporter) { return; }
+    const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
+        {"operation", std::to_string(action)}, {"status", std::to_string(status)}});
+    reporter->report(1, "cache.client_operation_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+    reporter->report(latencyMs, "cache.client_operation_latency_ms", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    if (status == 0) {
+        reporter->report(bytes, "cache.client_payload_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+        reporter->report(bytes, "cache.client_operation_bytes", kmonitor::MetricType::GAUGE, &tags, kmonitor::MetricLevel::FATAL);
+    }
+}
+
+void reportClientKeys(const kmonitor::MetricsReporterPtr &reporter, size_t keys, size_t bytes,
+                      size_t keyBytes, bool firstWrite) {
+    if (!reporter) { return; }
+    reporter->report(keys, "cache.client_written_keys", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(bytes, "cache.client_written_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    if (keyBytes) {
+        reporter->report(keyBytes, "cache.client_written_key_bytes", kmonitor::MetricType::GAUGE, nullptr, kmonitor::MetricLevel::FATAL);
+    }
+    if (firstWrite) {
+        reporter->report(1, "cache.client_new_key_qps", kmonitor::MetricType::QPS, nullptr, kmonitor::MetricLevel::FATAL);
+    }
+}
+
+void reportRemoval(const kmonitor::MetricsReporterPtr &reporter, const std::string &reason,
+                   size_t bytes, bool chunk) {
+    if (!reporter) { return; }
+    const kmonitor::MetricsTags tags(std::map<std::string, std::string>{
+        {"reason", reason}, {"record_type", chunk ? "chunk" : "metadata"}});
+    reporter->report(1, "cache.reclaim_qps", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
+    reporter->report(bytes, "cache.reclaimed_bytes_per_second", kmonitor::MetricType::QPS, &tags, kmonitor::MetricLevel::FATAL);
 }
 
 void reportCapacity(const kmonitor::MetricsReporterPtr &reporter, size_t budget, size_t remaining) {
     if (!reporter) { return; }
     reporter->report(budget, "cache.budget_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
     reporter->report(remaining, "cache.remaining_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    const size_t used = budget - std::min(budget, remaining);
+    reporter->report(used, "cache.used_bytes", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
+    reporter->report(budget ? 100.0 * used / budget : 0.0, "cache.utilization_pct", kmonitor::MetricType::STATUS, nullptr, kmonitor::MetricLevel::FATAL);
 }
 } // namespace cache
 } // namespace navi_sched

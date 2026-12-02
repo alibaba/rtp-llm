@@ -176,6 +176,14 @@ std::map<std::string, int64_t> Runtime::discoveryStats(const std::string &domain
     return stats;
 }
 
+void Runtime::reportClientOperation(uint32_t action, uint32_t status, size_t bytes, double latencyMs) {
+    cache::reportClientOperation(_metrics, action, status, bytes, latencyMs);
+}
+
+void Runtime::reportClientKeys(size_t keys, size_t bytes, size_t keyBytes, bool firstWrite) {
+    cache::reportClientKeys(_metrics, keys, bytes, keyBytes, firstWrite);
+}
+
 std::vector<std::shared_ptr<OperationData>> Runtime::call(
     const std::vector<Node> &nodes, const std::vector<std::shared_ptr<OperationData>> &requests, int64_t timeoutMs) {
     std::shared_ptr<ChannelR> channels;

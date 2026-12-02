@@ -30,7 +30,11 @@ bool StoreR::config(navi::ResourceConfigContext &ctx) {
     return _containerBytes > _executionReserveBytes && _executionReserveBytes > 0 && _ttlUs > 0;
 }
 navi::ErrorCode StoreR::init(navi::ResourceInitContext &ctx) {
-    _store = std::make_unique<MemoryStore>(_containerBytes - _executionReserveBytes);
+    const auto reporter = _metricsReporterR ? _metricsReporterR->getReporter() : nullptr;
+    _store = std::make_unique<MemoryStore>(_containerBytes - _executionReserveBytes,
+        [reporter](const std::string &reason, size_t bytes, bool chunk) {
+            reportRemoval(reporter, reason, bytes, chunk);
+        });
     navi::ArpcRegistryParam param;
     param.arpcParam.method = "health";
     param.arpcParam.httpAliasVec.emplace_back("/health");

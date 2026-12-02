@@ -8,79 +8,125 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def dashboard():
+    names = ['app', 'deployment', 'master_deployment', 'client_deployment',
+             'client_host', 'host', 'bucket', 'residual_bucket',
+             'master_pod_role', 'master_pod_ip']
+    return {'uid': 'navi-sched-online', 'version': 118,
+            'panels': [{'id': 2, 'title': 'scheduler', 'type': 'row',
+                        'gridPos': {'y': 10, 'h': 1}, 'panels': [
+                            {'id': 900, 'title': 'existing query',
+                             'targets': [{'metric': 'unchanged', 'tags': {'host_ip': '[[host]]'}}]}]}],
+            'templating': {'list': [
+                {'name': name, 'query': 'original '+name, 'definition': 'original '+name,
+                 'multi': name in ('host', 'client_host', 'master_pod_role', 'master_pod_ip'),
+                 'includeAll': True, 'current': {'value': 'selected-'+name},
+                 'options': [{'value': 'selected-'+name}]} for name in names]}}
+
+
 class DashboardTest(unittest.TestCase):
-    def test_preserves_existing_nested_panels_and_allocates_unique_ids(self):
-        original = {'uid': 'navi-sched-online', 'version': 87,
-            'panels': [{'id': 2, 'title': 'existing', 'type': 'row',
-                'gridPos': {'y': 10, 'h': 1}, 'panels': [{'id': 900, 'title': 'custom query',
-                    'targets': [{'metric': 'unchanged'}]}]}],
-            'templating': {'list': [{'name': 'app', 'current': {'value': 'existing_app'}}]}}
+    def test_appends_cache_panels_without_new_variables_or_changed_scheduler_panels(self):
+        original = dashboard()
         before = copy.deepcopy(original)
         result = module.extend_dashboard(original)
         self.assertEqual(before, original)
         self.assertEqual(before['panels'], result['panels'][:1])
-        self.assertEqual(87, result['version'])
-        self.assertEqual(before['templating']['list'], result['templating']['list'][:1])
+        self.assertEqual(118, result['version'])
+        self.assertEqual([v['name'] for v in before['templating']['list']],
+                         [v['name'] for v in result['templating']['list']])
         self.assertEqual(['缓存服务端', '缓存客户端'], [p['title'] for p in result['panels'][1:]])
         ids = [p['id'] for row in result['panels'][1:] for p in [row, *row['panels']]]
-        self.assertEqual(11, len(ids))
-        self.assertEqual(11, len(set(ids)))
+        self.assertEqual(30, len(ids))
+        self.assertEqual(30, len(set(ids)))
         self.assertGreater(min(ids), 900)
-        for row, role in zip(result['panels'][1:], ('cache_server', 'cache_client')):
-            for panel in row['panels']:
-                for target in panel['targets']:
-                    self.assertEqual(role, target['tags']['role'])
-                    self.assertTrue(target['metric'].startswith('navi_sched.cache.'))
         with self.assertRaisesRegex(ValueError, 'already exist'):
             module.extend_dashboard(result)
 
-    def test_existing_dashboard_filter_upgrade_preserves_unrelated_content(self):
-        original = {'uid': 'navi-sched-online', 'version': 117,
-                    'panels': [{'id': 1, 'title': 'scheduler', 'targets': [{'metric': 'original'}]}],
-                    'templating': {'list': [{'name': 'app', 'query': 'original',
-                                             'current': {'value': 'selected-app'}}]}}
+    def test_removes_legacy_cache_variables_and_reuses_shared_selectors(self):
+        original = dashboard()
         old = module.extend_dashboard(original)
-        # Reproduce the published dashboard: cache App was separate and host absent.
+        for role in ('cache_server', 'cache_client'):
+            for tag in ('hippo_app', 'deployment_name', 'host_ip', 'hippo_role',
+                        'container_ip', 'physical_host_ip', 'operation', 'status'):
+                old['templating']['list'].append({'name': role+'_'+tag, 'query': 'legacy'})
         for row in old['panels'][1:]:
             for panel in row['panels']:
-                for t in panel['targets']:
-                    role = t['tags']['role']
-                    t['tags'] = {'role': role, 'hippo_app': '[['+role+'_hippo_app]]'}
-        old['templating']['list'].append({'name': 'cache_server_hippo_app'})
+                for target in panel['targets']:
+                    role = target['tags']['role']
+                    target['tags'] = {'role': role, 'host_ip': '[['+role+'_host_ip]]'}
         before = copy.deepcopy(old)
         result = module.configure_cache_filters(old)
         self.assertEqual(before, old)
         self.assertEqual(original['panels'][0], result['panels'][0])
-        self.assertEqual(original['templating']['list'][0], result['templating']['list'][0])
-        self.assertEqual(117, result['version'])
+        self.assertEqual(118, result['version'])
         variables = {v['name']: v for v in result['templating']['list']}
-        self.assertNotIn('cache_server_hippo_app', variables)
-        for role in ('cache_server', 'cache_client'):
-            for tag in ('deployment_name', 'host_ip', 'hippo_role', 'container_ip',
-                        'physical_host_ip', 'operation', 'status'):
-                variable = variables[role+'_'+tag]
-                self.assertIn('hippo_app=[[app]]', variable['query'])
-                self.assertIn('role='+role, variable['query'])
-                if tag != 'deployment_name':
-                    self.assertIn('deployment_name=[['+role+'_deployment_name]]', variable['query'])
-                self.assertTrue(variable['includeAll'])
-                self.assertEqual(tag != 'deployment_name', variable['multi'])
+        self.assertEqual({v['name'] for v in original['templating']['list']}, set(variables))
+        for variable in original['templating']['list']:
+            name = variable['name']
+            for field in ('current', 'options', 'multi', 'includeAll'):
+                if name == 'app' and field == 'multi':
+                    self.assertTrue(variables[name][field])
+                elif name == 'app' and field == 'current':
+                    self.assertEqual([variable[field]['value']], variables[name][field]['value'])
+                else:
+                    self.assertEqual(variable[field], variables[name][field])
+            if name in ('deployment', 'bucket', 'residual_bucket'):
+                self.assertEqual(variable, variables[name])
+        for name in ('master_deployment', 'client_deployment', 'host', 'client_host'):
+            self.assertIn('navi_sched.role.alive', variables[name]['query'])
+            self.assertIn('hippo_app=[[app]]', variables[name]['query'])
+            self.assertNotIn('role=', variables[name]['query'])
+        self.assertIn('deployment_name=[[client_deployment]]', variables['client_host']['query'])
+        self.assertNotIn('deployment_name=[[deployment]]', variables['host']['query'])
         for row in result['panels'][1:]:
             for panel in row['panels']:
                 for target in panel['targets']:
                     tags = target['tags']
-                    role = tags['role']
+                    server = tags['role'] == 'cache_server'
                     self.assertEqual('[[app]]', tags['hippo_app'])
-                    for tag in ('deployment_name', 'host_ip', 'hippo_role', 'container_ip', 'physical_host_ip'):
-                        self.assertEqual('[['+role+'_'+tag+']]', tags[tag])
-                    if target['metric'].endswith(('budget_bytes', 'remaining_bytes')):
+                    self.assertEqual('[[master_deployment]]' if server else '[[client_deployment]]', tags['deployment_name'])
+                    self.assertEqual('[[host]]' if server else '[[client_host]]', tags['host_ip'])
+                    self.assertEqual('[[master_pod_role]]', tags['hippo_role'])
+                    self.assertEqual('[[master_pod_ip]]', tags['container_ip'])
+                    self.assertNotIn('physical_host_ip', tags)
+                    filters = {f['tagk']: f for f in target['filters']}
+                    self.assertEqual(tags, {k: f['filter'] for k, f in filters.items()})
+                    for tag in ('host_ip', 'container_ip', 'hippo_role', 'hippo_app', 'deployment_name'):
+                        self.assertFalse(filters[tag]['groupBy'])
+                    self.assertNotIn('$tag_host_ip', target['alias'])
+                    self.assertNotIn('$tag_deployment_name', target['alias'])
+                    if 'cache_fixed_tags' in target:
+                        for k, v in target['cache_fixed_tags'].items():
+                            self.assertEqual(v, tags[k])
+                    elif target['metric'].endswith(('budget_bytes', 'remaining_bytes')):
                         self.assertNotIn('operation', tags)
                         self.assertNotIn('status', tags)
                     else:
-                        self.assertEqual('[['+role+'_operation]]', tags['operation'])
-                        self.assertEqual('[['+role+'_status]]', tags['status'])
-                    self.assertIn('$tag_hippo_app / $tag_deployment_name / $tag_host_ip', target['alias'])
+                        self.assertEqual('*', tags['operation'])
+                        self.assertEqual('*', tags['status'])
+                        self.assertIn('operation=$tag_operation / status=$tag_status', target['alias'])
         self.assertEqual(result, module.configure_cache_filters(result))
+
+    def test_operation_views_use_chunk_put_and_separate_logical_calls_and_removal_reasons(self):
+        result = module.extend_dashboard(dashboard())
+        panels = {p['title']: p for row in result['panels'][1:] for p in row['panels']}
+        for name in ('Chunk 写入 QPS', 'Chunk 写入吞吐', 'Chunk 写入执行延迟', 'Chunk 大小'):
+            self.assertEqual('0', panels[name]['targets'][0]['tags']['operation'])
+        self.assertEqual('eviction', panels['淘汰记录 QPS']['targets'][0]['tags']['reason'])
+        self.assertEqual('delete', panels['回收记录 QPS']['targets'][0]['tags']['reason'])
+        for name, action in [('写入端到端延迟', '0'), ('拉取端到端延迟', '2')]:
+            target = panels[name]['targets'][0]
+            self.assertTrue(target['metric'].endswith('client_operation_latency_ms'))
+            self.assertEqual(action, target['tags']['operation'])
+        variables = {v['name']: v for v in result['templating']['list']}
+        self.assertTrue(variables['app']['multi'])
+        self.assertEqual('*', variables['master_pod_role']['allValue'])
+
+    def test_rejects_missing_shared_selectors_instead_of_creating_more(self):
+        original = dashboard()
+        original['templating']['list'] = [v for v in original['templating']['list'] if v['name'] != 'client_host']
+        with self.assertRaisesRegex(ValueError, 'missing shared NaviSched selectors: client_host'):
+            module.extend_dashboard(original)
 
     def test_rejects_other_dashboard(self):
         with self.assertRaisesRegex(ValueError, 'NaviSched'):

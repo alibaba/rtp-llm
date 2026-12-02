@@ -33,6 +33,10 @@ class NaviSchedCacheClient:
         self._runtime = core._Runtime()
         self._runtime.start("navi_sched_cache_client", "navi_sched.cache.client",
                             runtime_config(config), 0)
+        self._report_client_operation = self._runtime.report_client_operation
+        self._report_client_keys = self._runtime.report_client_keys
+        self._written_keys = {}
+        self._written_bytes = 0
         self._positions = {}
         self._pending = {}
         self._placement_nodes = {}
@@ -40,6 +44,7 @@ class NaviSchedCacheClient:
         self._attempt = uuid.uuid4().hex
         self._closed = False
         self._runtime.nodes(config.server_biz)
+        self._report_client_keys(0, 0, 0, False)
 
     def _nodes(self):
         if self._closed:
@@ -84,7 +89,22 @@ class NaviSchedCacheClient:
         request.generation = generation
         return request
 
+    def _report_operation(self, action, status, size, begin):
+        reporter = getattr(self, "_report_client_operation", None)
+        if reporter is not None:
+            reporter(action, status, size, (time.monotonic() - begin) * 1000)
+
     def get(self, key):
+        begin, status, size = time.monotonic(), 100, 0
+        try:
+            data = self._get(key)
+            status = 0 if data is not None else 1
+            size = len(data) if data is not None else 0
+            return data
+        finally:
+            self._report_operation(2, status, size, begin)
+
+    def _get(self, key):
         key = core.NaviSchedCacheKey(key)
         key_hash = key.hash()
         nodes = self._nodes()
@@ -225,10 +245,28 @@ class NaviSchedCacheClient:
         return results
 
     def _append_payloads(self, key, data, payloads):
+        begin, status, size = time.monotonic(), 100, 0
+        try:
+            key = core.NaviSchedCacheKey(key)
+            total = self._append_payloads_impl(key, data, payloads)
+            key_hash = key.hash()
+            old_generation, old_size = self._written_keys.get(key_hash, (None, 0))
+            generation = self._positions[key_hash].generation
+            self._written_keys[key_hash] = (generation, total)
+            self._written_bytes += total - old_size
+            self._report_client_keys(len(self._written_keys), self._written_bytes,
+                                     total, generation != old_generation)
+            size = sum(map(len, data)) if isinstance(data, tuple) else len(data)
+            status = 0
+            return total
+        finally:
+            self._report_operation(0, status, size, begin)
+
+    def _append_payloads_impl(self, key, data, payloads):
         key = core.NaviSchedCacheKey(key)
         key_hash = key.hash()
         if key_hash not in self._positions:
-            self.get(key)
+            self._get(key)
         # Initial metadata replies also carry capacity: take a fresh snapshot
         # before selecting the write pool rather than reusing startup unknowns.
         all_nodes = self._nodes()
@@ -297,6 +335,19 @@ class NaviSchedCacheClient:
         return next_position.length
 
     def delete(self, key):
+        begin, status = time.monotonic(), 100
+        try:
+            key = core.NaviSchedCacheKey(key)
+            found = self._delete(key)
+            old = self._written_keys.pop(key.hash(), None)
+            if old is not None:
+                self._written_bytes -= old[1]
+            self._report_client_keys(len(self._written_keys), self._written_bytes, 0, False)
+            status = 0 if found else 1
+        finally:
+            self._report_operation(3, status, 0, begin)
+
+    def _delete(self, key):
         key = core.NaviSchedCacheKey(key)
         key_hash = key.hash()
         position = self._positions.get(key_hash)
@@ -325,10 +376,14 @@ class NaviSchedCacheClient:
         self._positions.pop(key_hash, None)
         self._pending.pop(key_hash, None)
         self._placement_nodes.pop(key_hash, None)
+        return bool(generations)
 
     def close(self):
         if not self._closed:
             try:
+                self._written_keys.clear()
+                self._written_bytes = 0
+                self._report_client_keys(0, 0, 0, False)
                 self._runtime.close()
             finally:
                 self._pending.clear()

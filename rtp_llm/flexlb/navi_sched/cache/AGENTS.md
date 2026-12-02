@@ -18,4 +18,6 @@
 
 - Navi 应用不自行注册、发布或注销服务；服务发布统一由 Whale/Carbon 等部署平台负责。应用仅启动监听、提供健康检查，客户端通过 GIG 订阅。禁止添加 PublisherR、自注册开关或应用内 VIP 发布凭据。
 
-- 当前线上 H3 验收先跑全量输入、观察真实持续写入。用户明确要求暂不杀 H3；保持 `WM_CHECKPOINT_FAULT_AFTER_STEP=0`，不得主动触发抢占、SIGKILL 或重启演练。`WM_INPUT_LIMIT=0` 表示不限制输入记录数；GPU 资源与并发沿用任务现有设置，不能把全量输入表述成增加了 GPU 并发。
+- KMon 缓存面板复用 NaviSched 大盘已有的 App、Deployment、Host、容器角色、容器 IP 变量；不得再增加一套 cache 专用变量。`hippo_role` 必须与平台容器指标使用同一完整角色值；Carbon 部署使用 `C2_GROUP.C2_ROLE`，不能上报只有 `C2_ROLE` 的短角色名。
+
+- 当前线上 H3 验收先跑全量输入、观察真实持续写入。保持 `WM_CHECKPOINT_FAULT_AFTER_STEP=0`，不得主动触发抢占、SIGKILL 或故障演练。`WM_INPUT_LIMIT=0` 表示不限制输入记录数。用户随后明确批准重建任务并要求 1500 个 GPU worker；平台 worker 数和 H3 actor 数均设为 1500。该配置重建已获授权，但不能把目标数量或提交成功表述成 1500 个 worker 已就绪；实际申请、分配、运行、就绪数量须分别核验。

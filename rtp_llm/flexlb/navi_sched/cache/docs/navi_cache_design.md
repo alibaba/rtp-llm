@@ -4,7 +4,7 @@
 
 ## Whale 部署与监控
 
-CPU 存储进程的 Whale cmd 填 `/opt/navi-cache/whale_start.sh`，args 为空；cmd 不包含 shell 参数。数据端口由 `NAVI_SCHED_CACHE_PORT` 指定（默认 7003），Navi 自带 `/navi` 状态接口由 `NAVI_SCHED_CACHE_HTTP_PORT` 指定（默认 7001）。健康检查使用后者；缓存 VIP 必须发布数据端口，不得混用 HTTP 状态端口。服务注册、发布地址、健康检查和注销统一由 Whale/Carbon 配置，应用不实现 VIP 自注册。
+CPU 存储进程的 Whale cmd 填 `/opt/navi-cache/whale_start.sh`，args 为空；cmd 不包含 shell 参数。线上数据端口为 `NAVI_SCHED_CACHE_PORT=7001`，HTTP 端口为 `NAVI_SCHED_CACHE_HTTP_PORT=7003`；健康检查使用 HTTP `/health`。`/navi` 是框架状态接口，不作为健康检查。缓存 VIP 发布数据端口。服务注册、发布地址、健康检查和注销统一由 Whale/Carbon 配置，应用不实现 VIP 自注册。
 
 `packaging/build_cpu_image.py` 接收固定摘要的原始 OCI CPU 基础镜像、已验证 wheel 和可迁移 CPython 3.12；发布前验证迁移后的原生导入，发布后核对基础镜像层不变。迁移目录导入不等于容器启动验证。脚本拒绝含 dadi.image.layer.v1.digest 注解的已加速基础镜像；必须先在原始基础镜像上添加完整运行时，再将完整产物转换为 DADI。现场采用已加速基础追加层的产物未通过启动文件可见性检查，不能仅凭 manifest 校验或转换任务成功就发布。构建记录包含源码提交、wheel SHA256 和镜像摘要。上线代码必须已推送至 flexlb_adapt。
 
@@ -12,9 +12,18 @@ H3 驱动和实际 GPU worker 可以使用不同镜像，插件必须进入执�
 
 KMonitor 使用已有原生机制；没有额外采集线程池或网络客户端。`NAVI_SCHED_CACHE_KMON_ENABLE=1` 开启，Whale 包装器默认开启；客户端部署需显式设置。`NAVI_SCHED_CACHE_KMON_SINK_ADDRESS` 默认为 HIPPO_SLAVE_IP，`NAVI_SCHED_CACHE_KMON_PORT` 默认 4141，`NAVI_SCHED_CACHE_KMON_TENANT` 默认 default，`NAVI_SCHED_CACHE_KMON_SERVICE` 默认 navi_sched。`NAVI_SCHED_CACHE_DEPLOYMENT_NAME` 可指定部署标签，默认读取 DEPLOYMENT_NAME 或 HIPPO_ROLE。标签仅包含角色、部署和机器信息，不包含 key 或租户请求内容。 缓存两端同时以 STATUS 上报公共 `navi_sched.role.alive`，接入现有 Hippo App 下拉框；空闲时依靠 KMonitor 自身快照保留应用索引，不增加线程或定时任务。缓存面板共用顶部 App，服务端、客户端各自支持 Deployment、Host、容器角色、容器 IP、物理机 IP、操作和状态的级联筛选，Host 等支持多选和 All。容量指标不带操作/状态标签，操作/状态筛选仅作用于操作类面板。Whale 原生进程没有 Hippo 环境变量时，部署配置注入实际 Carbon App 和角色；容器地址、物理机地址分别使用 KMonitor 原生的主机地址发现与 `/etc/hostinfo` 获取，禁止将物理机当成容器地址。调度执行桶和预测残差桶不属于缓存语义，不伪造该类标签。`packaging/extend_dashboard.py` 可以升级已存在的缓存面板，保留其他面板、变量及用户选择。
 
-缓存服务端／缓存容量 → 可用预算、剩余容量，对应 cache.budget_bytes、cache.remaining_bytes；缓存服务端与缓存客户端／操作 QPS、传输吞吐、非成功操作 QPS、执行延迟或 RPC 批次完成延迟，分别对应 cache.operation_qps、cache.payload_bytes_per_second、cache.failure_qps、cache.operation_latency_ms。完整指标前缀为 navi_sched。客户端延迟记录一次批次等待完成的时间，不代表批次内每条 RPC 的独立完成时间。非成功操作按协议 status 拆分，100 表示客户端等待超时；MISS 也属于非成功，不能等同于服务异常。吞吐统计成功操作的传输载荷，包含写副本；不等于模型有效保存速度。
+缓存指标前缀为 `navi_sched.cache.`，图例只引用实际参与分组的标签，不包含 key。
 
-`packaging/extend_dashboard.py` 只给导出的 navi-sched-online 大盘追加“缓存服务端”和“缓存客户端”分组及独立选择器，保留已有面板和版本。发布时必须使用在线当前版本做并发校验；已有缓存分组时拒绝盲目覆盖。当前批准的部署资源账号为 HA3 / flink-search-porsche，标准规格为 10 台 × 16 CPU / 120 GiB；历史 mainse_default 测试与当前验收分别记录。大盘 navi-sched-online 的缓存分组发布版本为 116，新增两个缓存分组及四个独立选择器；保留发布前的 22 个顶层面板和既有变量。2026-12-02 回读版本 117，确认原有 226 张指标图的标题、类型和查询及新增 9 张缓存图均保留；发布后的其他布局调整保持原样。2026-12-01 已在真实三节点读写后查到客户端、服务端 QPS、有效载荷吞吐、延迟以及服务端容量数据。
+- 服务端／缓存容量：`budget_bytes`、`remaining_bytes`；已用缓存与利用率为 `used_bytes`、`utilization_pct`，包含 chunk、目录、删除标记及 quota 记账，不等于进程 RSS。
+- 服务端／Chunk 写入 QPS、吞吐、执行延迟：分别筛选 `operation_qps`、`payload_bytes_per_second`、`operation_latency_ms` 的 `operation=0`；成功大小使用 `chunk_write_bytes`。物理写入包含副本和重试，与客户端有效追加字节数分别展示。
+- 客户端／写入、拉取端到端延迟：`client_operation_latency_ms`，`operation=0/2`。完整 get 包括全节点目录查询、一次副本读取、必要重试、重组及校验；完整 append 包括初始恢复、quota 申请、写副本及 ACK。底层 `operation_latency_ms` 仍表示一次 RPC 批次等待时间，不能当作完整 API 延迟。
+- 客户端／写入调用 QPS、新增写入 Key QPS、单次追加大小：`client_operation_qps`、`client_new_key_qps`、`client_operation_bytes`。首次成功写入一轮 generation 计一次新 key，失败调用不增加成功字节数，同一 pending append 重试成功只更新一次本地大小。
+- 客户端／本客户端未删除 Key 数、总大小、写入 Key 累计大小：`client_written_keys`、`client_written_bytes`、`client_written_key_bytes`。前两者是该 SDK 实例观察并成功写入、尚未由本实例删除的本地计数；其他进程删除或远端淘汰不会反向通知，不能把它们当作全局驻留 key 数。大小是不含副本的已确认前缀长度，重启恢复后追加包含已恢复前缀。
+- 客户端／回收 Key 请求 QPS：`client_operation_qps` 的 `operation=3`，`status=0` 表示观察到 generation 并完成删除，`1` 表示未发现 generation，`100` 表示失败。服务端／回收记录与淘汰记录 QPS：`reclaim_qps` 的 `reason=delete/eviction`，`record_type=chunk/metadata`；字节吞吐使用 `reclaimed_bytes_per_second`。记录真正释放时由 autil deleter 通知；重复 erase、幂等写入、元数据替换和进程关闭不计为容量淘汰。`session_failed` 与 `quota_expired` 单独区分未提交 quota 清理。
+
+大盘继续使用原有 10 个变量，不添加 cache 专用变量。App 支持多选，容器角色 All 必须匹配 worker。H3 与存储服务的真实 Hippo App 不同，当前查看两端需要 App All 或同时选择两个 App；按缓存服务自动关联客户端仍待实现，不能声称已自动完成。所有容量和吞吐汇总使用 OpenTSDB `filters` 明确 `groupBy=false`，仅操作、状态、回收原因等可读维度参与分组；固定 20 秒采样窗口，避免不同节点错开的状态上报被当成同一瞬时集群总量。版本 122 已发布该查询修正并保留其他会话新增的网络面板。实际数据源插件验证返回两条不同名称的集群容量曲线，预算 1150 GiB；不能只用独立 API 查询代替浏览器的数据源转换验收。新增原生指标已通过本地及 133 测试，仍需完成镜像发布和线上验收。
+
+当前部署为 HA3 / flink-search-porsche，NA61 单部署、10 台 × 16 CPU / 120 GiB，每台预留至少 5 GiB。服务发布由 Whale/Carbon 管理。
 
 ## 场景和约束
 
