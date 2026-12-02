@@ -5,6 +5,7 @@ The routed TP reduction stays on the original stream. The unsharded shared
 branch retains its BF16 output and original fused sigmoid-scale-add boundary.
 """
 
+import os
 from functools import lru_cache
 
 import torch
