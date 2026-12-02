@@ -333,7 +333,8 @@ TEST(DFlashConfigTest, TypeIsDistinctAndRoundTrips) {
 }
 
 TEST(FastTopKSamplerTest, ReturnsInt32MappedTokensWithoutChangingProbabilities) {
-    FastTopKSampler sampler(torch::tensor({163839, 163838, 163837, 163836}, torch::kInt64));
+    auto            map = torch::tensor({163839, 0, 163838, 0, 163837, 0, 163836, 0}, torch::kInt64);
+    FastTopKSampler sampler(map.slice(0, 0, map.numel(), 2));
     auto            logits = torch::tensor({{1.0f, 2.0f, 5.0f, 3.0f}});
     auto            out    = sampler.forward(logits, 1);
 

@@ -4,6 +4,7 @@
 
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
+#include <future>
 #include <utility>
 #include <tuple>
 
@@ -3754,7 +3755,7 @@ TEST_F(StreamCacheResourceTest, testP2PHandoffRejectsIncompleteProposalAndMalfor
     }
 }
 
-#if defined(USING_CUDA)
+#if USING_CUDA
 TEST_F(StreamCacheResourceTest, testP2PHandoffRestoresNonemptyMtpProposal) {
     prepareResource(/*reuse_cache=*/true, RoleType::DECODE);
     stream_->generateConfig()->pd_separation = true;
@@ -3762,24 +3763,26 @@ TEST_F(StreamCacheResourceTest, testP2PHandoffRestoresNonemptyMtpProposal) {
     data.has_first_token = true;
     data.first_token_id  = 7;
     data.propose_tokens  = {7, 8};
-    data.propose_probs   = torch::ones({1, 4}, torch::kFloat32);
-    data.propose_hidden  = torch::ones({1, 4}, torch::kFloat16);
+    data.propose_probs   = torch::arange(4, torch::kFloat32).reshape({1, 4});
+    data.propose_hidden  = torch::arange(4, torch::kFloat32).to(torch::kBFloat16).reshape({1, 4});
     P2PConnectorStartLoadResponsePB response;
     ASSERT_TRUE(PrefillResultStore::fillStartLoadResponsePayload(data, response).ok());
     completeP2PSideChannel(std::move(response));
     ASSERT_FALSE(stream_->hasError());
     EXPECT_EQ(stream_->getProposeToken(), (std::vector<int>{7, 8}));
     EXPECT_TRUE(stream_->contain_propose_token_);
-    ASSERT_NE(stream_->getSPOutputBuffer(), nullptr);
     const auto output = stream_->getSPOutputBuffer();
+    ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->tokens.numel(), 2);
     EXPECT_EQ(output->tokens[0][1].item<int32_t>(), 8);
-    EXPECT_TRUE(output->all_probs.is_cuda());
-    EXPECT_TRUE(output->hidden_states.is_cuda());
-    EXPECT_TRUE(torch::equal(output->all_probs.cpu(), data.propose_probs));
-    EXPECT_TRUE(torch::equal(output->hidden_states.cpu(), data.propose_hidden));
+    EXPECT_TRUE(output->all_probs.is_pinned());
+    EXPECT_TRUE(output->hidden_states.is_pinned());
+    EXPECT_TRUE(torch::equal(output->all_probs, data.propose_probs));
+    EXPECT_TRUE(torch::equal(output->hidden_states, data.propose_hidden));
 }
+#endif
 
+#if defined(USING_CUDA)
 TEST_F(StreamCacheResourceTest, testP2PRngHandoffContinuesPrefillRandomSequence) {
     for (bool advance : {false, true}) {
         prepareResource(/*reuse_cache=*/true, RoleType::DECODE);

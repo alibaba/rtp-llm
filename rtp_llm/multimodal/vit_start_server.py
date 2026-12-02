@@ -7,6 +7,7 @@ from rtp_llm.config.log_config import setup_logging
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.config.server_config_setup import setup_cuda_device_and_accl_env
 from rtp_llm.model_factory import ModelFactory
+from rtp_llm.model_factory_register import get_model_startup_policy
 from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
 from rtp_llm.multimodal.multimodal_mixin_factory import MultimodalMixinFactory
 from rtp_llm.ops import TaskType
@@ -43,6 +44,32 @@ def vit_start_server(
     engine_config = EngineConfig.create(py_env_configs)
     local_rank = engine_config.parallelism_config.local_rank
     setup_cuda_device_and_accl_env(local_rank)
+
+    manager = None
+    try:
+        startup_policy = get_model_startup_policy(py_env_configs.model_args.model_type)
+        if startup_policy.manage_vit_jit_cache:
+            try:
+                from rtp_llm.utils.jit_cache_manager import start_from_config
+
+                manager = start_from_config(py_env_configs.jit_config)
+            except Exception:
+                logging.exception(
+                    "JIT_CACHE_FAIL_OPEN: ViT cache setup failed; cold start"
+                )
+        _serve_vit_model(
+            server_id, py_env_configs, engine_config, local_rank,
+            grpc_port, http_port, is_proxy_mode,
+        )
+    finally:
+        if manager:
+            manager.stop()
+
+
+def _serve_vit_model(
+    server_id, py_env_configs, engine_config, local_rank,
+    grpc_port, http_port, is_proxy_mode,
+):
 
     model_config = ModelFactory.create_model_config(
         model_args=py_env_configs.model_args,

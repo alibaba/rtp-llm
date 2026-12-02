@@ -1,6 +1,7 @@
 #include "rtp_llm/cpp/cache/block_tree_cache/metrics/CacheLockGuard.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/evict/BlockTreeEvictor.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/transfer/CompletionStage.h"
+#include "rtp_llm/cpp/cache/block_tree_cache/transfer/LinearTransferTrace.h"
 
 #include <algorithm>
 #include <chrono>
@@ -581,6 +582,14 @@ bool BlockTreeEvictor::settleEvictLocked(DescriptorView           descs,
         stage_context, success ? "completion_tree_update" : "completion_rollback", "business_completion", success);
     if (success) {
         commitTransferLocked(descs);
+        if (linear_prefill_trace::enabled()) {
+            for (size_t i = 0; i < descs.size(); ++i) {
+                const auto& transferred = descs[i];
+                if (!skip_eviction_metrics[i] && transferred.target_tier != Tier::NONE) {
+                    traceCompletedLinearTransfer(tree_->groupSets(), transferred, transferred.node->cache_key);
+                }
+            }
+        }
     } else {
         rollbackTransferLocked(descs);
     }

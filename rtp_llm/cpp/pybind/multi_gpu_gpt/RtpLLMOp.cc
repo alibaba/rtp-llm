@@ -58,8 +58,10 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
     std::unique_ptr<std::vector<std::unique_ptr<EngineInitParams>>> mtp_params =
         std::make_unique<std::vector<std::unique_ptr<EngineInitParams>>>();
 
-    // Get model_config from model (only difference between propose and score models)
+    // Drafts can own a different token layout (for example, CP target + MLA
+    // draft). Its native wrapper must use the same parallelism as Python.
     auto model_config = sp_model.attr("model_config").cast<ModelConfig>();
+    const auto draft_parallelism_config = sp_model.attr("parallelism_config").cast<ParallelismConfig>();
 
     py::object   py_layers_weights     = sp_model.attr("weight").attr("weights");
     py::object   py_global_weights     = sp_model.attr("weight").attr("global_weights");
@@ -81,7 +83,7 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
         auto gpt_weight = convert.createGptWeights(py_layers_weights, py_global_weights);
         mtp_params->push_back(std::move(std::make_unique<EngineInitParams>(model_id,
                                                                            model_config,
-                                                                           base_params.parallelism_config,
+                                                                           draft_parallelism_config,
                                                                            base_params.runtime_config,
                                                                            base_params.pd_sep_config,
                                                                            base_params.concurrency_config,
@@ -103,15 +105,7 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
             std::make_unique<ProposeModelEngineInitParams>(sp_type, gen_num_per_cycle, std::move(mtp_params)));
     }
 
-    if (gen_num_per_cycle > 1 && weight_count == 1) {
-        RTP_LLM_LOG_WARNING("duplicate py_layers_weights_vec from 1 to sp_config.gen_num_per_cycle: %ld",
-                            gen_num_per_cycle);
-    }
-    if (gen_num_per_cycle != weight_count && !(gen_num_per_cycle > 1 && weight_count == 1)) {
-        RTP_LLM_LOG_WARNING(
-            "sp_config.gen_num_per_cycle: %ld  != py_layers_weights_vec.size(): %ld", gen_num_per_cycle, weight_count);
-    }
-    const auto module_plan = buildMTPModuleConfigPlan(model_config, weight_count, gen_num_per_cycle, sp_type);
+    const auto module_plan = buildMTPModuleConfigPlan(model_config, weight_count);
     const auto model_num   = module_plan.module_configs.size();
 
     for (size_t i = 0; i < model_num; i++) {
@@ -126,7 +120,7 @@ prepareMTPEngineInitParams(size_t model_id, py::object propose_model, const Engi
         auto gpt_weight = convert.createGptWeights(tmp, py_global_weights);
         mtp_params->push_back(std::move(std::make_unique<EngineInitParams>(model_id,
                                                                            module_plan.module_configs[i],
-                                                                           base_params.parallelism_config,
+                                                                           draft_parallelism_config,
                                                                            base_params.runtime_config,
                                                                            base_params.pd_sep_config,
                                                                            base_params.concurrency_config,

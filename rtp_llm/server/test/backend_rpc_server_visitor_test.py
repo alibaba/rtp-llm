@@ -879,6 +879,7 @@ class BackendRPCServerVisitorRetryTest(unittest.IsolatedAsyncioTestCase):
         visitor.pd_route_retry_on_unavailable = 3
         visitor._prefill_cp_active = False
         visitor.request_id_factory = None
+        visitor.validate_return_sequences = None
         visitor.fill_request_info = lambda _input: None
         visitor.check_sp_supported = lambda _input: None
         visitor._report_frontend_cache_key_metrics = lambda _input: None

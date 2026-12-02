@@ -110,6 +110,9 @@ class FrontendWorker:
             prefill_cp_config=py_env_configs.prefill_cp_config,
         )
         self.backend_rpc_server_visitor = self.pipeline.backend_rpc_server_visitor
+        self.backend_rpc_server_visitor.validate_return_sequences = (
+            model_config.validate_return_sequences
+        )
         self.generate_env_config = py_env_configs.generate_env_config
         self.server_config = py_env_configs.server_config
 

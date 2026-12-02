@@ -309,12 +309,14 @@ class ModelDeployWeightInfo:
         kv_cache_config: "KVCacheConfig",
         merge_lora: bool = False,
         moe_strategy: str = "auto",
+        shared_expert_weight_shard: bool = False,
         **kwargs,
     ):
         """Initialize ModelDeployWeightInfo with independent configuration objects."""
         self.model_config = model_config
         self.layer_range = local_layer_range(model_config, parallelism_config)
         self.moe_strategy = moe_strategy
+        self.shared_expert_weight_shard = shared_expert_weight_shard
         self.merge_lora = merge_lora
         # Model-specific descriptor builders may use the serving role to retain
         # only tensors reachable by a role-specialized execution graph.

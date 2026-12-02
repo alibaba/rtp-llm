@@ -66,8 +66,9 @@ void CudaGraphRunner::capturePrefill() {
             inputs.attention_inputs.cu_seqlens_device.copy_(inputs.attention_inputs.cu_seqlens, false);
             inputs.attention_inputs.cu_kv_seqlens_device.copy_(inputs.attention_inputs.cu_seqlens, false);
         } else {
-            // Draft model prefill: distribute seq_len tokens across batches (max num_tokens_per_bs_ each).
-            // All max_bs_ batches get the largest legal prefix so
+            // Draft prefill rounds this bucket to complete Q-wide request rows,
+            // including sequence-parallel alignment.
+            // All captured request slots get the largest legal prefix so
             // prefix_len + q_len never exceeds max_seq_len_.
             int active_bs  = (seq_len + num_tokens_per_bs_ - 1) / num_tokens_per_bs_;
             int prefix_len = max_seq_len_ > num_tokens_per_bs_ ? max_seq_len_ - num_tokens_per_bs_ : 0;
@@ -104,6 +105,12 @@ void CudaGraphRunner::capturePrefill() {
         inputs.attention_inputs.context_total_kv_length = seq_len;
         inputs.attention_inputs.prefill_cuda_graph_copy_params =
             capture_mem_hold_.py_model_inputs_.attention_inputs.prefill_cuda_graph_copy_params;
+        if (isMtpDraftPrefillCudaGraph()) {
+            // Match copy bounds to the captured metadata and warm up all captured tokens.
+            auto& params          = *inputs.attention_inputs.prefill_cuda_graph_copy_params;
+            params.max_batch_size = capture_batch_size;
+            params.cuda_graph_prefill_batch_size.fill_(capture_batch_size);
+        }
         if (isGenerationPrefillCudaGraph()) {
             if (inputs.bert_embedding_inputs.combo_position_ids.defined()) {
                 inputs.bert_embedding_inputs.combo_position_ids =
@@ -151,15 +158,16 @@ void CudaGraphRunner::capturePrefill() {
 }
 
 std::vector<int> CudaGraphRunner::getPrefillSequenceLengthsToCapture() {
-    // MTP draft prefill: capture at multiples of num_tokens_per_bs_
     if (isMtpDraftPrefillCudaGraph()) {
+        RTP_LLM_CHECK_WITH_INFO(sequence_parallel_size_ > 0, "MTP draft prefill requires a positive SP size");
+        const size_t     request_step = padSequenceParallelRequests(1, num_tokens_per_bs_, sequence_parallel_size_);
         std::vector<int> result;
-        for (int i = 1; i <= max_bs_; ++i) {
-            result.push_back(i * num_tokens_per_bs_);
+        for (size_t requests = request_step; requests <= max_bs_; requests += request_step) {
+            result.push_back(static_cast<int>(requests * num_tokens_per_bs_));
         }
         RTP_LLM_LOG_INFO(
-            "Draft model prefill: capture seq_lens at %d intervals, %zu total (max_bs=%d, num_tokens_per_bs=%d)",
-            num_tokens_per_bs_,
+            "Draft model prefill: capture seq_lens at %zu intervals, %zu total (max_bs=%zu, num_tokens_per_bs=%d)",
+            request_step * num_tokens_per_bs_,
             result.size(),
             max_bs_,
             num_tokens_per_bs_);

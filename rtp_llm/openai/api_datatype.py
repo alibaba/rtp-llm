@@ -177,6 +177,8 @@ class ChatMessage(BaseModel):
     tool_calls: Optional[List[ToolCall]] = None
     partial: Optional[bool] = False
     tool_call_id: Optional[str] = None
+    # Conversation-local tool declarations carried by a system message.
+    tools: Optional[List[Dict[str, Any]]] = None
 
     @field_validator("content", mode="before")
     @classmethod
@@ -244,6 +246,11 @@ def get_tool_choice_function_name(tool_choice: Optional[ToolChoice]) -> Optional
 
 class ThinkingConfig(BaseModel):
     type: Literal["enabled", "disabled"]
+    effort: Optional[Union[StrictInt, StrictStr]] = None
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool = False
 
 
 class ChatCompletionRequest(BaseModel):
@@ -263,6 +270,7 @@ class ChatCompletionRequest(BaseModel):
     thinking_budget: Optional[int] = None
     stop: Optional[Union[str, List[Union[str, int]]]] = Field(default_factory=list)
     stream: Optional[bool] = False
+    stream_options: Optional[StreamOptions] = None
     user: Optional[str] = None
     seed: Optional[int] = None
     n: Optional[int] = None
@@ -516,17 +524,28 @@ class ChatCompletionRequest(BaseModel):
                 raise ValueError("top_logprobs must be between 0 and 20")
             if self.logprobs is not True:
                 raise ValueError("top_logprobs requires logprobs=true")
-        if self.tool_choice == "required" and not self.tools:
-            raise ValueError("tool_choice='required' requires non-empty tools")
 
         name = get_tool_choice_function_name(self.tool_choice)
-        if name is None:
+        if self.tool_choice != "required" and name is None:
             return self
 
-        if not self.tools:
+        tool_names = (
+            {tool.function.name for tool in self.tools}
+            if self.tools
+            else {function.name for function in self.functions or []}
+        )
+        for message in self.messages:
+            for tool in message.tools or []:
+                function = tool.get("function")
+                if tool.get("type") == "function" and isinstance(function, dict):
+                    dynamic_name = function.get("name")
+                    if isinstance(dynamic_name, str) and dynamic_name:
+                        tool_names.add(dynamic_name)
+        if not tool_names:
+            if self.tool_choice == "required":
+                raise ValueError("tool_choice='required' requires non-empty tools")
             raise ValueError("tool_choice function requires non-empty tools")
-        tool_names = {tool.function.name for tool in self.tools}
-        if name not in tool_names:
+        if name is not None and name not in tool_names:
             raise ValueError(f"tool_choice function {name!r} is not in tools")
         return self
 
@@ -743,6 +762,7 @@ class ChatCompletionResponseStreamChoice(BaseModel):
     finish_reason: Optional[FinisheReason] = None
     logprobs: Optional[ChoiceLogprobs] = None
     matched_stop_sequence: Optional[str] = Field(default=None, exclude=True)
+    usage: Optional[UsageInfo] = None
 
 
 class ChatCompletionStreamResponse(BaseModel):

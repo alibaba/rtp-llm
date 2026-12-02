@@ -93,7 +93,6 @@ class FrontendRoutingTest(unittest.TestCase):
                 )
                 store.assert_not_called()
 
-
     def test_warmup_without_local_serving_rank_keeps_resolution_error(self):
         from rtp_llm.start_server import (
             StartupRealWarmupAddressResolutionError,
@@ -126,6 +125,7 @@ class FrontendRoutingTest(unittest.TestCase):
             model_type="unused",
             max_seq_len=1024,
             attn_config=SimpleNamespace(tokens_per_block=16),
+            validate_return_sequences=None,
         )
         expected = ["127.0.0.1:8001", "127.0.0.1:8021"]
         with (
@@ -166,6 +166,97 @@ class FrontendRoutingTest(unittest.TestCase):
             self.assertEqual(visitor.call_args.kwargs["addresses"], expected)
             self.assertEqual(_get_startup_real_warmup_grpc_addresses(config), expected)
             store.assert_not_called()
+
+    def test_serving_clients_use_configured_prefill_cp_and_model_validation(self):
+        from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
+        from rtp_llm.config.generate_config import GenerateConfig
+        from rtp_llm.config.model_config import ModelConfig
+        from rtp_llm.frontend.frontend_worker import FrontendWorker
+        from rtp_llm.models.kimi_k3.kimi_k31 import KimiK31ModelConfig
+        from rtp_llm.ops import CPRotateMethod, RoleType
+        from rtp_llm.server.backend_rpc_server_visitor import (
+            create_backend_rpc_server_visitor,
+        )
+
+        def create_frontend_visitor(config, model_config):
+            return FrontendWorker(
+                config, model_config, special_tokens=None
+            ).backend_rpc_server_visitor
+
+        for create_visitor in (
+            create_frontend_visitor,
+            create_backend_rpc_server_visitor,
+        ):
+            for model_cls, method in (
+                (KimiK31ModelConfig, CPRotateMethod.DISABLED),
+                (KimiK31ModelConfig, CPRotateMethod.ALL_GATHER),
+                (ModelConfig, CPRotateMethod.PREFILL_CP),
+            ):
+                with self.subTest(client=create_visitor.__name__, method=method):
+                    config = self.config(pp=1, world_rank=0)
+                    config.role_config.role_type = RoleType.PREFILL
+                    config.prefill_cp_config.method = method
+                    config.prefill_cp_config.kv_cache_sharded = True
+                    set_parallelism_config(
+                        config.parallelism_config,
+                        0,
+                        py_prefill_cp_config=config.prefill_cp_config,
+                    )
+                    model_config = model_cls()
+                    model_config.max_seq_len = 1024
+                    model_config.attn_config.tokens_per_block = 16
+
+                    with (
+                        patch(
+                            "rtp_llm.frontend.frontend_worker.TokenizerFactory.create"
+                        ),
+                        patch(
+                            "rtp_llm.distribute.distributed_server.socket.gethostbyname",
+                            return_value="127.0.0.1",
+                        ),
+                        patch(
+                            "rtp_llm.server.backend_rpc_server_visitor.ModelRpcClient"
+                        ),
+                    ):
+                        visitor = create_visitor(config, model_config)
+                    self.assertEqual(visitor._cache_key_block_size(), 32)
+                    for count in (0, 1, 2):
+                        request = SimpleNamespace(
+                            prompt_length=16,
+                            generate_config=GenerateConfig(
+                                max_new_tokens=1, num_return_sequences=count
+                            ),
+                        )
+                        if model_cls is KimiK31ModelConfig and count == 2:
+                            with self.assertRaisesRegex(
+                                FtRuntimeException, r"Range of n"
+                            ) as error:
+                                visitor._validate_input(request)
+                            self.assertEqual(
+                                error.exception.exception_type,
+                                ExceptionType.INVALID_PARAMS,
+                            )
+                        else:
+                            visitor._validate_input(request)
+
+                    for option, value in (
+                        ("calculate_loss", 1),
+                        ("return_all_hidden_states", True),
+                    ):
+                        request = SimpleNamespace(
+                            generate_config=GenerateConfig(**{option: value})
+                        )
+                        if method == CPRotateMethod.DISABLED:
+                            visitor.check_prefill_cp_supported(request)
+                        else:
+                            with self.assertRaisesRegex(
+                                FtRuntimeException, option
+                            ) as error:
+                                visitor.check_prefill_cp_supported(request)
+                            self.assertEqual(
+                                error.exception.exception_type,
+                                ExceptionType.INVALID_PARAMS,
+                            )
 
 
 if __name__ == "__main__":

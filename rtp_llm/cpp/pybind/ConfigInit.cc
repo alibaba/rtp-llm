@@ -431,6 +431,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("use_triton_pa", &FMHAConfig::use_triton_pa)
         .def_readwrite("deterministic_gemm", &FMHAConfig::deterministic_gemm)
         .def_readwrite("absorb_opt_len", &FMHAConfig::absorb_opt_len)
+        .def_readwrite("prefill_kv_workspace_budget_bytes", &FMHAConfig::prefill_kv_workspace_budget_bytes)
         .def("to_string", &FMHAConfig::to_string)
         .def(py::pickle(
             [](const FMHAConfig& self) {
@@ -445,12 +446,12 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.absorb_opt_len,
                                       self.enable_flashinfer_trtllm_gen,
                                       self.disable_flashinfer_hybrid_prefill,
-                                      self.deterministic_gemm);
+                                      self.deterministic_gemm,
+                                      self.prefill_kv_workspace_budget_bytes);
             },
             [](py::tuple t) {
-                if (t.size() != 11 && t.size() != 12)
-                    throw std::runtime_error("FMHAConfig: expected 11- or 12-element state, got "
-                                             + std::to_string(t.size()));
+                if (t.size() < 11 || t.size() > 13)
+                    throw std::runtime_error("FMHAConfig: expected 11 to 13 elements, got " + std::to_string(t.size()));
                 FMHAConfig c;
                 try {
                     c.enable_flashinfer_trt_fmha_v2       = t[0].cast<bool>();
@@ -464,8 +465,10 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.absorb_opt_len                      = t[8].cast<int64_t>();
                     c.enable_flashinfer_trtllm_gen        = t[9].cast<bool>();
                     c.disable_flashinfer_hybrid_prefill   = t[10].cast<bool>();
-                    if (t.size() == 12)
+                    if (t.size() >= 12)
                         c.deterministic_gemm = t[11].cast<bool>();
+                    if (t.size() == 13 && !t[12].is_none())
+                        c.prefill_kv_workspace_budget_bytes = t[12].cast<int64_t>();
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("FMHAConfig unpickle error: ") + e.what());
                 }
@@ -518,6 +521,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                        &KVCacheConfig::block_tree_disk_evict_high_watermark_ratio)
         .def_readwrite("reuse_cache_tail_blocks", &KVCacheConfig::reuse_cache_tail_blocks)
         .def_readwrite("linear_pool_blocks", &KVCacheConfig::linear_pool_blocks)
+        .def_readwrite("lower_tier_linear_pool_avg_prompt_tokens", &KVCacheConfig::lower_tier_linear_pool_avg_prompt_tokens)
+        .def_readwrite("linear_pool_avg_prompt_tokens", &KVCacheConfig::linear_pool_avg_prompt_tokens)
         .def_readwrite("swa_pool_blocks", &KVCacheConfig::swa_pool_blocks)
         .def_readwrite("enable_linear_cache_reclaim", &KVCacheConfig::enable_linear_cache_reclaim)
         .def_readwrite("kv_cache_pool_block_weights", &KVCacheConfig::kv_cache_pool_block_weights)
@@ -591,7 +596,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def(py::pickle(
             [](const KVCacheConfig& self) {
                 return py::make_tuple(std::string("KVCacheConfig"),
-                                      28,
+                                      30,
                                       self.reuse_cache,
                                       self.multi_task_prompt,
                                       self.multi_task_prompt_str,
@@ -675,7 +680,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.enable_linear_cache_reclaim,
                                       self.kv_cache_pool_block_weights,
                                       self.block_tree_last_tier_evict_strategy,
-                                      self.device_cache_evict_max_pending_bytes);
+                                      self.device_cache_evict_max_pending_bytes,
+                                      self.lower_tier_linear_pool_avg_prompt_tokens,
+                                      self.linear_pool_avg_prompt_tokens);
             },
             [](py::tuple t) {
                 // Pickle version ladder after merging main #1643 (dsv41 btc):
@@ -687,16 +694,33 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 //       at the tail (size 80), keeping main's indices untouched;
                 // v25 = v24 + kv_cache_pool_block_weights appended at the tail
                 //       (size 81).
+                // v28 = v25 + last-tier eviction strategy and pending bytes (size 83).
+                // v29 = v28 + lower-tier LINEAR prompt size (size 84).
+                // v30 = v29 + device LINEAR prompt size (size 85).
                 // Each step strips its tail fields and steps the version down so
                 // both families' older states keep decoding through main's ladder.
-                const py::tuple eviction_state = t;
-                const auto eviction_version    = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
-                const bool has_eviction_fields = (eviction_version == 28 && t.size() == 83)
-                                                 || (eviction_version == 27 && t.size() == 86)
-                                                 || (eviction_version == 26 && t.size() == 85);
-                if (has_eviction_fields) {
+                const py::tuple extended_state = t;
+                const int input_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const bool has_v30_linear_sizing = input_version == 30 && t.size() == 85;
+                const bool has_appended_linear_sizing = has_v30_linear_sizing || (input_version == 29 && t.size() == 84);
+                // The earlier LINEAR-only stack did not store the eviction settings.
+                const bool has_v27_linear_sizing = input_version == 27 && t.size() == 83;
+                const bool has_arm_linear_sizing = has_v27_linear_sizing || (input_version == 26 && t.size() == 82);
+                const bool has_eviction_fields = has_appended_linear_sizing
+                                                 || (input_version == 28 && t.size() == 83)
+                                                 || (input_version == 27 && t.size() == 86)
+                                                 || (input_version == 26 && t.size() == 85);
+                // The earlier cache-only stack used v24/v25 for sizing.
+                // Its first added field is an int; #1546 writes a bool there.
+                const bool has_legacy_linear_sizing =
+                    ((input_version == 24 && t.size() == 80) || (input_version == 25 && t.size() == 81))
+                    && py::isinstance<py::int_>(t[79]) && !py::isinstance<py::bool_>(t[79]);
+                if (has_eviction_fields || has_arm_linear_sizing) {
                     t    = t[py::slice(0, 81, 1)].cast<py::tuple>();
                     t[1] = py::int_(25);
+                } else if (has_legacy_linear_sizing) {
+                    t    = t[py::slice(0, 79, 1)].cast<py::tuple>();
+                    t[1] = py::int_(23);
                 }
                 const py::tuple pool_weights_v25_state = t;
                 const bool      has_v25_pool_weights_field =
@@ -808,6 +832,20 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     }
                 }
 
+                const int sizing_offset = has_appended_linear_sizing ? 83 : (has_legacy_linear_sizing ? 79 : 81);
+                if (has_appended_linear_sizing || has_arm_linear_sizing || has_legacy_linear_sizing) {
+                    c.lower_tier_linear_pool_avg_prompt_tokens = extended_state[sizing_offset].cast<int>();
+                }
+                if (has_v30_linear_sizing || has_v27_linear_sizing || (has_legacy_linear_sizing && input_version == 25)) {
+                    c.linear_pool_avg_prompt_tokens = extended_state[sizing_offset + 1].cast<int>();
+                    if (c.linear_pool_avg_prompt_tokens < -1) {
+                        throw std::runtime_error("invalid KVCacheConfig LINEAR pool prompt tokens");
+                    }
+                    if (c.linear_pool_avg_prompt_tokens == 0) {
+                        c.linear_pool_avg_prompt_tokens = -1;
+                    }
+                }
+
                 // Legacy indices include host pinning (removed in v4) and the absolute reserve (removed in v5).
                 const auto value = [&](size_t index) {
                     return field(index + 2 - (version >= 4 && index > 18 ? 1 : 0)
@@ -908,8 +946,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.kv_cache_pool_block_weights = pool_weights_v25_state[80].cast<std::string>();
                 }
                 if (has_eviction_fields) {
-                    c.block_tree_last_tier_evict_strategy  = eviction_state[81].cast<std::string>();
-                    c.device_cache_evict_max_pending_bytes = eviction_state[82].cast<int64_t>();
+                    c.block_tree_last_tier_evict_strategy  = extended_state[81].cast<std::string>();
+                    c.device_cache_evict_max_pending_bytes = extended_state[82].cast<int64_t>();
                 }
                 if (has_pool_weights_field) {
                     c.kv_cache_pool_block_weights = pool_weights_state[71].cast<std::string>();
@@ -1150,6 +1188,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("ll_num_max_token", &MoeConfig::ll_num_max_token)
         .def_readwrite("moe_strategy", &MoeConfig::moe_strategy)
         .def_readwrite("fp4_moe_op", &MoeConfig::fp4_moe_op)
+        .def_readwrite("shared_expert_weight_shard", &MoeConfig::shared_expert_weight_shard)
         .def("to_string", &MoeConfig::to_string)
         .def(py::pickle(
             [](const MoeConfig& self) {
@@ -1165,10 +1204,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                                       self.use_all_gather,
                                       self.ll_num_max_token,
                                       self.moe_strategy,
-                                      self.fp4_moe_op);
+                                      self.fp4_moe_op,
+                                      self.shared_expert_weight_shard);
             },
             [](py::tuple t) {
-                if (t.size() != 12 && t.size() != 13)
+                if (t.size() < 12 || t.size() > 14)
                     throw std::runtime_error("Invalid state!");
                 MoeConfig c;
                 try {
@@ -1184,8 +1224,11 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.use_all_gather             = t[9].cast<bool>();
                     c.ll_num_max_token           = t[10].cast<int>();
                     c.moe_strategy               = t[11].cast<std::string>();
-                    if (t.size() == 13) {
+                    if (t.size() >= 13) {
                         c.fp4_moe_op = t[12].cast<std::string>();
+                    }
+                    if (t.size() == 14) {
+                        c.shared_expert_weight_shard = t[13].cast<bool>();
                     }
                 } catch (const std::exception& e) {
                     throw std::runtime_error(std::string("MoeConfig unpickle error: ") + e.what());
@@ -1998,6 +2041,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("v_head_dim", &AttentionConfigs::v_head_dim)
         .def_readwrite("softmax_extra_scale", &AttentionConfigs::softmax_extra_scale)
         .def_readwrite("kv_cache_dtype", &AttentionConfigs::kv_cache_dtype)
+        .def_readwrite("mla_fp8_compute", &AttentionConfigs::mla_fp8_compute)
         .def_readwrite("need_rope_kv_cache", &AttentionConfigs::need_rope_kv_cache)
         .def_readwrite("is_sparse", &AttentionConfigs::is_sparse)
         .def_readwrite("use_sparse_gqa_fmha", &AttentionConfigs::use_sparse_gqa_fmha)
@@ -2175,6 +2219,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("dtype", &KVCacheSpecDesc::dtype)
         .def_readwrite("is_state_cache", &KVCacheSpecDesc::is_state_cache)
         .def_readwrite("tp_transfer_mode", &KVCacheSpecDesc::tp_transfer_mode)
+        .def_readwrite("prefill_borrow_tail", &KVCacheSpecDesc::prefill_borrow_tail)
         .def_readwrite("entry_elems", &KVCacheSpecDesc::entry_elems)
         .def_readwrite("entry_dtype", &KVCacheSpecDesc::entry_dtype)
         .def_readwrite("entry_count_mode", &KVCacheSpecDesc::entry_count_mode)

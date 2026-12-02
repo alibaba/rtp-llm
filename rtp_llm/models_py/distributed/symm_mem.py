@@ -2,12 +2,14 @@
 import logging
 import math
 import os
-from datetime import timedelta
-from typing import Optional, Union
+from contextlib import contextmanager
+from typing import Iterator, Optional, Union
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
+
+from rtp_llm.models_py.distributed.collective_utils import exchange_group_state
 
 MiB = 1024 * 1024
 
@@ -35,18 +37,6 @@ try:
 except ImportError:
     torch_symm_mem_available = False
 
-
-# Bounded on purpose. The process groups built by init_distributed_environment
-# carry a 100-year timeout so that idle workers park instead of crashing, which
-# means anything that waits on a peer there can never fail loudly. The symmetric
-# memory handshake below waits on the rendezvous store instead, with a real
-# deadline, so a genuinely stuck peer reports itself rather than hanging forever.
-_AGREE_TIMEOUT_S = 120
-
-# Bumped once per agreement so a second initialize() on the same group cannot
-# read the previous round's keys. Every rank runs the same init sequence, so the
-# counter advances in lockstep and the keys stay aligned across ranks.
-_agree_epoch = 0
 
 # torch's symm_mem IpcChannel binds an AF_UNIX socket at
 # "<TMPDIR|TEMP|TEMPDIR, else /tmp>/symm_mem-<id>" and passes the full path
@@ -108,32 +98,53 @@ def _agree_across_group(group: ProcessGroup, local_ok: bool, tag: str) -> bool:
     device collective to decide whether the device is usable just reintroduces
     the same failure inside the recovery path.
     """
-    global _agree_epoch
-    _agree_epoch += 1
-    epoch = _agree_epoch
-
-    store = dist.distributed_c10d._get_default_store()
-    group_size = dist.get_world_size(group)
-    group_rank = dist.get_rank(group)
-    group_name = getattr(group, "group_name", None) or "default"
-
-    prefix = f"rtp_llm/symm_mem/{tag}/{group_name}/{epoch}/"
-    store.set(prefix + str(group_rank), b"1" if local_ok else b"0")
-    keys = [prefix + str(r) for r in range(group_size)]
-    store.wait(keys, timedelta(seconds=_AGREE_TIMEOUT_S))
-
-    votes = [store.get(k) == b"1" for k in keys]
+    votes = exchange_group_state(group, local_ok, f"symm_mem/{tag}")
     if not all(votes):
         logging.warning(
             "TorchSymmMemCommunicator: disabling symmetric memory for %s on all "
             "%d rank(s) of group %s; rank(s) %s could not initialize it.",
             tag,
-            group_size,
-            group_name,
+            len(votes),
+            getattr(group, "group_name", None) or "default",
             [r for r, ok in enumerate(votes) if not ok],
         )
         return False
     return True
+
+
+@contextmanager
+def symmetric_workspace_phase(
+    group: Optional[ProcessGroup], tag: str
+) -> Iterator[None]:
+    """Require group-wide success before the next workspace setup step."""
+    if group is None:
+        yield
+        return
+
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+
+    if not _agree_across_group(group, error is None, tag):
+        raise RuntimeError(
+            f"{tag}: symmetric workspace setup failed on a rank"
+        ) from error
+
+
+def rendezvous_symmetric_workspace(
+    group: ProcessGroup, tag: str, *tensors: torch.Tensor
+):
+    """Check each returned mapping before any rank enters the next rendezvous."""
+    handles = []
+    for tensor in tensors:
+        with symmetric_workspace_phase(group, f"{tag}_rendezvous"):
+            handle = torch_symm_mem.rendezvous(tensor, group=group)
+            if handle is None:
+                raise RuntimeError("Torch returned no symmetric memory handle")
+            handles.append(handle)
+    return handles
 
 
 class TorchSymmMemCommunicator:

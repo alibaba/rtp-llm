@@ -524,6 +524,34 @@ TEST_F(GenerateStreamTest, generationPrefillCudaGraphReplayStatusIsReturnedInAux
               "replayed");
 }
 
+TEST_F(GenerateStreamTest, lateMtpVerifyDoesNotAppendAfterGenerateDone) {
+    auto config              = std::make_shared<GenerateConfig>();
+    config->max_new_tokens   = 8;
+    config->stop_words_list  = {{1, 2}};
+    config->is_streaming     = true;
+    config->ignore_eos       = true;
+    auto stream              = GenerateStreamBuilder().createContextStream({9}, config);
+    markRunning(stream);
+    auto buffer    = std::make_shared<SpeculativeExecutorStreamOutput>();
+    buffer->tokens = torch::zeros({1, 2}, torch::kInt32);
+    stream->setSPOutputBuffer(buffer);
+
+    StreamSpecUpdateInfo terminal{torch::tensor({{1, 2}}, torch::kInt32), 2, {}, {}, {}};
+    stream->specUpdate(terminal);
+    ASSERT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
+    ASSERT_EQ(stream->getStatus(), StreamState::RUNNING);
+    ASSERT_EQ(stream->seqLength(), 3);
+    auto output = stream->nextOutput(100);
+    ASSERT_TRUE(output.ok()) << output.status().ToString();
+    ASSERT_TRUE(output.value().generate_outputs.at(0).finished);
+    ASSERT_FALSE(stream->hasOutput());
+
+    StreamSpecUpdateInfo late{torch::tensor({{3}}, torch::kInt32), 1, {}, {}, {}};
+    stream->specUpdate(late);
+    EXPECT_EQ(stream->seqLength(), 3);
+    EXPECT_FALSE(stream->hasOutput());
+}
+
 TEST_F(GenerateStreamTest, mtpUpdateKeepsLastGpuProposalWhenNextProposalIsMissing) {
     auto builder                                             = GenerateStreamBuilder();
     auto stream                                              = builder.createContextStream({1, 2, 3});
@@ -2600,6 +2628,34 @@ TEST_F(GenerateStreamTest, testChunkedPrefillSpecUpdateMiddleChunkDiscards) {
     expectChunkWindow(stream, /*prefix=*/8, /*length=*/2, /*is_last=*/true);
 }
 
+TEST_F(GenerateStreamTest, testMultimodalContextPrefillWindows) {
+    GenerateStreamBuilder builder;
+    for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        for (const int input_length : {7, 8, 9}) {
+            SCOPED_TRACE(static_cast<int>(role));
+            SCOPED_TRACE(input_length);
+            auto stream = builder.createChunkedContextStream(
+                makeInputIds(input_length), role, /*chunk_size=*/8, [](GenerateInput& input, GenerateConfig&) {
+                    input.multimodal_features = std::vector<torch::Tensor>{torch::zeros({2, 4})};
+                });
+            EXPECT_TRUE(stream->chunkedPrefillEnabled());
+            ASSERT_FALSE(stream->hasError());
+            markRunning(stream);
+            if (input_length > 8) {
+                expectChunkWindow(stream, /*prefix=*/0, /*length=*/8, /*is_last=*/false);
+                updateOneToken(stream, 101);
+                EXPECT_EQ(stream->seqLength(), input_length);
+                expectChunkWindow(stream, /*prefix=*/8, /*length=*/1, /*is_last=*/true);
+            } else {
+                expectChunkWindow(stream, /*prefix=*/0, /*length=*/input_length, /*is_last=*/true);
+            }
+            updateOneToken(stream, 101);
+            EXPECT_FALSE(stream->isContextStream());
+            EXPECT_EQ(stream->seqLength(), input_length + 1);
+        }
+    }
+}
+
 TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
     GenerateStreamBuilder builder;
     const auto            input_ids = makeInputIds(9);
@@ -2674,10 +2730,6 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
         {"return_all_probs",
          [](GenerateInput&, GenerateConfig& config) { config.return_all_probs = ReturnAllProbsMode::DEFAULT; }},
         {"custom_output", [](GenerateInput& input, GenerateConfig&) { input.custom_output_token_position = 3; }},
-        {"multimodal",
-         [](GenerateInput& input, GenerateConfig&) {
-             input.multimodal_features = std::vector<torch::Tensor>{torch::Tensor()};
-         }},
     };
     for (const auto& test_case : rejection_cases) {
         SCOPED_TRACE(test_case.name);

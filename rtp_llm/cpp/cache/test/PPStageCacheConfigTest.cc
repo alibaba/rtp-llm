@@ -269,10 +269,10 @@ TEST(PPStageCacheConfigTest, DraftInheritsWholeModelTransferPolicyOnLastStage) {
     for (bool hybrid : {false, true}) {
         const auto target = hybrid ? makeHybridModelConfig(8) : makeSingleModelConfig(8);
         const auto config =
-            CacheConfigCreator::createConfig(target, layout, KVCacheConfig{}, speculative, &draft, true, false);
+            CacheConfigCreator::createConfig(target, layout, KVCacheConfig{}, speculative, &draft);
         ASSERT_EQ(config.groupNums(), hybrid ? 2 : 1);
-        EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{0, 1, 2}));
-        ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
+        EXPECT_EQ(config.layerIdsForGroup("full"), (std::vector<int>{0, 1}));
+        ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
         for (const auto& sub : config.mtp_sub_configs) {
             ASSERT_EQ(sub->groupTags(), config.groupTags());
             EXPECT_EQ(sub->layerIdsForGroup("full"), (std::vector<int>{0}));
@@ -306,15 +306,15 @@ TEST(PPStageCacheConfigTest, DraftCacheExistsOnlyOnLastStageAndIsNotSliced) {
     speculative.gen_num_per_cycle = 2;
 
     EXPECT_THROW(CacheConfigCreator::createConfig(
-                     target, makePpConfig(7, 3, 1), KVCacheConfig{}, speculative, &draft, true, false),
+                     target, makePpConfig(7, 3, 1), KVCacheConfig{}, speculative, &draft),
                  std::exception);
 
     auto last_layout                  = makePpConfig(7, 3, 2);
     last_layout.pp_stage_layer_counts = {2, 3, 2};
     auto config =
-        CacheConfigCreator::createConfig(target, last_layout, KVCacheConfig{}, speculative, &draft, true, false);
+        CacheConfigCreator::createConfig(target, last_layout, KVCacheConfig{}, speculative, &draft);
     EXPECT_EQ(config.layer_num, 2u);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
+    ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
     for (const auto& sub_config : config.mtp_sub_configs) {
         ASSERT_TRUE(sub_config);
         EXPECT_EQ(sub_config->layer_num, 2u);
@@ -330,12 +330,12 @@ TEST(PPStageCacheConfigTest, PerTagOverridesReachEveryDraftModule) {
     speculative.gen_num_per_cycle = 2;
 
     auto config = CacheConfigCreator::createConfig(
-        target, makePpConfig(target.num_layers, 2, 1), KVCacheConfig{}, speculative, &draft, true, false);
+        target, makePpConfig(target.num_layers, 2, 1), KVCacheConfig{}, speculative, &draft);
     PPBlockNumOverrides overrides{{"full", 32u}};
     config.finalizeBlockNums(/*global_block_num=*/24, RuntimeConfig{}, &overrides);
 
     EXPECT_EQ(config.group("full").block_num, 32u);
-    ASSERT_EQ(config.mtp_sub_configs.size(), 2u);
+    ASSERT_EQ(config.mtp_sub_configs.size(), 1u);
     for (const auto& sub_config : config.mtp_sub_configs) {
         ASSERT_NE(sub_config, nullptr);
         EXPECT_EQ(sub_config->group("full").block_num, 32u);

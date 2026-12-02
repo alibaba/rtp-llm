@@ -1,8 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <list>
+#include <mutex>
 
 #include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateTypes.h"
@@ -74,12 +76,20 @@ private:
     // Overload for group-queue admission: the admitted streams are tracked as a list
     // because ScheduleRuntime is not built in the group-queue path.
     bool   evaluateRunningBatch(const std::list<GenerateStreamPtr>& streams, const GenerateStreamPtr& new_stream) const;
+    bool   usesChunkedPrefillAdmission() const;
+    bool   hasPendingLocalDecode() const;
     bool   fitsPrefillTokenLimits(size_t                   admitted_stream_count,
                                   size_t                   admitted_tokens,
                                   size_t                   admitted_tokens_without_cache,
                                   size_t                   admitted_max_seq_len,
                                   size_t                   admitted_sequence_count,
                                   const GenerateStreamPtr& candidate) const;
+    bool   fitsPrefillTokenLimits(const ScheduleRuntime&   runtime,
+                                  const GenerateStreamPtr& candidate,
+                                  bool                     continuous_prefill = false,
+                                  bool                     already_accounted  = false) const;
+    size_t prefillAdmissionSeqLen(const GenerateStreamPtr& stream, bool continuous_prefill) const;
+    size_t prefillQueryTokens(const GenerateStreamPtr& stream, bool continuous_prefill) const;
     size_t prefillTokenCostWithoutCache(const GenerateStreamPtr& stream) const;
     size_t prefillSeqLenWithCache(const GenerateStreamPtr& stream) const;
     size_t prefillTokenCostWithCache(const GenerateStreamPtr& stream) const;
@@ -96,7 +106,8 @@ private:
     // finalized. FIFOSchedulerBase::evaluateWaitingStreams() is left untouched for the other
     // FIFOSchedulerBase subclasses.
     void admitWaitingStreams(std::list<GenerateStreamPtr>&       waiting_streams,
-                             const std::list<GenerateStreamPtr>& already_admitted_streams);
+                             const std::list<GenerateStreamPtr>& already_admitted_streams,
+                             bool                                prepared_only = false);
 
     void cancelGroups(StreamGroupQueue& group_queue);
     void evaluateWaitingGroupQueue();
@@ -112,7 +123,9 @@ private:
     int64_t extraOnflightStreams() const override;
     void    fillExtraMetrics(RtpLLMSchedulerMetricsCollector& collector) const override;
     void    appendExtraRunningTaskList(std::vector<EngineScheduleInfo::TaskInfo>& task_list) const override;
-    bool    partitionChunkContinuations();
+    bool    partitionChunkContinuations(bool has_waiting_prefill = false);
+    bool    canCoalescePendingChunkLoad() const;
+    void waitForPendingChunkLoad(std::unique_lock<std::mutex>& lock, bool group_barrier, bool& admitted_from_waiting);
 
     // Explicit request groups (enqueueGroup). Each group is admitted as a whole
     // to an isolated execution boundary; a partially admitted group keeps its
@@ -125,6 +138,12 @@ private:
     // excluded). 0 disables it.
     const size_t max_batch_tokens_without_cache_ = 0;
     const size_t prefill_cp_size_                = 1;
+    const size_t prefill_chunk_query_limit_;
+
+    // Bounded coalesce window when running chunked prefill is under-filled and
+    // compatible cache loads are already in flight.
+    std::chrono::milliseconds chunked_prefill_load_wait_timeout_{20};
+    std::chrono::milliseconds chunked_prefill_load_poll_interval_{1};
 
     // Consumed (exchanged to 0) from the const fillExtraMetrics() reporting hook.
     mutable std::atomic<int64_t> pending_group_fallback_count_ = 0;

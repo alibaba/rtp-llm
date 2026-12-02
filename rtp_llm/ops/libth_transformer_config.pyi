@@ -95,6 +95,7 @@ class AttentionConfigs:
     kv_head_num: int
     kv_lora_rank: int
     max_seq_len: int
+    mla_fp8_compute: bool
     need_rope_kv_cache: bool
     nope_head_dim: int
     q_lora_rank: int
@@ -472,6 +473,7 @@ class FMHAConfig:
     enable_open_source_fmha: bool
     enable_paged_flashinfer_trt_fmha_v2: bool
     enable_xqa: bool
+    prefill_kv_workspace_budget_bytes: int
     use_aiter_pa: bool
     use_asm_pa: bool
     use_triton_pa: bool
@@ -762,6 +764,8 @@ class KVCacheConfig:
     draft_initialize_gpu_growth_bytes: int
     reuse_cache_tail_blocks: int
     linear_pool_blocks: int
+    lower_tier_linear_pool_avg_prompt_tokens: int
+    linear_pool_avg_prompt_tokens: int
     swa_pool_blocks: int
     enable_linear_cache_reclaim: bool
     kv_cache_pool_block_weights: str
@@ -1056,6 +1060,7 @@ class KVCacheSpecDesc:
     cache_type: KVCacheSpecType
     dtype: DataType
     is_state_cache: bool
+    prefill_borrow_tail: bool
     entry_elems: int
     entry_dtype: DataType
     entry_count_mode: OpaqueBlockEntryCountMode
@@ -1192,6 +1197,7 @@ class MoeConfig:
     ll_num_max_token: int
     masked_max_token_num: int
     moe_strategy: str
+    shared_expert_weight_shard: bool
     use_all_gather: bool
     use_deepep_internode: bool
     use_deepep_low_latency: bool

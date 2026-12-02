@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include "absl/status/statusor.h"
 #include "c10/core/Event.h"
 #include "rtp_llm/cpp/engine_base/EngineInitParams.h"
@@ -31,6 +32,7 @@ public:
 
 struct FastTopKSamplerOutput {
     torch::Tensor all_probs;
+    // Token IDs are int32 on the logits device.
     torch::Tensor token_ids;
 };
 
@@ -39,7 +41,8 @@ public:
     // Default: no draft-to-target vocab mapping (execMappingDraft2Target
     // no-ops on an undefined map). Keeps main's ctor contract for tests.
     FastTopKSampler() = default;
-    explicit FastTopKSampler(torch::Tensor d2t_map): d2t_map_(std::move(d2t_map)) {}
+    explicit FastTopKSampler(torch::Tensor d2t_map):
+        d2t_map_(d2t_map.defined() ? d2t_map.contiguous() : torch::Tensor()) {}
     virtual ~FastTopKSampler() {}
 
     virtual FastTopKSamplerOutput forward(const torch::Tensor& logits, int top_k = 1);

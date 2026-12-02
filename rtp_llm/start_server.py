@@ -7,6 +7,12 @@ import time
 import traceback
 from typing import Iterator, Optional
 
+# Apply before torch/native imports can allocate memory or start worker threads.
+if __name__ == "__main__":
+    from rtp_llm.utils.numa import configure_numa_interleave
+
+    configure_numa_interleave()
+
 import requests
 import torch
 
@@ -23,6 +29,7 @@ from rtp_llm.config.server_config_setup import (
     setup_and_configure_server,
 )
 from rtp_llm.distribute.distributed_server import get_local_world_info
+from rtp_llm.model_factory_register import get_model_startup_policy
 from rtp_llm.models_py.distributed.rank_layout import RankLayout
 from rtp_llm.ops import RoleType, SpeculativeType, VitSeparation
 from rtp_llm.server.server_args.server_args import setup_args
@@ -699,7 +706,9 @@ def _should_run_startup_real_warmup(py_env_configs: PyEnvConfigs) -> bool:
         )
         return False
 
-    return getattr(py_env_configs.model_args, "model_type", "") == "deepseek_v4"
+    return get_model_startup_policy(
+        py_env_configs.model_args.model_type
+    ).real_prefill_warmup
 
 
 def _setup_startup_warmup_health_gate(py_env_configs: PyEnvConfigs, force=False):
@@ -1143,16 +1152,14 @@ def _get_startup_real_warmup_kv_prompt_limit(
     )
 
 
-def _get_startup_real_warmup_timeout_s() -> float:
-    timeout_s = float(
-        os.environ.get(
-            "DSV4_STARTUP_REAL_WARMUP_TIMEOUT_S", STARTUP_REAL_WARMUP_TIMEOUT_S
-        )
-    )
+def _get_startup_real_warmup_timeout_s(model_type: str) -> float:
+    timeout_env = get_model_startup_policy(model_type).legacy_warmup_timeout_env
+    if timeout_env is None:
+        return STARTUP_REAL_WARMUP_TIMEOUT_S
+
+    timeout_s = float(os.environ.get(timeout_env, STARTUP_REAL_WARMUP_TIMEOUT_S))
     if timeout_s <= 0:
-        raise ValueError(
-            f"DSV4_STARTUP_REAL_WARMUP_TIMEOUT_S should be positive, got {timeout_s}"
-        )
+        raise ValueError(f"{timeout_env} should be positive, got {timeout_s}")
     return timeout_s
 
 
@@ -1188,7 +1195,7 @@ async def _run_startup_real_warmup_grpc(py_env_configs: PyEnvConfigs, max_len: i
             f"max_new_tokens={max_new_tokens}"
         )
     addresses = _get_startup_real_warmup_grpc_addresses(py_env_configs)
-    timeout_s = _get_startup_real_warmup_timeout_s()
+    timeout_s = _get_startup_real_warmup_timeout_s(py_env_configs.model_args.model_type)
     timeout_ms = int(timeout_s * 1000)
 
     client_config = (

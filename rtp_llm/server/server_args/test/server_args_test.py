@@ -468,6 +468,33 @@ class EnvArgumentParserTest(TestCase):
             self.assertEqual(second_parser.parse_args([]).value, 4)
 
 
+class PrefillArgumentsTest(TestCase):
+    def test_prefill_config_flags_use_cli_over_environment(self):
+        from rtp_llm.server.server_args.server_args import setup_args
+
+        env = {
+            "PREFILL_KV_WORKSPACE_BUDGET_BYTES": "1024",
+            "SHARED_EXPERT_WEIGHT_SHARD": "1",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            args = setup_args([])
+            self.assertEqual(args.fmha_config.prefill_kv_workspace_budget_bytes, 1024)
+            self.assertIs(args.moe_config.shared_expert_weight_shard, True)
+            restored = pickle.loads(pickle.dumps(args.fmha_config))
+            self.assertEqual(restored.prefill_kv_workspace_budget_bytes, 1024)
+
+            args = setup_args(
+                [
+                    "--prefill_kv_workspace_budget_bytes",
+                    "2048",
+                    "--shared_expert_weight_shard",
+                    "0",
+                ]
+            )
+            self.assertEqual(args.fmha_config.prefill_kv_workspace_budget_bytes, 2048)
+            self.assertIs(args.moe_config.shared_expert_weight_shard, False)
+
+
 class LinearReplayArgumentsTest(TestCase):
     def test_default_is_enabled(self):
         from rtp_llm.server.server_args import server_args
@@ -710,6 +737,23 @@ class CacheConfigArgumentsTest(TestCase):
                         config.host_to_disk_timeout_ms,
                     ),
                     expected,
+                )
+
+    def test_lower_tier_linear_pool_prompt_reference(self):
+        cases = (
+            ([], {}, -1),
+            ([], {"LOWER_TIER_LINEAR_POOL_AVG_PROMPT_TOKENS": "128"}, 128),
+            (
+                ["--lower_tier_linear_pool_avg_prompt_tokens", "256"],
+                {"LOWER_TIER_LINEAR_POOL_AVG_PROMPT_TOKENS": "128"},
+                256,
+            ),
+        )
+        for args, env, expected in cases:
+            with self.subTest(args=args, env=env):
+                config = self.parse_cache_config(args, env)
+                self.assertEqual(
+                    config.lower_tier_linear_pool_avg_prompt_tokens, expected
                 )
 
     def test_remote_task_budget_is_independent_of_host_and_sdk(self):

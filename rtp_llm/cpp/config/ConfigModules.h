@@ -150,8 +150,9 @@ struct FMHAConfig {
     // Default off: Triton PA on ROCm regressed vs ASM PA after the rocm_impl
     // refactor. Set to true to select Triton for decode and no-prefix prefill;
     // the latter is the ROCm generation-prefill graph-capable backend.
-    bool        use_triton_pa  = false;
-    int64_t     absorb_opt_len = 1024;
+    bool        use_triton_pa                     = false;
+    int64_t     absorb_opt_len                    = 1024;
+    int64_t     prefill_kv_workspace_budget_bytes = int64_t{6} << 30;
     std::string to_string() const;
 };
 
@@ -193,7 +194,9 @@ struct KVCacheConfig {
     double  block_tree_disk_evict_low_watermark_ratio    = kDefaultDiskLowWatermarkRatio;
     double  block_tree_disk_evict_high_watermark_ratio   = kDefaultDiskHighWatermarkRatio;
     int      reuse_cache_tail_blocks                           = std::numeric_limits<int>::max();
+    int      lower_tier_linear_pool_avg_prompt_tokens = -1;
     uint32_t linear_pool_blocks                                = 0;
+    int      linear_pool_avg_prompt_tokens                  = -1;
     uint32_t swa_pool_blocks                                   = 0;
     // Opt-in request policy; only models declaring history-state reclaim support may enable it.
     bool enable_linear_cache_reclaim = false;
@@ -371,6 +374,7 @@ struct MoeConfig {
     int         ll_num_max_token           = 0;
     std::string moe_strategy               = "auto";
     std::string fp4_moe_op                 = "auto";
+    bool        shared_expert_weight_shard = false;
     std::string to_string() const;
 };
 

@@ -415,6 +415,7 @@ class FrontendServerTest(TestCase):
         )
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
         visitor.max_seq_len = 1024
+        visitor.validate_return_sequences = None
         visitor.host_service = SimpleNamespace(service_available=False)
         visitor.fill_request_info = MagicMock()
         visitor.check_sp_supported = MagicMock()

@@ -106,7 +106,8 @@ std::string FMHAConfig::to_string() const {
         << "use_asm_pa: " << use_asm_pa << "\n"
         << "use_triton_pa: " << use_triton_pa << "\n"
         << "absorb_opt_len: " << absorb_opt_len << "\n"
-        << "deterministic_gemm: " << deterministic_gemm << "\n";
+        << "deterministic_gemm: " << deterministic_gemm << "\n"
+        << "prefill_kv_workspace_budget_bytes: " << prefill_kv_workspace_budget_bytes << "\n";
     return oss.str();
 }
 
@@ -152,7 +153,9 @@ std::string KVCacheConfig::to_string() const {
         << "block_tree_disk_evict_low_watermark_ratio: " << block_tree_disk_evict_low_watermark_ratio << "\n"
         << "block_tree_disk_evict_high_watermark_ratio: " << block_tree_disk_evict_high_watermark_ratio << "\n"
         << "reuse_cache_tail_blocks: " << reuse_cache_tail_blocks << "\n"
+        << "lower_tier_linear_pool_avg_prompt_tokens: " << lower_tier_linear_pool_avg_prompt_tokens << "\n"
         << "linear_pool_blocks: " << linear_pool_blocks << "\n"
+        << "linear_pool_avg_prompt_tokens: " << linear_pool_avg_prompt_tokens << "\n"
         << "swa_pool_blocks: " << swa_pool_blocks << "\n"
         << "enable_linear_cache_reclaim: " << enable_linear_cache_reclaim << "\n"
         << "kv_cache_pool_block_weights: " << kv_cache_pool_block_weights << "\n"
@@ -264,7 +267,8 @@ std::string MoeConfig::to_string() const {
         << "use_all_gather: " << use_all_gather << "\n"
         << "ll_num_max_token: " << ll_num_max_token << "\n"
         << "moe_strategy: " << moe_strategy << "\n"
-        << "fp4_moe_op: " << fp4_moe_op;
+        << "fp4_moe_op: " << fp4_moe_op << "\n"
+        << "shared_expert_weight_shard: " << shared_expert_weight_shard;
     return oss.str();
 }
 

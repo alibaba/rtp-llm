@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import threading
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Type
 
 from rtp_llm.utils.import_util import (
@@ -20,6 +21,21 @@ _lazy_model_modules = _lazy_model_registry.module_paths
 _loaded_model_modules = _lazy_model_registry.loaded_modules
 _internal_lazy_models_registered = False
 _internal_legacy_models_loaded = False
+
+
+@dataclass(frozen=True)
+class ModelStartupPolicy:
+    real_prefill_warmup: bool = False
+    legacy_warmup_timeout_env: Optional[str] = None
+    manage_vit_jit_cache: bool = False
+
+
+_default_startup_policy = ModelStartupPolicy()
+_model_startup_policies: Dict[str, ModelStartupPolicy] = {}
+
+
+def get_model_startup_policy(model_type: str) -> ModelStartupPolicy:
+    return _model_startup_policies.get(model_type, _default_startup_policy)
 
 
 def register_model(
@@ -76,6 +92,8 @@ def register_lazy_model(
     module_path: str,
     support_architectures: Optional[Iterable[str]] = None,
     support_hf_repos: Optional[Iterable[str]] = None,
+    *,
+    startup_policy: ModelStartupPolicy = _default_startup_policy,
 ) -> None:
     """Register lightweight metadata for a model module.
 
@@ -84,6 +102,8 @@ def register_lazy_model(
     inference without importing every model implementation.
     """
     _lazy_model_registry.register(name, module_path)
+    if startup_policy != _default_startup_policy:
+        _model_startup_policies[name] = startup_policy
 
     for architecture in support_architectures or []:
         register_hf_architecture(architecture, name)
@@ -206,7 +226,13 @@ def _register_builtin_lazy_models() -> None:
     )
     register_lazy_model("deepseek_v41_dspark", "rtp_llm.models.deepseek_v41")
     register_lazy_model(
-        "deepseek_v4", "rtp_llm.models.deepseek_v4", ["DeepseekV4ForCausalLM"]
+        "deepseek_v4",
+        "rtp_llm.models.deepseek_v4",
+        ["DeepseekV4ForCausalLM"],
+        startup_policy=ModelStartupPolicy(
+            real_prefill_warmup=True,
+            legacy_warmup_timeout_env="DSV4_STARTUP_REAL_WARMUP_TIMEOUT_S",
+        ),
     )
     register_lazy_model(
         "deepseek_v4_mtp", "rtp_llm.models.deepseek_v4", ["DeepseekV4ForCausalLMNextN"]
@@ -349,6 +375,27 @@ def _register_builtin_lazy_models() -> None:
         "kimi_k25",
         "rtp_llm.models.kimi_k25.kimi_k25",
         ["KimiK25ForConditionalGeneration"],
+    )
+    kimi_startup_policy = ModelStartupPolicy(
+        real_prefill_warmup=True, manage_vit_jit_cache=True
+    )
+    register_lazy_model(
+        "kimi_k3",
+        "rtp_llm.models.kimi_k3.kimi_k3",
+        ["KimiK3ForConditionalGeneration"],
+        startup_policy=kimi_startup_policy,
+    )
+    register_lazy_model(
+        "kimi_k3_mtp", "rtp_llm.models.kimi_k3.kimi_k3", ["KimiK3MTPModel"]
+    )
+    register_lazy_model(
+        "kimi_k31",
+        "rtp_llm.models.kimi_k3.kimi_k31",
+        ["KimiK31ForConditionalGeneration"],
+        startup_policy=kimi_startup_policy,
+    )
+    register_lazy_model(
+        "kimi_k31_mtp", "rtp_llm.models.kimi_k3.kimi_k31", ["KimiK31MTPModel"]
     )
     register_lazy_model(
         "kimi_linear",
