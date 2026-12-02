@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/utils/PDTrace.h"
 #include "rtp_llm/cpp/engine_base/stream/GenerateStream.h"
 #include "rtp_llm/cpp/engine_base/EngineBase.h"
 #include "rtp_llm/cpp/normal_engine/NormalExecutor.h"
@@ -870,6 +871,13 @@ absl::Status NormalEngine::step() try {
         RTP_LLM_PROFILE_SCOPE_DYNAMIC("engine.normal.execute(stream_size=%zu)", streams.size());
         const bool refresh_cache_status_snapshot =
             resource_context_.cache_manager && shouldRefreshCacheStatusSnapshot(pd_sep_config.role_type, streams);
+        if (PDTrace::instance().enabled()) {
+            const auto dispatch_ns = PDTrace::nowNs();
+            for (const auto& stream : streams) {
+                PDTrace::instance().record(PDTraceEvent::ENGINE_DISPATCH, stream->streamId(), 0,
+                                           dispatch_ns, stream->isContextStream());
+            }
+        }
         status = executor_->process(streams, tps_schedule_time_us);
         if (status.ok() && refresh_cache_status_snapshot) {
             RTP_LLM_PROFILE_SCOPE("engine.normal.refresh_cache_status_snapshot");

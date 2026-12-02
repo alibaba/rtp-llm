@@ -1,4 +1,7 @@
 #include "rtp_llm/cpp/api_server/HttpApiServer.h"
+#include "rtp_llm/cpp/disaggregate/cache_store/ascend/HixlMetrics.h"
+#include "autil/legacy/jsonizable.h"
+#include <map>
 #include "rtp_llm/cpp/api_server/common/HealthService.h"
 #include "rtp_llm/cpp/api_server/WorkerStatusService.h"
 #include "rtp_llm/cpp/api_server/ModelStatusService.h"
@@ -147,7 +150,22 @@ bool HttpApiServer::registerWorkerStatusService() {
                                                  const http_server::HttpRequest&                  request) -> void {
         worker_status_service->workerStatus(writer, request);
     };
-    return http_server_->RegisterRoute("GET", "/worker_status", callback);
+    auto metrics_callback = [](std::unique_ptr<http_server::HttpResponseWriter> writer,
+                               const http_server::HttpRequest&) -> void {
+        writer->SetWriteType(http_server::HttpResponseWriter::WriteType::Normal);
+        writer->AddHeader("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+        writer->Write(HixlTransferMetrics::instance().formatPrometheus());
+    };
+    auto hixl_metrics_json_callback = [](std::unique_ptr<http_server::HttpResponseWriter> writer,
+                                         const http_server::HttpRequest&) -> void {
+        writer->SetWriteType(http_server::HttpResponseWriter::WriteType::Normal);
+        writer->AddHeader("Content-Type", "application/json");
+        std::map<std::string, std::string> payload{{"prometheus", HixlTransferMetrics::instance().formatPrometheus()}};
+        writer->Write(autil::legacy::FastToJsonString(payload, /*isCompact=*/true));
+    };
+    return http_server_->RegisterRoute("GET", "/worker_status", callback)
+           && http_server_->RegisterRoute("GET", "/metrics", metrics_callback)
+           && http_server_->RegisterRoute("POST", "/hixl_metrics", hixl_metrics_json_callback);
 }
 
 bool HttpApiServer::registerModelStatusService() {

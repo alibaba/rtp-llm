@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/utils/PDTrace.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-security"
 #include "rtp_llm/cpp/engine_base/schedulers/FIFOScheduler.h"
@@ -573,7 +574,11 @@ void FIFOScheduler::evaluateWaitingGroupQueue() {
 }
 
 absl::StatusOr<list<GenerateStreamPtr>> FIFOScheduler::schedule() {
+    auto& trace = PDTrace::instance();
+    const auto span = trace.nextSpan();
+    const auto lock_begin_ns = span ? PDTrace::nowNs() : 0;
     unique_lock<mutex> lock(lock_);
+    trace.record(PDTraceEvent::SCHEDULER_LOCK, -1, span, lock_begin_ns);
     if (need_fill_fake_stream_ || !loading_cache_streams_.empty() || !loading_cache_group_queue_.empty()
         || !waiting_group_queue_.empty()) {
         cond_.wait_for(lock, std::chrono::milliseconds(10), [this] { return waitPredicate(); });
@@ -585,6 +590,7 @@ absl::StatusOr<list<GenerateStreamPtr>> FIFOScheduler::schedule() {
         cond_.wait(lock, [this] { return waitPredicate(); });
     }
 
+    const auto schedule_begin_ns = span ? PDTrace::nowNs() : 0;
     schedule_trigger_                 = false;
     last_admitted_context_batch_size_ = 0;
     last_admitted_context_token_size_ = 0;
@@ -682,11 +688,17 @@ absl::StatusOr<list<GenerateStreamPtr>> FIFOScheduler::schedule() {
             }
         }
     }
+    for (const auto& stream : new_streams_) {
+        trace.record(PDTraceEvent::SCHEDULER_ADMIT, stream->streamId(), 0, 0,
+                     static_cast<int>(pd_sep_config_.role_type), stream->isContextStream());
+    }
     running_streams_.insert(running_streams_.end(), new_streams_.begin(), new_streams_.end());
     new_streams_.clear();
 
     reportMetrics();
     last_schedule_time_ = autil::TimeUtility::currentTimeInMilliSeconds();
+    trace.record(PDTraceEvent::SCHEDULER_CYCLE, -1, span, schedule_begin_ns,
+                 static_cast<int>(pd_sep_config_.role_type), running_streams_.size());
     return running_streams_;
 }
 

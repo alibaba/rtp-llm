@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/utils/PDTrace.h"
 #include "autil/TimeUtility.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
 #include "rtp_llm/cpp/model_rpc/PrefillRpcServer.h"
@@ -248,6 +249,7 @@ void PrefillRpcServer::prepareGenerateInput(PrefillGenerateContext& prefill_cont
 }
 
 void PrefillRpcServer::getRpcConnection(PrefillGenerateContext& prefill_context) {
+    PDTraceScope trace_control(PDTraceEvent::PREFILL_ROUTE, prefill_context.request_id);
     RTP_LLM_PROFILE_FUNCTION();
     prefill_context.trace_server_address.clear();
     prefill_context.trace_server_port = 0;
@@ -473,9 +475,12 @@ void PrefillRpcServer::remoteAllocateResource(PrefillGenerateContext& prefill_co
 }
 
 void PrefillRpcServer::enqueueRequest(PrefillGenerateContext& prefill_context) {
+    PDTraceScope trace_control(PDTraceEvent::PREFILL_ENQUEUE_CONTROL, prefill_context.request_id);
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_DEBUG("request [%ld] trans query", prefill_context.request_id);
     RTP_LLM_LOG_DEBUG("request [%ld] trans to stream success", prefill_context.request_id);
+    PDTrace::instance().record(PDTraceEvent::PREFILL_ENQUEUE, prefill_context.generate_input->request_id,
+                               0, 0, prefill_context.request_id, 0, process_id_);
     auto stream = engine_->enqueue(prefill_context.generate_input);
     prefill_context.setStream(stream);
     RTP_LLM_LOG_DEBUG("request [%ld] enqueue success", prefill_context.request_id);
@@ -556,6 +561,10 @@ void PrefillRpcServer::remoteLoadCacheEnd(PrefillGenerateContext& prefill_contex
     // This is called after cache store transfer is complete.
     if (prefill_context.generate_input->generate_config->pd_separation) {
         prefill_context.getStream()->releaseKVCacheForPDSep();
+        const auto memory_util = resource_.cache_store ? resource_.cache_store->getMemoryUtil() : nullptr;
+        if (memory_util && memory_util->requiresBlockLease()) {
+            resource_.cache_store->markRequestEnd(std::to_string(prefill_context.getStream()->streamId()));
+        }
     }
 
     CLIENT_GRPC_RET_IF_ERROR(prefill_context, error_code == ErrorCode::NONE_ERROR, error_code);
@@ -582,6 +591,7 @@ void PrefillRpcServer::remoteLoadCacheEnd(PrefillGenerateContext& prefill_contex
 }
 
 void PrefillRpcServer::remoteGenerate(PrefillGenerateContext& prefill_context) {
+    PDTraceScope trace_control(PDTraceEvent::PREFILL_GENERATE_CONTROL, prefill_context.request_id);
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_DEBUG("request [%ld] start to remote generate", prefill_context.request_id);
     std::shared_ptr<GenerateStream> stream = prefill_context.getStream();
@@ -609,21 +619,20 @@ void PrefillRpcServer::remoteGenerate(PrefillGenerateContext& prefill_context) {
     auto sp_output_buffer = stream->getSPOutputBuffer();
 
     if (sp_output_buffer && !engine_->isDSpark()) {
-        auto all_probs_cpu =
-            sp_output_buffer->all_probs.is_cuda() ? sp_output_buffer->all_probs.cpu() : sp_output_buffer->all_probs;
+        auto all_probs_cpu = sp_output_buffer->all_probs.cpu();
         torch::Tensor hidden_states_cpu;
         if (!sp_output_buffer->hidden_states.defined()) {
             // dummy hidden states, so datatype is not important
             hidden_states_cpu = torch::empty({0}, torch::TensorOptions().dtype(torch::kFloat16));
         } else {
-            hidden_states_cpu = sp_output_buffer->hidden_states.is_cuda() ? sp_output_buffer->hidden_states.cpu() :
-                                                                            sp_output_buffer->hidden_states;
+            hidden_states_cpu = sp_output_buffer->hidden_states.cpu();
         }
         QueryConverter::transTensorPB(generate_request.mutable_propose_probs(), all_probs_cpu);
         QueryConverter::transTensorPB(generate_request.mutable_propose_hidden(), hidden_states_cpu);
     }
 
     generate_request.set_stage(RemoteStage::GENERATE);
+    PDTrace::instance().record(PDTraceEvent::PREFILL_GENERATE_SEND, stream->streamId());
 
     CLIENT_GRPC_RET_IF_ERROR(
         prefill_context, prefill_context.client_stream->Write(generate_request), ErrorCode::REMOTE_GENERATE_FAILED);

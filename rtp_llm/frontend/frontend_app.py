@@ -22,7 +22,7 @@ from fastapi import Request as RawRequest
 from fastapi import status
 from fastapi.middleware import Middleware
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import ORJSONResponse, PlainTextResponse, StreamingResponse
 from typing_extensions import override
 from uvicorn import Config, Server
 from uvicorn.loops.auto import auto_loop_setup
@@ -763,6 +763,53 @@ class FrontendApp(object):
                     content=response,
                 )
             return response
+
+        @app.get("/metrics")
+        async def prometheus_metrics(request: Request):
+            check_not_draining(request)
+            lines = []
+            try:
+                import urllib.request
+
+                backend_http_port = self.server_config.start_port + 5
+                def _fetch_backend_metrics():
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{backend_http_port}/metrics", timeout=2.0
+                    ) as resp:
+                        return resp.read().decode("utf-8", "replace")
+
+                hixl_text = await asyncio.to_thread(_fetch_backend_metrics)
+                if hixl_text:
+                    lines.append(hixl_text.rstrip("\n"))
+            except Exception as exc:
+                logging.debug(f"backend /metrics fetch skipped: {exc}")
+            try:
+                cs = await self.grpc_client.post_request("cache_status", {})
+                if isinstance(cs, dict) and "error" not in cs:
+                    avail_kv = cs.get("available_kv_cache", 0)
+                    total_kv = cs.get("total_kv_cache", 0)
+                    lines.extend([
+                        "# HELP rtp_llm_kv_cache_available_tokens Available KV cache tokens",
+                        "# TYPE rtp_llm_kv_cache_available_tokens gauge",
+                        f"rtp_llm_kv_cache_available_tokens {avail_kv}",
+                        "# HELP rtp_llm_kv_cache_total_tokens Total KV cache tokens",
+                        "# TYPE rtp_llm_kv_cache_total_tokens gauge",
+                        f"rtp_llm_kv_cache_total_tokens {total_kv}",
+                    ])
+            except Exception as exc:
+                logging.debug(f"cache_status fetch skipped in /metrics: {exc}")
+            lines.extend([
+                "# HELP rtp_llm_frontend_available_concurrency Available frontend request concurrency",
+                "# TYPE rtp_llm_frontend_available_concurrency gauge",
+                f"rtp_llm_frontend_available_concurrency {self.frontend_server._global_controller.get_available_concurrency()}",
+                "# HELP rtp_llm_frontend_concurrency_limit Configured frontend concurrency limit",
+                "# TYPE rtp_llm_frontend_concurrency_limit gauge",
+                f"rtp_llm_frontend_concurrency_limit {self.frontend_server._global_controller.max_concurrency}",
+            ])
+            return PlainTextResponse(
+                "\n".join(lines) + "\n",
+                media_type="text/plain; version=0.0.4; charset=utf-8",
+            )
 
         @app.get("/v1/models")
         async def list_models(request: Request):

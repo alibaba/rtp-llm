@@ -14,6 +14,7 @@ cc_library(
         "//rtp_llm/cpp/cache:cache",
         "//rtp_llm/cpp/models:context_parallel_layout",
         "//rtp_llm/cpp/utils:profiling_scope",
+        "//rtp_llm/cpp/utils:pd_trace",
     ],
     visibility = ["//visibility:public"],
 )

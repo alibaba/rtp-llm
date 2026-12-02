@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/utils/PDTrace.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -379,6 +380,7 @@ void DecodeRpcServer::prepareGenerateContext(DecodeGenerateContext& decode_conte
 }
 
 void DecodeRpcServer::allocateResource(DecodeGenerateContext& decode_context) {
+    PDTraceScope trace_control(PDTraceEvent::DECODE_ALLOCATE_CONTROL, decode_context.request_id);
     RTP_LLM_PROFILE_FUNCTION();
     RTP_LLM_LOG_DEBUG("request [%s] start to allocate resource", decode_context.request_key.c_str());
     auto input                  = QueryConverter::transQuery(&decode_context.allocate_request.input());
@@ -506,6 +508,11 @@ void DecodeRpcServer::allocateResource(DecodeGenerateContext& decode_context) {
                       grpc::StatusCode::INTERNAL,
                       "failed to write allocate output");
 
+    const auto& trace_stream = decode_context.getStream();
+    PDTrace::instance().record(PDTraceEvent::DECODE_ALLOCATED, trace_stream->streamId(), 0, 0,
+                               decode_context.request_id, 0, decode_context.allocate_request.client_id());
+    PDTrace::instance().record(PDTraceEvent::DECODE_CACHE, trace_stream->streamId(), 0, 0,
+                               trace_stream->inputLength(), trace_stream->initialReuseLength());
     RTP_LLM_LOG_DEBUG("request [%s] allocate resource done", decode_context.request_key.c_str());
 }
 
@@ -518,7 +525,10 @@ void DecodeRpcServer::loadCacheFromPrefill(DecodeGenerateContext& decode_context
     GRPC_RET_IF_ERROR(
         decode_context, grpc_stream->Read(&load_request), grpc::StatusCode::INTERNAL, "failed to get loadReqeust");
     decode_context.time_info.updateLoadBeginTime();
+    PDTrace::instance().record(PDTraceEvent::DECODE_LOAD_BEGIN, decode_context.request_id);
     auto load_result = loadCacheForAllRank(decode_context);
+    PDTrace::instance().record(PDTraceEvent::DECODE_LOAD_END, decode_context.request_id, 0, 0,
+                               static_cast<int>(load_result.error_info.code()));
     decode_context.time_info.updateLoadEndTime();
     const auto& error_info      = load_result.error_info;
     auto&       generate_stream = decode_context.getStream();
@@ -619,6 +629,8 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
                       generate_request.stage() == RemoteStage::GENERATE,
                       grpc::StatusCode::INTERNAL,
                       "message first status != RemoteStage::GENERATE");
+    PDTrace::instance().record(PDTraceEvent::DECODE_GENERATE_RECEIVED, generate_stream->streamId());
+    const auto install_begin_ns = PDTrace::instance().enabled() ? PDTrace::nowNs() : 0;
     decode_context.time_info.updateGenerateBeginTime();
     generate_stream->setIsContextStream(false);
     generate_stream->step();
@@ -648,11 +660,15 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
         generate_stream->markGrpcNormalDeviceStatePending();
     }
     if (propose_maga_init_params_) {
-        // gRPC handler threads default to CUDA device 0; pin allocations below
-        // to this worker's device so local_rank>0 workers don't place the MTP
-        // device-state tensors on the wrong GPU.
-        c10::DeviceGuard device_guard(torch::Device(
-            torch::kCUDA, static_cast<c10::DeviceIndex>(maga_init_params_.parallelism_config.local_rank)));
+        // Bind the gRPC handler's MTP state to this worker's accelerator.
+#if USING_ASCEND
+        constexpr auto device_type = torch::kPrivateUse1;
+#else
+        constexpr auto device_type = torch::kCUDA;
+#endif
+        const torch::Device mtp_device(
+            device_type, static_cast<c10::DeviceIndex>(maga_init_params_.parallelism_config.local_rank));
+        c10::DeviceGuard device_guard(mtp_device);
         const size_t     propose_step = propose_maga_init_params_->gen_num_per_circle;
         RTP_LLM_CHECK_WITH_INFO(propose_step > 0, "decode rpc propose_step should be positive");
         if (maga_init_params_.sp_config.gen_num_per_cycle > 0) {
@@ -686,17 +702,17 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
             auto propose_probs_t  = pinGrpcTensor(QueryConverter::transTensor(generate_request.propose_probs()));
             auto propose_hidden_t = pinGrpcTensor(QueryConverter::transTensor(generate_request.propose_hidden()));
 
-            const auto cuda_i32             = torch::TensorOptions().dtype(torch::kInt32).device(torch::kCUDA);
-            sp_output_buffer->all_probs     = propose_probs_t.to(torch::kCUDA);
-            sp_output_buffer->hidden_states = propose_hidden_t.to(torch::kCUDA);
+            const auto device_i32           = torch::TensorOptions().dtype(torch::kInt32).device(mtp_device);
+            sp_output_buffer->all_probs     = propose_probs_t.to(mtp_device);
+            sp_output_buffer->hidden_states = propose_hidden_t.to(mtp_device);
 
-            auto propose_tokens_gpu              = sp_output_buffer->draftTokens().to(cuda_i32, /*non_blocking=*/true);
-            auto accept_len                      = torch::ones({1}, cuda_i32);
-            auto accept_tokens                   = torch::zeros({1, static_cast<int64_t>(propose_step + 1)}, cuda_i32);
+            auto propose_tokens_gpu              = sp_output_buffer->draftTokens().to(device_i32, /*non_blocking=*/true);
+            auto accept_len                      = torch::ones({1}, device_i32);
+            auto accept_tokens                   = torch::zeros({1, static_cast<int64_t>(propose_step + 1)}, device_i32);
             accept_tokens[0][0]                  = sp_output_buffer->tokens[0][0];
             sp_output_buffer->propose_tokens_gpu = propose_tokens_gpu;
 
-            auto next_seq_len = torch::ones({1}, cuda_i32);
+            auto next_seq_len = torch::ones({1}, device_i32);
             next_seq_len[0]   = generate_stream->seqLength();
 
             generate_stream->setSPOutputBuffer(sp_output_buffer);
@@ -728,7 +744,9 @@ void DecodeRpcServer::localGenerate(DecodeGenerateContext& decode_context) {
     generate_stream->resetBeginTime(currentTimeUs());
     RTP_LLM_LOG_DEBUG(
         "decode init stream[%s]: %s", generate_stream->streamLogTag().c_str(), generate_stream->debugString().c_str());
+    PDTrace::instance().record(PDTraceEvent::DECODE_READY, generate_stream->streamId());
     engine_->enqueue(generate_stream);
+    PDTrace::instance().record(PDTraceEvent::DECODE_INSTALL_CONTROL, generate_stream->streamId(), 0, install_begin_ns);
     RTP_LLM_LOG_DEBUG("request [%s] enqueue success", decode_context.request_key.c_str());
     decode_context.error_status =
         pollStreamOutput(decode_context.server_context,
@@ -1197,7 +1215,10 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                 auto load_layer_cache =
                     std::make_shared<RequestBlockBuffer>(std::to_string(load_context.request_id), request_key);
 
-                const auto& block_ids = load_context.blockIdsForGroup(tag).blocks();
+                const auto& block_ids   = load_context.blockIdsForGroup(tag).blocks();
+                const auto& memory_util = resource_.cache_store->getMemoryUtil();
+                auto        lease       = (memory_util && memory_util->requiresBlockLease()) ?
+                    resource_.cache_store->retainTransferBlocks(block_ids, tag) : std::shared_ptr<void>{};
                 auto        block_num = block_ids.size();
                 size_t      model_id  = maga_init_params_.model_id;
 
@@ -1252,7 +1273,7 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                                           block_id,
                                           block.addr,
                                           block.size_bytes);
-                        std::shared_ptr<void> addr(block.addr, [](void*) {});
+                        std::shared_ptr<void> addr(lease, block.addr);
                         load_layer_cache->addBlock(
                             key, addr, static_cast<uint32_t>(block.size_bytes), block.is_cuda, true);
                     };
@@ -1329,7 +1350,10 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                             auto load_layer_cache = std::make_shared<RequestBlockBuffer>(
                                 std::to_string(load_context.request_id), request_key);
 
-                            const auto& block_ids = load_context.blockIdsForGroup(tag).blocks();
+                            const auto& block_ids   = load_context.blockIdsForGroup(tag).blocks();
+                            const auto& memory_util = resource_.cache_store->getMemoryUtil();
+                            auto        lease       = (memory_util && memory_util->requiresBlockLease()) ?
+                                resource_.cache_store->retainTransferBlocks(block_ids, tag) : std::shared_ptr<void>{};
                             auto        block_num = block_ids.size();
                             size_t      model_id  = module_plan.cache_model_id;
 
@@ -1393,7 +1417,7 @@ DecodeRpcServer::LoadCacheResult DecodeRpcServer::loadCache(const LoadKVCacheCon
                                                       block_id,
                                                       block.addr,
                                                       block.size_bytes);
-                                    std::shared_ptr<void> addr(block.addr, [](void*) {});
+                                    std::shared_ptr<void> addr(lease, block.addr);
                                     load_layer_cache->addBlock(
                                         key, addr, static_cast<uint32_t>(block.size_bytes), block.is_cuda, true);
                                 };

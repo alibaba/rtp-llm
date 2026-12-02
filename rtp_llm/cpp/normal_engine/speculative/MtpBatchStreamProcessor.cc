@@ -1,3 +1,4 @@
+#include "rtp_llm/cpp/utils/PDTrace.h"
 #include "rtp_llm/cpp/normal_engine/speculative/MtpBatchStreamProcessor.h"
 #include "rtp_llm/cpp/cuda_graph/cuda_graph_device_shims.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
@@ -534,6 +535,13 @@ absl::Status MtpBatchStreamProcessor::dispatchPrefill(const StreamGroups&  strea
 
     // we set propose token in extra loop to avoid cuda sync
     updateProposeTokens(stream_groups, propose_output, spec_update_infos);
+    if (PDTrace::instance().enabled()) {
+        for (const auto& stream : stream_groups.contextStreams()) {
+            PDTrace::instance().record(PDTraceEvent::PREFILL_OUTPUT_READY, stream->streamId());
+            PDTrace::instance().record(PDTraceEvent::PREFILL_CACHE, stream->streamId(), 0, 0,
+                                       stream->inputLength(), stream->initialReuseLength());
+        }
+    }
 
     // update streams
     stream_groups.updateStreams(spec_update_infos);

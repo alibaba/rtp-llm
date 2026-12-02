@@ -120,3 +120,10 @@ cc_test(
     deps = google_test_deps + ["//rtp_llm/cpp/utils:core_utils"],
     copts = copts(),
 )
+
+cc_test(
+    name = "pd_trace_test",
+    srcs = ["PDTraceTest.cc"],
+    copts = copts(),
+    deps = google_test_deps + ["//rtp_llm/cpp/utils:pd_trace"],
+)
