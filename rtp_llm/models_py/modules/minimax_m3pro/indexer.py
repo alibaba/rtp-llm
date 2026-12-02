@@ -33,6 +33,12 @@ if _DECODE_VERIFY_SCORE == "nvfp4":
 elif _DECODE_VERIFY_SCORE:
     from .quad_query import quad_query_scores_out
 
+_PREFILL_COMPLETE_SCORE_STORE = (
+    os.environ.get("M3PRO_PREFILL_COMPLETE_SCORE_STORE") == "1"
+)
+_SMALL_DECODE_TOPK = os.environ.get("M3PRO_DECODE_SMALL_TOPK") == "1"
+_SMALL_DECODE_TOPK_MAX_SCORE_WIDTH = 16384
+
 _reported_decode_score_shapes = set()
 _DECODE_SHARED_SCORE = (
     _DECODE_VERIFY_SCORE == "nvfp4"
@@ -45,10 +51,10 @@ _DECODE_SHARED_SCORE = (
 def _decode_shared_score_geometry(queries, block_table):
     return (
         _DECODE_SHARED_SCORE
-        and queries in (80, 120)
+        and 5 <= queries <= 120
         and block_table.ndim == 2
-        and block_table.shape[0] == queries // 5
-        and block_table.shape[1] in (5016, 5122)
+        and queries == block_table.shape[0] * 5
+        and 256 <= block_table.shape[1] <= 5122
         and block_table.stride() == (block_table.shape[1], 1)
     )
 
@@ -575,6 +581,7 @@ def index_block_scores_out(
     if native_prefill:
         from .quad_query_native import quad_query_scores_out as score_prefill
 
+        complete_store = _PREFILL_COMPLETE_SCORE_STORE and out.is_contiguous()
         return score_prefill(
             q_payload,
             q_scales,
@@ -591,15 +598,23 @@ def index_block_scores_out(
             num_warps=4,
             query_tile=8,
             query_group=8,
+            single_owner_fast_path=complete_store,
             native_nvfp4=True,
+            complete_shared_store=complete_store,
         )
-    if _DECODE_VERIFY_SCORE and query_heads == INDEX_CENTROIDS and queries in (80, 120):
+    if (
+        _DECODE_VERIFY_SCORE
+        and query_heads == INDEX_CENTROIDS
+        and (decode_shared_output or queries in (80, 120))
+    ):
         capability = torch.cuda.get_device_capability(q_payload.device)
         table_shape = tuple(block_table.shape)
         use_quad = (
-            table_shape[0] == queries // 5
-            and table_shape[1] in (5016, 5122)
-            and capability == (10, 3)
+            capability == (10, 3)
+            and (
+                decode_shared_output
+                or (table_shape[0] == queries // 5 and table_shape[1] in (5016, 5122))
+            )
         )
         geometry = (queries, table_shape, tuple(block_table.stride()), capability, use_quad)
         if geometry not in _reported_decode_score_shapes:
@@ -766,7 +781,8 @@ def index_score_topk_out(
             sorted=False,
             out=(values_out, indices_out),
         )
-    if values_out.numel():
+    # Native Top128 already maps invalid winners to index -1.
+    if indices_out.dtype != torch.int32 and values_out.numel():
         _sanitize_topk_kernel[(values_out.shape[0] * values_out.shape[1],)](
             values_out,
             indices_out,
@@ -842,6 +858,7 @@ def index_score_topk_shared(
     local_blocks: int = 9,
     return_all_scores: bool = False,
     native_prefill: bool = False,
+    is_decode: bool = False,
 ) -> IndexSelection:
     """Select one shared page set from four compressed index centroids."""
     if q_payload.ndim != 3 or q_payload.shape[1] != INDEX_CENTROIDS:
@@ -850,9 +867,9 @@ def index_score_topk_shared(
         raise ValueError("topk must be positive")
     use_native_prefill = (
         native_prefill
-        and q_payload.shape[0] == 12000
+        and q_payload.shape[0] > 0
         and block_table.ndim == 2
-        and block_table.shape[0] == 24
+        and block_table.shape[0] > 0
         and block_table.shape[1] >= topk
         and q_payload.is_cuda
         and torch.cuda.get_device_capability(q_payload.device) == (10, 3)
@@ -862,7 +879,8 @@ def index_score_topk_shared(
     if not use_native_prefill and _w4_score_policy_shared():
         use_w4_shared = w4_native_gate(q_payload.shape[0], block_table, q_payload.device)
     use_shared_decode = (
-        not native_prefill
+        is_decode
+        and not native_prefill
         and _decode_shared_score_geometry(q_payload.shape[0], block_table)
         and q_payload.is_cuda
         and torch.cuda.get_device_capability(q_payload.device) == (10, 3)
@@ -903,19 +921,34 @@ def index_score_topk_shared(
     # 4-kernel mbtopk decomposition (one kernel per call, ~62 calls/step at
     # decode). Guarded to the exact k=128 no-padding case; the generic
     # torch.topk path remains for every other configuration.
-    if selected == topk and topk == TOPK_BLOCKS and native_topk128_available():
+    use_native_topk = selected == topk == TOPK_BLOCKS and native_topk128_available()
+    if use_native_topk:
         values = torch.empty(
             (scores.shape[0], topk), dtype=torch.float32, device=scores.device
         )
         indices = torch.empty(
             (scores.shape[0], topk), dtype=torch.int32, device=scores.device
         )
-        _rtp_llm_ops.topk_v3_k128(
-            scores.view(-1, scores.shape[-1]),
-            indices.view(-1, topk),
-            values.view(-1, topk),
-            scores.shape[-1],
+        use_small_decode_topk = (
+            _SMALL_DECODE_TOPK
+            and is_decode
+            and 0 < scores.shape[0] <= 8
+            # Bound the single-CTA scan even when every score is visible.
+            and scores.shape[1] <= _SMALL_DECODE_TOPK_MAX_SCORE_WIDTH
+            and query_batch_ids.dtype == query_positions.dtype == sequence_lengths.dtype == torch.int32
+            and hasattr(_rtp_llm_ops, "topk_v3_k128_small_decode")
         )
+        if use_small_decode_topk:
+            _rtp_llm_ops.topk_v3_k128_small_decode(
+                scores, query_batch_ids, query_positions, sequence_lengths, indices, values,
+            )
+        else:
+            _rtp_llm_ops.topk_v3_k128(
+                scores.view(-1, scores.shape[-1]),
+                indices.view(-1, topk),
+                values.view(-1, topk),
+                scores.shape[-1],
+            )
     else:
         values, indices = torch.topk(scores, selected, dim=-1, sorted=False)
     if selected < topk:
@@ -926,7 +959,7 @@ def index_score_topk_shared(
         indices = torch.cat(
             (indices, indices.new_full((indices.shape[0], pad), -1)), -1
         )
-    if values.numel():
+    if not use_native_topk and values.numel():
         _sanitize_topk_kernel[(values.shape[0],)](
             values, indices, values.shape[0], topk=topk
         )
@@ -1018,7 +1051,7 @@ def index_score_topk_shared_out(
             sorted=False,
             out=(values_out, indices_out),
         )
-    if values_out.numel():
+    if indices_out.dtype != torch.int32 and values_out.numel():
         _sanitize_topk_kernel[(queries,)](
             values_out, indices_out, queries, topk=topk
         )

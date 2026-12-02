@@ -289,6 +289,32 @@ class BaseTokenizer:
     def encode(self, prompt: str, **kwargs):
         return self.tokenizer.encode(prompt, **kwargs)
 
+    def try_encode_batch(self, prompts: List[str]) -> Optional[List[List[int]]]:
+        # Custom wrappers and remote tokenizer classes may override scalar encode.
+        tokenizer = self.tokenizer
+        if (
+            type(self) is not BaseTokenizer
+            or not type(tokenizer).__module__.startswith("transformers.")
+            or not tokenizer.is_fast
+        ):
+            return None
+        try:
+            token_ids = tokenizer(
+                prompts,
+                add_special_tokens=True,
+                padding=False,
+                truncation=False,
+            ).get("input_ids")
+        except (NotImplementedError, TypeError, ValueError):
+            return None
+        if (
+            not isinstance(token_ids, list)
+            or len(token_ids) != len(prompts)
+            or not all(isinstance(row, list) for row in token_ids)
+        ):
+            return None
+        return token_ids
+
     def decode(self, token_id: Union[int, List[int]], **kwargs):
         if isinstance(token_id, List) and len(token_id) == 0:
             return ""

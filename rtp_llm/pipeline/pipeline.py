@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import logging
+import os
 import queue
 import threading
 from dataclasses import asdict
@@ -21,6 +22,7 @@ from rtp_llm.multimodal.multimodal_util import MMUrlType
 from rtp_llm.ops import (
     MMPreprocessConfig,
     MultimodalInput,
+    RoleType,
     SpecialTokens,
     SpeculativeExecutionConfig,
     VitSeparation,
@@ -686,6 +688,17 @@ class Pipeline(object):
         )
         generate_config.is_streaming = False
 
+        batch_token_ids = None
+        if (
+            os.environ.get("RTP_LLM_PREFILL_BATCH_TOKENIZE") == "1"
+            and self.pd_sep_config.role_type == RoleType.PREFILL
+            and isinstance(self.tokenizer, BaseTokenizer)
+            and isinstance(prompts, list)
+            and len(prompts) > 1
+            and all(type(prompt) is str and prompt for prompt in prompts)
+        ):
+            batch_token_ids = self.tokenizer.try_encode_batch(prompts)
+
         inputs = []
         for i, prompt in enumerate(prompts):
             if len(prompt) == 0:
@@ -693,7 +706,11 @@ class Pipeline(object):
                     ExceptionType.EMPTY_PROMPT_ERROR,
                     "prompt should have at least one token!",
                 )
-            token_ids = self.tokenizer.encode(prompt)
+            token_ids = (
+                batch_token_ids[i]
+                if batch_token_ids is not None
+                else self.tokenizer.encode(prompt)
+            )
 
             if generate_config.return_prompt_logits:
                 prompt_len = len(token_ids)

@@ -40,4 +40,13 @@ void topk_v3_k128(const torch::Tensor& scores,
                   torch::Tensor& output_values,
                   int64_t max_seq_len);
 
+// Same output contract for at most eight M3Pro Decode queries. Each query
+// selects over its causal prefix using CUDA INT32 metadata (16 tokens/page).
+void topk_v3_k128_small_decode(const torch::Tensor& scores,
+                               const torch::Tensor& batch_ids,
+                               const torch::Tensor& positions,
+                               const torch::Tensor& sequence_lengths,
+                               torch::Tensor& output_indices,
+                               torch::Tensor& output_values);
+
 }  // namespace torch_ext

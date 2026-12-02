@@ -247,10 +247,13 @@ def quad_query_scores_out(
         raise ValueError("live tile rows must fit the padded tile")
     if complete_shared_store:
         if not (
-            native_nvfp4 and query_group == 5 and single_owner_fast_path
-            and out.shape == (queries, block_table.shape[1]) and out.is_contiguous()
+            native_nvfp4
+            and query_group in (5, 8)
+            and single_owner_fast_path
+            and out.shape == (queries, block_table.shape[1])
+            and out.is_contiguous()
         ):
-            raise ValueError("full score store requires contiguous native W5 shared output")
+            raise ValueError("full score store requires contiguous native shared output")
     else:
         out.fill_(-float("inf"))
     if not queries or not block_table.shape[1]:

@@ -42,6 +42,9 @@ constexpr uint32_t kCluster4SmallBatchLimit = 16;
 constexpr uint32_t kCluster4BatchLimit = 36;
 constexpr uint32_t kCluster2BatchLimit = 72;
 constexpr uint32_t kCluster2LongBatchLimit = 144;
+constexpr uint32_t kM3ProTopK = 128;
+constexpr uint32_t kM3ProBlockTokens = 16;
+constexpr uint32_t kM3ProSmallDecodeRows = 8;
 
 bool uniform_plan_uses_cluster(uint32_t batch, uint32_t seq_len) {
     struct Candidate {
@@ -335,6 +338,116 @@ __global__ void gather_topk128_values(const float* __restrict__ scores,
     values[offset] = finite ? value : -CUDART_INF_F;
 }
 
+struct SmallDecodeTopKParams {
+    const float* __restrict__ scores;
+    const int32_t* __restrict__ batch_ids;
+    const int32_t* __restrict__ positions;
+    const int32_t* __restrict__ sequence_lengths;
+    int32_t* __restrict__ indices;
+    float* __restrict__ values;
+    int64_t stride;
+    int64_t num_requests;
+    uint32_t score_width;
+};
+
+template <bool kAlignedInput>
+__global__ __launch_bounds__(kBlockSize, kOccupancy)
+void small_decode_topk128(const __grid_constant__ SmallDecodeTopKParams params) {
+    const uint32_t row = blockIdx.x;
+    const int32_t request = params.batch_ids[row];
+    // Match the index scorer: scores past the causal limit are masked, and
+    // the full visible prefix includes the mandatory init/local pages.
+    const int64_t query_end = static_cast<int64_t>(params.positions[row]) + 1;
+    const int64_t sequence_length = request >= 0 && request < params.num_requests
+                                        ? params.sequence_lengths[request]
+                                        : 0;
+    const int64_t causal_end = query_end < sequence_length ? query_end : sequence_length;
+    const int64_t visible_tokens = causal_end > 0 ? causal_end : 0;
+    const uint32_t blocks = min(params.score_width,
+                                static_cast<uint32_t>((visible_tokens + kM3ProBlockTokens - 1)
+                                                      / kM3ProBlockTokens));
+    const float* scores = params.scores + static_cast<int64_t>(row) * params.stride;
+    __shared__ impl::MaxSmem<
+        Register1::Smem, Register2::Smem, Register4::Smem, Streaming::Smem> smem;
+    __shared__ int32_t raw_indices[kM3ProTopK];
+    int32_t index = -1;
+    if (blocks <= kM3ProTopK) {
+        if (threadIdx.x < blocks) {
+            index = static_cast<int32_t>(threadIdx.x);
+        }
+    } else {
+        if (threadIdx.x < kM3ProTopK) {
+            raw_indices[threadIdx.x] = -1;
+        }
+        __syncthreads();
+        const TopKProblem problem{
+            .in = scores,
+            .out = raw_indices,
+            .raw_out = nullptr,
+            .page_table = nullptr,
+            .topk = kM3ProTopK,
+            .seq_len = blocks,
+            .page_bits = 0,
+        };
+        if (blocks <= kReg1MaxSeqLen) {
+            Register1::forward<false, kAlignedInput>(problem, &smem);
+        } else if (blocks <= kReg2MaxSeqLen) {
+            Register2::forward<false, kAlignedInput>(problem, &smem);
+        } else if (blocks <= kReg4MaxSeqLen) {
+            Register4::forward<false, kAlignedInput>(problem, &smem);
+        } else {
+            Streaming::forward<false, kAlignedInput>(problem, &smem);
+        }
+        __syncthreads();
+        if (threadIdx.x < kM3ProTopK) {
+            index = raw_indices[threadIdx.x];
+        }
+    }
+    if (threadIdx.x < kM3ProTopK) {
+        const float value = index >= 0 && static_cast<uint32_t>(index) < blocks
+                                ? scores[index]
+                                : -CUDART_INF_F;
+        const bool finite = value > -CUDART_INF_F && value < CUDART_INF_F;
+        const uint32_t offset = row * kM3ProTopK + threadIdx.x;
+        params.indices[offset] = finite ? index : -1;
+        params.values[offset] = finite ? value : -CUDART_INF_F;
+    }
+}
+
+void validate_topk128(const torch::Tensor& scores,
+                      const torch::Tensor& output_indices,
+                      const torch::Tensor& output_values,
+                      int64_t max_seq_len) {
+    TORCH_CHECK(scores.is_cuda() && output_indices.is_cuda() &&
+                    output_values.is_cuda(),
+                "scores and outputs must be CUDA tensors");
+    TORCH_CHECK(output_indices.device() == scores.device() &&
+                    output_values.device() == scores.device(),
+                "scores and outputs must share one CUDA device");
+    TORCH_CHECK(scores.dtype() == torch::kFloat32 &&
+                    output_indices.dtype() == torch::kInt32 &&
+                    output_values.dtype() == torch::kFloat32,
+                "expected FP32 scores/values and INT32 indices");
+    TORCH_CHECK(scores.dim() == 2 && scores.stride(1) == 1,
+                "scores must be a dense-last-dimension 2D tensor");
+    TORCH_CHECK(output_indices.dim() == 2 && output_indices.is_contiguous() &&
+                    output_indices.size(0) == scores.size(0) &&
+                    output_indices.size(1) == kM3ProTopK,
+                "output_indices must have shape [rows,128]");
+    TORCH_CHECK(output_values.dim() == 2 && output_values.is_contiguous() &&
+                    output_values.sizes() == output_indices.sizes(),
+                "output_values must have shape [rows,128]");
+    at::assert_no_overlap(output_indices, scores);
+    at::assert_no_overlap(output_values, scores);
+    at::assert_no_overlap(output_values, output_indices);
+    TORCH_CHECK(max_seq_len >= kM3ProTopK && max_seq_len <= scores.size(1),
+                "max_seq_len must be in [128,scores.size(1)]");
+    TORCH_CHECK(max_seq_len <= std::numeric_limits<int32_t>::max(),
+                "max_seq_len exceeds INT32 output-index range");
+    TORCH_CHECK(scores.size(0) <= std::numeric_limits<uint32_t>::max(),
+                "too many score rows for the CUDA dispatcher");
+}
+
 }  // namespace
 
 void topk_v3(const torch::Tensor& scores,
@@ -406,35 +519,8 @@ void topk_v3_k128(const torch::Tensor& scores,
                   torch::Tensor& output_indices,
                   torch::Tensor& output_values,
                   int64_t max_seq_len) {
-    constexpr int64_t k = 128;
-    TORCH_CHECK(scores.is_cuda() && output_indices.is_cuda() &&
-                    output_values.is_cuda(),
-                "scores and outputs must be CUDA tensors");
-    TORCH_CHECK(output_indices.device() == scores.device() &&
-                    output_values.device() == scores.device(),
-                "scores and outputs must share one CUDA device");
-    TORCH_CHECK(scores.dtype() == torch::kFloat32 &&
-                    output_indices.dtype() == torch::kInt32 &&
-                    output_values.dtype() == torch::kFloat32,
-                "expected FP32 scores/values and INT32 indices");
-    TORCH_CHECK(scores.dim() == 2 && scores.stride(1) == 1,
-                "scores must be a dense-last-dimension 2D tensor");
-    TORCH_CHECK(output_indices.dim() == 2 && output_indices.is_contiguous() &&
-                    output_indices.size(0) == scores.size(0) &&
-                    output_indices.size(1) == k,
-                "output_indices must have shape [rows,128]");
-    TORCH_CHECK(output_values.dim() == 2 && output_values.is_contiguous() &&
-                    output_values.sizes() == output_indices.sizes(),
-                "output_values must have shape [rows,128]");
-    at::assert_no_overlap(output_indices, scores);
-    at::assert_no_overlap(output_values, scores);
-    at::assert_no_overlap(output_values, output_indices);
-    TORCH_CHECK(max_seq_len >= k && max_seq_len <= scores.size(1),
-                "max_seq_len must be in [128,scores.size(1)]");
-    TORCH_CHECK(max_seq_len <= std::numeric_limits<int32_t>::max(),
-                "max_seq_len exceeds INT32 output-index range");
-    TORCH_CHECK(scores.size(0) <= std::numeric_limits<uint32_t>::max(),
-                "too many score rows for the CUDA dispatcher");
+    constexpr auto k = kM3ProTopK;
+    validate_topk128(scores, output_indices, output_values, max_seq_len);
     if (scores.size(0) == 0) {
         return;
     }
@@ -468,6 +554,57 @@ void topk_v3_k128(const torch::Tensor& scores,
     }
     TORCH_CHECK(error == cudaSuccess,
                 "M3Pro TopK128 launch failed: ", cudaGetErrorString(error));
+}
+
+void topk_v3_k128_small_decode(const torch::Tensor& scores,
+                               const torch::Tensor& batch_ids,
+                               const torch::Tensor& positions,
+                               const torch::Tensor& sequence_lengths,
+                               torch::Tensor& output_indices,
+                               torch::Tensor& output_values) {
+    TORCH_CHECK(scores.dim() == 2, "scores must be 2D");
+    validate_topk128(scores, output_indices, output_values, scores.size(1));
+    TORCH_CHECK(scores.size(0) <= kM3ProSmallDecodeRows, "small Decode Top128 expects at most 8 rows");
+    const auto is_metadata = [&](const torch::Tensor& t) {
+        return t.device() == scores.device() && t.dtype() == torch::kInt32
+            && t.dim() == 1 && t.is_contiguous();
+    };
+    TORCH_CHECK(is_metadata(batch_ids) && batch_ids.numel() == scores.size(0)
+                    && is_metadata(positions) && positions.numel() == scores.size(0)
+                    && is_metadata(sequence_lengths),
+                "expected contiguous CUDA INT32 batch IDs, positions and sequence lengths");
+    for (const auto* input : {&batch_ids, &positions, &sequence_lengths}) {
+        at::assert_no_overlap(output_indices, *input);
+        at::assert_no_overlap(output_values, *input);
+    }
+    if (scores.size(0) == 0) {
+        return;
+    }
+    const c10::cuda::CUDAGuard guard(scores.device());
+    const auto stream = at::cuda::getCurrentCUDAStream(scores.get_device());
+    const SmallDecodeTopKParams params{
+        .scores = scores.data_ptr<float>(),
+        .batch_ids = batch_ids.data_ptr<int32_t>(),
+        .positions = positions.data_ptr<int32_t>(),
+        .sequence_lengths = sequence_lengths.data_ptr<int32_t>(),
+        .indices = output_indices.data_ptr<int32_t>(),
+        .values = output_values.data_ptr<float>(),
+        .stride = scores.stride(0),
+        .num_requests = sequence_lengths.numel(),
+        .score_width = static_cast<uint32_t>(scores.size(1)),
+    };
+    constexpr uintptr_t kVectorAlignment = 16;
+    const bool aligned_input =
+        (reinterpret_cast<uintptr_t>(params.scores) % kVectorAlignment == 0) &&
+        ((params.stride * sizeof(float)) % kVectorAlignment == 0);
+    if (aligned_input) {
+        small_decode_topk128<true><<<scores.size(0), kBlockSize, 0, stream>>>(params);
+    } else {
+        small_decode_topk128<false><<<scores.size(0), kBlockSize, 0, stream>>>(params);
+    }
+    const cudaError_t error = cudaGetLastError();
+    TORCH_CHECK(error == cudaSuccess,
+                "M3Pro small Decode TopK128 launch failed: ", cudaGetErrorString(error));
 }
 
 }  // namespace torch_ext

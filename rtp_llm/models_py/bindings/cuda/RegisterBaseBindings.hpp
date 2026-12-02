@@ -257,6 +257,15 @@ void registerBasicCudaOps(py::module& rtp_ops_m) {
                   py::arg("output_indices"),
                   py::arg("output_values"),
                   py::arg("max_seq_len"));
+    rtp_ops_m.def("topk_v3_k128_small_decode",
+                  &topk_v3_k128_small_decode,
+                  "MiniMax-M3Pro causal Top128 for up to eight Decode queries",
+                  py::arg("scores"),
+                  py::arg("batch_ids"),
+                  py::arg("positions"),
+                  py::arg("sequence_lengths"),
+                  py::arg("output_indices"),
+                  py::arg("output_values"));
 #endif  // !USE_PPU
 
     // Vendored from vLLM (csrc/sampler.cu::top_k_per_row_prefill).

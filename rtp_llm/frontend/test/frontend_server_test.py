@@ -8,6 +8,7 @@ import torch
 from pydantic import BaseModel
 
 from rtp_llm.config.generate_config import GenerateConfig, RoleAddr
+from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.py_config_modules import PyEnvConfigs
 from rtp_llm.cpp.model_rpc.model_rpc_client import (
     ModelRpcClient,
@@ -15,7 +16,7 @@ from rtp_llm.cpp.model_rpc.model_rpc_client import (
 )
 from rtp_llm.frontend.frontend_server import FrontendServer
 from rtp_llm.openai.api_datatype import ChatCompletionRequest, FinisheReason
-from rtp_llm.ops import RoleType
+from rtp_llm.ops import RoleType, TaskType
 from rtp_llm.utils.base_model_datatypes import GenerateInput
 from rtp_llm.utils.complete_response_async_generator import (
     CompleteResponseAsyncGenerator,
@@ -90,6 +91,48 @@ class FrontendServerTest(TestCase):
 
         self.addCleanup(tracing.reset_telemetry_for_test)
         self.assertTrue(tracing.reset_telemetry_for_test())
+
+    def test_start_preserves_model_stop_words_unless_environment_overrides(self):
+        server = self.frontend_server
+        env = server.py_env_configs.generate_env_config
+        env.stop_words_list = "[[17]]"
+        env.stop_words_str = '["env-stop"]'
+        tokenizer = MagicMock(
+            eos_token_id=20,
+            stop_words_id_list=[[20]],
+            stop_words_str_list=["tokenizer-stop"],
+        )
+        target = "rtp_llm.frontend.frontend_server"
+        for force in (False, True):
+            with self.subTest(force=force):
+                config = ModelConfig()
+                config.task_type = TaskType.LANGUAGE_MODEL
+                config.special_tokens.stop_words_id_list = [[200021]]
+                config.special_tokens.stop_words_str_list = ["model-stop"]
+                env.force_stop_words = force
+                with (
+                    patch(
+                        f"{target}.ModelFactory.create_model_config",
+                        return_value=config,
+                    ),
+                    patch(f"{target}.FrontendWorker") as worker,
+                    patch(f"{target}.OpenaiEndpoint"),
+                ):
+                    worker.return_value.tokenizer = tokenizer
+                    server.start()
+                frontend_tokens = worker.call_args.args[2]
+                self.assertEqual(
+                    frontend_tokens.stop_words_id_list,
+                    [[17], [20]] if force else [[200021], [17], [20]],
+                )
+                self.assertEqual(
+                    frontend_tokens.stop_words_str_list,
+                    (
+                        ["env-stop", "tokenizer-stop"]
+                        if force
+                        else ["model-stop", "env-stop", "tokenizer-stop"]
+                    ),
+                )
 
     def test_batch_http_trace_success_failure_cancel_and_disabled_parity(self):
         try:

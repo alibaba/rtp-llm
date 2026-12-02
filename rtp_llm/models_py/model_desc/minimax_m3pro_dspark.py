@@ -148,6 +148,10 @@ class MiniMaxM3ProDSparkModel(DSparkProposerMixin, GptModelBase):
         self.cp_rank = int(parallelism_config.tp_rank) if self.cp_enabled else 0
         self.cache_cp_size = self.cp_size if cp.kv_cache_sharded else 1
         self.cache_cp_rank = self.cp_rank if cp.kv_cache_sharded else 0
+        if self.cache_cp_size > 1 and int(
+            os.environ.get("RTP_LLM_M3PRO_DSPARK_WINDOW_POOL_BLOCKS", "0")
+        ):
+            raise ValueError("M3Pro sharded prefill requires the full DSpARK cache on Prefill")
         # Non-CP proposal and commit graphs use device metadata and no CPU replan.
         self.skip_cuda_graph_host_attention_mirrors = (
             self.cp_size == 1

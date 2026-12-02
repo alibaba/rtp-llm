@@ -186,9 +186,10 @@ class FrontendServer(object):
             vit_config=self.py_env_configs.vit_config,
         )
 
-        # Create a temporary tokenizer to initialize special_tokens
-        # We'll update it with the actual tokenizer after FrontendWorker is created
+        # Preserve checkpoint stop words before applying environment and tokenizer settings.
         special_tokens = SpecialTokens()
+        special_tokens.stop_words_id_list = model_config.special_tokens.stop_words_id_list
+        special_tokens.stop_words_str_list = model_config.special_tokens.stop_words_str_list
         if self.py_env_configs.generate_env_config:
             update_stop_words_from_env(
                 special_tokens, self.py_env_configs.generate_env_config

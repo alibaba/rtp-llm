@@ -58,19 +58,7 @@ class M3ProMXFP8Linear(nn.Module):
 
     def _weight_scale(self) -> torch.Tensor:
         if self._packed_weight_scale is None:
-            import deep_gemm
-
-            n, k = self.weight.shape
-            # scale_u8 == 0 encodes 2^-127, which faults
-            # transform_sf_into_required_layout (verified: any zero entry
-            # crashes the kernel and corrupts the context). 1 (2^-126) is
-            # verified safe; a zero-scale block is all-zero, so the clamp
-            # is numerically irrelevant.
-            scale = torch.exp2(self.scale_u8.float().clamp_min(1) - 127.0)
-            with torch.cuda.device(self.weight.device):
-                self._packed_weight_scale = deep_gemm.transform_sf_into_required_layout(
-                    scale, mn=n, k=k, recipe=(1, 32)
-                )
+            self._packed_weight_scale = pack_weight_scale(self.weight, self.scale_u8)
         return self._packed_weight_scale
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -91,46 +79,68 @@ class M3ProMXFP8Linear(nn.Module):
 
         if x.dtype != torch.bfloat16 or x.device != self.weight.device:
             raise ValueError("M3Pro MXFP8 CUDA input must be BF16 on the weight device")
-        import deep_gemm
-        import flashinfer
-
-        from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import fp8_fp4_gemm_nt
-
-        m, k = x.shape
-        out = torch.empty(
-            (m, self.weight.shape[0]), dtype=torch.bfloat16, device=x.device
-        )
-        if m:
-            q, scale_u8 = flashinfer.mxfp8_quantize(
-                x,
-                is_sf_swizzled_layout=False,
-                alignment=32,
-                backend="cuda" if x.numel() > 2**31 - 1 else "cute-dsl",
-            )
-            # Same guard as the weight path: flashinfer emits scale_u8 == 0
-            # for all-zero 32-wide blocks (mm expansion padding rows), and
-            # 2^-127 faults the DeepGEMM scale-transform kernel.
-            # Fused (D1a #2): one Triton kernel converts u8 -> fp32 scale
-            # via exponent bit construction; bit-identical to
-            # exp2(clamp_min(u,1) - 127) across the whole clamped range.
-            scale_flat = scale_u8.reshape(-1)
-            n = scale_flat.numel()
-            scale = torch.empty(
-                (m, k // 32), dtype=torch.float32, device=q.device
-            )
-            _u8_scale_kernel[(triton.cdiv(n, 1024),)](
-                scale_flat, scale, n, BLOCK=1024
-            )
-            with torch.cuda.device(x.device):
-                packed = deep_gemm.transform_sf_into_required_layout(
-                    scale, mn=m, k=k, recipe=(1, 32)
-                )
-                fp8_fp4_gemm_nt(
-                    (q, packed),
-                    (self.weight, self._weight_scale()),
-                    out,
-                    recipe_a=(1, 32),
-                    recipe_b=(1, 32),
-                    disable_ue8m0_cast=True,
-                )
+        if x.shape[0]:
+            out = self.forward_quantized(*quantize_activation(x))
+        else:
+            out = x.new_empty((0, self.weight.shape[0]))
         return out.reshape(*original_shape, self.weight.shape[0])
+
+    def forward_quantized(self, q: torch.Tensor, packed: torch.Tensor) -> torch.Tensor:
+        """Project a contiguous MXFP8 activation produced by quantize_activation."""
+        return mxfp8_gemm(q, packed, self.weight, self._weight_scale())
+
+
+def pack_weight_scale(weight: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
+    import deep_gemm
+
+    n, k = weight.shape
+    # UE8M0 code 0 denotes 2^-127, unsupported by the packed scale transform.
+    # Only all-zero weight blocks have this code; clamping preserves their output.
+    scale = torch.exp2(scale_u8.float().clamp_min(1) - 127.0)
+    with torch.cuda.device(weight.device):
+        return deep_gemm.transform_sf_into_required_layout(scale, mn=n, k=k, recipe=(1, 32))
+
+
+def mxfp8_gemm(
+    q: torch.Tensor,
+    packed: torch.Tensor,
+    weight: torch.Tensor,
+    weight_packed: torch.Tensor,
+) -> torch.Tensor:
+    from rtp_llm.models_py.kernels.cuda.deepgemm_wrapper import fp8_fp4_gemm_nt
+
+    out = torch.empty((q.shape[0], weight.shape[0]), dtype=torch.bfloat16, device=q.device)
+    with torch.cuda.device(q.device):
+        fp8_fp4_gemm_nt(
+            (q, packed),
+            (weight, weight_packed),
+            out,
+            recipe_a=(1, 32),
+            recipe_b=(1, 32),
+            disable_ue8m0_cast=True,
+        )
+    return out
+
+
+def quantize_activation(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prepare one non-empty, contiguous BF16 CUDA activation for MXFP8 GEMMs."""
+    import deep_gemm
+    import flashinfer
+
+    m, k = x.shape
+    q, scale_u8 = flashinfer.mxfp8_quantize(
+        x,
+        is_sf_swizzled_layout=False,
+        alignment=32,
+        backend="cuda" if x.numel() > 2**31 - 1 else "cute-dsl",
+    )
+    # Clamp the zero code from all-zero blocks before the scale transform.
+    scale_flat = scale_u8.reshape(-1)
+    n = scale_flat.numel()
+    scale = torch.empty((m, k // 32), dtype=torch.float32, device=q.device)
+    _u8_scale_kernel[(triton.cdiv(n, 1024),)](scale_flat, scale, n, BLOCK=1024)
+    with torch.cuda.device(x.device):
+        packed = deep_gemm.transform_sf_into_required_layout(
+            scale, mn=m, k=k, recipe=(1, 32)
+        )
+    return q, packed

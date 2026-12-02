@@ -204,6 +204,17 @@ def build_runtime_metadata(
             print(f"[M3PRO-VERIFYDBG] verify META logerr={_e}", file=_sys.stderr, flush=True)
 
     cp_context = None
+    sharded_cache = None
+    cp_sharded = bool(
+        parallelism_config is not None
+        and parallelism_config.prefill_cp_config.is_enabled()
+        and parallelism_config.prefill_cp_config.kv_cache_sharded
+        and int(parallelism_config.tp_size) > 1
+    )
+    if cp_sharded and (
+        not main_inputs.is_prefill or getattr(main_inputs, "is_target_verify", False)
+    ):
+        raise RuntimeError("M3Pro sharded CP requires remote Decode for generation")
     cp_enabled = bool(
         parallelism_config is not None
         and bool(main_inputs.is_prefill)
@@ -223,8 +234,6 @@ def build_runtime_metadata(
         and not bool(getattr(main_inputs, "is_target_verify", False))
     )
     if cp_enabled:
-        if bool(parallelism_config.prefill_cp_config.kv_cache_sharded):
-            raise RuntimeError("M3Pro CP currently requires replicated KV cache")
         cp_info = main_inputs.context_parallel_info
         from rtp_llm.models_py.modules.dsv41.cp import (
             build_cp_context_for_forward,
@@ -242,21 +251,33 @@ def build_runtime_metadata(
                 cp_info, "prefill_prefix_lengths_cpu", None
             ),
             chunk_lengths_device=getattr(main_inputs, "input_lengths_device", None),
-            kv_cache_sharded=False,
+            kv_cache_sharded=cp_sharded,
         )
-        full_positions, _, _, full_cu = build_cp_full_prefill_positions(
+        full_positions, full_requests, _, full_cu = build_cp_full_prefill_positions(
             cp_context, positions.device
         )
         sequence_lengths = (
             cp_context.prefix_lengths.to(torch.int32)
             + cp_context.input_lengths_global.to(torch.int32)
         )
-        main_query = build_query_metadata(
-            main_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
-        )
-        index_query = build_query_metadata(
-            index_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
-        )
+        if cp_sharded:
+            from rtp_llm.models_py.modules.minimax_m3pro.cp_cache import (
+                M3ProShardedPrefillCache,
+            )
+
+            sharded_cache = M3ProShardedPrefillCache.build(
+                cp_context, full_positions, full_requests, main_table, index_table,
+                getattr(main_inputs, "kv_cache_kernel_block_id", None),
+                getattr(index_inputs, "kv_cache_kernel_block_id", None),
+            )
+            main_slots, index_slots = sharded_cache.main_slots, sharded_cache.index_slots
+        else:
+            main_slots = build_query_metadata(
+                main_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
+            ).slot_mapping
+            index_slots = build_query_metadata(
+                index_table, full_cu, full_positions, sequence_lengths, PAGE_SIZE
+            ).slot_mapping
         local_batch_ids = cp_context.req_id_per_token.to(torch.int32)
         local_positions = cp_context.global_positions.to(torch.int32)
     else:
@@ -268,6 +289,8 @@ def build_runtime_metadata(
         )
         local_batch_ids = main_query.batch_ids
         local_positions = main_query.positions
+        main_slots, index_slots = main_query.slot_mapping, index_query.slot_mapping
+        sequence_lengths = main_query.sequence_lengths
     result = []
     for layer_id in layer_ids:
         caches = get_m3pro_layer_caches(kv_cache, layer_id)
@@ -275,11 +298,11 @@ def build_runtime_metadata(
             M3ProAttentionMetadata(
                 query_batch_ids=local_batch_ids,
                 query_positions=local_positions,
-                sequence_lengths=main_query.sequence_lengths,
+                sequence_lengths=sequence_lengths,
                 main_block_table=main_table,
                 index_block_table=index_table,
-                main_slots=main_query.slot_mapping,
-                index_slots=index_query.slot_mapping,
+                main_slots=main_slots,
+                index_slots=index_slots,
                 main_cache=_cache_view(
                     caches[MAIN_KV_TAG], MAIN_ENTRY_BYTES, MAIN_KV_TAG
                 ),
@@ -287,6 +310,7 @@ def build_runtime_metadata(
                     caches[INDEX_K_TAG], INDEX_ENTRY_BYTES, INDEX_K_TAG
                 ),
                 cp_context=cp_context,
+                sharded_cache=sharded_cache,
                 is_decode=(
                     not bool(main_inputs.is_prefill)
                     or bool(getattr(main_inputs, "is_target_verify", False))
