@@ -4223,10 +4223,10 @@ index db73537..01fde85 100644
      )
 diff --git a/atom/plugin/rtpllm/utils/qwen4_verify_route.hip b/atom/plugin/rtpllm/utils/qwen4_verify_route.hip
 new file mode 100644
-index 0000000..febcd28
+index 0000000..490912f
 --- /dev/null
 +++ b/atom/plugin/rtpllm/utils/qwen4_verify_route.hip
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,260 @@
 +#include <hip/hip_bfloat16.h>
 +#include <hip/hip_runtime.h>
 +#include <math.h>
@@ -4235,6 +4235,35 @@ index 0000000..febcd28
 +// One wave per verifier row. The kGlobalExperts-expert bitmap replaces Opus'
 +// global workspace.
 +constexpr int kGlobalExperts = 514; // 512 routed, one shared, one masked dummy.
++// Sort each lane's eight packed keys so the wave selects from 64 heads at M=4.
++__device__ __forceinline__ void order_desc(unsigned& a, unsigned& b) {
++  const unsigned high = max(a, b);
++  b = min(a, b);
++  a = high;
++}
++
++__device__ __forceinline__ void sort_lane_keys(unsigned (&key)[8]) {
++  order_desc(key[0], key[1]);
++  order_desc(key[2], key[3]);
++  order_desc(key[4], key[5]);
++  order_desc(key[6], key[7]);
++  order_desc(key[0], key[2]);
++  order_desc(key[1], key[3]);
++  order_desc(key[4], key[6]);
++  order_desc(key[5], key[7]);
++  order_desc(key[1], key[2]);
++  order_desc(key[5], key[6]);
++  order_desc(key[0], key[4]);
++  order_desc(key[3], key[7]);
++  order_desc(key[1], key[5]);
++  order_desc(key[2], key[6]);
++  order_desc(key[1], key[4]);
++  order_desc(key[3], key[6]);
++  order_desc(key[2], key[4]);
++  order_desc(key[3], key[5]);
++  order_desc(key[3], key[4]);
++}
++
 +#ifdef QWEN4_VERIFY_EIGHT_ROWS
 +template <int M> __device__ void verify_route(const hip_bfloat16 *logits,
 +                                                 const int *shared_ids,
@@ -4279,21 +4308,36 @@ index 0000000..febcd28
 +    unsigned ordered = (b & 32768) ? (b ^ 65535) : (b ^ 32768);
 +    key[j] = (ordered << 10) | (511 - id);
 +  }
++  if constexpr (M == 4)
++    sort_lane_keys(key);
 +  float first = 0.f;
 +#pragma unroll
 +  for (int k = 0; k < 10; ++k) {
++#ifdef QWEN4_VERIFY_EIGHT_ROWS
 +    unsigned best = 0;
 +#pragma unroll
 +    for (int j = 0; j < 8; ++j)
 +      best = max(best, key[j]);
++#else
++    unsigned best = key[0];
++#endif
 +#pragma unroll
 +    for (int d = 32; d; d >>= 1)
 +      best = max(best, __shfl_xor(best, d, 64));
 +    int expert = 511 - (best & 511);
++    if constexpr (M == 4) {
++      if (key[0] == best) {
 +#pragma unroll
-+    for (int j = 0; j < 8; ++j)
-+      if (key[j] == best)
-+        key[j] = 0;
++        for (int j = 0; j < 7; ++j)
++          key[j] = key[j + 1];
++        key[7] = 0;
++      }
++    } else {
++#pragma unroll
++      for (int j = 0; j < 8; ++j)
++        if (key[j] == best)
++          key[j] = 0;
++    }
 +    unsigned b = best >> 10;
 +    b = (b & 32768) ? (b ^ 32768) : (b ^ 65535);
 +    float x = __uint_as_float(b << 16);
