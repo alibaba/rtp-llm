@@ -90,3 +90,13 @@ py_test(
         "//rtp_llm:testlib",
     ],
 )
+
+py_test(
+    name = "text_completion_test",
+    srcs = ["text_completion_test.py"],
+    deps = [
+        "//rtp_llm:fastapi",
+        "//rtp_llm:frontend",
+        "//rtp_llm:testlib",
+    ],
+)

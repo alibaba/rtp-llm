@@ -177,8 +177,12 @@ def glm5_smart_resize(
     return canvas
 
 
-def _resize_and_pad(image: Image.Image, canvas: tuple[int, int], upscale: bool):
+def _resize_and_pad(
+    image: Image.Image, canvas: tuple[int, int], upscale: bool, *, resize_mode="pad"
+):
     canvas_height, canvas_width = canvas
+    if resize_mode == "resize":
+        return image.resize((canvas_width, canvas_height), Image.Resampling.BICUBIC)
     scale = min(canvas_height / image.height, canvas_width / image.width)
     if not upscale:
         scale = min(scale, 1.0)
@@ -218,9 +222,10 @@ class Glm53FlashRMSNorm(nn.Module):
         ) * self.weight
 
 
-def _clamped_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float):
-    gate = gate.clamp(max=limit)
-    up = up.clamp(min=-limit, max=limit)
+def _clamped_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float | None):
+    if limit is not None:
+        gate = gate.clamp(max=limit)
+        up = up.clamp(min=-limit, max=limit)
     return F.silu(gate) * up
 
 
@@ -261,9 +266,14 @@ class Glm53FlashVisionAttention(nn.Module):
             config.hidden_size * 3,
             bias=config.attention_bias,
         )
-        self.q_norm = Glm53FlashRMSNorm(self.head_dim, 1e-5)
-        self.k_norm = Glm53FlashRMSNorm(self.head_dim, 1e-5)
-        self.proj = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
+        qk_norm_eps = getattr(config, "qk_norm_eps", 1e-5)
+        self.q_norm = Glm53FlashRMSNorm(self.head_dim, qk_norm_eps)
+        self.k_norm = Glm53FlashRMSNorm(self.head_dim, qk_norm_eps)
+        self.proj = nn.Linear(
+            config.hidden_size,
+            config.hidden_size,
+            bias=getattr(config, "attention_output_bias", True),
+        )
 
     @staticmethod
     def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -304,7 +314,11 @@ class Glm53FlashVisionAttention(nn.Module):
             from .vision_kernels import qk_norm_rope
 
             q, k = qk_norm_rope(
-                qkv, self.q_norm.weight, self.k_norm.weight, *rotary_emb
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                *rotary_emb,
+                eps=self.q_norm.eps,
             )
         else:
             q, k = self._apply_rope(self.q_norm(q), self.k_norm(k), rotary_freqs)
@@ -337,9 +351,16 @@ class Glm53FlashVisionMLP(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.limit = config.swiglu_limit
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size)
+        bias = getattr(config, "mlp_bias", True)
+        self.gate_proj = nn.Linear(
+            config.hidden_size, config.intermediate_size, bias=bias
+        )
+        self.up_proj = nn.Linear(
+            config.hidden_size, config.intermediate_size, bias=bias
+        )
+        self.down_proj = nn.Linear(
+            config.intermediate_size, config.hidden_size, bias=bias
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.down_proj(
@@ -371,7 +392,9 @@ class Glm53FlashPatchMerger(nn.Module):
         intermediate_size = config.projection_intermediate_size
         self.limit = config.swiglu_limit
         self.proj = nn.Linear(hidden_size, hidden_size, bias=False)
-        self.post_projection_norm = nn.LayerNorm(hidden_size)
+        self.post_projection_norm = nn.LayerNorm(
+            hidden_size, eps=getattr(config, "merger_norm_eps", 1e-5)
+        )
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
@@ -403,8 +426,10 @@ class Glm53FlashVisionModel(nn.Module):
         self.merger = Glm53FlashPatchMerger(config)
         head_dim = config.hidden_size // config.num_heads
         rotary_dim = head_dim // 2
+        rope_theta = getattr(config, "axial_rope_theta", 10000.0)
         inv_freq = 1.0 / (
-            10000 ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim)
+            rope_theta
+            ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim)
         )
         self.register_buffer("rotary_inv_freq", inv_freq, persistent=False)
 
@@ -467,6 +492,7 @@ def _build_visual_model(mm_related_params: VitParameters) -> Glm53FlashVisionMod
 
 class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
     default_gpu_batch = True
+    timestamp_tokenizer_model_type = "glm5_3_flash"
 
     def __init__(self, mm_related_params: VitParameters):
         self.visual = _build_visual_model(mm_related_params)
@@ -511,6 +537,7 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
         processor,
         video_processor,
         processor_config,
+        use_checkpoint_processor_options=False,
     ):
         if len(mm_inputs) != 1:
             raise ValueError("GLM-5.3-Flash preprocessing expects one multimodal input")
@@ -527,6 +554,11 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             processor_config["video_processor"]
             if mm_input.mm_type == MMUrlType.VIDEO
             else processor_config["image_processor"]
+        )
+        resize_mode = (
+            (media_config.get("resize_mode") or "pad")
+            if use_checkpoint_processor_options
+            else "pad"
         )
         patch_size = media_config["patch_size"]
         temporal_patch_size = media_config["temporal_patch_size"]
@@ -568,17 +600,23 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             total_frames = len(video_reader)
             source_fps = float(video_reader.get_avg_fps())
             requested_fps = float(mm_input.mm_preprocess_config.fps)
-            if requested_fps <= 0:
-                requested_fps = float(
-                    media_config.get("fps_interval", media_config.get("fps", 2.0))
-                )
-            request_max_frames = int(mm_input.mm_preprocess_config.max_frames)
-            processor_max_frames = int(
-                media_config.get(
-                    "max_frame_count_dynamic", GLM53_DEFAULT_VIDEO_MAX_FRAMES
-                )
+            default_fps = float(
+                media_config.get("fps_interval", media_config.get("fps", 2.0))
             )
-            server_max_frames = int(vit_config.mm_video_max_frames)
+            if requested_fps <= 0:
+                requested_fps = default_fps
+            elif use_checkpoint_processor_options:
+                requested_fps = min(requested_fps, default_fps)
+            request_max_frames = int(mm_input.mm_preprocess_config.max_frames)
+            frame_limit_key = (
+                "max_frames"
+                if use_checkpoint_processor_options
+                else "max_frame_count_dynamic"
+            )
+            processor_max_frames = int(
+                media_config.get(frame_limit_key, GLM53_DEFAULT_VIDEO_MAX_FRAMES)
+            )
+            server_max_frames = int(getattr(vit_config, "mm_video_max_frames", -1))
             max_frames = min(
                 value
                 for value in (
@@ -599,10 +637,9 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             raw_frames = video_reader.get_batch(indices).asnumpy()
             del video_reader
 
-            video_max_tokens = min(
-                int(media_config["max_image_tokens"]),
-                GLM53_DEFAULT_VIDEO_MAX_TOKENS,
-            )
+            video_max_tokens = int(media_config["max_image_tokens"])
+            if not use_checkpoint_processor_options:
+                video_max_tokens = min(video_max_tokens, GLM53_DEFAULT_VIDEO_MAX_TOKENS)
             # Request pixel bounds apply to each sampled video frame, as in
             # the DashScope/Qwen2.5-VL interface. The GLM resize function and
             # model token cap instead budget pixels across the whole video.
@@ -613,7 +650,7 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             max_pixels = min(max_pixels, video_max_tokens * token_pixels)
             if min_pixels > max_pixels:
                 raise ValueError(
-                    "GLM-5.3-Flash video min_pixels exceeds the 30000-token cap"
+                    "GLM video min_pixels exceeds the effective video token budget"
                 )
             frame_height, frame_width = raw_frames.shape[1:3]
             canvas = glm5_smart_resize(
@@ -627,7 +664,12 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             )
             upscale = len(indices) * frame_height * frame_width < min_pixels
             frames = [
-                _resize_and_pad(Image.fromarray(frame).convert("RGB"), canvas, upscale)
+                _resize_and_pad(
+                    Image.fromarray(frame).convert("RGB"),
+                    canvas,
+                    upscale,
+                    resize_mode=resize_mode,
+                )
                 for frame in raw_frames
             ]
             result = video_processor.preprocess(
@@ -661,6 +703,7 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             image,
             canvas,
             upscale=temporal_patch_size * image.height * image.width < min_pixels,
+            resize_mode=resize_mode,
         )
         result = processor(images=image, return_tensors="pt", do_resize=False)
         return result["pixel_values"], result["image_grid_thw"]
@@ -679,7 +722,7 @@ class Glm53FlashImageEmbedding(MultiModalEmbeddingInterface):
             )
 
             self._timestamp_tokenizer = TokenizerFactory.create(
-                self.ckpt_path, self.ckpt_path, "glm5_3_flash"
+                self.ckpt_path, self.ckpt_path, self.timestamp_tokenizer_model_type
             )
         return self._timestamp_tokenizer.encode(
             f"{float(seconds):.1f} seconds", add_special_tokens=False

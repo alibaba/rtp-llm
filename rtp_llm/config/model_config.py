@@ -17,7 +17,7 @@ from rtp_llm.config.quant_config import (
     W4a8Int4PerChannelQuantConfig,
     init_quant_config,
 )
-from rtp_llm.multimodal.multimodal_mixin_register import get_multimodal_mixin_cls
+from rtp_llm.multimodal.multimodal_mixin_register import get_model_multimodal_mixin_cls
 from rtp_llm.ops import DataType, HiddenStateCaptureDtype, KvCacheDataType
 from rtp_llm.ops import ModelConfig as CppModelConfig
 from rtp_llm.ops import TaskType, VitSeparation
@@ -448,9 +448,7 @@ class ModelConfig(CppModelConfig):
             and not getattr(self, "is_mtp", False)
             and self.vit_separation != VitSeparation.VIT_SEPARATION_REMOTE
         ):
-            non_expert_size += get_multimodal_mixin_cls(
-                self.model_type
-            ).eval_mm_model_size(
+            non_expert_size += get_model_multimodal_mixin_cls(self).eval_mm_model_size(
                 self.mm_related_params, self.extra_data_path, self.local_extra_data_path
             )
 
@@ -578,9 +576,7 @@ class ModelConfig(CppModelConfig):
             and not getattr(self, "is_mtp", False)
             and self.vit_separation != VitSeparation.VIT_SEPARATION_REMOTE
         ):
-            param_count += get_multimodal_mixin_cls(
-                self.model_type
-            ).eval_mm_model_param_count(
+            param_count += get_model_multimodal_mixin_cls(self).eval_mm_model_param_count(
                 self.mm_related_params, self.extra_data_path, self.local_extra_data_path
             )
         param_count += self._extra_weight_param_count

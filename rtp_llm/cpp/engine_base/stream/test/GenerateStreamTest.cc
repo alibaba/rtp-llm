@@ -1641,8 +1641,76 @@ TEST_F(GenerateStreamTest, speculativeCommitCrossesNextRoundLimitAndCapsProcesso
                           (BlockIndicesType{1, 2, 3, 4, 5, 6, 7, 8}));
         }
         EXPECT_TRUE(stream->hasEvent(StreamEvents::GenerateDone));
+        EXPECT_EQ(stream->finishReason(), GenerateFinishReason::LENGTH);
         EXPECT_TRUE(stream->needFinish());
     }
+}
+
+TEST_F(GenerateStreamTest, finishReasonPreservesLengthAndTokenStopPriority) {
+    auto builder                                     = GenerateStreamBuilder();
+    builder.model_config_.max_seq_len                = 16;
+    builder.model_config_.special_tokens.eos_token_id = 6;
+
+    for (const int32_t token : {6, 7}) {
+        for (const int max_new_tokens : {1, 5}) {
+            auto stream                             = builder.createContextStream({1, 2, 3});
+            stream->generateConfig()->max_new_tokens = max_new_tokens;
+            stream->generateConfig()->stop_words_list = {{7}};
+            stream->setReserveStep(0);
+            stream->update({torch::tensor({{token}}, torch::kInt32), 1}, false);
+
+            const auto expected = max_new_tokens == 1 ? GenerateFinishReason::LENGTH : GenerateFinishReason::STOP;
+            EXPECT_EQ(stream->finishReason(), expected);
+            auto output = stream->nextOutput(1000);
+            ASSERT_TRUE(output.ok()) << output.status().ToString();
+            ASSERT_EQ(output.value().generate_outputs.size(), 1);
+            EXPECT_EQ(output.value().generate_outputs[0].aux_info.finish_reason, expected);
+        }
+    }
+}
+
+TEST_F(GenerateStreamTest, stopInsideBatchedTokensPrecedesLaterReserveLimit) {
+    auto builder                      = GenerateStreamBuilder();
+    builder.model_config_.max_seq_len = 16;
+    auto stream                       = builder.createContextStream(std::vector<int>(6, 1));
+    stream->generateConfig()->max_new_tokens = 32;
+    stream->generateConfig()->stop_words_list = {{2}};
+    stream->setReserveStep(8);
+    ASSERT_EQ(stream->nextStepSeqLengthLimit(), 8u);
+
+    stream->update({torch::tensor({{2, 3, 4, 5}}, torch::kInt32), 4}, false);
+
+    EXPECT_EQ(stream->seqLength(), 7u);
+    EXPECT_EQ(stream->finishReason(), GenerateFinishReason::STOP);
+    auto output = stream->nextOutput(1000);
+    ASSERT_TRUE(output.ok()) << output.status().ToString();
+    EXPECT_EQ(output.value().generate_outputs[0].aux_info.finish_reason, GenerateFinishReason::STOP);
+}
+
+TEST_F(GenerateStreamTest, dynamicReservePublishesAnEmptyTerminalFrame) {
+    auto builder                      = GenerateStreamBuilder();
+    builder.model_config_.max_seq_len = 16;
+    auto stream                       = builder.createContextStream({1, 2, 3});
+    stream->generateConfig()->max_new_tokens = 8;
+    stream->generateConfig()->is_streaming   = true;
+
+    stream->update({torch::tensor({{4}}, torch::kInt32), 1}, false);
+    auto first = stream->nextOutput(1000);
+    ASSERT_TRUE(first.ok()) << first.status().ToString();
+    ASSERT_EQ(first.value().generate_outputs.size(), 1);
+    EXPECT_FALSE(first.value().generate_outputs[0].finished);
+
+    stream->setReserveStep(12);
+    ASSERT_EQ(stream->seqLength(), stream->nextStepSeqLengthLimit());
+    stream->update({torch::empty({1, 0}, torch::kInt32), 0}, false);
+
+    auto terminal = stream->nextOutput(1000);
+    ASSERT_TRUE(terminal.ok()) << terminal.status().ToString();
+    ASSERT_EQ(terminal.value().generate_outputs.size(), 1);
+    const auto& output = terminal.value().generate_outputs[0];
+    EXPECT_TRUE(output.finished);
+    EXPECT_EQ(output.output_ids.numel(), 0);
+    EXPECT_EQ(output.aux_info.finish_reason, GenerateFinishReason::LENGTH);
 }
 
 TEST_F(GenerateStreamTest, ppCommitClipsToRequestAndModelCaps) {

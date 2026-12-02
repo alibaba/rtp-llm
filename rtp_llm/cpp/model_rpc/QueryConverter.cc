@@ -346,6 +346,12 @@ std::shared_ptr<GenerateInput> QueryConverter::transQuery(const GenerateInputPB*
         MultimodalTokenLayout layout;
         for (const auto& span : input->multimodal_token_layout().spans()) {
             layout.spans.emplace_back(span.offset(), span.length());
+            if (span.has_position_grid()) {
+                const auto& grid = span.position_grid();
+                layout.position_grids.push_back(MultimodalPositionGrid{grid.height(), grid.width()});
+            } else {
+                layout.position_grids.push_back(std::nullopt);
+            }
         }
         generate_input->multimodal_token_layout = std::move(layout);
     }
@@ -481,6 +487,16 @@ void fillAuxMetadata(AuxInfoPB* aux_info, const AuxInfo& info, const std::string
         aux_info->add_speculative_accepted_tokens_per_pos(accepted_tokens);
     }
     aux_info->set_generation_prefill_cuda_graph_status(info.generation_prefill_cuda_graph_status);
+    switch (info.finish_reason) {
+        case GenerateFinishReason::LENGTH:
+            aux_info->set_finish_reason("length");
+            break;
+        case GenerateFinishReason::STOP:
+            aux_info->set_finish_reason("stop");
+            break;
+        case GenerateFinishReason::NONE:
+            break;
+    }
     aux_info->set_aux_string(aux_string);
     auto* mm_map = aux_info->mutable_multimodal_lengths();
     for (const auto& [key, value] : info.multimodal_lengths) {

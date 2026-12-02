@@ -77,6 +77,71 @@ def hash_response(keys, hashes):
 
 
 class MMCacheRoutingTest(unittest.TestCase):
+    def test_native_media_metadata_and_request_roundtrip(self):
+        from rtp_llm.server.mm_cache_metadata import (
+            metadata_from_proto,
+            metadata_to_proto,
+        )
+        from rtp_llm.utils.base_model_datatypes import MultimodalTokenExpansion
+
+        data = metadata(["video", "image"], [[-1, -2, -3, -4], [5, 6]])
+        data["entries"][0].update(
+            split_size=[2, 2],
+            routing_segments=[
+                {
+                    "grid_height": 1,
+                    "grid_width": 2,
+                    "prefix_ids": (90,),
+                    "suffix_ids": (91, timestamp),
+                }
+                for timestamp in (32, 33)
+            ],
+        )
+        data["entries"][1]["routing_segments"] = [
+            {"grid_height": 2, "grid_width": 1, "prefix_ids": (), "suffix_ids": ()}
+        ]
+        for entry in data["entries"]:
+            hashes = entry["feature_hashes"]
+            entry["feature_hashes"] = struct.pack(f"<{len(hashes)}i", *hashes)
+        wire_metadata = metadata_to_proto(data)
+        restored = metadata_from_proto(
+            MultimodalHashResponsePB.FromString(wire_metadata.SerializeToString())
+        )
+        spans, grids = [], []
+        ids, length = multimodal_routing_tokens(
+            [1, 92, 99, 93, 2, 90, 98, 91, 3],
+            [[90, 91], [92, 93]],
+            False,
+            ["video", "image"],
+            restored,
+            100,
+            compact=True,
+            expanded_spans=spans,
+            expanded_position_grids=grids,
+        )
+        self.assertEqual(
+            list(ids),
+            [1, 92, 90, -1, -2, 91, 32, 90, -3, -4, 91, 33, 93, 2, 90, 5, 6, 91, 3],
+        )
+        self.assertEqual(length, 19)
+        self.assertEqual(spans, [(3, 2), (8, 2), (15, 2)])
+        self.assertEqual(grids, [(1, 2), (1, 2), (2, 1)])
+        request = GenerateInput(
+            1, torch.tensor([1]), [], GenerateConfig(max_new_tokens=4)
+        )
+        request.mm_token_expansion = MultimodalTokenExpansion(ids, spans, grids)
+        message = GenerateInputPB.FromString(trans_input(request).SerializeToString())
+        for span, (offset, size), (height, width) in zip(
+            message.multimodal_token_layout.spans, spans, grids
+        ):
+            self.assertEqual((span.offset, span.length), (offset, size))
+            self.assertEqual(
+                (span.position_grid.height, span.position_grid.width), (height, width)
+            )
+        wire_metadata.entries[0].routing_segments[0].position_grid.height = 2
+        with self.assertRaisesRegex(ValueError, "routing grid"):
+            metadata_from_proto(wire_metadata)
+
     def test_affinity_keys_preserve_legacy_wire_encoding(self):
         # Fields 16 (media_keys="image") and 18 (vit_route_only=true).
         legacy_wire = b"\x82\x01\x05image\x90\x01\x01"
@@ -359,7 +424,9 @@ class MMCacheRoutingIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.request.generate_config.role_addrs = [self.vit, self.prefill, decode]
         self.request.enqueued_by_master = True
         self.visitor.master_client.get_vit_cache_metadata.return_value = None
-        with self.assertRaisesRegex(FtRuntimeException, "routing hashes are unavailable"):
+        with self.assertRaisesRegex(
+            FtRuntimeException, "routing hashes are unavailable"
+        ):
             await self.visitor._expand_pd_multimodal_tokens(self.request)
         self.assertIsNone(self.request.mm_token_expansion)
 

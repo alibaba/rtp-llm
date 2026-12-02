@@ -89,33 +89,59 @@ ErrorInfo preprocessForPD(std::shared_ptr<GenerateInput>& input,
                           bool                            is_mtp_eagle,
                           RoleType                        role,
                           grpc::ServerContext*            server_context,
-                          const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& span) {
+                          const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& span,
+                          bool require_position_grids) {
     input->generate_config->pd_separation        = true;
     input->generate_config->force_disable_sp_run = !is_mtp_eagle;
     if (role == RoleType::DECODE) {
         // Remote ViT uses the frontend layout. With LOCAL ViT, both engines
         // expand the original request independently before using its KV keys.
         if (input->multimodal_token_layout) {
-            const auto& ids   = input->input_ids;
-            const auto& spans = input->multimodal_token_layout->spans;
+            const auto& ids    = input->input_ids;
+            const auto& spans  = input->multimodal_token_layout->spans;
+            const auto& grids  = input->multimodal_token_layout->position_grids;
+            const bool has_grids =
+                std::any_of(grids.begin(), grids.end(), [](const auto& grid) { return grid.has_value(); });
+            if ((has_grids && grids.size() != spans.size()) || (require_position_grids && !has_grids)) {
+                return {ErrorCode::MM_WRONG_FORMAT_ERROR, "missing frontend multimodal position grids"};
+            }
             if (!ids.defined() || !ids.device().is_cpu() || ids.scalar_type() != torch::kInt32 || ids.dim() != 1
                 || !ids.is_contiguous() || spans.empty()) {
                 return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid frontend multimodal token layout"};
             }
             int64_t previous_end = 0;
-            for (const auto& [offset, length] : spans) {
+            for (size_t i = 0; i < spans.size(); ++i) {
+                const auto& [offset, length] = spans[i];
                 const int64_t end = int64_t(offset) + length;
                 if (offset < previous_end || length <= 0 || end > ids.numel()) {
                     return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid frontend multimodal span"};
                 }
+                if (has_grids && (!grids[i] || !grids[i]->matchesLength(length))) {
+                    return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid frontend multimodal position grid"};
+                }
                 previous_end = end;
             }
+            std::vector<torch::Tensor> positions;
             auto mask = torch::ones_like(ids);
             auto locs = torch::empty({static_cast<int64_t>(spans.size())}, torch::kInt32);
             for (size_t i = 0; i < spans.size(); ++i) {
                 const auto& [offset, length] = spans[i];
                 mask.narrow(0, offset, length).zero_();
                 locs.data_ptr<int32_t>()[i] = offset;
+                if (has_grids) {
+                    const auto width = grids[i]->width;
+                    auto grid = torch::empty({length, 3}, torch::kInt32);
+                    auto* coordinates = grid.data_ptr<int32_t>();
+                    for (int64_t row = 0; row < length; ++row) {
+                        coordinates[3 * row]     = 0;
+                        coordinates[3 * row + 1] = row / width;
+                        coordinates[3 * row + 2] = row % width;
+                    }
+                    positions.emplace_back(std::move(grid));
+                }
+            }
+            if (has_grids) {
+                input->mm_position_ids = std::move(positions);
             }
             input->text_tokens_mask = std::move(mask);
             input->mm_locs          = std::move(locs);

@@ -1,13 +1,29 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 
 import torch
+from safetensors.torch import save_file
 
+from rtp_llm.config.kv_cache_config import KVCacheConfig
+from rtp_llm.model_factory_register import ModelDict
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
+from rtp_llm.model_loader.tensor_source import DatabaseTensorSource
+from rtp_llm.model_loader.weight_module import AtomicWeight
 from rtp_llm.models.deepseek_v2 import DeepSeekV2Weight
-from rtp_llm.models.glm5 import Glm5Weight
-from rtp_llm.utils.model_weight import W, sp_id
+from rtp_llm.models.glm5 import (
+    Glm5,
+    Glm5Mtp,
+    Glm5MtpWeight,
+    Glm5Weight,
+)
+from rtp_llm.ops import HWKernelConfig, ParallelismConfig
+from rtp_llm.utils.database import CkptDatabase
+from rtp_llm.utils.glm5_layer_repeat import configure_glm5_layer_repeat
+from rtp_llm.utils.model_weight import CkptWeightInfo, W, sp_id
 
 
 class Glm5DampGateWeightTest(TestCase):
@@ -68,6 +84,334 @@ class Glm5DampGateWeightTest(TestCase):
     def test_normal_glm5_and_mtp_do_not_load_loop_gates(self):
         self.assertEqual(self.descriptors(loop_range=None), {})
         self.assertEqual(self.descriptors(is_mtp=True), {})
+
+
+def _loop_text():
+    return {
+        "dtype": "bfloat16",
+        "hidden_size": 6144,
+        "intermediate_size": 12288,
+        "moe_intermediate_size": 2048,
+        "num_hidden_layers": 78,
+        "max_position_embeddings": 1048576,
+        "num_attention_heads": 64,
+        "n_shared_experts": 1,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "routed_scaling_factor": 2.5,
+        "vocab_size": 154880,
+        "q_lora_rank": 2048,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 256,
+        "index_topk_freq": 4,
+        "num_nextn_predict_layers": 1,
+        "mlp_layer_types": ["dense"] * 3 + ["sparse"] * 75,
+        "rope_scaling": {"rope_type": "default", "mrope_section": [8, 12, 12]},
+    }
+
+
+class GlmLoopCheckpointTest(TestCase):
+    def _config(self, cls, *, wrapper=None, **overrides):
+        root = {
+            "architectures": ["GlmLoopForConditionalGeneration"],
+            "model_type": "glm_loop",
+            "num_hidden_layers": 106,
+            "text_config": {**_loop_text(), **overrides},
+            **(wrapper or {}),
+        }
+        with TemporaryDirectory() as path:
+            (Path(path) / "config.json").write_text(json.dumps(root))
+            return cls._create_config(path)
+
+    def test_wrapper_reads_physical_text_config_and_preserves_draft_offset(self):
+        self.assertEqual(
+            ModelDict.get_ft_model_type_by_config(
+                {"architectures": ["GlmLoopForConditionalGeneration"]}
+            ),
+            "glm_5",
+        )
+        self.assertEqual(
+            ModelDict.get_ft_model_type_by_config(
+                {"architectures": ["GlmLoopForConditionalGenerationNextN"]}
+            ),
+            "glm_5_mtp",
+        )
+        config = self._config(Glm5)
+        self.assertEqual(config.num_layers, 78)
+        self.assertTrue(config._glm_loop_checkpoint)
+        self.assertEqual(config.attn_config.rope_config.index_factor, 3)
+        self.assertEqual(config.mm_model_config.mm_position_ids_style, 2)
+        self.assertEqual(config.max_seq_len, 1048576)
+        self.assertEqual(config.config_dtype, "bfloat16")
+        self.assertEqual(config.expert_num, 256)
+        self.assertTrue(config.has_moe_norm)
+        self.assertEqual(config.scoring_func, 1)
+        self.assertFalse(config.attn_config.rope_config.is_neox_style)
+        self.assertFalse(config.attn_config.rope_config.indexer_is_neox_style)
+        self.assertEqual(config.attn_config.rope_config.base, 1_000_000)
+        config.model_type = "glm_5"
+        configure_glm5_layer_repeat(config)
+        self.assertEqual(config.num_layers, 106)
+        self.assertEqual(config._glm5_layer_source_ids[54:82], tuple(range(26, 54)))
+        self.assertEqual(config.indexer_types[26], "shared")
+        self.assertEqual(config.indexer_types[82], "shared")
+        self.assertEqual(config._glm5_loop_topk_snapshots, 8)
+        draft = self._config(Glm5Mtp)
+        self.assertEqual(draft.attn_config.rope_config.index_factor, 3)
+        self.assertEqual(draft.mm_model_config.mm_position_ids_style, 2)
+        self.assertEqual(draft.num_layers, 1)
+        self.assertEqual(draft.mtp_layer_offset, 78)
+        self.assertTrue(draft.is_mtp)
+        self.assertFalse(draft._glm_loop_index_share_for_mtp_iteration)
+        self.assertTrue(
+            self._config(
+                Glm5Mtp, index_share_for_mtp_iteration=True
+            )._glm_loop_index_share_for_mtp_iteration
+        )
+
+    def test_nested_aliases_take_priority_over_wrapper_declarations(self):
+        config = self._config(
+            Glm5,
+            wrapper={
+                "torch_dtype": "float16",
+                "num_experts": 64,
+                "rope_parameters": {"rope_type": "yarn", "rope_theta": 5000},
+            },
+            num_experts=None,
+            n_routed_experts=256,
+            rope_scaling={
+                "rope_type": "default",
+                "rope_theta": 10000,
+                "mrope_section": [8, 12, 12],
+            },
+        )
+        self.assertEqual(config.config_dtype, "bfloat16")
+        self.assertEqual(config.expert_num, 256)
+        self.assertEqual(config.attn_config.rope_config.base, 10000)
+
+    def test_conflicting_nested_and_wrapper_quantization_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "quantization declarations disagree"):
+            self._config(
+                Glm5,
+                wrapper={"quantization_config": {"quant_method": "awq"}},
+                quantization_config={
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128],
+                },
+            )
+
+    def test_rejects_out_of_contract_loop_layouts(self):
+        for overrides, expected in (
+            ({"loop_cycles": 3}, "loop_cycles=2"),
+            ({"num_hidden_layers": 106}, "num_hidden_layers=78"),
+            (
+                {
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [1, 32],
+                    }
+                },
+                "MXFP8",
+            ),
+            ({"mlp_layer_types": ["sparse", "dense"] * 39}, "dense prefix"),
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(ValueError, expected):
+                    self._config(Glm5, **overrides)
+        with self.assertRaisesRegex(ValueError, "one physical NextN layer"):
+            self._config(Glm5Mtp, num_nextn_predict_layers=2)
+
+    def test_uses_native_gate_and_text_checkpoint_tensor_names(self):
+        loader = Glm5Weight.__new__(Glm5Weight)
+        loader.model_config = self._config(Glm5)
+        loader._hidden_size = 4
+        loader._num_layers = 78
+        meta = {"model.language_model.layers.0.self_attn.q_a_proj.weight"}
+        for cycle in range(2):
+            for part in ("weight", "bias"):
+                meta.add(f"loop_region_gate_1_{cycle}.{part}")
+        loader._process_meta([], meta)
+        self.assertTrue(loader.q_use_lora)
+        base = ModelWeightInfo(
+            weights=[
+                AtomicWeight(W.embedding, [CkptWeightInfo("model.embed_tokens.weight")])
+            ],
+            layer_weights=[
+                [
+                    AtomicWeight(
+                        W.pre_ln_gamma,
+                        [CkptWeightInfo("model.layers.{i}.input_layernorm.weight")],
+                    )
+                ]
+            ],
+        )
+        with patch.object(DeepSeekV2Weight, "_get_weight_info", return_value=base):
+            loaded = loader._get_weight_info()
+        g = {w.name: [t.name for t in w.weights] for w in loaded.weights}
+        self.assertEqual(g[W.embedding], ["model.language_model.embed_tokens.weight"])
+        self.assertEqual(
+            g[W.glm5_loop_gate_weight],
+            [f"loop_region_gate_1_{i}.weight" for i in range(2)],
+        )
+        self.assertEqual(
+            g[W.glm5_loop_gate_bias], [f"loop_region_gate_1_{i}.bias" for i in range(2)]
+        )
+        self.assertEqual(
+            loaded.layer_weights[0][0].weights[0].tensor_name(7),
+            "model.language_model.layers.7.input_layernorm.weight",
+        )
+        with self.assertRaisesRegex(ValueError, "both damp gates"):
+            loader._process_meta([], meta - {"loop_region_gate_1_1.bias"})
+
+    def test_mixed_namespaces_keep_flat_gate_and_embedding_keys(self):
+        loader = Glm5Weight.__new__(Glm5Weight)
+        loader.model_config = self._config(Glm5)
+        loader._hidden_size = 4
+        loader._num_layers = 78
+        meta = {
+            "model.language_model.layers.0.self_attn.q_a_proj.weight",
+            "model.embed_tokens.weight",
+            "model.language_model.norm.weight",
+            "model.language_model.layers.0.input_layernorm.weight",
+        }
+        meta.update(
+            f"model.loop_damp_gates.{i}.{part}"
+            for i in range(2)
+            for part in ("weight", "bias")
+        )
+        loader._process_meta([], meta)
+        base = ModelWeightInfo(
+            weights=[
+                AtomicWeight(
+                    W.embedding, [CkptWeightInfo("model.embed_tokens.weight")]
+                ),
+                AtomicWeight(W.final_ln_gamma, [CkptWeightInfo("model.norm.weight")]),
+            ],
+            layer_weights=[
+                [
+                    AtomicWeight(
+                        W.pre_ln_gamma,
+                        [CkptWeightInfo("model.layers.{i}.input_layernorm.weight")],
+                    )
+                ]
+            ],
+        )
+        with patch.object(DeepSeekV2Weight, "_get_weight_info", return_value=base):
+            info = loader._get_weight_info()
+        mapping = {w.name: [t.name for t in w.weights] for w in info.weights}
+        self.assertEqual(mapping[W.embedding], ["model.embed_tokens.weight"])
+        self.assertEqual(
+            mapping[W.final_ln_gamma], ["model.language_model.norm.weight"]
+        )
+        self.assertEqual(
+            mapping[W.glm5_loop_gate_bias],
+            [f"model.loop_damp_gates.{i}.bias" for i in range(2)],
+        )
+        self.assertEqual(
+            info.layer_weights[0][0].weights[0].tensor_name(0),
+            "model.language_model.layers.0.input_layernorm.weight",
+        )
+
+    def test_real_moe_descriptors_preserve_expert_id_placeholders(self):
+        config = self._config(Glm5)
+        config.model_type = "glm_5"
+        configure_glm5_layer_repeat(config)
+        parallelism = ParallelismConfig()
+        parallelism.local_world_size = 1
+        parallelism.world_size = 1
+        loader = Glm5Weight(config, parallelism, HWKernelConfig(), KVCacheConfig())
+        keys = {"model.language_model.layers.0.self_attn.q_a_proj.weight"}
+        keys.update(
+            f"loop_region_gate_1_{i}.{kind}"
+            for i in range(2)
+            for kind in ("weight", "bias")
+        )
+        loader._process_meta([], keys)
+        info = loader._get_weight_info()
+        self.assertEqual(len(info.layer_weights), 78)
+        names = {
+            desc.name
+            for weight in info.layer_weights[3]
+            for component in weight.get_components()
+            for desc in getattr(component, "weights", ())
+        }
+        self.assertIn(
+            "model.language_model.layers.{i}.mlp.experts.{expert_id}.down_proj.weight",
+            names,
+        )
+
+    def test_reads_weight_and_bias_from_an_actual_mock_safetensors_shard(self):
+        loader = Glm5Weight.__new__(Glm5Weight)
+        loader.model_config = self._config(Glm5)
+        loader._hidden_size = 4
+        loader._num_layers = 78
+        payload = {
+            "model.language_model.layers.0.self_attn.q_a_proj.weight": torch.ones(4, 4)
+        }
+        for cycle in range(2):
+            payload[f"loop_region_gate_1_{cycle}.weight"] = torch.full(
+                (1, 4), cycle + 1.0, dtype=torch.bfloat16
+            )
+            payload[f"loop_region_gate_1_{cycle}.bias"] = torch.full(
+                (1,), -cycle - 0.25, dtype=torch.bfloat16
+            )
+        with TemporaryDirectory() as path:
+            save_file(payload, str(Path(path) / "model.safetensors"))
+            database = CkptDatabase(path)
+            loader.process_meta_from_ckpt(database.pretrain_file_list)
+            base = ModelWeightInfo(weights=[], layer_weights=[])
+            with patch.object(DeepSeekV2Weight, "_get_weight_info", return_value=base):
+                descriptors = loader._get_weight_info().weights
+            source = DatabaseTensorSource(database)
+            params = {}
+            for descriptor in descriptors:
+                params.update(
+                    descriptor._load_raw_tensor(
+                        source,
+                        None,
+                        "cpu",
+                        SimpleNamespace(compute_dtype=torch.bfloat16),
+                    )
+                )
+
+        self.assertEqual(set(params), {W.glm5_loop_gate_weight, W.glm5_loop_gate_bias})
+        for name, kind in (
+            (W.glm5_loop_gate_weight, "weight"),
+            (W.glm5_loop_gate_bias, "bias"),
+        ):
+            torch.testing.assert_close(
+                params[name],
+                torch.stack(
+                    [payload[f"loop_region_gate_1_{i}.{kind}"] for i in range(2)]
+                ),
+                rtol=0,
+                atol=0,
+            )
+
+    def test_draft_reads_layer_78_from_the_same_nested_export(self):
+        loader = Glm5MtpWeight.__new__(Glm5MtpWeight)
+        loader.model_config = self._config(Glm5Mtp)
+        loader._num_layers = 1
+        loader._hidden_size = 4
+        layer = AtomicWeight(
+            W.pre_ln_gamma, [CkptWeightInfo("model.layers.{i}.input_layernorm.weight")]
+        )
+        with patch.object(
+            Glm5MtpWeight, "_get_hf_layer_weight_info", return_value=[layer]
+        ):
+            info = loader._get_weight_info()
+        self.assertEqual(
+            info.layer_weights[0][0].weights[0].tensor_name(0),
+            "model.language_model.layers.78.input_layernorm.weight",
+        )
+        mapping = {w.name: [t.name for t in w.weights] for w in info.weights}
+        self.assertEqual(mapping[W.lm_head], ["lm_head.weight"])
+        self.assertEqual(
+            mapping[W.multi_tokens_predict_enorm],
+            ["model.language_model.layers.78.enorm.weight"],
+        )
 
 
 if __name__ == "__main__":

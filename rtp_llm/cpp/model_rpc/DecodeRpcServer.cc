@@ -734,7 +734,14 @@ grpc::Status DecodeRpcServer::preparePDRequest(const GenerateInputPB&          r
     // Preserve the configured duration on the wire; D keeps its own deadline.
     input->generate_config->timeout_ms = request.generate_config().timeout_ms();
     auto status = preprocessForPD(
-        input, mm_processor_.get(), engine_->isMTPEagle(), RoleType::DECODE, server_context, {});
+        input,
+        mm_processor_.get(),
+        engine_->isMTPEagle(),
+        RoleType::DECODE,
+        server_context,
+        {},
+        maga_init_params_.model_config_.model_type == "glm_5"
+            && maga_init_params_.model_config_.mm_model_config.mm_position_ids_style == PositionIdsStyle::MROPE);
     if (!status.ok())
         return serializeErrorMsg(std::to_string(request.request_id()), status);
     prefill_request.CopyFrom(request);

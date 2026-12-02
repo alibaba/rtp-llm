@@ -1439,6 +1439,32 @@ class ModelRpcClientTest(TestCase):
         self.assertEqual(actual.speculative_draft_rounds, 7)
         self.assertEqual(actual.speculative_accepted_tokens_per_pos, [6, 4, 2])
 
+    def test_terminal_finish_reason_round_trips_including_empty_output(self):
+        input_py = GenerateInput(
+            request_id=1,
+            token_ids=torch.tensor([1, 2, 3]),
+            mm_inputs=[],
+            generate_config=GenerateConfig(aux_info=True),
+        )
+        for wire_reason, finished, expected in (
+            ("length", True, "length"),
+            ("stop", True, "stop"),
+            ("", True, None),
+            ("length", False, None),
+        ):
+            with self.subTest(wire_reason=wire_reason, finished=finished):
+                response = GenerateOutputsPB()
+                flat = response.flatten_output
+                flat.finished.append(finished)
+                flat.output_ids.data_type = TensorPB.INT32
+                flat.output_ids.shape.extend([1, 1, 0])
+                flat.aux_info.add(input_len=3, finish_reason=wire_reason)
+
+                wire = GenerateOutputsPB.FromString(response.SerializeToString())
+                (output,) = trans_output(input_py, wire, StreamState()).generate_outputs
+                self.assertEqual(output.output_ids.numel(), 0)
+                self.assertEqual(output.finish_reason, expected)
+
     def test_trans_output_generation_prefill_cuda_graph_status_compatibility(self):
         input_py = GenerateInput(
             token_ids=torch.tensor([1, 2], dtype=torch.int32),

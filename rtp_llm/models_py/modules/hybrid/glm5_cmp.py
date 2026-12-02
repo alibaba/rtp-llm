@@ -507,6 +507,14 @@ class Glm5Cmp:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         attention = self.self_attn
         params = implementation.fmha_params
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm_mrope import (
+            resolve_rotary_inputs,
+        )
+
+        rotary_cache, rotary_positions = resolve_rotary_inputs(
+            getattr(implementation, "glm_mrope", None) or params.positions_d,
+            implementation._cos_sin_cache,
+        )
         canonical = getattr(
             getattr(implementation, "kv_cache_write_op", None),
             "power_of_two_scales",
@@ -528,8 +536,8 @@ class Glm5Cmp:
             projected,
             attention.q_a_layernorm.weight.data,
             attention.kv_a_layernorm.weight.data,
-            implementation._cos_sin_cache,
-            params.positions_d,
+            rotary_cache,
+            rotary_positions,
             cached if canonical else write_slots,
             out=(*q_outputs, mla_cache) if q_outputs is not None else None,
             q_epsilon=float(attention.q_a_layernorm.variance_epsilon),
@@ -547,8 +555,8 @@ class Glm5Cmp:
             write_glm5_cmp_kv_pow2(
                 projected,
                 attention.kv_a_layernorm.weight.data,
-                implementation._cos_sin_cache,
-                params.positions_d,
+                rotary_cache,
+                rotary_positions,
                 write_slots,
                 mla_cache,
                 kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
@@ -573,6 +581,14 @@ class Glm5Cmp:
         ops = self.ops
         rows = int(hidden_states.size(0))
         params = implementation.fmha_params
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm_mrope import (
+            resolve_rotary_inputs,
+        )
+
+        rotary_cache, rotary_positions = resolve_rotary_inputs(
+            getattr(implementation, "glm_mrope", None) or params.positions_d,
+            implementation._cos_sin_cache,
+        )
         attention = self.self_attn
         qkv_weight, qkv_scale = self._qkv_projection
         q_b_weight, q_b_scale = self._q_b_proj
@@ -626,8 +642,8 @@ class Glm5Cmp:
                 q_scale,
                 q_b_weight,
                 q_b_scale,
-                implementation._cos_sin_cache,
-                params.positions_d,
+                rotary_cache,
+                rotary_positions,
             )
             # Apply the per-head absorbed Q-NoPE x W_KC BMM and fill the NoPE
             # prefix, completing the [absorbed NoPE | RoPE] SparseMLA query.
@@ -761,8 +777,8 @@ class Glm5Cmp:
                 q_scale,
                 q_b_weight,
                 q_b_scale,
-                implementation._cos_sin_cache,
-                params.positions_d,
+                rotary_cache,
+                rotary_positions,
                 out=(q_nope, q_for_sparse_mla),
             )
             # Apply Q-NoPE x W_KC per head and fill the query prefix, producing
@@ -790,8 +806,8 @@ class Glm5Cmp:
                 # Q scale into the early gate result: head_weight=gate_raw*q_scale/64.
                 indexer_q_fp8, head_weights = ops.indexer_q_rope_quant(
                     indexer_q,
-                    implementation._cos_sin_cache,
-                    params.positions_d,
+                    rotary_cache,
+                    rotary_positions,
                     gate_output,
                     out=(indexer_q_fp8, head_weights),
                     notify_event=events.indexer_q_to_score,
@@ -804,7 +820,9 @@ class Glm5Cmp:
                 if bf16_indexer_key:
                     normalized_k = indexer._project_normalized_index_k(norm_out)
                     key = indexer.indexer_op.apply_rope_and_rotate_k(
-                        normalized_k, params.positions_d
+                        normalized_k,
+                        getattr(implementation, "glm_mrope", None)
+                        or params.positions_d,
                     )
                     indexer.indexer_op.quant_k_only(
                         key, indexer_kv_cache, indexer_params.slot_mapping
@@ -818,8 +836,8 @@ class Glm5Cmp:
                         indexer_k_scale,
                         indexer.k_norm.weight.data,
                         indexer.k_norm.beta.data,
-                        implementation._cos_sin_cache,
-                        params.positions_d,
+                        rotary_cache,
+                        rotary_positions,
                         indexer_params.slot_mapping,
                         indexer_cache,
                         epsilon=float(indexer.k_norm.variance_epsilon),

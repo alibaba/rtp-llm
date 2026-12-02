@@ -90,6 +90,9 @@ def ensure_all_renderers_registered() -> None:
 
 def _register_builtin_lazy_renderers() -> None:
     register_lazy_renderer(
+        ["glm5_4_loop_vit"], "rtp_llm.openai.renderers.glm54_native_renderer"
+    )
+    register_lazy_renderer(
         ["deepseek_v41", "deepseek_v41_dspark"],
         "rtp_llm.openai.renderers.deepseekv41_renderer",
     )
@@ -103,7 +106,8 @@ def _register_builtin_lazy_renderers() -> None:
         ["glm5_4_mock_vit"], "rtp_llm.openai.renderers.glm54_mock_vit_renderer"
     )
     register_lazy_renderer(
-        ["glm47_moe", "glm4_moe_lite"], "rtp_llm.openai.renderers.chatglm47_renderer"
+        ["glm47_moe", "glm4_moe_lite", "glm5_4_loop_text"],
+        "rtp_llm.openai.renderers.chatglm47_renderer",
     )
     register_lazy_renderer(
         ["deepseek_vl_v2"], "rtp_llm.openai.renderers.deepseek_vl2_renderer"

@@ -28,7 +28,9 @@ from rtp_llm.multimodal.mm_embedding_cache import (
     MMEmbeddingAsyncCache,
     MMEmbeddingCache,
     MMEmbeddingCacheEntry,
+    GLM54_VISION_LAYOUT_MAGIC,
     MMHashKeyCache,
+    MMRoutingSegment,
     _current_cuda_streams,
 )
 from rtp_llm.multimodal.mm_profiler import MMProfiler
@@ -144,9 +146,62 @@ def _feature_hashes_from_result(result: Any) -> List[torch.Tensor]:
     return _add_semantic_hash_identity(result, embeddings, hashes)
 
 
+def _native_vision_segments(result, *, single_media=False):
+    extra = maybe_tensor_to_list(result[2], ndim_threshold=1) if len(result) > 2 else []
+    if not extra or not any(
+        isinstance(tensor, torch.Tensor)
+        and tensor.device.type == "cpu"
+        and tensor.dtype == torch.int32
+        and tensor.ndim == 1
+        and tensor.numel() >= 4
+        and int(tensor[0]) == GLM54_VISION_LAYOUT_MAGIC
+        for tensor in extra
+    ):
+        return ()
+    positions = maybe_tensor_to_list(result[1], ndim_threshold=2)
+    embeddings = maybe_tensor_to_list(result[0], ndim_threshold=2)
+    if len(extra) != len(positions) or len(extra) != len(embeddings):
+        raise ValueError("GLM Loop media sidecars do not match the ViT result")
+    segments = []
+    for index, (layout, position, embedding) in enumerate(
+        zip(extra, positions, embeddings)
+    ):
+        if (
+            layout.device.type != "cpu"
+            or layout.dtype != torch.int32
+            or layout.ndim != 1
+            or layout.numel() < 4
+            or position.device.type != "cpu"
+            or position.dtype != torch.int32
+            or position.shape != (embedding.shape[0], 3)
+            or position.shape[0] == 0
+        ):
+            raise ValueError("Invalid GLM Loop media layout or positions")
+        magic, group_start, prefix_len, suffix_len, *text = layout.tolist()
+        if (
+            magic != GLM54_VISION_LAYOUT_MAGIC
+            or group_start not in (0, 1)
+            or (index == 0 and not group_start)
+            or (single_media and index != 0 and group_start)
+            or min(prefix_len, suffix_len) < 0
+            or prefix_len + suffix_len != len(text)
+            or any(token < 0 for token in text)
+        ):
+            raise ValueError("Invalid GLM Loop media layout")
+        height, width = (axis + 1 for axis in position[-1, 1:].tolist())
+        if min(height, width) <= 0 or height * width != embedding.shape[0]:
+            raise ValueError("Invalid GLM Loop media grid")
+        segments.append(
+            MMRoutingSegment(
+                height, width, tuple(text[:prefix_len]), tuple(text[prefix_len:])
+            )
+        )
+    return tuple(segments)
+
+
 def _add_semantic_hash_identity(result, embeddings, hashes) -> List[torch.Tensor]:
     extra = maybe_tensor_to_list(result[2], ndim_threshold=1) if len(result) > 2 else []
-    if (
+    if _native_vision_segments(result) or (
         extra
         and len(extra) == len(embeddings)
         and all(
@@ -776,12 +831,14 @@ class MMEmbeddingRes:
         position_ids: Optional[List[torch.Tensor]] = None,
         extra_input: Optional[List[torch.Tensor]] = None,
         feature_hashes: Optional[List[torch.Tensor]] = None,
+        routing_segments: Tuple[MMRoutingSegment, ...] = (),
     ):
         self.embeddings = embeddings
         self.position_ids = position_ids if position_ids is not None else []
         # Model-specific extra input, one opaque flat 1-D tensor per image (e.g. deepstack).
         self.extra_input = extra_input if extra_input is not None else []
         self.feature_hashes = feature_hashes
+        self.routing_segments = routing_segments
 
     def __str__(self) -> str:
         return f"MMEmbeddingRes(length={len(self.embeddings)}, embeddings_shape={[e.shape for e in self.embeddings]}, position_ids_shape={[p.shape for p in self.position_ids] if self.position_ids is not None else []}, extra_input_shape={[d.shape for d in self.extra_input] if self.extra_input is not None else []})"
@@ -924,16 +981,17 @@ class MMWorkItem:
             self.cache_key,
             self.cache_entry,
             result,
-            before_publish=self._publish_cache_hashes,
+            before_publish=lambda: self._publish_cache_hashes(result),
         )
 
-    def _publish_cache_hashes(self) -> None:
+    def _publish_cache_hashes(self, result: Any) -> None:
         if self.feature_hashes is not None and self.hash_key_cache is not None:
             self.hash_key_cache.put_for_entry(
                 self.cache_key,
                 self.feature_hashes,
                 self.cache_entry,
                 self.embedding_cache,
+                routing_segments=_native_vision_segments(result, single_media=True),
             )
 
     def fail_cache(self, error: Exception) -> None:
@@ -1999,7 +2057,7 @@ class MMProcessEngine:
                     and wi.cache_entry is not None
                     and wi.cache_entry.is_done
                 ):
-                    wi._publish_cache_hashes()
+                    wi._publish_cache_hashes(result)
             emb_res.extend(maybe_tensor_to_list(result[0], ndim_threshold=2))
             pos_res.extend(maybe_tensor_to_list(result[1], ndim_threshold=2))
             if len(result) > 2:
@@ -2091,7 +2149,9 @@ class MMProcessEngine:
                         "ViT embedding has no completed GreenNet inspection",
                     )
                 self._raise_if_async_request_cancelled(request_id, cancellation_event)
-                feature_hashes = self._hash_key_cache.get(cache_key, entry.generation)
+                feature_hashes, routing_segments = (
+                    self._hash_key_cache.get_with_routing(cache_key, entry.generation)
+                )
                 raw_result = None
                 if not hashes_only or feature_hashes is None:
                     raw_result = entry.wait(
@@ -2104,6 +2164,9 @@ class MMProcessEngine:
                     )
                 if feature_hashes is None:
                     feature_hashes = _feature_hashes_from_result(raw_result)
+                    routing_segments = _native_vision_segments(
+                        raw_result, single_media=True
+                    )
                     # Hashing waits for primary embeddings. Also finish any
                     # opaque outputs produced on other devices before export.
                     hashed_devices = {
@@ -2126,9 +2189,16 @@ class MMProcessEngine:
                         entry,
                         self._embedding_cache,
                         allow_uncached=True,
+                        routing_segments=routing_segments,
                     )
                 if hashes_only:
-                    results.append(MMEmbeddingRes([], feature_hashes=feature_hashes))
+                    results.append(
+                        MMEmbeddingRes(
+                            [],
+                            feature_hashes=feature_hashes,
+                            routing_segments=routing_segments,
+                        )
+                    )
                 else:
                     results.append(
                         self._work_item_result_to_response(raw_result, feature_hashes)

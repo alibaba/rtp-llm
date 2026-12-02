@@ -1,3 +1,7 @@
+from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm_mrope import (
+    resolve_rotary_inputs,
+)
+
 """CUDA-specific indexer operations for DeepSeek-V3.2 DSA mechanism."""
 
 from typing import Any, Dict, Optional, Tuple
@@ -389,7 +393,8 @@ class IndexerOp(nn.Module):
         row_ends: torch.Tensor,
         output: torch.Tensor,
         max_seq_len: int,
-        *, canonicalize: bool = True,
+        *,
+        canonicalize: bool = True,
     ) -> None:
         # A stable selected set and order both matter for sparse attention.
         rtp_llm_ops.topk_v3_tie_break(
@@ -412,7 +417,9 @@ class IndexerOp(nn.Module):
         max_seq_len: int,
     ) -> None:
         if self._prefill_topk_backend == "topk_v3_tie_break":
-            self._run_stable_topk(logits, row_starts, row_ends, output, max_seq_len, canonicalize=False)
+            self._run_stable_topk(
+                logits, row_starts, row_ends, output, max_seq_len, canonicalize=False
+            )
             return
         rtp_llm_ops.dsv4_top_k_per_row_prefill(
             logits,
@@ -456,6 +463,7 @@ class IndexerOp(nn.Module):
         Returns:
             Tuple of (rotated_query, rotated_key)
         """
+        rotary_cache, positions = resolve_rotary_inputs(positions, self.cos_sin_cache)
         # Fast path: fused Triton kernel + cuBLAS GEMM (2 launches instead of 4)
         # Empirical: 2.35x at T=4096, up to 4.2x at T=16384 on DSV3.2 (eager mode).
         fused = (
@@ -463,7 +471,7 @@ class IndexerOp(nn.Module):
                 q,
                 k,
                 positions,
-                self.cos_sin_cache,
+                rotary_cache,
                 self.rope_head_dim,
                 self.is_neox_style,
             )
@@ -479,13 +487,13 @@ class IndexerOp(nn.Module):
         k_pe = k[:, : self.index_head_dim - self.rope_head_dim]
 
         # Apply RoPE (same as vllm indexer rope)
-        if self.cos_sin_cache is not None:
+        if rotary_cache is not None:
             rope._apply_rope_pos_ids_cos_sin_cache(
                 q=q_pe,
                 k=k_pe.unsqueeze(1),
                 q_rope=q_pe,
                 k_rope=k_pe.unsqueeze(1),
-                cos_sin_cache=self.cos_sin_cache,
+                cos_sin_cache=rotary_cache,
                 pos_ids=positions,
                 interleave=not self.is_neox_style,
             )
@@ -519,6 +527,9 @@ class IndexerOp(nn.Module):
         Returns:
             Tuple of (rotated_query, rotated_key)
         """
+        rotary_cache, full_rope_pos_ids = resolve_rotary_inputs(
+            full_rope_pos_ids, self.cos_sin_cache
+        )
         # Fast path: fused Triton kernel + cuBLAS GEMM (2 launches instead of 4)
         # Skips when full_rope_pos_ids is None (CP edge case: n_q == 0).
         fused = (
@@ -526,7 +537,7 @@ class IndexerOp(nn.Module):
                 q,
                 k,
                 full_rope_pos_ids,
-                self.cos_sin_cache,
+                rotary_cache,
                 self.rope_head_dim,
                 self.is_neox_style,
             )
@@ -540,13 +551,13 @@ class IndexerOp(nn.Module):
         q_pe = q[:, :, : self.index_head_dim - self.rope_head_dim]
         k_pe = k[:, : self.index_head_dim - self.rope_head_dim]
 
-        if self.cos_sin_cache is not None and full_rope_pos_ids is not None:
+        if rotary_cache is not None and full_rope_pos_ids is not None:
             rope._apply_rope_pos_ids_cos_sin_cache(
                 q=q_pe,
                 k=k_pe.unsqueeze(1),
                 q_rope=q_pe,
                 k_rope=k_pe.unsqueeze(1),
-                cos_sin_cache=self.cos_sin_cache,
+                cos_sin_cache=rotary_cache,
                 pos_ids=full_rope_pos_ids,
                 interleave=not self.is_neox_style,
             )
@@ -571,16 +582,17 @@ class IndexerOp(nn.Module):
         Returns:
             Rotated key tensor
         """
+        rotary_cache, positions = resolve_rotary_inputs(positions, self.cos_sin_cache)
         # Extract position embedding part (exclude rope_head_dim from the end)
         k_pe = k[:, : self.index_head_dim - self.rope_head_dim]
 
-        if self.cos_sin_cache is not None:
+        if rotary_cache is not None:
             rope._apply_rope_pos_ids_cos_sin_cache(
                 q=k_pe.unsqueeze(1),
                 k=k_pe.unsqueeze(1),
                 q_rope=k_pe.unsqueeze(1),
                 k_rope=k_pe.unsqueeze(1),
-                cos_sin_cache=self.cos_sin_cache,
+                cos_sin_cache=rotary_cache,
                 pos_ids=positions,
                 interleave=not self.is_neox_style,
             )
@@ -721,6 +733,7 @@ class IndexerOp(nn.Module):
         Returns:
             (q_fp8, q_scale) same as quant_q_only output.
         """
+        rotary_cache, positions = resolve_rotary_inputs(positions, self.cos_sin_cache)
         from rtp_llm.models_py.triton_kernels.sparse_mla.fused_q_rope_quant import (
             fused_q_rope_quant,
         )
@@ -730,7 +743,7 @@ class IndexerOp(nn.Module):
         return fused_q_rope_quant(
             q,
             positions,
-            self.cos_sin_cache,
+            rotary_cache,
             self.index_n_heads,
             self.index_head_dim,
             actual_rot_dim,
@@ -739,6 +752,7 @@ class IndexerOp(nn.Module):
         )
 
     def fused_rope_hadamard_k(self, k, positions):
+        rotary_cache, positions = resolve_rotary_inputs(positions, self.cos_sin_cache)
         from rtp_llm.models_py.triton_kernels.sparse_mla.fused_q_rope_quant import (
             fused_k_rope_hadamard,
         )
@@ -746,7 +760,7 @@ class IndexerOp(nn.Module):
         return fused_k_rope_hadamard(
             k,
             positions,
-            self.cos_sin_cache,
+            rotary_cache,
             self.index_head_dim,
             self.index_head_dim - self.rope_head_dim,
             self.is_neox_style,
@@ -771,6 +785,7 @@ class IndexerOp(nn.Module):
                 q_scale: [num_tokens, index_n_heads, 1] float32
                 k_out: [num_tokens, index_head_dim] bf16
         """
+        rotary_cache, positions = resolve_rotary_inputs(positions, self.cos_sin_cache)
         from rtp_llm.models_py.triton_kernels.sparse_mla.fused_q_rope_quant import (
             fused_qk_rope_quant,
         )
@@ -780,7 +795,7 @@ class IndexerOp(nn.Module):
             q,
             k,
             positions,
-            self.cos_sin_cache,
+            rotary_cache,
             self.index_n_heads,
             self.index_head_dim,
             actual_rot_dim,
@@ -1063,7 +1078,11 @@ class IndexerOp(nn.Module):
                 prefill_max_kv_len,
             )
             del logits
-            self._write_prefill_topk(topk_part, fmha_params.topk_indices_offset[row_start:row_end], topk_result[row_start:row_end])
+            self._write_prefill_topk(
+                topk_part,
+                fmha_params.topk_indices_offset[row_start:row_end],
+                topk_result[row_start:row_end],
+            )
             del topk_part
             row_start = row_end
 
@@ -1137,9 +1156,18 @@ class IndexerOp(nn.Module):
         )
 
     def gather_cp_keys(
-        self, kv_cache, attention_inputs, total_kv_tokens, device, sharded_cp_kv,
-        cu_kv_seqlens_global, indexer_cp_plan, indexer_cp_local_cu,
-        indexer_copy_dst_idx, indexer_src_for_padded, overlap_gather=None,
+        self,
+        kv_cache,
+        attention_inputs,
+        total_kv_tokens,
+        device,
+        sharded_cp_kv,
+        cu_kv_seqlens_global,
+        indexer_cp_plan,
+        indexer_cp_local_cu,
+        indexer_copy_dst_idx,
+        indexer_src_for_padded,
+        overlap_gather=None,
     ):
         # Full KV from cache (KV not split).
         k_fp8 = torch.empty(
@@ -1293,9 +1321,16 @@ class IndexerOp(nn.Module):
 
         if prepared_keys is None:
             prepared_keys = self.gather_cp_keys(
-                kv_cache, attention_inputs, total_kv_tokens, device, sharded_cp_kv,
-                cu_kv_seqlens_global, indexer_cp_plan, indexer_cp_local_cu,
-                indexer_copy_dst_idx, indexer_src_for_padded,
+                kv_cache,
+                attention_inputs,
+                total_kv_tokens,
+                device,
+                sharded_cp_kv,
+                cu_kv_seqlens_global,
+                indexer_cp_plan,
+                indexer_cp_local_cu,
+                indexer_copy_dst_idx,
+                indexer_src_for_padded,
             )
         k_fp8, k_scale = prepared_keys
         if not has_local_ids:
@@ -1349,7 +1384,11 @@ class IndexerOp(nn.Module):
                     prefill_max_kv_len,
                 )
                 del logits_p
-                self._write_prefill_topk(topk_part, topk_off[row_start:row_end], topk_result[row_start:row_end])
+                self._write_prefill_topk(
+                    topk_part,
+                    topk_off[row_start:row_end],
+                    topk_result[row_start:row_end],
+                )
                 del topk_part
                 row_start = row_end
             return topk_result

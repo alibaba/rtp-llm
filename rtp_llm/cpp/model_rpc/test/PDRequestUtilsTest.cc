@@ -234,6 +234,43 @@ TEST(PDRequestUtilsTest, DecodeConsumesFrontendExpandedIdsWithoutProcessor) {
     EXPECT_TRUE(input->generate_config->force_disable_sp_run);
 }
 
+TEST(PDRequestUtilsTest, NativeVisionGridReconstructsDecodePositions) {
+    auto request = makeMMRequest();
+    request.clear_token_ids();
+    for (int id : {10, -101, -102, -103, -104, 20}) {
+        request.add_token_ids(id);
+    }
+    auto* span = request.mutable_multimodal_token_layout()->add_spans();
+    span->set_offset(1);
+    span->set_length(4);
+    auto input = QueryConverter::transQuery(&request);
+    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}, true).code(),
+              ErrorCode::MM_WRONG_FORMAT_ERROR);
+    auto* grid = span->mutable_position_grid();
+    grid->set_height(2);
+    grid->set_width(2);
+    input = QueryConverter::transQuery(&request);
+    ASSERT_TRUE(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}, true).ok());
+    ASSERT_TRUE(input->mm_position_ids);
+    EXPECT_TRUE(torch::equal(input->mm_position_ids->at(0),
+                             torch::tensor({0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1}, torch::kInt32)
+                                 .reshape({4, 3})));
+    const auto context = PositionIdsGenerator::generatePositionIds(
+        input->inputLength(), MROPE, input->mm_locs, input->mm_position_ids);
+    EXPECT_TRUE(torch::equal(
+        context, torch::tensor({0, 0, 0, 1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 3, 3, 3}, torch::kInt32)
+                     .reshape({6, 3})));
+    int32_t next[3]{};
+    PositionIdsGenerator::generateNextPositionId(next, 7, MROPE, context);
+    for (auto position : next) {
+        EXPECT_EQ(position, 4);
+    }
+    grid->set_width(3);
+    input = QueryConverter::transQuery(&request);
+    EXPECT_EQ(preprocessForPD(input, nullptr, false, RoleType::DECODE, nullptr, {}, true).code(),
+              ErrorCode::MM_WRONG_FORMAT_ERROR);
+}
+
 TEST(PDRequestUtilsTest, DecodeRejectsRawOrMalformedMultimodalIds) {
     auto request = makeMMRequest();
     auto input   = QueryConverter::transQuery(&request);

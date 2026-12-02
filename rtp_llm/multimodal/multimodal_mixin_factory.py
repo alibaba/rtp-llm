@@ -5,8 +5,7 @@ from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.multimodal.mm_process_engine import MMProcessEngine
 from rtp_llm.multimodal.multimodal_mixin_register import (
-    _multimodal_mixin_factory,
-    get_multimodal_mixin_cls,
+    get_model_multimodal_mixin_cls,
 )
 from rtp_llm.multimodal.multimodal_mixins import BaseMultiModalMixin
 from rtp_llm.ops import TaskType
@@ -23,7 +22,7 @@ class MultimodalMixinFactory:
         if not model_config.mm_model_config.is_multimodal:
             logging.info("No multimodal model, skip create multimodal mixin")
             return None
-        multimodal_mixin_cls = get_multimodal_mixin_cls(model_config.model_type)
+        multimodal_mixin_cls = get_model_multimodal_mixin_cls(model_config)
         return multimodal_mixin_cls(
             model_config.compute_dtype,
             device,

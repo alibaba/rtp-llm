@@ -38,6 +38,193 @@ class Bf16IndexerKeyWeight(AtomicWeight):
         return {self.name: weights[self.name].to(torch.bfloat16)}
 
 
+_GLM_LOOP_TARGET_ARCHS = (
+    "GlmLoopForConditionalGeneration",
+    "GlmLoopForCausalLM",
+)
+_GLM_LOOP_DRAFT_ARCH = "GlmLoopForConditionalGenerationNextN"
+_GLM_LOOP_LANGUAGE_PREFIX = "model.language_model."
+
+
+def _canonical_glm_loop_text_fields(fields):
+    # Canonicalize each level before merging so a wrapper alias cannot win
+    # over an explicitly specified field in text_config.
+    fields = dict(fields)
+    if fields.get("torch_dtype") is None and fields.get("dtype") is not None:
+        fields["torch_dtype"] = fields["dtype"]
+    if fields.get("num_experts") is not None:
+        fields["n_routed_experts"] = fields["num_experts"]
+    if not fields.get("rope_parameters") and fields.get("rope_scaling"):
+        fields["rope_parameters"] = fields["rope_scaling"]
+    return fields
+
+
+def _read_glm5_checkpoint_config(ckpt_path):
+    config_path = os.path.join(ckpt_path, "config.json")
+    if not os.path.exists(config_path):
+        return None, None
+    with open(config_path) as reader:
+        root = json.load(reader)
+    is_loop = root.get("model_type") in ("glm_loop", "glm_loop_text") or any(
+        arch in (*_GLM_LOOP_TARGET_ARCHS, _GLM_LOOP_DRAFT_ARCH)
+        for arch in (root.get("architectures") or ())
+    )
+    if not is_loop:
+        return root, root
+
+    text = root.get("text_config")
+    if text is not None and not isinstance(text, dict):
+        raise ValueError("GLM Loop text_config must be an object")
+    if text is not None:
+        nested_quant = text.get("quantization_config")
+        wrapper_quant = root.get("quantization_config")
+        if nested_quant and (
+            (wrapper_quant and nested_quant != wrapper_quant)
+            or root.get("quantization")
+        ):
+            raise ValueError(
+                "GLM Loop wrapper and text quantization declarations disagree"
+            )
+    cfg = {
+        **_canonical_glm_loop_text_fields(root),
+        **_canonical_glm_loop_text_fields(text or {}),
+    }
+    for name, expected in (
+        ("num_hidden_layers", 78),
+        ("loop_prelude_layers", 26),
+        ("loop_layers", 28),
+        ("loop_cycles", 2),
+        ("loop_coda_layers", 24),
+        ("loop_swa_window", 128),
+    ):
+        if cfg.get(name, expected) != expected:
+            raise ValueError(f"GLM Loop requires {name}={expected}")
+        cfg[name] = expected
+
+    layer_kinds = cfg.get("layer_types")
+    if layer_kinds is not None and layer_kinds != ["indexed_attention"] * 78:
+        raise ValueError("GLM Loop requires indexed attention on all physical layers")
+    mlp_kinds = cfg.get("mlp_layer_types")
+    if mlp_kinds is not None:
+        dense = next(
+            (i for i, kind in enumerate(mlp_kinds) if kind != "dense"), len(mlp_kinds)
+        )
+        if mlp_kinds != ["dense"] * dense + ["sparse"] * (78 - dense):
+            raise ValueError(
+                "GLM Loop MLP layout must be a dense prefix followed by MoE"
+            )
+        if cfg.get("first_k_dense_replace", dense) != dense:
+            raise ValueError("GLM Loop dense layer declarations disagree")
+        cfg["first_k_dense_replace"] = dense
+    else:
+        cfg.setdefault("first_k_dense_replace", 3)
+    if not 0 <= cfg["first_k_dense_replace"] <= cfg["loop_prelude_layers"]:
+        raise ValueError("GLM Loop dense layers must end in the prelude")
+
+    cfg.setdefault("rms_norm_eps", 1e-5)
+    cfg.setdefault("norm_topk_prob", True)
+    cfg.setdefault("scoring_func", "sigmoid")
+    cfg["moe_layer_freq"] = 1
+    cfg["swiglu_limit"] = 0.0
+    if cfg.get("position_embedding_type", "mrope-interleave") != "mrope-interleave":
+        raise ValueError("GLM Loop requires interleaved rotary position encoding")
+    for key in ("rope_interleave", "indexer_rope_interleave"):
+        if cfg.get(key, True) is not True:
+            raise ValueError(f"GLM Loop requires {key}=true")
+        cfg[key] = True
+    rope = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
+    if (
+        rope.get("rope_type", "default") != "default"
+        or rope.get("partial_rotary_factor", 1.0) != 1.0
+    ):
+        raise ValueError("GLM Loop requires default RoPE over the full rotary slice")
+    cfg["rope_parameters"] = {
+        **rope,
+        "rope_theta": rope.get("rope_theta", cfg.get("rope_theta", 1_000_000.0)),
+    }
+    sections = rope.get("mrope_section", [8, 12, 12])
+    if (
+        not isinstance(sections, (list, tuple))
+        or len(sections) != 3
+        or any(type(n) is not int or n <= 0 for n in sections)
+        or 2 * sum(sections) != cfg.get("qk_rope_head_dim")
+    ):
+        raise ValueError("GLM Loop mrope_section must partition the rotary pairs")
+    cfg.pop("rope_scaling", None)  # This is a default MRoPE config, never YaRN.
+    cfg.setdefault("index_topk", 2048)
+    cfg.setdefault("index_head_dim", 128)
+    cfg.setdefault("index_n_heads", 32)
+    cfg.setdefault("index_skip_topk_offset", 2)
+    cfg.setdefault("num_nextn_predict_layers", 1)
+    cfg["glm5_loop_layer_range"] = [26, 54]
+
+    quant = cfg.get("quantization_config") or {}
+    if str(quant.get("quant_method", "")).lower() == "mxfp8" or quant.get(
+        "weight_block_size"
+    ) == [1, 32]:
+        raise ValueError("GLM Loop MXFP8 weights require a dedicated weight loader")
+    return root, cfg
+
+
+def _set_checkpoint_language_prefix(loader, weight_keys):
+    if not getattr(loader.model_config, "_glm_loop_checkpoint", False):
+        return weight_keys
+    # Some exports store the text backbone directly under model rather
+    # than wrapping it beneath the multimodal language_model module.
+    loader._glm_loop_language_prefix = (
+        _GLM_LOOP_LANGUAGE_PREFIX
+        if any(
+            key.startswith(_GLM_LOOP_LANGUAGE_PREFIX + "layers.") for key in weight_keys
+        )
+        else "model."
+    )
+    loader._glm_loop_source_keys = weight_keys
+    prefix = _GLM_LOOP_LANGUAGE_PREFIX
+    return {
+        ("model." + key[len(prefix) :]) if key.startswith(prefix) else key
+        for key in weight_keys
+    }
+
+
+def _restore_checkpoint_language_names(loader, weight_info):
+    preferred_prefix = getattr(
+        loader,
+        "_glm_loop_language_prefix",
+        loader.model_config._glm_loop_language_prefix,
+    )
+    source_keys = getattr(loader, "_glm_loop_source_keys", ())
+    for layer_idx, weights in enumerate(
+        (weight_info.weights, *weight_info.layer_weights), -1
+    ):
+        for weight in weights:
+            for part in weight.get_components():
+                for tensor in getattr(part, "weights", ()):
+                    if not tensor.name.startswith("model."):
+                        continue
+                    # Expert descriptors expand expert_id after this step.
+                    # Use a physical expert to identify the source namespace
+                    # while leaving the descriptor's template intact.
+                    flat = tensor.name
+                    if layer_idx >= 0:
+                        flat = flat.format(i=layer_idx, i_1=layer_idx + 1, expert_id=0)
+                    nested = _GLM_LOOP_LANGUAGE_PREFIX + flat[len("model.") :]
+                    flat_exists, nested_exists = (
+                        flat in source_keys,
+                        nested in source_keys,
+                    )
+                    use_nested = (
+                        preferred_prefix != "model."
+                        if flat_exists == nested_exists
+                        else nested_exists
+                    )
+                    if use_nested:
+                        tensor.name = (
+                            _GLM_LOOP_LANGUAGE_PREFIX + tensor.name[len("model.") :]
+                        )
+
+    return weight_info
+
+
 def _stack_loop_gate_weights(tensors, expected_shape):
     for pass_index, tensor in enumerate(tensors):
         if tuple(tensor.shape) != expected_shape:
@@ -49,8 +236,47 @@ def _stack_loop_gate_weights(tensors, expected_shape):
 
 
 class Glm5Weight(DeepSeekV2Weight):
+    def _process_meta(self, meta_dict, weight_keys):
+        keys = _set_checkpoint_language_prefix(self, weight_keys)
+        super()._process_meta(meta_dict, keys)
+        if getattr(self.model_config, "_glm_loop_checkpoint", False):
+            for candidate in (
+                "loop_region_gate_1_{cycle}",
+                "model.loop_damp_gates.{cycle}",
+            ):
+                gate_keys = [
+                    f"{candidate.format(cycle=cycle)}.{part}"
+                    for cycle in range(2)
+                    for part in ("weight", "bias")
+                ]
+                if all(key in keys for key in gate_keys):
+                    self._glm_loop_gate_template = candidate
+                    return
+            raise ValueError("GLM Loop requires weight and bias for both damp gates")
+
     def _get_weight_info(self):
         weight_info = super()._get_weight_info()
+        if getattr(self.model_config, "_glm_loop_checkpoint", False):
+            template = getattr(
+                self, "_glm_loop_gate_template", "loop_region_gate_1_{cycle}"
+            )
+            for name, part, shape in (
+                (W.glm5_loop_gate_weight, "weight", (1, self._hidden_size)),
+                (W.glm5_loop_gate_bias, "bias", (1,)),
+            ):
+                weight_info.weights.append(
+                    AtomicWeight(
+                        name,
+                        [
+                            CkptWeightInfo(f"{template.format(cycle=i)}.{part}")
+                            for i in range(2)
+                        ],
+                        functools.partial(
+                            _stack_loop_gate_weights, expected_shape=shape
+                        ),
+                    )
+                )
+            return _restore_checkpoint_language_names(self, weight_info)
         if getattr(
             self.model_config, "_glm5_loop_layer_range", None
         ) is None or getattr(self.model_config, "is_mtp", False):
@@ -121,28 +347,56 @@ class Glm5Weight(DeepSeekV2Weight):
 
 class Glm5(DeepSeekV2):
     @classmethod
-    def _create_config(cls, ckpt_path: str):
-        config = super()._create_config(ckpt_path)
-        config_path = os.path.join(ckpt_path, "config.json")
-        if os.path.exists(config_path):
-            with open(config_path) as reader:
-                architecture = json.load(reader)
-            config.swiglu_limit = float(architecture.get("swiglu_limit", 0.0))
-            config.index_topk_freq = int(architecture.get("index_topk_freq", 1))
-            config.index_skip_topk_offset = architecture.get("index_skip_topk_offset")
-            config.index_topk_pattern = architecture.get("index_topk_pattern")
-            config.indexer_types = architecture.get("indexer_types")
-            if cls is Glm5:
-                config._glm5_loop_layer_range = architecture.get(
-                    "glm5_loop_layer_range"
+    def _from_hf(cls, config: ModelConfig, ckpt_path: str):
+        root, architecture = _read_glm5_checkpoint_config(ckpt_path)
+        if root is None:
+            return
+        DeepSeekV2._from_hf(config, ckpt_path, config_json=architecture)
+        config.swiglu_limit = float(architecture.get("swiglu_limit") or 0.0)
+        config.index_topk_freq = int(architecture.get("index_topk_freq", 1))
+        config.index_skip_topk_offset = architecture.get("index_skip_topk_offset")
+        config.index_topk_pattern = architecture.get("index_topk_pattern")
+        config.indexer_types = architecture.get("indexer_types")
+        if root is not architecture:
+            config._glm_loop_checkpoint = True
+            config.attn_config.rope_config.index_factor = 3
+            config.mm_model_config.mm_position_ids_style = 2
+            config._glm_loop_mrope_sections = tuple(
+                architecture["rope_parameters"].get("mrope_section", [8, 12, 12])
+            )
+            max_positions = architecture.get(
+                "max_position_embeddings", config.max_seq_len
+            )
+            if type(max_positions) is not int or max_positions <= 0:
+                raise ValueError(
+                    "GLM Loop max_position_embeddings must be a positive integer"
                 )
-            if cls is Glm5 and architecture.get("glm54_mock_vit") is True:
+            config.max_seq_len = max_positions
+            reuse_draft_index = architecture.get("index_share_for_mtp_iteration", False)
+            if type(reuse_draft_index) is not bool:
+                raise ValueError(
+                    "GLM Loop index_share_for_mtp_iteration must be a boolean"
+                )
+            config._glm_loop_index_share_for_mtp_iteration = reuse_draft_index
+            config._glm_loop_language_prefix = (
+                _GLM_LOOP_LANGUAGE_PREFIX
+                if root.get("text_config") is not None
+                else "model."
+            )
+        if cls is Glm5:
+            config._glm5_loop_layer_range = architecture.get("glm5_loop_layer_range")
+            if root is not architecture and root.get("vision_config") is not None:
+                from rtp_llm.multimodal.multimodal_mixins.glm5_3_flash.glm54_vit import (
+                    configure_glm54_vit,
+                )
+
+                configure_glm54_vit(config, root, ckpt_path)
+            if root.get("glm54_mock_vit") is True:
                 from rtp_llm.multimodal.multimodal_mixins.glm5_3_flash.glm54_mock_vit import (
                     configure_glm54_mock_vit,
                 )
 
-                configure_glm54_mock_vit(config, architecture, ckpt_path)
-        return config
+                configure_glm54_mock_vit(config, root, ckpt_path)
 
     @classmethod
     def _post_build_model_config(cls, model_config: ModelConfig) -> None:
@@ -262,6 +516,7 @@ class Glm5MtpWeight(Glm5Weight):
         # Layout A). DeepSeekV2Weight._process_meta only inspects layers
         # [0, _num_layers) which would miss the MTP layer in Layout B.
         mtp_layer_idx = int(getattr(self.model_config, "mtp_layer_offset", 0) or 0)
+        weight_keys = _set_checkpoint_language_prefix(self, weight_keys)
         if f"model.layers.{mtp_layer_idx}.self_attn.q_a_proj.weight" in weight_keys:
             self.q_use_lora = True
         if (
@@ -346,7 +601,10 @@ class Glm5MtpWeight(Glm5Weight):
                 self._remap_layer_ckpt_names(per_layer, mtp_layer_idx)
             layer_weights.append(per_layer)
 
-        return ModelWeightInfo(layer_weights=layer_weights, weights=weights)
+        info = ModelWeightInfo(layer_weights=layer_weights, weights=weights)
+        if getattr(self.model_config, "_glm_loop_checkpoint", False):
+            return _restore_checkpoint_language_names(self, info)
+        return info
 
     @staticmethod
     def _remap_layer_ckpt_names(layer_weights, target_layer_idx: int) -> None:
@@ -414,12 +672,13 @@ class Glm5Mtp(Glm5):
         config = super()._create_config(ckpt_path)
         num_main_layers = config.num_layers
         num_mtp_layers = 1
-        config_path = os.path.join(ckpt_path, "config.json")
-        if os.path.exists(config_path):
-            with open(config_path) as reader:
-                config_json = json.loads(reader.read())
+        _, config_json = _read_glm5_checkpoint_config(ckpt_path)
+        if config_json is not None:
             num_main_layers = int(config_json.get("num_hidden_layers", num_main_layers))
-            num_mtp_layers = int(config_json.get("num_nextn_predict_layers", 1)) or 1
+            num_mtp_layers = int(config_json.get("num_nextn_predict_layers", 1))
+            if getattr(config, "_glm_loop_checkpoint", False) and num_mtp_layers != 1:
+                raise ValueError("GLM Loop draft requires one physical NextN layer")
+            num_mtp_layers = num_mtp_layers or 1
         # Layout A: standalone extracted MTP checkpoint (single layer only).
         # Layout B: full checkpoint where MTP layer is at index num_hidden_layers.
         if num_main_layers <= 1:
@@ -455,5 +714,5 @@ class Glm5Mtp(Glm5):
         return Glm5MtpWeight
 
 
-register_model("glm_5", Glm5, ["GlmMoeDsaForCausalLM"])
-register_model("glm_5_mtp", Glm5Mtp, ["GlmMoeDsaMtpForCausalLM"])
+register_model("glm_5", Glm5, ["GlmMoeDsaForCausalLM", *_GLM_LOOP_TARGET_ARCHS])
+register_model("glm_5_mtp", Glm5Mtp, ["GlmMoeDsaMtpForCausalLM", _GLM_LOOP_DRAFT_ARCH])

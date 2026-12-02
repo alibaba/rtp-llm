@@ -405,7 +405,7 @@ class BackendRPCServerVisitor:
                 ):
                     return vit_result
             try:
-                expanded_spans = []
+                expanded_spans, position_grids = [], []
                 token_ids, full_length = multimodal_routing_tokens(
                     token_ids,
                     self.mm_model_config.mm_sep_tokens,
@@ -415,6 +415,7 @@ class BackendRPCServerVisitor:
                     self.max_seq_len,
                     compact=True,
                     expanded_spans=expanded_spans,
+                    expanded_position_grids=position_grids,
                 )
                 if selected_vit is not None and full_length is None:
                     raise ValueError(
@@ -422,7 +423,7 @@ class BackendRPCServerVisitor:
                     )
                 if full_length is not None:
                     token_expansion = MultimodalTokenExpansion(
-                        token_ids, expanded_spans
+                        token_ids, expanded_spans, position_grids
                     )
                     route_args["seq_len"] = full_length - input.prefix_length
             except (
@@ -528,7 +529,7 @@ class BackendRPCServerVisitor:
                     selected_vit, keys, input=input
                 )
                 original_tokens = input.token_ids.reshape(-1).tolist()
-                expanded_spans = []
+                expanded_spans, position_grids = [], []
                 token_ids, full_length = multimodal_routing_tokens(
                     original_tokens,
                     self.mm_model_config.mm_sep_tokens,
@@ -538,6 +539,7 @@ class BackendRPCServerVisitor:
                     self.max_seq_len,
                     compact=True,
                     expanded_spans=expanded_spans,
+                    expanded_position_grids=position_grids,
                 )
                 if full_length is None and metadata is not None:
                     raise FtRuntimeException(
@@ -557,7 +559,7 @@ class BackendRPCServerVisitor:
                     route_args.pop("seq_len", None)
                 else:
                     token_expansion = MultimodalTokenExpansion(
-                        token_ids, expanded_spans
+                        token_ids, expanded_spans, position_grids
                     )
                     route_args.update(
                         selected_vit=status, seq_len=full_length - input.prefix_length
@@ -823,7 +825,7 @@ class BackendRPCServerVisitor:
             # embeddings and expand the original tokens using the regular RPC.
             input.generate_config.can_use_pd_separation = False
             return
-        spans = []
+        spans, position_grids = [], []
         try:
             token_ids, full_length = multimodal_routing_tokens(
                 input.token_ids.reshape(-1).tolist(),
@@ -834,6 +836,7 @@ class BackendRPCServerVisitor:
                 self.max_seq_len,
                 compact=True,
                 expanded_spans=spans,
+                expanded_position_grids=position_grids,
             )
             if full_length is None:
                 raise ValueError("Selected ViT did not return complete routing hashes")
@@ -842,7 +845,7 @@ class BackendRPCServerVisitor:
                 ExceptionType.MM_PROCESS_ERROR,
                 f"Cannot expand PD multimodal tokens: {error}",
             ) from error
-        input.mm_token_expansion = MultimodalTokenExpansion(token_ids, spans)
+        input.mm_token_expansion = MultimodalTokenExpansion(token_ids, spans, position_grids)
 
     async def route_ips(self, input: GenerateInput):
         # PD node selection span: master routing is a real RPC round-trip that

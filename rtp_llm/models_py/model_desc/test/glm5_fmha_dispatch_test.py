@@ -11,6 +11,7 @@ from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer, GenericMoe
 from rtp_llm.models_py.model_desc.generic_moe_mtp import GenericMoeMTPModel
 from rtp_llm.models_py.model_desc.glm5 import (
     DecodeLayerOutput,
+    Glm5ModelBase,
     Glm5MoeDecoderLayer,
     Glm5MoeLayer,
     Glm5MoeModel,
@@ -428,6 +429,10 @@ class Glm5FmhaDispatchTest(unittest.TestCase):
         parallel = SimpleNamespace(
             prefill_cp_config=SimpleNamespace(is_enabled=lambda: False)
         )
+        self.assertTrue(_mtp_indexer_share_active(model, parallel, 1, 512))
+        model._glm_loop_checkpoint = True
+        self.assertFalse(_mtp_indexer_share_active(model, parallel, 1, 512))
+        model._glm_loop_index_share_for_mtp_iteration = True
         self.assertTrue(_mtp_indexer_share_active(model, parallel, 1, 512))
         self.assertFalse(_mtp_indexer_share_active(model, parallel, 2, 512))
         self.assertFalse(_mtp_indexer_share_active(model, parallel, 1, 0))
@@ -947,6 +952,21 @@ class Glm5CmpCallContractTest(unittest.TestCase):
                 object(),
             )
             self.assertEqual(reason is None, rows == 8)
+
+
+class GlmLoopPositionTransportTest(unittest.TestCase):
+    def test_only_formal_main_and_draft_expose_cpp_graph_hook(self):
+        for model_type in (Glm5MoeModel, GenericMoeMTPModel):
+            for formal in (False, True):
+                model = object.__new__(model_type)
+                nn.Module.__init__(model)
+                model.config = SimpleNamespace(_glm_loop_checkpoint=formal)
+                Glm5ModelBase._configure_glm_loop_graph_positions(model)
+                self.assertEqual(
+                    hasattr(model, "cuda_graph_position_id_len_factor"), formal
+                )
+                if formal:
+                    self.assertEqual(model.cuda_graph_position_id_len_factor(), 3)
 
 
 if __name__ == "__main__":

@@ -471,7 +471,14 @@ class ModelFactory:
             if parallelism.prefill_cp_config.is_enabled():
                 loop_cp_size = int(parallelism.tp_size)
             block_size = int(model_config.attn_config.tokens_per_block)
-            loop_warmup_budget = max(GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS, block_size)
+            # The old mock uses seven distinct Top-K snapshots. When a
+            # checkpoint has more indexer anchors, keep the same default
+            # snapshot memory budget by reducing the default query chunk.
+            snapshots = getattr(model_config, "_glm5_loop_topk_snapshots", 7)
+            query_budget = (
+                GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS * 7 // max(snapshots, 7)
+            )
+            loop_warmup_budget = max(query_budget, block_size)
             if (
                 role in (RoleType.PREFILL, RoleType.PDFUSION)
                 and not runtime.use_batch_decode_scheduler

@@ -275,9 +275,16 @@ message RequestInfoPB {
     TraceContextPB trace_context = 6;
 }
 
+// Each span is one spatial grid, including one span per video frame.
+message MultimodalPositionGridPB {
+    uint32 height = 1;
+    uint32 width = 2;
+}
+
 message MultimodalTokenSpanPB {
     int32 offset = 1;
     int32 length = 2;
+    MultimodalPositionGridPB position_grid = 3;
 }
 
 message MultimodalTokenLayoutPB {
@@ -357,6 +364,8 @@ message AuxInfoPB {
     int32 disk_reuse_len = 31;
     int32 prefill_disk_reuse_len = 32;
     int32 decode_disk_reuse_len = 33;
+    // The backend terminal cause for a single sequence, when available.
+    string finish_reason = 34;
 }
 
 message PromptLogitsOutputPB {
@@ -1375,6 +1384,12 @@ message MultimodalHashRequestPB {
     int64 timeout_ms = 3;
 }
 
+message MultimodalHashSegmentPB {
+    MultimodalPositionGridPB position_grid = 1;
+    repeated int32 prefix_ids = 2;
+    repeated int32 suffix_ids = 3;
+}
+
 message MultimodalHashEntryPB {
     string key = 1;
     bool hash_hit = 2;
@@ -1385,6 +1400,8 @@ message MultimodalHashEntryPB {
     repeated uint32 split_size = 7;
     // Flattened little-endian signed int32 hashes, one per output token.
     bytes feature_hashes = 8;
+    // Optional native ViT layout, aligned with split_size.
+    repeated MultimodalHashSegmentPB routing_segments = 9;
 }
 
 message MultimodalHashResponsePB {

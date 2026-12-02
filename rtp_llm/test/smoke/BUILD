@@ -411,3 +411,40 @@ py_test(
     exec_properties = {"gpu": "SM103_CU13", "gpu_count": "8"},
     tags = ["manual", "smoke_case", "SM103_CU13"],
 )
+
+# Native checkpoint config, processor and MRoPE transport. The small BF16
+# fixture is quantized on load; the real checkpoint remains a separate gate.
+_GLM54_NATIVE_PDV_LLM_ARGS = _GLM54_MOCK_PDV_LLM_ARGS.replace(
+    "--moe_strategy mega_moe", "--moe_strategy mega_moe_fp8_se"
+)
+
+smoke_test(
+    name = "glm54_native_mock_pdv_chunked_reuse_cu13",
+    task_info = "data/model/glm5/glm54_native_mock_pdv_chunked_reuse_cu13.json",
+    smoke_args = {
+        "frontend": _GLM54_MOCK_PDV_FRONTEND_ARGS,
+        "prefill": _GLM54_NATIVE_PDV_LLM_ARGS.replace("--reuse_cache 0", "--reuse_cache 1") + (
+            " --role_type PREFILL --enable_device_cache 1 --enable_memory_cache 0" +
+            " --enable_disk_cache 0 --enable_remote_cache 0 --prefill_chunk_size " +
+            _GLM54_MOCK_PDV_CHUNK_TOKENS + " --enable_detail_log 1"
+        ),
+        "decode": _GLM54_NATIVE_PDV_LLM_ARGS + " --role_type DECODE",
+        "vit": _GLM54_MOCK_PDV_VIT_ARGS,
+    },
+    envs = _GLM54_MOCK_PDV_ENVS,
+    test_envs = {
+        "ENABLE_PREFILL_REQUEST_LOG": "1",
+        "PYTHONNOUSERSITE": "1",
+        "SAVE_HIDDEN_STATES": "False",
+        "SAVE_LOGITS": "False",
+        "SAVE_RESPONSE": "False",
+        "SMOKE_START_FLEXLB_MASTER": "0",
+        "SMOKE_VERIFY_PREFILL_CHUNK_SIZE": _GLM54_MOCK_PDV_CHUNK_TOKENS,
+        "RTP_TEST_WATCHDOG_SECONDS": "5400",
+        "STABILITY_REPEAT": "0",
+        "VISIT_RETRY_TIME": "1",
+    },
+    env_inherit = ["GLM54_NATIVE_MOCK_CHECKPOINT"],
+    data = _GLM54_MOCK_PDV_IMAGES,
+    gpu_type = ["SM103_CU13"],
+)

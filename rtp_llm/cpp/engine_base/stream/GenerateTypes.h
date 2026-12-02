@@ -28,8 +28,19 @@ struct RequestInfo {
     }
 };
 
+struct MultimodalPositionGrid {
+    uint32_t height;
+    uint32_t width;
+
+    bool matchesLength(int64_t length) const {
+        return height > 0 && width > 0 && length > 0
+               && uint64_t(height) * width == uint64_t(length);
+    }
+};
+
 struct MultimodalTokenLayout {
-    std::vector<std::pair<int32_t, int32_t>> spans;
+    std::vector<std::pair<int32_t, int32_t>>           spans;
+    std::vector<std::optional<MultimodalPositionGrid>> position_grids;
 };
 
 class GenerateInput {
@@ -131,6 +142,8 @@ public:
     }
 };
 
+enum class GenerateFinishReason { NONE, LENGTH, STOP };
+
 struct AuxInfo {
     int32_t                      cost_time_us             = 0;
     int32_t                      iter_count               = 0;
@@ -164,6 +177,7 @@ struct AuxInfo {
     std::optional<torch::Tensor> all_probs;
     std::optional<torch::Tensor> softmax_probs;
     std::map<int, int>           multimodal_lengths = {};
+    GenerateFinishReason         finish_reason      = GenerateFinishReason::NONE;
 };
 
 struct PromptLogitsOutput {

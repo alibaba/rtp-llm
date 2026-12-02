@@ -30,6 +30,10 @@ def _mtp_indexer_share_active(
     layer_num: int,
     topk: int,
 ) -> bool:
+    if getattr(model_config, "_glm_loop_checkpoint", False) and not getattr(
+        model_config, "_glm_loop_index_share_for_mtp_iteration", False
+    ):
+        return False
     cp_config = getattr(parallelism_config, "prefill_cp_config", None)
     context_parallel_enabled = bool(cp_config is not None and cp_config.is_enabled())
     return bool(
@@ -75,6 +79,7 @@ class GenericMoeMTPModel(Glm5ModelBase):
         self._mtp_frontend_native = (
             native()
             if model_config.model_type in ("glm_5", "glm_5_mtp")
+            and not getattr(model_config, "_glm_loop_checkpoint", False)
             and parallelism_config.role_type == RoleType.DECODE
             and parallelism_config.get_attn_tp_size() == 1
             and fuse_kernels_enabled(py_hw_kernel_config)
@@ -260,8 +265,17 @@ class GenericMoeMTPModel(Glm5ModelBase):
             getattr(default_fmha, "fmha_params", None), "positions_d", None
         )
         multimodal_inputs = getattr(inputs, "multimodal_inputs", None)
+        has_media = bool(getattr(multimodal_inputs, "multimodal_features", None))
+        if (
+            getattr(self.config, "_glm_loop_checkpoint", False)
+            and has_media
+            and getattr(default_fmha, "glm_mrope", None) is None
+        ):
+            raise ValueError(
+                "GLM Loop draft requires the checkpoint MRoPE path for media"
+            )
         frontend = None
-        if not getattr(multimodal_inputs, "multimodal_features", None):
+        if not has_media:
             frontend = try_mtp_frontend(
                 self._mtp_frontend_native,
                 self.embed_tokens,

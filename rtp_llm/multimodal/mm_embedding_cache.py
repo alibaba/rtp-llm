@@ -8,7 +8,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import CancelledError
 from itertools import chain, islice
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from weakref import WeakValueDictionary
 
 import torch
@@ -17,6 +17,8 @@ from rtp_llm.metrics import kmonitor
 from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.multimodal.greennet_hook import GreenNetVerdict
 from rtp_llm.utils.cuda_graph_gate import cuda_graph_gate
+
+GLM54_VISION_LAYOUT_MAGIC = -54540054
 
 
 class _PoolCapacityError(RuntimeError):
@@ -656,6 +658,16 @@ class MMEmbeddingCacheEntry:
         return self._greennet_event.is_set()
 
 
+class MMRoutingSegment(NamedTuple):
+    grid_height: int
+    grid_width: int
+    prefix_ids: Tuple[int, ...]
+    suffix_ids: Tuple[int, ...]
+
+    def to_metadata(self) -> Dict[str, Any]:
+        return self._asdict()
+
+
 class MMHashKeyCache:
     """Byte-bounded CPU-pool cache for multimodal feature-hash token ids.
 
@@ -699,6 +711,7 @@ class MMHashKeyCache:
         embedding_cache: MMEmbeddingCache,
         *,
         allow_uncached: bool = False,
+        routing_segments: Tuple[MMRoutingSegment, ...] = (),
     ) -> None:
         """Publish hashes for the current embedding generation only."""
         self._put(
@@ -709,6 +722,7 @@ class MMHashKeyCache:
             entry=entry,
             embedding_cache=embedding_cache,
             allow_uncached=allow_uncached,
+            routing_segments=routing_segments,
         )
 
     def _put(
@@ -721,6 +735,7 @@ class MMHashKeyCache:
         entry: Optional[MMEmbeddingCacheEntry] = None,
         embedding_cache: Optional[MMEmbeddingCache] = None,
         allow_uncached: bool = False,
+        routing_segments: Tuple[MMRoutingSegment, ...] = (),
     ) -> None:
         if not cache_key or not self.enabled:
             return
@@ -731,7 +746,7 @@ class MMHashKeyCache:
             if existing is None or existing[1] != generation:
                 return True
             if greennet_passed and not existing[4]:
-                self._entries[cache_key] = (*existing[:4], True)
+                self._entries[cache_key] = (*existing[:4], True, existing[5])
             return False
 
         def with_current(action: Callable[[], bool]) -> bool:
@@ -786,7 +801,18 @@ class MMHashKeyCache:
             + sys.getsizeof(generation)
             + sys.getsizeof(hashes)
             + sum(sys.getsizeof(h) for h in hashes)
-            + sys.getsizeof((hashes, generation, 0, [], False))
+            + sys.getsizeof((hashes, generation, 0, [], False, routing_segments))
+            + sys.getsizeof(routing_segments)
+            + sum(
+                sys.getsizeof(segment)
+                + sys.getsizeof(segment.prefix_ids)
+                + sys.getsizeof(segment.suffix_ids)
+                + sum(
+                    sys.getsizeof(token)
+                    for token in (*segment.prefix_ids, *segment.suffix_ids)
+                )
+                for segment in routing_segments
+            )
             + sys.getsizeof(0)
             + self._ENTRY_OVERHEAD
         )
@@ -811,6 +837,7 @@ class MMHashKeyCache:
                     charge_bytes,
                     owners,
                     bool(greennet_passed),
+                    routing_segments,
                 )
                 self._resident_bytes += charge_bytes
                 return True
@@ -833,14 +860,17 @@ class MMHashKeyCache:
     def get(
         self, cache_key: str, generation: Optional[str] = None
     ) -> Optional[List[torch.Tensor]]:
+        return self.get_with_routing(cache_key, generation)[0]
+
+    def get_with_routing(self, cache_key: str, generation: Optional[str] = None):
         with self._lock:
             value = self._entries.get(cache_key)
             if value is None or (generation is not None and value[1] != generation):
-                return None
+                return None, ()
             self._entries.move_to_end(cache_key)
             # Pool views never escape the cache; otherwise eviction could reuse
             # their storage while an active request is still reading it.
-            return [tensor.clone() for tensor in value[0]]
+            return [tensor.clone() for tensor in value[0]], value[5]
 
     def greennet_passed(self, cache_key: str) -> bool:
         """An approval survives embedding eviction, but never hash eviction."""
@@ -911,6 +941,7 @@ class MMHashKeyCache:
                         value[2],
                         [],
                         value[4],
+                        value[5],
                     )
             hash_hit = (
                 value is not None
@@ -935,6 +966,10 @@ class MMHashKeyCache:
             total_rows += sum(split_size)
             if total_rows > 1048576:
                 raise ValueError("multimodal metadata response exceeds row limit")
+            if value[5]:
+                result["routing_segments"] = [
+                    segment.to_metadata() for segment in value[5]
+                ]
             result.update(
                 {
                     "split_size": split_size,

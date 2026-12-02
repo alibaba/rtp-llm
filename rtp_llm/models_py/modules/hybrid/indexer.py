@@ -9,6 +9,9 @@ from rtp_llm.models_py.distributed import pynccl_cp
 from rtp_llm.models_py.distributed.collective_torch import Group
 from rtp_llm.models_py.modules import IndexerOp, LayerNorm
 from rtp_llm.models_py.modules.factory import LinearFactory
+from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.glm_mrope import (
+    RotaryParamsView,
+)
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig, ParallelismConfig
 from rtp_llm.ops.compute_ops import LayerKVCache
 from rtp_llm.utils.model_weight import W
@@ -198,7 +201,9 @@ class Indexer(nn.Module):
             key = self._project_with_fp8(self.wk, x, x_fp8, x_scale)
         return self.k_norm(key)
 
-    def _get_logits_head_gate(self, x: torch.Tensor, q_scale: torch.Tensor) -> torch.Tensor:
+    def _get_logits_head_gate(
+        self, x: torch.Tensor, q_scale: torch.Tensor
+    ) -> torch.Tensor:
         scale = self.softmax_scale * self.weights_scale
         if self._fuse_logits_head_gate and x.is_contiguous():
             return fused_logits_head_gate(
@@ -436,7 +441,9 @@ class Indexer(nn.Module):
                         kv_cache, fmha.attn_inputs, cp
                     )
             k = self._project_normalized_index_k(hidden, x_fp8, x_scale)
-            key = self.indexer_op.fused_rope_hadamard_k(k, cp.full_rope_pos_ids)
+            key = self.indexer_op.fused_rope_hadamard_k(
+                k, getattr(fmha, "glm_mrope", None) or cp.full_rope_pos_ids
+            )
             del k
             side.wait_stream(compute)
             key.record_stream(side)
@@ -490,13 +497,24 @@ class Indexer(nn.Module):
         q_c_fp8: Optional[torch.Tensor] = None,
         q_c_scale: Optional[torch.Tensor] = None,
         prepared_cp_k=None,
+        rope_context=None,
     ) -> torch.Tensor:
+        rotary_fmha = (
+            RotaryParamsView(fmha_params, rope_context)
+            if rope_context is not None
+            else fmha_params
+        )
+        rotary_cp = (
+            RotaryParamsView(cp_params, rope_context)
+            if rope_context is not None and cp_params is not None
+            else cp_params
+        )
         if prepared_cp_k is not None:
             keys, ready = prepared_cp_k
             q = self._project_with_fp8(self.wq_b, q_lora, q_c_fp8, q_c_scale)
             q_fp8, scale = self.indexer_op.fused_rope_quant_q(
                 q.view(-1, self.index_n_heads, self.index_head_dim),
-                cp_params.full_rope_pos_ids,
+                rotary_cp.full_rope_pos_ids,
             )
             weights = self._get_logits_head_gate(hidden_states, scale)
             compute = torch.cuda.current_stream(hidden_states.device)
@@ -514,7 +532,7 @@ class Indexer(nn.Module):
             )
 
         if use_fast_path:
-            key = self._get_k_bf16(hidden_states, fmha_params)
+            key = self._get_k_bf16(hidden_states, rotary_fmha)
             self.indexer_op.quant_k_only(key, kv_cache, fmha_params.slot_mapping)
             return None
 
@@ -533,8 +551,8 @@ class Indexer(nn.Module):
                 q_lora,
                 hidden_states,
                 kv_cache,
-                fmha_params,
-                cp_params,
+                rotary_fmha,
+                rotary_cp,
                 x_fp8,
                 x_scale,
                 q_c_fp8,
@@ -550,7 +568,7 @@ class Indexer(nn.Module):
                 q_lora,
                 hidden_states,
                 kv_cache,
-                fmha_params,
+                rotary_fmha,
                 x_fp8,
                 x_scale,
                 q_c_fp8,
@@ -560,8 +578,8 @@ class Indexer(nn.Module):
             query, key = self._get_q_k_bf16(
                 q_lora,
                 hidden_states,
-                fmha_params,
-                cp_params,
+                rotary_fmha,
+                rotary_cp,
                 x_fp8,
                 x_scale,
                 q_c_fp8,
@@ -586,10 +604,17 @@ class Indexer(nn.Module):
             try:
                 with torch.cuda.stream(side):
                     keys = self.indexer_op.gather_cp_keys(
-                        kv_cache, attention_inputs, cp_params.total_kv_len, device, True,
-                        cp_params.cu_kv_seqlens_global, cp_params.indexer_cp_plan,
-                        cp_params.indexer_cp_local_cu, cp_params.indexer_copy_dst_idx,
-                        cp_params.indexer_src_for_padded, pynccl_cp.all_gather_kv_overlap,
+                        kv_cache,
+                        attention_inputs,
+                        cp_params.total_kv_len,
+                        device,
+                        True,
+                        cp_params.cu_kv_seqlens_global,
+                        cp_params.indexer_cp_plan,
+                        cp_params.indexer_cp_local_cu,
+                        cp_params.indexer_copy_dst_idx,
+                        cp_params.indexer_src_for_padded,
+                        pynccl_cp.all_gather_kv_overlap,
                     )
                     ready = side.record_event()
                 weights = self._get_logits_head_gate(hidden_states, q_scale)
@@ -600,7 +625,13 @@ class Indexer(nn.Module):
             for key_tensor in keys:
                 key_tensor.record_stream(compute)
             return self._compute_topk(
-                q_fp8, weights, kv_cache, fmha_params, attention_inputs, cp_params, prepared_keys=keys
+                q_fp8,
+                weights,
+                kv_cache,
+                fmha_params,
+                attention_inputs,
+                cp_params,
+                prepared_keys=keys,
             )
 
         weights = self._get_logits_head_gate(hidden_states, q_scale)

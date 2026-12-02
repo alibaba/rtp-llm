@@ -555,6 +555,27 @@ class SparseMlaImpl(MlaImplBase):
         self._indexer_native_mtp = fmha_config is None or fmha_config.indexer_native_mtp
         self.create_params(attn_inputs)
 
+    def configure_glm_mrope(self, sections, attn_inputs):
+        from .glm_mrope import GlmMropeRows
+
+        self.glm_mrope = GlmMropeRows(self._cos_sin_cache, sections)
+        self.rope_impl.glm_mrope = self.glm_mrope
+        self._refresh_glm_mrope(attn_inputs)
+
+    def _refresh_glm_mrope(self, attn_inputs, forbid_realloc=False):
+        context = getattr(self, "glm_mrope", None)
+        if context is None:
+            return
+        from .glm_mrope import normalize_glm_position_rows
+
+        scalar_positions = getattr(self.fmha_impl, "full_rope_pos_ids", None)
+        if scalar_positions is None:
+            scalar_positions = self.fmha_params.positions_d
+        positions = normalize_glm_position_rows(
+            attn_inputs.combo_position_ids, scalar_positions
+        )
+        context.prepare(positions, forbid_realloc=forbid_realloc)
+
     def configure_fusion(self, hw_kernel_config) -> None:
         """Use the same resolved fusion policy as the model's MLA/Indexer layers."""
         self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled(hw_kernel_config)
@@ -699,7 +720,10 @@ class SparseMlaImpl(MlaImplBase):
             attn_inputs=attn_inputs,
         )
 
+        self._refresh_glm_mrope(attn_inputs, forbid_realloc)
+
     def prepare_cuda_graph(self, attn_inputs: PyAttentionInputs) -> None:
+        prepared_by_fallback = False
         if (
             _is_multi_token_decode(attn_inputs)
             and isinstance(self.fmha_impl, SparseMlaFp8Op)
@@ -757,6 +781,10 @@ class SparseMlaImpl(MlaImplBase):
             self.fmha_impl.plan(self.fmha_params, block_table, attn_inputs=attn_inputs)
         else:
             self.prepare(attn_inputs, forbid_realloc=True)
+            prepared_by_fallback = True
+
+        if not prepared_by_fallback:
+            self._refresh_glm_mrope(attn_inputs, forbid_realloc=True)
 
         if self._cuda_dag_indexer_metadata is not None:
             self._cuda_dag_indexer_metadata.prepare()
@@ -1067,8 +1095,16 @@ class SparseMlaImpl(MlaImplBase):
                 k_pe=k_pe,
                 kv_cache=cache_target.kv_cache_base,
                 slot_mapping=write_slots,
-                positions=self.rope_params.positions_d,
-                cos_sin_cache=self._cos_sin_cache,
+                positions=(
+                    self.glm_mrope.row_ids
+                    if getattr(self, "glm_mrope", None) is not None
+                    else self.rope_params.positions_d
+                ),
+                cos_sin_cache=(
+                    self.glm_mrope.rows
+                    if getattr(self, "glm_mrope", None) is not None
+                    else self._cos_sin_cache
+                ),
                 kv_lora_rank=self.kv_lora_rank,
                 rope_head_dim=self.rope_head_dim,
                 is_neox_style=self._is_neox_style,

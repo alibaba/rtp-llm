@@ -12,12 +12,15 @@ def multimodal_routing_tokens(
     max_seq_len: int,
     compact: bool = False,
     expanded_spans: Optional[List[Tuple[int, int]]] = None,
+    expanded_position_grids: Optional[List[Optional[Tuple[int, int]]]] = None,
 ) -> Tuple[Sequence[int], Optional[int]]:
     """Expand routing hashes independently of local embedding residency."""
     from libth_transformer_config import get_multimodal_token_spans
 
     if expanded_spans is not None:
         expanded_spans.clear()
+    if expanded_position_grids is not None:
+        expanded_position_grids.clear()
     spans = get_multimodal_token_spans(token_ids, separators, include_separators)
     if not spans:
         return [], None
@@ -41,17 +44,35 @@ def multimodal_routing_tokens(
         ):
             raise ValueError("invalid multimodal row hashes")
         hash_values = iter(hashes)
-        for size in sizes:
-            if segment >= len(spans):
-                raise ValueError("multimodal metadata exceeds tag count")
-            begin, end = spans[segment]
-            if len(output) + begin - cursor + size >= max_seq_len:
+        native_segments = entry.get("routing_segments", ())
+        if native_segments and len(native_segments) != len(sizes):
+            raise ValueError("invalid ViT routing segment count")
+        for index, size in enumerate(sizes):
+            if not native_segments or index == 0:
+                if segment >= len(spans):
+                    raise ValueError("multimodal metadata exceeds tag count")
+                begin, end = spans[segment]
+                if len(output) + begin - cursor >= max_seq_len:
+                    return safe_prefix, None
+                output.extend(token_ids[i] for i in range(cursor, begin))
+                cursor, segment = end, segment + 1
+            grid, prefix, suffix = None, (), ()
+            if native_segments:
+                sidecar = native_segments[index]
+                height, width = sidecar["grid_height"], sidecar["grid_width"]
+                if height <= 0 or width <= 0 or height * width != size:
+                    raise ValueError("invalid ViT routing grid")
+                grid = (height, width)
+                prefix, suffix = sidecar["prefix_ids"], sidecar["suffix_ids"]
+            if len(output) + len(prefix) + size + len(suffix) >= max_seq_len:
                 return safe_prefix, None
-            output.extend(token_ids[i] for i in range(cursor, begin))
+            output.extend(prefix)
             if expanded_spans is not None:
                 expanded_spans.append((len(output), size))
+            if expanded_position_grids is not None:
+                expanded_position_grids.append(grid)
             output.extend(islice(hash_values, size))
-            cursor, segment = end, segment + 1
+            output.extend(suffix)
     if segment != len(spans):
         raise ValueError("multimodal metadata does not match tag count")
     output.extend(token_ids[i] for i in range(cursor, len(token_ids)))

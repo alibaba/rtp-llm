@@ -36,6 +36,7 @@ from rtp_llm.distribute.distributed_server import (
 from rtp_llm.embedding.embedding_type import TYPE_STR, EmbeddingType
 from rtp_llm.frontend.frontend_server import FrontendServer
 from rtp_llm.frontend.shutdown_manager import FrontendShutdownManager
+from rtp_llm.frontend.text_completion import TextCompletionRequest
 from rtp_llm.metrics import kmonitor
 from rtp_llm.openai.api_datatype import (
     BatchChatCompletionRequest,
@@ -890,6 +891,20 @@ class FrontendApp(object):
                 if self.frontend_server.is_embedding:
                     return await self.frontend_server.embedding(req, raw_request)
                 return await self.frontend_server.inference(req, raw_request)
+
+            return await track_business_request(call)
+
+        @app.post("/v1/completions")
+        async def text_completion(
+            request: TextCompletionRequest, raw_request: RawRequest
+        ):
+            async def call():
+                if self.frontend_server.is_embedding:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="text completions require a language model",
+                    )
+                return await self.frontend_server.text_completion(request, raw_request)
 
             return await track_business_request(call)
 

@@ -486,6 +486,12 @@ class AttnImplFactory(object):
             cuda_graph_selection_mode,
             **mla_options,
         )
+        sections = getattr(model_config, "_glm_loop_mrope_sections", None)
+        if sections is not None:
+            configure_mrope = getattr(instance, "configure_glm_mrope", None)
+            if configure_mrope is None:
+                raise RuntimeError("GLM Loop MRoPE requires the sparse MLA backend")
+            configure_mrope(sections, attn_inputs)
         configure_fusion = getattr(instance, "configure_fusion", None)
         if configure_fusion is not None:
             configure_fusion(hw_kernel_config)

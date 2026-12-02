@@ -166,6 +166,29 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "loop gate"):
             gm.Glm5LoopDampGate(torch.ones(4), torch.ones(2, 4), 1e-6)
 
+    def test_checkpoint_damp_gate_preserves_activation_dtype_rounding(self):
+        dtype = torch.bfloat16
+        # The first row distinguishes the default RMSNorm epsilon from the
+        # decoder norm's 1e-6. Both rows expose a premature FP32 blend.
+        previous = torch.tensor(
+            [[0.00012, -0.00021, 0.00007, 0.00043], [0.012, -0.021, 0.007, 0.043]],
+            dtype=dtype,
+        )
+        output = torch.tensor([[7.0, -1.0, 8.0, 9.0]] * 2, dtype=dtype)
+        gate = gm.Glm5CheckpointDampGate(
+            torch.tensor([[-1.7, 0.61, 0.9, 0.22]], dtype=dtype),
+            torch.tensor([1.3], dtype=dtype),
+        )
+        expected = torch.tensor(
+            [
+                [4.9375, -0.70703125, 5.65625, 6.375],
+                [4.5, -0.65234375, 5.15625, 5.78125],
+            ],
+            dtype=dtype,
+        )
+
+        torch.testing.assert_close(gate(previous, output), expected, rtol=0, atol=0)
+
     def test_loop_selects_sparse_prefill_and_needs_swa_metadata(self):
         model = gm.Glm5MoeModel.__new__(gm.Glm5MoeModel)
         nn.Module.__init__(model)
@@ -189,6 +212,63 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
             del group_inputs["loop_swa_kv"]
             with self.assertRaisesRegex(RuntimeError, "loop_swa_kv"):
                 model.prepare_fmha_impl(inputs)
+
+    def test_checkpoint_draft_forces_sparse_prefill_with_or_without_pinning(self):
+        model = gm.Glm5ModelBase.__new__(gm.Glm5ModelBase)
+        nn.Module.__init__(model)
+        model.config = SimpleNamespace(_glm_loop_checkpoint=True, is_mtp=True)
+        attention = {tag: PyAttentionInputs() for tag in ("default", "indexer_kv")}
+        attention["default"].is_prefill = True
+        attention["indexer_kv"].is_prefill = True
+        inputs = SimpleNamespace(attention_inputs=attention)
+        writer = object()
+        implementation = SimpleNamespace(
+            write_cache_store_impl=writer, prefetch_kv=Mock()
+        )
+        fmha = {"default": implementation, "indexer_kv": object()}
+        staging = SimpleNamespace(inputs=PyAttentionInputs())
+        with (
+            patch.object(model, "_create_tagged_fmha", return_value=fmha) as prepare,
+            patch(
+                "rtp_llm.models_py.modules.factory.attention.cuda_mla_impl."
+                "pinned_mla_cache.PinnedMlaContextCache.from_attention",
+                return_value=staging,
+            ),
+        ):
+            self.assertIs(model.prepare_fmha_impl(inputs), fmha)
+            prepare.assert_called_once_with(
+                attention,
+                force_sparse_prefill=True,
+                is_cuda_graph=False,
+                cuda_graph_selection_mode=None,
+            )
+
+            prepare.reset_mock()
+            groups = {0: (object(),)}
+            model._pinned_mla_state = (None, groups)
+            self.assertIs(model.prepare_fmha_impl(inputs), fmha)
+            prepare.assert_called_once_with(
+                {"default": staging.inputs, "indexer_kv": attention["indexer_kv"]},
+                force_sparse_prefill=True,
+            )
+            self.assertIs(staging.writer, writer)
+            self.assertIs(implementation.pinned_mla_context, staging)
+
+            prepare.reset_mock()
+            attention["default"].is_draft_extend = True
+            self.assertIs(
+                model.prepare_fmha_impl(
+                    inputs, is_cuda_graph=True, cuda_graph_selection_mode="draft_extend"
+                ),
+                fmha,
+            )
+            prepare.assert_called_once_with(
+                attention,
+                force_sparse_prefill=True,
+                is_cuda_graph=True,
+                cuda_graph_selection_mode="draft_extend",
+            )
+            self.assertIs(implementation.pinned_mla_groups, groups)
 
     def test_weight_and_parameter_estimates_keep_physical_layers(self):
         config = runtime_config(expand=False)
@@ -691,6 +771,56 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         self.assertEqual(staged_layers, [*range(54), *range(82, 106)])
         self.assertEqual(read_layers, list(range(26, 54)))
 
+    def test_checkpoint_loop_reuses_topk_across_shared_region_boundaries(self):
+        config = runtime_config(expand=False)
+        config._glm_loop_checkpoint = True
+        config.index_skip_topk_offset = 2
+        configure_glm5_layer_repeat(config)
+        model = gm.Glm5MoeModel.__new__(gm.Glm5MoeModel)
+        nn.Module.__init__(model)
+        model.config = config
+        layers = build_execution_layers(
+            config,
+            lambda i: ToyLayer(i, dsa_layer_has_indexer(config, i)),
+            lambda layer, i: layer.clone_for_layer_repeat(i),
+        )
+        # Include the first Coda group and the full indexer that follows it.
+        model.layers = nn.ModuleList(layers[:86])
+        model.layer_num = len(model.layers)
+        model._loop_gates = nn.ModuleList(
+            gm.Glm5CheckpointDampGate(torch.ones(1, 1), torch.zeros(1))
+            for _ in range(2)
+        )
+        caches = [
+            SimpleNamespace(
+                tag="loop_swa_kv" if 54 <= i < 82 else "default",
+                layer_id=i,
+            )
+            for i in range(model.layer_num)
+        ]
+
+        def layer_caches(i):
+            if dsa_layer_has_indexer(config, i):
+                return [caches[i], SimpleNamespace(tag="indexer_kv", layer_id=i)]
+            return [caches[i]]
+
+        model.kv_cache = SimpleNamespace(
+            get_layer_cache_groups=layer_caches,
+            get_layer_cache=lambda i, tag: caches[i],
+        )
+        fmha = {
+            "default": SimpleNamespace(),
+            "indexer_kv": SimpleNamespace(scratch=torch.empty(1, 1, dtype=torch.int32)),
+        }
+        model._forward_decoder_layers(
+            torch.zeros(1, 1), fmha, loop_swa_inputs=PyAttentionInputs()
+        )
+
+        self.assertEqual(
+            [caches[i].topk.item() for i in (26, 54, 53, 81, 82, 84, 85)],
+            [25, 25, 53, 53, 53, 53, 85],
+        )
+
     def test_forward_injects_vision_features_only_at_selected_rows(self):
         config = runtime_config(expand=False)
         config.mm_model_config.is_multimodal = True
@@ -741,6 +871,9 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         ):
             model = gm.Glm5MoeModel(config, parallelism, weights, None, 1)
             torch.testing.assert_close(model.forward(inputs, fmha).hidden_states, mixed)
+            config._glm_loop_checkpoint = True
+            with self.assertRaisesRegex(RuntimeError, "interleaved MRoPE"):
+                model.forward(inputs, fmha)
             inputs.multimodal_inputs.multimodal_features = []
             torch.testing.assert_close(
                 model.forward(inputs, fmha).hidden_states, text_only

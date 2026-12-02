@@ -509,6 +509,9 @@ public:
     size_t                      curBlocksNum() const;
 
     bool needFinish();
+    GenerateFinishReason finishReason() const {
+        return finish_reason_;
+    }
     bool needFinishBySPTokens();
     void matchEosToken();
     void matchEosToken(int batch_id);
@@ -1188,6 +1191,7 @@ protected:
     bool                               contain_propose_token_ = false;
     int                                mtp_token_index_       = 0;
     SpeculativeExecutorStreamOutputPtr sp_output_buffer_      = nullptr;
+    GenerateFinishReason               finish_reason_         = GenerateFinishReason::NONE;
     // Separate lock/cv avoids deadlocking releaseResource with worker updates
     // that need mutex_. Shared ownership preserves the coordinator across
     // GenerateStream copies captured by async workers.

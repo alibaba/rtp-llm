@@ -93,3 +93,11 @@ py_test(
     tags = ["SM103_CU13", "manual"],
     exec_properties = {"gpu": "SM103_CU13", "gpu_count": "2"},
 )
+
+py_test(
+    name = "glm_mrope_test",
+    srcs = ["glm_mrope_test.py"],
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:modules"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

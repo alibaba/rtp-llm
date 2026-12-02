@@ -209,6 +209,7 @@ class MlaAttention(nn.Module):
             fmha_impl.fmha_params,
             fmha_impl.attn_inputs,
             prepared_cp_k=prepared_cp_k,
+            rope_context=getattr(fmha_impl, "glm_mrope", None),
             use_fast_path=not fmha_impl.is_sparse(),
             cp_params=fmha_impl.cp_params,
             x_fp8=x_fp8,

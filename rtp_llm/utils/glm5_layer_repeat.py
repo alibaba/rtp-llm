@@ -84,11 +84,17 @@ def configure_glm5_layer_repeat(config):
     # owns a four-layer group, including the first group of both Pass 1
     # and Coda. The checkpoint remains in its physical layer order.
     expected_indexer_layers = [0, 1, *range(2, config.num_layers, 4)]
-    if [i for i, kind in enumerate(source_types) if kind == "full"] != (
-        expected_indexer_layers
-    ):
+    if getattr(config, "_glm_loop_checkpoint", False):
+        if source_types[0] != "full":
+            raise ValueError("GLM Loop requires a full indexer at physical layer 0")
+        config._glm5_loop_topk_snapshots = 1 + source_types[start + 1 : stop].count(
+            "full"
+        )
+    elif [
+        i for i, kind in enumerate(source_types) if kind == "full"
+    ] != expected_indexer_layers:
         raise ValueError(
-            "The GLM5.4 loop requires the L1/L2 and L3+ four-layer DSA indexer layout"
+            "The GLM5.4 mock loop requires the L1/L2 and L3+ four-layer DSA indexer layout"
         )
     source_ids = (*range(stop), *block_ids, *range(stop, config.num_layers))
     config._glm5_checkpoint_num_layers = config.num_layers

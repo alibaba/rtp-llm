@@ -10,7 +10,7 @@ from unittest import IsolatedAsyncioTestCase, main
 import torch
 from typing_extensions import override
 
-from rtp_llm.config.exceptions import FtRuntimeException
+from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.config.generate_config import (
     GenerateConfig,
     ReturnAllProbsMode,
@@ -3710,6 +3710,266 @@ class OpenaiResponseTest(IsolatedAsyncioTestCase):
             [expected_raw_output],
             f"raw_output_collected mismatch\nFull raw_output_collected: {raw_output_collected}\nAll debug_info_chunks: {debug_info_chunks}",
         )
+
+
+class GlmLoopEndpointInputTest(IsolatedAsyncioTestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+
+        self.endpoint = OpenaiEndpoint.__new__(OpenaiEndpoint)
+        self.endpoint.model_type = "glm_5"
+        self.endpoint._glm_loop_checkpoint = True
+        self.endpoint.chat_renderer = Mock(render_chat_in_thread=False)
+        self.endpoint.template_renderer = Mock(render_chat_in_thread=True)
+
+    async def test_media_rejected_before_normal_and_threaded_template_rendering(self):
+        for part in (
+            {"type": "image_url", "image_url": {"url": "https://example.com/image"}},
+            {"type": "video_url", "video_url": {"url": "https://example.com/video"}},
+            {"type": "audio_url", "audio_url": {"url": "https://example.com/audio"}},
+            {"type": "igraph", "igraph": {"table_name": "t", "item_id": "i"}},
+        ):
+            with self.subTest(part=part["type"]):
+                request = ChatCompletionRequest.model_validate(
+                    {
+                        "messages": [
+                            {"role": "user", "content": "Describe the media"},
+                            {"role": "assistant", "content": [part], "partial": True},
+                        ]
+                    }
+                )
+                with self.assertRaises(FtRuntimeException) as error:
+                    self.endpoint.render_chat(request)
+                self.assertEqual(
+                    error.exception.exception_type,
+                    ExceptionType.ERROR_INPUT_FORMAT_ERROR,
+                )
+                self.assertIn("only text", error.exception.message)
+                self.assertEqual(len(request.messages), 2)
+
+                request.user_template = "custom"
+                with self.assertRaises(FtRuntimeException):
+                    await self.endpoint.render_chat_async(request)
+                self.assertEqual(len(request.messages), 2)
+        self.endpoint.chat_renderer.render_chat.assert_not_called()
+        self.endpoint.template_renderer.render_chat.assert_not_called()
+
+    async def test_text_remains_supported_and_mock_media_is_not_blocked(self):
+        request = ChatCompletionRequest.model_validate(
+            {
+                "messages": [
+                    {"role": "system", "content": "Be concise."},
+                    {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+                ],
+                "user_template": "custom",
+            }
+        )
+        self.assertIs(
+            await self.endpoint.render_chat_async(request),
+            self.endpoint.template_renderer.render_chat.return_value,
+        )
+
+        self.endpoint._glm_loop_checkpoint = False
+        media = ChatCompletionRequest.model_validate(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "https://example.com/image"},
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        self.assertIs(
+            self.endpoint.render_chat(media),
+            self.endpoint.chat_renderer.render_chat.return_value,
+        )
+
+
+class GlmLoopToolRendererTest(IsolatedAsyncioTestCase):
+    def _make_endpoint(self, checkpoint, multimodal=False, token_text=None):
+        from unittest.mock import Mock
+
+        token_text = token_text or {}
+        tokenizer = Mock(
+            eos_token_id=0,
+            chat_template="{{ messages[-1].content }}<think>",
+            special_tokens_map={},
+        )
+        tokenizer.encode.side_effect = lambda text, **_: [ord(char) for char in text]
+        tokenizer.decode.side_effect = lambda ids, **_: "".join(
+            token_text.get(token, chr(token)) for token in ids
+        )
+        tokenizer.convert_tokens_to_ids.return_value = None
+
+        model_config = ModelConfig()
+        model_config.model_type = "glm_5"
+        model_config._glm_loop_checkpoint = checkpoint
+        model_config.mm_model_config.is_multimodal = multimodal
+        if checkpoint and multimodal:
+            import json
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            fixture = TemporaryDirectory()
+            self.addCleanup(fixture.cleanup)
+            model_config.ckpt_path = fixture.name
+            (Path(fixture.name) / "config.json").write_text(json.dumps({
+                "image_start_token_id": 154830,
+                "image_token_id": 154854,
+                "image_end_token_id": 154831,
+                "video_start_token_id": 154832,
+                "video_token_id": 154855,
+                "video_end_token_id": 154833,
+            }))
+        model_config.max_seq_len = 128
+        model_config.render_config = RenderConfig()
+        model_config.generate_env_config = GenerateEnvConfig()
+        return OpenaiEndpoint(
+            model_config,
+            PyMiscellaneousConfig(),
+            VitConfig(),
+            tokenizer,
+            Mock(),
+        )
+
+    def _tool_request(self):
+        return ChatCompletionRequest(
+            messages=[ChatMessage(role=RoleEnum.user, content="Check the weather")],
+            tools=[
+                GPTToolDefinition(
+                    function=GPTFunctionDefinition(
+                        name="weather",
+                        description="Get the weather",
+                        parameters={
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        },
+                    )
+                )
+            ],
+            stream=True,
+        )
+
+    def test_formal_checkpoint_uses_glm47_tools_and_glm45_reasoning(self):
+        for checkpoint, multimodal, renderer_type in (
+            (True, False, "glm5_4_loop_text"),
+            (True, True, "glm5_4_loop_vit"),
+            (False, False, "glm_5"),
+            (False, True, "glm5_4_mock_vit"),
+        ):
+            with self.subTest(checkpoint=checkpoint, multimodal=multimodal):
+                renderer = self._make_endpoint(checkpoint, multimodal).chat_renderer
+                self.assertEqual(
+                    renderer.get_renderer_info().renderer_model_type, renderer_type
+                )
+
+        from rtp_llm.openai.renderers.sglang_helpers.function_call.glm47_moe_detector import (
+            Glm47MoeDetector,
+        )
+
+        renderer = self._make_endpoint(True).chat_renderer
+        request = self._tool_request()
+        request.chat_template_kwargs = {"enable_thinking": True}
+        self.assertIsInstance(renderer._create_detector(request), Glm47MoeDetector)
+        parser = renderer._create_reasoning_parser(request)
+        self.assertEqual(
+            parser.parse_stream_chunk("check the tool</think>ready"),
+            ("check the tool", "ready"),
+        )
+
+    async def _stream_choices(self, chunks, stop_word, *, request=None, eos=False):
+        token_text = dict(enumerate(chunks, start=1024))
+        output_ids = list(token_text)
+        if eos:
+            output_ids.append(0)
+        renderer = self._make_endpoint(True, token_text=token_text).chat_renderer
+        outputs = fake_output_generator(output_ids, 128, 0, 4)
+        return [
+            response.choices[0]
+            async for response in renderer.render_response_stream(
+                outputs,
+                request or self._tool_request(),
+                GenerateConfig(is_streaming=True, stop_words_str=[stop_word]),
+            )
+        ]
+
+    async def test_formal_glm47_drains_only_visible_stream_tail(self):
+        call = "<tool_call>weather<arg_key>city</arg_key><arg_value>Hangzhou"
+        for chunks, expected_content, expects_tool in (
+            (("literal ", "<tool_"), "literal <tool_", False),
+            (
+                (call + "</arg_value></tool_call> trailing text",),
+                " trailing text",
+                True,
+            ),
+            (("checking ", call, "<"), "checking ", True),
+        ):
+            with self.subTest(chunks=chunks):
+                choices = await self._stream_choices(chunks, "<|user|>")
+                self.assertEqual(
+                    "".join(choice.delta.content or "" for choice in choices),
+                    expected_content,
+                )
+                tool_calls = [
+                    tool
+                    for choice in choices
+                    for tool in (choice.delta.tool_calls or [])
+                ]
+                if expects_tool:
+                    self.assertEqual(tool_calls[0].function.name, "weather")
+                    self.assertEqual(choices[-1].finish_reason, FinisheReason.tool_calls)
+                else:
+                    self.assertEqual(tool_calls, [])
+
+
+    async def test_formal_eos_keeps_pending_thinking_out_of_public_content(self):
+        for with_tools in (False, True):
+            with self.subTest(with_tools=with_tools):
+                request = self._tool_request()
+                request.chat_template_kwargs = {"enable_thinking": True}
+                if not with_tools:
+                    request.tools = None
+                choices = await self._stream_choices(
+                    ("notes before ", "Observa"), "Observation", request=request, eos=True
+                )
+                self.assertEqual(
+                    "".join(choice.delta.reasoning_content or "" for choice in choices),
+                    "notes before Observa",
+                )
+                self.assertEqual(
+                    "".join(choice.delta.content or "" for choice in choices), ""
+                )
+
+    async def test_formal_eos_parses_complete_call_held_by_stop_prefix(self):
+        tool_call = ("<tool_call>", "weather", "</tool_call>")
+        for chunks, content, call_count in (
+            (tool_call, "", 1),
+            (tool_call + (" then ",) + tool_call, " then ", 2),
+        ):
+            with self.subTest(call_count=call_count):
+                choices = await self._stream_choices(
+                    chunks, "".join(chunks) + "more", eos=True
+                )
+                self.assertEqual(
+                    "".join(choice.delta.content or "" for choice in choices),
+                    content,
+                )
+                calls = [
+                    call
+                    for choice in choices
+                    for call in (choice.delta.tool_calls or [])
+                ]
+                self.assertEqual([call.index for call in calls], list(range(call_count)))
+                for call in calls:
+                    self.assertEqual(call.function.name, "weather")
+                    self.assertEqual(json.loads(call.function.arguments), {})
+                self.assertEqual(choices[-1].finish_reason, FinisheReason.tool_calls)
 
 
 class FrontendMetricRendererTest(IsolatedAsyncioTestCase):

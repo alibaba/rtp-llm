@@ -5,6 +5,7 @@ from typing import (
     Callable,
     Dict,
     List,
+    Literal,
     NamedTuple,
     Optional,
     Sequence,
@@ -86,6 +87,7 @@ class MultimodalTokenExpansion:
     token_ids: Sequence[int]
     # (offset, length) in the expanded sequence, in ViT output segment order.
     spans: List[Tuple[int, int]]
+    position_grids: List[Optional[Tuple[int, int]]] = field(default_factory=list)
 
 
 @dataclass
@@ -199,6 +201,7 @@ class GenerateOutput:
     # denotes the legacy one-row-per-output-token contract.
     logprobs_offset: Optional[int] = None
     logprobs_count: Optional[int] = None
+    finish_reason: Optional[Literal["stop", "length"]] = None
 
     class Config:
         arbitrary_types_allowed = True

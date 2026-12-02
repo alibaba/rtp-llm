@@ -34,7 +34,8 @@ ErrorInfo preprocessForPD(std::shared_ptr<GenerateInput>& input,
                           bool                            is_mtp_eagle,
                           RoleType                        role,
                           grpc::ServerContext*            server_context,
-                          const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& span);
+                          const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& span,
+                          bool require_position_grids = false);
 
 // Rebuild a failed Prefill MM attempt from immutable wire input, preserving the
 // original local request deadline and start time. Decode never calls this path.

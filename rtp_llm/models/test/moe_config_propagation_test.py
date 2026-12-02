@@ -123,21 +123,27 @@ class MoeConfigPropagationTest(unittest.TestCase):
     def test_loop_prefill_budget_bounds_workspace_without_shortening_context(self):
         from rtp_llm.ops import CPRotateMethod
 
-        for role, chunk, cp_size, rows, expected_chunk, expected_capacity in (
-            (RoleType.PREFILL, 0, 1, 1, 2048, 2048),
-            (RoleType.PDFUSION, 0, 1, 4, 2048, 2048),
-            (RoleType.PREFILL, 8192, 1, 4, 8192, 8192),
-            (RoleType.PREFILL, 255, 1, 1, 192, 192),
-            (RoleType.PREFILL, 256, 2, 4, 256, 512),
-            (RoleType.PREFILL, 0, 8, 4, 2048, 4096),
-            (RoleType.PREFILL, 0, 2, 4096, 2048, 4096),
-            (RoleType.DECODE, 0, 1, 1, 0, 1000000),
+        for role, chunk, cp_size, rows, anchors, expected_chunk, expected_capacity in (
+            (RoleType.PREFILL, 0, 1, 1, None, 2048, 2048),
+            (RoleType.PREFILL, 0, 1, 1, 8, 1792, 1792),
+            (RoleType.PREFILL, 0, 1, 1, 28, 512, 512),
+            (RoleType.PDFUSION, 0, 1, 4, None, 2048, 2048),
+            (RoleType.PREFILL, 8192, 1, 4, None, 8192, 8192),
+            (RoleType.PREFILL, 255, 1, 1, None, 192, 192),
+            (RoleType.PREFILL, 256, 2, 4, None, 256, 512),
+            (RoleType.PREFILL, 0, 8, 4, None, 2048, 4096),
+            (RoleType.PREFILL, 0, 2, 4096, None, 2048, 4096),
+            (RoleType.DECODE, 0, 1, 1, None, 0, 1000000),
         ):
-            with self.subTest(role=role, chunk=chunk, cp_size=cp_size, rows=rows):
+            with self.subTest(
+                role=role, chunk=chunk, cp_size=cp_size, rows=rows, anchors=anchors
+            ):
                 config = ModelConfig()
                 config.max_seq_len = 1000000
                 config.num_layers = 106
                 config._glm5_layer_source_ids = tuple(range(106))
+                if anchors is not None:
+                    config._glm5_loop_topk_snapshots = anchors
                 config.attn_config.tokens_per_block = 64
                 scheduler = SimpleNamespace(
                     max_context_batch_size=rows,

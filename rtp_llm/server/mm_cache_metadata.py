@@ -86,7 +86,12 @@ def get_mm_cache_metadata(
         for entry in metadata["entries"]:
             if not entry.get("greennet_passed", False):
                 entry.update(hit=False, hash_hit=False)
-                for field in ("feature_hashes", "split_size", "entry_generation"):
+                for field in (
+                    "feature_hashes",
+                    "split_size",
+                    "entry_generation",
+                    "routing_segments",
+                ):
                     entry.pop(field, None)
     missing = {entry["key"] for entry in metadata["entries"] if not entry["hash_hit"]}
     if not missing or inputs is None:
@@ -153,6 +158,11 @@ def get_mm_cache_metadata(
                 else [int(h) for tensor in hashes for h in tensor.tolist()]
             ),
         }
+        routing_segments = getattr(result, "routing_segments", ())
+        if routing_segments:
+            completed[key]["routing_segments"] = [
+                segment.to_metadata() for segment in routing_segments
+            ]
     metadata["entries"] = [
         completed.get(entry["key"], entry) for entry in metadata["entries"]
     ]
@@ -164,7 +174,7 @@ def metadata_to_proto(metadata):
         worker_instance=metadata["worker_instance"],
     )
     for entry in metadata["entries"]:
-        response.entries.add(
+        response_entry = response.entries.add(
             key=entry["key"],
             hash_hit=entry.get("hash_hit", entry.get("hit", False)),
             embedding_hit=entry.get("embedding_hit", False),
@@ -174,6 +184,14 @@ def metadata_to_proto(metadata):
             split_size=entry.get("split_size", []),
             feature_hashes=entry.get("feature_hashes", b""),
         )
+        for sidecar in entry.get("routing_segments", ()):
+            segment = response_entry.routing_segments.add(
+                prefix_ids=sidecar["prefix_ids"], suffix_ids=sidecar["suffix_ids"]
+            )
+            segment.position_grid.height = sidecar["grid_height"]
+            segment.position_grid.width = sidecar["grid_width"]
+    if response.ByteSize() > MAX_METADATA_BYTES:
+        raise OverflowError("multimodal metadata response exceeds byte limit")
     return response
 
 
@@ -196,6 +214,29 @@ def metadata_from_proto(response):
         total_rows += len(hashes)
         if total_rows > MAX_METADATA_ROWS:
             raise ValueError("multimodal metadata response exceeds row limit")
+        segments = []
+        if entry.routing_segments:
+            if not entry.hash_hit or len(entry.routing_segments) != len(sizes):
+                raise ValueError("invalid ViT routing segment count")
+            for count, segment in zip(sizes, entry.routing_segments):
+                height, width = (
+                    segment.position_grid.height,
+                    segment.position_grid.width,
+                )
+                if height <= 0 or width <= 0 or height * width != count:
+                    raise ValueError("invalid ViT routing grid")
+                if any(
+                    token < 0 for token in (*segment.prefix_ids, *segment.suffix_ids)
+                ):
+                    raise ValueError("invalid ViT routing text tokens")
+                segments.append(
+                    {
+                        "grid_height": height,
+                        "grid_width": width,
+                        "prefix_ids": tuple(segment.prefix_ids),
+                        "suffix_ids": tuple(segment.suffix_ids),
+                    }
+                )
         entries.append(
             {
                 "key": entry.key,
@@ -209,6 +250,8 @@ def metadata_from_proto(response):
                 "feature_hashes": hashes,
             }
         )
+        if segments:
+            entries[-1]["routing_segments"] = segments
     return {
         "worker_instance": response.worker_instance,
         "entries": entries,

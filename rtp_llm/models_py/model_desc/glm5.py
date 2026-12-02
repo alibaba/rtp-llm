@@ -108,6 +108,26 @@ class Glm5LoopDampGate(nn.Module):
         return updated.to(previous.dtype)
 
 
+class Glm5CheckpointDampGate(nn.Module):
+    """Calibrated damp gate without a learned normalization scale."""
+
+    def __init__(self, projection: torch.Tensor, bias: torch.Tensor):
+        super().__init__()
+        if projection.ndim != 2 or projection.size(0) != 1 or bias.shape != (1,):
+            raise ValueError(
+                "GLM5 checkpoint loop gate requires weight [1, hidden] and bias [1]"
+            )
+        self.register_buffer("projection", projection, persistent=False)
+        self.register_buffer("bias", bias, persistent=False)
+
+    def forward(self, previous: torch.Tensor, candidate: torch.Tensor) -> torch.Tensor:
+        # The checkpoint uses activation-dtype intermediates and PyTorch's
+        # default RMSNorm epsilon, independently of the decoder norm.
+        normalized = F.rms_norm(previous, (previous.size(-1),))
+        beta = torch.sigmoid(F.linear(normalized, self.projection, self.bias))
+        return previous + beta * (candidate - previous)
+
+
 class Glm5MoeLayer(GenericMoeLayer):
     """Common MoE execution with GLM5 gate sizing and graph/prepacked support."""
 
@@ -765,11 +785,23 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             fmha_config=fmha_config,
             py_hw_kernel_config=py_hw_kernel_config,
         )
+        self._configure_glm_loop_graph_positions()
         self.moe_config = moe_config
         self.max_generate_batch_size = max_generate_batch_size
         self.embed_tokens = Embedding(
             model_config, parallelism_config, weights.get_global_weight(W.embedding)
         )
+
+    def _configure_glm_loop_graph_positions(self):
+        # Base RoPE still produces the frequency table. Explicit three-axis
+        # positions are transported separately, including capture/replay.
+        # Install the C++ hook only for formal Loop checkpoints so legacy GLM
+        # keeps its existing graph contract (no explicit position transport).
+        if getattr(self.config, "_glm_loop_checkpoint", False):
+            self.cuda_graph_position_id_len_factor = self._glm_loop_graph_factor
+
+    def _glm_loop_graph_factor(self):
+        return 3
 
     def _initialize_decoder_layers(self) -> None:
         self.layers = nn.ModuleList(
@@ -830,13 +862,32 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         self, inputs, is_cuda_graph: bool = False, cuda_graph_selection_mode=None
     ):
         state = getattr(self, "_pinned_mla_state", None)
+        config = getattr(self, "config", None)
+        loop_draft = getattr(config, "_glm_loop_checkpoint", False) and getattr(
+            config, "is_mtp", False
+        )
         if state is None:
+            if loop_draft:
+                attention = get_attention_inputs_value(inputs)
+                if isinstance(attention, Mapping) and set(attention) == {
+                    "default",
+                    "indexer_kv",
+                }:
+                    return self._create_tagged_fmha(
+                        attention,
+                        force_sparse_prefill=True,
+                        is_cuda_graph=is_cuda_graph,
+                        cuda_graph_selection_mode=cuda_graph_selection_mode,
+                    )
+                # Let the base handle cacheless warmup and validate tags.
             return super().prepare_fmha_impl(
                 inputs, is_cuda_graph, cuda_graph_selection_mode
             )
         attention = get_attention_inputs_value(inputs)
         default_inputs = attention["default"]
-        use_loop = getattr(self, "_loop_gates", None) is not None
+        force_sparse_prefill = (
+            getattr(self, "_loop_gates", None) is not None or loop_draft
+        )
         if (
             default_inputs.is_prefill
             and not default_inputs.is_target_verify
@@ -854,14 +905,14 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 default_inputs, state[1][0][0]
             )
             if staging is None:
-                if use_loop:
+                if force_sparse_prefill:
                     return self._create_tagged_fmha(
                         attention, force_sparse_prefill=True
                     )
                 return super().prepare_fmha_impl(inputs)
             fmha = self._create_tagged_fmha(
                 {"default": staging.inputs, "indexer_kv": attention["indexer_kv"]},
-                force_sparse_prefill=use_loop,
+                force_sparse_prefill=force_sparse_prefill,
             )
             default = fmha["default"]
             staging.writer = default.write_cache_store_impl
@@ -869,7 +920,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             default.pinned_mla_context = staging
             return fmha
 
-        if use_loop:
+        if force_sparse_prefill:
             fmha = self._create_tagged_fmha(
                 attention,
                 force_sparse_prefill=True,
@@ -974,6 +1025,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         loop_gates = getattr(self, "_loop_gates", None)
         loop_topk = deque()
         loop_input = None
+        coda_reuses_topk = False
         if loop_gates is not None:
             if loop_swa_inputs is None or self.kv_cache is None:
                 raise RuntimeError(
@@ -982,6 +1034,10 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             loop_start, pass2_start = self.config._glm5_loop_layer_range
             loop_depth = pass2_start - loop_start
             pass2_end = pass2_start + loop_depth
+            coda_reuses_topk = (
+                pass2_end < self.layer_num
+                and not self.layers[pass2_end].self_attn.has_indexer
+            )
         layered_cache = getattr(self, "_layered_prefill_cache", None)
         staging = (
             layered_cache.forward(default_fmha) if layered_cache else nullcontext()
@@ -1025,7 +1081,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 loop_attention = {}
                 in_pass2 = loop_gates is not None and pass2_start <= idx < pass2_end
                 if loop_gates is not None and idx == pass2_end:
-                    # Coda validates its own cache and starts with its own Indexer.
+                    # Coda evaluates CMP separately from the loop region.
                     enable_cmp = cmp_available and should_enable_glm5_cmp(
                         self.layers,
                         self.layer_num,
@@ -1090,18 +1146,26 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                         **loop_attention,
                     )
                 hidden_states, residual = result.hidden_states, result.residual
-                # Pass 2 consumes its saved selections in order and Coda starts
-                # with its own indexer. Drop the consumed references here so
-                # each shared selection can be freed after its last layer.
-                prev_topk_indices = None if in_pass2 else result.topk_indices
+                # Each Pass 2 layer consumes its own saved selection. If the
+                # Coda starts with a shared indexer, its predecessor is the
+                # physical layer paired with the last Pass 2 layer.
+                if in_pass2:
+                    prev_topk_indices = (
+                        layer_topk
+                        if coda_reuses_topk and idx + 1 == pass2_end
+                        else None
+                    )
+                else:
+                    prev_topk_indices = result.topk_indices
                 del layer_topk, result
                 if loop_gates is not None and loop_start <= idx < pass2_start:
                     if prev_topk_indices is None:
                         raise RuntimeError(
                             "GLM5 loop pass 1 did not produce top-k indices"
                         )
-                    if layer.self_attn.has_indexer:
-                        # Preserve each indexer's output across subsequent invocations.
+                    if layer.self_attn.has_indexer or not loop_topk:
+                        # Copy the new selection or the prelude's selection
+                        # inherited by the first layer of this pass.
                         loop_topk.append(prev_topk_indices.clone())
                     else:
                         loop_topk.append(loop_topk[-1])
@@ -1151,19 +1215,33 @@ class Glm5MoeModel(Glm5ModelBase):
         self._initialize_decoder_layers()
         self._loop_gates = None
         if getattr(model_config, "_glm5_layer_source_ids", None):
-            loop_norm = weights.get_global_weight(W.glm5_loop_gate_norm)
             loop_projection = weights.get_global_weight(W.glm5_loop_gate_weight)
             hidden_size = model_config.hidden_size
-            if loop_norm.shape != (2, hidden_size) or loop_projection.shape != (
-                2,
-                1,
-                hidden_size,
-            ):
-                raise ValueError("GLM5 loop requires two checkpoint damp gates")
-            self._loop_gates = nn.ModuleList(
-                Glm5LoopDampGate(norm, proj, model_config.layernorm_eps)
-                for norm, proj in zip(loop_norm, loop_projection)
-            )
+            if loop_projection.shape != (2, 1, hidden_size):
+                raise ValueError(
+                    "GLM5 loop requires two checkpoint damp gate projections"
+                )
+            if getattr(model_config, "_glm_loop_checkpoint", False):
+                loop_bias = weights.get_global_weight(W.glm5_loop_gate_bias)
+                if loop_bias.shape != (2, 1):
+                    raise ValueError(
+                        "GLM5 loop requires two checkpoint damp gate biases"
+                    )
+                gate_dtype = model_config.compute_dtype
+                self._loop_gates = nn.ModuleList(
+                    Glm5CheckpointDampGate(proj, bias)
+                    for proj, bias in zip(
+                        loop_projection.to(gate_dtype), loop_bias.to(gate_dtype)
+                    )
+                )
+            else:
+                loop_norm = weights.get_global_weight(W.glm5_loop_gate_norm)
+                if loop_norm.shape != (2, hidden_size):
+                    raise ValueError("GLM5 loop requires two damp gate norm weights")
+                self._loop_gates = nn.ModuleList(
+                    Glm5LoopDampGate(norm, proj, model_config.layernorm_eps)
+                    for norm, proj in zip(loop_norm, loop_projection)
+                )
         self.norm = RMSResNorm(
             weights.get_global_weight(W.final_ln_gamma), eps=model_config.layernorm_eps
         )
@@ -1257,6 +1335,19 @@ class Glm5MoeModel(Glm5ModelBase):
         return hidden_states
 
     def forward(self, inputs: PyModelInputs, fmha_impl: Any = None) -> PyModelOutputs:
+        if getattr(self.config, "_glm_loop_checkpoint", False) and getattr(
+            getattr(inputs, "multimodal_inputs", None), "multimodal_features", None
+        ):
+            if fmha_impl is None:
+                fmha_impl = self.prepare_fmha_impl(inputs)
+            default_fmha = (
+                fmha_impl["default"] if isinstance(fmha_impl, Mapping) else fmha_impl
+            )
+            if getattr(default_fmha, "glm_mrope", None) is None:
+                raise RuntimeError(
+                    "GLM Loop multimodal forward requires GLM interleaved MRoPE "
+                    "support in sparse MLA and the indexer"
+                )
         hidden_states = self.embedding(inputs)
         if fmha_impl is None:
             fmha_impl = self.prepare_fmha_impl(inputs)

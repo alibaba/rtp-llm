@@ -25,6 +25,7 @@ from rtp_llm.frontend.frontend_request_metrics import (
 )
 from rtp_llm.frontend.frontend_worker import FrontendWorker, TokenizerEncodeResponse
 from rtp_llm.frontend.request_id_generator import generate_request_id
+from rtp_llm.frontend.text_completion import TextCompletionRequest
 from rtp_llm.metrics import (
     QOS_PRIORITY_HEADER,
     AccMetrics,
@@ -472,6 +473,8 @@ class FrontendServer(object):
         response: CompleteResponseAsyncGenerator,
         metric_tags: Dict[str, str] | None = None,
         finish: Callable[[], None] | None = None,
+        *,
+        openai_done: bool = False,
     ):
         metric_tags = dict(metric_tags or self._request_metric_tags(request))
         # HTTP SERVER span owner for streaming requests: the four exits below
@@ -490,6 +493,8 @@ class FrontendServer(object):
             await self._collect_complete_response_and_record_access_log(
                 request, response
             )
+            if openai_done:
+                yield "data: [DONE]\r\n\r\n"
             if trace_state is not None:
                 _record_http_status(trace_state, 200)
                 trace_state.finish()
@@ -607,6 +612,50 @@ class FrontendServer(object):
 
         return rep
 
+    async def text_completion(
+        self, request: TextCompletionRequest, raw_request: RawRequest
+    ):
+        req = request.model_dump()
+        request_headers = extract_request_headers(raw_request.headers)
+        try:
+            sequence = self._global_controller.increment()
+        except Exception as error:
+            return self._handle_exception(
+                req, error, self._request_metric_tags(req, request_headers)
+            )
+
+        response = None
+        try:
+            request_id = self._request_id_for_slot(sequence)
+            req[request_id_field_name] = request_id
+
+            def generate_call(request_metrics: FrontendRequestMetricState):
+                assert self._frontend_worker is not None
+                assert self._openai_endpoint is not None
+                metrics_enabled = self._request_metrics.enabled
+                return self._frontend_worker.text_completion(
+                    request,
+                    request_id,
+                    self._openai_endpoint.model_name,
+                    headers=request_headers,
+                    frontend_metric_tags=(
+                        self._request_metric_tags(req, request_headers)
+                        if metrics_enabled
+                        else {}
+                    ),
+                    frontend_metric_observer=(
+                        request_metrics.observe_tps if metrics_enabled else None
+                    ),
+                )
+
+            response = await self._infer_wrap(
+                req, raw_request, generate_call, openai_done=True
+            )
+            return response
+        finally:
+            if not isinstance(response, StreamingResponse):
+                self._global_controller.decrement()
+
     async def _infer_wrap(
         self,
         req: Dict[str, Any],
@@ -614,9 +663,12 @@ class FrontendServer(object):
         generate_call: Callable[
             [FrontendRequestMetricState], CompleteResponseAsyncGenerator
         ],
+        **stream_options: bool,
     ):
         try:
-            rep = await self._infer_impl(req, raw_request, generate_call)
+            rep = await self._infer_impl(
+                req, raw_request, generate_call, **stream_options
+            )
         except BaseException as e:
             rep = self._handle_exception(
                 req,
@@ -1106,6 +1158,8 @@ class FrontendServer(object):
         generate_call: Callable[
             [FrontendRequestMetricState], CompleteResponseAsyncGenerator
         ],
+        *,
+        openai_done: bool = False,
     ):
         assert self._frontend_worker is not None
         metric_tags = self._request_metric_tags(
@@ -1162,7 +1216,9 @@ class FrontendServer(object):
                     finish_stream()
 
             return _ClosingStreamingResponse(
-                self.stream_response(req, res, metric_tags, finish_stream),
+                self.stream_response(
+                    req, res, metric_tags, finish_stream, openai_done=openai_done
+                ),
                 close=close_stream,
                 media_type="text/event-stream",
             )

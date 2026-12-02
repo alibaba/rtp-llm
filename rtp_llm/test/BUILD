@@ -532,3 +532,11 @@ py_test(
     srcs = ["compact_logprobs_renderer_test.py"],
     deps = ["//rtp_llm:testlib"],
 )
+
+py_test(
+    name = "glm54_native_renderer_test",
+    srcs = ["glm54_native_renderer_test.py"],
+    deps = ["//rtp_llm:sdk", "//rtp_llm:testlib"],
+    exec_properties = {"gpu": "L20_CU13"},
+    tags = ["L20_CU13"],
+)

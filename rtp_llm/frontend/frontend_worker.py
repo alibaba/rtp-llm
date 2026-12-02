@@ -20,6 +20,11 @@ from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
 from rtp_llm.server.misc import format_exception
 from rtp_llm.config.generate_config import GenerateConfig
 from rtp_llm.distribute.distributed_server import get_dp_rpc_addresses
+from rtp_llm.frontend.text_completion import (
+    TextCompletionRequest,
+    collect_text_completion,
+    stream_text_completion,
+)
 from rtp_llm.frontend.tokenizer_factory.tokenizer_factory import TokenizerFactory
 from rtp_llm.ops import ParallelismConfig, SpecialTokens, VitSeparation
 from rtp_llm.pipeline.pipeline import Pipeline
@@ -410,6 +415,25 @@ class FrontendWorker:
         )
         async for generate_response in stream:
             yield self._format_response_new(generate_response, generate_config)
+
+    def text_completion(
+        self,
+        request: TextCompletionRequest,
+        request_id: int,
+        model_name: str,
+        **kwargs: Any,
+    ) -> CompleteResponseAsyncGenerator:
+        return CompleteResponseAsyncGenerator(
+            stream_text_completion(
+                self.pipeline,
+                request,
+                request_id,
+                model_name,
+                generate_env_config=self.generate_env_config,
+                **kwargs,
+            ),
+            partial(collect_text_completion, stream=request.stream),
+        )
 
     def is_streaming(self, req: Dict[str, Any]):
         return RequestExtractor.is_streaming(req) or req.get("stream", False)

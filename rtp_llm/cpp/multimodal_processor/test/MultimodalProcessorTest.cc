@@ -230,7 +230,7 @@ TEST_F(MultimodalProcessorTest, CudaFeaturesAndExtraInputsBecomeReadyPinnedCpuTe
 
     private:
         ErrorResult<MultimodalOutput>
-        MultimodalEmbedding(const std::vector<MultimodalInput>, std::string, int64_t, grpc::ServerContext*) override {
+        MultimodalEmbedding(const std::vector<MultimodalInput>&, std::string, int64_t, grpc::ServerContext*) override {
             MultimodalOutput output;
             output.mm_features       = {features_};
             output.mm_extra_input    = std::vector<torch::Tensor>{extra_};
@@ -507,6 +507,56 @@ TEST_F(MultimodalProcessorTest, testExpandedLayoutDoesNotScanHashValuesAsTags) {
     input.generate_config->pd_separation = false;
     hashes[0] = torch::tensor({42}, torch::kInt32);
     EXPECT_FALSE(processor.useExpandedTokenLayout(input, features, hashes).ok());
+}
+
+TEST(MultimodalProcessorCpuTest, FrontendGridMustMatchPrefillCoordinates) {
+    FakeMultimodalProcessor processor(py::object{}, {{99}}, false, 100);
+    GenerateInput input;
+    input.input_ids = torch::tensor({1, -1, -2, 4}, torch::kInt32);
+    input.multimodal_token_layout = MultimodalTokenLayout{{{1, 2}}, {MultimodalPositionGrid{1, 2}}};
+    std::vector<torch::Tensor> features{torch::zeros({2, 4})};
+    std::vector<torch::Tensor> hashes{torch::tensor({-1, -2}, torch::kInt32)};
+    std::vector<torch::Tensor> positions{
+        torch::tensor({0, 0, 0, 0, 0, 1}, torch::kInt32).reshape({2, 3})};
+    EXPECT_TRUE(processor.useExpandedTokenLayout(input, features, hashes, positions).ok());
+    input.multimodal_token_layout->position_grids[0] = MultimodalPositionGrid{2, 1};
+    EXPECT_EQ(processor.useExpandedTokenLayout(input, features, hashes, positions).status().code(),
+              ErrorCode::MM_PROCESS_ERROR);
+}
+
+TEST(MultimodalProcessorCpuTest, NativeVideoLayoutExpandsFramesAndTimestamps) {
+    FakeMultimodalProcessor processor(py::object{}, {{90, 91}, {92, 93}}, false, 100);
+    GenerateInput input;
+    input.input_ids = torch::tensor({1, 92, 99, 93, 2, 90, 98, 91, 3}, torch::kInt32);
+    input.multimodal_inputs = std::vector<MultimodalInput>{MultimodalInput("video", 2), MultimodalInput("image", 1)};
+    std::vector<torch::Tensor> features(3, torch::zeros({2, 4}));
+    std::vector<torch::Tensor> hashes{
+        torch::tensor({-1, -2}, torch::kInt32),
+        torch::tensor({-3, -4}, torch::kInt32),
+        torch::tensor({5, 6}, torch::kInt32)};
+    constexpr int32_t magic = -54540054;
+    std::vector<torch::Tensor> layouts{
+        torch::tensor({magic, 1, 1, 2, 90, 91, 32}, torch::kInt32),
+        torch::tensor({magic, 0, 1, 2, 90, 91, 33}, torch::kInt32),
+        torch::tensor({magic, 1, 0, 0}, torch::kInt32),
+    };
+    auto expanded = processor.expandNativeVisionTokenIds(input, features, hashes, layouts);
+    ASSERT_TRUE(expanded.ok());
+    EXPECT_TRUE(torch::equal(
+        expanded.value().expanded_ids,
+        torch::tensor({1, 92, 90, -1, -2, 91, 32, 90, -3, -4, 91, 33, 93, 2, 90, 5, 6, 91, 3}, torch::kInt32)));
+    EXPECT_TRUE(torch::equal(expanded.value().locs, torch::tensor({3, 8, 15}, torch::kInt32)));
+    EXPECT_EQ(expanded.value().text_tokens_mask.sum().item<int32_t>(), 13);
+    const auto lengths = processor.getNativeVisionLengths(input, features, layouts);
+    ASSERT_TRUE(lengths.ok());
+    EXPECT_EQ(lengths.value().at(1), 2);
+    EXPECT_EQ(lengths.value().at(2), 4);
+    input.handoff_multimodal_lengths = lengths.value();
+    EXPECT_EQ(input.multimodalLengths(), lengths.value());
+
+    layouts[1][1] = 1;
+    EXPECT_FALSE(processor.expandNativeVisionTokenIds(input, features, hashes, layouts).ok());
+    EXPECT_FALSE(processor.getNativeVisionLengths(input, features, layouts).ok());
 }
 
 TEST_F(MultimodalProcessorTest, testPrecomputedFeatureHashes) {

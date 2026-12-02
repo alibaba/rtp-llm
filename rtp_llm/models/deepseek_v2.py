@@ -600,7 +600,7 @@ class DeepSeekV2(BaseModel):
         config.has_post_decoder_layernorm = True
         # config.activation_type = "gated-silu"
         config.activation_type = "SiGLU"
-        DeepSeekV2._from_hf(config, ckpt_path)
+        cls._from_hf(config, ckpt_path)
         return config
 
     def support_cuda_graph(self) -> bool:
@@ -629,13 +629,13 @@ class DeepSeekV2(BaseModel):
         )
 
     @staticmethod
-    def _from_hf(config: ModelConfig, ckpt_path: str):
+    def _from_hf(config: ModelConfig, ckpt_path: str, *, config_json=None):
         config_path = os.path.join(ckpt_path, "config.json")
         if not os.path.exists(config_path):
             return
         with open(config_path) as reader:
-            content = reader.read()
-            config_json = json.loads(content)
+            if config_json is None:
+                config_json = json.load(reader)
             config.inter_size = config_json["intermediate_size"]
             config.dense_inter_size = config.inter_size
             config.attn_config.head_num = config_json["num_attention_heads"]

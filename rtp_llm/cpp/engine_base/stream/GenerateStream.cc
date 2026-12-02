@@ -106,21 +106,29 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     generate_input_->generate_config->validateLogprobs();
     logprobs_content_started_->store(!generate_input_->generate_config->in_think_mode, std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();
-    const bool glm_loop         = isGlmLoopModel(model_config);
+    const bool glm_loop = isGlmLoopModel(model_config);
+    const bool has_mrope_media = mm_position_ids_style_ == PositionIdsStyle::MROPE && input->mm_position_ids
+                                 && !input->mm_position_ids->empty();
     const bool chunkable_vision = glm_loop && model_config.mm_model_config.is_multimodal
-                                  && mm_position_ids_style_ == PositionIdsStyle::DEFAULT && input->mm_locs
-                                  && input->text_tokens_mask && !hasMultimodalExtraInput();
-    const int unprefixed_length = chunkable_vision ? inputLength() : 0;
+                                  && (mm_position_ids_style_ == PositionIdsStyle::DEFAULT || has_mrope_media)
+                                  && input->mm_locs && input->text_tokens_mask && !hasMultimodalExtraInput();
+    const bool needs_media_offsets = chunkable_vision || has_mrope_media;
+    const int unprefixed_length = needs_media_offsets ? inputLength() : 0;
     if (!updatePrefix(resource_context.system_prompt)) {
         return;
     }
-    const int prepended_length = chunkable_vision ? inputLength() - unprefixed_length : 0;
-    if (prepended_length > 0) {
+    const int prepended_length = needs_media_offsets ? inputLength() - unprefixed_length : 0;
+    if (prepended_length > 0 && input->text_tokens_mask && input->mm_locs) {
         // Task prompts are prepended after multimodal preprocessing. Keep the
         // absolute image offsets and the mask aligned with the expanded input.
         const auto& mask        = *input->text_tokens_mask;
         input->text_tokens_mask = torch::cat({torch::ones({prepended_length}, mask.options()), mask});
         input->mm_locs          = *input->mm_locs + prepended_length;
+    }
+    if (has_mrope_media) {
+        // A PD Decode stream receives KV and advances directly to generation.
+        // Initialize the prompt-derived position anchor even without a local Prefill.
+        generateContextPositionIds();
     }
 
     // batch size depends on perf_test_, initialize it first
@@ -1513,10 +1521,19 @@ size_t GenerateStream::nextStepSeqLengthLimit() const {
 }
 
 bool GenerateStream::needFinish() {
-    const bool length_finished = seqLength() >= nextStepSeqLengthLimit();
+    const auto length_limit    = nextStepSeqLengthLimit();
+    const bool length_finished = seqLength() >= length_limit;
     /** Check EOS/stop words even at the length limit so trailing tokens are still trimmed. */
     const bool tokens_finished = needFinishBySPTokens();
-    return length_finished || tokens_finished;
+    const bool finished        = length_finished || tokens_finished;
+    if (finished && finish_reason_ == GenerateFinishReason::NONE) {
+        // A speculative batch can cross the limit after an earlier stop token.
+        // Only compare committed, trimmed tokens when classifying the result.
+        finish_reason_ = tokens_finished && seqLength() < length_limit ?
+                            GenerateFinishReason::STOP :
+                            GenerateFinishReason::LENGTH;
+    }
+    return finished;
 }
 
 bool GenerateStream::needFinishBySPTokens() {

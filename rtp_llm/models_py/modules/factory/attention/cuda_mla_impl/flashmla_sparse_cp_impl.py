@@ -1512,6 +1512,8 @@ class SparseMlaCpImpl(SparseMlaImpl):
         else:
             super().prepare(attn_for_prepare, forbid_realloc=forbid_realloc)
         self._refresh_cp_params(use_cuda_graph=forbid_realloc)
+        if self._kv_cache_sharded:
+            self._refresh_glm_mrope(attn_inputs, forbid_realloc)
 
     @staticmethod
     def fmha_type() -> FMHAType:

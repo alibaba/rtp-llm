@@ -22,6 +22,30 @@ namespace rtp_llm {
 
 namespace {
 
+constexpr int32_t kGlmLoopVisionLayout = -54540054;
+
+bool isNativeVisionLayout(const torch::Tensor& tensor) {
+    return tensor.defined() && tensor.device().is_cpu() && tensor.scalar_type() == torch::kInt32
+           && tensor.dim() == 1 && tensor.numel() >= 4 && tensor.data_ptr<int32_t>()[0] == kGlmLoopVisionLayout;
+}
+
+bool matchesPositionGrid(const torch::Tensor& tensor, const MultimodalPositionGrid& grid, int32_t length) {
+    if (!grid.matchesLength(length) || !tensor.defined() || !tensor.device().is_cpu()
+        || tensor.scalar_type() != torch::kInt32 || tensor.dim() != 2 || tensor.size(0) != length
+        || tensor.size(1) != 3) {
+        return false;
+    }
+    const auto contiguous = tensor.contiguous();
+    const auto* positions = contiguous.data_ptr<int32_t>();
+    for (int64_t row = 0; row < length; ++row) {
+        if (positions[3 * row] != 0 || positions[3 * row + 1] != row / grid.width
+            || positions[3 * row + 2] != row % grid.width) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ErrorInfo pinMultimodalTensors(std::vector<torch::Tensor>& tensors, const char* tensor_name) {
 #if USING_CUDA
     try {
@@ -148,6 +172,116 @@ MultimodalProcessor::expandTokenIds(const std::vector<torch::Tensor>&           
         std::move(expanded_ids), std::move(expanded_token_type_ids), std::move(token_masks), std::move(new_locs));
 }
 
+// The renderer emits one placeholder per media item. A video expands to
+// frame-specific image spans with text timestamps between their embeddings.
+ErrorResult<ExpandedOutput> MultimodalProcessor::expandNativeVisionTokenIds(
+    const GenerateInput&                             input,
+    const std::vector<torch::Tensor>&                features,
+    const std::optional<std::vector<torch::Tensor>>& feature_hashes,
+    const std::vector<torch::Tensor>&                layouts) {
+    const auto& ids = input.input_ids;
+    if (!ids.defined() || ids.dim() != 1 || !ids.device().is_cpu() || !ids.is_contiguous()
+        || ids.scalar_type() != torch::kInt32 || !feature_hashes || feature_hashes->size() != features.size()
+        || layouts.size() != features.size()) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid GLM Loop ViT output for token expansion"};
+    }
+    CHECK_AND_RETURN_REF(tags, getMultimodalTags(ids));
+    if (!input.multimodal_inputs || tags.size() != input.multimodal_inputs->size()) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "GLM Loop media placeholders do not match inputs"};
+    }
+
+    const auto*          tokens = ids.data_ptr<int32_t>();
+    std::vector<int32_t> output_ids;
+    std::vector<int32_t> mask;
+    std::vector<int32_t> locations;
+    int64_t              cursor = 0;
+    size_t               media = 0;
+    const auto append_text = [&](const int32_t* begin, const int32_t* end) {
+        output_ids.insert(output_ids.end(), begin, end);
+        mask.insert(mask.end(), end - begin, 1);
+    };
+    for (size_t index = 0; index < features.size(); ++index) {
+        if (!isNativeVisionLayout(layouts[index])) {
+            return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid GLM Loop frame layout"};
+        }
+        const auto layout = layouts[index].contiguous();
+        const auto* data = layout.data_ptr<int32_t>();
+        const auto group_start = data[1], prefix_len = data[2], suffix_len = data[3];
+        if ((group_start != 0 && group_start != 1) || (index == 0 && !group_start) || prefix_len < 0
+            || suffix_len < 0 || int64_t(prefix_len) + suffix_len + 4 != layout.numel()) {
+            return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid GLM Loop frame layout"};
+        }
+        int64_t text_length = 0;
+        if (group_start) {
+            if (media == tags.size()) {
+                return {ErrorCode::MM_WRONG_FORMAT_ERROR, "GLM Loop layout exceeds media placeholder count"};
+            }
+            text_length = tags[media].first - cursor;
+        }
+        const auto& hashes = (*feature_hashes)[index];
+        if (!features[index].defined() || features[index].dim() != 2 || !hashes.defined() || !hashes.device().is_cpu()
+            || hashes.scalar_type() != torch::kInt32 || hashes.dim() != 1 || hashes.numel() <= 0
+            || hashes.numel() != features[index].size(0)) {
+            return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid GLM Loop feature hashes"};
+        }
+        if (int64_t(output_ids.size()) + text_length + prefix_len + suffix_len + hashes.numel() >= max_seq_len_) {
+            return {ErrorCode::MM_LONG_PROMPT_ERROR, "input after GLM Loop token expansion exceeds max_seq_len"};
+        }
+        if (group_start) {
+            append_text(tokens + cursor, tokens + tags[media].first);
+            cursor = tags[media++].second;
+        }
+        append_text(data + 4, data + 4 + prefix_len);
+        locations.push_back(output_ids.size());
+        const auto  contiguous_hashes = hashes.contiguous();
+        const auto* hash_values       = contiguous_hashes.data_ptr<int32_t>();
+        output_ids.insert(output_ids.end(), hash_values, hash_values + hashes.numel());
+        mask.insert(mask.end(), hashes.numel(), 0);
+        append_text(data + 4 + prefix_len, data + layout.numel());
+    }
+    if (media != tags.size()) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "GLM Loop layout does not cover all media placeholders"};
+    }
+    if (int64_t(output_ids.size()) + ids.numel() - cursor >= max_seq_len_) {
+        return {ErrorCode::MM_LONG_PROMPT_ERROR, "input after GLM Loop token expansion exceeds max_seq_len"};
+    }
+    append_text(tokens + cursor, tokens + ids.numel());
+    return ExpandedOutput(torch::tensor(output_ids, torch::kInt32),
+                          {},
+                          torch::tensor(mask, torch::kInt32),
+                          torch::tensor(locations, torch::kInt32));
+}
+
+ErrorResult<std::map<int, int>> MultimodalProcessor::getNativeVisionLengths(
+    const GenerateInput&               input,
+    const std::vector<torch::Tensor>&  features,
+    const std::vector<torch::Tensor>&  layouts) {
+    if (!input.multimodal_inputs || features.size() != layouts.size()) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "GLM Loop vision layouts do not match the media inputs"};
+    }
+    std::map<int, int> lengths;
+    size_t media_count = 0;
+    for (size_t i = 0; i < layouts.size(); ++i) {
+        const auto& layout = layouts[i];
+        if (!isNativeVisionLayout(layout)) {
+            return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid GLM Loop media layout"};
+        }
+        const auto group_start = layout.data_ptr<int32_t>()[layout.stride(0)];
+        if (group_start != 0 && group_start != 1) {
+            return {ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid GLM Loop media group marker"};
+        }
+        media_count += group_start;
+        if (media_count == 0 || media_count > input.multimodal_inputs->size()) {
+            return {ErrorCode::MM_WRONG_FORMAT_ERROR, "GLM Loop media groups do not match the media inputs"};
+        }
+        lengths[(*input.multimodal_inputs)[media_count - 1].mm_type] += features[i].size(0);
+    }
+    if (media_count != input.multimodal_inputs->size()) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "GLM Loop media groups do not match the media inputs"};
+    }
+    return std::move(lengths);
+}
+
 ErrorResult<std::vector<std::pair<int32_t, int32_t>>>
 MultimodalProcessor::getMultimodalTags(const torch::Tensor& token_ids) {
     try {
@@ -201,7 +335,8 @@ ErrorResult<MultimodalOutput> MultimodalProcessor::V41MultimodalEmbedding(
 ErrorResult<ExpandedOutput>
 MultimodalProcessor::useExpandedTokenLayout(const GenerateInput&                             input,
                                             const std::vector<torch::Tensor>&                features,
-                                            const std::optional<std::vector<torch::Tensor>>& feature_hashes) {
+                                            const std::optional<std::vector<torch::Tensor>>& feature_hashes,
+                                            const std::optional<std::vector<torch::Tensor>>& positions) {
     const auto& layout = input.multimodal_token_layout.value();
     const auto& ids    = input.input_ids;
     if (layout.spans.empty() || layout.spans.size() != features.size()
@@ -213,6 +348,12 @@ MultimodalProcessor::useExpandedTokenLayout(const GenerateInput&                
         return ErrorInfo(ErrorCode::MM_WRONG_FORMAT_ERROR, "invalid expanded multimodal token ids");
     }
     RETURN_IF_STATUS_ERROR(checkExpandLength(ExpandedOutput(ids)));
+    const bool has_grids = std::any_of(layout.position_grids.begin(), layout.position_grids.end(),
+                                       [](const auto& grid) { return grid.has_value(); });
+    if (has_grids && (layout.position_grids.size() != features.size() || !positions
+                      || positions->size() != features.size())) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "frontend multimodal grids do not match ViT output"};
+    }
     int64_t                    previous_end   = 0;
     bool                       hashes_changed = false;
     std::vector<torch::Tensor> verified_hashes;
@@ -223,6 +364,10 @@ MultimodalProcessor::useExpandedTokenLayout(const GenerateInput&                
         if (offset < previous_end || length <= 0 || end > ids.numel() || !features[i].defined() || features[i].dim() < 1
             || features[i].size(0) != length) {
             return ErrorInfo(ErrorCode::MM_WRONG_FORMAT_ERROR, "frontend multimodal spans do not match ViT output");
+        }
+        if (has_grids && (!layout.position_grids[i]
+                          || !matchesPositionGrid((*positions)[i], *layout.position_grids[i], length))) {
+            return {ErrorCode::MM_PROCESS_ERROR, "ViT positions differ from the frontend multimodal position grid"};
         }
         previous_end = end;
         // Metadata can outlive an embedding. Check the fetched result before
@@ -367,17 +512,41 @@ ErrorInfo MultimodalProcessor::updateMultimodalFeatures(std::shared_ptr<rtp_llm:
     if (mm_embedding_res.mm_extra_input.has_value()) {
         mm_extra_input = std::move(mm_embedding_res.mm_extra_input.value());
     }
-    CHECK_AND_RETURN_REF(expanded_ids,
-                         input->multimodal_token_layout.has_value() ?
-                             useExpandedTokenLayout(*input, mm_features, mm_embedding_res.mm_feature_hashes) :
-                             expandTokenIds(mm_features,
-                                            input->input_ids,
-                                            input->multimodal_inputs.value(),
-                                            {},
-                                            mm_embedding_res.mm_feature_hashes));
+    const bool native_vision =
+        std::any_of(mm_extra_input.begin(), mm_extra_input.end(), isNativeVisionLayout);
+    if (native_vision && (!mm_embedding_res.mm_position_ids
+                          || mm_embedding_res.mm_position_ids->size() != mm_features.size())) {
+        return {ErrorCode::MM_WRONG_FORMAT_ERROR, "GLM Loop ViT positions do not match the embeddings"};
+    }
+    const auto expand = [&]() -> ErrorResult<ExpandedOutput> {
+        if (input->multimodal_token_layout) {
+            return useExpandedTokenLayout(*input,
+                                          mm_features,
+                                          mm_embedding_res.mm_feature_hashes,
+                                          mm_embedding_res.mm_position_ids);
+        }
+        if (native_vision) {
+            return expandNativeVisionTokenIds(*input, mm_features, mm_embedding_res.mm_feature_hashes, mm_extra_input);
+        }
+        return expandTokenIds(
+            mm_features, input->input_ids, input->multimodal_inputs.value(), {}, mm_embedding_res.mm_feature_hashes);
+    };
+    CHECK_AND_RETURN_REF(expanded_ids, expand());
     RETURN_IF_STATUS_ERROR(checkExpandLength(expanded_ids));
+    std::optional<std::map<int, int>> native_lengths;
+    if (native_vision) {
+        // Keep per-media usage even when one input video produces many frames.
+        CHECK_AND_RETURN_REF(lengths, getNativeVisionLengths(*input, mm_features, mm_extra_input));
+        native_lengths = std::move(lengths);
+        // Native layout tensors only describe prompt text; the vision features
+        // and positions are the complete model-side input.
+        mm_extra_input.clear();
+    }
     RETURN_IF_STATUS_ERROR(pinMultimodalTensors(mm_features, "embedding"));
     RETURN_IF_STATUS_ERROR(pinMultimodalTensors(mm_extra_input, "extra input"));
+    if (native_lengths) {
+        input->handoff_multimodal_lengths = std::move(native_lengths);
+    }
     input->multimodal_features = std::move(mm_features);
     input->mm_position_ids     = std::move(mm_embedding_res.mm_position_ids);
     input->mm_extra_input      = std::move(mm_extra_input);

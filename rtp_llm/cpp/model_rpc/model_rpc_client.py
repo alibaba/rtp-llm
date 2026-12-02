@@ -716,8 +716,13 @@ def trans_input(input_py: GenerateInput):
     if expansion is not None:
         input_pb.token_ids.extend(expansion.token_ids)
         input_pb.multimodal_token_layout.SetInParent()
-        for offset, length in expansion.spans:
-            input_pb.multimodal_token_layout.spans.add(offset=offset, length=length)
+        if expansion.position_grids and len(expansion.position_grids) != len(expansion.spans):
+            raise ValueError("multimodal grids must match the token spans")
+        for i, (offset, length) in enumerate(expansion.spans):
+            span = input_pb.multimodal_token_layout.spans.add(offset=offset, length=length)
+            grid = expansion.position_grids[i] if expansion.position_grids else None
+            if grid is not None:
+                span.position_grid.height, span.position_grid.width = grid
     else:
         input_pb.token_ids.extend(input_py.token_ids.reshape(-1).tolist())
     prepared = getattr(input_py, "v41_inputs", None)
@@ -1284,6 +1289,9 @@ def trans_output(
         current_aux_info = None
         if aux_info_flag and len(output_pb.aux_info) > i:
             aux_info_pb = output_pb.aux_info[i]
+            finish_reason = getattr(aux_info_pb, "finish_reason", "")
+            if output_py.finished and finish_reason in ("length", "stop"):
+                output_py.finish_reason = finish_reason
             current_aux_info = AuxInfo(
                 cost_time=aux_info_pb.cost_time_us / 1000.0,
                 first_token_cost_time=aux_info_pb.first_token_cost_time_us / 1000.0,

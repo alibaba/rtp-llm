@@ -18,6 +18,10 @@ NormalBatchStreamProcessor::NormalBatchStreamProcessor(
     model_input_gatherer_config_.mm_position_ids_style =
         static_cast<PositionIdsStyle>(model_config.mm_model_config.mm_position_ids_style);
     model_input_gatherer_config_.position_id_len_factor     = model_config.attn_config.rope_config.index_factor;
+    RTP_LLM_CHECK_WITH_INFO(
+        model_input_gatherer_config_.mm_position_ids_style != PositionIdsStyle::MROPE
+            || model_input_gatherer_config_.position_id_len_factor == 3,
+        "M-RoPE position gathering requires rope_config.index_factor=3");
     model_input_gatherer_config_.role_type                  = pd_sep_config.role_type;
     model_input_gatherer_config_.block_stride_bytes         = 0;
     model_input_gatherer_config_.scale_stride_bytes         = 0;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <grpcpp/server_context.h>
 
@@ -84,13 +85,25 @@ private:
                    torch::Tensor                                    token_type_ids = {},
                    const std::optional<std::vector<torch::Tensor>>& feature_hashes = std::nullopt);
 
+    ErrorResult<ExpandedOutput> expandNativeVisionTokenIds(
+        const GenerateInput&                             input,
+        const std::vector<torch::Tensor>&                features,
+        const std::optional<std::vector<torch::Tensor>>& feature_hashes,
+        const std::vector<torch::Tensor>&                layouts);
+
+    static ErrorResult<std::map<int, int>> getNativeVisionLengths(
+        const GenerateInput& input,
+        const std::vector<torch::Tensor>& features,
+        const std::vector<torch::Tensor>& layouts);
+
     ErrorResult<std::vector<std::pair<int32_t, int32_t>>> getMultimodalTags(const torch::Tensor& token_ids);
 
     ErrorInfo checkExpandLength(const ExpandedOutput& expand_output);
 
     ErrorResult<ExpandedOutput> useExpandedTokenLayout(const GenerateInput&                             input,
                                                        const std::vector<torch::Tensor>&                features,
-                                                       const std::optional<std::vector<torch::Tensor>>& feature_hashes);
+                                                       const std::optional<std::vector<torch::Tensor>>& feature_hashes,
+                                                       const std::optional<std::vector<torch::Tensor>>& positions = std::nullopt);
 
 public:
     ErrorInfo updateMultimodalFeatures(std::shared_ptr<rtp_llm::GenerateInput>& input,

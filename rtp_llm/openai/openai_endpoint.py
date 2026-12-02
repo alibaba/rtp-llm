@@ -8,7 +8,6 @@ from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 from fastapi import Request
 
 from rtp_llm.config.exceptions import ExceptionType, FtRuntimeException
-from rtp_llm.server.misc import format_exception
 from rtp_llm.config.generate_config import (
     GenerateConfig,
     ReturnAllProbsMode,
@@ -34,6 +33,7 @@ from rtp_llm.openai.api_datatype import (
     ChatCompletionResponseChoice,
     ChatCompletionStreamResponse,
     ChatMessage,
+    ContentPartTypeEnum,
     DebugInfo,
     FunctionCall,
     ModelCard,
@@ -52,6 +52,7 @@ from rtp_llm.openai.renderers.custom_renderer import (
 )
 from rtp_llm.ops import SpecialTokens
 from rtp_llm.server.backend_rpc_server_visitor import BackendRPCServerVisitor
+from rtp_llm.server.misc import format_exception
 from rtp_llm.server.request_headers import extract_request_headers
 from rtp_llm.utils.base_model_datatypes import FrontendMetricFrame
 from rtp_llm.utils.complete_response_async_generator import (
@@ -80,6 +81,9 @@ class OpenaiEndpoint(object):
         self.max_seq_len = model_config.max_seq_len
         self.model_name = model_config.model_name
         self.model_type = model_config.model_type
+        self._glm_loop_checkpoint = (
+            getattr(model_config, "_glm_loop_checkpoint", False) is True
+        )
         self.special_tokens = model_config.special_tokens
         template_type = model_config.template_type
         ckpt_path = model_config.ckpt_path
@@ -97,8 +101,18 @@ class OpenaiEndpoint(object):
         self.stop_words_id_list = self.special_tokens.stop_words_id_list
 
         renderer_model_type = model_config.model_type
-        if renderer_model_type == "glm_5" and model_config.mm_model_config.is_multimodal:
+        if self._glm_loop_checkpoint:
+            renderer_model_type = (
+                "glm5_4_loop_vit"
+                if model_config.mm_model_config.is_multimodal
+                else "glm5_4_loop_text"
+            )
+        elif (
+            renderer_model_type == "glm_5"
+            and model_config.mm_model_config.is_multimodal
+        ):
             renderer_model_type = "glm5_4_mock_vit"
+        self._glm_loop_native_vit = renderer_model_type == "glm5_4_loop_vit"
         render_params = RendererParams(
             model_type=renderer_model_type,
             max_seq_len=self.max_seq_len,
@@ -661,9 +675,48 @@ class OpenaiEndpoint(object):
         )
 
     def render_chat(self, chat_request: ChatCompletionRequest):
+        if (
+            getattr(self, "_glm_loop_native_vit", False)
+            and chat_request.user_template
+            and any(
+                isinstance(message.content, list)
+                and any(part.type != ContentPartTypeEnum.text for part in message.content)
+                for message in chat_request.messages
+            )
+        ):
+            raise FtRuntimeException(
+                ExceptionType.ERROR_INPUT_FORMAT_ERROR,
+                "GLM Loop media requires the checkpoint chat template; user_template cannot preserve media inputs.",
+            )
+        if (
+            getattr(self, "_glm_loop_checkpoint", False)
+            and not getattr(self, "_glm_loop_native_vit", False)
+            and any(
+                isinstance(message.content, list)
+                and any(
+                    part.type != ContentPartTypeEnum.text for part in message.content
+                )
+                for message in chat_request.messages
+            )
+        ):
+            raise FtRuntimeException(
+                ExceptionType.ERROR_INPUT_FORMAT_ERROR,
+                "This model currently accepts only text input.",
+            )
         renderer = (
             self.template_renderer if chat_request.user_template else self.chat_renderer
         )
+        if (
+            getattr(self, "_glm_loop_native_vit", False)
+            and chat_request.messages
+            and chat_request.messages[-1].partial
+            and isinstance(chat_request.messages[-1].content, list)
+            and any(part.type != ContentPartTypeEnum.text for part in chat_request.messages[-1].content)
+        ):
+            raise FtRuntimeException(
+                ExceptionType.ERROR_INPUT_FORMAT_ERROR,
+                "GLM Loop partial messages must contain text only; media cannot be used as an output prefix.",
+            )
         prepopulate_str = ""
         if len(chat_request.messages) > 0 and chat_request.messages[-1].partial:
             prepopulate_str = str(chat_request.messages[-1].content)
@@ -902,7 +955,8 @@ class OpenaiEndpoint(object):
                 )
             chat_request.stream = False
             gen_input, generate_config = self._prepare_chat_input(
-                request_ids[i] if request_ids is not None else base_request_id + i, chat_request
+                request_ids[i] if request_ids is not None else base_request_id + i,
+                chat_request,
             )
             generate_config.is_streaming = False
             if frontend_metric_observer is not None:

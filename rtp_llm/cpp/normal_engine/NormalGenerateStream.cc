@@ -246,8 +246,13 @@ bool NormalGenerateStream::canDeferTerminalOutput(const StreamUpdateInfo& update
 
 AuxInfo NormalGenerateStream::prepareAuxInfo(size_t output_len) const {
     AuxInfo aux;
-    aux.iter_count = iter_count_;
-    if (!generate_input_->generate_config->aux_info) {
+    aux.iter_count     = iter_count_;
+    const auto& config = *generateConfig();
+    // Multi-sequence streams can end different rows for different reasons.
+    if (currentBatchSize() == 1 && !hasNumBeams() && config.num_return_sequences <= 1) {
+        aux.finish_reason = finishReason();
+    }
+    if (!config.aux_info) {
         return aux;
     }
     aux.cost_time_us                        = autil::TimeUtility::currentTimeInMicroSeconds() - begin_time_us_;
@@ -539,6 +544,7 @@ GenerateOutputs NormalGenerateStream::takeLatestFrontendMetricOutput(GenerateOut
 }
 
 void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
+    const bool was_finished = finished_;
     RTP_LLM_LOG_DEBUG(__PRETTY_FUNCTION__);
     // TODO(xinfei.sxf) consider the case of pd-sep first token finished.
 
@@ -749,11 +755,10 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
         return;
     }
 
-    // A request at the sequence limit can finish without committing the
-    // handoff token. Publish its terminal frame so batch collection can finish.
-    const bool empty_terminal_output =
-        finished_ && seqLength() == inputLength() && nextStepSeqLengthLimit() <= static_cast<size_t>(inputLength());
-    if (seqLength() - last_output_pos_ == 0 && !empty_terminal_output
+    // A changing speculative reserve can finish without committing a token.
+    // Publish the terminal frame even if there is no new text in this step.
+    const bool became_finished = finished_ && !was_finished;
+    if (seqLength() == last_output_pos_ && !became_finished
         && !(update_info.num_new_tokens == 0 && generateConfig()->isPrefillOnly())) {
         return;
     }

@@ -1170,6 +1170,7 @@ class W:
     final_ln_beta = "final_layernorm.beta"
     glm5_loop_gate_norm = "glm5_loop_gate_norm.weight"
     glm5_loop_gate_weight = "glm5_loop_gate_proj.weight"
+    glm5_loop_gate_bias = "glm5_loop_gate_proj.bias"
 
     # mtp
     multi_tokens_predict_enorm = "multi_tokens_predict_enorm.weight"
@@ -1560,6 +1561,7 @@ class W:
         final_ln_beta: sp_id,
         glm5_loop_gate_norm: sp_id,
         glm5_loop_gate_weight: sp_id,
+        glm5_loop_gate_bias: sp_id,
         pre_ln_gamma: sp_id,
         pre_ln_beta: sp_id,
         linear_bias_slopes: split_slopes_tp,

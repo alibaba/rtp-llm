@@ -51,13 +51,15 @@ torch::Tensor PositionIdsGenerator::generatePositionIds(int32_t                 
             position_ids    = res.data_ptr<int32_t>();
             int32_t now_pos = 0, now_id = 0, mm_idx = 0;
 
-            if (!mm_locs && !mm_position_ids) {
+            if ((!mm_locs || mm_locs->numel() == 0) && (!mm_position_ids || mm_position_ids->empty())) {
                 for (int32_t i = 0; i < input_len; ++i) {
                     position_ids[3 * i] = position_ids[3 * i + 1] = position_ids[3 * i + 2] = i;
                 }
             } else {
-                int32_t* mm_loc_data = mm_locs.value().data_ptr<int32_t>();
-                auto     mm_pos_ids  = mm_position_ids.value();
+                TORCH_CHECK(mm_locs && mm_position_ids && mm_locs->numel() == static_cast<int64_t>(mm_position_ids->size()),
+                            "M-RoPE requires positions for every media span");
+                const auto* mm_loc_data = mm_locs->data_ptr<int32_t>();
+                const auto& mm_pos_ids  = *mm_position_ids;
                 while (now_pos < input_len) {
                     if (mm_idx >= mm_locs.value().numel() || now_pos < mm_loc_data[mm_idx]) {
                         position_ids[now_pos * 3] = position_ids[now_pos * 3 + 1] = position_ids[now_pos * 3 + 2] =
@@ -65,10 +67,17 @@ torch::Tensor PositionIdsGenerator::generatePositionIds(int32_t                 
                         now_pos++;
                         now_id++;
                     } else {
-                        int32_t feature_len = mm_pos_ids[mm_idx].size(0);
+                        const auto media_positions = mm_pos_ids[mm_idx].contiguous();
+                        TORCH_CHECK(media_positions.dim() == 2 && media_positions.size(1) == 3
+                                        && media_positions.device().is_cpu(),
+                                    "M-RoPE media positions must be contiguous CPU [rows, 3] tensors");
+                        const auto feature_len = media_positions.size(0);
+                        TORCH_CHECK(feature_len > 0 && feature_len <= input_len - now_pos
+                                        && now_pos == mm_loc_data[mm_idx],
+                                    "M-RoPE media span exceeds the input token range");
+                        const auto* mm_pos_id = media_positions.data_ptr<int32_t>();
                         for (int32_t i = 0; i < feature_len; ++i) {
-                            int32_t  now_pos_tmp              = now_pos + i;
-                            int32_t* mm_pos_id                = mm_pos_ids[mm_idx].data_ptr<int32_t>();
+                            const int32_t now_pos_tmp = now_pos + i;
                             position_ids[3 * now_pos_tmp]     = mm_pos_id[3 * i] + now_id;
                             position_ids[3 * now_pos_tmp + 1] = mm_pos_id[3 * i + 1] + now_id;
                             position_ids[3 * now_pos_tmp + 2] = mm_pos_id[3 * i + 2] + now_id;
@@ -80,6 +89,7 @@ torch::Tensor PositionIdsGenerator::generatePositionIds(int32_t                 
                         mm_idx++;
                     }
                 }
+                TORCH_CHECK(mm_idx == mm_locs->numel(), "M-RoPE media span starts outside the input token range");
             }
             break;
         }

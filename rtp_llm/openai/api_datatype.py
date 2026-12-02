@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import (
     BaseModel,
     Field,
+    PrivateAttr,
     StrictInt,
     StrictStr,
     field_validator,
@@ -120,9 +121,28 @@ class ChatMessage(BaseModel):
 
 
 class GPTFunctionDefinition(BaseModel):
+    _template_field_order: tuple[str, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _capture_template_field_order(cls, value, handler):
+        result = handler(value)
+        if isinstance(value, dict):
+            result._template_field_order = tuple(value)
+        return result
+
+    def template_dict(self) -> Dict[str, Any]:
+        values = self.model_dump(exclude_unset=True, mode="json")
+        return {
+            key: values[key]
+            for key in dict.fromkeys((*self._template_field_order, *values))
+            if key in values
+        }
+
     name: str
     description: str
     parameters: Dict[str, Any]
+    defer_loading: Optional[bool] = None
 
     # These parameters are for qwen style function.
     name_for_model: Optional[str] = None
