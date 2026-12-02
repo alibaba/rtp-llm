@@ -412,8 +412,10 @@ bool NaviSchedClient::init()
     const auto historyDirectory =
         std::filesystem::path(snapshotRoot) / getConfig().name / "replay_history";
     const auto legacyHistoryDirectory = historyDirectory / historyKey.str();
-    if (!_replayClientR->configureHistory(historyDirectory.string(), 20000,
-                                          legacyHistoryDirectory.string())) {
+    if (!_replayClientR->configureClientHistory(historyDirectory.string(),
+                                               _clientConfig.replayHistoryClientIndex,
+                                               _clientConfig.replayHistoryClientCount,
+                                               legacyHistoryDirectory.string())) {
         AUTIL_LOG(ERROR, "configure persistent replay history failed, path [%s]",
                   historyDirectory.c_str());
         stop();

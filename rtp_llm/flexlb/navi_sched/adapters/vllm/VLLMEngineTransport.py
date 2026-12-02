@@ -148,6 +148,8 @@ class VLLMEngineTransport:
             self._adapter_config,
             enable_agent_forward=True,
             kmon_tags=_make_client_kmon_tags(self._client_index),
+            replay_history_client_index=self._client_index,
+            replay_history_client_count=int(getattr(self._engine_core, "client_count", 1)),
         )
 
     async def _ensure_client(self) -> None:

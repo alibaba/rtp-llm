@@ -329,6 +329,8 @@ struct NaviSchedClientConfig {
     bool enableSampleCollection = true;
     bool enableAgentForward = false;
     bool expectAgentResponseStream = true;
+    int32_t replayHistoryClientIndex = -1;
+    int32_t replayHistoryClientCount = 1;
 };
 
 struct NaviSchedMasterConfig {

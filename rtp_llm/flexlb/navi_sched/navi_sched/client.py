@@ -32,6 +32,8 @@ class NaviSchedClient(RoleFacade):
         enable_sample_collection: bool = True,
         local_agent_biz_name: str = "",
         local_agent_address: str = "",
+        replay_history_client_index: int = -1,
+        replay_history_client_count: int = 1,
         **options,
     ):
         configureNaviSchedAlog()
@@ -45,6 +47,8 @@ class NaviSchedClient(RoleFacade):
             runtime_config,
         )
         config.service = service_config
+        config.replay_history_client_index = replay_history_client_index
+        config.replay_history_client_count = replay_history_client_count
         config.master_biz_name = str(master_biz_name)
         config.local_agent_biz_name = str(local_agent_biz_name)
         config.local_agent_address = str(local_agent_address)
