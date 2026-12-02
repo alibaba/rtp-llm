@@ -829,22 +829,55 @@ public:
         return reporter;
     }
 
+    std::shared_ptr<NaviSchedObservedPrefillStep> startObservedPrefillStep(
+        const std::vector<BatchRequest> &rows, const std::vector<int64_t> &computed,
+        const std::map<uint64_t, int64_t> &promptTokens) const
+    {
+        if (!_agent) return nullptr;
+        std::vector<NaviSchedBatchRequest> requests;
+        requests.reserve(rows.size());
+        for (const auto &[id, tokens, blockSize, hashes] : rows) {
+            const auto prompt = promptTokens.find(id);
+            if (prompt == promptTokens.end()) return nullptr;
+            NaviSchedBatchRequest request;
+            request.requestId = id;
+            request.totalTokenCount = tokens;
+            request.blockSize = blockSize;
+            request.blockHashes = std::make_shared<const NaviSchedBlockHashes>(hashes);
+            request.cachePublicationTokenCount = prompt->second;
+            requests.push_back(std::move(request));
+        }
+        return _agent->startObservedPrefillStep(requests, computed);
+    }
+
+    static std::vector<NaviSchedRequestStats> toRequestStats(const std::vector<RequestStats> &values)
+    {
+        std::vector<NaviSchedRequestStats> requests;
+        requests.reserve(values.size());
+        for (const auto &[id, tokens, hits] : values) {
+            NaviSchedRequestStats request;
+            request.requestId = id;
+            request.totalTokenCount = tokens;
+            request.cacheHitTokenCount = hits;
+            requests.push_back(request);
+        }
+        return requests;
+    }
+
     static bool finishBatch(const NaviSchedBatchFinishReporterPtr &reporter,
                             const std::vector<RequestStats> &values)
     {
-        if (!reporter || values.empty()) {
-            return false;
-        }
-        std::vector<NaviSchedRequestStats> requests;
-        requests.reserve(values.size());
-        for (const auto &value : values) {
-            NaviSchedRequestStats request;
-            request.requestId = std::get<0>(value);
-            request.totalTokenCount = std::get<1>(value);
-            request.cacheHitTokenCount = std::get<2>(value);
-            requests.emplace_back(request);
-        }
-        return reporter->finishBatch(requests);
+        return reporter && !values.empty() && reporter->finishBatch(toRequestStats(values));
+    }
+
+    bool finishObservedPrefillStep(const std::shared_ptr<NaviSchedObservedPrefillStep> &step,
+                                   const std::vector<RequestStats> &physical,
+                                   const std::vector<RequestStats> &completed,
+                                   double latencyMs, int64_t eventTimeUs) const
+    {
+        if (!step || !_agent || !step->finish()) return false;
+        return _agent->recordObservedPrefillStep(
+            toRequestStats(physical), toRequestStats(completed), latencyMs, eventTimeUs);
     }
 
     bool enableObservedExecutionWindowTraining()
@@ -1438,9 +1471,25 @@ void bindNaviSchedData(py::module_ &m)
                      return callback(checked, full, tail);
                  });
              });
+    py::class_<NaviSchedObservedPrefillStep, std::shared_ptr<NaviSchedObservedPrefillStep>>(
+        m, "_VLLMObservedPrefillStep")
+        .def("abort", &NaviSchedObservedPrefillStep::abort, py::call_guard<py::gil_scoped_release>())
+        .def("make_cache_publication_reporter",
+             [](const std::shared_ptr<NaviSchedObservedPrefillStep> &step) {
+                 return py::cpp_function([step](const std::vector<uint64_t> &full,
+                                               const std::vector<uint64_t> &tail, int type) {
+                     const auto checked = VLLMAgentBridge::checkedCacheKeyType(type);
+                     py::gil_scoped_release release;
+                     return step->publicationFailed(checked, full, tail);
+                 });
+             });
     py::class_<VLLMAgentBridge>(m, "_VLLMAgentBridge")
         .def(py::init<const std::shared_ptr<NaviSchedAgent> &, bool>(), py::arg("agent"),
              py::arg("pd_separated") = false)
+        .def("start_observed_prefill_step", &VLLMAgentBridge::startObservedPrefillStep,
+             py::call_guard<py::gil_scoped_release>())
+        .def("finish_observed_prefill_step", &VLLMAgentBridge::finishObservedPrefillStep,
+             py::call_guard<py::gil_scoped_release>())
         .def("start_batch", &VLLMAgentBridge::startBatch, py::arg("batch_id"),
              py::arg("requests"),
              py::arg("prefix_cache_prompt_tokens") = std::map<uint64_t, int64_t>(),

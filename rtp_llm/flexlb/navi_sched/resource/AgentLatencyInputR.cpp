@@ -408,7 +408,8 @@ bool AgentLatencyInputR::submitObservedExecutionSample(
 
 bool AgentLatencyInputR::submitObservedBatchFinished(
     const std::vector<NaviSchedRequestStats> &requests, double latencyMs,
-    int32_t inflightRequests, int64_t eventTimeUs)
+    int32_t inflightRequests, int64_t eventTimeUs,
+    const std::vector<NaviSchedRequestStats> *completed)
 {
     if (requests.empty() || !std::isfinite(latencyMs) || latencyMs < 0.0 ||
         inflightRequests < 0) {
@@ -421,10 +422,24 @@ bool AgentLatencyInputR::submitObservedBatchFinished(
     }
     AgentLatencyInput input;
     input.type = AgentLatencyInputType::OBSERVED_BATCH_FINISHED;
+    if (completed) {
+        if (completed->size() > requests.size()) return false;
+        int64_t hit = 0;
+        int64_t miss = 0;
+        for (const auto &r : *completed) {
+            if (!r.valid() || r.cacheHitTokenCount > std::numeric_limits<int64_t>::max() - hit ||
+                r.totalTokenCount - r.cacheHitTokenCount > std::numeric_limits<int64_t>::max() - miss) {
+                return false;
+            }
+            hit += r.cacheHitTokenCount;
+            miss += r.totalTokenCount - r.cacheHitTokenCount;
+        }
+        input.completedCacheTokens.emplace(hit, miss);
+    }
     input.queries = requests;
     input.latencyMs = latencyMs;
     input.inflightRequests = inflightRequests;
-    input.completedRequestCount = static_cast<int32_t>(requests.size());
+    input.completedRequestCount = static_cast<int32_t>(completed ? completed->size() : requests.size());
     input.eventTimeUs = eventTimeUs;
     return submit(std::move(input));
 }

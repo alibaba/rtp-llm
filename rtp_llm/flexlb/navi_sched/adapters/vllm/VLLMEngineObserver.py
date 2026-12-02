@@ -1067,6 +1067,15 @@ class _AdmissionState:
 
 
 @dataclass
+class _ObservedLocalPrefillStep:
+    handle: Any
+    physical_stats: list
+    completed_requests: list
+    started_ns: int
+    settled: bool = False
+
+
+@dataclass
 class _BatchProgress:
     batch_handle: Any
     state: Any | None
@@ -1704,8 +1713,6 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
             vllm_config, latency_model_fingerprint
         )
         self._native_prepare_port = config.server_port
-        self._batch_ids = itertools.count(1)
-        self._batch_id_prefix = (os.getpid() & 0x7FFFFFFF) << 32
         self._pending_forward_batches: dict[int, _ForwardBatchState] = {}
         self._scheduled_forward_batches: dict[int, _ForwardBatchState] = {}
         self._forward_request_states: dict[str, _ForwardBatchState] = {}
@@ -5181,6 +5188,8 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         publication_reporters = {}
         local_publication_requests = {}
         local_request_ids = set()
+        completed_local_requests = []
+        local_computed_tokens = []
         for internal_request_id in scheduler_output.num_scheduled_tokens:
             request = get_request(internal_request_id)
             if request is None:
@@ -5326,6 +5335,15 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                     (request_id, total_tokens, self._block_size, block_hashes)
                 )
                 local_request_stats.append((request_id, total_tokens, cache_hit_tokens))
+                local_computed_tokens.append(computed_before_schedule)
+                if not hasattr(request, "_navi_local_initial_cache_hits"):
+                    request._navi_local_initial_cache_hits = (
+                        prefix_cache_hits
+                        if 0 <= prefix_cache_hits <= request.num_prompt_tokens
+                        else computed_before_schedule
+                    )
+                if computed_after_schedule >= request.num_prompt_tokens:
+                    completed_local_requests.append((request, request_id))
                 continue
 
             with state.lock:
@@ -5431,25 +5449,23 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
                 state.pending_prefill_steps += 1
 
         if local_batch_requests:
-            batch_id = self._batch_id_prefix | next(self._batch_ids)
-            if self._native_ingress:
-                handle = self._bridge.start_batch(
-                    batch_id,
-                    local_batch_requests,
-                    prefix_cache_prompt_tokens=publication_prompt_tokens,
-                )
-            else:
-                handle = self._bridge.start_batch(batch_id, local_batch_requests)
+            handle = self._bridge.start_observed_prefill_step(
+                local_batch_requests, local_computed_tokens, publication_prompt_tokens
+            )
             if handle is None:
-                logger.error("failed to start NaviSched batch %d", batch_id)
-            else:
-                execution_step.batch_progress.append(
-                    _BatchProgress((handle, local_request_stats), None)
+                raise RuntimeError("failed to observe local vLLM prefill step")
+            execution_step.batch_progress.append(
+                _BatchProgress(
+                    _ObservedLocalPrefillStep(
+                        handle, local_request_stats, completed_local_requests, execution_step.started_ns
+                    ),
+                    None,
                 )
-                publication_reporters.update(
-                    (external_id, handle)
-                    for external_id in local_publication_requests.values()
-                )
+            )
+            publication_reporters.update(
+                (external_id, handle)
+                for external_id in local_publication_requests.values()
+            )
         if self._native_ingress and self._v6d_scheduler is not None:
             self._attach_v6d_publication_reporters(publication_reporters)
         if (
@@ -5464,6 +5480,13 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
         released_states = set()
         for progress in execution_step.batch_progress:
             state = progress.state
+            if isinstance(progress.batch_handle, _ObservedLocalPrefillStep):
+                step = progress.batch_handle
+                with self._execution_lock:
+                    if step.settled:
+                        continue
+                    step.settled = True
+                step.handle.abort()
             if state is None or id(state) in released_states:
                 continue
             released_states.add(id(state))
@@ -5664,6 +5687,26 @@ class VLLMEngineObserver(VLLMCoreCallbacks):
     def _finish_batch(
         self, batch_handle, completed_ns=None, completed_time_us=0
     ) -> None:
+        if isinstance(batch_handle, _ObservedLocalPrefillStep):
+            step = batch_handle
+            completed = []
+            with self._execution_lock:
+                if step.settled:
+                    return
+                step.settled = True
+                for request, request_id in step.completed_requests:
+                    if not getattr(request, "_navi_local_prefill_counted", False):
+                        completed.append((
+                            request_id, request.num_prompt_tokens, request._navi_local_initial_cache_hits
+                        ))
+                        request._navi_local_prefill_counted = True
+            end_ns = completed_ns or time.perf_counter_ns()
+            if not self._bridge.finish_observed_prefill_step(
+                step.handle, step.physical_stats, completed, (end_ns - step.started_ns) / 1e6,
+                completed_time_us or time.time_ns() // 1000,
+            ):
+                logger.error("failed to report local vLLM prefill step")
+            return
         if isinstance(batch_handle, _ForwardBatchState):
             state = batch_handle
             error = None

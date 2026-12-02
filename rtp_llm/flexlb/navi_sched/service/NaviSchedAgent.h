@@ -12,6 +12,21 @@ namespace navi_sched {
 class NaviSchedAgentImpl;
 class NaviSchedLatencyFeatures;
 
+class NAVI_SCHED_API NaviSchedObservedPrefillStep {
+public:
+    ~NaviSchedObservedPrefillStep();
+    bool finish();
+    void abort();
+    bool publicationFailed(NaviSchedCacheKeyType type,
+                           const NaviSchedBlockHashes &full, const NaviSchedBlockHashes &tail);
+
+private:
+    friend class NaviSchedAgentImpl;
+    struct State;
+    explicit NaviSchedObservedPrefillStep(std::shared_ptr<State> state);
+    std::shared_ptr<State> _state;
+};
+
 class NAVI_SCHED_API NaviSchedBatchFinishReporter {
 public:
     ~NaviSchedBatchFinishReporter();
@@ -106,6 +121,12 @@ public:
                                        double latencyMs, int64_t executionStepCount,
                                        int64_t globalPaddedTokens,
                                        int64_t eventTimeUs) const;
+    std::shared_ptr<NaviSchedObservedPrefillStep> startObservedPrefillStep(
+        const std::vector<NaviSchedBatchRequest> &requests,
+        const std::vector<int64_t> &computedTokens);
+    bool recordObservedPrefillStep(const std::vector<NaviSchedRequestStats> &physical,
+                                   const std::vector<NaviSchedRequestStats> &completed,
+                                   double latencyMs, int64_t eventTimeUs) const;
     bool recordObservedBatch(
         const std::vector<NaviSchedRequestStats> &requests, double latencyMs,
         int64_t eventTimeUs,

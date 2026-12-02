@@ -1360,34 +1360,40 @@ navi::ErrorCode AgentLatencyKernel::compute(navi::KernelComputeContext &ctx)
             getLocalBatchInfo(input.batchId, true);
             int64_t cacheHitTokens = 0;
             int64_t cacheMissTokens = 0;
-            for (const auto &query : input.queries) {
-                cacheHitTokens += query.cacheHitTokenCount;
-                cacheMissTokens += query.totalTokenCount - query.cacheHitTokenCount;
+            if (input.completedCacheTokens) {
+                std::tie(cacheHitTokens, cacheMissTokens) = *input.completedCacheTokens;
+            } else {
+                for (const auto &query : input.queries) {
+                    cacheHitTokens += query.cacheHitTokenCount;
+                    cacheMissTokens += query.totalTokenCount - query.cacheHitTokenCount;
+                }
             }
-            const auto queuePrediction =
-                getQueueLoadPrediction(autil::TimeUtility::currentTime());
-            const bool reportSubscriberReady = _agentReportR->getSubscriberCount() > 0;
-            const auto reportCount = _agentReportR->reportBatchFinished(
-                input.inflightRequests, _latestBatchWaitingRequests,
-                _latestQueuedBatchRequests, _latestRunningRequests, input.latencyMs,
-                queuePrediction.totalLatencyMs, queuePrediction.decayHeadRemainingMs,
-                NaviSchedCacheUpdate(), input.completedRequestCount, cacheHitTokens,
-                cacheMissTokens, _agentBatchR->getTimeoutBatchCount(),
-                _agentBatchR->getAbnormalBatchFinishCount(),
-                AgentLatencyInputType::BATCH_ABORTED == input.type, input.eventTimeUs,
-                localBatch, agentPredictedExecutionLatencyMs, input.backendQueueLatencyMs,
-                _latencyValidationStats, queuePrediction.model);
-            if (reportSubscriberReady && reportCount == 0) {
-                NAVI_KERNEL_LOG(ERROR,
-                                "failed to report batch finished, batchId [%ld], "
-                                "scheduleBatchId [%ld], localBatchId [%ld], "
-                                "completedRequestCount [%d], latencyMs [%f], "
-                                "predictedExecutionLatencyMs [%f], "
-                                "backendQueueLatencyMs [%f]",
-                                input.batchId, localBatch.scheduleBatchId,
-                                localBatch.localBatchId, input.completedRequestCount,
-                                input.latencyMs, agentPredictedExecutionLatencyMs,
-                                input.backendQueueLatencyMs);
+            if (!input.completedCacheTokens || input.completedRequestCount > 0) {
+                const auto queuePrediction =
+                    getQueueLoadPrediction(autil::TimeUtility::currentTime());
+                const bool reportSubscriberReady = _agentReportR->getSubscriberCount() > 0;
+                const auto reportCount = _agentReportR->reportBatchFinished(
+                    input.inflightRequests, _latestBatchWaitingRequests,
+                    _latestQueuedBatchRequests, _latestRunningRequests, input.latencyMs,
+                    queuePrediction.totalLatencyMs, queuePrediction.decayHeadRemainingMs,
+                    NaviSchedCacheUpdate(), input.completedRequestCount, cacheHitTokens,
+                    cacheMissTokens, _agentBatchR->getTimeoutBatchCount(),
+                    _agentBatchR->getAbnormalBatchFinishCount(),
+                    AgentLatencyInputType::BATCH_ABORTED == input.type, input.eventTimeUs,
+                    localBatch, agentPredictedExecutionLatencyMs, input.backendQueueLatencyMs,
+                    _latencyValidationStats, queuePrediction.model);
+                if (reportSubscriberReady && reportCount == 0) {
+                    NAVI_KERNEL_LOG(ERROR,
+                                    "failed to report batch finished, batchId [%ld], "
+                                    "scheduleBatchId [%ld], localBatchId [%ld], "
+                                    "completedRequestCount [%d], latencyMs [%f], "
+                                    "predictedExecutionLatencyMs [%f], "
+                                    "backendQueueLatencyMs [%f]",
+                                    input.batchId, localBatch.scheduleBatchId,
+                                    localBatch.localBatchId, input.completedRequestCount,
+                                    input.latencyMs, agentPredictedExecutionLatencyMs,
+                                    input.backendQueueLatencyMs);
+                }
             }
             if (!shouldRecordLatencySample(_agentReportR->usesUnifiedLatencyPrediction(),
                                            input.type, input.unifiedLatencySample,

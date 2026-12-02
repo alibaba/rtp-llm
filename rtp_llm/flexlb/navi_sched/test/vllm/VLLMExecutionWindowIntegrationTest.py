@@ -20,6 +20,45 @@ from navi_sched import _navi_sched_core as core
 
 
 class VLLMExecutionWindowIntegrationTest(unittest.TestCase):
+    def test_overlapping_local_chunks_and_recompute_count_one_completion(self):
+        from threading import Lock
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from navi_sched.adapters.vllm.VLLMEngineObserver import VLLMEngineObserver, _ExecutionStep
+
+        observer = VLLMEngineObserver.__new__(VLLMEngineObserver)
+        observer._bridge = Mock()
+        observer._bridge.start_observed_prefill_step.side_effect = lambda *args: Mock()
+        observer._bridge.finish_observed_prefill_step.return_value = True
+        observer._native_ingress = False
+        observer._execution_lock = Lock()
+        observer._scheduled_forward_batches = {}
+        observer._forward_request_states = {}
+        observer._block_size = 16
+        observer.on_request_lifecycle_event = Mock()
+        request = SimpleNamespace(request_id="123", client_index=123, block_hashes=[],
+                                  num_cached_tokens=16, num_prompt_tokens=100)
+
+        def schedule(end, tokens):
+            request.num_computed_tokens = end
+            step = _ExecutionStep(started_ns=time.perf_counter_ns())
+            output = SimpleNamespace(num_scheduled_tokens={"123": tokens})
+            observer._prepare_execution_step(output, lambda _: request, step)
+            return step
+
+        first, last = schedule(64, 48), schedule(100, 36)
+        aborted = schedule(100, 36)
+        observer._abort_execution_step(aborted)
+        observer._finish_batch(aborted.batch_progress[0].batch_handle)
+        aborted.batch_progress[0].batch_handle.handle.abort.assert_called_once()
+        for step in (last, first, last, schedule(100, 36)):
+            observer._finish_batch(step.batch_progress[0].batch_handle)
+        calls = observer._bridge.finish_observed_prefill_step.call_args_list
+        self.assertEqual([[(123, 100, 16)], [], []], [call.args[2] for call in calls])
+        self.assertEqual([[(123, 100, 64)], [(123, 64, 16)], [(123, 100, 64)]],
+                         [call.args[1] for call in calls])
+        observer._bridge.start_batch.assert_not_called()
+
     def test_empty_control_steps_do_not_discard_prefill_samples(self):
         from types import SimpleNamespace
 
@@ -99,6 +138,19 @@ class VLLMExecutionWindowIntegrationTest(unittest.TestCase):
                 )
                 agent.init()
                 bridge = core._VLLMAgentBridge(agent, pd_separated=True)
+
+                first = bridge.start_observed_prefill_step([(37, 32, 16, [1, 2])], [0], {37: 64})
+                last = bridge.start_observed_prefill_step([(37, 64, 16, [1, 2, 3, 4])], [32], {37: 64})
+                self.assertIsNotNone(first)
+                self.assertIsNotNone(last)
+                now = time.time_ns() // 1000
+                self.assertTrue(bridge.finish_observed_prefill_step(last, [(37, 64, 32)], [(37, 64, 0)], 1., now))
+                self.assertFalse(bridge.finish_observed_prefill_step(last, [(37, 64, 32)], [(37, 64, 0)], 1., now))
+                self.assertTrue(bridge.finish_observed_prefill_step(first, [(37, 32, 0)], [], 1., now))
+                abandoned = bridge.start_observed_prefill_step([(38, 16, 16, [1])], [0], {38: 16})
+                self.assertIsNotNone(abandoned)
+                abandoned.abort()
+                self.assertFalse(bridge.finish_observed_prefill_step(abandoned, [(38, 16, 0)], [], 1., now))
 
                 def record(requests):
                     return bridge.record_observed_execution_sample(
