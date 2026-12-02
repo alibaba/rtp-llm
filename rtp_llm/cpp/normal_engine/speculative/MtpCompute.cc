@@ -5,6 +5,7 @@
 #include "rtp_llm/cpp/utils/Logger.h"
 #include "rtp_llm/cpp/utils/ProfilingScope.h"
 #include "rtp_llm/models_py/bindings/core/ExecOps.h"
+#include <algorithm>
 #include <cstring>
 #if USING_CUDA
 #include <ATen/cuda/CUDAContext.h>
@@ -14,8 +15,10 @@
 namespace rtp_llm {
 namespace mtp {
 namespace {
-torch::Tensor
-shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_lengths_cpu, int32_t append_value) {
+torch::Tensor shiftedMtpTokenField(const torch::Tensor&              field,
+                                   const torch::Tensor&              input_lengths_cpu,
+                                   int32_t                           append_value,
+                                   const std::vector<torch::Tensor>& tail_image_rows = {}) {
     if (!field.defined() || field.numel() == 0) {
         return field;
     }
@@ -50,40 +53,45 @@ shiftedMtpTokenField(const torch::Tensor& field, const torch::Tensor& input_leng
         if (length > 1) {
             std::memcpy(dst + offset, src + offset + 1, static_cast<size_t>(length - 1) * sizeof(int32_t));
         }
-        dst[offset + length - 1] = append_value;
+        dst[offset + length - 1] = !tail_image_rows.empty() && tail_image_rows[request].defined() ? 0 : append_value;
         offset += length;
     }
     return field.is_cuda() ? output.to(field.device(), /*non_blocking=*/true) : output;
 }
 
-void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tensor& input_lengths_cpu) {
+void shiftMtpMultimodalLocations(GptModelInputs&                   model_input,
+                                 const torch::Tensor&              input_lengths_cpu,
+                                 const std::vector<torch::Tensor>& tail_image_rows) {
     const bool has_features = model_input.multimodal_features.has_value() && !model_input.multimodal_features->empty();
     const bool has_locs     = model_input.mm_features_locs.defined() && model_input.mm_features_locs.numel() > 0;
-    if (!has_features && !has_locs) {
+    if (!has_features && !has_locs && tail_image_rows.empty()) {
         return;
     }
-    RTP_LLM_CHECK_WITH_INFO(has_features && has_locs,
+    RTP_LLM_CHECK_WITH_INFO(has_features == has_locs,
                             "MTP multimodal features and mm_features_locs must be provided together");
     RTP_LLM_CHECK_WITH_INFO(input_lengths_cpu.device().is_cpu() && input_lengths_cpu.scalar_type() == torch::kInt32
                                 && input_lengths_cpu.dim() == 1,
                             "MTP input_lengths must be a CPU 1-D int32 tensor");
 
-    auto locs =
-        model_input.mm_features_locs.is_cuda() ? model_input.mm_features_locs.cpu() : model_input.mm_features_locs;
-    locs = locs.contiguous();
-    RTP_LLM_CHECK_WITH_INFO(locs.scalar_type() == torch::kInt32 && locs.dim() == 1,
-                            "MTP mm_features_locs must be a 1-D int32 tensor");
-    const auto& features = model_input.multimodal_features.value();
-    RTP_LLM_CHECK_WITH_INFO(locs.numel() == static_cast<int64_t>(features.size()),
-                            "MTP multimodal feature/location count mismatch: features=%zu locs=%ld",
-                            features.size(),
-                            locs.numel());
+    const size_t  feature_count = has_features ? model_input.multimodal_features->size() : 0;
+    torch::Tensor locs;
+    if (has_locs) {
+        locs = model_input.mm_features_locs.cpu().contiguous();
+        RTP_LLM_CHECK_WITH_INFO(locs.scalar_type() == torch::kInt32 && locs.dim() == 1,
+                                "MTP mm_features_locs must be a 1-D int32 tensor");
+        RTP_LLM_CHECK_WITH_INFO(locs.numel() == static_cast<int64_t>(feature_count),
+                                "MTP multimodal feature/location count mismatch: features=%zu locs=%ld",
+                                feature_count,
+                                locs.numel());
+    }
     const bool  has_extra_input = model_input.mm_extra_input.has_value() && !model_input.mm_extra_input->empty();
     const auto* extra_input     = has_extra_input ? &model_input.mm_extra_input.value() : nullptr;
-    RTP_LLM_CHECK_WITH_INFO(!has_extra_input || extra_input->size() == features.size(),
+    RTP_LLM_CHECK_WITH_INFO(!has_extra_input || extra_input->size() == feature_count,
                             "MTP mm_extra_input count mismatch: extra_input=%zu features=%zu",
                             extra_input ? extra_input->size() : 0,
-                            features.size());
+                            feature_count);
+    RTP_LLM_CHECK_WITH_INFO(!has_extra_input || tail_image_rows.empty(),
+                            "MTP chunk lookahead only supports projected image embeddings");
 
     std::vector<int64_t> request_starts(input_lengths_cpu.numel() + 1, 0);
     const auto*          lengths = input_lengths_cpu.data_ptr<int32_t>();
@@ -98,15 +106,15 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
     std::vector<torch::Tensor> shifted_features;
     std::vector<torch::Tensor> shifted_extra_input;
     std::vector<int32_t>       shifted_locs;
-    shifted_features.reserve(features.size());
-    shifted_locs.reserve(features.size());
+    shifted_features.reserve(feature_count + tail_image_rows.size());
+    shifted_locs.reserve(feature_count + tail_image_rows.size());
     if (has_extra_input) {
         shifted_extra_input.reserve(extra_input->size());
     }
 
-    const auto* src_locs = locs.data_ptr<int32_t>();
-    for (int64_t feature_idx = 0; feature_idx < locs.numel(); ++feature_idx) {
-        const auto& feature = features[feature_idx];
+    const auto* src_locs = has_locs ? locs.data_ptr<int32_t>() : nullptr;
+    for (int64_t feature_idx = 0; feature_idx < static_cast<int64_t>(feature_count); ++feature_idx) {
+        const auto& feature = model_input.multimodal_features->at(feature_idx);
         RTP_LLM_CHECK_WITH_INFO(feature.defined() && feature.dim() == 2,
                                 "MTP multimodal feature %ld must be a defined 2-D tensor",
                                 feature_idx);
@@ -156,6 +164,19 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
         }
     }
 
+    RTP_LLM_CHECK_WITH_INFO(tail_image_rows.empty() || std::is_sorted(shifted_locs.begin(), shifted_locs.end()),
+                            "MTP chunk image lookahead requires sorted feature locations");
+    for (size_t request = 0; request < tail_image_rows.size(); ++request) {
+        const auto& feature = tail_image_rows[request];
+        if (!feature.defined()) {
+            continue;
+        }
+        const auto loc = static_cast<int32_t>(request_starts[request + 1] - 1);
+        const auto it  = std::lower_bound(shifted_locs.begin(), shifted_locs.end(), loc);
+        shifted_features.insert(shifted_features.begin() + (it - shifted_locs.begin()), feature);
+        shifted_locs.insert(it, loc);
+    }
+
     auto shifted_locs_cpu = torch::empty({static_cast<int64_t>(shifted_locs.size())},
                                          torch::TensorOptions(torch::kInt32).device(torch::kCPU).pinned_memory(true));
     if (!shifted_locs.empty()) {
@@ -166,7 +187,7 @@ void shiftMtpMultimodalLocations(GptModelInputs& model_input, const torch::Tenso
         model_input.mm_extra_input = std::move(shifted_extra_input);
     }
     model_input.mm_features_locs =
-        model_input.mm_features_locs.is_cuda() ?
+        model_input.mm_features_locs.defined() && model_input.mm_features_locs.is_cuda() ?
             shifted_locs_cpu.to(model_input.mm_features_locs.device(), /*non_blocking=*/true) :
             shifted_locs_cpu;
 }
@@ -347,12 +368,13 @@ DraftInputLayout selectDraftInputLayout(bool device_state_enabled) {
     return device_state_enabled ? DraftInputLayout::FIXED_WIDTH : DraftInputLayout::COMPACT;
 }
 
-void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
-                                           const torch::Tensor& target_hidden_states,
-                                           const torch::Tensor& sampled_token_ids,
-                                           const torch::Tensor& next_position_ids,
-                                           size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder) {
+void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&                   draft_input,
+                                           const torch::Tensor&              target_hidden_states,
+                                           const torch::Tensor&              sampled_token_ids,
+                                           const torch::Tensor&              next_position_ids,
+                                           size_t                            position_id_len_factor,
+                                           TensorHolder&                     host_holder,
+                                           const std::vector<torch::Tensor>& tail_image_rows) {
     auto to_cuda = [&host_holder](torch::Tensor tensor) {
         if (tensor.is_cuda()) {
             return tensor;
@@ -365,13 +387,19 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
     draft_input.last_hidden_states = target_hidden_states;
     const bool has_multimodal =
         draft_input.multimodal_features.has_value() && !draft_input.multimodal_features->empty();
-    if (has_multimodal) {
+    if (has_multimodal || !tail_image_rows.empty()) {
         const auto input_lengths_cpu =
             draft_input.input_lengths.is_cuda() ? draft_input.input_lengths.cpu() : draft_input.input_lengths;
-        draft_input.text_tokens_mask = shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1);
+        RTP_LLM_CHECK_WITH_INFO(tail_image_rows.empty()
+                                    || (tail_image_rows.size() == static_cast<size_t>(input_lengths_cpu.numel())
+                                        && draft_input.text_tokens_mask.defined()
+                                        && draft_input.text_tokens_mask.numel() > 0),
+                                "MTP chunk image lookahead requires one entry per request and a text mask");
+        draft_input.text_tokens_mask =
+            shiftedMtpTokenField(draft_input.text_tokens_mask, input_lengths_cpu, 1, tail_image_rows);
         draft_input.combo_tokens_type_ids =
             shiftedMtpTokenField(draft_input.combo_tokens_type_ids, input_lengths_cpu, 0);
-        shiftMtpMultimodalLocations(draft_input, input_lengths_cpu);
+        shiftMtpMultimodalLocations(draft_input, input_lengths_cpu, tail_image_rows);
     }
 
     const auto last_token_indices = draft_input.input_lengths.cumsum(0, torch::kInt64) - 1;
@@ -379,8 +407,7 @@ void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
     /** Token assembly needs device indices, while host lengths remain available for attention preparation. */
     draft_input.combo_tokens             = to_cuda(draft_input.combo_tokens);
     const auto last_token_indices_device = to_cuda(last_token_indices);
-    const auto sampled_tokens =
-        to_cuda(sampled_token_ids.select(1, sampled_token_ids.size(1) - 1)).to(torch::kInt32);
+    const auto sampled_tokens = to_cuda(sampled_token_ids.select(1, sampled_token_ids.size(1) - 1)).to(torch::kInt32);
 
     /** Roll creates separate storage; replacing each row's tail removes the cross-request boundary values. */
     draft_input.combo_tokens = torch::roll(draft_input.combo_tokens, {-1}, {0});
@@ -464,8 +491,7 @@ void prepareDraftPrefillAfterVerify(GptModelInputs&                             
             memcpy(combo_tokens_ptr + token_offset,
                    accept_tokens_ptr + i * (propose_step + 1),
                    accept_lens[i] * sizeof(int32_t));
-            hidden_states_list.push_back(
-                target_hidden_states.narrow(0, i * (propose_step + 1), accept_lens[i]));
+            hidden_states_list.push_back(target_hidden_states.narrow(0, i * (propose_step + 1), accept_lens[i]));
             input_lengths_ptr[i] = accept_lens[i];
             token_offset += accept_lens[i];
             output_indexes_ptr[i] = static_cast<int32_t>(token_offset - 1);

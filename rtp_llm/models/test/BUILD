@@ -50,6 +50,12 @@ py_test(
 )
 
 py_test(
+    name = "glm5_damp_gate_weight_test",
+    srcs = ["glm5_damp_gate_weight_test.py"],
+    deps = ["//rtp_llm:testlib"],
+)
+
+py_test(
     name = "dsv41_kv_cache_test",
     srcs = ["dsv41_kv_cache_test.py"],
     data = ["//:th_transformer_config"],

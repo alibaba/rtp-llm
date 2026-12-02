@@ -208,6 +208,14 @@ AttentionConfigs ModelConfig::getAttentionConfigs(int64_t tp_size) const {
     return config;
 }
 
+int64_t ModelConfig::effectiveCacheKeyHashSeed() const {
+    // The legacy V3.2 rows have the same size but use arbitrary FP32 scales.
+    // Keep new engine and frontend keys in one namespace, across PD and PP roles.
+    constexpr int64_t kSparseMlaFp8Pow2CacheKeyNamespace = 0x4753504f57325631LL;
+    return attn_config.mla_fp8_power_of_two_scales ? cache_key_hash_seed ^ kSparseMlaFp8Pow2CacheKeyNamespace :
+                                                     cache_key_hash_seed;
+}
+
 std::string ModelConfig::to_string() const {
     std::ostringstream oss;
 

@@ -1,10 +1,12 @@
 import asyncio
+import json
 import os
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from itertools import combinations_with_replacement
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -449,16 +451,18 @@ class Glm54MockVitTest(unittest.TestCase):
             )
         self.renderer.tokenizer.encode.assert_not_called()
 
-    def test_direct_answer_parser_removes_only_leading_closing_tags(self):
+    def test_direct_answer_parser_removes_unmatched_closing_tags(self):
         request = chat_request({"type": "text", "text": "Describe the image."})
         request.enable_thinking = False
         parser = self.renderer._create_reasoning_parser(request)
         for text, expected in (
             ("Answer", ("", "Answer")),
             ("  Answer", ("", "  Answer")),
-            ("</think></think>Answer</think>", ("", "Answer</think>")),
+            ("</think></think>Answer</think>", ("", "Answer")),
             ("\n</think>\n</think>\nAnswer", ("", "\nAnswer")),
             ("</think></think>", ("", "")),
+            ("I</think>I notice", ("", "II notice")),
+            ("<think>reasoning</think>Answer</think>", ("reasoning", "Answer")),
             ("<think>reasoning</think>Answer", ("reasoning", "Answer")),
         ):
             with self.subTest(text=text):
@@ -469,7 +473,7 @@ class Glm54MockVitTest(unittest.TestCase):
             ("</th", ("", "")),
             ("ink>\n</think></", ("", "")),
             ("think>\nAnswer", ("", "\nAnswer")),
-            ("</think>", ("", "</think>")),
+            ("</think>", ("", "")),
         ):
             with self.subTest(chunk=chunk):
                 self.assertEqual(parser.parse_stream_chunk(chunk), expected)
@@ -484,6 +488,250 @@ class Glm54MockVitTest(unittest.TestCase):
         self.assertEqual(
             parser.parse_stream_chunk("nk>trace</think>Answer"), ("trace", "Answer")
         )
+
+    def test_direct_answer_parser_matches_nonstream_across_chunk_boundaries(self):
+        request = chat_request({"type": "text", "text": "Describe the image."})
+        request.enable_thinking = False
+        for text, expected in (
+            ("I</think>I notice", ("", "II notice")),
+            ("<think>trace</think>Answer</think>", ("trace", "Answer")),
+            ("<think><think>trace</think>Answer", ("trace", "Answer")),
+            ("<think> \n<think>trace</think>Answer", (" \ntrace", "Answer")),
+            (
+                "<think>trace<think>literal</think>Answer",
+                ("trace<think>literal", "Answer"),
+            ),
+            (
+                "<think>trace</think>Answer<think>literal</th",
+                ("trace", "Answer<think>literal</th"),
+            ),
+            (
+                "<think>trace</think>Answer<think>literal</think>",
+                ("trace", "Answer<think>literal</think>"),
+            ),
+            ("<think>trace</th", ("trace</th", "")),
+            ("Answer<</think>think>tail", ("", "Answer<think>tail")),
+            ("Visible text </th", ("", "Visible text </th")),
+            ("\n</think>\n</think>\nAnswer", ("", "\nAnswer")),
+            ("Before<think>trace</think>After", ("trace", "BeforeAfter")),
+        ):
+            parser = self.renderer._create_reasoning_parser(request)
+            self.assertEqual(parser.parse_non_stream(text), expected)
+            for first_cut, second_cut in combinations_with_replacement(
+                range(len(text) + 1), 2
+            ):
+                with self.subTest(text=text, cuts=(first_cut, second_cut)):
+                    parser = self.renderer._create_reasoning_parser(request)
+                    deltas = [
+                        parser.parse_stream_chunk(chunk)
+                        for chunk in (
+                            text[:first_cut],
+                            text[first_cut:second_cut],
+                            text[second_cut:],
+                        )
+                    ]
+                    deltas.append(parser.finish_stream())
+                    actual = (
+                        "".join(reasoning for reasoning, _ in deltas),
+                        "".join(content for _, content in deltas),
+                    )
+                    self.assertEqual(actual, expected)
+
+    def _direct_answer_tool_request(self):
+        return ChatCompletionRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "Return the value."}],
+                "enable_thinking": False,
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "echo",
+                            "description": "Return the supplied value.",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"value": {"type": "string"}},
+                                "required": ["value"],
+                            },
+                        },
+                    }
+                ],
+            }
+        )
+
+    async def _collect_direct_answer(
+        self, request, chunks, is_streaming, stop_words=(), stop_word_slices=()
+    ):
+        (status,) = await self.renderer._create_status_list(1, request)
+        status.output = SimpleNamespace(
+            aux_info=SimpleNamespace(
+                input_len=1, output_len=2, reuse_len=0, multimodal_lengths={}
+            )
+        )
+        reasoning, content, calls = [], [], []
+
+        def collect(message):
+            if isinstance(message, str):
+                content.append(message)
+                return
+            reasoning.append(message.reasoning_content or "")
+            content.append(message.content or "")
+            for call in message.tool_calls or ():
+                calls.append((call.function.name, json.loads(call.function.arguments)))
+
+        for chunk in chunks:
+            result = await self.renderer._process_single_token_delta(
+                status, chunk, status.output, stop_words, stop_word_slices, is_streaming
+            )
+            if result is not None:
+                collect(result.output_str)
+            if status.finish_reason is not None:
+                break
+        flushed = await self.renderer._flush_buffer(
+            [status], stop_words, is_streaming, [ThinkStatus()]
+        )
+        collect(flushed.choices[0].delta)
+        return "".join(reasoning), "".join(content), calls
+
+    async def _assert_direct_answer_partitions(
+        self, request, text, expected, stop=None
+    ):
+        stop_words = [stop] if stop else []
+        stop_slices = [stop[:end] for end in range(1, len(stop))] if stop else []
+        self.assertEqual(
+            await self._collect_direct_answer(
+                request, (text,), False, stop_words, stop_slices
+            ),
+            expected,
+        )
+        for cut in range(len(text) + 1):
+            with self.subTest(text=text, cut=cut):
+                self.assertEqual(
+                    await self._collect_direct_answer(
+                        request, (text[:cut], text[cut:]), True, stop_words, stop_slices
+                    ),
+                    expected,
+                )
+        self.assertEqual(
+            await self._collect_direct_answer(
+                request, text, True, stop_words, stop_slices
+            ),
+            expected,
+        )
+
+    def test_direct_answer_parser_preserves_tool_arguments_at_every_split(self):
+        request = self._direct_answer_tool_request()
+        value = "I</think>I<think>literal</think>"
+        raw_call = (
+            "<tool_call>echo<arg_key>value</arg_key>"
+            f"<arg_value>{json.dumps(value)}</arg_value></tool_call>"
+        )
+        text = "<think><think>trace</think>I</think>I-notice" + raw_call
+        expected = ("trace", "II-notice", [("echo", {"value": value})])
+        self.assertEqual(
+            self.renderer._create_reasoning_parser(request).parse_non_stream(
+                text + "A</think>B"
+            ),
+            ("trace", "II-notice" + raw_call + "AB"),
+        )
+
+        asyncio.run(self._assert_direct_answer_partitions(request, text, expected))
+
+    def test_direct_answer_parser_does_not_synthesize_tool_delimiters(self):
+        request = self._direct_answer_tool_request()
+        call_body = 'echo<arg_key>value</arg_key><arg_value>"x"</arg_value>'
+        unterminated = "Before<tool_call>" + call_body + "</tool</think>_call>"
+        opening = "Literal <tool</think>_call>" + call_body + "</tool_call>"
+        hidden = "Literal <tool<think>hidden</think>_call>" + call_body + "</tool_call>"
+
+        async def check():
+            for raw, expected in (
+                (opening, ("", opening, [])),
+                (hidden, ("hidden", opening, [])),
+                (unterminated, ("", "Before", [])),
+            ):
+                await self._assert_direct_answer_partitions(request, raw, expected)
+
+        asyncio.run(check())
+
+    def test_direct_answer_parser_preserves_tool_eof_behavior(self):
+        request = self._direct_answer_tool_request()
+
+        async def check():
+            for text, expected in (
+                ("Before<tool_cal", "Before<tool_cal"),
+                (
+                    "Before<tool_call>echo<arg_key>value</arg_key><arg_value>I</th",
+                    "Before",
+                ),
+            ):
+                with self.subTest(text=text):
+                    for chunks, is_streaming in (((text,), False), (text, True)):
+                        self.assertEqual(
+                            await self._collect_direct_answer(
+                                request, chunks, is_streaming
+                            ),
+                            ("", expected, []),
+                        )
+
+        asyncio.run(check())
+
+    def test_direct_answer_parser_flushes_partial_stop_word_through_parsers(self):
+        request = chat_request({"type": "text", "text": "Describe the image."})
+        request.enable_thinking = False
+        stop_word = "<|observation|>"
+        stop_slices = [stop_word[:end] for end in range(1, len(stop_word))]
+
+        async def check():
+            for req, chunks, expected in (
+                (
+                    request,
+                    ("<think>trace</", "think>Answer<|ob"),
+                    ("trace", "Answer<|ob", []),
+                ),
+                (
+                    request,
+                    ("<think>trace", " truncated<|ob"),
+                    ("trace truncated<|ob", "", []),
+                ),
+                (
+                    self._direct_answer_tool_request(),
+                    (
+                        'Before<tool_call>echo<arg_key>value</arg_key><arg_value>"I</',
+                        'think>I"</arg_value></tool_call><|ob',
+                    ),
+                    ("", "Before", [("echo", {"value": "I</think>I"})]),
+                ),
+            ):
+                for parts, streaming in ((chunks, True), (("".join(chunks),), False)):
+                    with self.subTest(chunks=chunks, streaming=streaming):
+                        self.assertEqual(
+                            await self._collect_direct_answer(
+                                req, parts, streaming, [stop_word], stop_slices
+                            ),
+                            expected,
+                        )
+
+        asyncio.run(check())
+
+    def test_direct_answer_parser_does_not_synthesize_stop_words(self):
+        request = chat_request({"type": "text", "text": "Describe the image."})
+        request.enable_thinking = False
+
+        async def check():
+            for raw, expected in (
+                ("ST</think>OP answer ST", ("", "STOP answer ST", [])),
+                (
+                    "<think>trace</think>ST</think>OP answer ST",
+                    ("trace", "STOP answer ST", []),
+                ),
+                ("BeforeSTOPafter", ("", "Before", [])),
+            ):
+                await self._assert_direct_answer_partitions(
+                    request, raw, expected, stop="STOP"
+                )
+
+        asyncio.run(check())
 
     def test_stream_end_preserves_incomplete_prefixes_and_whitespace(self):
         request = chat_request({"type": "text", "text": "Describe the image."})
@@ -515,6 +763,26 @@ class Glm54MockVitTest(unittest.TestCase):
                 self.assertEqual(
                     parser.parse_non_stream("".join(chunks)), ("", expected)
                 )
+
+    def test_stream_end_preserves_incomplete_marker_in_reasoning(self):
+        request = chat_request({"type": "text", "text": "Describe the image."})
+        request.enable_thinking = False
+        parser = self.renderer._create_reasoning_parser(request)
+        self.assertEqual(parser.parse_stream_chunk("<think>trace</th"), ("trace", ""))
+        status = ReasoningToolStreamStatus(request, None, parser)
+        status.output = SimpleNamespace(
+            aux_info=SimpleNamespace(
+                input_len=1,
+                output_len=2,
+                reuse_len=0,
+                multimodal_lengths={},
+            )
+        )
+        response = asyncio.run(
+            self.renderer._flush_buffer([status], [], True, [ThinkStatus()])
+        )
+        self.assertEqual(response.choices[0].delta.reasoning_content, "</th")
+        self.assertEqual(response.choices[0].delta.content, "")
 
     def test_resize_fits_aligned_upscale_under_maximum(self):
         bounds = {

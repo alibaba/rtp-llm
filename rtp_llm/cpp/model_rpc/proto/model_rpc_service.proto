@@ -877,6 +877,8 @@ message P2PShardLayoutPB {
         uint64 linear_k_row_bytes = 14;
         uint64 linear_v_row_bytes = 15;
         uint32 linear_history_rows = 16;
+        // Zero identifies the pre-versioning cache format.
+        uint32 storage_format_version = 17;
     }
     int32 tp_size = 1;
     int32 cp_method = 2;

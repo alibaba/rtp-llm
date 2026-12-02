@@ -49,6 +49,12 @@ def _get_fp8_scale_min(device: torch.device) -> torch.Tensor:
     return t
 
 
+@triton.jit
+def _ceil_positive_normal_to_pow2(scale):
+    bits = scale.to(tl.uint32, bitcast=True)
+    return ((bits + 0x007FFFFF) & 0x7F800000).to(tl.float32, bitcast=True)
+
+
 # ---- BF16 KV cache path ("auto") ------------------------------------------
 @triton.jit
 def _fused_qk_rope_cat_cache_mla_bf16_kernel(
@@ -197,6 +203,7 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
     BLOCK_H_TILE: tl.constexpr,
     H_TILES: tl.constexpr,
     NUM_K_BLOCKS: tl.constexpr,
+    POWER_OF_TWO_SCALES: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     h_blk = tl.program_id(1)
@@ -264,6 +271,10 @@ def _fused_qk_rope_cat_cache_mla_fp8_kernel(
         ck_tile = tl.load(COMPRESSED_KV + ck_base + tile_off + elem_off).to(tl.float32)
         max_abs = tl.max(tl.abs(ck_tile))
         tile_scale = tl.maximum(max_abs / 448.0, scale_min)
+        if POWER_OF_TWO_SCALES:
+            # Match concat_and_cache_ds_mla_kernel. The scale is positive and
+            # normal, so discarding the mantissa after adding its mask rounds up.
+            tile_scale = _ceil_positive_normal_to_pow2(tile_scale)
         fp8_vals = (ck_tile / tile_scale).to(tl.float8e4nv)
         tl.store(KV_CACHE_FP8 + kvc_base + tile_off + elem_off, fp8_vals)
         tl.store(KV_CACHE_FP32 + scale_base + tile_id, tile_scale)
@@ -330,6 +341,8 @@ def fused_qk_rope_cat_cache_mla(
     rope_head_dim: int,
     is_neox_style: bool,
     kv_cache_type: str = "auto",
+    *,
+    power_of_two_scales: bool = False,
 ) -> None:
     """Fused RoPE + paged KV cache write for sparse MLA.
 
@@ -347,6 +360,7 @@ def fused_qk_rope_cat_cache_mla(
         rope_head_dim: RoPE dimension (e.g. 64)
         is_neox_style: True for NEOX rotation
         kv_cache_type: "auto" or "fp8_ds_mla"
+        power_of_two_scales: Use E8M0-representable FP32 scales for sparse FP8 MLA.
     """
     assert q.dim() == 3 and q.dtype == torch.bfloat16
     assert compressed_kv.dim() == 2 and compressed_kv.dtype == torch.bfloat16
@@ -442,6 +456,7 @@ def fused_qk_rope_cat_cache_mla(
             BLOCK_H_TILE=_BLOCK_H_TILE,
             H_TILES=h_tiles,
             NUM_K_BLOCKS=_NUM_FP8_K_BLOCKS,
+            POWER_OF_TWO_SCALES=power_of_two_scales,
             num_warps=2,
             num_stages=2,
         )
@@ -449,3 +464,81 @@ def fused_qk_rope_cat_cache_mla(
         raise ValueError(
             f"Unsupported kv_cache_type {kv_cache_type!r}; expected 'auto' or 'fp8_ds_mla'"
         )
+
+
+@triton.jit
+def _write_glm5_cmp_kv_pow2_kernel(
+    PROJECTED,
+    KV_NORM,
+    COS_SIN,
+    POSITIONS,
+    SLOTS,
+    KV8,
+    KV32,
+    KV16,
+    STRIDE_PROJ: tl.constexpr,
+    EPS: tl.constexpr,
+    IS_NEOX: tl.constexpr,
+):
+    row = tl.program_id(0)
+    slot = tl.load(SLOTS + row).to(tl.int64)
+    if slot < 0:
+        return
+    kv_base = PROJECTED + row * STRIDE_PROJ + 2048
+    no_pe = tl.arange(0, 512)
+    latent = tl.load(kv_base + no_pe).to(tl.float32)
+    weight = tl.load(KV_NORM + no_pe).to(tl.float32)
+    rms_inv = tl.rsqrt(tl.sum(latent * latent) / 512 + EPS)
+    # Match the ordinary MLA path by rounding normalized KV to BF16 before quantization.
+    latent = (latent * rms_inv * weight).to(tl.bfloat16).to(tl.float32)
+    tiles = tl.reshape(latent, (4, 128))
+    tile_scale = tl.maximum(
+        tl.max(tl.abs(tiles), axis=1) / 448.0, 1.1754943508222875e-38
+    )
+    tile_scale = _ceil_positive_normal_to_pow2(tile_scale)
+    quantized = (tiles / tile_scale[:, None]).to(tl.float8e4nv)
+    tl.store(KV8 + slot * 656 + no_pe, tl.reshape(quantized, (512,)))
+    tl.store(KV32 + slot * 164 + 128 + tl.arange(0, 4), tile_scale)
+
+    pos = tl.load(POSITIONS + row).to(tl.int64)
+    dim = tl.arange(0, 32)
+    cos = tl.load(COS_SIN + pos * 64 + dim)
+    sin = tl.load(COS_SIN + pos * 64 + 32 + dim)
+    if IS_NEOX:
+        lo, hi = dim, dim + 32
+    else:
+        lo, hi = dim * 2, dim * 2 + 1
+    k0 = tl.load(kv_base + 512 + lo).to(tl.float32)
+    k1 = tl.load(kv_base + 512 + hi).to(tl.float32)
+    k0_rot = tl.extra.libdevice.fma_rn(k0, cos, -k1 * sin)
+    k1_rot = tl.extra.libdevice.fma_rn(k1, cos, k0 * sin)
+    tl.store(KV16 + slot * 328 + 264 + lo, k0_rot)
+    tl.store(KV16 + slot * 328 + 264 + hi, k1_rot)
+
+
+def write_glm5_cmp_kv_pow2(
+    projected: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions: torch.Tensor,
+    slots: torch.Tensor,
+    cache: torch.Tensor,
+    *,
+    kv_epsilon: float,
+    is_neox_style: bool,
+) -> None:
+    """Write canonical V3.2 FP8 KV from CMP's BF16 [2048 Q | 512 KV | 64 PE] projection."""
+    _write_glm5_cmp_kv_pow2_kernel[(projected.size(0),)](
+        projected,
+        kv_norm_weight,
+        cos_sin,
+        positions,
+        slots,
+        cache.view(torch.float8_e4m3fn),
+        cache.view(torch.float32),
+        cache.view(torch.bfloat16),
+        STRIDE_PROJ=projected.stride(0),
+        EPS=kv_epsilon,
+        IS_NEOX=is_neox_style,
+        num_warps=4,
+    )

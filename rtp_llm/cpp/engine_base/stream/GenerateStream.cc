@@ -61,6 +61,17 @@ std::optional<std::string> validateOutputVocabRequest(GenerateConfig& config, si
     return std::nullopt;
 }
 
+bool isGlmLoopModel(const ModelConfig& config) {
+    if (config.model_type != "glm_5") {
+        return false;
+    }
+    return std::any_of(config.kv_cache_spec_descs.begin(), config.kv_cache_spec_descs.end(), [](const auto& layer) {
+        return std::any_of(layer.begin(), layer.end(), [](const auto& cache) {
+            return cache.tag == "loop_swa_kv" && cache.group_type == CacheGroupType::SWA;
+        });
+    });
+}
+
 bool useStreamAsyncReserveTokens() {
     return autil::EnvUtil::getEnv("RTP_LLM_STREAM_ASYNC", false);
 }
@@ -95,8 +106,21 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     generate_input_->generate_config->validateLogprobs();
     logprobs_content_started_->store(!generate_input_->generate_config->in_think_mode, std::memory_order_relaxed);
     generate_input_->generate_config->validatePrefillOnly();
+    const bool glm_loop         = isGlmLoopModel(model_config);
+    const bool chunkable_vision = glm_loop && model_config.mm_model_config.is_multimodal
+                                  && mm_position_ids_style_ == PositionIdsStyle::DEFAULT && input->mm_locs
+                                  && input->text_tokens_mask && !hasMultimodalExtraInput();
+    const int unprefixed_length = chunkable_vision ? inputLength() : 0;
     if (!updatePrefix(resource_context.system_prompt)) {
         return;
+    }
+    const int prepended_length = chunkable_vision ? inputLength() - unprefixed_length : 0;
+    if (prepended_length > 0) {
+        // Task prompts are prepended after multimodal preprocessing. Keep the
+        // absolute image offsets and the mask aligned with the expanded input.
+        const auto& mask        = *input->text_tokens_mask;
+        input->text_tokens_mask = torch::cat({torch::ones({prepended_length}, mask.options()), mask});
+        input->mm_locs          = *input->mm_locs + prepended_length;
     }
 
     // batch size depends on perf_test_, initialize it first
@@ -136,35 +160,34 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
 
     setReturnAllProbs(generate_input_->generate_config->return_all_probs);
 
-    // TorchSpec target hidden-state capture publishes one result per request and cannot be split across chunks.
     const auto chunk_size = runtime_config.fifo_scheduler_config.prefill_chunk_size;
-    if (!input->fake_query && chunk_size > 0 && input->generate_config->isPrefillOnly()
-        && !model_config.hidden_state_capture_layer_ids.empty()
-        && (resource_context.role_type == RoleType::PREFILL || resource_context.role_type == RoleType::PDFUSION)) {
-        reportEvent(
-            StreamEvents::Error, ErrorCode::INVALID_PARAMS, "chunked prefill incompatible: hidden_state_capture");
-        return;
-    }
     if (!input->fake_query && chunk_size > 0
         && (resource_context.role_type == RoleType::PREFILL || resource_context.role_type == RoleType::PDFUSION)) {
         const auto& config = *generateConfig();
-        const char* reason = isGroup()                                       ? "force_batch" :
-                             hasNumBeams()                                   ? "num_beams" :
-                             returnLogits()                                  ? "return_logits" :
-                             returnPromptLogits()                            ? "return_prompt_logits" :
-                             calculateLoss()                                 ? "calculate_loss" :
-                             config.return_hidden_states                     ? "return_hidden_states" :
-                             config.return_all_hidden_states                 ? "return_all_hidden_states" :
-                             getReturnAllProbs() != ReturnAllProbsMode::NONE ? "return_all_probs" :
-                             input->custom_output_token_position >= 0        ? "custom_output" :
-                             multimodalFeaturesLength() != 0                 ? "multimodal" :
-                                                                               nullptr;
-        if (reason != nullptr) {
+        // TorchSpec publishes one hidden-state capture per request.
+        const bool  capture = config.isPrefillOnly() && !model_config.hidden_state_capture_layer_ids.empty();
+        const bool  incompatible_multimodal = multimodalFeaturesLength() != 0 && !chunkable_vision;
+        const char* reason                  = capture                         ? "hidden_state_capture" :
+                                              isGroup()                       ? "force_batch" :
+                                              hasNumBeams()                   ? "num_beams" :
+                                              returnLogits()                  ? "return_logits" :
+                                              returnPromptLogits()            ? "return_prompt_logits" :
+                                              calculateLoss()                 ? "calculate_loss" :
+                                              config.return_hidden_states     ? "return_hidden_states" :
+                                              config.return_all_hidden_states ? "return_all_hidden_states" :
+                                              getReturnAllProbs() != ReturnAllProbsMode::NONE ? "return_all_probs" :
+                                              input->custom_output_token_position >= 0        ? "custom_output" :
+                                              incompatible_multimodal                         ? "multimodal" :
+                                                                                                nullptr;
+        if (!reason) {
+            setChunkSize(static_cast<int>(chunk_size));
+        } else if (!glm_loop) {
             reportEvent(
                 StreamEvents::Error, ErrorCode::INVALID_PARAMS, "chunked prefill incompatible: " + std::string(reason));
             return;
         }
-        setChunkSize(static_cast<int>(chunk_size));
+        // Loop uses the scheduler's whole-prefill budget for requests that need
+        // the original single-window output semantics.
     }
 
     int64_t processor_eos_token_id = special_tokens_.eos_token_id;
@@ -806,10 +829,14 @@ vector<int> GenerateStream::textTokensMask() const {
     if (!generate_input_->text_tokens_mask) {
         return {};
     }
-    auto& mask  = generate_input_->text_tokens_mask.value();
-    auto* data  = mask.data_ptr<int>();
-    int   start = reuseLength() > 0 ? reuseLength() : 0;
-    return vector<int>(data + start, data + mask.numel());
+    const auto& mask  = generate_input_->text_tokens_mask.value();
+    const auto  start = std::clamp<int64_t>(prefixLength(), 0, mask.numel());
+    const auto  end   = useChunkWindow() ? std::min<int64_t>(start + currentChunkLen(), mask.numel()) : mask.numel();
+    if (start >= end) {
+        return {};
+    }
+    const auto* data = mask.data_ptr<int>();
+    return vector<int>(data + start, data + end);
 }
 
 torch::Tensor GenerateStream::generateContextPositionIds() {

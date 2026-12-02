@@ -100,6 +100,14 @@ public:
         model_config_.hidden_state_capture_layer_ids = {0};
     }
 
+    void enableGlmLoop() {
+        model_config_.model_type = "glm_5";
+        KVCacheSpecDesc loop_swa;
+        loop_swa.tag                      = "loop_swa_kv";
+        loop_swa.group_type               = CacheGroupType::SWA;
+        model_config_.kv_cache_spec_descs = {{std::move(loop_swa)}};
+    }
+
     GenerateStreamPtr createChunkedContextStream(const std::vector<int>& input_ids,
                                                  RoleType                role_type  = RoleType::PREFILL,
                                                  int64_t                 chunk_size = 8,
@@ -1055,7 +1063,7 @@ TEST_F(GenerateStreamTest, outputPublishedBeforeConsumerWaitIsObserved) {
 
 TEST_F(GenerateStreamTest, RejectedUnenqueuedStreamFinishesWithoutLosingOriginalError) {
     GenerateStreamBuilder builder;
-    auto stream = builder.createContextStream({1, 2, 3});
+    auto                  stream = builder.createContextStream({1, 2, 3});
     ASSERT_EQ(stream->getStatus(), StreamState::WAITING);
     stream->reportError(ErrorCode::INVALID_PARAMS, "rejected before enqueue");
     ASSERT_TRUE(stream->finishWithoutGenerate());
@@ -1066,7 +1074,7 @@ TEST_F(GenerateStreamTest, RejectedUnenqueuedStreamFinishesWithoutLosingOriginal
 
 TEST_F(GenerateStreamTest, UnenqueuedCompletionCannotFinishSchedulerOwnedRunningStream) {
     GenerateStreamBuilder builder;
-    auto stream = builder.createContextStream({1, 2, 3});
+    auto                  stream = builder.createContextStream({1, 2, 3});
     stream->generate_status_->status.store(StreamState::RUNNING);
     EXPECT_FALSE(stream->finishWithoutGenerate());
     EXPECT_EQ(stream->getStatus(), StreamState::RUNNING);
@@ -1256,17 +1264,17 @@ TEST_F(GenerateStreamTest, PDDecodePublishesHandoffOnceThenHonorsStreamingMode) 
     for (bool streaming : {false, true}) {
         SCOPED_TRACE(streaming);
         GenerateStreamBuilder builder;
-        auto stream = std::dynamic_pointer_cast<NormalGenerateStream>(
+        auto                  stream = std::dynamic_pointer_cast<NormalGenerateStream>(
             builder.createComplexContextStream({1, 2, 3}, RoleType::DECODE));
-        stream->generateConfig()->pd_separation = true;
-        stream->generateConfig()->is_streaming = streaming;
+        stream->generateConfig()->pd_separation  = true;
+        stream->generateConfig()->is_streaming   = streaming;
         stream->generateConfig()->max_new_tokens = 3;
-        stream->generateConfig()->aux_info = true;
+        stream->generateConfig()->aux_info       = true;
         stream->generate_status_->status.store(StreamState::RUNNING);
         const auto update = [&](int token, bool handoff) {
             stream->step();
-            stream->update({.new_tokens = torch::full({2, 1}, token, torch::kInt32),
-                            .num_new_tokens = 1,
+            stream->update({.new_tokens             = torch::full({2, 1}, token, torch::kInt32),
+                            .num_new_tokens         = 1,
                             .update_remote_generate = !handoff});
         };
         update(42, true);
@@ -1313,7 +1321,8 @@ TEST_F(GenerateStreamTest, PrefillMissingPromptLossDoesNotPublishHandoff) {
 
 TEST_F(GenerateStreamTest, pdUpdatePublishesOutputBeforeRemoteHandoffCompletion) {
     auto builder = GenerateStreamBuilder();
-    auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(builder.createComplexContextStream({1, 2, 3}, RoleType::PREFILL));
+    auto stream  = std::dynamic_pointer_cast<NormalGenerateStream>(
+        builder.createComplexContextStream({1, 2, 3}, RoleType::PREFILL));
     stream->generateConfig()->num_return_sequences = 1;
     stream->generateConfig()->pd_separation        = true;
     stream->generate_status_->status.store(StreamState::RUNNING);
@@ -1922,12 +1931,12 @@ TEST_F(GenerateStreamTest, MtpCacheReservationExtendsLinearReplayWithoutInvalida
     const auto round = stream->prepareLinearReplayRound();
     ASSERT_TRUE(round.ok());
     ASSERT_NE(round->initial_state_hold, nullptr);
-    const auto anchor  = cacheTable(stream);
+    const auto anchor = cacheTable(stream);
     // Synchronous admission may already own proposal slots. Cross the actual
     // snapshot extent to exercise an asynchronous extension rather than a hit.
     const int  next_bound = static_cast<int>((anchor.size(2) + 1) * config.seq_size_per_block);
     auto       pending    = pendingMtpCacheSnapshot(stream, next_bound);
-    const auto epoch   = stream->getMtpAsyncDeviceState().epoch;
+    const auto epoch      = stream->getMtpAsyncDeviceState().epoch;
 
     ASSERT_TRUE(stream->prepareMtpCacheForNextStep());
     EXPECT_TRUE(stream->hasPendingAsyncBookkeeping());
@@ -2698,6 +2707,48 @@ TEST_F(GenerateStreamTest, testChunkedPrefillActivationGates) {
     ASSERT_FALSE(non_chunked_force_batch_stream->hasError());
 }
 
+TEST_F(GenerateStreamTest, testGlmLoopPreservesRequestsThatRequireWholePrefill) {
+    GenerateStreamBuilder builder;
+    builder.enableGlmLoop();
+    builder.enableHiddenStateCapture();
+    const auto input_ids = makeInputIds(6);
+
+    struct WholePrefillCase {
+        const char*            name;
+        ChunkedInputConfigurer configure;
+    };
+    const WholePrefillCase cases[] = {
+        {"force_batch",
+         [](GenerateInput& input, GenerateConfig&) {
+             input.group_id   = 1;
+             input.group_size = 1;
+         }},
+        {"beam_search", [](GenerateInput&, GenerateConfig& config) { config.num_beams = 2; }},
+        {"logits", [](GenerateInput&, GenerateConfig& config) { config.return_logits = true; }},
+        {"prompt_logits", [](GenerateInput&, GenerateConfig& config) { config.return_prompt_logits = true; }},
+        {"loss", [](GenerateInput&, GenerateConfig& config) { config.calculate_loss = 1; }},
+        {"hidden_states", [](GenerateInput&, GenerateConfig& config) { config.return_hidden_states = true; }},
+        {"all_hidden_states", [](GenerateInput&, GenerateConfig& config) { config.return_all_hidden_states = true; }},
+        {"hidden_state_capture", [](GenerateInput&, GenerateConfig& config) { config.max_new_tokens = 0; }},
+    };
+
+    for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        for (const auto& test_case : cases) {
+            SCOPED_TRACE(test_case.name);
+            auto stream = builder.createChunkedContextStream(input_ids, role, 8, test_case.configure);
+            ASSERT_FALSE(stream->hasError()) << stream->stopReason();
+            EXPECT_FALSE(stream->chunkedPrefillEnabled());
+            ASSERT_NO_FATAL_FAILURE(markRunning(stream));
+            EXPECT_FALSE(stream->useChunkWindow());
+            EXPECT_EQ(stream->contextLength(), input_ids.size());
+            EXPECT_EQ(stream->currentExecuteTokens(0), input_ids);
+        }
+        auto ordinary = builder.createChunkedContextStream(makeInputIds(9), role);
+        ASSERT_FALSE(ordinary->hasError()) << ordinary->stopReason();
+        EXPECT_TRUE(ordinary->chunkedPrefillEnabled());
+    }
+}
+
 namespace {
 thread_local std::function<void()> terminal_materialize_hook;
 
@@ -2900,9 +2951,9 @@ TEST_F(GenerateStreamTest, terminalSnapshotRetainsCompatibilityForStreamingAndOp
 }
 
 TEST_F(GenerateStreamTest, P2PRequestDeadlineDoesNotRestartWithStreamBeginTime) {
-    auto builder = GenerateStreamBuilder();
-    auto stream  = builder.createMockStream({1, 2, 3}, 1001);
-    const int64_t deadline_ms = autil::TimeUtility::currentTimeInMicroSeconds() / 1000 + 1000;
+    auto          builder                        = GenerateStreamBuilder();
+    auto          stream                         = builder.createMockStream({1, 2, 3}, 1001);
+    const int64_t deadline_ms                    = autil::TimeUtility::currentTimeInMicroSeconds() / 1000 + 1000;
     stream->generate_input_->request_deadline_ms = deadline_ms;
     stream->resetBeginTime((deadline_ms + 5000) * 1000);
     EXPECT_EQ(stream->deadlineMs(), deadline_ms);

@@ -12,7 +12,9 @@ from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     CombineForwardPayload,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
+    DEFAULT_MOE_CHUNK_TOKENS,
     moe_decode_forward,
+    planned_moe_tokens,
     resolve_moe_max_tokens_per_rank,
     run_moe_chunks,
 )
@@ -36,23 +38,47 @@ def setup_prepared_mega_moe(executor, weights):
     max_seq_len = int(model.max_seq_len or 0)
     capacity = max(max_seq_len, 128) if max_seq_len > 0 else 8192
     gen_num_per_cycle = int(model.gen_num_per_cycle or 0)
+    max_generate_batch_size = max(int(cfg.max_generate_batch_size), 1)
     cfg.max_tokens_per_rank = resolve_moe_max_tokens_per_rank(
         max_seq_len=max_seq_len,
         current_max_tokens_per_rank=capacity,
         cp_size=cp_size,
-        max_generate_batch_size=max(int(cfg.max_generate_batch_size), 1),
+        max_generate_batch_size=max_generate_batch_size,
         is_decode_role=executor._is_decode_role,
         is_speculative=gen_num_per_cycle > 0,
         gen_num_per_cycle=gen_num_per_cycle,
     )
-    if parallelism.role_type == RoleType.PDFUSION:
-        # Only prefill can be chunked. Colocated decode/verify must fit the
-        # complete scheduler batch even when it exceeds the prefill chunk size.
+    has_hard_prefill_budget = parallelism.role_type in (
+        RoleType.PREFILL,
+        RoleType.PDFUSION,
+    ) and getattr(model, "_glm5_loop_prefill_has_hard_token_budget", False)
+    executor._allow_eager_decode_chunking = has_hard_prefill_budget and getattr(
+        model, "_glm5_loop_allow_eager_decode_chunking", False
+    )
+    if has_hard_prefill_budget:
+        # ModelFactory already includes per-request CP padding in this rank-local
+        # bound. Keep MegaMoE's own eager chunk limit for larger scheduler budgets.
+        cfg.max_tokens_per_rank = min(
+            int(model.moe_prefill_max_tokens_per_rank), DEFAULT_MOE_CHUNK_TOKENS
+        )
+
+    if executor._is_decode_role:
+        # A Decode worker can also run bounded startup Prefill for GLM5 Loop.
+        # Size the same fixed-invocation arena for its largest local input.
         cfg.max_tokens_per_rank = max(
             cfg.max_tokens_per_rank,
-            int(cfg.moe_config.ll_num_max_token or 0),
-            max(int(cfg.max_generate_batch_size), 1) * max(gen_num_per_cycle + 1, 1),
+            int(getattr(model, "glm5_loop_aux_prefill_max_tokens_per_rank", 0)),
         )
+    elif parallelism.role_type == RoleType.PDFUSION or has_hard_prefill_budget:
+        # The Prefill worker can run local fallback decode and capture primary
+        # graphs. Target verify and draft prefill use up to gamma + 1 fixed
+        # rows per request, independent of the scheduler's Prefill window.
+        fixed_capacity = max_generate_batch_size * max(gen_num_per_cycle + 1, 1)
+        if parallelism.role_type == RoleType.PDFUSION:
+            fixed_capacity = max(
+                fixed_capacity, int(cfg.moe_config.ll_num_max_token or 0)
+            )
+        cfg.max_tokens_per_rank = max(cfg.max_tokens_per_rank, fixed_capacity)
     cfg.warmup_include_capacity = True
 
     keys = (W.moe_w1, W.moe_s1, W.moe_w2, W.moe_s2)
@@ -113,10 +139,21 @@ def execute_prepared_mega_moe(executor, payload, execute, *args):
             raise ValueError("Prepared MegaMoE requires materialized top-k routing")
         return execute(chunk, *args).fused_expert_output
 
+    is_decode = moe_decode_forward()
+    plan = planned_moe_tokens()
+    split_eager_decode = (
+        is_decode
+        and plan is not None
+        and getattr(executor, "_allow_eager_decode_chunking", False)
+    )
+    # run_moe_chunks keeps capture fixed even when the caller allows eager
+    # decode to use an EP plan. Decode-only workers always use one invocation.
     output = run_moe_chunks(
         payload.expert_x,
         executor._mega_buf.num_max_tokens_per_rank,
         call_chunk,
-        is_decode_forward=executor._is_decode_role or moe_decode_forward(),
+        is_decode_forward=executor._is_decode_role
+        or (is_decode and not split_eager_decode),
+        synchronized_tokens=plan if split_eager_decode else None,
     )
     return CombineForwardPayload(fused_expert_output=output)

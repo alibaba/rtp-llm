@@ -56,6 +56,7 @@ inline void encodeP2PShardLayout(const ShardLayout& layout, P2PShardLayoutPB* pb
         g->set_linear_k_row_bytes(group.linear_k_row_bytes);
         g->set_linear_v_row_bytes(group.linear_v_row_bytes);
         g->set_linear_history_rows(group.linear_history_rows);
+        g->set_storage_format_version(group.storage_format_version);
     }
 }
 
@@ -64,14 +65,14 @@ inline bool decodeP2PShardLayout(const P2PShardLayoutPB& pb, RoleType role, Shar
         || pb.prefill_cp_size() < 0 || pb.cache_key_tokens_per_block() == 0) {
         return false;
     }
-    layout.pc.tp_size                            = pb.tp_size();
-    layout.pc.role_type                          = role;
-    layout.pc.prefill_cp_config.method           = static_cast<CPRotateMethod>(pb.cp_method());
-    layout.pc.prefill_cp_config.kv_cache_sharded = pb.kv_cache_sharded();
-    layout.pc.prefill_cp_config.prefill_cp_size  = pb.prefill_cp_size();
-    layout.cache_key_tokens_per_block            = pb.cache_key_tokens_per_block();
-    layout.use_group_cache_transfer_policy       = pb.use_group_cache_transfer_policy();
-    layout.use_mla                               = pb.use_mla();
+    layout.pc.tp_size                              = pb.tp_size();
+    layout.pc.role_type                            = role;
+    layout.pc.prefill_cp_config.method             = static_cast<CPRotateMethod>(pb.cp_method());
+    layout.pc.prefill_cp_config.kv_cache_sharded   = pb.kv_cache_sharded();
+    layout.pc.prefill_cp_config.prefill_cp_size    = pb.prefill_cp_size();
+    layout.cache_key_tokens_per_block              = pb.cache_key_tokens_per_block();
+    layout.use_group_cache_transfer_policy         = pb.use_group_cache_transfer_policy();
+    layout.use_mla                                 = pb.use_mla();
     layout.local_full_page_rr                      = pb.local_full_page_rr();
     layout.pc.prefill_cp_config.preserve_tp_layout = pb.preserve_tp_layout();
     for (const auto& g : pb.groups()) {
@@ -97,6 +98,7 @@ inline bool decodeP2PShardLayout(const P2PShardLayoutPB& pb, RoleType role, Shar
         group.linear_k_row_bytes        = g.linear_k_row_bytes();
         group.linear_v_row_bytes        = g.linear_v_row_bytes();
         group.linear_history_rows       = g.linear_history_rows();
+        group.storage_format_version    = g.storage_format_version();
         if (!layout.groups.emplace(g.tag(), std::move(group)).second) {
             return false;
         }

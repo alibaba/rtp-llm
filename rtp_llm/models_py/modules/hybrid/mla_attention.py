@@ -12,7 +12,7 @@ from rtp_llm.models_py.modules.factory import LinearFactory
 from rtp_llm.models_py.modules.factory.attention.attn_factory import MlaImplBase
 from rtp_llm.models_py.modules.hybrid.indexer import Indexer
 from rtp_llm.ops import AttentionConfigs, HWKernelConfig, ParallelismConfig
-from rtp_llm.ops.compute_ops import LayerKVCache
+from rtp_llm.ops.compute_ops import LayerKVCache, PyAttentionInputs
 from rtp_llm.utils.model_weight import W
 
 # CUDA-only fused strided RMSNorm (replaces .contiguous() + RMSNorm). When
@@ -237,6 +237,9 @@ class MlaAttention(nn.Module):
         prev_topk_indices: Optional[torch.Tensor] = None,
         force_reuse_topk_indices: bool = False,
         return_topk: bool = False,
+        *,
+        loop_pass1_cache: Optional[LayerKVCache] = None,
+        loop_swa_inputs: Optional[PyAttentionInputs] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]]:
         indexer_fmha_impl = indexer_kv_cache = None
         if self.attn_config.is_sparse:
@@ -256,7 +259,10 @@ class MlaAttention(nn.Module):
                 indexer_kv_cache = None
             elif isinstance(kv_cache, Mapping) and (
                 set(kv_cache) == required_tags
-                or (self.reuse_topk_indices and set(kv_cache) == {"default"})
+                or (
+                    (self.reuse_topk_indices or loop_pass1_cache is not None)
+                    and set(kv_cache) == {"default"}
+                )
             ):
                 default_kv_cache = kv_cache["default"]
                 indexer_kv_cache = kv_cache.get("indexer_kv")
@@ -277,6 +283,26 @@ class MlaAttention(nn.Module):
                 raise RuntimeError("dense MLA does not accept tagged cache routes")
             default_fmha_impl = cast(MlaImplBase, fmha_impl)
             default_kv_cache = cast(Optional[LayerKVCache], kv_cache)
+
+        attention_kwargs = {}
+        if loop_pass1_cache is not None or loop_swa_inputs is not None:
+            if (
+                loop_pass1_cache is None
+                or loop_swa_inputs is None
+                or default_kv_cache is None
+                or prev_topk_indices is None
+                or not force_reuse_topk_indices
+            ):
+                raise RuntimeError(
+                    "GLM loop pass 2 needs pass-1 indices and both KV banks"
+                )
+            if not self.attn_config.is_sparse:
+                raise RuntimeError(
+                    "GLM loop two-bank attention requires paged sparse MLA"
+                )
+            attention_kwargs = dict(
+                loop_pass1_cache=loop_pass1_cache, loop_swa_inputs=loop_swa_inputs
+            )
 
         prefetch = nullcontext(None)
         if (
@@ -303,6 +329,7 @@ class MlaAttention(nn.Module):
                 force_reuse_topk_indices,
                 return_topk,
                 prepared_cp_k,
+                attention_kwargs,
             )
 
     def _forward_projections(
@@ -318,14 +345,20 @@ class MlaAttention(nn.Module):
         force_reuse_topk_indices,
         return_topk,
         prepared_cp_k,
+        attention_kwargs,
     ):
         input_shape = hidden_states.shape[:-1]
-        early_prefetch = self.q_lora_rank > 0 and self.layer_idx in getattr(
-            fmha_impl, "pinned_mla_groups", {}
+        early_prefetch = (
+            self.q_lora_rank > 0
+            and not attention_kwargs
+            and self.layer_idx in getattr(fmha_impl, "pinned_mla_groups", {})
         )
+        # The second pass owns its SWA writes, including staging the old tail
+        # before overwriting it. The single-bank overlap path must not write it.
         defer_q_projection = (
             kv_cache is not None
             and not early_prefetch
+            and not attention_kwargs
             and getattr(fmha_impl, "overlap_kv_projections", False)
         )
         topk_indices = None
@@ -417,7 +450,9 @@ class MlaAttention(nn.Module):
 
         layered_cache = getattr(fmha_impl, "layered_prefill_cache", None)
         prepare_cache = (
-            defer_q_projection and layered_cache is not None and fmha_impl.overlap_cache_before_q
+            defer_q_projection
+            and layered_cache is not None
+            and fmha_impl.overlap_cache_before_q
         )
         cache_context = (
             layered_cache.attention(
@@ -426,7 +461,7 @@ class MlaAttention(nn.Module):
                 kv_cache,
                 ready_stream=fmha_impl.kv_overlap_stream() if prepare_cache else None,
             )
-            if layered_cache is not None
+            if layered_cache is not None and not attention_kwargs
             else nullcontext(kv_cache)
         )
         with ExitStack() as attention_scope:
@@ -434,7 +469,9 @@ class MlaAttention(nn.Module):
                 attention_scope.enter_context(
                     fmha_impl.prefetch_kv_projections(compressed_kv, k_pe)
                     if layered_cache is not None
-                    else fmha_impl.prefetch_resident_kv_projections(compressed_kv, k_pe, kv_cache)
+                    else fmha_impl.prefetch_resident_kv_projections(
+                        compressed_kv, k_pe, kv_cache
+                    )
                 )
                 if prepare_cache:
                     attention_cache = attention_scope.enter_context(cache_context)
@@ -464,6 +501,10 @@ class MlaAttention(nn.Module):
             del q_c, q_c_fp8, q_c_scale
             if not prepare_cache:
                 attention_cache = attention_scope.enter_context(cache_context)
+            if layered_cache is not None and attention_kwargs:
+                attention_kwargs["loop_pass1_cache"] = attention_scope.enter_context(
+                    layered_cache.read(fmha_impl, attention_kwargs["loop_pass1_cache"])
+                )
             attn_output = fmha_impl.forward(
                 q_view,
                 compressed_kv,
@@ -471,6 +512,7 @@ class MlaAttention(nn.Module):
                 attention_cache,
                 self.layer_idx,
                 topk_indices,
+                **attention_kwargs,
                 **({"kv_prefetched": True} if early_prefetch else {}),
             )
 

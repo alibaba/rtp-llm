@@ -47,6 +47,10 @@ struct MLAKVCacheSpec: public KVCacheSpec {
         spec->nope_per_token  = no_pe;
         spec->rope_per_token  = rope;
         spec->elems_per_token = is_fp8 ? no_pe + no_pe / 128 * 4 + rope * 2 : no_pe + rope;
+        if (is_fp8 && attn.mla_fp8_power_of_two_scales) {
+            // Version 1 packs E4M3 values quantized using power-of-two FP32 scales.
+            spec->storage_format_version = 1;
+        }
 
         return spec;
     }

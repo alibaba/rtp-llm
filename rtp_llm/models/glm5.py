@@ -5,11 +5,11 @@ from typing import List
 
 import torch
 
-from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
-from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
 from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
 from rtp_llm.model_factory_register import register_model
 from rtp_llm.model_loader.model_weight_info import ModelWeightInfo
+from rtp_llm.model_loader.per_block_fp8_quant_weight import PerBlockFp8Weight
 from rtp_llm.model_loader.weight_module import AtomicWeight, WeightModule
 from rtp_llm.models.deepseek_v2 import DeepSeekV2, DeepSeekV2Weight
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer
@@ -19,11 +19,16 @@ from rtp_llm.utils.model_weight import CkptWeightInfo, W, identity, transpose, z
 def dequantize_indexer_key(tensors, block_size):
     wk, scales = tensors
     rows, cols = wk.shape
-    if scales.shape != ((rows + block_size - 1) // block_size, (cols + block_size - 1) // block_size):
+    if scales.shape != (
+        (rows + block_size - 1) // block_size,
+        (cols + block_size - 1) // block_size,
+    ):
         raise ValueError(
             f"Unexpected indexer scale shape {scales.shape} for {wk.shape}"
         )
-    expanded = scales.float().repeat_interleave(block_size, 0).repeat_interleave(block_size, 1)
+    expanded = (
+        scales.float().repeat_interleave(block_size, 0).repeat_interleave(block_size, 1)
+    )
     return wk.float() * expanded[:rows, :cols]
 
 
@@ -33,7 +38,46 @@ class Bf16IndexerKeyWeight(AtomicWeight):
         return {self.name: weights[self.name].to(torch.bfloat16)}
 
 
+def _stack_loop_gate_weights(tensors, expected_shape):
+    for pass_index, tensor in enumerate(tensors):
+        if tuple(tensor.shape) != expected_shape:
+            raise ValueError(
+                f"GLM5 Damp Gate {pass_index + 1} expects shape {expected_shape}, "
+                f"got {tuple(tensor.shape)}"
+            )
+    return torch.stack(tensors)
+
+
 class Glm5Weight(DeepSeekV2Weight):
+    def _get_weight_info(self):
+        weight_info = super()._get_weight_info()
+        if getattr(
+            self.model_config, "_glm5_loop_layer_range", None
+        ) is None or getattr(self.model_config, "is_mtp", False):
+            return weight_info
+
+        # The architectural loop requires independently trained gates.
+        # Checkpoints use one norm and one bias-free scalar projection per pass.
+        for name, component, shape in (
+            (W.glm5_loop_gate_norm, "norm", (self._hidden_size,)),
+            (W.glm5_loop_gate_weight, "proj", (1, self._hidden_size)),
+        ):
+            weight_info.weights.append(
+                AtomicWeight(
+                    name,
+                    [
+                        CkptWeightInfo(
+                            f"model.loop_damp_gates.{pass_index}.{component}.weight",
+                            identity,
+                        )
+                        for pass_index in range(2)
+                    ],
+                    functools.partial(_stack_loop_gate_weights, expected_shape=shape),
+                    data_type=torch.float32,
+                )
+            )
+        return weight_info
+
     def _get_hf_layer_weight_info(self, layer_id):
         weights = super()._get_hf_layer_weight_info(layer_id)
         if dsa_layer_has_indexer(self.model_config, layer_id):
@@ -44,7 +88,9 @@ class Glm5Weight(DeepSeekV2Weight):
                 and self._quant_config.is_quanted()
             ):
                 prefix = "model.layers.{i}.self_attn.indexer."
-                suffix = PerBlockFp8Weight._get_scale_suffix(self._quant_config.scale_fmt)
+                suffix = PerBlockFp8Weight._get_scale_suffix(
+                    self._quant_config.scale_fmt
+                )
                 # Keep the gate's original FP32 descriptor. Sparse top-k uses the
                 # projection before rounding to the model activation dtype.
                 weights = [w for w in weights if w.name != W.mla_indexer_k_w]
@@ -55,7 +101,10 @@ class Glm5Weight(DeepSeekV2Weight):
                             CkptWeightInfo(prefix + "wk.weight"),
                             CkptWeightInfo(prefix + "wk" + suffix),
                         ],
-                        functools.partial(dequantize_indexer_key, block_size=self._quant_config.group_size()),
+                        functools.partial(
+                            dequantize_indexer_key,
+                            block_size=self._quant_config.group_size(),
+                        ),
                         data_type=torch.float32,
                     )
                 )
@@ -84,7 +133,9 @@ class Glm5(DeepSeekV2):
             config.index_topk_pattern = architecture.get("index_topk_pattern")
             config.indexer_types = architecture.get("indexer_types")
             if cls is Glm5:
-                config._glm5_loop_layer_range = architecture.get("glm5_loop_layer_range")
+                config._glm5_loop_layer_range = architecture.get(
+                    "glm5_loop_layer_range"
+                )
             if cls is Glm5 and architecture.get("glm54_mock_vit") is True:
                 from rtp_llm.multimodal.multimodal_mixins.glm5_3_flash.glm54_mock_vit import (
                     configure_glm54_mock_vit,
@@ -95,10 +146,20 @@ class Glm5(DeepSeekV2):
 
     @classmethod
     def _post_build_model_config(cls, model_config: ModelConfig) -> None:
-        from rtp_llm.utils.glm5_layer_repeat import configure_glm5_layer_repeat
+        from rtp_llm.utils.glm5_layer_repeat import (
+            GLM5_LOOP_SWA_TAG,
+            GLM5_LOOP_SWA_WINDOW,
+            configure_glm5_layer_repeat,
+            glm5_loop_pass2_source_layer,
+        )
 
         configure_glm5_layer_repeat(model_config)
         if model_config.kv_cache_spec_descs:
+            for layer_idx, descs in enumerate(model_config.kv_cache_spec_descs):
+                if glm5_loop_pass2_source_layer(
+                    model_config, layer_idx
+                ) is not None and [desc.tag for desc in descs] != [GLM5_LOOP_SWA_TAG]:
+                    raise ValueError("GLM5.4 Pass 2 requires the loop SWA cache layout")
             return
         super()._post_build_model_config(model_config)
         if not (
@@ -107,14 +168,60 @@ class Glm5(DeepSeekV2):
             return
         if model_config.num_layers and not dsa_layer_has_indexer(model_config, 0):
             raise ValueError("DSA layer 0 cannot share Indexer KV before a full layer")
-        model_config.kv_cache_spec_descs = [
-            [
-                desc
-                for desc in layer
-                if desc.tag != "indexer_kv" or dsa_layer_has_indexer(model_config, i)
-            ]
-            for i, layer in enumerate(model_config.kv_cache_spec_descs)
-        ]
+        loop_swa_desc = None
+        if getattr(model_config, "_glm5_layer_source_ids", None) is not None:
+            from rtp_llm.ops import (
+                CacheCpPolicyDesc,
+                CacheGroupType,
+                CacheReusePolicyDesc,
+                CacheTailPolicyDesc,
+                CpBlockMappingMode,
+                CpBlockSliceMode,
+                KVCacheSpecDesc,
+                KVCacheSpecType,
+            )
+
+            attention = model_config.attn_config
+            loop_swa_desc = KVCacheSpecDesc()
+            loop_swa_desc.tag = GLM5_LOOP_SWA_TAG
+            loop_swa_desc.cache_type = KVCacheSpecType.MLA
+            loop_swa_desc.group_type = CacheGroupType.SWA
+            cp = CacheCpPolicyDesc()
+            # Every CP rank writes the same absolute-position SWA pages after
+            # gathering the new rows. The P/D transfer can use one full copy.
+            cp.mapping = CpBlockMappingMode.NONE
+            cp.slice = CpBlockSliceMode.NONE
+            loop_swa_desc.cp = cp
+            reuse = CacheReusePolicyDesc()
+            # A reusable prompt prefix also needs its last window of Pass 2 KV.
+            reuse.enable_prefix_reuse = True
+            loop_swa_desc.reuse = reuse
+            tail = CacheTailPolicyDesc()
+            block_tokens = attention.tokens_per_block
+            # A window whose newest token just entered a page can straddle
+            # more pages than ceil(window / block_tokens).
+            tail.active_tail_blocks = (
+                1 + (GLM5_LOOP_SWA_WINDOW - 1 + block_tokens - 1) // block_tokens
+            )
+            loop_swa_desc.tail = tail
+
+        layer_descs = []
+        for layer_idx, descs in enumerate(model_config.kv_cache_spec_descs):
+            if (
+                loop_swa_desc is not None
+                and glm5_loop_pass2_source_layer(model_config, layer_idx) is not None
+            ):
+                layer_descs.append([loop_swa_desc])
+            else:
+                layer_descs.append(
+                    [
+                        desc
+                        for desc in descs
+                        if desc.tag != "indexer_kv"
+                        or dsa_layer_has_indexer(model_config, layer_idx)
+                    ]
+                )
+        model_config.kv_cache_spec_descs = layer_descs
 
     def _create_python_model(self):
         from rtp_llm.models_py.model_desc.glm5 import Glm5MoeModel

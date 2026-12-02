@@ -8,6 +8,10 @@ import torch
 import triton as tr
 import triton.language as tl
 
+from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
+    _ceil_positive_normal_to_pow2,
+)
+
 
 @tr.jit
 def _div(x, y):
@@ -34,6 +38,7 @@ def _write(
     BS: tl.constexpr,
     CS: tl.constexpr,
     ES: tl.constexpr,
+    POWER_OF_TWO_SCALES: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.load(SLOTS + row).to(tl.int64)
@@ -44,6 +49,8 @@ def _write(
         x = tl.load(K + src * KS + c).to(tl.float32)
         amax = tl.max(tl.where(x == x, tl.abs(x), 0.0), 1)
         scale = tl.maximum(amax * (1.0 / 448.0), 1.1754943508222875e-38)
+        if POWER_OF_TWO_SCALES:
+            scale = _ceil_positive_normal_to_pow2(scale)
         base = (slot // BS) * CS + (slot % BS) * ES
         scaled = _div(x, scale[:, None])
         quant = tl.where(
@@ -68,11 +75,12 @@ def _ids(x, device):
     )
 
 
-def try_indexed_cache_write(k, rope, ids, slots, cache):
+def try_indexed_cache_write(k, rope, ids, slots, cache, *, power_of_two_scales=False):
     """Return False without writing if dtype/layout unsupported.
 
     Negative restore indices follow advanced indexing. Negative slots skip
     writes. All other indices must be in bounds, as in the CUDA caller.
+    With power-of-two scales, quantize against the rounded scale stored in the row.
     """
     if not (
         k.is_cuda
@@ -114,6 +122,7 @@ def try_indexed_cache_write(k, rope, ids, slots, cache):
             cache.shape[1],
             cache.stride(0),
             cache.stride(1),
+            power_of_two_scales,
             num_warps=4,
             enable_fp_fusion=False,
         )

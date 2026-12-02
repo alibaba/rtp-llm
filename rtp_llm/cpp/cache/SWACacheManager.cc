@@ -75,6 +75,10 @@ int SWACacheManager::activeTailBlockCount() const {
     return static_cast<int>(std::max(1u, policy().active_tail_blocks));
 }
 
+int SWACacheManager::retainedTailBlockCount(bool enable_reuse_cache) const {
+    return std::max(activeTailBlockCount(), enable_reuse_cache ? checkpoint_tail_blocks_ : 0);
+}
+
 void SWACacheManager::checkSWATailBlockIds(const BlockIds& block_ids, const char* caller) const {
     if (!shouldCheckSWATailBlockIds()) {
         return;
@@ -152,7 +156,7 @@ int SWACacheManager::estimatePeakNeedBlocks(int                     seq_len,
                                   needBlocksNum(seq_len + remaining_tokens, 0, reserve_step),
                                   needBlocksNum(decode_tokens, 0),
                                   1,
-                                  active_tail_blocks + reserve_step);
+                                  retainedTailBlockCount(enable_reuse_cache) + reserve_step);
     return std::max(peak_blocks - allocated_blocks, 0);
 }
 
@@ -191,7 +195,7 @@ int SWACacheManager::estimateInitialBatchPeakNeedBlocks(int  seq_len,
         needBlocksNum(seq_len + remaining_tokens, 0, reserve_step),
         needBlocksNum(decode_tokens, 0),
         batch_size,
-        active_tail_blocks + reserve_step);
+        retainedTailBlockCount(enable_reuse_cache) + reserve_step);
 }
 
 NeedBlocksInfo SWACacheManager::getNeedBlocks(int                      common_seq_len,
@@ -240,15 +244,15 @@ bool SWACacheManager::malloc(BlockIds&                block_ids,
                       required_positions);
 }
 
-bool SWACacheManager::mallocForDecode(BlockIds&            block_ids,
-                                      int                  seq_len,
-                                      bool                 enable_reuse_cache,
-                                      int                  reserve_step,
-                                      std::vector<size_t>* backfilled_positions,
+bool SWACacheManager::mallocForDecode(BlockIds&                block_ids,
+                                      int                      seq_len,
+                                      bool                     enable_reuse_cache,
+                                      int                      reserve_step,
+                                      std::vector<size_t>*     backfilled_positions,
                                       const RequiredPositions& required_positions) {
     (void)enable_reuse_cache;
-    return mallocImpl(block_ids, seq_len, reserve_step, activeTailBlockCount(), false, backfilled_positions,
-                      required_positions);
+    return mallocImpl(
+        block_ids, seq_len, reserve_step, activeTailBlockCount(), false, backfilled_positions, required_positions);
 }
 
 bool SWACacheManager::mallocImpl(BlockIds&                block_ids,
@@ -346,13 +350,12 @@ void SWACacheManager::removeSkippedBlocks(BlockIds& block_ids, bool enable_reuse
         checkSWATailBlockIds(block_ids, "SWACacheManager::removeSkippedBlocks");
         return;
     }
-    (void)enable_reuse_cache;
-    const int active_tail_blocks = activeTailBlockCount();
-    const int block_size         = static_cast<int>(block_indices.size());
+    const int retained_tail_blocks = retainedTailBlockCount(enable_reuse_cache);
+    const int block_size           = static_cast<int>(block_indices.size());
 
     BlockIndicesType    blocks_to_free;
     std::vector<size_t> pos_to_remove;
-    for (int i = block_size - active_tail_blocks - 1 - reserve_step; i >= 0; i--) {
+    for (int i = block_size - retained_tail_blocks - 1 - reserve_step; i >= 0; i--) {
         if (isNullBlockIdx(block_indices[i])) {
             continue;
         }

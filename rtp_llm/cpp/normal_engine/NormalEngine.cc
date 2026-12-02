@@ -97,6 +97,11 @@ bool deviceInputEnabled() {
     return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
+int64_t loopPrefillWarmupBudget(const RuntimeConfig& runtime_config, int64_t block_size) {
+    const auto chunk_budget = runtime_config.fifo_scheduler_config.prefill_chunk_size;
+    return chunk_budget > 0 ? chunk_budget : std::max(kLoopDefaultPrefillChunkTokens, block_size);
+}
+
 #if USING_CUDA
 size_t positiveDelta(size_t larger, size_t smaller) {
     return larger > smaller ? larger - smaller : 0;
@@ -189,19 +194,18 @@ void NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType role_type, int de
     }
 
     c10::cuda::CUDAGuard device_guard(device_id);
-    const size_t cuda_free = getGpuExecStatus().device_memory_status.free_bytes;
+    const size_t         cuda_free = getGpuExecStatus().device_memory_status.free_bytes;
 
     // Match large_segment_size_mb=1024: never let allocator rounding consume the safety margin.
     constexpr int64_t allocation_granularity_mb = 1024;
-    int64_t target_mb = std::max<int64_t>(0, static_cast<int64_t>(cuda_free / kMiB) - safety_mb);
+    int64_t           target_mb = std::max<int64_t>(0, static_cast<int64_t>(cuda_free / kMiB) - safety_mb);
     if (max_mb > 0) {
         target_mb = std::min(target_mb, max_mb);
     }
     target_mb = target_mb / allocation_granularity_mb * allocation_granularity_mb;
     if (target_mb == 0) {
-        RTP_LLM_LOG_WARNING("skip Torch CUDA pool preallocation: free=%zu MiB safety=%ld MiB",
-                            cuda_free / kMiB,
-                            safety_mb);
+        RTP_LLM_LOG_WARNING(
+            "skip Torch CUDA pool preallocation: free=%zu MiB safety=%ld MiB", cuda_free / kMiB, safety_mb);
         return;
     }
 
@@ -215,7 +219,8 @@ void NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType role_type, int de
             auto       probe  = torch::empty({1}, options);
             const auto after  = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id).allocated_bytes[0].allocated;
             if (after == before) {
-                RTP_LLM_CHECK_WITH_INFO(max_mb < 0, "explicit Torch CUDA pool preallocation requires caching to be enabled");
+                RTP_LLM_CHECK_WITH_INFO(max_mb < 0,
+                                        "explicit Torch CUDA pool preallocation requires caching to be enabled");
                 RTP_LLM_LOG_INFO("skipping automatic Torch CUDA pool preallocation because caching is disabled");
                 return;
             }
@@ -235,9 +240,10 @@ void NormalEngine::preallocateTorchCudaPoolForPrefill(RoleType role_type, int de
     const auto stats        = c10::cuda::CUDACachingAllocator::getDeviceStats(device_id);
     const auto cached_bytes = stats.reserved_bytes[0].current - stats.allocated_bytes[0].current;
     if (max_mb < 0 && cached_bytes < target_bytes) {
-        RTP_LLM_LOG_WARNING("automatic Torch CUDA pool preallocation did not retain the target: target=%ld MiB cached=%ld MiB",
-                            target_mb,
-                            cached_bytes / static_cast<int64_t>(kMiB));
+        RTP_LLM_LOG_WARNING(
+            "automatic Torch CUDA pool preallocation did not retain the target: target=%ld MiB cached=%ld MiB",
+            target_mb,
+            cached_bytes / static_cast<int64_t>(kMiB));
         return;
     }
     RTP_LLM_CHECK_WITH_INFO(cached_bytes >= target_bytes,
@@ -397,7 +403,8 @@ NormalEngine::NormalEngine(const EngineInitParams&                       params,
     initCacheManager(
         warm_up_result,
         params.hw_kernel_config.enable_cuda_graph
-            || isGenerationPrefillCudaGraphRequested(params.hw_kernel_config, parallelism_config.role_type));
+            || isGenerationPrefillCudaGraphRequested(params.hw_kernel_config, parallelism_config.role_type),
+        params.concurrency_config.concurrency_limit);
     RTP_LLM_LOG_INFO("create cache manager done");
 
     initExecutor(params);
@@ -514,8 +521,8 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
                                                        preRunMode                            mode) {
     c10::InferenceMode inference_guard(true);
 
-    // Chunked activation warmup is handled by runPrefillWarmupShape(). All preRun callers
-    // require whole-segment semantics.
+    // Activation warmup uses runPrefillWarmupShape(). Resident Loop prompts
+    // use the real KV pool and execute bounded chunks below.
     RuntimeConfig stream_runtime_config                            = runtime_config;
     stream_runtime_config.fifo_scheduler_config.prefill_chunk_size = 0;
 
@@ -528,6 +535,17 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
                                                          mode == preRunMode::prefill_warm_up);
     const auto reserve_step = reserveStepForStream(stream->generateConfig()->isPrefillOnly());
     stream->setReserveStep(reserve_step);
+    int64_t loop_prompt_budget = 0;
+    if (mode == preRunMode::build_system_prompt && resource_context_.cache_manager) {
+        const auto& groups = resource_context_.cache_manager->cacheConfig().groups();
+        if (std::any_of(groups.begin(), groups.end(), [](const GroupBase& group) { return group.isLoopSwaGroup(); })) {
+            loop_prompt_budget = loopPrefillWarmupBudget(runtime_config, stream->seqSizePerBlock());
+            stream->setChunkSize(static_cast<int>(loop_prompt_budget));
+            // Direct preRun bypasses scheduler state transitions. The window
+            // flag enables chunk-local inputs while retaining ordinary results.
+            stream->enableWarmupChunkWindow();
+        }
+    }
     if (mode == preRunMode::decode_warm_up) {
         stream->setIsContextStream(false);
         const size_t seq_size_per_block = model_config_.attn_config.tokens_per_block;
@@ -568,6 +586,29 @@ absl::StatusOr<GenerateStreamPtr> NormalEngine::preRun(const std::shared_ptr<Gen
                 RTP_LLM_FAIL("build system prompt failed: %s", stream->stopReason().c_str());
             }
         }
+    } else if (loop_prompt_budget > 0) {
+        while (true) {
+            const int64_t start = stream->reuseLength();
+            const int64_t grant = computeChunkGrant(
+                loop_prompt_budget, stream->currentBatchSize(), stream->seqLength() - start, stream->seqSizePerBlock());
+            if (grant <= 0) {
+                return absl::InvalidArgumentError("Loop system prompt cannot make progress within prefill_chunk_size");
+            }
+            stream->setChunkSize(static_cast<int>(grant));
+            const bool final_chunk = stream->isLastChunk();
+            THROW_IF_STATUS_ERROR(executor_->process(schedule_output));
+            stream->waitPendingAsyncBookkeeping();
+            if (stream->hasError()) {
+                return absl::InternalError(stream->stopReason());
+            }
+            if (final_chunk) {
+                break;
+            }
+            // Normal result handling advances a middle chunk without sampling.
+            if (stream->reuseLength() <= start) {
+                return absl::InternalError("Loop system prompt did not advance after its prefill chunk");
+            }
+        }
     } else {
         THROW_IF_STATUS_ERROR(executor_->process(schedule_output));
     }
@@ -592,14 +633,13 @@ NormalEngine::runPrefillWarmupShape(const std::shared_ptr<GenerateInput>& genera
         return absl::InvalidArgumentError("prefill warmup requires a positive KV block size");
     }
 
+    // Synthetic shapes grant their own windows, including on a Decode worker
+    // whose ordinary requests have chunking disabled.
     RuntimeConfig stream_runtime_config                            = runtime_config;
-    stream_runtime_config.fifo_scheduler_config.prefill_chunk_size = token_budget;
+    stream_runtime_config.fifo_scheduler_config.prefill_chunk_size = 0;
     auto stream                                                    = std::make_shared<NormalGenerateStream>(
         generate_input, model_config_, stream_runtime_config, resource_context, nullptr, 0, true);
     stream->setIsFakeStream(true);
-    if (token_budget > 0 && !stream->chunkedPrefillEnabled()) {
-        return absl::FailedPreconditionError("chunked prefill warmup stream is not chunk-enabled");
-    }
     if (reuse_length < 0 || reuse_length >= stream->seqLength() || reuse_length % block_size != 0) {
         return absl::InvalidArgumentError("prefill warmup reuse length is invalid or not block-aligned");
     }
@@ -712,15 +752,35 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
     RTP_LLM_FAIL("prefillWarmUp is not supported on non-CUDA platforms");
     return {};
 #else
-    const int64_t token_budget = runtime_config.fifo_scheduler_config.prefill_chunk_size;
-    const bool    use_global_budget_warmup =
-        token_budget > 0 && !runtime_config.warm_up_with_loss;
-    const int64_t token_heavy_seq_len = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
+    const auto& layer_cache_specs = model_config_.kv_cache_spec_descs;
+    const bool  loop_model     = std::any_of(layer_cache_specs.begin(), layer_cache_specs.end(), [](const auto& specs) {
+        return std::any_of(specs.begin(), specs.end(), [](const auto& spec) {
+            return spec.tag == "loop_swa_kv" && SpecBuilder::groupType(spec) == CacheGroupType::SWA;
+        });
+    });
+    const auto  request_budget = runtime_config.fifo_scheduler_config.prefill_chunk_size;
+    // BatchDecodeScheduler can switch to whole-prompt prefill at runtime.
+    // Profile that shape whenever there is no serving limit. Decode is the
+    // exception: its prefill warmup is a startup-only probe.
+    const int64_t token_budget =
+        loop_model && pd_sep_config.role_type == RoleType::DECODE ?
+            loopPrefillWarmupBudget(runtime_config, model_config_.attn_config.tokens_per_block) :
+            request_budget;
+    const bool    use_global_budget_warmup = token_budget > 0 && !runtime_config.warm_up_with_loss;
+    const bool    bounded_loop_loss        = loop_model && token_budget > 0 && runtime_config.warm_up_with_loss;
+    const int64_t token_heavy_seq_len      = std::max<int64_t>(1, static_cast<int64_t>(getWarmUpInputLength()));
 
-    auto fake_input = makeFakeInput(static_cast<size_t>(token_heavy_seq_len));
-    fake_input->generate_config->num_return_sequences =
-        use_global_budget_warmup ? 1 : runtime_config.fifo_scheduler_config.max_context_batch_size;
-    fake_input->generate_config->calculate_loss = int(runtime_config.warm_up_with_loss);
+    int64_t warmup_rows    = use_global_budget_warmup ? 1 : runtime_config.fifo_scheduler_config.max_context_batch_size;
+    int64_t warmup_seq_len = token_heavy_seq_len;
+    if (bounded_loop_loss) {
+        // Keep each row in one forward so the loss probe has adjacent tokens.
+        // Leave room for at least two tokens in each row when the budget allows.
+        warmup_rows    = std::clamp<int64_t>(warmup_rows, 1, std::max<int64_t>(1, token_budget / 2));
+        warmup_seq_len = std::min(warmup_seq_len, token_budget / warmup_rows);
+    }
+    auto fake_input                                   = makeFakeInput(static_cast<size_t>(warmup_seq_len));
+    fake_input->generate_config->num_return_sequences = warmup_rows;
+    fake_input->generate_config->calculate_loss       = int(runtime_config.warm_up_with_loss);
     if (!use_global_budget_warmup) {
         const bool generation_prefill_cuda_graph_requested =
             shouldCreateGenerationPrefillCudaGraph(params.hw_kernel_config,
@@ -732,7 +792,7 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         const bool cp_sparse_warmup = params.parallelism_config.prefill_cp_config.is_enabled()
                                       && params.model_config_.attn_config.is_sparse
                                       && params.model_config_.attn_config.use_mla;
-        if (!generation_prefill_cuda_graph_requested && !cp_sparse_warmup) {
+        if (!generation_prefill_cuda_graph_requested && !cp_sparse_warmup && !loop_model) {
             if (parallelism_config.pp_size > 1) {
                 executor_.reset(new PPExecutor(params, nullptr, true));
             } else {
@@ -752,9 +812,13 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
         // block 0 during construction. Capture against a minimal temporary pool so
         // graph-owned tensors and graph-pool reservations are included in the
         // runtime budget before the production KV pool consumes the remaining
-        // memory. Speculative/MTP models stay on their independent warmup path.
-        auto warmup_cache_manager = createGenerationPrefillCudaGraphWarmUpCacheManager(params);
+        // memory. Loop's loss and whole-prompt probes also use paged KV.
+        auto warmup_cache_manager =
+            loop_model ? createWarmupCacheManager() : createGenerationPrefillCudaGraphWarmUpCacheManager(params);
 
+        // Loop eager workspaces can be freed before process() returns and
+        // can reuse already reserved allocator pages.
+        auto       memory_tracker     = loop_model ? std::make_unique<WarmupMemoryTracker>() : nullptr;
         const auto baseline_status    = getGpuExecStatus().device_memory_status;
         const auto baseline_allocated = cuda_graph::graphAllocatedBytes();
         const auto baseline_reserved  = cuda_graph::graphReservedBytes();
@@ -781,7 +845,8 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
             std::max({positiveDelta(baseline_status.available_bytes, measured_status.available_bytes),
                       positiveDelta(measured_allocated, baseline_allocated),
                       positiveDelta(measured_reserved, baseline_reserved),
-                      measured_status.max_consumed_bytes});
+                      measured_status.max_consumed_bytes,
+                      memory_tracker ? memory_tracker->maxConsumedBytes() : size_t{0}});
         RTP_LLM_LOG_INFO("prefill warmup runtime reservation: measured=%zu MiB allocated_delta=%zu MiB "
                          "reserved_delta=%zu MiB free_delta=%zu MiB",
                          measured_runtime_bytes / 1024 / 1024,
@@ -789,6 +854,10 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
                          positiveDelta(measured_reserved, baseline_reserved) / 1024 / 1024,
                          positiveDelta(baseline_status.available_bytes, measured_status.available_bytes) / 1024 / 1024);
 
+        if (loop_model && !params.py_model.is_none()) {
+            pybind11::gil_scoped_acquire gil;
+            params.py_model.attr("initialize")(torch_ext::PyModelInitResources{});
+        }
         (void)executor_.reset(nullptr);
         warmup_cache_manager.reset();
         cudaDeviceSynchronize();
@@ -836,8 +905,9 @@ WarmUpResult NormalEngine::prefillWarmUp(const EngineInitParams& params) {
                              [](const auto& lhs, const auto& rhs) { return lhs.second.size() < rhs.second.size(); });
         if (longest_system_prompt != kv_cache_config.multi_task_prompt_tokens.end()
             && !longest_system_prompt->second.empty()) {
-            auto system_prompt_input  = makeFakeInput(longest_system_prompt->second.size());
-            auto system_prompt_result = runPrefillWarmupShape(system_prompt_input, warmup_resource_context, 0, 0);
+            auto system_prompt_input = makeFakeInput(longest_system_prompt->second.size());
+            auto system_prompt_result =
+                runPrefillWarmupShape(system_prompt_input, warmup_resource_context, 0, loop_model ? token_budget : 0);
             THROW_IF_STATUSOR_ERROR(system_prompt_result);
             max_consumed = std::max(max_consumed, memory_tracker->maxConsumedBytes());
         }
@@ -954,16 +1024,16 @@ void NormalEngine::initializeAndPublishCacheManager(ResourceContext&            
 }
 
 #if USING_CUDA
-std::vector<AccuracyScenario> NormalEngine::accuracyScenariosForStartup(const ModelConfig& model_config,
-                                                                      const RuntimeConfig& runtime_config,
-                                                                      const KVCacheConfig& cache_config,
-                                                                      size_t block_size,
-                                                                      size_t temporary_block_num) {
+std::vector<AccuracyScenario> NormalEngine::accuracyScenariosForStartup(const ModelConfig&   model_config,
+                                                                        const RuntimeConfig& runtime_config,
+                                                                        const KVCacheConfig& cache_config,
+                                                                        size_t               block_size,
+                                                                        size_t               temporary_block_num) {
     const auto executable = [&](const AccuracyScenario& scenario) {
         size_t max_plain = 0, max_seq = 0;
         for (const auto& seq : scenario.seqs) {
             max_plain = std::max(max_plain, seq.prefix_len + seq.chunk_len);
-            max_seq = std::max(max_seq, seq.prefix_len + seq.chunk_len + seq.decode_steps);
+            max_seq   = std::max(max_seq, seq.prefix_len + seq.chunk_len + seq.decode_steps);
         }
         // Match runCheck(), including its strict token-budget comparison.
         const auto token_budget = runtime_config.fifo_scheduler_config.max_batch_tokens_size;
@@ -971,21 +1041,22 @@ std::vector<AccuracyScenario> NormalEngine::accuracyScenariosForStartup(const Mo
                && scenario.seqs.size() <= static_cast<size_t>(runtime_config.max_generate_batch_size)
                && (token_budget == 0 || max_plain * scenario.seqs.size() < static_cast<size_t>(token_budget))
                && max_seq <= static_cast<size_t>(model_config.max_seq_len) && max_seq <= 65536
-               && AccuracyChecker::computeTemporaryBlockNum(block_size, cache_config, {scenario}) <= temporary_block_num;
+               && AccuracyChecker::computeTemporaryBlockNum(block_size, cache_config, {scenario})
+                      <= temporary_block_num;
     };
     std::vector<AccuracyScenario> scenarios;
-    bool has_decode = false;
+    bool                          has_decode = false;
     for (const auto& scenario : AccuracyChecker::defaultScenarios()) {
         if (executable(scenario)) {
             scenarios.push_back(scenario);
-            has_decode |= std::any_of(scenario.seqs.begin(), scenario.seqs.end(),
-                                      [](const auto& seq) { return seq.decode_steps > 0; });
+            has_decode |= std::any_of(
+                scenario.seqs.begin(), scenario.seqs.end(), [](const auto& seq) { return seq.decode_steps > 0; });
         }
     }
     if (!has_decode) {
         AccuracyScenario minimal{{{0, 1, 1}}};
         RTP_LLM_CHECK_WITH_INFO(executable(minimal),
-                               "accuracy check requires capacity for batch 1, one prompt token and one decode step");
+                                "accuracy check requires capacity for batch 1, one prompt token and one decode step");
         scenarios.push_back(std::move(minimal));
     }
     return scenarios;
@@ -1033,14 +1104,19 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
                             "attention accuracy check requires one FULL KV cache group");
         return false;
     }
-    auto accuracy_scenarios = accuracyScenariosForStartup(
-        model_config_, runtime_config, check_config, cache_config.seq_size_per_block, std::numeric_limits<size_t>::max());
+    auto accuracy_scenarios = accuracyScenariosForStartup(model_config_,
+                                                          runtime_config,
+                                                          check_config,
+                                                          cache_config.seq_size_per_block,
+                                                          std::numeric_limits<size_t>::max());
     cache_config.finalizeBlockNums(
         AccuracyChecker::computeTemporaryBlockNum(cache_config.seq_size_per_block, check_config, accuracy_scenarios),
         runtime_config);
-    accuracy_scenarios = accuracyScenariosForStartup(
-        model_config_, runtime_config, check_config, cache_config.seq_size_per_block,
-        cache_config.topology().groups().front().block_num);
+    accuracy_scenarios = accuracyScenariosForStartup(model_config_,
+                                                     runtime_config,
+                                                     check_config,
+                                                     cache_config.seq_size_per_block,
+                                                     cache_config.topology().groups().front().block_num);
     ResourceContext check_context;
     check_context.initCacheConfig(check_config);
     check_context.role_type  = pd_sep_config.role_type;
@@ -1128,17 +1204,28 @@ absl::StatusOr<bool> NormalEngine::runAttentionAccuracyCheck(const EngineInitPar
 #endif
 }
 
-void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result, bool prefill_cuda_graph_requested) {
+void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result,
+                                    bool                        prefill_cuda_graph_requested,
+                                    int                         configured_rpc_concurrency) {
     normalizeSystemPromptCacheConfig();
     const bool use_device_malloc_block_pool =
         shouldUseDeviceMallocKVCacheBacking(pd_sep_config, cache_store_config, kv_cache_config);
-    const ModelConfig* draft_model_config   = propose_params_ && propose_params_->draftModel() ?
-                                                  &propose_params_->getEngineInitParams().model_config_ :
-                                                  nullptr;
-    auto               config               = CacheConfigCreator::createConfig(
+    const ModelConfig* draft_model_config = propose_params_ && propose_params_->draftModel() ?
+                                                &propose_params_->getEngineInitParams().model_config_ :
+                                                nullptr;
+    auto               config             = CacheConfigCreator::createConfig(
         model_config_, parallelism_config, kv_cache_config, sp_config, draft_model_config, isMTPEagle(), isEagle());
     CacheConfigCreator::configureLinearReplay(
         config, model_config_, parallelism_config, runtime_config, sp_config, isMTPEagle());
+    CacheConfigCreator::configureLoopSwaPool(config,
+                                             model_config_,
+                                             runtime_config,
+                                             kv_cache_config,
+                                             pd_sep_config.role_type,
+                                             configured_rpc_concurrency,
+                                             reserve_step_,
+                                             pd_sep_config.role_type != RoleType::DECODE
+                                                 || sp_config.type == SP_TYPE_NONE);
     auto planned_host_cache = CacheConfigCreator::planMlaHostCache(config,
                                                                    model_config_,
                                                                    runtime_config,
@@ -1197,7 +1284,7 @@ void NormalEngine::initCacheManager(std::optional<WarmUpResult> warm_up_result, 
         const auto                capacity =
             negotiator.negotiate(config, confirmed_block_num, block_tree_layout->sizing, runtime_config);
         config.finalizeBlockNums(capacity.paged_block_num, runtime_config, &capacity.block_num_overrides);
-        block_tree_layout->block_nums = capacity.block_tree;
+        block_tree_layout->block_nums           = capacity.block_tree;
         block_tree_layout->eviction_block_bytes = capacity.eviction_block_bytes;
     } else {
         config.finalizeBlockNums(confirmed_block_num, runtime_config);
@@ -1229,10 +1316,19 @@ absl::Status NormalEngine::initSystemPrompt() {
 
     if (parallelism_config.pp_rank == 0 && !kv_cache_config.multi_task_prompt_tokens.empty()) {
         RTP_LLM_LOG_INFO("start system prompt build");
-        CHECK_AND_RETURN_REF(
-            system_prompt_param,
-            SystemPromptConstructor::construct(
-                kv_cache_config, this, resource_context_.cache_manager.get(), parallelism_config.tp_rank == 0));
+        const auto& groups = resource_context_.cache_manager->cacheConfig().groups();
+        const bool  loop_model =
+            std::any_of(groups.begin(), groups.end(), [](const GroupBase& group) { return group.isLoopSwaGroup(); });
+        // Speculative Decode only executes decodeStep. Its prompt tokens are
+        // processed by the normal Prefill service when a task request arrives.
+        const bool prewarm =
+            !loop_model || pd_sep_config.role_type != RoleType::DECODE || sp_config.type == SP_TYPE_NONE;
+        CHECK_AND_RETURN_REF(system_prompt_param,
+                             SystemPromptConstructor::construct(kv_cache_config,
+                                                                this,
+                                                                resource_context_.cache_manager.get(),
+                                                                parallelism_config.tp_rank == 0,
+                                                                prewarm));
         resource_context_.system_prompt.reset(new SystemPrompt(system_prompt_param));
         RTP_LLM_LOG_INFO("system prompt build done");
     }
@@ -1268,7 +1364,7 @@ absl::Status NormalEngine::stop() {
         return absl::OkStatus();
     }
     RTP_LLM_LOG_INFO("stop normal engine");
-    running_ = false;
+    running_                    = false;
     const auto scheduler_status = scheduler_->requestStop();
     // Ask rank 0 to stop at a step boundary. Receivers must finish all model
     // collectives for inputs that rank 0 has already published before exiting.

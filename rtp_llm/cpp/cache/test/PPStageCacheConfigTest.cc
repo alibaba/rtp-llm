@@ -165,11 +165,45 @@ TEST(PPStageCacheConfigTest, StagePartitionPreservesCacheReplayAndHashPolicy) {
     }
 }
 
+TEST(PPStageCacheConfigTest, SparseMlaFp8VersionChangesKeysWithoutChangingCacheGeometry) {
+    auto model                       = makeSingleModelConfig(8);
+    model.cache_key_hash_seed        = 123;
+    model.attn_config.use_mla        = true;
+    model.attn_config.is_sparse      = true;
+    model.attn_config.kv_lora_rank   = 512;
+    model.attn_config.rope_head_dim  = 64;
+    model.attn_config.kv_cache_dtype = KvCacheDataType::FP8;
+    model.kv_cache_spec_descs.assign(8, {KVCacheSpecDesc{"full", KVCacheSpecType::MultiHeadLatentAttention}});
+
+    const auto legacy = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, 0), KVCacheConfig{});
+    model.attn_config.mla_fp8_power_of_two_scales = true;
+
+    auto prefill_layout      = makePpConfig(8, 2, 0);
+    auto decode_layout       = makePpConfig(8, 2, 1);
+    prefill_layout.role_type = RoleType::PREFILL;
+    decode_layout.role_type  = RoleType::DECODE;
+    const auto prefill       = CacheConfigCreator::createConfig(model, prefill_layout, KVCacheConfig{});
+    const auto decode        = CacheConfigCreator::createConfig(model, decode_layout, KVCacheConfig{});
+    EXPECT_EQ(legacy.cache_key_hash_seed, 123);
+    EXPECT_NE(legacy.cache_key_hash_seed, prefill.cache_key_hash_seed);
+    EXPECT_EQ(prefill.cache_key_hash_seed, decode.cache_key_hash_seed);
+    EXPECT_EQ(prefill.cache_key_hash_seed, model.effectiveCacheKeyHashSeed());
+
+    const auto& old_spec = *legacy.topology().groups().front().spec;
+    const auto& new_spec = *prefill.topology().groups().front().spec;
+    EXPECT_EQ(old_spec.storage_format_version, 0u);
+    EXPECT_EQ(new_spec.storage_format_version, 1u);
+    EXPECT_EQ(decode.topology().groups().front().spec->storage_format_version, 1u);
+    EXPECT_EQ(old_spec.block_size_bytes(), 4 * 656u);
+    EXPECT_EQ(new_spec.block_size_bytes(), old_spec.block_size_bytes());
+    EXPECT_NE(new_spec.fingerprint(), old_spec.fingerprint());
+}
+
 TEST(PPStageCacheConfigTest, WarmupUsesStageLocalTopologyAndSmallFinalizedPools) {
     const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.reuse_cache_tail_blocks = 4;
-    kv_cache_config.linear_pool_blocks     = 16;
+    kv_cache_config.linear_pool_blocks      = 16;
     const auto config = CacheConfigCreator::createWarmupConfig(model, makePpConfig(8, 2, 1), kv_cache_config, 0);
     EXPECT_EQ(config.layer_num, 4u);
     EXPECT_EQ(config.global_layer_begin, 4u);
@@ -230,7 +264,7 @@ TEST(PPStageCacheConfigTest, TransferPolicySurvivesSingletonStagesAndWarmup) {
 }
 
 TEST(PPStageCacheConfigTest, PoolBlockWeightsAcceptTagsOwnedByOtherStages) {
-    const auto model = makeHybridModelConfig(8);
+    const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.kv_cache_pool_block_weights = R"({"full":8,"linear":1})";
     // {4,3,1}: stage 1 owns only LINEAR layers, stage 2 only a FULL layer.
@@ -251,7 +285,7 @@ TEST(PPStageCacheConfigTest, PoolBlockWeightsAcceptTagsOwnedByOtherStages) {
 }
 
 TEST(PPStageCacheConfigTest, PoolBlockWeightsRejectUnknownTagOnSingleStage) {
-    const auto  model = makeHybridModelConfig(8);
+    const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;
     kv_cache_config.kv_cache_pool_block_weights = R"({"full":8,"swa":1})";
     // Without PP slicing the local topology is the whole model, so a tag no

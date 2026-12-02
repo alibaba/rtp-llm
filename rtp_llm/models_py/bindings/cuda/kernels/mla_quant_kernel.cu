@@ -769,14 +769,14 @@ concat_and_cache_ds_mla_kernel(const scalar_t* __restrict__ kv_c,  // [num_token
                                const scalar_t* __restrict__ k_pe,  // [num_tokens, pe_dim]
                                cache_t* __restrict__ kv_cache,     // [num_blocks, block_size, (kv_lora_rank + pe_dim)]
                                const int64_t* __restrict__ slot_mapping,  // [num_tokens]
-                               const int    block_stride,                 //
-                               const int    entry_stride,                 //
-                               const int    kv_c_stride,                  //
-                               const int    k_pe_stride,                  //
-                               const int    kv_lora_rank,                 //
-                               const int    pe_dim,                       //
-                               const int    block_size,                   //
-                               const float* scale                         //
+                               const int  block_stride,                   //
+                               const int  entry_stride,                   //
+                               const int  kv_c_stride,                    //
+                               const int  k_pe_stride,                    //
+                               const int  kv_lora_rank,                   //
+                               const int  pe_dim,                         //
+                               const int  block_size,                     //
+                               const bool power_of_two_scales             //
 ) {
     const int64_t token_idx = blockIdx.x;
     const int64_t slot_idx  = slot_mapping[token_idx];
@@ -839,6 +839,15 @@ concat_and_cache_ds_mla_kernel(const scalar_t* __restrict__ kv_c,  // [num_token
     // Compute the scale for the tile
     float tile_scale = max_abs / 448.f;
     tile_scale       = fmaxf(tile_scale, FLT_MIN);
+
+    if (power_of_two_scales) {
+        // Every reader must reconstruct the same scale. SM100 FlashMLA loads
+        // V3.2 FP32 scales as E8M0, which represents only powers of two.
+        // Round this positive normal FP32 value up, exactly at exponent boundaries.
+        constexpr uint32_t mantissa_mask = 0x007fffff;
+        constexpr uint32_t exponent_mask = 0x7f800000;
+        tile_scale = __uint_as_float((__float_as_uint(tile_scale) + mantissa_mask) & exponent_mask);
+    }
 
     // The first lane of each half-warp writes the scale to kv_cache
     if ((lane_idx == 0) || (lane_idx == 16)) {
@@ -1008,7 +1017,7 @@ concat_and_cache_ds_model1_kernel(const scalar_t* __restrict__ kv_c,  // [num_to
                                      kv_lora_rank,                                                                     \
                                      pe_dim,                                                                           \
                                      block_size,                                                                       \
-                                     reinterpret_cast<const float*>(scale.data_ptr()));
+                                     power_of_two_scales);
 
 #define CALL_CONCAT_AND_CACHE_DS_MODEL1(KV_T, CACHE_T, KV_DTYPE)                                                       \
     concat_and_cache_ds_model1_kernel<KV_T, CACHE_T, KV_DTYPE>                                                         \
@@ -1097,7 +1106,9 @@ void concat_and_cache_mla(torch::Tensor&     kv_c,          // [num_tokens, kv_l
     int pe_dim       = k_pe.size(1);
     int block_size   = kv_cache.size(1);
 
-    if (kv_cache_dtype == "fp8_ds_mla") {
+    const bool power_of_two_scales = kv_cache_dtype == "fp8_ds_mla_pow2";
+    const bool is_ds_mla           = kv_cache_dtype == "fp8_ds_mla" || power_of_two_scales;
+    if (is_ds_mla) {
         TORCH_CHECK(kv_lora_rank == 512, "kv_lora_rank must be 512 for fp8_ds_mla");
         TORCH_CHECK(pe_dim == 64, "pe_dim must be 64 for fp8_ds_mla");
         TORCH_CHECK(kv_cache.size(2) == 656 / kv_cache.element_size(),
@@ -1123,15 +1134,16 @@ void concat_and_cache_mla(torch::Tensor&     kv_c,          // [num_tokens, kv_l
     const c10::cuda::CUDAGuard device_guard(kv_c.device());
     const cudaStream_t         stream = c10::cuda::getCurrentCUDAStream();
 
-    if (kv_cache_dtype == "fp8_ds_mla") {
+    if (is_ds_mla) {
         dim3 grid(num_tokens);
         // For the NoPE part, each tile of 128 elements is handled by half of one
         // warp (16 threads). There are 4 total tiles, so 2 warps (64 threads).
         // Lanes 0 and 16 of each warp write the scale values for that warp's tiles.
         // The RoPE part (last 64 elements) is handled by another 1 warp (32
         // threads). So in total, we use 3 warps (96 threads) per block.
-        dim3 block(96);
-        DISPATCH_BY_KV_CACHE_DTYPE(kv_c.scalar_type(), kv_cache_dtype, CALL_CONCAT_AND_CACHE_DS_MLA);
+        dim3              block(96);
+        const std::string dispatch_dtype = "fp8_ds_mla";
+        DISPATCH_BY_KV_CACHE_DTYPE(kv_c.scalar_type(), dispatch_dtype, CALL_CONCAT_AND_CACHE_DS_MLA);
     } else if (kv_cache_dtype == "fp8_model1_mla") {
         dim3 grid(num_tokens);
         // For the NoPE part, each tile of 64 elements is handled by 8 threads.

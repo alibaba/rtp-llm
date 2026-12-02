@@ -417,10 +417,13 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
                                 "speculative target transactions require a CPU TP status reducer");
     }
 
-    supports_micro_batch_ = py::hasattr(py_model_, "forward_micro_batch");
-    synchronize_moe_forward_ =
-        params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.role_type == RoleType::PDFUSION
-        && params.parallelism_config.dp_size > 1 && py::hasattr(py_model_, "prepare_moe_forward");
+    supports_micro_batch_    = py::hasattr(py_model_, "forward_micro_batch");
+    synchronize_moe_forward_ = params.sp_config.type == SP_TYPE_NONE && params.parallelism_config.dp_size > 1
+                               && (params.parallelism_config.role_type == RoleType::PDFUSION
+                                   || (params.parallelism_config.role_type == RoleType::PREFILL
+                                       && py::hasattr(py_model_, "needs_ep_chunk_plan_for_decode")
+                                       && py_model_.attr("needs_ep_chunk_plan_for_decode")().cast<bool>()))
+                               && py::hasattr(py_model_, "prepare_moe_forward");
     if (mtp_indexer_role_ != MtpIndexerRole::NORMAL) {
         RTP_LLM_CHECK_WITH_INFO(enable_cuda_graph_ && dspark_model_role_ == DSparkModelRole::NONE,
                                 "MTP index sharing requires a fixed ordinary CUDA graph wrapper");
@@ -487,9 +490,9 @@ inline PyWrappedModel::PyWrappedModel(const GptModelInitParams& params,
         // per-rank capacity from the (smaller) override, so capturing buckets
         // at the raw concurrency limit makes the eager probe forward exceed
         // max_tokens_per_rank and abort engine startup.
-        graph_params.max_context_batch_size     = std::min<size_t>(
-            static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
-            static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
+        graph_params.max_context_batch_size =
+            std::min<size_t>(static_cast<size_t>(std::max(params.concurrency_config.concurrency_limit, 1)),
+                             static_cast<size_t>(std::max(params.runtime_config.max_generate_batch_size, int64_t(1))));
         graph_params.prefill_capture_seq_lens   = params.hw_kernel_config.prefill_capture_seq_lens;
         graph_params.decode_capture_batch_sizes = params.hw_kernel_config.decode_capture_batch_sizes;
         if (params.kv_cache_layer_layout.has_value()) {

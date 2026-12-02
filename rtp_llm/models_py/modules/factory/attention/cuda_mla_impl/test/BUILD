@@ -34,6 +34,28 @@ py_test(
 )
 
 py_test(
+    name = "loop_swa_mla_test",
+    srcs = ["loop_swa_mla_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    tags = ["SM103_CU13", "manual"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "loop_mla_fp8_scale_test",
+    srcs = ["loop_mla_fp8_scale_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+    tags = ["SM103_CU13", "manual"],
+    exec_properties = {"gpu": "SM103_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "loop_swa_mla_cp_test",
+    srcs = ["loop_swa_mla_cp_test.py"],
+    deps = ["//rtp_llm/models_py/standalone:py_standalone_testlib"],
+)
+
+py_test(
     name = "flashmla_sparse_cp_op_test",
     srcs = ["flashmla_sparse_cp_op_test.py"],
     deps = [

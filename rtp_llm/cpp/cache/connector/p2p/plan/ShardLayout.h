@@ -16,8 +16,7 @@ namespace rtp_llm {
 /// @brief 一侧（Prefill 或 Decode）的 KV cache 分片布局。
 ///
 /// 全部字段都可以从本端的 ParallelismConfig + CacheTopology 推导，对端布局则由
-/// forPeer() 以替换后的 ParallelismConfig 重算 —— 因此 GetPeerInfo / StartLoad
-/// 无需新增字段。参见设计文档 §3.2。
+/// forPeer() 以替换后的 ParallelismConfig 重算。版本化的存储格式需使用对端显式声明的布局。
 struct ShardLayout {
     /// @brief 单个 cache group（以 tag 标识）在本侧的布局。
     struct GroupLayout {
@@ -43,10 +42,12 @@ struct ShardLayout {
         size_t linear_k_row_bytes  = 0;
         size_t linear_v_row_bytes  = 0;
         size_t linear_history_rows = 0;
+
+        uint32_t storage_format_version = 0;
     };
 
-    ParallelismConfig            pc;
-    size_t                             cache_key_tokens_per_block = 1;
+    ParallelismConfig                  pc;
+    size_t                             cache_key_tokens_per_block      = 1;
     bool                               use_group_cache_transfer_policy = false;
     bool                               use_mla                         = false;
     bool                               local_full_page_rr              = false;
@@ -147,7 +148,7 @@ struct ShardLayout {
 
     /// @brief 还原出「不分片时」的全局 block 字节数，用于两侧一致性校验。
     size_t effectiveGlobalBlockBytes(const std::string& tag) const {
-        const auto& g = group(tag);
+        const auto& g     = group(tag);
         size_t      bytes = g.kv_block_stride_bytes * static_cast<size_t>(headShardCount(tag));
         if (g.pre_sliced) {
             bytes *= static_cast<size_t>(cpSize());

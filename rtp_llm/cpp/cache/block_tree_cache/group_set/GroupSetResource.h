@@ -49,7 +49,8 @@ inline const char* transferStateName(GroupSetTransferState state) {
 // Per-GroupSet data location across storage tiers.
 // Each GroupSetResource corresponds to one GroupSet on one TreeNode.
 struct GroupSetResource {
-    // L1: GPU Device — one block per independent DeviceBlockPool
+    // L1: GPU Device — one block per physical member slot. A CP Loop SWA
+    // checkpoint has several slots in the same DeviceBlockPool.
     std::vector<BlockIdxType> device_blocks;
     // L2: CPU Host — one packed block
     BlockIdxType host_block{NULL_BLOCK_IDX};

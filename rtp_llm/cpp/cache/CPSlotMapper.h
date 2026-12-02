@@ -60,11 +60,8 @@ public:
 
     // Projects a logical cache-key position to the physical block slot owned
     // by the given CP rank. nullopt means that the rank does not own this key.
-    static std::optional<size_t> physicalBlockPosition(const CacheGroupPolicy& policy,
-                                                       size_t                  logical_position,
-                                                       size_t                  logical_count,
-                                                       int                     cp_rank,
-                                                       int                     cp_size);
+    static std::optional<size_t> physicalBlockPosition(
+        const CacheGroupPolicy& policy, size_t logical_position, size_t logical_count, int cp_rank, int cp_size);
 
     // Legacy FULL-page-RR helper. Prefer the group-aware overload for new code.
     int effectiveSeqLenForAlloc(int actual_seq_len) const;
@@ -72,6 +69,8 @@ public:
 
     size_t        logicalSeqSizePerBlock(const CacheConfig& config, std::string_view tag) const;
     int           reuseBlockTokens(const CacheConfig& config) const;
+    bool          supportsPrefixReuse(const CacheConfig& config) const;
+    static bool   supportsShardedPrefixReuse(const CacheConfig& config);
     CacheKeysType canonicalCacheKeys(const CacheKeysType& full_keys) const;
 
     std::vector<CacheStoreBlockPair> buildStorePlan(const CacheConfig& config,

@@ -53,6 +53,60 @@ def _gather_bf16(KV, Indices, Out, N: tl.constexpr):
 
 
 class PinnedMlaCapacityTest(unittest.TestCase):
+    def test_loop_working_sets_only_include_default_cache_layers(self):
+        from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl import (
+            pinned_mla_cache,
+        )
+        from rtp_llm.utils.glm5_layer_repeat import configure_glm5_layer_repeat
+
+        config = SimpleNamespace(
+            _glm5_loop_layer_range=(26, 54),
+            model_type="glm_5",
+            num_layers=78,
+            moe_layer_index=list(range(3, 78)),
+            index_topk_freq=4,
+            index_skip_topk_offset=3,
+            attn_config=SimpleNamespace(use_mla=True, is_sparse=True),
+            eplb_config=SimpleNamespace(enable_eplb=lambda: False),
+        )
+        configure_glm5_layer_repeat(config)
+        handles = {
+            i: SimpleNamespace(
+                kv_cache_base=torch.zeros((3, 16, 1), dtype=torch.uint8),
+                kv_host_base=torch.zeros((2, 16, 1), dtype=torch.uint8),
+                logical_device_blocks=2,
+            )
+            for i in (*range(54), *range(82, 106))
+        }
+
+        def get_layer(i, tag):
+            self.assertEqual(tag, "default")
+            return handles[i]
+
+        generations = torch.zeros(4, dtype=torch.int64)
+        arena = SimpleNamespace(
+            layer_count=106,
+            get_layer_cache=get_layer,
+            get_block_generations=lambda tag: generations,
+            get_seq_size_per_block=lambda tag: 16,
+            get_kernel_seq_size_per_block=lambda tag: 16,
+        )
+        with patch.object(
+            pinned_mla_cache,
+            "PinnedMlaWorkingSet",
+            side_effect=lambda *args, **kwargs: object(),
+        ) as factory:
+            state = pinned_mla_cache.make_working_sets(arena, config)
+            self.assertIs(
+                pinned_mla_cache.make_working_sets(arena, config, state), state
+            )
+        entries = state[1]
+        self.assertEqual(factory.call_count, 21)
+        self.assertEqual(set(entries), set(handles))
+        self.assertIs(entries[26][0], entries[29][0])
+        self.assertEqual(entries[29][1], 3)
+        self.assertIsNot(entries[53][0], entries[82][0])
+
     def test_rejects_int32_capacity_overflow_before_allocation(self):
         # Meta tensors exercise huge shapes without allocating host/GPU memory.
         for host_tokens, hbm_tokens, resident_tokens, error in (
@@ -524,6 +578,115 @@ class PinnedMlaCacheTest(unittest.TestCase):
             self.assertTrue(
                 torch.equal(host[layer].view(torch.uint8), reference[layer][1:].cpu())
             )
+
+    def test_cmp_canonical_kv_preserves_q_and_writes_original_bf16_on_graph(self):
+        import rtp_kernel.glm5 as ops
+
+        from rtp_llm.models_py.modules.hybrid.glm5_cmp import Glm5Cmp
+
+        generator = torch.Generator(device="cuda").manual_seed(942)
+        projected = torch.randn(
+            (4, 2624), device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+        q_norm = torch.ones(2048, device="cuda", dtype=torch.bfloat16)
+        kv_norm = torch.linspace(0.2, 4.7, 512, device="cuda", dtype=torch.bfloat16)
+        pos = torch.arange(1, 5, device="cuda", dtype=torch.int32)
+        freqs = 10000.0 ** (-torch.arange(32, device="cuda") / 32)
+        phase = torch.arange(5, device="cuda")[:, None] * freqs[None, :]
+        cos_sin = torch.cat((phase.cos(), phase.sin()), dim=1)
+        write_slots = torch.tensor([0, 63, 64, -1], device="cuda")
+        caches = [
+            torch.full((2, 64, 656), 41, device="cuda", dtype=torch.uint8)
+            for _ in range(2)
+        ]
+        impl = SimpleNamespace(
+            fmha_params=SimpleNamespace(positions_d=pos),
+            _cos_sin_cache=cos_sin,
+            kv_cache_write_op=SimpleNamespace(power_of_two_scales=True),
+            rope_impl=SimpleNamespace(is_neox_style=True),
+        )
+        cmp = object.__new__(Glm5Cmp)
+        cmp.ops = ops
+        cmp.self_attn = SimpleNamespace(
+            q_a_layernorm=SimpleNamespace(weight=q_norm, variance_epsilon=1e-5),
+            kv_a_layernorm=SimpleNamespace(weight=kv_norm, variance_epsilon=1e-5),
+        )
+        event = torch.cuda.Event()
+        event.record()
+        q_buffers = (
+            torch.empty((4, 2048), dtype=torch.float8_e4m3fn, device="cuda"),
+            torch.empty_strided((4, 4), (1, 4), dtype=torch.int32, device="cuda"),
+        )
+
+        def run(outputs=None):
+            return cmp._project_q_and_write_kv(
+                impl,
+                projected,
+                caches[0],
+                write_slots,
+                q_outputs=outputs,
+                notify_event=event,
+            )
+
+        def check(result):
+            q_expected, q_scale_expected, _ = ops.qkv_rmsnorm_quant_rope_cached(
+                projected, q_norm, kv_norm, cos_sin, pos, write_slots, cache=caches[1]
+            )
+            q_actual, q_scale_actual, cache_actual = result
+            self.assertIs(cache_actual, caches[0])
+            self.assertTrue(
+                torch.equal(q_actual.view(torch.uint8), q_expected.view(torch.uint8))
+            )
+            self.assertTrue(torch.equal(q_scale_actual, q_scale_expected))
+
+            valid = write_slots >= 0
+            slots = write_slots[valid]
+            rows = cache_actual.flatten(0, 1)[slots]
+            raw = projected[valid, 2048:2560].float()
+            normed = (
+                (
+                    raw
+                    * torch.rsqrt(raw.square().mean(dim=1, keepdim=True) + 1e-5)
+                    * kv_norm.float()
+                )
+                .bfloat16()
+                .float()
+                .view(-1, 4, 128)
+            )
+            scale = torch.exp2(
+                (normed.abs().amax(-1) / 448)
+                .clamp_min(torch.finfo(torch.float32).tiny)
+                .log2()
+                .ceil()
+            )
+            expected_fp8 = (normed / scale[..., None]).to(torch.float8_e4m3fn)
+            actual_scales = rows[:, 512:528].contiguous().view(torch.float32)
+            torch.testing.assert_close(actual_scales, scale, atol=0, rtol=0)
+            self.assertTrue(
+                torch.equal(rows[:, :512], expected_fp8.view(torch.uint8).flatten(1))
+            )
+            rope_actual = rows[:, 528:].contiguous().view(torch.bfloat16)
+            rope = projected[valid, 2560:].float()
+            lo, hi = rope.chunk(2, dim=1)
+            cos, sin = cos_sin[pos[valid]].chunk(2, dim=1)
+            expected_rope = torch.cat((lo * cos - hi * sin, hi * cos + lo * sin), dim=1)
+            torch.testing.assert_close(
+                rope_actual, expected_rope.bfloat16(), atol=0.008, rtol=0.008
+            )
+            self.assertTrue((cache_actual.flatten(0, 1)[65] == 41).all())
+            self.assertTrue((cache_actual.flatten(0, 1)[-1] == 41).all())
+
+        check(run())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=self.stream):
+            captured = run(q_buffers)
+        self.assertIs(captured[0], q_buffers[0])
+        self.assertIs(captured[1], q_buffers[1])
+        projected.add_(0.125)
+        pos.copy_(pos.flip(0))
+        write_slots.copy_(torch.tensor([64, 1, 0, -1], device="cuda"))
+        graph.replay()
+        check(captured)
 
     def test_prefetch_precedes_q_expansion_without_changing_projections(self):
         from rtp_llm.models_py.modules.hybrid.mla_attention import MlaAttention

@@ -26,15 +26,15 @@ from rtp_llm.config.server_config_setup import (
 )
 from rtp_llm.models_py.distributed.rank_layout import RankLayout
 from rtp_llm.models_py.kernel_tuning import configure_kernel_tuning
+from rtp_llm.ops import RoleType
 from rtp_llm.utils.concurrency_controller import (
     ConcurrencyController,
     set_global_controller,
 )
 from rtp_llm.utils.jit_cache_env import LocalJitDirectoryError
 from rtp_llm.utils.oom_diag import install_oom_dump
-from rtp_llm.utils.process_lifecycle import arm_parent_death_sigkill
-from rtp_llm.ops import RoleType
 from rtp_llm.utils.prefill_watchdog import PrefillWatchdog
+from rtp_llm.utils.process_lifecycle import arm_parent_death_sigkill
 from rtp_llm.utils.process_manager import ProcessManager
 from rtp_llm.utils.util import copy_gemm_config
 
@@ -328,9 +328,12 @@ def _wait_for_ranks_startup(
                         continue
                     data = reader.recv()
                 except EOFError:
-                    # Pipe closed unexpectedly (process died)
+                    process = processes[i]
+                    # A single nonblocking poll keeps the two status fields consistent.
+                    exit_code = process.exitcode
                     error_msg = (
-                        f"Rank {i}: Pipe closed unexpectedly (process may have died)"
+                        f"Rank {i}: Pipe closed unexpectedly (pid={process.pid}, "
+                        f"is_alive={exit_code is None}, exitcode={exit_code})"
                     )
                     logging.error(error_msg)
                     raise Exception(error_msg)

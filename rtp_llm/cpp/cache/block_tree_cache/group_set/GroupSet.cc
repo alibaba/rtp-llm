@@ -139,9 +139,16 @@ void GroupSet::initialize(size_t                               group_set_id,
                           std::shared_ptr<const CacheTopology> topology,
                           std::vector<std::string>             group_tags,
                           BackingLayout                        backing_layout,
-                          size_t                               eviction_block_bytes) {
+                          size_t                               eviction_block_bytes,
+                          size_t                               checkpoint_pages) {
     RTP_LLM_CHECK_WITH_INFO(topology != nullptr, "GroupSet requires a topology");
     RTP_LLM_CHECK_WITH_INFO(!group_tags.empty(), "GroupSet requires at least one member tag");
+    if (checkpoint_pages_ > 1) {
+        checkpoint_transfer_tags_.clear();
+        if (!device_pools_.empty()) {
+            device_pools_.resize(1);
+        }
+    }
     RTP_LLM_CHECK_WITH_INFO(device_pools_.empty() || device_pools_.size() == group_tags.size(),
                             "GroupSet tag/pool count mismatch: tags=%zu pools=%zu",
                             group_tags.size(),
@@ -156,15 +163,33 @@ void GroupSet::initialize(size_t                               group_set_id,
                 device_pools_[member_index] != nullptr, "GroupSet has null device pool for tag=%s", tag.c_str());
         }
     }
+    RTP_LLM_CHECK_WITH_INFO(checkpoint_pages > 0, "GroupSet checkpoint needs at least one page");
+    checkpoint_pages_ = checkpoint_pages;
+    if (checkpoint_pages_ > 1) {
+        RTP_LLM_CHECK_WITH_INFO(group_tags.size() == 1 && topology->group(group_tags.front()).isLoopSwaGroup(),
+                                "multi-page checkpoint requires one replicated Loop SWA group");
+        const auto& group  = topology->group(group_tags.front());
+        const auto  layout = group.tag + "#cp_swa_v1_w" + std::to_string(group.policy.sliding_window_size) + "_p"
+                            + std::to_string(group.seqSizePerBlock()) + "_kv"
+                            + std::to_string(group.cacheKeyTokenStride());
+        for (size_t page = 0; page < checkpoint_pages_; ++page) {
+            checkpoint_transfer_tags_.push_back(layout + "_page" + std::to_string(page));
+        }
+        if (!device_pools_.empty()) {
+            const auto pool = device_pools_.front();
+            device_pools_.resize(checkpoint_pages_, pool);
+        }
+    }
     size_t physical_payload_bytes   = backing_layout.payload_bytes;
     uses_physical_payload_geometry_ = physical_payload_bytes > 0;
     if (physical_payload_bytes == 0) {
         for (const auto& tag : group_tags) {
             const size_t group_bytes = topology->blockSizeBytesForGroup(tag);
-            RTP_LLM_CHECK_WITH_INFO(group_bytes <= std::numeric_limits<size_t>::max() - physical_payload_bytes,
+            RTP_LLM_CHECK_WITH_INFO(group_bytes <= (std::numeric_limits<size_t>::max() - physical_payload_bytes)
+                                                       / checkpoint_pages_,
                                     "GroupSet payload size overflow at tag=%s",
                                     tag.c_str());
-            physical_payload_bytes += group_bytes;
+            physical_payload_bytes += group_bytes * checkpoint_pages_;
         }
     }
 

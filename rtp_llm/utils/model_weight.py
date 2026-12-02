@@ -1168,6 +1168,8 @@ class W:
     token_type_embedding = "token_type_embedding.weight"
     final_ln_gamma = "final_layernorm.gamma"
     final_ln_beta = "final_layernorm.beta"
+    glm5_loop_gate_norm = "glm5_loop_gate_norm.weight"
+    glm5_loop_gate_weight = "glm5_loop_gate_proj.weight"
 
     # mtp
     multi_tokens_predict_enorm = "multi_tokens_predict_enorm.weight"
@@ -1556,6 +1558,8 @@ class W:
         pre_decoder_ln_beta: sp_id,
         final_ln_gamma: sp_id,
         final_ln_beta: sp_id,
+        glm5_loop_gate_norm: sp_id,
+        glm5_loop_gate_weight: sp_id,
         pre_ln_gamma: sp_id,
         pre_ln_beta: sp_id,
         linear_bias_slopes: split_slopes_tp,

@@ -31,6 +31,15 @@ except (ImportError, AttributeError, ValueError) as e:
     logging.warning(f"flash_mla not available: {e}. Requires CUDA >= 12.9")
 
 from rtp_llm.models_py.modules.factory.attention import common
+from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_copy import (
+    copy_staged_swa_rows,
+)
+from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_mla import (
+    PACKED_MLA_ROW_BYTES,
+    LoopSwaPlan,
+    shared_loop_swa_plan,
+    view_loop_swa_pages,
+)
 from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.mla_kv_cache_write_op import (
     MlaKVCacheWriteOp,
 )
@@ -524,6 +533,7 @@ class SparseMlaImpl(MlaImplBase):
         )
         self.kv_cache_write_op = MlaKVCacheWriteOp(
             kv_cache_dtype=attn_configs.kv_cache_dtype,
+            power_of_two_scales=attn_configs.mla_fp8_power_of_two_scales,
         )
 
         self._fuse_qk_rope_cat_cache_mla = fuse_kernels_enabled()
@@ -535,6 +545,7 @@ class SparseMlaImpl(MlaImplBase):
         self._cos_sin_cache = cos_sin_cache
         self._is_neox_style = attn_configs.rope_config.is_neox_style
         self._cuda_dag_indexer_metadata = None
+        self._loop_bank_sched_meta = {}
 
         self.write_cache_store_impl = common.create_write_cache_store_impl(attn_inputs)
 
@@ -830,6 +841,175 @@ class SparseMlaImpl(MlaImplBase):
                     self.fmha_impl._convert_topk_indices_to_global(topk_indices)
                 )
 
+    def _prepare_loop_swa_bank(
+        self,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        swa_cache: LayerKVCache,
+        swa_inputs: PyAttentionInputs,
+    ) -> tuple[torch.Tensor, LoopSwaPlan]:
+        """Write resident SWA, returning the read bank and query indices."""
+        swa = view_loop_swa_pages(
+            _as_uint8(swa_cache.kv_cache_base), swa_cache.seq_size_per_block
+        )
+        if not swa.is_cuda:
+            raise RuntimeError("GLM loop two-bank attention requires resident CUDA KV")
+        params = self.fmha_params
+        table = swa_inputs.kv_cache_kernel_block_id_device
+        if table is None or table.numel() == 0 or not table.is_cuda:
+            raise RuntimeError("GLM loop requires its own device SWA page table")
+        if table.shape[0] != params.kvlen_d.numel():
+            raise RuntimeError(
+                "GLM loop SWA and global banks address different batches"
+            )
+        if compressed_kv.shape[0] != params.batch_indice_d.numel():
+            raise RuntimeError("GLM loop SWA projections and query metadata disagree")
+        plan = shared_loop_swa_plan(
+            self,
+            table,
+            params,
+            swa.shape[1],
+            stage_prefill=self.attn_inputs.is_prefill,
+        )
+        extra_cache = swa
+        if plan.prefix_slots is not None:
+            prefix_rows = plan.prefix_slots.numel()
+            page_size = swa.shape[1]
+            fresh_rows = compressed_kv.shape[0]
+            pages = (prefix_rows + fresh_rows + page_size - 1) // page_size
+            extra_cache = swa.new_empty((pages, page_size, swa.shape[-1]))
+            cached = plan.prefix_slots.clamp_min(0)
+            extra_cache.flatten(0, 1)[:prefix_rows].copy_(
+                swa[
+                    cached.div(page_size, rounding_mode="floor"),
+                    cached.remainder(page_size),
+                ]
+            )
+            staged = LayerKVCache()
+            staged.kv_cache_base = extra_cache
+            self.kv_cache_write_op.forward(
+                compressed_kv,
+                k_pe,
+                staged,
+                self.rope_params,
+                slot_mapping_override=plan.fresh_slots,
+            )
+            # Quantize fresh rows once. Preserve values, scales and RoPE bytes
+            # in both banks; missing resident slots remain untouched.
+            copy_staged_swa_rows(extra_cache, swa, plan.write_slots, prefix_rows)
+        else:
+            write_cache = LayerKVCache()
+            write_cache.kv_cache_base = swa
+            self.kv_cache_write_op.forward(
+                compressed_kv,
+                k_pe,
+                write_cache,
+                self.rope_params,
+                slot_mapping_override=plan.write_slots,
+            )
+        # Publish the original handle so its logical group/layer is preserved.
+        if (
+            swa_inputs.is_prefill
+            and swa_inputs.cache_store_writer is not None
+            and swa_inputs.cache_store_inputs is not None
+        ):
+            swa_inputs.cache_store_writer.write(
+                swa_inputs.cache_store_inputs, swa_cache
+            )
+        return extra_cache, plan
+
+    def _attend_loop_banks(
+        self,
+        q: torch.Tensor,
+        prefix: torch.Tensor,
+        extra_cache: torch.Tensor,
+        global_indices: torch.Tensor,
+        local_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run one FlashMLA softmax over both banks for each query."""
+        if prefix.ndim != 3 or prefix.shape[-1] != PACKED_MLA_ROW_BYTES:
+            raise RuntimeError("GLM loop needs two paged 656-byte MLA cache banks")
+        if not prefix.is_cuda:
+            raise RuntimeError("GLM loop two-bank attention requires resident CUDA KV")
+        # Metadata belongs to this distinct two-bank geometry. The regular
+        # single-bank FlashMLA plan cannot be reused. Bound per-call query
+        # width for prefill without materializing a dense attention matrix.
+        chunk_size = (
+            1
+            if self.fmha_impl._deterministic_decode and self.fmha_impl._decode_phase
+            else 128
+        )
+        outputs = []
+        for begin in range(0, q.shape[0], chunk_size):
+            end = min(begin + chunk_size, q.shape[0])
+            width = end - begin
+            key = (width, prefix.shape[1], extra_cache.shape[1])
+            if key not in self._loop_bank_sched_meta:
+                self._loop_bank_sched_meta[key] = get_mla_metadata()[0]
+            result, _ = flash_mla_with_kvcache(
+                q=q[begin:end].unsqueeze(0),
+                k_cache=prefix.unsqueeze(-2),
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=self.kv_lora_rank,
+                tile_scheduler_metadata=self._loop_bank_sched_meta[key],
+                softmax_scale=self.fmha_impl.scale,
+                is_fp8_kvcache=True,
+                indices=global_indices[begin:end].unsqueeze(0),
+                extra_k_cache=extra_cache.unsqueeze(-2),
+                extra_indices_in_kvcache=local_indices[begin:end].unsqueeze(0),
+            )
+            outputs.append(result.squeeze(0))
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def _forward_loop_swa(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        swa_cache: LayerKVCache,
+        pass1_cache: LayerKVCache,
+        swa_inputs: PyAttentionInputs,
+        layer_id: int,
+        topk_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        """Attend once to pass 1's selected rows and pass 2's own window."""
+        if not isinstance(self.fmha_impl, SparseMlaFp8Op):
+            raise RuntimeError("GLM loop two-bank attention requires packed FP8 MLA KV")
+        if not q.shape[0]:
+            return self._apply_output_bmm(
+                q.new_empty((0, q.shape[1], self.kv_lora_rank)), layer_id
+            )
+        self.rope_impl.forward(q[:, :, self.nope_head_dim :], k_pe, self.rope_params)
+        extra_cache, plan = self._prepare_loop_swa_bank(
+            compressed_kv, k_pe, swa_cache, swa_inputs
+        )
+        q_transformed = self._apply_input_bmm(q, layer_id)
+        entry = getattr(self, "pinned_mla_groups", {}).get(pass1_cache.layer_id)
+        if entry is None:
+            prefix = _as_uint8(pass1_cache.kv_cache_base)
+            global_indices = self.fmha_impl._convert_topk_indices_to_global(
+                topk_indices
+            )
+        else:
+            # Pass 1 staged its own selection into this group's working set.
+            # The interval remains resident while other groups use their own
+            # physical slots. Use the stored remapping, not the host table.
+            working, group_layer = entry
+            prefix = _as_uint8(working.layer_cache(group_layer))
+            global_indices = working.physical_indices
+        global_indices = global_indices.squeeze(1).masked_fill(
+            ~plan.active_queries[:, None], -1
+        )
+        attn_output = self._attend_loop_banks(
+            q_transformed,
+            prefix,
+            extra_cache,
+            global_indices,
+            plan.attention_indices,
+        )
+        return self._apply_output_bmm(attn_output, layer_id)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -840,10 +1020,25 @@ class SparseMlaImpl(MlaImplBase):
         topk_indices: Optional[torch.Tensor] = None,
         *,
         kv_prefetched: bool = False,
+        loop_pass1_cache: Optional[LayerKVCache] = None,
+        loop_swa_inputs: Optional[PyAttentionInputs] = None,
     ) -> torch.Tensor:
         """Sparse MLA forward. q: [T, H, qk_head_dim], topk: [T, (H,) topk] (req-local).
         Returns [T, H, nope_head_dim]."""
         assert topk_indices is not None and kv_cache is not None
+        if loop_pass1_cache is not None or loop_swa_inputs is not None:
+            if loop_pass1_cache is None or loop_swa_inputs is None:
+                raise RuntimeError("GLM loop needs the pass-1 cache and SWA metadata")
+            return self._forward_loop_swa(
+                q,
+                compressed_kv,
+                k_pe,
+                kv_cache,
+                loop_pass1_cache,
+                loop_swa_inputs,
+                layer_id,
+                topk_indices,
+            )
         entry = getattr(self, "pinned_mla_groups", {}).get(layer_id)
         cache_target = kv_cache
         write_slots = self.rope_params.slot_mapping
@@ -878,6 +1073,7 @@ class SparseMlaImpl(MlaImplBase):
                 rope_head_dim=self.rope_head_dim,
                 is_neox_style=self._is_neox_style,
                 kv_cache_type=self._kv_cache_type,
+                power_of_two_scales=self.kv_cache_write_op.power_of_two_scales,
             )
         else:
             self.rope_impl.forward(q_pe, k_pe, self.rope_params)

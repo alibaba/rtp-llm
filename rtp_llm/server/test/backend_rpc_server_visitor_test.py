@@ -273,12 +273,13 @@ class BackendRPCServerVisitorFrontendCacheMetricTest(unittest.TestCase):
             },
         )
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
-            side_effect=[[11, 12], [21, 22]],
-        ) as cache_keys, patch(
-            "rtp_llm.server.backend_rpc_server_visitor.kmonitor"
-        ) as metric_sink:
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
+                side_effect=[[11, 12], [21, 22]],
+            ) as cache_keys,
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor") as metric_sink,
+        ):
             prompt_cache_keys = visitor._frontend_route_cache_keys(input)
             visitor._report_frontend_cache_key_metrics(input, prompt_cache_keys)
 
@@ -344,15 +345,17 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
                 visitor._page_rr_cp_size = 1
                 request = _FakeRouteInput()
                 request.frontend_metric_tags = {"priority": "80", "source": "dash_sc"}
-                with patch(
-                    "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
-                    return_value=[],
-                ), patch(
-                    "rtp_llm.server.backend_rpc_server_visitor.trans_input",
-                    return_value=_FakeInputPB(),
-                ), patch(
-                    "rtp_llm.server.backend_rpc_server_visitor.kmonitor"
-                ) as sink:
+                with (
+                    patch(
+                        "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
+                        return_value=[],
+                    ),
+                    patch(
+                        "rtp_llm.server.backend_rpc_server_visitor.trans_input",
+                        return_value=_FakeInputPB(),
+                    ),
+                    patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor") as sink,
+                ):
                     self.assertIs(
                         await visitor.get_master_route_addrs(request), response
                     )
@@ -380,14 +383,16 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
 
         input = _FakeRouteInput()
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
-            return_value=[11, 22],
-        ), patch(
-            "rtp_llm.server.backend_rpc_server_visitor.trans_input",
-            return_value=_FakeInputPB(),
-        ), patch(
-            "rtp_llm.server.backend_rpc_server_visitor.kmonitor"
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
+                return_value=[11, 22],
+            ),
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.trans_input",
+                return_value=_FakeInputPB(),
+            ),
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"),
         ):
             result = await visitor.get_master_route_addrs(input)
 
@@ -402,6 +407,100 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
             visitor.master_client.calls[0]["input_pb"].SerializeToString(),
             b"serialized-input",
         )
+
+    async def test_replacement_vit_routes_with_effective_canonical_cache_keys(self):
+        from rtp_llm.ops import VitSeparation
+        from rtp_llm.server.cache_key_routing import get_block_cache_keys
+        from rtp_llm.server.master_client import VIT_ROUTE_STALE_CODE
+
+        page_size, cp_size = 64, 4
+        model_config = SimpleNamespace(
+            cache_key_hash_seed=13, effective_cache_key_hash_seed=171717
+        )
+        cp_config = SimpleNamespace(
+            prefill_cp_size=cp_size,
+            kv_cache_sharded=True,
+            is_enabled=lambda: True,
+        )
+        old_vit = RoleAddr(role=RoleType.VIT, ip="old", http_port=3, grpc_port=4)
+        new_vit = RoleAddr(role=RoleType.VIT, ip="new", http_port=5, grpc_port=6)
+
+        def vit_response(vit):
+            return FlexlbResponse(
+                role_addrs=[vit], result={"server_status": [{"role": "VIT"}]}
+            )
+
+        route = AsyncMock(
+            side_effect=[
+                vit_response(old_vit),
+                FlexlbResponse.error_response(VIT_ROUTE_STALE_CODE, "stale ViT route"),
+                vit_response(new_vit),
+                FlexlbResponse.ok([new_vit]),
+            ]
+        )
+        client = SimpleNamespace(
+            get_backend_role_addrs=route,
+            get_vit_cache_metadata=AsyncMock(return_value={}),
+        )
+        base = "rtp_llm.server.backend_rpc_server_visitor"
+        with (
+            patch(f"{base}.ModelRpcClient"),
+            patch(f"{base}.HostService"),
+            patch(f"{base}.MasterClient", return_value=client),
+            patch.object(
+                BackendRPCServerVisitor, "get_backend_role_list", return_value=[]
+            ),
+        ):
+            visitor = BackendRPCServerVisitor(
+                max_seq_len=1024,
+                seq_size_per_block=page_size,
+                pd_sep_config=SimpleNamespace(
+                    role_type=RoleType.FRONTEND, max_rpc_timeout_ms=500
+                ),
+                addresses=[],
+                parallelism_config=SimpleNamespace(tp_size=1),
+                prefill_cp_config=cp_config,
+                vit_separation=VitSeparation.VIT_SEPARATION_REMOTE,
+                mm_model_config=SimpleNamespace(
+                    mm_sep_tokens=[], include_sep_tokens=False
+                ),
+                model_config=model_config,
+            )
+
+        input = _FakeRouteInput()
+        input.token_ids = torch.tensor([1, 2, 3], dtype=torch.int32)
+        input.mm_inputs = [object()]
+        input.prefix_length = 0
+        initial_tokens = list(range(512))
+        replacement_tokens = [999, *initial_tokens[1:]]
+        with (
+            patch(f"{base}.multimodal_cache_keys", return_value=["image"]),
+            patch(
+                f"{base}.multimodal_routing_tokens",
+                side_effect=[
+                    (initial_tokens, len(initial_tokens)),
+                    (replacement_tokens, len(replacement_tokens)),
+                ],
+            ),
+            patch(f"{base}.trans_input", return_value=_FakeInputPB()),
+            patch(f"{base}.kmonitor"),
+        ):
+            self.assertIsNone(await visitor.get_master_route_addrs(input))
+
+        self.assertEqual(route.await_count, 4)
+        self.assertEqual(
+            visitor.cache_key_seed, model_config.effective_cache_key_hash_seed
+        )
+        for call_index, tokens in ((1, initial_tokens), (3, replacement_tokens)):
+            keys = get_block_cache_keys(
+                tokens,
+                page_size,
+                cache_key_seed=model_config.effective_cache_key_hash_seed,
+            )
+            call = route.await_args_list[call_index].kwargs
+            self.assertEqual(call["block_cache_keys"], keys[cp_size - 1 :: cp_size])
+            self.assertEqual(call["cache_key_block_size"], page_size * cp_size)
+        self.assertEqual(input.generate_config.role_addrs, [new_vit])
 
     async def test_empty_route_is_retryable_if_a_configured_master_is_unavailable(self):
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
@@ -421,7 +520,8 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
                     await visitor.route_ips(_FakeInput())
                 self.assertEqual(raised.exception.exception_type, error)
                 self.assertEqual(
-                    visitor._is_retryable_route_rpc_error(raised.exception), bool(domain)
+                    visitor._is_retryable_route_rpc_error(raised.exception),
+                    bool(domain),
                 )
 
     async def test_route_ips_preserves_master_route_error_code_on_route_error(self):
@@ -460,7 +560,9 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         visitor.host_service = _FakeHostService()
         visitor.backend_role_list = [RoleType.PREFILL]
         domain_route_called = False
-        domain_role = RoleAddr(role=RoleType.PREFILL, ip="domain", http_port=1, grpc_port=2)
+        domain_role = RoleAddr(
+            role=RoleType.PREFILL, ip="domain", http_port=1, grpc_port=2
+        )
 
         async def get_master_route_addrs(_input):
             return FlexlbResponse.connection_failed_response()
@@ -503,10 +605,13 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         visitor.get_master_route_addrs = get_master_route_addrs
         visitor.get_domain_route_addrs = get_domain_route_addrs
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
-            return_value=route_span,
-        ), patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
+                return_value=route_span,
+            ),
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"),
+        ):
             await visitor.route_ips(_FakeInput())
 
         self.assertEqual(
@@ -537,10 +642,13 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
         visitor.get_master_route_addrs = get_master_route_addrs
         visitor.get_domain_route_addrs = get_domain_route_addrs
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
-            return_value=route_span,
-        ), patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
+                return_value=route_span,
+            ),
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"),
+        ):
             await visitor.route_ips(_FakeInput())
 
         self.assertEqual(
@@ -645,10 +753,13 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
 
         visitor.get_domain_route_addrs = get_domain_route_addrs
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
-            return_value=route_span,
-        ), patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
+                return_value=route_span,
+            ),
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"),
+        ):
             await visitor.route_ips(input)
 
         self.assertEqual(
@@ -671,10 +782,13 @@ class BackendRPCServerVisitorRouteIpsTest(unittest.IsolatedAsyncioTestCase):
 
         visitor.get_master_route_addrs = get_master_route_addrs
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
-            return_value=route_span,
-        ), patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
+                return_value=route_span,
+            ),
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"),
+        ):
             with self.assertRaises(FtRuntimeException):
                 await visitor.route_ips(_FakeInput())
 
@@ -694,10 +808,13 @@ class TestBackendRouteTrace(unittest.TestCase):
         route_span = MagicMock()
         request = SimpleNamespace(request_id=123)
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
-            return_value=route_span,
-        ), patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor.report"):
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
+                return_value=route_span,
+            ),
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor.report"),
+        ):
             with self.assertRaisesRegex(
                 Exception, "queue length 0 exceeds threshold -1"
             ):
@@ -741,10 +858,13 @@ class TestBackendRouteTrace(unittest.TestCase):
 
         visitor.get_master_route_addrs = cancel_master_route
 
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
-            return_value=route_span,
-        ), patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor.report"):
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.start_internal_span",
+                return_value=route_span,
+            ),
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor.report"),
+        ):
             with self.assertRaises(asyncio.CancelledError):
                 asyncio.run(visitor.route_ips(_FakeInput()))
 
@@ -937,10 +1057,13 @@ class BackendRPCServerVisitorRetryTest(unittest.IsolatedAsyncioTestCase):
         ]
         # A metrics sink failure must not hide another item's terminal result.
         inputs[0].frontend_metric_observer.side_effect = ValueError("metrics failed")
-        with patch(
-            "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
-            side_effect=[[11], [22]],
-        ) as hash_keys, patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"):
+        with (
+            patch(
+                "rtp_llm.server.backend_rpc_server_visitor.get_block_cache_keys",
+                side_effect=[[11], [22]],
+            ) as hash_keys,
+            patch("rtp_llm.server.backend_rpc_server_visitor.kmonitor"),
+        ):
             self.assertIs(await visitor.batch_enqueue(inputs), outputs)
 
         self.assertEqual(hash_keys.call_count, 2)
@@ -1668,14 +1791,20 @@ class MixedFrontendBatchTest(unittest.IsolatedAsyncioTestCase):
         visitor = BackendRPCServerVisitor.__new__(BackendRPCServerVisitor)
         visitor._local_prefill_addresses = []
         visitor.pd_sep_config = SimpleNamespace(role_type=RoleType.FRONTEND)
-        visitor.backend_role_list = [RoleType.PREFILL, RoleType.DECODE, RoleType.PDFUSION]
+        visitor.backend_role_list = [
+            RoleType.PREFILL,
+            RoleType.DECODE,
+            RoleType.PDFUSION,
+        ]
         visitor.fill_request_info = Mock()
         visitor._validate_input = Mock()
         visitor.check_sp_supported = Mock()
         visitor.check_prefill_cp_supported = Mock()
         visitor.route_ips = AsyncMock()
         visitor.host_service = Mock()
-        visitor.model_rpc_client = SimpleNamespace(batch_enqueue=AsyncMock(return_value=["result"]))
+        visitor.model_rpc_client = SimpleNamespace(
+            batch_enqueue=AsyncMock(return_value=["result"])
+        )
         return visitor
 
     async def test_frontend_batch_uses_normal_per_item_routing(self):
@@ -1692,8 +1821,10 @@ class MixedFrontendBatchTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_master_admitted_batch_keeps_its_existing_pair(self):
         visitor = self.make_visitor()
-        pair = [RoleAddr(role=RoleType.PREFILL, ip="prefill", http_port=1, grpc_port=2),
-                RoleAddr(role=RoleType.DECODE, ip="decode", http_port=3, grpc_port=4)]
+        pair = [
+            RoleAddr(role=RoleType.PREFILL, ip="prefill", http_port=1, grpc_port=2),
+            RoleAddr(role=RoleType.DECODE, ip="decode", http_port=3, grpc_port=4),
+        ]
         item = _FakeRouteInput()
         item.generate_config.role_addrs = list(pair)
         item.enqueued_by_master = True
@@ -1702,7 +1833,9 @@ class MixedFrontendBatchTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(item.enqueued_by_master)
         visitor.host_service.get_backend_role_addrs.assert_not_called()
 
-    async def test_prefill_entry_batches_each_pd_pair_and_preserves_response_order(self):
+    async def test_prefill_entry_batches_each_pd_pair_and_preserves_response_order(
+        self,
+    ):
         visitor = self.make_visitor()
         visitor.pd_sep_config.role_type = RoleType.PREFILL
         visitor.host_service.service_available = True

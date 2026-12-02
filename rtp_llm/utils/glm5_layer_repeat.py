@@ -1,14 +1,26 @@
-"""Run a 28-layer GLM5 block twice with shared checkpoint weights.
-
-The checkpoint's glm5_loop_layer_range contains zero-based [start, stop)
-source layer IDs. Each logical pass stores its own attention KV because its
-inputs differ. This ungated loop is for checkpoint-based experiments.
-"""
+"""GLM5.4's L27–54 weights run twice with separate global and local KV banks."""
 
 import logging
 from types import FunctionType, MethodType
 
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer
+
+GLM5_LOOP_LAYER_RANGE = (26, 54)
+GLM5_LOOP_INDEX_TOPK = 2048
+GLM5_LOOP_SWA_WINDOW = 128
+GLM5_LOOP_SWA_TAG = "loop_swa_kv"
+# Seven int32 TopK snapshots occupy 112 MiB at this global query budget.
+GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS = 2048
+
+
+def glm5_loop_pass2_source_layer(config, layer_idx: int) -> int | None:
+    """Identify the Pass 1 logical layer whose global KV Pass 2 reads."""
+    if getattr(config, "_glm5_layer_source_ids", None) is None:
+        return None
+    start, stop = GLM5_LOOP_LAYER_RANGE
+    if stop <= layer_idx < stop + (stop - start):
+        return layer_idx - (stop - start)
+    return None
 
 
 def configure_glm5_layer_repeat(config):
@@ -19,6 +31,21 @@ def configure_glm5_layer_repeat(config):
     if source_ids is not None:
         if config.num_layers != len(source_ids):
             raise ValueError("GLM5 loop execution plan does not match num_layers")
+        start, stop = GLM5_LOOP_LAYER_RANGE
+        source_types = config._glm5_checkpoint_indexer_types
+        if list(config.indexer_types or ()) != [
+            *source_types[:stop],
+            *(["shared"] * (stop - start)),
+            *source_types[stop:],
+        ]:
+            raise ValueError("Cannot override the GLM5.4 loop DSA indexer layout")
+        if (
+            not config.attn_config.use_mla
+            or not config.attn_config.is_sparse
+            or config.attn_config.indexer_topk != GLM5_LOOP_INDEX_TOPK
+            or config.attn_config.sliding_window != GLM5_LOOP_SWA_WINDOW
+        ):
+            raise ValueError("Cannot override the GLM5.4 loop attention geometry")
         return
     if config.model_type != "glm_5" or config.num_layers != 78:
         raise ValueError("glm5_loop_layer_range requires a 78-layer glm_5 target")
@@ -35,8 +62,15 @@ def configure_glm5_layer_repeat(config):
     ):
         raise ValueError("glm5_loop_layer_range must be a pair of integer layer IDs")
     start, stop = block
-    if not 0 <= start < stop <= config.num_layers or stop - start != 28:
-        raise ValueError("The GLM5 loop must contain 28 consecutive checkpoint layers")
+    if (start, stop) != GLM5_LOOP_LAYER_RANGE:
+        raise ValueError("The GLM5.4 loop requires checkpoint layers [26, 54)")
+    if getattr(config.attn_config, "indexer_topk", 0) not in (0, GLM5_LOOP_INDEX_TOPK):
+        raise ValueError("The GLM5.4 loop requires index_topk=2048")
+    if getattr(config.attn_config, "sliding_window", 0) not in (
+        0,
+        GLM5_LOOP_SWA_WINDOW,
+    ):
+        raise ValueError("The GLM5.4 loop requires a 128-token sliding window")
     moe_layers = list(config.moe_layer_index)
     moe_ids = set(moe_layers)
     block_ids = range(start, stop)
@@ -46,12 +80,16 @@ def configure_glm5_layer_repeat(config):
         "full" if dsa_layer_has_indexer(config, i) else "shared"
         for i in range(config.num_layers)
     ]
-    if source_types[0] != "full" or source_types[start] != "full":
+    # L1 and L2 have independent indexers. Starting at L3, each indexer
+    # owns a four-layer group, including the first group of both Pass 1
+    # and Coda. The checkpoint remains in its physical layer order.
+    expected_indexer_layers = [0, 1, *range(2, config.num_layers, 4)]
+    if [i for i, kind in enumerate(source_types) if kind == "full"] != (
+        expected_indexer_layers
+    ):
         raise ValueError(
-            "The GLM5 stack and each loop pass must start with a full DSA indexer"
+            "The GLM5.4 loop requires the L1/L2 and L3+ four-layer DSA indexer layout"
         )
-    # Insert the second pass after the first entire block. Its first indexer
-    # recomputes top-k from the second pass state, not the first pass's tail.
     source_ids = (*range(stop), *block_ids, *range(stop, config.num_layers))
     config._glm5_checkpoint_num_layers = config.num_layers
     config._glm5_checkpoint_moe_layers = moe_layers
@@ -61,9 +99,15 @@ def configure_glm5_layer_repeat(config):
     config.moe_layer_index = [
         i for i, source in enumerate(source_ids) if source in moe_ids
     ]
-    # Materialize the original pattern before inserting layers. Applying the old
-    # frequency to logical IDs would silently change which weights have indexers.
-    config.indexer_types = [source_types[source] for source in source_ids]
+    # Pass 2 receives the corresponding Pass 1 layer's top-k explicitly.
+    # Only the checkpoint's physical layers own indexer weights and cache.
+    config.indexer_types = [
+        *source_types[:stop],
+        *(["shared"] * (stop - start)),
+        *source_types[stop:],
+    ]
+    config.attn_config.indexer_topk = GLM5_LOOP_INDEX_TOPK
+    config.attn_config.sliding_window = GLM5_LOOP_SWA_WINDOW
     logging.info(
         "GLM5 loop layer range [%d, %d), passes=2, logical_layers=%d",
         start,

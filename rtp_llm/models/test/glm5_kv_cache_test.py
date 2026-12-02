@@ -4,10 +4,17 @@ from pathlib import Path
 from unittest import TestCase, main
 from unittest.mock import Mock, patch
 
-from rtp_llm.config.model_config import ModelConfig
+from rtp_llm.config.model_args import ModelArgs
+from rtp_llm.config.model_config import ModelConfig, build_model_config
 from rtp_llm.models.deepseek_v2 import DeepSeekV2, DeepSeekV2Weight
 from rtp_llm.models.glm5 import Glm5, Glm5Mtp, Glm5MtpWeight, Glm5Weight
-from rtp_llm.ops import HWKernelConfig, KVCacheConfig, ParallelismConfig
+from rtp_llm.ops import (
+    HWKernelConfig,
+    KVCacheConfig,
+    KvCacheDataType,
+    ParallelismConfig,
+    ProfilingDebugLoggingConfig,
+)
 from rtp_llm.utils.model_weight import W
 
 
@@ -46,21 +53,32 @@ class Glm5KVCacheTest(TestCase):
         loader.model_config.indexer_types = ["full"] * loader.model_config.num_layers
         loader._quant_config = Fp8BlockWiseQuantConfig(is_quanted=True)
         source_gate = AtomicWeight(
-            W.mla_indexer_weights_proj_w, [CkptWeightInfo("gate")], transpose,
+            W.mla_indexer_weights_proj_w,
+            [CkptWeightInfo("gate")],
+            transpose,
             data_type=torch.float32,
         )
-        with patch.object(DeepSeekV2Weight, "_get_hf_layer_weight_info", return_value=[source_gate]):
+        with patch.object(
+            DeepSeekV2Weight, "_get_hf_layer_weight_info", return_value=[source_gate]
+        ):
             weights = {w.name: w for w in loader._get_hf_layer_weight_info(0)}
         gate = torch.tensor([[1.001, -1.0], [0.25, -0.0123]])
         source = Mock()
         values = {
             "gate": gate,
             "model.layers.0.self_attn.indexer.wk.weight": torch.ones(128, 256),
-            "model.layers.0.self_attn.indexer.wk.weight_scale_inv": torch.tensor([[0.25, 2.0]]),
+            "model.layers.0.self_attn.indexer.wk.weight_scale_inv": torch.tensor(
+                [[0.25, 2.0]]
+            ),
         }
         source.load_tensor.side_effect = lambda name, dtype: [values[name].to(dtype)]
         for name, expected in (
-            (W.mla_indexer_k_bf16_w, torch.tensor([0.25, 2.0], dtype=torch.bfloat16).repeat_interleave(128).expand(128, -1)),
+            (
+                W.mla_indexer_k_bf16_w,
+                torch.tensor([0.25, 2.0], dtype=torch.bfloat16)
+                .repeat_interleave(128)
+                .expand(128, -1),
+            ),
             (W.mla_indexer_weights_proj_w, gate.T),
         ):
             actual = weights[name]._load_raw_tensor(source, 0, "cpu", Mock())[name]
@@ -142,6 +160,116 @@ class Glm5KVCacheTest(TestCase):
         ]
         self.assertEqual(self.tags(config), expected)
         self.assertEqual(self.tags(config), expected)  # Post-build is idempotent.
+
+    def test_loop_second_pass_owns_only_a_tail_mla_cache(self):
+        from rtp_llm.ops import (
+            CacheGroupType,
+            CpBlockMappingMode,
+            CpBlockSliceMode,
+            KVCacheSpecType,
+        )
+
+        for block_tokens, tail_blocks in ((32, 5), (64, 3), (128, 2)):
+            with self.subTest(block_tokens=block_tokens):
+                config = self.config()
+                config.num_layers = 78
+                config.index_topk_pattern = None
+                config.index_topk_freq = 4
+                config.index_skip_topk_offset = 3
+                config.moe_layer_index = list(range(3, 78))
+                config._glm5_loop_layer_range = (26, 54)
+                config.attn_config.tokens_per_block = block_tokens
+                config.attn_config.kv_cache_dtype = KvCacheDataType.FP8
+
+                settings = KVCacheConfig()
+                self.assertEqual(settings.dsa_prefill_layout, -1)
+                # ModelFactory applies runtime cache settings before building specs.
+                Glm5._apply_kv_cache_config(config, settings)
+                self.assertEqual(settings.dsa_prefill_layout, -1)
+
+                tags = self.tags(config)
+                self.assertEqual(config.num_layers, 106)
+                self.assertEqual(config.attn_config.sliding_window, 128)
+                self.assertEqual(tags[26], ["default", "indexer_kv"])
+                self.assertEqual(tags[27], ["default"])
+                self.assertEqual(tags[54:82], [["loop_swa_kv"]] * 28)
+                self.assertEqual(tags[82], ["default", "indexer_kv"])
+                self.assertEqual(sum("default" in layer for layer in tags), 78)
+                self.assertEqual(sum("indexer_kv" in layer for layer in tags), 21)
+                for (swa,) in config.kv_cache_spec_descs[54:82]:
+                    self.assertEqual(swa.cache_type, KVCacheSpecType.MLA)
+                    self.assertEqual(swa.group_type, CacheGroupType.SWA)
+                    self.assertEqual(swa.cp.mapping, CpBlockMappingMode.NONE)
+                    self.assertEqual(swa.cp.slice, CpBlockSliceMode.NONE)
+                    self.assertFalse(swa.cp.scale_seq_size)
+                    self.assertEqual(swa.tail.active_tail_blocks, tail_blocks)
+                    self.assertTrue(swa.reuse.enable_prefix_reuse)
+                self.assertEqual(self.tags(config), tags)
+
+                descs = config.kv_cache_spec_descs
+                descs[54] = descs[26]
+                config.kv_cache_spec_descs = descs
+                with self.assertRaisesRegex(ValueError, "Pass 2"):
+                    self.tags(config)
+
+    def test_loop_metadata_accepts_default_kv_for_frontend_and_vit(self):
+        config = self.config()
+        config.num_layers = 78
+        config.index_topk_pattern = None
+        config.index_topk_freq = 4
+        config.index_skip_topk_offset = 3
+        config.moe_layer_index = list(range(3, 78))
+        config._glm5_loop_layer_range = (26, 54)
+        self.assertEqual(config.attn_config.kv_cache_dtype, KvCacheDataType.BASE)
+
+        # Frontend and standalone ViT resolve model metadata without language KV.
+        Glm5._apply_kv_cache_config(config, KVCacheConfig())
+        with patch.object(Glm5, "_create_config", return_value=config):
+            inspected = Glm5.create_config("checkpoint-metadata-only")
+        self.assertIs(inspected, config)
+        self.assertEqual(config.attn_config.kv_cache_dtype, KvCacheDataType.BASE)
+        self.assertEqual(config.num_layers, 106)
+        self.assertEqual(self.tags(config)[54:82], [["loop_swa_kv"]] * 28)
+
+    def test_sparse_v32_frontend_and_language_backend_share_cache_seed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = ModelArgs()
+            args.model_type = "glm_5"
+            args.ckpt_path = args.tokenizer_path = directory
+            for loop in (False, True):
+                with self.subTest(loop=loop):
+                    seeds = []
+                    for fp8 in (False, True):
+                        config = self.config()
+                        if loop:
+                            config.num_layers = 78
+                            config.index_topk_pattern = None
+                            config.index_topk_freq = 4
+                            config.index_skip_topk_offset = 3
+                            config.moe_layer_index = list(range(3, 78))
+                            config._glm5_loop_layer_range = (26, 54)
+                        config.attn_config.kv_lora_rank = 512
+                        config.attn_config.rope_head_dim = 64
+                        config.cache_key_hash_seed = 91
+                        settings = KVCacheConfig()
+                        settings.fp8_kv_cache = fp8
+                        build_model_config(
+                            config, args, settings, ProfilingDebugLoggingConfig()
+                        )
+                        self.assertEqual(
+                            config.attn_config.kv_cache_dtype,
+                            KvCacheDataType.FP8 if fp8 else KvCacheDataType.BASE,
+                        )
+                        self.assertTrue(config.attn_config.mla_fp8_power_of_two_scales)
+                        self.assertEqual(config.cache_key_hash_seed, 91)
+                        seeds.append(config.effective_cache_key_hash_seed)
+                    self.assertEqual(seeds[0], seeds[1])
+                    self.assertNotEqual(seeds[0], 91)
+
+    def test_ordinary_glm5_keeps_automatic_prefill_host_placement(self):
+        settings = KVCacheConfig()
+        Glm5._apply_kv_cache_config(self.config(), settings)
+        self.assertEqual(settings.dsa_prefill_layout, -1)
 
     def test_mtp_owns_indexer_even_with_shared_target_pattern(self):
         self.assertEqual(

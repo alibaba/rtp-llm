@@ -46,9 +46,11 @@ def synchronize_moe_forward_plan(
     return max_tokens, bool(any_prefill)
 
 
-def synchronize_moe_chunk_tokens(tokens: int, device: torch.device) -> int:
+def synchronize_moe_chunk_tokens(
+    tokens: int, device: torch.device, *, allow_decode_chunking: bool = False
+) -> int:
     """Use the layer-stack plan or synchronize a standalone EP invocation."""
-    if moe_decode_forward():
+    if moe_decode_forward() and not allow_decode_chunking:
         return tokens
     planned = planned_moe_tokens()
     if planned is not None:
@@ -244,8 +246,9 @@ def synchronized_moe_chunk_plan(
     *,
     is_decode_forward: bool = False,
     synchronized_tokens: Optional[int] = None,
+    allow_eager_decode_chunking: bool = False,
 ):
-    """Share one EP MAX token count across all prefill layers and recipes."""
+    """Share one EP MAX token count across layers without changing the phase."""
     from rtp_llm.config.mega_moe import is_mega_moe_strategy
 
     phase_token = _MOE_DECODE_FORWARD.set(is_decode_forward)
@@ -260,7 +263,14 @@ def synchronized_moe_chunk_plan(
             (layer, getattr(getattr(layer, "fused_moe", None), "fused_experts", layer))
             for layer in modules
         )
-        needs_sync = not is_decode_forward and any(
+        eager_decode_chunking = (
+            allow_eager_decode_chunking
+            and is_decode_forward
+            and not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            )
+        )
+        needs_sync = (not is_decode_forward or eager_decode_chunking) and any(
             (
                 not getattr(layer, "_is_decode_role", False)
                 and is_mega_moe_strategy(getattr(layer, "strategy_name", None))
@@ -273,11 +283,14 @@ def synchronized_moe_chunk_plan(
             for layer, executor in modules
         )
         if needs_sync:
-            plan_token = _SYNCHRONIZED_CHUNK_TOKENS.set(
-                synchronized_tokens
-                if synchronized_tokens is not None
-                else synchronize_moe_chunk_tokens(tokens, device)
-            )
+            if synchronized_tokens is None:
+                if eager_decode_chunking:
+                    synchronized_tokens = synchronize_moe_chunk_tokens(
+                        tokens, device, allow_decode_chunking=True
+                    )
+                else:
+                    synchronized_tokens = synchronize_moe_chunk_tokens(tokens, device)
+            plan_token = _SYNCHRONIZED_CHUNK_TOKENS.set(synchronized_tokens)
         yield
     finally:
         if plan_token is not None:

@@ -167,14 +167,17 @@ BlockTreeInsertResult BlockTree::insertNode(const CacheKeysType&                
         }
         for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
             const GroupSetResource& resource = resources[i][group_set_id];
-            RTP_LLM_CHECK_WITH_INFO(resource.isValidSteadyState()
-                                        && (!resource.hasTier(Tier::DEVICE) || resource.hasCompleteDeviceValue()),
-                                    "BlockTree insert requires an IDLE steady resource and complete DEVICE value: "
-                                    "key=%ld group_set_id=%zu state=%d tiers=%zu",
-                                    cache_keys[i],
-                                    group_set_id,
-                                    static_cast<int>(resource.transfer_state),
-                                    resource.servingTierCount());
+            RTP_LLM_CHECK_WITH_INFO(
+                resource.isValidSteadyState()
+                    && (!resource.hasTier(Tier::DEVICE)
+                        || (resource.hasCompleteDeviceValue()
+                            && resource.device_blocks.size() == group_sets_[group_set_id]->deviceMemberCount())),
+                "BlockTree insert requires an IDLE steady resource and complete DEVICE value: "
+                "key=%ld group_set_id=%zu state=%d tiers=%zu",
+                cache_keys[i],
+                group_set_id,
+                static_cast<int>(resource.transfer_state),
+                resource.servingTierCount());
         }
     }
 
@@ -190,8 +193,8 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
         result.path.reserve(cache_keys.size());
     }
 
-    TreeNode* current                = root_.get();
-    size_t    inserted_prefix_length = 0;
+    TreeNode*                               current                = root_.get();
+    size_t                                  inserted_prefix_length = 0;
     std::vector<std::array<BlockIdList, 2>> replaced_blocks;
     block_tree_cache_detail::ScopeRollback  settle_references([&]() {
         std::map<std::pair<size_t, Tier>, MultiNodeResource> revoked_sources;
@@ -227,7 +230,7 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
             result.hard_stop = true;
             break;
         }
-        auto         it  = current->children.find(key);
+        auto it = current->children.find(key);
         if (it != current->children.end()) {
             TreeNode* child = it->second;
             if (is_resident
@@ -309,9 +312,9 @@ BlockTreeInsertResult BlockTree::insertNodeImpl(const CacheKeysType&            
                 result.adopted_nodes.emplace_back(current, std::move(adopted_group_set_ids));
             }
         } else {
-            TreeNode* child              = createNode(key, current, resources[i]);
-            current->children[key]       = child;
-            current                      = child;
+            TreeNode* child        = createNode(key, current, resources[i]);
+            current->children[key] = child;
+            current                = child;
             for (size_t group_set_id = 0; group_set_id < group_sets_.size(); ++group_set_id) {
                 const GroupSetResource& resource = current->group_set_resources[group_set_id];
                 const Tier              tier     = resource.getTopTier();
@@ -469,7 +472,7 @@ void BlockTree::refreshPublishedState(const TreeNode* node) {
         const auto& resource = node->group_set_resources.at(location.group_set_id);
         const bool  device_ready =
             !resource.transfer_detached
-            && resource.device_blocks.size() == group_sets_[location.group_set_id]->groupTags().size()
+            && resource.device_blocks.size() == group_sets_[location.group_set_id]->deviceMemberCount()
             && resource.hasCompleteDeviceValue();
         if (device_ready) {
             device_ready_groups.push_back(group_index);

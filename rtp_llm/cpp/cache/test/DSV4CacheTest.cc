@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
+#include "rtp_llm/cpp/cache/KVCacheManager.h"
 #include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
@@ -439,7 +440,7 @@ TEST(CacheConfigCreatorTest, LinearReplayCanBeExplicitlyDisabled) {
     parallelism.role_type = RoleType::DECODE;
     RuntimeConfig runtime;
     EXPECT_TRUE(runtime.enable_linear_replay);
-    runtime.enable_linear_replay = false;
+    runtime.enable_linear_replay    = false;
     runtime.max_generate_batch_size = 7;
     SpeculativeExecutionConfig speculative;
     speculative.type              = SP_TYPE_MTP;
@@ -457,15 +458,15 @@ TEST(CacheConfigCreatorTest, LinearReplayCanBeExplicitlyDisabled) {
 }
 
 TEST(CacheConfigCreatorTest, LinearReplayReservesLogBytesIndependentlyOfLinearPoolSizing) {
-    auto model = makeHybridAttentionModelConfig();
+    auto model                                     = makeHybridAttentionModelConfig();
     model.linear_attention_config.conv_state_dtype = DataType::TYPE_BF16;
     ParallelismConfig parallelism;
     parallelism.role_type = RoleType::DECODE;
     RuntimeConfig runtime;
-    runtime.enable_linear_replay = true;
+    runtime.enable_linear_replay    = true;
     runtime.max_generate_batch_size = 5;
     SpeculativeExecutionConfig speculative;
-    speculative.type = SP_TYPE_MTP;
+    speculative.type              = SP_TYPE_MTP;
     speculative.gen_num_per_cycle = 3;
     KVCacheConfig options;
     options.kv_cache_mem_mb = 1;
@@ -473,7 +474,7 @@ TEST(CacheConfigCreatorTest, LinearReplayReservesLogBytesIndependentlyOfLinearPo
     for (const uint32_t linear_pool_blocks : {0u, 7u}) {
         SCOPED_TRACE(linear_pool_blocks);
         options.linear_pool_blocks = linear_pool_blocks;
-        auto config = CacheConfigCreator::createConfig(model, parallelism, options);
+        auto config                = CacheConfigCreator::createConfig(model, parallelism, options);
 #if !USING_CUDA || USE_PPU
         EXPECT_NO_THROW(
             CacheConfigCreator::configureLinearReplay(config, model, parallelism, runtime, speculative, true));
@@ -510,20 +511,20 @@ TEST(CacheConfigCreatorTest, ReplayRequiresCudaAndSelectsTargetLinearGroups) {
     auto full =
         makeTestGroup(test::makeResolvedMhaSpec(DataType::TYPE_BF16, 1, 4, 16, "full"), CacheGroupType::FULL, {2});
     ModelConfig model;
-    auto& linear = model.linear_attention_config;
+    auto&       linear            = model.linear_attention_config;
     linear.linear_num_key_heads   = 8;
     linear.linear_num_value_heads = 16;
     linear.linear_key_head_dim    = 128;
     linear.linear_value_head_dim  = 128;
     linear.linear_conv_kernel_dim = 4;
-    linear.conv_state_dtype = DataType::TYPE_BF16;
+    linear.conv_state_dtype       = DataType::TYPE_BF16;
     ParallelismConfig parallelism;
     parallelism.role_type = RoleType::DECODE;
     RuntimeConfig runtime;
     runtime.enable_linear_replay    = true;
     runtime.max_generate_batch_size = 5;
     SpeculativeExecutionConfig speculative;
-    speculative.type = SP_TYPE_MTP;
+    speculative.type              = SP_TYPE_MTP;
     speculative.gen_num_per_cycle = 3;
     for (const int64_t tp_size : {2, 4}) {
         parallelism.tp_size = tp_size;
@@ -1190,7 +1191,7 @@ TEST(CacheConfigCreatorTest, HybridAttentionIndependentPoolBackingFitsBudgetExac
     ParallelismConfig pc;
     RuntimeConfig     runtime_config;
     KVCacheConfig     kv_cache_config;
-    kv_cache_config.kv_cache_mem_mb = 1;
+    kv_cache_config.kv_cache_mem_mb         = 1;
     kv_cache_config.reuse_cache_tail_blocks = 4;
 
     auto           created_config = CacheConfigCreator::createConfig(mc, pc, kv_cache_config);
@@ -2320,7 +2321,7 @@ TEST(CacheConfigTest, DSV4ExplicitHcaStatePoolBlocksIgnoreTailRetention) {
     runtime_config.fifo_scheduler_config.max_context_batch_size = 2;
 
     ParallelismConfig pc;
-    auto              config = CacheConfigCreator::createWarmupConfig(makeProModelConfig(), pc, 0);
+    auto              config       = CacheConfigCreator::createWarmupConfig(makeProModelConfig(), pc, 0);
     config.reuse_cache_tail_blocks = 4;
     config.finalizeBlockNums(100, runtime_config);
 
@@ -2340,9 +2341,9 @@ TEST(CacheConfigTest, DSV4StateSwaPoolsWithoutExplicitBlocksFollowBaseline) {
 
     ParallelismConfig pc;
     KVCacheConfig     kv_cache_config;
-    kv_cache_config.test_block_num = 100;
+    kv_cache_config.test_block_num          = 100;
     kv_cache_config.reuse_cache_tail_blocks = 4;
-    auto mc                        = makeProModelConfig();
+    auto mc                                 = makeProModelConfig();
     setDsv4ExplicitPoolBlocks(mc, "hca_state", 0);
 
     auto           created_config = CacheConfigCreator::createConfig(mc, pc, kv_cache_config);
@@ -2506,8 +2507,6 @@ TEST(CacheConfigTest, DSV4MtpJointBudgetIncludesScoreAndProposeSwaBacking) {
         EXPECT_EQ(sub_config->group("swa_kv").block_num, block_num);
     }
 }
-
-
 
 TEST(CacheConfigCreatorTest, MtpGenNum2RingEntriesMatch) {
     // gen_num_per_cycle=2 -> CSA/INDEXER R=10, HCA R=130, SWA R=130.
@@ -2764,7 +2763,7 @@ TEST_F(DSV4AllocatorTest, ReportedTokenCapacityIgnoresFixedTailPools) {
     for (const auto& tag : dsv4StateSwaTags()) {
         setDsv4ExplicitPoolBlocks(mc, tag, 11);
     }
-    auto config = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
+    auto                  config = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
     std::vector<uint32_t> block_nums;
     for (const auto& tag : config.groupTags()) {
         if (tag == "csa_kv") {
@@ -2838,14 +2837,14 @@ TEST_F(DSV4AllocatorTest, ChunkMallocSharesCommonSparseBanksAndKeepsPrivateTail)
         size_t         first_required_position;
     };
     for (const auto& test_case : {TestCase{CacheGroupType::LINEAR, 1, 20, 8, false, 3, 8, 2},
-                                 TestCase{CacheGroupType::SWA, 1, 20, 8, false, 4, 9, 1},
-                                 TestCase{CacheGroupType::LINEAR, 2, 20, 8, false, 3, 8, 2},
-                                 TestCase{CacheGroupType::LINEAR, 2, 18, 8, false, 4, 10, 2},
-                                 TestCase{CacheGroupType::SWA, 2, 20, 12, true, 5, 10, 0},
-                                 TestCase{CacheGroupType::SWA, 2, 20, 8, true, 4, 9, 1}}) {
-        const auto type = test_case.type;
-        auto config = makeSimpleHybridMhaCacheConfig(4, 10, 4, DataType::TYPE_FP16);
-        auto groups = config.topology().groups();
+                                  TestCase{CacheGroupType::SWA, 1, 20, 8, false, 4, 9, 1},
+                                  TestCase{CacheGroupType::LINEAR, 2, 20, 8, false, 3, 8, 2},
+                                  TestCase{CacheGroupType::LINEAR, 2, 18, 8, false, 4, 10, 2},
+                                  TestCase{CacheGroupType::SWA, 2, 20, 12, true, 5, 10, 0},
+                                  TestCase{CacheGroupType::SWA, 2, 20, 8, true, 4, 9, 1}}) {
+        const auto type   = test_case.type;
+        auto       config = makeSimpleHybridMhaCacheConfig(4, 10, 4, DataType::TYPE_FP16);
+        auto       groups = config.topology().groups();
         for (auto& group : groups) {
             if (group.policy.group_type == CacheGroupType::LINEAR && type == CacheGroupType::SWA) {
                 group.spec                       = makeMhaSpec(group.tag, 4, DataType::TYPE_FP16, 1, 1);
@@ -3920,6 +3919,41 @@ ModelConfig makeCreationModel(uint32_t layers = 1, uint32_t head_size = 2) {
     return model;
 }
 
+ModelConfig makeLoopWarmupModel() {
+    auto model                                    = makeCreationModel(2);
+    model.max_seq_len                             = 4096;
+    model.data_type                               = DataType::TYPE_BF16;
+    model.attn_config.use_mla                     = true;
+    model.attn_config.is_sparse                   = true;
+    model.attn_config.head_num                    = 8;
+    model.attn_config.kv_lora_rank                = 512;
+    model.attn_config.rope_head_dim               = 64;
+    model.attn_config.kv_cache_dtype              = KvCacheDataType::FP8;
+    model.attn_config.mla_fp8_power_of_two_scales = true;
+    model.attn_config.tokens_per_block            = 64;
+    model.attn_config.kernel_tokens_per_block     = 64;
+    model.attn_config.sliding_window              = 128;
+    KVCacheSpecDesc full{"default", KVCacheSpecType::MultiHeadLatentAttention};
+    KVCacheSpecDesc loop{"loop_swa_kv", KVCacheSpecType::MultiHeadLatentAttention};
+    loop.group_type           = CacheGroupType::SWA;
+    loop.reuse                = CacheReusePolicyDesc{true};
+    loop.tail                 = CacheTailPolicyDesc{3, true};
+    loop.cp                   = CacheCpPolicyDesc{};
+    loop.cp->mapping          = CpBlockMappingMode::NONE;
+    loop.cp->slice            = CpBlockSliceMode::NONE;
+    model.kv_cache_spec_descs = {{full}, {loop}};
+    return model;
+}
+
+ParallelismConfig makeLoopWarmupParallelism(int cp_size, RoleType role) {
+    ParallelismConfig parallelism;
+    parallelism.tp_size                            = cp_size;
+    parallelism.role_type                          = role;
+    parallelism.prefill_cp_config.method           = CPRotateMethod::ALL_GATHER;
+    parallelism.prefill_cp_config.kv_cache_sharded = true;
+    return parallelism;
+}
+
 void addCreationFixedPool(ModelConfig& model, bool host, uint32_t blocks = 7) {
     KVCacheSpecDesc desc;
     desc.tag                              = "state";
@@ -3938,6 +3972,218 @@ void addCreationFixedPool(ModelConfig& model, bool host, uint32_t blocks = 7) {
     }
 }
 }  // namespace
+
+TEST(CacheConfigCreatorTest, LoopSwaWarmupKeepsGeometryWithoutProductionCpSnapshots) {
+    const auto model = makeLoopWarmupModel();
+    for (int cp_size : {4, 8}) {
+        for (RoleType role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+            SCOPED_TRACE(::testing::Message() << "cp_size=" << cp_size << " role=" << static_cast<int>(role));
+            const auto parallelism = makeLoopWarmupParallelism(cp_size, role);
+            const auto production  = CacheConfigCreator::createConfig(model, parallelism, KVCacheConfig{});
+            const auto warmup      = CacheConfigCreator::createWarmupConfig(model, parallelism, KVCacheConfig{});
+            EXPECT_EQ(production.loop_swa_prefix_cp_size, cp_size);
+            EXPECT_EQ(production.loopSwaPrefixPageCount(production.group("loop_swa_kv")), 2u);
+            EXPECT_EQ(warmup.loop_swa_prefix_cp_size, 1u);
+            EXPECT_EQ(warmup.loopSwaPrefixPageCount(warmup.group("loop_swa_kv")), 0u);
+            EXPECT_TRUE(warmup.local_kv_cache_sharded);
+            EXPECT_EQ(warmup.groupTags(), production.groupTags());
+            EXPECT_EQ(warmup.cache_key_hash_seed, production.cache_key_hash_seed);
+            for (const auto& group : warmup.groups()) {
+                const auto& source = production.group(group.tag);
+                EXPECT_EQ(group.spec->fingerprint(), source.spec->fingerprint());
+                EXPECT_EQ(group.kvBlockStrideBytes(), source.kvBlockStrideBytes());
+                EXPECT_EQ(group.policy.cp_mapping, source.policy.cp_mapping);
+                EXPECT_EQ(group.block_num, 2u);
+            }
+        }
+    }
+}
+
+TEST_F(DSV4AllocatorTest, LoopSwaCpWarmupInitializesSingleRankScratchCache) {
+    const auto model = makeLoopWarmupModel();
+    for (int cp_size : {4, 8}) {
+        for (RoleType role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+            SCOPED_TRACE(::testing::Message() << "cp_size=" << cp_size << " role=" << static_cast<int>(role));
+            const auto config = CacheConfigCreator::createWarmupConfig(
+                model, makeLoopWarmupParallelism(cp_size, role), KVCacheConfig{});
+            auto manager = std::make_shared<KVCacheManager>(
+                config, true, nullptr, KVCacheConfig{}, ParallelismConfig{}, RuntimeConfig{});
+            ASSERT_TRUE(manager->init());
+            EXPECT_EQ(manager->cpSlotMapper(), nullptr);
+        }
+    }
+}
+
+TEST(CacheConfigCreatorTest, LoopSwaPoolWorkingSetIsIndependentOfLongContextCapacity) {
+    const std::string tag          = "loop_swa_kv";
+    auto              config       = test::makeSimpleMhaCacheConfig(1, 64, 64, DataType::TYPE_FP16, 1, 4);
+    auto              swa_policy   = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    swa_policy.enable_prefix_reuse = true;
+    swa_policy.active_tail_blocks  = 3;
+    swa_policy.sliding_window_size = 128;
+    swa_policy.cp_mapping          = CpBlockMappingMode::NONE;
+    GroupBase swa{tag, test::makeResolvedMlaSpec(DataType::TYPE_BF16, 16, 8, 64, tag), swa_policy};
+    config.setTopology({config.groups().front(), swa}, {{0, {"default", tag}}});
+    const auto draft = test::makeSimpleMhaCacheConfig(1, 64, 64, DataType::TYPE_FP16, 1, 4);
+    config.mtp_sub_configs.push_back(config.mergeMTPModule(draft, 0, config.layer_num));
+
+    auto model        = makeCreationModel();
+    model.max_seq_len = 1 << 20;
+    RuntimeConfig runtime;
+    runtime.max_generate_batch_size                           = 4;
+    runtime.fifo_scheduler_config.prefill_chunk_size          = 4096;
+    runtime.fifo_scheduler_config.max_inited_kv_cache_streams = 8;
+    KVCacheConfig options;
+    options.reuse_cache                      = true;
+    options.reserve_block_ratio              = 0;
+    options.multi_task_prompt_tokens["task"] = std::vector<int>(129, 1);
+
+    CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, RoleType::PREFILL, 4, 4);
+    ASSERT_EQ(config.loop_swa_pool_sizing.minimum_blocks, 80u);
+    ASSERT_EQ(config.loop_swa_pool_sizing.desired_blocks, 594u);
+    EXPECT_TRUE(config.group(tag).policy.reservable);
+    EXPECT_EQ(config.blockNumForGroup(config.group(tag), 1), 80u);
+    EXPECT_EQ(config.blockNumForGroup(config.group(tag), 100), 100u);
+    EXPECT_EQ(config.blockNumForGroup(config.group(tag), 16'384), 594u);
+    config.finalizeBlockNums(16'384, runtime);
+    EXPECT_EQ(config.group(tag).block_num, 594u);
+    EXPECT_EQ(config.group("default").block_num, 16'384u);
+
+    // Draft keeps a placeholder for every target group, but only its own
+    // layers contribute layouts to the parent device pool.
+    ASSERT_TRUE(config.mtp_sub_configs.front()->layerIdsForGroup(tag).empty());
+    const auto loop_pool = DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group(tag));
+    EXPECT_EQ(loop_pool.physical_block_count, 594u);
+    ASSERT_EQ(loop_pool.memory_layouts.size(), 1u);
+    EXPECT_EQ(loop_pool.memory_layouts.front().block_num, 594u);
+
+    model.max_seq_len = 8192;
+    CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, RoleType::PREFILL, 4, 4);
+    EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 594u);
+    runtime.fifo_scheduler_config.max_inited_kv_cache_streams = 0;
+    CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, RoleType::PREFILL, 4, 4);
+    EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 302u);
+
+    runtime.fifo_scheduler_config.prefill_chunk_size = 0;
+    options.multi_task_prompt_tokens["task"].resize(8192);
+    CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, RoleType::DECODE, 4, 4);
+    // Decode requests need only the tail and speculative frontier. The resident
+    // system prompt still keeps the whole default-size prefill ring.
+    EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, 54u);
+    EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 93u);
+
+    // Speculative Decode registers prompt tokens for remote Prefill, with no
+    // local resident ring. Ordinary Decode request reservations still apply.
+    CacheConfigCreator::configureLoopSwaPool(
+        config, model, runtime, options, RoleType::DECODE, 4, 4, /*prewarm_system_prompts=*/false);
+    EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, 13u);
+    EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 52u);
+
+    // Direct C++ Prefill and PDFusion callers can leave chunk size unset.
+    // Resident preRun still executes the default 2048-token ring in both roles.
+    for (const auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        SCOPED_TRACE(static_cast<int>(role));
+        CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, role, 4, 4);
+        const auto prewarmed = config.loop_swa_pool_sizing;
+        CacheConfigCreator::configureLoopSwaPool(
+            config, model, runtime, options, role, 4, 4, /*prewarm_system_prompts=*/false);
+        const auto tokens_only = config.loop_swa_pool_sizing;
+        EXPECT_EQ(tokens_only.minimum_blocks, role == RoleType::PREFILL ? 10u : 13u);
+        EXPECT_EQ(prewarmed.minimum_blocks, tokens_only.minimum_blocks + 41u);
+        EXPECT_EQ(prewarmed.desired_blocks, tokens_only.desired_blocks + 41u);
+    }
+
+    // Without a planned multi-page checkpoint layout, CP64 keeps the safe
+    // no-reuse fallback and does not budget resident prompt prewarm.
+    config.local_kv_cache_sharded                    = true;
+    runtime.fifo_scheduler_config.prefill_chunk_size = 4096;
+    CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, RoleType::PREFILL, 4, 4);
+    EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, 74u);
+    EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 293u);
+
+    options.reserve_block_ratio = 5;
+    CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, RoleType::PREFILL, 4, 4);
+    EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, 78u);
+    EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 309u);
+
+    // A small scheduler grant makes checkpoint slack, rather than batch
+    // activations, the dominant live SWA ring on CP4 and CP8.
+    options.reserve_block_ratio                      = 0;
+    runtime.fifo_scheduler_config.prefill_chunk_size = 64;
+    for (const auto cp : {4u, 8u}) {
+        config.loop_swa_prefix_cp_size = cp;
+        CacheConfigCreator::configureLoopSwaPool(
+            config, model, runtime, options, RoleType::PREFILL, 4, 4, /*prewarm_system_prompts=*/false);
+        // Two pages in the checkpoint, CP pages from boundary to partial
+        // query tail, and up to two refs each for loaded/COW pages.
+        EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, cp + 7);
+        EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 1u + 2u + 4u * (cp + 6u));
+        CacheConfigCreator::configureLoopSwaPool(
+            config, model, runtime, options, RoleType::PREFILL, 4, 4, /*prewarm_system_prompts=*/true);
+        EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, 1u + 2u * (cp + 6u));
+
+        // Distinct device-ready, host-fallback and disk-loaded checkpoints
+        // survive a load failure. Whole-prefill must clone later snapshots
+        // before it releases their shared originals (two pages per snapshot).
+        for (const bool host : {false, true}) {
+            for (const bool disk : {false, true}) {
+                options.enable_memory_cache = host;
+                options.enable_disk_cache   = disk;
+                CacheConfigCreator::configureLoopSwaPool(
+                    config, model, runtime, options, RoleType::PREFILL, 4, 4, /*prewarm_system_prompts=*/false);
+                const size_t tiers       = size_t(host) + size_t(disk);
+                const size_t extra_pages = tiers == 0 ? 0u : (tiers == 1 ? 2u : 6u);
+                EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, cp + 7u + extra_pages);
+                EXPECT_EQ(config.loop_swa_pool_sizing.desired_blocks, 1u + 2u + 4u * (cp + 6u + extra_pages));
+            }
+        }
+        options.enable_memory_cache = false;
+        options.enable_disk_cache   = false;
+    }
+
+    KVCacheBlockBudget budget;
+    budget.paged_block_bytes = 100;
+    budget.resident_loop_swa = {{4, 8}, 20};
+    EXPECT_EQ(maxKVCacheBlockNumForBudget(179, budget), 0u);
+    EXPECT_EQ(maxKVCacheBlockNumForBudget(380, budget), 3u);
+    EXPECT_EQ(maxKVCacheBlockNumForBudget(600, budget), 5u);
+    EXPECT_EQ(maxKVCacheBlockNumForBudget(10'160, budget), 100u);
+}
+
+TEST(CacheConfigCreatorTest, LoopSwaSinglePageCpBudgetsRemoteAndLocalFallbackSnapshots) {
+    for (int cp : {4, 8}) {
+        auto model                                = makeLoopWarmupModel();
+        model.attn_config.tokens_per_block        = 128;
+        model.attn_config.kernel_tokens_per_block = 128;
+        KVCacheConfig options;
+        options.reuse_cache         = true;
+        options.reserve_block_ratio = 0;
+        RuntimeConfig runtime;
+        runtime.max_generate_batch_size                  = 1;
+        runtime.fifo_scheduler_config.prefill_chunk_size = 64;
+        auto config =
+            CacheConfigCreator::createConfig(model, makeLoopWarmupParallelism(cp, RoleType::PREFILL), options);
+        ASSERT_EQ(config.loopSwaPrefixPageCount(config.group("loop_swa_kv")), 1u);
+        CacheConfigCreator::configureLoopSwaPool(config, model, runtime, options, RoleType::PREFILL, 1, 4, false);
+        EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, size_t(cp) + 4u);
+        for (const bool host : {false, true}) {
+            for (const bool disk : {false, true}) {
+                for (const bool remote : {false, true}) {
+                    options.enable_memory_cache = host;
+                    options.enable_disk_cache   = disk;
+                    options.enable_remote_cache = remote;
+                    CacheConfigCreator::configureLoopSwaPool(
+                        config, model, runtime, options, RoleType::PREFILL, 1, 4, false);
+                    const size_t tiers = size_t(host) + size_t(disk) + size_t(remote);
+                    // CP + one live-window page, K candidate snapshots and
+                    // K-1 private replay copies, plus the sentinel page.
+                    const size_t expected = size_t(cp) + (tiers == 0 ? 4u : 3u + 2u * tiers);
+                    EXPECT_EQ(config.loop_swa_pool_sizing.minimum_blocks, expected);
+                }
+            }
+        }
+    }
+}
 
 TEST(CacheConfigCreatorTest, LayoutAndBudgetCalculationLeaveGroupCapacityUnresolved) {
     KVCacheConfig options;
@@ -4281,8 +4527,8 @@ TEST(CacheConfigCreatorTest, PoolBlockWeightsSolverMatchesDiscreteBudgetOracleAn
     auto model                                 = makeCreationModel();
     model.kv_cache_spec_descs[0][0].group_type = CacheGroupType::SWA;
     KVCacheConfig options;
-    auto config    = CacheConfigCreator::createConfig(model, {}, options);
-    const auto bound = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    auto          config = CacheConfigCreator::createConfig(model, {}, options);
+    const auto    bound  = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
     EXPECT_EQ(config.maxBaselineBlockNum(), bound);
     config.finalizeBlockNums(bound, {});
     EXPECT_EQ(config.group("full").block_num, bound);
@@ -4292,9 +4538,9 @@ TEST(CacheConfigCreatorTest, WarmupUsesMinimalCapacityAndPreservesExplicitPoolPo
     auto model = makeCreationModel();
     addCreationFixedPool(model, true);
     KVCacheConfig options;
-    options.test_block_num = 99;
+    options.test_block_num          = 99;
     options.reuse_cache_tail_blocks = 4;
-    auto config            = CacheConfigCreator::createWarmupConfig(model, {}, options);
+    auto config                     = CacheConfigCreator::createWarmupConfig(model, {}, options);
     EXPECT_EQ(config.group("full").block_num, 2u);
     EXPECT_EQ(config.group("state").block_num, 2u);
     EXPECT_EQ(config.group("state").policy.explicit_block_num, 7u);
@@ -4316,7 +4562,7 @@ TEST(CacheConfigCreatorTest, MergedBudgetUsesEachPhysicalSegmentOnce) {
             }
             addCreationFixedPool(target, host);
             KVCacheConfig options;
-            options.kv_cache_mem_mb = 1;
+            options.kv_cache_mem_mb         = 1;
             options.reuse_cache_tail_blocks = 3;
             SpeculativeExecutionConfig sp;
             sp.type              = SP_TYPE_MTP;
@@ -4464,7 +4710,7 @@ TEST(CacheConfigCreatorTest, RejectsInvalidMtpBudgetSegmentsBeforeIndexing) {
     layout.mtp_sub_configs.push_back(nullptr);
     EXPECT_ANY_THROW(CacheConfigCreator::computeLocalBlockNum(layout, model, {}, options, {}));
 
-    auto sub = std::make_shared<CacheConfig>();
+    auto sub       = std::make_shared<CacheConfig>();
     sub->layer_num = 1;
     sub->setTopology({layout.group("full")}, {{0, {"full"}}});
     layout.mtp_sub_configs.back() = sub;

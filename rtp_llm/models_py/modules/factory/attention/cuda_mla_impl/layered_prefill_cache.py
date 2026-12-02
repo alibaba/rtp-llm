@@ -28,6 +28,7 @@ class _PagePlan:
     slots: torch.Tensor
     fetch: list[tuple[int, int, int]]
     write: list[tuple[int, int, int]]
+    read: list[tuple[int, int, int]]
 
 
 def _local_lengths(lengths, owner_tokens, cp_size, cp_rank):
@@ -37,7 +38,9 @@ def _local_lengths(lengths, owner_tokens, cp_size, cp_rank):
     ).clamp(0, owner_tokens)
 
 
-def _plan_pages(table, lengths, slots, page_size, capacity, logical_pages):
+def _plan_pages(
+    table, lengths, slots, page_size, capacity, logical_pages, *, readback=False
+):
     live_columns = (lengths + page_size - 1) // page_size
     if bool((live_columns > table.shape[1]).any()):
         raise ValueError("prefill KV length exceeds the cache block table")
@@ -79,6 +82,7 @@ def _plan_pages(table, lengths, slots, page_size, capacity, logical_pages):
             [(page, slot) for page, slot in mapping.items() if page not in full]
         ),
         contiguous_runs([(mapping[page], page) for page in dirty]),
+        contiguous_runs(list(mapping.items())) if readback else [],
     )
 
 
@@ -89,7 +93,16 @@ class ContiguousPrefillCache:
     Backing tensors and their logical block IDs remain stable across chunks.
     """
 
-    def __init__(self, backing, staging_pages, staging_layers, device):
+    def __init__(
+        self,
+        backing,
+        staging_pages,
+        staging_layers,
+        device,
+        *,
+        layer_ids=None,
+        loop_range=None,
+    ):
         first = backing[0]
         if first.ndim != 3 or staging_pages <= 0 or staging_layers <= 0:
             raise ValueError("layered prefill requires paged MLA backing and staging")
@@ -100,6 +113,10 @@ class ContiguousPrefillCache:
         self.hbm_layers = next(
             i for i, tensor in enumerate(backing) if not tensor.is_cuda
         )
+        if layer_ids is None:
+            layer_ids = range(len(backing))
+        self.layer_ordinals = {layer: index for index, layer in enumerate(layer_ids)}
+        self.loop_range = loop_range
         for layer, tensor in enumerate(backing):
             if (
                 tensor.shape != first.shape
@@ -121,18 +138,28 @@ class ContiguousPrefillCache:
             )
             for _ in range(min(staging_layers, len(backing) - self.hbm_layers))
         )
+        self.read_staging = None
+        if loop_range is not None:
+            start, stop = loop_range
+            if any(start <= layer < stop for layer in layer_ids[self.hbm_layers :]):
+                self.read_staging = torch.empty_like(self.staging[0])
         self.prefetch_stream = torch.cuda.Stream(device=self.device)
         self.writeback_stream = torch.cuda.Stream(device=self.device)
         self.active = False
 
     @classmethod
-    def from_kv_cache(cls, kv_cache, layer_num):
+    def from_kv_cache(cls, kv_cache, layer_num, *, loop_range=None):
         if kv_cache is None or layer_num == 0:
             return None
         get_layers = getattr(kv_cache, "get_prefill_staging_layers", None)
         if get_layers is None or not (staging_layers := get_layers("default")):
             return None
-        caches = [kv_cache.get_layer_cache(i, "default") for i in range(layer_num)]
+        layer_ids = list(range(layer_num))
+        if loop_range is not None:
+            start, stop = loop_range
+            # Pass 2 has its own SWA pool and no default layer in the ring.
+            del layer_ids[stop : stop + (stop - start)]
+        caches = [kv_cache.get_layer_cache(i, "default") for i in layer_ids]
         if any(
             cache.kv_scale_base is not None and cache.kv_scale_base.numel() > 0
             for cache in caches
@@ -147,7 +174,12 @@ class ContiguousPrefillCache:
         pages = kv_cache.get_prefill_staging_blocks("default") * (physical // kernel)
         device = torch.device("cuda", torch.cuda.current_device())
         return cls(
-            [cache.kv_cache_base for cache in caches], pages, staging_layers, device
+            [cache.kv_cache_base for cache in caches],
+            pages,
+            staging_layers,
+            device,
+            layer_ids=layer_ids,
+            loop_range=loop_range,
         )
 
     @staticmethod
@@ -200,6 +232,7 @@ class ContiguousPrefillCache:
             self.page_size,
             self.capacity,
             self.backing[0].shape[0],
+            readback=self.read_staging is not None,
         )
         self.block_table = plan.table.to(device=self.device, dtype=op.block_table.dtype)
         self.slots = plan.slots.to(device=self.device, dtype=slots.dtype)
@@ -214,6 +247,7 @@ class ContiguousPrefillCache:
                 0, op.kv_restore_unpad_indices, self.slots
             )
         self.fetch_runs, self.write_runs = plan.fetch, plan.write
+        self.read_runs = plan.read
 
     @staticmethod
     def _copy(source, target, runs):
@@ -255,7 +289,7 @@ class ContiguousPrefillCache:
             for slot in range(len(self.staging)):
                 self._submit(self.hbm_layers + slot, slot)
             begin_kv = getattr(fmha, "begin_cross_layer_prefetch", None)
-            if begin_kv is not None:
+            if begin_kv is not None and self.loop_range is None:
                 begin_kv(self)
             yield
             if self.next_layer != len(self.backing):
@@ -286,6 +320,7 @@ class ContiguousPrefillCache:
 
     @contextmanager
     def attention(self, layer, fmha, kv_cache, *, ready_stream=None):
+        layer = self.layer_ordinals[layer]
         if layer < self.hbm_layers:
             yield kv_cache
             return
@@ -343,3 +378,35 @@ class ContiguousPrefillCache:
             reusable.record(self.writeback_stream)
         self._submit(layer + len(self.staging), slot, reusable)
         self.next_layer += 1
+
+    @contextmanager
+    def read(self, fmha, kv_cache):
+        """Stage an already-written Pass 1 layer without using the write ring."""
+        layer = self.layer_ordinals[kv_cache.layer_id]
+        if layer < self.hbm_layers:
+            yield kv_cache
+            return
+        if not self.active or self.read_staging is None or layer >= self.next_layer:
+            raise RuntimeError(
+                "loop Pass 1 KV must be written before read-only staging"
+            )
+        from rtp_llm.ops.compute_ops import LayerKVCache
+
+        compute = torch.cuda.current_stream(self.device)
+        # Writes in Pass 1 may still be queued on the D2H stream. Use the
+        # consuming stream for H2D so the staging slab is safe to reuse.
+        compute.wait_stream(self.writeback_stream)
+        self._copy(self.backing[layer], self.read_staging, self.read_runs)
+        target_cache = LayerKVCache(
+            self.read_staging,
+            kv_cache.seq_size_per_block,
+            kv_cache.layer_id,
+            kv_cache.tag,
+        )
+        op = fmha.fmha_impl
+        original_table = op.block_table
+        op.block_table = self.block_table
+        try:
+            yield target_cache
+        finally:
+            op.block_table = original_table

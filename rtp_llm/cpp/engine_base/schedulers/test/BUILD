@@ -38,6 +38,7 @@ cc_test(
     srcs = ["LinearReplaySchedulerRegressionTest.cc"],
     copts = copts() + ["-fno-access-control"],
     deps = test_deps + [
+        "//rtp_llm/cpp/cache:device_block_pool_config_helper",
         "//rtp_llm/cpp/cache/block_tree_cache:block_tree_cache",
         "//rtp_llm/cpp/cache/block_tree_cache/test:block_tree_cache_test_utils",
         "//rtp_llm/cpp/cache/test:cache_config_test_utils",

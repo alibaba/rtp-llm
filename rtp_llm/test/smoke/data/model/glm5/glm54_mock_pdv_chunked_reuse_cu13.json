@@ -1,0 +1,346 @@
+{
+    "model_type": "glm_5",
+    "model_path": "${GLM54_MOCK_CHECKPOINT}",
+    "endpoint": "/v1/chat/completions",
+    "query_result": [
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Describe this image briefly."
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-chunked-cold-text",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 1,
+                    "expected_image_tokens": 0,
+                    "min_completion_tokens": 2,
+                    "min_content_chars": 1,
+                    "required_finish_reason": "length",
+                    "forbidden_substrings": [
+                        "</think>"
+                    ]
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true
+                },
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                }
+            }
+        },
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data/model/llava/1.jpg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Describe this image briefly."
+                            }
+                        ]
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-chunked-cold-single",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 486,
+                    "expected_image_tokens": 486,
+                    "min_completion_tokens": 2,
+                    "min_content_chars": 0,
+                    "required_finish_reason": "length",
+                    "forbidden_substrings": [
+                        "</think>"
+                    ]
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true,
+                    "max_prefill_local_reuse_len": 0
+                },
+                "preserve_media_path": true,
+                "prefill_chunk_image_crossings": [
+                    0
+                ],
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                }
+            }
+        },
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data/model/llava/1.jpg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "First image. "
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data/model/llava/2.jpg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Notes: green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red\nCompare both images briefly."
+                            }
+                        ]
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-chunked-cold-double",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 2049,
+                    "expected_image_tokens": 999,
+                    "min_completion_tokens": 2,
+                    "min_content_chars": 0,
+                    "forbidden_substrings": [
+                        "</think>"
+                    ]
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true
+                },
+                "preserve_media_path": true,
+                "prefill_chunk_image_crossings": [
+                    1
+                ],
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                }
+            }
+        },
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Describe this image briefly."
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-chunked-warm-text",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 1,
+                    "expected_image_tokens": 0,
+                    "min_completion_tokens": 2,
+                    "min_content_chars": 1,
+                    "required_finish_reason": "length",
+                    "forbidden_substrings": [
+                        "</think>"
+                    ]
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true
+                },
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                }
+            }
+        },
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data/model/llava/1.jpg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Describe this image briefly."
+                            }
+                        ]
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-chunked-warm-single",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 486,
+                    "expected_image_tokens": 486,
+                    "min_completion_tokens": 2,
+                    "min_content_chars": 0,
+                    "required_finish_reason": "length",
+                    "forbidden_substrings": [
+                        "</think>"
+                    ]
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true,
+                    "min_prefill_local_reuse_len": 64
+                },
+                "preserve_media_path": true,
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                }
+            }
+        },
+        {
+            "query": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data/model/llava/1.jpg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "First image. "
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": "data/model/llava/2.jpg"
+                                }
+                            },
+                            {
+                                "type": "text",
+                                "text": "Notes: green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red green red\nCompare both images briefly."
+                            }
+                        ]
+                    }
+                ],
+                "enable_thinking": false,
+                "max_tokens": 8,
+                "temperature": 1.0,
+                "stream": false,
+                "aux_info": true,
+                "top_k": 0,
+                "seed": 17,
+                "debug_info": true,
+                "trace_id": "glm54-chunked-warm-double",
+                "extra_configs": {
+                    "do_sample": false,
+                    "return_all_probs": 0
+                }
+            },
+            "result": {},
+            "compare_config": {
+                "skip_choices": true,
+                "skip_usage": true,
+                "output_health_check": {
+                    "min_prompt_tokens": 2049,
+                    "expected_image_tokens": 999,
+                    "min_completion_tokens": 2,
+                    "min_content_chars": 0,
+                    "forbidden_substrings": [
+                        "</think>"
+                    ]
+                },
+                "aux_info_health_check": {
+                    "required_pd_sep": true,
+                    "min_prefill_local_reuse_len": 64
+                },
+                "preserve_media_path": true,
+                "output_ids_health_check": {
+                    "vocab_size": 154856
+                }
+            }
+        }
+    ]
+}

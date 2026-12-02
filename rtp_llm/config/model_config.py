@@ -5,6 +5,7 @@ import os
 from typing import Any, Dict, Optional
 
 import torch
+
 from rtp_llm.config.py_config_modules import VitConfig
 from rtp_llm.config.quant_config import (
     CompressedW4A8Int4PerChannelQuantConfig,
@@ -200,6 +201,7 @@ class ModelConfig(CppModelConfig):
         "moe_inter_size",
         "moe_w1_layout",
         "moe_prefill_max_tokens_per_rank",
+        "glm5_loop_aux_prefill_max_tokens_per_rank",
         "n_shared_experts",
         "generate_env_config",
         "render_config",
@@ -491,13 +493,22 @@ class ModelConfig(CppModelConfig):
         # Get kv_cache_dtype from attn_config
         kv_cache_dtype_enum = self.attn_config.kv_cache_dtype
         kv_cache_bytes = 1 if kv_cache_dtype_enum == KvCacheDataType.FP8 else 2
+        kv_tokens = self.num_layers * self.max_seq_len
+        checkpoint_layers = getattr(self, "_glm5_checkpoint_num_layers", None)
+        if checkpoint_layers is not None:
+            from rtp_llm.utils.glm5_layer_repeat import GLM5_LOOP_SWA_WINDOW
+
+            # Estimate retained logical tokens. The cache planner accounts for
+            # page rounding and temporary prefill and speculative reservations.
+            kv_tokens = checkpoint_layers * self.max_seq_len + (
+                self.num_layers - checkpoint_layers
+            ) * min(self.max_seq_len, GLM5_LOOP_SWA_WINDOW)
         kv_cache_size = (
             2
-            * self.num_layers
             * self.attn_config.kv_head_num
             * self.attn_config.size_per_head
             * kv_cache_bytes
-            * self.max_seq_len
+            * kv_tokens
         )
         return kv_cache_size
 
@@ -846,6 +857,8 @@ class ModelConfig(CppModelConfig):
         self.n_shared_experts: int = 0
         # None uses max_seq_len until ModelFactory finalizes the scheduler bound.
         self.moe_prefill_max_tokens_per_rank: Optional[int] = None
+        # Decode-only Loop workers can run startup prefill independently of the scheduler.
+        self.glm5_loop_aux_prefill_max_tokens_per_rank: int = 0
 
         # Renderer configuration fields
         self.generate_env_config: Optional[Any] = (
@@ -1306,6 +1319,16 @@ def build_model_config(
     # from kv_cache_config, and validate with quant_config
     model_config.init_precision_config(
         kv_cache_config=kv_cache_config, act_type=model_args.act_type
+    )
+    attn_config = model_config.attn_config
+    # This identifies the V3.2 FP8 writer contract even on Frontend where
+    # no language KV is allocated and the configured dtype can be BASE.
+    attn_config.mla_fp8_power_of_two_scales = (
+        attn_config.use_mla
+        and attn_config.is_sparse
+        and not attn_config.use_sparse_gqa_fmha
+        and attn_config.kv_lora_rank == 512
+        and attn_config.rope_head_dim == 64
     )
     model_config.attn_config.tokens_per_block = kv_cache_config.seq_size_per_block
     model_config.attn_config.kernel_tokens_per_block = (

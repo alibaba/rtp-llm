@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #include "rtp_llm/cpp/models/ModelTypes.h"
 #include "rtp_llm/cpp/models/logits_processor/SpecLogitsVerifyRunner.h"
@@ -51,13 +52,15 @@ DraftInputLayout selectDraftInputLayout(bool device_state_enabled);
 
 /** Target work may still read prefill inputs while sampling is pending; build shift-and-append tokens on CUDA
  * in separate storage and replace positions without modifying their source aliases.
- * Leave input_lengths and prefix_lengths on their original devices; host-only position assembly stays pinned. */
-void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&      draft_input,
-                                           const torch::Tensor& target_hidden_states,
-                                           const torch::Tensor& sampled_token_ids,
-                                           const torch::Tensor& next_position_ids,
-                                           size_t               position_id_len_factor,
-                                           TensorHolder&        host_holder);
+ * Leave input_lengths and prefix_lengths on their original devices; host-only position assembly stays pinned.
+ * When present, tail_image_rows supplies the next prompt's projected row for each middle-chunk image boundary. */
+void prepareDraftPrefillAfterTargetPrefill(GptModelInputs&                   draft_input,
+                                           const torch::Tensor&              target_hidden_states,
+                                           const torch::Tensor&              sampled_token_ids,
+                                           const torch::Tensor&              next_position_ids,
+                                           size_t                            position_id_len_factor,
+                                           TensorHolder&                     host_holder,
+                                           const std::vector<torch::Tensor>& tail_image_rows = {});
 
 /** Prepare draft KV prefill for tokens accepted by target verification.
  * accept_tokens: [batch_size, propose_step + 1]; accept_len includes any retained correction/bonus token.

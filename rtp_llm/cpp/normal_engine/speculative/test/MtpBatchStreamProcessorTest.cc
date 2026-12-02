@@ -128,7 +128,7 @@ public:
             query->generate_config->in_think_mode       = true;
             query->generate_config->max_thinking_tokens = 1024;
         }
-        query->generate_config->num_return_sequences  = num_return_sequences;
+        query->generate_config->num_return_sequences = num_return_sequences;
         auto stream =
             make_shared<ProcessorTestGenerateStream>(query, model_config, runtime_config, resource_context, nullptr);
         if (!end_think_token_ids.empty()) {
@@ -1230,7 +1230,7 @@ TEST_F(MtpBatchStreamProcessorTest, DSparkProposalSelectsGammaLogitsInBothAnchor
 }
 
 TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWidthsFiveAndSeven) {
-    for (const int32_t gamma: {5, 7}) {
+    for (const int32_t gamma : {5, 7}) {
         SCOPED_TRACE(gamma);
         ModelConfig                 model_config;
         PDSepConfig                 pd_sep_config;
@@ -1241,15 +1241,14 @@ TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWi
         sp_config.gen_num_per_cycle            = gamma;
         sp_config.sp_dspark_mask_token_id      = 255;
         sp_config.sp_dspark_sample_from_anchor = true;
-        MtpBatchStreamProcessor processor(
-            model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
+        MtpBatchStreamProcessor processor(model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
 
-        TensorHolder holder;
-        auto anchors = torch::tensor({101, 202}, torch::kInt32).to(torch::kCUDA);
-        auto ends    = torch::tensor({10, 20}, torch::kInt32).to(torch::kCUDA);
-        auto positions = torch::tensor({10, 20}, torch::kInt32).reshape({2, 1}).to(torch::kCUDA);
+        TensorHolder          holder;
+        auto                  anchors   = torch::tensor({101, 202}, torch::kInt32).to(torch::kCUDA);
+        auto                  ends      = torch::tensor({10, 20}, torch::kInt32).to(torch::kCUDA);
+        auto                  positions = torch::tensor({10, 20}, torch::kInt32).reshape({2, 1}).to(torch::kCUDA);
         mtp::DSparkRoundState round{anchors, ends, positions};
-        GptModelInputs              propose_input;
+        GptModelInputs        propose_input;
         mtp::DSparkProposeInputBuffers propose_buffers;
         mtp::prepareDSparkProposeInput(propose_input,
                                        round,
@@ -1259,17 +1258,15 @@ TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWi
                                        propose_buffers,
                                        holder);
         std::vector<int32_t> expected_propose;
-        for (const int32_t anchor: {101, 202}) {
+        for (const int32_t anchor : {101, 202}) {
             expected_propose.push_back(anchor);
             expected_propose.insert(expected_propose.end(), gamma - 1, 255);
         }
         EXPECT_EQ(expected_propose, toVec<int32_t>(propose_input.combo_tokens));
-        EXPECT_EQ((std::vector<int32_t>{gamma, gamma}),
-                  toVec<int32_t>(propose_input.input_lengths));
+        EXPECT_EQ((std::vector<int32_t>{gamma, gamma}), toVec<int32_t>(propose_input.input_lengths));
         EXPECT_EQ(gamma * 2, propose_input.lm_output_indexes.numel());
 
-        auto proposals =
-            torch::arange(1, gamma * 2 + 1, torch::kInt32).reshape({2, gamma}).to(torch::kCUDA);
+        auto           proposals = torch::arange(1, gamma * 2 + 1, torch::kInt32).reshape({2, gamma}).to(torch::kCUDA);
         GptModelInputs verify_input;
         processor.prepareDSparkTargetVerifyModelInput(round, verify_input, proposals, holder);
         std::vector<int32_t> expected_verify{101};
@@ -1281,8 +1278,7 @@ TEST_F(MtpBatchStreamProcessorTest, testTorchSpecDSparkAnchorProposalAndVerifyWi
             expected_verify.push_back(token);
         }
         EXPECT_EQ(expected_verify, toVec<int32_t>(verify_input.combo_tokens));
-        EXPECT_EQ((std::vector<int32_t>{gamma + 1, gamma + 1}),
-                  toVec<int32_t>(verify_input.input_lengths));
+        EXPECT_EQ((std::vector<int32_t>{gamma + 1, gamma + 1}), toVec<int32_t>(verify_input.input_lengths));
         EXPECT_EQ((gamma + 1) * 2, verify_input.lm_output_indexes.numel());
         EXPECT_TRUE(verify_input.is_target_verify);
     }
@@ -1300,10 +1296,9 @@ TEST_F(MtpBatchStreamProcessorTest, DFlashSevenProposalsExcludeAnchorAndPreserve
     sp_config.sp_dspark_sample_from_anchor = false;
     MtpBatchStreamProcessor processor(model_config, pd_sep_config, logging_config, cache_config, sp_config, false);
 
-    GptModelInputs input;
-    TensorHolder   holder;
-    mtp::DSparkRoundState round{torch::tensor({101, 255}, torch::kInt32),
-                                torch::tensor({4096, 8192}, torch::kInt32)};
+    GptModelInputs        input;
+    TensorHolder          holder;
+    mtp::DSparkRoundState round{torch::tensor({101, 255}, torch::kInt32), torch::tensor({4096, 8192}, torch::kInt32)};
     mtp::DSparkProposeInputBuffers propose_buffers;
     mtp::prepareDSparkProposeInput(input,
                                    round,
@@ -1480,11 +1475,10 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInput) {
     ResourceContext resource_context;
     resource_context.cache_manager = cache_manager;
 
-    GenerateStreamPtr stream1 = createContextStream(model_config, runtime_config, resource_context, {1}, 1);
-    GenerateStreamPtr stream2 = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 2);
-    GenerateStreamPtr stream3 = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 3);
-    GenerateStreamPtr middle_stream =
-        createContextStream(model_config, runtime_config, resource_context, {1, 2, 3}, 4);
+    GenerateStreamPtr stream1       = createContextStream(model_config, runtime_config, resource_context, {1}, 1);
+    GenerateStreamPtr stream2       = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 2);
+    GenerateStreamPtr stream3       = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 3);
+    GenerateStreamPtr middle_stream = createContextStream(model_config, runtime_config, resource_context, {1, 2, 3}, 4);
     middle_stream->setChunkSize(2);
     ASSERT_TRUE(middle_stream->isMiddleChunk());
 
@@ -1515,6 +1509,89 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInput) {
     EXPECT_TRUE(combo_tokens.is_cuda());
     EXPECT_TRUE(torch::equal(sampler_output.token_ids, sampled_before));
 }
+TEST_F(MtpBatchStreamProcessorTest, testDraftPrefillPreservesImageRowsAtChunkBoundaries) {
+    ModelConfig model_config;
+    model_config.max_seq_len                   = 2048;
+    model_config.vocab_size                    = 128;
+    model_config.num_layers                    = 1;
+    model_config.has_positional_encoding       = true;
+    model_config.mm_model_config.is_multimodal = true;
+    const CacheConfig          cache_config    = makeProcessorCacheConfig();
+    SpeculativeExecutionConfig sp_config;
+    sp_config.gen_num_per_cycle = 2;
+    MtpBatchStreamProcessor processor(
+        model_config, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config, sp_config, false);
+
+    const auto image      = torch::arange(6, torch::kFloat32).reshape({3, 2});
+    auto       make_chunk = [&](int chunk_size, bool multimodal) {
+        auto input             = std::make_shared<GenerateInput>();
+        input->generate_config = std::make_shared<GenerateConfig>();
+        if (multimodal) {
+            input->input_ids           = torch::tensor({10, 11, -1, -2, -3, 15}, torch::kInt32);
+            input->mm_locs             = torch::tensor({2}, torch::kInt32);
+            input->text_tokens_mask    = torch::tensor({1, 1, 0, 0, 0, 1}, torch::kInt32);
+            input->multimodal_features = {image};
+        } else {
+            input->input_ids = torch::tensor({20, 21, 22}, torch::kInt32);
+        }
+        auto stream =
+            std::make_shared<NormalGenerateStream>(input, model_config, RuntimeConfig{}, ResourceContext{}, nullptr);
+        stream->setChunkSize(chunk_size);
+        stream->generate_status_->status = StreamState::RUNNING;
+        return stream;
+    };
+    auto start  = make_chunk(2, true);
+    auto inside = make_chunk(3, true);
+    auto end    = make_chunk(5, true);
+    auto text   = make_chunk(2, false);
+    ASSERT_TRUE(start->isMiddleChunk() && inside->isMiddleChunk() && end->isMiddleChunk() && text->isMiddleChunk());
+    const StreamGroups stream_groups({start, inside, end, text});
+    TensorHolder       holder;
+    auto               target_status = processor.gatherModelInput(stream_groups, holder);
+    ASSERT_TRUE(target_status.ok()) << target_status.status();
+    const auto&     target = target_status.value();
+    auto            draft  = target;
+    GptModelOutputs model_output;
+    model_output.all_hidden_states = torch::zeros({12, 2}, torch::kFloat32);
+    SamplerOutput sampler_output;
+    sampler_output.token_ids = torch::full({4, 1}, 99, torch::kInt32).cuda();
+    processor.updatePrefillPostDraftModelInput(stream_groups, draft, model_output, sampler_output, holder);
+
+    EXPECT_EQ(toVec<int>(draft.combo_tokens), (vector<int>{11, -1, 11, -1, -2, 11, -1, -2, -3, 15, 21, 22}));
+    EXPECT_EQ(toVec<int>(draft.text_tokens_mask), (vector<int>{1, 0, 1, 0, 0, 1, 0, 0, 0, 1, 1, 1}));
+    EXPECT_EQ(toVec<int>(draft.combo_position_ids), (vector<int>{1, 2, 1, 2, 3, 1, 2, 3, 4, 5, 1, 2}));
+    EXPECT_EQ(toVec<int>(draft.mm_features_locs), (vector<int>{1, 3, 4, 6}));
+    ASSERT_TRUE(draft.multimodal_features.has_value());
+    ASSERT_EQ(draft.multimodal_features->size(), 4u);
+    EXPECT_TRUE(torch::equal(draft.multimodal_features->at(0).cpu(), image.narrow(0, 0, 1)));
+    EXPECT_TRUE(torch::equal(draft.multimodal_features->at(1).cpu(), image.narrow(0, 0, 1)));
+    EXPECT_TRUE(torch::equal(draft.multimodal_features->at(2).cpu(), image.narrow(0, 1, 1)));
+    EXPECT_TRUE(torch::equal(draft.multimodal_features->at(3).cpu(), image));
+
+    EXPECT_EQ(toVec<int>(target.text_tokens_mask), (vector<int>{1, 1, 1, 1, 0, 1, 1, 0, 0, 0, 1, 1}));
+    EXPECT_EQ(toVec<int>(target.mm_features_locs), (vector<int>{4, 7}));
+    ASSERT_EQ(target.multimodal_features->size(), 2u);
+    EXPECT_TRUE(torch::equal(target.multimodal_features->at(0).cpu(), image.narrow(0, 0, 1)));
+    EXPECT_TRUE(torch::equal(target.multimodal_features->at(1).cpu(), image));
+    EXPECT_EQ(toVec<int>(sampler_output.token_ids), (vector<int>{99, 99, 99, 99}));
+
+    // The next token can be the only image row in the entire draft batch.
+    const StreamGroups before_image({start, text});
+    auto               before_image_status = processor.gatherModelInput(before_image, holder);
+    ASSERT_TRUE(before_image_status.ok()) << before_image_status.status();
+    auto before_image_draft = before_image_status.value();
+    ASSERT_FALSE(before_image_draft.multimodal_features.has_value());
+    model_output.all_hidden_states = torch::zeros({4, 2}, torch::kFloat32);
+    sampler_output.token_ids       = sampler_output.token_ids.narrow(0, 0, 2);
+    processor.updatePrefillPostDraftModelInput(before_image, before_image_draft, model_output, sampler_output, holder);
+    EXPECT_EQ(toVec<int>(before_image_draft.combo_tokens), (vector<int>{11, -1, 21, 22}));
+    EXPECT_EQ(toVec<int>(before_image_draft.text_tokens_mask), (vector<int>{1, 0, 1, 1}));
+    EXPECT_EQ(toVec<int>(before_image_draft.mm_features_locs), (vector<int>{1}));
+    ASSERT_TRUE(before_image_draft.multimodal_features.has_value());
+    ASSERT_EQ(before_image_draft.multimodal_features->size(), 1u);
+    EXPECT_TRUE(torch::equal(before_image_draft.multimodal_features->front().cpu(), image.narrow(0, 0, 1)));
+}
+
 TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInputShiftsComboPositionIds) {
     ModelConfig                 model_config;
     PDSepConfig                 pd_sep_config;
@@ -1533,8 +1610,7 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInputShiftsCo
     ResourceContext resource_context;
     auto            stream1 = createContextStream(model_config, runtime_config, resource_context, {1, 2}, 1);
     auto            stream2 = createContextStream(model_config, runtime_config, resource_context, {1, 2, 3}, 2);
-    auto            middle_stream =
-        createContextStream(model_config, runtime_config, resource_context, {1, 2, 3, 0}, 3);
+    auto middle_stream      = createContextStream(model_config, runtime_config, resource_context, {1, 2, 3, 0}, 3);
     stream1->setContextPositionIds(torch::tensor({100, 101, 102, 110, 111, 112}, torch::kInt32));
     stream2->setContextPositionIds(torch::tensor({200, 201, 202, 210, 211, 212, 220, 221, 222}, torch::kInt32));
     middle_stream->setContextPositionIds(
@@ -1543,12 +1619,11 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInputShiftsCo
     ASSERT_TRUE(middle_stream->isMiddleChunk());
     auto           stream_groups = StreamGroups({stream1, stream2, middle_stream});
     GptModelInputs model_input;
-    model_input.input_lengths = torch::tensor({2, 3, 2}, torch::kInt32);
-    model_input.combo_tokens  = torch::tensor({10, 11, 20, 21, 22, 30, 31}, torch::kInt32);
-    model_input.combo_position_ids =
-        torch::tensor({100, 101, 102, 110, 111, 112, 200, 201, 202, 210, 211, 212,
-                       220, 221, 222, 300, 301, 302, 310, 311, 312},
-                      torch::kInt32);
+    model_input.input_lengths      = torch::tensor({2, 3, 2}, torch::kInt32);
+    model_input.combo_tokens       = torch::tensor({10, 11, 20, 21, 22, 30, 31}, torch::kInt32);
+    model_input.combo_position_ids = torch::tensor(
+        {100, 101, 102, 110, 111, 112, 200, 201, 202, 210, 211, 212, 220, 221, 222, 300, 301, 302, 310, 311, 312},
+        torch::kInt32);
     GptModelOutputs model_output;
     model_output.all_hidden_states = torch::zeros({7, 2}, torch::kFloat32);
     SamplerOutput sampler_output;
@@ -1556,9 +1631,8 @@ TEST_F(MtpBatchStreamProcessorTest, testUpdatePrefillPostDraftModelInputShiftsCo
     TensorHolder holder;
     processor.updatePrefillPostDraftModelInput(stream_groups, model_input, model_output, sampler_output, holder);
     EXPECT_EQ((vector<int>{11, 12, 21, 22, 23, 31, 3}), toVec<int>(model_input.combo_tokens));
-    EXPECT_EQ((vector<int>{110, 111, 112, 112, 112, 112,
-                           210, 211, 212, 220, 221, 222, 222, 222, 222,
-                           310, 311, 312, 320, 321, 322}),
+    EXPECT_EQ((vector<int>{110, 111, 112, 112, 112, 112, 210, 211, 212, 220, 221,
+                           222, 222, 222, 222, 310, 311, 312, 320, 321, 322}),
               toVec<int>(model_input.combo_position_ids));
 }
 

@@ -136,9 +136,11 @@ BlockIndicesType BlockTreeLoader::matchedBlocksForGroup(std::string_view        
             continue;
         }
         BlockIndicesType blocks;
-        blocks.reserve(resource.node_blocks.size());
+        const auto       pages = tree_->groupSets()[location->group_set_id]->checkpointPages();
+        blocks.reserve(resource.node_blocks.size() * pages);
         for (const auto& [_, node_blocks] : resource.node_blocks) {
-            blocks.push_back(node_blocks[location->member_group_id]);
+            const auto first = node_blocks.begin() + location->member_group_id;
+            blocks.insert(blocks.end(), first, first + pages);
         }
         return blocks;
     }
@@ -233,7 +235,7 @@ BlockTreeMatchResult BlockTreeLoader::createMatchResult(std::vector<TreeNode*>& 
         if (skip_linear && group_set->groupType() == CacheGroupType::LINEAR) {
             continue;
         }
-        const size_t       ready_reuse_count =
+        const size_t ready_reuse_count =
             std::min(group_set->computeReuseBlockCount(result.matched_device_blocks), result.matched_device_blocks);
         MultiNodeResource matched_device_resource{group_set_id, Tier::DEVICE};
         for (size_t i = result.matched_device_blocks - ready_reuse_count; i < result.matched_device_blocks; ++i) {
@@ -250,10 +252,10 @@ BlockTreeMatchResult BlockTreeLoader::createMatchResult(std::vector<TreeNode*>& 
         const size_t host_reuse_count = std::min(group_set->computeReuseBlockCount(host_prefix), host_prefix);
         const auto   append_range     = [&](size_t begin, size_t end) {
             for (size_t i = std::max(begin, result.matched_device_blocks); i < end; ++i) {
-                GroupSetResource&  resource    = path[i]->group_set_resources[group_set_id];
-                const Tier         source_tier = resource.getTopTier();
-                TreeNode* const    source_node = source_tier == Tier::DEVICE ? nullptr : path[i];
-                const bool initial_owner       = source_node && resource.transfer_state == GroupSetTransferState::IDLE;
+                GroupSetResource& resource    = path[i]->group_set_resources[group_set_id];
+                const Tier        source_tier = resource.getTopTier();
+                TreeNode* const   source_node = source_tier == Tier::DEVICE ? nullptr : path[i];
+                const bool        initial_owner = source_node && resource.transfer_state == GroupSetTransferState::IDLE;
                 TransferDescriptor desc{source_node,
                                         group_set_id,
                                         i,
@@ -437,7 +439,7 @@ void BlockTreeLoader::scheduleLoadSettlement(const std::shared_ptr<LoadTask>&   
                                              const std::shared_ptr<LoadAsyncContext>& context) {
     const auto&    descriptors   = task ? task->load_descs : context->loadDescs();
     const uint64_t transfer_id   = task ? task->completionTransfer().traceId() : context->workflowId();
-    auto stage_context = CacheStageContext::forWorkflow(
+    auto           stage_context = CacheStageContext::forWorkflow(
         metrics_reporter_, descriptors, "load", context->requestId().value_or(-1), transfer_id);
     const bool transfer_success = context->localTransfersSucceeded();
     auto       timers           = CompletionStageTimers::create(stage_context);
@@ -527,10 +529,10 @@ bool BlockTreeLoader::settleLoadLocked(LoadTask&                task,
     collect_corrupted(task.host_to_device_task, task.host_result);
     collect_corrupted(task.disk_to_device_task, task.disk_result);
 
-    const bool valid                            = validateLoadTaskLocked(task);
-    host_success                                = host_success && valid;
+    const bool valid                                         = validateLoadTaskLocked(task);
+    host_success                                             = host_success && valid;
     const bool                            settlement_success = aggregate_success && valid;
-    bool                                  state_settled = false;
+    bool                                  state_settled      = false;
     std::unordered_map<TreeNode*, size_t> pending_nodes;
     std::vector<MultiNodeResource>        target_load_refs;
     std::vector<MultiNodeResource>        target_cache_refs;

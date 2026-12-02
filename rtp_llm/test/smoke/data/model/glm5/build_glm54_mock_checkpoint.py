@@ -5,9 +5,14 @@ import filecmp
 import json
 import math
 import os
-from pathlib import Path
 import struct
 import tempfile
+from pathlib import Path
+
+if __package__:
+    from .glm54_mock_gates import GATE_SHARD, make_mock_gate_shard
+else:
+    from glm54_mock_gates import GATE_SHARD, make_mock_gate_shard
 
 
 INDEX_NAME = "model.safetensors.index.json"
@@ -41,8 +46,13 @@ def safetensors_header(path):
             raise ValueError(f"Truncated safetensors header in {path}")
         (header_size,) = struct.unpack("<Q", raw_size)
         if not 0 < header_size <= 100_000_000:
-            raise ValueError(f"Invalid safetensors header size in {path}: {header_size}")
-        return json.loads(handle.read(header_size)), path.stat().st_size - 8 - header_size
+            raise ValueError(
+                f"Invalid safetensors header size in {path}: {header_size}"
+            )
+        return (
+            json.loads(handle.read(header_size)),
+            path.stat().st_size - 8 - header_size,
+        )
 
 
 def inspect_donors(text_donor, vision_donor):
@@ -74,7 +84,8 @@ def inspect_donors(text_donor, vision_donor):
     ):
         raise ValueError("Donor tokenizer configurations differ")
     token_text = {
-        token["id"]: token["content"] for token in read_json(tokenizer_path)["added_tokens"]
+        token["id"]: token["content"]
+        for token in read_json(tokenizer_path)["added_tokens"]
     }
     template = (vision_donor / "chat_template.jinja").read_text(encoding="utf-8")
     for key, (token_id, expected_token) in MEDIA_TOKENS.items():
@@ -96,7 +107,9 @@ def inspect_donors(text_donor, vision_donor):
     }.issubset(text_map):
         raise ValueError("Text donor lacks target or MTP weights")
     text_shards = sorted(set(text_map.values()))
-    if len(text_shards) != 282 or any(key.startswith(VISION_PREFIX) for key in text_map):
+    if len(text_shards) != 282 or any(
+        key.startswith(VISION_PREFIX) for key in text_map
+    ):
         raise ValueError("Unexpected text donor shard layout")
 
     flash_map = read_json(vision_donor / INDEX_NAME)["weight_map"]
@@ -148,15 +161,21 @@ def inspect_donors(text_donor, vision_donor):
         "vision_config": vision_config,
     }
     config.update({key: flash_config[key] for key in MEDIA_TOKENS})
+    gate_keys, _, gate_size = make_mock_gate_shard(config["hidden_size"])
+    if GATE_SHARD in assets or any(name in text_map for name in gate_keys):
+        raise ValueError("The text donor already contains GLM5 loop gate weights")
     index = {
         **text_index,
         "metadata": {
             **text_index["metadata"],
-            "total_size": text_index["metadata"]["total_size"] + vision_bytes,
+            "total_size": text_index["metadata"]["total_size"]
+            + vision_bytes
+            + gate_size,
         },
         "weight_map": {
             **text_map,
             **dict.fromkeys(sorted(vision_keys), VISION_LINK),
+            **dict.fromkeys(gate_keys, GATE_SHARD),
         },
     }
     return config, index, assets
@@ -167,9 +186,14 @@ def verify(checkpoint, config, index, assets):
         raise ValueError(f"Unexpected config in {checkpoint}")
     if read_json(checkpoint / INDEX_NAME) != index:
         raise ValueError(f"Unexpected weight index in {checkpoint}")
+    _, gate_shard, _ = make_mock_gate_shard(config["hidden_size"])
+    if (checkpoint / GATE_SHARD).read_bytes() != gate_shard:
+        raise ValueError(f"Unexpected synthetic Damp Gate weights in {checkpoint}")
     for name, source in assets.items():
         link = checkpoint / name
-        if not link.is_symlink() or link.resolve(strict=True) != source.resolve(strict=True):
+        if not link.is_symlink() or link.resolve(strict=True) != source.resolve(
+            strict=True
+        ):
             raise ValueError(f"Invalid checkpoint symlink: {link}")
 
 
@@ -195,7 +219,9 @@ def main():
         status = "Planned checkpoint"
     else:
         if destination.exists() or destination.is_symlink():
-            raise FileExistsError(f"Checkpoint destination already exists: {destination}")
+            raise FileExistsError(
+                f"Checkpoint destination already exists: {destination}"
+            )
         with tempfile.TemporaryDirectory(
             prefix=f".{destination.name}.", dir=destination.parent
         ) as staging_root:
@@ -203,17 +229,26 @@ def main():
             staged.mkdir()
             for name, source in assets.items():
                 (staged / name).symlink_to(source)
+            _, gate_shard, _ = make_mock_gate_shard(config["hidden_size"])
+            (staged / GATE_SHARD).write_bytes(gate_shard)
             write_json(staged / "config.json", config)
             write_json(staged / INDEX_NAME, index)
             verify(staged, config, index, assets)
             if destination.exists() or destination.is_symlink():
-                raise FileExistsError(f"Checkpoint destination already exists: {destination}")
+                raise FileExistsError(
+                    f"Checkpoint destination already exists: {destination}"
+                )
             os.rename(staged, destination)
         status = "Published checkpoint"
 
     print(f"{status}: {destination}")
-    print(f"Tensor keys: {len(index['weight_map'])}, total indexed bytes: {index['metadata']['total_size']}")
-    print(f"Donor links: {len(assets)}, 78 text layers + one MTP layer, 347 BF16 ViT tensors")
+    print(
+        f"Tensor keys: {len(index['weight_map'])}, total indexed bytes: {index['metadata']['total_size']}"
+    )
+    print(
+        f"Donor links: {len(assets)}, 78 text layers + one MTP layer, "
+        "347 BF16 ViT tensors, two synthetic Damp Gates"
+    )
 
 
 if __name__ == "__main__":

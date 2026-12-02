@@ -52,7 +52,10 @@ public:
     void copySharedKernelBlocks(size_t prompt_tail, size_t chunk_tail, BlockIdxType* destination) const;
 
     // Cache the cyclic execution mapping and copy it without changing ownership or reserve IDs.
-    void copyCyclicKernelBlocks(size_t prompt_tail, size_t bank_count, BlockIdxType* destination) const;
+    void copyCyclicKernelBlocks(size_t        prompt_tail,
+                                size_t        bank_count,
+                                BlockIdxType* destination,
+                                size_t        first_mutable_slot = 0) const;
 
     size_t kernelBlocksPerKvBlock() const;
 
@@ -92,8 +95,9 @@ private:
     mutable BlockIndicesType kernel_block_indices_;
     size_t                   kernel_blocks_per_kv_block_ = 1;
     mutable size_t           cyclic_prompt_tail_         = 0;
+    mutable size_t           cyclic_first_mutable_slot_  = 0;
     // Zero means the kernel row contains the ordinary mapping.
-    mutable size_t           cyclic_bank_count_          = 0;
+    mutable size_t cyclic_bank_count_ = 0;
     // A null slot below this watermark is retired, not an unallocated checkpoint.
     size_t reclaimed_prefix_blocks_ = 0;
 };
@@ -148,7 +152,7 @@ public:
     int                      maxBlocksNum() const;
     size_t                   firstNonEmptyBlocksNum() const;
 
-    LayerBlockIds            layerBlocks() const;
+    LayerBlockIds layerBlocks() const;
 
     CacheKeysType&       cacheKeys();
     const CacheKeysType& cacheKeys() const;
@@ -217,7 +221,7 @@ public:
     }
     size_t linearReplayActiveBegin(std::string_view tag, size_t allocated_end) const {
         const size_t tail_begin = allocated_end > 2 ? allocated_end - 2 : 0;
-        const auto it = linear_replay_active_begins_.find(std::string(tag));
+        const auto   it         = linear_replay_active_begins_.find(std::string(tag));
         return it == linear_replay_active_begins_.end() ? tail_begin : std::min(tail_begin, it->second);
     }
 
@@ -228,14 +232,14 @@ private:
     bool hasOneGroupPerLayer() const;
 
     // Beam forks share immutable layer membership; default resources keep owning views.
-    std::shared_ptr<const CacheTopology>  topology_;
-    std::vector<std::vector<std::string>> layer_group_tags_;
-    GroupBlockIds         group_block_ids;
-    CacheKeysType         cache_keys;
-    BlockDependenciesType block_dependencies;
+    std::shared_ptr<const CacheTopology>    topology_;
+    std::vector<std::vector<std::string>>   layer_group_tags_;
+    GroupBlockIds                           group_block_ids;
+    CacheKeysType                           cache_keys;
+    BlockDependenciesType                   block_dependencies;
     std::unordered_map<std::string, size_t> linear_replay_prefix_limits_;
     std::unordered_map<std::string, size_t> linear_replay_active_begins_;
-    bool                  cache_keys_are_cp_canonical_{false};
+    bool                                    cache_keys_are_cp_canonical_{false};
 
     size_t device_reuse_block_num_{0};
     size_t memory_reuse_block_num_{0};

@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -22,11 +23,13 @@ class PagePlanTest(unittest.TestCase):
             page_size=4,
             capacity=4,
             logical_pages=64,
+            readback=True,
         )
         self.assertEqual(plan.table.tolist(), [[1, 2, -1], [3, -1, -1]])
         self.assertEqual(plan.slots.tolist(), [4, 5, 6, 7, 8, 8, 10, 12, -1])
         self.assertEqual(plan.fetch, [(10, 2, 1), (17, 3, 1)])
         self.assertEqual(plan.write, [(1, 5, 1), (2, 10, 1), (3, 17, 1)])
+        self.assertEqual(plan.read, [(5, 1, 1), (10, 2, 1), (17, 3, 1)])
         self.assertEqual(table.tolist(), [[5, 10, 55], [17, 60, 61]])
 
     def test_empty_cp_owner_and_multi_page_physical_blocks(self):
@@ -41,11 +44,13 @@ class PagePlanTest(unittest.TestCase):
             page_size=4,
             capacity=1,
             logical_pages=16,
+            readback=True,
         )
         self.assertEqual(plan.table.tolist(), [[-1, -1, -1]])
         self.assertEqual(plan.slots.tolist(), [-1, -1])
         self.assertEqual(plan.fetch, [])
         self.assertEqual(plan.write, [])
+        self.assertEqual(plan.read, [])
 
     def test_invalid_live_set_and_overflow(self):
         table = torch.tensor([[4, 5]])
@@ -57,10 +62,36 @@ class PagePlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "live prefill cache pages"):
             _plan_pages(table, lengths, torch.tensor([12]), 4, 3, 6)
 
+    def test_loop_prefill_requests_only_default_layer_ordinals(self):
+        class ReadableWithoutCuda(ContiguousPrefillCache):
+            def __init__(
+                self, backing, staging_pages, staging_layers, device, **layout
+            ):
+                self.layout = layout
+                self.backing = tuple(backing)
+
+        backed = {layer: torch.full((4, 4, 8), layer) for layer in (0, 1, 3, 4, 5)}
+        source = SimpleNamespace(
+            get_prefill_staging_layers=lambda tag: 1,
+            get_prefill_staging_blocks=lambda tag: 2,
+            get_seq_size_per_block=lambda tag: 4,
+            get_kernel_seq_size_per_block=lambda tag: 4,
+            get_layer_cache=lambda layer, tag: SimpleNamespace(
+                kv_scale_base=None, kv_cache_base=backed[layer]
+            ),
+        )
+        with patch.object(torch.cuda, "current_device", return_value=0):
+            cache = ReadableWithoutCuda.from_kv_cache(source, 6, loop_range=(1, 2))
+        self.assertEqual(cache.layout["layer_ids"], [0, 1, 3, 4, 5])
+        self.assertEqual(cache.layout["loop_range"], (1, 2))
+        self.assertEqual(
+            [tensor[0, 0, 0].item() for tensor in cache.backing], [0, 1, 3, 4, 5]
+        )
+
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class LayeredPrefillCacheTest(unittest.TestCase):
-    def _fixture(self, sharded):
+    def _fixture(self, sharded, *, loop=False):
         device = torch.device("cuda", torch.cuda.current_device())
         backing = [
             torch.full(
@@ -71,7 +102,14 @@ class LayeredPrefillCacheTest(unittest.TestCase):
             )
             for layer in range(3)
         ]
-        cache = ContiguousPrefillCache(backing, 2, 1, device)
+        cache = ContiguousPrefillCache(
+            backing,
+            2,
+            1,
+            device,
+            layer_ids=(0, 1, 3) if loop else None,
+            loop_range=(1, 2) if loop else None,
+        )
         table = torch.tensor([[4, 6]], dtype=torch.int32)
         inputs = SimpleNamespace(
             is_prefill=True, kv_cache_kernel_block_id=table, kv_cache_block_id=table
@@ -98,6 +136,49 @@ class LayeredPrefillCacheTest(unittest.TestCase):
             op.write_cache_store_impl = None
         return cache, backing, fmha
 
+    def test_loop_reads_persisted_pass1_while_coda_owns_write_stage(self):
+        from rtp_llm.ops.compute_ops import LayerKVCache
+
+        for sharded in (False, True):
+            with self.subTest(sharded=sharded):
+                cache, backing, fmha = self._fixture(sharded, loop=True)
+                op = fmha.fmha_impl
+                original_table = op.block_table
+                slots = torch.arange(16, 20, device=cache.device, dtype=torch.int32)
+                fmha.rope_params.slot_mapping = slots
+                if sharded:
+                    op.sharded_slot_mapping = slots
+                writer_owner = op if sharded else fmha
+                publications = []
+                writer_owner.write_cache_store_impl = lambda layer: publications.append(
+                    layer.layer_id
+                )
+                source = LayerKVCache(backing[1], 4, 1, "default")
+                coda = LayerKVCache(backing[2], 4, 3, "default")
+                with cache.forward(fmha):
+                    self.assertEqual(cache.fetch_runs, [])
+                    with cache.attention(1, fmha, source) as staged:
+                        staged.kv_cache_base[1].fill_(55)
+                    with cache.read(fmha, source) as primary:
+                        self.assertEqual(primary.layer_id, 1)
+                        self.assertEqual(primary.tag, "default")
+                        self.assertNotEqual(
+                            primary.kv_cache_base.data_ptr(),
+                            cache.staging[0].data_ptr(),
+                        )
+                        self.assertEqual(op.block_table.tolist(), [[1, -1]])
+                        self.assertEqual(
+                            primary.kv_cache_base[1, :, 0].tolist(), [55] * 4
+                        )
+                        self.assertEqual(slots.tolist(), [16, 17, 18, 19])
+                    self.assertIs(op.block_table, original_table)
+                    with cache.attention(3, fmha, coda) as staged:
+                        staged.kv_cache_base[1].fill_(77)
+                torch.cuda.current_stream().synchronize()
+                self.assertEqual(publications, [1, 3])
+                self.assertEqual(backing[1][4, :, 0].tolist(), [55] * 4)
+                self.assertEqual(backing[2][4, :, 0].tolist(), [77] * 4)
+
     def test_tagged_writer_and_slot_reuse_for_cp_and_non_cp(self):
         from rtp_llm.ops.compute_ops import LayerKVCache
 
@@ -109,7 +190,9 @@ class LayeredPrefillCacheTest(unittest.TestCase):
                 if sharded:
                     # Gather order is [second, padding, first, padding].
                     op.sharded_slot_mapping = op.sharded_slot_mapping.long()
-                    op.kv_restore_unpad_indices = torch.tensor([2, 0], device=cache.device)
+                    op.kv_restore_unpad_indices = torch.tensor(
+                        [2, 0], device=cache.device
+                    )
                     physical = torch.tensor([18, -1, 17, -1], device=cache.device)
                     op.rank_major_slot_mapping = physical
                 writer_owner = op if sharded else fmha

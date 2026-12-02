@@ -8,6 +8,7 @@
 #include <cstring>
 #include <rapidjson/document.h>
 
+#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/KVCacheSpec.h"
 #include "rtp_llm/cpp/cache/KVCacheSpecDesc.h"
 #include "rtp_llm/cpp/cache/MemoryEvaluationHelper.h"
@@ -30,7 +31,8 @@ constexpr uint32_t kCompressedKernelSeqSizeAlignment = 128;
 
 int64_t configuredDecodeBatchSize(const RuntimeConfig& runtime) {
     if (runtime.use_batch_decode_scheduler) {
-        return std::max(runtime.max_generate_batch_size, runtime.batch_decode_scheduler_config.batch_decode_scheduler_batch_size);
+        return std::max(runtime.max_generate_batch_size,
+                        runtime.batch_decode_scheduler_config.batch_decode_scheduler_batch_size);
     }
     return runtime.max_generate_batch_size;
 }
@@ -48,9 +50,10 @@ bool blockNumFitsBudget(uint32_t block_num, size_t total_budget_bytes, const KVC
         remaining -= static_cast<size_t>(block_num) * budget.paged_block_bytes;
     }
 
-    // Main #1574 keeps SWA pool blocks at the same baseline count (tail
-    // retention is a runtime concern), so no SWA downsampling here.
-    return budget.swa_block_bytes == 0 || static_cast<size_t>(block_num) <= remaining / budget.swa_block_bytes;
+    return mla_cache_budget::charge(remaining, budget.swa_block_bytes, block_num)
+           && mla_cache_budget::charge(remaining,
+                                       budget.resident_loop_swa.bytes_per_block,
+                                       budget.resident_loop_swa.sizing.blockCount(block_num));
 }
 
 void addBudgetBytes(size_t& total, size_t bytes, size_t count = 1) {
@@ -95,6 +98,17 @@ KVCacheBlockBudget blockBudgetForConfig(const CacheConfig& config) {
             append_segment(*sub, sub->topology().groups()[gid], false);
         }
         const auto& policy = group.policy;
+        if (group.isLoopSwaGroup() && policy.memory_placement == CacheMemoryPlacement::DEVICE
+            && group.spec->type == KVCacheSpecType::MultiHeadLatentAttention) {
+            if (policy.explicit_block_num > 0 && policy.charge_to_paged_budget) {
+                budget.resident_loop_swa = {{policy.explicit_block_num, policy.explicit_block_num}, group_bytes};
+                continue;
+            }
+            if (policy.explicit_block_num == 0 && config.loop_swa_pool_sizing.desired_blocks > 0) {
+                budget.resident_loop_swa = {config.loop_swa_pool_sizing, group_bytes};
+                continue;
+            }
+        }
         if (policy.explicit_block_num > 0) {
             if (policy.charge_to_paged_budget) {
                 addBudgetBytes(budget.explicit_pool_reserve_bytes, group_bytes, policy.explicit_block_num);
@@ -283,14 +297,14 @@ CacheGroupPolicy makeGroupPolicy(const KVCacheSpecDesc& desc, int sliding_window
     return policy;
 }
 
-void populateGroups(CacheConfig&                 config,
-                    const ModelConfig&           model_config,
-                    const SpecBuildContext&      ctx,
-                    const StageLayerRange&       range) {
-    const auto& layer_descs = model_config.kv_cache_spec_descs;
+void populateGroups(CacheConfig&            config,
+                    const ModelConfig&      model_config,
+                    const SpecBuildContext& ctx,
+                    const StageLayerRange&  range) {
+    const auto&                   layer_descs = model_config.kv_cache_spec_descs;
     std::map<std::string, size_t> group_ids;
-    std::vector<GroupBase> groups;
-    std::vector<LayerBase> layers;
+    std::vector<GroupBase>        groups;
+    std::vector<LayerBase>        layers;
     layers.reserve(range.size);
     for (size_t layer_id = 0; layer_id < layer_descs.size(); ++layer_id) {
         const bool is_local = layer_id >= range.begin && layer_id < range.end();
@@ -335,14 +349,13 @@ CacheConfig createConfigFromDescs(const ModelConfig&       model_config,
     config.layer_num               = range.size;
     config.global_layer_begin      = range.begin;
     config.cache_min_replay_tokens = std::max(1, model_config.cache_min_replay_tokens);
-    config.cache_key_hash_seed     = model_config.cache_key_hash_seed;
+    config.cache_key_hash_seed     = model_config.effectiveCacheKeyHashSeed();
 
-    const auto& cp = parallelism_config.prefill_cp_config;
-    config.local_kv_cache_sharded =
-        parallelism_config.tp_size > 1
-        && (model_config.use_page_rr_kv_cache
-            || (cp.kv_cache_sharded && (cp.is_enabled() || cp.is_prefill_enabled())
-                && parallelism_config.role_type != RoleType::DECODE));
+    const auto& cp                = parallelism_config.prefill_cp_config;
+    config.local_kv_cache_sharded = parallelism_config.tp_size > 1
+                                    && (model_config.use_page_rr_kv_cache
+                                        || (cp.kv_cache_sharded && (cp.is_enabled() || cp.is_prefill_enabled())
+                                            && parallelism_config.role_type != RoleType::DECODE));
     RTP_LLM_CHECK_WITH_INFO(!config.local_kv_cache_sharded || cp.kv_cache_sharded,
                             "local PageRR allocation requires kv_cache_sharded transport metadata");
 
@@ -350,6 +363,12 @@ CacheConfig createConfigFromDescs(const ModelConfig&       model_config,
     config.use_mla            = model_config.attn_config.use_mla;
     config.is_sparse          = model_config.attn_config.is_sparse;
     populateGroups(config, model_config, ctx, range);
+    if (config.local_kv_cache_sharded && parallelism_config.role_type != RoleType::DECODE
+        && std::any_of(
+            config.groups().begin(), config.groups().end(), [](const auto& group) { return group.isLoopSwaGroup(); })) {
+        // The P/D transport supplies only the live attention tail.
+        config.loop_swa_prefix_cp_size = static_cast<size_t>(parallelism_config.tp_size);
+    }
     for (const auto& group : config.topology().groups()) {
         const bool opaque =
             group.spec->type == KVCacheSpecType::OpaqueKV || group.spec->type == KVCacheSpecType::OpaqueState;
@@ -369,7 +388,7 @@ CacheConfig createConfigFromDescs(const ModelConfig&       model_config,
 
 uint32_t maxKVCacheBlockNumForBudget(size_t total_budget_bytes, const KVCacheBlockBudget& budget) {
     if (budget.paged_block_bytes == 0 && budget.swa_block_bytes == 0) {
-        return budget.explicit_pool_reserve_bytes <= total_budget_bytes ? 1u : 0u;
+        return blockNumFitsBudget(1, total_budget_bytes, budget) ? 1u : 0u;
     }
 
     uint32_t low  = 0;
@@ -390,8 +409,7 @@ CacheConfig CacheConfigCreator::createBasicConfig(const ModelConfig&       model
                                                   const KVCacheConfig&     kv_cache_config,
                                                   int                      gen_num_per_cycle,
                                                   const StageLayerRange&   range) {
-    auto config =
-        createConfigFromDescs(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, range);
+    auto config = createConfigFromDescs(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle, range);
     RTP_LLM_CHECK_WITH_INFO(kv_cache_config.reuse_cache_tail_blocks > 0, "reuse_cache_tail_blocks must be positive");
     config.reuse_cache_tail_blocks = kv_cache_config.reuse_cache_tail_blocks;
     {
@@ -465,6 +483,10 @@ CacheConfig CacheConfigCreator::createWarmupConfig(const ModelConfig&       mode
                                                    const KVCacheConfig&     kv_cache_config,
                                                    int                      gen_num_per_cycle) {
     auto config = createMainModelCacheConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
+    // NormalEngine creates this scratch cache with a single-rank allocator.
+    // Keep the production byte geometry, but do not require its CP prefix
+    // checkpoints: warmup fake streams never publish or restore those snapshots.
+    config.loop_swa_prefix_cp_size = 1;
     config.finalizeBlockNums(2, RuntimeConfig{});
     auto groups = config.topology().groups();
     for (auto& group : groups) {
@@ -487,8 +509,8 @@ CacheConfig CacheConfigCreator::createConfig(const ModelConfig&                 
         draft_model_config == nullptr
             || (sp_config->gen_num_per_cycle >= 0 && sp_config->gen_num_per_cycle <= std::numeric_limits<int>::max()),
         "draft proposal token count must fit a non-negative int");
-    const int  gen_num_per_cycle  = draft_model_config != nullptr ? sp_config->gen_num_per_cycle : 0;
-    auto config = createMainModelCacheConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
+    const int gen_num_per_cycle = draft_model_config != nullptr ? sp_config->gen_num_per_cycle : 0;
+    auto      config = createMainModelCacheConfig(model_config, parallelism_config, kv_cache_config, gen_num_per_cycle);
     if (draft_model_config != nullptr) {
         const auto layout = RankLayout::fromParallelismConfig(parallelism_config);
         RTP_LLM_CHECK_WITH_INFO(layout.isLastStage(), "draft cache configuration is only valid on the last PP stage");
@@ -564,6 +586,141 @@ void CacheConfigCreator::configureLinearReplay(CacheConfig&                     
                                                     layer_count);
 }
 
+void CacheConfigCreator::configureLoopSwaPool(CacheConfig&         config,
+                                              const ModelConfig&   model_config,
+                                              const RuntimeConfig& runtime_config,
+                                              const KVCacheConfig& kv_cache_config,
+                                              RoleType             role,
+                                              int                  configured_rpc_concurrency,
+                                              int                  reserve_step,
+                                              bool                 prewarm_system_prompts) {
+    const auto& groups = config.groups();
+    const auto  loop =
+        std::find_if(groups.begin(), groups.end(), [](const auto& group) { return group.isLoopSwaGroup(); });
+    if (loop == groups.end() || loop->policy.explicit_block_num > 0
+        || config.pool_block_weights.count(loop->tag) != 0) {
+        return;
+    }
+    const auto& group = *loop;
+    RTP_LLM_CHECK_WITH_INFO(group.policy.memory_placement == CacheMemoryPlacement::DEVICE
+                                && group.spec->type == KVCacheSpecType::MultiHeadLatentAttention,
+                            "GLM5.4 loop SWA requires a device MLA pool");
+    RTP_LLM_CHECK_WITH_INFO(model_config.max_seq_len > 0 && model_config.max_seq_len <= std::numeric_limits<int>::max()
+                                && reserve_step >= 0,
+                            "GLM5.4 loop SWA requires an int32 sequence length and nonnegative reserve step");
+    const size_t  max_blocks = std::numeric_limits<int32_t>::max() / group.kernelBlocksPerKvBlock();
+    const int64_t reserve_ratio =
+        group.policy.reservable ? std::max<int64_t>(0, kv_cache_config.reserve_block_ratio) : 0;
+    RTP_LLM_CHECK_WITH_INFO(max_blocks >= 2 && reserve_ratio < 100,
+                            "GLM5.4 Loop SWA must have room for block zero and a usable block after reservations");
+    const size_t usable_percent = 100 - reserve_ratio;
+    const size_t usable_limit   = (static_cast<uint64_t>(max_blocks) - 1) * usable_percent / 100;
+    const auto   ceil_pages     = [&](size_t tokens) {
+        const size_t page_size = group.seqSizePerBlock();
+        return tokens / page_size + (tokens % page_size != 0);
+    };
+    const auto&  fifo            = runtime_config.fifo_scheduler_config;
+    const auto   max_prompt      = static_cast<int>(model_config.max_seq_len);
+    const size_t active_tail     = std::max<size_t>(1, group.policy.active_tail_blocks);
+    const size_t configured_tail = kv_cache_config.reuse_cache ? config.reuseTailBlocksForGroup(group) : active_tail;
+    const size_t snapshot_pages  = config.loopSwaPrefixPageCount(group);
+    const size_t reuse_tail      = std::min(std::max(active_tail, configured_tail), ceil_pages(max_prompt));
+    const auto   chunk           = static_cast<int>(std::clamp<int64_t>(fifo.prefill_chunk_size, 0, max_prompt));
+    const auto   prefill_blocks  = [&](int prompt, int chunk_tokens) {
+        const auto prompt_pages = ceil_pages(prompt);
+        const auto tail         = std::min(reuse_tail, prompt_pages);
+        const auto ring         = group.chunkCacheBlockCount(
+            prompt, chunk_tokens, kv_cache_config.reuse_cache, reserve_step, config.reuseTailBlocksForGroup(group));
+        // Prefix pages loaded before the ring can remain held. Detachment may
+        // briefly require private copies while an asynchronous reader owns them.
+        const auto loaded_tail =
+            kv_cache_config.reuse_cache ? (snapshot_pages == 0 ? tail : std::min(tail, snapshot_pages)) : 0;
+        // Local HOST/DISK fallbacks and a compatible remote match can pin
+        // distinct checkpoints at once. Their pages remain live while the
+        // final checkpoint is loaded or detached for a writable ring.
+        const size_t lower_tiers = size_t(kv_cache_config.enable_memory_cache)
+                                   + size_t(kv_cache_config.enable_disk_cache)
+                                   + size_t(kv_cache_config.enable_remote_cache && snapshot_pages == 1);
+        const size_t extra_snapshots = snapshot_pages > 0 && lower_tiers > 1 ? lower_tiers - 1 : 0;
+        const size_t chunked_bound =
+            std::min(prompt_pages, std::max(tail, ring) + loaded_tail) + loaded_tail * (1 + extra_snapshots);
+        if (role == RoleType::PREFILL && snapshot_pages > 0 && lower_tiers > 0) {
+            // A failed lower-tier load may fall back to an earlier device
+            // checkpoint. Whole-prefill replay has no cyclic ring: detach can
+            // clone each later checkpoint before releasing its original pages.
+            const size_t whole_fallback =
+                std::min(prompt_pages, tail + (lower_tiers + 1) * loaded_tail) + lower_tiers * loaded_tail;
+            return std::max(chunked_bound, whole_fallback);
+        }
+        return chunked_bound;
+    };
+
+    // Decode temporarily needs new slots before old-window reclamation, and
+    // removeSkippedBlocks retains reserve_step logical slots beyond the window.
+    const size_t decode_growth = ceil_pages(static_cast<size_t>(reserve_step) + group.seqSizePerBlock());
+    const size_t decode_tail =
+        kv_cache_config.reuse_cache ?
+            std::max(active_tail, static_cast<size_t>(config.loopSwaCheckpointTailBlocks(group))) :
+            active_tail;
+    const size_t decode_frontier = decode_tail + reserve_step + decode_growth + 1;
+    const size_t stream_prefill  = prefill_blocks(max_prompt, role == RoleType::DECODE ? 0 : chunk);
+    const size_t per_stream =
+        role == RoleType::PREFILL ? stream_prefill : std::max(stream_prefill + decode_growth + 1, decode_frontier);
+
+    // Direct system prompt execution enables this bounded window even when
+    // the regular request scheduler has chunking disabled.
+    const auto resident_chunk =
+        chunk > 0 ? chunk :
+                    static_cast<int>(std::min<int64_t>(
+                        max_prompt, std::max<int64_t>(kLoopDefaultPrefillChunkTokens, config.seq_size_per_block)));
+    const bool prefix_tree_eligible =
+        !config.local_kv_cache_sharded || CPSlotMapper::supportsShardedPrefixReuse(config);
+    size_t resident_blocks = 0;
+    if (prewarm_system_prompts && prefix_tree_eligible) {
+        for (const auto& [task, tokens] : kv_cache_config.multi_task_prompt_tokens) {
+            (void)task;
+            const auto prompt = static_cast<int>(std::min<size_t>(tokens.size(), max_prompt));
+            // Prepared system prompts retain all physical pages, including their
+            // chunk banks, while later tasks are built and during normal serving.
+            const auto blocks = prefill_blocks(prompt, resident_chunk);
+            RTP_LLM_CHECK_WITH_INFO(blocks <= usable_limit - resident_blocks,
+                                    "GLM5.4 resident system prompt SWA pool exceeds int32 block capacity");
+            resident_blocks += blocks;
+        }
+    }
+    RTP_LLM_CHECK_WITH_INFO(per_stream > 0 && per_stream <= usable_limit - resident_blocks,
+                            "GLM5.4 minimum Loop SWA pool exceeds int32 block capacity");
+    const auto concurrency    = static_cast<size_t>(std::max<int64_t>({1,
+                                                                       configured_rpc_concurrency,
+                                                                       configuredDecodeBatchSize(runtime_config),
+                                                                       fifo.max_context_batch_size,
+                                                                       fifo.max_inited_kv_cache_streams}));
+    const auto minimum_usable = resident_blocks + per_stream;
+    // Keep an evictable previous prefix when the budget and requested
+    // concurrency permit. Admission still backpressures on actual occupancy.
+    const auto spare_prefix = kv_cache_config.reuse_cache && prefix_tree_eligible ?
+                                  std::min(snapshot_pages == 0 ? reuse_tail : std::min(reuse_tail, snapshot_pages),
+                                           usable_limit - minimum_usable) :
+                                  0;
+    const auto base         = resident_blocks + spare_prefix;
+    const auto desired_usable =
+        concurrency > (usable_limit - base) / per_stream ? usable_limit : base + concurrency * per_stream;
+    // Keep the existing per-pool admission reserve on top of the necessary
+    // working set. Block zero does not contribute usable capacity.
+    const auto physical_blocks = [usable_percent](size_t usable) {
+        return static_cast<uint32_t>(1 + (static_cast<uint64_t>(usable) * 100 + usable_percent - 1) / usable_percent);
+    };
+    const auto minimum          = physical_blocks(minimum_usable);
+    const auto desired          = physical_blocks(desired_usable);
+    config.loop_swa_pool_sizing = {minimum, desired};
+    RTP_LLM_LOG_INFO("GLM5.4 Loop SWA pool: minimum=%u desired=%u resident=%zu per_stream=%zu concurrency=%zu",
+                     minimum,
+                     desired,
+                     resident_blocks,
+                     per_stream,
+                     concurrency);
+}
+
 MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&                 config,
                                                       const ModelConfig&                 model_config,
                                                       const RuntimeConfig&               runtime_config,
@@ -611,9 +768,18 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
         return {};
     }
 
-    const auto budget = blockBudgetForConfig(config);
-    RTP_LLM_CHECK_WITH_INFO(budget.explicit_pool_reserve_bytes == 0 && budget.swa_block_bytes == 0,
-                            "GLM5 host MLA requires full groups without fixed device reservations");
+    const auto budget            = blockBudgetForConfig(config);
+    const bool resident_loop_swa = std::all_of(groups.begin(), groups.end(), [](const GroupBase& group) {
+        return group.policy.group_type != CacheGroupType::SWA
+               || (group.tag == "loop_swa_kv" && group.policy.memory_placement == CacheMemoryPlacement::DEVICE
+                   && group.spec->type == KVCacheSpecType::MultiHeadLatentAttention);
+    });
+    if (budget.explicit_pool_reserve_bytes != 0 || (budget.swa_block_bytes != 0 && !resident_loop_swa)) {
+        RTP_LLM_CHECK_WITH_INFO(
+            !explicit_request,
+            "GLM5 host MLA requires no fixed device reservations and only supports resident loop SWA");
+        return {};
+    }
     const size_t page_tokens = mla->seqSizePerBlock();
     const auto   max_blocks  = static_cast<uint32_t>(
         std::min<size_t>(budget.max_baseline_block_num, std::numeric_limits<int32_t>::max() / page_tokens));
@@ -623,6 +789,10 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
     size_t     device_bytes  = 0;
     if (kv_cache_config.test_block_num > 0) {
         addBudgetBytes(device_bytes, budget.paged_block_bytes, kv_cache_config.test_block_num);
+        addBudgetBytes(device_bytes, budget.swa_block_bytes, kv_cache_config.test_block_num);
+        addBudgetBytes(device_bytes,
+                       budget.resident_loop_swa.bytes_per_block,
+                       budget.resident_loop_swa.sizing.blockCount(kv_cache_config.test_block_num));
     } else {
         device_bytes = MemoryEvaluationHelper::getKVCacheMemorySize(
             runtime_config, kv_cache_config, model_config, parallelism_config, warm_up_result, sp_config, 0);
@@ -636,14 +806,36 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
         const uint32_t staging_layers =
             kv_cache_config.dsa_prefill_staging_layers ? kv_cache_config.dsa_prefill_staging_layers : 4;
         RTP_LLM_CHECK_WITH_INFO(staging_layers <= 64, "GLM5 prefill staging layers must not exceed 64");
+        const auto default_layers = config.layerIdsForGroup("default");
+        const auto main_layers =
+            static_cast<uint32_t>(std::count_if(default_layers.begin(), default_layers.end(), [&](int layer) {
+                return layer >= 0 && static_cast<uint32_t>(layer) < config.layer_num;
+            }));
+        uint32_t   readback_end_layer = 0;
+        const auto loop_swa           = std::find_if(
+            groups.begin(), groups.end(), [](const GroupBase& group) { return group.tag == "loop_swa_kv"; });
+        if (loop_swa != groups.end()) {
+            const auto loop_layers = config.layerIdsForGroup(loop_swa->tag);
+            if (!loop_layers.empty()) {
+                const int pass2_start = *std::min_element(loop_layers.begin(), loop_layers.end());
+                readback_end_layer =
+                    static_cast<uint32_t>(std::count_if(default_layers.begin(), default_layers.end(), [&](int layer) {
+                        return layer >= 0 && layer < pass2_start;
+                    }));
+            }
+        }
+        size_t all_device_bytes_per_block = budget.paged_block_bytes;
+        addBudgetBytes(all_device_bytes_per_block, budget.swa_block_bytes);
         result = planLayeredMlaPrefill({device_bytes,
                                         host_bytes,
-                                        budget.paged_block_bytes,
+                                        all_device_bytes_per_block,
                                         mla->kvBlockStrideBytes(),
-                                        config.layer_num,
+                                        main_layers,
                                         logical_limit,
                                         logical_limit,
-                                        staging_layers});
+                                        staging_layers,
+                                        readback_end_layer,
+                                        budget.resident_loop_swa});
     } else {
         const auto hbm_share_denominator = kv_cache_config.dsa_mla_hbm_share_denominator;
         RTP_LLM_CHECK_WITH_INFO(hbm_share_denominator != 1, "GLM5 HBM share denominator must be zero or at least two");
@@ -654,8 +846,12 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
         RTP_LLM_CHECK_WITH_INFO(input.mla_bytes_per_block <= budget.paged_block_bytes,
                                 "GLM5 MLA bytes exceed the device block budget");
         input.device_metadata_bytes_per_block = budget.paged_block_bytes - input.mla_bytes_per_block;
-        const size_t indexer_states           = config.layerIdsForGroup("indexer_kv").size();
-        size_t       mapping_bytes            = 0;
+        // Only default MLA gets split backing. Explicitly weighted ordinary
+        // SWA follows logical capacity, while Loop SWA has a separate budget.
+        addBudgetBytes(input.device_metadata_bytes_per_block, budget.swa_block_bytes);
+        input.resident_loop_swa     = budget.resident_loop_swa;
+        const size_t indexer_states = config.layerIdsForGroup("indexer_kv").size();
+        size_t       mapping_bytes  = 0;
         addBudgetBytes(mapping_bytes, 2 * sizeof(int32_t), page_tokens);
         addBudgetBytes(mapping_bytes, sizeof(int64_t));
         addBudgetBytes(input.device_metadata_bytes_per_block, mapping_bytes, indexer_states);
@@ -671,9 +867,9 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
                                 "GLM5 pinned decode requires positive Indexer TopK and batch size");
         const size_t query_tokens =
             sp_config && sp_config->gen_num_per_cycle > 0 ? static_cast<size_t>(sp_config->gen_num_per_cycle) + 1 : 1;
-        const auto draft_topk      = draft_model_config ? draft_model_config->attn_config.indexer_topk : 0;
-        const auto selected_tokens = pinnedMlaRequiredTokenSlots(
-            model_config.attn_config.indexer_topk, draft_topk, query_tokens, batch_size);
+        const auto draft_topk = draft_model_config ? draft_model_config->attn_config.indexer_topk : 0;
+        const auto selected_tokens =
+            pinnedMlaRequiredTokenSlots(model_config.attn_config.indexer_topk, draft_topk, query_tokens, batch_size);
         RTP_LLM_CHECK_WITH_INFO(selected_tokens > 0, "GLM5 pinned decode working-set size exceeds size_t range");
         const size_t configured = kv_cache_config.dsa_mla_resident_tokens;
         RTP_LLM_CHECK_WITH_INFO(!configured || (configured >= selected_tokens && configured % page_tokens == 0),
@@ -689,11 +885,16 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
         size_t working_set_bytes = 4096;
         addBudgetBytes(working_set_bytes, 20, resident_blocks * page_tokens);
         addBudgetBytes(input.resident_workspace_bytes, working_set_bytes, indexer_states);
-        // A Decode-role system prompt runs ordinary eager attention before
-        // serving traffic. Its compact staging holds only one live MLA layer.
+        // Speculative Loop Decode only registers task prompt tokens. Normal
+        // Decode prewarms them and needs compact staging for one live MLA layer.
+        const bool registers_prompt_tokens_only =
+            sp_config && sp_config->type != SP_TYPE_NONE
+            && std::any_of(groups.begin(), groups.end(), [](const auto& group) { return group.isLoopSwaGroup(); });
         size_t context_tokens = 0;
-        for (const auto& prompt : kv_cache_config.multi_task_prompt_tokens) {
-            context_tokens = std::max(context_tokens, prompt.second.size());
+        if (!registers_prompt_tokens_only) {
+            for (const auto& prompt : kv_cache_config.multi_task_prompt_tokens) {
+                context_tokens = std::max(context_tokens, prompt.second.size());
+            }
         }
         const size_t context_blocks = context_tokens / page_tokens + (context_tokens % page_tokens != 0);
         if (context_blocks > 0) {
@@ -716,7 +917,7 @@ MlaHostCachePlan CacheConfigCreator::planMlaHostCache(const CacheConfig&        
         result                      = planPinnedMlaDecode(input);
         if (result.pinnedDecode()) {
             // Include extra slots from page rounding or an explicit resident-token override.
-            const size_t slots_per_row = selected_tokens / batch_size;
+            const size_t slots_per_row   = selected_tokens / batch_size;
             result.decode_batch_capacity = static_cast<uint32_t>(resident_blocks * page_tokens / slots_per_row);
         }
     }
@@ -753,6 +954,9 @@ uint32_t CacheConfigCreator::computeLocalBlockNum(const CacheConfig&            
             auto minimum_kv_bytes = block_budget.explicit_pool_reserve_bytes;
             addBudgetBytes(minimum_kv_bytes, block_budget.paged_block_bytes);
             addBudgetBytes(minimum_kv_bytes, block_budget.swa_block_bytes);
+            addBudgetBytes(minimum_kv_bytes,
+                           block_budget.resident_loop_swa.bytes_per_block,
+                           block_budget.resident_loop_swa.sizing.blockCount(1));
             size_t requested_kv_bytes = 0;
             if (explicit_kv_budget) {
                 addBudgetBytes(requested_kv_bytes, 1024 * 1024, kv_cache_config.kv_cache_mem_mb);
@@ -871,7 +1075,12 @@ CacheConfigCreator::sizingSignature(const CacheConfig& config, uint32_t baseline
             value >>= 8;
         }
     };
-    number(4);  // Sizing protocol includes the stage-wide prefill staging depth.
+    number(5);  // Also agree on bounded Loop SWA pool sizing before allocation.
+    if (config.loop_swa_prefix_cp_size > 1) {
+        number(config.loop_swa_prefix_cp_size);
+    }
+    number(config.loop_swa_pool_sizing.minimum_blocks);
+    number(config.loop_swa_pool_sizing.desired_blocks);
     number(config.mla_host_cache.layeredPrefill());
     number(config.mla_host_cache.pinnedDecode());
     if (config.mla_host_cache.pinnedDecode()) {

@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -1127,6 +1128,359 @@ TEST_F(PdSepKVCacheReleaseTest, WeightedPoolsTransferHybridMtpBytesAcrossUnequal
     prefill_manager->free({prefill_resource, prefill_tokens, request_id});
     for (const auto& pool : decode_manager->coordinator_manager_->groupBlockPools()) {
         EXPECT_EQ(pool->referencedBlocksNum(), 0u);
+    }
+}
+
+TEST_F(PdSepKVCacheReleaseTest, LoopMlaPoolsTransferOnlyCommittedWindowAcrossUnequalEndpoints) {
+    constexpr int     spb          = 64;
+    constexpr int     loop_begin   = 54;
+    constexpr int     loop_end     = 82;
+    constexpr int     main_layers  = 106;
+    constexpr int     prompt_pages = 8;
+    constexpr int     prompt       = prompt_pages * spb - 1;
+    constexpr int     reserve_step = 4;
+    constexpr int     tail_pages   = 3;
+    constexpr int     request_id   = 9102;
+    const std::string full_tag     = "default";
+    const std::string index_tag    = "indexer_kv";
+    const std::string swa_tag      = "loop_swa_kv";
+
+    ModelConfig model;
+    model.num_layers                          = main_layers;
+    model.attn_config.use_mla                 = true;
+    model.attn_config.kv_lora_rank            = 512;
+    model.attn_config.rope_head_dim           = 64;
+    model.attn_config.tokens_per_block        = spb;
+    model.attn_config.kernel_tokens_per_block = spb;
+    model.attn_config.sliding_window          = 128;
+    model.attn_config.kv_cache_dtype          = KvCacheDataType::FP8;
+    KVCacheSpecDesc mla;
+    mla.tag        = full_tag;
+    mla.cache_type = KVCacheSpecType::MultiHeadLatentAttention;
+    KVCacheSpecDesc indexer;
+    indexer.tag              = index_tag;
+    indexer.cache_type       = KVCacheSpecType::OpaqueKV;
+    indexer.entry_elems      = 132;
+    indexer.entry_dtype      = DataType::TYPE_UINT8;
+    indexer.entry_count_mode = OpaqueBlockEntryCountMode::KERNEL_BLOCK_COMPRESSED;
+    KVCacheSpecDesc swa      = mla;
+    swa.tag                  = swa_tag;
+    swa.group_type           = CacheGroupType::SWA;
+    swa.reuse                = CacheReusePolicyDesc{true};
+    swa.tail                 = CacheTailPolicyDesc{tail_pages};
+    swa.cp                   = CacheCpPolicyDesc{CpBlockMappingMode::NONE, CpBlockSliceMode::NONE};
+    for (int layer = 0; layer < main_layers; ++layer) {
+        const bool pass2          = layer >= loop_begin && layer < loop_end;
+        const int  physical_layer = layer < loop_end ? layer : layer - (loop_end - loop_begin);
+        auto&      descriptors    = model.kv_cache_spec_descs.emplace_back(1, pass2 ? swa : mla);
+        if (!pass2 && (physical_layer < 2 || (physical_layer - 2) % 4 == 0)) {
+            descriptors.push_back(indexer);
+        }
+    }
+    ModelConfig draft;
+    draft.num_layers          = 1;
+    draft.attn_config         = model.attn_config;
+    draft.kv_cache_spec_descs = {{mla, indexer}};
+    SpeculativeExecutionConfig spec;
+    spec.type              = SP_TYPE_MTP;
+    spec.gen_num_per_cycle = reserve_step - 1;
+    const auto make_config = [&](RoleType role, int full_capacity, int swa_capacity) {
+        ParallelismConfig pc;
+        pc.role_type = role;
+        KVCacheConfig options;
+        options.seq_size_per_block        = spb;
+        options.kernel_seq_size_per_block = spb;
+        options.swa_pool_blocks           = swa_capacity;
+        auto config                       = CacheConfigCreator::createConfig(model, pc, options, spec, &draft, true);
+        config.finalizeBlockNums(full_capacity, RuntimeConfig{});
+        return config;
+    };
+    const auto prefill = make_config(RoleType::PREFILL, 16, 17);
+    const auto decode  = make_config(RoleType::DECODE, 27, 7);
+    ASSERT_EQ(prefill.mtp_sub_configs.size(), 3u);
+    ASSERT_EQ(prefill.layerIdsForGroup(full_tag).size(), 78u + prefill.mtp_sub_configs.size());
+    ASSERT_EQ(prefill.layerIdsForGroup(index_tag).size(), 21u + prefill.mtp_sub_configs.size());
+    ASSERT_EQ(prefill.layerIdsForGroup(swa_tag).size(), 28u);
+    ASSERT_EQ(prefill.group(full_tag).kvBlockStrideBytes(), spb * 656u);
+    ASSERT_EQ(prefill.group(swa_tag).kvBlockStrideBytes(), spb * 656u);
+    ASSERT_EQ(prefill.group(index_tag).kvBlockStrideBytes(), spb * 132u);
+    for (const auto& tag : prefill.groupTags()) {
+        ASSERT_NE(prefill.group(tag).block_num, decode.group(tag).block_num);
+        ASSERT_EQ(prefill.group(tag).kvScaleStrideBytes(), 0u);
+    }
+
+    auto prefill_manager = std::make_shared<KVCacheManager>(prefill);
+    auto decode_manager  = std::make_shared<KVCacheManager>(decode);
+    ASSERT_TRUE(prefill_manager->init());
+    ASSERT_TRUE(decode_manager->init());
+    const auto make_tokens = [&](int length, int reserve) {
+        auto input             = std::make_shared<GenerateInput>();
+        input->input_ids       = torch::arange(length, torch::kInt32);
+        input->generate_config = std::make_shared<GenerateConfig>();
+        auto tokens            = std::make_shared<CompleteTokenIds>(1, 1, length + reserve + spb, spb);
+        tokens->init(input);
+        tokens->setSeqLength(length);
+        tokens->setReserveStep(reserve);
+        return tokens;
+    };
+    const auto allocate =
+        [](const std::shared_ptr<KVCacheManager>& manager, const CompleteTokenIdsPtr& tokens, int id, int chunk = 0) {
+            auto resource = std::make_shared<BatchKVCacheResource>();
+            resource->resetBatchSize(1);
+            resource->initGroups(manager->cacheConfig().topologyPtr());
+            MallocInfo info{resource, tokens, id, true, false, false};
+            info.max_chunk_tokens = chunk;
+            return manager->malloc(info).success ? resource : nullptr;
+        };
+    const auto prefill_tokens = make_tokens(prompt, 0);
+    const auto decode_tokens  = make_tokens(prompt, reserve_step);
+    const auto held_tokens    = make_tokens(2 * spb, 0);
+    // Keep the first two Decode page IDs occupied so source and destination
+    // page IDs differ, even where Prefill's chunk ring begins before the tail.
+    auto held   = allocate(decode_manager, held_tokens, request_id - 1);
+    auto source = allocate(prefill_manager, prefill_tokens, request_id, 2 * spb);
+    auto target = allocate(decode_manager, decode_tokens, request_id);
+    ASSERT_NE(held, nullptr);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(target, nullptr);
+    // Initialize the committed prompt first, then reserve the Decode frontier.
+    ASSERT_TRUE(decode_manager->malloc({target, decode_tokens, request_id, true, false, false}).success);
+    ASSERT_LT(prefill.group(swa_tag).chunkCacheBlockCount(prompt, 2 * spb, false), size_t{prompt_pages});
+    for (const auto& tag : decode.groupTags()) {
+        // The last committed page is partial and Decode also owns an entire
+        // later speculative reserve page. The latter must stay untouched.
+        ASSERT_EQ(target->blocks(0, tag).size(), size_t{prompt_pages + 1});
+        ASSERT_FALSE(isNullBlockIdx(target->blocks(0, tag).back()));
+    }
+    ASSERT_TRUE(isNullBlockIdx(source->blocks(0, swa_tag).front()));
+    ASSERT_FALSE(isNullBlockIdx(source->blocks(0, swa_tag)[prompt_pages - tail_pages - 1]));
+    ASSERT_TRUE(isNullBlockIdx(target->blocks(0, swa_tag)[prompt_pages - tail_pages - 1]));
+    CacheKeysType keys(prompt_pages);
+    std::iota(keys.begin(), keys.end(), 18000);
+    source->cacheResource(0).setCacheKeys(keys);
+    target->cacheResource(0).setCacheKeys(keys);
+    auto source_hold = prefill_manager->coordinator_manager_->incrKVCacheRef(source->cacheResource(0), keys, true);
+    auto target_hold = decode_manager->coordinator_manager_->incrKVCacheRef(target->cacheResource(0), keys, true);
+    ASSERT_NE(source_hold, nullptr);
+    ASSERT_NE(target_hold, nullptr);
+
+    P2PConnectorSchedulerConfig scheduler_config;
+    scheduler_config.topology                        = decode.topologyPtr();
+    scheduler_config.parallelism_config.tp_size      = 1;
+    scheduler_config.use_group_cache_transfer_policy = true;
+    scheduler_config.use_mla                         = true;
+    scheduler_config.cache_key_tokens_per_block      = spb;
+    scheduler_config.decode_transfer_layer_end       = main_layers + 1;
+    const auto transfer_layout                       = [&](const CacheConfig& config, RoleType role) {
+        PipelineTransferLayout layout;
+        layout.worker_count    = 1;
+        auto& stage            = layout.stages.emplace_back();
+        stage.main_layer_count = config.layer_num;
+        stage.worker_indices   = {0};
+        const auto shards      = [&](const CacheConfig& local) {
+            auto result = ShardLayoutFactory::fromTopology(local.topology(), ParallelismConfig{}, role, spb);
+            result.use_group_cache_transfer_policy = local.usesGroupCacheTransferPolicy();
+            result.use_mla                         = local.use_mla;
+            return result;
+        };
+        stage.main_shards  = shards(config);
+        stage.draft_shards = shards(*config.mtp_sub_configs.front());
+        for (int layer = 0; layer <= main_layers; ++layer) {
+            stage.layer_tags.push_back(config.topology().layer(layer).group_tags);
+        }
+        return layout;
+    };
+    const auto plan = KVCacheTransferPlanner::planStages(
+        transfer_layout(prefill, RoleType::PREFILL), transfer_layout(decode, RoleType::DECODE), "glm54-loop");
+    ASSERT_TRUE(plan.ok()) << plan.error.ToString();
+    P2PSchedulerDecodeRead          scheduler(scheduler_config, nullptr, nullptr);
+    std::vector<PrefillRouteKeysPB> filters;
+    auto routes = scheduler.buildDecodeRankRoutes(plan.plan, *target_hold, {0, prompt_pages}, 1, filters);
+    ASSERT_TRUE(routes.ok()) << routes.status().ToString();
+    ASSERT_EQ(routes.value().size(), 1u);
+
+    const auto bytes = [](const BlockInfo& block) {
+        return torch::from_blob(block.addr,
+                                {static_cast<int64_t>(block.size_bytes)},
+                                torch::TensorOptions(torch::kUInt8).device(torch::kCUDA));
+    };
+    const auto pattern = [&](int layer, const std::string& tag, size_t pos) {
+        const int tag_base = tag == full_tag ? 0 : tag == index_tag ? 71 : 142;
+        return 1 + (layer * 13 + tag_base + static_cast<int>(pos) * 23) % 250;
+    };
+    constexpr int untouched = 255;
+    const auto    fill_pages =
+        [&](const KVCacheManager& manager, const BatchKVCacheResource& resource, bool write_source) {
+            for (const auto& layer : manager.cacheConfig().topology().layers()) {
+                for (const auto& tag : layer.group_tags) {
+                    const auto& pages = resource.blocks(0, tag);
+                    for (size_t pos = 0; pos < pages.size(); ++pos) {
+                        if (isNullBlockIdx(pages[pos])) {
+                            continue;
+                        }
+                        const auto regions =
+                            manager.coordinator_manager_->convertIndexToBuffer(layer.layer_id, tag, pages[pos]);
+                        ASSERT_EQ(regions.size(), 1u);
+                        bytes(regions.front()).fill_(write_source ? pattern(layer.layer_id, tag, pos) : untouched);
+                    }
+                }
+            }
+        };
+    ASSERT_NO_FATAL_FAILURE(fill_pages(*prefill_manager, *source, true));
+    ASSERT_NO_FATAL_FAILURE(fill_pages(*decode_manager, *target, false));
+    runtimeSyncAndCheck();
+
+    transfer::TransferBackendConfig backend;
+    backend.cache_store_listen_port      = autil::NetUtil::randomPort();
+    backend.messager_io_thread_count     = 1;
+    backend.messager_worker_thread_count = 1;
+    auto sender                          = transfer::createTransferBackend(
+                      transfer::TransferBackend::kTcp, backend, transfer::TransferBackendRole::kSender)
+                      .sender;
+    auto receiver = transfer::createTransferBackend(
+                        transfer::TransferBackend::kTcp, backend, transfer::TransferBackendRole::kReceiver)
+                        .receiver;
+    ASSERT_NE(sender, nullptr);
+    ASSERT_NE(receiver, nullptr);
+    std::map<std::string, int> transferred_layers;
+    for (const auto& route : routes.value().front()) {
+        for (const auto& layer_blocks : route.layer_blocks()) {
+            const int   layer = layer_blocks.layer_id();
+            const auto& tag   = layer_blocks.cache_tag();
+            SCOPED_TRACE(testing::Message() << "layer=" << layer << " tag=" << tag);
+            ASSERT_GE(layer, 0);
+            ASSERT_LE(layer, main_layers);
+            const int first_page = tag == swa_tag ? prompt_pages - tail_pages : 0;
+            ASSERT_EQ(layer_blocks.cache_keys_size(), prompt_pages - first_page);
+            ASSERT_EQ(layer_blocks.cache_keys_size(), layer_blocks.block_ids_size());
+            ++transferred_layers[tag];
+
+            const bool              is_draft    = layer == main_layers;
+            const int               local_layer = is_draft ? 0 : layer;
+            const auto&             cfg         = is_draft ? prefill_manager->getMTPModuleCacheConfig(0) : prefill;
+            const auto              layout      = is_draft ? prefill_manager->getMTPModuleGroupedCacheLayerLayout(0) :
+                                                             prefill_manager->getMainModelGroupedCacheLayerLayout();
+            torch_ext::LayerKVCache kv;
+            kv.kv_cache_base      = layout.at(tag, local_layer).kv_addr;
+            kv.layer_id           = local_layer;
+            kv.seq_size_per_block = spb;
+            kv.tag                = tag;
+            auto inputs           = makeDsv4WriteInputs(request_id, prompt, 0, blockIdsTensor(source, tag), keys);
+            std::map<CacheKeyType, int32_t> published;
+            inputs.p2p_layer_write = [&](size_t,
+                                         int                local,
+                                         const std::string& actual_tag,
+                                         const auto&        cache_keys,
+                                         const auto&        block_ids,
+                                         int64_t            request,
+                                         const std::shared_ptr<torch::Event>&,
+                                         int64_t) {
+                EXPECT_EQ(local, local_layer);
+                EXPECT_EQ(actual_tag, tag);
+                EXPECT_EQ(request, request_id);
+                EXPECT_EQ(cache_keys.size(), block_ids.size());
+                for (size_t i = 0; i < std::min(cache_keys.size(), block_ids.size()); ++i) {
+                    EXPECT_TRUE(published.emplace(cache_keys[i], block_ids[i]).second);
+                }
+                return true;
+            };
+            runtimeWriteCacheStore(inputs, kv, cfg, nullptr, is_draft ? 102 : 101, 0, 1, nullptr);
+            ASSERT_EQ(published.size(), static_cast<size_t>(layer_blocks.cache_keys_size()));
+
+            transfer::RecvRequest receive;
+            receive.unique_key  = "glm54-loop-" + std::to_string(layer) + "-" + tag;
+            receive.deadline_ms = currentTimeMs() + 10000;
+            transfer::SendRequest send;
+            send.unique_key  = receive.unique_key;
+            send.deadline_ms = receive.deadline_ms;
+            send.timeout_ms  = 10000;
+            send.ip          = "127.0.0.1";
+            send.port        = backend.cache_store_listen_port;
+            for (int pos = first_page; pos < prompt_pages; ++pos) {
+                const auto key         = keys[pos];
+                const int  route_index = pos - first_page;
+                ASSERT_EQ(layer_blocks.cache_keys(route_index), key);
+                const int dst = layer_blocks.block_ids(route_index);
+                ASSERT_EQ(dst, target->blocks(0, tag)[pos]);
+                ASSERT_EQ(published.count(key), 1u);
+                const int src = published.at(key);
+                ASSERT_EQ(src, source->blocks(0, tag)[pos]);
+                ASSERT_NE(src, dst);
+                auto src_info    = std::make_shared<transfer::KeyBlockInfo>();
+                auto dst_info    = std::make_shared<transfer::KeyBlockInfo>();
+                src_info->blocks = prefill_manager->convertIndexToBuffer(layer, tag, src);
+                dst_info->blocks = decode_manager->convertIndexToBuffer(layer, tag, dst);
+                ASSERT_EQ(src_info->blocks.size(), 1u);
+                ASSERT_EQ(dst_info->blocks.size(), 1u);
+                ASSERT_EQ(src_info->blocks.front().size_bytes, prefill.group(tag).kvBlockStrideBytes());
+                ASSERT_EQ(dst_info->blocks.front().size_bytes, src_info->blocks.front().size_bytes);
+                send.block_info.emplace(key, std::move(src_info));
+                receive.block_info.emplace(key, std::move(dst_info));
+            }
+            auto task = receiver->recv(receive);
+            ASSERT_NE(task, nullptr);
+            auto completion = std::make_shared<std::promise<transfer::TransferErrorCode>>();
+            auto done       = completion->get_future();
+            sender->send(send, [completion](auto code, const std::string&) { completion->set_value(code); });
+            ASSERT_EQ(done.wait_for(std::chrono::seconds(15)), std::future_status::ready);
+            ASSERT_EQ(done.get(), transfer::TransferErrorCode::OK);
+            ASSERT_TRUE(task->success()) << task->errorMessage();
+        }
+    }
+    EXPECT_EQ(transferred_layers[full_tag], 79);
+    EXPECT_EQ(transferred_layers[index_tag], 22);
+    EXPECT_EQ(transferred_layers[swa_tag], 28);
+    for (const auto& layer : decode.topology().layers()) {
+        for (const auto& tag : layer.group_tags) {
+            const auto&  blocks     = target->blocks(0, tag);
+            const size_t first_page = tag == swa_tag ? prompt_pages - tail_pages : 0;
+            for (size_t pos = 0; pos < blocks.size(); ++pos) {
+                if (isNullBlockIdx(blocks[pos])) {
+                    continue;
+                }
+                const bool received = layer.layer_id <= main_layers && pos >= first_page && pos < prompt_pages;
+                const auto regions  = decode_manager->convertIndexToBuffer(layer.layer_id, tag, blocks[pos]);
+                ASSERT_EQ(regions.size(), 1u);
+                const int expected = received ? pattern(layer.layer_id, tag, pos) : untouched;
+                EXPECT_TRUE(bytes(regions.front()).cpu().eq(expected).all().item<bool>())
+                    << "layer=" << layer.layer_id << " tag=" << tag << " pos=" << pos;
+            }
+        }
+    }
+    prefill_manager->free({source, prefill_tokens, request_id});
+    decode_manager->free({target, decode_tokens, request_id});
+    decode_manager->free({held, held_tokens, request_id - 1});
+    const auto expect_connector_hold = [](const KVCacheManager& manager, const KVCacheResource& lease) {
+        // After stream teardown, only the explicit PD connector lease owns these pages.
+        for (const auto& pool : manager.coordinator_manager_->groupBlockPools()) {
+            SCOPED_TRACE(pool->poolName());
+            std::map<BlockIdxType, uint32_t> expected_refs;
+            for (const auto block : lease.blocks(pool->poolName())) {
+                if (block > 0 && !isNullBlockIdx(block)) {
+                    ++expected_refs[block];
+                }
+            }
+            ASSERT_FALSE(expected_refs.empty());
+            EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+            EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR), expected_refs.size());
+            EXPECT_EQ(pool->freeBlocksNum() + expected_refs.size(), pool->totalBlocksNum());
+            for (const auto& [block, refs] : expected_refs) {
+                ASSERT_TRUE(pool->isAllocated(block)) << "block=" << block;
+                EXPECT_EQ(pool->refCount(block), refs) << "block=" << block;
+            }
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_connector_hold(*prefill_manager, *source_hold));
+    ASSERT_NO_FATAL_FAILURE(expect_connector_hold(*decode_manager, *target_hold));
+    source_hold.reset();
+    target_hold.reset();
+    for (const auto& manager : {prefill_manager, decode_manager}) {
+        for (const auto& pool : manager->coordinator_manager_->groupBlockPools()) {
+            SCOPED_TRACE(pool->poolName());
+            EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::REQUEST), 0u);
+            EXPECT_EQ(pool->referencedBlocksNum(DeviceBlockRefType::PD_CONNECTOR), 0u);
+            EXPECT_EQ(pool->freeBlocksNum(), pool->totalBlocksNum());
+        }
     }
 }
 

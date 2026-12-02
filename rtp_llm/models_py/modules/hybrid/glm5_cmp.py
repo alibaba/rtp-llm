@@ -437,6 +437,15 @@ class Glm5Cmp:
 
         if kv_cache is None:
             return "KV cache is unavailable"
+        if getattr(self.config.attn_config, "mla_fp8_power_of_two_scales", False) and (
+            not getattr(
+                getattr(implementation, "kv_cache_write_op", None),
+                "power_of_two_scales",
+                False,
+            )
+            or getattr(implementation, "rope_impl", None) is None
+        ):
+            return "canonical FP8 MLA writer is unavailable"
         if hidden_states.dim() != 2 or rows <= 0 or hidden_states.size(1) != 6144:
             return "unsupported hidden-state shape"
         # The fused Q-B epilogue is validated only through M=256. Reject the
@@ -485,6 +494,67 @@ class Glm5Cmp:
         for event in events.__dict__.values():
             event.record()
         return events
+
+    def _project_q_and_write_kv(
+        self,
+        implementation: Any,
+        projected: torch.Tensor,
+        mla_cache: torch.Tensor,
+        write_slots: torch.Tensor,
+        *,
+        q_outputs: tuple[torch.Tensor, torch.Tensor] | None = None,
+        notify_event: torch.cuda.Event | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        attention = self.self_attn
+        params = implementation.fmha_params
+        canonical = getattr(
+            getattr(implementation, "kv_cache_write_op", None),
+            "power_of_two_scales",
+            False,
+        )
+        cached = getattr(implementation, "_cmp_no_legacy_writes", None)
+        if canonical and (
+            cached is None
+            or cached.shape != write_slots.shape
+            or cached.dtype != write_slots.dtype
+            or cached.device != write_slots.device
+        ):
+            # Shared by all CMP layers in this forward/graph. The external
+            # producer emits Q and notifies its event without touching the cache.
+            cached = implementation._cmp_no_legacy_writes = torch.full_like(
+                write_slots, -1
+            )
+        q_fp8, q_scale, mla_cache = self.ops.qkv_rmsnorm_quant_rope_cached(
+            projected,
+            attention.q_a_layernorm.weight.data,
+            attention.kv_a_layernorm.weight.data,
+            implementation._cos_sin_cache,
+            params.positions_d,
+            cached if canonical else write_slots,
+            out=(*q_outputs, mla_cache) if q_outputs is not None else None,
+            q_epsilon=float(attention.q_a_layernorm.variance_epsilon),
+            kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
+            cache=mla_cache if q_outputs is None else None,
+            notify_event=notify_event,
+        )
+        if canonical:
+            from rtp_llm.models_py.triton_kernels.sparse_mla.fused_qk_rope_cat_cache_mla import (
+                write_glm5_cmp_kv_pow2,
+            )
+
+            # Use the original BF16 projection for the cache. The external
+            # writer quantizes using arbitrary FP32 scales.
+            write_glm5_cmp_kv_pow2(
+                projected,
+                attention.kv_a_layernorm.weight.data,
+                implementation._cos_sin_cache,
+                params.positions_d,
+                write_slots,
+                mla_cache,
+                kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
+                is_neox_style=implementation.rope_impl.is_neox_style,
+            )
+        return q_fp8, q_scale, mla_cache
 
     def mla_prologue(
         self,
@@ -546,16 +616,8 @@ class Glm5Cmp:
             )
             # Split the projection, RMSNorm and quantize Q/latent-KV, apply
             # RoPE to K-PE, and write the latent KV and K-PE to the MLA cache.
-            q_fp8, q_scale, mla_cache = ops.qkv_rmsnorm_quant_rope_cached(
-                projected,
-                attention.q_a_layernorm.weight.data,
-                attention.kv_a_layernorm.weight.data,
-                implementation._cos_sin_cache,
-                params.positions_d,
-                write_slots,
-                q_epsilon=float(attention.q_a_layernorm.variance_epsilon),
-                kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
-                cache=mla_cache,
+            q_fp8, q_scale, mla_cache = self._project_q_and_write_kv(
+                implementation, projected, mla_cache, write_slots
             )
             # Project Q-LoRA into per-head [NoPE | PE], keep NoPE for the
             # absorbed BMM, and RoPE the PE suffix of the SparseMLA query.
@@ -683,16 +745,12 @@ class Glm5Cmp:
             )
             # Split Q/KV-A, RMSNorm and quantize Q/latent-KV, apply K-PE RoPE,
             # and write the latent KV plus K-PE into the paged MLA cache.
-            q_fp8, q_scale, mla_cache = ops.qkv_rmsnorm_quant_rope_cached(
+            q_fp8, q_scale, mla_cache = self._project_q_and_write_kv(
+                implementation,
                 projected,
-                attention.q_a_layernorm.weight.data,
-                attention.kv_a_layernorm.weight.data,
-                implementation._cos_sin_cache,
-                params.positions_d,
+                mla_cache,
                 write_slots,
-                out=(q_fp8, q_scale, mla_cache),
-                q_epsilon=float(attention.q_a_layernorm.variance_epsilon),
-                kv_epsilon=float(attention.kv_a_layernorm.variance_epsilon),
+                q_outputs=(q_fp8, q_scale),
                 notify_event=events.qkv_to_indexer_q,
             )
 
@@ -748,7 +806,9 @@ class Glm5Cmp:
                     key = indexer.indexer_op.apply_rope_and_rotate_k(
                         normalized_k, params.positions_d
                     )
-                    indexer.indexer_op.quant_k_only(key, indexer_kv_cache, indexer_params.slot_mapping)
+                    indexer.indexer_op.quant_k_only(
+                        key, indexer_kv_cache, indexer_params.slot_mapping
+                    )
                 else:
                     indexer_k_weight, indexer_k_scale = self._indexer_k_projection
                     ops.indexer_k_cache(
@@ -892,25 +952,29 @@ def should_enable_glm5_cmp(
     fmha_impl: Any,
     kv_cache: Any,
     force_reuse_topk_indices: bool = False,
+    *,
+    first_layer_idx: int = 0,
 ) -> bool:
-    """Return whether the complete model forward should use GLM5 CMP."""
-    if layer_num <= 0:
+    """Select CMP for a contiguous range of ordinary MLA layers."""
+    selected_count = layer_num - first_layer_idx
+    if selected_count <= 0:
         return False
 
     cmps = []
-    for layer in layers[:layer_num]:
+    for layer in layers[first_layer_idx:layer_num]:
         layer_cmp = layer.cmp
         if layer_cmp is None or layer_cmp._disabled_reason is not None:
             return False
         cmps.append(layer_cmp)
-    if len(cmps) != layer_num:
+    if len(cmps) != selected_count:
         return False
 
-    # Layer 0 must seed the request-local TopK indices reused by main-only layers.
-    # It validates the dynamic attention contract shared by the complete model.
+    # Each range starts at an independent Indexer seed.
     cmp = cmps[0]
     first_cache = (
-        kv_cache.get_layer_cache(0, "default") if kv_cache is not None else None
+        kv_cache.get_layer_cache(first_layer_idx, "default")
+        if kv_cache is not None
+        else None
     )
     call_disabled_reason = (
         cmp._unsupported_reuse_call_reason(hidden_states, fmha_impl, first_cache)
@@ -941,7 +1005,9 @@ def should_enable_glm5_cmp(
                 return False
         for layer_cmp in uninitialized:
             layer_cmp._initialize_for_cmp(ops)
-        logger.info("GLM5 CMP activated for %d layers", layer_num)
+        logger.info(
+            "GLM5 CMP activated for layers [%d, %d)", first_layer_idx, layer_num
+        )
         if getattr(cmp, "disable_attention_post_moe_pre", False):
             logger.info(
                 "GLM5 CMP attention_post_moe_pre disabled by fusion configuration"

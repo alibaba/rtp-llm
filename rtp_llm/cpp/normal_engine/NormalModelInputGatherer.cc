@@ -243,8 +243,9 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
                             mm_features.size(),
                             stream->streamId());
 
-    auto*     mm_locs_data = mm_locs.data_ptr<int32_t>();
-    const int reuse_length = stream->reuseLength();
+    const auto*   mm_locs_data = mm_locs.data_ptr<int32_t>();
+    const int64_t chunk_start  = stream->prefixLength();
+    const int64_t chunk_end    = chunk_start + stream->contextLength();
     if (mm_locs.numel() > 1) {
         RTP_LLM_CHECK_WITH_INFO(std::is_sorted(mm_locs_data, mm_locs_data + mm_locs.numel()),
                                 "mm_locs must be sorted in ascending order for reuse handling");
@@ -254,16 +255,17 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         const int64_t feature_len = mm_feature.size(0);
         const int64_t feature_loc = mm_locs_data[i];
         const int64_t feature_end = feature_loc + feature_len;
-        if (reuse_length >= feature_end) {
+        const int64_t slice_start = std::max(chunk_start, feature_loc);
+        const int64_t slice_end   = std::min(chunk_end, feature_end);
+        if (slice_start >= slice_end) {
             continue;
         }
 
-        // ViT still runs on and caches the complete image. Only the rows already
-        // represented by the reused KV prefix are omitted from this model input.
-        // This gatherer owns prefix slicing; downstream injectors receive sliced
-        // features with non-negative local locations only.
-        const int64_t token_offset    = std::max<int64_t>(reuse_length - feature_loc, 0);
-        auto          current_feature = mm_feature.slice(0, token_offset, feature_len).contiguous();
+        // ViT computes the complete image once. Only its rows in the current
+        // token window are passed to the language model's embedding injector.
+        const int64_t start_row       = slice_start - feature_loc;
+        const int64_t end_row         = slice_end - feature_loc;
+        auto          current_feature = mm_feature.slice(0, start_row, end_row).contiguous();
         if (!current_feature.is_cuda()) {
             host_holder.hold_host(current_feature);
             gathered_mm_features.emplace_back(current_feature.to(torch::kCUDA, /*non_blocking=*/true));
@@ -271,16 +273,15 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
             gathered_mm_features.emplace_back(std::move(current_feature));
         }
 
-        ctx.mm_features_locs[ctx.mm_feature_index] =
-            ctx.token_idx + static_cast<int>(std::max<int64_t>(feature_loc - reuse_length, 0));
+        ctx.mm_features_locs[ctx.mm_feature_index] = ctx.token_idx + static_cast<int>(slice_start - chunk_start);
+        // Preserve the image's original request-global span for CP metadata.
         ctx.mm_features_spans[ctx.mm_feature_index * 3]     = ctx.batch_idx - ctx.total_decode_batch_size;
         ctx.mm_features_spans[ctx.mm_feature_index * 3 + 1] = feature_loc;
         ctx.mm_features_spans[ctx.mm_feature_index * 3 + 2] = feature_end;
         ctx.mm_feature_index++;
 
         if (!mm_extra_input.empty()) {
-            auto current_extra_input =
-                sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, token_offset, feature_len);
+            auto current_extra_input = sliceMultimodalExtraInput(mm_extra_input[i], mm_feature, start_row, end_row);
             if (!current_extra_input.is_cuda()) {
                 host_holder.hold_host(current_extra_input);
                 gathered_mm_extra_input.emplace_back(current_extra_input.to(torch::kCUDA, /*non_blocking=*/true));
@@ -290,7 +291,9 @@ void gatherMultimodalInputsForContextBatch(const GenerateStreamPtr&    stream,
         }
     }
     auto text_token_mask = stream->textTokensMask();
-    memcpy(ctx.merged_text_mask + ctx.token_idx, text_token_mask.data(), text_token_mask.size() * sizeof(int));
+    if (!text_token_mask.empty()) {
+        memcpy(ctx.merged_text_mask + ctx.token_idx, text_token_mask.data(), text_token_mask.size() * sizeof(int));
+    }
 }
 
 void addCacheUpdateCopy(GatherModelInputContext&              ctx,
@@ -410,7 +413,7 @@ NormalModelInputGatherer::prepareDeviceStateInputs(const std::list<GenerateStrea
     if (!deviceInputEnabled() || streams.empty()) {
         return {};
     }
-    const bool needs_positions = needsGatherPositions(config_);
+    const bool   needs_positions = needsGatherPositions(config_);
     const size_t position_factor = config_.mm_position_ids_style == PositionIdsStyle::MROPE ? 3 : 1;
     if (needs_positions
         && (config_.position_id_len_factor != position_factor
@@ -480,8 +483,8 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     const size_t max_cache_keys_num       = std::max(max_blocks_num, stream_groups.maxCacheKeysNum());
     const size_t multimodal_features_len  = stream_groups.mmFeaturesLen();
     const bool   has_multimodal_input     = config_.is_multimodal && stream_groups.has_multimodal_input();
-    const bool   need_cal_position_id = needsGatherPositions(config_);
-    const bool needs_custom_output_indexes =
+    const bool   need_cal_position_id     = needsGatherPositions(config_);
+    const bool   needs_custom_output_indexes =
         std::any_of(stream_groups.contextStreams().begin(),
                     stream_groups.contextStreams().end(),
                     [](const auto& stream) { return stream->generateInput()->custom_output_token_position >= 0; });
@@ -495,11 +498,10 @@ GptModelInputs NormalModelInputGatherer::allocateModelInputBuffers(const StreamG
     if (config_.has_engram) {
         model_input.engram_token_windows = torch::full({(int64_t)current_tokens_size, 4}, -1, pinned_i32);
     }
-    model_input.input_lengths    = torch::empty({(int64_t)total_batch_size}, pinned_i32);
-    model_input.sequence_lengths = torch::empty({(int64_t)total_decode_batch_size}, pinned_i32);
-    model_input.prefix_lengths   = torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
-    model_input.cache_store_publish_start_tokens =
-        torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
+    model_input.input_lengths                    = torch::empty({(int64_t)total_batch_size}, pinned_i32);
+    model_input.sequence_lengths                 = torch::empty({(int64_t)total_decode_batch_size}, pinned_i32);
+    model_input.prefix_lengths                   = torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
+    model_input.cache_store_publish_start_tokens = torch::empty({(int64_t)total_context_batch_size}, pinned_i32);
     if (config_.role_type == RoleType::PREFILL) {
         model_input.p2p_final_prefill = torch::empty({(int64_t)total_context_batch_size}, pinned_bool);
     }
@@ -588,7 +590,7 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
     // without snapshots (direct construction, e.g. unit tests) keeps main's
     // live-state contract: read each stream's published device state under
     // the same environment and batch-shape gates.
-    const bool has_normal_snapshot = stream_groups.hasNormalDeviceStates();
+    const bool has_normal_snapshot     = stream_groups.hasNormalDeviceStates();
     bool       use_normal_device_state = has_normal_snapshot;
     if (!has_normal_snapshot) {
         use_normal_device_state = deviceInputEnabled() && stream_groups.totalContextBatchSize() == 0
@@ -625,7 +627,7 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
         if (config_.has_engram && !use_mtp_cache_snapshot && !use_normal_device_state) {
             stream->waitPendingAsyncBookkeeping();
         }
-        const auto current_batch_size      =
+        const auto current_batch_size =
             use_mtp_cache_snapshot || use_normal_device_state ? 1 : stream->currentBatchSize();
         if (use_mtp_cache_snapshot) {
             RTP_LLM_CHECK_WITH_INFO(stream->maxBatchSize() == 1 && !stream->hasNumBeams(),
@@ -663,7 +665,7 @@ absl::Status NormalModelInputGatherer::processDecodeStreams(GptModelInputs&     
                 // fallback decode-only without position ids).
                 const StreamGroups::NormalDeviceInput* snapshot =
                     has_normal_snapshot ? &stream_groups.normalDeviceInput(stream) : nullptr;
-                const auto&             state = snapshot != nullptr ? snapshot->state : stream->getNormalAsyncDeviceState();
+                const auto& state = snapshot != nullptr ? snapshot->state : stream->getNormalAsyncDeviceState();
                 static std::atomic<int> debug_log_budget{200};
                 if (asyncDebugEnabled() && stream->hasPendingAsyncBookkeeping()
                     && debug_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {

@@ -28,6 +28,7 @@ from rtp_llm.ops import (
     DataType,
     KvCacheDataType,
     ProfilingDebugLoggingConfig,
+    RoleType,
     SpeculativeType,
     TaskType,
     VitSeparation,
@@ -455,6 +456,35 @@ class ModelFactory:
             raise ValueError("Repeated GLM5 layers require pipeline parallelism size 1")
         finalize_pp_partition(engine_config.parallelism_config, model_config.num_layers)
 
+        loop_model = bool(getattr(model_config, "_glm5_layer_source_ids", None))
+        runtime = engine_config.runtime_config
+        role = engine_config.pd_sep_config.role_type
+        scheduler_config = runtime.fifo_scheduler_config
+        loop_cp_size = 1
+        loop_warmup_budget = 0
+        if loop_model:
+            from rtp_llm.utils.glm5_layer_repeat import (
+                GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS,
+            )
+
+            parallelism = engine_config.parallelism_config
+            if parallelism.prefill_cp_config.is_enabled():
+                loop_cp_size = int(parallelism.tp_size)
+            block_size = int(model_config.attn_config.tokens_per_block)
+            loop_warmup_budget = max(GLM5_LOOP_DEFAULT_PREFILL_CHUNK_TOKENS, block_size)
+            if (
+                role in (RoleType.PREFILL, RoleType.PDFUSION)
+                and not runtime.use_batch_decode_scheduler
+                and scheduler_config.prefill_chunk_size <= 0
+            ):
+                scheduler_config.prefill_chunk_size = max(
+                    loop_warmup_budget, block_size * loop_cp_size
+                )
+                logging.info(
+                    "GLM5.4 bounds prefill queries to %s tokens per step",
+                    scheduler_config.prefill_chunk_size,
+                )
+
         # Finalize scheduler config based on ModelConfig (only once, for main model)
         finalize_scheduler_config(
             fifo_scheduler_config=engine_config.runtime_config.fifo_scheduler_config,
@@ -473,6 +503,63 @@ class ModelFactory:
             * int(model_config.max_seq_len),
             int(scheduler_config.max_batch_tokens_size),
         )
+
+        if loop_model:
+            model_config.glm5_loop_aux_prefill_max_tokens_per_rank = 0
+            model_config._glm5_loop_prefill_has_hard_token_budget = (
+                scheduler_config.prefill_chunk_size > 0
+            )
+            # Speculative streams reject widened beams and keep fixed verify
+            # and draft capture lanes. Only ordinary eager decode can fan out.
+            model_config._glm5_loop_allow_eager_decode_chunking = (
+                model_config._glm5_loop_prefill_has_hard_token_budget
+                and engine_config.sp_config.type == SpeculativeType.NONE
+            )
+        if loop_model and scheduler_config.prefill_chunk_size > 0:
+            # This is the scheduler's hard per-step budget. Context batch and
+            # legacy batch-token settings can be exceeded by singleton admission.
+            query_tokens = int(scheduler_config.prefill_chunk_size)
+            if loop_cp_size > 1:
+                # Each sequence is padded to 2 * CP tokens before sharding.
+                # Even a batch of one-token sequences needs at most 2 * B
+                # rows per rank when its total unpadded length is bounded by B.
+                query_tokens *= 2
+            model_config.moe_prefill_max_tokens_per_rank = query_tokens
+        elif loop_model:
+            # Startup probe windows are independent of the request scheduler.
+            # Keep the existing capacity when the batch scheduler serves whole
+            # prompts, and when Decode never runs a prefill probe.
+            warmup_tokens = 0
+            if (
+                role == RoleType.DECODE
+                and runtime.warm_up
+                and not model_config.is_multimodal()
+                and runtime.use_batch_decode_scheduler
+                and runtime.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type
+                != 0
+            ):
+                warmup_tokens = loop_warmup_budget
+            elif role == RoleType.DECODE or runtime.use_batch_decode_scheduler:
+                kv_cache = engine_config.kv_cache_config
+                # Prompt strings/files are tokenized after this config step.
+                # Speculative Decode registers the tokens without resident KV.
+                has_resident_prompt = (
+                    role != RoleType.DECODE
+                    or engine_config.sp_config.type == SpeculativeType.NONE
+                ) and (
+                    kv_cache.multi_task_prompt
+                    or kv_cache.multi_task_prompt_str
+                    or kv_cache.multi_task_prompt_tokens
+                )
+                if has_resident_prompt:
+                    warmup_tokens = min(loop_warmup_budget, model_config.max_seq_len)
+            if loop_cp_size > 1:
+                warmup_tokens *= 2
+            if role == RoleType.DECODE:
+                model_config.glm5_loop_aux_prefill_max_tokens_per_rank = warmup_tokens
+            model_config.moe_prefill_max_tokens_per_rank = max(
+                model_config.moe_prefill_max_tokens_per_rank, warmup_tokens
+            )
 
         # Set model_name to engine_config.runtime_config.model_name (for backward compatibility)
         engine_config.runtime_config.model_name = model_config.model_name
@@ -553,6 +640,21 @@ class ModelFactory:
             propose_model_config, engine_config.kv_cache_config
         )
         propose_model_cls._post_build_model_config(propose_model_config)
+        if (
+            sp_config.type == SpeculativeType.MTP
+            and sp_config.model_type == "glm_5_mtp"
+            and getattr(model_config, "_glm5_layer_source_ids", None)
+            and engine_config.runtime_config.fifo_scheduler_config.prefill_chunk_size
+            > 0
+        ):
+            # Draft prefill replaces a lookahead token in each target row.
+            # Both forwards therefore use the same scheduled query bound.
+            propose_model_config.moe_prefill_max_tokens_per_rank = (
+                model_config.moe_prefill_max_tokens_per_rank
+            )
+            propose_model_config._glm5_loop_prefill_has_hard_token_budget = getattr(
+                model_config, "_glm5_loop_prefill_has_hard_token_budget", False
+            )
 
         if sp_config.type == SpeculativeType.DSPARK:
             ModelFactory._setup_dspark_configs(
@@ -694,7 +796,10 @@ class ModelFactory:
         layer_ids = [int(layer_id) for layer_id in layer_ids]
         if not layer_ids or layer_ids != sorted(set(layer_ids)):
             raise ValueError("dflash target layer ids must be unique and ordered")
-        if any(layer_id < 0 or layer_id >= model_config.num_layers for layer_id in layer_ids):
+        if any(
+            layer_id < 0 or layer_id >= model_config.num_layers
+            for layer_id in layer_ids
+        ):
             raise ValueError(
                 f"dflash target layer ids {layer_ids} are invalid for target layers={model_config.num_layers}"
             )
@@ -704,10 +809,15 @@ class ModelFactory:
                 "dflash layer_types count must equal draft num_layers: "
                 f"{len(layer_types)} != {propose_model_config.num_layers}"
             )
-        if any(layer_type not in ("sliding_attention", "full_attention") for layer_type in layer_types):
+        if any(
+            layer_type not in ("sliding_attention", "full_attention")
+            for layer_type in layer_types
+        ):
             raise ValueError(f"unsupported dflash layer types: {layer_types}")
         if "sliding_attention" in layer_types and (window is None or int(window) <= 0):
-            raise ValueError("dflash sliding_attention requires a positive sliding_window")
+            raise ValueError(
+                "dflash sliding_attention requires a positive sliding_window"
+            )
         if native_block_size is None:
             raise ValueError(
                 "sp_type dflash requires checkpoint dflash_native_block_size "
@@ -736,7 +846,9 @@ class ModelFactory:
                 "dflash requires input_vocab_size to match the target shared embedding: "
                 f"{input_vocab} != {target_input_vocab}"
             )
-        config_dtype = str(getattr(propose_model_config, "config_dtype", None) or "").lower()
+        config_dtype = str(
+            getattr(propose_model_config, "config_dtype", None) or ""
+        ).lower()
         effective_dtype = getattr(propose_model_config, "data_type", None)
         # The effective dtype is resolved by init_precision_config from
         # --act_type or the checkpoint dtype, so a checkpoint json without an
@@ -752,7 +864,11 @@ class ModelFactory:
                 "DFlash V1 supports BF16 draft weights and activations only, got "
                 f"config_dtype={config_dtype!r}, data_type={effective_dtype!r}"
             )
-        if getattr(propose_model_config, "quantization", None) not in (None, "", "none"):
+        if getattr(propose_model_config, "quantization", None) not in (
+            None,
+            "",
+            "none",
+        ):
             raise ValueError("DFlash V1 does not support quantized draft weights")
         if getattr(propose_model_config, "quant_config", None) is not None:
             raise ValueError("DFlash V1 does not support a draft quant_config")
@@ -777,9 +893,7 @@ class ModelFactory:
                 "the target cannot back a BF16-only DFlash draft"
             )
         for geometry_field in ("kv_head_num", "size_per_head"):
-            draft_value = int(
-                getattr(propose_model_config.attn_config, geometry_field)
-            )
+            draft_value = int(getattr(propose_model_config.attn_config, geometry_field))
             target_value = int(getattr(model_config.attn_config, geometry_field))
             if draft_value != target_value:
                 raise ValueError(

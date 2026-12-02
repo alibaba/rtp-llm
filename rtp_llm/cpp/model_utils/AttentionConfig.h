@@ -45,6 +45,7 @@ struct AttentionConfigs {
     size_t nope_head_dim;
     size_t rope_head_dim;
     size_t v_head_dim;
+    bool   mla_fp8_power_of_two_scales = false;
 
     // softmax config
     float           softmax_extra_scale = 1.0f;

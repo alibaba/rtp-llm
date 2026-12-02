@@ -31,6 +31,40 @@ TEST(MlaHostCacheBudgetTest, PrefillCanStageEveryLogicalPageWhenNotCappedByAdmis
     EXPECT_EQ(plan.logical_blocks, 8);
 }
 
+TEST(MlaHostCacheBudgetTest, LoopPrefillReservesReadbackOnlyForHostPass1Layers) {
+    // Four default layers plus resident SWA. The ordinary staging ring has one slab.
+    LayeredMlaPrefillBudget input{120, 1000, 50, 10, 4, 100, 100, 1};
+    input.readback_end_layer    = 3;
+    const auto offloaded_source = planLayeredMlaPrefill(input);
+    EXPECT_EQ(offloaded_source.logical_blocks, 3);
+    EXPECT_EQ(offloaded_source.prefill_hbm_layers, 1);
+    EXPECT_EQ(offloaded_source.prefill_staging_layers, 1);
+
+    input.readback_end_layer   = 1;
+    const auto resident_source = planLayeredMlaPrefill(input);
+    EXPECT_EQ(resident_source.logical_blocks, 4);
+    EXPECT_EQ(resident_source.prefill_hbm_layers, 1);
+    EXPECT_EQ(resident_source.prefill_staging_layers, 1);
+}
+
+TEST(MlaHostCacheBudgetTest, BothHostPlacementsChargeBoundedResidentLoopSwa) {
+    LayeredMlaPrefillBudget prefill{400, 1000, 60, 10, 4, 100, 100, 2};
+    prefill.resident_loop_swa = {{2, 3}, 10};
+    ASSERT_EQ(planLayeredMlaPrefill(prefill).logical_blocks, 7u);
+    prefill.device_bytes = 530;  // 10 logical pages, plus exactly three resident Loop SWA pages.
+    EXPECT_EQ(planLayeredMlaPrefill(prefill).logical_blocks, 10u);
+
+    PinnedMlaDecodeBudget decode{1000, 300, 100, 10, 300, 3, 100, 100, 4};
+    decode.resident_loop_swa = {{2, 3}, 40};
+    const auto plan          = planPinnedMlaDecode(decode);
+    ASSERT_TRUE(plan.pinnedDecode());
+    EXPECT_EQ(plan.logical_blocks, 8u);
+    EXPECT_EQ(plan.decode_host_blocks, 3u);
+    EXPECT_EQ(plan.decodeDeviceBlocks(plan.logical_blocks), 5u);
+    decode.device_bytes = 649;
+    EXPECT_FALSE(planPinnedMlaDecode(decode).pinnedDecode());
+}
+
 TEST(MlaHostCacheBudgetTest, PrefillTiePrefersDeviceLayers) {
     LayeredMlaPrefillBudget input{120, 1000, 30, 10, 3, 4, 1, 2};
     const auto              plan = planLayeredMlaPrefill(input);

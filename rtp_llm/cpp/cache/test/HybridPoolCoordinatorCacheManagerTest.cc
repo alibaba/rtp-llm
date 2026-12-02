@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -20,6 +21,9 @@
 #include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
 #include "rtp_llm/cpp/cache/CoordinatorCacheManager.h"
+#include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
+#include "rtp_llm/cpp/cache/FullCacheManager.h"
+#include "rtp_llm/cpp/cache/SWACacheManager.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/metrics/CachePoolMetrics.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/storage_backend/StorageBackend.h"
@@ -48,19 +52,19 @@ using TestHybridPoolCoordinatorCacheManager = BlockTreeCacheTestAllocator<Coordi
 // Build a tiny multi-pool config with LINEAR(layers 0,1) and FULL(layers 2,3).
 // Topology assigns group IDs by tag; each group has its own per-group block budget,
 // so TestHybridPoolCoordinatorCacheManager creates two independent BlockPools.
-static CacheConfig makeTinyMultiPoolHybridConfig(uint32_t       linear_block_num = 6,
-                                                 uint32_t       full_block_num   = 8,
-                                                 CacheGroupType second_type      = CacheGroupType::FULL,
-                                                 const std::string& linear_tag   = "linear",
-                                                 const std::string& second_tag   = "") {
+static CacheConfig makeTinyMultiPoolHybridConfig(uint32_t           linear_block_num = 6,
+                                                 uint32_t           full_block_num   = 8,
+                                                 CacheGroupType     second_type      = CacheGroupType::FULL,
+                                                 const std::string& linear_tag       = "linear",
+                                                 const std::string& second_tag       = "") {
     CacheConfig config;
-    config.dtype              = rtp_llm::DataType::TYPE_FP16;
-    config.layer_num          = 4;
-    config.seq_size_per_block = 4;
+    config.dtype                   = rtp_llm::DataType::TYPE_FP16;
+    config.layer_num               = 4;
+    config.seq_size_per_block      = 4;
     config.reuse_cache_tail_blocks = 2;
 
-    const auto resolved_second_tag = second_tag.empty() ? (second_type == CacheGroupType::SWA ? "swa" : "full") :
-                                                         second_tag;
+    const auto resolved_second_tag =
+        second_tag.empty() ? (second_type == CacheGroupType::SWA ? "swa" : "full") : second_tag;
     auto linear_spec = makeResolvedLinearSpec(config.dtype,
                                               1,
                                               1,
@@ -71,8 +75,8 @@ static CacheConfig makeTinyMultiPoolHybridConfig(uint32_t       linear_block_num
                                               config.dtype,
                                               config.dtype,
                                               linear_tag);
-    auto full_spec = makeResolvedMhaSpec(
-        config.dtype, 1, 1, static_cast<uint32_t>(config.seq_size_per_block), resolved_second_tag);
+    auto full_spec =
+        makeResolvedMhaSpec(config.dtype, 1, 1, static_cast<uint32_t>(config.seq_size_per_block), resolved_second_tag);
 
     config.fromGroupedSpecs({linear_spec, full_spec},
                             {{0, 1}, {2, 3}},
@@ -81,10 +85,8 @@ static CacheConfig makeTinyMultiPoolHybridConfig(uint32_t       linear_block_num
 
     const auto linear_stride = linear_spec->block_size_bytes();
     const auto full_stride   = full_spec->block_size_bytes();
-    config.setGroupBlockLayout({linear_tag, resolved_second_tag},
-                               {linear_block_num, full_block_num},
-                               {linear_stride, full_stride},
-                               {0, 0});
+    config.setGroupBlockLayout(
+        {linear_tag, resolved_second_tag}, {linear_block_num, full_block_num}, {linear_stride, full_stride}, {0, 0});
     return config;
 }
 
@@ -92,15 +94,17 @@ static CacheConfig makeTinySwaMultiPoolHybridConfig(uint32_t linear_block_num = 
     return makeTinyMultiPoolHybridConfig(linear_block_num, swa_block_num, CacheGroupType::SWA);
 }
 
-static CacheConfig makeTinyFullSwaMultiPoolHybridConfig(uint32_t full_block_num = 12, uint32_t swa_block_num = 12) {
+static CacheConfig makeTinyFullSwaMultiPoolHybridConfig(uint32_t           full_block_num = 12,
+                                                        uint32_t           swa_block_num  = 12,
+                                                        const std::string& swa_tag        = "swa") {
     CacheConfig config;
-    config.dtype              = DataType::TYPE_FP16;
-    config.layer_num          = 4;
-    config.seq_size_per_block = 4;
+    config.dtype                   = DataType::TYPE_FP16;
+    config.layer_num               = 4;
+    config.seq_size_per_block      = 4;
     config.reuse_cache_tail_blocks = 2;
 
     auto full_spec                 = makeResolvedMhaSpec(config.dtype, 1, 1, 4, "full");
-    auto swa_spec                  = makeResolvedMhaSpec(config.dtype, 1, 1, 4, "swa");
+    auto swa_spec                  = makeResolvedMhaSpec(config.dtype, 1, 1, 4, swa_tag);
     auto full_policy               = defaultCacheGroupPolicy(CacheGroupType::FULL);
     auto swa_policy                = defaultCacheGroupPolicy(CacheGroupType::SWA);
     swa_policy.enable_prefix_reuse = true;
@@ -108,12 +112,12 @@ static CacheConfig makeTinyFullSwaMultiPoolHybridConfig(uint32_t full_block_num 
     config.fromGroupedSpecs({full_spec, swa_spec},
                             {{0, 1}, {2, 3}},
                             {CacheGroupType::FULL, CacheGroupType::SWA},
-                            {"full", "swa"},
+                            {"full", swa_tag},
                             {full_policy, swa_policy});
 
     const size_t full_stride = full_spec->block_size_bytes();
     const size_t swa_stride  = swa_spec->block_size_bytes();
-    config.setGroupBlockLayout({"full", "swa"}, {full_block_num, swa_block_num}, {full_stride, swa_stride}, {0, 0});
+    config.setGroupBlockLayout({"full", swa_tag}, {full_block_num, swa_block_num}, {full_stride, swa_stride}, {0, 0});
     return config;
 }
 
@@ -326,7 +330,7 @@ static CacheConfig makeDSV4HybridPoolConfig(uint32_t block_num = 200, int cp_siz
     pc.role_type                          = RoleType::PREFILL;
     pc.tp_size                            = cp_size;
     pc.prefill_cp_config.kv_cache_sharded = cp_size > 1;
-    auto              config = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
+    auto config                           = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
     config.finalizeBlockNums(block_num, RuntimeConfig{});
     return config;
 }
@@ -662,9 +666,9 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RecomputePreservesCompactCpReadyPr
             const auto  desc = makeDsv4Desc(tag, "state", 4, DataType::TYPE_FP32);
             const auto  spec = SpecBuilder::build(desc, context);
             CacheConfig config;
-            config.dtype     = context.dtype;
-            config.layer_num = 1;
-            config.seq_size_per_block               = context.seq_size_per_block;
+            config.dtype              = context.dtype;
+            config.layer_num          = 1;
+            config.seq_size_per_block = context.seq_size_per_block;
             config.fromGroupedSpecs({spec}, {{0}}, {CacheGroupType::SWA}, {tag}, {SpecBuilder::groupPolicy(desc)});
             config.setGroupBlockLayout({tag}, {8}, {spec->block_size_bytes()}, {0});
             ASSERT_EQ(config.group(tag).seqSizePerBlock(), device_ready_reuse_length);
@@ -711,17 +715,17 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, RecomputePreservesCompactCpReadyPr
 TEST_F(HybridPoolCoordinatorCacheManagerTest, LinearReplayReservesOnlyTheCurrentStateBlock) {
     // MTP Verify reconstructs the accepted LINEAR state in its replay log;
     // proposal slots are needed by FULL attention, not by the LINEAR pool.
-    auto config = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/4, /*full_block_num=*/8);
+    auto config                    = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/4, /*full_block_num=*/8);
     config.linear_replay.group_ids = {static_cast<int>(config.topology().groupIdForTag("linear"))};
-    auto allocator = makeAllocator(config, RoleType::DECODE);
+    auto allocator                 = makeAllocator(config, RoleType::DECODE);
     ASSERT_TRUE(allocator->init());
 
     auto resource = makeBatchResource(1, config);
-    auto tokens = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/3, /*seq_size_per_block=*/4);
+    auto tokens   = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/3, /*seq_size_per_block=*/4);
     tokens->setReserveStep(4);
     MallocInfo info{resource, tokens};
     info.enable_cache_lookup = false;
-    info.reuse_cache = false;
+    info.reuse_cache         = false;
 
     // The three proposed tokens stay in the existing 4-token FULL page until
     // they cross its boundary; only one additional FULL page is needed here.
@@ -735,16 +739,16 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, LinearReplayReservesOnlyTheCurrent
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, OrdinaryLinearGroupReservesProposalSlotsOnDecode) {
-    auto config = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/6, /*full_block_num=*/8);
+    auto config    = makeTinyMultiPoolHybridConfig(/*linear_block_num=*/6, /*full_block_num=*/8);
     auto allocator = makeAllocator(config, RoleType::DECODE);
     ASSERT_TRUE(allocator->init());
 
     auto resource = makeBatchResource(1, config);
-    auto tokens = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/3, /*seq_size_per_block=*/4);
+    auto tokens   = makeCompleteTokenIds(/*batch_size=*/1, /*seq_length=*/3, /*seq_size_per_block=*/4);
     tokens->setReserveStep(4);
     MallocInfo info{resource, tokens};
     info.enable_cache_lookup = false;
-    info.reuse_cache = false;
+    info.reuse_cache         = false;
 
     // Initial Prefill allocates the prompt state. Incremental Decode adds
     // the three LINEAR proposal slots.
@@ -757,6 +761,211 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, OrdinaryLinearGroupReservesProposa
     EXPECT_EQ(validBlockCount(resource->blocks(0, "linear")), 4u);
     EXPECT_EQ(resource->blocksNum(0, "full"), 2u);
     allocator->free(FreeInfo{resource, tokens});
+}
+
+class CacheMetadataAllocator: public CoordinatorCacheManager {
+public:
+    using CoordinatorCacheManager::CoordinatorCacheManager;
+
+protected:
+    bool doInit() override {
+        // Exercise real allocation, reuse and refcount logic without allocating CUDA KV tensors.
+        for (const auto& group : config_.groups()) {
+            const int group_id    = static_cast<int>(group_block_pools_.size());
+            auto      pool_config = std::make_shared<DeviceBlockPoolConfig>(
+                DeviceBlockPoolConfigHelper::createConfigForGroup(config_, group));
+            pool_config->allocate_storage = false;
+            auto pool                     = std::make_shared<DeviceBlockPool>(pool_config);
+            if (!pool->init()) {
+                return false;
+            }
+            group_block_pools_.push_back(pool);
+            if (group.policy.group_type == CacheGroupType::SWA) {
+                swa_group_ids_.push_back(group_id);
+                kv_cache_groups_.push_back(
+                    std::make_shared<SWACacheManager>(group, pool, group_id, config_.reuse_cache_tail_blocks));
+            } else {
+                full_group_ids_.push_back(group_id);
+                kv_cache_groups_.push_back(std::make_shared<FullCacheManager>(group, pool, group_id));
+            }
+        }
+        return true;
+    }
+};
+
+TEST(LoopSwaCacheMetadataTest, ChunkedReuseBoundsWritesPreservesPrefixAndPublishesTail) {
+    const std::string tag       = "loop_swa_kv";
+    const auto        config    = makeTinyFullSwaMultiPoolHybridConfig(40, 32, tag);
+    const auto&       group     = config.group(tag);
+    auto              allocator = std::make_shared<BlockTreeCacheTestAllocator<CacheMetadataAllocator>>(
+        config, AllocationType::HOST, nullptr, 0, RoleType::PREFILL);
+    ASSERT_TRUE(allocator->init());
+    EXPECT_EQ(group.chunkCacheBlockCount(32, 8, true), 4u);
+    EXPECT_EQ(group.chunkCacheBlockCount(32, 8, true, 0, 2), 4u);
+    EXPECT_EQ(group.chunkCacheBlockCount(32, 8, true, 0, 6), 6u);
+
+    // Simulate the kernel's accesses by physical page and row. Detect an
+    // overwritten window row even when every page ID is present.
+    std::map<std::pair<BlockIdxType, int>, int> cached_rows;
+    auto run_chunks = [&](const BatchKVCacheResourcePtr& resource, int prompt, int prefix, int chunk, int reserve = 0) {
+        constexpr int page         = 4;
+        constexpr int window       = 8;
+        const size_t  prompt_pages = (prompt + page - 1) / page;
+        const size_t  immutable    = prefix / page;
+        const size_t  banks = group.chunkCacheBlockCount(prompt, chunk, true, reserve, config.reuse_cache_tail_blocks);
+        const auto&   ids   = resource->cacheResource(0).blockIds(tag);
+        BlockIndicesType execution(ids.blocksNum());
+        if (prompt_pages - immutable > banks) {
+            ids.copyCyclicKernelBlocks(prompt_pages - 1, banks, execution.data(), immutable);
+        } else {
+            execution = ids.kernelBlocks();
+        }
+        for (size_t pos = 0; pos < immutable; ++pos) {
+            EXPECT_EQ(execution[pos], ids.blocks()[pos]);
+        }
+        for (int begin = prefix; begin < prompt; begin += chunk) {
+            for (int token = std::max(0, begin - window + 1); token < begin; ++token) {
+                const auto cached = cached_rows.find({execution[token / page], token % page});
+                ASSERT_NE(cached, cached_rows.end());
+                EXPECT_EQ(cached->second, token);
+            }
+            for (int token = begin; token < std::min(prompt, begin + chunk); ++token) {
+                ASSERT_FALSE(isNullBlockIdx(execution[token / page]));
+                cached_rows[{execution[token / page], token % page}] = token;
+            }
+        }
+
+        const auto transfers = buildCacheStorePlan(group.policy, prompt_pages, 0, true, 0, 1);
+        ASSERT_EQ(transfers.size(), group.policy.active_tail_blocks);
+        for (const auto& transfer : transfers) {
+            ASSERT_EQ(transfer.offset_index, transfer.key_index);
+            const auto block = ids.blocks()[transfer.offset_index];
+            ASSERT_FALSE(isNullBlockIdx(block));
+            for (int row = 0; row < page && transfer.key_index * page + row < prompt; ++row) {
+                const auto cached = cached_rows.find({block, row});
+                ASSERT_NE(cached, cached_rows.end());
+                EXPECT_EQ(cached->second, transfer.key_index * page + row);
+            }
+        }
+    };
+
+    auto cold = makeBatchResource(1, config);
+    cold->setBatchCacheKeys(0, CacheKeysType{1, 2, 3, 4, 5, 6, 7, 8});
+    auto       cold_tokens = makeCompleteTokenIds(1, 32, 4);
+    MallocInfo cold_info{cold, cold_tokens};
+    cold_info.enable_cache_lookup = false;
+    cold_info.max_chunk_tokens    = 8;
+    ASSERT_EQ(allocator->getNeedBlocks(cold_info), 12);
+    ASSERT_TRUE(allocator->malloc(cold_info).success);
+    const auto cold_blocks = cold->blocks(0, tag);
+    ASSERT_EQ(validBlockCount(cold_blocks), 4u);
+    run_chunks(cold, 32, 0, 8);
+    ASSERT_FALSE(HasFatalFailure());
+
+    const auto& swa_pool               = allocator->groupBlockPools().at(config.topology().groupIdForTag(tag));
+    size_t      resident_prefix_length = 0;
+    allocator->insertIntoCache(InsertInfo{cold, cold_tokens, /*is_resident=*/false}, resident_prefix_length);
+    for (size_t pos = 4; pos < cold_blocks.size(); ++pos) {
+        EXPECT_EQ(swa_pool->refCount(cold_blocks[pos]), pos >= 6 ? 2u : 1u);
+    }
+    allocator->free({cold, cold_tokens});
+
+    auto                warm = makeBatchResource(1, config);
+    const CacheKeysType warm_keys{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    warm->setBatchCacheKeys(0, warm_keys);
+    auto       warm_tokens = makeCompleteTokenIds(1, 64, 4);
+    MallocInfo warm_info{warm, warm_tokens};
+    warm_info.max_chunk_tokens = 8;
+    const auto warm_result     = allocator->malloc(warm_info);
+    ASSERT_TRUE(warm_result.success);
+    ASSERT_EQ(warm_result.reuse_len, 32);
+    const auto& warm_blocks = warm->blocks(0, tag);
+    ASSERT_EQ(warm_blocks.size(), 16u);
+    ASSERT_EQ(validBlockCount(warm_blocks), 6u);
+    EXPECT_EQ(warm_blocks[6], cold_blocks[6]);
+    EXPECT_EQ(warm_blocks[7], cold_blocks[7]);
+    run_chunks(warm, 64, 32, 8);
+    ASSERT_FALSE(HasFatalFailure());
+    for (int token = 24; token < 32; ++token) {
+        EXPECT_EQ(cached_rows.at({cold_blocks[token / 4], token % 4}), token);
+    }
+    allocator->free({warm, warm_tokens});
+
+    auto fallback = makeBatchResource(1, config);
+    fallback->setBatchCacheKeys(0, CacheKeysType{1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+    auto fallback_tokens = makeCompleteTokenIds(1, 40, 4);
+    fallback_tokens->setReserveStep(1);  // Would cross a page in a Decode allocation.
+    MallocInfo fallback_info{fallback, fallback_tokens};
+    fallback_info.max_chunk_tokens = 16;
+    const auto fallback_result     = allocator->malloc(fallback_info);
+    ASSERT_TRUE(fallback_result.success);
+    ASSERT_EQ(fallback_result.reuse_len, 32);
+    ASSERT_EQ(fallback->blocksNum(0, tag), 10u);
+    ASSERT_EQ(validBlockCount(fallback->blocks(0, tag)), 4u);
+
+    // A lower-tier load can complete a shorter prefix. The ready tail is
+    // still immutable, while some of the now-needed ring was originally absent.
+    auto ready = swa_pool->malloc(2);
+    ASSERT_TRUE(ready.has_value());
+    swa_pool->incRef(*ready);
+    fallback->mutableBlockIds(0, tag).setAt(0, (*ready)[0]);
+    fallback->mutableBlockIds(0, tag).setAt(1, (*ready)[1]);
+    for (int token = 0; token < 8; ++token) {
+        cached_rows[{(*ready)[token / 4], token % 4}] = token;
+    }
+    const auto banks = group.chunkCacheBlockCount(40, 16, true, 1, config.reuse_cache_tail_blocks);
+    ASSERT_EQ(banks, 7u);
+    ASSERT_TRUE(allocator->detachSharedBlocksForRecompute(fallback, 8, banks));
+    const auto& recovered = fallback->blocks(0, tag);
+    EXPECT_EQ(recovered[0], (*ready)[0]);
+    EXPECT_EQ(recovered[1], (*ready)[1]);
+    EXPECT_TRUE(isNullBlockIdx(recovered[2]));
+    EXPECT_FALSE(isNullBlockIdx(recovered[3]));
+    ASSERT_EQ(validBlockCount(recovered), 9u);
+    EXPECT_NE(recovered[6], cold_blocks[6]);
+    EXPECT_NE(recovered[7], cold_blocks[7]);
+    run_chunks(fallback, 40, 8, 16, 1);
+    ASSERT_FALSE(HasFatalFailure());
+    allocator->free({fallback, fallback_tokens});
+}
+
+TEST(LoopSwaCacheMetadataTest, DefaultLoopRetentionUsesActiveWindow) {
+    const std::string tag          = "loop_swa_kv";
+    auto              config       = makeTinyFullSwaMultiPoolHybridConfig(24, 24, tag);
+    config.reuse_cache_tail_blocks = std::numeric_limits<int>::max();
+    const auto& group              = config.group(tag);
+    EXPECT_EQ(group.reuseTailBlockLimit(config.reuse_cache_tail_blocks), 2);
+    EXPECT_EQ(group.chunkCacheBlockCount(32, 8, true), 4u);
+    const auto ordinary_config = makeTinyFullSwaMultiPoolHybridConfig();
+    EXPECT_EQ(ordinary_config.group("swa").reuseTailBlockLimit(config.reuse_cache_tail_blocks),
+              std::numeric_limits<int>::max());
+    EXPECT_EQ(ordinary_config.group("swa").chunkCacheBlockCount(32, 8, true), 0u);
+    auto allocator = std::make_shared<BlockTreeCacheTestAllocator<CacheMetadataAllocator>>(
+        config, AllocationType::HOST, nullptr, 0, RoleType::PREFILL);
+    ASSERT_TRUE(allocator->init());
+
+    auto resource = makeBatchResource(1, config);
+    resource->setBatchCacheKeys(0, CacheKeysType{1, 2, 3, 4, 5, 6, 7, 8});
+    auto       tokens = makeCompleteTokenIds(1, 32, 4);
+    MallocInfo info{resource, tokens};
+    info.enable_cache_lookup = false;
+    ASSERT_TRUE(allocator->malloc(info).success);
+    EXPECT_EQ(resource->blocksNum(0, tag), 8u);
+    EXPECT_EQ(validBlockCount(resource->blocks(0, tag)), 2u);
+    allocator->free({resource, tokens});
+
+    resource->setBatchCacheKeys(0, CacheKeysType{1, 2, 3, 4, 5, 6, 7, 8});
+    info.max_chunk_tokens = 8;
+    ASSERT_TRUE(allocator->malloc(info).success);
+    const auto blocks = resource->blocks(0, tag);
+    ASSERT_EQ(validBlockCount(blocks), 4u);
+    const auto& pool                   = allocator->groupBlockPools().at(config.topology().groupIdForTag(tag));
+    size_t      resident_prefix_length = 0;
+    allocator->insertIntoCache(InsertInfo{resource, tokens, /*is_resident=*/false}, resident_prefix_length);
+    for (size_t pos = 4; pos < blocks.size(); ++pos) {
+        EXPECT_EQ(pool->refCount(blocks[pos]), pos >= 6 ? 2u : 1u);
+    }
+    allocator->free({resource, tokens});
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, ResidentInsertProtectsAllReusableGroups) {
@@ -1020,7 +1229,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, AvailableCapacityAggregatesCanonic
     const size_t total_available             = allocator->availableBlocksNum();
     const size_t tokens_before               = allocator->availableTokensNum();
     const auto   capacity_before             = allocator->tokenCapacity(config.seq_size_per_block);
-    auto expected_available_capacity = [&]() {
+    auto         expected_available_capacity = [&]() {
         return full_pool->availableBlocksNum() * config.group("full").seqSizePerBlock();
     };
 
@@ -1044,7 +1253,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, AvailableCapacityAggregatesCanonic
 
     full_pool->decTreeRef(*block, BlockTreeRefType::CACHE);
 
-    const auto                       linear_pool  = poolForTag(*allocator, "linear");
+    const auto                        linear_pool  = poolForTag(*allocator, "linear");
     const std::optional<BlockIdxType> linear_block = linear_pool->malloc();
     ASSERT_TRUE(linear_block.has_value());
     EXPECT_EQ(allocator->tokenCapacity(config.seq_size_per_block).available_tokens, capacity_before.available_tokens);
@@ -1464,20 +1673,20 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, AllPrefixReuseDisabledPoolMetricsF
 static CachePoolMetrics makeMergeAllocatorInput(
     const std::string& pool_name, size_t seed, size_t total_blocks, size_t free_blocks, size_t available_blocks) {
     CachePoolMetrics metrics_data;
-    metrics_data.pool_index                 = seed;
-    metrics_data.pool_name                  = pool_name;
-    metrics_data.block_size_bytes           = 1000 + seed;
-    metrics_data.total_blocks               = total_blocks;
-    metrics_data.free_blocks                = free_blocks;
-    metrics_data.used_blocks                = total_blocks - free_blocks;
-    metrics_data.active_blocks              = 7 + seed;
-    metrics_data.available_blocks           = available_blocks;
-    metrics_data.reserve_blocks             = 5 + seed;
-    metrics_data.request_ref_blocks         = 11 + seed;
-    metrics_data.block_cache_ref_blocks     = 13 + seed;
-    metrics_data.load_ref_blocks            = 14 + seed;
-    metrics_data.eviction_ref_blocks = 15 + seed;
-    metrics_data.frozen_ref_blocks          = 17 + seed;
+    metrics_data.pool_index             = seed;
+    metrics_data.pool_name              = pool_name;
+    metrics_data.block_size_bytes       = 1000 + seed;
+    metrics_data.total_blocks           = total_blocks;
+    metrics_data.free_blocks            = free_blocks;
+    metrics_data.used_blocks            = total_blocks - free_blocks;
+    metrics_data.active_blocks          = 7 + seed;
+    metrics_data.available_blocks       = available_blocks;
+    metrics_data.reserve_blocks         = 5 + seed;
+    metrics_data.request_ref_blocks     = 11 + seed;
+    metrics_data.block_cache_ref_blocks = 13 + seed;
+    metrics_data.load_ref_blocks        = 14 + seed;
+    metrics_data.eviction_ref_blocks    = 15 + seed;
+    metrics_data.frozen_ref_blocks      = 17 + seed;
     metrics_data.used_ratio = static_cast<float>(100.0 * (metrics_data.total_blocks - metrics_data.available_blocks)
                                                  / static_cast<double>(metrics_data.total_blocks));
     return metrics_data;
@@ -1490,19 +1699,19 @@ static CachePoolMetrics makeMergeTreeInput(Tier               tier,
                                            size_t             free_blocks,
                                            size_t             available_blocks) {
     CachePoolMetrics metrics_data;
-    metrics_data.tier                       = tier;
-    metrics_data.pool_name                  = pool_name;
-    metrics_data.block_size_bytes           = 2000 + seed;
-    metrics_data.total_blocks               = total_blocks;
-    metrics_data.free_blocks                = free_blocks;
-    metrics_data.used_blocks                = total_blocks - free_blocks;
-    metrics_data.available_blocks           = available_blocks;
-    metrics_data.active_blocks              = total_blocks - available_blocks;
-    metrics_data.request_ref_blocks         = 31 + seed;
-    metrics_data.block_cache_ref_blocks     = 33 + seed;
-    metrics_data.load_ref_blocks            = 34 + seed;
-    metrics_data.eviction_ref_blocks = 35 + seed;
-    metrics_data.frozen_ref_blocks          = 37 + seed;
+    metrics_data.tier                   = tier;
+    metrics_data.pool_name              = pool_name;
+    metrics_data.block_size_bytes       = 2000 + seed;
+    metrics_data.total_blocks           = total_blocks;
+    metrics_data.free_blocks            = free_blocks;
+    metrics_data.used_blocks            = total_blocks - free_blocks;
+    metrics_data.available_blocks       = available_blocks;
+    metrics_data.active_blocks          = total_blocks - available_blocks;
+    metrics_data.request_ref_blocks     = 31 + seed;
+    metrics_data.block_cache_ref_blocks = 33 + seed;
+    metrics_data.load_ref_blocks        = 34 + seed;
+    metrics_data.eviction_ref_blocks    = 35 + seed;
+    metrics_data.frozen_ref_blocks      = 37 + seed;
     if (tier == Tier::DISK) {
         metrics_data.read_bytes                    = (int64_t{1} << 40) + seed;
         metrics_data.write_bytes                   = (int64_t{1} << 41) + seed;
@@ -1570,10 +1779,10 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, MergeCachePoolMetricsPreservesRepo
         float  used_ratio;
     };
     struct MergeCase {
-        std::string                               name;
-        std::vector<CachePoolMetrics>             allocator_metrics_list;
-        std::vector<CachePoolMetrics>             tree_metrics_list;
-        std::vector<ExpectedRow>                  expected_rows;
+        std::string                   name;
+        std::vector<CachePoolMetrics> allocator_metrics_list;
+        std::vector<CachePoolMetrics> tree_metrics_list;
+        std::vector<ExpectedRow>      expected_rows;
     };
 
     const std::vector<MergeCase> cases = {
@@ -2194,7 +2403,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, IncrMallocRollbackRestoresLinearBa
     // the sparse LINEAR row before the exhausted FULL pool forces rollback.
     const std::string linear_tag = "a_linear";
     const std::string full_tag   = "z_full";
-    auto config    = makeTinyMultiPoolHybridConfig(
+    auto              config     = makeTinyMultiPoolHybridConfig(
         /*linear_block_num=*/4, /*full_block_num=*/3, CacheGroupType::FULL, linear_tag, full_tag);
     ASSERT_LT(config.topology().groupIdForTag(linear_tag), config.topology().groupIdForTag(full_tag));
     auto allocator = makeAllocator(config);
@@ -2319,9 +2528,9 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4FixedTagPoolsUsePinnedHostBack
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4HCAStateReuseEnabledAllocatesTailOnly) {
-    auto config        = makeDSV4HybridPoolConfig(/*block_num=*/200);
+    auto config                    = makeDSV4HybridPoolConfig(/*block_num=*/200);
     config.reuse_cache_tail_blocks = 4;
-    auto allocator     = makeAllocator(config);
+    auto allocator                 = makeAllocator(config);
     ASSERT_TRUE(allocator->init());
 
     ASSERT_NE(poolForTag(*allocator, "hca_state"), nullptr);
@@ -2494,7 +2703,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4StateSwaPoolsWithoutExplicitBl
     mc.hybrid_attention_config.enable_hybrid_attention = true;
     ParallelismConfig pc;
     setDsv4ExplicitPoolBlocks(mc, "hca_state", 0);
-    auto config        = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
+    auto config                    = CacheConfigCreator::createWarmupConfig(mc, pc, 0);
     config.reuse_cache_tail_blocks = 4;
 
     RuntimeConfig rt;
@@ -2508,7 +2717,7 @@ TEST_F(HybridPoolCoordinatorCacheManagerTest, DSV4StateSwaPoolsWithoutExplicitBl
 }
 
 TEST_F(HybridPoolCoordinatorCacheManagerTest, FinalizeNonExplicitSwaBlocksFollowsBaseline) {
-    auto config        = makeTinySwaMultiPoolHybridConfig();
+    auto config                    = makeTinySwaMultiPoolHybridConfig();
     config.reuse_cache_tail_blocks = 4;
     RuntimeConfig rt;
 

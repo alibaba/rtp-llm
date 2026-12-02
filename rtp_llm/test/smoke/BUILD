@@ -33,31 +33,78 @@ _GLM54_MOCK_PDV_LLM_ARGS = (
     "--use_all_gather 0 --use_deepep_moe 0 --use_deepep_low_latency 0 " +
     "--cache_store_rdma_mode 0 --load_cache_timeout_ms 120000"
 )
+_GLM54_MOCK_PDV_FRONTEND_ARGS = "--act_type BF16 --role_type FRONTEND --max_seq_len 4096 --use_local 1 --warm_up 0"
+_GLM54_MOCK_PDV_VIT_ARGS = (
+    "--act_type BF16 --tp_size 1 --world_size 1 --use_local 1 " +
+    "--use_local_preprocess 0 --mm_preprocess_max_workers 2 --warm_up 0"
+)
+_GLM54_MOCK_PDV_ENVS = {
+    "frontend": [],
+    "prefill": ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
+    "decode": [
+        "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
+        "LOG_LEVEL=DEBUG",
+    ],
+    "vit": [],
+}
+_GLM54_MOCK_PDV_IMAGES = ["data/model/llava/1.jpg", "data/model/llava/2.jpg"]
+_GLM54_MOCK_PDV_CHUNK_TOKENS = "256"
 
 smoke_test(
     name = "glm54_mock_pdv_cu13",
     task_info = "data/model/glm5/glm54_mock_pdv_cu13.json",
     smoke_args = {
-        "frontend": "--act_type BF16 --role_type FRONTEND --max_seq_len 4096 --use_local 1 --warm_up 0",
+        "frontend": _GLM54_MOCK_PDV_FRONTEND_ARGS,
         "prefill": _GLM54_MOCK_PDV_LLM_ARGS + " --role_type PREFILL",
         "decode": _GLM54_MOCK_PDV_LLM_ARGS + " --role_type DECODE",
-        "vit": (
-            "--act_type BF16 --tp_size 1 --world_size 1 --use_local 1 " +
-            "--use_local_preprocess 0 --mm_preprocess_max_workers 2 --warm_up 0"
-        ),
+        "vit": _GLM54_MOCK_PDV_VIT_ARGS,
     },
-    envs = {
-        "frontend": [],
-        "prefill": ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"],
-        "decode": [
-            "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
-            "LOG_LEVEL=DEBUG",
-        ],
-        "vit": [],
+    envs = _GLM54_MOCK_PDV_ENVS,
+    env_inherit = ["GLM54_MOCK_CHECKPOINT"],
+    data = _GLM54_MOCK_PDV_IMAGES,
+    gpu_type = ["SM103_CU13"],
+)
+
+# A sequential cold/warm pass with Prefill prefix reuse and 256-token chunks.
+smoke_test(
+    name = "glm54_mock_pdv_chunked_reuse_cu13",
+    task_info = "data/model/glm5/glm54_mock_pdv_chunked_reuse_cu13.json",
+    smoke_args = {
+        "frontend": _GLM54_MOCK_PDV_FRONTEND_ARGS,
+        "prefill": _GLM54_MOCK_PDV_LLM_ARGS.replace("--reuse_cache 0", "--reuse_cache 1") + (
+            " --role_type PREFILL --enable_device_cache 1 --enable_memory_cache 0" +
+            " --enable_disk_cache 0 --enable_remote_cache 0 --prefill_chunk_size " +
+            _GLM54_MOCK_PDV_CHUNK_TOKENS + " --enable_detail_log 1"
+        ),
+        "decode": _GLM54_MOCK_PDV_LLM_ARGS + " --role_type DECODE",
+        "vit": _GLM54_MOCK_PDV_VIT_ARGS,
+    },
+    envs = _GLM54_MOCK_PDV_ENVS,
+    test_envs = {
+        "ENABLE_PREFILL_REQUEST_LOG": "1",
+        "PYTHONNOUSERSITE": "1",
+        "SAVE_HIDDEN_STATES": "False",
+        "SAVE_LOGITS": "False",
+        "SAVE_RESPONSE": "False",
+        "SMOKE_START_FLEXLB_MASTER": "0",
+        "SMOKE_VERIFY_PREFILL_CHUNK_SIZE": _GLM54_MOCK_PDV_CHUNK_TOKENS,
+        "RTP_TEST_WATCHDOG_SECONDS": "5400",
+        "STABILITY_REPEAT": "0",
+        "VISIT_RETRY_TIME": "1",
     },
     env_inherit = ["GLM54_MOCK_CHECKPOINT"],
-    data = ["data/model/llava/1.jpg", "data/model/llava/2.jpg"],
+    data = _GLM54_MOCK_PDV_IMAGES,
     gpu_type = ["SM103_CU13"],
+)
+
+py_test(
+    name = "prefill_chunk_verifier_test",
+    srcs = [
+        "prefill_chunk_verifier.py",
+        "test/prefill_chunk_verifier_test.py",
+    ],
+    main = "test/prefill_chunk_verifier_test.py",
+    imports = [".."],
 )
 
 # Framework source files for cross-package smoke tests.
@@ -334,11 +381,18 @@ custom_smoke_test(
     tags = ["dsv41_cuda13", "model_contract", "dspark_contract"],
     data = ["//rtp_llm:sdk", "deepseek_v41_contract_test.py"],
 )
+py_test(
+    name = "glm54_mock_gates_test",
+    srcs = ["glm54_mock_gates_test.py", "data/model/glm5/glm54_mock_gates.py"],
+    imports = [".."],
+    legacy_create_init = 0,
+)
+
 # Both roles share one eight-GPU SM103 host, matching the GLM5.3 CP8/DP8 smoke.
 py_test(
     name = "glm54_loop_vit_pd_sm103",
     main = "glm54_loop_vit_pd_sm103.py",
-    srcs = glob(["*.py"], exclude = ["*_test.py"]),
+    srcs = glob(["*.py"], exclude = ["*_test.py"]) + ["data/model/glm5/glm54_mock_gates.py"],
     imports = [".."],
     data = [
         "glm54_fake_vit_spec.json",

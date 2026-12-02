@@ -6,6 +6,7 @@ import struct
 from pathlib import Path
 
 import numpy as np
+from smoke.data.model.glm5.glm54_mock_gates import GATE_SHARD, make_mock_gate_shard
 
 
 def write_fake_vit(path, spec):
@@ -78,6 +79,9 @@ def build_checkpoint(donor, destination):
         k.startswith("model.visual.") for k in weights
     ):
         raise ValueError("Expected MTP weights and a text-only donor")
+    gate_keys, gate_shard, gate_size = make_mock_gate_shard(config["hidden_size"])
+    if GATE_SHARD in weights.values() or any(name in weights for name in gate_keys):
+        raise ValueError("The text donor already contains GLM5 loop gate weights")
     destination.mkdir()
     for name in {
         *weights.values(),
@@ -90,8 +94,10 @@ def build_checkpoint(donor, destination):
         (destination / name).symlink_to((donor / name).resolve(strict=True))
     vision_file = "synthetic-vision.safetensors"
     shapes, payload_size = write_fake_vit(destination / vision_file, spec)
+    (destination / GATE_SHARD).write_bytes(gate_shard)
     weights.update(dict.fromkeys(shapes, vision_file))
-    index["metadata"]["total_size"] += payload_size
+    weights.update(dict.fromkeys(gate_keys, GATE_SHARD))
+    index["metadata"]["total_size"] += payload_size + gate_size
     for name, value in (
         (index_file, index),
         ("config.json", config),
@@ -99,6 +105,7 @@ def build_checkpoint(donor, destination):
     ):
         (destination / name).write_text(json.dumps(value))
     print(
-        f"GLM5.3 donor {donor}, 78 source / 106 logical / one MTP layer, {len(shapes)} synthetic ViT tensors",
+        f"GLM5.3 donor {donor}, 78 source / 106 logical / one MTP layer, "
+        f"{len(shapes)} synthetic ViT tensors and two synthetic Damp Gates",
         flush=True,
     )

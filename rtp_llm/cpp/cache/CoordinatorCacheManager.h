@@ -26,6 +26,7 @@
 namespace rtp_llm {
 
 class CPSlotMapper;
+class GroupSet;
 class LoadAsyncContext;
 class BlockTreeCache;
 using BlockTreeCachePtr = std::shared_ptr<BlockTreeCache>;
@@ -57,10 +58,10 @@ public:
 
     virtual ~CoordinatorCacheManager();
 
-    bool                           init();
-    virtual void                   free(const FreeInfo& free_info);
-    void reclaimLinearHistory(const BatchKVCacheResourcePtr& resource, int committed_tokens, bool reuse_cache);
-    virtual void                   insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length);
+    bool         init();
+    virtual void free(const FreeInfo& free_info);
+    void         reclaimLinearHistory(const BatchKVCacheResourcePtr& resource, int committed_tokens, bool reuse_cache);
+    virtual void insertIntoCache(const InsertInfo& insert_info, size_t& resident_prefix_length);
     virtual BlockAddrInfo          convertIndexToAddr(int layer_id, int block_id) const;
     virtual std::vector<BlockInfo> convertIndexToBuffer(int layer_id, int block_id) const;
     virtual std::vector<BlockInfo>
@@ -75,12 +76,12 @@ public:
     bool                            tracksWriteGenerations() const {
         return config_.mla_host_cache.pinnedDecode();
     }
-    void                            notifyCacheBlocksWritten(const BlockIdList& blocks) const;
-    virtual bool                    updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cache_resource,
-                                                  const std::vector<int>&         block_src_batch,
-                                                  bool                            copy_last_block,
-                                                  std::vector<TaggedBlockIdPair>& block_update_mapping);
-    virtual int                     seqSizePerBlock() const;
+    void         notifyCacheBlocksWritten(const BlockIdList& blocks) const;
+    virtual bool updateKVBlock(const BatchKVCacheResourcePtr&  batch_kv_cache_resource,
+                               const std::vector<int>&         block_src_batch,
+                               bool                            copy_last_block,
+                               std::vector<TaggedBlockIdPair>& block_update_mapping);
+    virtual int  seqSizePerBlock() const;
     virtual int
     singleBatchNeedBlocks(const BatchKVCacheResourcePtr& batch_kv_cache_resource, int seq_len, int reserve_step) const;
     // Common-prefix growth is charged once; non-common growth is charged once per target sequence.
@@ -96,7 +97,9 @@ public:
 
     MallocResult malloc(const MallocInfo& malloc_info);
     bool         abortPendingLoad(const std::shared_ptr<AsyncContext>& context);
-    bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource, int device_ready_reuse_length);
+    bool         detachSharedBlocksForRecompute(const BatchKVCacheResourcePtr& resource,
+                                                int                            device_ready_reuse_length,
+                                                size_t                         loop_swa_chunk_banks = 0);
     virtual void blockCopy(int src_block_index, int dest_block_index);
     virtual void blockBatchCopy(const std::vector<BlockIdPair>& copy_mapping);
     virtual void blockBatchCopy(const BlockIdPair* copy_mapping_begin, const BlockIdPair* copy_mapping_end);
@@ -150,19 +153,19 @@ public:
         return reserve_block_num_;
     }
 
-    virtual void                 regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store = nullptr);
-    virtual int64_t              getMrCostTimeMs() const;
-    virtual size_t               freeBlocksNum() const;
-    virtual size_t               availableBlocksNum() const;
-    virtual size_t               availableTokensNum() const;
-    virtual size_t               totalTokensNum() const;
-    virtual size_t               totalBlocksNum() const;
-    virtual size_t               maxAvailableTokensNum() const;
+    virtual void    regUserMr(size_t model_id, std::shared_ptr<CacheStore> cache_store = nullptr);
+    virtual int64_t getMrCostTimeMs() const;
+    virtual size_t  freeBlocksNum() const;
+    virtual size_t  availableBlocksNum() const;
+    virtual size_t  availableTokensNum() const;
+    virtual size_t  totalTokensNum() const;
+    virtual size_t  totalBlocksNum() const;
+    virtual size_t  maxAvailableTokensNum() const;
     // Prompt tokens that fit one uncached startup request, including the allocator's MTP and per-pool reserves.
-    int                          maxWarmupInputTokens(int max_input_tokens, int reserve_step) const;
-    virtual KVCacheTokenCapacity tokenCapacity(size_t default_seq_size_per_block) const;
-    virtual std::vector<CachePoolMetrics>          poolMetrics() const;
-    std::vector<KVCachePoolCapacity>                poolCapacities() const;
+    int                                   maxWarmupInputTokens(int max_input_tokens, int reserve_step) const;
+    virtual KVCacheTokenCapacity          tokenCapacity(size_t default_seq_size_per_block) const;
+    virtual std::vector<CachePoolMetrics> poolMetrics() const;
+    std::vector<KVCachePoolCapacity>      poolCapacities() const;
     /// Returns global layer id; std::numeric_limits<uint32_t>::max() indicates invalid (caller must check).
     uint32_t convertToGlobalLayerId(size_t model_id, int local_layer_id) const;
 
@@ -263,7 +266,7 @@ protected:
                                                      const std::function<bool(size_t)>&   valid_prefix           = {},
                                                      bool                                 enable_storage_backend = true,
                                                      std::optional<int64_t>               request_id             = {},
-                                                     bool                                 skip_linear            = false);
+                                                     bool                                 skip_linear = false);
     bool                              materializeInitialBlocks(const MallocInfo& malloc_info,
                                                                PreparedKVCache&  prepared,
                                                                LoadAsyncContext* context,
@@ -284,6 +287,11 @@ protected:
                                           int               failed_group,
                                           bool              incremental,
                                           int               failed_need_blocks) const;
+    size_t               loadTargetPosition(size_t                               path_index,
+                                            const GroupSet&                      group_set,
+                                            size_t                               member,
+                                            const std::shared_ptr<CPSlotMapper>& mapper,
+                                            int                                  cp_scale) const;
     size_t               loadTargetPosition(size_t                               path_index,
                                             const std::string&                   tag,
                                             const std::shared_ptr<CPSlotMapper>& mapper,

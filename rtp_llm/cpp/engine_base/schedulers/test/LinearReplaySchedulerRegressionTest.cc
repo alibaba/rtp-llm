@@ -6,6 +6,7 @@
 #include "torch/all.h"
 
 #include "rtp_llm/cpp/cache/CacheConfigCreator.h"
+#include "rtp_llm/cpp/cache/DeviceBlockPoolConfigHelper.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/BlockTreeCache.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
 #include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
@@ -391,25 +392,26 @@ TEST_F(LinearReplaySchedulerRegressionTest, FixedBatchRejectsUpdatesBeyondReplay
 
 #if USING_CUDA && !defined(USE_PPU)
 TEST_F(LinearReplaySchedulerRegressionTest, PinnedMlaUsesFixedBatchWidthAndChecksUpdatesAgainstActualSlots) {
-    model_.model_type                    = "glm_5";
-    model_.attn_config.indexer_topk      = 128;
-    runtime_.use_batch_decode_scheduler  = true;
-    runtime_.max_generate_batch_size     = 1;
+    model_.model_type                                                        = "glm_5";
+    model_.attn_config.indexer_topk                                          = 128;
+    runtime_.use_batch_decode_scheduler                                      = true;
+    runtime_.max_generate_batch_size                                         = 1;
     runtime_.batch_decode_scheduler_config.batch_decode_scheduler_batch_size = 2;
     KVCacheConfig kv;
-    kv.enable_memory_cache      = false;
-    kv.dsa_mla_host_cache_mb    = 1;
-    kv.test_block_num           = 8192;
+    kv.enable_memory_cache   = false;
+    kv.dsa_mla_host_cache_mb = 1;
+    kv.test_block_num        = 8192;
 
     CacheConfig config;
     config.layer_num          = 1;
     config.use_mla            = true;
     config.is_sparse          = true;
     config.seq_size_per_block = 64;
-    const auto policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
-    config.setTopology({{"default", test::makeResolvedMlaSpec(DataType::TYPE_BF16, 16, 8, 64, "default"), policy},
-                        {"indexer_kv", test::makeResolvedOpaqueSpec(false, "indexer_kv", DataType::TYPE_UINT8, 1024, 64), policy}},
-                       {{0, {"default", "indexer_kv"}}});
+    const auto policy         = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    config.setTopology(
+        {{"default", test::makeResolvedMlaSpec(DataType::TYPE_BF16, 16, 8, 64, "default"), policy},
+         {"indexer_kv", test::makeResolvedOpaqueSpec(false, "indexer_kv", DataType::TYPE_UINT8, 1024, 64), policy}},
+        {{0, {"default", "indexer_kv"}}});
     const auto plan = [&] {
         return CacheConfigCreator::planMlaHostCache(
             config, model_, runtime_, kv, parallelism_, std::nullopt, std::nullopt, false);
@@ -424,7 +426,7 @@ TEST_F(LinearReplaySchedulerRegressionTest, PinnedMlaUsesFixedBatchWidthAndCheck
     config.mla_host_cache      = plan();
     ASSERT_EQ(config.mla_host_cache.decode_batch_capacity, 3u);
     config.finalizeBlockNums(config.mla_host_cache.logical_blocks, runtime_);
-    auto manager = std::make_shared<KVCacheManager>(config);
+    auto                 manager = std::make_shared<KVCacheManager>(config);
     BatchDecodeScheduler scheduler(runtime_, manager, nullptr);
     EXPECT_TRUE(scheduler.updateSchedulerInfo(R"({"batch_size":3,"mode":"decode"})").ok());
     for (const std::string mode : {"prefill", "decode"}) {
@@ -433,6 +435,220 @@ TEST_F(LinearReplaySchedulerRegressionTest, PinnedMlaUsesFixedBatchWidthAndCheck
         EXPECT_EQ(scheduler.batch_size_, 3u);
         EXPECT_EQ(scheduler.scheduler_type_, BatchDecodeScheduler::kBatchDecode);
     }
+}
+
+namespace {
+
+// Admission needs the FULL cache token capacity, without allocating CUDA KV.
+class AdmissionCacheCapacity: public CoordinatorCacheManager {
+public:
+    using CoordinatorCacheManager::CoordinatorCacheManager;
+
+    size_t maxAvailableTokensNum() const override {
+        return 1024;
+    }
+};
+
+}  // namespace
+
+TEST(LoopSwaSchedulerAdmissionTest, FiniteReuseTailRequiresCompatibleRing) {
+    rtp_llm::initLogger();
+    struct TestCase {
+        const char* tag;
+        int         base_block;
+        int         physical_block;
+        int         kernel_block;
+        bool        shared_chunk_state;
+        const char* error_text;
+    };
+    const TestCase cases[] = {
+        {"loop_swa_kv", 64, 64, 64, false, nullptr},
+        {"swa", 64, 64, 64, false, "requires reuse_cache_tail_blocks"},
+        {"loop_swa_kv", 64, 128, 128, false, "requires base block size"},
+        {"loop_swa_kv", 128, 128, 64, false, "requires matching physical and kernel block sizes"},
+        {"loop_swa_kv", 128, 128, 128, true, "requires reuse_cache_tail_blocks"},
+    };
+
+    ModelConfig model;
+    model.max_seq_len = 1024;
+    model.vocab_size  = 1024;
+    RuntimeConfig runtime;
+    runtime.fifo_scheduler_config.prefill_chunk_size = 256;
+    PDSepConfig pd;
+    pd.role_type = RoleType::PREFILL;
+    ParallelismConfig parallelism;
+
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.error_text ? test_case.error_text : "bounded loop");
+        auto config = test::makeSimpleMhaCacheConfig(1, 64, test_case.base_block, DataType::TYPE_FP16, 1, 4);
+        config.reuse_cache_tail_blocks = 3;
+        auto policy                    = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        policy.enable_prefix_reuse     = true;
+        policy.shared_chunk_state      = test_case.shared_chunk_state;
+        policy.active_tail_blocks      = test_case.shared_chunk_state ? 1 : 3;
+        policy.sliding_window_size     = 128;
+        auto spec                      = test::makeResolvedOpaqueSpec(
+            false, test_case.tag, DataType::TYPE_FP16, test_case.physical_block, test_case.physical_block);
+        spec->kernel_seq_size_per_block = test_case.kernel_block;
+        config.setTopology({config.groups().front(), {test_case.tag, spec, policy, 64}},
+                           {{0, {"default", test_case.tag}}});
+
+        auto manager                  = std::make_shared<KVCacheManager>(config);
+        manager->coordinator_manager_ = std::make_shared<AdmissionCacheCapacity>(config);
+        ResourceContext context;
+        context.cache_manager = manager;
+        context.role_type     = pd.role_type;
+        context.reuse_cache   = true;
+        FIFOScheduler scheduler(runtime, model, pd, parallelism, manager);
+
+        for (const bool grouped : {false, true}) {
+            SCOPED_TRACE(grouped);
+            auto input                             = std::make_shared<GenerateInput>();
+            input->input_ids                       = torch::ones({641}, torch::kInt32);
+            input->generate_config                 = std::make_shared<GenerateConfig>();
+            input->generate_config->max_new_tokens = 8;
+            auto stream = std::make_shared<NormalGenerateStream>(input, model, runtime, context, nullptr);
+            ASSERT_TRUE(stream->chunkedPrefillEnabled());
+            ASSERT_TRUE(stream->streamCacheResource().reuseCache());
+
+            bool accepted;
+            if (grouped) {
+                auto enqueued = scheduler.enqueueGroup({stream});
+                ASSERT_EQ(enqueued.first.size(), 1u);
+                accepted = enqueued.first.front();
+            } else {
+                accepted = scheduler.enqueue(stream).ok();
+            }
+
+            EXPECT_EQ(accepted, test_case.error_text == nullptr) << stream->stopReason();
+            if (test_case.error_text) {
+                EXPECT_EQ(stream->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+                EXPECT_NE(stream->stopReason().find(test_case.error_text), std::string::npos);
+            }
+        }
+    }
+}
+
+TEST(LoopSwaSchedulerAdmissionTest, WholePrefillRequestsKeepTheirOutputModeAndShareTheBudget) {
+    ModelConfig model;
+    model.max_seq_len             = 1024;
+    model.vocab_size              = 1024;
+    auto config                   = test::makeSimpleMhaCacheConfig(1, 64, 64, DataType::TYPE_FP16, 1, 4);
+    auto manager                  = std::make_shared<KVCacheManager>(config);
+    manager->coordinator_manager_ = std::make_shared<AdmissionCacheCapacity>(config);
+    ResourceContext context;
+    context.cache_manager = manager;
+    context.role_type     = RoleType::PREFILL;
+    RuntimeConfig runtime;
+    runtime.fifo_scheduler_config.prefill_chunk_size = 128;
+    PDSepConfig pd;
+    pd.role_type = RoleType::PREFILL;
+    FIFOScheduler scheduler(runtime, model, pd, ParallelismConfig{}, manager);
+    auto          make_whole_stream = [&](int tokens, int rows = 1) {
+        auto input                                             = std::make_shared<GenerateInput>();
+        input->input_ids                                       = torch::ones({tokens}, torch::kInt32);
+        input->generate_config                                 = std::make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens                 = 8;
+        input->generate_config->return_logits                  = true;
+        input->generate_config->num_return_sequences           = rows;
+        RuntimeConfig whole_runtime                            = runtime;
+        whole_runtime.fifo_scheduler_config.prefill_chunk_size = 0;
+        return std::make_shared<NormalGenerateStream>(input, model, whole_runtime, context, nullptr);
+    };
+    auto                         first  = make_whole_stream(100);
+    auto                         second = make_whole_stream(40);
+    std::list<GenerateStreamPtr> streams{first, second};
+    auto                         selected = scheduler.selectPrefillPrefix(streams);
+    ASSERT_EQ(selected.size(), 1u);
+    EXPECT_EQ(selected.front(), first);
+    EXPECT_FALSE(first->chunkedPrefillEnabled());
+    EXPECT_FALSE(second->chunkedPrefillEnabled());
+    streams.pop_front();
+    selected = scheduler.selectPrefillPrefix(streams);
+    ASSERT_EQ(selected.size(), 1u);
+    EXPECT_EQ(selected.front(), second);
+    EXPECT_FALSE(second->chunkedPrefillEnabled());
+
+    auto oversized = make_whole_stream(72, 2);
+    ASSERT_EQ(oversized->currentBatchSize(), 2);
+    streams = {oversized};
+    EXPECT_TRUE(scheduler.selectPrefillPrefix(streams).empty());
+    EXPECT_EQ(oversized->statusInfo().code(), ErrorCode::INVALID_PARAMS);
+    EXPECT_NE(oversized->stopReason().find("whole-segment prefill"), std::string::npos);
+    EXPECT_FALSE(oversized->chunkedPrefillEnabled());
+}
+
+TEST(PinnedMlaLoopCacheConfigTest, LeavesLoopSwaOnDevice) {
+    ModelConfig model;
+    model.model_type               = "glm_5";
+    model.attn_config.indexer_topk = 128;
+    RuntimeConfig runtime;
+    runtime.max_generate_batch_size = 1;
+    ParallelismConfig parallelism;
+    parallelism.role_type = RoleType::DECODE;
+    KVCacheConfig kv;
+    kv.enable_memory_cache   = false;
+    kv.dsa_mla_host_cache_mb = 1;
+    kv.test_block_num        = 8192;
+
+    CacheConfig config;
+    config.layer_num          = 2;
+    config.use_mla            = true;
+    config.is_sparse          = true;
+    config.seq_size_per_block = 64;
+    const auto full           = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    auto       swa            = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    swa.enable_prefix_reuse   = true;
+    swa.active_tail_blocks    = 3;
+    swa.sliding_window_size   = 128;
+    config.setTopology(
+        {{"default", test::makeResolvedMlaSpec(DataType::TYPE_BF16, 16, 8, 64, "default"), full},
+         {"indexer_kv", test::makeResolvedOpaqueSpec(false, "indexer_kv", DataType::TYPE_UINT8, 1024, 64), full},
+         {"loop_swa_kv", test::makeResolvedMlaSpec(DataType::TYPE_BF16, 16, 8, 64, "loop_swa_kv"), swa}},
+        {{0, {"default", "indexer_kv"}}, {1, {"loop_swa_kv"}}});
+
+    const auto plan = CacheConfigCreator::planMlaHostCache(
+        config, model, runtime, kv, parallelism, std::nullopt, std::nullopt, false);
+    ASSERT_TRUE(plan.pinnedDecode());
+    config.mla_host_cache = plan;
+    config.finalizeBlockNums(plan.logical_blocks, runtime);
+    const auto global_pool = DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group("default"));
+    const auto local_pool  = DeviceBlockPoolConfigHelper::createConfigForGroup(config, config.group("loop_swa_kv"));
+    ASSERT_EQ(global_pool.memory_layouts.size(), 1);
+    ASSERT_EQ(local_pool.memory_layouts.size(), 1);
+    EXPECT_EQ(global_pool.memory_layouts.front().host_block_count, plan.decode_host_blocks);
+    EXPECT_EQ(local_pool.memory_layouts.front().host_block_count, 0u);
+    EXPECT_EQ(local_pool.physical_block_count, plan.logical_blocks);
+
+    const auto full_bytes             = config.blockSizeBytesForGroup("default");
+    const auto swa_bytes              = config.blockSizeBytesForGroup("loop_swa_kv");
+    const auto indexer_bytes          = config.blockSizeBytesForGroup("indexer_kv");
+    const auto available_bytes        = kv.test_block_num * (full_bytes + swa_bytes + indexer_bytes);
+    const auto per_logical_page_bytes = swa_bytes + indexer_bytes + 2 * sizeof(int32_t) * 64 + sizeof(int64_t);
+    const auto workspace_bytes        = plan.decode_resident_blocks * (full_bytes + 20 * 64) + 4096;
+    const auto planned_bytes          = per_logical_page_bytes * plan.logical_blocks
+                               + full_bytes * plan.decodeDeviceBlocks(plan.logical_blocks) + workspace_bytes;
+    EXPECT_LE(planned_bytes, available_bytes);
+    EXPECT_GT(planned_bytes + full_bytes + per_logical_page_bytes, available_bytes);
+
+    SpeculativeExecutionConfig speculative;
+    speculative.type              = SP_TYPE_MTP;
+    speculative.gen_num_per_cycle = 3;
+    const auto plan_speculative   = [&] {
+        return CacheConfigCreator::planMlaHostCache(
+            config, model, runtime, kv, parallelism, std::nullopt, speculative, false);
+    };
+    const auto without_prompt = plan_speculative();
+    kv.multi_task_prompt_tokens["task"].resize(16'384);
+    const auto tokens_only = plan_speculative();
+    ASSERT_TRUE(tokens_only.pinnedDecode());
+    EXPECT_EQ(tokens_only.logical_blocks, without_prompt.logical_blocks);
+    EXPECT_EQ(tokens_only.decode_resident_blocks, without_prompt.decode_resident_blocks);
+
+    const auto eager_prompt = CacheConfigCreator::planMlaHostCache(
+        config, model, runtime, kv, parallelism, std::nullopt, std::nullopt, false);
+    ASSERT_TRUE(eager_prompt.pinnedDecode());
+    EXPECT_LT(eager_prompt.logical_blocks, plan.logical_blocks);
 }
 #endif
 

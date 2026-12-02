@@ -3,11 +3,13 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import save_file
 
 from rtp_llm.config.kv_cache_config import KVCacheConfig
+from rtp_llm.config.model_args import ModelArgs
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_factory import ModelFactory
 from rtp_llm.model_loader.ffn_weight import FfnWeight, MoeWeight
@@ -20,7 +22,14 @@ from rtp_llm.models.qwen_v2_moe import Qwen2Moe
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
-from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
+from rtp_llm.ops import (
+    HWKernelConfig,
+    MoeConfig,
+    ParallelismConfig,
+    RoleType,
+    RuntimeConfig,
+    SpeculativeType,
+)
 from rtp_llm.utils.database import CkptDatabase
 from rtp_llm.utils.model_weight import W
 
@@ -110,6 +119,172 @@ class MoeConfigPropagationTest(unittest.TestCase):
                 )
                 self.assertEqual(adapter.prefill_max_tokens_per_rank, expected_cap)
                 self.assertEqual(adapter.max_tokens_per_rank, expected_cap)
+
+    def test_loop_prefill_budget_bounds_workspace_without_shortening_context(self):
+        from rtp_llm.ops import CPRotateMethod
+
+        for role, chunk, cp_size, rows, expected_chunk, expected_capacity in (
+            (RoleType.PREFILL, 0, 1, 1, 2048, 2048),
+            (RoleType.PDFUSION, 0, 1, 4, 2048, 2048),
+            (RoleType.PREFILL, 8192, 1, 4, 8192, 8192),
+            (RoleType.PREFILL, 255, 1, 1, 192, 192),
+            (RoleType.PREFILL, 256, 2, 4, 256, 512),
+            (RoleType.PREFILL, 0, 8, 4, 2048, 4096),
+            (RoleType.PREFILL, 0, 2, 4096, 2048, 4096),
+            (RoleType.DECODE, 0, 1, 1, 0, 1000000),
+        ):
+            with self.subTest(role=role, chunk=chunk, cp_size=cp_size, rows=rows):
+                config = ModelConfig()
+                config.max_seq_len = 1000000
+                config.num_layers = 106
+                config._glm5_layer_source_ids = tuple(range(106))
+                config.attn_config.tokens_per_block = 64
+                scheduler = SimpleNamespace(
+                    max_context_batch_size=rows,
+                    max_batch_tokens_size=0,
+                    prefill_chunk_size=chunk,
+                )
+                parallelism = ParallelismConfig()
+                parallelism.tp_size = cp_size
+                if cp_size > 1:
+                    parallelism.prefill_cp_config.method = CPRotateMethod.ALL_GATHER
+                engine = SimpleNamespace(
+                    runtime_config=SimpleNamespace(
+                        fifo_scheduler_config=scheduler,
+                        model_name="",
+                        use_batch_decode_scheduler=False,
+                        warm_up=False,
+                    ),
+                    pd_sep_config=SimpleNamespace(role_type=role),
+                    parallelism_config=parallelism,
+                    kv_cache_config=KVCacheConfig(),
+                    sp_config=SimpleNamespace(type=SpeculativeType.NONE),
+                )
+                ModelFactory.update_engine_config_from_model_config(engine, config)
+                self.assertEqual(config.max_seq_len, 1000000)
+                self.assertEqual(scheduler.max_batch_tokens_size, rows * 1000000)
+                self.assertEqual(scheduler.prefill_chunk_size, expected_chunk)
+                self.assertEqual(
+                    config.moe_prefill_max_tokens_per_rank, expected_capacity
+                )
+                self.assertEqual(
+                    config._glm5_loop_prefill_has_hard_token_budget, expected_chunk > 0
+                )
+                self.assertEqual(
+                    config._glm5_loop_allow_eager_decode_chunking, expected_chunk > 0
+                )
+                if expected_chunk > 0:
+                    engine.sp_config.type = SpeculativeType.MTP
+                    ModelFactory.update_engine_config_from_model_config(engine, config)
+                    self.assertTrue(config._glm5_loop_prefill_has_hard_token_budget)
+                    self.assertFalse(config._glm5_loop_allow_eager_decode_chunking)
+
+    def test_loop_internal_warmup_capacity_does_not_enable_request_chunking(self):
+        for role, batch_scheduler, prefill_warmup, resident, sp_type, cap, expected in (
+            (RoleType.DECODE, False, False, False, SpeculativeType.NONE, 512, 512),
+            (RoleType.DECODE, False, False, True, SpeculativeType.NONE, 512, 2048),
+            (RoleType.DECODE, False, False, True, SpeculativeType.MTP, 512, 512),
+            (RoleType.DECODE, True, True, False, SpeculativeType.MTP, 512, 2048),
+            (RoleType.PREFILL, True, False, False, SpeculativeType.NONE, 7000, 7000),
+            (RoleType.PDFUSION, True, True, False, SpeculativeType.NONE, 7000, 7000),
+            (RoleType.PDFUSION, True, True, False, SpeculativeType.NONE, 512, 512),
+            (RoleType.PDFUSION, True, True, True, SpeculativeType.NONE, 512, 2048),
+        ):
+            with self.subTest(
+                role=role,
+                batch_scheduler=batch_scheduler,
+                prefill_warmup=prefill_warmup,
+                resident=resident,
+                sp_type=sp_type,
+            ):
+                config = ModelConfig()
+                config.max_seq_len = 1000000
+                config.num_layers = 106
+                config._glm5_layer_source_ids = tuple(range(106))
+                config.attn_config.tokens_per_block = 64
+                runtime = RuntimeConfig()
+                runtime.fifo_scheduler_config.prefill_chunk_size = 0
+                runtime.fifo_scheduler_config.max_batch_tokens_size = cap
+                runtime.use_batch_decode_scheduler = batch_scheduler
+                runtime.warm_up = prefill_warmup
+                runtime.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type = int(
+                    prefill_warmup
+                )
+                kv_cache = KVCacheConfig()
+                if resident:
+                    kv_cache.multi_task_prompt_str = (
+                        '[{"task_id": "task", "prompt": "test"}]'
+                    )
+                engine = SimpleNamespace(
+                    runtime_config=runtime,
+                    pd_sep_config=SimpleNamespace(role_type=role),
+                    parallelism_config=ParallelismConfig(),
+                    kv_cache_config=kv_cache,
+                    sp_config=SimpleNamespace(type=sp_type),
+                )
+
+                ModelFactory.update_engine_config_from_model_config(engine, config)
+                self.assertEqual(runtime.fifo_scheduler_config.prefill_chunk_size, 0)
+                self.assertEqual(
+                    runtime.fifo_scheduler_config.max_batch_tokens_size, cap
+                )
+                self.assertEqual(config.moe_prefill_max_tokens_per_rank, expected)
+                self.assertFalse(config._glm5_loop_prefill_has_hard_token_budget)
+                self.assertFalse(config._glm5_loop_allow_eager_decode_chunking)
+                expected_aux = (
+                    expected if role == RoleType.DECODE and expected > cap else 0
+                )
+                self.assertEqual(
+                    config.glm5_loop_aux_prefill_max_tokens_per_rank, expected_aux
+                )
+
+    def test_loop_mtp_draft_inherits_scheduled_prefill_capacity(self):
+        for chunk, expected in ((4096, 8192), (0, None)):
+            with self.subTest(chunk=chunk):
+                target = ModelConfig()
+                target._glm5_layer_source_ids = tuple(range(106))
+                target.max_seq_len = 1000000
+                target.moe_prefill_max_tokens_per_rank = 8192
+                target._glm5_loop_prefill_has_hard_token_budget = chunk > 0
+                draft = ModelConfig()
+                runtime = RuntimeConfig()
+                runtime.fifo_scheduler_config.prefill_chunk_size = chunk
+                engine = SimpleNamespace(
+                    runtime_config=runtime,
+                    sp_config=SimpleNamespace(
+                        type=SpeculativeType.MTP,
+                        checkpoint_path="mock-draft",
+                        model_type="glm_5_mtp",
+                        quantization="",
+                    ),
+                    kv_cache_config=KVCacheConfig(),
+                    profiling_debug_logging_config=None,
+                )
+                draft_class = SimpleNamespace(
+                    _create_config=lambda _: draft,
+                    _apply_kv_cache_config=lambda *_: None,
+                    _post_build_model_config=lambda _: None,
+                )
+                with (
+                    patch.object(
+                        ModelFactory, "get_model_cls", return_value=draft_class
+                    ),
+                    patch("rtp_llm.model_factory.build_model_config"),
+                ):
+                    result = ModelFactory.create_propose_model_config(
+                        engine, target, ModelArgs()
+                    )
+
+                self.assertIs(result, draft)
+                self.assertEqual(draft.max_seq_len, target.max_seq_len)
+                self.assertEqual(draft.moe_prefill_max_tokens_per_rank, expected)
+                self.assertEqual(
+                    getattr(draft, "_glm5_loop_prefill_has_hard_token_budget", False),
+                    chunk > 0,
+                )
+                self.assertFalse(
+                    getattr(draft, "_glm5_loop_allow_eager_decode_chunking", False)
+                )
 
     def test_declared_prefill_capacity_reaches_adapter(self):
         config = ModelConfig()

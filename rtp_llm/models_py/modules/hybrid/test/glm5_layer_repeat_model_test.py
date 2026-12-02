@@ -1,8 +1,10 @@
-"""Exercise the real target forward loop with tied toy weights and separate KV."""
+"""Exercise the real GLM5 loop orchestration with small tied-weight layers."""
 
 import json
 import tempfile
 import unittest
+import weakref
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -13,7 +15,13 @@ from rtp_llm.config.kv_cache_config import KVCacheConfig
 from rtp_llm.config.model_args import ModelArgs
 from rtp_llm.config.model_config import ModelConfig, build_model_config
 from rtp_llm.models_py.model_desc import glm5 as gm
-from rtp_llm.ops import ParallelismConfig, ProfilingDebugLoggingConfig, TaskType
+from rtp_llm.ops import (
+    ParallelismConfig,
+    ProfilingDebugLoggingConfig,
+    RoleType,
+    TaskType,
+)
+from rtp_llm.ops.compute_ops import PyAttentionInputs
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer
 from rtp_llm.utils.glm5_layer_repeat import (
     build_execution_layers,
@@ -21,6 +29,7 @@ from rtp_llm.utils.glm5_layer_repeat import (
     configure_glm5_layer_repeat,
     expand_repeated_layer_weights,
 )
+from rtp_llm.utils.model_weight import W
 
 
 class ToyAttention(gm.MlaAttention):
@@ -66,24 +75,37 @@ class ToyLayer(gm.Glm5MoeDecoderLayer):
             if "indexer_kv" in kv_cache or kwargs["prev_topk_indices"] is None:
                 raise AssertionError("shared indexer must receive previous top-k")
             topk = kwargs["prev_topk_indices"]
-        kv_cache["default"].topk = topk
-        return gm.DecodeLayerOutput(
-            self.self_attn(hidden, kv_cache["default"]), residual, topk
-        )
+        cache = kv_cache["default"]
+        if self.self_attn.has_indexer:
+            # Reuse a single scratch buffer to detect stale first-pass selections.
+            topk = fmha_impl["indexer_kv"].scratch.fill_(self.layer_idx)
+        if "loop_pass1_cache" in kwargs:
+            source = kwargs["loop_pass1_cache"]
+            assert cache.tag == "loop_swa_kv"
+            assert source.layer_id == self.layer_idx - 28
+            assert kwargs["loop_swa_inputs"] is not None
+            assert kwargs["force_reuse_topk_indices"]
+            torch.testing.assert_close(topk, source.topk)
+        cache.topk = topk.clone()
+        cache.used_cmp = kwargs.get("enable_cmp", False)
+        updated = self.self_attn(hidden + residual, cache)
+        return gm.DecodeLayerOutput(updated * 0.75, updated * 0.25, topk)
 
 
 class IdentityNorm(nn.Module):
     def forward(self, hidden, residual):
-        return hidden, residual
+        return hidden + residual, residual
 
 
 def runtime_config(*, expand=True):
     c = ModelConfig()
     c.model_type = "glm_5"
     c.num_layers = 78
+    c.hidden_size = 1
     c.moe_layer_index = list(range(3, 78))
     c.attn_config.use_mla = True
     c.attn_config.is_sparse = True
+    c.attn_config.kv_cache_dtype = gm.KvCacheDataType.FP8
     c.index_topk_freq = 4
     c.index_skip_topk_offset = 3
     c._glm5_loop_layer_range = (26, 54)
@@ -92,7 +114,82 @@ def runtime_config(*, expand=True):
     return c
 
 
+def toy_gate_weights(name, hidden_size=1):
+    if name == W.glm5_loop_gate_norm:
+        return torch.ones(2, hidden_size)
+    if name == W.glm5_loop_gate_weight:
+        return torch.tensor([-1.0, 2.0]).reshape(2, 1, 1).repeat(1, 1, hidden_size)
+    return torch.ones(hidden_size)
+
+
 class Glm5LayerRepeatModelTest(unittest.TestCase):
+    def test_loop_backend_rejects_base_kv_before_initializing_layers(self):
+        config = runtime_config()
+        for repeated, dtype, reject in (
+            (True, gm.KvCacheDataType.BASE, True),
+            (True, gm.KvCacheDataType.FP8, False),
+            (False, gm.KvCacheDataType.BASE, False),
+        ):
+            with self.subTest(repeated=repeated, dtype=dtype):
+                config._glm5_layer_source_ids = tuple(range(106)) if repeated else None
+                config.attn_config.kv_cache_dtype = dtype
+                with patch.object(
+                    gm.Glm5ModelBase,
+                    "__init__",
+                    side_effect=RuntimeError("backend initialization"),
+                ) as initialize:
+                    if reject:
+                        with self.assertRaisesRegex(ValueError, "fp8_kv_cache 1"):
+                            gm.Glm5MoeModel(config, None, None, None, 1)
+                        initialize.assert_not_called()
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "backend initialization"
+                        ):
+                            gm.Glm5MoeModel(config, None, None, None, 1)
+                        initialize.assert_called_once()
+
+    def test_damp_gates_update_each_token_and_use_per_pass_weights(self):
+        previous = torch.tensor([[3.0, 4.0], [-3.0, 4.0]], dtype=torch.bfloat16)
+        candidate = torch.tensor([[7.0, -1.0], [1.0, 8.0]], dtype=torch.bfloat16)
+        norm = torch.tensor([2.0, 0.5])
+        for projection in (torch.tensor([[-1.0, 0.0]]), torch.tensor([[2.0, 1.0]])):
+            gate = gm.Glm5LoopDampGate(norm, projection, 1e-6)
+            x = previous.float()
+            rms = torch.sqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6)
+            beta = torch.sigmoid((x * norm / rms) @ projection.T)
+            self.assertNotEqual(beta[0].item(), beta[1].item())
+            expected = (x + beta * (candidate.float() - x)).to(previous.dtype)
+            torch.testing.assert_close(gate(previous, candidate), expected)
+
+    def test_damp_gate_rejects_malformed_checkpoint_tensors(self):
+        with self.assertRaisesRegex(ValueError, "loop gate"):
+            gm.Glm5LoopDampGate(torch.ones(4), torch.ones(2, 4), 1e-6)
+
+    def test_loop_selects_sparse_prefill_and_needs_swa_metadata(self):
+        model = gm.Glm5MoeModel.__new__(gm.Glm5MoeModel)
+        nn.Module.__init__(model)
+        model._loop_gates = nn.ModuleList()
+        group_inputs = {
+            tag: PyAttentionInputs() for tag in ("default", "indexer_kv", "loop_swa_kv")
+        }
+        group_inputs["default"].is_prefill = True
+        inputs = SimpleNamespace(attention_inputs=group_inputs)
+        implementations = {"default": object(), "indexer_kv": object()}
+        with patch.object(
+            model, "_create_tagged_fmha", return_value=implementations
+        ) as prepare:
+            self.assertIs(model.prepare_fmha_impl(inputs), implementations)
+            prepare.assert_called_once_with(
+                group_inputs,
+                force_sparse_prefill=True,
+                is_cuda_graph=False,
+                cuda_graph_selection_mode=None,
+            )
+            del group_inputs["loop_swa_kv"]
+            with self.assertRaisesRegex(RuntimeError, "loop_swa_kv"):
+                model.prepare_fmha_impl(inputs)
+
     def test_weight_and_parameter_estimates_keep_physical_layers(self):
         config = runtime_config(expand=False)
         config.task_type = TaskType.LANGUAGE_MODEL
@@ -118,7 +215,10 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         self.assertEqual(config.eval_model_weight_size(), weight_bytes)
         self.assertEqual(config.eval_model_weight_size_per_rank(1, 4), per_rank_bytes)
         self.assertEqual(config.model_param_count(), parameters)
-        self.assertEqual(config._eval_kv_cache_mem_size() * 78, kv_bytes * 106)
+        self.assertEqual(
+            config._eval_kv_cache_mem_size() * (78 * 256),
+            kv_bytes * (78 * 256 + 28 * 128),
+        )
 
     def test_capture_override_accepts_logical_layer_ids(self):
         with tempfile.TemporaryDirectory() as ckpt_path:
@@ -192,7 +292,7 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         weights = SimpleNamespace(
             weights=[{"source": i} for i in range(78)],
             global_weights={},
-            get_global_weight=lambda name: torch.ones(1),
+            get_global_weight=toy_gate_weights,
         )
         expand_repeated_layer_weights(c, weights)
         constructed = []
@@ -209,10 +309,11 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
             constructed.append((idx, layer_weights["source"]))
             return ToyLayer(idx)
 
-        with patch.object(gm.GptModelBase, "__init__", base_init), patch.object(
-            gm, "Glm5MoeDecoderLayer", side_effect=create
-        ), patch.object(gm, "Embedding", return_value=nn.Identity()), patch.object(
-            gm, "RMSResNorm", return_value=IdentityNorm()
+        with (
+            patch.object(gm.GptModelBase, "__init__", base_init),
+            patch.object(gm, "Glm5MoeDecoderLayer", side_effect=create),
+            patch.object(gm, "Embedding", return_value=nn.Identity()),
+            patch.object(gm, "RMSResNorm", return_value=IdentityNorm()),
         ):
             model = gm.Glm5MoeModel(c, None, weights, None, 1)
         self.assertEqual(len(model.layers), 106)
@@ -263,8 +364,9 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         placement = [
             [(expert + layer) % 4 for expert in range(4)] for layer in range(78)
         ]
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as f, patch(
-            "rtp_llm.model_loader.loader.CkptDatabase"
+        with (
+            tempfile.NamedTemporaryFile(mode="w", suffix=".json") as f,
+            patch("rtp_llm.model_loader.loader.CkptDatabase"),
         ):
             json.dump(placement, f)
             f.flush()
@@ -280,8 +382,9 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
 
         c = ModelConfig()
         c.num_layers = 78
-        with patch.object(DeepSeekV2, "_create_config", return_value=c), patch(
-            "rtp_llm.models.glm5.os.path.exists", return_value=False
+        with (
+            patch.object(DeepSeekV2, "_create_config", return_value=c),
+            patch("rtp_llm.models.glm5.os.path.exists", return_value=False),
         ):
             draft = Glm5Mtp._create_config("unused")
             draft._glm5_loop_layer_range = (26, 54)
@@ -306,7 +409,7 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         self.assertIs(graph.mlp, layer.mlp)
         self.assertIs(graph.self_attn.weight, layer.self_attn.weight)
 
-    def test_cmp_shares_packed_weights_across_passes_and_graph_warmup(self):
+    def test_second_pass_drops_cmp_and_indexer(self):
         layer = ToyLayer(26)
         attention = layer.self_attn
         projection = SimpleNamespace(weight=torch.ones(1), weight_scales=torch.ones(1))
@@ -327,36 +430,89 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
             post_attention_layernorm=layer.post_attention_layernorm,
         )
         repeated = layer.clone_for_layer_repeat(54)
-        graph = repeated.cmp.clone_for_cuda_graph(mlp=repeated.mlp)
-        self.assertIsNot(repeated.cmp, layer.cmp)
-        self.assertEqual(repeated.cmp.layer_idx, 54)
-        self.assertIs(repeated.cmp.self_attn, repeated.self_attn)
-        self.assertIs(repeated.cmp.mlp, layer.mlp)
-        layer.cmp._events = object()
-        self.assertIsNone(repeated.cmp._events)
-        self.assertIsNone(graph._events)
+        self.assertIsNone(repeated.cmp)
+        self.assertIsNone(repeated.self_attn.indexer)
+        self.assertFalse(repeated.self_attn.has_indexer)
+        self.assertIs(layer.cmp.self_attn, layer.self_attn)
+        self.assertIsNotNone(layer.self_attn.indexer)
+        self.assertIs(repeated.mlp, layer.mlp)
 
-        ops = Mock()
-        ops.pack_head_gate_weight.side_effect = torch.clone
-        with patch(
-            "rtp_llm.models_py.modules.hybrid.glm5_cmp._is_capturing",
-            return_value=False,
-        ) as is_capturing:
-            # A graph can be warmed before the eager model has run any decode.
-            graph._initialize_for_cmp(ops)
-            graph_head_gate = graph._get_packed_head_gate_weight(ops)
-            layer.cmp._initialize_for_cmp(ops)
-            repeated.cmp._initialize_for_cmp(ops)
-            self.assertIs(layer.cmp._get_packed_head_gate_weight(ops), graph_head_gate)
-            self.assertIs(repeated.cmp._get_packed_head_gate_weight(ops), graph_head_gate)
-            is_capturing.assert_called_once()
-        ops.pack_head_gate_weight.assert_called_once()
-        self.assertIs(layer.cmp._router_weight, graph._router_weight)
-        self.assertIs(repeated.cmp._router_weight, graph._router_weight)
-        self.assertTrue(graph._router_weight.is_contiguous())
-        torch.testing.assert_close(graph._router_weight, weight)
+    def test_hard_prefill_budget_keeps_moe_phase_and_plans_actual_cp_rows(self):
+        for role, bounded, cp, is_prefill, plan, expected in (
+            (RoleType.PREFILL, True, False, False, None, (True, None, True)),
+            (RoleType.PDFUSION, True, False, False, (128, True), (True, 128, True)),
+            (RoleType.PDFUSION, True, True, True, (64, True), (False, None, True)),
+            (RoleType.PDFUSION, True, True, False, (128, False), (True, 128, True)),
+            (RoleType.PDFUSION, False, False, False, (128, True), (False, 128, False)),
+            (RoleType.DECODE, True, False, False, None, (True, None, False)),
+        ):
+            with self.subTest(role=role, bounded=bounded, cp=cp, is_prefill=is_prefill):
+                model = gm.Glm5MoeModel.__new__(gm.Glm5MoeModel)
+                nn.Module.__init__(model)
+                model.parallelism_config = SimpleNamespace(
+                    role_type=role,
+                    prefill_cp_config=SimpleNamespace(is_enabled=lambda: cp),
+                )
+                model._eager_decode_moe_capacity = (
+                    64 if bounded and role != RoleType.DECODE else None
+                )
+                model._moe_forward_plan = plan
+                model.layers = []
+                model.layer_num = 0
+                model.kv_cache = None
+                hidden_states = torch.zeros(128, 1)
+                fmha = SimpleNamespace(
+                    attn_inputs=SimpleNamespace(is_prefill=is_prefill)
+                )
+                with (
+                    patch.object(gm, "should_enable_glm5_cmp", return_value=False),
+                    patch.object(
+                        gm, "synchronized_moe_chunk_plan", return_value=nullcontext()
+                    ) as planner,
+                ):
+                    gm.Glm5ModelBase._forward_decoder_layers(model, hidden_states, fmha)
+                is_decode, synchronized_tokens, eager_split = expected
+                planner.assert_called_once_with(
+                    [],
+                    128,
+                    hidden_states.device,
+                    is_decode_forward=is_decode,
+                    synchronized_tokens=synchronized_tokens,
+                    allow_eager_decode_chunking=eager_split,
+                )
 
-    def test_forward_block_order_with_tied_weights_and_independent_kv(self):
+    def test_pregraph_plan_rejects_replay_on_every_rank_for_wide_decode(self):
+        for capacity, largest, any_prefill, allow_graph in (
+            (64, 128, False, False),
+            (64, 64, False, True),
+            (64, 64, True, False),
+            (None, 128, False, True),
+        ):
+            for local_rows in (largest, 0):
+                with self.subTest(
+                    capacity=capacity, largest=largest, local_rows=local_rows
+                ):
+                    model = SimpleNamespace(
+                        moe_config=SimpleNamespace(moe_strategy="mega_moe"),
+                        _eager_decode_moe_capacity=capacity,
+                    )
+                    with (
+                        patch("torch.distributed.get_backend", return_value="gloo"),
+                        patch.object(
+                            gm,
+                            "synchronize_moe_forward_plan",
+                            return_value=(largest, any_prefill),
+                        ),
+                    ):
+                        self.assertEqual(
+                            gm.Glm5ModelBase.prepare_moe_forward(
+                                model, local_rows, False
+                            ),
+                            allow_graph,
+                        )
+                    self.assertEqual(model._moe_forward_plan, (largest, any_prefill))
+
+    def test_forward_gates_both_passes_and_reuses_corresponding_global_cache(self):
         c = runtime_config()
         layers = build_execution_layers(
             c,
@@ -374,15 +530,17 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         self.assertEqual(
             (first.self_attn.layer_idx, repeated.self_attn.layer_idx), (26, 54)
         )
-        self.assertEqual(
-            (first.self_attn.indexer.layer_idx, repeated.self_attn.indexer.layer_idx),
-            (26, 54),
-        )
+        self.assertEqual(first.self_attn.indexer.layer_idx, 26)
+        self.assertIsNone(repeated.self_attn.indexer)
         self.assertIs(first.self_attn.weight, repeated.self_attn.weight)
-        self.assertIs(first.self_attn.indexer.weight, repeated.self_attn.indexer.weight)
         self.assertIs(first.mlp, repeated.mlp)
         caches = [
-            SimpleNamespace(tag="default", layer_id=i, value=None) for i in range(106)
+            SimpleNamespace(
+                tag="loop_swa_kv" if 54 <= i < 82 else "default",
+                layer_id=i,
+                value=None,
+            )
+            for i in range(106)
         ]
         indexer_caches = [
             SimpleNamespace(tag="indexer_kv", layer_id=i) for i in range(106)
@@ -390,10 +548,18 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
         model = gm.Glm5MoeModel.__new__(gm.Glm5MoeModel)
         nn.Module.__init__(model)
         model.config = c
-        model.layers = nn.ModuleList(layers)
+        dtype = torch.bfloat16
+        model.layers = nn.ModuleList(layers).to(dtype=dtype)
         model.layer_num = c.num_layers
         model.embed_tokens = nn.Identity()
         model.norm = IdentityNorm()
+        model._loop_gates = nn.ModuleList(
+            gm.Glm5LoopDampGate(norm, proj, 1e-6)
+            for norm, proj in zip(
+                toy_gate_weights(W.glm5_loop_gate_norm),
+                toy_gate_weights(W.glm5_loop_gate_weight),
+            )
+        )
         model._init_capture_context(
             model._capture_canonical_layer, model._capture_canonical_final
         )
@@ -403,30 +569,130 @@ class Glm5LayerRepeatModelTest(unittest.TestCase):
                 return [caches[i], indexer_caches[i]]
             return [caches[i]]
 
-        model.kv_cache = SimpleNamespace(get_layer_cache_groups=layer_caches)
-        inputs = SimpleNamespace(
-            input_ids=torch.zeros(2, 1),
-            capture_hidden_states=False,
-            prefill_layer_progress=None,
+        model.kv_cache = SimpleNamespace(
+            get_layer_cache_groups=layer_caches,
+            get_layer_cache=lambda i, tag: caches[i],
         )
-        fmha = {"default": object(), "indexer_kv": object()}
-        with patch.object(gm, "should_enable_glm5_cmp", return_value=False):
-            output = model.forward(inputs, fmha).hidden_states
-        expected = torch.zeros_like(output)
+        for i, layer in enumerate(layers):
+            if not 54 <= i < 82:
+                layer.cmp = SimpleNamespace(
+                    _disabled_reason=None,
+                    ops=object(),
+                    has_indexer=layer.self_attn.has_indexer,
+                    _unsupported_call_reason=Mock(return_value=None),
+                )
+        selections = {}
+
+        def observe_loop_topk(layer, args, kwargs):
+            layer_id = layer.layer_idx
+            if not 54 <= layer_id < 82:
+                return
+            group_start = 54 + ((layer_id - 54) // 4) * 4
+            selection = kwargs["prev_topk_indices"]
+            if layer_id == group_start:
+                selections[group_start] = weakref.ref(selection)
+            self.assertIs(selections[group_start](), selection)
+
+        def check_loop_topk_lifetime(layer_id):
+            for group_start, selection in selections.items():
+                self.assertEqual(
+                    selection() is None,
+                    layer_id >= group_start + 3,
+                    f"Top-k for group {group_start} after layer {layer_id}",
+                )
+
+        for layer in layers[54:82]:
+            layer.register_forward_pre_hook(observe_loop_topk, with_kwargs=True)
+        inputs = SimpleNamespace(
+            input_ids=torch.tensor([[0.0], [-200.0]], dtype=dtype),
+            capture_hidden_states=False,
+            prefill_layer_progress=check_loop_topk_lifetime,
+            attention_inputs={"loop_swa_kv": PyAttentionInputs()},
+        )
+        fmha = {
+            "default": SimpleNamespace(),
+            "indexer_kv": SimpleNamespace(scratch=torch.empty(2, 1, dtype=torch.int32)),
+        }
+        output = model.forward(inputs, fmha).hidden_states
+        self.assertEqual(len(selections), 7)
+        for i, cache in enumerate(caches):
+            self.assertEqual(cache.used_cmp, not 54 <= i < 82, f"layer {i}")
+        for i in (0, 82):
+            validate = layers[i].cmp._unsupported_call_reason
+            validate.assert_called_once()
+            self.assertIs(validate.call_args.args[2], caches[i])
+        expected_hidden = inputs.input_ids
+        expected_residual = torch.zeros_like(expected_hidden)
         expected_topk_layer = None
-        original_config = checkpoint_layer_config(c)
         order = (*range(54), *range(26, 54), *range(54, 78))
-        for cache, source in zip(caches, order):
-            expected = expected * (0.95 if source % 2 else 1.0) + (1 + source / 100)
-            torch.testing.assert_close(cache.value, expected)
-            if dsa_layer_has_indexer(original_config, source):
-                expected_topk_layer = cache.layer_id
-            self.assertEqual(cache.topk, expected_topk_layer)
-        torch.testing.assert_close(output, expected)
+        for i, (cache, source) in enumerate(zip(caches, order)):
+            expected_input = expected_hidden + expected_residual
+            if i == 82:
+                validate = layers[i].cmp._unsupported_call_reason
+                torch.testing.assert_close(
+                    validate.call_args.args[0], expected_input, atol=0, rtol=0
+                )
+            if i == 26:
+                self.assertGreater(expected_residual.abs().max().item(), 0)
+            if i in (26, 54):
+                pass_input = expected_input.float()
+            scale = 0.95 if source % 2 else 1.0
+            weight = torch.tensor(1 + source / 100, dtype=dtype)
+            candidate = expected_input * scale + weight
+            torch.testing.assert_close(cache.value, candidate, rtol=0, atol=0)
+            expected_hidden = candidate * 0.75
+            expected_residual = candidate * 0.25
+            if dsa_layer_has_indexer(c, i):
+                expected_topk_layer = i
+            if 54 <= i < 82:
+                torch.testing.assert_close(cache.topk, caches[source].topk)
+            else:
+                self.assertTrue(torch.all(cache.topk == expected_topk_layer))
+            if i in (53, 81):
+                step = -1 if i == 53 else 2
+                beta = torch.sigmoid(
+                    step * pass_input / torch.sqrt(pass_input.square() + 1e-6)
+                )
+                self.assertNotEqual(beta[0].item(), beta[1].item())
+                self.assertGreater(expected_residual.abs().max().item(), 0)
+                pass_output = (expected_hidden + expected_residual).float()
+                expected_hidden = (pass_input + beta * (pass_output - pass_input)).to(
+                    dtype
+                )
+                expected_residual = torch.zeros_like(expected_hidden)
+        expected = expected_hidden + expected_residual
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
         self.assertEqual(len({cache.value.data_ptr() for cache in caches}), 106)
 
+        staged_layers = []
+        read_layers = []
+
+        @contextmanager
+        def stage(layer_cache, entry):
+            self.assertEqual(entry, layer_cache.layer_id)
+            staged_layers.append(layer_cache.layer_id)
+            yield layer_cache
+
+        def read(layer_cache):
+            read_layers.append(layer_cache.layer_id)
+            return layer_cache
+
+        fmha["default"] = SimpleNamespace(
+            pinned_mla_context=SimpleNamespace(attention=stage, read=read)
+        )
+        model._pinned_mla_state = (
+            None,
+            {i: i for i in (*range(54), *range(82, 106))},
+        )
+        selections.clear()
+        pinned = model.forward(inputs, fmha).hidden_states
+        self.assertEqual(len(selections), 7)
+        torch.testing.assert_close(pinned, expected, rtol=0, atol=0)
+        self.assertEqual(staged_layers, [*range(54), *range(82, 106)])
+        self.assertEqual(read_layers, list(range(26, 54)))
+
     def test_forward_injects_vision_features_only_at_selected_rows(self):
-        config = runtime_config()
+        config = runtime_config(expand=False)
         config.mm_model_config.is_multimodal = True
         embedding_table = torch.arange(18, dtype=torch.float32).reshape(6, 3) + 1
         weights = SimpleNamespace(get_global_weight=lambda _: embedding_table)

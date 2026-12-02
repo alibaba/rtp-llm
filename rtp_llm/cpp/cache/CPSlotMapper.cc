@@ -62,11 +62,8 @@ int CPSlotMapper::localBlockCount(int seq_len) const {
     return (total_blocks + cp_size_ - 1) / cp_size_;
 }
 
-std::optional<size_t> CPSlotMapper::physicalBlockPosition(const CacheGroupPolicy& policy,
-                                                          size_t                  logical_position,
-                                                          size_t                  logical_count,
-                                                          int                     cp_rank,
-                                                          int                     cp_size) {
+std::optional<size_t> CPSlotMapper::physicalBlockPosition(
+    const CacheGroupPolicy& policy, size_t logical_position, size_t logical_count, int cp_rank, int cp_size) {
     if (cp_size <= 0) {
         throw std::invalid_argument("CPSlotMapper cp_size must be positive");
     }
@@ -129,6 +126,34 @@ int CPSlotMapper::reuseBlockTokens(const CacheConfig& config) const {
         return checked_tokens(static_cast<size_t>(virtual_block_size_));
     }
     return checked_tokens(config.seq_size_per_block);
+}
+
+bool CPSlotMapper::supportsPrefixReuse(const CacheConfig& config) const {
+    return !isSharded()
+           || ((config.loop_swa_prefix_cp_size <= 1 || config.loop_swa_prefix_cp_size == static_cast<size_t>(cp_size_))
+               && supportsShardedPrefixReuse(config));
+}
+
+bool CPSlotMapper::supportsShardedPrefixReuse(const CacheConfig& config) {
+    // A replicated Loop group may only reuse a prefix if the complete
+    // historical window is represented in that canonical tree node.
+    const auto& groups = config.groups();
+    return std::none_of(groups.begin(), groups.end(), [&](const GroupBase& group) {
+        if (group.tag != "loop_swa_kv") {
+            return false;
+        }
+        const auto& policy = group.policy;
+        if (!group.isLoopSwaGroup() || policy.cp_mapping != CpBlockMappingMode::NONE
+            || policy.cp_slice != CpBlockSliceMode::NONE || policy.sliding_window_size <= 0) {
+            return true;
+        }
+        if (config.loop_swa_prefix_cp_size > 1) {
+            return config.loopSwaPrefixPageCount(group) == 0;
+        }
+        // The original one-page tree layout is sufficient when the window
+        // fits an aligned physical page.
+        return static_cast<size_t>(policy.sliding_window_size) > group.seqSizePerBlock();
+    });
 }
 
 CacheKeysType CPSlotMapper::canonicalCacheKeys(const CacheKeysType& full_keys) const {

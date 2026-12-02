@@ -469,8 +469,12 @@ std::vector<GroupSetPtr> workLoopTestGroups(std::vector<GroupSetPtr> groups) {
         if (real_gpu) {
             auto layout = block_transfer_engine_test::makeTestBackingLayout(
                 group->payloadBytes(), true, group->usesPhysicalPayloadGeometry());
-            group->initialize(
-                group->groupSetId(), group->topologyPtr(), group->groupTags(), layout, group->evictionBlockBytes());
+            group->initialize(group->groupSetId(),
+                              group->topologyPtr(),
+                              group->groupTags(),
+                              layout,
+                              group->evictionBlockBytes(),
+                              group->checkpointPages());
         }
     }
     return groups;
@@ -651,10 +655,10 @@ void BlockTreeCacheTestPeer::refreshCandidateForTest(BlockTreeCache& cache, Tree
 }
 
 void BlockTreeCacheTestPeer::markPathMatchedForTest(BlockTreeCache& cache, const std::vector<TreeNode*>& path) {
-    std::lock_guard<std::mutex>                         lock(cache.mutex_);
-    const uint64_t                                      access_seq     = cache.evictor_.nextAccessSeq();
-    const int64_t                                       access_time_us = currentTimeUs();
-    std::vector<BlockTreeCacheReuseTimeMetrics>         metrics_list;
+    std::lock_guard<std::mutex>                 lock(cache.mutex_);
+    const uint64_t                              access_seq     = cache.evictor_.nextAccessSeq();
+    const int64_t                               access_time_us = currentTimeUs();
+    std::vector<BlockTreeCacheReuseTimeMetrics> metrics_list;
     for (const GroupSetPtr& group_set : cache.tree()->groupSets()) {
         const size_t reuse_count = std::min(group_set->computeReuseBlockCount(path.size()), path.size());
         for (size_t i = path.size() - reuse_count; i < path.size(); ++i) {
@@ -678,9 +682,9 @@ void BlockTreeCacheTestPeer::runMaintenanceForTest(BlockTreeCache& cache) {
 }
 
 bool BlockTreeCacheTestPeer::evictOneForGroupSetForTest(BlockTreeCache& cache,
-                                                         size_t          group_set_id,
-                                                         Tier            tier,
-                                                         bool            force_drop) {
+                                                        size_t          group_set_id,
+                                                        Tier            tier,
+                                                        bool            force_drop) {
     std::lock_guard<std::mutex> lock(cache.mutex_);
     if (!cache.config_.isTierEnabled(tier)) {
         return false;

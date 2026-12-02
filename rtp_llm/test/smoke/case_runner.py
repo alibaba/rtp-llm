@@ -262,11 +262,10 @@ class CaseRunner(object):
                     logging.info("keep-alive smoke stop file found: %s", stop_file)
                     break
                 for role, mgr in servers.items():
-                    if mgr.server_pid is not None and not os.path.exists(
-                        f"/proc/{mgr.server_pid}"
-                    ):
+                    if not mgr.is_alive():
                         raise RuntimeError(
-                            f"{role} server pid {mgr.server_pid} disappeared"
+                            f"{role} server pid {mgr.server_pid} exited "
+                            f"with code {mgr.exit_code}"
                         )
                 time.sleep(1)
         finally:

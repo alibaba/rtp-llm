@@ -31,13 +31,13 @@ const GroupSet* resolveGroupSet(const MemoryOperationRequestPB::CopyItem& item,
     }
     const GroupSet* match = nullptr;
     for (const auto& candidate : group_sets) {
-        if (!candidate || candidate->groupTags().size() != requested_tags.size()) {
+        if (!candidate || candidate->transferMemberTags().size() != requested_tags.size()) {
             continue;
         }
         const bool same_members = std::all_of(
-            candidate->groupTags().begin(), candidate->groupTags().end(), [&requested_tags](const std::string& tag) {
-                return requested_tags.find(tag) != requested_tags.end();
-            });
+            candidate->transferMemberTags().begin(),
+            candidate->transferMemberTags().end(),
+            [&requested_tags](const std::string& tag) { return requested_tags.find(tag) != requested_tags.end(); });
         if (!same_members) {
             continue;
         }
@@ -76,7 +76,7 @@ bool BlockTransferRequestConverter::decodeDeviceBlocks(const CopyItem&          
                                                        const GroupSet&            group_set,
                                                        std::vector<BlockIdxType>& blocks) {
     const auto&                                   device_pools = group_set.devicePools();
-    const auto&                                   group_tags   = group_set.groupTags();
+    const auto&                                   group_tags   = group_set.transferMemberTags();
     std::unordered_map<std::string, BlockIdxType> blocks_by_tag;
     for (const auto& group_block : item.group_blocks()) {
         if (group_block.tag().empty() || !blocks_by_tag.emplace(group_block.tag(), group_block.block_id()).second) {
@@ -127,8 +127,8 @@ bool BlockTransferRequestConverter::encodeTransfer(MemoryOperationRequestPB&    
             || descriptor.target_tier != first.target_tier) {
             return false;
         }
-        const GroupSet& group_set = *group_sets[descriptor.group_set_id];
-        const auto&     group_tags = group_set.groupTags();
+        const GroupSet& group_set  = *group_sets[descriptor.group_set_id];
+        const auto&     group_tags = group_set.transferMemberTags();
         const bool      has_device = descriptor.source_tier == Tier::DEVICE || descriptor.target_tier == Tier::DEVICE;
         if (has_device && descriptor.blocksAt(Tier::DEVICE).size() != group_tags.size()) {
             return false;
@@ -300,10 +300,10 @@ CacheCopyError BlockTransferRequestConverter::decodeCode(MemoryOperationResponse
 }
 
 std::optional<TransferTask>
-BlockTransferRequestConverter::decodeTransferTask(const MemoryOperationRequestPB&  request,
+BlockTransferRequestConverter::decodeTransferTask(const MemoryOperationRequestPB& request,
                                                   const std::vector<GroupSetPtr>& group_sets,
                                                   MemoryOperationResponsePB&      response,
-                                                  std::vector<size_t>*             wire_item_indices) {
+                                                  std::vector<size_t>*            wire_item_indices) {
     const auto reject = [&](const char* message) {
         TransferResult result(ErrorInfo(ErrorCode::INVALID_PARAMS, message));
         result.buffer_safe = true;
@@ -330,8 +330,8 @@ BlockTransferRequestConverter::decodeTransferTask(const MemoryOperationRequestPB
     }
     const auto timeout = request.timeout_ms() > 0 ? std::chrono::milliseconds(request.timeout_ms()) :
                                                     BlockTreeTaskPool::kDefaultQueueWaitTimeout;
-    const auto request_id = request.has_transfer_request_id() ? std::optional<int64_t>(request.transfer_request_id()) :
-                                                               std::nullopt;
+    const auto request_id =
+        request.has_transfer_request_id() ? std::optional<int64_t>(request.transfer_request_id()) : std::nullopt;
     TransferTask task(std::move(descriptors), timeout, request_id);
     task.setTraceId(request.transfer_trace_id());
     task.setWorkflow(request.transfer_workflow_id(), request.transfer_parent_id());

@@ -56,6 +56,23 @@ class OpenaiComparer(BaseComparer):
         return query_info
 
     def format_result(self, result_json: Dict[str, Any]) -> BaseModel:
+        if (
+            self.qr_info.get("compare_config", {}).get("output_ids_health_check")
+            is not None
+        ):
+            extra = result_json.get("extra_outputs")
+            raw_ids = extra.get("output_ids") if isinstance(extra, dict) else None
+            if raw_ids is not None and not (
+                isinstance(raw_ids, list)
+                and all(
+                    isinstance(row, list) and all(type(token) is int for token in row)
+                    for row in raw_ids
+                )
+            ):
+                raise SmokeException(
+                    QueryStatus.COMPARE_FAILED,
+                    "output_ids health: expected JSON integer token IDs before schema coercion",
+                )
         if not result_json and self.qr_info.get("compare_config", {}).get(
             "skip_choices", False
         ):
@@ -804,6 +821,39 @@ class OpenaiComparer(BaseComparer):
 
         expect_extra_outputs = copy.copy(expect_result.extra_outputs)
         actual_extra_outputs = copy.copy(actual_result.extra_outputs)
+        ids_health = compare_config.get("output_ids_health_check")
+        if ids_health is not None:
+            vocab_size = ids_health["vocab_size"]
+            rows = getattr(actual_extra_outputs, "output_ids", None)
+            choices = actual_result.choices or []
+            valid = (
+                isinstance(rows, list)
+                and len(rows) == len(choices) > 0
+                and all(
+                    isinstance(row, list)
+                    and row
+                    and all(
+                        type(token) is int and 0 <= token < vocab_size for token in row
+                    )
+                    for row in rows
+                )
+                and actual_result.usage is not None
+                and sum(len(row) for row in rows)
+                == actual_result.usage.completion_tokens
+            )
+            if not valid:
+                diffs.append(
+                    "output_ids health: missing, invalid token IDs or completion count mismatch"
+                )
+            # With no token golden, validate IDs structurally while keeping
+            # every other extra output subject to the normal comparison.
+            if expect_extra_outputs is None and actual_extra_outputs is not None:
+                actual_extra_outputs.output_ids = None
+                if all(
+                    value is None
+                    for value in actual_extra_outputs.model_dump().values()
+                ):
+                    actual_extra_outputs = None
         if expect_extra_outputs is not None and actual_extra_outputs is not None:
             self._compare_extra_outputs(
                 expect_extra_outputs,
@@ -812,7 +862,7 @@ class OpenaiComparer(BaseComparer):
                 actual_result.extra_outputs,
                 diffs,
             )
-        elif expect_result.extra_outputs != actual_result.extra_outputs:
+        elif expect_extra_outputs != actual_extra_outputs:
             diffs.append(
                 self._format_expect_actual(
                     "extra_outputs not equal (one side None)",
@@ -1033,7 +1083,9 @@ class OpenaiComparer(BaseComparer):
                         )
                         continue
                     for idx, (item1, item2) in enumerate(zip(value1, value2)):
-                        if isinstance(item1, BaseModel) and isinstance(item2, BaseModel):
+                        if isinstance(item1, BaseModel) and isinstance(
+                            item2, BaseModel
+                        ):
                             dict1 = item1.model_dump(mode="json")
                             dict2 = item2.model_dump(mode="json")
                             for ignore_field in nested_ignore[field]:

@@ -7,7 +7,8 @@ import copy
 import logging
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Dict, List, NamedTuple, Optional
+from typing import Dict, Iterator, List, NamedTuple, Optional
+from weakref import ReferenceType, ref
 
 import torch
 
@@ -23,9 +24,10 @@ try:
 except (ImportError, AttributeError, ValueError) as _e:
     logging.warning(f"flash_mla not available: {_e}. Requires CUDA >= 12.9")
 
-from rtp_llm.models_py.distributed.collective_torch import Group
+from rtp_llm.models_py.distributed.collective_torch import Group, _get_group
 from rtp_llm.models_py.distributed.pynccl_cp import (
     all_gather,
+    all_gather_into_tensor,
     defer_padded_scatter_enabled,
 )
 from rtp_llm.models_py.distributed.pynccl_cp import enabled as cp_opt_enabled
@@ -40,9 +42,14 @@ from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.triton_kv_scatter
     triton_kv_scatter,
 )
 from rtp_llm.ops import AttentionConfigs, FMHAConfig, FMHAType, ParallelismConfig
-from rtp_llm.ops.compute_ops import KVCache, PyAttentionInputs, rtp_llm_ops
-
+from rtp_llm.ops.compute_ops import (
+    KVCache,
+    LayerKVCache,
+    PyAttentionInputs,
+    rtp_llm_ops,
+)
 from rtp_llm.utils.model_weight import W
+
 from .cp_topk_offsets_triton import offset_cp_topk
 from .flashmla_sparse_impl import (
     SparseMlaFp8DecodeParams,
@@ -54,6 +61,31 @@ from .flashmla_sparse_impl import (
     _topk_2d,
 )
 from .glm53_prefill_workspace import Glm53PrefillWorkspace
+from .loop_swa_mla_cp import (
+    MAX_SELECTED_QUERY_ROWS,
+    CpKvExchange,
+    choose_dense_cp_kv,
+    exchange_selected_cp_kv,
+    join_loop_cp_indices,
+    prepare_cp_kv_exchange,
+    prepare_cp_kv_selection,
+    reuse_cp_plan_fits,
+    selected_cp_tile_fits,
+    selected_g_workspace_rows,
+    upconvert_contiguous_mla_rows,
+)
+
+
+class _LoopCpTile(NamedTuple):
+    begin: int
+    end: int
+    exchange: CpKvExchange
+    retained_bytes: int
+
+
+class _LoopCpSelectionPlan(NamedTuple):
+    source: ReferenceType[torch.Tensor]
+    tiles: tuple[Optional[_LoopCpTile], ...]
 
 
 class _RankMajorKv(NamedTuple):
@@ -954,6 +986,7 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
                     self.kv_restore_unpad_indices,
                     slots,
                     _as_uint8(kv_cache.kv_cache_base),
+                    power_of_two_scales=self.kv_cache_write_op.power_of_two_scales,
                 ):
                     return
             gathered_ckv = gathered_ckv[self.kv_restore_unpad_indices]
@@ -1085,7 +1118,9 @@ class SparseMlaFp8CPOp(SparseMlaFp8Op):
         if rank_major:
             return _RankMajorKv(gathered, self.sharded_kv_restore_indices)
         if fused_kv is not None:
-            torch.index_select(gathered, 0, self.sharded_kv_restore_indices, out=fused_kv)
+            torch.index_select(
+                gathered, 0, self.sharded_kv_restore_indices, out=fused_kv
+            )
         return None
 
     def _attend_with_kvcache(
@@ -1401,7 +1436,9 @@ class SparseMlaCpImpl(SparseMlaImpl):
         key = k_pe
         if op.full_rope_pos_ids is not None:
             self.rope_impl.forward(
-                key.unsqueeze(1)[:, :0, :], key, self.rope_params,
+                key.unsqueeze(1)[:, :0, :],
+                key,
+                self.rope_params,
                 precomputed_pos_ids=op.full_rope_pos_ids,
             )
         rows = compressed_kv.size(0)
@@ -1420,7 +1457,10 @@ class SparseMlaCpImpl(SparseMlaImpl):
                     packed, Group.TP, output=received[: rows * self._cp_size]
                 )
                 op.write_gathered_kv(
-                    gathered[:, :-rope_width], gathered[:, -rope_width:], kv_cache, publish=False
+                    gathered[:, :-rope_width],
+                    gathered[:, -rope_width:],
+                    kv_cache,
+                    publish=False,
                 )
                 fused = op._gather_sharded_kv_cache(
                     kv_cache,
@@ -1443,6 +1483,7 @@ class SparseMlaCpImpl(SparseMlaImpl):
     def prepare(
         self, attn_inputs: PyAttentionInputs, forbid_realloc: bool = False
     ) -> None:
+        self._loop_cp_selection_plan: Optional[_LoopCpSelectionPlan] = None
         cp_info = attn_inputs.context_parallel_info
         assert cp_info is not None
         attn_for_prepare = copy.copy(attn_inputs)
@@ -1576,9 +1617,33 @@ class SparseMlaCpImpl(SparseMlaImpl):
         kv_cache: Optional[KVCache],
         layer_id: int,
         topk_indices: Optional[torch.Tensor],
+        *,
+        loop_pass1_cache: Optional[LayerKVCache] = None,
+        loop_swa_inputs: Optional[PyAttentionInputs] = None,
     ) -> torch.Tensor:
         workspace = self._glm53_prefill_workspace
         try:
+            if loop_pass1_cache is not None or loop_swa_inputs is not None:
+                if (
+                    loop_pass1_cache is None
+                    or loop_swa_inputs is None
+                    or kv_cache is None
+                    or topk_indices is None
+                ):
+                    raise RuntimeError(
+                        "GLM loop CP needs both KV banks and the pass-1 top-k"
+                    )
+                return self._forward_loop_swa_cp(
+                    q,
+                    compressed_kv,
+                    k_pe,
+                    kv_cache,
+                    loop_pass1_cache,
+                    loop_swa_inputs,
+                    layer_id,
+                    topk_indices,
+                )
+            self._loop_cp_selection_plan = None
             return self._forward_impl(
                 q, compressed_kv, k_pe, kv_cache, layer_id, topk_indices
             )
@@ -1588,6 +1653,362 @@ class SparseMlaCpImpl(SparseMlaImpl):
             # non-attention peak. This also covers OOM/kernel exception paths.
             if workspace is not None:
                 workspace.release()
+
+    def _forward_loop_swa_cp(
+        self,
+        q: torch.Tensor,
+        compressed_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+        swa_cache: LayerKVCache,
+        pass1_cache: LayerKVCache,
+        swa_inputs: PyAttentionInputs,
+        layer_id: int,
+        topk_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        op = self.fmha_impl
+        # The main generation wrapper always runs sharded CP prompt prefill
+        # eagerly. The selected exchange has data-dependent NCCL split sizes.
+        if op.kv_cache_sharded and (
+            op.use_cuda_graph or torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError("Sharded GLM Loop CP prefill requires eager execution")
+        q_pe = q[:, :, self.nope_head_dim :]
+        self.rope_impl.forward(
+            q_pe, k_pe, self.rope_params, precomputed_pos_ids=op.full_rope_pos_ids
+        )
+        # All CP ranks publish the same SWA bytes. Gather fresh projected K/V
+        # in rank-major order and restore the full unpadded request layout.
+        # Both collectives are required even on a rank whose Q is all padding.
+        packed = torch.cat((compressed_kv, k_pe), dim=-1)
+        padded_queries = packed.size(0)
+        restored = all_gather(packed, group=Group.TP, role="mla_ckv")[
+            op.kv_restore_unpad_indices
+        ]
+        full_ckv, full_k_pe = restored.split(
+            (compressed_kv.size(-1), k_pe.size(-1)), dim=-1
+        )
+        extra_cache, plan = self._prepare_loop_swa_bank(
+            full_ckv, full_k_pe, swa_cache, swa_inputs
+        )
+        fresh_rows = restored.size(0)
+        del packed, restored, full_ckv, full_k_pe
+
+        if not pass1_cache.kv_cache_base.is_cuda:
+            raise RuntimeError("GLM loop CP requires device-resident pass-1 KV")
+        local_ids = op.total_local_ids
+        local_queries = local_ids.numel()
+        swa_indices = plan.attention_indices[op.total_global_ids]
+        if op.kv_cache_sharded:
+            assert plan.prefix_slots is not None
+            prefix_rows = op.prefill_cp_size * op.sharded_total_local_kv_len
+            swa_rows = plan.prefix_slots.numel() + fresh_rows if local_queries else 0
+            topk = _topk_2d(topk_indices)
+            global_indices = (
+                offset_cp_topk(
+                    topk,
+                    op.precomputed_kv_offsets,
+                    op.sharded_kv_restore_indices,
+                    prefix_rows,
+                )
+                if local_queries
+                else topk[:0]
+            )
+            output = self._attend_loop_cp_selected_bf16(
+                q,
+                local_ids,
+                pass1_cache,
+                extra_cache,
+                global_indices,
+                swa_indices,
+                swa_rows,
+                min(padded_queries, fresh_rows),
+                layer_id,
+                selection_source=topk_indices,
+            )
+        elif local_queries:
+            global_indices = op._convert_topk_indices_to_global(topk_indices).squeeze(1)
+            attn_output = self._attend_loop_banks(
+                self._apply_input_bmm(q[local_ids], layer_id),
+                _as_uint8(pass1_cache.kv_cache_base),
+                extra_cache,
+                global_indices,
+                swa_indices,
+            )
+            output = self._apply_output_bmm(attn_output, layer_id)
+        if not local_queries:
+            return q.new_zeros(
+                (q.size(0), self.num_heads, self.weights[layer_id][W.mla_vc].size(-1))
+            )
+        return triton_kv_scatter(
+            output,
+            local_ids,
+            q.size(0),
+            reverse_indices=op.scatter_reverse_indices,
+        )
+
+    def _loop_cp_tiles(
+        self,
+        global_indices: torch.Tensor,
+        query_bound: int,
+        g_capacity: int,
+        row_bytes: int,
+        bf16_row_bytes: int,
+        group,
+    ) -> Iterator[Optional[_LoopCpTile]]:
+        op = self.fmha_impl
+        local_history = op.sharded_total_local_kv_len
+        dense_g_rows = op.prefill_cp_size * local_history
+        actual_scratch = 0
+        if not cp_opt_enabled() and op.block_table.size(0) > 1:
+            # The unpadded local scratch can differ by rank. Its padded upper
+            # bound is shared, so ranks never choose different collectives.
+            actual_scratch = local_history
+        dense_workspace = (
+            dense_g_rows + local_history + actual_scratch
+        ) * bf16_row_bytes
+        dense_remote = (op.prefill_cp_size - 1) * dense_g_rows * bf16_row_bytes
+        topk = global_indices.size(1)
+        tile_rows = MAX_SELECTED_QUERY_ROWS
+        begin = 0
+        while begin < query_bound:
+            end = min(begin + tile_rows, query_bound)
+            queries = end - begin
+            selection = prepare_cp_kv_selection(
+                global_indices[begin:end], local_history, group
+            )
+            if begin == 0 and choose_dense_cp_kv(
+                selection,
+                query_bound,
+                queries,
+                row_bytes,
+                dense_workspace,
+                dense_remote,
+            ):
+                del selection
+                yield None
+                return
+            if not selected_cp_tile_fits(
+                selection, queries * topk, g_capacity, row_bytes, bf16_row_bytes
+            ):
+                del selection
+                if queries == 1:
+                    raise RuntimeError("One query exceeds the Loop CP selection budget")
+                tile_rows = queries // 2
+                continue
+            exchange = prepare_cp_kv_exchange(selection, local_history, group)
+            retained_bytes = (queries * topk + selection.max_serve) * 4
+            del selection
+            yield _LoopCpTile(begin, end, exchange, retained_bytes)
+            begin = end
+
+    def _attend_loop_cp_selected_bf16(
+        self,
+        q: torch.Tensor,
+        local_ids: torch.Tensor,
+        pass1_cache: LayerKVCache,
+        extra_cache: torch.Tensor,
+        global_indices: torch.Tensor,
+        swa_indices: torch.Tensor,
+        swa_rows: int,
+        query_bound: int,
+        layer_id: int,
+        *,
+        selection_source: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        op = self.fmha_impl
+        assert op.block_table is not None and op.sharded_workspace_starts is not None
+        packed = _as_uint8(pass1_cache.kv_cache_base)
+        if packed.ndim == 4:
+            packed = packed.squeeze(2)
+        group = _get_group(Group.TP)
+        width = self.kv_lora_rank + self.rope_head_dim
+        row_bytes = packed.size(-1)
+        dense_g_rows = op.prefill_cp_size * op.sharded_total_local_kv_len
+        g_capacity = selected_g_workspace_rows(dense_g_rows, 2 * width)
+        if not local_ids.numel():
+            local_capacity = 0
+        else:
+            local_capacity = min(g_capacity, global_indices.numel())
+
+        plan = getattr(self, "_loop_cp_selection_plan", None)
+        # The model passes the same saved indexer result to adjacent Loop
+        # layers on every rank. prepare() resets the lease for each forward.
+        reuse_plan = (
+            selection_source is not None
+            and plan is not None
+            and plan.source() is selection_source
+        )
+        if reuse_plan:
+            tiles = iter(plan.tiles)
+        else:
+            self._loop_cp_selection_plan = None
+            del plan
+            tiles = self._loop_cp_tiles(
+                global_indices, query_bound, g_capacity, row_bytes, 2 * width, group
+            )
+        retained_tiles = [] if selection_source is not None and not reuse_plan else None
+        retained_bytes = 0
+        fused = None
+
+        logger = logging.getLogger(__name__)
+        log_metrics = logger.isEnabledFor(logging.DEBUG)
+        hits = sent = received = peak_selected = num_tiles = 0
+        outputs = []
+        # Both the padded local Q count and the restored global Q count are
+        # common to all ranks. Empty-Q ranks still fulfill remote G requests.
+        for tile in tiles:
+            if tile is None:
+                if selection_source is not None and not reuse_plan:
+                    self._loop_cp_selection_plan = _LoopCpSelectionPlan(
+                        ref(selection_source), (None,)
+                    )
+                logger.debug("Loop CP layer %d: bounded dense G gather", layer_id)
+                return self._attend_loop_cp_dense_bf16(
+                    q,
+                    local_ids,
+                    pass1_cache,
+                    extra_cache,
+                    global_indices,
+                    swa_indices,
+                    dense_g_rows,
+                    swa_rows,
+                    layer_id,
+                )
+            begin, end, exchange, metadata_bytes = tile
+            if retained_tiles is not None:
+                retained_bytes += metadata_bytes
+                if reuse_cp_plan_fits(retained_bytes):
+                    retained_tiles.append(tile)
+                else:
+                    # This bound is computed from all-rank counts. Every
+                    # peer discards the plan together, avoiding divergent collectives.
+                    retained_tiles = None
+            if fused is None:
+                fused = packed.new_empty(
+                    (local_capacity + swa_rows, width), dtype=torch.bfloat16
+                )
+                if swa_rows:
+                    upconvert_contiguous_mla_rows(extra_cache, fused[local_capacity:])
+            selected = exchange_selected_cp_kv(
+                exchange,
+                packed,
+                op.block_table,
+                op.sharded_workspace_starts,
+                group,
+            )
+            selected_rows = selected.size(0)
+            if selected_rows:
+                upconvert_contiguous_mla_rows(
+                    selected.unsqueeze(0), fused[:selected_rows]
+                )
+            del selected
+            if exchange.indices.size(0):
+                outputs.append(
+                    self._attend_loop_cp_bf16(
+                        q,
+                        local_ids[begin:end],
+                        fused,
+                        exchange.indices,
+                        swa_indices[begin:end],
+                        local_capacity,
+                        layer_id,
+                    )
+                )
+            if log_metrics:
+                num_tiles += 1
+                hits += selected_rows
+                rank = op.prefill_cp_rank
+                sent += sum(exchange.serve_sizes) - exchange.serve_sizes[rank]
+                received += selected_rows - exchange.ask_sizes[rank]
+                peak_selected = max(peak_selected, selected_rows)
+        if retained_tiles:
+            self._loop_cp_selection_plan = _LoopCpSelectionPlan(
+                ref(selection_source), tuple(retained_tiles)
+            )
+        if log_metrics and fused is not None:
+            refs = int((global_indices >= 0).count_nonzero().item())
+            logger.debug(
+                "Loop CP layer %d: tiles=%d reused_plan=%s G refs=%d "
+                "tile_unique=%d peak_tile_rows=%d "
+                "remote_packed_send_bytes=%d remote_packed_receive_bytes=%d "
+                "dense_bf16_receive_bytes=%d joint_workspace_bytes=%d",
+                layer_id,
+                num_tiles,
+                reuse_plan,
+                refs,
+                hits,
+                peak_selected,
+                sent * row_bytes,
+                received * row_bytes,
+                (op.prefill_cp_size - 1) * op.sharded_total_local_kv_len * 2 * width,
+                fused.numel() * fused.element_size(),
+            )
+        if not outputs:
+            return None
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def _attend_loop_cp_dense_bf16(
+        self,
+        q: torch.Tensor,
+        local_ids: torch.Tensor,
+        pass1_cache: LayerKVCache,
+        extra_cache: torch.Tensor,
+        global_indices: torch.Tensor,
+        swa_indices: torch.Tensor,
+        prefix_rows: int,
+        swa_rows: int,
+        layer_id: int,
+    ) -> Optional[torch.Tensor]:
+        fused = self._gather_loop_cp_bf16(pass1_cache, prefix_rows, swa_rows)
+        if not local_ids.numel():
+            return None
+        upconvert_contiguous_mla_rows(extra_cache, fused[prefix_rows:])
+        return self._attend_loop_cp_bf16(
+            q, local_ids, fused, global_indices, swa_indices, prefix_rows, layer_id
+        )
+
+    def _gather_loop_cp_bf16(
+        self, pass1_cache: LayerKVCache, prefix_rows: int, swa_rows: int
+    ) -> torch.Tensor:
+        op = self.fmha_impl
+        fused = torch.empty(
+            (prefix_rows + swa_rows, self.kv_lora_rank + self.rope_head_dim),
+            dtype=torch.bfloat16,
+            device=pass1_cache.kv_cache_base.device,
+        )
+        prefix = fused[:prefix_rows]
+
+        def gather_into_prefix(local_fused, group):
+            all_gather_into_tensor(prefix, local_fused, group=group)
+            return prefix
+
+        # The caller holds any layered read scope on the current stream.
+        # Gather directly into the combined workspace in rank-major order.
+        op._gather_sharded_kv_cache(
+            pass1_cache, None, gather=gather_into_prefix, rank_major=True
+        )
+        return fused
+
+    def _attend_loop_cp_bf16(
+        self, q, local_ids, fused, global_indices, swa_indices, swa_offset, layer_id
+    ) -> torch.Tensor:
+        """The sparse kernel sees both banks as one TopK row per query."""
+        kv = fused.unsqueeze(1)
+        outputs = []
+        for begin in range(0, local_ids.numel(), 128):
+            end = min(begin + 128, local_ids.numel())
+            indices = join_loop_cp_indices(
+                global_indices[begin:end], swa_indices[begin:end], swa_offset
+            )
+            out, _, _ = flash_mla_sparse_fwd(
+                self._apply_input_bmm(q[local_ids[begin:end]], layer_id),
+                kv,
+                indices,
+                self.fmha_impl.scale,
+                d_v=self.kv_lora_rank,
+            )
+            outputs.append(self._apply_output_bmm(out, layer_id))
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
 
     def _forward_impl(
         self,
@@ -1633,7 +2054,9 @@ class SparseMlaCpImpl(SparseMlaImpl):
 
         prepared_kv = self._prepared_kv
         if prepared_kv is None:
-            prepared_kv = self._prepare_overlapped_cache(layer_id, kv_cache, k_pe.size(-1))
+            prepared_kv = self._prepare_overlapped_cache(
+                layer_id, kv_cache, k_pe.size(-1)
+            )
         original_q_len = None
         local_ids = self.fmha_impl.total_local_ids
         if (

@@ -68,10 +68,23 @@ uint32_t GroupBase::localKvHeadNum() const {
     return spec->local_kv_head_num;
 }
 
-size_t
-GroupBase::chunkCacheBlockCount(int prompt_tokens, int chunk_tokens, bool reuse_cache, int reserve_tokens) const {
+bool GroupBase::isLoopSwaGroup() const {
+    return tag == "loop_swa_kv" && policy.group_type == CacheGroupType::SWA && policy.enable_prefix_reuse;
+}
+
+int GroupBase::reuseTailBlockLimit(int configured_tail_blocks) const {
+    if (isLoopSwaGroup() && configured_tail_blocks == std::numeric_limits<int>::max()) {
+        // The normal default must not expand GLM5.4 Pass 2 into a full-context cache.
+        return static_cast<int>(std::max(1u, policy.active_tail_blocks));
+    }
+    return configured_tail_blocks;
+}
+
+size_t GroupBase::chunkCacheBlockCount(
+    int prompt_tokens, int chunk_tokens, bool reuse_cache, int reserve_tokens, int reuse_tail_blocks) const {
+    const bool bounded_loop_swa = reuse_cache && isLoopSwaGroup();
     if (prompt_tokens <= 0 || chunk_tokens <= 0 || policy.group_type == CacheGroupType::FULL
-        || policy.shared_chunk_state || (reuse_cache && policy.enable_prefix_reuse)) {
+        || policy.shared_chunk_state || (reuse_cache && policy.enable_prefix_reuse && !bounded_loop_swa)) {
         return 0;
     }
     const size_t block_tokens = seqSizePerBlock();
@@ -82,16 +95,19 @@ GroupBase::chunkCacheBlockCount(int prompt_tokens, int chunk_tokens, bool reuse_
         history = policy.sliding_window_size > 0 ? pages(static_cast<size_t>(policy.sliding_window_size - 1)) :
                                                    std::max<size_t>(1, policy.active_tail_blocks);
     }
-    const size_t write_tokens = static_cast<size_t>(chunk_tokens) + static_cast<size_t>(std::max(reserve_tokens, 0));
-    const size_t banks        = std::max(pages(write_tokens) + history, static_cast<size_t>(policy.active_tail_blocks));
+    const size_t write_tokens  = static_cast<size_t>(chunk_tokens) + static_cast<size_t>(std::max(reserve_tokens, 0));
+    const size_t active_tail   = policy.active_tail_blocks;
+    const size_t reuse_limit   = static_cast<size_t>(reuseTailBlockLimit(reuse_tail_blocks));
+    const size_t retained_tail = bounded_loop_swa ? std::max(active_tail, reuse_limit) : active_tail;
+    const size_t banks         = std::max(pages(write_tokens) + history, retained_tail);
     return std::min(pages(static_cast<size_t>(prompt_tokens)), banks);
 }
 
 size_t CacheTopology::blockSizeBytesForGroup(std::string_view group_tag) const {
-    const auto& cache_group            = group(group_tag);
-    const auto  kv_block_stride_bytes  = cache_group.kvBlockStrideBytes();
-    const auto  kv_scale_stride_bytes  = cache_group.kvScaleStrideBytes();
-    const auto  layer_count            = layerIdsForGroup(group_tag).size();
+    const auto& cache_group           = group(group_tag);
+    const auto  kv_block_stride_bytes = cache_group.kvBlockStrideBytes();
+    const auto  kv_scale_stride_bytes = cache_group.kvScaleStrideBytes();
+    const auto  layer_count           = layerIdsForGroup(group_tag).size();
     RTP_LLM_CHECK_WITH_INFO(kv_scale_stride_bytes <= std::numeric_limits<size_t>::max() - kv_block_stride_bytes,
                             "CacheTopology tag=%s stride overflow",
                             cache_group.tag.c_str());

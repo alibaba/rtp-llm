@@ -7,6 +7,21 @@
 
 namespace rtp_llm {
 
+// The desired working set depends on serving concurrency, not context capacity.
+struct LoopSwaPoolSizing {
+    uint32_t minimum_blocks = 0;
+    uint32_t desired_blocks = 0;
+
+    uint32_t blockCount(uint32_t baseline) const {
+        return std::clamp(baseline, minimum_blocks, desired_blocks);
+    }
+};
+
+struct LoopSwaPoolBudget {
+    LoopSwaPoolSizing sizing;
+    size_t            bytes_per_block = 0;
+};
+
 struct MlaHostCachePlan {
     uint32_t logical_blocks               = 0;
     uint32_t prefill_hbm_layers           = 0;
@@ -34,14 +49,16 @@ struct MlaHostCachePlan {
 };
 
 struct LayeredMlaPrefillBudget {
-    size_t   device_bytes               = 0;
-    size_t   host_bytes                 = 0;
-    size_t   all_device_bytes_per_block = 0;
-    size_t   layer_bytes_per_block      = 0;
-    uint32_t main_layers                = 0;
-    uint32_t max_logical_blocks         = 0;
-    uint32_t max_staging_blocks         = 0;
-    uint32_t requested_staging_layers   = 4;
+    size_t            device_bytes               = 0;
+    size_t            host_bytes                 = 0;
+    size_t            all_device_bytes_per_block = 0;
+    size_t            layer_bytes_per_block      = 0;
+    uint32_t          main_layers                = 0;
+    uint32_t          max_logical_blocks         = 0;
+    uint32_t          max_staging_blocks         = 0;
+    uint32_t          requested_staging_layers   = 4;
+    uint32_t          readback_end_layer         = 0;
+    LoopSwaPoolBudget resident_loop_swa{};
 };
 
 namespace mla_cache_budget {
@@ -83,23 +100,30 @@ inline MlaHostCachePlan planLayeredMlaPrefill(const LayeredMlaPrefillBudget& inp
     // Keep at least the first MLA layer in HBM. All other group storage (such
     // as Indexer KV and the draft model) is still charged to the device budget.
     for (uint32_t host_layers = 1; host_layers < input.main_layers; ++host_layers) {
-        const size_t   host_block_bytes    = host_layers * input.layer_bytes_per_block;
-        const size_t   device_block_bytes  = input.all_device_bytes_per_block - host_block_bytes;
-        const uint32_t staging_layers      = std::min(host_layers, input.requested_staging_layers);
-        const size_t   staging_block_bytes = staging_layers * input.layer_bytes_per_block;
-        const auto     host_limit =
+        const size_t   host_block_bytes   = host_layers * input.layer_bytes_per_block;
+        const size_t   device_block_bytes = input.all_device_bytes_per_block - host_block_bytes;
+        const uint32_t staging_layers     = std::min(host_layers, input.requested_staging_layers);
+        const uint32_t hbm_layers         = input.main_layers - host_layers;
+        // A replay can read an earlier host layer while the writeback ring
+        // already holds later layers. Reserve an independent read-only slab.
+        const size_t staging_block_bytes =
+            (staging_layers + (hbm_layers < input.readback_end_layer ? 1 : 0)) * input.layer_bytes_per_block;
+        const auto host_limit =
             static_cast<uint32_t>(std::min<size_t>(input.max_logical_blocks, input.host_bytes / host_block_bytes));
         const auto logical_blocks = mla_cache_budget::largestFittingBlockCount(host_limit, [&](uint32_t blocks) {
             size_t remaining = input.device_bytes;
             return mla_cache_budget::charge(remaining, device_block_bytes, blocks)
                    && mla_cache_budget::charge(
-                       remaining, staging_block_bytes, std::min(blocks, input.max_staging_blocks));
+                       remaining, staging_block_bytes, std::min(blocks, input.max_staging_blocks))
+                   && mla_cache_budget::charge(remaining,
+                                               input.resident_loop_swa.bytes_per_block,
+                                               input.resident_loop_swa.sizing.blockCount(blocks));
         });
         // An equal capacity prefers the smaller host suffix. Block zero is
         // the sentinel and cannot be admitted for a request.
         if (logical_blocks > 1 && logical_blocks > best.logical_blocks) {
             best.logical_blocks         = logical_blocks;
-            best.prefill_hbm_layers     = input.main_layers - host_layers;
+            best.prefill_hbm_layers     = hbm_layers;
             best.prefill_staging_blocks = std::min(input.max_staging_blocks, logical_blocks);
             best.prefill_staging_layers = staging_layers;
         }
@@ -142,16 +166,17 @@ inline size_t pinnedMlaRequiredTokenSlots(size_t target_topk, size_t draft_topk,
 }
 
 struct PinnedMlaDecodeBudget {
-    size_t   device_bytes                    = 0;
-    size_t   host_bytes                      = 0;
-    size_t   mla_bytes_per_block             = 0;
-    size_t   device_metadata_bytes_per_block = 0;
-    size_t   resident_workspace_bytes        = 0;
-    uint32_t resident_blocks                 = 0;
-    uint32_t max_logical_blocks              = 0;
-    uint32_t max_device_blocks               = 0;
-    uint32_t hbm_share_denominator           = 0;
-    size_t   context_workspace_bytes         = 0;
+    size_t            device_bytes                    = 0;
+    size_t            host_bytes                      = 0;
+    size_t            mla_bytes_per_block             = 0;
+    size_t            device_metadata_bytes_per_block = 0;
+    size_t            resident_workspace_bytes        = 0;
+    uint32_t          resident_blocks                 = 0;
+    uint32_t          max_logical_blocks              = 0;
+    uint32_t          max_device_blocks               = 0;
+    uint32_t          hbm_share_denominator           = 0;
+    size_t            context_workspace_bytes         = 0;
+    LoopSwaPoolBudget resident_loop_swa{};
 };
 
 inline MlaHostCachePlan planPinnedMlaDecode(const PinnedMlaDecodeBudget& input) {
@@ -168,23 +193,29 @@ inline MlaHostCachePlan planPinnedMlaDecode(const PinnedMlaDecodeBudget& input) 
         return plan;
     }
     const size_t hbm_bytes_per_block = input.mla_bytes_per_block + input.device_metadata_bytes_per_block;
-    size_t       for_host_metadata   = device_bytes;
-    if (!mla_cache_budget::charge(for_host_metadata, hbm_bytes_per_block, min_hbm_blocks)) {
+    const auto   extra_limit         = input.max_logical_blocks - min_hbm_blocks;
+    const auto   host_limit =
+        static_cast<uint32_t>(std::min<size_t>(extra_limit, input.host_bytes / input.mla_bytes_per_block));
+    if (host_limit == 0) {
         return plan;
     }
-
-    const auto host_blocks =
-        static_cast<uint32_t>(std::min({static_cast<size_t>(input.max_logical_blocks - min_hbm_blocks),
-                                        input.host_bytes / input.mla_bytes_per_block,
-                                        for_host_metadata / input.device_metadata_bytes_per_block}));
-    if (host_blocks == 0) {
+    // At a fixed logical capacity, using the most host pages minimizes HBM usage.
+    const auto extra_blocks = mla_cache_budget::largestFittingBlockCount(extra_limit, [&](uint32_t extra) {
+        const auto host_blocks = std::min(extra, host_limit);
+        const auto hbm_blocks  = min_hbm_blocks + extra - host_blocks;
+        size_t     remaining   = device_bytes;
+        return hbm_blocks <= input.max_device_blocks
+               && mla_cache_budget::charge(remaining, hbm_bytes_per_block, hbm_blocks)
+               && mla_cache_budget::charge(remaining, input.device_metadata_bytes_per_block, host_blocks)
+               && mla_cache_budget::charge(remaining,
+                                           input.resident_loop_swa.bytes_per_block,
+                                           input.resident_loop_swa.sizing.blockCount(min_hbm_blocks + extra));
+    });
+    if (extra_blocks == 0) {
         return plan;
     }
-    const size_t for_hbm  = device_bytes - host_blocks * input.device_metadata_bytes_per_block;
-    const auto hbm_blocks = static_cast<uint32_t>(std::min({static_cast<size_t>(input.max_logical_blocks - host_blocks),
-                                                            static_cast<size_t>(input.max_device_blocks),
-                                                            for_hbm / hbm_bytes_per_block}));
-    plan.logical_blocks   = hbm_blocks + host_blocks;
+    const auto host_blocks            = std::min(extra_blocks, host_limit);
+    plan.logical_blocks               = min_hbm_blocks + extra_blocks;
     plan.decode_host_blocks           = host_blocks;
     plan.decode_resident_blocks       = input.resident_blocks;
     plan.decode_hbm_share_denominator = input.hbm_share_denominator;

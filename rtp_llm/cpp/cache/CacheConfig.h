@@ -58,13 +58,20 @@ public:
     // Resolved before allocator construction. Only FULL/BLOCK_ROUND_ROBIN
     // groups use compact owned-page tables; LINEAR state keeps its own policy.
     bool local_kv_cache_sharded = false;
+    // The prefill-side replicated SWA checkpoint is local to this CP cache tree.
+    size_t loop_swa_prefix_cp_size = 1;
+
+    size_t loopSwaPrefixPageCount(const GroupBase& group) const;
+    bool   hasMultiPageLoopSwaPrefix() const;
+    int    loopSwaCheckpointTailBlocks(const GroupBase& group) const;
+    int    reuseTailBlocksForGroup(const GroupBase& group) const;
 
     rtp_llm::DataType dtype              = rtp_llm::DataType::TYPE_INVALID;
     uint32_t          layer_num          = 0;  // the number of main model layers
     uint32_t          global_layer_begin = 0;
     // Legacy model-level transport/event metadata; never determines per-group storage layout.
-    bool              use_mla            = false;
-    bool              is_sparse          = false;
+    bool use_mla   = false;
+    bool is_sparse = false;
 
     // Block configuration
     size_t seq_size_per_block = 1;  // tokens/base cache-key block; groups may cover multiple key blocks
@@ -76,6 +83,7 @@ public:
     int reuse_cache_tail_blocks = std::numeric_limits<int>::max();
     // Deployment sizing only; never part of a cache Spec or group policy identity.
     std::map<std::string, uint32_t> pool_block_weights;
+    LoopSwaPoolSizing               loop_swa_pool_sizing;
 
     // Accepted-prefix replay is enabled for target LINEAR groups during MTP.
     // Group IDs follow the merged physical topology; the draft groups are excluded.

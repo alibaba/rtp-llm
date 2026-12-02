@@ -206,6 +206,55 @@ void CacheConfig::setGroupBlockLayout(const std::vector<std::string>& group_tags
     cache_topology = CacheTopology::create(std::move(groups), topology().layers());
 }
 
+size_t CacheConfig::loopSwaPrefixPageCount(const GroupBase& group) const {
+    const auto& policy = group.policy;
+    if (!local_kv_cache_sharded || loop_swa_prefix_cp_size <= 1 || !group.isLoopSwaGroup()
+        || policy.cp_mapping != CpBlockMappingMode::NONE || policy.cp_slice != CpBlockSliceMode::NONE
+        || policy.shared_chunk_state || policy.sliding_window_size <= 1 || group.seqSizePerBlock() != seq_size_per_block
+        || group.kernelBlocksPerKvBlock() != 1) {
+        return 0;
+    }
+    const auto page_tokens = group.seqSizePerBlock();
+    const auto history     = static_cast<size_t>(policy.sliding_window_size - 1);
+    const auto pages       = history / page_tokens + (history % page_tokens != 0);
+    // Fixed-size snapshots fit entirely inside one canonical key. Anything
+    // wider would make consecutive entries share physical checkpoint pages.
+    if (pages > loop_swa_prefix_cp_size) {
+        return 0;
+    }
+    for (const auto& other : groups()) {
+        if ((other.policy.group_type == CacheGroupType::SWA && other.tag != group.tag)
+            || (other.policy.group_type == CacheGroupType::FULL
+                && (other.policy.cp_mapping != CpBlockMappingMode::BLOCK_ROUND_ROBIN
+                    || other.seqSizePerBlock() != page_tokens))) {
+            return 0;
+        }
+    }
+    return pages;
+}
+
+bool CacheConfig::hasMultiPageLoopSwaPrefix() const {
+    return std::any_of(
+        groups().begin(), groups().end(), [&](const auto& group) { return loopSwaPrefixPageCount(group) > 1; });
+}
+
+int CacheConfig::loopSwaCheckpointTailBlocks(const GroupBase& group) const {
+    const auto snapshot_pages = loopSwaPrefixPageCount(group);
+    if (snapshot_pages == 0) {
+        return 0;
+    }
+    // From a canonical boundary to the current partial page, there may be
+    // another CP raw pages. Retain the checkpoint through that whole interval.
+    const size_t retained = snapshot_pages + loop_swa_prefix_cp_size;
+    RTP_LLM_CHECK_WITH_INFO(retained <= static_cast<size_t>(std::numeric_limits<int>::max()),
+                            "Loop SWA checkpoint tail does not fit int");
+    return static_cast<int>(retained);
+}
+
+int CacheConfig::reuseTailBlocksForGroup(const GroupBase& group) const {
+    return std::max(group.reuseTailBlockLimit(reuse_cache_tail_blocks), loopSwaCheckpointTailBlocks(group));
+}
+
 std::shared_ptr<CacheConfig>
 CacheConfig::mergeMTPModule(const CacheConfig& propose_config, int module_index, uint32_t main_layer_num) {
     RTP_LLM_CHECK_WITH_INFO(local_kv_cache_sharded == propose_config.local_kv_cache_sharded,
@@ -381,8 +430,7 @@ const GroupBase& CacheConfig::physicalGroupForLayer(int layer_id, const std::str
             sub_config != nullptr, "CacheConfig has null MTP configuration at module=%zu", module_index);
         const auto first_layer_id =
             mtpGlobalLayerId(layer_num, static_cast<int>(module_index), sub_config->layer_num, 0);
-        if (first_layer_id != std::numeric_limits<uint32_t>::max()
-            && static_cast<uint64_t>(layer_id) >= first_layer_id
+        if (first_layer_id != std::numeric_limits<uint32_t>::max() && static_cast<uint64_t>(layer_id) >= first_layer_id
             && static_cast<uint64_t>(layer_id) - first_layer_id < sub_config->layer_num) {
             return sub_config->topology().groupForLayer(layer_id - static_cast<int>(first_layer_id), tag);
         }
@@ -469,12 +517,11 @@ uint32_t CacheConfig::blockWeight(const std::string& tag) const {
 uint32_t CacheConfig::blockNumForGroup(const GroupBase& group, uint32_t baseline) const {
     const auto weight = blockWeight(group.tag);
     RTP_LLM_CHECK_WITH_INFO(weight > 0, "cache pool '%s' block weight must be positive", group.tag.c_str());
-    // Main's #1574 rule: a group either pins its own explicit block count or
-    // follows the global baseline; pool weights scale the baseline share.
-    const uint64_t blocks =
-        group.policy.explicit_block_num > 0 ?
-            group.policy.explicit_block_num :
-            static_cast<uint64_t>(baseline) * weight;
+    if (group.policy.explicit_block_num == 0 && group.isLoopSwaGroup() && loop_swa_pool_sizing.desired_blocks > 0) {
+        return loop_swa_pool_sizing.blockCount(baseline);
+    }
+    const uint64_t blocks = group.policy.explicit_block_num > 0 ? group.policy.explicit_block_num :
+                                                                  static_cast<uint64_t>(baseline) * weight;
     RTP_LLM_CHECK_WITH_INFO(
         blocks <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
         "cache pool '%s' block count exceeds int32 block ID range: baseline=%u weight=%u blocks=%lu",
@@ -499,7 +546,7 @@ uint32_t CacheConfig::maxBaselineBlockNum() const {
         RTP_LLM_CHECK_WITH_INFO(weight > 0, "cache pool '%s' block weight must be positive", group.tag.c_str());
         // Baseline * weight must stay inside the int32 block-ID range.
         const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) / weight;
-        maximum = std::min(maximum, limit);
+        maximum              = std::min(maximum, limit);
     }
     return static_cast<uint32_t>(maximum);
 }
@@ -532,7 +579,8 @@ void CacheConfig::finalizeBlockNums(uint32_t                   global_block_num,
             const auto it = pp_overrides->find(group.tag);
             RTP_LLM_CHECK_WITH_INFO(
                 it != pp_overrides->end(), "cache group [%s] is missing from PP block overrides", group.tag.c_str());
-            RTP_LLM_CHECK_WITH_INFO(it->second > 0, "cache group [%s] requires positive block count", group.tag.c_str());
+            RTP_LLM_CHECK_WITH_INFO(
+                it->second > 0, "cache group [%s] requires positive block count", group.tag.c_str());
             group.block_num = it->second;
         } else {
             group.block_num = blockNumForGroup(group, global_block_num);
@@ -564,6 +612,7 @@ std::string CacheConfig::debugString(size_t indent) const {
     os << indent1 << "# Block Configuration:\n";
     OUTPUT_FIELD(seq_size_per_block);
     OUTPUT_FIELD_EXPR("local_kv_cache_sharded", (local_kv_cache_sharded ? "true" : "false"));
+    OUTPUT_FIELD(loop_swa_prefix_cp_size);
     os << "\n";
 
     os << indent1 << "# Block Sizing Information:\n";
@@ -581,6 +630,8 @@ std::string CacheConfig::debugString(size_t indent) const {
 
     os << indent1 << "# Attention Configuration:\n";
     OUTPUT_FIELD(reuse_cache_tail_blocks);
+    os << indent1 << "loop_swa_pool_sizing={minimum_blocks=" << loop_swa_pool_sizing.minimum_blocks
+       << ", desired_blocks=" << loop_swa_pool_sizing.desired_blocks << "}" << std::endl;
     OUTPUT_FIELD_EXPR("full_group_num",
                       std::count_if(topology_groups.begin(), topology_groups.end(), [](const GroupBase& group) {
                           return group.policy.group_type == CacheGroupType::FULL;

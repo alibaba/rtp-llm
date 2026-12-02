@@ -22,7 +22,7 @@ from rtp_llm.metrics.kmonitor_metric_reporter import AccMetrics, GaugeMetrics
 from rtp_llm.ops import SpeculativeExecutionConfig, VitSeparation
 from rtp_llm.server.cache_key_routing import (
     get_block_cache_keys,
-    get_v41_cache_key_seed,
+    get_effective_cache_key_seed,
     route_cache_keys_for_page_rr,
 )
 from rtp_llm.server.host_service import HostService, HostServiceArgs
@@ -118,9 +118,7 @@ class BackendRPCServerVisitor:
             prefill_cp_config: Optional PrefillCPConfig for page-RR route cache keys
             source_role: Caller role used for request-info correlation fields.
         """
-        self.cache_key_seed = (
-            get_v41_cache_key_seed(model_config) if model_config is not None else 0
-        )
+        self.cache_key_seed = get_effective_cache_key_seed(model_config)
         self.remote_vit = vit_separation == VitSeparation.VIT_SEPARATION_REMOTE
         self.max_seq_len = max_seq_len
         self.seq_size_per_block = seq_size_per_block
@@ -156,7 +154,9 @@ class BackendRPCServerVisitor:
         )
 
         host_args = HostServiceArgs.create_from_env()
-        self._prefill_has_decode_routing = bool(host_args.decode_domain or host_args.master_domain)
+        self._prefill_has_decode_routing = bool(
+            host_args.decode_domain or host_args.master_domain
+        )
         self.backend_role_list = self.get_backend_role_list(
             self.pd_sep_config, host_args, vit_separation
         )
@@ -545,7 +545,12 @@ class BackendRPCServerVisitor:
                         "Incomplete replacement ViT routing hashes",
                     )
                 block_cache_keys = self._route_cache_keys(
-                    get_block_cache_keys(token_ids, self.seq_size_per_block)
+                    get_block_cache_keys(
+                        token_ids,
+                        self.seq_size_per_block,
+                        v41_inputs=input.v41_inputs,
+                        cache_key_seed=self.cache_key_seed,
+                    )
                 )
                 if full_length is None:
                     selected_vit = None
@@ -786,7 +791,8 @@ class BackendRPCServerVisitor:
                     if addr.ip and addr.role in (RoleType.DECODE, RoleType.PDFUSION)
                 ),
                 None,
-            ) != RoleType.DECODE
+            )
+            != RoleType.DECODE
         ):
             return
         vit_addrs = [
@@ -1292,7 +1298,9 @@ class BackendRPCServerVisitor:
         return stream_with_aux_info()
 
     @torch.inference_mode()
-    async def batch_enqueue(self, inputs: list[GenerateInput]) -> list[GenerateOutputs | FtRuntimeException]:
+    async def batch_enqueue(
+        self, inputs: list[GenerateInput]
+    ) -> list[GenerateOutputs | FtRuntimeException]:
         if not inputs:
             return []
         for input in inputs:

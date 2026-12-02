@@ -60,7 +60,7 @@ std::vector<std::string> GroupBlockIds::orderedTags() const {
 void KVCacheResource::initGroups(std::shared_ptr<const CacheTopology> topology, bool materialize_layer_views) {
     RTP_LLM_CHECK_WITH_INFO(topology != nullptr, "KVCacheResource::initGroups requires a topology");
     GroupBlockIds candidate;
-    const auto& groups = topology->groups();
+    const auto&   groups = topology->groups();
     candidate.rows_.reserve(groups.size());
     candidate.tag_to_index_.reserve(groups.size());
     for (const auto& group : groups) {
@@ -124,20 +124,25 @@ size_t BlockIds::kernelBlocksPerKvBlock() const {
     return kernel_blocks_per_kv_block_;
 }
 
-void BlockIds::copyCyclicKernelBlocks(size_t prompt_tail, size_t bank_count, BlockIdxType* destination) const {
-    RTP_LLM_CHECK(kernel_blocks_per_kv_block_ == 1 && prompt_tail < blocksNum() && bank_count > 0
-                  && bank_count <= prompt_tail + 1);
-    if (cyclic_prompt_tail_ != prompt_tail || cyclic_bank_count_ != bank_count) {
+void BlockIds::copyCyclicKernelBlocks(size_t        prompt_tail,
+                                      size_t        bank_count,
+                                      BlockIdxType* destination,
+                                      size_t        first_mutable_slot) const {
+    RTP_LLM_CHECK(kernel_blocks_per_kv_block_ == 1 && prompt_tail < blocksNum() && first_mutable_slot <= prompt_tail
+                  && bank_count > 0 && bank_count <= prompt_tail + 1 - first_mutable_slot);
+    if (cyclic_prompt_tail_ != prompt_tail || cyclic_bank_count_ != bank_count
+        || cyclic_first_mutable_slot_ != first_mutable_slot) {
         const size_t bank_begin = prompt_tail + 1 - bank_count;
         for (size_t pos = bank_begin; pos <= prompt_tail; ++pos) {
             RTP_LLM_CHECK(block_indices[pos] > 0);
         }
         kernel_block_indices_ = block_indices;
-        for (size_t pos = 0; pos <= prompt_tail; ++pos) {
+        for (size_t pos = first_mutable_slot; pos <= prompt_tail; ++pos) {
             kernel_block_indices_[pos] = block_indices[prompt_tail - (prompt_tail - pos) % bank_count];
         }
-        cyclic_prompt_tail_ = prompt_tail;
-        cyclic_bank_count_  = bank_count;
+        cyclic_prompt_tail_        = prompt_tail;
+        cyclic_bank_count_         = bank_count;
+        cyclic_first_mutable_slot_ = first_mutable_slot;
     }
     std::copy(kernel_block_indices_.begin(), kernel_block_indices_.end(), destination);
 }
@@ -194,13 +199,13 @@ void BlockIds::swap(size_t pos_a, size_t pos_b) {
 
 void BlockIds::assign(const BlockIndicesType& new_block_indices) {
     reclaimed_prefix_blocks_ = 0;
-    block_indices = new_block_indices;
+    block_indices            = new_block_indices;
     syncKernelBlocks();
 }
 
 void BlockIds::assign(BlockIndicesType&& new_block_indices) {
     reclaimed_prefix_blocks_ = 0;
-    block_indices = std::move(new_block_indices);
+    block_indices            = std::move(new_block_indices);
     syncKernelBlocks();
 }
 
@@ -257,8 +262,8 @@ void BlockIds::updateKernelSlotAt(size_t pos, BlockIdxType val) const {
 
 void BlockIds::syncKernelBlocks() const {
     cyclic_bank_count_ = 0;
-    const size_t n   = block_indices.size();
-    const size_t bpk = kernel_blocks_per_kv_block_;
+    const size_t n     = block_indices.size();
+    const size_t bpk   = kernel_blocks_per_kv_block_;
     kernel_block_indices_.resize(n * bpk);
     for (size_t i = 0; i < n; ++i) {
         updateKernelSlotAt(i, block_indices[i]);

@@ -36,46 +36,126 @@ from rtp_llm.utils.base_model_datatypes import MMUrlType
 
 
 class _Glm54DirectAnswerParser(ReasoningParser):
-    """Remove leading closing tags echoed after the prompt closed thinking."""
+    """Parse the first reasoning block and discard orphaned closing markers."""
 
     _OPEN = "<think>"
     _CLOSE = "</think>"
-    _LEADING_CLOSES = re.compile(r"(?:\s*</think>)+")
+    _TOOL_OPEN = "<tool_call>"
+    _TOOL_CLOSE = "</tool_call>"
 
-    def __init__(self):
+    def __init__(self, preserve_tool_calls: bool = False):
         super().__init__(model_type="glm45")
-        self._leading_text = ""
+        self._preserve_tool_calls = preserve_tool_calls
+        tool_markers = (
+            (self._TOOL_OPEN, self._TOOL_CLOSE) if preserve_tool_calls else ()
+        )
+        markers = (self._OPEN, self._CLOSE) + tool_markers
+        self._markers = re.compile("|".join(map(re.escape, markers)))
+        self._marker_prefixes = {
+            marker[:end] for marker in markers for end in range(1, len(marker))
+        }
+        self._tool_marker_prefixes = tuple(
+            marker[:end] for marker in tool_markers for end in range(1, len(marker))
+        )
+        self._max_marker_prefix = max(map(len, markers)) - 1
+        self._visible_tail = ""
+        self._pending_marker = ""
+        self._leading_space = ""
         self._at_start = True
+        self._saw_reasoning = False
+        self._in_reasoning = False
+        self.in_tool_call = False
+        self._reasoning_text_started = False
+        self._literal_depth = 0
 
-    def _strip_leading_closes(self, text: str) -> str:
-        match = self._LEADING_CLOSES.match(text)
-        return text[match.end() :] if match else text
+    def _emit_text(self, text: str, reasoning: list[str], content: list[str]) -> None:
+        if self._in_reasoning:
+            if not self._reasoning_text_started and text.strip():
+                self._reasoning_text_started = True
+            reasoning.append(text)
+            return
+        if self._at_start:
+            body = text.lstrip()
+            self._leading_space += text[: len(text) - len(body)]
+            if not body:
+                return
+            content.append(self._leading_space)
+            self._leading_space = ""
+            self._at_start = False
+            text = body
+        if self._preserve_tool_calls:
+            span = self._max_marker_prefix
+            self._visible_tail = (self._visible_tail + text[-span:])[-span:]
+        content.append(text)
 
     def parse_non_stream(self, full_text: str) -> tuple[str, str]:
-        return super().parse_non_stream(self._strip_leading_closes(full_text))
+        parser = type(self)(preserve_tool_calls=self._preserve_tool_calls)
+        reasoning, content = parser.parse_stream_chunk(full_text)
+        tail_reasoning, tail_content = parser.finish_stream()
+        return reasoning + tail_reasoning, content + tail_content
 
     def parse_stream_chunk(self, chunk_text: str) -> tuple[str, str]:
-        if self._at_start:
-            self._leading_text = self._strip_leading_closes(
-                self._leading_text + chunk_text
-            )
-            prefix = self._leading_text.lstrip()
-            if self._CLOSE.startswith(prefix) or (
-                self._OPEN.startswith(prefix) and prefix != self._OPEN
-            ):
-                return "", ""
-            chunk_text = (
-                prefix if prefix.startswith(self._OPEN) else self._leading_text
-            )
-            self._leading_text = ""
-            self._at_start = False
-        return super().parse_stream_chunk(chunk_text)
+        text = self._pending_marker + chunk_text
+        self._pending_marker = ""
+        # A token delta can end in part of a marker, even after visible text.
+        for size in range(min(len(text), self._max_marker_prefix), 0, -1):
+            suffix = text[-size:]
+            if suffix in self._marker_prefixes:
+                self._pending_marker = suffix
+                text = text[:-size]
+                break
 
-    def finish_stream(self) -> str:
-        pending_text = self._leading_text
-        self._leading_text = ""
-        self._at_start = False
-        return pending_text
+        # Interpret markers only in the original text. Output text next to a
+        # discarded marker can happen to spell a tag and must stay literal.
+        reasoning, content = [], []
+        offset = 0
+        for match in self._markers.finditer(text):
+            self._emit_text(text[offset : match.start()], reasoning, content)
+            marker = match[0]
+            if self.in_tool_call or (
+                marker == self._TOOL_OPEN and not self._in_reasoning
+            ):
+                # GLM's tool detector consumes the original delimiter and values.
+                self.in_tool_call = marker != self._TOOL_CLOSE
+                self._emit_text(marker, reasoning, content)
+            elif marker == self._OPEN:
+                if not self._saw_reasoning:
+                    self._saw_reasoning = True
+                    self._in_reasoning = True
+                    self._at_start = False
+                    self._leading_space = ""
+                elif self._in_reasoning:
+                    # GLM may echo an opening marker before its reasoning text.
+                    if self._reasoning_text_started:
+                        reasoning.append(marker)
+                else:
+                    self._emit_text(marker, reasoning, content)
+                    self._literal_depth += 1
+            elif marker == self._CLOSE:
+                # Removing a delimiter after a partial tool marker can create
+                # a tool call from visible text on either side.
+                keep_marker = self._visible_tail.endswith(self._tool_marker_prefixes)
+                if self._in_reasoning:
+                    self._in_reasoning = False
+                elif self._literal_depth:
+                    self._literal_depth -= 1
+                    keep_marker = True
+                elif self._at_start:
+                    self._leading_space = ""
+                if keep_marker:
+                    self._emit_text(marker, reasoning, content)
+            else:
+                self._emit_text(marker, reasoning, content)
+            offset = match.end()
+        self._emit_text(text[offset:], reasoning, content)
+        return "".join(reasoning), "".join(content)
+
+    def finish_stream(self) -> tuple[str, str]:
+        # EOF makes an incomplete marker ordinary text in its current channel.
+        pending = self._leading_space + self._pending_marker
+        self._leading_space = ""
+        self._pending_marker = ""
+        return (pending, "") if self._in_reasoning else ("", pending)
 
 
 class Glm54MockVitRenderer(ChatGlm45Renderer):
@@ -115,7 +195,9 @@ class Glm54MockVitRenderer(ChatGlm45Renderer):
         self, request: ChatCompletionRequest
     ) -> ReasoningParser | None:
         if request.disable_thinking():
-            return _Glm54DirectAnswerParser()
+            return _Glm54DirectAnswerParser(
+                preserve_tool_calls=bool(self._effective_tools(request))
+            )
         return super()._create_reasoning_parser(request)
 
     @override
@@ -126,19 +208,53 @@ class Glm54MockVitRenderer(ChatGlm45Renderer):
         is_streaming: bool,
         think_status_list: list[ThinkStatus],
     ):
-        if is_streaming:
-            for status in buffer_list:
-                if isinstance(status, ReasoningToolStreamStatus) and isinstance(
-                    status.reasoning_parser, _Glm54DirectAnswerParser
-                ):
-                    # The stream ended before this prefix could become a full tag.
-                    status.delta_output_string = (
-                        status.reasoning_parser.finish_stream()
-                        + status.delta_output_string
+        reasoning_tails = {}
+        tool_tails = {}
+        content_tails = {}
+        for index, status in enumerate(buffer_list):
+            if not isinstance(status, ReasoningToolStreamStatus) or not isinstance(
+                status.reasoning_parser, _Glm54DirectAnswerParser
+            ):
+                continue
+            parser = status.reasoning_parser
+            content = status.delta_output_string
+            if is_streaming:
+                # A partial stop word can hold raw text upstream of the parser.
+                pending_output = content
+                reasoning, content = parser.parse_stream_chunk(pending_output)
+                tail_reasoning, tail_content = parser.finish_stream()
+                if reasoning := reasoning + tail_reasoning:
+                    reasoning_tails[index] = reasoning
+                if pending_output:
+                    tool_calls, content = await self._extract_tool_calls_content(
+                        status.detector,
+                        self._effective_tools(status.request),
+                        content + tail_content,
+                        is_streaming,
                     )
-        return await super()._flush_buffer(
+                    if tool_calls:
+                        tool_tails[index] = tool_calls
+                        status.generating_tool_call = True
+                elif not parser.in_tool_call:
+                    # The tool detector owns any unfinished tool call.
+                    content += tail_content
+            # Stop words were matched against the original text before parsing.
+            # Matching them again could stop on text joined by removing a marker.
+            content_tails[index] = content
+            status.delta_output_string = ""
+        response = await super()._flush_buffer(
             buffer_list, stop_words_str, is_streaming, think_status_list
         )
+        for choice in response.choices:
+            if content := content_tails.get(choice.index):
+                choice.delta.content = (choice.delta.content or "") + content
+            if reasoning := reasoning_tails.get(choice.index):
+                choice.delta.reasoning_content = reasoning + (
+                    choice.delta.reasoning_content or ""
+                )
+            if tool_calls := tool_tails.get(choice.index):
+                choice.delta.tool_calls = tool_calls
+        return response
 
     @staticmethod
     def _preprocess_config(

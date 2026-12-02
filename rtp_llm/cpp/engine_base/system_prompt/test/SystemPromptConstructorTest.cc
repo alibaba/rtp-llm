@@ -5,8 +5,10 @@
 #define private public
 #define protected public
 #include "rtp_llm/cpp/cache/AsyncContext.h"
+#include "rtp_llm/cpp/cache/CPSlotMapper.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/load/LoadAsyncContext.h"
 #include "rtp_llm/cpp/cache/block_tree_cache/test/BlockTreeCacheTestUtils.h"
+#include "rtp_llm/cpp/cache/test/CacheConfigTestUtils.h"
 #include "rtp_llm/cpp/cache/test/mock/MockCoordinatorCacheManager.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPrompt.h"
 #include "rtp_llm/cpp/engine_base/system_prompt/SystemPromptConstructor.h"
@@ -97,6 +99,24 @@ createFocusedEngine(int64_t max_context_batch_size = 128, int64_t max_batch_toke
     return engine;
 }
 
+std::shared_ptr<KVCacheManager> makeLoopSwaSystemPromptManager(int page_tokens) {
+    CacheConfig config;
+    config.layer_num              = 1;
+    config.seq_size_per_block     = page_tokens;
+    config.local_kv_cache_sharded = true;
+    auto policy                   = defaultCacheGroupPolicy(CacheGroupType::SWA);
+    policy.cp_mapping             = CpBlockMappingMode::NONE;
+    policy.enable_prefix_reuse    = true;
+    policy.sliding_window_size    = 128;
+    const std::string tag         = "loop_swa_kv";
+    auto              spec        = test::makeResolvedMlaSpec(DataType::TYPE_BF16, 16, 8, page_tokens, tag);
+    config.setTopology({{tag, spec, policy, 32}}, {{0, {tag}}});
+
+    ParallelismConfig parallelism;
+    parallelism.tp_size = 2;
+    return std::make_shared<KVCacheManager>(config, false, nullptr, KVCacheConfig{}, parallelism);
+}
+
 std::shared_ptr<GenerateInput> makeSystemPromptInput() {
     auto input             = std::make_shared<GenerateInput>();
     input->input_ids       = torch::tensor(std::vector<int32_t>{1, 2, 3}, torch::kInt32);
@@ -106,7 +126,125 @@ std::shared_ptr<GenerateInput> makeSystemPromptInput() {
 
 }  // namespace
 
+TEST(SystemPromptConstructorCpuTest, ReplicatedLoopSwaKeepsPromptTokensWithoutRunningWarmup) {
+    auto manager = makeLoopSwaSystemPromptManager(64);
+    ASSERT_NE(manager->cpSlotMapper(), nullptr);
+    ASSERT_FALSE(manager->cpSlotMapper()->supportsPrefixReuse(manager->cacheConfig()));
+    const std::vector<int> tokens(256, 1);
+    KVCacheConfig          config;
+    config.multi_task_prompt_tokens = {{"task", tokens}};
+
+    // A null engine also ensures this path never enters preRun or enqueues work.
+    auto result = SystemPromptConstructor::construct(config, nullptr, manager.get(), true);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(result->size(), 1u);
+    SystemPrompt   prompts(*result);
+    GenerateConfig request;
+    request.task_id   = "task";
+    const auto prompt = prompts.getPromptParams(request);
+    EXPECT_EQ(prompt.prompt_tokens, tokens);
+    EXPECT_TRUE(prompt.group_block_ids.empty());
+    EXPECT_FALSE(manager->initialized());
+
+    auto peer = SystemPromptConstructor::construct(config, nullptr, manager.get(), false);
+    ASSERT_TRUE(peer.ok()) << peer.status();
+    EXPECT_TRUE(peer->empty());
+}
+
+TEST(SystemPromptConstructorCpuTest, SpeculativeDecodeRegistersTaskTokensWithoutPrefill) {
+    auto manager = makeLoopSwaSystemPromptManager(128);
+    ASSERT_TRUE(manager->cpSlotMapper()->supportsPrefixReuse(manager->cacheConfig()));
+    KVCacheConfig          config;
+    const std::vector<int> tokens(8192, 7);
+    config.multi_task_prompt_tokens = {{"task", tokens}};
+    // Even a cache-compatible layout cannot prefill on a decode-only executor.
+    auto result = SystemPromptConstructor::construct(config, nullptr, manager.get(), true, false);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(result->size(), 1u);
+    SystemPrompt   prompts(*result);
+    GenerateConfig request;
+    request.task_id = "task";
+    EXPECT_EQ(prompts.getPromptParams(request).prompt_tokens, tokens);
+    EXPECT_TRUE(prompts.getPromptParams(request).group_block_ids.empty());
+    EXPECT_FALSE(manager->initialized());
+}
+
 class SystemPromptConstructorTest: public DeviceTestBase {};
+
+TEST_F(SystemPromptConstructorTest, ReplicatedLoopSwaWithFullWindowStillWarmsResidentPrompt) {
+    auto engine  = createFocusedEngine<NormalEngine>();
+    auto manager = makeLoopSwaSystemPromptManager(128);
+    ASSERT_NE(manager->cpSlotMapper(), nullptr);
+    ASSERT_TRUE(manager->cpSlotMapper()->supportsPrefixReuse(manager->cacheConfig()));
+    auto allocator = std::make_shared<testing::NiceMock<MockCoordinatorCacheManager>>(manager->cacheConfig());
+    manager->coordinator_manager_ = allocator;
+    EXPECT_CALL(*allocator, insertIntoCache(testing::_, testing::_))
+        .WillOnce(testing::Invoke([](const InsertInfo& info, size_t& resident_prefix_length) {
+            EXPECT_TRUE(info.is_resident);
+            EXPECT_EQ(info.target_tier, Tier::DEVICE);
+            EXPECT_GT(info.batch_kv_cache_resource->curBlocksNum(), 0);
+            resident_prefix_length = info.batch_kv_cache_resource->cacheKeys(0).size() / 2;
+            EXPECT_GT(resident_prefix_length, 0u);
+        }));
+
+    const std::vector<int> tokens{1, 2, 3, 4};
+    KVCacheConfig          config;
+    config.multi_task_prompt_tokens = {{"task", tokens}};
+    auto result                     = SystemPromptConstructor::construct(config, engine.get(), manager.get(), true);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(result->at("task").prompt_tokens, tokens);
+    EXPECT_FALSE(result->at("task").group_block_ids.empty());
+}
+
+TEST_F(SystemPromptConstructorTest, LoopResidentPromptExecutesEveryChunkBeforeGenerating) {
+    for (auto role : {RoleType::PREFILL, RoleType::PDFUSION}) {
+        SCOPED_TRACE(static_cast<int>(role));
+        CustomConfig config;
+        config.reuse_cache        = true;
+        config.role_type          = role;
+        config.tokens_per_block   = 64;
+        config.prefill_chunk_size = 128;
+        ModelConfig   model;
+        RuntimeConfig runtime;
+        KVCacheConfig kv;
+        auto          params                            = createEngineInitParams(config, model, runtime, kv);
+        params.model_config_.model_type                 = "glm_5";
+        params.model_config_.max_seq_len                = 512;
+        params.model_config_.attn_config.kv_lora_rank   = 16;
+        params.model_config_.attn_config.rope_head_dim  = 8;
+        params.model_config_.attn_config.sliding_window = 128;
+        KVCacheSpecDesc loop;
+        loop.tag                                    = "loop_swa_kv";
+        loop.cache_type                             = KVCacheSpecType::MultiHeadLatentAttention;
+        loop.group_type                             = CacheGroupType::SWA;
+        loop.reuse                                  = CacheReusePolicyDesc{true};
+        loop.tail                                   = CacheTailPolicyDesc{3, true};
+        params.model_config_.kv_cache_spec_descs[1] = {loop};
+
+        auto shapes                        = std::make_shared<std::vector<ForwardShape>>();
+        NormalExecutor::test_model_factory = [shapes, vocab = model.vocab_size](const GptModelInitParams&) {
+            return std::make_unique<MockModel>(vocab, shapes);
+        };
+        struct ResetFactory {
+            ~ResetFactory() {
+                NormalExecutor::test_model_factory = nullptr;
+            }
+        } reset_factory;
+        auto engine                            = std::make_shared<NormalEngine>(params, nullptr);
+        auto input                             = makeSystemPromptInput();
+        input->input_ids                       = torch::full({385}, 7, torch::kInt32);
+        input->generate_config->max_new_tokens = 1;
+        auto result                            = engine->preRun(input, preRunMode::build_system_prompt);
+        ASSERT_TRUE(result.ok()) << result.status();
+        const std::vector<ForwardShape> expected{{128, 0, 1}, {128, 128, 1}, {128, 256, 1}, {1, 384, 1}};
+        EXPECT_EQ(*shapes, expected);
+        ASSERT_FALSE(result.value()->hasError()) << result.value()->stopReason();
+        EXPECT_EQ(result.value()->seqLength(), 386);
+        EXPECT_EQ(result.value()->reuseLength(), 384);
+        const auto& blocks = result.value()->kvCache().blocks(0, "loop_swa_kv");
+        EXPECT_LT(std::count_if(blocks.begin(), blocks.end(), [](auto id) { return !isNullBlockIdx(id); }), 7);
+    }
+}
 
 TEST_F(SystemPromptConstructorTest, testMultiTaskPromptConstruct) {
     SystemPromptConstructor constructor;

@@ -92,6 +92,7 @@ class AttentionConfigs:
     is_causal: bool
     is_sparse: bool
     kv_cache_dtype: KvCacheDataType
+    mla_fp8_power_of_two_scales: bool
     kv_head_num: int
     kv_lora_rank: int
     max_seq_len: int
@@ -1153,6 +1154,8 @@ class ModelConfig:
         ...
     def isGatedActivation(self) -> bool:
         ...
+    @property
+    def effective_cache_key_hash_seed(self) -> int: ...
     def isKvCacheQuant(self) -> bool:
         ...
     def to_string(self) -> str:

@@ -920,11 +920,11 @@ TEST_F(NormalBatchStreamProcessorTest, testMixedGroupBlockWidthsGatherCompleteRo
             model_config.num_layers  = 2;
             CacheConfig cache_config;
             cache_config.layer_num = 2;
-            auto      full         = std::make_shared<MHAKVCacheSpec>("full", 128, 128 / full_bpk, 1);
-            auto      swa          = std::make_shared<MHAKVCacheSpec>("swa", 128, 128, 1);
+            auto full              = std::make_shared<MHAKVCacheSpec>("full", 128, 128 / full_bpk, 1);
+            auto swa               = std::make_shared<MHAKVCacheSpec>("swa", 128, 128, 1);
             // Topology and payload tags are canonical for either input order.
-            const int full_gid     = 0;
-            const int swa_gid      = 1;
+            const int full_gid = 0;
+            const int swa_gid  = 1;
             if (full_first) {
                 cache_config.fromGroupedSpecs(
                     {full, swa}, {{0}, {1}}, {CacheGroupType::FULL, CacheGroupType::SWA}, {"full", "swa"});
@@ -1944,21 +1944,21 @@ TEST_F(NormalBatchStreamProcessorTest, testMropeDeviceSnapshotKeepsDecodeRowsCoh
 struct ProcessOverlapProbe {
     std::mutex              mutex;
     std::condition_variable cv;
-    bool                    forward_entered    = false;
-    bool                    sampler_entered    = false;
-    bool                    worker_started     = false;
-    bool                    release_worker     = false;
+    bool                    forward_entered = false;
+    bool                    sampler_entered = false;
+    bool                    worker_started  = false;
+    bool                    release_worker  = false;
     // Deterministic ordering evidence: the release_worker value observed at the
     // FIRST entry into forward/sampler. Wall-clock windows only prove "not yet
     // within N ms"; these flags make a wrong-order regression fail regardless
     // of machine speed.
-    bool                    forward_entered_after_release = false;
-    bool                    sampler_entered_after_release = false;
-    int                     worker_iter_count  = -1;
-    int                     sampler_iter_count = -1;
-    std::vector<int>        combo_tokens;
-    std::vector<int>        sequence_lengths;
-    std::vector<int>        combo_position_ids;
+    bool             forward_entered_after_release = false;
+    bool             sampler_entered_after_release = false;
+    int              worker_iter_count             = -1;
+    int              sampler_iter_count            = -1;
+    std::vector<int> combo_tokens;
+    std::vector<int> sequence_lengths;
+    std::vector<int> combo_position_ids;
 };
 
 class SnapshotRecordingModel final: public ModelBase {
@@ -1975,7 +1975,7 @@ public:
             if (!probe_->forward_entered) {
                 probe_->forward_entered_after_release = probe_->release_worker;
             }
-            probe_->forward_entered    = true;
+            probe_->forward_entered = true;
         }
         probe_->cv.notify_all();
         GptModelOutputs outputs;
@@ -3432,6 +3432,88 @@ TEST_F(NormalBatchStreamProcessorTest, testMisalignedMultimodalExtraInputIsRejec
         EXPECT_NE(std::string(e.what()).find("not divisible"), std::string::npos);
     }
     EXPECT_TRUE(threw);
+}
+
+TEST_F(ChunkedPrefillBatchStreamProcessorTest, testGlmLoopImageSpansChunkBoundariesAfterTaskPrefix) {
+    model_config_.model_type                    = "glm_5";
+    model_config_.mm_model_config.is_multimodal = true;
+    RuntimeConfig runtime;
+    runtime.fifo_scheduler_config.prefill_chunk_size = 4;
+    ResourceContext resources;
+    resources.role_type = RoleType::PREFILL;
+    resources.system_prompt =
+        std::make_shared<SystemPrompt>(std::unordered_map<std::string, SystemPromptParams>{{"task", {{11, 12}, {}}}});
+
+    const auto image      = torch::arange(18, torch::kFloat32).reshape({9, 2});
+    const auto make_input = [&] {
+        auto input                      = std::make_shared<GenerateInput>();
+        input->generate_config          = std::make_shared<GenerateConfig>();
+        input->generate_config->task_id = "task";
+        input->input_ids                = hostIntBuffer({13, -1, -1, -1, -1, -1, -1, -1, -1, -1, 14, 15, 16});
+        input->text_tokens_mask         = hostIntBuffer({1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1});
+        input->mm_locs                  = hostIntBuffer({1});
+        input->multimodal_features      = {image};
+        return input;
+    };
+
+    auto ordinary = std::make_shared<NormalGenerateStream>(make_input(), model_config_, runtime, resources, nullptr);
+    ASSERT_TRUE(ordinary->hasError());
+    EXPECT_EQ(ordinary->stopReason(), "chunked prefill incompatible: multimodal");
+
+    KVCacheSpecDesc loop_swa;
+    loop_swa.tag                      = "loop_swa_kv";
+    loop_swa.group_type               = CacheGroupType::SWA;
+    model_config_.kv_cache_spec_descs = {{loop_swa}};
+    auto stream = std::make_shared<NormalGenerateStream>(make_input(), model_config_, runtime, resources, nullptr);
+    ASSERT_FALSE(stream->hasError()) << stream->stopReason();
+    ASSERT_TRUE(stream->chunkedPrefillEnabled());
+    stream->generate_status_->status = StreamState::RUNNING;
+
+    auto                       text_stream = makeRunningStream({31, 32});
+    NormalBatchStreamProcessor processor(
+        model_config_, PDSepConfig{}, ProfilingDebugLoggingConfig{}, cache_config_, false);
+    const std::vector<int> prompt = {11, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, 14, 15, 16};
+    for (const int begin : {0, 4, 8, 12}) {
+        SCOPED_TRACE(begin);
+        const int end = std::min<int>(begin + 4, prompt.size());
+        ASSERT_EQ(stream->prefixLength(), begin);
+        StreamGroups stream_groups({text_stream, stream});
+        TensorHolder holder;
+        auto         result = processor.gatherModelInput(stream_groups, holder);
+        ASSERT_TRUE(result.ok()) << result.status();
+        const auto& model_input = result.value();
+        EXPECT_EQ(toVec<int>(model_input.input_lengths), (std::vector<int>{2, end - begin}));
+        EXPECT_EQ(toVec<int>(model_input.prefix_lengths), (std::vector<int>{0, begin}));
+        std::vector<int> tokens{31, 32};
+        std::vector<int> masks{1, 1};
+        std::vector<int> positions{0, 1};
+        for (int i = begin; i < end; ++i) {
+            tokens.push_back(prompt[i]);
+            masks.push_back(prompt[i] == -1 ? 0 : 1);
+            positions.push_back(i);
+        }
+        EXPECT_EQ(toVec<int>(model_input.combo_tokens), tokens);
+        EXPECT_EQ(toVec<int>(model_input.text_tokens_mask), masks);
+        EXPECT_EQ(toVec<int>(model_input.combo_position_ids), positions);
+
+        if (begin < 12) {
+            const int overlap_start = std::max(begin, 3);
+            ASSERT_TRUE(model_input.multimodal_features.has_value());
+            ASSERT_EQ(model_input.multimodal_features->size(), 1u);
+            EXPECT_TRUE(torch::equal(model_input.multimodal_features->front().cpu(),
+                                     image.slice(0, overlap_start - 3, end - 3)));
+            EXPECT_EQ(toVec<int>(model_input.mm_features_locs), (std::vector<int>{2 + overlap_start - begin}));
+            EXPECT_EQ(toVec<int64_t>(model_input.mm_features_spans), (std::vector<int64_t>{1, 3, 12}));
+            ASSERT_TRUE(stream->isMiddleChunk());
+            stream->advanceChunk();
+        } else {
+            EXPECT_FALSE(model_input.multimodal_features.has_value());
+            EXPECT_EQ(model_input.mm_features_locs.numel(), 0);
+            EXPECT_TRUE(stream->isLastChunk());
+        }
+    }
+    ASSERT_EQ(stream->multimodalFeatures().size(), 1u);
+    EXPECT_TRUE(torch::equal(stream->multimodalFeatures().front(), image));
 }
 
 TEST_F(ChunkedPrefillBatchStreamProcessorTest, testChunkedPrefillPositionIdsCopyCurrentChunkOnly) {

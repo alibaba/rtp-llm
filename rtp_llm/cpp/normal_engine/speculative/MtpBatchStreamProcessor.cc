@@ -20,6 +20,25 @@
 namespace rtp_llm {
 namespace {
 
+torch::Tensor nextChunkImageRow(const GenerateStream& stream) {
+    const auto locations = stream.multimodalLocations();
+    if (!locations.defined()) {
+        return {};
+    }
+    const auto features = stream.multimodalFeatures();
+    RTP_LLM_CHECK_WITH_INFO(locations.numel() == static_cast<int64_t>(features.size()),
+                            "MTP chunk image locations and features must have the same length");
+    const int64_t boundary = stream.prefixLength() + stream.contextLength();
+    const auto*   starts   = locations.data_ptr<int32_t>();
+    for (size_t index = 0; index < features.size(); ++index) {
+        const int64_t row = boundary - starts[index];
+        if (row >= 0 && row < features[index].size(0)) {
+            return features[index].narrow(0, row, 1).contiguous();
+        }
+    }
+    return {};
+}
+
 struct CompactMtpTargetLogprobs {
     torch::Tensor token_logprobs;
     torch::Tensor top_logprob_token_ids;
@@ -326,7 +345,7 @@ torch::Tensor MtpBatchStreamProcessor::advanceLinearCacheBlockTable(const torch:
         }
         const auto seq_size_per_block = group_spans[static_cast<size_t>(group_id)];
         auto       permutation        = identity.clone();
-        auto apply_swap = [&](torch::Tensor source, torch::Tensor destination, const torch::Tensor& enabled) {
+        auto       apply_swap = [&](torch::Tensor source, torch::Tensor destination, const torch::Tensor& enabled) {
             auto safe_source        = torch::where(enabled, source, zeros);
             auto safe_destination   = torch::where(enabled, destination, zeros);
             auto source_values      = permutation.gather(1, safe_source.unsqueeze(1)).squeeze(1);
@@ -681,13 +700,13 @@ void setVerifyPairInputs(GptModelInputs& model_input,
                          size_t          batch_size,
                          size_t          score_len,
                          TensorHolder&   host_holder) {
-    model_input.combo_tokens       = std::move(combo_tokens);
-    model_input.sequence_lengths   = emptyInt32OnCuda({0});
-    model_input.last_hidden_states = torch::Tensor();
-    model_input.prefix_lengths     = toCudaInt32(model_input.prefix_lengths, host_holder).contiguous();
+    model_input.combo_tokens           = std::move(combo_tokens);
+    model_input.sequence_lengths       = emptyInt32OnCuda({0});
+    model_input.last_hidden_states     = torch::Tensor();
+    model_input.prefix_lengths         = toCudaInt32(model_input.prefix_lengths, host_holder).contiguous();
     model_input.uniform_verify_lengths = true;
-    model_input.input_lengths      = fullInt32OnCuda({static_cast<int64_t>(batch_size)}, score_len);
-    model_input.lm_output_indexes  = makeCudaInt32Range(static_cast<int64_t>(batch_size * score_len));
+    model_input.input_lengths          = fullInt32OnCuda({static_cast<int64_t>(batch_size)}, score_len);
+    model_input.lm_output_indexes      = makeCudaInt32Range(static_cast<int64_t>(batch_size * score_len));
 }
 
 torch::Tensor interleaveTokenPairs(const torch::Tensor& first, const torch::Tensor& second) {
@@ -977,8 +996,8 @@ MtpBatchStreamProcessor::gatherLinearReplayInputs(const StreamGroups&           
         if (!round_status.ok()) {
             return round_status.status();
         }
-        auto round                                     = std::move(round_status.value());
-        host.slot_ids.data_ptr<int32_t>()[row]         = round.lease->slot_id;
+        auto round                                      = std::move(round_status.value());
+        host.slot_ids.data_ptr<int32_t>()[row]          = round.lease->slot_id;
         host.history_log_banks.data_ptr<int32_t>()[row] = round.historyLogBank();
         if (round.previous_window) {
             const auto& previous = *round.previous_window;
@@ -1602,12 +1621,26 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
     if (model_input.combo_position_ids.defined()) {
         next_position_ids = torch::empty({(int64_t)(batch_size * position_id_len_factor)}, torch::kInt32);
     }
-    size_t row = 0;
+    std::vector<torch::Tensor> tail_image_rows;
+    size_t                     row = 0;
     for (const auto& stream : all_streams) {
-        const bool middle_chunk = stream->isMiddleChunk();
+        const bool middle_chunk   = stream->isMiddleChunk();
+        auto       boundary_image = middle_chunk ? nextChunkImageRow(*stream) : torch::Tensor{};
+        if (boundary_image.defined()) {
+            if (tail_image_rows.empty()) {
+                tail_image_rows.resize(batch_size);
+            }
+            if (!boundary_image.is_cuda()) {
+                host_holder.hold_host(boundary_image);
+                boundary_image = boundary_image.to(torch::kCUDA, /*non_blocking=*/true);
+            }
+        }
         for (int stream_row = 0; stream_row < stream->nextBatchSize(); ++stream_row, ++row) {
             if (middle_chunk) {
                 tail_tokens.narrow(0, row, 1).fill_(stream->nextChunkBoundaryToken());
+            }
+            if (boundary_image.defined()) {
+                tail_image_rows[row] = boundary_image;
             }
             if (next_position_ids.defined()) {
                 auto* positions = next_position_ids.data_ptr<int>() + row * position_id_len_factor;
@@ -1620,7 +1653,8 @@ void MtpBatchStreamProcessor::updatePrefillPostDraftModelInput(const StreamGroup
                                                tail_tokens,
                                                next_position_ids,
                                                position_id_len_factor,
-                                               host_holder);
+                                               host_holder,
+                                               tail_image_rows);
 }
 
 void MtpBatchStreamProcessor::validatePrefillDSparkCommitInput(const GptModelInputs& model_input) const {

@@ -44,13 +44,30 @@ public:
                     std::shared_ptr<const CacheTopology> topology,
                     std::vector<std::string>             group_tags,
                     BackingLayout                        backing_layout,
-                    size_t                               eviction_block_bytes);
+                    size_t                               eviction_block_bytes,
+                    size_t                               checkpoint_pages = 1);
 
     size_t groupSetId() const {
         return group_set_id_;
     }
     const std::vector<std::string>& groupTags() const {
         return group_tags_;
+    }
+    size_t deviceMemberCount() const {
+        return transferMemberTags().size();
+    }
+    const std::string& deviceMemberGroupTag(size_t member) const {
+        return checkpoint_pages_ == 1 ? group_tags_.at(member) : group_tags_.front();
+    }
+    // A complete CP checkpoint is stored oldest page first.
+    size_t deviceMemberPageOffset(size_t member) const {
+        return checkpoint_pages_ == 1 ? 0 : checkpoint_pages_ - 1 - member;
+    }
+    size_t checkpointPages() const {
+        return checkpoint_pages_;
+    }
+    const std::vector<std::string>& transferMemberTags() const {
+        return checkpoint_pages_ == 1 ? group_tags_ : checkpoint_transfer_tags_;
     }
     std::shared_ptr<const CacheTopology> topologyPtr() const {
         return topology_;
@@ -109,6 +126,8 @@ private:
     size_t                               group_set_id_{0};
     std::shared_ptr<const CacheTopology> topology_;
     std::vector<std::string>             group_tags_;
+    size_t                               checkpoint_pages_{1};
+    std::vector<std::string>             checkpoint_transfer_tags_;
     size_t                               payload_bytes_{0};
     size_t                               eviction_block_bytes_{0};
     size_t                               storage_bytes_{0};

@@ -74,10 +74,12 @@ BackingLayout computeBlockTreeBackingLayout(const CacheConfig&              conf
         const auto bytes = config.blockSizeBytesForGroup(tag);
         if (bytes == 0 && config.layerIdsForGroup(tag).empty())
             continue;
-        RTP_LLM_CHECK_WITH_INFO(bytes > 0 && bytes <= std::numeric_limits<size_t>::max() - layout.payload_bytes,
+        const auto pages = std::max<size_t>(1, config.loopSwaPrefixPageCount(config.group(tag)));
+        RTP_LLM_CHECK_WITH_INFO(bytes > 0
+                                    && bytes <= (std::numeric_limits<size_t>::max() - layout.payload_bytes) / pages,
                                 "invalid group set payload for tag=%s",
                                 tag.c_str());
-        layout.payload_bytes += bytes;
+        layout.payload_bytes += bytes * pages;
         if (enable_crc && config.topology().group(tag).policy.memory_placement != CacheMemoryPlacement::DEVICE)
             throw std::invalid_argument("CRC transfer requires GPU-resident device pool: " + tag);
     }
@@ -108,12 +110,14 @@ planBlockTreeCrcWorkspaces(const CacheConfig& config, const KVCacheConfig& optio
     size_t max_payload = 0, max_tiles = 0;
     for (const auto& tags : members) {
         const auto layout = computeBlockTreeBackingLayout(config, tags, true, 16);
-        size_t tiles = 0;
-        for (const auto& tag : tags)
+        size_t     tiles  = 0;
+        for (const auto& tag : tags) {
+            const auto pages = std::max<size_t>(1, config.loopSwaPrefixPageCount(config.group(tag)));
             for (const auto layer : config.layerIdsForGroup(tag)) {
                 const auto& physical = config.physicalGroupForLayer(layer, tag);
-                tiles += (physical.kvBlockStrideBytes() > 0) + (physical.kvScaleStrideBytes() > 0);
+                tiles += pages * ((physical.kvBlockStrideBytes() > 0) + (physical.kvScaleStrideBytes() > 0));
             }
+        }
         max_payload = std::max(max_payload, layout.payload_bytes);
         max_tiles   = std::max(max_tiles, tiles);
     }

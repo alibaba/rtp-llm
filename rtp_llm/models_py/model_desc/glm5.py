@@ -1,4 +1,5 @@
 import copy
+from collections import deque
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -6,15 +7,16 @@ from typing import Any, Dict, Optional
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from rtp_llm.config.cuda_graph import GenerationPrefillCudaGraphUnsupportedBackend
 from rtp_llm.config.mega_moe import MegaMoeExecutionPolicy, is_mega_moe_strategy
-from rtp_llm.models_py.kernels.cuda.mtp_frontend import no_module_hooks
-from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.kernels.cuda.mtp_frontend import no_module_hooks
 from rtp_llm.models_py.model_desc.block_map import (
     get_attention_inputs_value,
+    get_layer_cache_for_group,
     get_layer_caches_for_groups,
 )
 from rtp_llm.models_py.model_desc.cp_mtp_hidden_handoff import CpMtpHiddenHandoff
@@ -31,6 +33,9 @@ from rtp_llm.models_py.modules import (
     MultimodalEmbeddingInjector,
     RMSResNorm,
 )
+from rtp_llm.models_py.modules.factory.attention.cuda_mla_impl.loop_swa_mla import (
+    loop_swa_forward_scope,
+)
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
@@ -41,21 +46,29 @@ from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer imp
     synchronized_moe_chunk_plan,
 )
 from rtp_llm.models_py.modules.factory.linear.fixed_m_linear import fixed_m_linear
-from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
+from rtp_llm.models_py.modules.hybrid.cmp_moe_streams import CmpMoeStreams
 from rtp_llm.models_py.modules.hybrid.glm5_cmp import (
     Glm5Cmp,
     resolve_glm5_cmp_enabled,
     should_enable_glm5_cmp,
 )
-from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
+from rtp_llm.models_py.utils.fuse_config import fuse_kernels_enabled
+from rtp_llm.ops import (
+    HWKernelConfig,
+    KvCacheDataType,
+    MoeConfig,
+    ParallelismConfig,
+    RoleType,
+)
 from rtp_llm.ops.compute_ops import (
     LayerKVCache,
+    PyAttentionInputs,
     PyModelInitResources,
     PyModelInputs,
     PyModelOutputs,
 )
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer, dsa_layer_skips_topk
-from rtp_llm.utils.glm5_layer_repeat import build_execution_layers
+from rtp_llm.utils.glm5_layer_repeat import GLM5_LOOP_SWA_TAG, build_execution_layers
 from rtp_llm.utils.model_weight import W
 
 try:
@@ -70,6 +83,29 @@ except ImportError:
     CudaFp8GEMMLinear = None
     fused_add_rmsnorm_fp8_quant = None
     fused_add_rmsnorm_fp8_quant_with_bf16_output = None
+
+
+class Glm5LoopDampGate(nn.Module):
+    """Apply one learned, scalar-per-token residual update after a loop pass."""
+
+    def __init__(self, norm: torch.Tensor, projection: torch.Tensor, eps: float):
+        super().__init__()
+        if norm.dim() != 1 or projection.shape != (1, norm.numel()):
+            raise ValueError(
+                "GLM5 loop gate requires norm [hidden] and projection [1, hidden]"
+            )
+        self.register_buffer("norm", norm.float(), persistent=False)
+        self.register_buffer("projection", projection.float(), persistent=False)
+        self.eps = eps
+
+    def forward(self, previous: torch.Tensor, candidate: torch.Tensor) -> torch.Tensor:
+        previous_fp32 = previous.float()
+        normalized = F.rms_norm(
+            previous_fp32, (self.norm.numel(),), self.norm, self.eps
+        )
+        beta = torch.sigmoid(F.linear(normalized, self.projection))
+        updated = previous_fp32 + beta * (candidate.float() - previous_fp32)
+        return updated.to(previous.dtype)
 
 
 class Glm5MoeLayer(GenericMoeLayer):
@@ -214,7 +250,10 @@ class Glm5MoeLayer(GenericMoeLayer):
             and not moe_decode_forward()
         ):
             return fixed_m_linear(
-                self.gate, hidden_states, self.gate_chunk_rows, fuse_pad=self.fuse_router_pad
+                self.gate,
+                hidden_states,
+                self.gate_chunk_rows,
+                fuse_pad=self.fuse_router_pad,
             ).float()
         return self.gate(hidden_states).float()
 
@@ -267,10 +306,14 @@ class Glm5MoeLayer(GenericMoeLayer):
         if self.fake_balance_expert is not None:
             self.fake_balance_expert(topk_ids, topk_weights)
         if (
-            self._cmp_moe_streams is not None and not torch.is_grad_enabled()
-            and hidden_states.is_cuda and hidden_states.dtype == torch.bfloat16
-            and hidden_states.ndim == 2 and 0 < hidden_states.size(0) <= 32
-            and no_module_hooks(self) and no_module_hooks(self.fused_moe)
+            self._cmp_moe_streams is not None
+            and not torch.is_grad_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 0 < hidden_states.size(0) <= 32
+            and no_module_hooks(self)
+            and no_module_hooks(self.fused_moe)
             and all(no_module_hooks(module) for module in self.shared_expert.modules())
         ):
             routed, shared = self._cmp_moe_streams.run(
@@ -488,7 +531,7 @@ class Glm5MoeDecoderLayer(nn.Module):
         return clone
 
     def clone_for_layer_repeat(self, layer_idx: int) -> "Glm5MoeDecoderLayer":
-        """Share initialized weights, but give attention its own logical KV ID."""
+        """Share initialized weights and write only the second-pass window."""
 
         def shallow_module(module):
             clone = copy.copy(module)
@@ -503,13 +546,9 @@ class Glm5MoeDecoderLayer(nn.Module):
         clone.layer_idx = layer_idx
         clone.self_attn = shallow_module(self.self_attn)
         clone.self_attn.layer_idx = layer_idx
-        if self.self_attn.indexer is not None:
-            clone.self_attn.indexer = shallow_module(self.self_attn.indexer)
-            clone.self_attn.indexer.layer_idx = layer_idx
-        # Keep transformed MoE/linear weights and communication resources shared.
-        # CMP scheduling events belong to the logical layer, even with tied weights.
-        if self.cmp is not None:
-            clone.cmp = self.cmp.clone_for_layer_repeat(layer_idx, clone.self_attn)
+        clone.self_attn.indexer = None
+        clone.self_attn.has_indexer = False
+        clone.cmp = None
         return clone
 
     def _wait_kv_prefetch_before_moe(self, fmha_impl) -> None:
@@ -643,6 +682,8 @@ class Glm5MoeDecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor] = None,
         enable_cmp: bool = False,
         force_reuse_topk_indices: bool = False,
+        loop_pass1_cache: Optional[LayerKVCache] = None,
+        loop_swa_inputs: Optional[PyAttentionInputs] = None,
     ) -> DecodeLayerOutput:
         if enable_cmp:
             return self._forward_cmp(
@@ -670,6 +711,11 @@ class Glm5MoeDecoderLayer(nn.Module):
 
         topk_indices = None
         if isinstance(self.self_attn, MlaAttention):
+            if loop_pass1_cache is not None:
+                quantized_input.update(
+                    loop_pass1_cache=loop_pass1_cache,
+                    loop_swa_inputs=loop_swa_inputs,
+                )
             hidden_states, topk_indices = self.self_attn(
                 hidden_states=hidden_states,
                 fmha_impl=fmha_impl,
@@ -747,6 +793,14 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 lambda source, idx: source.clone_for_layer_repeat(idx),
             )
         )
+        if getattr(self.config, "_glm5_loop_allow_eager_decode_chunking", False):
+            capacities = []
+            for layer in self.layers:
+                fused_moe = getattr(layer.mlp, "fused_moe", None)
+                executor = getattr(fused_moe, "fused_experts", None)
+                if getattr(executor, "_allow_eager_decode_chunking", False):
+                    capacities.append(executor._mega_buf.num_max_tokens_per_rank)
+            self._eager_decode_moe_capacity = min(capacities, default=None)
 
     def initialize(self, init_resource) -> bool:
         initialized = super().initialize(init_resource)
@@ -782,6 +836,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             )
         attention = get_attention_inputs_value(inputs)
         default_inputs = attention["default"]
+        use_loop = getattr(self, "_loop_gates", None) is not None
         if (
             default_inputs.is_prefill
             and not default_inputs.is_target_verify
@@ -799,9 +854,14 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 default_inputs, state[1][0][0]
             )
             if staging is None:
+                if use_loop:
+                    return self._create_tagged_fmha(
+                        attention, force_sparse_prefill=True
+                    )
                 return super().prepare_fmha_impl(inputs)
             fmha = self._create_tagged_fmha(
-                {"default": staging.inputs, "indexer_kv": attention["indexer_kv"]}
+                {"default": staging.inputs, "indexer_kv": attention["indexer_kv"]},
+                force_sparse_prefill=use_loop,
             )
             default = fmha["default"]
             staging.writer = default.write_cache_store_impl
@@ -809,16 +869,31 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
             default.pinned_mla_context = staging
             return fmha
 
-        fmha = super().prepare_fmha_impl(
-            inputs, is_cuda_graph, cuda_graph_selection_mode
-        )
+        if use_loop:
+            fmha = self._create_tagged_fmha(
+                attention,
+                force_sparse_prefill=True,
+                is_cuda_graph=is_cuda_graph,
+                cuda_graph_selection_mode=cuda_graph_selection_mode,
+            )
+        else:
+            fmha = super().prepare_fmha_impl(
+                inputs, is_cuda_graph, cuda_graph_selection_mode
+            )
         default = fmha["default"] if isinstance(fmha, Mapping) else fmha
         if not hasattr(default, "prefetch_kv"):
             raise RuntimeError("tiered MLA decode requires the sparse MLA backend")
         default.pinned_mla_groups = state[1]
         return fmha
 
-    def _create_tagged_fmha(self, attention_inputs, *, force_sparse_prefill=False):
+    def _create_tagged_fmha(
+        self,
+        attention_inputs,
+        *,
+        force_sparse_prefill=False,
+        is_cuda_graph=False,
+        cuda_graph_selection_mode=None,
+    ):
         return {
             tag: AttnImplFactory.get_fmha_impl(
                 model_config=self.config,
@@ -827,14 +902,19 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 attn_inputs=attention_inputs[tag],
                 fmha_config=self.fmha_config,
                 hw_kernel_config=self.py_hw_kernel_config,
+                is_cuda_graph=is_cuda_graph,
+                cuda_graph_selection_mode=cuda_graph_selection_mode,
                 force_sparse_prefill=force_sparse_prefill
                 and attention_inputs[tag].is_prefill,
             )
             for tag in ("default", "indexer_kv")
         }
 
+    def needs_ep_chunk_plan_for_decode(self) -> bool:
+        return getattr(self, "_eager_decode_moe_capacity", None) is not None
+
     def prepare_moe_forward(self, tokens: int, is_prefill: bool) -> bool:
-        """Called by the engine before graph selection for non-MTP PDFUSION DP."""
+        """Resolve the EP-wide phase and capacity before graph selection."""
         self._moe_forward_plan = None
         if not is_mega_moe_strategy(self.moe_config.moe_strategy):
             return True
@@ -847,7 +927,11 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         self._moe_forward_plan = synchronize_moe_forward_plan(
             tokens, is_prefill, device
         )
-        return not self._moe_forward_plan[1]
+        max_tokens, any_prefill = self._moe_forward_plan
+        capacity = getattr(self, "_eager_decode_moe_capacity", None)
+        # A peer that splits a wide eager decode must not overlap a replay
+        # issuing only one collective invocation per layer on another rank.
+        return not any_prefill and (capacity is None or max_tokens <= capacity)
 
     def _forward_decoder_layers(
         self,
@@ -859,6 +943,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         capture: Optional[CaptureContext] = None,
         residual: Optional[torch.Tensor] = None,
         layer_progress=None,
+        loop_swa_inputs: Optional[PyAttentionInputs] = None,
     ) -> DecodeLayerOutput:
         default_fmha = (
             fmha_impl["default"] if isinstance(fmha_impl, Mapping) else fmha_impl
@@ -871,42 +956,112 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
         )
         forward_plan = getattr(self, "_moe_forward_plan", None)
         self._moe_forward_plan = None
-        if forward_plan is not None:
+        allow_eager_decode_chunking = self.needs_ep_chunk_plan_for_decode()
+        synchronized_tokens = forward_plan[0] if forward_plan is not None else None
+        if allow_eager_decode_chunking:
+            # With CP, the engine's mixed-phase plan counts rows before
+            # ZigZag padding. Plan on actual rank-local hidden rows instead.
+            if (
+                forward_plan is not None
+                and forward_plan[1]
+                and self.parallelism_config.prefill_cp_config.is_enabled()
+            ):
+                synchronized_tokens = None
+        elif forward_plan is not None:
             # Decode attention stays decode; only the MoE invocation count
             # follows the EP-wide plan when a peer is processing prefill.
             is_decode = not forward_plan[1]
+        loop_gates = getattr(self, "_loop_gates", None)
+        loop_topk = deque()
+        loop_input = None
+        if loop_gates is not None:
+            if loop_swa_inputs is None or self.kv_cache is None:
+                raise RuntimeError(
+                    "GLM5 loop requires global and sliding-window KV caches"
+                )
+            loop_start, pass2_start = self.config._glm5_loop_layer_range
+            loop_depth = pass2_start - loop_start
+            pass2_end = pass2_start + loop_depth
         layered_cache = getattr(self, "_layered_prefill_cache", None)
         staging = (
             layered_cache.forward(default_fmha) if layered_cache else nullcontext()
         )
-        with staging, synchronized_moe_chunk_plan(
+        swa_scope = (
+            loop_swa_forward_scope(default_fmha)
+            if loop_gates is not None
+            else nullcontext()
+        )
+        with staging, swa_scope, synchronized_moe_chunk_plan(
             self.layers[: self.layer_num],
             hidden_states.size(0),
             hidden_states.device,
             is_decode_forward=is_decode,
-            synchronized_tokens=forward_plan[0] if forward_plan is not None else None,
+            synchronized_tokens=synchronized_tokens,
+            allow_eager_decode_chunking=allow_eager_decode_chunking,
         ):
             # CMP bypasses the standard MLA staging and writeback context.
             pinned_context = getattr(default_fmha, "pinned_mla_context", None)
-            enable_cmp = (
-                layered_cache is None
-                and pinned_context is None
-                and should_enable_glm5_cmp(
-                    self.layers,
-                    self.layer_num,
-                    hidden_states,
-                    default_fmha,
-                    self.kv_cache,
-                    force_reuse_topk_indices=force_reuse_topk_indices,
-                )
+            cmp_available = layered_cache is None and pinned_context is None
+            enable_cmp = cmp_available and should_enable_glm5_cmp(
+                self.layers,
+                pass2_start if loop_gates is not None else self.layer_num,
+                hidden_states,
+                default_fmha,
+                self.kv_cache,
+                force_reuse_topk_indices=force_reuse_topk_indices,
             )
-            if residual is None or residual.shape != hidden_states.shape or residual.dtype != hidden_states.dtype or residual.device != hidden_states.device:
+            if (
+                residual is None
+                or residual.shape != hidden_states.shape
+                or residual.dtype != hidden_states.dtype
+                or residual.device != hidden_states.device
+            ):
                 residual = torch.zeros_like(hidden_states)
             if layer_progress is not None:
                 layer_progress(-1)
             for idx, layer in enumerate(self.layers[: self.layer_num]):
+                layer_topk = prev_topk_indices
+                layer_reuses_topk = force_reuse_topk_indices
+                loop_attention = {}
+                in_pass2 = loop_gates is not None and pass2_start <= idx < pass2_end
+                if loop_gates is not None and idx == pass2_end:
+                    # Coda validates its own cache and starts with its own Indexer.
+                    enable_cmp = cmp_available and should_enable_glm5_cmp(
+                        self.layers,
+                        self.layer_num,
+                        hidden_states,
+                        default_fmha,
+                        self.kv_cache,
+                        force_reuse_topk_indices=force_reuse_topk_indices,
+                        first_layer_idx=idx,
+                    )
+                if loop_gates is not None and idx in (loop_start, pass2_start):
+                    loop_input = hidden_states + residual
+
                 caches = None
-                if self.kv_cache is not None:
+                if in_pass2:
+                    pass1_layer = idx - loop_depth
+                    layer_topk = loop_topk.popleft()
+                    layer_reuses_topk = True
+                    pass1_cache = get_layer_cache_for_group(
+                        self.kv_cache, pass1_layer, "default"
+                    )
+                    if pinned_context is not None:
+                        # The primary table already maps into this staging slab.
+                        # Load the historical bank without writing it back.
+                        pass1_cache = pinned_context.read(pass1_cache)
+                    loop_attention = {
+                        "loop_pass1_cache": pass1_cache,
+                        "loop_swa_inputs": loop_swa_inputs,
+                    }
+                    # The existing MLA writer reads the primary entry. It is
+                    # redirected to the independent second-pass window here.
+                    caches = {
+                        "default": get_layer_cache_for_group(
+                            self.kv_cache, idx, GLM5_LOOP_SWA_TAG
+                        )
+                    }
+                elif self.kv_cache is not None:
                     tags = (
                         ("default", "indexer_kv")
                         if isinstance(layer.self_attn, MlaAttention)
@@ -918,7 +1073,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                     pinned_context.attention(
                         caches["default"], self._pinned_mla_state[1][idx]
                     )
-                    if pinned_context is not None
+                    if pinned_context is not None and not in_pass2
                     else nullcontext(None)
                 )
                 with context as staged_cache:
@@ -929,12 +1084,34 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                         residual,
                         fmha_impl,
                         kv_cache=caches,
-                        prev_topk_indices=prev_topk_indices,
-                        enable_cmp=enable_cmp,
-                        force_reuse_topk_indices=force_reuse_topk_indices,
+                        prev_topk_indices=layer_topk,
+                        enable_cmp=enable_cmp and not in_pass2,
+                        force_reuse_topk_indices=layer_reuses_topk,
+                        **loop_attention,
                     )
                 hidden_states, residual = result.hidden_states, result.residual
-                prev_topk_indices = result.topk_indices
+                # Pass 2 consumes its saved selections in order and Coda starts
+                # with its own indexer. Drop the consumed references here so
+                # each shared selection can be freed after its last layer.
+                prev_topk_indices = None if in_pass2 else result.topk_indices
+                del layer_topk, result
+                if loop_gates is not None and loop_start <= idx < pass2_start:
+                    if prev_topk_indices is None:
+                        raise RuntimeError(
+                            "GLM5 loop pass 1 did not produce top-k indices"
+                        )
+                    if layer.self_attn.has_indexer:
+                        # Preserve each indexer's output across subsequent invocations.
+                        loop_topk.append(prev_topk_indices.clone())
+                    else:
+                        loop_topk.append(loop_topk[-1])
+                if loop_gates is not None and idx + 1 in (pass2_start, pass2_end):
+                    step = 0 if idx + 1 == pass2_start else 1
+                    hidden_states = loop_gates[step](
+                        loop_input, hidden_states + residual
+                    )
+                    residual = torch.zeros_like(hidden_states)
+                    loop_input = None
                 if layer_progress is not None:
                     layer_progress(idx)
                 if capture is not None:
@@ -955,6 +1132,13 @@ class Glm5MoeModel(Glm5ModelBase):
         fmha_config=None,
         py_hw_kernel_config=None,
     ):
+        if (
+            getattr(model_config, "_glm5_layer_source_ids", None)
+            and model_config.attn_config.kv_cache_dtype != KvCacheDataType.FP8
+        ):
+            raise ValueError(
+                "GLM5.4 Loop attention requires FP8 KV cache (--fp8_kv_cache 1)"
+            )
         super().__init__(
             model_config,
             parallelism_config,
@@ -965,6 +1149,21 @@ class Glm5MoeModel(Glm5ModelBase):
             py_hw_kernel_config=py_hw_kernel_config,
         )
         self._initialize_decoder_layers()
+        self._loop_gates = None
+        if getattr(model_config, "_glm5_layer_source_ids", None):
+            loop_norm = weights.get_global_weight(W.glm5_loop_gate_norm)
+            loop_projection = weights.get_global_weight(W.glm5_loop_gate_weight)
+            hidden_size = model_config.hidden_size
+            if loop_norm.shape != (2, hidden_size) or loop_projection.shape != (
+                2,
+                1,
+                hidden_size,
+            ):
+                raise ValueError("GLM5 loop requires two checkpoint damp gates")
+            self._loop_gates = nn.ModuleList(
+                Glm5LoopDampGate(norm, proj, model_config.layernorm_eps)
+                for norm, proj in zip(loop_norm, loop_projection)
+            )
         self.norm = RMSResNorm(
             weights.get_global_weight(W.final_ln_gamma), eps=model_config.layernorm_eps
         )
@@ -986,7 +1185,13 @@ class Glm5MoeModel(Glm5ModelBase):
             )
 
             self._layered_prefill_cache = ContiguousPrefillCache.from_kv_cache(
-                self.kv_cache, self.layer_num
+                self.kv_cache,
+                self.layer_num,
+                loop_range=(
+                    getattr(self.config, "_glm5_loop_layer_range", None)
+                    if getattr(self, "_loop_gates", None) is not None
+                    else None
+                ),
             )
         return initialized
 
@@ -996,6 +1201,34 @@ class Glm5MoeModel(Glm5ModelBase):
         is_cuda_graph: bool = False,
         cuda_graph_selection_mode: Optional[str] = None,
     ) -> Any:
+        if getattr(self, "_loop_gates", None) is not None:
+            if (
+                is_cuda_graph
+                and getattr(self, "_layered_prefill_cache", None) is not None
+            ):
+                raise GenerationPrefillCudaGraphUnsupportedBackend(
+                    "layered GLM5 requires eager attention"
+                )
+            attention_inputs = get_attention_inputs_value(inputs)
+            if not isinstance(attention_inputs, Mapping) or set(attention_inputs) != {
+                "default",
+                "indexer_kv",
+                GLM5_LOOP_SWA_TAG,
+            }:
+                raise RuntimeError(
+                    "GLM5 loop requires default, indexer_kv and loop_swa_kv"
+                )
+            if getattr(self, "_pinned_mla_state", None) is not None:
+                return super().prepare_fmha_impl(
+                    inputs, is_cuda_graph, cuda_graph_selection_mode
+                )
+            fmha = self._create_tagged_fmha(
+                attention_inputs,
+                force_sparse_prefill=True,
+                is_cuda_graph=is_cuda_graph,
+                cuda_graph_selection_mode=cuda_graph_selection_mode,
+            )
+            return fmha
         if getattr(self, "_layered_prefill_cache", None) is None:
             return super().prepare_fmha_impl(
                 inputs, is_cuda_graph, cuda_graph_selection_mode
@@ -1033,11 +1266,15 @@ class Glm5MoeModel(Glm5ModelBase):
         }:
             raise RuntimeError("GLM5 requires default and indexer_kv attention routes")
         capture = self.capture_context(inputs.capture_hidden_states)
+        loop_swa_inputs = None
+        if getattr(self, "_loop_gates", None) is not None:
+            loop_swa_inputs = get_attention_inputs_value(inputs)[GLM5_LOOP_SWA_TAG]
         result = self._forward_decoder_layers(
             hidden_states,
             fmha_impl,
             capture=capture,
             layer_progress=inputs.prefill_layer_progress,
+            loop_swa_inputs=loop_swa_inputs,
         )
         return capture.finalize(result.hidden_states, result.residual)
 

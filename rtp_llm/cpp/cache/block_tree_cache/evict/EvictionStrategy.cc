@@ -136,7 +136,8 @@ void WatermarkEvictionStrategy::finishTransferBatchScheduling(const GroupSet& gr
         if (target_ != Tier::DISK || round.scheduled_count == 0) {
             metrics_.reportEvictionTriggered(source_, group_set.groupType(), false);
         }
-        round.scheduled_count += scheduled_count;
+        const size_t blocks_per_transfer = source_ == Tier::DEVICE ? group_set.checkpointPages() : 1;
+        round.scheduled_count += scheduled_count * blocks_per_transfer;
         next_evict_group_set_id_ = (group_set_id + 1) % watermark_rounds_.size();
     } else if (target_ != Tier::DISK || round.pending_count == 0) {
         stopWatermark(group_set_id);

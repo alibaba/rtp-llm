@@ -27,6 +27,7 @@ def make_working_sets(kv_cache, config, previous=None):
         return None
 
     from rtp_llm.utils.dsa_indexing import build_dsa_indexer_kv_slot_mapping
+    from rtp_llm.utils.glm5_layer_repeat import glm5_loop_pass2_source_layer
 
     generations = kv_cache.get_block_generations("default")
     if generations is None:
@@ -34,15 +35,23 @@ def make_working_sets(kv_cache, config, previous=None):
     page_size = kv_cache.get_kernel_seq_size_per_block("default")
     allocator_size = kv_cache.get_seq_size_per_block("default")
     active = kv_cache.layer_count
-    layers = [kv_cache.get_layer_cache(i, "default") for i in range(active)]
+    layers = {
+        i: kv_cache.get_layer_cache(i, "default")
+        for i in range(active)
+        if glm5_loop_pass2_source_layer(config, i) is None
+    }
     if any(
-        l.kv_host_base is None or l.logical_device_blocks != first.logical_device_blocks
-        for l in layers
+        layer.kv_host_base is None
+        or layer.logical_device_blocks != first.logical_device_blocks
+        for layer in layers.values()
     ):
         raise RuntimeError("tiered MLA layers must share a logical page boundary")
     key = (
         generations.data_ptr(),
-        tuple((l.kv_cache_base.data_ptr(), l.kv_host_base.data_ptr()) for l in layers),
+        tuple(
+            (i, layer.kv_cache_base.data_ptr(), layer.kv_host_base.data_ptr())
+            for i, layer in layers.items()
+        ),
         first.logical_device_blocks,
         page_size,
         allocator_size,
@@ -54,8 +63,8 @@ def make_working_sets(kv_cache, config, previous=None):
     resident_tokens = first.kv_cache_base.shape[0] * page_size - hbm_tokens
     mapping = build_dsa_indexer_kv_slot_mapping(config, active)
     by_group = {}
-    for i, group in enumerate(mapping):
-        by_group.setdefault(group, []).append(i)
+    for i in layers:
+        by_group.setdefault(mapping[i], []).append(i)
     result = {}
     for members in by_group.values():
         working = PinnedMlaWorkingSet(
@@ -177,23 +186,31 @@ class PinnedMlaContextCache:
         for first, offset, count in runs:
             target.narrow(0, offset, count).copy_(source.narrow(0, first, count))
 
-    @contextmanager
-    def attention(self, layer_cache, entry):
-        from rtp_llm.models_py.modules.factory.attention import common
+    def read(self, layer_cache):
+        """Stage one layer without invalidating working sets or writing it back."""
         from rtp_llm.ops.compute_ops import LayerKVCache, copy_paged_kv_cache_async
 
-        working, group_layer = entry
-        device, host = layer_cache.kv_cache_base, layer_cache.kv_host_base
-        if group_layer == 0 and self.host_write:
-            working.invalidate(self.dirty_slots)
-        self._copy_device(device, self.staging, self.device_fetch)
-        copy_paged_kv_cache_async(host, self.staging, self.host_fetch)
-        yield LayerKVCache(
+        self._copy_device(layer_cache.kv_cache_base, self.staging, self.device_fetch)
+        copy_paged_kv_cache_async(
+            layer_cache.kv_host_base, self.staging, self.host_fetch
+        )
+        return LayerKVCache(
             self.staging,
             layer_cache.seq_size_per_block,
             layer_cache.layer_id,
             layer_cache.tag,
         )
+
+    @contextmanager
+    def attention(self, layer_cache, entry):
+        from rtp_llm.models_py.modules.factory.attention import common
+        from rtp_llm.ops.compute_ops import copy_paged_kv_cache_async
+
+        working, group_layer = entry
+        device, host = layer_cache.kv_cache_base, layer_cache.kv_host_base
+        if group_layer == 0 and self.host_write:
+            working.invalidate(self.dirty_slots)
+        yield self.read(layer_cache)
         self._copy_device(self.staging, device, self.device_write)
         if self.host_write:
             copy_paged_kv_cache_async(self.staging, host, self.host_write)

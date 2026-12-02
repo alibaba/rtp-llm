@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+from pathlib import Path
 from typing import Any, Dict, List, Type, Union
 
 logging.basicConfig(
@@ -31,7 +32,7 @@ from rtp_llm.utils.util import str_to_bool
 
 
 def get_runner_type(
-    env_args: Union[List[str], Dict[str, List[str]]]
+    env_args: Union[List[str], Dict[str, List[str]]],
 ) -> Type[CaseRunner]:
     if isinstance(env_args, list):
         return CaseRunner
@@ -168,3 +169,12 @@ if __name__ == "__main__":
 
     logging.info("raw info: %s", str(task_states))
     assert task_states.ret == True, f"smoke task run failed\n{task_states}"
+    if prefill_chunk_size := os.environ.get("SMOKE_VERIFY_PREFILL_CHUNK_SIZE"):
+        from smoke.prefill_chunk_verifier import verify_prefill_chunks
+
+        verify_prefill_chunks(
+            Path(output_dir),
+            task_info.query_result,
+            [tracer.actual_result for _, _, tracer in task_states.query_status],
+            int(prefill_chunk_size),
+        )

@@ -8,6 +8,7 @@ from rtp_llm.utils.glm5_layer_repeat import (
     checkpoint_layer_config,
     configure_glm5_layer_repeat,
     expand_repeated_layer_weights,
+    glm5_loop_pass2_source_layer,
 )
 
 
@@ -50,18 +51,20 @@ class Glm5LayerRepeatTest(unittest.TestCase):
         self.expand(c)
         self.assertEqual(c.num_layers, 106)
 
-    def test_compact_indexer_has_distinct_slots_for_repeated_full_layers(self):
+    def test_second_pass_reads_first_pass_layers_without_owning_an_indexer(self):
         c = self.expand(config())
         mapping = build_dsa_indexer_kv_slot_mapping(c, c.num_layers)
         self.assertEqual(len(mapping), 106)
-        self.assertEqual(max(mapping) + 1, 28)
-        for first in range(26, 54):
-            second = first + 28
-            self.assertNotEqual(mapping[first], mapping[second])
-            if c.indexer_types[first] == "shared":
-                self.assertEqual(mapping[first], mapping[first - 1])
-                self.assertEqual(mapping[second], mapping[second - 1])
-        self.assertNotEqual(mapping[53], mapping[54])
+        self.assertEqual(max(mapping) + 1, 21)
+        self.assertEqual(c.indexer_types[54:82], ["shared"] * 28)
+        self.assertEqual(
+            [glm5_loop_pass2_source_layer(c, layer_idx) for layer_idx in range(54, 82)],
+            list(range(26, 54)),
+        )
+        for layer_idx in (0, 26, 53, 82, 105):
+            self.assertIsNone(glm5_loop_pass2_source_layer(c, layer_idx))
+        self.assertEqual(c.attn_config.indexer_topk, 2048)
+        self.assertEqual(c.attn_config.sliding_window, 128)
 
     def test_loader_aliases_weights_and_initializes_each_source_once(self):
         c = self.expand(config())
@@ -146,13 +149,13 @@ class Glm5LayerRepeatTest(unittest.TestCase):
     def test_explicit_pattern_is_preserved_through_repeat_and_checkpoint_view(self):
         c = config()
         c.indexer_types = [
-            "full" if i == 26 or i % 3 == 0 else "shared" for i in range(78)
+            "full" if i < 2 or (i - 2) % 4 == 0 else "shared" for i in range(78)
         ]
         pattern = c.indexer_types.copy()
         self.expand(c)
-        self.assertEqual(
-            c.indexer_types, [pattern[i] for i in c._glm5_layer_source_ids]
-        )
+        self.assertEqual(c.indexer_types[:54], pattern[:54])
+        self.assertEqual(c.indexer_types[54:82], ["shared"] * 28)
+        self.assertEqual(c.indexer_types[82:], pattern[54:])
         self.assertEqual(checkpoint_layer_config(c).indexer_types, pattern)
 
     def test_checkpoint_python_helpers_use_source_layer_count(self):
@@ -188,11 +191,31 @@ class Glm5LayerRepeatTest(unittest.TestCase):
         self.assertIs(weights.weights, original)
         self.assertEqual(build_execution_layers(c, lambda i: i, None), list(range(78)))
 
-    def test_explicit_loop_block(self):
-        ids = list(range(30, 58))
-        c = self.expand(config(), [30, 58])
-        counts = Counter(c._glm5_layer_source_ids)
-        self.assertEqual([i for i in range(78) if counts[i] == 2], ids)
+    def test_rejects_other_ranges_and_attention_geometry(self):
+        with self.assertRaisesRegex(ValueError, "checkpoint layers"):
+            self.expand(config(), [30, 58])
+        c = config()
+        c.attn_config.indexer_topk = 1024
+        with self.assertRaisesRegex(ValueError, "index_topk"):
+            self.expand(c)
+        c = config()
+        c.attn_config.sliding_window = 64
+        with self.assertRaisesRegex(ValueError, "128-token"):
+            self.expand(c)
+        c = config()
+        c.index_topk_freq = 2
+        with self.assertRaisesRegex(ValueError, "indexer layout"):
+            self.expand(c)
+
+    def test_runtime_override_cannot_restore_pass2_indexer_or_change_window(self):
+        c = self.expand(config())
+        c.indexer_types[54] = "full"
+        with self.assertRaisesRegex(ValueError, "indexer layout"):
+            self.expand(c)
+        c.indexer_types[54] = "shared"
+        c.attn_config.sliding_window = 256
+        with self.assertRaisesRegex(ValueError, "attention geometry"):
+            self.expand(c)
 
 
 if __name__ == "__main__":

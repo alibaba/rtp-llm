@@ -18,16 +18,19 @@ namespace rtp_llm {
 struct BlockTreeCrcWorkspacePlan;
 struct StageLayerRange;
 
+inline constexpr int64_t kLoopDefaultPrefillChunkTokens = 2048;
+
 struct KVCacheBlockBudget {
-    size_t explicit_pool_reserve_bytes = 0;
-    size_t paged_block_bytes           = 0;
-    size_t swa_block_bytes             = 0;
-    uint32_t max_baseline_block_num      = std::numeric_limits<uint32_t>::max();
+    size_t            explicit_pool_reserve_bytes = 0;
+    size_t            paged_block_bytes           = 0;
+    size_t            swa_block_bytes             = 0;
+    uint32_t          max_baseline_block_num      = std::numeric_limits<uint32_t>::max();
+    LoopSwaPoolBudget resident_loop_swa{};
 };
 
 // Returns the largest global block count whose independent-pool backing fits
 // in total_budget_bytes:
-//   explicit reserve + N * (paged bytes + SWA bytes).
+//   explicit reserve + N * (paged bytes + ordinary SWA bytes) + resident Loop SWA bytes(N).
 // Fully explicit layouts use a baseline of one when their reservation fits.
 uint32_t maxKVCacheBlockNumForBudget(size_t total_budget_bytes, const KVCacheBlockBudget& budget);
 
@@ -49,12 +52,20 @@ public:
                                     bool                                             is_mtp             = false,
                                     bool                                             is_eagle           = false);
 
-    static void configureLinearReplay(CacheConfig&                                      config,
-                                      const ModelConfig&                                model_config,
-                                      const ParallelismConfig&                          parallelism_config,
-                                      const RuntimeConfig&                              runtime_config,
-                                      const std::optional<SpeculativeExecutionConfig>& sp_config,
-                                      bool                                              is_mtp);
+    static void             configureLinearReplay(CacheConfig&                                     config,
+                                                  const ModelConfig&                               model_config,
+                                                  const ParallelismConfig&                         parallelism_config,
+                                                  const RuntimeConfig&                             runtime_config,
+                                                  const std::optional<SpeculativeExecutionConfig>& sp_config,
+                                                  bool                                             is_mtp);
+    static void             configureLoopSwaPool(CacheConfig&         config,
+                                                 const ModelConfig&   model_config,
+                                                 const RuntimeConfig& runtime_config,
+                                                 const KVCacheConfig& kv_cache_config,
+                                                 RoleType             role,
+                                                 int                  configured_rpc_concurrency,
+                                                 int                  reserve_step,
+                                                 bool                 prewarm_system_prompts = true);
     static MlaHostCachePlan planMlaHostCache(const CacheConfig&                               config,
                                              const ModelConfig&                               model_config,
                                              const RuntimeConfig&                             runtime_config,

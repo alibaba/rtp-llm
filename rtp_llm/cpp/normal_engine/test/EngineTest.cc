@@ -55,7 +55,9 @@ TEST_F(NormalEngineTest, AutomaticPrefillPoolSkipsDisabledCachingButExplicitRequ
     }
     struct RestoreAllocator {
         bool enabled = allocator::isEnabled();
-        ~RestoreAllocator() { allocator::enable(enabled); }
+        ~RestoreAllocator() {
+            allocator::enable(enabled);
+        }
     } restore;
     allocator::enable(false);
     size_t free_bytes, total_bytes;
@@ -82,7 +84,7 @@ TEST_F(NormalEngineTest, AutomaticPrefillPoolSurvivesAllocatorLimitButExplicitRe
         GTEST_SKIP() << "requires the native CUDA caching allocator";
     }
     constexpr size_t mib = 1024 * 1024;
-    size_t free_bytes, total_bytes;
+    size_t           free_bytes, total_bytes;
     ASSERT_EQ(cudaMemGetInfo(&free_bytes, &total_bytes), cudaSuccess);
     const auto free_mb = static_cast<int64_t>(free_bytes / mib);
     if (free_mb < 1536) {
@@ -90,7 +92,9 @@ TEST_F(NormalEngineTest, AutomaticPrefillPoolSurvivesAllocatorLimitButExplicitRe
     }
     struct RestoreFraction {
         double fraction = allocator::getMemoryFraction(0);
-        ~RestoreFraction() { allocator::setMemoryFraction(fraction, 0); }
+        ~RestoreFraction() {
+            allocator::setMemoryFraction(fraction, 0);
+        }
     } restore;
 
     // Leave room for the one-byte probe on the first pass and exhaust the allocator budget on the second.
@@ -340,7 +344,6 @@ TEST_F(NormalEngineTest, testExecutorDecodesCopyRowsUsingPayloadTags) {
     }
 }
 
-
 TEST_F(NormalEngineTest, testEnqueueMultiplePreservesSpeculativeReserve) {
     auto engine = createMockEngine(CustomConfig{});
     // Exercise admission without model execution racing the assertions.
@@ -349,10 +352,10 @@ TEST_F(NormalEngineTest, testEnqueueMultiplePreservesSpeculativeReserve) {
         engine->reserve_step_ = reserve;
         std::vector<std::shared_ptr<GenerateInput>> inputs;
         for (int i = 0; i < 2; ++i) {
-            auto input = std::make_shared<GenerateInput>();
-            input->request_id = i;
-            input->input_ids = torch::tensor({1, 2}, torch::kInt32);
-            input->generate_config = std::make_shared<GenerateConfig>();
+            auto input                             = std::make_shared<GenerateInput>();
+            input->request_id                      = i;
+            input->input_ids                       = torch::tensor({1, 2}, torch::kInt32);
+            input->generate_config                 = std::make_shared<GenerateConfig>();
             input->generate_config->max_new_tokens = 2;
             inputs.push_back(input);
         }
@@ -528,16 +531,15 @@ TEST_F(NormalEngineTest, testPpStepRejectsBeforeFakePaddingAndDefersRetirementTo
 
             engine->sp_config.type              = type;
             engine->sp_config.gen_num_per_cycle = 3;
-            engine->scheduler_ = std::make_unique<PPScheduler>(
-                engine->runtime_config,
-                engine->model_config_,
-                engine->pd_sep_config,
-                engine->parallelism_config,
-                engine->sp_config,
-                engine->resource_context_.cache_manager);
-            auto  executor = std::make_unique<RecordingExecutor>();
-            auto* recorded = executor.get();
-            engine->executor_ = std::move(executor);
+            engine->scheduler_                  = std::make_unique<PPScheduler>(engine->runtime_config,
+                                                               engine->model_config_,
+                                                               engine->pd_sep_config,
+                                                               engine->parallelism_config,
+                                                               engine->sp_config,
+                                                               engine->resource_context_.cache_manager);
+            auto  executor                      = std::make_unique<RecordingExecutor>();
+            auto* recorded                      = executor.get();
+            engine->executor_                   = std::move(executor);
 
             auto query                             = std::make_shared<GenerateInput>();
             query->request_id                      = 101;
@@ -576,12 +578,12 @@ TEST_F(NormalEngineTest, testPpStepRejectsBeforeFakePaddingAndDefersRetirementTo
             EXPECT_TRUE(rejected->streamCacheResource().isResourceReleased());
             EXPECT_TRUE(engine->scheduler_->empty());
 
-            auto healthy_query                            = std::make_shared<GenerateInput>();
+            auto healthy_query                             = std::make_shared<GenerateInput>();
             healthy_query->request_id                      = 202;
             healthy_query->input_ids                       = torch::tensor({3, 4}, torch::kInt32);
             healthy_query->generate_config                 = std::make_shared<GenerateConfig>();
             healthy_query->generate_config->max_new_tokens = 2;
-            auto healthy                                  = engine->makeStream(healthy_query);
+            auto healthy                                   = engine->makeStream(healthy_query);
             ASSERT_TRUE(engine->scheduler_->enqueue(healthy).ok());
             ASSERT_TRUE(engine->pp_step().ok());
             ASSERT_EQ(recorded->calls.size(), 3u);
@@ -1009,14 +1011,19 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
     };
     // Row-heavy shapes share the global chunk budget across all three rows.
     const WarmupCase cases[] = {
-        {4, SP_TYPE_NONE, RoleType::PDFUSION,
+        {4,
+         SP_TYPE_NONE,
+         RoleType::PDFUSION,
          {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
-        {5, SP_TYPE_MTP, RoleType::PDFUSION,
+        {5,
+         SP_TYPE_MTP,
+         RoleType::PDFUSION,
          {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
-        {5, SP_TYPE_MTP, RoleType::PREFILL,
+        {5,
+         SP_TYPE_MTP,
+         RoleType::PREFILL,
          {{4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {3, 18, 3}, {7, 0, 1}}},
-        {std::numeric_limits<int>::max(), SP_TYPE_NONE, RoleType::PREFILL,
-         {{19, 0, 1}, {57, 0, 3}, {7, 0, 1}}},
+        {std::numeric_limits<int>::max(), SP_TYPE_NONE, RoleType::PREFILL, {{19, 0, 1}, {57, 0, 3}, {7, 0, 1}}},
     };
     const std::vector<std::string> expected_tags{"first", "last"};
     for (const auto& test_case : cases) {
@@ -1029,21 +1036,21 @@ TEST_F(NormalEngineTest, testPpChunkedPrefillWarmupUsesStageCacheAndChunkShapes)
         ModelConfig   model_config;
         RuntimeConfig runtime_config;
         KVCacheConfig kv_cache_config;
-        auto params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+        auto          params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
         params.parallelism_config.pp_size               = 2;
         params.parallelism_config.world_size            = 2;
         params.parallelism_config.pp_stage_layer_counts = {1, 1};
         params.parallelism_config.role_type             = test_case.role;
         params.sp_config.type                           = test_case.type;
         params.sp_config.gen_num_per_cycle              = 3;
-        params.model_config_.max_seq_len = 19 + std::max(1, NormalEngine::calculateReserveStep(params));
-        params.model_config_.kv_cache_spec_descs = {
+        params.model_config_.max_seq_len                = 19 + std::max(1, NormalEngine::calculateReserveStep(params));
+        params.model_config_.kv_cache_spec_descs        = {
             {{"first", KVCacheSpecType::MultiHeadAttention}},
             {{"last", KVCacheSpecType::MultiHeadAttention}},
         };
         for (int stage : {0, 1}) {
             SCOPED_TRACE(::testing::Message() << "budget=" << test_case.budget << ", type=" << test_case.type
-                                            << ", role=" << test_case.role << ", stage=" << stage);
+                                              << ", role=" << test_case.role << ", stage=" << stage);
             params.parallelism_config.pp_rank    = stage;
             params.parallelism_config.world_rank = stage;
             auto proposal = stage == 1 && test_case.type != SP_TYPE_NONE ? makeLocalProposalParams(params) : nullptr;
@@ -1145,9 +1152,8 @@ TEST_F(NormalEngineTest, testPpDecodeWarmupUsesStageCacheAndSpeculativeHeadroom)
                     ASSERT_TRUE(input.kv_cache_block_id.defined());
                     ASSERT_TRUE(input.kv_cache_kernel_block_id.defined());
                     EXPECT_EQ(input.kv_cache_block_id.sizes().vec(),
-                              (std::vector<int64_t>{static_cast<int64_t>(expected_tags.size()),
-                                                    input.input_lengths.numel(),
-                                                    32}));
+                              (std::vector<int64_t>{
+                                  static_cast<int64_t>(expected_tags.size()), input.input_lengths.numel(), 32}));
                     EXPECT_EQ(input.kv_cache_kernel_block_id.sizes().vec(), input.kv_cache_block_id.sizes().vec());
                     EXPECT_TRUE(input.kv_cache_block_id.eq(0).all().item<bool>());
                     EXPECT_TRUE(input.kv_cache_kernel_block_id.eq(0).all().item<bool>());
@@ -1301,7 +1307,7 @@ TEST_F(NormalEngineTest, testPrefillTimelineFromActualForward) {
 TEST_F(NormalEngineTest, testPipelineParallelismRejectsCompactLogprobsBeforeScheduling) {
     auto engine = createMockEngine(CustomConfig{});
     ASSERT_TRUE(engine->stop().ok());
-    engine->parallelism_config.pp_size = 2;
+    engine->parallelism_config.pp_size      = 2;
     auto query                              = make_shared<GenerateInput>();
     query->input_ids                        = torch::tensor({1, 2}, torch::kInt32);
     query->generate_config                  = make_shared<GenerateConfig>();
@@ -1835,14 +1841,7 @@ TEST_F(NormalEngineTest, testChunkedPrefillWarmupStartup) {
     // The 7-token whole-segment shape runs once during warmup and once for the system prompt.
     ASSERT_EQ(*config.forward_shapes,
               (std::vector<ForwardShape>{
-                  {4, 0, 1},
-                  {4, 4, 1},
-                  {4, 8, 1},
-                  {4, 12, 1},
-                  {3, 16, 1},
-                  {4, 18, 4},
-                  {7, 0, 1},
-                  {7, 0, 1}}));
+                  {4, 0, 1}, {4, 4, 1}, {4, 8, 1}, {4, 12, 1}, {3, 16, 1}, {4, 18, 4}, {7, 0, 1}, {7, 0, 1}}));
     const auto& cache_config = engine->resourceContext().cache_manager->cacheConfig();
     ASSERT_EQ(cache_config.groups().size(), 1u);
     ASSERT_EQ(cache_config.groups().front().block_num, 100u);
@@ -1929,6 +1928,109 @@ TEST_F(NormalEngineTest, testChunkedPrefillLossWarmupUsesWholeSegment) {
     (void)createMockEngine(config);
 
     ASSERT_EQ(*config.forward_shapes, (std::vector<ForwardShape>{{19 * 128, 0, 128}}));
+}
+
+TEST_F(NormalEngineTest, testLoopPrefillWarmupKeepsLossAndSystemPromptWithinTokenBudget) {
+    struct ProbeMode {
+        RoleType role;
+        bool     loss;
+        bool     batch_scheduler;
+    };
+    // Decode can use a bounded prefill probe at startup, while the batch
+    // scheduler on PDFUSION can switch to serving whole-prompt prefill.
+    const std::vector<ProbeMode> modes{{RoleType::PDFUSION, false, false},
+                                       {RoleType::PDFUSION, true, false},
+                                       {RoleType::DECODE, false, true},
+                                       {RoleType::DECODE, true, true},
+                                       {RoleType::PDFUSION, false, true},
+                                       {RoleType::PDFUSION, true, true}};
+    for (const auto& [role, loss, batch_scheduler] : modes) {
+        SCOPED_TRACE(static_cast<int>(role));
+        SCOPED_TRACE(loss);
+        SCOPED_TRACE(batch_scheduler);
+        const bool   decode = role == RoleType::DECODE;
+        CustomConfig config;
+        config.role_type              = role;
+        config.warm_up                = true;
+        config.warm_up_with_loss      = loss;
+        config.reuse_cache            = true;
+        config.kv_cache_data_type     = DataType::TYPE_FP8_E4M3;
+        config.tokens_per_block       = 64;
+        config.prefill_chunk_size     = batch_scheduler ? 0 : 64;
+        config.max_context_batch_size = 4;
+        if (!loss && !batch_scheduler) {
+            config.multi_task_prompt_tokens = {{"system", std::vector<int>(129, 7)}};
+        }
+
+        ModelConfig   model_config;
+        RuntimeConfig runtime_config;
+        KVCacheConfig kv_cache_config;
+        auto          params = createEngineInitParams(config, model_config, runtime_config, kv_cache_config);
+        params.parallelism_config.role_type = role;
+        if (batch_scheduler) {
+            params.runtime_config.use_batch_decode_scheduler                                       = true;
+            params.runtime_config.batch_decode_scheduler_config.batch_decode_scheduler_warmup_type = 1;
+        }
+        auto& model                      = params.model_config_;
+        model.model_type                 = "glm_5";
+        model.max_seq_len                = decode ? 4227 : 134;
+        model.attn_config.use_mla        = true;
+        model.attn_config.kv_lora_rank   = 512;
+        model.attn_config.rope_head_dim  = 64;
+        model.attn_config.sliding_window = 128;
+        KVCacheSpecDesc full{"default", KVCacheSpecType::MultiHeadLatentAttention};
+        KVCacheSpecDesc loop{"loop_swa_kv", KVCacheSpecType::MultiHeadLatentAttention};
+        loop.group_type           = CacheGroupType::SWA;
+        loop.reuse                = CacheReusePolicyDesc{true};
+        loop.tail                 = CacheTailPolicyDesc{3, true};
+        model.kv_cache_spec_descs = {{full}, {loop}};
+
+        std::vector<ForwardShape> shapes;
+        NormalExecutor::test_model_factory = [&, expect_loss = loss](const GptModelInitParams&) {
+            return std::make_unique<MockModel>(model.vocab_size, [&, expect_loss](const GptModelInputs& inputs) {
+                EXPECT_EQ(inputs.need_all_logits, expect_loss);
+                EXPECT_FALSE(inputs.skip_lm_head);
+                EXPECT_EQ(inputs.kv_cache_group_tags, (std::vector<std::string>{"default", "loop_swa_kv"}));
+                ASSERT_TRUE(inputs.prefix_lengths.defined());
+                ASSERT_GT(inputs.prefix_lengths.numel(), 0);
+                shapes.push_back({inputs.combo_tokens.numel(),
+                                  inputs.prefix_lengths.data_ptr<int32_t>()[0],
+                                  inputs.input_lengths.numel()});
+            });
+        };
+        struct FactoryResetGuard {
+            ~FactoryResetGuard() {
+                NormalExecutor::test_model_factory = nullptr;
+            }
+        } factory_reset_guard;
+
+        auto engine = std::make_shared<NormalEngine>(params, nullptr);
+        if (batch_scheduler && !decode) {
+            EXPECT_EQ(shapes, (std::vector<ForwardShape>{{133 * 4, 0, 4}}));
+        } else if (loss) {
+            // The entire loss probe uses four rows of 512 tokens with Decode's default 2048-token budget.
+            EXPECT_EQ(shapes, (std::vector<ForwardShape>{{decode ? 2048 : 64, 0, 4}}));
+        } else if (decode) {
+            // The single-row probe has 4226 input tokens, followed by a separate four-row probe.
+            // Each row there gets 512 fresh tokens and a 64-token-aligned prefix of 3712 tokens.
+            EXPECT_EQ(shapes,
+                      (std::vector<ForwardShape>{{2048, 0, 1}, {2048, 2048, 1}, {130, 4096, 1}, {2048, 3712, 4}}));
+        } else {
+            EXPECT_EQ(shapes,
+                      (std::vector<ForwardShape>{
+                          {64, 0, 1},
+                          {64, 64, 1},
+                          {5, 128, 1},
+                          {64, 64, 4},
+                          {64, 0, 1},
+                          {64, 64, 1},
+                          {1, 128, 1},
+                          {64, 0, 1},
+                          {64, 64, 1},
+                          {1, 128, 1},
+                      }));
+        }
+    }
 }
 
 TEST_F(NormalEngineTest, testPpReserveCoversTwoWindowsWithoutAddingToMainDSparkReserve) {

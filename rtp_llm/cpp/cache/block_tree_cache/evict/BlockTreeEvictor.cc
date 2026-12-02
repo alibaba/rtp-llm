@@ -248,10 +248,11 @@ void BlockTreeEvictor::logZeroDeviceEvictLocked(size_t group_set_id,
                 },
                 nullptr)
             .has_value();
-    // A candidate covers at most one block in the requested member pool. The
-    // difference is only a lower bound, since candidates may share blocks or hold other references.
+    // A checkpoint can cover multiple pages in the same member pool. This
+    // is still a lower bound because candidates can share held blocks.
+    const auto pages = group_set->checkpointPages();
     const auto cache_only_outside_heap_min =
-        stats.tree.cache_only_blocks - std::min(stats.tree.cache_only_blocks, candidates);
+        stats.tree.cache_only_blocks - std::min(stats.tree.cache_only_blocks, candidates * pages);
     const auto   pending                   = pending_release_counts_.find(pool.get());
     const size_t pending_eviction_releases = pending == pending_release_counts_.end() ? 0 : pending->second;
 
@@ -430,9 +431,9 @@ void BlockTreeEvictor::scheduleEvictionSettlement(std::shared_ptr<const Eviction
     auto settle        = [this, task = std::move(task), success, stage_context, timers]() noexcept {
         timers.finishQueue(success);
         block_tree_cache_detail::ScopeRollback finish([&] { timers.finish(success); });
-        auto execute = TransferStageTimer::scope(stage_context, "completion_execute", "business_completion", success);
-        size_t            cancelled_blocks           = 0;
-        bool              has_valid_eviction;
+        auto   execute = TransferStageTimer::scope(stage_context, "completion_execute", "business_completion", success);
+        size_t cancelled_blocks = 0;
+        bool   has_valid_eviction;
         std::vector<bool> skip_eviction_metrics;
         skip_eviction_metrics.reserve(task->descriptors().size());
         const auto&        descriptor = task->descriptors().front();
@@ -716,7 +717,14 @@ bool BlockTreeEvictor::scheduleWatermarkGroupLocked(size_t                      
                    group_set_id, tier, required, /*initial_free=*/std::nullopt, /*member_group_id=*/std::nullopt)
             .needs_next_batch;
     }
-    size_t batch_limit = watermark_strategy.transferBatchSize(group_set, required, waiting_for_budget);
+    // Watermarks are measured in source-pool blocks, but each transfer
+    // descriptor consumes one backing record and may release several pages.
+    const size_t blocks_per_transfer  = tier == Tier::DEVICE ? group_set.checkpointPages() : 1;
+    const auto   transfers_for_blocks = [blocks_per_transfer](size_t blocks) {
+        return blocks / blocks_per_transfer + (blocks % blocks_per_transfer != 0);
+    };
+    size_t batch_limit =
+        watermark_strategy.transferBatchSize(group_set, transfers_for_blocks(required), waiting_for_budget);
     if (batch_limit == 0) {
         return false;
     }
@@ -729,8 +737,8 @@ bool BlockTreeEvictor::scheduleWatermarkGroupLocked(size_t                      
         batch_limit =
             watermark_strategy.transferBatchSizeAfterDrop(group_set, batch_limit, drop_result, waiting_for_budget);
         if (drop_result.dropped && !waiting_for_budget) {
-            batch_limit = std::min(batch_limit,
-                                   watermark_strategy.computeWatermarkEvictCount(group_set, pending_release_counts_));
+            const auto remaining = watermark_strategy.computeWatermarkEvictCount(group_set, pending_release_counts_);
+            batch_limit          = std::min(batch_limit, transfers_for_blocks(remaining));
         }
     }
     if (!waiting_for_budget) {
@@ -1187,10 +1195,10 @@ EvictionDropTask BlockTreeEvictor::planDropTask(TransferDescriptor              
     const TransferDescriptor& primary_desc = task.primary_desc;
     const Tier                target_tier  = primary_desc.target_tier;
     collectFullPrune(primary_desc, task, detached_resources);
-    TreeNode* const                           primary_node     = primary_desc.node;
-    const size_t                              primary_group_id = primary_desc.group_set_id;
-    const Tier                                source_tier      = primary_desc.source_tier;
-    const auto&                               group_sets       = tree_->groupSets();
+    TreeNode* const primary_node     = primary_desc.node;
+    const size_t    primary_group_id = primary_desc.group_set_id;
+    const Tier      source_tier      = primary_desc.source_tier;
+    const auto&     group_sets       = tree_->groupSets();
     if (primary_node->group_set_resources[primary_group_id].transfer_state != GroupSetTransferState::IDLE) {
         detached_resources.emplace_back(primary_node, primary_group_id);
     }

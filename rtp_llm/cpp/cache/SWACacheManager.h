@@ -12,8 +12,11 @@ public:
     SWACacheManager(GroupBase          cache_group,
                     DeviceBlockPoolPtr block_pool,
                     int                group_id,
-                    int                tail_blocks = std::numeric_limits<int>::max()):
-        SingleTypeCacheManager(std::move(cache_group), std::move(block_pool), group_id), tail_blocks_(tail_blocks) {
+                    int                tail_blocks            = std::numeric_limits<int>::max(),
+                    int                checkpoint_tail_blocks = 0):
+        SingleTypeCacheManager(std::move(cache_group), std::move(block_pool), group_id),
+        tail_blocks_(config().reuseTailBlockLimit(tail_blocks)),
+        checkpoint_tail_blocks_(checkpoint_tail_blocks) {
         RTP_LLM_CHECK_WITH_INFO(tail_blocks > 0, "reuse cache tail blocks must be positive");
     }
 
@@ -24,7 +27,8 @@ public:
                     int                          group_id,
                     CacheGroupPolicy             policy      = defaultCacheGroupPolicy(CacheGroupType::SWA),
                     int                          tail_blocks = std::numeric_limits<int>::max()):
-        SingleTypeCacheManager(layer_ids, kvcache_spec, block_pool, group_id, policy), tail_blocks_(tail_blocks) {
+        SingleTypeCacheManager(layer_ids, kvcache_spec, block_pool, group_id, policy),
+        tail_blocks_(config().reuseTailBlockLimit(tail_blocks)) {
         RTP_LLM_CHECK_WITH_INFO(tail_blocks > 0, "reuse cache tail blocks must be positive");
     }
 
@@ -34,27 +38,27 @@ public:
                 int                      reserve_step         = 0,
                 std::vector<size_t>*     backfilled_positions = nullptr,
                 const RequiredPositions& required_positions   = {}) override;
-    bool           mallocForDecode(BlockIds&            block_ids,
-                                   int                  seq_len,
-                                   bool                 enable_reuse_cache   = false,
-                                   int                  reserve_step         = 0,
-                                   std::vector<size_t>* backfilled_positions = nullptr,
-                                   const RequiredPositions& required_positions   = {}) override;
+    bool mallocForDecode(BlockIds&                block_ids,
+                         int                      seq_len,
+                         bool                     enable_reuse_cache   = false,
+                         int                      reserve_step         = 0,
+                         std::vector<size_t>*     backfilled_positions = nullptr,
+                         const RequiredPositions& required_positions   = {}) override;
     void removeSkippedBlocks(BlockIds& block_ids, bool enable_reuse_cache = false, int reserve_step = 0) override;
     int  needBlocksNum(int seq_len, int current_blocks, int reserve_step = 0) const override;
-    int            estimatePeakNeedBlocks(int                     seq_len,
-                                          const BlockIndicesType& current_block_indices,
-                                          int                     remaining_tokens,
-                                          int                     reserve_step,
-                                          bool                    enable_reuse_cache,
-                                          bool                    reclaim_history = false) const override;
-    int            estimateInitialBatchPeakNeedBlocks(int  seq_len,
-                                                      int  common_seq_len,
-                                                      int  remaining_tokens,
-                                                      int  reserve_step,
-                                                      bool enable_reuse_cache,
-                                                      int  target_batch_size,
-                                                      bool reclaim_history = false) const override;
+    int  estimatePeakNeedBlocks(int                     seq_len,
+                                const BlockIndicesType& current_block_indices,
+                                int                     remaining_tokens,
+                                int                     reserve_step,
+                                bool                    enable_reuse_cache,
+                                bool                    reclaim_history = false) const override;
+    int  estimateInitialBatchPeakNeedBlocks(int  seq_len,
+                                            int  common_seq_len,
+                                            int  remaining_tokens,
+                                            int  reserve_step,
+                                            bool enable_reuse_cache,
+                                            int  target_batch_size,
+                                            bool reclaim_history = false) const override;
     NeedBlocksInfo getNeedBlocks(int                      common_seq_len,
                                  int                      seq_len,
                                  int                      reserve_step,
@@ -66,6 +70,7 @@ public:
 private:
     void filterValidBlocks(const BlockIndicesType& in, BlockIndicesType& out) const;
     int  activeTailBlockCount() const;
+    int  retainedTailBlockCount(bool enable_reuse_cache) const;
     bool shouldCheckSWATailBlockIds() const;
     void checkSWATailBlockIds(const BlockIds& block_ids, const char* caller) const;
     bool mallocImpl(BlockIds&                block_ids,
@@ -77,6 +82,7 @@ private:
                     const RequiredPositions& required_positions);
 
     int tail_blocks_;
+    int checkpoint_tail_blocks_{0};
 };
 
 using SWACacheManagerPtr = std::shared_ptr<SWACacheManager>;

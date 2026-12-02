@@ -26,8 +26,8 @@ inline bool isPlainDeviceTransferGroup(const GroupSet& group) {
     }
     const int device = getLocalDeviceIndex(group);
     return device >= 0 && std::all_of(pools.begin(), pools.end(), [device](const auto& pool) {
-        return pool && (!pool->config().allocate_storage || pool->deviceIndex() == device);
-    });
+               return pool && (!pool->config().allocate_storage || pool->deviceIndex() == device);
+           });
 }
 
 // Describes one contiguous slice of a backing without owning its device memory.
@@ -48,19 +48,19 @@ struct DeviceHostCopyTileGeometry {
 // physical payload require each buffer to match its logical full-block stride.
 inline std::vector<DeviceHostCopyTileGeometry> getDeviceHostCopyTiles(const GroupSet&                  group,
                                                                       const std::vector<BlockIdxType>& blocks) {
-    const auto& tags  = group.groupTags();
     const auto& pools = group.devicePools();
-    if (tags.empty() || pools.size() != tags.size() || blocks.size() != pools.size()) {
+    if (pools.empty() || pools.size() != group.deviceMemberCount() || blocks.size() != pools.size()) {
         throw std::invalid_argument("device-host backing tag/pool/block count mismatch");
     }
     size_t                                  offset = 0;
     std::vector<DeviceHostCopyTileGeometry> tiles;
-    for (size_t member = 0; member < tags.size(); ++member) {
+    for (size_t member = 0; member < pools.size(); ++member) {
         if (!pools[member]) {
             throw std::invalid_argument("device-host backing has a null pool");
         }
-        const auto& base      = group.group(tags[member]);
-        const auto  layer_ids = group.topologyPtr()->layerIdsForGroup(tags[member]);
+        const auto& tag       = group.deviceMemberGroupTag(member);
+        const auto& base      = group.group(tag);
+        const auto  layer_ids = group.topologyPtr()->layerIdsForGroup(tag);
         if (layer_ids.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
             throw std::overflow_error("device-host backing layer count overflow");
         }

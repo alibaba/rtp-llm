@@ -43,7 +43,7 @@ static at::Storage mapPreprocessStorage(int borrowed_fd, size_t nbytes) {
     }
     auto close_fd = c10::make_scope_exit([fd] { close(fd); });
     // Torch shares fixed-size files. Keep MapAllocator off its file-growth path.
-    struct stat file_info {};
+    struct stat file_info{};
     if (fstat(fd, &file_info) != 0) {
         throw std::system_error(errno, std::generic_category(), "stat preprocess storage fd");
     }
@@ -744,9 +744,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 // both families' older states keep decoding through main's ladder.
                 // v29 extends main's v28 with the five GLM fields.  The original
                 // GLM v26 and main's v26 are distinguishable by tuple length.
-                const py::tuple state = t;
-                const auto serialized_version = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
-                const bool combined_state = serialized_version == 29 && t.size() == 88;
+                const py::tuple state          = t;
+                const auto serialized_version  = t.size() > 1 && py::isinstance<py::int_>(t[1]) ? t[1].cast<int>() : -1;
+                const bool combined_state      = serialized_version == 29 && t.size() == 88;
                 const bool has_eviction_fields = combined_state || (serialized_version == 28 && t.size() == 83)
                                                  || (serialized_version == 27 && t.size() == 86)
                                                  || (serialized_version == 26 && t.size() == 85);
@@ -961,7 +961,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     c.enable_linear_cache_reclaim = reclaim_v24_state[79].cast<bool>();
                 }
                 if (has_mla_host_cache_fields) {
-                    const size_t offset = combined_state ? 83 : 81;
+                    const size_t offset             = combined_state ? 83 : 81;
                     c.dsa_prefill_layout            = state[offset].cast<int32_t>();
                     c.dsa_prefill_staging_layers    = state[offset + 1].cast<uint32_t>();
                     c.dsa_mla_host_cache_mb         = state[offset + 2].cast<int64_t>();
@@ -1208,9 +1208,9 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                             c.glm5_cp_defer_padded_scatter = t[19].cast<bool>();
                         }
                         if (t.size() >= 19) {
-                            c.glm5_eh_fusion = t[16].cast<bool>();
+                            c.glm5_eh_fusion           = t[16].cast<bool>();
                             c.glm5_cmp_moe_dual_stream = t[17].cast<bool>();
-                            c.fused_router_pad = t[18].cast<bool>();
+                            c.fused_router_pad         = t[18].cast<bool>();
                         }
                         if (t.size() >= 16) {
                             c.indexer_fused_topk = t[15].cast<bool>();
@@ -1421,19 +1421,19 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                 if (t.size() == 18) {
                     CacheStoreConfig c;
                     try {
-                        c.cache_store_rdma_mode                        = t[0].cast<bool>();
-                        c.thread_count                                 = t[1].cast<int>();
-                        c.rdma_connect_timeout_ms                      = t[2].cast<int>();
-                        c.rdma_qp_count_per_connection                 = t[3].cast<int>();
-                        c.rdma_io_thread_count                         = t[4].cast<int>();
-                        c.rdma_worker_thread_count                     = t[5].cast<int>();
-                        c.messager_io_thread_count                     = t[6].cast<int>();
-                        c.messager_worker_thread_count                 = t[7].cast<int>();
-                        c.rdma_max_block_pairs_per_connection          = t[9].cast<int>();
-                        c.p2p_transfer_not_done_resource_hold_ms       = t[12].cast<int64_t>();
-                        c.p2p_cancel_broadcast_timeout_ms              = t[15].cast<int64_t>();
-                        c.cache_store_tcp_anet_rpc_thread_num          = t[16].cast<int>();
-                        c.cache_store_tcp_anet_rpc_queue_num           = t[17].cast<int>();
+                        c.cache_store_rdma_mode                  = t[0].cast<bool>();
+                        c.thread_count                           = t[1].cast<int>();
+                        c.rdma_connect_timeout_ms                = t[2].cast<int>();
+                        c.rdma_qp_count_per_connection           = t[3].cast<int>();
+                        c.rdma_io_thread_count                   = t[4].cast<int>();
+                        c.rdma_worker_thread_count               = t[5].cast<int>();
+                        c.messager_io_thread_count               = t[6].cast<int>();
+                        c.messager_worker_thread_count           = t[7].cast<int>();
+                        c.rdma_max_block_pairs_per_connection    = t[9].cast<int>();
+                        c.p2p_transfer_not_done_resource_hold_ms = t[12].cast<int64_t>();
+                        c.p2p_cancel_broadcast_timeout_ms        = t[15].cast<int64_t>();
+                        c.cache_store_tcp_anet_rpc_thread_num    = t[16].cast<int>();
+                        c.cache_store_tcp_anet_rpc_queue_num     = t[17].cast<int>();
                     } catch (const std::exception& e) {
                         throw std::runtime_error(std::string("CacheStoreConfig unpickle error: ") + e.what());
                     }
@@ -1444,28 +1444,28 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     throw std::runtime_error("Invalid CacheStoreConfig state");
                 }
                 CacheStoreConfig c;
-                c.cache_store_rdma_mode = t[0].cast<bool>();
-                c.thread_count = t[1].cast<int>();
-                c.rdma_connect_timeout_ms = t[2].cast<int>();
-                c.rdma_qp_count_per_connection = t[3].cast<int>();
-                c.rdma_io_thread_count = t[4].cast<int>();
-                c.rdma_worker_thread_count = t[5].cast<int>();
-                c.messager_io_thread_count = t[6].cast<int>();
-                c.messager_worker_thread_count = t[7].cast<int>();
-                c.rdma_max_block_pairs_per_connection = t[8].cast<int>();
+                c.cache_store_rdma_mode                  = t[0].cast<bool>();
+                c.thread_count                           = t[1].cast<int>();
+                c.rdma_connect_timeout_ms                = t[2].cast<int>();
+                c.rdma_qp_count_per_connection           = t[3].cast<int>();
+                c.rdma_io_thread_count                   = t[4].cast<int>();
+                c.rdma_worker_thread_count               = t[5].cast<int>();
+                c.messager_io_thread_count               = t[6].cast<int>();
+                c.messager_worker_thread_count           = t[7].cast<int>();
+                c.rdma_max_block_pairs_per_connection    = t[8].cast<int>();
                 c.p2p_transfer_not_done_resource_hold_ms = t[9].cast<int64_t>();
-                c.p2p_lease_query_timeout_ms = t[10].cast<int64_t>();
-                c.p2p_cancel_broadcast_timeout_ms = t[11].cast<int64_t>();
-                c.p2p_cancelled_keys_ttl_ms = t[12].cast<int64_t>();
-                c.cache_store_tcp_anet_rpc_thread_num = t[13].cast<int>();
-                c.cache_store_tcp_anet_rpc_queue_num = t[14].cast<int>();
-                c.cache_store_tcp_worker_queue_size = t[15].cast<int>();
-                c.rdma_transfer_worker_thread_count = t[16].cast<int>();
-                c.rdma_transfer_worker_queue_size = t[17].cast<int>();
-                c.p2p_rdma_enable_h2d_copy = t[18].cast<bool>();
-                c.p2p_rdma_staging_total_bytes = t[19].cast<int64_t>();
-                c.p2p_prefill_sender_thread_count = t[20].cast<int>();
-                c.p2p_prefill_sender_queue_size = t[21].cast<int>();
+                c.p2p_lease_query_timeout_ms             = t[10].cast<int64_t>();
+                c.p2p_cancel_broadcast_timeout_ms        = t[11].cast<int64_t>();
+                c.p2p_cancelled_keys_ttl_ms              = t[12].cast<int64_t>();
+                c.cache_store_tcp_anet_rpc_thread_num    = t[13].cast<int>();
+                c.cache_store_tcp_anet_rpc_queue_num     = t[14].cast<int>();
+                c.cache_store_tcp_worker_queue_size      = t[15].cast<int>();
+                c.rdma_transfer_worker_thread_count      = t[16].cast<int>();
+                c.rdma_transfer_worker_queue_size        = t[17].cast<int>();
+                c.p2p_rdma_enable_h2d_copy               = t[18].cast<bool>();
+                c.p2p_rdma_staging_total_bytes           = t[19].cast<int64_t>();
+                c.p2p_prefill_sender_thread_count        = t[20].cast<int>();
+                c.p2p_prefill_sender_queue_size          = t[21].cast<int>();
                 return c;
             }));
 
@@ -1715,8 +1715,8 @@ PYBIND11_MODULE(libth_transformer_config, m) {
             [](py::tuple t) {
                 // Main's nine-slot state ends in force_single_prefill (bool);
                 // older KV-budget states end in max_batch_kv_len (int).
-                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8
-                    && t.size() != 9 && t.size() != 10)
+                if (t.size() != 2 && t.size() != 4 && t.size() != 6 && t.size() != 7 && t.size() != 8 && t.size() != 9
+                    && t.size() != 10)
                     throw std::runtime_error("Invalid state!");
                 FIFOSchedulerConfig c;
                 try {
@@ -2084,6 +2084,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("v_head_dim", &AttentionConfigs::v_head_dim)
         .def_readwrite("softmax_extra_scale", &AttentionConfigs::softmax_extra_scale)
         .def_readwrite("kv_cache_dtype", &AttentionConfigs::kv_cache_dtype)
+        .def_readwrite("mla_fp8_power_of_two_scales", &AttentionConfigs::mla_fp8_power_of_two_scales)
         .def_readwrite("need_rope_kv_cache", &AttentionConfigs::need_rope_kv_cache)
         .def_readwrite("is_sparse", &AttentionConfigs::is_sparse)
         .def_readwrite("use_sparse_gqa_fmha", &AttentionConfigs::use_sparse_gqa_fmha)
@@ -2351,6 +2352,7 @@ PYBIND11_MODULE(libth_transformer_config, m) {
         .def_readwrite("eplb_config", &ModelConfig::eplb_config)
         .def_readwrite("cache_min_replay_tokens", &ModelConfig::cache_min_replay_tokens)
         .def_readwrite("cache_key_hash_seed", &ModelConfig::cache_key_hash_seed)
+        .def_property_readonly("effective_cache_key_hash_seed", &ModelConfig::effectiveCacheKeyHashSeed)
         .def_readwrite("kv_cache_spec_descs", &ModelConfig::kv_cache_spec_descs)
         .def_readwrite("use_page_rr_kv_cache", &ModelConfig::use_page_rr_kv_cache)
         // task_type is defined as property below
@@ -2503,18 +2505,18 @@ PYBIND11_MODULE(libth_transformer_config, m) {
                     const auto  timeout_index = t.size() >= 19 ? 13 : 9;
                     PDSepConfig c;
                     try {
-                        c.role_type                           = t[0].cast<RoleType>();
-                        c.cache_store_rdma_mode               = t[1].cast<bool>();
-                        c.cache_store_listen_port             = t[2].cast<int64_t>();
-                        c.cache_store_connect_port            = t[3].cast<int64_t>();
-                        c.cache_store_rdma_listen_port        = t[4].cast<int64_t>();
-                        c.cache_store_rdma_connect_port       = t[5].cast<int64_t>();
-                        c.remote_rpc_server_port              = t[6].cast<int64_t>();
-                        c.prefill_retry_times                 = t[7].cast<int64_t>();
-                        c.prefill_retry_timeout_ms            = t[8].cast<int64_t>();
-                        c.load_cache_timeout_ms               = t[timeout_index].cast<int64_t>();
-                        c.max_rpc_timeout_ms                  = t[timeout_index + 1].cast<int64_t>();
-                        c.worker_port_offset                  = t[timeout_index + 2].cast<int64_t>();
+                        c.role_type                     = t[0].cast<RoleType>();
+                        c.cache_store_rdma_mode         = t[1].cast<bool>();
+                        c.cache_store_listen_port       = t[2].cast<int64_t>();
+                        c.cache_store_connect_port      = t[3].cast<int64_t>();
+                        c.cache_store_rdma_listen_port  = t[4].cast<int64_t>();
+                        c.cache_store_rdma_connect_port = t[5].cast<int64_t>();
+                        c.remote_rpc_server_port        = t[6].cast<int64_t>();
+                        c.prefill_retry_times           = t[7].cast<int64_t>();
+                        c.prefill_retry_timeout_ms      = t[8].cast<int64_t>();
+                        c.load_cache_timeout_ms         = t[timeout_index].cast<int64_t>();
+                        c.max_rpc_timeout_ms            = t[timeout_index + 1].cast<int64_t>();
+                        c.worker_port_offset            = t[timeout_index + 2].cast<int64_t>();
                         if (t.size() == 13 || t.size() == 20)
                             c.decode_linear_tail_only = t[t.size() == 13 ? 12 : 19].cast<bool>();
                     } catch (const std::exception& e) {

@@ -77,8 +77,10 @@ struct KVCacheSpec {
     // value means one key covers one physical group block.
     size_t cache_key_token_stride = 0;
 
-    KVCacheSpecType type = KVCacheSpecType::MultiHeadAttention;
+    KVCacheSpecType       type = KVCacheSpecType::MultiHeadAttention;
     TpCacheTransferLayout tp_transfer;
+    // Version of the cache bytes' interpretation, independent of stride and dtype.
+    uint32_t storage_format_version = 0;
 
     KVCacheSpec(std::string tag,
                 uint32_t    seq_size_per_block,
@@ -155,6 +157,9 @@ struct KVCacheSpec {
            << ";tp_k_bytes=" << tp_transfer.k_row_bytes << ";tp_v_bytes=" << tp_transfer.v_row_bytes
            << ";tp_history=" << tp_transfer.history_rows << ";tp_key_heads=" << tp_transfer.key_heads
            << ";tp_value_heads=" << tp_transfer.value_heads;
+        if (storage_format_version != 0) {
+            os << ";storage_format_version=" << storage_format_version;
+        }
         return os.str();
     }
 

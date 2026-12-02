@@ -6,6 +6,8 @@ import os
 import tempfile
 import unittest
 from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
@@ -519,6 +521,175 @@ def _se_worker(
             dist.destroy_process_group()
 
 
+def _prepared_glm5_worker(rank: int, world_size: int, rendezvous_path: str) -> None:
+    from rtp_llm.config.mega_moe import MegaMoeExecutionPolicy
+    from rtp_llm.config.model_config import ModelConfig
+    from rtp_llm.models_py.model_desc.glm5 import Glm5ModelBase
+    from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
+        MoEConfigAdapter,
+    )
+    from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import FusedMoe
+    from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
+        FusedMoEQuantConfig,
+    )
+    from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.fp8_fp4_router import (
+        MegaMoeRouter,
+    )
+    from rtp_llm.ops import MoeConfig, ParallelismConfig, RoleType
+
+    os.environ["MODEL_WARM_UP"] = "0"
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"file://{rendezvous_path}",
+        rank=rank,
+        world_size=world_size,
+        device_id=device,
+        timeout=timedelta(seconds=120),
+    )
+    try:
+        torch.manual_seed(20261201)
+        global_weights = _make_global_weights(device)
+        experts_per_rank = _EXPERTS // world_size
+        local = slice(rank * experts_per_rank, (rank + 1) * experts_per_rank)
+        routed = {
+            key: global_weights[key][local].clone()
+            for key in (W.moe_w1, W.moe_s1, W.moe_w2, W.moe_s2)
+        }
+        model = ModelConfig()
+        model.hidden_size = _DIM
+        model.moe_inter_size = _INTER_DIM
+        model.expert_num = _EXPERTS
+        model.moe_k = _TOPK
+        model.max_seq_len = 4096
+        model.moe_prefill_max_tokens_per_rank = _MAX_TOKENS
+        model._glm5_loop_prefill_has_hard_token_budget = True
+        model._glm5_loop_allow_eager_decode_chunking = True
+        parallelism = ParallelismConfig()
+        parallelism.role_type = RoleType.PREFILL
+        parallelism.world_size = parallelism.local_world_size = world_size
+        parallelism.dp_size = parallelism.ep_size = world_size
+        parallelism.tp_size = 1
+        parallelism.tp_rank = 0
+        parallelism.world_rank = parallelism.local_rank = rank
+        parallelism.dp_rank = parallelism.ep_rank = rank
+        moe_config = MoeConfig()
+        moe_config.moe_strategy = "mega_moe"
+        moe_config.ll_num_max_token = 2
+        adapter = MoEConfigAdapter(
+            model,
+            parallelism,
+            moe_config,
+            max_generate_batch_size=2,
+            mega_moe_policy=MegaMoeExecutionPolicy(
+                w1_layout="gate_up", activation_clamp=10.0
+            ),
+        )
+        quant = FusedMoEQuantConfig()
+        executor = MegaMoeExecutor(adapter, quant, routed)
+        mega = FusedMoe(MegaMoeRouter(adapter, quant), executor, _EXPERTS, "mega_moe")
+        reference = _make_moe(
+            global_weights, ep_size=1, ep_rank=0, strategy="local_loop"
+        ).fused_moe
+        assert isinstance(reference.fused_experts, LocalLoopExecutor)
+        assert executor.cfg.max_tokens_per_rank == _MAX_TOKENS
+        capacity = executor._mega_buf.num_max_tokens_per_rank
+        assert _MAX_TOKENS <= capacity < model.max_seq_len
+        phase_model = SimpleNamespace(
+            moe_config=moe_config, _eager_decode_moe_capacity=capacity
+        )
+        layers = [SimpleNamespace(fused_moe=mega)]
+
+        def make_inputs(rows):
+            x = torch.randn(rows, _DIM, dtype=torch.bfloat16, device=device)
+            offsets = torch.tensor([0, 3, 8, 11], device=device)
+            ids = (torch.arange(rows, device=device)[:, None] + offsets) % _EXPERTS
+            weights = torch.full(
+                ids.shape, 1.0 / _TOPK, dtype=torch.float32, device=device
+            )
+            return x, weights, ids
+
+        def compare(expected, actual):
+            _assert_outputs_do_not_alias(expected, actual)
+            assert actual.shape == expected.shape
+            assert torch.isfinite(actual).all()
+            if actual.numel():
+                error = (actual.float() - expected.float()).abs().mean().item()
+                baseline = expected.float().abs().mean().item() + 1e-6
+                assert error / baseline < 0.05, (rank, error / baseline)
+
+        # Both ranks execute two real DeepGEMM launches, even when one rank
+        # only serves remote experts and has no local rows in either chunk.
+        for idle_rows, active_prefill in ((0, False), (1, True)):
+            rows = 2 * capacity if rank == 0 else idle_rows
+            is_prefill = rank == 0 and active_prefill
+            inputs = make_inputs(rows)
+            allows_graph = Glm5ModelBase.prepare_moe_forward(
+                phase_model, rows, is_prefill
+            )
+            assert not allows_graph
+            assert phase_model._moe_forward_plan == (2 * capacity, active_prefill)
+            with torch.inference_mode():
+                expected = reference(*inputs).clone()
+                _sync_ranks_for_mega(device)
+                with (
+                    synchronized_moe_chunk_plan(
+                        layers,
+                        rows,
+                        device,
+                        is_decode_forward=not is_prefill,
+                        synchronized_tokens=phase_model._moe_forward_plan[0],
+                        allow_eager_decode_chunking=True,
+                    ),
+                    patch.object(
+                        executor, "_run_kernel", wraps=executor._run_kernel
+                    ) as launch,
+                ):
+                    actual = mega(*inputs)
+                expected_launches = [capacity, capacity] if rank == 0 else [rows, 0]
+                actual_launches = [call.args[1] for call in launch.call_args_list]
+                assert actual_launches == expected_launches, (rank, actual_launches)
+            _sync_ranks_for_mega(device)
+            compare(expected, actual)
+
+        # The same ranks can use fixed-shape graph replay once the wide step
+        # is done. Capture does not enter host-side chunk planning.
+        inputs = make_inputs(2)
+        assert Glm5ModelBase.prepare_moe_forward(phase_model, 2, False)
+        assert phase_model._moe_forward_plan == (2, False)
+        with torch.inference_mode():
+            _sync_ranks_for_mega(device)
+            mega(*inputs)
+        _sync_ranks_for_mega(device)
+        graph = torch.cuda.CUDAGraph()
+        with (
+            torch.inference_mode(),
+            torch.cuda.graph(graph),
+            synchronized_moe_chunk_plan(
+                layers,
+                2,
+                device,
+                is_decode_forward=True,
+                allow_eager_decode_chunking=True,
+            ),
+            patch.object(executor, "_run_kernel", wraps=executor._run_kernel) as launch,
+        ):
+            actual = mega(*inputs)
+        assert [call.args[1] for call in launch.call_args_list] == [2]
+        with torch.inference_mode():
+            for captured, replacement in zip(inputs, make_inputs(2)):
+                captured.copy_(replacement)
+            expected = reference(*inputs).clone()
+            actual.fill_(float("nan"))
+        _sync_ranks_for_mega(device)
+        graph.replay()
+        _sync_ranks_for_mega(device)
+        compare(expected, actual)
+    finally:
+        dist.destroy_process_group()
+
+
 class RoutedOnlyMegaMoEExecutionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -556,6 +727,9 @@ class RoutedOnlyMegaMoEExecutionTest(unittest.TestCase):
 
     def test_two_rank_layer_stack_reuses_one_synchronized_chunk_plan(self):
         self._spawn(_worker, (65, 1), False, False, False, 2)
+
+    def test_two_rank_glm5_prepared_eager_chunking_and_graph_veto(self):
+        self._spawn(_prepared_glm5_worker)
 
     def test_two_rank_default_matches_local_reference_and_cuda_graph(self):
         self._spawn(_worker, (3, 2), True)

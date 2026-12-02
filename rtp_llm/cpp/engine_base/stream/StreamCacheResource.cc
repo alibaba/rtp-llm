@@ -290,7 +290,7 @@ void StreamCacheResource::init(int batch_size) {
                               resource_context_.cache_manager->cacheConfig().topologyPtr() :
                               warmupCacheTopology();
     batch_kv_cache_resource_->initGroups(topology);
-    resource_released_ = false;
+    resource_released_                       = false;
     pending_linear_history_committed_tokens_ = 0;
 }
 
@@ -322,8 +322,8 @@ bool StreamCacheResource::copyChunkKernelBlocks(int batch, const std::string& ta
     const bool reuse = reuseCache();
     const int  group_reserve =
         config.isLinearReplayGroup(static_cast<int>(config.topology().groupIdForTag(tag))) ? 0 : stream_->reserveStep();
-    const auto banks =
-        group.chunkCacheBlockCount(stream_->seqLength(), stream_->maxChunkSize(), reuse, group_reserve);
+    const auto banks = group.chunkCacheBlockCount(
+        stream_->seqLength(), stream_->maxChunkSize(), reuse, group_reserve, config.reuseTailBlocksForGroup(group));
     if (banks == 0) {
         return false;
     }
@@ -332,7 +332,18 @@ bool StreamCacheResource::copyChunkKernelBlocks(int batch, const std::string& ta
             && (!stream_->isMiddleChunk()
                 || (stream_->prefixLength() + stream_->currentChunkLen()) % group.seqSizePerBlock() == 0),
         "cyclic chunk cache requires aligned prefixes and bounded grants");
-    ids.copyCyclicKernelBlocks(tail, banks, dst);
+    size_t first_mutable = 0;
+    if (reuse && group.isLoopSwaGroup()) {
+        const auto reused_tokens = static_cast<size_t>(stream_->initialReuseLength());
+        RTP_LLM_CHECK(reused_tokens % group.seqSizePerBlock() == 0);
+        first_mutable = reused_tokens / group.seqSizePerBlock();
+        RTP_LLM_CHECK(first_mutable <= tail);
+        // The suffix already uses direct physical slots if it fits in the reserved banks.
+        if (tail + 1 - first_mutable <= banks) {
+            return false;
+        }
+    }
+    ids.copyCyclicKernelBlocks(tail, banks, dst, first_mutable);
     return true;
 }
 
@@ -444,7 +455,7 @@ int StreamCacheResource::tryReleaseKVBlock(size_t nums) {
                 InsertInfo insert_info{
                     batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), false, target_tier, stream_->streamId()};
                 insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
-                size_t resident_prefix_length = 0;
+                size_t resident_prefix_length          = 0;
                 resource_context_.cache_manager->insertIntoCache(insert_info, resident_prefix_length);
             }
         } else {
@@ -532,8 +543,8 @@ absl::Status StreamCacheResource::initKVBlock() {
         malloc_info.complete_token_ids->setReserveStep(stream_->reserveStep());
         malloc_info.incr_seq_len_override = stream_->seqLength();
     }
-    malloc_info.request_id              = stream_->streamId();
-    malloc_info.verbose                 = malloc_failed_times_ >= 10 ? malloc_failed_times_ % 100 == 0 : true;
+    malloc_info.request_id = stream_->streamId();
+    malloc_info.verbose    = malloc_failed_times_ >= 10 ? malloc_failed_times_ % 100 == 0 : true;
 
     const bool disable_first_malloc_reuse =
         resource_context_.cache_manager->cacheConfig().disable_decode_first_malloc_device_reuse;
@@ -548,8 +559,8 @@ absl::Status StreamCacheResource::initKVBlock() {
         malloc_info.enable_cache_lookup = enableCacheLookup();
     }
     malloc_info.enable_remove_skipped_blocks = false;
-    malloc_info.enable_storage_backend     = !skip_remote_cache_;
-    malloc_info.pd_decode_linear_tail_only  = pd_decode_linear_tail_only_;
+    malloc_info.enable_storage_backend       = !skip_remote_cache_;
+    malloc_info.pd_decode_linear_tail_only   = pd_decode_linear_tail_only_;
     malloc_info.max_chunk_tokens =
         stream_->chunkedPrefillEnabled() && stream_->isContextStream() ? stream_->maxChunkSize() : 0;
 
@@ -674,15 +685,31 @@ absl::Status StreamCacheResource::finalizeAllocatorLoad() {
             load_context ? static_cast<int>(load_context->deviceReadyBlocks()) * reuseBlockTokens() : 0;
         const bool reuse_local =
             load_context && (load_context->localLoadSucceeded() || ready_length > stream_->reuseLength());
-        const int   reuse_length = reuse_local ? ready_length : stream_->reuseLength();
-        const auto& manager      = resource_context_.cache_manager;
+        const int   reuse_length          = reuse_local ? ready_length : stream_->reuseLength();
+        const auto& manager               = resource_context_.cache_manager;
+        const bool  chunked_prefill_reuse = isContextStream() && stream_->chunkedPrefillEnabled() && reuseCache();
         linear_checkpoint_hole =
-            isContextStream() && stream_->chunkedPrefillEnabled() && reuseCache()
+            chunked_prefill_reuse
             && hasLinearCheckpointHole(
                 *batch_kv_cache_resource_, manager->cacheConfig(), reuse_length, stream_->seqLength());
+        size_t loop_swa_chunk_banks = 0;
+        if (chunked_prefill_reuse) {
+            const auto& config = manager->cacheConfig();
+            for (const auto& group : config.groups()) {
+                if (group.isLoopSwaGroup()) {
+                    loop_swa_chunk_banks = group.chunkCacheBlockCount(stream_->seqLength(),
+                                                                      stream_->maxChunkSize(),
+                                                                      true,
+                                                                      stream_->reserveStep(),
+                                                                      config.reuseTailBlocksForGroup(group));
+                    break;
+                }
+            }
+        }
         if (linear_checkpoint_hole) {
             clearCacheReuseState();
-        } else if (!manager->detachSharedBlocksForRecompute(batch_kv_cache_resource_, reuse_length)) {
+        } else if (!manager->detachSharedBlocksForRecompute(
+                       batch_kv_cache_resource_, reuse_length, loop_swa_chunk_banks)) {
             manager->free({batch_kv_cache_resource_, stream_->completeTokenIdsPtr()});
             clearCacheReuseState();
             malloc_status = MallocStatus::RETRYABLE_RESOURCE_EXHAUSTED;
@@ -859,7 +886,7 @@ void StreamCacheResource::publishPrefillCache(int processed_length) {
     prefix->setLastBlockAligned(true);
     InsertInfo insert_info{prefix, stream_->completeTokenIdsPtr(), false, target_tier};
     insert_info.pd_decode_linear_tail_only = pd_decode_linear_tail_only_;
-    size_t resident_prefix_length = 0;
+    size_t resident_prefix_length          = 0;
     manager->insertIntoCache(insert_info, resident_prefix_length);
 }
 
@@ -913,9 +940,9 @@ absl::Status StreamCacheResource::prepareLinearReplayResources(bool prepare_tail
             linear_replay_.initial_state_hold =
                 manager->holdLinearReplayBlocks(batch_kv_cache_resource_, processed - 1);
             for (const int group_id : config.linear_replay.group_ids) {
-                const auto& group = config.groups().at(static_cast<size_t>(group_id));
+                const auto&  group    = config.groups().at(static_cast<size_t>(group_id));
                 const size_t position = static_cast<size_t>(processed - 1) / group.seqSizePerBlock();
-                const auto& blocks = batch_kv_cache_resource_->blocks(0, group.tag);
+                const auto&  blocks   = batch_kv_cache_resource_->blocks(0, group.tag);
                 if (position >= blocks.size() || blocks[position] <= 0) {
                     linear_replay_.lease.reset();
                     linear_replay_.clearInitialState();
@@ -983,7 +1010,7 @@ void StreamCacheResource::drainLinearHistory() {
         return;
     }
     const bool reuse_cache = reuseCache();
-    const int committed_tokens =
+    const int  committed_tokens =
         std::min(pending_linear_history_committed_tokens_, std::max(0, stream_->seqLength() - 1));
     updateCacheKeys(batch_kv_cache_resource_, stream_->completeTokenIdsPtr(), seqSizePerBlock());
     resource_context_.cache_manager->reclaimLinearHistory(batch_kv_cache_resource_, committed_tokens, reuse_cache);
@@ -1163,7 +1190,7 @@ BatchKVCacheResource& StreamCacheResource::kvCacheMutable() {
 }
 
 void StreamCacheResource::setKVCache(const BatchKVCacheResource& kv_cache_resource) {
-    *batch_kv_cache_resource_ = kv_cache_resource;
+    *batch_kv_cache_resource_                = kv_cache_resource;
     pending_linear_history_committed_tokens_ = 0;
 }
 

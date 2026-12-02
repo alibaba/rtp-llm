@@ -169,6 +169,7 @@ public:
     int64_t          getMtpInputHiddenSize() const;
     AttentionConfigs getAttentionConfigs(int64_t tp_size) const;
     bool             isKvCacheQuant() const;
+    int64_t          effectiveCacheKeyHashSeed() const;
     std::string      to_string() const;
 };
 

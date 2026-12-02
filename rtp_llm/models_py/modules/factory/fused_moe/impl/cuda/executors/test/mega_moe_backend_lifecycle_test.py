@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from rtp_llm.config.mega_moe import MegaMoeExecutionPolicy
+from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.models_py.modules.factory.fused_moe.defs.fused_moe import (
     FusedMoe,
     FusedMoeExpertExecutor,
@@ -23,6 +24,11 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.executors.mega_moe_se
 )
 from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.fp8_fp4_router import (
     Fp8Fp4Router,
+)
+from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (
+    moe_decode_forward,
+    planned_moe_tokens,
+    synchronized_moe_chunk_plan,
 )
 from rtp_llm.models_py.modules.factory.fused_moe.utils.mega_moe.shared_weights import (
     prepare_shared_expert_weights,
@@ -48,14 +54,18 @@ class MegaMoeLifecycleTest(unittest.TestCase):
                 f"{PACKAGE}.mega_moe.resident_init_tensors",
                 return_value=(torch.empty(0),) * 4,
             ) as lookup,
-            patch("deep_gemm.transform_weights_for_mega_moe_fused", create=True) as legacy_fused,
+            patch(
+                "deep_gemm.transform_weights_for_mega_moe_fused", create=True
+            ) as legacy_fused,
         ):
             legacy_fused.__name__ = "transform_weights_for_mega_moe_fused"
             for backend in (MegaMoeSEExecutor, MegaMoeFusedBackend):
                 self.backend(backend)._transform_routed_weights(
                     {}, None, 8, w1_layout="gate_up"
                 )
-        standard, fused = [call.kwargs["transform_key"] for call in lookup.call_args_list]
+        standard, fused = [
+            call.kwargs["transform_key"] for call in lookup.call_args_list
+        ]
         self.assertTrue(standard.endswith(":transform_weights_for_mega_moe"))
         self.assertEqual(fused, standard + "_fused")
 
@@ -287,16 +297,19 @@ class MegaMoeLifecycleTest(unittest.TestCase):
             with self.subTest(backend=strategy):
                 model = self.backend(backend_type, strategy)
                 model._num_shared_experts = 0
-                with patch(
-                    PACKAGE + ".mega_moe._get_validated_world_ep_group",
-                    return_value=model._mega_group,
-                ), patch.object(
-                    model, "_allocate_mega_buffer", return_value=model._mega_buf
-                ) as allocate, patch.object(
-                    model, "_allocate_mega_output", return_value=model._mega_y
-                ), patch.object(
-                    model, "_maybe_warmup_jit_once"
-                ) as warmup:
+                with (
+                    patch(
+                        PACKAGE + ".mega_moe._get_validated_world_ep_group",
+                        return_value=model._mega_group,
+                    ),
+                    patch.object(
+                        model, "_allocate_mega_buffer", return_value=model._mega_buf
+                    ) as allocate,
+                    patch.object(
+                        model, "_allocate_mega_output", return_value=model._mega_y
+                    ),
+                    patch.object(model, "_maybe_warmup_jit_once") as warmup,
+                ):
                     model._setup_buffer_and_warmup()
                     self.assertEqual(
                         allocate.call_count, int(backend_type is MegaMoeFusedBackend)
@@ -326,12 +339,15 @@ class MegaMoeLifecycleTest(unittest.TestCase):
                 model = self.backend(backend_type, strategy)
                 model._mega_buf.num_max_tokens_per_rank = 2
                 hidden = torch.zeros(3, 8)
-                with patch(
-                    CHUNK_MODULE + ".synchronize_moe_chunk_tokens",
-                    return_value=7,
-                ), patch.object(
-                    model, "forward", side_effect=lambda x, *args: x + 1
-                ) as forward:
+                with (
+                    patch(
+                        CHUNK_MODULE + ".synchronize_moe_chunk_tokens",
+                        return_value=7,
+                    ),
+                    patch.object(
+                        model, "forward", side_effect=lambda x, *args: x + 1
+                    ) as forward,
+                ):
                     result = self.fused_moe(model)(
                         hidden, torch.ones(3, 2), torch.zeros(3, 2, dtype=torch.int64)
                     )
@@ -345,9 +361,10 @@ class MegaMoeLifecycleTest(unittest.TestCase):
         model = self.backend(MegaMoeExecutor)
         model._mega_buf.num_max_tokens_per_rank = 2
         model._is_decode_role = True
-        with patch(
-            CHUNK_MODULE + ".synchronize_moe_chunk_tokens"
-        ) as synchronize, patch.object(model, "forward") as forward:
+        with (
+            patch(CHUNK_MODULE + ".synchronize_moe_chunk_tokens") as synchronize,
+            patch.object(model, "forward") as forward,
+        ):
             with self.assertRaisesRegex(ValueError, "max_tokens_per_rank"):
                 self.fused_moe(model)(
                     torch.zeros(3, 8),
@@ -361,11 +378,10 @@ class MegaMoeLifecycleTest(unittest.TestCase):
         model = self.backend(MegaMoeExecutor)
         model.cfg.mega_moe_policy = None
         hidden = torch.zeros(2, 8)
-        with patch(
-            CHUNK_MODULE + ".synchronize_moe_chunk_tokens"
-        ) as synchronize, patch.object(
-            model, "forward", return_value=hidden
-        ) as forward:
+        with (
+            patch(CHUNK_MODULE + ".synchronize_moe_chunk_tokens") as synchronize,
+            patch.object(model, "forward", return_value=hidden) as forward,
+        ):
             result = self.fused_moe(model)(
                 hidden, torch.ones(2, 2), torch.zeros(2, 2, dtype=torch.int64)
             )
@@ -494,18 +510,67 @@ class MegaMoeLifecycleTest(unittest.TestCase):
                         self.assertEqual(events, ["routed"])
                         self.assertIs(weights[W.ffn_w13], shared_w13)
 
-    def test_prepared_capacity_preserves_colocated_decode_and_verify_batches(self):
-        for role, gen, expected in (
-            (RoleType.PDFUSION, 0, 32768),
-            (RoleType.PDFUSION, 5, 196608),
-            (RoleType.DECODE, 5, 196608),
-            (RoleType.PREFILL, 5, 16384),
+    def test_prepared_capacity_uses_the_glm_loop_prefill_budget(self):
+        for role, cp_size, budget, expected in (
+            (RoleType.PREFILL, 1, 256, 256),
+            (RoleType.PREFILL, 2, 512, 512),
+            (RoleType.PDFUSION, 1, 256, 256),
+            (RoleType.PREFILL, 1, 32768, 16384),
+            (RoleType.PREFILL, 1, None, 4096),
         ):
-            with self.subTest(role=role, gen=gen):
+            with self.subTest(role=role, cp_size=cp_size, budget=budget):
+                config = self.backend(MegaMoeExecutor).cfg
+                config.parallelism_config.role_type = role
+                config.parallelism_config.tp_size = cp_size
+                config.parallelism_config.prefill_cp_config.is_enabled = (
+                    lambda: cp_size > 1
+                )
+                model = config.model_config = ModelConfig()
+                model.max_seq_len = 4096
+                model._glm5_loop_prefill_has_hard_token_budget = budget is not None
+                # The whole-prompt scheduler also reports a generic MoE capacity.
+                model.moe_prefill_max_tokens_per_rank = (
+                    256 if budget is None else budget
+                )
+                weights = {
+                    W.moe_w1: torch.empty(4, 8, 4, dtype=torch.int8),
+                    W.moe_s1: torch.ones(4, 8, 1),
+                    W.moe_w2: torch.empty(4, 8, 2, dtype=torch.int8),
+                    W.moe_s2: torch.ones(4, 8, 1),
+                }
+                with (
+                    patch.object(MegaMoeExecutor, "setup_weights_from_fp4"),
+                    patch("torch.cuda.empty_cache"),
+                ):
+                    executor = MegaMoeExecutor(config, FusedMoEQuantConfig(), weights)
+
+                self.assertEqual(
+                    executor._buffer_kwargs()["num_max_tokens_per_rank"], expected
+                )
+
+    def test_prepared_capacity_preserves_decode_verify_and_draft_graph_batches(self):
+        for role, gen, loop_budget, is_mtp, expected in (
+            (RoleType.PDFUSION, 0, False, False, 32768),
+            (RoleType.PDFUSION, 5, False, False, 196608),
+            (RoleType.DECODE, 5, False, False, 196608),
+            (RoleType.PREFILL, 5, False, False, 16384),
+            (RoleType.PDFUSION, 5, True, False, 196608),
+            (RoleType.PREFILL, 0, True, False, 32768),
+            (RoleType.PREFILL, 5, True, False, 196608),
+            (RoleType.PREFILL, 5, True, True, 196608),
+        ):
+            with self.subTest(
+                role=role, gen=gen, loop_budget=loop_budget, is_mtp=is_mtp
+            ):
                 config = self.backend(MegaMoeExecutor).cfg
                 config.parallelism_config.role_type = role
                 config.model_config.max_seq_len = 1048576
                 config.model_config.gen_num_per_cycle = gen
+                config.model_config._glm5_loop_prefill_has_hard_token_budget = (
+                    loop_budget
+                )
+                config.model_config.moe_prefill_max_tokens_per_rank = 256
+                config.model_config.is_mtp = is_mtp
                 config.max_generate_batch_size = 32768
                 config.moe_config.ll_num_max_token = 32768 * (gen + 1)
                 weights = {
@@ -514,11 +579,173 @@ class MegaMoeLifecycleTest(unittest.TestCase):
                     W.moe_w2: torch.empty(4, 8, 2, dtype=torch.int8),
                     W.moe_s2: torch.ones(4, 8, 1),
                 }
-                with patch.object(MegaMoeExecutor, "setup_weights_from_fp4"), patch(
-                    "torch.cuda.empty_cache"
+                with (
+                    patch.object(MegaMoeExecutor, "setup_weights_from_fp4"),
+                    patch("torch.cuda.empty_cache"),
                 ):
                     executor = MegaMoeExecutor(config, FusedMoEQuantConfig(), weights)
-                self.assertEqual(executor.cfg.max_tokens_per_rank, expected)
+                self.assertEqual(
+                    executor._buffer_kwargs()["num_max_tokens_per_rank"], expected
+                )
+
+    def test_prepared_loop_eager_decode_aligns_wide_and_idle_ep_ranks(self):
+        for role in (RoleType.PREFILL, RoleType.PDFUSION):
+            with self.subTest(role=role):
+                config = self.backend(MegaMoeExecutor).cfg
+                config.parallelism_config.role_type = role
+                config.model_config.max_seq_len = 4096
+                config.model_config._glm5_loop_prefill_has_hard_token_budget = True
+                config.model_config._glm5_loop_allow_eager_decode_chunking = True
+                config.model_config.moe_prefill_max_tokens_per_rank = 64
+                weights = {
+                    W.moe_w1: torch.empty(4, 8, 4, dtype=torch.int8),
+                    W.moe_s1: torch.ones(4, 8, 1),
+                    W.moe_w2: torch.empty(4, 8, 2, dtype=torch.int8),
+                    W.moe_s2: torch.ones(4, 8, 1),
+                }
+                with (
+                    patch.object(MegaMoeExecutor, "setup_weights_from_fp4"),
+                    patch("torch.cuda.empty_cache"),
+                ):
+                    executor = MegaMoeExecutor(config, FusedMoEQuantConfig(), weights)
+                capacity = executor._buffer_kwargs()["num_max_tokens_per_rank"]
+                self.assertEqual(capacity, 64)
+                executor._mega_buf = SimpleNamespace(num_max_tokens_per_rank=capacity)
+                fused_moe = self.fused_moe(executor)
+                layers = [SimpleNamespace(fused_moe=fused_moe)]
+
+                def run_inputs(x):
+                    return fused_moe(
+                        x,
+                        torch.ones(x.size(0), 2),
+                        torch.zeros(x.size(0), 2, dtype=torch.int64),
+                    )
+
+                with (
+                    patch("torch.cuda.is_available", return_value=False),
+                    patch(CHUNK_MODULE + ".dist.is_initialized", return_value=True),
+                    patch(
+                        CHUNK_MODULE + ".dist.all_reduce",
+                        side_effect=lambda count, **_: count.fill_(128),
+                    ) as reduce,
+                    patch.object(
+                        executor, "forward", side_effect=lambda x, *args: x + 1
+                    ) as forward,
+                ):
+                    for rows, launch_shapes in ((128, [64, 64]), (0, [0, 0])):
+                        with self.subTest(rows=rows):
+                            x = torch.arange(rows * 8, dtype=torch.float32).reshape(
+                                rows, 8
+                            )
+                            with synchronized_moe_chunk_plan(
+                                layers,
+                                rows,
+                                x.device,
+                                is_decode_forward=True,
+                                allow_eager_decode_chunking=True,
+                            ):
+                                self.assertTrue(moe_decode_forward())
+                                self.assertEqual(planned_moe_tokens(), 128)
+                                torch.testing.assert_close(run_inputs(x), x + 1)
+                            self.assertEqual(
+                                [
+                                    call.args[0].size(0)
+                                    for call in forward.call_args_list
+                                ],
+                                launch_shapes,
+                            )
+                            reduce.assert_called_once()
+                            reduce.reset_mock()
+                            forward.reset_mock()
+
+                with (
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.is_current_stream_capturing", return_value=True),
+                    patch(CHUNK_MODULE + ".dist.all_reduce") as reduce,
+                    patch.object(
+                        executor, "forward", side_effect=lambda x, *args: x + 1
+                    ) as forward,
+                ):
+                    with synchronized_moe_chunk_plan(
+                        layers,
+                        64,
+                        torch.device("cpu"),
+                        is_decode_forward=True,
+                        allow_eager_decode_chunking=True,
+                    ):
+                        self.assertTrue(moe_decode_forward())
+                        self.assertIsNone(planned_moe_tokens())
+                        torch.testing.assert_close(
+                            run_inputs(torch.zeros(64, 8)), torch.ones(64, 8)
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError, "exceeds max_tokens_per_rank=64"
+                        ):
+                            run_inputs(torch.zeros(128, 8))
+                    reduce.assert_not_called()
+                    forward.assert_called_once()
+
+    def test_decode_capacity_covers_auxiliary_prefill_and_verify(self):
+        for gen, auxiliary, expected in ((0, 0, 8), (0, 64, 64), (3, 16, 32)):
+            with self.subTest(gen=gen, auxiliary=auxiliary):
+                config = self.backend(MegaMoeExecutor).cfg
+                config.parallelism_config.role_type = RoleType.DECODE
+                model_config = config.model_config
+                model_config.gen_num_per_cycle = gen
+                model_config.glm5_loop_aux_prefill_max_tokens_per_rank = auxiliary
+                weights = {
+                    W.moe_w1: torch.empty(4, 8, 4, dtype=torch.int8),
+                    W.moe_s1: torch.ones(4, 8, 1),
+                    W.moe_w2: torch.empty(4, 8, 2, dtype=torch.int8),
+                    W.moe_s2: torch.ones(4, 8, 1),
+                }
+                with (
+                    patch.object(MegaMoeExecutor, "setup_weights_from_fp4"),
+                    patch("torch.cuda.empty_cache"),
+                ):
+                    executor = MegaMoeExecutor(config, FusedMoEQuantConfig(), weights)
+
+                self.assertEqual(
+                    executor._buffer_kwargs()["num_max_tokens_per_rank"], expected
+                )
+                executor._mega_buf = SimpleNamespace(num_max_tokens_per_rank=expected)
+                fused_moe = self.fused_moe(executor)
+
+                def run_inputs(tokens):
+                    return fused_moe(
+                        torch.zeros(tokens, 8),
+                        torch.ones(tokens, 2),
+                        torch.zeros(tokens, 2, dtype=torch.int64),
+                    )
+
+                with (
+                    patch(
+                        CHUNK_MODULE + ".synchronize_moe_chunk_tokens",
+                        side_effect=AssertionError(
+                            "Decode must have one MoE invocation"
+                        ),
+                    ),
+                    patch.object(
+                        executor, "forward", side_effect=lambda x, *args: x + 1
+                    ) as forward,
+                ):
+                    if auxiliary:
+                        torch.testing.assert_close(
+                            run_inputs(auxiliary), torch.ones(auxiliary, 8)
+                        )
+                        forward.assert_called_once()
+                        forward.reset_mock()
+                    decode_tokens = config.max_generate_batch_size * (gen + 1)
+                    with (
+                        patch("torch.cuda.is_available", return_value=True),
+                        patch(
+                            "torch.cuda.is_current_stream_capturing", return_value=True
+                        ),
+                    ):
+                        torch.testing.assert_close(
+                            run_inputs(decode_tokens), torch.ones(decode_tokens, 8)
+                        )
+                    forward.assert_called_once()
 
     def test_fp4_checkpoint_uses_declared_layout_without_runtime_requantization(self):
         config = self.backend(MegaMoeExecutor).cfg
@@ -530,10 +757,10 @@ class MegaMoeLifecycleTest(unittest.TestCase):
             W.moe_s2: torch.ones(4, 8, 1),
         }
         checkpoint = tuple(weights.values())
-        with patch.object(
-            MegaMoeExecutor, "setup_weights_from_fp4"
-        ) as fp4, patch.object(MegaMoeExecutor, "setup_weights_from_fp8") as fp8, patch(
-            "torch.cuda.empty_cache"
+        with (
+            patch.object(MegaMoeExecutor, "setup_weights_from_fp4") as fp4,
+            patch.object(MegaMoeExecutor, "setup_weights_from_fp8") as fp8,
+            patch("torch.cuda.empty_cache"),
         ):
             MegaMoeExecutor(config, FusedMoEQuantConfig(), weights)
         self.assertEqual(fp4.call_args.kwargs, {"w1_layout": "gate_up"})

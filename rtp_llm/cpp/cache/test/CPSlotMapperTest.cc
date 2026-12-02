@@ -5,6 +5,7 @@
 #include "rtp_llm/cpp/cache/CacheConfig.h"
 #include "rtp_llm/cpp/cache/LinearKVCacheSpec.h"
 #include "rtp_llm/cpp/cache/MHAKVCacheSpec.h"
+#include "rtp_llm/cpp/cache/MLAKVCacheSpec.h"
 
 namespace rtp_llm {
 namespace test {
@@ -70,6 +71,37 @@ TEST_F(CPSlotMapperTest, ReuseWithoutFullGroupUsesCanonicalStride) {
     }
 }
 
+TEST_F(CPSlotMapperTest, ReplicatedLoopSwaReuseNeedsTheWholeWindow) {
+    for (const int block_tokens : {32, 64, 128}) {
+        CacheConfig config;
+        config.seq_size_per_block  = block_tokens;
+        config.layer_num           = 1;
+        auto policy                = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        policy.cp_mapping          = CpBlockMappingMode::NONE;
+        policy.enable_prefix_reuse = true;
+        policy.sliding_window_size = 128;
+        const std::string tag      = "loop_swa_kv";
+        auto              spec     = std::make_shared<MLAKVCacheSpec>(tag, block_tokens, block_tokens);
+        config.setTopology({{tag, spec, policy}}, {{0, {tag}}});
+
+        // An older one-page tree layout does not claim multi-page support.
+        EXPECT_TRUE(CPSlotMapper(0, 1, block_tokens).supportsPrefixReuse(config));
+        EXPECT_EQ(CPSlotMapper(0, 8, block_tokens).supportsPrefixReuse(config), block_tokens == 128);
+
+        config.local_kv_cache_sharded = true;
+        for (const int cp_size : {4, 8}) {
+            config.loop_swa_prefix_cp_size = cp_size;
+            EXPECT_TRUE(CPSlotMapper(cp_size - 1, cp_size, block_tokens).supportsPrefixReuse(config));
+            EXPECT_FALSE(CPSlotMapper(0, 2, block_tokens).supportsPrefixReuse(config));
+            EXPECT_EQ(config.loopSwaPrefixPageCount(config.group(tag)), 128u / block_tokens);
+            EXPECT_EQ(config.loopSwaCheckpointTailBlocks(config.group(tag)), 128 / block_tokens + cp_size);
+        }
+
+        config.loop_swa_prefix_cp_size = 2;
+        EXPECT_EQ(CPSlotMapper(0, 2, block_tokens).supportsPrefixReuse(config), block_tokens >= 64);
+    }
+}
+
 TEST_F(CPSlotMapperTest, LocalBlockCount) {
     const int block_size = 4;
 
@@ -116,8 +148,8 @@ TEST_F(CPSlotMapperTest, LocalBlockCountFourRanks) {
 }
 
 TEST_F(CPSlotMapperTest, PhysicalBlockPositionProjectsBlockRoundRobinOwner) {
-    CacheGroupPolicy policy   = defaultCacheGroupPolicy(CacheGroupType::FULL);
-    policy.cp_mapping         = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
+    CacheGroupPolicy policy = defaultCacheGroupPolicy(CacheGroupType::FULL);
+    policy.cp_mapping       = CpBlockMappingMode::BLOCK_ROUND_ROBIN;
 
     EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 0, 5, 0, 2), std::make_optional<size_t>(0));
     EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 1, 5, 0, 2), std::nullopt);
@@ -128,8 +160,8 @@ TEST_F(CPSlotMapperTest, PhysicalBlockPositionProjectsBlockRoundRobinOwner) {
 }
 
 TEST_F(CPSlotMapperTest, PhysicalBlockPositionProjectsCompactLastRankKeys) {
-    CacheGroupPolicy policy   = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
-    policy.cp_mapping         = CpBlockMappingMode::COMPACT_LAST_RANK;
+    CacheGroupPolicy policy = defaultCacheGroupPolicy(CacheGroupType::LINEAR);
+    policy.cp_mapping       = CpBlockMappingMode::COMPACT_LAST_RANK;
 
     EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 0, 5, 0, 2), std::nullopt);
     EXPECT_EQ(CPSlotMapper::physicalBlockPosition(policy, 1, 5, 0, 2), std::make_optional<size_t>(0));

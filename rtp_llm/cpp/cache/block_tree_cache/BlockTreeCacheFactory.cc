@@ -55,11 +55,11 @@ void validateTransferGroups(const std::vector<GroupSetPtr>& groups, bool enable_
             throw std::invalid_argument("transfer backing cannot hold encoded payload");
         const auto& pools = group->devicePools();
         if (!pools.empty()
-            && (pools.size() != group->groupTags().size()
+            && (pools.size() != group->deviceMemberCount()
                 || std::any_of(pools.begin(), pools.end(), [](const auto& pool) { return !pool; })))
             throw std::invalid_argument("invalid transfer member pools");
-        if (group->payloadBytes() && !pools.empty() && (group->hostPool() || (enable_disk_cache && group->diskPool())) && !group->crcEnabled()
-            && !isPlainDeviceTransferGroup(*group))
+        if (group->payloadBytes() && !pools.empty() && (group->hostPool() || (enable_disk_cache && group->diskPool()))
+            && !group->crcEnabled() && !isPlainDeviceTransferGroup(*group))
             throw std::invalid_argument("plain device transfers require raw storage and one accelerator per group");
     }
 }
@@ -241,9 +241,9 @@ DiskBlockPoolPtr createDiskPool(const KVCacheConfig&                            
     if (usable_blocks == 0) {
         return nullptr;
     }
-    auto config                            = std::make_shared<DiskBlockPoolConfig>();
-    config->pool_type            = BlockPoolType::DISK;
-    config->pool_name            = name;
+    auto config       = std::make_shared<DiskBlockPoolConfig>();
+    config->pool_type = BlockPoolType::DISK;
+    config->pool_name = name;
     if (guard) {
         config->work_dir = guard->workDir();
     }
@@ -251,12 +251,12 @@ DiskBlockPoolPtr createDiskPool(const KVCacheConfig&                            
     config->world_rank           = world_rank;
     config->allocate_storage     = layout.payload_bytes > 0;
     config->payload_bytes        = layout.payload_bytes;
-    config->stride_bytes                   = layout.pool_stride;
+    config->stride_bytes         = layout.pool_stride;
     config->physical_block_count = usable_blocks + 1;
     config->disk_size_bytes      = config->physical_block_count * config->stride_bytes;
     config->buffered_io          = kv_config.disk_cache_buffered_io;
     config->mount_guard          = guard;
-    auto pool                              = std::make_shared<DiskBlockPool>(config);
+    auto pool                    = std::make_shared<DiskBlockPool>(config);
     return pool->init() ? pool : nullptr;
 }
 
@@ -460,11 +460,11 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         RTP_LLM_LOG_ERROR("failed to build a consistent BlockTreeCache layout");
         return nullptr;
     }
-    const size_t max_blocks_per_batch        = layout->crc_workspaces.batch_size ? layout->crc_workspaces.batch_size :
-                                                                                   static_cast<size_t>(max_batch_descriptors);
-    const size_t crc_slots_per_loop          = layout->crc_workspaces.slots_per_loop;
-    const auto&              group_members   = layout->group_members;
-    const auto&              backing_layouts = layout->backing_layouts;
+    const size_t max_blocks_per_batch = layout->crc_workspaces.batch_size ? layout->crc_workspaces.batch_size :
+                                                                            static_cast<size_t>(max_batch_descriptors);
+    const size_t crc_slots_per_loop   = layout->crc_workspaces.slots_per_loop;
+    const auto&  group_members        = layout->group_members;
+    const auto&  backing_layouts      = layout->backing_layouts;
     std::vector<GroupSetPtr> group_sets;
     if (disk_enabled) {
         for (const std::vector<std::string>& members : group_members) {
@@ -493,7 +493,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
             return nullptr;
         }
     }
-    const bool has_local_disk_backing = disk_enabled && !sizing.group_sets.empty();
+    const bool                               has_local_disk_backing = disk_enabled && !sizing.group_sets.empty();
     std::shared_ptr<BlockTreeDiskMountGuard> disk_guard;
     if (has_local_disk_backing) {
         disk_guard =
@@ -505,8 +505,14 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
 
     // Canonical CP keys cover a virtual token block. Keep the physical layout
     // unchanged and publish the key stride only to cache matching/remote storage.
-    auto cache_topology = cache_config.topologyPtr();
-    if (const auto mapper = coordinator_manager->cpSlotMapper(); mapper && mapper->isSharded()) {
+    auto       cache_topology = cache_config.topologyPtr();
+    const auto mapper         = coordinator_manager->cpSlotMapper();
+    if (cache_config.loop_swa_prefix_cp_size > 1) {
+        RTP_LLM_CHECK_WITH_INFO(mapper && mapper->isSharded()
+                                    && static_cast<size_t>(mapper->cpSize()) == cache_config.loop_swa_prefix_cp_size,
+                                "configured Loop SWA checkpoint layout differs from the local CP allocator");
+    }
+    if (mapper && mapper->isSharded()) {
         auto         groups  = cache_topology->groups();
         const size_t cp_size = static_cast<size_t>(mapper->cpSize());
         RTP_LLM_CHECK_WITH_INFO(cache_config.seq_size_per_block <= std::numeric_limits<size_t>::max() / cp_size,
@@ -528,20 +534,21 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
         for (const auto& tag : members) {
             device_pools.push_back(poolForTag(cache_config.topology(), group_pools, tag));
         }
-        const auto& first   = cache_topology->group(members.front());
-        const auto& backing = backing_layouts[group_set_id];
-        const auto usable_blocks = [&](const TierBlockNumOverrides& tier_counts, size_t& remaining_bytes) {
+        const auto& first         = cache_topology->group(members.front());
+        const auto& backing       = backing_layouts[group_set_id];
+        const auto  usable_blocks = [&](const TierBlockNumOverrides& tier_counts, size_t& remaining_bytes) {
             const size_t blocks = tier_counts.at(first.policy.group_type);
-            RTP_LLM_CHECK_WITH_INFO(blocks >= 2 && blocks <= static_cast<size_t>(std::numeric_limits<BlockIdxType>::max())
-                                        && (backing.pool_stride == 0 || blocks <= remaining_bytes / backing.pool_stride),
-                                    "BlockTreeCache capacity exceeds the local budget or block ID range");
+            RTP_LLM_CHECK_WITH_INFO(
+                blocks >= 2 && blocks <= static_cast<size_t>(std::numeric_limits<BlockIdxType>::max())
+                    && (backing.pool_stride == 0 || blocks <= remaining_bytes / backing.pool_stride),
+                "BlockTreeCache capacity exceeds the local budget or block ID range");
             remaining_bytes -= blocks * backing.pool_stride;
             return blocks - 1;
         };
         std::shared_ptr<HostBlockPool> host_pool;
         DiskBlockPoolPtr               disk_pool;
         if (host_enabled) {
-            const auto name = "block_tree_host_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
+            const auto   name   = "block_tree_host_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
             const size_t usable = usable_blocks(counts->host, host_bytes);
             RTP_LLM_LOG_INFO("HOST pool %s: usable_blocks=%zu physical_blocks=%zu stride_bytes=%zu "
                              "allocated_bytes=%zu total_budget_bytes=%zu configured_swa_full_ratio=%f",
@@ -558,7 +565,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
             }
         }
         if (disk_enabled) {
-            const auto name = "block_tree_disk_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
+            const auto   name   = "block_tree_disk_" + std::string(metricCacheGroupTypeName(first.policy.group_type));
             const size_t usable = usable_blocks(counts->disk, disk_bytes);
             RTP_LLM_LOG_INFO("%s device_blocks=%zu physical_blocks=%zu stride_bytes=%zu bytes=%zu budget_bytes=%zu",
                              name.c_str(),
@@ -584,9 +591,12 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                               cache_topology,
                               members,
                               backing,
-                              charge == layout->eviction_block_bytes.end() ? 0 : charge->second);
-        RTP_LLM_LOG_INFO(
-            "group_set[%zu] membership sealed: payload_bytes=%zu", group_set_id, group_set->payloadBytes());
+                              charge == layout->eviction_block_bytes.end() ? 0 : charge->second,
+                              std::max<size_t>(1, cache_config.loopSwaPrefixPageCount(first)));
+        RTP_LLM_LOG_INFO("group_set[%zu] membership sealed: payload_bytes=%zu checkpoint_pages=%zu",
+                         group_set_id,
+                         group_set->payloadBytes(),
+                         group_set->checkpointPages());
         group_sets.push_back(std::move(group_set));
     }
 
@@ -594,7 +604,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     config.enable_device_cache = kv_cache_config.enable_device_cache;
     config.enable_host_cache   = host_enabled;
     config.enable_disk_cache   = disk_enabled;
-    config.enable_remote_cache = kv_cache_config.enable_remote_cache && storage_backend != nullptr;
+    config.enable_remote_cache =
+        kv_cache_config.enable_remote_cache && storage_backend != nullptr && !cache_config.hasMultiPageLoopSwaPrefix();
     if (!config.enable_remote_cache) {
         storage_backend = nullptr;
     }
@@ -663,7 +674,7 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     RTP_LLM_CHECK_WITH_INFO(kv_cache_config.block_tree_task_pool_size > 0,
                             "block_tree_task_pool_size must be > 0, got %d",
                             kv_cache_config.block_tree_task_pool_size);
-    config.task_pool_size = kv_cache_config.block_tree_task_pool_size;
+    config.task_pool_size          = kv_cache_config.block_tree_task_pool_size;
     config.business_queue_max_size = checkedNonnegativeSize(kv_cache_config.block_tree_business_queue_max_size,
                                                             "block_tree_business_queue_max_size");
     config.transfer_queue_max_size = transfer_queue_size;
@@ -689,14 +700,16 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
     }
     // Only tp_rank 0 drives normal request scheduling, so it is the
     // single rank per DP group that owns a mutable BlockTree worth scanning.
-    const bool owns_mutable_block_tree =
-        parallelism_config.tp_rank == 0;
+    const bool owns_mutable_block_tree  = parallelism_config.tp_rank == 0;
     config.full_prefix_scan_interval_ms = owns_mutable_block_tree ? configured_scan_interval_ms : 0;
 
     auto cache_metrics_reporter = std::make_shared<BlockTreeCacheMetricsReporter>(std::move(metrics_reporter));
-    auto reclaimer = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);
+    auto reclaimer              = std::make_shared<BlockTreeReclaimer>(cache_metrics_reporter);
     reclaimer->configure(parallelism_config.pp_rank * parallelism_config.tp_size + parallelism_config.tp_rank,
-                         1000, 1000, kv_cache_config.block_tree_frozen_force_release_timeout_ms, broadcast_manager);
+                         1000,
+                         1000,
+                         kv_cache_config.block_tree_frozen_force_release_timeout_ms,
+                         broadcast_manager);
     auto per_rank_engine = std::make_shared<PerRankBlockTransferEngine>(group_sets,
                                                                         has_local_disk_backing,
                                                                         config.device_disk_staging_block_count,
@@ -708,8 +721,8 @@ BlockTreeCachePtr createBlockTreeCache(const CacheConfig&                       
                                                                         crc_slots_per_loop);
     std::shared_ptr<MultiRankBlockTransferEngine> multi_rank_engine;
     if (broadcast_manager != nullptr) {
-        multi_rank_engine = std::make_shared<MultiRankBlockTransferEngine>(
-            group_sets, broadcast_manager, cache_metrics_reporter);
+        multi_rank_engine =
+            std::make_shared<MultiRankBlockTransferEngine>(group_sets, broadcast_manager, cache_metrics_reporter);
     }
     auto transfer_dispatcher =
         std::make_unique<BlockTransferDispatcher>(std::move(per_rank_engine), reclaimer, std::move(multi_rank_engine));

@@ -183,6 +183,55 @@ TEST(BlockTransferRequestConverterTest, ConvertsDeviceToHost) {
     EXPECT_EQ(output.blocksAt(Tier::DEVICE), (std::vector<BlockIdxType>{11, 12}));
 }
 
+TEST(BlockTransferRequestConverterTest, LoopSwaCheckpointWireCarriesEveryPageAndChecksGeometry) {
+    const std::string tag             = "loop_swa_kv";
+    auto              make_loop_group = [&](int cp) {
+        auto policy                  = defaultCacheGroupPolicy(CacheGroupType::SWA);
+        policy.cp_mapping            = CpBlockMappingMode::NONE;
+        policy.enable_prefix_reuse   = true;
+        policy.sliding_window_size   = 128;
+        auto config                  = makeTestGroupBase(policy, {0}, 128, 0, 128, 64);
+        config.group.tag             = tag;
+        auto spec                    = config.group.spec->clone();
+        spec->tag                    = tag;
+        spec->cache_key_token_stride = 64 * cp;
+        config.group.spec            = std::move(spec);
+        auto        topology         = CacheTopology::create({config.group}, {{0, {tag}}});
+        const auto& base             = groupSets().front();
+        auto group = makeTestGroupSet(0, topology, {tag}, {base->devicePools().front()}, base->hostPool(), nullptr);
+        group->initialize(0, std::move(topology), {tag}, {}, 0, 2);
+        return group;
+    };
+
+    const std::vector<GroupSetPtr> groups{make_loop_group(4)};
+    const auto&                    group = *groups.front();
+    ASSERT_EQ(group.deviceMemberCount(), 2u);
+    EXPECT_EQ(group.deviceMemberGroupTag(0), tag);
+    EXPECT_EQ(group.deviceMemberGroupTag(1), tag);
+    EXPECT_EQ(group.deviceMemberPageOffset(0), 1u);
+    EXPECT_EQ(group.deviceMemberPageOffset(1), 0u);
+    EXPECT_EQ(group.devicePools()[0], group.devicePools()[1]);
+
+    const auto               task = makeTransferTask({TransferDescriptor::deviceToHost(0, {11, 12}, 21)});
+    MemoryOperationRequestPB request;
+    ASSERT_TRUE(BlockTransferRequestConverter::encodeTransfer(request, task, groups));
+    ASSERT_EQ(request.copy_items_size(), 1);
+    EXPECT_EQ(wireGroupTags(request.copy_items(0)), group.transferMemberTags());
+    std::vector<TransferDescriptor> decoded;
+    ASSERT_TRUE(BlockTransferRequestConverter::decodeTransfer(request, decoded, groups));
+    ASSERT_EQ(decoded.size(), 1u);
+    EXPECT_EQ(decoded[0].source_blocks, (std::vector<BlockIdxType>{11, 12}));
+
+    const std::vector<GroupSetPtr> different_layout{make_loop_group(8)};
+    decoded.clear();
+    EXPECT_FALSE(BlockTransferRequestConverter::decodeTransfer(request, decoded, different_layout));
+    EXPECT_TRUE(decoded.empty());
+
+    request.mutable_copy_items(0)->mutable_group_blocks()->RemoveLast();
+    EXPECT_FALSE(BlockTransferRequestConverter::decodeTransfer(request, decoded, groups));
+    EXPECT_TRUE(decoded.empty());
+}
+
 TEST(BlockTransferRequestConverterTest, DiagnosticIdentitySurvivesSubtasksAndWireEncoding) {
     auto         descriptor = TransferDescriptor::diskToDevice(0, 1, {2});
     TransferTask task({descriptor}, std::chrono::seconds(10), 0);
@@ -447,8 +496,7 @@ TEST(BlockTransferRequestConverterTest, DecodePreservesOriginalItemIndicesWhenSk
 
     std::vector<TransferDescriptor> descriptors;
     std::vector<size_t>             item_indices;
-    ASSERT_TRUE(BlockTransferRequestConverter::decodeTransfer(
-        request, descriptors, groups, &item_indices));
+    ASSERT_TRUE(BlockTransferRequestConverter::decodeTransfer(request, descriptors, groups, &item_indices));
     ASSERT_EQ(descriptors.size(), 2u);
     EXPECT_EQ(item_indices, (std::vector<size_t>{1, 3}));
     EXPECT_EQ(descriptors[0].group_set_id, 0u);
@@ -462,8 +510,7 @@ TEST(BlockTransferRequestConverterTest, DecodeFailureDoesNotAppendDescriptorsOrI
     std::vector<TransferDescriptor> descriptors{TransferDescriptor::deviceToHost(0, {1}, 2)};
     std::vector<size_t>             item_indices{9};
 
-    EXPECT_FALSE(BlockTransferRequestConverter::decodeTransfer(
-        request, descriptors, groupSets(), &item_indices));
+    EXPECT_FALSE(BlockTransferRequestConverter::decodeTransfer(request, descriptors, groupSets(), &item_indices));
     ASSERT_EQ(descriptors.size(), 1u);
     EXPECT_EQ(descriptors.front().source_blocks, (BlockIndicesType{1}));
     EXPECT_EQ(item_indices, (std::vector<size_t>{9}));

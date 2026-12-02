@@ -53,8 +53,9 @@ void copyPagedKvCacheAsync(const torch::Tensor&                       source,
                && cudaRuntimeGetVersion(&runtime_version) == cudaSuccess && runtime_version >= 12080
                && (runtime_version >= 13000) == cuda13_abi;
     }();
-    if (batch_supported) {
-        // Queue all fragments together on the current stream.
+    // cudaMemcpyBatchAsync rejects the legacy default stream. Keep those
+    // copies on the caller's stream via cudaMemcpyAsync.
+    if (batch_supported && stream != nullptr && stream != cudaStreamLegacy) {
         cudaMemcpyAttributes attributes{};
         attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
         size_t attribute_index    = 0;

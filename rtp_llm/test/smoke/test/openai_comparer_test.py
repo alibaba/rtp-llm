@@ -69,6 +69,52 @@ class OpenaiComparerTest(unittest.TestCase):
         self.assertIn("required aux_info", raised.exception.message)
         self.assertIn(diff_field, raised.exception.message)
 
+    def test_output_ids_health_preserves_other_extra_output_checks(self):
+        self.comparer.qr_info["compare_config"] = {
+            "output_ids_health_check": {"vocab_size": 100}
+        }
+        expected = self._parse(self.golden)
+        payload = copy.deepcopy(self.golden)
+        payload["extra_outputs"] = {"output_ids": [[42]]}
+        actual = self._parse(payload)
+        self.comparer.compare_result(expected, actual)
+        self.assertEqual(actual.extra_outputs.output_ids, [[42]])
+        for extra in (
+            None,
+            {"output_ids": [[]]},
+            {"output_ids": [[-1]]},
+            {"output_ids": [[100]]},
+            {"output_ids": [[1, 2]]},
+            {"output_ids": [[1], [2]]},
+            {"output_ids": [[42]], "hidden_states": [1.0]},
+        ):
+            with self.subTest(extra=extra):
+                payload["extra_outputs"] = extra
+                with self.assertRaises(SmokeException):
+                    self.comparer.compare_result(expected, self._parse(payload))
+        payload["extra_outputs"] = {"output_ids": [[42]]}
+        self.comparer.qr_info["compare_config"] = {}
+        with self.assertRaises(SmokeException):
+            self.comparer.compare_result(expected, self._parse(payload))
+        golden = copy.deepcopy(payload)
+        golden["extra_outputs"]["output_ids"] = [[43]]
+        self.comparer.qr_info["compare_config"] = {
+            "output_ids_health_check": {"vocab_size": 100}
+        }
+        with self.assertRaises(SmokeException):
+            self.comparer.compare_result(self._parse(golden), self._parse(payload))
+
+    def test_output_ids_health_rejects_coercible_wire_types(self):
+        self.comparer.qr_info["compare_config"] = {
+            "output_ids_health_check": {"vocab_size": 100}
+        }
+        for ids in ([[True]], [["42"]], [[42.0]], [[None]], [42], "42"):
+            with self.subTest(ids=ids):
+                payload = copy.deepcopy(self.golden)
+                payload["extra_outputs"] = {"output_ids": ids}
+                with self.assertRaises(SmokeException):
+                    self._parse(payload)
+
     def test_graph_status_survives_json_and_pydantic_parsing(self):
         for status in (REPLAYED, FALLBACK):
             with self.subTest(status=status):
@@ -118,11 +164,15 @@ class OpenaiComparerTest(unittest.TestCase):
     def test_aux_step_and_address_differences_are_checked_by_default(self):
         expected = AuxInfo(
             step_output_len=1,
-            role_addrs=[RoleAddr(role="DECODE", ip="192.0.2.1", http_port=80, grpc_port=81)],
+            role_addrs=[
+                RoleAddr(role="DECODE", ip="192.0.2.1", http_port=80, grpc_port=81)
+            ],
         )
         actual = AuxInfo(
             step_output_len=2,
-            role_addrs=[RoleAddr(role="DECODE", ip="192.0.2.2", http_port=80, grpc_port=81)],
+            role_addrs=[
+                RoleAddr(role="DECODE", ip="192.0.2.2", http_port=80, grpc_port=81)
+            ],
         )
         for config in (
             {},
@@ -144,7 +194,9 @@ class OpenaiComparerTest(unittest.TestCase):
             "ignore_aux_info_fields": ["step_output_len", "role_addrs.ip"]
         }
         diffs = []
-        self.comparer._compare_aux_info(AuxInfo(reuse_len=0), AuxInfo(reuse_len=8), diffs)
+        self.comparer._compare_aux_info(
+            AuxInfo(reuse_len=0), AuxInfo(reuse_len=8), diffs
+        )
         self.assertTrue(any("reuse_len" in diff for diff in diffs))
 
     def test_health_checks_image_tokens_without_comparing_other_usage_fields(self):
@@ -169,7 +221,9 @@ class OpenaiComparerTest(unittest.TestCase):
                 if success:
                     self.comparer.compare_result(expected, self._parse(payload))
                 else:
-                    with self.assertRaisesRegex(SmokeException, "health image token count"):
+                    with self.assertRaisesRegex(
+                        SmokeException, "health image token count"
+                    ):
                         self.comparer.compare_result(expected, self._parse(payload))
 
 
@@ -193,6 +247,7 @@ class TaskInfoCheckpointPathTest(unittest.TestCase):
                 )
         task = TaskInfo(model_type="glm_5", model_path="oss://model", query_result=[])
         self.assertEqual(task.model_path, "oss://model")
+
 
 if __name__ == "__main__":
     unittest.main()

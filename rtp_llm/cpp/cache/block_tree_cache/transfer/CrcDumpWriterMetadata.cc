@@ -15,7 +15,7 @@ CrcDumpWriter::Metadata CrcDumpWriter::dumpMetadata(const TransferDescriptor& de
         {"group_set_id", std::to_string(descriptor.group_set_id)},
         {"kind", cacheGroupTypeName(group.groupType())},
         {"layout", group.usesPhysicalPayloadGeometry() ? "physical_pool_geometry" : "topology_geometry"},
-        {"member_count", std::to_string(group.groupTags().size())},
+        {"member_count", std::to_string(group.deviceMemberCount())},
         // CRC diagnostics are emitted after gather/evict or load/scatter has completed.
         {"output_written", "true"},
         {"cpu_snapshot_role", evict ? "candidate_output_after_failure" : "restore_source_after_failure"},
@@ -26,8 +26,8 @@ CrcDumpWriter::Metadata CrcDumpWriter::dumpMetadata(const TransferDescriptor& de
          descriptor.source_tier == Tier::HOST || descriptor.target_tier == Tier::HOST ? "host_pool" :
                                                                                         "disk_staging_buffer"},
     };
-    for (size_t member = 0; member < group.groupTags().size(); ++member) {
-        const auto& tag                                = group.groupTags()[member];
+    for (size_t member = 0; member < group.deviceMemberCount(); ++member) {
+        const auto& tag                                = group.deviceMemberGroupTag(member);
         const auto& base                               = group.group(tag);
         const auto  prefix                             = "member_" + std::to_string(member) + "_";
         metadata[prefix + "tag"]                       = tag;
@@ -47,7 +47,7 @@ CrcDumpWriter::Metadata CrcDumpWriter::dumpMetadata(const TransferDescriptor& de
     for (size_t index = 0; index < tiles.size(); ++index) {
         const auto& tile            = tiles[index];
         const auto  prefix          = "layout_tile_" + std::to_string(index) + "_";
-        const auto& tag             = group.groupTags()[tile.member_group_id];
+        const auto& tag             = group.deviceMemberGroupTag(tile.member_group_id);
         metadata[prefix + "member"] = std::to_string(tile.member_group_id);
         metadata[prefix + "tag"]    = tag;
         metadata[prefix + "layer_id"] =

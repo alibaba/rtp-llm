@@ -365,6 +365,7 @@ cc_library(
         ":batch_kv_cache_resource",
         ":cache_types",
         ":coordinator_cache_manager",
+        ":cp_slot_mapper",
         ":prefill_cache_hit_metrics_reporter",
         "//rtp_llm/cpp/cache/block_tree_cache",
         "//rtp_llm/cpp/config:model_config",

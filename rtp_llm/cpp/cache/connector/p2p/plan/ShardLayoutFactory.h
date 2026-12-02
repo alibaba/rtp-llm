@@ -27,8 +27,8 @@ public:
                                     size_t                   cache_key_tokens_per_block,
                                     bool                     local_full_page_rr = false) {
         ShardLayout layout;
-        layout.pc = pc;
-        layout.pc.role_type = role;
+        layout.pc                         = pc;
+        layout.pc.role_type               = role;
         layout.cache_key_tokens_per_block = cache_key_tokens_per_block;
         layout.local_full_page_rr         = local_full_page_rr;
 
@@ -39,9 +39,10 @@ public:
             g.kv_scale_stride_bytes = group.kvScaleStrideBytes();
             g.seq_size_per_block    = group.seqSizePerBlock();
             if (group.spec) {
-                g.spec_type             = group.spec->type;
-                g.k_block_payload_bytes = group.spec->k_block_payload_bytes();
-                const auto& transfer    = group.spec->tp_transfer;
+                g.spec_type              = group.spec->type;
+                g.storage_format_version = group.spec->storage_format_version;
+                g.k_block_payload_bytes  = group.spec->k_block_payload_bytes();
+                const auto& transfer     = group.spec->tp_transfer;
                 if (transfer.mode == TpCacheTransferMode::LINEAR_QKV) {
                     g.linear_q_row_bytes  = transfer.q_row_bytes;
                     g.linear_k_row_bytes  = transfer.k_row_bytes;
@@ -72,12 +73,10 @@ public:
     ///        prefill 侧取自 decode_transfer_servers.size()。
     /// @param peer_kv_cache_sharded 对端实际是否开 KV cache CP 分片；Decode 使用握手结果，
     ///        不使用本端的 Prefill CP 配置推导对端分片。
-    static ShardLayout peerOf(const ShardLayout& self,
-                              int                peer_tp_size,
-                              bool               peer_kv_cache_sharded,
-                              RoleType           peer_role) {
-        ParallelismConfig peer_pc                     = self.pc;
-        peer_pc.tp_size                               = peer_tp_size;
+    static ShardLayout
+    peerOf(const ShardLayout& self, int peer_tp_size, bool peer_kv_cache_sharded, RoleType peer_role) {
+        ParallelismConfig peer_pc = self.pc;
+        peer_pc.tp_size           = peer_tp_size;
         // method 是角色相关配置，不能从本端直接复制。planner 只需要它所表达的
         // attention TP 语义：Prefill 开启 CP 时 attention cache 不按 TP 切 head，
         // Decode 则仍按自身 TP 切 head。双方用下列规范值即可镜像还原对端布局，
@@ -86,15 +85,22 @@ public:
             peer_pc.prefill_cp_config.method =
                 peer_kv_cache_sharded ? CPRotateMethod::ALL_GATHER : CPRotateMethod::DISABLED;
         } else {
-            peer_pc.prefill_cp_config.method = self.pc.prefill_cp_config.is_enabled() ?
-                                                   CPRotateMethod::PREFILL_CP :
-                                                   CPRotateMethod::DISABLED;
+            peer_pc.prefill_cp_config.method =
+                self.pc.prefill_cp_config.is_enabled() ? CPRotateMethod::PREFILL_CP : CPRotateMethod::DISABLED;
         }
-        peer_pc.prefill_cp_config.kv_cache_sharded    = peer_kv_cache_sharded;
-        peer_pc.prefill_cp_config.prefill_cp_size     = peer_kv_cache_sharded ?
-            (peer_role == RoleType::PREFILL ? peer_tp_size : static_cast<int>(self.pc.tp_size)) : 0;
-        peer_pc.role_type                             = peer_role;
-        return ShardLayout::forPeer(self, peer_pc, peer_role == RoleType::PREFILL);
+        peer_pc.prefill_cp_config.kv_cache_sharded = peer_kv_cache_sharded;
+        peer_pc.prefill_cp_config.prefill_cp_size =
+            peer_kv_cache_sharded ?
+                (peer_role == RoleType::PREFILL ? peer_tp_size : static_cast<int>(self.pc.tp_size)) :
+                0;
+        peer_pc.role_type = peer_role;
+        auto peer         = ShardLayout::forPeer(self, peer_pc, peer_role == RoleType::PREFILL);
+        // This fallback is only for peers which did not advertise a layout.
+        // Never infer support for a versioned storage format from the local model.
+        for (auto& [tag, group] : peer.groups) {
+            group.storage_format_version = 0;
+        }
+        return peer;
     }
 
     /// @brief 该拓扑下需要编排的 tag 列表（顺序稳定，保证两侧 route_id 一致）。
