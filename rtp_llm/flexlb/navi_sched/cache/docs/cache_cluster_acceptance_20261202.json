@@ -6946,5 +6946,142 @@
       "worker_pods": 0,
       "worker_ready": 0
     }
+  },
+  "post_catalog_replica_failure": {
+    "environment": "Four isolated native storage processes, released client and server wheels, two replicas per chunk. Faults begin after all four real LIST responses and before the selected GET. Endpoint numbers are synthetic process indexes.",
+    "data_rpc_budget_ms": 5000,
+    "key_bytes": 524288,
+    "events": [
+      {
+        "event": "healthy",
+        "list_nodes": 4,
+        "bytes": 524288,
+        "elapsed_ms": 4.96,
+        "verified": true,
+        "rpc_batches": [
+          [
+            [
+              0,
+              0,
+              true
+            ],
+            [
+              1,
+              2,
+              true
+            ]
+          ]
+        ]
+      },
+      {
+        "event": "selected_replica",
+        "list_nodes": 4,
+        "bytes": 524288,
+        "elapsed_ms": 2504.35,
+        "verified": true,
+        "rpc_batches": [
+          [
+            [
+              0,
+              0,
+              true
+            ],
+            [
+              1,
+              2,
+              false
+            ]
+          ],
+          [
+            [
+              1,
+              3,
+              true
+            ]
+          ]
+        ]
+      },
+      {
+        "event": "missing_tail",
+        "list_nodes": 4,
+        "bytes": 262144,
+        "elapsed_ms": 4999.56,
+        "verified": true,
+        "rpc_batches": [
+          [
+            [
+              0,
+              0,
+              true
+            ],
+            [
+              1,
+              2,
+              false
+            ]
+          ],
+          [
+            [
+              1,
+              3,
+              false
+            ]
+          ]
+        ]
+      },
+      {
+        "event": "missing_head",
+        "list_nodes": 4,
+        "bytes": null,
+        "elapsed_ms": 4999.95,
+        "verified": true,
+        "rpc_batches": [
+          [
+            [
+              0,
+              0,
+              false
+            ],
+            [
+              1,
+              2,
+              true
+            ]
+          ],
+          [
+            [
+              0,
+              1,
+              false
+            ]
+          ]
+        ]
+      },
+      {
+        "event": "fully_resumed",
+        "list_nodes": 4,
+        "bytes": 524288,
+        "elapsed_ms": 5.24,
+        "verified": true,
+        "rpc_batches": [
+          [
+            [
+              0,
+              0,
+              true
+            ],
+            [
+              1,
+              2,
+              true
+            ]
+          ]
+        ]
+      },
+      {
+        "event": "deleted",
+        "confirmed": true
+      }
+    ]
   }
 }
