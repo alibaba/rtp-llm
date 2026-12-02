@@ -101,6 +101,8 @@ cc_library(
         # Lean RPC targets avoid a dependency cycle through :model_rpc_server.
         "//rtp_llm/cpp/model_rpc:multimodal_pb_converter",
         "//rtp_llm/cpp/engine_base/stream:generate_types",
+        # Request-scoped multimodal (ViT) timeline capture (MmTraceSession).
+        "//rtp_llm/cpp/engine_base:profiler",
         "//rtp_llm/cpp/embedding_engine:embedding_engine",
         "//rtp_llm/cpp/model_rpc/proto:model_rpc_service_cc_proto",
         "//rtp_llm/cpp/pybind:py_utils",

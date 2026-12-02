@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 #include "rtp_llm/cpp/multimodal_processor/MultimodalError.h"
+#include "rtp_llm/cpp/multimodal_processor/MmTraceSession.h"
 #include "rtp_llm/cpp/utils/TimeUtil.h"
 
 namespace rtp_llm {
@@ -15,6 +16,11 @@ ErrorInfo updateMultimodalFeaturesWithTrace(
     std::shared_ptr<GenerateInput>& input,
     const opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span>& parent_span,
     grpc::ServerContext* server_context) {
+    // Request-scoped ViT timeline capture: brackets the whole multimodal stage
+    // (download + preprocessing + ViT forward + token expansion) on this RPC
+    // thread. Active only for gen_timeline requests with multimodal inputs on
+    // a process configured with an output directory (see MmTraceSession.h).
+    std::unique_ptr<MmTraceSession> vit_trace = maybeStartMmTraceSession(input);
     if (!telemetry::TelemetryRuntime::isActive() || parent_span == nullptr || !input->multimodal_inputs
         || input->multimodal_inputs->empty()) {
         return processor.updateMultimodalFeatures(input, server_context);

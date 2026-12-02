@@ -20,6 +20,19 @@ namespace detail {
 
 using DisableProfilerFn = std::unique_ptr<torch::autograd::profiler::ProfilerResult> (*)();
 
+// Kineto's profiler state is process-global: enableProfiler() while another
+// session is active aborts the process. TorchProfile acquires this gate in
+// start() and releases it in stopAndCollect(); a session that loses the race
+// is skipped (start() becomes a no-op and the instance never produces a trace).
+// This keeps engine-loop step-window sessions and request-scoped multimodal
+// (ViT) sessions from enabling Kineto concurrently.
+bool tryAcquireKinetoSession(const char* requestor);
+void releaseKinetoSession();
+
+// Trust-boundary sanitization shared by every trace-name source (HTTP after
+// Python sanitize, gRPC/ARPC without Python involvement, service-wide config).
+std::string sanitizeTraceName(const std::string& trace_name);
+
 // PyTorch profiler finalization can reject malformed backend traces. Profiling
 // is diagnostic-only, so a bad trace must not terminate the inference engine.
 std::unique_ptr<torch::autograd::profiler::ProfilerResult>
@@ -41,11 +54,26 @@ struct CollectedProfile {
 
 // Low-level profiler wrapper around Kineto.
 // IMPORTANT: start() and stop() MUST be called on the same thread (Kineto thread-affinity).
+// start() is a no-op when another TorchProfile session already holds the
+// process-wide Kineto gate; running() tells whether this instance actually
+// recorded (and will produce a trace on stop).
 class TorchProfile {
 public:
     TorchProfile(const std::string& prefix, std::string output_dir = "");
     ~TorchProfile();
     void start();
+
+    // Overrides the recorded activity types (default: CPU + CUDA). Call before
+    // start(); lets CPU-only processes drop CUDA activities so Kineto never
+    // attempts CUPTI initialization without a device.
+    void setActivities(std::set<tpi::ActivityType> activities) {
+        activities_ = std::move(activities);
+    }
+
+    // True between a successful start() and stopAndCollect().
+    bool running() const {
+        return !stopped_;
+    }
 
     // Stops profiling and returns the result + filename for async saving.
     // Returns {nullptr, ""} if already stopped.
@@ -66,6 +94,7 @@ private:
     tpi::ProfilerConfig         config_ = tpi::ProfilerConfig(tpi::ProfilerState::KINETO, /*report_input_shapes=*/true);
     std::set<tpi::ActivityType> activities_{tpi::ActivityType::CPU, tpi::ActivityType::CUDA};
     bool                        stopped_        = true;
+    bool                        gate_acquired_  = false;
     int                         profile_device_ = -1;
     std::shared_ptr<AsyncProfileSession> async_profile_;
 };

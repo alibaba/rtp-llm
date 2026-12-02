@@ -42,6 +42,14 @@ void drainProfileDevice(int device) {
 #endif
 }
 
+// Process-wide Kineto gate. See the declaration in TorchProfiler.h.
+std::atomic<bool>& kinetoSessionBusy() {
+    static std::atomic<bool> busy{false};
+    return busy;
+}
+}  // namespace
+namespace detail {
+
 std::string sanitizeTraceName(const std::string& trace_name) {
     std::string out;
     out.reserve(std::min(trace_name.size(), kMaxTraceNameLen));
@@ -55,8 +63,20 @@ std::string sanitizeTraceName(const std::string& trace_name) {
     }
     return out;
 }
-}  // namespace
-namespace detail {
+
+bool tryAcquireKinetoSession(const char* requestor) {
+    bool expected = false;
+    if (!kinetoSessionBusy().compare_exchange_strong(expected, true)) {
+        RTP_LLM_LOG_WARNING(
+            "torch profiler session skipped (%s): another profiler session is already active", requestor);
+        return false;
+    }
+    return true;
+}
+
+void releaseKinetoSession() {
+    kinetoSessionBusy().store(false);
+}
 
 std::unique_ptr<tap::ProfilerResult> tryDisableProfiler(DisableProfilerFn            disable_profiler,
                                                         const std::function<void()>& drain_device) {
@@ -123,6 +143,16 @@ TorchProfile::~TorchProfile() {
 }
 
 void TorchProfile::start() {
+    if (!stopped_) {
+        // Already running: keep the first enableProfiler() as the single owner.
+        return;
+    }
+    if (!detail::tryAcquireKinetoSession(prefix_.c_str())) {
+        // Another session owns Kineto; this instance stays stopped and never
+        // produces a trace (stopAndCollect() is a no-op for it).
+        return;
+    }
+    gate_acquired_ = true;
     profile_device_ = activities_.count(tpi::ActivityType::CUDA) ? currentProfileDevice() : -1;
     count_ += 1;
     stopped_ = false;
@@ -139,6 +169,8 @@ std::pair<std::unique_ptr<CollectedProfile>, std::string> TorchProfile::stopAndC
     // trace. Mark this wrapper stopped first so an exception is never retried
     // from the destructor.
     stopped_ = true;
+    const bool gate_acquired = gate_acquired_;
+    gate_acquired_          = false;
     std::vector<AsyncProfileEvent> async_events;
     auto res = detail::tryDisableProfiler(&tap::disableProfiler, [this, &async_events] {
         try {
@@ -162,6 +194,11 @@ std::pair<std::unique_ptr<CollectedProfile>, std::string> TorchProfile::stopAndC
             }
         }
     });
+    // Kineto state is popped by disableProfiler() inside tryDisableProfiler; only
+    // now may another session acquire Kineto again.
+    if (gate_acquired) {
+        detail::releaseKinetoSession();
+    }
     if (!res) {
         return {nullptr, ""};
     }
@@ -251,7 +288,7 @@ void StepWindowProfiler::configure(bool enable, const std::string& trace_name, i
     // Trust-boundary sanitization: trace_name flows into the output file path
     // (TorchProfile::stopAndCollect concatenates output_dir + "/" + prefix + ...),
     // and gRPC/ARPC callers do not pass through the Python HTTP entry's sanitize step.
-    std::string safe_trace_name = sanitizeTraceName(trace_name);
+    std::string safe_trace_name = detail::sanitizeTraceName(trace_name);
     {
         std::lock_guard<std::mutex> lock(mu_);
         trace_name_ = safe_trace_name;

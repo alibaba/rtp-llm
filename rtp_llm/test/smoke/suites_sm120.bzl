@@ -89,6 +89,18 @@ def sm120_suites():
                 data = ["//rtp_llm:sdk", ":smoke_framework_srcs", "data/model/qwen4_exp/q_r_qwen4_exp_fp8_full.json"],
                 deps = ["//rtp_llm:transformers"],
             ),
+            # Same scenarios on a single PDFUSION service (P/D fused): the
+            # request-scoped ViT timeline capture must also work when one
+            # process owns both ingress and execution.
+            custom_smoke_test(
+                name = "qwen4_exp_fusion_tp2_mtp_sm120",
+                main = "qwen4_exp_smoke_test.py",
+                smoke_args = _QWEN4_SMOKE_ARGS,
+                gpu_count = 2,
+                gpu_type = ["RTX_5000_PRO_CU13"],
+                data = ["//rtp_llm:sdk", ":smoke_framework_srcs", "data/model/qwen4_exp/q_r_qwen4_exp_fp8_full.json"],
+                deps = ["//rtp_llm:transformers"],
+            ),
         ],
     )
 

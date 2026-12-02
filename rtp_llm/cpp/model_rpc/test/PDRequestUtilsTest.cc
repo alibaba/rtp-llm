@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 #include <functional>
 #include <chrono>
+#include <dirent.h>
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 #include <thread>
 #include "opentelemetry/exporters/memory/in_memory_span_data.h"
 #include "opentelemetry/exporters/memory/in_memory_span_exporter_factory.h"
@@ -8,6 +12,7 @@
 
 #include "rtp_llm/cpp/model_rpc/PDRequestUtils.h"
 #include "rtp_llm/cpp/model_rpc/QueryConverter.h"
+#include "rtp_llm/cpp/multimodal_processor/MmTraceSession.h"
 
 namespace rtp_llm {
 namespace {
@@ -392,6 +397,57 @@ TEST(PDRequestUtilsTest, PrefillRetryHonorsCancellationCauseAndExpiredRequest) {
     EXPECT_EQ(preprocessPrefillWithRetry(request, input, &expired, false, config, nullptr, {}, {}).code(),
               ErrorCode::GENERATE_TIMEOUT);
     EXPECT_EQ(expired.calls, 0);
+}
+
+TEST(PDRequestUtilsTest, GenTimelineMultimodalRequestProducesVitTrace) {
+    // gen_timeline + multimodal inputs: the multimodal stage must be bracketed
+    // by a request-scoped ViT trace session that writes a chrome trace file
+    // next to the step-window traces. Without a configured output dir the same
+    // request path stays inert.
+    const auto make_dir = [] {
+        char tmpl[] = "/tmp/rtp-pd-mm-trace-test-XXXXXX";
+        const char* dir = mkdtemp(tmpl);
+        if (dir == nullptr)
+            throw std::runtime_error("cannot create ViT trace output dir");
+        return std::string(dir);
+    };
+    const std::string dir = make_dir();
+    MmTraceSession::setDefaultOutputDir(dir);
+    auto request = makeMMRequest();
+    request.mutable_generate_config()->set_gen_timeline(true);
+    request.mutable_generate_config()->set_profile_trace_name("pdvit");
+    auto                    input = QueryConverter::transQuery(&request);
+    TestMultimodalProcessor processor;
+    ASSERT_TRUE(updateMultimodalFeaturesWithTrace(processor, input, nullptr, nullptr).ok());
+    EXPECT_EQ(processor.calls, 1);
+
+    // The save is asynchronous: poll for {trace}_vit_r{request_id}_{N}.json.
+    const auto wait_for_trace = [&dir] {
+        const std::string prefix = "pdvit_vit_r42_";
+        for (int attempt = 0; attempt < 400; ++attempt) {
+            if (DIR* handle = opendir(dir.c_str())) {
+                while (dirent* entry = readdir(handle)) {
+                    const std::string name = entry->d_name;
+                    if (name.rfind(prefix, 0) == 0 && name.size() > 5
+                        && name.compare(name.size() - 5, 5, ".json") == 0) {
+                        closedir(handle);
+                        return dir + "/" + name;
+                    }
+                }
+                closedir(handle);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return std::string();
+    };
+    const auto trace = wait_for_trace();
+    MmTraceSession::setDefaultOutputDir("");
+    ASSERT_FALSE(trace.empty()) << "no ViT trace produced in " << dir;
+    std::ifstream     in(trace);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_NE(text.find("traceEvents"), std::string::npos);
+    // The multimodal stage (mock embedding call) ran inside the traced window.
+    EXPECT_NE(text.find("aten::"), std::string::npos);
 }
 
 }  // namespace rtp_llm
